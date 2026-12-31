@@ -27,7 +27,9 @@ import pathlib, re, subprocess, sys
 
 base = sys.argv[1]
 sys.path.insert(0, sys.argv[2])
-from check_workspace_dag import check_lock, workspace
+from check_workspace_dag import CURRENT, check_lock_edges, workspace
+from workspace_lock import check_lock
+from check_test_migration_ledger import check_ledger
 
 def git(*args):
     return subprocess.check_output(['git', *args]).decode(errors='surrogateescape')
@@ -56,8 +58,8 @@ if closing:
 
 # Enforce the exact workspace and external pins even when the base is HEAD.
 try:
-    check_lock()
-    workspace()
+    members = workspace()
+    check_lock_edges(check_lock(members))
 except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(str(error))
 
@@ -71,7 +73,7 @@ if 'name = "zams-pattern"' not in expected:
     solve = (f'[[package]]\nname = "zams-solve"\nversion = "{version}"\n'
              'dependencies = [\n "zams-api",\n "zams-osdi",\n')
     expected = expected.replace(solve + ']', pattern + solve + ' "zams-pattern",\n]', 1)
-if pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
+if members.keys() == CURRENT.keys() and pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
     sys.exit('Cargo.lock changed beyond the G1 split or workspace version bump')
 
 # Count raw identifiers and test templates such as fn $name() as well.
@@ -99,12 +101,14 @@ def rust_changes(cached):
     for path in untracked.split('\0')[:-1]:
         yield 'A', path
 
-def check_rust(path, before, after):
+def check_rust(path, before, after, dispositions):
     if path.startswith('crates/'):
         added = Counter(feature.findall(after)) - Counter(feature.findall(before))
         if added:
             sys.exit(f'{path} added target_feature attributes')
     missing = Counter(tests.findall(before)) - Counter(tests.findall(after))
+    if missing:
+        missing -= dispositions.get(path, Counter())
     if missing:
         sys.exit(f'{path} lost tests {missing}')
     if path.startswith(('tools/zams-capi/src/', 'tools/zams-capi/ffi/')):
@@ -119,6 +123,14 @@ def check_rust(path, before, after):
 
 # Check the index independently even if the working copy was restored.
 for cached in (True, False):
+    # A working-tree disposition must never excuse an unverified staged deletion.
+    dispositions = {}
+    try:
+        for test in check_ledger(base, cached=cached, dispositions_only=True):
+            dispositions.setdefault(test.path, Counter())[test.name] += 1
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+            subprocess.CalledProcessError) as error:
+        sys.exit(f'Invalid test dispositions: {error}')
     for status, path in rust_changes(cached):
         before = '' if status == 'A' else git('show', base+':'+path)
         if status == 'D':
@@ -127,6 +139,6 @@ for cached in (True, False):
             after = git('show', ':'+path)
         else:
             after = pathlib.Path(path).read_text(encoding='utf-8')
-        check_rust(path, before, after)
+        check_rust(path, before, after, dispositions)
 print('invariants OK against', base)
 PY

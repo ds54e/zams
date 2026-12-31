@@ -1494,7 +1494,8 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
     let mut subckts = crate::cards::Subckts::default();
     for line in &mut reader.flat.lines {
         if !line.spice {
-            reader.flat.translated |= SpiceTemplate::unescape_spectre_names(&mut line.text);
+            reader.flat.translated |=
+                SpiceTemplate::decode_spectre_statement(&mut line.text, &line.origin)?;
         }
         let top = depth.top_level(line);
         let (cmd, args) = super::split(&line.text);
@@ -1670,6 +1671,46 @@ ends";
                 "{boundary}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn spectre_included_spice_functions_bind_before_checking_call_arity() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("divider.scs");
+        let body = ".func f(x) {x*2}\nR2 b 0 {f(500)}";
+        std::fs::write(scratch.0.join("part.sp"), body)?;
+        std::fs::write(
+            scratch.0.join("part.scs"),
+            format!("simulator lang=spice\n{body}"),
+        )?;
+        std::fs::write(
+            scratch.0.join("m.lib"),
+            ".lib tt\n.func f(x) {x*2}\n.param rr={f(500)}\n.endl tt",
+        )?;
+        for include in [
+            ".include \"part.sp\"",
+            ".lib \"m.lib\" tt\nR2 b 0 {rr}",
+            "simulator lang=spectre\ninclude \"part.scs\"\nsimulator lang=spice",
+        ] {
+            for parent in ["", ".func f(x,y) {x*y}"] {
+                std::fs::write(
+                    &path,
+                    format!(
+                        "simulator lang=spectre
+V1 (a 0) vsource dc=1
+simulator lang=spice
+{parent}
+{include}
+R1 a b {{f(500)}}
+.op"
+                    ),
+                )?;
+                let mut c = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+                let x = c.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+                assert!((x[c.node("b").unwrap().0] - 0.5).abs() < 1e-12);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -481,3 +481,118 @@ D1 out 0 det
         "{err}"
     );
 }
+
+#[test]
+fn issue_1517_dc_load_controls_remain_live_for_pxf_and_pac() {
+    let deck = |load: &str| {
+        format!(
+            "supply controlled load
+VDD vdd 0 DC 2
+VIN in 0 DC 0.5 SIN(0.5 0.1 1meg)
+{load}
+R1 in out 1k
+C1 out 0 100p
+.end"
+        )
+    };
+    let read = |load, extra: &[&str]| {
+        let mut args = vec![
+            "hb",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "5",
+            "--probe",
+            "v(out)",
+        ];
+        args.extend(extra);
+        run(&deck(load), &args)
+    };
+    for load in ["B1 out 0 I=1m*v(out)*v(vdd)", "R2 out 0 R={1k/v(vdd)}"] {
+        // At DC Vout = 1/6 and Gout = 3 mS. The 1 kHz pole correction
+        // changes the real gains by less than 2e-8.
+        let pxf = success(read(load, &["--pxf", "1k"]));
+        let pac = success(read(load, &["--pac", "1k", "--source", "VDD"]));
+        assert!((value(&pxf, 10, "real") + 1. / 18.).abs() < 2e-8);
+        assert!((value(&pxf, 11, "real") - 1. / 3.).abs() < 2e-8);
+        assert!((value(&pac, 5, "real") + 1. / 18.).abs() < 2e-8);
+    }
+    rejected(read("B1 out 0 I=-1m*v(out)*v(vdd)", &["--pxf", "1k"]));
+}
+
+#[test]
+fn issue_1518_unloaded_two_tone_input_retains_resistor_noise() {
+    let deck = "square-law amplifier
+V1 s1 0 SIN(0 20m 10meg)
+V2 s2 s1 SIN(0 20m 13meg)
+R1 s2 a 10
+B1 0 b I=1m*(v(a)+0.1*v(a)^2)
+R2 b 0 1k
+.tran 0.25n 3u
+.end";
+    let csv = success(run(
+        deck,
+        &[
+            "hb",
+            "--tones",
+            "10meg,13meg",
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(b)",
+            "--pnoise",
+            "130k",
+        ],
+    ));
+    // 4 kT (Rout + Rin <(1 + 0.2 Vin)^2>) at 27 C.
+    let expected = 4. * 1.380649e-23 * 300.15 * (1000. + 10. * (1. + 0.004_f64.powi(2)));
+    assert!(
+        (value(&csv, 0, "output_psd") / expected - 1.).abs() < 1e-8,
+        "{csv}"
+    );
+}
+
+#[test]
+fn issue_1519_two_tone_varactor_matches_charge_and_rate_forms() {
+    let spectrum = |law| {
+        let deck = format!(
+            "two-tone varactor
+V1 s1 0 SIN(0 5m 10meg)
+V2 s2 s1 SIN(0 5m 13meg)
+R1 s2 a 1k
+{law}
+R2 b 0 500
+.tran .25n 3u
+.end"
+        );
+        let csv = success(run(
+            &deck,
+            &[
+                "hb",
+                "--tones",
+                "10meg,13meg",
+                "--harmonics",
+                "5",
+                "--probe",
+                "v(b)",
+            ],
+        ));
+        ["\"v(b)\",1,0,", "\"v(b)\",1,-1,"].map(|bin| {
+            let row = csv
+                .lines()
+                .skip(1)
+                .position(|line| line.starts_with(bin))
+                .unwrap();
+            value(&csv, row, "amplitude")
+        })
+    };
+    let charge = spectrum("C5 a b q='5p*(v(a,b)+0.1*v(a,b)^2)'");
+    for law in [
+        "C5 a b c='5p*(1+0.2*v(a,b))'",
+        "B5 a b I=ddt(5p*(v(a,b)+0.1*v(a,b)^2))",
+    ] {
+        for (got, want) in spectrum(law).into_iter().zip(charge) {
+            assert!((got / want - 1.).abs() < 1e-8, "{law}: {got} vs {want}");
+        }
+    }
+}

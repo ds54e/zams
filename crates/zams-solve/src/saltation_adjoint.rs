@@ -833,24 +833,50 @@ fn projection<'a>(
     samples: &mut Vec<Sample<'a>>,
     work: &mut [f64],
 ) -> Result<f64> {
-    let (p, differential) = post.c.jump_linearization(post.t, post.x)?;
+    let c = post.c;
+    let (mut p, differential) = c.jump_linearization(post.t, post.x)?;
+    let mut charge = vec![false; p.dim()];
+    for i in differential {
+        charge[i] = true;
+    }
+    // An ideal rail can supply charge at reset. Keep its KCL to determine
+    // the source current and conserve charge only on the free plates.
+    let driven = c.prescribed_charge_rows();
+    let anchored = |group: &[usize]| !driven.is_empty() && group.iter().any(|&i| driven[i]);
+    if driven.contains(&true) {
+        let (g, q) = c.transient_jacobians(post.t, post.x)?;
+        // A previously floating group's summed KCL is redundant once a
+        // plate is prescribed. Restore the representative's own equation.
+        for group in c.floating_charge_groups().iter().filter(|g| anchored(g)) {
+            let i = group[0];
+            p.replace_row(i, q.row(i).to_vec());
+            charge[i] = true;
+        }
+        for (i, &fixed) in driven.iter().enumerate() {
+            if fixed {
+                p.replace_row(i, g.row(i).to_vec());
+                charge[i] = false;
+            }
+        }
+    }
     adjoint::factor(&p)?.solve_transpose(lambda, work);
     finite(lambda)?;
     for (w, &l) in post.weights.iter_mut().zip(lambda.iter()) {
         w.0 = -l;
     }
-    for &i in &differential {
-        post.weights[i] = (0., -lambda[i]);
-        pre.weights[i].1 = lambda[i];
+    for (i, &stored) in charge.iter().enumerate() {
+        if stored {
+            post.weights[i] = (0., -lambda[i]);
+            pre.weights[i].1 = lambda[i];
+        }
     }
     // jump_linearization replaces the first plate's charge equation by
     // summed KCL. Its flow multiplier applies to every plate in the group.
-    for group in post.c.floating_charge_groups() {
+    for group in c.floating_charge_groups().iter().filter(|g| !anchored(g)) {
         let Some((&sum, plates)) = group.split_first() else {
             return Err(AmsError::FloatingChargeGroupAdjoint.into());
         };
-        let is_charge = |i| differential.binary_search(i).is_ok();
-        if is_charge(&sum) || !plates.iter().all(is_charge) {
+        if charge[sum] || !plates.iter().all(|&i| charge[i]) {
             return Err(AmsError::FloatingChargeGroupAdjoint.into());
         }
         for &i in plates {
@@ -1294,6 +1320,43 @@ C1 out 0 3n
             landing(&before, &step, &sim, 1e-6),
             Err(SaltationError::AmbiguousEvent)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1545_reset_retains_source_currents_and_free_plate_charge() -> Result<()> {
+        let build = |feed: f64, dc| {
+            simulator(
+                &format!(
+                    "Vref ref 0 0.5
+Vin in ref 0.5
+Vctrl 0 ctrl PWL(0 0 1u -1)
+S1 in out ctrl 0 120 8000 0.47 0.094
+R1 out 0 1k
+Cd in 0 1n
+Cg ctrl 0 1p
+Cf ctrl out {feed:e}
+Cl out 0 3n"
+                ),
+                25e-9,
+                dc,
+                1,
+            )
+        };
+        let stop = 0.853e-6;
+        for dc in [true, false] {
+            let mut sim = build(1e-9, dc);
+            let out = sim.circuit.node("out").unwrap();
+            let tape = SwitchTape::record(&mut sim, stop, 1e-6)?;
+            let (_, g) = tape.gradient(Objective::Terminal(out), &["Cd", "Cg", "Cf"], 1)?;
+            assert_eq!(g[0].derivative, 0.);
+            assert_eq!(g[1].derivative, 0.);
+            certify(["Cf"], [1e-9], &g[2..], |[v]| {
+                forward(build(v, dc), stop).output
+            });
+            let (_, event) = tape.gradient(Objective::EventTime(0), &["Cg"], 1)?;
+            assert_eq!(event[0].derivative, 0.);
+        }
         Ok(())
     }
 

@@ -32,6 +32,43 @@ fn fails(c: &Case, args: &[&str], n: usize) {
     );
 }
 #[test]
+fn issue_1608_capacitive_dspf_pins_share_their_net_in_overlay_and_stitch() {
+    let c =
+        Case::new("divider\nV1 in 0 AC 1\nR1 in b 1k\nR2 b 0 1k\n.ac lin 1 100meg 100meg\n.end");
+    let pins = "*|NET b 5p\n*|I (R1:n R1 n B)\n*|I (R2:p R2 p B)\nC1 b 0 5p";
+    c.write("x.dspf", pins);
+    let ac = ["ac", "d.sp", "--probe", "v(b)", "--parasitics", "x.dspf"];
+    let result = c.run(&ac, 0);
+    assert!(result["diagnostics"].array().is_empty());
+    assert!((rows(&result)[0].at(3) - 0.268515).abs() < 1e-6);
+    c.write("x.dspf", &pins.replace("R1:n", "0"));
+    c.run(&ac, 3);
+
+    let cell = DSPF.replace("Rw y M1:D 100 $l=2u\n", "");
+    c.write(
+        "d.sp",
+        &DECK.replace("v1 a 0 1", "v1 a 0 1 AC 1\n.ac lin 1 1g 1g"),
+    );
+    let ac = ["ac", "d.sp", "--probe", "v(y)", "--dspf", "x.dspf"];
+    c.write(
+        "x.dspf",
+        &cell
+            .replace("*|I (M1:D M1 D B 0 0 0)\n", "")
+            .replace("M1:D", "y"),
+    );
+    let reference = c.run(&ac, 0);
+    for tap in ["M1:D", "y"] {
+        c.write("x.dspf", &cell.replace("M1 M1:D", &format!("M1 {tap}")));
+        let stitched = c.run(&ac, 0);
+        for i in [1, 2] {
+            assert_eq!(rows(&stitched)[0].at(i), rows(&reference)[0].at(i));
+        }
+    }
+    c.write("x.dspf", &cell.replace("M1 D B", "M1 S B"));
+    fails(&c, &ac, 6);
+}
+
+#[test]
 fn rejects_bad_owners_ports_devices_geometry_taps_and_dialect() {
     let c = Case::new(DECK);
     for (n, from, to) in [
@@ -712,6 +749,81 @@ fn cosim_and_mc_apply_the_same_stitch_as_the_include_card() {
 }
 
 #[test]
+fn issue_1536_stitch_checks_passives_at_each_selected_call() {
+    let deck = "divider
+.param rv=5k cv=1p
+V1 a 0 1
+X1 a y cell rx={rv}
+Rl y 0 5k
+.subckt cell a y rx=1k
+R1 a y {rx}
+C1 y 0 {cv}
+.ends
+.end";
+    let c = Case::new(deck);
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+.subckt cell a y
+*|NET y 1f
+*|I (R1:2 R1 2 X 0 0 0)
+Rw y R1:2 1
+Cw y 0 1f
+* Instance Section
+R1 a R1:2 5000
+C1 y 0 1p
+.ends",
+    );
+    let value = rows(&c.run(DC, 0))[0].at(0);
+    assert!((value - 5000. / 10001.).abs() < 1e-12);
+    for bad in [
+        deck.replace("cv=1p", "cv=2p"),
+        deck.replace("rx={rv}", "rx=4k"),
+    ] {
+        c.write("d.sp", &bad);
+        fails(&c, DC, 5);
+    }
+    let two = deck.replace("Rl y", "X2 a z cell rx=2k\nRl y");
+    c.write("d.sp", &two);
+    fails(&c, DC, 5);
+    c.write(
+        "d.sp",
+        &two.replace("V1 a", ".dspf_include x.dspf inst=x1\nV1 a"),
+    );
+    assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), value);
+}
+
+#[test]
+fn issue_1544_stitch_keeps_the_model_include_in_a_child_wrapper() {
+    let model = ".model n nmos level=1 kp=100u vto=0.4";
+    let wrapper = ".subckt nfet d g s b w=1u l=1u
+.include card.inc
+m1 d g s b n w={w} l={l}
+.ends";
+    let deck = DECK
+        .replace(model, wrapper)
+        .replace("m1 y a 0 0 n ", "x1 y a 0 0 nfet ");
+    let c = Case::new(&deck);
+    c.write("card.inc", model);
+    c.write(
+        "x.dspf",
+        &DSPF.replace("M1", "X1").replace("0 0 n ", "0 0 nfet "),
+    );
+    let value = rows(&c.run(DC, 0))[0].at(0);
+    assert!((value - 0.64).abs() < 1e-6);
+    c.write(
+        "d.sp",
+        &deck.replace("x1 a y inv", ".dspf_include x.dspf inst=x1\nx1 a y inv"),
+    );
+    assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), value);
+    c.write(
+        "d.sp",
+        &deck.replace(".subckt inv a y", ".subckt inv a y\n.inc card.inc"),
+    );
+    fails(&c, DC, 1);
+}
+
+#[test]
 fn stitch_only_restricts_conditions_that_can_change_the_target() {
     let c = Case::new(DECK);
     c.write("x.dspf", DSPF);
@@ -1007,6 +1119,27 @@ R3 mid 0 1k
         assert!((row.at(2) - 1.).abs() < 1e-8);
         assert!((row.at(3) + 0.0015).abs() < 1e-10);
         assert_eq!(out["summary"]["collapsed_count"].number(), count);
+    }
+}
+
+#[test]
+fn stitched_dspf_rc_keeps_dollars_and_continuations_after_comments() {
+    let c = Case::new(DECK);
+    c.write("x.dspf", DSPF);
+    let reference = rows(&c.run(DC, 0))[0].at(0);
+    c.write("d.sp", &DECK.replace("m1 ", "m$1 "));
+    let layout = DSPF.replace("M1", "M$1");
+    for comment in ["$ via", "// metal1", "; layer"] {
+        let rc = layout
+            .replace(" 100 $l=2u", &format!(" {comment}\n+ 100 {comment}"))
+            .replace(
+                "Cw M$1:D 0 1f",
+                &format!("C$w M$1:D {comment}\n+ 0 1f {comment}"),
+            );
+        c.write("x.dspf", &rc);
+        assert_eq!(rows(&c.run(DC, 0))[0].at(0), reference);
+        c.write("x.dspf", &rc.replace("+ 100 ", "+ 100 extra "));
+        fails(&c, DC, 7);
     }
 }
 

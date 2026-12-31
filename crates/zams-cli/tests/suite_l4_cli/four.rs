@@ -683,3 +683,51 @@ fn issue_1413_fft_excludes_folded_nonlinear_mixing_products() {
         close(thd, reference[1]);
     }
 }
+
+#[test]
+fn issue_1573_autonomous_hb_keeps_a_sense_branch_open() {
+    let deck = Deck::new(
+        "hb-sense",
+        "LC oscillator, tuning node read through a 0.1 mohm resistor
+Vdd vdd 0 1.2
+L1 vdd a 1n
+R1 vdd a 1k
+C1 a 0 300f
+B1 a vdd I=-2m*v(a,vdd)+4m*v(a,vdd)^3
+Vt vt 0 0.6
+Rd1 vt 2 0.1m
+R9 vt w r='100+0*v(2)'
+C9 a w 30f
+.end
+",
+    );
+    let run = |k, threads| {
+        deck.run(
+            "hb",
+            &[
+                "--autonomous",
+                "--probe",
+                "v(a)",
+                "--fund",
+                "8.8e9",
+                "--harmonics",
+                k,
+                "--format",
+                "json",
+                "--threads",
+                threads,
+            ],
+        )
+        .unwrap()
+    };
+    for k in ["5", "9", "15"] {
+        let serial = run(k, "1");
+        assert_eq!(serial, run(k, "4"));
+        assert_eq!(serial, run(k, "8"));
+        let data = json::parse(&serial);
+        assert_eq!(data["rows"].array().len(), k.parse::<usize>().unwrap() + 1);
+        let fundamental = &data["rows"].array()[1];
+        close(fundamental.at(1), 8.770895e9);
+        close(fundamental.at(4), 0.49467004);
+    }
+}

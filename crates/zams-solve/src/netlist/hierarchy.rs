@@ -3126,7 +3126,8 @@ pub(super) fn instance_fields<'a, 's>(
 ) -> Result<(std::borrow::Cow<'a, [&'s str]>, Option<usize>)> {
     // Count expanded pins, not words. Leave grouped values, POLY dimensions
     // and expressions on the right of assignments to their own readers.
-    // Only the first two pins are certain before MOS/native model lookup.
+    // Scan the first two fields before model lookup. On a one-pin N card
+    // the second field is already the model name.
     let limit = match kind {
         b'm' | b'n' => 2,
         _ => pin_limit(kind),
@@ -3495,8 +3496,10 @@ fn primitive(
     }
     let mos = if matches!(kind, b'm' | b'n') {
         let positional = w.windows(2).position(|p| p[1] == "=").unwrap_or(w.len());
+        // An OSDI N card can have a single terminal referenced to ground.
+        let min_pins = if kind == b'n' { 1 } else { 2 };
         Some(
-            (2..positional)
+            (min_pins..positional)
                 .rev()
                 .find_map(|i| scope.mos_model(w[i]).map(|model| (i, model)))
                 .ok_or_else(|| error(format!("missing model in {cmd}")))?,
@@ -3535,7 +3538,7 @@ fn primitive(
     // The model position now separates any remaining terminal groups from
     // parenthesized instance expressions, including fields without '='.
     let expanded_pins;
-    let pins = if mos.is_some() && pins[2..].iter().any(|pin| pin.starts_with('(')) {
+    let pins = if mos.is_some() && pins.iter().skip(2).any(|pin| pin.starts_with('(')) {
         expanded_pins = terminals(pins)?;
         if expanded_pins.contains(&"=") {
             return Err(error("unexpected assignment in terminal list"));

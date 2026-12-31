@@ -188,7 +188,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     outcome::phase(Exit::Input);
     let path = Path::new(path);
     let report = if mode == "analog" {
-        let text = zams_cli::source_text::read_regular_string(path)
+        let text = crate::source_text::SourceKind::Deck
+            .read(path)
             .map_err(|e| outcome::input(format!("{}: {e}", path.display())))?;
         // The amplifier API takes an untitled string and has no base directory.
         let (_, cards) = text
@@ -777,6 +778,7 @@ fn dropout(
 // The two cell solvers expose fixed channel topologies. Match every card
 // by its terminals, including the body, and consume it exactly once.
 struct Cell<'a> {
+    deck: &'a LoadedDeck,
     remaining: Vec<&'a SpiceElement>,
     nodes: BTreeMap<&'static str, String>,
     circuit: Circuit,
@@ -805,6 +807,7 @@ impl<'a> Cell<'a> {
             return Err("unsupported device or auxiliary cell stamp".into());
         }
         Ok(Self {
+            deck,
             nodes,
             remaining: deck.elements().iter().collect(),
             circuit,
@@ -826,19 +829,27 @@ impl<'a> Cell<'a> {
         Ok(self.remaining.swap_remove(i))
     }
 
-    fn mos(&mut self, pins: [&str; 4]) -> Result<(&'a str, &zams_solve::Mos1)> {
+    fn mos(&mut self, pins: [&str; 4], vdd: f64) -> Result<(&'a str, &zams_solve::Mos1)> {
         let e = self.take('m', &pins)?;
         let m = self
             .circuit
             .mos1_instance(&e.name)
             .ok_or("expected built-in MOS1 cell")?;
+        // The channel uses the operating-temperature KP and VTO. Check
+        // junction parameters on the nominal card, before IS and JS scale.
+        let model = e
+            .args
+            .first()
+            .and_then(|name| self.deck.models.get(name))
+            .ok_or("missing MOS1 cell model")?;
         let pmos = pins[3] == "vdd";
         if (m.kind == MosType::Pmos) != pmos
             || m.multiplier != 1.
             || m.gamma != 0.
             || m.vth <= 0.
-            || m.js != 0.
-            || m.isat > 1e-14
+            || model.numeric.iter().any(|(key, value)| {
+                (key == "is" && *value > 1e-14) || (key == "js" && *value != 0.)
+            })
             || m.cox != 0.
             || m.cgdo != 0.
             || m.cgso != 0.
@@ -854,6 +865,21 @@ impl<'a> Cell<'a> {
                 e.name
             )
             .into());
+        }
+        // The cell equations omit both body junctions. Limit each
+        // reverse leakage to 0.01% of this device's full-on current,
+        // using the same operating temperature and supply as the cell.
+        let on_bias = if pmos {
+            [0., 0., vdd, vdd]
+        } else {
+            [vdd, vdd, 0., 0.]
+        };
+        let on = m.channel_drive(&on_bias).current.abs();
+        if !on.is_finite() || !m.isat.is_finite() || m.isat > 1e-4 * on {
+            return Err(format!(
+                "MOS1 junction leakage exceeds the channel-only limit at operating temperature for {}",
+                e.name
+            ).into());
         }
         Ok((&e.name, m))
     }
@@ -925,7 +951,7 @@ fn comparator(deck: &LoadedDeck, opt: &Options) -> Result<Report> {
         (ResetN, ["dn", "clk", "vdd", "vdd"]),
         (Tail, ["tail", "clk", "0", "0"]),
     ] {
-        let (name, m) = cell.mos(pins)?;
+        let (name, m) = cell.mos(pins, vdd)?;
         let fields = [
             W(device),
             L(device),
@@ -1041,7 +1067,7 @@ fn bitcell(deck: &LoadedDeck, opt: &Options) -> Result<Report> {
             [out, gate, "0", "0"],
             [out, "wl", bl, "0"],
         ] {
-            let (name, m) = cell.mos(pins)?;
+            let (name, m) = cell.mos(pins, vdd)?;
             axes.extend(mos_axes(name, m));
             devices.push(sram::Transistor {
                 kind: m.kind,

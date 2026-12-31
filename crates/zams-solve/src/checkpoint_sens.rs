@@ -909,6 +909,7 @@ impl Pullback {
 // Gear can send a contribution past the left endpoint of a replay window.
 #[derive(Clone, Default)]
 struct Boundary {
+    terminal_current: bool,
     pending: AnchorAdjoints,
     current: Pullback,
     older: Pullback,
@@ -1567,6 +1568,21 @@ impl Circuit {
     }
 }
 
+pub(crate) fn check_adjoint_endpoint(sim: &Simulator, step: &DenseStep) -> Result<()> {
+    if Arc::ptr_eq(&sim.x, &step.last)
+        || sim.x == step.last
+        || (step.method == Method::BackwardEuler
+            && sim
+                .circuit
+                .prescribed_voltage_step(&step.first, &step.last, &sim.x))
+    {
+        return Ok(());
+    }
+    Err(error(
+        "non-differentiable event projection inside transient adjoint",
+    ))
+}
+
 struct Frame {
     tral: TralStep,
     prior: [Option<f64>; 2],
@@ -1588,11 +1604,7 @@ impl Frame {
         if !dt.is_finite() || dt <= 0. {
             return Err(error("invalid step in checkpointed transient"));
         }
-        if !Arc::ptr_eq(&sim.x, &step.last) && sim.x != step.last {
-            return Err(error(
-                "non-differentiable event projection inside transient adjoint",
-            ));
-        }
+        check_adjoint_endpoint(sim, &step)?;
         let record = AcceptedStep {
             start: step.start,
             end: step.end,
@@ -1644,6 +1656,7 @@ impl Boundary {
         tape: &mut Tape,
         objective: &Measurement,
     ) -> Result<()> {
+        let terminal_current = std::mem::take(&mut self.terminal_current);
         let mut step = frame.step;
         let h = step.end - step.start;
         let previous_h = frame.previous.as_ref().map(|(t, _)| step.start - t);
@@ -1729,8 +1742,13 @@ impl Boundary {
         match step.method {
             Method::TrBdf2 => {
                 let weight = 1. / (GAMMA * (2. - GAMMA));
-                self.current
-                    .history(&left, &end.rhs, alpha * (1. - weight), 0.);
+                // Match the terminal dQ/dt cancellation in AdjointTape.
+                let charge = if terminal_current {
+                    alpha - alpha * weight
+                } else {
+                    alpha * (1. - weight)
+                };
+                self.current.history(&left, &end.rhs, charge, 0.);
                 let t = step.start + GAMMA * h;
                 let mut middle = tape.blank(n, true);
                 if let Some((node, weight, _)) = seed {
@@ -2298,6 +2316,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         result,
     };
     let mut boundary = Boundary {
+        terminal_current: false,
         pending: AnchorAdjoints::default(),
         current: Pullback::zero(n),
         older: Pullback::zero(n),
@@ -2305,6 +2324,11 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     sweep
         .objective
         .seed(prior[0], stop, None, &mut boundary.current.rhs);
+    boundary.terminal_current = sweep
+        .sim
+        .circuit
+        .branch_rows()
+        .any(|row| boundary.current.rhs[row.0] != 0.);
     if let Some(t) = prior[0] {
         sweep
             .objective

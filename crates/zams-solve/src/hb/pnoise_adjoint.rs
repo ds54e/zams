@@ -858,10 +858,12 @@ impl Circuit {
         let mut labels = Vec::new();
         let mut oxides = vec![None; self.core.mos1_group.len()];
         for (i, (state, w)) in grid.x.iter().zip(&grid.w).enumerate() {
-            let sources = self.noise_at_bias(state, (i == 0).then_some(&mut labels))?;
+            let mut sources = self.noise_at_bias(state, (i == 0).then_some(&mut labels))?;
             if sources.len() != nr + nd + self.core.mos1_group.len() {
                 return Err(error("missing analytic HB white noise density derivative"));
             }
+            // Fixed port temperatures affect the projection but have no bias derivative.
+            self.append_port_noise(&mut sources, (i == 0).then_some(&mut labels))?;
             if i == 0 {
                 // BiasNoise names generic device slots. Report the corresponding
                 // MOS instance when the builder registered a channel.

@@ -55,9 +55,12 @@ connectmodule L2E_cm(input logic d, output electrical a);
 endmodule
 "#
     );
-    // Notice `endmodule` instead of `endconnectmodule` should fail cleanly;
-    // test valid `endconnectmodule` below.
-    assert!(parse_vams(&src).is_err());
+    // Accept both terminators, but never consume a missing or unrelated one.
+    let standard = parse_vams(&src).unwrap();
+    let legacy = parse_vams(&src.replace("endmodule", "endconnectmodule")).unwrap();
+    assert_eq!(standard.items.len(), legacy.items.len());
+    assert!(parse_vams(&src.replace("endmodule", "")).is_err());
+    assert!(parse_vams(&src.replace("endmodule", "enddiscipline")).is_err());
 
     let valid = format!(
         r#"{STD_DISCIPLINES}

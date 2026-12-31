@@ -169,16 +169,39 @@ impl Stamps {
     }
 }
 
-// D is the infinity norm of each row of each stamped diagonal block.
+// D starts with the infinity norm of each row of each diagonal block.
 // Solve (D⁻¹ A)(M⁻¹ D)y = D⁻¹ b, then test physical convergence separately.
-fn row_norms(blocks: &Blocks, scales: &mut Vec<f64>) {
+fn row_norms(system: &QpSystem, stamps: &Stamps, blocks: &Blocks, scales: &mut Vec<f64>) {
     let n = blocks.pattern.n;
+    // z = q(v), y = dz/dt have unit diagonals even for picofarad
+    // loads. Scale both private coordinates by the argument sensitivity
+    // so the Krylov norm measures their errors in input units. Use the
+    // peak over phases, since a nonlinear slope can average to zero.
+    let mut weights = Vec::new();
+    for pair in &system.workers[0].core.q.derivatives {
+        let z = pair.state.0;
+        let slope = stamps.matrices[0][z]
+            .iter()
+            .filter(|e| e.col != z)
+            .flat_map(|e| std::iter::once(&e.bias).chain(&e.values))
+            .map(|v| v.abs())
+            .fold(0., f64::max);
+        if slope.is_normal() && slope < 1. {
+            weights.push((z, pair.rate.0, slope));
+        }
+    }
     scales.clear();
     for (h, block) in blocks.factors.iter().enumerate() {
         let start = scales.len();
         scales.resize(start + n, 0.);
         for (&i, z) in blocks.pattern.row_idx.iter().zip(&block.values) {
             scales[start + i] = scales[start + i].max(z.abs());
+        }
+        for &(z, y, slope) in &weights {
+            scales[start + z] *= slope;
+            // Keep the unit coefficient of y, especially at DC where
+            // there is no derivative contribution to the rate equation.
+            scales[start + y] = (scales[start + y] * slope).max(1.);
         }
         if h != 0 {
             scales.extend_from_within(start..);
@@ -234,7 +257,7 @@ impl QpSystem {
                     guard.fixed_frequency_step(&sample.residual, |guard, residual, reuse| {
                         if !reuse {
                             self.factor(blocks, &sample.jacobians)?;
-                            row_norms(blocks, &mut scales);
+                            row_norms(self, &sample.jacobians, blocks, &mut scales);
                         }
                         let scale = |v: &mut [f64]| {
                             for (v, d) in v.iter_mut().zip(&scales) {

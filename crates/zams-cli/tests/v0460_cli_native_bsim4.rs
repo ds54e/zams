@@ -231,6 +231,33 @@ fn bsim4_validates_versions_and_reports_equation_fallback() {
 }
 
 #[test]
+fn bsim4_scientific_versions_use_the_numeric_release() {
+    let b = Bench::new();
+    let op = |version: &str| {
+        b.deck(&format!(
+            "Vd d 0 -1\nM1 d d 0 0 p l=0.66u w=5u\n.model p pmos level=54\n+ version = {version}"
+        ));
+        isolated(&b, &["op", "case.sp"]).output().unwrap()
+    };
+    for (token, release) in [
+        ("4.500000e+0", "4.5"),
+        ("465E-2", "4.65"),
+        ("48.3e-1", "4.83"),
+    ] {
+        let out = op(token);
+        assert!(out.status.success(), "{token}: {out:?}");
+        let reference = op(release);
+        assert_eq!(out.stdout, reference.stdout);
+        assert_eq!(out.stderr, reference.stderr);
+    }
+    for token in [
+        "abc", "NaN", "inf", "3.3", "5.0", "-4.5", "4.5e+", "4.5e999", "4.49e0", "4.9e0",
+    ] {
+        assert_eq!(op(token).status.code(), Some(3), "{token}");
+    }
+}
+
+#[test]
 fn cold_home_bsim4_inverter_passes_all_erc_rules() {
     let b = Bench::new();
     // Cover the default 1 ns duration window after switching.

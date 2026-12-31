@@ -12,6 +12,26 @@ fn control_probe() -> &'static Path {
 use zams_solve::{linear::Backend, parse_spice_str, Simulator};
 
 #[test]
+fn issue_1090_one_terminal_n_card_keeps_the_model_and_parameters() {
+    for pin in ["o", "(o)"] {
+        let deck = parse_spice_str(
+            &format!("load\nN1 {pin} mload scale=2\n.model mload gload g=1m"),
+            None,
+        )
+        .unwrap();
+        let load = &deck.elements()[0];
+        assert_eq!(load.nodes, ["o"]);
+        assert_eq!(load.args, ["mload", "scale", "2"]);
+    }
+    for invalid in ["N1 mload", "N1 o unknown", "M1 o mload"] {
+        assert!(parse_spice_str(&format!("bad\n{invalid}\n.model mload gload"), None).is_err());
+    }
+    let deck = parse_spice_str("bad\nN1 o mn\n.model mn nmos level=54", None).unwrap();
+    let err = super::dc_ac_sweeps::build_primitives(&deck).unwrap_err();
+    assert!(err.to_string().contains("requires D, G, S, B terminals"));
+}
+
+#[test]
 fn diode_temperature_dc_sweep_and_initial_conditions() {
     let mut deck = parse_spice_str(
         "D1 title text\n.temp -40\n.options tnom=27 reltol = 1e-4\n\

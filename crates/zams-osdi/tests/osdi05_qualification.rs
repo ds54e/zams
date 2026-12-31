@@ -86,6 +86,20 @@ fn vbic_internal_thermal_wire_does_not_increase_native_terminal_count() -> Resul
 }
 
 #[test]
+fn stateful_osdi_accept_or_initial_step_precludes_memoryless_shooting() -> Result<()> {
+    for flag in ["-DACCEPT_PROBE", "-DFLAGS=4"] {
+        let lib = fixture(&["-DSTRIDE=400", "-DACCEPT_STATE", flag])?;
+        let a = lib.instance("resistor_2")?.setup(300., &[0, 1], 2)?;
+        assert_eq!(a.num_states(), 1);
+        assert_ne!(a.has_accept(), a.has_events());
+        let report = a.purity_report();
+        assert!(report.repeatable && report.bias_independent);
+        assert!(!report.unlimited_memoryless, "{flag}");
+    }
+    Ok(())
+}
+
+#[test]
 fn descriptor_stride_dispatches_the_correct_jacobian_and_accept_abi() -> Result<()> {
     assert_eq!(offset_of!(OsdiInitInfo05, entity_seed), 16);
     assert_eq!(offset_of!(OsdiSimInfo05, dt), 72);

@@ -26,13 +26,48 @@ pub(crate) struct RowAxis {
     pub swept_analyses: BTreeSet<String>,
 }
 
+fn valid_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+// HSPICE also permits '+' on every complete row. Only names extend
+// the header, and only an incomplete row can take more values.
+pub(crate) struct DataLines {
+    columns: usize,
+    row_width: Option<usize>,
+}
+
+impl DataLines {
+    pub fn new(args: &str) -> Self {
+        Self {
+            columns: split(args).1.split_whitespace().count(),
+            row_width: None,
+        }
+    }
+
+    pub fn continues(&mut self, text: &str, plus: bool) -> bool {
+        let width = text.split_whitespace().count();
+        match &mut self.row_width {
+            None if self.columns == 0 || plus && text.split_whitespace().all(valid_name) => {
+                self.columns += width;
+                plus
+            }
+            Some(n) if plus && *n < self.columns => {
+                *n += width;
+                true
+            }
+            _ => {
+                self.row_width = Some(width);
+                false
+            }
+        }
+    }
+}
+
 impl RowAxis {
     pub fn new(name: Option<&str>, columns: &[&str], origin: &SourceLine) -> Result<Self> {
-        let valid = |s: &str| {
-            s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        };
-        if columns.is_empty() || name.is_some_and(|n| !valid(n)) {
+        if columns.is_empty() || name.is_some_and(|n| !valid_name(n)) {
             return Err(
                 format!("{origin}: invalid table name or missing parameter columns").into(),
             );
@@ -42,7 +77,7 @@ impl RowAxis {
         let mut keys = Vec::new();
         for col in columns {
             let key = col.to_ascii_lowercase();
-            if !valid(col) || !seen.insert(key.clone()) {
+            if !valid_name(col) || !seen.insert(key.clone()) {
                 return Err(format!("{origin}: invalid or duplicate row axis {col}").into());
             }
             keys.push(key);
@@ -345,6 +380,12 @@ pub(crate) fn read_hspice(
     } else {
         analysis
     };
+    // Fourier analysis consumes the transient window. Standalone analyses
+    // also replay that window for assertions, including each table row.
+    let needs_tran = analysis == Some("four")
+        || lines
+            .iter()
+            .any(|line| split(&line.text).0.eq_ignore_ascii_case(".assert"));
     let mut ordinary = Vec::with_capacity(lines.len());
     let mut cards = std::mem::take(lines).into_iter();
     let mut subckts = 0usize;
@@ -486,7 +527,7 @@ pub(crate) fn read_hspice(
             if !after.trim().is_empty() {
                 return Err(format!("{at}: expected data=NAME at end of analysis").into());
             }
-            if analysis.is_some_and(|k| k != &cmd[1..]) {
+            if analysis.is_some_and(|k| k != &cmd[1..]) && !(needs_tran && cmd == ".tran") {
                 continue;
             }
             if !top_level {

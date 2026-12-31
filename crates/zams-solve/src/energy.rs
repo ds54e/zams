@@ -177,9 +177,16 @@ impl PeriodicOrbit {
         let Some((c, first)) = steps.next() else {
             return Ok(None);
         };
+        // MOS commutation can occur anywhere along a gate ramp. There is
+        // no discrete edge to delimit the fast charge transfer.
+        let mos_storage = c.core.mos1_group.iter().any(|(_, m)| {
+            m.terminals
+                .iter()
+                .any(|&p| p != GROUND && c.has_charge_storage(p.0))
+        });
         // A fixed-period replay cannot move an autonomous section or
         // reconstruct external clock decisions from the circuit alone.
-        if !c.has_discrete_switches()
+        if !(mos_storage || c.has_discrete_switches())
             || c.switches.iter().any(|sw| sw.ron == 0.)
             || c.autonomous_after(first.start)
             || self
@@ -209,19 +216,18 @@ impl PeriodicOrbit {
             }
             last = segment;
         }
-        let Some(mut edge) = last_edge else {
-            return Ok(None);
-        };
         // Continue the final edge's window into the next period. Comparing
         // the final and initial states also catches a switch at the strobe.
-        edge -= self.period;
+        let mut edge = last_edge.map(|t| t - self.period);
         let mut previous = last;
         let mut refine = false;
         for (segment, step) in self.tape.dense_steps() {
             if switched(previous, segment) {
-                edge = step.start;
+                edge = Some(step.start);
             }
-            if step.start - edge <= h && unresolved_charge(segment, &step)? {
+            if (mos_storage || edge.is_some_and(|t| step.start - t <= h))
+                && unresolved_charge(segment, &step)?
+            {
                 refine = true;
                 break;
             }
@@ -487,8 +493,14 @@ impl Point<'_> {
             }
         };
         let dt = (self.s.end - self.s.start) * self.w;
-        let electrical =
-            |p: Node| p != GROUND && !core.current_rows[p.0] && !core.die.nodes.contains(&p);
+        // A behavioral derivative has private argument and rate equations.
+        // Only the terminal KCL stamps of C(v) * dV/dt do electrical work.
+        let electrical = |p: Node| {
+            p != GROUND
+                && !core.current_rows[p.0]
+                && !core.is_auxiliary_row(p.0)
+                && !core.die.nodes.contains(&p)
+        };
         let mut linear = Work::default();
         let mut winding_terminals = 0.;
         let products = core.g.product_rows(x).zip(core.q.lin.product_rows(x));
@@ -618,6 +630,10 @@ impl Point<'_> {
             )
         }
         for (i, SmoothCurrent(p, n, law)) in core.smooth.iter().enumerate() {
+            // A prescribed derivative can also drive a private rate row.
+            if !electrical(*p) && !electrical(*n) {
+                continue;
+            }
             add(
                 &format!("drive[{i}]"),
                 (v(*p) - v(*n)) * law(t, c.source_limit).0,

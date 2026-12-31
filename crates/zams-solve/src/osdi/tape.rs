@@ -1182,6 +1182,7 @@ mod tests {
             node_mapping: vec![],
             internal: vec![],
             flow_slots: vec![],
+            voltage_switches: vec![],
             non_electrical_slots: vec![],
             thermal_slots: vec![],
             absolute_storage: vec![],

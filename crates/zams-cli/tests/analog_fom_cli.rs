@@ -119,7 +119,7 @@ Cload out 0 1p
 .end
 ";
 
-fn invoke(mode: &str, deck: &str, args: &[&str]) -> Output {
+fn invoke(mode: &str, deck: impl AsRef<[u8]>, args: &[&str]) -> Output {
     let dir = test_dir::create("analog-fom");
     let path = dir.join("cell.sp");
     fs::write(&path, deck).unwrap();
@@ -210,6 +210,18 @@ fn certify(
         );
     }
     doc
+}
+
+#[test]
+fn analog_fom_ignores_latin1_comment_bytes() {
+    let annotated = [
+        AMP.trim_end_matches(".end\n").as_bytes(),
+        b"* 25 \xb0C\n.end\n",
+    ]
+    .concat();
+    let result = invoke("analog", annotated, &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, invoke("analog", AMP, &[]).stdout);
 }
 
 #[test]
@@ -387,6 +399,49 @@ fn sram_uses_deck_spelling_for_dotted_storage_nodes() {
 }
 
 #[test]
+fn issue_1526_cell_junction_limits_use_nominal_model_currents() {
+    for (mode, deck, param, name) in [
+        ("sram", SRAM, "vs", "snm_read"),
+        ("comparator", CMP, "vcm", "t_decision"),
+    ] {
+        let hot = deck.replace(".end", ".temp 85\n.end");
+        let value = |src| {
+            let doc = json::parse(&run(mode, src, &["--param", param], "1"));
+            metric(&doc, name)["value"].number()
+        };
+        assert_eq!(value(&hot), value(&hot.replace("level=1", "level=1 is=0")));
+        let cold = deck
+            .replace(".end", ".temp -40\n.end")
+            .replace("level=1", "level=1 is=1p");
+        reject(mode, &cold, &["--param", param]);
+    }
+}
+
+#[test]
+fn issue_1526_cell_checks_leakage_at_operating_temperature() {
+    for (mode, deck, param) in [("sram", SRAM, "vs"), ("comparator", CMP, "vcm")] {
+        let flags = ["--param", param];
+        run(
+            mode,
+            &deck.replace(".end", ".options temp=125\n.end"),
+            &flags,
+            "1",
+        );
+        let hot = deck.replace(".end", ".temp 200\n.end");
+        let error = reject(mode, &hot, &flags);
+        assert!(error["diagnostics"].array()[0]["message"]
+            .string()
+            .contains("junction leakage"));
+        run(
+            mode,
+            &hot.replace("level=1", "level=1 is=1e-17"),
+            &flags,
+            "1",
+        );
+    }
+}
+
+#[test]
 fn symmetric_cell_keeps_both_active_lobes() {
     let deck = SRAM
         .replace("p2 w=115n l=51n", "p w=110n l=50n")
@@ -439,6 +494,35 @@ fn sampled_enob(levels: &[f64], adc: bool) -> f64 {
         .sum::<f64>()
         / n as f64;
     (10. * (0.5 * fundamental.powi(2) / error).log10() - 1.76) / 6.02
+}
+
+#[test]
+fn fom_converter_fine_steps_resolve_a_single_settling_band_crossing() {
+    let deck = "One-bit RC DAC
+Vdd vdd 0 1
+V0 bit0 0 PWL(0 0 50.3n 0 52.3n 1 400n 1)
+R1 bit0 out 10k
+C1 out 0 2p
+R2 out 0 90k
+.tran 0.05n 400n
+.end";
+    let args = [
+        "--bits",
+        "1",
+        "--param",
+        "R1",
+        "--settle",
+        "vdd,bit0,.47,.1,.9,.009",
+    ];
+    // The 2 ns ramp drives an 18 ns pole. At 1% error the output moves
+    // by only 10 uV per 20 ps step, below the 16 uV contact tolerance.
+    let expected = 50.3e-9 + 18e-9 * (900. * (2_f64 / 18.).exp_m1()).ln();
+    for step in ["0.05n 400n", "1n 400n 0 0.02n"] {
+        let net = deck.replace("0.05n 400n", step);
+        let doc = json::parse(&run("converter", &net, &args, "1"));
+        let t = metric(&doc, "t_settle")["value"].number();
+        assert!((t - expected).abs() < 1e-12, "{step}: {t}");
+    }
 }
 
 #[test]
@@ -534,7 +618,7 @@ fn converter_code_adjoints_sine_and_settling() {
     assert!((metric(&adc, "enob")["value"].number() - sampled_enob(&levels, true)).abs() < 2e-4);
 }
 
-fn reject(mode: &str, deck: &str, flags: &[&str]) {
+fn reject(mode: &str, deck: &str, flags: &[&str]) -> Json {
     let output = invoke(mode, deck, &[flags, &["--json"]].concat());
     assert!(
         matches!(output.status.code(), Some(2..=4)),
@@ -551,6 +635,7 @@ fn reject(mode: &str, deck: &str, flags: &[&str]) {
         .unwrap()
         .contains("\"sensitivities\""));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    doc
 }
 
 #[test]

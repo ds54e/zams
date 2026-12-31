@@ -363,7 +363,14 @@ impl Expr {
     }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
-        Self::parse_live_with(s, None, scalar, allow_ddt)
+        Self::parse_live_with_seed(s, allow_ddt, None)
+    }
+    pub(crate) fn parse_live_with_seed(
+        s: &str,
+        allow_ddt: bool,
+        seed: Option<DrawKey>,
+    ) -> Result<Self> {
+        Self::parse_live_with(s, seed, scalar, allow_ddt)
     }
     pub(crate) fn parse_live_with(
         s: &str,
@@ -842,6 +849,21 @@ impl Expr {
         result
     }
 
+    fn logistic_exponent(&self) -> Option<&Self> {
+        let Self::Op(op, a, b) = self else {
+            return None;
+        };
+        match (&**a, &**b) {
+            (Self::Number(1.), Self::Call(name, args))
+            | (Self::Call(name, args), Self::Number(1.))
+                if op == "+" && name == "exp" =>
+            {
+                args.first()
+            }
+            _ => None,
+        }
+    }
+
     fn eval_node(
         &self,
         x: &[f64],
@@ -888,6 +910,22 @@ impl Expr {
                 let (a, da) = eval(a)?;
                 if (op == "&&" && a == 0.) || (op == "||" && a != 0.) {
                     return Some((f64::from(a != 0.), 0.));
+                }
+                if op == "/" {
+                    if let Some(exponent) = b.logistic_exponent() {
+                        let (z, dz) = eval(exponent)?;
+                        // a/(1+exp(z)): scale by exp(-z) on the high side.
+                        // Split the tail so the derivative can survive even
+                        // when the value rounds to zero. Never clamp exp itself.
+                        if z > 0. {
+                            let h = (-0.5 * z).exp();
+                            let den = 1. + h * h;
+                            let scaled = a * h / den;
+                            return Some((scaled * h, (da * h - scaled * dz) * h / den));
+                        }
+                        let e = z.exp();
+                        return binary_slope(op, (a, da), (1. + e, e * dz), 0.);
+                    }
                 }
                 let (b, db) = eval(b)?;
                 binary_slope(op, (a, da), (b, db), 0.)?
@@ -1632,6 +1670,22 @@ fn atan2_has_zero_slope_at_the_origin() -> Result<()> {
     let mut expr = Expr::parse("atan2(v(z),v(z))")?;
     expr.bind(&mut |_| Ok(Expr::Input(0)))?;
     assert_eq!(expr.eval(&[0.], 0., 0), (0., 0.));
+    Ok(())
+}
+
+#[test]
+fn logistic_tail_preserves_live_numerator_and_exponent_slopes() -> Result<()> {
+    for den in ["1+exp(time)", "exp(time)+1"] {
+        let expr = Expr::parse(&format!("(time+2)/({den})"))?;
+        for t in [705_f64, 710., 746.] {
+            let (value, slope) = expr.eval_path(&[], t, 2000., &|_| 0.);
+            let h = (-t / 2.).exp();
+            assert_eq!(value, (t + 2.) * h * h);
+            let expected = -(t + 1.) * 2000. * h * h;
+            assert!((slope - expected).abs() <= 2e-15 * expected.abs() + f64::from_bits(1));
+        }
+    }
+    assert!(Expr::parse("exp(time)")?.value(&[], 710.).is_nan());
     Ok(())
 }
 

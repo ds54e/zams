@@ -266,6 +266,7 @@ impl Circuit {
         probes: [(Node, Node); 2],
         flicker: bool,
     ) -> Result<Vec<HbCrossNoisePoint>> {
+        self.reject_bjt_ptf("HB QPNoise")?;
         let orbit = cert.orbit();
         cert.validate(self, orbit)?;
         if probes.contains(&(GROUND, GROUND))
@@ -308,10 +309,16 @@ impl Circuit {
                     return Err(error("unresolved QP noise average on shifted torus"));
                 }
                 for (j, (key, fh)) in orbit.signed_indices().zip(system.frequencies()).enumerate() {
-                    self.add_channel_noise(fh, half(orbit, key), &mut bands, None, |gain, i, row, amplitude| {
-                        let h = adjoints[i % adjoints.len()][j * dim + row.0];
-                        gain.add_product(h.conj(), amplitude);
-                    })?;
+                    self.add_channel_noise(
+                        fh,
+                        half(orbit, key),
+                        &mut bands,
+                        None,
+                        |gain, i, row, amplitude| {
+                            let h = adjoints[i % adjoints.len()][j * dim + row.0];
+                            gain.add_product(h.conj(), amplitude);
+                        },
+                    )?;
                 }
                 HbCrossNoisePoint::from_bands(&bands, "non-finite QP noise spectrum")
             })

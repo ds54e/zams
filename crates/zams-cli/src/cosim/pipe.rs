@@ -491,16 +491,18 @@ mod tests {
 
     #[test]
     fn stderr_and_dut_text_extend_a_slow_sv_step() -> Result<()> {
+        let budget = Duration::from_millis(600);
+        let step = budget / 3;
         let (reader, mut peer) = io::pipe()?;
-        let (mut input, output) = connect(reader, io::sink(), SHORT)?;
+        let (mut input, output) = connect(reader, io::sink(), budget)?;
         let last = input.get_ref().progress.clone();
         let sender = thread::spawn(move || -> io::Result<()> {
             for _ in 0..4 {
-                thread::sleep(SHORT / 3);
+                thread::sleep(step);
                 forward(&b"."[..], io::sink(), &last)?;
             }
             for _ in 0..4 {
-                thread::sleep(SHORT / 3);
+                thread::sleep(step);
                 writeln!(peer, "progress")?;
             }
             writeln!(peer, "{} 0", super::super::SV_TAG)

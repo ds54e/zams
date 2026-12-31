@@ -225,12 +225,18 @@ fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_
 // Keep parasitic options with the original terminals until pin binding.
 // Expand PAT only after the instance parameters are known. Likewise,
 // bind scalar L here so local m= divides L without scaling its IC.
-// Behavioral storage laws are stamped separately after specialization.
+// Evaluate statistical values on native primitives before specialization.
+// CLI stamps (including behavioral storage laws) bind their own draws later.
 pub(crate) fn scoped_spice_card(text: &str) -> bool {
     let (cmd, args) = split(text);
     crate::cards::parasitics::candidate(text)
         || front::has_pattern(cmd, args)
         || (cmd.starts_with(['l', 'L']) && args.contains('=') && !front::spice_storage(cmd, args))
+        || (matches!(
+            cmd.as_bytes().first().map(u8::to_ascii_lowercase),
+            Some(b'c' | b'l' | b'v' | b'i' | b'm')
+        ) && front::statistical_expression(args)
+            && !super::spice_device(cmd, args))
 }
 
 struct GeneratedDevice {
@@ -1315,9 +1321,12 @@ impl Hierarchy {
             } else if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
-                } else if (selected.is_none()
-                    && (scoped_spice_card(&line.text)
-                        || crate::cards::commercial::hierarchy_option(cmd, args)))
+                } else if (selected.is_some()
+                    && cmd.eq_ignore_ascii_case(".model")
+                    && front::resistor_model(args))
+                    || (selected.is_none()
+                        && (scoped_spice_card(&line.text)
+                            || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
                         ".subckt", ".ends", ".param", ".func", ".if", ".elseif", ".else", ".endif",
                     ]

@@ -2,6 +2,33 @@
 mod mixed;
 mod parse;
 
+/// Decode the measured samples without fitting or clipping the nport model.
+pub(crate) fn passivity_network(
+    text: &str,
+    ports: Option<usize>,
+) -> Result<zams_solve::wide_touchstone::Touchstone> {
+    use zams_solve::wide_touchstone::{parse_touchstone, Sample, Touchstone};
+    let text = crate::strip_bom(text);
+    // Keep the wide reader's conversion and size limits for explicit files.
+    // The nport decoder also understands option defaults, information and
+    // noise sections. It validates those records before discarding them.
+    let data = match parse_touchstone(text, ports) {
+        Ok(network) => return Ok(network),
+        Err(strict) => parse::read_network(text, ports).map_err(|_| strict)?,
+    };
+    let n = data.references.len();
+    let samples = data
+        .hz
+        .into_iter()
+        .zip(data.scattering.chunks_exact(n * n))
+        .map(|(freq_hz, s)| Sample {
+            freq_hz,
+            s: s.to_vec(),
+        })
+        .collect();
+    Ok(Touchstone::from_samples(data.references, samples)?)
+}
+
 #[cfg(test)]
 pub(super) fn check_network(text: &str, ports: usize) -> Result<()> {
     parse::read(text, ports).map(|_| ())

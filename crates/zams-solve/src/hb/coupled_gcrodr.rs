@@ -600,6 +600,26 @@ mod tests {
     }
 
     #[test]
+    fn gcro_sweep_matches_cold_hb_on_a_high_impedance_tank() -> Result<()> {
+        let circuit = crate::parse_netlist(
+            "V1 in 0 dc 0.2 sin(0.2 0.03 1meg)
+             R1 in out 100k
+             L1 out b 1m
+             Cb b 0 1u
+             C1 out 0 25p
+             D1 out 0 dd
+             .model dd d is=1n",
+        )?;
+        let output = circuit.node("out").unwrap();
+        let config = Circuit::hb_power_sweep_config(1e6, 15, circuit.branch("v1").unwrap(), output);
+        let cold = circuit.harmonic_balance(1e6, 15)?;
+        let sweep = circuit.run_hb_power_sweep_recycled(&[0.01, 0.03], config)?;
+        let warm = &sweep.points[1].orbit;
+        assert!((warm.harmonics[1][output.0] - cold.harmonics[1][output.0]).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
     fn warm_seed_fallback() -> Result<()> {
         let (c, cfg) = amplifier(2e-4)?;
         let plain = c.run_hb_two_tone_sweep(&[1e-4, 2e-4], cfg.two_tone([9, 10]), None)?;

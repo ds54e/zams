@@ -84,7 +84,16 @@ fn check_bsim4_version(
 ) -> Result<()> {
     let numeric;
     let release = if let Some(text) = version(strings) {
-        text.trim()
+        let text = text.trim();
+        // SKY130A writes numeric releases as strings such as 4.500000e+0.
+        // Normalize only supported exponent forms, leaving dotted releases intact.
+        match text.parse::<f64>() {
+            Ok(value) if text.contains(['e', 'E']) && (4.5..4.9).contains(&value) => {
+                numeric = value.to_string();
+                &numeric
+            }
+            _ => text,
+        }
     } else if let Some(value) = version(params) {
         numeric = format!("{value:?}");
         &numeric
@@ -306,14 +315,23 @@ fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
 }
 
 impl CircuitBuilder {
-    pub(crate) fn model_descriptor<'a>(&self, card: &'a crate::ModelCard) -> Result<Option<(&OsdiLibrary, &'a str)>> {
+    pub(crate) fn model_descriptor<'a>(
+        &self,
+        card: &'a crate::ModelCard,
+    ) -> Result<Option<(&OsdiLibrary, &'a str)>> {
         let kind = card.model_type.as_str();
         let name = if let Some(family) = Bsim::from_card(kind, &card.numeric) {
             family.descriptor(kind, &card.numeric, &card.strings, &self.libraries)?
         } else {
-            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| self.libraries.find_model(name).is_some()).unwrap_or(kind)
+            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| {
+                self.libraries.find_model(name).is_some()
+            })
+            .unwrap_or(kind)
         };
-        Ok(self.libraries.find_model(name).map(|loaded| (loaded.library.as_ref(), name)))
+        Ok(self
+            .libraries
+            .find_model(name)
+            .map(|loaded| (loaded.library.as_ref(), name)))
     }
 
     /// Force the built-in quasi-static BSIM4 evaluator for subsequent BSIM4
@@ -371,12 +389,14 @@ impl CircuitBuilder {
         // must never hide an unsupported selector on the model.
         let (temp, delta) = zams_osdi::mos::take_bsim_temperature_inputs(&mut instance);
         let temp_c = temp.unwrap_or(temp_c + delta);
-        let params = bsim4_soa::checked_params(model, &instance, temp_c, tnom_c)
-            .map_err(|reason| match reason {
-                bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
-                bsim4_soa::CardError::Invalid(key, value) => error(format!(
-                    "unsupported built-in BSIM4 card: invalid effective {key}={value}"
-                )),
+        let params =
+            bsim4_soa::checked_params(model, &instance, temp_c, tnom_c).map_err(|reason| {
+                match reason {
+                    bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
+                    bsim4_soa::CardError::Invalid(key, value) => error(format!(
+                        "unsupported built-in BSIM4 card: invalid effective {key}={value}"
+                    )),
+                }
             })?;
         let mut digest = crate::fingerprint::Digest::new();
         digest.numbers(&[temp_c]);
@@ -549,6 +569,19 @@ impl Circuit {
 }
 
 impl Bsim4Device {
+    // Add each private drain/source KCL to its external terminal once.
+    // Ground has no KCL row, so its private node keeps its own residual.
+    pub(super) fn sum_access_kcl(&self, residual: &mut [f64]) {
+        for &[d, _, s, _, di, si, ..] in &self.lanes {
+            for (pin, inner) in [(d, di), (s, si)] {
+                let terminal = self.nodes[pin];
+                if pin != inner && terminal != GROUND {
+                    residual[terminal.0] += std::mem::take(&mut residual[self.nodes[inner].0]);
+                }
+            }
+        }
+    }
+
     fn new(group: &[Bsim4Instance], gmin: f64, counts: Option<Arc<[AtomicU64; 2]>>) -> Self {
         let mut nodes = Vec::new();
         let mut params = Vec::with_capacity(group.len());
@@ -844,6 +877,8 @@ struct ModelCard {
 }
 
 const MAX_LIBRARY_PATHS: usize = 64;
+// Per DeckModelCache, including all builders that share it. Keep the
+// first cards and build further distinct tuples without retaining them.
 const MAX_MODEL_CARDS: usize = 1024;
 
 type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTemplate>>>;
@@ -1113,11 +1148,13 @@ fn thermal_capacities(arena: &mut OsdiArena, initial: &[f64], capacity: &mut [f6
 }
 
 fn bipolar_descriptor(model: &str) -> bool {
-    [zams_osdi::VBIC_GENERIC, "hicum", "mextram"].iter().any(|prefix| {
-        model
-            .get(..prefix.len())
-            .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
-    })
+    [zams_osdi::VBIC_GENERIC, "hicum", "mextram"]
+        .iter()
+        .any(|prefix| {
+            model
+                .get(..prefix.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+        })
 }
 
 fn nominal_warning(
@@ -1312,7 +1349,10 @@ impl Circuit {
         read: impl FnOnce(zams_osdi::InstanceEvalOutput<'_>) -> Result<()>,
     ) -> Result<()> {
         let w = self.workspace.lock().unwrap();
-        let native = w.native.as_ref().ok_or_else(|| error("no OSDI instances"))?;
+        let native = w
+            .native
+            .as_ref()
+            .ok_or_else(|| error("no OSDI instances"))?;
         let mut pool = native.pool.lock().unwrap();
         let arena = pool
             .devices
@@ -2100,6 +2140,15 @@ impl CircuitBuilder {
                 let polarity: f64 = if kind == "pmos" { -1. } else { 1. };
                 numeric.push(("type".into(), polarity.to_bits()));
             }
+        } else {
+            // Direct cards can bypass the SPICE router. Keep selectors that
+            // are real parameters (including aliases) of this descriptor.
+            let supported = |key: &str| {
+                !(key.eq_ignore_ascii_case("level") || key.eq_ignore_ascii_case("version"))
+                    || lib.parameter_scope(model, key).is_some()
+            };
+            numeric.retain(|(key, _)| supported(key));
+            strings.retain(|(key, _)| supported(key));
         }
         let bsim = family
             .map(|f| lib.mos_terminal_order(model).map(|order| (f, order)))
@@ -2455,9 +2504,8 @@ impl Circuit {
             && self.core.recipes.iter().all(|(_, r)| {
                 r.periodic_memoryless()
                     || (!r.time_independent
-                        && r.num_states == 0
+                        && r.unlimited_memoryless
                         && r.repeatable
-                        && r.bias_independent
                         && r.snapshot_replays
                         && r.limiter_replays)
             })
@@ -3084,6 +3132,14 @@ impl Circuit {
         for &(p, n, density) in device_sources {
             add_source(p, n, density);
         }
+        // Append one independent stream per termination. Reserve silent ports'
+        // slots so enabling one cannot change the realizations of the others.
+        for (_, (p, n, density)) in self.rf_port_noise() {
+            if !density.is_finite() {
+                return Err(error("non-finite RF port noise density"));
+            }
+            add_source(p, n, density);
+        }
         let mut max_c2 = 0_f64;
         if !self.core.layouts.is_empty() {
             let workspace = self.workspace.lock().unwrap();
@@ -3143,9 +3199,18 @@ impl Circuit {
     /// scoped simulator options and external row mapping. Sampling it cannot
     /// change the live device history.
     pub fn osdi_probe_arena(&self, instance: usize) -> Result<OsdiArena> {
-        let (recipe, _) = self.core.recipes.get(instance)
+        let (recipe, _) = self
+            .core
+            .recipes
+            .get(instance)
             .ok_or_else(|| error(format!("unknown OSDI instance {instance}")))?;
         recipe.build()
+    }
+
+    /// Qualification used by this circuit, including its own witness.
+    /// Reading it performs no setup or additional cache lookup.
+    pub fn osdi_qualification(&self, instance: usize) -> Option<&zams_osdi::PurityReport> {
+        self.core.recipes.get(instance).map(|(_, report)| report)
     }
 
     /// Temperature passed to setup_instance, including SPICE BSIM overrides.
@@ -3189,12 +3254,16 @@ impl Circuit {
     pub fn osdi_mos_terminals(&self, instance: usize) -> Option<[Node; 4]> {
         let recipe = &self.core.recipes.get(instance)?.0;
         let roles = recipe.library.mos_roles(&recipe.model).ok()?;
-        roles.dgsb.iter().all(|&i| i < recipe.terminals.len()).then(|| {
-            roles.dgsb.map(|i| match recipe.terminals[i] {
-                abi::GROUND => GROUND,
-                pin => Node(pin as usize),
+        roles
+            .dgsb
+            .iter()
+            .all(|&i| i < recipe.terminals.len())
+            .then(|| {
+                roles.dgsb.map(|i| match recipe.terminals[i] {
+                    abi::GROUND => GROUND,
+                    pin => Node(pin as usize),
+                })
             })
-        })
     }
 
     /// Observe a native instance at a converged time-zero operating point.
@@ -3409,11 +3478,93 @@ impl Circuit {
         })
     }
 }
+#[derive(Clone, Debug)]
+pub(super) struct VoltageSwitch {
+    instance: usize,
+    flow: usize,
+    pins: [Node; 2],
+}
+
+impl Circuit {
+    fn native_switches(&self) -> &[VoltageSwitch] {
+        self.core.plans.native_switches.get_or_init(|| {
+            let mut switches = Vec::new();
+            for (instance, device) in self.core.layouts.iter().enumerate() {
+                for &(flow, pins) in &device.layout.voltage_switches {
+                    switches.push(VoltageSwitch {
+                        instance,
+                        flow,
+                        pins: pins.map(|slot| {
+                            if slot == abi::GROUND {
+                                GROUND
+                            } else {
+                                Node(device.rows[slot as usize])
+                            }
+                        }),
+                    });
+                }
+            }
+            switches
+        })
+    }
+
+    pub(crate) fn native_voltage_steps(
+        &self,
+        end: f64,
+        first: &[f64],
+        last: &[f64],
+    ) -> Result<Vec<Node>> {
+        let mut steps = Vec::new();
+        let tol = self.core.tolerances[2];
+        for &VoltageSwitch {
+            instance,
+            flow,
+            pins: [p, n],
+        } in self.native_switches()
+        {
+            let drop = |x| voltage(x, p) - voltage(x, n);
+            let change = (drop(last) - drop(first)).abs();
+            if change <= tol {
+                continue;
+            }
+            // Compare the two control levels at one time, holding the
+            // old output voltage and zero branch current. Closing a relay
+            // imposes the full voltage change. Releasing it leaves I = 0.
+            // A private probe cannot advance the accepted native history.
+            let mut probe = self.osdi_probe_arena(instance)?;
+            if needs_snapshot(&probe) {
+                continue;
+            }
+            let rows = self.core.layouts[instance].rows();
+            let mut local: Vec<_> = rows.iter().map(|&i| first[i]).collect();
+            local[flow] = 0.;
+            let mut residual = |bias: &[f64]| -> Result<f64> {
+                let out = probe
+                    .eval_dae_with_gmin(bias, end, abi::ANALYSIS_TRAN, self.core.gmin, false)
+                    .map_err(native_error)?;
+                Ok(out.f[flow])
+            };
+            let before = residual(&local)?;
+            for (slot, &i) in rows.iter().enumerate() {
+                if slot != flow && i != p.0 && i != n.0 {
+                    local[slot] = last[i];
+                }
+            }
+            let imposed = (residual(&local)? - before).abs();
+            if imposed > tol && (imposed - change).abs() <= tol {
+                steps.push(Node(rows[flow]));
+            }
+        }
+        Ok(steps)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     node_mapping: Vec<u32>,
     internal: Vec<bool>,
     flow_slots: Vec<u32>,
+    voltage_switches: Vec<(usize, [u32; 2])>,
     non_electrical_slots: Vec<u32>,
     thermal_slots: Vec<u32>,
     absolute_storage: Vec<u32>,
@@ -5775,7 +5926,11 @@ impl ReducedDevicePlan {
         let mut unchanged = 0u32;
         if let Some(lanes) = vx {
             (*hits, summary.wakes) = vx::evaluate(
-                lanes, batch, request, |j| self.binding(first + j), history,
+                lanes,
+                batch,
+                request,
+                |j| self.binding(first + j),
+                history,
                 |j, out, bits, stamp| {
                     lane_bits[j] = bits;
                     if request.need_jacobian {
@@ -7238,6 +7393,33 @@ impl Layout {
                     .then_some(row)
             })
             .collect();
+        // A comparator has a KVL row without continuous control derivatives.
+        // Its current enters one or two terminal KCL rows. A relay also
+        // has a diagonal entry for its open (zero current) equation.
+        let mut voltage_switches = Vec::new();
+        for (flow, &is_flow) in map.local_is_flow.iter().enumerate() {
+            if !is_flow {
+                continue;
+            }
+            let branch = flow as u32;
+            let mut outputs = map.jacobian.iter().filter_map(|&(r, c)| {
+                (c == branch && map.slot_class.get(r as usize) == Some(&SlotClass::Terminal))
+                    .then_some(r)
+            });
+            let Some(p) = outputs.next() else { continue };
+            let pins = [p, outputs.next().unwrap_or(abi::GROUND)];
+            if outputs.next().is_none()
+                && pins[0] != pins[1]
+                && map.jacobian.contains(&(branch, p))
+                && map
+                    .jacobian
+                    .iter()
+                    .zip(arena.reactive_entries())
+                    .all(|(&(r, c), q)| r != branch || (!q && (c == branch || pins.contains(&c))))
+            {
+                voltage_switches.push((flow, pins));
+            }
+        }
         let active_entries: Vec<_> = map.active_jacobian_indices().collect();
         let mut active_columns = vec![false; arena.active_nodes()];
         for &k in &active_entries {
@@ -7256,6 +7438,7 @@ impl Layout {
                 .iter()
                 .map(|&class| class == zams_osdi::SlotClass::Internal)
                 .collect(),
+            voltage_switches,
             flow_slots: map
                 .local_is_flow
                 .iter()
@@ -8579,10 +8762,11 @@ impl Instance {
             check_time: arena.stamp_may_depend_on_time(),
             same_as_previous: i > 0 && arena.same_pure_setup(&arenas[i - 1]),
             // An arbitrarily small control change can replace an implicit
-            // storage equation with its reset constraint. A nearby affine
-            // stamp from the other branch cannot certify this device.
+            // storage equation with its reset constraint or switch an
+            // ideal voltage law. An affine stamp cannot predict either.
             eligible: !l.has_implicit_storage()
                 && !arena.has_nonlinear_flow_input()
+                && l.layout.voltage_switches.is_empty()
                 && arena.purity_report().time_independent
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
@@ -8748,7 +8932,8 @@ impl BypassCache {
                     end,
                     jr,
                     jq,
-                    eligible: report.periodic_memoryless()
+                    eligible: layout.layout.voltage_switches.is_empty()
+                        && report.periodic_memoryless()
                         && report.limiter_replays
                         && report.charge_conserved
                         && !a.has_accept(),
@@ -10559,7 +10744,9 @@ impl Native {
             .iter()
             .peekable();
         for (i, d) in self.devices.iter_mut().enumerate() {
-            let anchor = image.filter(|_| d.eligible).and_then(|s| s.anchors[i].as_ref());
+            let anchor = image
+                .filter(|_| d.eligible)
+                .and_then(|s| s.anchors[i].as_ref());
             d.limiter_bias = biases
                 .next_if(|(lane, _)| *lane == i)
                 .map(|(_, bias)| bias.clone());
@@ -12720,6 +12907,13 @@ mod tral_tests;
 
 #[cfg(test)]
 impl CircuitBuilder {
+    pub(crate) fn attach_bsim4_fixture(&mut self, path: &Path) -> Result<()> {
+        let adapter = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        assert_eq!(path, adapter);
+        *self = tests::with_osdi_fixture(std::mem::take(self), &adapter)?;
+        Ok(())
+    }
+
     pub(crate) fn mock_osdi_library(name: &str) -> Result<Arc<OsdiLibrary>> {
         Ok(tests::delayed_resistor(name)?.libraries.loaded[0]
             .library
@@ -12732,6 +12926,25 @@ mod tests {
     use super::mock_fixture::mock_mos;
     use super::*;
     use crate::{api::*, AnalogSolverBridge, Config, Simulator};
+
+    #[test]
+    fn direct_osdi_card_ignores_only_undeclared_selectors() -> Result<()> {
+        let add = |key: &str| {
+            let mut b = CircuitBuilder::with_mock_resistor()?;
+            let pin = b.node("p");
+            b.add_osdi_instance(
+                "resistor",
+                &[(key.into(), 9.)],
+                &[("version".into(), "1.3".into())],
+                &[],
+                &[pin, GROUND],
+                27.,
+            )
+        };
+        add("LEVEL")?;
+        assert!(add("levle").unwrap_err().to_string().contains("levle"));
+        Ok(())
+    }
 
     #[test]
     fn nominal_warning_only_for_omitted_bipolar_card_temperature() {
@@ -13123,6 +13336,60 @@ mod tests {
     }
 
     #[test]
+    fn bsim4_descriptor_numeric_releases_and_native_metadata() -> Result<()> {
+        let mut loaded = bsim4_fixture()
+            .map(|(path, _)| with_osdi_fixture(CircuitBuilder::new(), &path))
+            .transpose()?;
+        let native = CircuitBuilder::new();
+        // Dotted patch digits concatenate in the real OSDI slot. The
+        // built-in engine instead drops VERSION after validating the card.
+        for (raw, expected) in [
+            ("", 4.83_f64),
+            ("4.5", 4.5),
+            ("4.50", 4.5),
+            ("4.5.0", 4.5),
+            ("4.6", 4.6),
+            ("4.62", 4.62),
+            ("4.6.5", 4.65),
+            ("4.7", 4.7),
+            ("4.8", 4.8),
+            ("4.8.0", 4.8),
+            ("4.8.3", 4.83),
+            ("4.83", 4.83),
+            ("4.8.12", 4.812),
+        ] {
+            let strings: Vec<_> = (!raw.is_empty())
+                .then(|| ("version".into(), raw.into()))
+                .into_iter()
+                .collect();
+            let params = [("level".into(), 54.)];
+            let pins = [GROUND; 4];
+            let PreparedModel::NativeBsim4 { numeric, .. } =
+                native.prepare_osdi_model("nmos", &params, &strings, None, &pins)?
+            else {
+                panic!("unexpected provider for {raw}");
+            };
+            assert_eq!(numeric, [("level".into(), 54.), ("type".into(), 1.)]);
+            assert_eq!(
+                native.libraries.warned_bsim4.lock().unwrap().contains(raw),
+                expected < 4.8,
+                "{raw}"
+            );
+            if let Some(b) = &mut loaded {
+                b.add_osdi_instance("nmos", &params, &strings, &[], &pins, 27.)?;
+                let release = b
+                    .arenas
+                    .last_mut()
+                    .unwrap()
+                    .get_real_param(ParamScope::Model, "version")
+                    .unwrap();
+                assert_eq!(release.to_bits(), expected.to_bits(), "{raw}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bsim4_numeric_and_string_releases_are_checked_before_provider_selection() -> Result<()> {
         let b = CircuitBuilder::new();
         for kind in ["nmos level=54", "pmos level=14", "bsim4", "bsim4_ecl"] {
@@ -13158,6 +13425,338 @@ mod tests {
                     );
                 } else {
                     assert!(matches!(prepared?, PreparedModel::NativeBsim4 { .. }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bsim4_rf_selector_scalar_fallback_and_worker_bits() -> Result<()> {
+        // SKY130 uses the joint 3/1/1 selector. Exercise the individual
+        // exclusions as well as both alternative junction laws on that RF card.
+        let selectors = [
+            (3., 0., 1.),
+            (0., 1., 1.),
+            (0., 0., 0.),
+            (0., 0., 2.),
+            (3., 1., 1.),
+            (3., 1., 0.),
+            (3., 1., 2.),
+        ];
+        let model = |(gate, access, diode)| {
+            [
+                ("level".into(), 54.),
+                ("rbodymod".into(), 1.),
+                ("rgatemod".into(), gate),
+                ("rdsmod".into(), access),
+                ("diomod".into(), diode),
+            ]
+        };
+        let instance = [
+            ("w".into(), 2e-6),
+            ("l".into(), 0.5e-6),
+            ("ad".into(), 1e-12),
+            ("as".into(), 1e-12),
+        ];
+        let qualifies = |s| bsim4_soa::qualify_bsim4_soa(&model(s), &instance, 27., None).is_some();
+        assert!(qualifies((0., 0., 1.)));
+        for s in selectors {
+            assert!(!qualifies(s), "{s:?}");
+            let err = CircuitBuilder::new()
+                .add_osdi_instance("nmos", &model(s), &[], &instance, &[GROUND; 4], 27.)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("load bsim4_ecl.osdi"),
+                "{s:?}: {err}"
+            );
+        }
+        let Some((path, trusted)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = with_osdi_fixture(CircuitBuilder::new(), &path)?;
+        b.set_osdi_bypass(false);
+        let tile_calls = b.track_native_bsim4();
+        // Separate pins avoid cross-batch summation. Provide at least
+        // eight complete batches so the parallel comparison does real work.
+        let count = selectors.len() * 64;
+        let mut drains = Vec::new();
+        for i in 0..count {
+            let d = b.private_node();
+            let g = b.private_node();
+            let sign = if i % 2 == 0 { 1. } else { -1. };
+            drains.push((b.voltage(d, GROUND, Source::Dc(sign * 1.2)), sign));
+            b.voltage(g, GROUND, Source::Dc(sign * (1.1 + (i % 5) as f64 * 0.01)));
+            b.add_osdi_instance(
+                if sign > 0. { "nmos" } else { "pmos" },
+                &model(selectors[i % selectors.len()]),
+                &[],
+                &instance,
+                &[d, g, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let c = b.build()?;
+        assert_eq!(c.core.recipes.len(), count);
+        assert!(c.core.bsim4_batches.is_empty());
+        if trusted {
+            assert!(c
+                .core
+                .recipes
+                .iter()
+                .all(|(r, _)| r.verified_bsim4 && bsim4_soa::qualify_recipe(r).is_none()));
+        }
+        let run = |workers, scalar| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            assert_eq!(eval_workers(workers, count), workers);
+            if scalar {
+                // Force the direct callback as an oracle for batched dispatch.
+                assert!(c
+                    .workspace
+                    .lock()
+                    .unwrap()
+                    .native
+                    .as_mut()
+                    .unwrap()
+                    .colors
+                    .take()
+                    .is_some());
+            }
+            let x = c.dc(0., &Backend::Sparse)?;
+            for &(branch, sign) in &drains {
+                assert!(-sign * x[branch.0] > 1e-6);
+            }
+            let mut bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            assert_eq!(n.colors.is_none(), scalar);
+            for analysis in [Analysis::Dc, Analysis::Ac, Analysis::Tran] {
+                let mode = EvalMode {
+                    analysis,
+                    ..EvalMode::SAMPLE
+                };
+                let before = n.tral_stats;
+                n.eval(1e-9, &x, mode, c.core.gmin, true)?;
+                // Every active descriptor here is excluded by a selector.
+                assert_eq!(
+                    n.tral_stats.total_device_evals - before.total_device_evals,
+                    count as u64
+                );
+                assert_eq!(
+                    n.tral_stats.active_evals - before.active_evals,
+                    count as u64
+                );
+                assert_eq!(
+                    n.pool.lock().unwrap().take_bsim4_profile(),
+                    Bsim4Hits::default()
+                );
+                assert_eq!(tile_calls(), (0, 0));
+                assert!(n.jr.iter().any(|&v| v != 0.));
+                if analysis != Analysis::Dc {
+                    assert!(n.jq_csc.iter().any(|&v| v != 0.));
+                }
+                for field in [&n.f, &n.q, &n.jr, &n.jq_csc, &n.local_charge] {
+                    assert!(field.iter().all(|v| v.is_finite()));
+                    bits.extend(field.iter().map(|v| v.to_bits()));
+                }
+            }
+            Ok(bits)
+        };
+        let reference = run(1, true)?;
+        for workers in [1, 4, 8] {
+            let actual = run(workers, false)?;
+            assert_eq!(reference.len(), actual.len());
+            for (i, (a, b)) in reference.iter().zip(&actual).enumerate() {
+                assert_eq!(a, b, "{workers} workers, word {i}");
+            }
+            eprintln!("BSIM4 RF {workers}T: {count} scalar fallback lanes per pass, 0 built-in tile calls, {} words at 0 ULP", actual.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bsim4_instance_shifts_dc_ac_tran_noise() -> Result<()> {
+        use crate::Complex64;
+        const H: f64 = 1e-10;
+        const HZ: f64 = 1e9;
+        let fixture = bsim4_fixture();
+        for (kind, sign) in [("nmos", 1.), ("pmos", -1.)] {
+            let measure = |extra: &[(&str, f64)]| -> Result<_> {
+                let build = |path: Option<&Path>| -> Result<_> {
+                    let mut b = CircuitBuilder::new();
+                    if let Some(path) = path {
+                        b = with_osdi_fixture(b, path)?;
+                    }
+                    b.set_native_bsim4(path.is_none());
+                    let calls = b.track_native_bsim4();
+                    let [d, g] = ["d", "g"].map(|n| b.node(n));
+                    let drain = b.voltage(d, GROUND, Source::Dc(sign * 1.2));
+                    b.named_voltage(
+                        "vg",
+                        g,
+                        GROUND,
+                        Source::Pwl(vec![(0., sign * 1.1), (2. * H, sign * 1.3)]),
+                        Complex64::new(1., 0.),
+                    )?;
+                    let mut instance = vec![("w".into(), 2e-6), ("l".into(), 1e-6)];
+                    instance.extend(extra.iter().map(|&(k, v)| (k.into(), v)));
+                    b.add_osdi_instance(
+                        kind,
+                        &[("level".into(), 54.), ("vth0".into(), sign * 0.45)],
+                        &[],
+                        &instance,
+                        &[d, g, GROUND, GROUND],
+                        27.,
+                    )?;
+                    let c = b.build()?;
+                    if path.is_some() {
+                        assert_eq!(c.osdi_model_info(0).unwrap().name, "bsim4_ecl");
+                        // The uncolored single-device bank uses eval_dae_mapped.
+                        let w = c.workspace.lock().unwrap();
+                        assert!(w.native.as_ref().unwrap().colors.is_none());
+                        assert!(c.core.bsim4_batches.is_empty());
+                    } else {
+                        assert!(c.osdi_model_info(0).is_none());
+                        assert_eq!(c.core.bsim4_batches.len(), 1);
+                    }
+                    let bias = c.dc(0., &Backend::Auto)?;
+                    let ac = c.map_ac_frequencies(&[HZ], Some("vg"), 1, &Backend::Auto, |p| {
+                        p.x[drain.0]
+                    })?[0];
+                    let noise = c.noise_sweep(&[HZ], (drain, GROUND), "vg", &Backend::Auto);
+                    let mut sim = Simulator::new(c, bsim4_config(H), vec![], true)?;
+                    sim.advance(H)?;
+                    let mid = sim.x[drain.0];
+                    sim.advance(3. * H)?;
+                    let end = sim.x[drain.0];
+                    assert_eq!(calls().0 > 0, path.is_none());
+                    // Polarity-normalized Id, gm, quadrature and the two
+                    // drain currents during and after the gate ramp.
+                    let trace = [
+                        -sign * bias[drain.0],
+                        -ac.re,
+                        ac.im,
+                        -sign * mid,
+                        -sign * end,
+                    ];
+                    assert!(trace.iter().all(|v| v.is_finite() && *v != 0.), "{trace:?}");
+                    assert!(
+                        trace[0] > 0. && trace[1] > 0. && trace[4] > trace[0],
+                        "{trace:?}"
+                    );
+                    Ok((trace, noise, sim.circuit, bias, d))
+                };
+                let (soa, noise, _, bias, d) = build(None)?;
+                let error = noise.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("BSIM4 noise requires bsim4_ecl.osdi"),
+                    "{error}"
+                );
+                let mut results = vec![soa.to_vec()];
+                if let Some((path, _)) = &fixture {
+                    let (scalar, noise, descriptor, _, _) = build(Some(path))?;
+                    let point = noise?[0];
+                    assert!(point.output_psd > 0. && point.input_psd > 0.);
+                    // With the drain clamped, its branch measures all drain
+                    // current noise. Use the descriptor's sources at the SoA
+                    // bias and refer them to the input with the SoA AC gain.
+                    let power = descriptor.native_noise_power(0., &bias, HZ, |row| {
+                        Complex64::new(f64::from(row as usize == d.0), 0.).into()
+                    })?;
+                    let input = power / (soa[1] * soa[1] + soa[2] * soa[2]);
+                    results[0].extend([power, input]);
+                    let mut reference = scalar.to_vec();
+                    reference.extend([point.output_psd, point.input_psd]);
+                    for (i, (&a, &b)) in results[0].iter().zip(&reference).enumerate() {
+                        assert!(
+                            (a / b - 1.).abs() < 1e-10,
+                            "{kind} {extra:?} field {i}: {a:e} vs {b:e}"
+                        );
+                    }
+                    results.push(reference);
+                }
+                Ok(results)
+            };
+            let baseline = measure(&[])?;
+            let bits = |rows: &[Vec<f64>]| {
+                rows.iter()
+                    .flatten()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            for default in [("mulu0", 1.), ("delvto", 0.), ("dtemp", 0.)] {
+                assert_eq!(
+                    bits(&measure(&[default])?),
+                    bits(&baseline),
+                    "{kind} {default:?}"
+                );
+            }
+            // In strong inversion higher mobility increases Id and gm.
+            // Increase |Vth| for either polarity. Heating reduces mobility.
+            for (shift, direction) in [
+                (("mulu0", 1.25), 1.),
+                (("delvto", sign * 0.06), -1.),
+                (("dtemp", 40.), -1.),
+            ] {
+                let shifted = measure(&[shift])?;
+                if shift.0 == "dtemp" {
+                    assert_eq!(bits(&shifted), bits(&measure(&[("temp", 67.)])?));
+                }
+                for (a, b) in shifted.iter().zip(&baseline) {
+                    for i in [0, 1, 3, 4] {
+                        assert!(
+                            (a[i] / b[i] - 1.) * direction > 0.01,
+                            "{kind} {shift:?} field {i}: {a:?} vs {b:?}"
+                        );
+                    }
+                    if let ([out, input], [out0, input0]) = (&a[5..], &b[5..]) {
+                        // At this bias drain noise tracks gm, while the
+                        // input-referred PSD varies in the opposite direction.
+                        assert!(
+                            (out / out0 - 1.) * direction > 0.01,
+                            "{kind} {shift:?}: {out:e} vs {out0:e}"
+                        );
+                        assert!(
+                            (input / input0 - 1.) * direction < -0.01,
+                            "{kind} {shift:?}: {input:e} vs {input0:e}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bsim4_misspelled_instance_parameters_fail_closed() -> Result<()> {
+        let fixture = bsim4_fixture();
+        for kind in ["nmos", "pmos"] {
+            for typo in ["mul_u0", "delvto_bad", "dtempp"] {
+                for path in std::iter::once(None).chain(fixture.as_ref().map(|(p, _)| Some(p))) {
+                    let mut b = CircuitBuilder::new();
+                    if let Some(path) = path {
+                        b = with_osdi_fixture(b, path)?;
+                    }
+                    let err = b
+                        .add_osdi_instance(
+                            kind,
+                            &[("level".into(), 54.)],
+                            &[],
+                            &[(typo.into(), 0.1)],
+                            &[GROUND; 4],
+                            27.,
+                        )
+                        .unwrap_err()
+                        .to_string();
+                    let expected = if path.is_some() {
+                        typo
+                    } else {
+                        "unsupported built-in BSIM4 card"
+                    };
+                    assert!(err.contains(expected), "{kind} {typo}: {err}");
                 }
             }
         }
@@ -17866,7 +18465,10 @@ mod tests {
         let flow = map.external_node(4).unwrap() as usize;
         let c = builder.build()?;
         // The flow row in this descriptor has a current residual.
-        assert_eq!(c.passive_linear_decomposition().active.controlled_sources, 0);
+        assert_eq!(
+            c.passive_linear_decomposition().active.controlled_sources,
+            0
+        );
         let theta = pins[2].0;
         let p = pins[0].0;
         let dim = c.initial().len();
@@ -19743,7 +20345,10 @@ mod tests {
                 waveform.extend(bsim4_waveform_bits(&sim));
             }
             let stats = sim.tral_stats();
-            assert_eq!(sim.circuit.solver_policy()?.adapter, zams_api::AdapterMode::Vx);
+            assert_eq!(
+                sim.circuit.solver_policy()?.adapter,
+                zams_api::AdapterMode::Vx
+            );
             assert!(stats.latent_hits > 0 && stats.wake_events > 0, "{stats:?}");
             waveform.extend([stats.latent_hits, stats.wake_events]);
             Ok(waveform)

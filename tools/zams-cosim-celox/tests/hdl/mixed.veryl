@@ -7,3 +7,15 @@ module VerylTop (
     inst child: $sv::Child (lhs: z, rhs: a, total: sum);
     assign result = sum ^ 4'b1000;
 }
+
+module Invert::<W: u32> (d: input logic<W>, q: output logic<W>) {
+    assign q = ~d;
+}
+module GenericTop (d: input logic<4>, q: output logic<4>) {
+    var a: logic<4>;
+    var b: logic<4>;
+    inst bits: Invert::<4> (d, q: a);
+    inst pair: Invert::<2> (d: d[1:0], q: b[1:0]);
+    assign b[3:2] = 2'b00;
+    inst child: $sv::Child (lhs: a, rhs: b, total: q);
+}

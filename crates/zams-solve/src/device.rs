@@ -434,6 +434,11 @@ pub trait DeviceEval: Send + Sync {
     fn has_constant_jacobian(&self) -> bool {
         false
     }
+    /// Can each private ddt argument be differentiated with constant
+    /// weights? The outer source may still multiply a rate by a live input.
+    fn has_affine_derivative_arguments(&self) -> bool {
+        self.has_constant_jacobian()
+    }
     /// Identify an incremental shunt g0 ± f(u) at a free node, where
     /// every control u has prescribed voltage. Return the node, whether
     /// f is added, and an identity for f including its control connections.
@@ -540,6 +545,11 @@ pub trait DeviceEval: Send + Sync {
     fn hb_voltage_regions(&self, _knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         None
     }
+    /// True only for a control pin which never stamps flow or charge,
+    /// including constant terms invisible to the Jacobian.
+    fn read_only_terminal(&self, _row: usize) -> bool {
+        false
+    }
     /// Structural support of the DC current Jacobian over all biases.
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true
@@ -548,6 +558,10 @@ pub trait DeviceEval: Send + Sync {
     /// algebraic constraints on private device variables.
     fn dc_block_entry(&self, row: usize, col: usize) -> bool {
         self.resist_entry(row, col)
+    }
+    /// A control of a private ddt argument whose rate depends on a source slope.
+    fn derivative_input(&self, _col: usize) -> bool {
+        false
     }
     /// Structural support over all biases. Override for sparse terminal charge laws.
     fn charge_entry(&self, _row: usize, _col: usize) -> bool {

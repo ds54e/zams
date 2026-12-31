@@ -178,6 +178,8 @@ struct History {
     // hold the worst peer pulses that ended against a provisional high.
     pending: [Option<Row>; 5],
     // Start of a high phase for non-overlap, or an X/Z interval for wire setup/hold.
+    // For physical setup/hold, retain the first data departure and the
+    // corresponding launch tick until the in-flight clock resolves.
     since: [Option<PhysTime>; 2],
     provisional: [bool; 2],
     end: PhysTime,
@@ -236,6 +238,33 @@ impl History {
         }
         if !runt {
             self.prior = self.last[0].replace(at);
+        }
+    }
+
+    // A finite-slew output may have both departed and arrived during
+    // replay. Use the arrival before launch for setup and the first
+    // departure at or after launch for hold.
+    fn capture_launch(&mut self, clock: PhysTime, departure: Option<PhysTime>) {
+        self.cycles += 1;
+        self.last[1] = Some(clock);
+        let setup = if self.last[0].is_some_and(|t| t >= clock) {
+            self.prior
+        } else {
+            self.last[0]
+        };
+        if let Some(data) = setup {
+            self.record(
+                0,
+                Row {
+                    data,
+                    clock,
+                    cycle: self.cycles,
+                },
+                Kind::SetupHold,
+            );
+        }
+        if let Some(at) = departure {
+            self.depart(at);
         }
     }
 
@@ -480,6 +509,8 @@ impl Check {
         }
         let at = self.wire.end;
         let mut data = DataState::Stable;
+        let mut drive_changed = false;
+        let immediate = self.physical.last[0] == Some(at) || self.signals[0].departure == Some(at);
         for (i, (s, bit)) in self.signals.iter_mut().zip(bits).enumerate() {
             let high = match bit {
                 Some(Logic::Low) => false,
@@ -519,14 +550,29 @@ impl Check {
             if previous.is_none() && !resolved {
                 continue;
             }
-            if s.edge.is_some_and(|e| e != high) {
+            // Only a selected clock edge may arm a launch during replay.
+            if !s.qualifies(high) {
                 if resolved && i == 0 && previous.is_none() {
                     self.wire.pending.fill(None);
                 }
                 continue;
             }
             if i == 0 && self.kind == Kind::SetupHold && !resolved {
-                self.wire.depart(at)
+                self.wire.depart(at);
+                drive_changed = !s.pin.receiver
+                    && s.data_state(at, s.logical_level(), s.departure) != DataState::InTransition;
+            }
+            // OPEN delivered this clock and DRIVE changed the data. Landing
+            // on DRIVE can move the analog root past the tick on replay.
+            // Bound only this unfinished receiver excursion, never unrelated
+            // pad edges that happen to be close together.
+            if i == 1
+                && drive_changed
+                && s.pin.receiver
+                && s.departure.is_some()
+                && s.logical_level() == Some(!high)
+            {
+                self.physical.since = [immediate.then_some(at), Some(at)];
             }
             self.wire.edge(self.kind, i, high, at, at, data);
         }
@@ -722,7 +768,7 @@ impl Check {
                 Transition::Departure { rising, .. } | Transition::Arrival(rising) => rising,
             };
             let logical = rising ^ matches!(s.pin.transfer, super::map::Transfer::Invert);
-            let qualifies = s.edge.is_none_or(|e| e == logical);
+            let qualifies = s.qualifies(logical);
             let initial = s.level.is_none();
             let level = *s.level.get_or_insert(!rising);
             if let Transition::Departure { voltage, .. } = event {
@@ -730,12 +776,22 @@ impl Check {
                     s.departure = Some(at);
                     s.peak = voltage;
                     if self.kind == Kind::SetupHold && i == 0 && qualifies {
+                        if self.physical.since[1].is_some() {
+                            self.physical.since[0].get_or_insert(at);
+                        }
                         self.physical.depart(at)
                     }
                 }
                 continue;
             }
             let near = s.departure.take();
+            // Wait for a real far-threshold arrival. A runt consumes the
+            // bound too, so it cannot backdate a later clock.
+            let launch = if self.kind == Kind::SetupHold && i == 1 {
+                std::mem::take(&mut self.physical.since)
+            } else {
+                [None; 2]
+            };
             if level == rising {
                 if let Some(near) = near {
                     s.runts += 1;
@@ -752,6 +808,10 @@ impl Check {
                 self.physical.pending.fill(None);
             }
             if qualifies {
+                if let [departure, Some(clock)] = launch {
+                    self.physical.capture_launch(clock, departure);
+                    continue;
+                }
                 self.physical
                     .edge(self.kind, i, logical, near.unwrap_or(at), at, state);
             }
@@ -1042,6 +1102,12 @@ impl Check {
     }
 }
 impl Signal {
+    // Wire and physical edges use the same polarity at the DUT, including
+    // inverted receivers and checks configured for falling or both edges.
+    fn qualifies(&self, logical: bool) -> bool {
+        self.edge.is_none_or(|edge| edge == logical)
+    }
+
     fn suppress_seed(
         &mut self,
         kind: Kind,

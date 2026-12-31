@@ -91,6 +91,11 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
     for e in deck.elements() {
         pins.extend(&e.nodes);
     }
+    // DC-only voltage ports have a named drive with no polar AC parameters.
+    let drives = deck.rf.ports.iter().filter(|p| p.source_ac.is_some());
+    for port in drives.clone() {
+        pins.extend(&port.pins);
+    }
     for line in &deck.rf.lines {
         pins.extend(&line.pins);
     }
@@ -121,8 +126,9 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .iter()
         .map(|e| &e.name)
         .chain(deck.extra.iter().filter_map(|(e, _)| e.branch_name()))
+        .chain(drives.map(|port| &port.name))
         .filter(|name| c.branch(name).is_some())
-        .map(|name| deck.probe_name(name).to_ascii_lowercase())
+        .map(|name| deck.waveform_branch(name).to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     pins.into_iter()
         .filter_map(|name| deck.default_voltage(c, name))
@@ -240,9 +246,14 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
     }
     if let Some(DeviceSlot::Element(i, _)) = DeviceIndex::get(deck, c, key) {
         let element = &deck.elements()[i];
-        // The front end has already applied the temperature coefficients.
-        // A trailing dtemp pair preserves the device temperature for noise.
-        let resistance = match element.args.as_slice() {
+        // The front end folds local scaling and temperature coefficients.
+        // With dtemp retained for noise, hierarchy passes inherited copies
+        // to the stamp as a trailing m pair instead of folding them into R.
+        let (args, copies) = match element.args.as_slice() {
+            [args @ .., key, m] if key == "m" => (args, Some(m)),
+            args => (args, None),
+        };
+        let resistance = match args {
             [r] => Some(r),
             [r, key, _] if key == "dtemp" => Some(r),
             _ => None,
@@ -250,7 +261,8 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
         if let ('r', Some(r), [p, n]) = (element.kind, resistance, element.nodes.as_slice()) {
             let p = c.probe_node(p).ok_or("unknown resistor terminal")?;
             let n = c.probe_node(n).ok_or("unknown resistor terminal")?;
-            let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)?);
+            let m = copies.map_or(Ok(1.), |m| crate::expr::scalar(m))?;
+            let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)? / m);
             if let Some(row) = branch {
                 // In series form the sample is I, so power is I²R.
                 match param.as_str() {
@@ -460,6 +472,10 @@ pub enum RawType {
     Current,
     VoltageDensity,
     CurrentDensity,
+    VoltageSquared,
+    CurrentSquared,
+    VoltageSquaredDensity,
+    CurrentSquaredDensity,
     SParameter,
     Phase,
     Decibel,
@@ -479,6 +495,10 @@ impl RawType {
             Self::Current => "current",
             Self::VoltageDensity => "voltage-density",
             Self::CurrentDensity => "current-density",
+            Self::VoltageSquared => "voltage^2",
+            Self::CurrentSquared => "current^2",
+            Self::VoltageSquaredDensity => "voltage^2-density",
+            Self::CurrentSquaredDensity => "current^2-density",
             Self::SParameter => "s-param",
             Self::Phase => "phase",
             Self::Decibel => "decibel",
@@ -648,6 +668,7 @@ pub enum RawAnalysis {
     Tran,
     Noise {
         current_input: bool,
+        squared: bool,
     },
     Stb,
     Sp(usize),
@@ -740,7 +761,9 @@ fn start_plot<W: Write + Seek>(
         signals.push(match probe {
             Probe::Voltage(_) => probe.to_string(),
             Probe::Device(label) => label.clone(),
-            Probe::Current(branch) => format!("i({})", deck.probe_name(deck.element_name(branch)?)),
+            Probe::Current(branch) => {
+                format!("i({})", deck.waveform_branch(deck.element_name(branch)?))
+            }
         });
     }
     let title = plot_title(run, deck);
@@ -767,7 +790,29 @@ impl RawAnalysis {
         let current_input = deck
             .independent_sources()
             .any(|(name, voltage, _)| !voltage && name.eq_ignore_ascii_case(source));
-        Self::Noise { current_input }
+        Self::Noise {
+            current_input,
+            squared: false,
+        }
+    }
+
+    /// Output noise is always voltage. Only input-referred noise can be current.
+    pub(crate) fn noise_types(self, integrated: bool) -> Option<(RawType, RawType)> {
+        let Self::Noise {
+            current_input,
+            squared,
+        } = self
+        else {
+            return None;
+        };
+        use RawType::*;
+        let (voltage, current) = match (integrated, squared) {
+            (false, false) => (VoltageDensity, CurrentDensity),
+            (false, true) => (VoltageSquaredDensity, CurrentSquaredDensity),
+            (true, false) => (Voltage, Current),
+            (true, true) => (VoltageSquared, CurrentSquared),
+        };
+        Some((voltage, if current_input { current } else { voltage }))
     }
 
     // The short name identifies the underlying analysis in a trial header.
@@ -781,6 +826,9 @@ impl RawAnalysis {
             Self::Dc(..) => ("DC transfer characteristic", "dc"),
             Self::Ac => ("AC Analysis", "ac"),
             Self::Tran => ("Transient Analysis", "tran"),
+            Self::Noise { squared: true, .. } => {
+                ("Noise Spectral Density Curves - (V^2 or A^2)/Hz", "noise")
+            }
             Self::Noise { .. } => ("Noise Spectral Density Curves", "noise"),
             Self::Stb => ("Stability Analysis", "stb"),
             Self::Sp(_) => ("SP Analysis", "sp"),
@@ -811,22 +859,15 @@ impl RawAnalysis {
                     vars.push((signal.as_ref().to_owned(), RawType::NoType));
                 }
             }
-            Self::Noise { current_input } => {
-                vars.push(("onoise_spectrum".into(), RawType::VoltageDensity));
-                let input = if current_input {
-                    RawType::CurrentDensity
-                } else {
-                    RawType::VoltageDensity
-                };
+            Self::Noise { .. } => {
+                let (output, input) = self.noise_types(false).unwrap();
+                vars.push(("onoise_spectrum".into(), output));
                 vars.push(("inoise_spectrum".into(), input));
                 for source in signals {
                     let source = source.as_ref();
                     probe::validate_name(source, "noise contributor")
                         .map_err(|e| invalid(e.to_string()))?;
-                    vars.push((
-                        format!("onoise_{}", source.to_ascii_lowercase()),
-                        RawType::VoltageDensity,
-                    ));
+                    vars.push((format!("onoise_{}", source.to_ascii_lowercase()), output));
                 }
             }
             Self::Stb | Self::Sp(_) | Self::Pnoise if !signals.is_empty() => {
@@ -1089,6 +1130,7 @@ pub fn noise_plot<'a>(
         encoding,
         analysis: RawAnalysis::Noise {
             current_input: false,
+            squared: false,
         },
         signals: contributors,
         rows,
@@ -1316,6 +1358,7 @@ pub(crate) struct Wrdata {
     pub names: bool,
     pub single: bool,
     pub precision: usize,
+    pub radians: Option<bool>,
 }
 
 impl Default for Wrdata {
@@ -1324,6 +1367,7 @@ impl Default for Wrdata {
             names: false,
             single: false,
             precision: 16,
+            radians: None,
         }
     }
 }
@@ -1338,6 +1382,7 @@ pub(crate) enum Format {
 pub(crate) enum Target {
     Analysis,
     Op,
+    Noise(&'static str),
     Transient(usize),
 }
 
@@ -1361,11 +1406,37 @@ impl Field {
     }
 }
 
+// Only computed wrdata lists need a retained grid (e.g. for deriv and
+// continuous phase). Capture just their operands, in the shared solver layout.
+struct ComputedData {
+    scale: Field,
+    fields: Vec<Field>,
+    complex: bool,
+    table: crate::batch_plan::ExpressionTable,
+}
+
+impl ComputedData {
+    fn row(&mut self, row: &[f64]) -> Result<()> {
+        self.table.push(
+            self.scale.value(row),
+            self.fields.iter().map(|field| {
+                let im = if self.complex {
+                    Field(field.0 + 1, field.1.map(|n| n + 1)).value(row)
+                } else {
+                    0.
+                };
+                zams_solve::Complex64::new(field.value(row), im)
+            }),
+        )
+    }
+}
+
 enum Stream<W> {
     Direct(Plot<W>, usize),
     Bias(Plot<W>, usize, Box<StreamOpvars>),
     Raw(Plot<W>, Vec<Field>),
     Data(W, Vec<Field>, usize),
+    Expressions(W, Box<ComputedData>),
 }
 
 pub(crate) struct Plots<W> {
@@ -1521,6 +1592,34 @@ impl Request {
             {
                 scale = name;
                 scale_field = Field(layout.index(Probe::Voltage(name.clone())), None);
+            }
+        }
+        if let Format::Data(options) = self.format {
+            let computed = self.vectors.iter().any(|label| {
+                if label.contains(['(', '@']) {
+                    Probe::waveform(label).is_err()
+                } else {
+                    !label.eq_ignore_ascii_case(scale) && label.contains(['+', '-', '*', '/', '^'])
+                }
+            });
+            if computed {
+                let (table, fields) = crate::batch_plan::ExpressionTable::bind(
+                    self.vectors.join(" "),
+                    options,
+                    deck,
+                    scale,
+                    stride == 2,
+                    |name| layout.resolve(name).map(|(field, _)| field),
+                )?;
+                return Ok(Stream::Expressions(
+                    writer,
+                    Box::new(ComputedData {
+                        scale: scale_field,
+                        fields,
+                        complex: stride == 2,
+                        table,
+                    }),
+                ));
             }
         }
         let mut add = |label: &str, field: Field, probe: Option<Probe>| {
@@ -1750,6 +1849,7 @@ impl<W: Write + Seek> Plots<W> {
                     self.scratch.extend(fields.iter().map(|f| f.value(row)));
                     plot.row(&self.scratch)?;
                 }
+                Stream::Expressions(_, data) => data.row(row)?,
                 Stream::Data(out, fields, precision) => {
                     for field in fields {
                         write!(out, " {:.*e}", *precision, field.value(row))?;
@@ -1769,6 +1869,10 @@ impl<W: Write + Seek> Plots<W> {
                     Ok(plot.finish()?)
                 }
                 Stream::Data(writer, ..) => Ok(writer),
+                Stream::Expressions(mut writer, data) => {
+                    data.table.write(&mut writer)?;
+                    Ok(writer)
+                }
             })
             .collect()
     }

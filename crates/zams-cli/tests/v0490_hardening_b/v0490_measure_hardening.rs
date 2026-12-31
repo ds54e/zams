@@ -971,3 +971,50 @@ fn supply_quadrature_does_not_overflow_before_weight_normalization() {
     check_wave(&b, "integ p(a,v1)", Some(2_f64.powi(1022)));
     check_wave(&b, "avg p(a,v1)", Some(2_f64.powi(1023)));
 }
+
+#[test]
+fn device_current_measurements_bind_on_each_mc_draw_and_cached_check() {
+    let b = Bench::new();
+    let circuit = "V1 in 0 1
+.param rv=agauss(1k,20,1)
+R1 in 0 {rv}
+.model n nmos(level=1 vto=.4 kp=100u)
+M1 in in 0 0 n w=2u l=1u
+.tran 1n 20n";
+    for (signal, expected) in [("i(R1)", 1e-3), ("@r1[i]", 1e-3), ("@m1[id]", 36e-6)] {
+        b.deck(&format!("{circuit}\n.meas tran ir find {signal} at=0"));
+        let csv = b.ok(&[
+            "mc",
+            "case.sp",
+            "--analysis",
+            "tran",
+            "--runs",
+            "16",
+            "--method",
+            "qmc",
+            "--replicates",
+            "2",
+        ]);
+        let mean: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(5)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((mean - expected).abs() < 0.05 * expected, "{csv}");
+    }
+    std::fs::write(b.0.join("m.json"), r#"{"schema_version":2,"cases":[{"name":"a","netlist":"case.sp","analysis":"tran","probe":"v(in)","meas":[{"name":"ir","min":0.000035,"max":0.000037}]}]}"#).unwrap();
+    for _ in 0..2 {
+        b.ok(&[
+            "check",
+            "--manifest",
+            "m.json",
+            "--incremental",
+            "--cache-dir",
+            "cache",
+        ]);
+    }
+}

@@ -1,3 +1,7 @@
+mod lower;
+#[cfg(test)]
+mod mux_tests;
+
 use super::{Input, Trigger, VerylBackend};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
@@ -264,11 +268,13 @@ fn instance_arrays(top: &Module) -> HashSet<String> {
     paths
 }
 
+const JIT_SUPPORTED: bool = cfg!(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+));
+
 pub fn load(design: &Design) -> Result<VerylBackend> {
-    let use_jit = design.engine.use_jit(cfg!(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    )))?;
+    let use_jit = design.engine.use_jit(JIT_SUPPORTED)?;
     if design.lang != Language::Veryl {
         return Err("zams-cosim-veryl requires --lang veryl".into());
     }
@@ -282,8 +288,10 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
     );
     let (metadata, files) = sources(path, &mut identity)?;
     let analyzer = Analyzer::new_without_components(&metadata);
-    let air = analyze(&analyzer, &metadata.project.name, &files, &mut identity)?;
+    let mut air = analyze(&analyzer, &metadata.project.name, &files, &mut identity)?;
     let top = design.top.as_str().into();
+    let reset = metadata.build.reset_type;
+    lower::prepare(&mut air, top, reset, &mut identity);
     let module = air
         .components
         .iter()
@@ -292,7 +300,6 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
             _ => None,
         })
         .ok_or_else(|| format!("missing Veryl top {}", design.top))?;
-    let reset = metadata.build.reset_type;
     let config = Config {
         use_4state: true,
         use_jit,

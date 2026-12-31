@@ -392,3 +392,63 @@ fn self_sized(tokens: &[Token]) -> bool {
     }
     true
 }
+
+// Celox 0.19 exports every module as a potential SV root, skipping
+// unbound *types* but not unbound dimensions of a known type. Give the
+// offending template a required type parameter. Only concrete Veryl
+// instances bind it. This keeps the original width expressions, even for
+// multiple specializations, and never invents a default width for SV.
+pub(super) fn mark_template(texts: &mut [(String, &Path)], module: &str) -> bool {
+    let mut tag = format!("ZamsSpecialization_{module}");
+    while texts.iter().any(|(s, _)| s.contains(&tag)) {
+        tag.push('_');
+    }
+    let mut found = false;
+    for (text, _) in texts {
+        let ts = tokens(text);
+        let mut edits = Vec::new();
+        for (i, t) in ts.iter().enumerate() {
+            if t.name() != module || !starts(&ts[i + 1..], &["::", "<"]) {
+                continue;
+            }
+            let at = ts[i + 2].end();
+            match ts[..i].last().map(|t| t.text) {
+                Some("module") => {
+                    let Some(header) = after_group(&ts[i + 2..], "<", ">") else {
+                        continue;
+                    };
+                    // A defaulted template may itself be a valid SV root.
+                    let params = &ts[i + 3..ts.len() - header.len() - 1];
+                    if !connections(params).any(|p| {
+                        matches!(p, [_, colon, ty]
+                        if colon.text == ":" && matches!(ty.text, "u32" | "u64" | "i32" | "i64"))
+                    }) {
+                        continue;
+                    }
+                    let mut rest = header;
+                    while let Some((token, tail)) = rest.split_first() {
+                        match token.text {
+                            "{" => {
+                                edits.push((at, format!("{tag}: type, ")));
+                                edits.push((token.end(), format!(" var _{tag}: {tag};")));
+                                found = true;
+                                break;
+                            }
+                            "(" => rest = after_group(rest, "(", ")").unwrap_or_default(),
+                            ";" => break,
+                            _ => rest = tail,
+                        }
+                    }
+                }
+                Some(":") if matches!(&ts[..i], [.., kw, _, _] if kw.text == "inst") => {
+                    edits.push((at, "u32, ".to_owned()));
+                }
+                _ => {}
+            }
+        }
+        for (offset, insert) in edits.into_iter().rev() {
+            text.insert_str(offset, &insert);
+        }
+    }
+    found
+}

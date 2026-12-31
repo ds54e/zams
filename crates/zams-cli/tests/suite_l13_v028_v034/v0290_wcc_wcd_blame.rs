@@ -105,6 +105,35 @@ fn issue_1341_mandatory_assertions_grade_corner_extraction_and_replay() {
 }
 
 #[test]
+fn wcd_strict_axis_ties_at_nonzero_bias_match_the_gaussian_plane() {
+    for (bias, spec, distance) in [
+        (1, "v(o) > 0.7", 0.3),
+        (1, "v(o) < 1.45", 0.45),
+        (10, "v(o) > 9.7", 0.3),
+    ] {
+        let f = Fixture::new(&format!(
+            "average two independent supplies
+.param a=agauss(0,1,1) b=agauss(0,1,1)
+V1 x 0 {{{bias}+0.1*a}}
+V2 y 0 {{{bias}+0.2*b}}
+R1 x o 1k
+R2 y o 1k
+.op
+.end"
+        ));
+        let doc = parse(&corner(
+            &f,
+            "v(o)",
+            &["--extract", "wcd", "--spec", spec],
+            0,
+        ));
+        let row = &doc["summary"]["results"].array()[0];
+        assert_eq!(row["status"].string(), "PASS");
+        assert!((row["beta"].number() - distance / 0.05_f64.hypot(0.1)).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn wcd_detects_a_clipped_failure_region_only_for_a_strict_limit() {
     let f = Fixture::new(CLIPPED);
     for (spec, code) in [("v(out) < 5", 5), ("v(out) <= 5", 0)] {

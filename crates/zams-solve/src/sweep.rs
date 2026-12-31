@@ -495,13 +495,11 @@ impl AcSweep {
         self.samples(GridKind::Parameter)
     }
 
-    fn samples(
-        &self,
-        kind: GridKind,
-    ) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
+    fn samples(&self, kind: GridKind) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
         // ngspice-47 acan.c only redistributes DEC intervals for bands
         // spanning at least one decade. Narrower bands may have just one point.
-        let include_stop = kind == GridKind::Ac && self.scale == AcScale::Dec && self.stop / 10. >= self.start;
+        let include_stop =
+            kind == GridKind::Ac && self.scale == AcScale::Dec && self.stop / 10. >= self.start;
         let ascending = self.start <= self.stop;
         let log_base = match self.scale {
             AcScale::Dec => std::f64::consts::LN_10,
@@ -548,13 +546,17 @@ impl AcSweep {
                 }
                 return value * octaves.exp2();
             }
-            if kind == GridKind::Parameter && self.scale == AcScale::Dec && k.is_multiple_of(self.points) {
+            if kind == GridKind::Parameter
+                && self.scale == AcScale::Dec
+                && k.is_multiple_of(self.points)
+            {
                 // Shift the shortest decimal representation and round only
                 // once. Even 1e-6 * 10 can change a later ceil() or floor().
                 let start = format!("{:e}", self.start);
                 let (mantissa, power) = start.split_once('e').unwrap();
                 let decades = (k / self.points) as i32;
-                let power = power.parse::<i32>().unwrap() + if ascending { decades } else { -decades };
+                let power =
+                    power.parse::<i32>().unwrap() + if ascending { decades } else { -decades };
                 return format!("{mantissa}e{power}").parse::<f64>().unwrap();
             }
             let exponent = if include_stop && !aligned {
@@ -637,7 +639,7 @@ impl DcPredictor {
 
 // Speculation may land on a singular tangent or overflow a stamp. Keep
 // configuration errors and fatal device evaluations visible to the caller.
-fn retryable_prediction_error(msg: &str) -> bool {
+pub(crate) fn retryable_prediction_error(msg: &str) -> bool {
     matches!(
         msg,
         "Newton iteration limit"
@@ -1056,7 +1058,7 @@ impl Circuit {
         }
         let mut switches = super::SwitchSettlement::new(terms.cold_init);
         terms.cold_init = false;
-        for _ in 0..32 {
+        for _ in 0..self.switch_pass_limit() {
             if !switches.update(self, &x) {
                 return Ok(x);
             }

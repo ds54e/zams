@@ -603,7 +603,7 @@ impl<'a> Parser<'a> {
 
         while !matches!(
             self.peek_kind(),
-            TokenKind::EndConnectModule | TokenKind::Eof
+            TokenKind::EndModule | TokenKind::EndConnectModule | TokenKind::Eof
         ) {
             match self.peek_kind().clone() {
                 TokenKind::Parameter | TokenKind::Localparam => {
@@ -647,7 +647,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.expect(&TokenKind::EndConnectModule, "'endconnectmodule'");
+        // Also accept the legacy spelling alongside the Verilog-AMS terminator.
+        if !self.eat(&TokenKind::EndConnectModule) {
+            self.expect(&TokenKind::EndModule, "'endmodule' or 'endconnectmodule'");
+        }
         Some(ConnectModuleDecl {
             name,
             ports: ports.decls,
@@ -2706,6 +2709,26 @@ mod tests {
                 .contains("duplicate port direction for dq_oe"));
             assert!(parse_typed_source(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn connectmodule_accepts_both_terminators_without_consuming_the_next_module() {
+        for end in ["endmodule", "endconnectmodule"] {
+            let src = format!(
+                "connectmodule drive(input logic d, output electrical a);
+                 analog V(a) <+ transition(d, 0, 10p, 10p);
+                 {end}
+                 module dut; endmodule"
+            );
+            let file = parse_vams(&src).unwrap();
+            assert!(matches!(
+                file.items.as_slice(),
+                [TopItem::ConnectModule(cm), TopItem::Module(m)]
+                    if cm.analog_blocks.len() == 1 && m.name == "dut"
+            ));
+        }
+        assert!(parse_vams("connectmodule drive;").is_err());
+        assert!(parse_vams("module dut; endconnectmodule").is_err());
     }
 
     #[test]

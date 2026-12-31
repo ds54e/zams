@@ -9,6 +9,21 @@ use std::io::Write as _;
 #[path = "parasitics.rs"]
 pub(super) mod parasitics;
 
+// ngspice-47 replaces, rather than compounds, an existing device M
+// when it propagates a subcircuit multiplier. Emit one combined value.
+pub(super) fn ngspice_copies(text: &mut String, scope: &super::Scope, key: DrawKey) -> Result<()> {
+    let (card, local) = crate::cards::take_scalar_option(text, "m")?;
+    let copies = match local {
+        Some(expr) => scope.value(expr, key.named("m"))? * scope.multiplier,
+        None => scope.multiplier,
+    };
+    if !copies.is_finite() || copies <= 0. {
+        return Err("instance multiplier m must be finite and positive".into());
+    }
+    *text = format!("{card} m={copies:e}");
+    Ok(())
+}
+
 pub(super) fn has_off(cmd: &str, args: &str) -> bool {
     cmd.starts_with(['m', 'M', 'q', 'Q'])
         && args

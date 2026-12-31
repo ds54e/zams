@@ -1488,6 +1488,22 @@ fn resistor_chain_order_does_not_change_connectivity() {
 }
 
 #[test]
+fn sta_paths_preserves_comma_separated_pins_for_both_solvers() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.dump("max");
+    let reference = f.check(0);
+    f.replace("cells.sp", "Y VDD A VSS", "Y,VDD,A,VSS");
+    f.edit("rehash('cells')");
+    let report = f.check(0);
+    for key in ["zams_delay", "ngspice_delay", "half_step_delay"] {
+        let aligned = |r: &Json| first(r)["aligned"][key].number();
+        near(aligned(&report), aligned(&reference), 1e-15);
+    }
+    assert!(f.read("cells.sp").contains("Y,VDD,A,VSS"));
+}
+
+#[test]
 fn gf180_wells_match_power_and_ground() {
     let Some(f) = Fixture::new() else { return };
     f.ground();

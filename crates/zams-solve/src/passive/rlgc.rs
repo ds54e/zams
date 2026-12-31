@@ -817,21 +817,8 @@ impl RlgcModel {
                 {
                     return Err(error("invalid RLGC ports or reference impedance"));
                 }
-                let inv_root = z0.sqrt().recip();
-                let waves = ports
-                    .iter()
-                    .map(|&(p, n)| {
-                        // A short keeps the wave equation a + b = 0, with
-                        // no voltage sensing or net current at the tied node.
-                        let (p, n) = if p == n {
-                            (crate::GROUND, crate::GROUND)
-                        } else {
-                            (p, n)
-                        };
-                        b.scattering_port(p, n, *z0, 2. * inv_root, inv_root)
-                    })
-                    .collect();
-                b.add_channel(waves, 1., model.clone());
+                let ports: Vec<_> = ports.iter().map(|&(p, n)| (p, n, *z0)).collect();
+                b.passive_nport(&ports, model.clone())?;
                 Ok(None)
             }
         }
@@ -839,6 +826,12 @@ impl RlgcModel {
 }
 
 impl PassiveModel {
+    // Skin loss vanishes at DC. Use the physical series resistance,
+    // never a near-unit transmission coefficient from a fit.
+    pub(crate) fn is_dc_through(&self) -> bool {
+        self.rlgc.as_ref().is_some_and(|p| p.line.r == [0.])
+    }
+
     /// Exact distributed line for operating-point, small-signal, noise and
     /// harmonic-balance analyses. No sampling grid or transient fit is needed.
     /// Stamp the resulting model at its common real port reference `z0`.
@@ -1477,6 +1470,35 @@ mod tests {
                 check(matrix, &format!("[{name}22={d:e}]"));
             }
         }
+    }
+
+    #[test]
+    fn issue_1610_branch_line_ring_keeps_its_quarter_wave_response() -> Result<()> {
+        use crate::{linear::Backend, GROUND};
+
+        for skin in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let ports = ["a", "b", "c", "d"].map(|name| (b.node(name), GROUND, 50.));
+            for (i, &(p, n, z)) in ports.iter().enumerate() {
+                b.rf_port(p, n, z, f64::from(i == 0))?;
+            }
+            for (i, j) in [(0, 1), (1, 2), (3, 2), (0, 3)] {
+                let z = if i + j == 3 { 50. } else { 50. / 2_f64.sqrt() };
+                let mut line = RlgcLine::single(0.05, 0., 5e-9 * z, 0., 5e-9 / z);
+                line.rs = skin.then(|| vec![1e-4]);
+                let model = PassiveModel::from_rlgc_frequency(&line, 50., None)?;
+                b.passive_nport(&[ports[i], ports[j]], model.into())?;
+            }
+            let c = b.build()?;
+            let bias = c.dc(0., &Backend::Auto)?;
+            for (pin, _, _) in ports {
+                assert!((bias[pin.0] - 0.25).abs() < 1e-12);
+            }
+            let sweep = c.port_sweep_with_workers(&[1e9], 1, &Backend::Auto)?;
+            let expected = if skin { 0.70348 } else { 0.5_f64.sqrt() };
+            assert!((sweep[0].s[1][0].abs() - expected).abs() < 1e-6);
+        }
+        Ok(())
     }
 
     #[test]

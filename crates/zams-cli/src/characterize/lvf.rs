@@ -316,9 +316,7 @@ impl Model<'_> {
         let y = builder
             .existing_node(self.cell.output)
             .ok_or("missing LVF output")?;
-        let cap = builder.private_node();
-        builder.named_voltage("vmeter", y, cap, Source::Dc(0.), Default::default())?;
-        builder.capacitor(cap, GROUND, job.load);
+        self.cell.stamp_load(&mut builder, y, job.load)?;
 
         let circuit = builder.build()?;
         let mut sim = if let Some(transition) = transition {

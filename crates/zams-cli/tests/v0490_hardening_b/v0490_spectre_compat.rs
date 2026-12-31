@@ -605,3 +605,83 @@ fn malformed_scopes_and_directives_fail_before_specialization() {
         rejected(&b, site, reason);
     }
 }
+
+#[test]
+fn escaped_initial_nodes_use_the_same_names_as_terminals_and_saves() {
+    let b = Bench::new();
+    for (node, public) in [(r"d\<0\>", "d<0>"), (r"d\-", "d-"), (r"d\+", "d+")] {
+        for separator in ["=", " = "] {
+            deck(
+                &b,
+                &format!(
+                    r"simulator lang=spectre
+parameters k=2
+r1 ({node} 0) resistor r=1k
+r2 (aux 0) resistor r=1k
+c1 ({node} 0) capacitor c=1n
+nodeset {node}{separator}0.3 aux=k>=1
+ic aux=0 {node}{separator}(k>=1)*0.1
+save {node}
+tr tran stop=1u step=1u"
+                ),
+            );
+            let run = b.run(&["top.scs", "-o", "trace.csv"], true);
+            assert!(String::from_utf8_lossy(&run.stderr).contains(".ic=0.1 overrides .nodeset=0.3"));
+            let csv = b.text("trace.csv");
+            assert!(
+                csv.starts_with(&format!("time_s,v({public})\n0,0.1\n")),
+                "{csv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spectre_rf_and_power_reports_use_public_instance_names() {
+    let b = Bench::new();
+    let circuit = "simulator lang=spectre
+drive (in 0) vsource type=sine dc=1 ampl=0.1 freq=10M mag=1
+ser (in out) resistor r=1k
+load (out 0) resistor r=3k
+hold (out 0) capacitor c=1p";
+    deck(&b, circuit);
+    let noise = b.ok(&[
+        "noise", "top.scs", "--probe", "v(out)", "--source", "drive", "--sens", "--start", "1meg",
+    ]);
+    deck(&b, &format!("{circuit}\nrf1 (out 0) port num=1 r=50"));
+    let sp = b.ok(&["sp", "top.scs", "--sens", "--start", "1meg", "--json"]);
+    for rows in [noise, sp] {
+        assert!(
+            rows.contains("\"drive.dc\"") && !rows.contains("v__drive"),
+            "{rows}"
+        );
+    }
+    deck(
+        &b,
+        &format!("{circuit}\ntr tran stop=100n step=1n maxstep=1n"),
+    );
+    let power = b.ok(&[
+        "pss",
+        "--poincare",
+        "top.scs",
+        "--period",
+        "100n",
+        "--power-breakdown",
+    ]);
+    assert!(power.contains("\ndrive,"), "{power}");
+    deck(
+        &b,
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R1 (in a) resistor r=50
+W1 (a out 0 0) mtline len=0.3 r=[5] l=[250n] g=[1u] c=[100p]
+R2 (out 0) resistor r=1k",
+    );
+    for [flag, value] in [["--top-k", "5"], ["--group-by", "instance"]] {
+        let rows = b.ok(&[
+            "noise", "top.scs", "--probe", "v(out)", "--source", "V1", "--start", "1meg", flag,
+            value,
+        ]);
+        assert!(rows.contains("\"w1\"") && !rows.contains("n__w1"), "{rows}");
+    }
+}

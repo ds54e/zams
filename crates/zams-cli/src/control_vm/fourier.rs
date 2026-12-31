@@ -172,7 +172,7 @@ impl Data {
                 std::slice::from_ref(spectrum),
                 run,
                 std::slice::from_mut(plot),
-            );
+            )?;
         }
         Ok(())
     }

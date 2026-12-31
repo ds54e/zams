@@ -52,6 +52,25 @@ fn convergence(b: &Bench, code: i32) -> Json {
 }
 
 #[test]
+fn issue_1588_live_uic_skips_initial_dc_but_explicit_initial_dc_checks_clamps() {
+    let b = Bench::new();
+    let tank = "LC tank\nC1 o 0 1n\nL1 o 0 1u\nR1 o 0 10k\n.ic v(o)=2\n.tran 1n 1u uic\n.end";
+    b.put("case.sp", tank);
+    let live = ["why", "--live", "case.sp"];
+    assert!(run(&b, &live, 0)
+        .0
+        .contains("Live Transient solve completed."));
+    assert!(run(&b, &["why", "convergence", "case.sp"], 0)
+        .0
+        .contains("Solve converged."));
+    let conflict = "ideal constraint conflict (0 = 2)";
+    let initial = ["why", "--live", "case.sp", "--analysis", "initial-dc"];
+    assert!(run(&b, &initial, 4).1.contains(conflict));
+    b.put("case.sp", &tank.replace(" uic", ""));
+    assert!(run(&b, &live, 4).1.contains(conflict));
+}
+
+#[test]
 fn snapshots_and_streams_agree_on_physical_records_and_raw_lengths() {
     let b = Bench::new();
     let path = b.0.join("raw.sp");

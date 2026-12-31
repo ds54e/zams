@@ -8,9 +8,7 @@ use crate::{json_number, quoted, quoted_list, Result};
 use std::fmt::Write as _;
 use std::io::Write;
 use zams_api::{AmsDriverHandle, AmsSignalId, AmsValue, BoundaryChange, PhysTime, SvTick};
-use zams_cli::error_bars::{
-    check_actimes_settled, ActimesSettlement, DI_RECAPTURE_TOL, DV_RECAPTURE_TOL,
-};
+use zams_cli::error_bars::check_actimes_settled;
 use zams_solve::{
     linear::Backend, AnalogSolverBridge, Node, NortonPortId, NortonPublicationMode, Simulator,
     GROUND,
@@ -121,6 +119,7 @@ pub(super) struct Snapshots {
     workers: usize,
     quantum: Tick,
     window: f64,
+    history: crate::sim::actimes::History,
     stop: f64,
     drivers: usize,
     real_senses: usize,
@@ -219,6 +218,7 @@ pub(super) fn bind(
         workers: crate::analysis::threads(flags)?.min(20),
         quantum,
         window,
+        history: crate::sim::actimes::History::new(4),
         stop: quantum.measure_seconds(PhysTime::at(stop)),
         drivers: 0,
         real_senses: map.a2d_real.len(),
@@ -234,7 +234,6 @@ impl Snapshots {
         solver: &mut AnalogSolverBridge,
         slots: &mut Vec<usize>,
     ) -> Result<()> {
-        solver.enable_dense_stream(self.group)?;
         let circuit = &solver.group(self.group).unwrap().circuit;
         // The assembled island owns both legs of a logic pin. Each has
         // independent breakpoints, including interrupted or inverted ramps.
@@ -296,128 +295,26 @@ impl Snapshots {
             });
         }
     }
-}
 
-// Read two equally spaced witnesses from the just-settled interval before
-// SEAL retires its mesh. No measurement is made until that seal succeeds.
-pub(super) struct Drift {
-    tick: SvTick,
-    h: f64,
-    before: Option<[Vec<f64>; 2]>,
-}
-
-pub(super) fn drift(c: &Circuit, tick: SvTick) -> Result<Option<Drift>> {
-    let Some(s) = c.ac_stb.as_ref().filter(|s| s.next() == Some(tick)) else {
-        return Ok(None);
-    };
-    let solver = c.bridge.solver();
-    let at = PhysTime::at(tick);
-    let span = at.0 - solver.pinned_time().0;
-    if span == 0 {
-        return Ok(Some(Drift {
-            tick,
-            h: s.window,
-            before: None,
-        }));
-    }
-    let step = (span / 2).min(
-        s.quantum
-            .fractional_time(s.window)
-            .unwrap_or(PhysTime(span))
-            .0,
-    );
-    if step == 0 {
-        return Err("unrepresentable cosim settlement window".into());
-    }
-    let sample = |t| -> Result<Vec<_>> {
-        (0..solver.group(s.group).unwrap().x.len())
-            .map(|row| Ok(solver.group_voltage_at(s.group, PhysTime(t), Node(row))?))
-            .collect()
-    };
-    Ok(Some(Drift {
-        tick,
-        h: PhysTime(step).diff_sec(PhysTime(0), s.quantum.seconds()),
-        before: Some([sample(at.0 - 2 * step)?, sample(at.0 - step)?]),
-    }))
-}
-
-impl Drift {
-    // Same voltage/current split, recapture tolerances and pre-cancellation
-    // KCL roundoff floor as sim/actimes. Here h is the spacing of the two
-    // incoming observations, independent of the peer's exchange cadence.
-    fn settlement(&self, sim: &Simulator, window: f64) -> Result<ActimesSettlement> {
-        let c = &sim.circuit;
-        let x = &sim.x;
-        let mut branch = vec![false; x.len()];
-        for Node(i) in c.branch_rows() {
-            branch[i] = true;
-        }
-        let maxima = |a: &[f64], b: Option<&[f64]>| {
-            let mut max = [0f64; 2];
-            for (i, &v) in a.iter().enumerate() {
-                let diff = (v - b.map_or(0., |b| b[i])).abs();
-                let m = &mut max[usize::from(branch[i])];
-                *m = if diff.is_finite() {
-                    m.max(diff)
-                } else {
-                    f64::INFINITY
-                };
+    // A clipped polynomial has no accepted endpoint. Only complete steps
+    // can certify alternating Trap current across two consecutive intervals.
+    pub(super) fn observe(&mut self, group: usize, segment: &zams_solve::CommittedSegment<'_>) {
+        if group == self.group {
+            if let Some(endpoint) = segment.right_limit {
+                self.history.accept(segment.step, endpoint);
             }
-            max
+        }
+    }
+
+    pub(super) fn capture(circuit: &mut Circuit, tick: SvTick) -> Result<()> {
+        let Some(s) = circuit.ac_stb.as_mut().filter(|s| s.next() == Some(tick)) else {
+            return Ok(());
         };
-        let (residual, dc) = c.frozen_dc_recapture(sim.time, x, &Backend::Auto)?;
-        let mut delta = dc
-            .as_deref()
-            .map_or([f64::INFINITY; 2], |v| maxima(v, Some(x)));
-        let mut peak = maxima(x, None);
-        if branch.contains(&true) {
-            let (g, cap) = c.jacobians(sim.time, x)?;
-            let flow =
-                |row: &[(usize, f64)]| row.iter().map(|&(j, a)| (a * x[j]).abs()).sum::<f64>();
-            for i in 0..g.dim() {
-                if !branch[i] && g.row(i).iter().any(|&(j, a)| a != 0. && branch[j]) {
-                    peak[1] = peak[1].max(flow(g.row(i)) + flow(cap.row(i)) / self.h);
-                }
-            }
-        }
-        let floor = peak.map(|p| {
-            if p.is_finite() {
-                64. * f64::EPSILON * p
-            } else {
-                0.
-            }
-        });
-        let mut growth = 0f64;
-        if let Some([a, b]) = &self.before {
-            let previous = maxima(b, Some(a));
-            let current = maxima(x, Some(b));
-            let both = maxima(x, Some(a));
-            let scale = (window / self.h).max(1.);
-            for (i, tol) in [DV_RECAPTURE_TOL, DI_RECAPTURE_TOL].into_iter().enumerate() {
-                delta[i] = delta[i].max(current[i] * scale);
-                if self.h < window {
-                    delta[i] = delta[i].max(both[i] * (0.5 * scale));
-                }
-                if current[i] > floor[i] && current[i] * scale > 1e-3 * tol {
-                    growth = growth.max(current[i].ln() - previous[i].ln());
-                }
-            }
-        }
-        Ok(ActimesSettlement {
-            dv: delta[0],
-            di: if delta[1] <= floor[1] { 0. } else { delta[1] },
-            equilibrium_distance: residual.into_iter().map(f64::abs).fold(0., f64::max),
-            g2_growth: growth,
-        })
-    }
-
-    pub(super) fn capture(self, circuit: &mut Circuit) -> Result<()> {
-        let s = circuit.ac_stb.as_mut().unwrap();
         let solver = circuit.bridge.solver();
-        let at = PhysTime::at(self.tick);
+        let at = PhysTime::at(tick);
         // An interpolated seal has a speculative successor. Never copy its
         // device history, even if all of the observed voltages happen to match.
-        if circuit.sealed != self.tick
+        if circuit.sealed != tick
             || solver.pinned_time() != at
             || solver.lookahead_frontier().nth(s.group) != Some((at, 0))
         {
@@ -425,7 +322,7 @@ impl Drift {
         }
         let sim = solver.group(s.group).unwrap();
         let t = s.quantum.measure_seconds(at);
-        let metrics = self.settlement(sim, s.window)?;
+        let metrics = s.history.at_seal(sim, s.window)?;
         let gate = check_actimes_settled(&[t], 0., s.stop, &metrics);
         let slew = t < s.busy_until
             || (0..s.drivers).any(|i| {
@@ -454,14 +351,14 @@ impl Drift {
         }
         let common = format!(
             r#""tick":{},"time_s":{t:e},"d2a":{{{drives}}},"d2a_real":{{{real}}},"settled":{settled},"settlement":{{"dv":{},"di":{},"equilibrium_distance":{},"g2_growth":{},"bridge_slewing":{slew}}}"#,
-            self.tick.0,
+            tick.0,
             json_number(Some(metrics.dv)),
             json_number(Some(metrics.di)),
             json_number(Some(metrics.equilibrium_distance)),
             json_number(Some(metrics.g2_growth))
         );
         for (kind, sweep) in [("ac", &mut s.ac), ("stb", &mut s.stb)] {
-            let Some(sweep) = sweep.as_mut().filter(|v| v.next() == Some(self.tick)) else {
+            let Some(sweep) = sweep.as_mut().filter(|v| v.next() == Some(tick)) else {
                 continue;
             };
             let mut diagnostic = None;
@@ -513,9 +410,7 @@ impl Drift {
         }
         Ok(())
     }
-}
 
-impl Snapshots {
     pub(super) fn report(self, checks: &mut Vec<Check>, out: &mut dyn Write) -> Result<()> {
         if self.next().is_some() {
             return Err("cosim ended before the requested snapshot boundary".into());

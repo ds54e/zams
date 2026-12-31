@@ -193,9 +193,9 @@ impl Search {
         plan: &DeckPlan,
         point: usize,
         monte: Option<u64>,
-        mut evaluate: impl FnMut(LoadedDeck, &mut Vec<Plot>) -> Result<Option<Run>>,
-    ) -> Result<(Run, Vec<Plot>)> {
-        let mut trial = |value: f64| -> Result<(f64, Run, Vec<Plot>)> {
+        mut evaluate: impl FnMut(LoadedDeck, &mut Vec<Plot>) -> Result<Option<(Run, LoadedDeck)>>,
+    ) -> Result<((Run, LoadedDeck), Vec<Plot>)> {
+        let mut trial = |value: f64| -> Result<_> {
             // Rebind the existing point, including its .alter, temperature
             // and any dependent parameters. The optimized value is a result,
             // so it must not appear as another outer sweep coordinate.
@@ -218,7 +218,7 @@ impl Search {
                 sample.coordinates.insert("monte".into(), trial as f64);
             }
             let mut waves = Vec::new();
-            let mut run =
+            let (mut run, deck) =
                 evaluate(sample, &mut waves)?.ok_or("bisection requires a single run per point")?;
             let y = run
                 .measurements
@@ -231,7 +231,7 @@ impl Search {
                 return Err("non-finite bisection residual".into());
             }
             run.results.push((self.parameter.clone(), value));
-            Ok((residual, run, waves))
+            Ok((residual, (run, deck), waves))
         };
         let mut search = || -> Result<_> {
             let (mut lo, mut hi) = (bracket.lo, bracket.hi);

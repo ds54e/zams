@@ -1557,6 +1557,45 @@ fn temperature_list_preserves_order_and_recomputes_temper() {
 }
 
 #[test]
+fn issue_1614_hot_subcircuit_resistor_observables_include_parallel_copies() {
+    let b = Bench::new(
+        "V1 a 0 2
+X1 a 0 cell m=2
+.subckt cell a b
+R1 a b 1k tc1=1m dtemp=10
+.ends
+.save @r.x1.r1[i] @r.x1.r1[p] @r.x1.r1[r] i(v1)
+.op
+.tran 1n 2n
+.meas tran pk max i(r.x1.r1)",
+    );
+    let out = b.run(&["-b", "-r", "test.raw", "test.sp", "--raw-ascii"]);
+    let raw = b.raw();
+    let r = 1010. / 2.;
+    assert_eq!(raw.matches("Title: ").count(), 2);
+    for plot in raw.split("Title: ").skip(1) {
+        for (label, expected) in [
+            ("i(@r.x1.r1[i])", 2. / r),
+            ("@r.x1.r1[p]", 4. / r),
+            ("@r.x1.r1[r]", r),
+            ("i(v1)", -2. / r),
+        ] {
+            for (value, _) in column(plot, label) {
+                assert!((value - expected).abs() < 1e-12, "{plot}");
+            }
+        }
+    }
+    let pk: f64 = out
+        .split_once(".meas pk = ")
+        .unwrap()
+        .1
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((pk - 2. / r).abs() < 1e-11, "{out}");
+}
+
+#[test]
 fn issue_1264_resistor_observables_follow_the_effective_resistance() {
     for (params, r) in [
         ("dtemp=10", 1000.),
@@ -1631,6 +1670,39 @@ R2 out 0 3k
                 assert!((re - expected).abs() < 1e-12 && im == 0., "{label}: {ac}");
             }
         }
+    }
+}
+
+#[test]
+fn ngspice_prefixed_h_and_b_current_probes_match_saved_branches() {
+    let b = Bench::new(
+        "V1 a 0 1
+X1 a cell
+.subckt cell p
+E1 e 0 p 0 1
+Re e 0 1k
+H1 h 0 E1 100
+Rh h 0 1k
+B1 b 0 V=v(p)*1.5
+Rb b 0 1k
+.ends
+.save i(h.x1.h1) i(b.x1.b1)
+.op",
+    );
+    b.run(&["test.sp", "-o", "op.csv"]);
+    let saved = fs::read_to_string(b.0.join("op.csv")).unwrap();
+    let probes = b.run(&[
+        "dc",
+        "--netlist",
+        "test.sp",
+        "--probe",
+        "i(H.X1.H1),i(B.X1.B1)",
+    ]);
+    for csv in [saved, probes] {
+        let row = csv.lines().nth(1).unwrap();
+        let (h, b) = row.split_once(',').unwrap();
+        assert!((h.parse::<f64>().unwrap() - 1e-4).abs() < 1e-12, "{csv}");
+        assert!((b.parse::<f64>().unwrap() + 1.5e-3).abs() < 1e-12, "{csv}");
     }
 }
 

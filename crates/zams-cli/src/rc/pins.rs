@@ -905,10 +905,15 @@ impl PinBindings<'_> {
                 || connected == escape_spice_name(new)
                 || (self.network.ground_net(&connected) && self.network.ground_net(&pin.net)))
             {
-                let error = format!(
-                    "extraction pin {instance}:{term} belongs to {}, deck connects {connected}",
-                    net
-                );
+                // A capacitor-only tap was folded into its owner before
+                // binding. Keep its original schematic name in the error.
+                let error = if self.network.aliases.iter().any(|(&tap, &owner)| {
+                    owner == pin.node && connected == escape_spice_name(self.names[tap as usize])
+                }) {
+                    format!("instance pin {instance}:{term} uses schematic node {connected} but declares net {net}")
+                } else {
+                    format!("extraction pin {instance}:{term} belongs to {net}, deck connects {connected}")
+                };
                 // A selected .global can follow the call that uses it.
                 if path.is_empty() || !actual.eq_ignore_ascii_case(&net) {
                     return Err(error.into());

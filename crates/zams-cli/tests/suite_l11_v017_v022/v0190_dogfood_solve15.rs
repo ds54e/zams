@@ -951,3 +951,47 @@ R2 out 0 1k
         .unwrap()
         < 0.));
 }
+
+#[test]
+fn issue_1520_deep_stopband_phase_does_not_exhaust_stb_refinement() {
+    let b = Bench::new();
+    b.write(
+        "trap.sp",
+        "LC transmission zero
+E1 n1 0 0 fb 100
+R1 n1 n2 1k
+Ltrap n2 ntrap 1m
+Ctrap ntrap 0 1n
+Cpole n2 0 10n
+E2 ret 0 n2 0 1
+Vprobe ret fb 0
+.stb Vprobe dec 20 1e3 1e7
+.end",
+    );
+    let trap = b.json(&["stb", "--netlist", "trap.sp", "--format", "json"]);
+    // Two crossings surround the notch, then the pole rolls off.
+    let margins = trap["rows"]
+        .array()
+        .iter()
+        .filter(|row| matches!(row.array()[6], json::Json::Number(_)))
+        .count();
+    assert_eq!(margins, 3);
+    b.write(
+        "line.sp",
+        "matched 1 ns cable
+E1 n1 0 0 fb 100
+R1 n1 n2 1k
+C1 n2 0 1n
+E2 n3 0 n2 0 1
+Rs n3 l1 50
+T1 l1 0 l2 0 z0=50 td=1n
+Rt l2 0 50
+Vprobe l2 fb 0
+.end",
+    );
+    let report = b.run(&["stb", "--netlist", "line.sp", "--loops"], 0).0;
+    let cable = json::parse(report.lines().nth(1).unwrap());
+    // T = 50 exp(-s ns) / (1 + s us), interpolated on the default grid.
+    assert!((cable["unity_gain_hz"].number() / 7.956e6 - 1.).abs() < 1e-3);
+    assert!((cable["phase_margin_deg"].number() - 88.28).abs() < 0.05);
+}

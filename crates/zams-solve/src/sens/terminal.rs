@@ -42,11 +42,7 @@ fn advance(
     if !(step.end - step.start).is_finite() || step.end <= step.start {
         return Err(error("invalid step in checkpointed transient"));
     }
-    if !Arc::ptr_eq(&sim.x, &step.last) && sim.x != step.last {
-        return Err(error(
-            "non-differentiable event projection inside transient adjoint",
-        ));
-    }
+    crate::checkpoint_sens::check_adjoint_endpoint(sim, &step)?;
     // Verify the whole interval at the next mark, including retries' method
     // choices and events, even when trajectory observation is disabled.
     *digest = fnv1a(*digest, &[step.method as u8]);

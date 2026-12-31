@@ -186,6 +186,11 @@ impl Resistance {
     }
 }
 
+pub(crate) enum TransientAdjoint<'a> {
+    Sens,
+    Mismatch(crate::front::DrawKey<'a>),
+}
+
 #[derive(PartialEq)]
 pub enum Extra {
     FileSource {
@@ -498,7 +503,35 @@ fn bind_per_copy_currents(expr: &mut Expr, m: f64) -> Result<()> {
     })
 }
 
+fn step_predicates(expr: &Expr) -> Vec<Expr> {
+    let mut guards = Vec::new();
+    if expr.uses_time() && !expr.is_continuous_expr() {
+        crate::expr::knots::thresholds(expr, &mut guards, &mut Vec::new());
+        guards.retain(Expr::uses_time);
+    }
+    guards
+}
+
 impl Extra {
+    pub(crate) fn voltage_law(&self) -> Option<(&str, &Expr)> {
+        match self {
+            Self::Behavior {
+                name,
+                kind: BehaviorKind::Voltage,
+                expr,
+                ..
+            } => Some((name, expr)),
+            _ => None,
+        }
+    }
+
+    // Mismatch compares the bound predicates on both sides of each draw.
+    // A named but fixed threshold need not disable a load sensitivity.
+    pub(crate) fn step_predicates(&self) -> Vec<Expr> {
+        self.voltage_law()
+            .map_or_else(Vec::new, |(_, expr)| step_predicates(expr))
+    }
+
     pub(super) fn bind_fixed_load(&mut self, voltage: impl Fn(&str) -> Option<f64>) -> Result<()> {
         let Self::Behavior {
             kind,
@@ -661,7 +694,7 @@ impl Extra {
     }
 
     pub fn parse(
-        (name, cmd, args): (&str, &str, &str),
+        (name, cmd, args, adjoint): (&str, &str, &str, Option<TransientAdjoint<'_>>),
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
         probe: impl Fn(&Expr) -> Expr,
@@ -789,6 +822,12 @@ impl Extra {
                 td,
             });
         }
+        // A live input may own a draw even when another device already
+        // contributed an axis to the mismatch ledger.
+        let seed = match adjoint {
+            Some(TransientAdjoint::Mismatch(key)) => Some(key),
+            _ => None,
+        };
         let mut explicit_pins = None;
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
@@ -817,7 +856,7 @@ impl Extra {
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
-                Some((kind == b'e', Expr::parse_live(rhs, false)?))
+                Some((kind == b'e', Expr::parse_live_with_seed(rhs, false, seed)?))
             } else {
                 table::Card::recognize(tail)
                     .map(|card| {
@@ -830,7 +869,7 @@ impl Extra {
                         // TABLE reads options before its alternating x,y
                         // fields and applies M to each ordinate before fitting.
                         let scale = std::cell::Cell::new(1.);
-                        card.expression(kind == b'g', |i, s| {
+                        card.expression(kind == b'g', seed, |i, s| {
                             if i == SOURCE_M_INDEX {
                                 let m = multiplier_value(s)?;
                                 scale.set(m);
@@ -848,8 +887,8 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if let Some(voltage) = b_voltage {
-            let expr =
-                Expr::parse_live(tail, true).map_err(|e| format!("{name}: B source: {e}"))?;
+            let expr = Expr::parse_live_with_seed(tail, true, seed)
+                .map_err(|e| format!("{name}: B source: {e}"))?;
             Some((voltage, expr))
         } else {
             None
@@ -861,12 +900,24 @@ impl Extra {
                 }
                 expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
             }
+            // Primitive transient sens has no axis for an edge parameter.
+            // Inspect the predicates before binding names to their values.
+            let variable_edge = voltage
+                && matches!(adjoint, Some(TransientAdjoint::Sens))
+                && step_predicates(&expr)
+                    .iter()
+                    .any(|guard| !guard.independent(true));
             expr.bind(&mut |e| match (e, explicit_pins) {
                 (Expr::Voltage(..), Some((p, n))) => Ok(Expr::Voltage(node(p), node(n))),
                 (Expr::Voltage(..) | Expr::Current(_), _) => Ok(probe(e)),
                 (Expr::Name(k), _) => Ok(Expr::Number(value(k)?)),
                 _ => Err(format!("{name}: unresolved source expression").into()),
             })?;
+            if variable_edge && expr.independent(true) {
+                return Err(crate::outcome::execution(format!(
+                    "{name}: transient adjoint cannot differentiate a parameterized step time"
+                )));
+            }
             return Ok(Self::Behavior {
                 name: name.into(),
                 p,
@@ -1323,6 +1374,17 @@ pub fn stamp(
                 b.node_at(p, location.as_ref()),
                 b.node_at(n, location.as_ref()),
             );
+            // AC PAR outputs only observe the circuit. Even in a mixed
+            // analysis deck they must not acquire shunt charge or current.
+            if matches!(
+                e,
+                Extra::Behavior {
+                    kind: BehaviorKind::Measurement,
+                    ..
+                }
+            ) {
+                b.exclude_from_shunts(p);
+            }
             // Preserve a constant law and its origin in the constraint
             // graph. A separate behavioral stamp would hide the KVL row.
             let id = if let Some(l) = e.linear_inductance() {
@@ -1714,12 +1776,21 @@ pub fn stamp(
                         b.prescribed_slope_guards(&ports, guards.predicates());
                     }
                 }
-                if transient
-                    && voltage_law
-                    && delay.is_none()
-                    && crate::expr::knots::discrete_levels(&expr)
-                {
-                    b.stepped_voltage(nodes[1])?;
+                if transient && voltage_law && delay.is_none() {
+                    if crate::expr::knots::discrete_levels(&expr) {
+                        b.stepped_voltage(nodes[1])?;
+                    } else if !continuous_voltage && derivatives.is_empty() {
+                        // A selected rail may move smoothly between edges.
+                        // Test the law on both sides of each predicate, so
+                        // only the discontinuity transfers impulse charge.
+                        discrete_guards(
+                            &expr,
+                            &nodes,
+                            b,
+                            DerivativeLaw::SwitchedVoltage(nodes[1]),
+                            false,
+                        );
+                    }
                 }
                 // A history polynomial through a steep voltage law can overshoot
                 // either rail. Evaluate the law on the dense control voltages,
@@ -2129,6 +2200,27 @@ fn discrete_guards(
     }
 }
 
+fn voltage_product_rate(arg: &Expr, nodes: &[Node]) -> Option<Expr> {
+    let Expr::Op(op, a, b) = arg else {
+        return None;
+    };
+    difference_inputs(a, nodes)?;
+    let rate = |x: &Expr| Expr::Call("ddt".into(), vec![x.clone()]);
+    let mul = |x, y| Expr::Op("*".into(), Box::new(x), Box::new(y));
+    if (op == "*" && a == b) || (op == "^" && **b == Expr::Number(2.)) {
+        return Some(mul(mul(Expr::Number(2.), *a.clone()), rate(a)));
+    }
+    if op != "*" {
+        return None;
+    }
+    difference_inputs(b, nodes)?;
+    Some(Expr::Op(
+        "+".into(),
+        Box::new(mul(*a.clone(), rate(b))),
+        Box::new(mul(*b.clone(), rate(a))),
+    ))
+}
+
 // Give each ddt its own pair of equations, z = arg and y - dz/dt = 0.
 // The explicit z keeps the charge Jacobian constant even for time-only
 // arguments. The ordinary DAE machinery handles DC, AC and time history.
@@ -2171,6 +2263,23 @@ fn bind_derivatives(
                 if let Some(rate) = prescribed_derivative(&args[0], b, nodes) {
                     *expr = rate;
                     return true;
+                }
+                // Differentiate voltage products before allocating private
+                // states. The outer KVL then retains the product rule even
+                // at zero bias. Keep charge and winding histories intact.
+                if voltage {
+                    if let Some(product) = voltage_product_rate(&args[0], nodes) {
+                        *expr = product;
+                        return bind_derivatives(
+                            expr,
+                            b,
+                            nodes,
+                            derivatives,
+                            transient,
+                            voltage,
+                            gain,
+                        );
+                    }
                 }
             }
             let mut found = false;
@@ -2242,8 +2351,11 @@ impl DeviceEval for Behavior {
     }
 
     fn has_constant_jacobian(&self) -> bool {
-        affine_load(&self.expr, self.resistor.is_some())
-            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
+        affine_load(&self.expr, self.resistor.is_some()) && self.has_affine_derivative_arguments()
+    }
+
+    fn has_affine_derivative_arguments(&self) -> bool {
+        self.derivatives.iter().all(|(_, arg)| affine_law(arg))
     }
 
     fn shunt_modulation(&self, pinned: &[bool]) -> Option<(Node, bool, String)> {
@@ -2282,30 +2394,54 @@ impl DeviceEval for Behavior {
     }
 
     fn has_constant_feedback(&self, fixed: &dyn Fn(Node) -> bool) -> bool {
-        // ddt arguments have their own equations by now. A storage
-        // coefficient may depend only on ideal DC voltages for this proof.
-        self.has_nonlinear_charge()
-            && self.resistor.is_none()
-            && self.is_time_invariant()
-            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
-            && affine_expression(&self.expr, false, &|coefficient| {
-                self.nodes
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &node)| !coefficient.reads_input(i) || fixed(node))
-            })
+        // ddt arguments have their own equations. Only the homogeneous
+        // stability test can hold a DC control fixed: conversion still
+        // needs the derivative with respect to that supply.
+        if !self.is_time_invariant() || !self.derivatives.iter().all(|(_, arg)| affine_law(arg)) {
+            return false;
+        }
+        let prescribed = |expr: &Expr| {
+            self.nodes
+                .iter()
+                .enumerate()
+                .all(|(i, &node)| !expr.reads_input(i) || fixed(node))
+        };
+        if self.resistor.is_some() {
+            // I = (Vp - Vn) / R requires the entire resistance to be fixed.
+            prescribed(&self.expr)
+        } else {
+            affine_expression(&self.expr, false, &prescribed)
+        }
+    }
+
+    fn read_only_terminal(&self, row: usize) -> bool {
+        row >= 2
+            && self.derivatives.is_empty()
+            && self
+                .resistor
+                .as_ref()
+                .is_none_or(|r| r.resistance_row != Some(row))
     }
 
     fn resist_entry(&self, row: usize, col: usize) -> bool {
-        // Only the two output equations receive current. Controls are
-        // read-only. An output terminal is also a control only if the
-        // expression reads it, otherwise a feedforward mixer would appear
-        // to pump the pole of its load in the HB Floquet test.
         if let Some(r) = &self.resistor {
             // I = (Vp - Vn)/R also reads both terminals. A time-dependent
             // resistor has an extra equation for its instantaneous R.
             return row < 2 || r.resistance_row == Some(row);
         }
+        if !self.derivatives.is_empty() {
+            // Each ddt adds F[z] = z - arg and F[y] = y. The output
+            // reads the rate y, with the -z term confined to Q[y].
+            if row < 2 {
+                return !self.dynamic && self.expr.reads_input(col);
+            }
+            return self.derivatives.iter().any(|(z, arg)| {
+                (row == *z && (col == row || arg.reads_input(col))) || (row == z + 1 && col == row)
+            });
+        }
+        // An output terminal is also a control only if the expression
+        // reads it, otherwise a feedforward mixer would appear to pump
+        // the pole of its load in the HB Floquet test.
         row < 2 && (col >= 2 || self.expr.reads_input(col))
     }
 
@@ -2537,6 +2673,9 @@ impl DeviceEval for Behavior {
     fn has_nonlinear_charge(&self) -> bool {
         self.dynamic || !self.derivatives.is_empty()
     }
+    fn derivative_input(&self, col: usize) -> bool {
+        self.derivatives.iter().any(|(_, arg)| arg.reads_input(col))
+    }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
         (self.dynamic && row < 2)
             || self
@@ -2545,7 +2684,12 @@ impl DeviceEval for Behavior {
                 .any(|(i, _)| *i == col && row == col + 1)
     }
     fn charge_conserving_terminals(&self) -> bool {
-        !self.dynamic && self.derivatives.is_empty()
+        // A floating two-plate Q law stamps +Q and -Q, including for
+        // nonlinear Q. Keep its plates in the same charge component.
+        // Extra control inputs, flux rows and private ddt equations must
+        // not become connections between floating plates.
+        self.derivatives.is_empty()
+            && (!self.dynamic || (self.nodes.len() == 2 && !self.nodes.contains(&GROUND)))
     }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let m = self.nodes.len();
@@ -2954,7 +3098,7 @@ R1 out 0 1k
         use super::*;
         let mut table = table::Card::recognize("TABLE {v(n)} = (0,0) (1,1)")
             .unwrap()
-            .expression(false, |_, value| scalar(value))?;
+            .expression(false, None, |_, value| scalar(value))?;
         table.bind(&mut |_| Ok(Expr::Input(0)))?;
         assert!(!table.is_ax_static_qr_allowed());
         Ok(())

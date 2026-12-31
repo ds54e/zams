@@ -71,20 +71,21 @@ fn merge_config(
 
 fn fields(s: &str) -> Result<Vec<&str>> {
     let words = crate::front::grouped_fields(s, true)?;
-    if !matches!(words.first(), Some(&("ic" | "nodeset"))) || !s.contains("!=") {
+    if !matches!(words.first(), Some(&("ic" | "nodeset"))) || !s.contains(['!', '>', '<']) {
         return Ok(words);
     }
-    // At an assignment boundary the '!' belongs to a global node name.
+    // At an assignment boundary a trailing !, < or > belongs to the node.
     // Keep comparisons intact in values, including after a spaced operator.
     let mut out: Vec<&str> = Vec::with_capacity(words.len() + 2);
     for word in words {
-        if let Some((node, value)) = word.split_once("!=").filter(|(node, _)| {
-            SpiceTemplate::spectre_parameter_name(node)
+        if let Some((node, value)) = word.split_once('=').filter(|(node, _)| {
+            node.ends_with(['!', '<', '>'])
+                && SpiceTemplate::spectre_circuit_name(node)
                 && out
                     .last()
                     .is_some_and(|prev| crate::front::option_value_len(&[prev, word]) == 1)
         }) {
-            out.extend([&word[..node.len() + 1], "="]);
+            out.extend([node, "="]);
             if !value.is_empty() {
                 out.push(value);
             }
@@ -527,8 +528,11 @@ fn spice_device(cmd: &str, args: &str) -> bool {
             crate::front::spice_resistance(args) || crate::front::statistical_expression(args)
         }
         Some(b'c' | b'l') => crate::front::spice_storage(cmd, args),
-        Some(b'f' | b'h') => crate::front::source_prefix(args)
-            .is_ok_and(|(_, tail)| crate::devices::poly::arguments(tail).is_some()),
+        Some(b'f' | b'h') => {
+            crate::front::statistical_expression(args)
+                || crate::front::source_prefix(args)
+                    .is_ok_and(|(_, tail)| crate::devices::poly::arguments(tail).is_some())
+        }
         _ => false,
     }
 }
@@ -900,6 +904,8 @@ pub struct Template {
     // Inner axis values in plot point order, frozen at structural selection.
     structural_coordinates: Vec<f64>,
     variants: Vec<Template>,
+    // Guarded .control blocks can select different units at each sweep point.
+    pub(super) phase_units: Option<std::sync::Arc<crate::cards::PhaseUnits>>,
     pub(super) batch_saves: Option<Box<crate::cards::SaveSet>>,
     pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
@@ -1722,6 +1728,7 @@ impl Template {
                         &directive,
                         args,
                         Some(&line.origin),
+                        &cards.option_warnings,
                     )?;
                 } else if spice_advisory(&directive) {
                     crate::front::warn_option_once(
@@ -2354,6 +2361,9 @@ impl Template {
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".soa")
                     || name.eq_ignore_ascii_case(".assert")
+                    // Top-level saves have already been collected. Bind local
+                    // probes in each instance, just like local measurements.
+                    || (name.eq_ignore_ascii_case(".save") && !declarations.top_level(index))
                     || spice_device(name, args)
                 {
                     spice_devices.insert(index);
@@ -2492,6 +2502,11 @@ impl Template {
             if let Some(device) = declarations.device.take() {
                 bindings.insert(origins.len() + 1, device);
             }
+            // The input reader already folded continuations and decoded
+            // escapes. Protect a leading name character on the second read.
+            if !spice && card.text.starts_with(['+', '-']) {
+                text.push('\\');
+            }
             text.push_str(&card.text);
             text.push('\n');
             origins.push(Some(line.origin.clone()));
@@ -2549,6 +2564,7 @@ impl Template {
             grid_points: vec![],
             structural_coordinates: vec![],
             variants: vec![],
+            phase_units: None,
             batch_saves: None,
             statistics: None,
             rows: None,
@@ -2736,8 +2752,11 @@ impl Template {
                         )
                         .map_err(|e| located(origin.as_ref(), e))?,
                     Device::Mtline => {
+                        let name = self
+                            .original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone());
                         rf.lines.push(
-                            mtline::bind(element, model_card()?, origin.clone())
+                            mtline::bind(name, element, model_card()?, origin.clone())
                                 .map_err(|e| located(origin.as_ref(), e))?,
                         );
                         continue;
@@ -3254,6 +3273,62 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spice_cell_saves_bind_to_each_spectre_instance() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("saves.scs");
+        std::fs::write(
+            &path,
+            "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+X1 a out c
+X2 a 0 c
+.subckt c a b
+R1 a n 500
+R3 n b 500
+.save v(n)
+.ends",
+        )?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        assert_eq!(deck.saves.labels, ["v(x1.n)", "v(x2.n)"]);
+        let mut c = deck.circuit()?;
+        let x = c.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+        for (node, expected) in [("x1.n", 0.75), ("x2.n", 0.5)] {
+            assert!((x[c.node(node).unwrap().0] - expected).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spice_behavioral_resistance_binds_model_and_instance_temperature() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("resistor.scs");
+        for (model, instance) in [("rsh=1", "tc1=5m"), ("tc1=5m", ""), ("tc1=2m", "tc1=5m")] {
+            std::fs::write(
+                &path,
+                format!(
+                    "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+R1 a out rm R='1k*(1+0.1*v(a))' {instance}
+.model rm r({model})
+.temp 90"
+                ),
+            )?;
+            let mut c = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+            let x = c.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+            let expected = 1. / (1. + 1.1 * (1. + 0.005 * 63.));
+            assert!(
+                (x[c.node("out").unwrap().0] - expected).abs() < 1e-9,
+                "{x:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn device_alters_preserve_alias_order_through_lowering() -> Result<()> {

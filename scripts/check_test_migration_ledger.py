@@ -11,7 +11,11 @@ commit and JSON path as --manifest REV:FILE and pin the signing key with
 --signer-fingerprint. The manifest contains the full base commit ID in
 "base" and a "relocations" array of objects with "from", "to" (file paths),
 "name" (function), "before_sha256" and "after_sha256" (body digests).
-The Git signature must verify locally. No exception permits dropping a test.
+The Git signature must verify locally. A signed move cannot drop a test.
+
+arch/test-dispositions.toml records verified exact moves and narrowly scoped
+feature retirements. Only new, individually proven retirements can remove a
+test. See the ledger for the required approval and replacement evidence.
 """
 
 import argparse
@@ -20,17 +24,20 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 if __package__:
     from .cargo_toml import read_toml
-    from .rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, git,
-                              group_end, read_source, resolve, scan_source, snapshots)
+    from .workspace_lock import declared_member, excluded_member
+    from .rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, declarations, git,
+                              group_end, read_source, resolve, scan_source, snapshots, tokens)
 else:
     from cargo_toml import read_toml
-    from rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, git,
-                             group_end, read_source, resolve, scan_source, snapshots)
+    from workspace_lock import declared_member, excluded_member
+    from rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, declarations, git,
+                             group_end, read_source, resolve, scan_source, snapshots, tokens)
 
 
 @dataclass(frozen=True)
@@ -112,7 +119,7 @@ def extract_tests(path, source):
         yield test_record(path, function, ())
 
 
-def inventory(files, graph, *, destinations=None):
+def inventory(files, graph, *, destinations=None, production=None):
     def manifest(path):
         return read_toml(path, read_source(path, files[path]))
 
@@ -120,12 +127,10 @@ def inventory(files, graph, *, destinations=None):
     ws = manifest(root)["workspace"] if root in files else {"members": ["crates/*"]}
     targets, libraries, dependencies = [], {}, {}
     for path in sorted(files):
-        if path.name != "Cargo.toml" or path.parent.parent != Path("crates"):
+        if path.name != "Cargo.toml" or path == root:
             continue
         directory = path.parent
-        if not any(directory.match(pattern) for pattern in ws["members"]):
-            continue
-        if any(directory.match(pattern) for pattern in ws.get("exclude", [])):
+        if not declared_member(ws, directory) or excluded_member(ws, directory):
             continue
         cargo = manifest(path)
         package = cargo["package"]["name"]
@@ -148,6 +153,9 @@ def inventory(files, graph, *, destinations=None):
         alias = wrappers.self_alias(root, unconditional=True) if root in files else None
         outer_alias = wrappers.self_alias(root) if root in files else None
         for path, inherited, functions, route in graph.routes(files, {root: root.parent}):
+            if (production is not None and target.default_target
+                    and target.root_kind in ("bin", "lib") and not guards(inherited)):
+                production.add(path)
             if not functions:
                 continue
             includes = [(parent, edge) for parent, edge in route if edge.include
@@ -252,7 +260,155 @@ def lost(test):
                      f"(check body, cfg and attributes, original SHA-256 {test.body})")
 
 
-def check_tests(before, after, allow_body_edits=True, exceptions=()):
+DISPOSITIONS = Path("arch/test-dispositions.toml")
+COMMON = {"from", "name", "body_sha256"}
+FIELDS = {"move": COMMON | {"to"}, "feature_removal": COMMON | {"feature", "oracles", "authorization"}}
+
+
+def read_dispositions(files):
+    data = read_toml(DISPOSITIONS, read_source(DISPOSITIONS, files[DISPOSITIONS]))
+    if (type(data.get("schema")) is not int or data["schema"] != 1
+            or data.keys() - {"schema", *FIELDS}):
+        raise ValueError(f"{DISPOSITIONS}: unknown schema or disposition")
+    for kind, fields in FIELDS.items():
+        rows = data.get(kind, [])
+        if not isinstance(rows, list):
+            raise ValueError(f"{DISPOSITIONS}: expected [[{kind}]] records")
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != fields:
+                raise ValueError(f"{DISPOSITIONS}: {kind} requires {sorted(fields)}")
+            for key in fields - {"oracles"}:
+                if not isinstance(row[key], str) or not row[key].strip() or "\n" in row[key]:
+                    raise ValueError(f"{DISPOSITIONS}: invalid {kind}.{key}")
+            if not re.fullmatch("[0-9a-f]{64}", row["body_sha256"]):
+                raise ValueError(f"{DISPOSITIONS}: invalid body_sha256")
+            if kind == "feature_removal":
+                refs = row["oracles"]
+                if (not isinstance(refs, list) or not refs
+                        or not all(isinstance(r, str) and "::" in r for r in refs)
+                        or len(set(refs)) != len(refs)):
+                    raise ValueError(f"{DISPOSITIONS}: expected distinct replacement oracles")
+    return data
+
+
+def new_dispositions(old, new):
+    # The Git base is the trust boundary. Historical evidence can never
+    # authorize a second loss, even when comparing a checkout to HEAD.
+    previous = read_dispositions(old) if DISPOSITIONS in old else {}
+    current = read_dispositions(new)
+    for kind in FIELDS:
+        history = previous.get(kind, [])
+        rows = current.get(kind, [])
+        if rows[:len(history)] != history:
+            raise ValueError(f"{DISPOSITIONS}: {kind} history changed")
+        for row in rows[len(history):]:
+            yield kind, row
+
+
+def unique_test(tests, path, name):
+    found = [t for t in tests if t.path == path and t.name == name]
+    if len(found) != 1 or found[0].via_crate_root_include:
+        raise ValueError(f"{path}::{name}: expected one reachable direct test")
+    return found[0]
+
+
+def runnable(test):
+    target = test.target
+    return (not test.ignored and target.default_target and target.test_enabled
+            and target.harness_enabled and not test.via_crate_root_include)
+
+
+def body_tokens(test, files):
+    path = Path(test.path)
+    _, functions = scan_source(path, path.parent, read_source(path, files[path]), keep_bodies=True)
+    (function,) = [f for f in functions if f.name == test.name and f.body == test.body]
+    return function.body_tokens
+
+
+def calls_function(body, symbol):
+    # A local function can shadow an unqualified call anywhere in its block.
+    shadowed = any(body[i-1] == "fn" and body[i].removeprefix("r#") == symbol.removeprefix("r#")
+                   for i in range(1, len(body)))
+    return any(body[i:i+2] == (symbol, "(") and body[i-1] not in ("fn", ".")
+               and (not shadowed or body[i-1] == "::") for i in range(1, len(body)))
+
+
+def verify_removal(row, source, after, old, new, production):
+    feature = row["feature"]
+    filename, _, symbol = feature.rpartition("::")
+    path = Path(filename)
+    if (not re.fullmatch(r"crates/[^/]+/src/.+\.rs", filename) or path not in production
+            or not re.fullmatch(r"(?:r#)?\w+", symbol)):
+        raise ValueError(f"{feature}: expected a base production function")
+    approval = Path(row["authorization"])
+    oracles = json.dumps(row["oracles"], ensure_ascii=False)
+    grant = f" approves removal of {feature} and {source.path}::{source.name} with oracles {oracles}"
+    if (approval not in old or not approval.is_relative_to("arch")
+            or {authority + grant for authority in ("Founder", "Charter")}.isdisjoint(
+                read_source(approval, old[approval]).splitlines())):
+        raise ValueError(f"{source.label()}: missing base Founder or Charter authorization "
+                         f"for removal with oracles {oracles}")
+
+    # Require positive evidence for the implementation and the call site.
+    # An unrelated deleted file or a commented example cannot pay for a test.
+    items = tuple(tokens(read_source(path, old[path])))
+    functions = [body for attrs, head, body in declarations(items)
+                 if head[:2] == ("fn", symbol) and body
+                 and not any(a.removeprefix("r#") in ("test", "cfg", "cfg_attr") for a in attrs)]
+    if len(functions) != 1 or not calls_function(body_tokens(source, old), symbol):
+        raise ValueError(f"{feature}: cannot verify the tested production function")
+    # A definition can survive anywhere in the repository. Also reject its
+    # unchanged token body reintroduced under a new name in a changed file.
+    implementation = ("{", *functions[0], "}")
+    for file in new:
+        if not file.name.endswith(".rs"):
+            continue
+        text = read_source(file, new[file])
+        changed = file not in old or old[file] is not None
+        if changed or symbol.removeprefix("r#") in text:
+            words = tuple(tokens(text))
+            for i, word in enumerate(words):
+                if (word == "fn" and i + 1 < len(words)
+                        and words[i+1].removeprefix("r#") == symbol.removeprefix("r#")):
+                    raise ValueError(f"{feature}: feature still defined in {file}")
+                if changed and word == "{" and words[i:i+len(implementation)] == implementation:
+                    raise ValueError(f"{feature}: implementation still present in {file}")
+    for ref in row["oracles"]:
+        oracle = unique_test(after, *ref.rsplit("::", 1))
+        evidence = body_tokens(oracle, new)
+        if (oracle.name == source.name or oracle.body == source.body or not runnable(oracle)
+                or not oracle.cfg <= source.cfg or len(evidence) <= 2 or symbol in evidence):
+            raise ValueError(f"{ref}: expected an independent runnable replacement oracle")
+
+
+def verify_dispositions(rows, before, after, old, new, production):
+    """Reserve each declared source and destination before ordinary matching."""
+    moved, removed = [], []
+    for kind, row in rows:
+        source = unique_test(before, row["from"], row["name"])
+        if source.body != row["body_sha256"]:
+            raise ValueError(f"{source.label()}: body_sha256 mismatch")
+        path = Path(source.path)
+        if path in new and any(t.name == source.name
+                               for t in extract_tests(path, read_source(path, new[path]))):
+            raise ValueError(f"{source.label()}: source test still present")
+        if kind == "move":
+            dest = unique_test(after, row["to"], source.name)
+            if (not compatible(source, dest, False, ()) or not runnable(dest)
+                    or any(t.path == dest.path and t.name == dest.name for t in before)
+                    or any(other == dest for _, other in moved)):
+                raise ValueError(f"{source.label()}: incompatible or reused move destination")
+            moved.append((source, dest))
+        else:
+            verify_removal(row, source, after, old, new, production)
+            removed.append(source)
+    sources = [source for source, _ in moved] + removed
+    if len(set(sources)) != len(sources):
+        raise ValueError(f"{DISPOSITIONS}: duplicate disposition for one test")
+    return moved, removed
+
+
+def check_tests(before, after, allow_body_edits=True, exceptions=(), moved=(), removed=()):
     """Match direct routes, then include routes, then prove redundant residue."""
     def partition(tests):
         direct, copies = [], []
@@ -262,7 +418,14 @@ def check_tests(before, after, allow_body_edits=True, exceptions=()):
 
     old, old_copies = partition(before)
     new, new_copies = partition(after)
+    old_roots = {t.target.root_path for t in old if t.target and t.target.root_kind in ("bin", "lib")}
+    for source, dest in moved:
+        old.remove(source)
+        new.remove(dest)
+    for source in removed:
+        old.remove(source)
     missing, matched = match(old, new, allow_body_edits, exceptions)
+    matched.extend(moved)
     if missing:
         lost(missing[0])
     # An unchanged safe wrapper cannot pay for the loss of a different,
@@ -282,7 +445,6 @@ def check_tests(before, after, allow_body_edits=True, exceptions=()):
     # Only a direct destination actually consumed in phase 1 is evidence.
     # Removing a manifest entry must not promote a bin which still
     # includes that former root to the status of an independent survivor.
-    old_roots = {t.target.root_path for t in old if t.target and t.target.root_kind in ("bin", "lib")}
     survivors = defaultdict(list)
     for direct, survivor in matched:
         # A removed copy shares the original body. Only an in-place edit
@@ -304,13 +466,22 @@ def check_tests(before, after, allow_body_edits=True, exceptions=()):
     return len(residue)
 
 
-def check_ledger(base, allow_body_edits=True, exceptions=()):
+def check_ledger(base, allow_body_edits=True, exceptions=(), *, cached=False, dispositions_only=False):
     # Even an untouched child can lose its only route from a Cargo target.
-    old, new = snapshots(base)
+    old, new = snapshots(base, cached=cached)
+    rows = list(new_dispositions(old, new))
+    if dispositions_only and not rows:
+        return []
     graph = ModuleGraph(collect_tests=True)
-    before = list(inventory(old, graph, destinations=new))
+    production = set() if any(kind == "feature_removal" for kind, _ in rows) else None
+    before = list(inventory(old, graph, destinations=new, production=production))
     after = list(inventory(new, graph))
-    count = check_tests(before, after, allow_body_edits, exceptions)
+    moved, removed = verify_dispositions(rows, before, after, old, new, production)
+    count = check_tests(before, after, allow_body_edits, exceptions, moved, removed)
+    if dispositions_only:
+        return [source for source, _ in moved] + removed
+    if rows:
+        print(f"verified {len(moved)} moves and {len(removed)} feature removals")
     if count:
         print(f"deduplicated {count} crate-root include copies")
     return len(before), len(after)

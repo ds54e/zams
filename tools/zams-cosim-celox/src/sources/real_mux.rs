@@ -640,7 +640,7 @@ pub(super) fn guard(texts: &mut [(String, &Path)], hash: &mut blake3::Hasher) ->
 // Admit value expressions at runtime sites, leaving generate headers,
 // overrides and dimensions to elaboration. A process may itself contain
 // declarations with constant expressions, even inside a nested block.
-fn runtime_tokens(tree: &Declarations) -> Vec<bool> {
+pub(super) fn runtime_tokens(tree: &Declarations) -> Vec<bool> {
     let mut runtime = vec![false; tree.tokens.len()];
     for procedure in &tree.procedures {
         runtime[procedure.tokens.range()].fill(true);

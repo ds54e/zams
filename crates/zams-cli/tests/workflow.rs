@@ -128,6 +128,292 @@ impl Fixture {
         assert!(run.status.success(), "{run:?}");
         true
     }
+
+    fn osdi_dc(&self, deck: &str, probe: &str) -> Vec<f64> {
+        fs::write(self.0.join("bench.sp"), deck).unwrap();
+        let csv = self.success(&["dc", "bench.sp", "--probe", probe, "--osdi", "dut.osdi"]);
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn osdi_direct_model_selectors_respect_declared_parameters() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module plain(p,n); inout p,n; electrical p,n;
+  parameter real r=1k;
+  analog I(p,n) <+ V(p,n)/r;
+endmodule
+module declared(p,n); inout p,n; electrical p,n;
+  parameter integer level=1;
+  parameter real version=1;
+  analog I(p,n) <+ level*version*V(p,n)/1k;
+endmodule
+module vbic13_4t(p,n,e,s); inout p,n,e,s; electrical p,n,e,s;
+  parameter integer level=1;
+  analog I(p,n) <+ level*V(p,n)/1k;
+endmodule"#,
+    ) {
+        return;
+    }
+    for (card, expected) in [
+        ("plain level=9", -1e-3),
+        ("plain version=1.3", -1e-3),
+        ("plain level=9 version=1.3 r=2k", -5e-4),
+        ("declared level=2 version=1.5", -3e-3),
+    ] {
+        let deck = format!("selectors\n.model mm {card}\nN1 a 0 mm\nV1 a 0 1\n.op\n.end");
+        let i = f.osdi_dc(&deck, "i(v1)")[0];
+        assert!((i - expected).abs() < 1e-15, "{card} {i}");
+    }
+    let deck = "explicit VBIC\n.model mm vbic13_4t level=9\nN1 a 0 0 0 mm\nV1 a 0 1\n.op\n.end";
+    assert!((f.osdi_dc(deck, "i(v1)")[0] + 9e-3).abs() < 1e-15);
+}
+
+#[test]
+fn osdi_hicum_l0_thermal_pin_is_optional_with_and_without_self_heating() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module hicumL0va(c,b,e,s,tnode);
+  inout c,b,e,s,tnode; electrical c,b,e,s,tnode;
+  parameter integer flsh=0;
+  analog begin
+    I(c,e) <+ 1m*V(b,e) + 1u*V(c,e);
+    if (flsh==0) V(tnode) <+ 0;
+    else I(tnode) <+ V(tnode)/500 - 1m*V(c,e)*V(b,e) + ddt(1n*V(tnode));
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    for (pin, heat) in [("t", 0), ("t", 1), ("", 0), ("", 1)] {
+        let deck = format!(
+            "HICUM L0\n.model mm hicumL0va flsh={heat}\nN1 d b 0 0 {pin} mm\n\
+             Vdd vdd 0 2\nRl vdd d 200\nVb b 0 0.8\n.op\n.end"
+        );
+        let v = f.osdi_dc(&deck, "v(d)")[0];
+        assert!((v - 1.84 / 1.0002).abs() < 1e-10, "{pin} {heat} {v}");
+    }
+}
+
+#[test]
+fn osdi_qualifies_noise_branch_current_and_preserves_its_gain() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module cor(d,g,s); inout d,g,s; electrical d,g,s,n;
+  branch (n) nn; branch (n) nr;
+  parameter real k=0.3;
+  analog begin
+    I(nn) <+ white_noise(1e-20,"ind");
+    I(nr) <+ V(nr);
+    I(d,s) <+ 1m*(V(d,s)+V(g,s)) + k*I(nn) + white_noise(1e-22,"ch");
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let deck = "correlation\n.model mm cor\nN1 d g 0 mm\nVin g 0 0.7 ac 1\n\
+                .noise v(d) vin lin 2 1k 2k\n.end";
+    assert!((f.osdi_dc(deck, "v(d)")[0] + 0.7).abs() < 1e-12);
+    let csv = f.success(&["noise", "bench.sp", "--osdi", "dut.osdi"]);
+    let psd: f64 = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The 1 kΩ output sees (0.3² * 1e-20 + 1e-22) A²/Hz.
+    assert!((psd / 1e-15 - 1.).abs() < 1e-10, "{csv}");
+}
+
+#[test]
+fn osdi_dc_excess_phase_is_independent_of_picosecond_delay() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module lag(c,b,e); inout c,b,e; electrical c,b,e,n;
+  parameter real td=1;
+  real vt,fw,rev;
+  analog begin
+    vt=$temperature*8.617333e-5;
+    fw=1e-16*(limexp(V(b,e)/vt)-1);
+    rev=1e-16*(limexp(V(b,c)/vt)-1);
+    V(n) : ddt(V(n)) == (fw-V(n))/td;
+    I(c,e) <+ V(n)-rev;
+    I(b,e) <+ fw/100;
+    I(b,c) <+ rev;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let [slow, fast] = ["1n", "3p"].map(|td| {
+        let deck = format!(
+            "excess phase\n.model mm lag td={td}\nN1 d g 0 mm\nVdd vdd 0 3\n\
+             Rl vdd d 500\nVin in 0 0.75\nRs in g 1k\n.op\n.end"
+        );
+        f.osdi_dc(&deck, "v(d)")[0]
+    });
+    assert!((slow - 2.828408).abs() < 1e-6);
+    assert!((fast - slow).abs() < 1e-10);
+}
+
+#[test]
+fn osdi_local_ground_has_no_unknown_but_a_floating_control_stays_singular() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module grounded(p,n); inout p,n; electrical p,n,refnet; ground refnet;
+  analog begin
+    I(p,n) <+ V(p,n)/1k;
+    I(p,refnet) <+ V(p,refnet)/1k;
+  end
+endmodule
+module floating(p,n); inout p,n; electrical p,n,g;
+  analog begin
+    I(p,n) <+ V(p,n)/1k;
+    I(p) <+ V(p,g)/1k;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let deck = "divider\nVin in 0 1\nR1 in o 1k\nN1 o x mm\nR2 x 0 1k\n\
+                .model mm grounded\n.op\n.end";
+    let v = f.osdi_dc(deck, "v(o),v(x)");
+    assert!((v[0] - 0.4).abs() < 1e-12 && (v[1] - 0.2).abs() < 1e-12);
+
+    fs::write(f.0.join("bench.sp"), deck.replace("grounded", "floating")).unwrap();
+    let run = f.run(&["dc", "bench.sp", "--probe", "v(o)", "--osdi", "dut.osdi"]);
+    assert_eq!(run.status.code(), Some(4), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("structurally singular"));
+}
+
+#[test]
+fn pss_osdi_smooth_mixer_matches_native_with_and_without_newton_limiting() {
+    let f = Fixture::new();
+    let deck = "resistive mixer
+Vin in 0 dc 1 ac 1 sin(1 0.1 1meg)
+R1 in o 1k
+C1 o 0 20p
+.tran 5n 4u 2u 5n";
+    let modulation = "1m*(1+0.5*sin(6.283185307179586*1e6*time))";
+    let run = |device: &str, library: &[&str]| {
+        fs::write(f.0.join("bench.sp"), format!("{deck}\n{device}\n.end")).unwrap();
+        ["pss", "pac", "pnoise"].map(|cmd| {
+            let mut args = vec![
+                cmd,
+                "--netlist",
+                "bench.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "v(o)",
+            ];
+            if cmd != "pss" {
+                args.extend(["--frequency", "10k"]);
+            }
+            args.extend_from_slice(library);
+            f.success(&args)
+        })
+    };
+    let reference = run(&format!("B1 o 0 I='{modulation}*v(o)'"), &[]);
+    for voltage in ["V(p,n)", r#"$limit(V(p,n),"pnjlim",$vt,0.6)"#] {
+        let model = format!(
+            r#"`include "disciplines.vams"
+module mixer(p,n); inout p,n; electrical p,n;
+analog begin
+  I(p,n) <+ {}*{voltage};
+  $bound_step(10n);
+end
+endmodule"#,
+            modulation.replace("time", "$abstime")
+        );
+        if !f.compile_osdi("mixer", &model) {
+            return;
+        }
+        let actual = run("N1 o 0 e\n.model e mixer", &["--osdi", "mixer.osdi"]);
+        for (csv, expected) in actual.iter().zip(&reference) {
+            let values = |s: &str| {
+                s.lines()
+                    .skip(1)
+                    .flat_map(|row| row.split(','))
+                    .map(|x| x.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let (a, b) = (values(csv), values(expected));
+            assert_eq!(a.len(), b.len());
+            assert!(!a.is_empty());
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 1e-8 * y.abs().max(1e-20), "{x} vs {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn osdi_jump_pnjlim_diode_has_the_same_resistive_right_limit() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dlim",
+        r#"`include "constants.vams"
+`include "disciplines.vams"
+module dlim(p,n); inout p,n; electrical p,n;
+real vd;
+analog begin
+  vd = $limit(V(p,n), "pnjlim", $vt, 0.6);
+  I(p,n) <+ 1e-14*(limexp(vd/$vt)-1) + V(p,n)*1e-12;
+end
+endmodule"#,
+    ) {
+        return;
+    }
+    for (drive, expected) in [
+        ("V1 in 0 PWL(0 0 0.5u 0 0.5u 1)\nR1 in a 1k", 0.1267901832),
+        (
+            "V1 in 0 5
+R1 in a 10k
+Vc c 0 PULSE(0 1 0.5u 1n 1n 10u 20u)
+S1 in a c 0 sm
+.model sm sw ron=100 roff=1g vt=0.5",
+            3.5841947633,
+        ),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "resistive diode
+{drive}
+R2 b 0 500
+N1 a b mo
+.model mo dlim
+.tran 10n 1u
+.end"
+            ),
+        )
+        .unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--osdi", "dlim.osdi", "--probe", "v(b)"]);
+        // First print after the edge, with no settling time or added charge.
+        let row = csv.lines().nth(51).unwrap();
+        let value: f64 = row.split(',').nth(1).unwrap().parse().unwrap();
+        assert!((value - expected).abs() < 1e-8, "{row}");
+    }
 }
 
 #[test]
@@ -2670,6 +2956,41 @@ X1 in out pair
 }
 
 #[test]
+fn verify_ngspice_behavioral_capacitor_scales_the_live_law() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    // ngspice at 3 us with the same 6.25 ns step cap and explicit
+    // capacitance prefactors of 2, 4, 2.5 and 5.01 nF.
+    for (options, expected) in [
+        ("m=1", 0.433065),
+        ("m=2", 0.278281),
+        ("tc1=5m", 0.381238),
+        ("m=2 tc1=5m tc2=1u", 0.234916),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "voltage-dependent capacitor
+V1 in 0 PULSE(0 1 1u 1u 1u 10u 40u)
+R1 in b 1k
+C1 b 0 C='2n*(1+0.2*v(b))' {options}
+RL b 0 2k
+.temp 77
+.tran 0.1u 3u 0 6.25n
+.end"
+            ),
+        )
+        .unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--probe", "v(b)", "--verify-ngspice"]);
+        let row = csv.lines().last().unwrap();
+        let v = row.split_once(',').unwrap().1.parse::<f64>().unwrap();
+        assert!((v - expected).abs() < 1e-5, "{options}: {v}");
+    }
+}
+
+#[test]
 fn ngspice_behavioral_resistor_uses_subcircuit_tnom() {
     if !ngspice_available() {
         return;
@@ -2738,6 +3059,64 @@ X1 in e b c amp av=-2
         assert_eq!(values.len(), 3);
         for (actual, expected) in values.iter().zip([v, -8., v]) {
             assert!((actual - expected).abs() < 1e-12, "{line}");
+        }
+    }
+}
+
+#[test]
+fn verify_ngspice_multiplied_subcircuits_preserve_branch_currents() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let sense = "Vs p s 0\nRs s 0 10k";
+    for (body, expected) in [
+        ("X2 p unit m=2".to_owned(), 0.2),
+        (
+            "M2 p in 0 0 nm w=2u l=1u m=2\n.model nm nmos(level=1 vto=0.5 kp=100u)".to_owned(),
+            0.9,
+        ),
+        (format!("{sense}\nF1 p 0 Vs 0.5"), 1. / 1.3),
+        (format!("{sense}\nB1 p 0 I='0.5*i(Vs)'"), 1. / 1.3),
+        // The quadratic law must see half the total current before
+        // summing its two outputs. Keep the braced coefficient symbolic.
+        (
+            format!("{sense}\n.param k=5k\nB1 p 0 I={{k}}*i(Vs)*i(Vs)"),
+            0.782329983,
+        ),
+        (format!("{sense}\nRz p z 10k\nH1 z 0 Vs 5k"), 1. / 1.3),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "two parallel legs
+V1 in 0 1
+R1 in out 1k
+X1 out in leg m=2
+.subckt leg p in
+{body}
+.ends
+.subckt unit p
+R2 p 0 1k
+.ends
+C1 out 0 1p
+.tran 1n 5n
+.end"
+            ),
+        )
+        .unwrap();
+        let probe = if body.starts_with("Vs") {
+            "v(out),i(x1.vs)"
+        } else {
+            "v(out)"
+        };
+        let csv = f.success(&["sim", "bench.sp", "--probe", probe, "--verify-ngspice"]);
+        let mut row = csv.lines().last().unwrap().split(',').skip(1);
+        let v = row.next().unwrap().parse::<f64>().unwrap();
+        assert!((v - expected).abs() < 1e-7, "{body}: {v}");
+        if body.starts_with("Vs") {
+            let i = row.next().unwrap().parse::<f64>().unwrap();
+            assert!((i - 2. * v / 1e4).abs() < 1e-12, "{body}: {i}");
         }
     }
 }
@@ -4678,6 +5057,62 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
         assert_eq!(point["latent_hits"].number(), hits as f64);
         assert_eq!(point["active_evals"].number(), active as f64);
     }
+}
+
+#[test]
+fn latin1_dspf_and_vec_comments_preserve_dc_values() {
+    let f = Fixture::new();
+    let top = include_str!("../../../tests/fixtures/issues/1323/top.sp");
+    let cell = include_bytes!("../../../tests/fixtures/issues/1323/clean.dspf");
+    fs::write(
+        f.0.join("amp.dspf"),
+        [b"* 25 \xb0C\n".as_slice(), cell].concat(),
+    )
+    .unwrap();
+    fs::write(f.0.join("top.sp"), top).unwrap();
+    let dc = ["dc", "top.sp", "--probe", "v(out)"];
+    let result = f.success(&[&dc[..], &["--dspf", "amp.dspf"]].concat());
+    assert!((result.lines().nth(1).unwrap().parse::<f64>().unwrap() - 0.19096289).abs() < 1e-8);
+    fs::write(
+        f.0.join("top.sp"),
+        top.replace(".op", ".dspf_include \"amp.dspf\" cell=amp\n.op"),
+    )
+    .unwrap();
+    assert_eq!(f.success(&dc), result);
+
+    fs::write(
+        f.0.join("in.vec"),
+        b"; 25 \xb0C\nradix 1\nio i\nvname a\n0 1\n10 0\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("vec.sp"),
+        "vector\n.vec \"in.vec\"\nR1 a 0 1k\n.op\n.end",
+    )
+    .unwrap();
+    assert_eq!(
+        f.success(&["dc", "vec.sp", "--probe", "v(a)"]).trim(),
+        "v(a)\n1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_accepts_latin1_verilog_comments() {
+    let f = Fixture::new();
+    executable::write(
+        &f.0.join("compiler"),
+        "#!/bin/sh\nprintf abc > model.osdi\n",
+    )
+    .unwrap();
+    let args = ["compile", "load.vams", "--openvaf-bin", "compiler"];
+    let plain = f.success(&args);
+    fs::write(
+        f.0.join("load.vams"),
+        [b"// 25 \xb0C\n".as_slice(), MODEL.as_bytes()].concat(),
+    )
+    .unwrap();
+    assert_eq!(f.success(&args), plain);
 }
 
 #[test]
@@ -8968,5 +9403,44 @@ C1 out 0 1e-21
         for name in ["last.ckp", "failure.json", "invalid"] {
             assert!(!f.0.join(name).exists());
         }
+    }
+}
+
+#[test]
+fn issue_1572_shunt_charge_excludes_par_observers() {
+    let f = Fixture::new();
+    for ac in ["", ".meas ac peak max par('-v(in)*i(v1)')"] {
+        let run = |shunt: &str, extra: &[&str]| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "supply power
+V1 in 0 PULSE(0 1.8 1n .1n .1n 5n 10n)
+R1 in out 1k
+C1 out 0 1p
+{shunt}
+.tran 10p 20n 0 10p
+.meas tran q avg par('-v(in)*i(v1)') from=0 to=20n
+{ac}
+.end"
+                ),
+            )
+            .unwrap();
+            let out = f
+                .command(&["sim", "bench.sp", "--probe", "v(out)"])
+                .args(extra)
+                .output()
+                .unwrap();
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{log}");
+            if !extra.is_empty() {
+                assert!(log.contains("on 2 named nodes"), "{log}");
+            }
+            log_field(&log, "q = ").parse::<f64>().unwrap()
+        };
+        let cards = run("Ca in 0 1f\nCb out 0 1f", &[]);
+        assert!((cards - 3.106e-4).abs() < 1e-7);
+        assert_eq!(run(".options cshunt=1f", &[]), cards);
+        assert_eq!(run("", &["--cmin", "1f"]), cards);
     }
 }

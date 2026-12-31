@@ -983,7 +983,7 @@ impl<'a> Circuit<'a> {
                 .build()
                 .map_err(|e| TrialCircuitError(e.to_string()))?;
             scalars.groups.push(
-                crate::measure::start(&deck.measures, "tran", &circuit)
+                crate::measure::start_deck(deck, "tran", &circuit)
                     .map_err(|e| TrialCircuitError(e.to_string()))?,
             );
             scalars.four.push(crate::sim::configure_measurements(
@@ -1071,7 +1071,7 @@ impl<'a> Circuit<'a> {
         // Bind every island's measurements before a numerical failure on one
         // die can interrupt initialization of the remaining groups.
         for (i, (deck, circuit, config, guards, checks)) in prepared.into_iter().enumerate() {
-            let sim = checks.start(circuit, config, guards).map_err(|err| {
+            let mut sim = checks.start(circuit, config, guards).map_err(|err| {
                 let detail = err.to_string();
                 if detail.contains("singular") || detail.contains("operating point") {
                     let nodes: Vec<_> = map.d2a_real.iter().flat_map(|d|std::iter::repeat_n(d,if matches!(d.source,map::Source::Ee{..}){3}else{1})).zip(&real_ports[map.a2d_real.len()..])
@@ -1084,6 +1084,7 @@ impl<'a> Circuit<'a> {
                 }
                 TrialCircuitError(detail)
             })?;
+            crate::measure::track_terminals(&mut sim, &scalars.groups[i])?;
             scalars
                 .projections
                 .push(crate::measure::CommittedProjection::new(deck, &sim));
@@ -1124,7 +1125,8 @@ impl<'a> Circuit<'a> {
             solver.set_speculation_depth(64);
             solver.set_post_crossing_prefetch(false);
         }
-        if !rnm.meters.is_empty()
+        if ac_stb.is_some()
+            || !rnm.meters.is_empty()
             || mode == Mode::Event
             || wave_start.time > 0.
             || scalars.active()
@@ -1201,7 +1203,8 @@ impl<'a> Circuit<'a> {
     }
 
     fn needs_dense(&self) -> bool {
-        !self.rnm.meters.is_empty()
+        self.ac_stb.is_some()
+            || !self.rnm.meters.is_empty()
             || self.scalars.active()
             || self.resistances.iter().any(|r| !r.is_empty())
     }
@@ -1627,7 +1630,12 @@ impl<'a> Circuit<'a> {
                     .flatten()
                     .collect();
                 if let Some(state) = self.bridge.solver().initial_measurement_state(i, &probes)? {
-                    crate::measure::sample_state(readings, 0., &state);
+                    let sim = self
+                        .bridge
+                        .solver()
+                        .group(i)
+                        .ok_or("unknown measurement group")?;
+                    crate::measure::sample_at(readings, &sim.circuit, 0., &state)?;
                 }
             }
         }
@@ -3813,7 +3821,6 @@ fn exchange(
                 if let (Mode::Event, Some(period), Some(writer)) = (mode, uniform, wave.as_mut()) {
                     circuit.revise_uniform(writer, period)?;
                 }
-                let drift = ac_stb::drift(&circuit, SvTick(tick))?;
                 peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
                 let before = if let Some((row, events)) = interval.take() {
                     circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?
@@ -3822,9 +3829,7 @@ fn exchange(
                 };
                 circuit.seal(SvTick(tick))?;
                 circuit.check_feedback(SvTick(tick), &result)?;
-                if let Some(drift) = drift {
-                    drift.capture(&mut circuit)?;
-                }
+                ac_stb::Snapshots::capture(&mut circuit, SvTick(tick))?;
                 if let Some(wave) = &mut wave {
                     circuit.record(wave, session, before)?;
                 }

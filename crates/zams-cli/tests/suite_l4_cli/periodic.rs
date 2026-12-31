@@ -73,6 +73,59 @@ fn repeatable_pss(deck: &str, period: &str, probe: &str, args: &[&str]) -> std::
 }
 
 #[test]
+fn pss_poincare_recovers_from_overdriven_junction_trials() {
+    let boost = "synchronous boost, 5 V in, two level-1 NMOS
+Vin in 0 5
+Vgh gh sw pulse(0 8 100n 10n 10n 380n 1u)
+Vgl gl 0 pulse(8 0 50n 10n 10n 480n 1u)
+L1 in sw 2.2u
+M1 out gh sw sw nm w=10000u l=0.5u
+M2 sw gl 0 0 nm w=10000u l=0.5u
+C1 out e 47u
+Re e 0 5m
+Rld out 0 8
+.model nm nmos(level=1 kp=100u)
+.tran 5n 1u
+.end";
+    let buck = "* synchronous buck, NPN stage driven from the output
+Vin in 0 5
+S1 in sw c 0 sm
+S2 sw 0 cb 0 sm
+Vc c 0 pulse(0 1 0 5n 5n 0.4u 1u)
+Vcb cb 0 pulse(1 0 0 5n 5n 0.4u 1u)
+.model sm sw vt=0.5 ron=0.05 roff=1meg
+L1 sw o1 2u
+R1 o1 o 0.05
+C1 o 0 1u
+RL o 0 2
+R9 o a 4.7k
+R8 o cc 1k
+Q1 cc a 0 qn
+.model qn npn bf=100 is=1e-16 vaf=50
+.tran 2n 100u
+.end";
+    // The 5 ns mesh samples the gate edges differently after a 50 us
+    // delay. Compare on a finer grid as well as against settled transient.
+    let fine = boost.replace(".tran 5n", ".tran 2n");
+    for (deck, probe, start, volts, tolerance) in [
+        (boost, "v(out)", "50u", 9.846, 0.02),
+        (fine.as_str(), "v(out)", "50u", 9.846, 0.001),
+        (buck, "v(o)", "20u", 1.916116, 1e-5),
+    ] {
+        let strobe = |args: &[&str]| {
+            let (log, data) = rows(repeatable_pss(deck, "1u", probe, args));
+            assert!(log.starts_with("STABLE"), "{log}");
+            data[0][1]
+        };
+        let cold = strobe(&["--poincare"]);
+        let warm = strobe(&["--poincare", "--start", start]);
+        for v in [cold, warm] {
+            assert!((v - volts).abs() < tolerance, "{v} vs {volts}");
+        }
+    }
+}
+
+#[test]
 fn prescribed_expression_rates_repeat_on_a_sine() {
     let sine = "SIN(.2 1 1e5)";
     let charge = "C1 a 0 Q='1n*(x+0.5*x*x)'";
@@ -235,6 +288,45 @@ CL d 0 50f
         // The wire drops under 1 µV. The zero-wire reference is 1.76699 V.
         assert!((end[1] - 1.76699).abs() < 5e-6, "{r}: {end:?}");
     }
+}
+
+#[test]
+fn hb_and_pss_certify_a_rectifier_with_segmented_resistance() {
+    use std::fmt::Write;
+    let dir = crate::test_dir::create("segmented-rectifier");
+    for (analysis, n, options) in [
+        ("hb", 300, &["--fund", "1meg", "--harmonics", "31"][..]),
+        ("pss", 520, &["--period", "1u"][..]),
+    ] {
+        let mut deck = String::from("* 100 ohm feed\nV1 n0 0 SIN(0.3 0.8 1meg)\n");
+        for i in 1..=n {
+            writeln!(deck, "R{i} n{} n{i} {}", i - 1, 100. / f64::from(n)).unwrap();
+        }
+        writeln!(deck, "D1 n{n} out dd\nC1 out 0 1n\nRl out 0 1k\n.model dd d is=1e-14 cjo=2p tt=1n\n.tran 5n 1u\n.end").unwrap();
+        std::fs::write(dir.join("test.sp"), deck).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([analysis, "test.sp", "--probe", "v(out)", "--threads", "1"])
+            .args(options)
+            .output()
+            .unwrap();
+        // Compare with the unsplit 100 ohm circuit at the same resolution.
+        if analysis == "hb" {
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let csv = String::from_utf8(run.stdout).unwrap();
+            let fundamental = csv.lines().find(|r| r.contains(",1,1000000,")).unwrap();
+            let amplitude: f64 = fundamental.split(',').nth(4).unwrap().parse().unwrap();
+            assert!((amplitude - 0.072829081).abs() < 1e-8);
+        } else {
+            let (_, data) = rows(run);
+            assert!((data.last().unwrap()[1] - 0.178553915).abs() < 1e-8);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

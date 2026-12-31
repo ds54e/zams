@@ -176,6 +176,58 @@ Vprobe out fb 0
     }
 
     #[test]
+    fn stbtimes_accepts_stabilizing_feedback_with_negative_gain_margin() -> Result<()> {
+        isolated(|| {
+            // Three poles followed by two zeros. The phase returns above
+            // -180 degrees before unity at high gain, but not at gain 100.
+            let conditional = "Conditional stability
+E1 a 0 0 fb 2700
+R1 a b 1meg
+C1 b 0 100p
+E2 c 0 b 0 1
+R2 c d 1meg
+R3 d d1 111.1k
+C2 d1 0 90p
+E3 e 0 d 0 1
+R4 e out 1meg
+R5 out out1 111.1k
+C3 out1 0 90p";
+            let plant = "Feedback stabilizes a pole at +1000 rad/s
+G1 0 x x 0 1m
+C1 x 0 1u
+G2 x 0 fb 0 20m
+E1 y 0 x 0 1
+R1 y z 1.5k
+R2 z z1 500
+C2 z1 0 1u
+E2 w 0 z 0 1
+R3 w out 1k
+C3 out 0 10n";
+            let run = |body: &str| {
+                measure(
+                    &format!("{body}\nVp out fb 0\n.stb Vp dec 20 10 10meg\n.tran 1u 5m\n"),
+                    "0",
+                    1,
+                )
+            };
+            for (body, pm) in [(conditional, 58.8104), (plant, 60.7035)] {
+                let report = run(body)?;
+                let text = &report.fields["stbtimes"];
+                assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
+                assert!(text.contains(r#""stable":true,"rhp_poles":0"#));
+                assert!(values(text, "gain_margin_db")?[0] < 0.);
+                assert!((values(text, "phase_margin_deg")?[0] - pm).abs() < 1e-3);
+            }
+            let report = run(&conditional.replace("2700", "100"))?;
+            assert_eq!(report.exit, Exit::Fail);
+            let text = &report.fields["stbtimes"];
+            assert!(text.contains(r#""stable":false,"rhp_poles":2"#));
+            assert!(values(text, "phase_margin_deg")?[0] < 0.);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn probe_caps_share_one_voltage_state_in_the_pole_count() -> Result<()> {
         isolated(|| {
             for caps in [

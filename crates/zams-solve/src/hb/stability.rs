@@ -3827,6 +3827,12 @@ fn certify(
     fine.iter().chain(coarse).try_for_each(check_jacobian)?;
     let pinned = std::cell::OnceCell::new();
     let (g0, c0) = &fine[0];
+    let pins = || {
+        pinned.get_or_init(|| match boundary.circuit {
+            Some(c) => c.pinned_supplies(g0.dim()),
+            None => vec![false; g0.dim()],
+        })
+    };
     let shunts = boundary
         .circuit
         .map_or_else(|| vec![None; g0.dim()], Circuit::capacitor_shunts);
@@ -3843,6 +3849,11 @@ fn certify(
         let n = rows.len();
         let sparse = ports.is_empty()
             && (n > dense_order
+                // A fixed supply can carry charge but its voltage perturbation
+                // is exactly zero. Use the block reduction even on small
+                // pencils so charge elimination cannot turn that constraint
+                // into a tiny negative step eigenvalue.
+                || fixed && rows.iter().any(|&i| pins()[i])
                 || !fixed
                     && boundary.analysis != Analysis::Noise
                     && sparse_charge(n, boundary.circuit)
@@ -3850,15 +3861,11 @@ fn certify(
                 || check_mesh(&samples[0], samples.len()).is_err()
                 || check_lumped_work(n, total_samples).is_err());
         let (values, resolved) = if sparse {
-            let pinned = pinned.get_or_init(|| match boundary.circuit {
-                Some(c) => c.pinned_supplies(g0.dim()),
-                None => vec![false; g0.dim()],
-            });
             sparse_spectrum(
                 samples,
                 rows,
                 f0,
-                pinned,
+                pins(),
                 &shunts,
                 mask.as_deref(),
                 if fixed {

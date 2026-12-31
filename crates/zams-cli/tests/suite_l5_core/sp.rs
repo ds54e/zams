@@ -263,6 +263,125 @@ n (x 0) noise iprobe=p1 freq=1k";
 }
 
 #[test]
+fn port_noise_matches_hb_and_is_independent_of_the_input_reference() {
+    let b = Bench::new();
+    let deck = "two 50 ohm ports
+V1 a 0 dc 0 ac 1 portnum 1 z0=50
+V7 o 0 dc 0 portnum 2 z0=50
+R9 a o 50
+Iref 0 a dc 0
+V3 lo 0 SIN(0 1m 1meg)
+R3 lo 0 1k
+.end";
+    // The open-circuit noise voltages of V1, V7 and R9 reach o with
+    // gains of magnitude 1/3, 2/3 and 1/3 respectively.
+    for (ports, temp) in [("", 290.), (" noise=off", 0.), (" noisetemp_k=150", 150.)] {
+        let src = deck.replace("z0=50", &format!("z0=50{ports}"));
+        let expected = 4. * 1.380649e-23 * 50. * (5. * temp + 300.15) / 9.;
+        let run = |cmd, args: &[&str]| success(b.analysis(cmd, "port.sp", &src, args));
+        for source in ["V1", "Iref"] {
+            let out = run(
+                "noise",
+                &["--probe", "v(o)", "--source", source, "--start", "1k"],
+            );
+            close(cell(&out, 0, "output_psd") / expected, 1.);
+        }
+        for extra in [&["--top-k", "3"][..], &["--flicker"][..]] {
+            let mut args = vec![
+                "--probe",
+                "v(o)",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--pnoise",
+                "1k",
+            ];
+            args.extend(extra);
+            let out = run("hb", &args);
+            close(cell(&out, 0, "output_psd") / expected, 1.);
+            if extra[0] == "--top-k" {
+                for name in ["\"v1\"", "\"v7\""] {
+                    assert_eq!(out.contains(name), temp > 0., "{out}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hb_pnoise_ranks_mixed_ports_by_name_in_both_orders() {
+    let b = Bench::new();
+    // The 50 ohm link gives the port at a a voltage gain of 1/3 and
+    // the port at o a gain of 2/3, independent of the port syntax.
+    let unit = 4. * 1.380649e-23 * 290. * 50. / 9.;
+    for (ports, input, output) in [
+        (
+            "V1 a 0 dc 0 ac 1 portnum 1 z0=50\nP2 o 0 port=2 z0=50",
+            "v1",
+            "p2",
+        ),
+        (
+            "P1 a 0 port=1 z0=50\nV2 o 0 dc 0 portnum 2 z0=50",
+            "p1",
+            "v2",
+        ),
+    ] {
+        let deck = format!(
+            "mixed 50 ohm ports
+{ports}
+R9 a o 50
+Iref 0 a dc 0
+V3 lo 0 SIN(0 1m 1meg)
+R3 lo 0 1k
+.end"
+        );
+        let ranked = success(b.analysis(
+            "hb",
+            "mixed.sp",
+            &deck,
+            &[
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--pnoise",
+                "1k",
+                "--probe",
+                "v(o)",
+                "--top-k",
+                "3",
+            ],
+        ));
+        for (name, expected) in [(input, unit), (output, 4. * unit)] {
+            let row = ranked
+                .lines()
+                .skip(1)
+                .position(|line| line.contains(&format!("\"{name}\",0,")))
+                .unwrap_or_else(|| panic!("missing {name} in {ranked}"));
+            close(cell(&ranked, row, "contributor_psd") / expected, 1.);
+        }
+    }
+}
+
+#[test]
+fn transient_port_noise_matches_a_single_thermal_resistor() {
+    let b = Bench::new();
+    let run = |card: &str| {
+        let deck = format!("thermal\n{card}\nC1 o 0 10p\n.tran 20p 2n 0 20p\n.end");
+        success(b.analysis(
+            "sim",
+            "port.sp",
+            &deck,
+            &["--probe", "v(o)", "--noise-fmax", "5g", "--noise-seed", "1"],
+        ))
+    };
+    let reference = run("R1 o 0 50 temp=16.85");
+    assert_ne!(reference, run("P1 o 0 z0=50 noise=off"));
+    assert_eq!(reference, run("P1 o 0 z0=50"));
+}
+
+#[test]
 fn port_noise_equivalent_to_series_resistor_at_290k() {
     let b = Bench::new();
     let open_circuit = |drive: &str| {
@@ -638,6 +757,36 @@ V2 b 0 DC 0 portnum 2 z0 50
         &["--probe", "v(b)", "--start", "1meg"],
     ));
     close(csv(&ac)[0][1], 0.5);
+}
+
+#[test]
+fn sp_port_current_controls_match_series_ammeters() {
+    let bench = Bench::new();
+    for law in [
+        "F1 0 b v1 2",
+        "B1 0 b i=2*i(v1)",
+        "H1 h 0 v1 20\nR3 h b 100",
+    ] {
+        let deck = format!(
+            "port current
+V1 a 0 dc 0 ac 2 30 portnum 1 z0 50
+R1 a b 100
+R2 b 0 200
+{law}
+V2 b 0 dc 0 portnum 2 z0 50
+.sp lin 1 1meg 1meg
+.end"
+        );
+        let reference = deck
+            .replace("V1 a 0", "Vm a src 0\nP1 src 0")
+            .replace("dc 0 ac 2 30 portnum 1 z0 50", "port=1 z0=50")
+            .replace("v1", "vm");
+        let expected = success(bench.run("meter.sp", &reference, &[]));
+        let measured = success(bench.run("port.sp", &deck, &[]));
+        for column in ["s11_re", "s12_re", "s21_re", "s22_re"] {
+            close(cell(&measured, 0, column), cell(&expected, 0, column));
+        }
+    }
 }
 
 #[test]
@@ -2207,6 +2356,38 @@ Rb b 0 50
 const PAIR: &str = "W1 N=2 a b 0 c d 0 RLGCMODEL=pair L=0.1
 .model pair W MODELTYPE=RLGC N=2
 + Lo=250n 40n 250n Co=100p -10p 100p";
+
+#[test]
+fn rlgc_assertion_uses_transient_lines_without_changing_the_analysis() {
+    let b = Bench::new();
+    let deck = "terminated W line
+V1 a 0 DC 0 AC 1 SIN(0 1 1meg)
+R1 a b 50
+W1 b 0 c 0 RLGCMODEL=wm N=1 L=.2
+.model wm W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=10
+R2 c 0 50
+.ac lin 1 1meg 1meg
+.noise v(c) V1 lin 1 1meg 1meg
+.dc V1 0 1 1
+.tran 10n 300n
+.assert v(c) max=5
+.end";
+    let control = deck.replace(".assert v(c) max=5\n", "");
+    for cmd in ["op", "ac", "dc", "noise", "hb"] {
+        let args: &[&str] = match cmd {
+            "ac" | "dc" => &["--probe", "v(c)"],
+            "hb" => &["--fund", "1meg", "--harmonics", "3", "--probe", "v(c)"],
+            _ => &[],
+        };
+        let run = |src| b.analysis(cmd, "w.sp", src, args);
+        let result = success(run(deck));
+        assert!(!result.is_empty(), "{cmd}");
+        assert_eq!(result, success(run(&control)), "{cmd}");
+        let bad = run(&deck.replace("max=5", "max=0.1"));
+        assert_eq!(bad.status.code(), Some(1), "{cmd} {bad:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(r#""violated":true"#));
+    }
+}
 
 #[test]
 fn mtline_reflections_and_checkpoint() {
@@ -3819,6 +4000,18 @@ Xlink a y link
         "MTL(len=1 r11=10 l11=250n g11=0.004 c11=100p)",
     ] {
         let deck = fixture(model);
+        // The receiving termination contributes kT Z0 directly. The sending
+        // termination contributes the same power attenuated by the line.
+        let total = success(b.analysis(
+            "hb",
+            "lines.sp",
+            &deck,
+            &["--pnoise", "37123", "--probe", "v(y)", "--top-k", "3"],
+        ));
+        let ports = 1.380649e-23 * 290. * 50. * (1. + gain2);
+        close(cell(&total, 0, "output_psd") / (expected + ports), 1.);
+        // Isolate the line's own emission for the attribution checks.
+        let line_only = format!("{deck}\n.options portnoise=off");
         for (command, mode) in [
             ("hb", &["--pnoise", "37123"][..]),
             (
@@ -3827,7 +4020,7 @@ Xlink a y link
             ),
         ] {
             let args = [mode, &["--probe", "v(y)", "--top-k", "2"]].concat();
-            let result = success(b.analysis(command, "lines.sp", &deck, &args));
+            let result = success(b.analysis(command, "lines.sp", &line_only, &args));
             assert_eq!(result.lines().count(), 2);
             assert!(result.contains("\"xlink.o1\",0,"));
             for field in ["output_psd", "half_band_psd", "contributor_psd"] {
@@ -3892,6 +4085,7 @@ fn native_mtl_noise_matches_w_at_both_mixer_sidebands() {
     let run = |line| {
         let deck = format!(
             "coupled line and multiplier
+.options portnoise=off
 P1 a 0 port=1
 P2 b 0 port=2
 P3 c 0 port=3
@@ -3925,6 +4119,7 @@ fn forced_pnoise_uses_the_hb_noise_channel_for_w_lines() {
     let b = Bench::new();
     let deck = format!(
         "coupled lossy line\n{PAIR} Ro=3 1 4
+.options portnoise=off
 P1 a 0 port=1
 P2 b 0 port=2
 P3 c 0 port=3
@@ -3951,9 +4146,9 @@ pn (c 0) pnoise start=10k stop=20k lin=1";
             &[&["--period", "1u", "--top-k", "1"][..], args].concat(),
         )
     };
-    for (file, src, name) in [("w.sp", deck.as_str(), "w1"), ("mt.scs", spectre, "n__w1")] {
+    for (file, src) in [("w.sp", deck.as_str()), ("mt.scs", spectre)] {
         let hb = success(run(file, src, &["--engine", "hb", "--threads", "1"]));
-        assert!(hb.contains(&format!("\"{name}\",0,")), "{hb}");
+        assert!(hb.contains("\"w1\",0,") && !hb.contains("n__w1"), "{hb}");
         assert_eq!(hb.lines().count(), 3);
         for threads in ["1", "20"] {
             let args = ["--readout", "average", "--threads", threads];
@@ -3978,6 +4173,7 @@ fn hb_noise_accepts_thermal_roundoff_for_a_lossless_coupled_channel() {
     let b = Bench::new();
     let deck = format!(
         "lossless coupled line\n{PAIR}
+.options portnoise=off
 P1 a 0 port=1
 P2 c 0 port=2
 P3 b 0 port=3
@@ -5409,6 +5605,36 @@ fn shooting_fundamental(wave: &str, hz: f64) -> f64 {
 }
 
 #[test]
+fn floquet_ignores_pinned_supply_charge_but_keeps_fast_load_poles() {
+    let bench = Bench::new();
+    let deck = "stiff RC divider
+V1 in 0 DC 0 AC 1 SIN(0 1 1meg)
+C0 in 0 10p
+R1 in out 5m
+C1 in out 1f
+RL out 0 50
+.tran 5n 1u
+.end";
+    let hb = ["--probe", "v(out)", "--fund", "1meg", "--harmonics", "3"];
+    let expected = 50. / 50.005;
+    let spectrum = success(bench.analysis("hb", "rc.sp", deck, &hb));
+    close(cell(&spectrum, 1, "amplitude"), expected);
+    let wave = success(bench.analysis(
+        "pss",
+        "rc.sp",
+        deck,
+        &["--probe", "v(out)", "--period", "1u"],
+    ));
+    assert!((shooting_fundamental(&wave, 1e6) - expected).abs() < 1e-8);
+
+    // Negative load conductance exceeds both resistors' conductances.
+    let active = deck.replace(".end", "G1 0 out out 0 300\n.end");
+    let rejected = bench.analysis("hb", "active.sp", &active, &hb);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unstable orbit"));
+}
+
+#[test]
 fn issue_2145_ac_coupled_follower_keeps_both_charge_plates() {
     let bench = Bench::new();
     for (tf, cap, beta) in [
@@ -5566,6 +5792,54 @@ Ce buf 0 1n
                 close(a[1], b[1]);
             }
         }
+    }
+}
+
+#[test]
+fn issue_1510_hb_ranks_series_noise_on_promoted_branch_rows() {
+    let bench = Bench::new();
+    let deck = "* biased diode with rs = 1 ohm, 50 ohm load through an inductor
+Vcc vcc 0 3
+Vin in 0 SIN(0 10m 1meg)
+R3 vcc a 1k
+C2 in a 1n
+D2 a 0 dm
+L1 a out 1u
+R2 out 0 50
+.model dm d is=1e-14 rs=1
+.tran 5n 5u
+.end";
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "5",
+            "--probe",
+            "v(out)",
+            "--pnoise",
+            "100k",
+        ];
+        args.extend(extra);
+        success(bench.analysis("hb", "diode.sp", deck, &args))
+    };
+    let total = cell(&run(&[]), 0, "output_psd");
+    assert!((total / 7.886e-19 - 1.).abs() < 1e-4);
+    for (flags, power, rest) in [
+        (["--top-k", "3"], "contributor_psd", "others_psd"),
+        (["--group-by", "instance"], "group_psd", "residual_psd"),
+    ] {
+        let text = run(&flags);
+        let mut sum = cell(&text, 0, rest);
+        for (i, name) in ["r2", "r3", "d2"].iter().enumerate() {
+            assert!(text
+                .lines()
+                .nth(i + 1)
+                .unwrap()
+                .contains(&format!("\"{name}\"")));
+            sum += cell(&text, i, power);
+        }
+        assert!((sum / total - 1.).abs() < 1e-10);
     }
 }
 
@@ -5895,6 +6169,53 @@ N1 a 0 mm
     let msg = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(4), "{msg}");
     assert!(msg.contains("prescribed forcing does not repeat"), "{msg}");
+}
+
+#[test]
+fn pss_rejects_event_latched_osdi_state() -> zams_cli::test_support::Result<()> {
+    let b = Bench::new();
+    // The second descriptor latches a transition on accept. Speculative
+    // evaluations alone see the same resistor at every probe point.
+    native::compile(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_compat.c"),
+        &b.0.join("latch.osdi"),
+        &["-DSTRIDE=400", "-DNO_NOISE", "-DCONTRACT"],
+    );
+    let deck = "event-latched resistor
+V1 in 0 DC 1 AC 1 SIN(1 0.1 1meg)
+R1 in o 1k
+C1 o 0 20p
+N1 o 0 m
+.model m resistor_2
+.control
+pre_osdi ./latch.osdi
+.endc
+.tran 5n 2u
+.end";
+    for mode in ["pss", "pac", "pnoise"] {
+        let mut args = vec!["--period", "1u", "--probe", "v(o)"];
+        if mode != "pss" {
+            args.extend(["--frequency", "10k"]);
+        }
+        let out = b.analysis(mode, "latch.sp", deck, &args);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{mode}: {msg}");
+        assert!(
+            msg.contains("requires smooth deterministic memoryless"),
+            "{mode}: {msg}"
+        );
+    }
+
+    // The circuit also guards callbacks, so check the device verdict itself.
+    let loaded =
+        zams_cli::test_support::deck::load_deck(&b.0.join("latch.sp"), &Default::default())?;
+    let arena = loaded.circuit()?.osdi_probe_arena(0)?;
+    assert!(arena.num_states() > 0 && arena.has_events() && arena.has_accept());
+    let report = arena.purity_report();
+    assert!(report.repeatable && report.snapshot_replays && report.limiter_replays);
+    assert!(!report.unlimited_memoryless);
+    Ok(())
 }
 
 #[test]
@@ -6677,5 +6998,138 @@ Cf v 0 50p
         }
         assert!((cell(&text, 2, "l_dbc_per_hz") - expected_db).abs() < 0.03);
         assert!((cell(&text, 0, "sigma_dT_s") / (c / f0).sqrt() - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn issue_1567_coupled_lc_pi_sections_round_trip_through_touchstone() {
+    let b = Bench::new();
+    let deck = "coupled LC pair
+P1 a0 0 port=1 z0=50 dc=0
+P2 b0 0 port=2 z0=50 dc=0
+P3 a2 0 port=3 z0=50 dc=0
+P4 b2 0 port=4 z0=50 dc=0
+Ca0 a0 0 50f
+Cb0 b0 0 50f
+Cc0 a0 b0 10f
+La1 a0 xa1 250p
+Ra1 xa1 a1 .5
+Lb1 b0 xb1 250p
+Rb1 xb1 b1 .5
+K1 La1 Lb1 .2
+Ca1 a1 0 100f
+Cb1 b1 0 100f
+Cc1 a1 b1 20f
+La2 a1 xa2 250p
+Ra2 xa2 a2 .5
+Lb2 b1 xb2 250p
+Rb2 xb2 b2 .5
+K2 La2 Lb2 .2
+Ca2 a2 0 50f
+Cb2 b2 0 50f
+Cc2 a2 b2 10f
+.end";
+    let sweep = [
+        "--start", "0.1g", "--stop", "10g", "--points", "100", "--scale", "lin",
+    ];
+    let reference = csv(&success(b.run(
+        "lc.sp",
+        deck,
+        &[&sweep[..], &["--touchstone", "lc.s4p"]].concat(),
+    )));
+    let fitted = format!(
+        "fitted pair\n{}\nY1 a0 0 b0 0 a2 0 b2 0 nport file=\"lc.s4p\"\n.end",
+        deck.lines().skip(1).take(4).collect::<Vec<_>>().join("\n")
+    );
+    let actual = csv(&success(b.run("fit.sp", &fitted, &sweep)));
+    assert_eq!(actual.len(), 100);
+    // Include the weak cross-coupling paths and held-out frequencies.
+    for column in (1..33).step_by(2) {
+        let mut error = 0.;
+        let mut power = 0.;
+        for (row, want) in actual.iter().zip(&reference) {
+            assert_eq!(row[0], want[0]);
+            for i in [column, column + 1] {
+                error += (row[i] - want[i]).powi(2);
+                power += want[i].powi(2);
+            }
+        }
+        assert!(error < 1e-6 * power, "column {column}: {error} / {power}");
+    }
+}
+
+#[test]
+fn issue_1560_uic_starts_bsim4_with_private_body_or_gate_nodes() {
+    let path = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !path.is_file() {
+        eprintln!("skipping optional model, missing {}", path.display());
+        return;
+    }
+    let b = Bench::new();
+    for network in ["rbodymod=1", "rgatemod=2"] {
+        let deck = format!(
+            "inverter
+.model n nmos level=54 {network}
+.model p pmos level=54 {network}
+Vd v 0 1.8
+Vg g 0 0
+M1 o g 0 0 n W=2u L=.18u
+M2 o g v v p W=4u L=.18u
+C1 o 0 20f
+.tran 10p 1n uic
+.end"
+        );
+        let run = |threads| {
+            success(b.analysis(
+                "sim",
+                "inv.sp",
+                &deck,
+                &[
+                    "--osdi",
+                    path.to_str().unwrap(),
+                    "--probe",
+                    "v(o)",
+                    "--threads",
+                    threads,
+                ],
+            ))
+        };
+        let one = run("1");
+        for threads in ["4", "8"] {
+            assert_eq!(one, run(threads));
+        }
+        let rows = csv(&one);
+        let last = rows.last().unwrap();
+        assert_eq!(last[0], 1e-9);
+        assert!((last[1] - 1.8).abs() < 1e-6, "{network} {last:?}");
+        // A supply step must still transfer charge to a floating plate.
+        // Precharging at 1.8 V would leave sense at zero instead of 0.9 V.
+        let path = path.to_str().unwrap();
+        let args = ["--osdi", path, "--probe", "v(sense)"];
+        let coupled = deck.replace(".tran", "Cg sense 0 1p\nRbleed sense 0 1meg\n.tran");
+        let plate = coupled.replace(".tran", "Cx v sense 1p\n.tran");
+        let expected = 0.9 * (-1e-9_f64 / 2e-6).exp();
+        let check = |deck: &str, flags: &[&str]| {
+            let trace = success(b.analysis("sim", "coupled.sp", deck, flags));
+            let sense = csv(&trace).last().unwrap()[1];
+            assert!((sense - expected).abs() < 1e-8, "{network} {sense}");
+        };
+        check(&plate, &args);
+        // A nonzero event slot is a private coefficient, not a node IC.
+        fs::write(
+            b.0.join("plate.va"),
+            "module m(inout electrical sense,v);
+real c;
+analog begin
+  @(initial_step) c=1p;
+  I(sense,v)<+ddt(c*V(sense,v));
+end
+endmodule",
+        )
+        .unwrap();
+        check(
+            &coupled,
+            &[&args[..], &["--typed-vams", "plate.va"]].concat(),
+        );
     }
 }

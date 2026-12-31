@@ -351,7 +351,7 @@ fn forwards_dc(cell: &[Line], primary: usize, args: &[&str]) -> Result<bool> {
 
 impl SweepSources {
     pub(super) fn collect(lines: &[Line]) -> Result<Self> {
-        let declarations = Declarations::collect(lines, true)?;
+        let declarations = Declarations::unconditional(lines)?;
         let mut names = vec![SourceNames::default(); declarations.scopes.len()];
         let primitives_only = BTreeSet::new();
         let mut inline = BTreeMap::new();
@@ -786,6 +786,10 @@ impl Params {
             (_, v) if v.starts_with(['"', '\'']) => Ok(value),
             ("type", "n") => Ok("1".into()),
             ("type", "p") => Ok("-1".into()),
+            // Spectre tokenization can separate a function from its argument
+            // list. Keep the whole RHS together across SPICE model parsing,
+            // where a free parenthesized group starts another set of keys.
+            _ if value.contains('(') => Ok(format!("({})", expression(&value)?)),
             _ => expression(&value),
         }
     }
@@ -1007,9 +1011,37 @@ enum Master {
 #[derive(Default)]
 struct Scope {
     parent: Option<usize>,
-    masters: BTreeMap<String, Master>,
+    cells: BTreeMap<String, (Master, bool)>,
+    models: BTreeMap<String, (Master, bool)>,
     families: BTreeMap<String, Master>,
     dotted_ports: BTreeSet<String>,
+}
+
+impl Scope {
+    // Only two SPICE declarations can share a spelling across namespaces.
+    // The device prefix resolves SPICE calls. A Spectre call sees the cell
+    // wrapper before its implementation model.
+    fn declare(&mut self, key: String, master: Master, spice: bool) -> bool {
+        let (own, other) = if matches!(master, Master::Cell(_)) {
+            (&mut self.cells, &self.models)
+        } else {
+            (&mut self.models, &self.cells)
+        };
+        if other
+            .get(&key)
+            .is_some_and(|&(_, from_spice)| !spice || !from_spice)
+        {
+            return false;
+        }
+        own.insert(key, (master, spice)).is_none()
+    }
+
+    fn declare_model(&mut self, line: &Line, name: &str, master: Master) -> Result<()> {
+        if !self.declare(name.to_ascii_lowercase(), master, line.spice) {
+            return Err(format!("{}: duplicate model {name}", line.origin).into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn model_name(line: &Line) -> Option<&str> {
@@ -1048,7 +1080,11 @@ impl Declarations {
 
     // Only unconditional models can hide an outer cell before instance binding.
     // Defer guarded models, validation and duplicate checks to the selected body.
-    pub(super) fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
+    pub(super) fn unconditional(lines: &[Line]) -> Result<Self> {
+        Self::collect(lines, true)
+    }
+
+    fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
         let mut scopes = vec![Scope::default()];
         let mut va = Vec::new();
         let mut current = 0;
@@ -1068,11 +1104,11 @@ impl Declarations {
         let mut masters = vec![BTreeMap::new()];
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
-            let (cmd, args) = split(&line.text);
-            let at = |e| super::located(Some(&line.origin), e);
             if cells_only && guards.guarded(line) {
                 continue;
             }
+            let (cmd, args) = split(&line.text);
+            let at = |e| super::located(Some(&line.origin), e);
             if !line.spice {
                 if matches!(cmd, "subckt" | "model") {
                     let name = crate::front::subckt_name(args);
@@ -1102,12 +1138,7 @@ impl Declarations {
                 });
                 let key = name.to_ascii_lowercase();
                 taken.insert(key.clone());
-                if scopes[current]
-                    .masters
-                    .insert(key, Master::Ahdl(id))
-                    .is_some()
-                    && !cells_only
-                {
+                if !scopes[current].declare(key, Master::Ahdl(id), false) && !cells_only {
                     return Err(
                         format!("{}: duplicate Spectre declaration {name}", line.origin).into(),
                     );
@@ -1117,10 +1148,7 @@ impl Declarations {
             if cells_only {
                 if let Some(name) = model_name(line) {
                     // Only the distinction between cell and non-cell matters here.
-                    scopes[current]
-                        .masters
-                        .entry(name.to_ascii_lowercase())
-                        .or_insert(Master::Osdi);
+                    scopes[current].declare_model(line, name, Master::Osdi)?;
                     continue;
                 }
                 if !line.opens_cell() && !line.closes_cell() {
@@ -1166,11 +1194,11 @@ impl Declarations {
                     }
                     let child = scopes.len();
                     masters.push(BTreeMap::new());
-                    if scopes[current]
-                        .masters
-                        .insert(name.to_ascii_lowercase(), Master::Cell(child))
-                        .is_some()
-                    {
+                    if !scopes[current].declare(
+                        name.to_ascii_lowercase(),
+                        Master::Cell(child),
+                        line.spice,
+                    ) {
                         return Err(format!(
                             "{}: duplicate Spectre declaration {name}",
                             line.origin
@@ -1263,13 +1291,7 @@ impl Declarations {
                                 .insert(base.to_ascii_lowercase(), native);
                         }
                     }
-                    if scopes[current]
-                        .masters
-                        .insert(name.to_ascii_lowercase(), native)
-                        .is_some()
-                    {
-                        return Err(format!("{}: duplicate model {name}", line.origin).into());
-                    }
+                    scopes[current].declare_model(line, name, native)?;
                 }
                 "global" | "parameters" | ".global" | ".param" => (),
                 "ic" | "nodeset" if matches!(tail, [_, "=", ..]) => (),
@@ -1470,10 +1492,11 @@ impl Declarations {
         let key = name.to_ascii_lowercase();
         crate::front::lexical_scopes(&self.scopes, Some(from), |s| s.parent).find_map(|frame| {
             frame
-                .masters
+                .cells
                 .get(&key)
-                .or_else(|| frame.families.get(&key))
-                .copied()
+                .or_else(|| frame.models.get(&key))
+                .map(|&(master, _)| master)
+                .or_else(|| frame.families.get(&key).copied())
         })
     }
     fn unique_name(&mut self, mut tag: String) -> String {
@@ -1722,7 +1745,7 @@ impl Declarations {
                 if *ty == "resistor" && params.0.keys().any(|k| k != "r" && k != "res") {
                     return Err("unsupported resistor model parameter, specify a nominal r".into());
                 }
-                spice(format!(".model {name} {kind} {}", params.render(false)?))
+                spice(format!(".model {name} {kind} {}", params.render(true)?))
             }
             ["model", name, ty, rest @ ..] => {
                 let mut p = Params::model(name, rest)?;
@@ -1852,7 +1875,9 @@ impl Declarations {
                         if kind == Master::Mos1 {
                             self.device = Some(super::Device::Mos1);
                         }
-                        let name = self.name(name, 'm');
+                        // A single OSDI port has no MOS terminal pair.
+                        let one_port = kind == Master::Osdi && pin_names(nodes).count() == 1;
+                        let name = self.name(name, if one_port { 'n' } else { 'm' });
                         spice(format!(
                             "{name} {nodes} {master} {}",
                             Params::render_pairs(Params::read(rest)?.in_order(rest)?, false)?
@@ -1904,10 +1929,17 @@ impl Declarations {
             }
             [directive @ ("ic" | "nodeset"), args @ ..] if matches!(args, [_, "=", ..]) => {
                 let mut card = format!(".{directive}");
-                for (node, value) in super::parameters::assignments(args)? {
+                // Declaration collection already checked the circuit names.
+                // Parameter keys have a narrower alphabet than these nets.
+                let mut seen = BTreeSet::new();
+                super::parameters::visit(args, |node, value| {
                     check_ground(node)?;
-                    card.push_str(&format!(" v({node})={{{}}}", expression(&value)?));
-                }
+                    if !seen.insert(node.to_ascii_lowercase()) {
+                        return Err(format!("duplicate {directive} node {node}").into());
+                    }
+                    card.push_str(&format!(" v({node})={{{}}}", expression(&value.join(" "))?));
+                    Ok(())
+                })?;
                 spice(card)
             }
             [name, "info", args @ ..] => {

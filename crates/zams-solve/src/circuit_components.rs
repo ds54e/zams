@@ -506,6 +506,55 @@ impl Circuit {
         owner
     }
 
+    // A time-only behavioral step has a fixed edge. Euler captures the
+    // entire transfer. Settling may replace its average current with the
+    // outgoing current, but no other state or control may change on tape.
+    pub(crate) fn prescribed_voltage_step(
+        &self,
+        first: &[f64],
+        last: &[f64],
+        settled: &[f64],
+    ) -> bool {
+        let mut steps = self.voltage_steps(first, last).peekable();
+        if steps.peek().is_none() {
+            return false;
+        }
+        let mut changes: BTreeSet<_> = last
+            .iter()
+            .zip(settled)
+            .enumerate()
+            .filter_map(|(i, (x, y))| (x != y).then_some(Node(i)))
+            .collect();
+        for row in steps {
+            if !self.core.devices.iter().any(|device| {
+                let dev = &device.0;
+                dev.nodes() == [GROUND, row]
+                    && dev.behavioral_source().is_some()
+                    && !dev.has_nonlinear_charge()
+                    && !dev.resist_entry(1, 1)
+            }) {
+                return false;
+            }
+            if changes.remove(&row) {
+                // Only the behavioral stamp itself may reference this
+                // current outside the KVL branch and its RHS placeholder.
+                let Ok(i) = self.core.kvl.binary_search_by_key(&row, |k| k.row) else {
+                    return false;
+                };
+                let mut users = 0;
+                self.visit_connections(|stamp, pins| {
+                    if !stamp.belongs_to(&self.core.kvl[i]) && pins.contains(&row) {
+                        users += 1;
+                    }
+                });
+                if users != 1 {
+                    return false;
+                }
+            }
+        }
+        changes.is_empty()
+    }
+
     pub(super) fn branch_used_by_other_element(&self, kvl: &Kvl) -> bool {
         let mut used = false;
         self.visit_connections(|stamp, pins| {

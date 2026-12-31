@@ -356,6 +356,45 @@ impl Iterate {
         Ok((matrix[k][k], direction))
     }
 
+    fn on_surface(&self) -> bool {
+        self.spec.g.abs() <= 1e-12 && (self.spec.g / self.scale).abs() <= KKT_TOL
+    }
+
+    // A positive-definite SQP model can stall on a flat or descending
+    // ridge. Minimize the local quadratic along its weakest tangent mode
+    // within one sigma, then restore feasibility along the new normal.
+    fn tangent_step(&self, at: &impl Fn(Vec<f64>) -> Result<Iterate>) -> Result<Option<Self>> {
+        let (curvature, direction) = self.tangent_curvature(self.projection, at)?;
+        let slope = dot(&self.u, &direction);
+        if slope == 0. {
+            return Ok(None);
+        }
+        let mut step = if curvature > slope.abs() {
+            -slope / curvature
+        } else {
+            -slope.signum()
+        };
+        let radius = norm(&self.u);
+        for _ in 0..16 {
+            let mut next = at(shifted(&self.u, &direction, step))?;
+            for _ in 0..3 {
+                if next.on_surface() {
+                    break;
+                }
+                next = at(shifted(&next.u, &next.normal, -next.spec.g / next.scale))?;
+            }
+            // Near a minimum the decrease in distance can round away.
+            // On a ridge, allow descent even as the tangent slope grows.
+            if next.on_surface()
+                && (next.residual < 0.5 * self.residual || norm(&next.u) < radius - 2. * KKT_TOL)
+            {
+                return Ok(Some(next));
+            }
+            step *= 0.5;
+        }
+        Ok(None)
+    }
+
     fn finish(self, nominal: f64, at: &impl Fn(Vec<f64>) -> Result<Iterate>) -> Result<Candidate> {
         let distance = norm(&self.u);
         if !distance.is_finite()
@@ -498,7 +537,16 @@ fn search(
     }
     let mut history = Vec::new();
     for _ in 0..128 {
-        let next = match line_search(&p, &history, at)? {
+        let mut next = line_search(&p, &history, at)?;
+        // Pay for curvature only if a feasible iterate cannot make
+        // progress on the full KKT residual with the secant model.
+        if p.u.len() > 1
+            && p.on_surface()
+            && next.as_ref().is_none_or(|q| q.residual >= 0.5 * p.residual)
+        {
+            next = p.tangent_step(at)?.or(next);
+        }
+        let next = match next {
             Some(next) => next,
             None if !history.is_empty() => {
                 history.clear();

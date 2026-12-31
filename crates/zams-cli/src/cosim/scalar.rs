@@ -189,7 +189,7 @@ impl ScalarSink<'_> {
             return projection.sample(&mut self.groups[group], segment, quantum, jumps);
         }
         for measure in &mut self.groups[group] {
-            measure.sample_committed(segment, quantum, jumps);
+            measure.sample_committed(segment, quantum, jumps)?;
         }
         Ok(())
     }

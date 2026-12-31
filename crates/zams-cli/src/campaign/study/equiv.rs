@@ -60,8 +60,24 @@ impl Trace<'_> {
             && self.v.windows(2).all(|p| (p[1] - p[0]).is_finite())
     }
 
+    fn end(self) -> f64 {
+        self.t[self.t.len() - 1]
+    }
+
     fn span(self) -> f64 {
-        self.t[self.t.len() - 1] - self.t[0]
+        self.end() - self.t[0]
+    }
+
+    // Once the endpoint shifts agree, use the actual boundary knots.
+    // Adding the shift again can sample just before the final edge.
+    fn shifted_time(self, i: usize, target: Trace<'_>, shift: f64) -> f64 {
+        if i == 0 {
+            target.t[0]
+        } else if i + 1 == self.t.len() {
+            target.end()
+        } else {
+            self.t[i] + shift
+        }
     }
 
     fn at(self, t: f64, steps: &[bool], left: bool) -> f64 {
@@ -382,22 +398,31 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     // implies equality, pinning both endpoint shifts and every shift
     // in between. Check the union of knots (affine extrema) both ways.
     let aligned = |x: Trace<'_>, y: Trace<'_>, d: f64, sx: &[bool], sy: &[bool]| {
-        x.t.iter().enumerate().all(|(i, &t)| {
+        (0..x.t.len()).all(|i| {
+            let t = x.shifted_time(i, y, d);
             let before = if i > 0 && sx[i - 1] {
                 x.v[i - 1]
             } else {
                 x.v[i]
             };
-            (x.v[i] - y.at(t + d, sy, false)).abs() <= l.epsilon
-                && (before - y.at(t + d, sy, true)).abs() <= l.epsilon
+            (x.v[i] - y.at(t, sy, false)).abs() <= l.epsilon
+                && (before - y.at(t, sy, true)).abs() <= l.epsilon
         })
     };
     // With a held signal even identical knots can disagree just before an edge.
     let ordered = if r.time_axes_identical && mode == Mode::Linear {
         a.v.iter().zip(b.v).all(|(x, y)| (x - y).abs() <= l.epsilon)
     } else {
+        // A late window's endpoints can be much coarser than its span.
+        // Keep the ULP finite even at the largest representable time.
+        let equal_span = if shift == 0. {
+            a.end() == b.end()
+        } else {
+            let end = a.end().abs().max(b.end().abs()).min(f64::MAX.next_down());
+            ((b.end() - a.end()) - shift).abs() <= 4. * (end.next_up() - end)
+        };
         shift.abs() <= l.delta
-            && a.span() == b.span()
+            && equal_span
             && aligned(a, b, shift, &sa, &sb)
             && aligned(b, a, -shift, &sb, &sa)
     };
@@ -416,7 +441,7 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
                 if r.time_axes_identical {
                     y.v[i]
                 } else {
-                    y.at(x.t[i] + d, steps, false)
+                    y.at(x.shifted_time(i, y, d), steps, false)
                 }
             };
             turns.array_windows().all(|&[i, j]| {

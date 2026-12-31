@@ -1,4 +1,4 @@
-mod actimes;
+pub(crate) mod actimes;
 mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod dwr;
@@ -304,6 +304,7 @@ fn parse_sim_flags(
             "--strict-dc-float",
             "--wave-format",
             "--wave-grid",
+            "--csv-initial",
             "--save-state",
             "--forensics-out",
             "--checkpoint-on-failure",
@@ -1902,6 +1903,9 @@ fn run_with_output(
         }
         plan.template.enable_optimizations(options)?;
     }
+    // check requests the direct-deck CSV convention for a strict reference
+    // beginning at zero. Recording a RAW or ZWF alone leaves CSV unchanged.
+    let csv_initial = crate::on_off(&flags, "--csv-initial")?.unwrap_or(false);
     let accepted_grid = match flags.get("--wave-grid").map(String::as_str) {
         Some(_) if !flags.contains_key("--wave-out") && requests.is_empty() => {
             return Err("--wave-grid requires --wave-out or --raw-out".into())
@@ -2268,7 +2272,7 @@ fn run_with_output(
                 // branch names that online .four reports while the mapping is available.
                 for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
                     if let Probe::Current(name) = probe {
-                        *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
+                        *label = format!("i({})", deck.waveform_branch(deck.element_name(name)?));
                     }
                 }
                 // Add a recording coordinate without changing the CSV schema
@@ -2575,8 +2579,9 @@ fn run_with_output(
             let recording_wave = recording.is_some() || plot.is_some();
             let identity;
             let mut cache = if let Some(root) = cache_dir.as_deref() {
+                let grid_suffix = if csv_initial { " initial" } else { "" };
                 identity = format!(
-                    "zams/sim/v4 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}",
+                    "zams/sim/v4 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}{grid_suffix}",
                     deck.tran, deck.tran_start, deck.measures
                 );
                 Some(RollingCache::new(
@@ -2780,7 +2785,7 @@ fn run_with_output(
                         }
                     }
                     recorded = true;
-                    if accepted_grid || kind == SampleKind::Grid {
+                    if accepted_grid || kind == SampleKind::Grid || (csv_initial && time == 0.) {
                         for output in &mut csv_outputs {
                             output
                                 .sample(&row[coords.len()..])
@@ -2897,7 +2902,8 @@ fn run_with_output(
                 // Keep the initial state for interpolation, but record it only
                 // when the output window starts at zero. Standalone queries
                 // keep their requested print times, as used by zams check.
-                let include_initial = (accepted_grid || recording_wave) && deck.tran_start == 0.;
+                let include_initial =
+                    (accepted_grid || recording_wave || csv_initial) && deck.tran_start == 0.;
                 if accepted_grid || include_initial {
                     endpoint(&mut actual.row, sim.time, &sim.x, Some(&sim.circuit), false)?;
                     if include_initial && actual.last_sample.is_none() {
@@ -3863,10 +3869,9 @@ pub fn prepare_transient(
     resistances: &crate::devices::resistance::Resistances,
 ) -> Result<Vec<f64>> {
     // The initial measurement and accepted-grid row retain the clamped DC
-    // bias. Release at fixed charge and flux before constructing the first
-    // dense step or taking the Fourier replay snapshot at t=0+.
+    // bias. Prepare the release before the first dense step or Fourier replay.
     if sim.time == 0. && !deck.uic && !deck.ic.is_empty() {
-        sim.jump()?;
+        sim.release_initial_clamps()?;
         resistances.check(sim.time, &sim.x)?;
     }
     crate::measure::modulation_jumps(deck)
@@ -4151,6 +4156,9 @@ fn ng_waveform(
                 | ".four"
                 | ".meas"
                 | ".measure"
+                | ".assert"
+                | ".soa"
+                | ".biaschk"
                 | "pre_osdi"
         ) {
             continue;

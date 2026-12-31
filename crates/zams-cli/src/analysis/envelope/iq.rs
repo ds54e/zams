@@ -1,10 +1,10 @@
 //! Advance a complex drive in a fixed carrier reference frame.
 mod phases;
-use super::{scalar, LoadedDeck, Result, TAU, Z};
+use super::{LoadedDeck, Result, TAU, Z};
 use crate::devices::Extra;
 use zams_solve::{
     linear::{self, Backend, Matrix},
-    Circuit, HarmonicBalance, Node, GROUND,
+    Circuit, HarmonicBalance, GROUND,
 };
 
 // A single change of fast-time origin preserves the entire BDF charge history.
@@ -44,52 +44,6 @@ pub(super) fn rotate(frame: &mut HarmonicBalance, angle: f64) {
             *z = *z * phase;
         }
     }
-}
-
-// The native stationary solve has already validated the SIN frequencies, delays
-// and damping. Keep the peak phasors separate from the DC-only flow evaluation.
-pub(super) fn forcing(
-    deck: &LoadedDeck,
-    c: &Circuit,
-    port: Option<(Node, Node, f64)>,
-) -> Result<(Circuit, Vec<Z>)> {
-    let mut base = deck.base.clone();
-    let mut drive = vec![Z::default(); c.initial().len()];
-    let mut stamp = |p: Node, n: Node, phasor: Z| {
-        if p != GROUND {
-            drive[p.0] += phasor;
-        }
-        if n != GROUND {
-            drive[n.0] -= phasor;
-        }
-    };
-    for e in deck.elements().iter().filter(|e| {
-        matches!(e.kind, 'v' | 'i')
-            && e.args
-                .first()
-                .is_some_and(|s| s.eq_ignore_ascii_case("sin"))
-    }) {
-        let offset = scalar(&e.args[1])?;
-        let amplitude = scalar(&e.args[2])?;
-        let phase = e.args.get(6).map(|s| scalar(s)).transpose()?.unwrap_or(0.);
-        let (sin, cos) = (phase % 360.).to_radians().sin_cos();
-        let phasor = Z::new(sin * amplitude, -cos * amplitude);
-        if e.kind == 'v' {
-            stamp(
-                c.branch(&e.name).ok_or("unknown IQ voltage branch")?,
-                GROUND,
-                phasor,
-            );
-        } else {
-            let node = |i: usize| c.node(&e.nodes[i]).ok_or("unknown IQ current terminal");
-            stamp(node(1)?, node(0)?, phasor);
-        }
-        base.set_dc_source(&e.name, offset)?;
-    }
-    if let Some((p, n, amplitude)) = port {
-        stamp(p, n, Z::new(0., -amplitude));
-    }
-    Ok((deck.finish_circuit(deck.builder_from(&base)?)?, drive))
 }
 
 pub(super) fn solve(

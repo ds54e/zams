@@ -14,6 +14,21 @@ pub(super) struct Line {
 }
 
 impl super::SpiceTemplate {
+    /// Decode a complete statement after folding real '+' continuations.
+    /// Check the leading sign while the original spelling is still available.
+    pub fn decode_spectre_statement(line: &mut String, origin: &SourceLine) -> Result<bool> {
+        if line.starts_with('-') {
+            if let Some((name, rest)) = line.split_once(char::is_whitespace) {
+                if rest.trim_start().starts_with('(') {
+                    return Err(error(format!(
+                        "{origin}: unsupported Spectre instance name {name}"
+                    )));
+                }
+            }
+        }
+        Ok(Self::unescape_spectre_names(line))
+    }
+
     /// Decode name escapes and numeric micro scales on a joined Spectre card.
     /// Preserve literal dots in terminal names until the hierarchy distinguishes
     /// ports from local paths.
@@ -34,12 +49,15 @@ impl super::SpiceTemplate {
         }
         let command = line.split_whitespace().next().unwrap_or_default();
         let save = command == "save";
+        // Each assignment on an initial condition card can name another net.
+        let initial = matches!(command, "ic" | "nodeset");
         let instance_end = line.len() - line.trim_start().len() + command.len();
         let mut chars = line.char_indices();
         let mut out = String::new();
         let mut start = 0;
         while let Some((i, c)) = chars.next() {
             match c {
+                '=' if initial => continue,
                 '=' | '"' | '\'' => break,
                 '\\' => {
                     let Some((j, escaped)) = chars.next() else {
@@ -70,57 +88,7 @@ impl super::SpiceTemplate {
     /// Strip Spectre comments on a physical line. Both readers keep the
     /// opening line of a block comment separately for each included file.
     pub fn spectre_line<'a>(raw: &'a str, block: &mut Option<usize>, line: usize) -> Cow<'a, str> {
-        let mut text = raw.trim();
-        let mut joined = String::new();
-        loop {
-            if block.is_some() {
-                let Some((_, tail)) = text.split_once("*/") else {
-                    text = "";
-                    break;
-                };
-                *block = None;
-                text = tail.trim_start();
-            }
-            let mut quote = None;
-            let mut chars = text.char_indices();
-            while let Some((i, c)) = chars.next() {
-                if quote.is_some() && c == '\\' {
-                    chars.next();
-                } else if quote == Some(c) {
-                    quote = None;
-                } else if quote.is_none() {
-                    if matches!(c, '"' | '\'') {
-                        quote = Some(c);
-                    } else if text[i..].starts_with("//") {
-                        text = text[..i].trim_end();
-                        break;
-                    } else if text[i..].starts_with("/*") {
-                        *block = Some(line);
-                        let prefix = text[..i].trim_end();
-                        if !prefix.is_empty() {
-                            if !joined.is_empty() {
-                                joined.push(' ');
-                            }
-                            joined.push_str(prefix);
-                        }
-                        text = &text[i + 2..];
-                        break;
-                    }
-                }
-            }
-            if block.is_none() {
-                break;
-            }
-        }
-        if joined.is_empty() {
-            Cow::Borrowed(text)
-        } else {
-            if !text.is_empty() {
-                joined.push(' ');
-                joined.push_str(text);
-            }
-            Cow::Owned(joined)
-        }
+        zams_api::spectre_line(raw, block, line)
     }
 
     /// Return the first non-comment line and its zero-based physical index.
@@ -619,7 +587,7 @@ pub(super) fn read(
         if line.spice {
             fold_pwl_fragments(&mut line.text);
         } else {
-            super::SpiceTemplate::unescape_spectre_names(&mut line.text);
+            super::SpiceTemplate::decode_spectre_statement(&mut line.text, &line.origin)?;
         }
     }
     Ok(reader.lines)

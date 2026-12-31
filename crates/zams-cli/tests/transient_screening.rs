@@ -861,3 +861,35 @@ fn standalone_nominal_resolves_include_and_cli_override() {
     assert_eq!(csv, adjoint);
     measure(&dir, FILES[0], Path::new(env!("CARGO_BIN_EXE_zams")), "sim");
 }
+
+#[test]
+fn sens_hot_mos1_exports_card_vto_with_operating_temperature_step() {
+    let src = "* NMOS stage
+V1 in 0 pulse(0 1.5 0 1u 1u 5u 20u)
+Vd s 0 2
+R1 s out 10k
+C1 out 0 1n
+.model nm nmos vto=0.9 kp=100u lambda=0.05
+M1 out in 0 0 nm w=2u l=1u
+.temp 100
+.tran 20n 4u 0 20n
+.end";
+    let f = verify(src, 4e-6, ["vd.dc", "m1.vto"]);
+    let token = |file: &str| {
+        let text = fs::read_to_string(f.0.join("1").join(file)).unwrap();
+        text.split_once("vto=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .trim_end_matches(')')
+            .parse::<f64>()
+            .unwrap()
+    };
+    let manifest = parse(&fs::read_to_string(f.0.join("1/manifest.json")).unwrap());
+    let vto = &manifest["parameters"].array()[1];
+    assert!(vto["nominal"].number() < 0.9);
+    assert_eq!(token(FILES[0]), 0.9);
+    assert_eq!(token(FILES[3]), 0.9 + vto["delta"].number());
+}

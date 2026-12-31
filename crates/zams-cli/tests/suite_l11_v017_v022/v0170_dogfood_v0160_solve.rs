@@ -474,7 +474,9 @@ Q1 c b 0 q1
     let p = rows(&run(&noise, &["noise"], true).0);
     close(p[0][1] / p[0][2], points[5][3].powi(2), 1e-12);
     let tran = deck.replace(".ac dec 5 100meg 10g", ".tran 1p 1n");
-    assert!(run(&tran, &[], false).1.contains("PTF"));
+    let trace = rows(&run(&tran, &["sim", "--probe", "v(c)"], true).0);
+    assert!(trace.len() >= 1000);
+    close(trace[0][1], trace.last().unwrap()[1], 1e-6);
 
     // Include a zero-phase control and a nonzero phase with zero delay.
     for (ptf, tf) in [(0, "20p"), (30, "20p"), (150, "20p"), (30, "0")] {

@@ -348,6 +348,37 @@ fn search(
     let mut step = point.step()?;
     let mut t = 1.;
     let mut nearest_failure: Option<Point> = None;
+    let min_fraction = 2_f64.powi(-24);
+    // On a saturated output even the shortest backtrack can be hundreds
+    // of sigma away. Expand along the projection from the probe scale
+    // instead. A bracket supplies a new tangent, not a stationarity test.
+    let mut fraction = cfg.start_radius / norm(&step);
+    if kind == SearchKind::Standalone
+        && point.state.g > 0.
+        && fraction > 0.
+        && fraction < min_fraction
+    {
+        while fraction < 1. {
+            let trial = evaluate(
+                point
+                    .u
+                    .iter()
+                    .zip(&step)
+                    .map(|(u, d)| u + fraction * d)
+                    .collect(),
+            )?;
+            if trial.state.g <= 0. {
+                let (_, start) = trial.crossing(nominal, cfg, evaluate)?;
+                nearest_failure = Some(trial);
+                if let Some(start) = start {
+                    point = start;
+                    step = point.step()?;
+                }
+                break;
+            }
+            fraction *= 2.;
+        }
+    }
     for iteration in 0..=cfg.max_iterations {
         let length = norm(&step);
         if length <= cfg.tolerance && point.beta > 0. {
@@ -364,9 +395,22 @@ fn search(
         if !slope.is_finite() || !(length * length).is_finite() {
             return Err(error("non-finite HL-RF merit"));
         }
+        // A nearly saturated scalar tail can project far past nominal
+        // into the opposite tail. Recompute the tangent at the regular
+        // origin and count backtracks from this shorter step.
+        let mut min_t = min_fraction;
+        if kind == SearchKind::Sorm
+            && point.u.len() == 1
+            && point.beta > cfg.tolerance
+            && linear < 0.
+            && t * length > 2. * point.beta
+        {
+            t = point.beta / length;
+            min_t *= t;
+        }
         let mut outside = false;
         loop {
-            if t < 2_f64.powi(-24) {
+            if t == 0. || t < min_t {
                 let outcome = if outside {
                     SearchOutcome::OutsideRadius
                 } else {
@@ -581,6 +625,25 @@ pub fn evaluate_with_grad_and_culprits(
     })
 }
 
+/// Locate an isolated SORM boundary, allowing saturated off-boundary probes.
+/// A bounded draw can have zero numerical slope in the tails. Retain its
+/// margin for ray bracketing and let the search backtrack on flat trials.
+/// The nominal tangent and the failure surface must still be regular.
+pub fn search_with_flat_probes(
+    p: &[f64],
+    dimension: usize,
+    cfg: &MppConfig,
+    limit_state: impl Fn(&[f64], &[f64]) -> Result<LimitState> + Sync,
+) -> Result<MppReport> {
+    evaluate_mpp(p, dimension, cfg, SearchKind::Sorm, &|u, p| {
+        let state = limit_state(u, p)?;
+        if (state.g == 0. || u.iter().all(|&x| x == 0.)) && state.grad_u.iter().all(|&d| d == 0.) {
+            return Err(error("singular MPP gradient"));
+        }
+        Ok(vec![state])
+    })
+}
+
 impl LimitState {
     fn normal(&self, dimension: usize, parameters: usize) -> Result<f64> {
         let normal = norm(&self.grad_u);
@@ -635,6 +698,7 @@ pub const MAX_CORNER_DIMENSION: usize = 6;
 #[derive(Clone, Copy, PartialEq)]
 enum SearchKind {
     Standalone,
+    Sorm,
     Optimization,
 }
 
@@ -837,8 +901,8 @@ fn search_starts(
                 SearchOutcome::OutsideRadius => outside = true,
                 SearchOutcome::Cutoff => {
                     // Standalone callers also need to know about skipped tangents.
-                    found.cutoff |=
-                        midpoint.is_none() && (kind == SearchKind::Standalone || seed.state.g > 0.);
+                    found.cutoff |= midpoint.is_none()
+                        && (kind != SearchKind::Optimization || seed.state.g > 0.);
                 }
                 SearchOutcome::Unresolved => {}
             }
@@ -857,7 +921,7 @@ fn search_starts(
                 stalled |= unresolved;
             }
         }
-        if kind == SearchKind::Standalone {
+        if kind != SearchKind::Optimization {
             // A projection can cross nominal and converge on the wrong side.
             // Keep every failed start inside the best radius. Outside it,
             // check_violation probes just inside that radius, even if the
@@ -905,7 +969,7 @@ fn search_starts(
             }
         }
         if !best.is_finite() {
-            if kind == SearchKind::Standalone || had_violation {
+            if kind != SearchKind::Optimization || had_violation {
                 return Err(error(format!("no converged MPP for limit {}", limit + 1)));
             }
             // A moving but always safe limit may have no root at all.
@@ -1016,7 +1080,7 @@ fn evaluate_mpp(
     // limit already determines beta. If the cap excluded every candidate,
     // reuse the same probes and find the actual distance without a cap.
     let mut max_radius = match kind {
-        SearchKind::Standalone => f64::INFINITY,
+        SearchKind::Standalone | SearchKind::Sorm => f64::INFINITY,
         SearchKind::Optimization => 8. * cfg.start_radius.max(1.),
     };
     // Both passes append to the same list. An uncapped step can jump over

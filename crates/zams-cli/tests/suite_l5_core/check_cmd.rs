@@ -986,7 +986,7 @@ fn stat_scope_rejects_collapsed_mismatch_and_partial_process_shadowing() {
         "parallel.scs",
         &SCOPE_PAIR.replace("A (a) cell", "A (a) cell m=4"),
     );
-    assert!(dir.check(&["scope", "parallel.scs"], 1).contains("m=4"));
+    dir.check(&["scope", "parallel.scs"], 0);
     dir.check(&["scope", "parallel.scs", "--variation", "process"], 0);
     dir.write(
         "partial.sp",
@@ -1039,6 +1039,29 @@ x1 a b pair
     );
     let text = dir.check(&["scope", "diff.sp"], 0);
     assert!(text.contains("x1.xn.r1, x1.xp.r1"), "{text}");
+}
+
+#[test]
+fn issue_1540_only_spectre_instance_copies_average_mismatch() {
+    let dir = Fixture::new();
+    let deck = "simulator lang=spectre
+parameters dv=0
+statistics { mismatch { vary dv dist=gauss std=0.02 } }
+subckt cell (a b)
+R1 (a b) resistor r=1k*(1+dv)
+ends cell
+X1 (in out) cell m=4
+";
+    let args = ["scope", "copies.scs", "--variation", "mismatch"];
+    dir.write("copies.scs", deck);
+    assert!(dir.check(&args, 0).contains("x1.r1"));
+    dir.write("copies.scs", &deck.replace("(1+dv)", "(1+dv) m=3"));
+    assert!(dir.check(&args, 1).contains("x1.r1 m=3 collapses"));
+
+    dir.write("copies.sp", "shared\n.subckt cell p\n.param dv=agauss(0,1,1)\nr1 p 0 {1k+dv}\n.ends\nx1 in cell m=4\n.end\n");
+    assert!(dir
+        .check(&["scope", "copies.sp"], 1)
+        .contains("m=4 collapses"));
 }
 
 #[test]
@@ -1605,6 +1628,31 @@ fn osdi_audit_uses_bound_temperature_and_private_nodes_at_both_worker_counts() {
 }
 
 #[test]
+fn osdi_audit_distinguishes_smooth_temperature_curves_from_a_step() {
+    let dir = audit_mos();
+    for (scale, exit) in [
+        ("exp(0.03*(temper-27))", 0),
+        ("1-0.00001*(temper-27)^2", 0),
+        ("temper<10 ? 1 : 8", 1),
+    ] {
+        dir.write(
+            "sweep.sp",
+            &format!(
+                "temperature sweep
+pre_osdi mos.osdi
+.model bin mos4
+M1 d g 0 0 bin rd=0 w={{1u*({scale})}} l=1u
+.end"
+            ),
+        );
+        let report = dir.check(&["--osdi-audit", "sweep.sp", "--json"], exit);
+        let doc = json::parse(&report);
+        assert_eq!(doc["summary"]["corner_count"].number(), 75.);
+        assert_eq!(report.contains("temperature discontinuity"), exit == 1);
+    }
+}
+
+#[test]
 fn osdi_audit_rejects_temperature_spike_without_losing_other_corners() {
     let dir = audit_mos();
     dir.write(
@@ -1752,6 +1800,39 @@ fn issue_963_current_multiplier_does_not_create_a_second_draw() {
 }
 
 #[test]
+fn scope_keeps_spectre_dc_parameter_rows_in_both_source_views() {
+    let dir = Fixture::new();
+    for analysis in ["t1 tran stop=1u", "a1 ac start=1 stop=10 dec=1"] {
+        dir.write(
+            "scan.scs",
+            &format!(
+                "simulator lang=spectre
+parameters rl=1k rr=1k
+statistics {{ mismatch {{ vary rr dist=gauss std=20 }} }}
+V1 (a 0) vsource dc=1 type=pulse val0=0 val1=1 rise=1n fall=1n width=1u period=2u
+R1 (a out) resistor r=rr
+R2 (out 0) resistor r=rl
+s0 dc param=rl start=500 stop=2k step=500
+{analysis}"
+            ),
+        );
+        let doc = json::parse(&dir.check(&["scope", "scan.scs", "--json"], 0));
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 4);
+        for (point, row) in checks.iter().enumerate() {
+            assert_eq!(row["point"].number(), point as f64);
+            assert_eq!(row["name"].string(), "rr");
+            assert_eq!(row["object"].string(), "r1");
+            assert_eq!(row["value"].number(), 1.);
+        }
+    }
+    // No thermal devices, so the nominal audit must return an empty report.
+    let out = dir.invoke(&["emir", "--thermal-audit", "--netlist", "scan.scs"], 5);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert!(doc["payload"]["thermal"].array().is_empty());
+}
+
+#[test]
 fn issue_1009_stat_scope_checks_source_clauses_used_by_declared_analyses() {
     let dir = Fixture::new();
     let bias = "V1 a 0 DC {0.7+agauss(0,0.01,1)} AC 1 SIN(0.7 0.1 1k)";
@@ -1883,5 +1964,118 @@ P2 b 0 port=2 z0=50
         let tau = 1e-12 * 50. * 70. / 120.;
         let expected = 100. / 120. * (1. - (-100e-12_f64 / tau).exp());
         assert!((peak - expected).abs() < 1e-6, "{peak}");
+    }
+}
+
+#[test]
+fn issue_1557_passing_assertion_keeps_soa_advisory() {
+    let dir = Fixture::new();
+    for (limit, code) in [("5", 0), ("0.9", 1)] {
+        dir.write(
+            "both.sp",
+            &format!(
+                "mixed limits
+V1 in 0 AC 1 PULSE(0 1 0 1n 1n 1u 2u)
+R1 in out 1k
+R2 out 0 1k
+.tran 10n 1u
+.ac dec 1 1 10
+.soa v(out) 0.1
+.assert v(in) {limit}
+.end"
+            ),
+        );
+        let result = dir.invoke(&["sim", "both.sp", "--probe", "v(out)", "--json"], code);
+        let doc = json::parse(std::str::from_utf8(&result.stdout).unwrap());
+        let checks = doc["checks"].array();
+        let soa = checks.iter().find(|c| c["kind"].string() == "soa").unwrap();
+        assert_eq!(soa["status"].string(), "FAIL");
+        assert!(matches!(soa["binding"], Json::False));
+        dir.invoke(&["sim", "both.sp", "--soa"], 1);
+        for args in [
+            &["ac", "both.sp", "--probe", "v(out)"][..],
+            &["op", "both.sp"],
+            &["check", "--netlist", "both.sp"],
+            &[
+                "mc",
+                "--netlist",
+                "both.sp",
+                "--analysis",
+                "tran",
+                "--runs",
+                "2",
+                "--probe",
+                "v(out)",
+            ],
+        ] {
+            dir.invoke(args, code);
+        }
+    }
+}
+
+#[test]
+fn issue_1564_strict_golden_checks_the_optional_initial_bias() {
+    let dir = Fixture::new();
+    dir.write(
+        "ramp.sp",
+        "ramp
+V1 a 0 PWL(0 0.5 1u 1)
+R1 a b 1k
+R2 b 0 1k
+C1 b 0 1p
+.tran 100n 1u
+.save v(b)
+.end",
+    );
+    let args = [
+        "--netlist",
+        "ramp.sp",
+        "--golden-csv",
+        "ramp.csv",
+        "--max-abs-v",
+        "0",
+    ];
+    dir.invoke(&["sim", "ramp.sp", "-o", "ramp.csv"], 0);
+    dir.check(&args, 0);
+    dir.invoke(&["ramp.sp", "-o", "ramp.csv"], 0);
+    let csv = fs::read_to_string(dir.0.join("ramp.csv")).unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let initial = lines.next().unwrap();
+    assert_eq!(
+        initial.split(',').next().unwrap().parse::<f64>().unwrap(),
+        0.
+    );
+    assert!(dir.check(&args, 0).contains("PASS ramp"));
+    dir.write("ramp.csv", &csv.replacen(initial, "0,0.4", 1));
+    dir.check(&args, 1);
+    dir.write(
+        "ramp.csv",
+        &format!(
+            "{header}\n{initial}\n{}",
+            lines.skip(1).collect::<Vec<_>>().join("\n")
+        ),
+    );
+    dir.check(&args, 5);
+    // A forced prefix stop can move the adaptive mesh. Use a constant
+    // divider to require exact agreement across both cold and warm runs.
+    dir.write("divider.csv", "time_s,v(out)\n0,1\n1e-9,1\n2e-9,1\n");
+    let cached = [
+        INCREMENTAL,
+        &[
+            "--netlist",
+            "divider.sp",
+            "--golden-csv",
+            "divider.csv",
+            "--max-abs-v",
+            "0",
+            "--verify-cold",
+        ],
+    ]
+    .concat();
+    for hit in [false, true] {
+        let text = dir.check(&cached, 0);
+        assert!(text.contains(&format!(r#""cache_hit":{hit}"#)));
+        assert!(text.contains(r#""verify_cold_0_ulp":true"#));
     }
 }

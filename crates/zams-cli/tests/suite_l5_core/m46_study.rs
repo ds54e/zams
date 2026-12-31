@@ -498,6 +498,30 @@ fn island_study(f: &Case, bias: &str) -> String {
 }
 
 #[test]
+fn issue_1533_from_test_binds_only_declaring_islands() {
+    let f = Case::new();
+    f.write("pre.sp", "bias\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut b cell\nV1 a 0 5000\n.dc V1 5000 5000 1\n.end");
+    for bias in ["ra", "rl"] {
+        island_study(&f, bias);
+        let study = manifest(
+            r#"{"name":"p","netlist":"pre.sp","analysis":"dc","capture":["v(a)"],
+                "calc":[{"name":"r","op":"value","input":"v(a)"}]},
+               {"name":"t","netlist":"a.sp","params":{"rl":{"from_test":"p","calc":"r"}},
+                "analysis":{"kind":"cosim","top":"dut","connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+                "capture":["v(ib.in)","v(ia.x)"]}"#,
+            r#"{"name":"in","test":"t","calc":"v(ib.in)","min":0.8},
+               {"name":"x","test":"t","calc":"v(ia.x)","min":0.8}"#,
+            2,
+        );
+        let report = f.run(&study, bias, 0);
+        let specs = report["overall"]["specs"].array();
+        assert!((specs[0]["mean"].number() - 5. / 6.).abs() < 1e-10);
+        let expected = if bias == "ra" { 0.9 } else { 5. / 6. };
+        assert!((specs[1]["mean"].number() - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn study_cosim_sweeps_the_product_of_island_points() {
     let f = Case::new();
     let study = island_study(&f, "ra").replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
@@ -1352,6 +1376,72 @@ fn differential_dc_scalar_matches_last_level_and_replays() {
         0,
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("status=Ok"));
+}
+
+#[test]
+fn mixed_ac_units_follow_the_selected_control_block() {
+    let c = Case::new();
+    let rc = "simulator lang=spectre
+parameters rr=1k
+simulator lang=spice
+V1 in 0 AC 1
+R1 in out {rr}
+C1 out 0 1n
+.meas ac top find vp(out) at=159.154943k";
+    let block = ".control
+set units=radians
+ac lin 1 159.154943k 159.154943k
+meas ac ph find vp(out) at=159.154943k
+.endc";
+    let degrees = block.replace("radians", "degrees");
+    let stepped =
+        format!(".step param sel list 0 1 2\n.if (sel == 1)\n{degrees}\n.else\n{block}\n.endif");
+    for (control, expected) in [(block, &[0.][..]), (stepped.as_str(), &[0., 1., 0.][..])] {
+        c.write("rc.scs", format!("{rc}\n{control}\n"));
+        let mc = c.check(
+            &[
+                "mc",
+                "rc.scs",
+                "--analysis",
+                "ac",
+                "--runs",
+                "1",
+                "--spec",
+                "ph <= -1",
+            ],
+            0,
+        );
+        let csv = std::str::from_utf8(&mc.stdout).unwrap();
+        let yields: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.rsplit(',').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(yields, expected);
+        for args in [
+            ["ac", "rc.scs", "--probe", "v(out)"],
+            ["check", "rc.scs", "--analysis", "ac"],
+        ] {
+            let out = c.check(&args, 0);
+            let log = std::str::from_utf8(&out.stderr).unwrap();
+            for name in ["top", "ph"] {
+                let values: Vec<f64> = log
+                    .lines()
+                    .filter_map(|s| s.strip_prefix(&format!("{name} = ")))
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                assert_eq!(values.len(), expected.len(), "{log}");
+                for (value, &pass) in values.iter().zip(expected) {
+                    let phase = if pass == 1. {
+                        -45.
+                    } else {
+                        -std::f64::consts::FRAC_PI_4
+                    };
+                    assert!((value - phase).abs() < 2e-8, "{log}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2849,6 +2939,35 @@ Vwl wl 0 1
     assert!(
         String::from_utf8_lossy(&bad.stderr).contains("expected independent voltage source Ibl")
     );
+}
+
+#[test]
+fn sram_clamped_qb_accepts_a_milliohm_shunt_in_hold_and_read() {
+    let c = Case::new();
+    let cell = "loaded inverter
+Vqb s 0 0
+Rw s qb 1m
+Rload qb 0 6k
+Bq q 0 V=0.6*(1-tanh(18*(v(qb)-0.6)))
+.end";
+    let mode = r#"{"deck":"cell.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)","min_snm_v":0.15}"#;
+    c.write(
+        "plan",
+        format!(r#"{{"vdd":1.2,"sweep_points":201,"hold":{mode},"read":{mode}}}"#),
+    );
+    let margins = |deck: &str, exit| {
+        c.write("cell.sp", deck);
+        let run = c.check(&["study", "sram", "plan", "--json"], exit);
+        let doc = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+        let summary = &doc["summary"]["sram_yield"];
+        ["hold_snm_v", "read_snm_v"].map(|name| summary[name]["mean"].number())
+    };
+    let direct = margins(&cell.replace("Vqb s 0 0\nRw s qb 1m", "Vqb qb 0 0"), 0);
+    for (actual, expected) in margins(cell, 0).into_iter().zip(direct) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+    // A real voltage divider still has to supply its own second curve.
+    assert_eq!(margins(&cell.replace("qb 1m", "qb 1k"), 1), [0., 0.]);
 }
 
 #[test]

@@ -93,8 +93,12 @@ impl CircuitBuilder {
             return None;
         }
         let path = self.prescribed_path(p, n)?;
-        let &[(index, sign)] = path.as_slice() else { return None };
-        let Source::Pwl(points) = &self.sources[index].2 else { return None };
+        let &[(index, sign)] = path.as_slice() else {
+            return None;
+        };
+        let Source::Pwl(points) = &self.sources[index].2 else {
+            return None;
+        };
         if self.source_bias.get(index).is_some_and(Option::is_some)
             || points.windows(2).any(|w| w[0].0 >= w[1].0)
         {
@@ -126,9 +130,9 @@ impl CircuitBuilder {
         self.stamp_vccs(row, GROUND, row, GROUND, 1.);
         let law = move |time, limit| match limit {
             SourceLimit::Dc => (0., Some(0.)),
-            SourceLimit::Incoming { onset: Some(td), .. } if time >= td => {
-                rate(td.next_down(), SourceLimit::Normal)
-            }
+            SourceLimit::Incoming {
+                onset: Some(td), ..
+            } if time >= td => rate(td.next_down(), SourceLimit::Normal),
             _ => rate(time, limit),
         };
         self.prescribed_rates.push(binding);
@@ -179,8 +183,8 @@ impl CircuitBuilder {
                 rate += sign * wave.slope(time);
                 if let Some(c) = curvature {
                     slope = slope.map(|s| s + sign * c.slope(t));
-                } else if matches!(wave, Source::Analytic(_)) {
-                    slope = None;
+                } else if let Source::Analytic(w) = wave {
+                    slope = slope.zip(w.exp_curvature(time)).map(|(s, a)| s + sign * a);
                 }
             }
             (rate, slope)
@@ -206,7 +210,9 @@ impl CircuitBuilder {
             device: self.devices.len(),
             ports: ports.into(),
         };
-        Some(self.stamp_rate(binding, move |t, limit| (inputs.eval(t, limit, &evaluate), None)))
+        Some(self.stamp_rate(binding, move |t, limit| {
+            (inputs.eval(t, limit, &evaluate), None)
+        }))
     }
 
     /// Land on a continuous source law's slope changes, including clamps
@@ -245,8 +251,10 @@ impl CircuitBuilder {
         let inputs = Arc::new(Inputs(inputs));
         for guard in guards {
             let inputs = inputs.clone();
-            self.rate_guards
-                .push(RateGuard(Arc::new(move |t| inputs.eval(t, SourceLimit::Normal, &guard))));
+            self.rate_guards.push(RateGuard {
+                rate_source,
+                side: Arc::new(move |t| inputs.eval(t, SourceLimit::Normal, &guard)),
+            });
         }
         Some(inputs)
     }
@@ -260,7 +268,9 @@ impl Inputs {
         let (values, rates) = data.split_at_mut(self.0.len());
         for (i, path) in self.0.iter().enumerate() {
             for (sign, wave) in path {
-                let (time, value) = limit.pwl_sample(wave, t).unwrap_or_else(|| (t, wave.value(t)));
+                let (time, value) = limit
+                    .pwl_sample(wave, t)
+                    .unwrap_or_else(|| (t, wave.value(t)));
                 values[i] += sign * value;
                 rates[i] += sign * wave.slope(time);
             }
@@ -323,11 +333,13 @@ impl std::fmt::Debug for DerivativeGuard {
     }
 }
 
-// Expression knees can jump the rate between two waveform breakpoints.
-// Land on the first representable instant on the new side, so the same
-// left-limit and fixed-charge projection used for PWL applies there too.
+// Both kinds of guard locate the first representable instant on the new
+// side. Only a source prescribing the derivative jumps at a slope change.
 #[derive(Clone)]
-pub(super) struct RateGuard(Arc<dyn Fn(f64) -> bool + Send + Sync>);
+pub(super) struct RateGuard {
+    pub(super) rate_source: bool,
+    side: Arc<dyn Fn(f64) -> bool + Send + Sync>,
+}
 
 impl std::fmt::Debug for RateGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -337,7 +349,7 @@ impl std::fmt::Debug for RateGuard {
 
 impl RateGuard {
     pub(super) fn changes(&self, start: f64, end: f64) -> bool {
-        (self.0)(start) != (self.0)(end)
+        (self.side)(start) != (self.side)(end)
     }
 }
 
@@ -545,62 +557,77 @@ impl Circuit {
                 break;
             }
         }
-        self.derivative_step(t, &left, t, &right)
+        let mut steps = self.derivative_steps(t, &left, t, &right);
+        steps.next().is_some()
     }
 
-    pub(crate) fn derivative_step(
-        &self,
+    pub(crate) fn derivative_steps<'a>(
+        &'a self,
         start: f64,
-        first: &[f64],
+        first: &'a [f64],
         end: f64,
-        last: &[f64],
-    ) -> bool {
+        last: &'a [f64],
+    ) -> impl Iterator<Item = DerivativeLaw> + 'a {
         let mut left = Vec::new();
         let mut right = Vec::new();
-        self.core.derivative_guards.iter().any(|guard| {
+        self.core.derivative_guards.iter().filter_map(move |guard| {
             left.clear();
             right.clear();
             for &node in guard.inputs.iter() {
                 left.push(super::voltage(first, node));
                 right.push(super::voltage(last, node));
             }
-            guard.levels.iter().any(|level| {
-                let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
-                    return false;
-                };
-                // A knee can itself be at zero. Include the chord's
-                // magnitude when allowing for the last rounded midpoint.
-                let scale = a
-                    .abs()
-                    .max(b.abs())
-                    .max((guard.value)(start, &left).abs())
-                    .max((guard.value)(end, &right).abs());
-                let roundoff = 64. * f64::EPSILON * scale;
-                // Subtracting nearly equal control voltages can lose
-                // many more bits than the law itself, especially at Q=0.
-                let allowance = match guard.law {
-                    DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
-                    DerivativeLaw::Current => self.current_tolerance(),
-                    DerivativeLaw::Voltage => self.core.flux_rate_atol,
-                    // The instantaneous R row has no absolute current or
-                    // voltage allowance. Ignore only arithmetic roundoff.
-                    DerivativeLaw::Resistance => 0.,
-                };
-                (a - b).abs() > roundoff.max(allowance)
-            })
+            guard
+                .levels
+                .iter()
+                .any(|level| {
+                    let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
+                        return false;
+                    };
+                    // A knee can itself be at zero. Include the chord's
+                    // magnitude when allowing for the last rounded midpoint.
+                    let scale = a
+                        .abs()
+                        .max(b.abs())
+                        .max((guard.value)(start, &left).abs())
+                        .max((guard.value)(end, &right).abs());
+                    let roundoff = 64. * f64::EPSILON * scale;
+                    // Subtracting nearly equal control voltages can lose
+                    // many more bits than the law itself, especially at Q=0.
+                    let allowance = match guard.law {
+                        DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
+                        DerivativeLaw::Current => self.current_tolerance(),
+                        DerivativeLaw::Voltage => self.core.flux_rate_atol,
+                        // The instantaneous R row has no absolute current or
+                        // voltage allowance. Ignore only arithmetic roundoff.
+                        DerivativeLaw::Resistance => 0.,
+                        DerivativeLaw::SwitchedVoltage(_) => self.core.tolerances[2],
+                    };
+                    (a - b).abs() > roundoff.max(allowance)
+                })
+                .then_some(guard.law)
         })
+    }
+
+    pub(crate) fn prescribed_slope_corner(&self, t: f64) -> bool {
+        t > 0.
+            && self
+                .core
+                .rate_guards
+                .iter()
+                .any(|g| !g.rate_source && g.changes(t.next_down(), t))
     }
 
     pub(crate) fn limit_rate_crossings(&self, start: f64, mut end: f64) -> f64 {
         for guard in &self.core.rate_guards {
-            let side = (guard.0)(start);
-            if (guard.0)(end) == side {
+            let side = (guard.side)(start);
+            if (guard.side)(end) == side {
                 continue;
             }
             let mut left = start;
             while left.next_up() < end {
                 let mid = left.midpoint(end);
-                if (guard.0)(mid) == side {
+                if (guard.side)(mid) == side {
                     left = mid;
                 } else {
                     end = mid;

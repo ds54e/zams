@@ -89,6 +89,60 @@ fn same_report(one: &str, four: &str) {
 }
 
 #[test]
+fn issue_1582_batch_and_compat_locate_unscheduled_cell_analyses() {
+    let c = Case::new();
+    let reject = |file: &str, line: usize| {
+        let site = format!("{file}:{line}:");
+        c.reject(&[file], 3, &site);
+        let audit = json::parse(&c.run(&["compat", file], 3));
+        assert_eq!(audit["summary"]["silent_ignores"].number(), 0.);
+        assert!(audit["summary"]["cards"].array().iter().any(|card| {
+            card["status"].string() == "unsupported"
+                && card["diagnostic"].string().contains(&site)
+                && card["diagnostic"].string().contains("top level")
+        }));
+    };
+    for (card, top) in [
+        (".ac dec 2 1k 1meg", ""),
+        (".dc Vlocal 0 1 0.1", ""),
+        (".tran 10n 2u", ""),
+        (".noise v(b) Vlocal dec 2 1k 1meg", ""),
+        (".four 1meg v(b)", ".tran 10n 2u"),
+    ] {
+        c.write(
+            "cell.sp",
+            &format!(
+                "cell analysis
+V1 in 0 dc 1 ac 1
+X1 in out c
+.subckt c a b
+Vlocal a drive dc 0 ac 1
+R1 drive b 1k
+C1 b 0 1n
+{card}
+.ends
+{top}
+.end"
+            ),
+        );
+        reject("cell.sp", 8);
+    }
+    c.write(
+        "cell.scs",
+        "simulator lang=spectre
+subckt c (a b)
+R1 (a b) resistor r=1k
+C1 (b 0) capacitor c=1n
+xf1 (b 0) xf start=1k stop=1M dec=2
+ends c
+V1 (in 0) vsource dc=1 mag=1
+X1 (in out) c
+op0 dc",
+    );
+    reject("cell.scs", 5);
+}
+
+#[test]
 fn malformed_overrides_and_degenerate_grids_fail_before_scheduling() {
     let c = Case::new();
     c.deck(".op");

@@ -79,6 +79,21 @@ pub fn export_sprim_touchstone(
 }
 
 impl Touchstone {
+    /// Build a sampled network from row-major S matrices decoded by another reader.
+    pub fn from_samples(references: Vec<f64>, samples: Vec<Sample>) -> Result<Self> {
+        if samples.is_empty() {
+            return Err(error("empty Touchstone network"));
+        }
+        for (i, sample) in samples.iter().enumerate() {
+            check_frequency(sample.freq_hz, &samples[..i])?;
+            check_matrix(&sample.s, &references)?;
+        }
+        Ok(Self {
+            references,
+            samples,
+        })
+    }
+
     pub fn ports(&self) -> usize {
         self.references.len()
     }

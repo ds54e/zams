@@ -599,3 +599,36 @@ fn sub_ps_deadlines_and_an_incomplete_stb_band_fail_closed() {
     assert!(matches!(stb["stb"]["stable"], Json::Null));
     assert!(matches!(stb["stb"]["phase_margin_deg"], Json::Null));
 }
+
+#[test]
+fn issue_1569_trap_ringing_at_a_resting_mos_stage() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = bench();
+    b.put(
+        "d.sp",
+        "common-source stage, 0.1 V input step at 1 ns, then constant
+.model nm nmos vto=0.7 kp=100u lambda=0.02 cj=1e-3 cjsw=2e-10 cgdo=2e-10
+Vdd vdd 0 3
+Vin in 0 pulse(1 1.1 1n 0.5n 0.5n 1 2) ac 1
+RL vdd d 10k
+M1 d in 0 0 nm w=10u l=1u ad=10p as=10p pd=20u ps=20u
+CL d 0 50f
+Rq code 0 1meg
+.tran 0.1n 400n
+.ac dec 1 1meg 1meg
+.end
+",
+    );
+    for times in ["200n", "50n,100n,200n,390n"] {
+        let doc = deterministic(&b, &["--no-wave", "--probe", "v(d)", "--actimes", times], 0);
+        let rows = snapshots(&doc, "actimes");
+        assert_eq!(rows.len(), times.split(',').count());
+        for s in rows {
+            assert_eq!(s["reason_code"].string(), "PASS");
+            assert_eq!(s["settlement"]["di"].number(), 0.);
+            gain(s["ac"]["rows"].array()[0].at(1), 4.10748058);
+        }
+    }
+}

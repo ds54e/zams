@@ -83,6 +83,9 @@ const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
 // ladder. After a restart, allow space for all 2K+1 real harmonics of
 // one such node plus the drive direction, including on the mixing grid.
 const NEWTON_RESTART: usize = 2 * MAX_HARMONICS + 2;
+// Inexact Newton directions must still reduce the fresh linear defect
+// by four decades. Backtracking and nonlinear convergence remain mandatory.
+const NEWTON_STALL_RTOL: f64 = 1e-4;
 const VERIFY_RTOL: f64 = 1e-6;
 const MAX_TRUNCATION_RTOL: f64 = 1e-4;
 
@@ -483,7 +486,10 @@ impl HbDevices {
                 // voltages, even on a structurally empty Jacobian row.
                 let external = circuit.core.external_devices.binary_search(&index).is_ok();
                 for (i, &node) in d.nodes().iter().enumerate() {
-                    mark_terminal(node, external || stamps_terminal(d, i));
+                    mark_terminal(
+                        node,
+                        external && !d.read_only_terminal(i) || stamps_terminal(d, i),
+                    );
                 }
             }
         }
@@ -706,6 +712,26 @@ impl Circuit {
         self.reset_replay_caches();
     }
 
+    // Replace the two sampled Bessel equations by y+z=If/qb and
+    // z+(D-1)*(y+z)=0. Thus y=D*If/qb for every signed harmonic, even
+    // under large-signal drive. Wave terms enter both residual and tangent.
+    pub(super) fn bjt_waves(&self, hz: f64, terms: &mut Vec<WaveTerm>) {
+        if hz == 0. || self.core.bjt_phase.is_empty() {
+            return;
+        }
+        for bjt in &self.core.bjts {
+            let Some([y, z]) = bjt.phase_rows() else {
+                continue;
+            };
+            let angle = TAU * (hz * bjt.excess_delay());
+            let m = bjt.copies();
+            let correction = (phase(-angle) - Z::new(1., 0.)) * m;
+            terms.push((y.0, z.0, Z::new(0., -m * angle / 3.)));
+            terms.push((z.0, y.0, correction + Z::new(0., m * angle)));
+            terms.push((z.0, z.0, correction));
+        }
+    }
+
     fn hb_wave_terms(&self, hz: f64) -> Result<Vec<WaveTerm>> {
         let mut terms = Vec::new();
         // The tree already enforces each chord voltage at DC. Match DC
@@ -716,6 +742,7 @@ impl Circuit {
                 terms.push((i, i, Z::new(-1., 0.)));
             }
         }
+        self.bjt_waves(hz, &mut terms);
         self.core.for_each_delay_stamp(|td, stamp| {
             let delay = phase(-TAU * (hz * td));
             for &(row, col, g) in stamp {
@@ -760,7 +787,6 @@ impl Circuit {
     }
 
     fn hb_validate_devices(&self) -> Result<()> {
-        self.reject_bjt_delay()?;
         if self.core.osdi_absdelay {
             return Err(error("OSDI absdelay is unsupported in harmonic balance"));
         }
@@ -1171,9 +1197,10 @@ impl DrivenSystem {
                 Err(_) => {
                     blocks.extend(k)?;
                     x = match self.continue_drive(x.clone(), &mut blocks, |a| a) {
-                        Err(e) if bin == 1
-                            && self.system.workers[0].has_inductors()
-                            && !is_fatal_osdi_error(&e) =>
+                        Err(e)
+                            if bin == 1
+                                && self.system.workers[0].has_inductors()
+                                && !is_fatal_osdi_error(&e) =>
                         {
                             self.restart_locked(x, &mut blocks, e)?
                         }
@@ -1256,13 +1283,7 @@ impl DrivenSystem {
     // A second motional arm can have nearly equal, large plate voltages.
     // Rounding their conductance products separately injects a fictitious
     // current that the high-Q block amplifies in the line search.
-    fn linear_balance(
-        &self,
-        row: usize,
-        omega: f64,
-        x: &[Z],
-        rhs: (Z, f64),
-    ) -> (Z, f64) {
+    fn linear_balance(&self, row: usize, omega: f64, x: &[Z], rhs: (Z, f64)) -> (Z, f64) {
         if !self.system.load.is_some_and(|load| load.clamp)
             || !self.system.workers[0].has_inductors()
         {
@@ -1306,13 +1327,14 @@ impl DrivenSystem {
             let block = &mut residual[bin];
             for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
                 if linear {
-                    block[row] = self.linear_balance(
-                        row,
-                        self.system.omega * bin as f64,
-                        tone,
-                        (Z::default(), 0.),
-                    )
-                    .0;
+                    block[row] = self
+                        .linear_balance(
+                            row,
+                            self.system.omega * bin as f64,
+                            tone,
+                            (Z::default(), 0.),
+                        )
+                        .0;
                 }
             }
             for &(row, col, gain) in &self.system.waves[bin] {
@@ -1351,12 +1373,8 @@ impl DrivenSystem {
         {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
                 Some(true) => {
-                    let (value, scale) = self.linear_balance(
-                        row,
-                        system.omega * bin as f64,
-                        tone,
-                        rhs,
-                    );
+                    let (value, scale) =
+                        self.linear_balance(row, system.omega * bin as f64, tone, rhs);
                     *r = value;
                     // A homogeneous equation can have a zero solution in
                     // this bin (e.g. a DC supply clamp). Its own terms then

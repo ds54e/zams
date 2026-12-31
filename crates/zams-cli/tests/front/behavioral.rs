@@ -15,6 +15,36 @@ fn check_dc(deck: &Deck, probe: &str, expected: f64) {
 }
 
 #[test]
+fn issue_1524_logistic_source_crosses_the_exp_overflow_threshold() {
+    let law = "B1 c 0 V='1.8/(1+exp((v(a)-0.9)*2000))'";
+    let deck = Deck::new(&format!(
+        "logistic comparator\nVa a 0 1.8\n{law}\nR1 c 0 1k\n.dc Va 0 1.8 0.9"
+    ));
+    let dc = output(deck.run_exact("dc", &["--probe", "v(c)"]));
+    let samples: Vec<f64> = dc
+        .lines()
+        .skip(1)
+        .map(|row| row.rsplit(',').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(samples, [1.8, 0.9, 0.]);
+
+    let ramp = Deck::new(&format!(
+        "filtered comparator
+Va a 0 PWL(0 0 100n 1.8)
+{law}
+R1 c d 1k
+C1 d 0 1p
+.tran 1n 100n
+.meas tran high find v(d) at=40n
+.meas tran low find v(d) at=95n"
+    ));
+    let doc = json::parse(&output(ramp.run("sim", &["--probe", "v(d)", "--json"])));
+    let values = &doc["runs"].array()[0]["measurements"];
+    close(values["high"].number(), 1.8, 1e-12);
+    assert!(values["low"].number().abs() < 1e-20);
+}
+
+#[test]
 fn high_gain_behavioral_feedback_resolves_small_differential_inputs() {
     for law in [
         "B1 out 0 V='100k*(v(ref)-v(m))'",
@@ -1842,6 +1872,243 @@ endmodule
 }
 
 #[test]
+fn pwl_time_voltage_knees_preserve_both_transient_adjoints() {
+    for drive in ["B1 a 0 v", "E1 a 0 value"] {
+        let deck = format!(
+            "RC divider
+{drive}=pwl(time,0,1,0.2u,3,0.5u,1,0.9u,2)
+R1 a c 1k
+R2 c 0 1k
+C1 c 0 100p
+.tran 5n 1u
+.end"
+        );
+        let terminal = |r| {
+            let d = Deck::new(&deck.replace("a c 1k", &format!("a c {r}")));
+            last_value(&output(d.run("sim", &["--probe", "v(c)"])), 1)
+        };
+        let fd = (terminal(1010) - terminal(990)) / 20.;
+        let d = Deck::new(&deck);
+        let sens = output(d.run("sens", &["--analysis", "tran", "--probe", "v(c)"]));
+        let r1 = sens.lines().find(|row| row.starts_with("\"r1\",")).unwrap();
+        close(r1.split(',').nth(2).unwrap().parse().unwrap(), fd, 1e-7);
+
+        let mm = Deck::new(&deck.replace("R1 a c 1k", ".param rr=agauss(1k,10,1)\nR1 a c {rr}"));
+        let report = output(mm.run("tranmatch", &["--probe", "v(c)"]));
+        close(last_value(&report, 3), -10. * fd, 1e-6);
+    }
+}
+
+#[test]
+fn issue_1652_prescribed_voltage_step_preserves_both_transient_adjoints() {
+    for (load, probe) in [
+        ("R1 a out 1k\nC1 out 0 500p", "v(out)"),
+        ("R1 a 0 1k\nC1 a 0 500p", "v(a)"),
+    ] {
+        let deck = format!(
+            "Fixed step
+B1 a 0 v='time>0.5u ? 1 : 0'
+{load}
+.tran 1n 1u 0 1n"
+        );
+        let terminal = |r| {
+            let d = Deck::new(&deck.replace("1k", &format!("{r}")));
+            last_value(&output(d.run("sim", &["--probe", probe])), 1)
+        };
+        let fd = (terminal(1001) - terminal(999)) / 2.;
+        // At one time constant, dV/dR = -1/(e R). A direct load has
+        // zero voltage sensitivity even as its branch current jumps.
+        let expected = if probe == "v(a)" {
+            0.
+        } else {
+            -(-1_f64).exp() / 1000.
+        };
+        close(fd, expected, 1e-9);
+        let sens = output(Deck::new(&deck).run("sens", &["--analysis", "tran", "--probe", probe]));
+        let row = sens.lines().find(|s| s.starts_with("\"r1\",")).unwrap();
+        close(row.split(',').nth(2).unwrap().parse().unwrap(), fd, 1e-9);
+        let mm = Deck::new(&deck.replace("1k", "{agauss(1k,10,1)}"));
+        let report = output(mm.run("tranmatch", &["--probe", probe]));
+        close(last_value(&report, 4), 10. * fd, 1e-8);
+    }
+}
+
+#[test]
+fn issue_1652_transient_adjoints_reject_parameterized_step_times() {
+    let deck = "Mismatched prescribed edge
+B1 a 0 v='time>{agauss(0.5u,1n,1)} ? 1 : 0'
+R1 a out 1k
+C1 out 0 500p
+.tran 1n 1u 0 1n";
+    let named = deck
+        .replace("{agauss(0.5u,1n,1)}", "td")
+        .replace("B1", ".param td=0.5u\nB1");
+    for run in [
+        Deck::new(deck).run("tranmatch", &["--probe", "v(out)"]),
+        Deck::new(&named.replace("td=0.5u", "td=agauss(0.5u,1n,1)"))
+            .run("tranmatch", &["--probe", "v(out)"]),
+        Deck::new(&named).run("sens", &["--analysis", "tran", "--probe", "v(out)"]),
+        Deck::new(&named).run("sens", &["--probe", "tran(v(out))"]),
+        Deck::new(&format!("{named}\n.sens v(out)")).run("sens", &["--probe", "tran()"]),
+    ] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr).unwrap().contains("step time"));
+    }
+
+    // Explicit design differences move the edge. For a 1 ns shift
+    // at one time constant, delta V = -1 ns / (e RC).
+    let design = output(Deck::new(&named).run(
+        "sens",
+        &["--analysis", "tran", "--design", "td", "--probe", "v(out)"],
+    ));
+    let doc = json::parse(&design);
+    let slope = doc["payload"]["parameters"].array()[0]["derivatives"].at(0);
+    close(slope * 1e-9, -0.002 / std::f64::consts::E, 1e-7);
+
+    // A fixed td is independent of a resistor draw. At t - td = RC
+    // the signed sensitivity to 10 ohms is -10/(e R).
+    let fixed = Deck::new(&named.replace("1k", "{agauss(1k,10,1)}"));
+    let mm = output(fixed.run("tranmatch", &["--probe", "v(out)"]));
+    close(last_value(&mm, 4), -0.01 / std::f64::consts::E, 1e-8);
+}
+
+#[test]
+fn issue_1652_series_ammeter_rejects_terminal_impulse() {
+    let source = "Series ammeter
+B1 a 0 v='time>=1u ? 1 : 0'
+VS a b 0
+R1 b 0 1k
+C1 b 0 500p
+.tran 1n 1u 0 1n";
+    let mismatch = source.replace("1k", "{agauss(1k,10,1)}");
+    for run in [
+        Deck::new(source).run("sens", &["--analysis", "tran", "--probe", "i(vs)"]),
+        Deck::new(source).run("tranmatch", &["--probe", "i(vs)"]),
+        Deck::new(&mismatch).run("tranmatch", &["--probe", "i(vs)"]),
+    ] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("terminal current"));
+    }
+
+    // An earlier edge is settled, but a crossing still requires voltage.
+    let settled = Deck::new(&mismatch.replace("time>=1u", "time>0.5u"));
+    let run = settled.run("tranmatch", &["--probe", "i(b1)", "--threshold", "0.5"]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(String::from_utf8(run.stderr)
+        .unwrap()
+        .contains("voltage probe"));
+}
+
+#[test]
+fn issue_1652_inline_mismatch_draws_cannot_hide_behind_a_resistor() {
+    for (law, input, diagnostic) in [
+        (
+            "E1 a 0 VOL='time>{agauss(0.5u,1n,1)} ? 1 : 0'",
+            "a",
+            "step time",
+        ),
+        (
+            "B1 0 out I='{agauss(1m,10u,1)}'",
+            "0",
+            "draw-dependent behavioral law",
+        ),
+        (
+            "G1 0 out CUR='{agauss(1m,10u,1)}'",
+            "0",
+            "draw-dependent behavioral law",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "Inline draw
+{law}
+R1 out {input} {{agauss(1k,10,1)}}
+C1 out 0 500p
+.tran 1n 1u 0 1n"
+        ));
+        let run = deck.run("tranmatch", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(4), "{law}: {run:?}");
+        let err = String::from_utf8(run.stderr).unwrap();
+        let device = law.split_whitespace().next().unwrap().to_ascii_lowercase();
+        assert!(
+            err.contains(&format!("mismatch draw {device}.")),
+            "{law}: {err}"
+        );
+        assert!(err.contains(diagnostic), "{law}: {err}");
+    }
+}
+
+#[test]
+fn issue_1652_terminal_step_current_matches_central_differences() {
+    let deck = "Parallel load
+B1 a 0 v='time>0.5u ? 1 : 0'
+R1 a 0 1k
+C1 a 0 500p
+.tran 1n 1u 0 1n";
+    let probe = ["--probe", "i(b1)"];
+    let terminal = |r, c| {
+        let d = Deck::new(&deck.replace("1k", r).replace("500p", c));
+        last_value(&output(d.run("sim", &probe)), 1)
+    };
+    // At tstop the step is over. I(B1) = -1/R and C draws no current.
+    let dr = (terminal("1001", "500p") - terminal("999", "500p")) / 2.;
+    let dc = (terminal("1k", "501p") - terminal("1k", "499p")) / 2e-12;
+    close(dr, 1e-6, 2e-12);
+    close(dc, 0., 1e-12);
+    let sens = |d: &str| Deck::new(d).run("sens", &["--analysis", "tran", "--probe", "i(b1)"]);
+    let mismatch = |d: &str| {
+        Deck::new(
+            &d.replace("1k", "{agauss(1k,10,1)}")
+                .replace("500p", "{agauss(500p,1p,1)}"),
+        )
+        .run("tranmatch", &probe)
+    };
+    let gradients = output(sens(deck));
+    let draws = output(mismatch(deck));
+    for (name, fd, sigma) in [("r1", dr, 10.), ("c1", dc, 1e-12)] {
+        let prefix = format!("\"{name}");
+        let row = |table: &str, column| {
+            let line = table
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            last_value(line, column)
+        };
+        close(row(&gradients, 2), fd, 2e-12);
+        close(row(&draws, 4) / sigma, fd, 2e-12);
+    }
+
+    let at_step = deck.replace("time>0.5u", "time>=1u");
+    for run in [sens(&at_step), mismatch(&at_step)] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("terminal current"));
+    }
+}
+
+#[test]
+fn issue_1652_electrically_controlled_edges_still_reject_smooth_adjoints() {
+    let deck = "Moving edge
+V1 in 0 PWL(0 0 1u 1)
+B1 a 0 v='v(in)>0.5 ? 1 : 0'
+R1 a out 1k
+C1 out 0 500p
+.tran 1n 1u 0 1n";
+    for result in [
+        Deck::new(deck).run("sens", &["--analysis", "tran", "--probe", "v(out)"]),
+        Deck::new(&deck.replace("1k", "{agauss(1k,10,1)}"))
+            .run("tranmatch", &["--probe", "v(out)"]),
+    ] {
+        assert_eq!(result.status.code(), Some(4));
+        assert!(String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("switch jump"));
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(
@@ -2624,6 +2891,537 @@ R1 o 0 1k
             close(measurement(&log, "v"), voltage, 1e-6);
             close(measurement(&log, "up"), 1.5e-9, 1e-15);
             close(measurement(&log, "down"), 6.5e-9, 1e-15);
+        }
+    }
+}
+
+#[test]
+fn issue_1584_auxiliary_charge_controls_lte_on_an_imposed_sine() {
+    let deck = Deck::new(
+        "voltage dependent capacitor
+V1 s 0 SIN(0.5 1 1meg)
+E1 a 0 s 0 1
+C1 a 0 C='1n*(1+0.3*v(a))'
+.tran 10n 2u
+.meas tran iend FIND i(e1) AT=1.9u
+.end",
+    );
+    for method in ["be", "trbdf2"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        // i(E1) = -C(v) dv/dt at phase -pi/5.
+        close(measurement(&log, "iend"), -4.949e-3, 5e-5);
+    }
+    for load in [
+        "C1 vdd 0 C='1n*(1+0.1*v(vdd))'",
+        "B1 0 b I={ddt(1n*v(vdd))}\nRb b 0 100",
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "mismatch with a differentiated supply
+.param r1=agauss(1k,30,3)
+V1 vdd 0 SIN(1.8 0.05 1meg)
+{load}
+R1 vdd d {{r1}}
+R2 d 0 1k
+.tran 5n 1.2u
+.end"
+            ),
+        );
+        let csv = output(deck.run("tranmatch", &["--probe", "v(d)"]));
+        close(last_value(&csv, 3), 4.6189e-3, 1e-7);
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1584_native_voltage_output_drives_linear_capacitance() {
+    let deck = Deck::new(
+        "ideal buffer
+.model mm buf1
+Vi i 0 SIN(0 1 1meg)
+N1 i a mm
+C1 a 0 10p
+.tran 10n 3u
+.meas tran peak FIND v(a) AT=0.25u
+.end",
+    );
+    deck.write(
+        "buf.va",
+        r#"`include "disciplines.vams"
+module buf1(i,o); inout i,o; electrical i,o;
+analog V(o) <+ V(i);
+endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("buf.va"));
+    for method in ["be", "trbdf2"] {
+        let (_, log) =
+            deterministic_transient(&deck, &["--osdi", "model.osdi", "--method", method]);
+        close(measurement(&log, "peak"), 1., 1e-4);
+    }
+}
+
+#[test]
+fn issue_1576_current_ramp_sets_the_initial_winding_voltage_with_diode_charge() {
+    for coil in ["R1 a l 0.1\nL1 l 0 10m", "L1 a 0 10m Rser=0.1"] {
+        for charge in ["cjo=10p", "tt=1n"] {
+            let deck = Deck::new(&format!(
+                "independent coil and charged diode
+I1 0 a PULSE(0 100m 0 1u 1u 10u 100u)
+{coil}
+Vb y 0 1
+Rb y z 1k
+D1 z 0 dm
+.model dm d({charge})
+.tran 1u 2u
+.meas tran peak MAX v(a)
+.end"
+            ));
+            for method in ["trap", "gear"] {
+                let (_, log) = deterministic_transient(&deck, &["--method", method]);
+                // At the ramp end L di/dt + Ri = 1000 V + 10 mV.
+                close(measurement(&log, "peak"), 1000.01, 1e-4);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1575_transient_white_noise_reaches_terminals_through_an_internal_node() {
+    let deck = Deck::new("");
+    deck.write(
+        "noise.va",
+        r#"`include "disciplines.vams"
+module internal_noise(a,c); inout a,c; electrical a,c,x;
+analog begin
+    I(x) <+ V(x) + white_noise(1e-20,"w");
+    I(a,c) <+ V(x) + V(a,c)/1k;
+end endmodule
+module direct_noise(a,c); inout a,c; electrical a,c;
+analog I(a,c) <+ V(a,c)/1k + white_noise(1e-20,"w");
+endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("noise.va"));
+    let stats = |model| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "noisy resistor
+V1 in 0 1
+R1 in a 1meg
+N1 a 0 mm
+C1 a 0 1p
+.model mm {model}
+.tran 1n 2u
+.trannoise fmax=250meg seed=1
+.meas tran avg AVG v(a)
+.meas tran pp PP v(a)
+.end"
+            ),
+        );
+        let run = deck.run("sim", &["--osdi", "model.osdi", "--threads", "1"]);
+        assert!(run.status.success(), "{run:?}");
+        let log = String::from_utf8(run.stderr).unwrap();
+        [measurement(&log, "avg"), measurement(&log, "pp")]
+    };
+    let [avg, pp] = stats("internal_noise");
+    let [_, reference] = stats("direct_noise");
+    close(avg, 1. / 1001., 2e-4);
+    assert!(reference > 0.005);
+    close(pp, reference, 2e-4);
+}
+
+#[test]
+#[ignore = "Tier 2: requires the PSP103 OSDI model"]
+fn issue_1574_off_switch_preserves_the_leakage_balance_on_a_hold_capacitor() {
+    let library = crate::osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    let deck = Deck::new("");
+    let run = |analysis| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "off sample switch
+N1 out 0 in 0 pp w=10u l=.13u
+.model pp psp103va type=1
+Cs out 0 1p
+Vin in 0 0.5
+{analysis}
+.end"
+            ),
+        );
+        output(deck.run(
+            "dc",
+            &["--osdi", library.to_str().unwrap(), "--probe", "v(out)"],
+        ))
+    };
+    // Sweep warm starts formerly exhausted the portfolio at 0.20 V.
+    let sweep = run(".dc Vin 0.05 1.2 0.05");
+    assert_eq!(sweep.lines().count(), 25);
+    for (index, expected) in [(10, 0.20220), (12, 0.20223)] {
+        close(
+            last_value(sweep.lines().nth(index).unwrap(), 1),
+            expected,
+            5e-5,
+        );
+    }
+    // ngspice-47 with the same model at both junction gmin values.
+    close(last_value(&run(".op"), 0), 0.20220, 5e-5);
+    close(
+        last_value(&run(".option gmin=1e-15\n.op"), 0),
+        0.36539,
+        5e-5,
+    );
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1583_native_voltage_steps_transfer_charge_and_release_a_relay() {
+    let deck = Deck::new("");
+    deck.write(
+        "switch.va",
+        r#"`include "disciplines.vams"
+module cmpv(i,o); inout i,o; electrical i,o;
+analog V(o) <+ (V(i)>0.6 ? 1.8 : 0); endmodule
+module relay(c,a,b); inout c,a,b; electrical c,a,b;
+analog begin if (V(c)>0.5) V(a,b)<+0; else I(a,b)<+0; end endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("switch.va"));
+    let run = |body: &str, step, options: &[&str]| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "ideal switch
+{body}
+.tran {step} 2u
+.meas tran x INTEG v(o) FROM=0 TO=1u
+.end"
+            ),
+        );
+        let args = [&["--osdi", "model.osdi"][..], options].concat();
+        deterministic_transient(&deck, &args).1
+    };
+    let cmp = "V1 i 0 SIN(0.5 0.5 1meg)\n.model mm cmpv";
+    let cap = format!("{cmp}\nN1 i o mm\nC1 o 0 1p");
+    let high = 0.5 - 0.2_f64.asin() / std::f64::consts::PI;
+    let integral = |log: &str| measurement(log, "x");
+    close(integral(&run(&cap, "5n", &[])), 1.8e-6 * high, 5e-14);
+    // Both plates transfer C * ΔV. The fixed reference carries the same
+    // impulse as its series meter, even though neither terminal moves.
+    let fixed = "C1 o c 1p\nVsense c r 0\nVr r 0 0.9";
+    for (load, branch) in [
+        ("Vsense o c 0\nC1 c 0 1p", "Vsense"),
+        ("C1 o c 1p\nVsense c 0 0", "Vsense"),
+        ("C1 o vdd 1p\nVdd vdd 0 1.8", "Vdd"),
+        (fixed, "Vsense"),
+        (fixed, "Vr"),
+        // Two series 2 pF capacitors, with a DC path at their midpoint.
+        ("C1 o c 2p\nVsense c r 0\nC2 r 0 2p\nRdc r 0 1e13", "Vsense"),
+    ] {
+        let meter = format!(
+            "{cmp}
+N1 i o mm
+{load}
+.meas tran up INTEG i({branch}) FROM=0 TO=0.25u
+.meas tran down INTEG i({branch}) FROM=0.25u TO=0.75u"
+        );
+        let log = run(&meter, "5n", &[]);
+        close(measurement(&log, "up"), 1.8e-12, 1e-19);
+        close(measurement(&log, "down"), -1.8e-12, 1e-19);
+    }
+    let relay = "V1 i 0 1
+R1 i o 1k
+C1 o 0 10p
+Vc c 0 PULSE(0 1 0.13u 1n 1n 0.4u 1u)
+N1 c o 0 mm
+.model mm relay";
+    close(integral(&run(relay, "1n", &[])), 5.89e-7, 1e-10);
+    let mos = format!(
+        "{cmp}
+N1 i g mm
+M1 o g 0 0 nm w=10u l=1u
+Vd vd 0 1.8
+Rd vd o 10k
+.model nm nmos level=1 vto=0.4 kp=200u tox=10n"
+    );
+    close(
+        integral(&run(&mos, "5n", &["--preset", "ax"])),
+        1.8e-6 * (1. - high),
+        5e-8,
+    );
+}
+
+#[test]
+fn issue_1611_floating_charge_pair_survives_switch_edges() {
+    for (network, off, expected) in [
+        (
+            "R1 s a 1k\nR2 a b 2k\nR3 b 0 1k\nR4 b c 3k\nR5 c 0 1k
+.model sm sw(ron=10 roff=10meg vt=0.5)
+C1 a b Q='1p*v(a,b)'
+C2 b c 2p",
+            1.05257,
+            1.0524,
+        ),
+        (
+            "R1 s a 200\nR2 a b 3k\nR3 b 0 680\nR4 c 0 510\nR5 c b 4700
+.model sm sw(ron=20 roff=10meg vt=0.5)
+C2 a c 1p
+C1 a b Q='1p*(v(a,b)+0.05*v(a,b)^2)'",
+            0.79109,
+            0.79109,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "floating charge chain
+V1 s 0 5
+S1 b 0 g 0 sm
+Vg g 0 PULSE(0 1 10n 1n 1n 20n 50n)
+{network}
+.tran 1n 100n
+.meas tran off find v(b) at=0
+.meas tran v99 find v(b) at=99.9n"
+        ));
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let log = replay_transient(&deck, "v(b)", &["--method", method]);
+            // The first network is still settling back to its off bias at 99.9 ns.
+            close(measurement(&log, "off"), off, 5e-6);
+            close(measurement(&log, "v99"), expected, 1e-4);
+        }
+    }
+}
+
+#[test]
+fn issue_1599_uic_releases_only_the_controlled_output_plate() {
+    for source in ["E1 a 0 v 0 2", "H1 a 0 V1 -2k", "B1 a 0 V=2*v(v)"] {
+        let deck = Deck::new(&format!(
+            "buffer driving a decap and an RC load
+V1 v 0 1
+R9 v 0 1k
+{source}
+C1 a 0 1p
+R1 a b 1k
+C2 b 0 1p
+.tran 10p 10n uic
+.meas tran driven find v(a) at=0
+.meas tran free find v(b) at=0
+.meas tran load find v(b) at=5n"
+        ));
+        let log = replay_transient(&deck, "v(a),v(b)", &[]);
+        close(measurement(&log, "driven"), 2., 1e-12);
+        close(measurement(&log, "free"), 0., 1e-12);
+        close(measurement(&log, "load"), 2. * (1. - (-5_f64).exp()), 2e-5);
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_preserves_winding_current_through_a_meter() {
+    for winding in [
+        "L1 a b 1u",
+        "B1 a b V=1u*ddt(i(Vs))",
+        "B1 a b V=1u*ddt(i(B1))",
+        // The shunt changes i(B1), but Vs still measures C*dv(c)/dt.
+        "B1 a b V=1u*ddt(i(Vs))\nRsh b 0 1k",
+        "B1 a b V=ddt(1u*i(Vs))\nRsh b 0 1k",
+    ] {
+        let deck = Deck::new(&format!(
+            "LC step
+V1 a 0 1
+{winding}
+Vs b c 0
+C1 c 0 1n
+.tran 1n 400n uic
+.meas tran initial find v(c) at=0
+.meas tran rise find v(c) at=50n
+.meas tran peak find v(c) at=99n"
+        ));
+        let log = replay_transient(&deck, "v(c)", &[]);
+        close(measurement(&log, "initial"), 0., 1e-12);
+        for (name, t) in [("rise", 50e-9), ("peak", 99e-9)] {
+            close(
+                measurement(&log, name),
+                1. - (t / 1e-15_f64.sqrt()).cos(),
+                2e-4,
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_preserves_the_lag_output() {
+    let deck = Deck::new(
+        "First-order lag
+V1 in 0 1
+B1 a 0 V=v(in)-10n*ddt(v(a))
+C1 a 0 1p
+.tran 0.1n 100n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a)", &[]);
+    close(measurement(&log, "initial"), 0., 1e-12);
+    close(measurement(&log, "tau"), 1. - (-1_f64).exp(), 1e-5);
+}
+
+#[test]
+fn issue_1599_uic_ddt_releases_a_feedforward_output() {
+    for (input, expected) in [
+        ("V1 in 0 PWL(0 0 100n 10)", 1.),
+        ("V1 src 0 1\nR1 src in 10k\nC0 in 0 1p", (-1_f64).exp()),
+    ] {
+        let deck = Deck::new(&format!(
+            "Differentiator driving a capacitor
+{input}
+B1 a 0 V=10n*ddt(v(in))
+C1 a 0 1p
+.tran 0.1n 50n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n"
+        ));
+        let log = replay_transient(&deck, "v(a)", &[]);
+        close(measurement(&log, "initial"), 1., 1e-12);
+        close(measurement(&log, "tau"), expected, 1e-5);
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_shared_rail_feedforward() {
+    let deck = Deck::new(
+        "Shared rail feedforward
+V1 src 0 1
+Vs src m 0
+R1 m in 10k
+C0 in 0 1p
+B1 a src V=50u*ddt(i(Vs))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a)", &[]);
+    // Vs supplies only the input RC. V1 absorbs the C1 load current.
+    close(measurement(&log, "initial"), 0.5, 1e-12);
+    close(
+        measurement(&log, "tau"),
+        1. - 0.5 / std::f64::consts::E,
+        5e-7,
+    );
+}
+
+#[test]
+fn issue_1599_uic_ddt_grounded_meter_carries_feedback() {
+    let deck = Deck::new(
+        "Grounded meter feedback
+I1 0 a 1m
+C1 a 0 1n
+B1 a b V=1u*ddt(i(Vs))
+Vs b 0 0
+.tran 1n 100n uic
+.meas tran initial find v(a) at=0
+.meas tran meter find i(Vs) at=50n",
+    );
+    let log = replay_transient(&deck, "v(a),i(Vs)", &[]);
+    close(measurement(&log, "initial"), 0., 1e-12);
+    let phase = 50e-9 / 1e-15_f64.sqrt();
+    close(measurement(&log, "meter"), 1e-3 * (1. - phase.cos()), 2e-7);
+}
+
+#[test]
+fn issue_1599_uic_ddt_quadratic_argument() {
+    let deck = Deck::new(
+        "Quadratic argument
+V1 src 0 1
+R1 src in 10k
+C0 in 0 1p
+B1 a 0 V=10n*ddt(v(in)*v(in))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran load find i(b1) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+    // At zero bias the entire slope comes from 2*T*(Vin')^2.
+    close(measurement(&log, "load"), -2e-4, 1e-12);
+    let e = (-1_f64).exp();
+    close(measurement(&log, "tau"), 2. * (1. - e) * e, 5e-7);
+}
+
+#[test]
+fn issue_1599_uic_ddt_exponential_drive() {
+    // Match the initial EXP slope with a linear ramp. The capacitor
+    // voltage stays continuous and only the exponential has curvature.
+    let deck = Deck::new(
+        "EXP prescribed source
+V1 in 0 EXP(0 1 1n 10n 1 1)
+V2 ref 0 PULSE(0 2 1n 20n 20n 1 2)
+B1 a 0 V=10n*ddt(v(in,ref))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran load find i(b1) at=1.001n
+.meas tran tau find v(a) at=11n",
+    );
+    let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+    // The sample at the corner is the incoming limit. Check 1 ps later.
+    close(measurement(&log, "load"), 1e-4 * (-1e-4_f64).exp(), 1e-12);
+    close(measurement(&log, "tau"), (-1_f64).exp() - 1., 5e-7);
+}
+
+#[test]
+fn issue_1599_uic_ddt_recovers_differential_load_current() {
+    for (reference, scale) in [("Vr ref 0 0.25", 0.), ("R2 src ref 20k\nC2 ref 0 1p", 0.5)] {
+        let deck = Deck::new(&format!(
+            "Differential RC slopes
+V1 src 0 1
+R1 src in 10k
+C0 in 0 1p
+{reference}
+B1 a 0 V=10n*ddt(v(in)-v(ref))
+C1 a 0 1p
+.tran 0.1n 50n uic
+.meas tran initial find v(a) at=0
+.meas tran load find i(b1) at=0
+.meas tran tau find v(a) at=10n"
+        ));
+        let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+        // v(a) = exp(-t/T) - scale*exp(-scale*t/T), T = 10 ns.
+        close(measurement(&log, "initial"), 1. - scale, 1e-12);
+        close(
+            measurement(&log, "load"),
+            1e-4 * (1. - scale * scale),
+            1e-12,
+        );
+        close(
+            measurement(&log, "tau"),
+            (-1_f64).exp() - scale * (-scale).exp(),
+            1e-5,
+        );
+    }
+}
+
+#[test]
+fn issue_1587_switched_supply_tracks_ripple_between_edges() {
+    for (driver, load) in [
+        ("B1 o 0 V", "C1 o 0 10p"),
+        (
+            "E1 o 0 VALUE",
+            "M1 q o 0 0 nm w=10u l=1u
+Vd vd 0 1.8
+Rd vd q 10k
+.model nm nmos level=1 vto=0.4 kp=200u tox=10n",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "switched supply
+V1 a 0 PULSE(0 1 10n 10n 10n 40n 100n)
+V2 s 0 SIN(1 10m 7meg)
+{driver}={{v(a)>0.5?v(s):0}}
+{load}
+.tran 1n 200n
+.meas tran area INTEG v(o) FROM=0 TO=100n"
+        ));
+        // Integrate the supply only over the high interval, 15 to 65 ns.
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let log = replay_transient(&deck, "v(o)", &["--method", method]);
+            close(measurement(&log, "area"), 5.03980e-8, 2e-13);
         }
     }
 }

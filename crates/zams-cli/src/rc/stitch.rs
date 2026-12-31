@@ -84,9 +84,10 @@ impl Network {
             .is_some_and(|s| s.eq_ignore_ascii_case("spef"))
         {
             let pins: BTreeSet<_> = self.pins.iter().map(|p| p.node).collect();
+            let canonical = Self::canonical_node(&self.aliases);
             if self.names.iter().any(|(s, id)| {
-                !pins.contains(&id)
-                    && s.rsplit_once(':').is_some_and(|(dev, t)| {
+                !pins.contains(&canonical(id))
+                    && s.rsplit_once(self.delimiter()).is_some_and(|(dev, t)| {
                         dev.starts_with(['m', 'x', 'q', 'd', 'r', 'c'])
                             && matches!(t, "d" | "s" | "g" | "b" | "p" | "n" | "c" | "e")
                     })
@@ -206,7 +207,7 @@ impl Network {
                 || self.defined.0.contains_key(name)
                 || zams_solve::spice_terminal_instance(key)
                     .is_some_and(|head| head.starts_with('x'))
-                || !name.contains(':') && self.defined.0.is_empty()
+                || !name.contains(self.delimiter()) && self.defined.0.is_empty()
             {
                 fixed.insert(id);
             }
@@ -276,7 +277,44 @@ pub(crate) struct Origins {
     pub probe_paths: BTreeSet<String>,
     pub masters: BTreeMap<String, String>,
     pub wires: BTreeMap<String, Vec<(usize, String)>>,
+    passives: BTreeMap<String, Vec<PassiveCheck>>,
 }
+
+#[derive(Clone)]
+struct PassiveCheck {
+    source: SourceLine,
+    name: String,
+    expression: String,
+    extracted: f64,
+}
+
+impl Origins {
+    pub(crate) fn has_passive_checks(&self) -> bool {
+        !self.passives.is_empty()
+    }
+
+    pub(crate) fn check_passives(
+        &self,
+        master: &str,
+        eval: impl Fn(&str) -> Result<f64>,
+    ) -> Result<()> {
+        if let Some(checks) = self.passives.get(master) {
+            for check in checks {
+                if eval(&check.expression).ok() != Some(check.extracted) {
+                    return Err(error(
+                        &check.source.file,
+                        check.source.line,
+                        5,
+                        &check.name,
+                        "conflicting device model or value",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Request {
     path: PathBuf,
@@ -336,8 +374,9 @@ fn device_card(text: &str) -> bool {
 }
 
 fn parse_cell(path: &Path) -> Result<Cell> {
-    let text =
-        crate::source_text::read_regular_string(path).map_err(|e| error(path, 1, 7, "DSPF", e))?;
+    let text = crate::source_text::SourceKind::Dspf
+        .read(path)
+        .map_err(|e| error(path, 1, 7, "DSPF", e))?;
     let mut cell = Cell {
         name: String::new(),
         ports: vec![],
@@ -363,21 +402,39 @@ fn parse_cell(path: &Path) -> Result<Cell> {
         }
         // Strip each physical comment before folding the next '+' line.
         let device = instances && device_card(head);
+        let rc = !instances && super::dspf_branch(head).is_some();
         let mut comments = zams_solve::SpiceComments::default();
-        let mut text = if device {
-            crate::cards::dspf_device_text(head, &mut comments)
-        } else {
-            head
-        }
-        .to_owned();
-        while let Some((_, tail)) = lines.next_if(|(_, s)| s.starts_with('+')) {
-            let tail = &tail[1..];
-            text.push(' ');
-            text.push_str(if device {
-                crate::cards::dspf_device_text(tail, &mut comments)
+        let mut text = String::new();
+        let mut fields = 0;
+        let mut part = head;
+        loop {
+            if device {
+                text.push_str(crate::cards::dspf_device_text(part, &mut comments));
+            } else if rc {
+                // Use the extraction scanner's field boundaries across '+' lines.
+                // M$1:d and a//b are names, whereas 50$via ends the card value.
+                let mut block = None;
+                let record = super::dspf_record(
+                    part,
+                    &mut block,
+                    line as u64,
+                    '/',
+                    None,
+                    Some((line as u64, fields)),
+                );
+                if block.is_some() {
+                    return Err(error(path, line, 7, head, "unterminated RC comment"));
+                }
+                fields += record.split_whitespace().take(4 - fields).count();
+                text.push_str(&record);
             } else {
-                tail
-            });
+                text.push_str(part);
+            }
+            let Some((_, tail)) = lines.next_if(|(_, s)| s.starts_with('+')) else {
+                break;
+            };
+            text.push(' ');
+            part = &tail[1..];
         }
         let (cmd, args) = split(&text);
         let bad = |msg: &str| error(path, line, 7, cmd, msg);
@@ -443,9 +500,8 @@ fn parse_cell(path: &Path) -> Result<Cell> {
                     }),
                 });
             }
-            _ if !instances && tag.starts_with(['r', 'c']) && state.owner.is_some() => {
-                let record = text.split(['$', ';']).next().unwrap();
-                super::dspf(record, &mut state, &mut cell.rc, line as u64)
+            _ if rc && state.owner.is_some() => {
+                super::dspf(&text, &mut state, &mut cell.rc, line as u64)
                     .map_err(|e| bad(&e.to_string()))?;
             }
             _ => return Err(bad("unsupported DSPF record or delimiter")),
@@ -460,6 +516,9 @@ fn parse_cell(path: &Path) -> Result<Cell> {
             "expected one complete .SUBCKT",
         ));
     }
+    state
+        .finish_net(&mut cell.rc)
+        .map_err(|e| error(path, cell.line, 6, &cell.name, e))?;
     Ok(cell)
 }
 
@@ -613,7 +672,8 @@ fn check_ownership(
     cell: &mut Cell,
     lines: &[SpiceLine],
     matched: &MatchedScope,
-) -> Result<()> {
+) -> Result<Vec<PassiveCheck>> {
+    let mut passives = Vec::new();
     let path = &req.path;
     let (start, end) = matched.defs[matched.index];
     let body = &lines[start + 1..end];
@@ -712,7 +772,25 @@ fn check_ownership(
                 .zip(&d.values)
                 .all(|(a, b)| same_value(a, b))
         {
-            return Err(fail(5, "conflicting device model or value"));
+            // A cell can have different parameter bindings at each call.
+            // Defer only a scalar passive expression against a literal.
+            match (original.values.as_slice(), d.values.as_slice()) {
+                ([expr], [value])
+                    if d.name.starts_with(['r', 'c', 'l']) && expr.starts_with(['{', '\'']) =>
+                {
+                    passives.push(PassiveCheck {
+                        source: SourceLine {
+                            file: path.as_path().into(),
+                            line: d.line,
+                        },
+                        name: d.name.clone(),
+                        expression: expr.clone(),
+                        extracted: scalar(value)
+                            .map_err(|_| fail(5, "conflicting device model or value"))?,
+                    });
+                }
+                _ => return Err(fail(5, "conflicting device model or value")),
+            }
         }
         if original.nodes.len() != d.nodes.len() {
             return Err(fail(6, "device terminal count mismatch"));
@@ -762,6 +840,7 @@ fn check_ownership(
         } else {
             &[&["p"], &["n"]]
         };
+        let mut lumped = Vec::new();
         for (i, (tap, net)) in d.nodes.iter().zip(&original.nodes).enumerate() {
             let number = (i + 1).to_string();
             let terminals = labels.get(i).copied().unwrap_or_default();
@@ -777,8 +856,22 @@ fn check_ownership(
                 .clone()
                 .find_map(|t| pins.get(&(d.name.as_str(), t)).copied());
             if let Some(pin) = pin {
-                if nodes[pin.node as usize] != tap || &pin.net != net {
+                let node = nodes[pin.node as usize];
+                if &pin.net != net {
                     return Err(fail(6, "*|I terminal or net conflict"));
+                }
+                if node != tap {
+                    // A C-only instance can spell the terminal as its tap
+                    // instead of the owner used by the folded capacitors.
+                    let alias = cell
+                        .rc
+                        .names
+                        .get(tap)
+                        .and_then(|id| cell.rc.aliases.get(id));
+                    if node != net || alias != Some(&pin.node) {
+                        return Err(fail(6, "*|I terminal or net conflict"));
+                    }
+                    lumped.push((i, node));
                 }
                 // SPICE binds global ground before X port substitution, so a
                 // non-ground tap here would leave its wire disconnected.
@@ -795,6 +888,20 @@ fn check_ownership(
                     .or_else(|| terminals.first().copied())
                     .unwrap_or(&number);
                 return Err(fail(6, &format!("missing *|I {}:{label}", d.name)));
+            }
+        }
+        if !lumped.is_empty() {
+            // Replace only terminal spans. Keep expressions and model fields
+            // verbatim even if they contain the same token.
+            let spans: Vec<_> = crate::front::comma_fields(split(&line.text).1)?
+                .into_iter()
+                .filter(|s| !s.eq_ignore_ascii_case("params:"))
+                .flat_map(crate::front::terminal_fields)
+                .take(d.nodes.len())
+                .map(|s| line.text.substr_range(s).unwrap())
+                .collect();
+            for (i, node) in lumped.into_iter().rev() {
+                line.text.replace_range(spans[i], node);
             }
         }
     }
@@ -814,7 +921,7 @@ fn check_ownership(
             return Err(error(path, cell.line, 6, key.0, "unmatched *|I terminal"));
         }
     }
-    Ok(())
+    Ok(passives)
 }
 
 struct MatchedScope {
@@ -847,11 +954,17 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
     // on a selected path. Keep unavailable entries to detect ambiguities.
     let mut masters = BTreeMap::new();
     let mut calls = BTreeMap::new();
+    let mut deferred = BTreeSet::new();
     let mut depth = 0usize;
     for (i, line) in lines.iter().enumerate() {
         let (cmd, args) = split(&line.text);
         let cmd = cmd.to_ascii_lowercase();
         match cmd.as_str() {
+            // Local includes are expanded when the wrapper is instantiated.
+            // Only scopes we rewrite need a fully visible body here.
+            ".lib" | ".inc" | ".include" if scope != 0 => {
+                deferred.insert(scope);
+            }
             ".alter" | ".lib" | ".inc" | ".include" => return Err(bad()),
             ".if" => {
                 // Replacement removes the device body, so its branch choices
@@ -939,6 +1052,9 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
             return Err(bad());
         }
     }
+    if deferred.contains(&index) || chain.iter().any(|(scope, _)| deferred.contains(scope)) {
+        return Err(bad());
+    }
     Ok(MatchedScope {
         index,
         defs: definitions,
@@ -1015,7 +1131,7 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
         cell.bind_ground(cards, &globals, flags.get("--source").map(String::as_str))
             .map_err(|e| error(path, cell.line, 7, "*|GROUND_NET", e))?;
         let body = &lines[start + 1..end];
-        check_ownership(req, &mut cell, lines, &matched)?;
+        let passives = check_ownership(req, &mut cell, lines, &matched)?;
         let MatchedScope { defs, chain, .. } = matched;
         let mut replacement: Vec<_> = body
             .iter()
@@ -1072,6 +1188,9 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             }
             let (i, target) = child.unwrap();
             retarget(&mut lines[i], &target)?;
+        }
+        if !passives.is_empty() {
+            cards.stitched.passives.insert(owner.clone(), passives);
         }
         cards.stitched.wires.insert(owner, cell.rc.resistor_owners);
         cards.inputs.insert(zams_api::clean_canonicalize(path)?);

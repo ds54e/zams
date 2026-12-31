@@ -80,7 +80,10 @@ impl Solver {
                     b,
                     Options {
                         tol: TOL,
-                        ..Options::default()
+                        // High-contrast grids can need more than 100 directions
+                        // at this tighter tolerance. Allow a full Krylov basis
+                        // on small grids, with bounded work on large ones.
+                        max_iters: g.dim().clamp(Options::default().max_iters, 1000),
                     },
                 )?;
                 Ok((result.x, result.backward_error, result.iterations))

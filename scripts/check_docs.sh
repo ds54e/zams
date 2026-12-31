@@ -21,13 +21,14 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from scripts.workspace_lock import check_lock, external_pins, member_dirs
+
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
-from scripts.check_workspace_dag import CURRENT, check_lock
+from scripts.check_workspace_dag import CURRENT, check_lock_edges
 
 try:
     from tomllib import loads as parse_toml
@@ -92,26 +93,27 @@ if package_version != ver:
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Check Zams package pins without changing independent bridge or dependency versions.
-def check_lock_versions(path):
+def check_lock_versions(path, packages=None):
     if not Path(path).is_file():
         fail(f"{path}: missing required lockfile")
-    packages = parse_toml(read(path))["package"]
+    if packages is None:
+        packages = parse_toml(read(path))["package"]
     versions = [p["version"] for p in packages if p["name"].startswith("zams-")]
     if set(versions) != {ver}:
         fail(f"{path}: expected Zams package versions {ver}, got {versions}")
     return packages
 
-def external_pins(packages):
-    return Counter((p["name"], p["version"], p["source"], p.get("checksum"))
-                   for p in packages if "source" in p)
-
-# Share the DAG gate's exact package roster, versions, edges and external pins.
-if Counter(workspace["members"]) != Counter(f"crates/{name}" for name in CURRENT):
-    fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+# Keep the root dependency budget independent of the optional runner workspaces.
 try:
-    root_pins = external_pins(check_lock())
-except (OSError, ValueError, KeyError, TypeError) as error:
+    directories = list(member_dirs(workspace))
+    if (len(directories) != len(set(directories))
+            or not {Path("crates") / name for name in CURRENT}.issubset(directories)):
+        fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+    packages = check_lock()
+    check_lock_edges(packages)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     fail(str(error))
+root_pins = external_pins(check_lock_versions("Cargo.lock", packages))
 external = sorted(pin[:2] for pin in root_pins.elements())
 
 for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
@@ -191,7 +193,7 @@ if len(defaults) != 1:
 rust = defaults.pop()
 if workspace["package"].get("rust-version", rust) != rust:
     fail("workspace rust-version differs from public CI")
-for member in workspace["members"]:
+for member in member_dirs(workspace):
     msrv = parse_toml(read(f"{member}/Cargo.toml"))["package"].get("rust-version", rust)
     if msrv not in (rust, {"workspace": True}):
         fail(f"{member}: rust-version differs from public CI")
@@ -254,7 +256,7 @@ for path in ("docs/cosim.md", ".github/workflows/release.yml", "scripts/build_li
 # Changelog parity, descending order and stale draft markers
 changelog = open("CHANGELOG.md", encoding="utf-8").read()
 headings = [legacy or dated for legacy, dated in re.findall(
-    r'^## (?:\[(\d+\.\d+\.\d+)\]|(\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$)', changelog, re.M)]
+    r'^## (?:\[(\d+\.\d+\.\d+)\]|v?(\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$)', changelog, re.M)]
 if not headings:
     fail("CHANGELOG.md has no stable release headings")
 if headings[0] != ver:
@@ -264,7 +266,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
+0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())

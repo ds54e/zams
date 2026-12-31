@@ -18,6 +18,7 @@ const CURRENT_ATOL: f64 = 1e-12; // A
 const SOURCES: [&str; 3] = ["vg", "vd", "vb"];
 const TERMS: [&str; 3] = ["gm", "gds", "gmb"];
 const GATE_TERMS: [&str; 3] = ["dIg/dVg", "dIg/dVd", "dIg/dVb"];
+const TEMP_SEGMENTS: usize = 8;
 const STEPS: usize = 3;
 const SAMPLES: usize = 1 + 2 * STEPS * SOURCES.len();
 
@@ -72,23 +73,40 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         );
     }
     // Use the ordinary .temp override so expressions and model selection see each T.
-    flags.insert("--temp".into(), text.into());
+    // Keep the three requested points for the full audit. Intermediate
+    // points are bound lazily to check the shape of the transfer curve.
+    let mut sweep = vec![temps[0]];
+    for &[lo, hi] in temps.array_windows() {
+        for k in 1..TEMP_SEGMENTS {
+            sweep.push(lo + (hi - lo) * (k as f64 / TEMP_SEGMENTS as f64));
+        }
+        sweep.push(hi);
+    }
+    flags.insert(
+        "--temp".into(),
+        sweep
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
     outcome::phase(Exit::Fail);
     let (cards, rc) = deck::load_inputs(Path::new(&path), &flags, false, Some("dc"))?;
     let plan = deck::DeckPlan::with_grid_ledger(&cards, &flags, rc, None, "dc")?;
-    if plan.template.point_count() != temps.len() {
+    if plan.template.point_count() != sweep.len() {
         return Err("--osdi-audit requires a single deck point per temperature".into());
     }
-    let probes = temps
-        .iter()
-        .enumerate()
-        .map(|(i, &temp)| {
-            let deck = plan.point(i, &plan.models)?;
-            if deck.options.get("temp").and_then(|s| s.parse().ok()) != Some(temp) {
-                return Err(format!("deck did not bind {temp} C").into());
-            }
-            isolate(&deck, flags.get("--instance").map(String::as_str))
-        })
+    let bind = |i: usize| {
+        let temp = sweep[i];
+        let deck = plan.point(i, &plan.models)?;
+        if deck.options.get("temp").and_then(|s| s.parse().ok()) != Some(temp) {
+            return Err(format!("deck did not bind {temp} C").into());
+        }
+        isolate(&deck, flags.get("--instance").map(String::as_str))
+    };
+    let probes = (0..sweep.len())
+        .step_by(TEMP_SEGMENTS)
+        .map(bind)
         .collect::<Vec<_>>();
     // A cold-only setup error must not suppress the other temperatures.
     let device = probes
@@ -137,7 +155,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         results.push(corners);
     }
-    grade_temperature(&temps, &mut results);
+    grade_temperature(&mut results, |index, biases| {
+        let (circuit, other) = bind(index)?;
+        if &other != device {
+            return Err("OSDI device changed within temperature interval".into());
+        }
+        let drain = circuit.branch("vd").unwrap().0;
+        let currents = circuit.map_source_sweep(SOURCES, biases, workers, |c, _| {
+            Ok(c.dc(0., &Backend::Sparse).map(|x| -x[drain]))
+        })?;
+        if currents.len() != biases.len() {
+            return Err("incomplete OSDI temperature probe".into());
+        }
+        Ok(currents)
+    });
     report(device, &temps, &results, temperature_invariant)
 }
 
@@ -238,6 +269,7 @@ struct Point {
     source: f64,
     jac: [f64; 3],
     direct_gds: f64,
+    direct_roundoff: f64,
 }
 
 #[derive(Default)]
@@ -293,7 +325,17 @@ impl Sample {
         let sum = y[s] + y[g] + y[b];
         let rounding = 4. * f64::EPSILON * (y[s].abs() + y[g].abs() + y[b].abs());
         let gds = if sum.abs() <= rounding { y[d] } else { -sum };
-        self.record(&[gds]);
+        // The direct adjoint entry is the negative dot product of the
+        // drain column with y (excluding the clamp itself). Bound cancellation
+        // by the scale of these terms, even when gds is only a few pS.
+        let drain = c.node("d").unwrap().0;
+        let direct_roundoff = f64::EPSILON
+            * y.iter()
+                .enumerate()
+                .filter(|&(i, _)| i != d)
+                .map(|(i, v)| (flow.get(i, drain) * v).abs())
+                .sum::<f64>();
+        self.record(&[gds, direct_roundoff]);
 
         // Igb flows between gate and body. A correct Id row alone supplies
         // no evidence about this path, even with an exact DC solution.
@@ -309,6 +351,7 @@ impl Sample {
                 source: -x[s],
                 jac: [y[g], gds, y[b]],
                 direct_gds: y[d],
+                direct_roundoff,
             });
         }
         Ok(())
@@ -548,13 +591,27 @@ impl Corner {
         // Try every width before allowing a 1 pS resolution floor for
         // non-gate terms. Agreement with both secants still uses their
         // actual roundoff, independent of the stamp.
-        let Some(&[a, b]) = pair(0.).or_else(|| {
+        let resolved = pair(0.).or_else(|| {
             if GATE_TERMS.contains(&term) {
                 None
             } else {
                 pair(JAC_ATOL)
             }
-        }) else {
+        });
+        // In saturation even a correct gds can move Id by less than one
+        // floating-point step. Require all widths to agree with the widest
+        // secant and both drain stamps within their own subtraction errors.
+        let widest = estimates[STEPS - 1];
+        let bounded_gds = matches!(term, "gds" | "direct gds")
+            && resolved.is_none_or(|pair| pair.iter().any(|s| s.slope == 0.))
+            && estimates
+                .iter()
+                .all(|s| s.roundoff <= JAC_ATOL && s.agrees(widest));
+        let (a, checks) = if bounded_gds {
+            (widest, estimates.as_slice())
+        } else if let Some(pair) = resolved {
+            (pair[0], pair.as_slice())
+        } else {
             self.failures.push(format!("{term} central FD unverified"));
             return None;
         };
@@ -574,11 +631,18 @@ impl Corner {
         }
         let stamp = Difference {
             slope: analytic,
-            roundoff: 0.,
+            roundoff: if term == "direct gds" {
+                self.point.map_or(0., |p| p.direct_roundoff)
+            } else {
+                0.
+            },
         };
-        if [a, b]
-            .iter()
-            .any(|s| !s.agrees(stamp) || (s.slope == 0. && analytic != 0.))
+        // In deep cutoff a small gm can move Id by less than one ulp
+        // of the standing drain leakage. Check a flat pair against the
+        // widest probe before rejecting the stamp.
+        let flat = analytic != 0. && checks.iter().any(|s| s.slope == 0.);
+        if checks.iter().any(|s| !s.agrees(stamp))
+            || (flat && !bounded_gds && (term != "gm" || !widest.agrees(stamp)))
         {
             self.failures
                 .push(format!("{term} differs from central FD"));
@@ -634,35 +698,90 @@ fn grade_sweep(corners: &mut [Corner]) {
     }
 }
 
-fn grade_temperature(temps: &[f64], results: &mut [Vec<Corner>]) {
-    for i in 0..results[0].len() {
-        let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|j| results[j][i].point) else {
-            continue;
-        };
-        let peak = a.id.abs().max(b.id.abs()).max(c.id.abs());
-        // Near the temperature-coefficient crossover a transfer curve can
-        // have a shallow extremum. Do not prescribe the direction of change.
-        let slack = CURRENT_ATOL + 0.02 * peak;
-        if b.id < a.id.min(c.id) - slack || b.id > a.id.max(c.id) + slack {
-            results[1][i]
-                .failures
-                .push("non-monotone temperature shift".into());
+fn grade_temperature(
+    results: &mut [Vec<Corner>],
+    sample: impl Fn(usize, &[[f64; 3]]) -> Result<Vec<zams_solve::Result<f64>>>,
+) {
+    for j in 0..2 {
+        let mut rows = Vec::new();
+        let mut curves = Vec::new();
+        for (i, first) in results[0].iter().enumerate() {
+            let [Some(a), Some(b), Some(c)] =
+                [first.point, results[1][i].point, results[2][i].point]
+            else {
+                continue;
+            };
+            let slack = CURRENT_ATOL + 0.02 * a.id.abs().max(b.id.abs()).max(c.id.abs());
+            let turns = b.id < a.id.min(c.id) - slack || b.id > a.id.max(c.id) + slack;
+            let (lo, hi) = if j == 0 { (a.id, b.id) } else { (b.id, c.id) };
+            // Each endpoint has its own absolute current uncertainty.
+            if !turns && (hi - lo).abs() <= 2. * CURRENT_ATOL + 0.02 * lo.abs().max(hi.abs()) {
+                continue;
+            }
+            rows.push(first.bias);
+            let mut curve = [f64::NAN; TEMP_SEGMENTS + 1];
+            curve[0] = lo;
+            curve[TEMP_SEGMENTS] = hi;
+            curves.push((i, turns, curve));
         }
-        // Bound jumps even for monotone data. Subthreshold leakage may
-        // shift by decades, so compare log currents per degree with a
-        // separate limit for the full-gate sweeps.
-        let vdd = results[0][0].bias[1].abs();
-        let limit = if results[0][i].bias[0].abs() >= 0.9 * vdd {
-            0.02
-        } else {
-            0.15
-        };
-        for (j, pair) in [a, b, c].windows(2).enumerate() {
-            let log_id = |p: Point| (p.id.abs() + CURRENT_ATOL).ln();
-            if (log_id(pair[0]) - log_id(pair[1])).abs() > limit * (temps[j + 1] - temps[j]) {
-                results[j + 1][i]
-                    .failures
-                    .push("temperature discontinuity".into());
+        if rows.is_empty() {
+            continue;
+        }
+        for k in 1..TEMP_SEGMENTS {
+            let ids = match sample(j * TEMP_SEGMENTS + k, &rows) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    for (i, _, _) in &curves {
+                        results[j + 1][*i]
+                            .failures
+                            .push(format!("temperature probe failed: {e}"));
+                    }
+                    break;
+                }
+            };
+            for ((i, _, curve), id) in curves.iter_mut().zip(ids) {
+                let corner = &mut results[j + 1][*i];
+                match id {
+                    Err(e) => corner
+                        .failures
+                        .push(format!("temperature probe failed: {e}")),
+                    Ok(v) if !v.is_finite() => {
+                        corner.failures.push("non-finite temperature probe".into())
+                    }
+                    Ok(v) if v * corner.bias[1].signum() < -CURRENT_ATOL => {
+                        corner
+                            .failures
+                            .push("temperature probe drain current sign".into());
+                    }
+                    Ok(v) => curve[k] = v,
+                }
+            }
+        }
+        for (i, turns, curve) in curves {
+            if curve.iter().any(|id| id.is_nan()) {
+                continue; // already diagnosed at the failed probe
+            }
+            // Compare adjacent log-current increments on an equally spaced
+            // grid. A steep exponential has constant increments and a smooth
+            // maximum reverses gradually. An isolated step concentrates
+            // the change in one segment, regardless of gate overdrive.
+            let log = curve.map(|id| (id.abs() + CURRENT_ATOL).ln());
+            let jump = log.array_windows().enumerate().any(|(k, &[a, b, c])| {
+                let (left, right) = (b - a, c - b);
+                // Express the absolute current floor in log units too.
+                let slack = CURRENT_ATOL / (curve[k + 1].abs() + CURRENT_ATOL);
+                (left - right).abs() > slack + 0.02 + 0.3 * left.abs().max(right.abs())
+            });
+            if jump {
+                let (index, reason) = if turns {
+                    (1, "non-monotone temperature shift")
+                } else {
+                    (j + 1, "temperature discontinuity")
+                };
+                let failures = &mut results[index][i].failures;
+                if !failures.iter().any(|f| f == reason) {
+                    failures.push(reason.into());
+                }
             }
         }
     }
@@ -831,6 +950,7 @@ mod tests {
             gate_jac: [0.; 3],
             jac: [0.; 3],
             direct_gds: 0.,
+            direct_roundoff: 0.,
         }
     }
 
@@ -855,6 +975,61 @@ mod tests {
         corner.compare("gmb", 0., estimates(f64::INFINITY));
         assert_eq!(corner.non_finite, 2);
         assert_eq!(corner.failures.len(), 2);
+    }
+
+    #[test]
+    fn osdi_audit_bounds_saturated_gds_by_drain_current_roundoff() {
+        // At fixed Vgs the cold CMG cutoff slope vanishes in Id subtraction.
+        let steps = fd_steps(0.8);
+        for (id, slope) in [(5.3e-13, 1.34e-28), (1.76e-4, 4.91e-13)] {
+            let estimates =
+                steps.map(|h| Difference::central(0.8, h, id - h * slope, id + h * slope));
+            for term in ["gds", "direct gds"] {
+                let mut good = Corner::default();
+                good.compare(term, slope, estimates);
+                assert!(good.failures.is_empty(), "{term} {id}");
+                let mut bad = Corner::default();
+                bad.compare(term, slope + 4. * estimates[2].roundoff, estimates);
+                assert!(!bad.failures.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn osdi_audit_flat_cutoff_secants_bound_gm_by_drain_roundoff() {
+        let estimates = fd_steps(1.2).map(|h| Difference::central(0., h, -1.2e-12, -1.2e-12));
+        let mut good = Corner::default();
+        good.compare("gm", 4.6e-29, estimates);
+        assert!(good.failures.is_empty());
+        let mut bad = Corner::default();
+        bad.compare("gm", 1e-23, estimates);
+        assert_eq!(bad.failures, ["gm differs from central FD"]);
+    }
+
+    #[test]
+    fn osdi_audit_drain_contact_cancellation_only_bounds_the_direct_stamp() {
+        let estimates = [Difference {
+            slope: 1e-12,
+            roundoff: 0.,
+        }; STEPS];
+        let mut c = Corner {
+            point: Some(Point {
+                direct_roundoff: 2e-13,
+                ..reading(1e-12)
+            }),
+            ..Default::default()
+        };
+        c.compare("direct gds", 1.11e-12, estimates);
+        assert!(c.failures.is_empty());
+        c.compare("direct gds", 1.3e-12, estimates);
+        c.compare("gds", 1.11e-12, estimates);
+        assert_eq!(
+            c.failures,
+            [
+                "direct gds differs from central FD",
+                "gds differs from central FD"
+            ]
+        );
     }
 
     #[test]
@@ -915,6 +1090,39 @@ mod tests {
         assert!(bad.fd[0].is_none());
         assert!(!bad.certified());
         assert_eq!(bad.failures, ["gm central FD unverified"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osdi_audit_uses_cmg_devtype_for_routed_and_native_cards() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_family.c");
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-DDEVTYPE"])
+            .arg(source)
+            .args(["-lm", "-o"])
+            .arg(dir.0.join("cmg.osdi"))
+            .status()?
+            .success());
+        let path = dir.0.join("device.sp");
+        for (element, card, sign) in [
+            ("M", "pmos level=72", -1.),
+            ("N", "bsimcmg_va devtype=0", -1.),
+            ("M", "nmos level=72", 1.),
+            ("N", "bsimcmg_va devtype=1", 1.),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "CMG\npre_osdi cmg.osdi\n.model fin {card}\n{element}1 d g 0 0 fin l=30n\n.end"
+                ),
+            )?;
+            let deck = deck::load_deck(&path, &Default::default())?;
+            let (_, device) = isolate(&deck, None)?;
+            assert_eq!(device.polarity, sign, "{card}");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

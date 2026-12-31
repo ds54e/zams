@@ -255,6 +255,27 @@ impl AnalyticWaveform {
         }
     }
 
+    /// Right curvature of an EXP drive, including at the first sample.
+    pub(crate) fn exp_curvature(&self, time: f64) -> Option<f64> {
+        let Shape::Exp {
+            initial,
+            pulsed,
+            rise,
+            fall,
+        } = self.shape
+        else {
+            return None;
+        };
+        let tail = |delay: f64, tau: f64| {
+            if time < delay {
+                0.
+            } else {
+                ((delay - time) / tau).exp() / tau / tau
+            }
+        };
+        Some((pulsed - initial) * (tail(self.delays[1], fall) - tail(self.delays[0], rise)))
+    }
+
     /// Closed-form derivative of a sinusoidal drive on its active interval.
     /// The caller handles the left limit at a delayed onset.
     pub(crate) fn sine_derivative(&self) -> Option<Self> {
@@ -1003,7 +1024,7 @@ mod tests {
         }
         let default = AnalyticWaveform::parse("sffm", &[0., 1.], 0.1, 2.)?;
         assert!((default.sample(t).0 - 0.15643446641832898).abs() < 1e-14);
-        for args in [&[0., 1.][..], &[0., 1., 0., 0., 0., 0.]] {
+        for args in [&[0., 1.][..], &[0., 1., 0., 0., 0., 0.], &[0., 1., 0., 0.1]] {
             assert_eq!(sample("exp", args, 0.05)?, 0.);
             assert!((sample("exp", args, 0.15)? - 0.3934693402873666).abs() < 1e-14);
             assert!((sample("exp", args, 0.25)? - 0.3834004995642036).abs() < 1e-14);

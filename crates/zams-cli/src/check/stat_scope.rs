@@ -67,8 +67,7 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
     // Keep the waveform elaboration for draw discovery, including a draw
     // on a waveform that a DC-only deck never uses. Bind a second view only
     // when the declared analyses also need independent-source biases.
-    let bias_inputs =
-        std::cell::LazyCell::new(|| deck::load_inputs(path, &flags, false, Some("op")));
+    let bias_inputs = std::cell::LazyCell::new(|| deck::load_bias_inputs(path, &flags));
     let mut bias_plan = None;
     let mut checks = Vec::new();
     let mut active_sites = 0;
@@ -187,18 +186,24 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
             row.elements.extend(changed.iter().map(|s| s.to_string()));
             if kind == "mismatch" {
                 let inherited = scopes.instances.get(owner).filter(|(_, m)| *m > 1.);
-                if let Some((_, m)) = inherited {
+                // Spectre statistics already average independent instance
+                // copies by scaling the draw width by 1/sqrt(m). Expression
+                // draws still share one value across all inherited copies.
+                let averaged = scopes.statistics.contains_key(&key);
+                if let Some((_, m)) = inherited.filter(|_| !averaged) {
                     row.reason = Some(format!(
                         "{owner} m={m} collapses parallel copies into one mismatch draw"
                     ));
                 }
-                // An element multiplier collapses its parallel copies just
-                // like an instance multiplier does.
+                // Flattening includes the instance factor in primitive m.
+                // A device's own multiplier still shares the same draw.
+                let independent = inherited.filter(|_| averaged).map_or(1., |(_, m)| *m);
                 if let Some((name, m)) = changed.iter().find_map(|&name| {
                     let m = elements
                         .iter()
                         .find_map(|e| e.get(name))
-                        .map_or(1., |d| d.copies(inherited.is_some()))
+                        .map_or(1., |d| d.copies(inherited.is_some()) / independent)
+                        .max(1.)
                         * scopes.copies.get(name).unwrap_or(&1.);
                     (m > 1.).then_some((name, m))
                 }) {

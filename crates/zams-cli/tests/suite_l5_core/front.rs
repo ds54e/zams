@@ -128,6 +128,47 @@ fn deterministic_rows(deck: &Deck, analysis: &str, probe: &str) -> Vec<Vec<f64>>
 }
 
 #[test]
+fn issue_1546_balanced_sensors_and_grounded_guard() {
+    let src = "balanced bridge
+V1 in 0 DC 1
+R1 in b 1k
+R2 b 0 500
+R3 in bn 1k
+R4 bn 0 500
+H1 b q1 V1x 392.63
+V1x q1 q 0
+H2 q q2 V2x 638.97
+V2x q2 bn 0
+.end";
+    let deck = Deck::new(src);
+    let dc = || deterministic_rows(&deck, "dc", "v(b),v(bn),i(v1x),i(v2x)");
+    let row = &dc()[0];
+    close(row[0], 1. / 3., 1e-15);
+    close(row[1], 1. / 3., 1e-15);
+    assert_eq!(&row[2..], &[0., 0.]);
+    deck.write("test.sp", &src.replace("R4 bn 0 500", "R4 bn 0 500.001"));
+    let current =
+        (1. / 3. - 500.001 / 1500.001) / (1000. / 3. + 392.63 + 638.97 + 500001. / 1500.001);
+    for &i in &dc()[0][2..] {
+        close(i, current, 1e-18);
+    }
+
+    let guard = Deck::new(
+        "grounded guard
+V1 s 0 PULSE(0.5 1 1n 1n 1n 5n 20n)
+Rs s a 50
+Rl b 0 50
+W1 N=2 a 0 0 b 0 0 RLGCMODEL=m L=0.1
+.model m W MODELTYPE=RLGC N=2 Lo=300n 40n 280n Co=120p -10p 130p Ro=5 0 5
+.tran 0.1n 10n
+.end",
+    );
+    let wave = deterministic_rows(&guard, "sim", "v(b)");
+    close(wave[0][1], 25. / 100.5, 1e-12);
+    assert!(wave.iter().any(|row| row[1] > 0.45));
+}
+
+#[test]
 fn issue_2002_meyer_gate_keeps_the_disabled_pad_dc_solution() {
     let src = "Disabled pad forced above VDD
 .model n nmos level=1 vto=0.4 kp=200u tox=4n
@@ -8280,6 +8321,28 @@ fn capacitor_model_applies_scaled_dimensions_and_preserves_zero_capacitance() {
 }
 
 #[test]
+fn passive_model_tnom_follows_the_declaration_through_a_subcircuit() {
+    let src = "* nominal temperatures
+.temp 77
+.model film r(rsh=100 tc1=.01)
+.model plate c(cj=1m tc1=.01)
+.subckt cell p
+.options tnom=77
+R1 p 0 film l=10u w=1u
+C1 p 0 plate l=10u w=10u
+.ends
+X1 in cell
+V1 in 0 AC 1
+.options tnom=27
+.ac lin 1 1meg 1meg";
+    let ac = |src: &str| deterministic_rows(&Deck::new(src), "ac", "i(v1)");
+    let actual = ac(src);
+    close(actual[0][1], -1. / 1500., 1e-16);
+    close(actual[0][2], -std::f64::consts::TAU * 1e6 * 150e-15, 1e-19);
+    assert_eq!(actual, ac(&src.replace("tc1=.01", "tc1=.01 tnom=27")));
+}
+
+#[test]
 fn capacitor_temperature_defaults_follow_model_and_instance_scopes() {
     let src = "* nominal temperatures
 .temp 77
@@ -15793,6 +15856,68 @@ R3 r 0 50
 }
 
 #[test]
+fn issue_1514_bsim4_sram_releases_clamped_storage_nodes() {
+    let deck = Deck::new("two 6T cells on one pair of bit lines, word line off
+.model nch nmos level=54 vth0=0.42 dsub=0.1 lpe0=0 xj=0.1u nsd=2e20 pclm=0.6 pscbe2=1e-7 pdits=0.08 pditsd=0.23
++ cgbo=2.56e-11 cgdl=2.6e-10 cgsl=2.6e-10 ckappas=0.03 voffcv=0.02 jswgs=1e-10 cjs=1m cjsws=1e-10
+.model pch pmos level=54 vth0=-0.42 dsub=0.1 lpe0=0 xj=0.1u nsd=2e20 pclm=0.6 pscbe2=1e-7 pdits=0.08 pditsd=0.23
++ cgbo=2.56e-11 cgdl=2.6e-10 cgsl=2.6e-10 ckappas=0.03 voffcv=0.02 jswgs=1e-10 cjs=1m cjsws=1e-10
+Vdd vdd 0 1.8
+Ml0 q0 b0 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mr0 b0 q0 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mu0 q0 b0 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mv0 b0 q0 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mx0 bl wl q0 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+My0 blb wl b0 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+Ml1 q1 b1 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mr1 b1 q1 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mu1 q1 b1 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mv1 b1 q1 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mx1 bl wl q1 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+My1 blb wl b1 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+.ic v(q1)=1.8 v(b1)=0
+Vwl wl 0 0
+Rbl bl vdd 10k
+Rblb blb vdd 10k
+.tran 10p 1n
+.end");
+    let csv = output(deck.run_exact("sim", &["--probe", "v(q1)"]));
+    let (end, high) = csv.lines().last().unwrap().split_once(',').unwrap();
+    close(end.parse().unwrap(), 1e-9, 1e-22);
+    close(high.parse().unwrap(), 1.8, 1e-4);
+}
+
+#[test]
+fn issue_1514_common_gate_switches_preserve_sampled_voltage() {
+    let deck = Deck::new(
+        "bottom-plate sampling switch pair
+.model nch nmos level=54 vth0=.5
+V1 p1 0 pulse(0 1.8 5n 1n 1n 48n 100n)
+Vin in 0 1.0
+Vcm cm 0 0.9
+Mw1 in p1 a 0 nch w=2u l=0.18u
+Mw2 b p1 cm 0 nch w=2u l=0.18u
+Cs a b 0.5p
+.tran 0.1n 100n 0 0.05n
+.meas tran va find v(a) at=54n
+.meas tran vb find v(b) at=54n
+.end",
+    );
+    for method in ["be", "trbdf2"] {
+        let out = deck.run_exact("sim", &["--method", method]);
+        let measures = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{method}: {measures}");
+        for (name, value) in [("va", 1.), ("vb", 0.9)] {
+            let v = measures
+                .lines()
+                .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+                .unwrap();
+            close(v.parse().unwrap(), value, 1e-6);
+        }
+    }
+}
+
+#[test]
 fn tranmatch_linear_terminal_voltage_uses_adaptive_steps() {
     let deck = Deck::new(
         "series RLC
@@ -15808,6 +15933,28 @@ C1 p 0 10p
     // Reference from the same circuit with a maximum step of 2 ps.
     close(fields[1].parse().unwrap(), 1.605, 0.002);
     close(fields[3].parse().unwrap(), 0.00603, 0.00005);
+}
+
+#[test]
+fn issue_1511_forced_choke_keeps_adaptive_voltage_and_sigma() {
+    for load in [
+        "V9 z 0 1\nR9 z y 1k\nD9 y 0 dm\n.model dm d is=1e-14",
+        "E9 y 0 a 0 1\nR9 y 0 1k",
+    ] {
+        let deck = Deck::new(&format!(
+            "Forced choke at two full periods
+Iin 0 a SIN(0 1m 100meg)
+L1 a 0 {{agauss(1u,10n,1)}}
+{load}
+.tran 0.5n 20n
+.end"
+        ));
+        let csv = output(deck.run_exact("tranmatch", &["--probe", "v(a)"]));
+        let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        let peak = 1e-6 * std::f64::consts::TAU * 100e6 * 1e-3;
+        close(fields[1].parse().unwrap(), peak, 1e-4);
+        close(fields[3].parse().unwrap(), 0.01 * peak, 1e-6);
+    }
 }
 
 #[test]
@@ -16790,6 +16937,50 @@ fn verified_ic_release_solves_the_first_positive_print_time() {
             output(deck.run("sim", &["--probe", "v(out)", "--verify-ngspice"])),
             plain
         );
+    }
+}
+
+#[test]
+fn issue_1504_iq_rotates_the_carrier_once_and_preserves_its_offset() {
+    let run = |source: &str| {
+        let deck = Deck::new(&format!(
+            "Nonlinear IQ load
+{source}
+R1 in out 1k
+C1 out 0 10p
+B1 out 0 I=0.1m*v(out)+0.05m*v(out)*v(out)
+.hb 10meg 9"
+        ));
+        let text = output(deck.run_exact(
+            "hb",
+            &[
+                "--envelope",
+                "--dtau",
+                "1u",
+                "--iq",
+                "1,0;0.5,0.5;0.5,0.5",
+                "--probe",
+                "v(out)",
+                "--format",
+                "json",
+            ],
+        ));
+        let report = json::parse(&text);
+        let rows = report["rows"].array();
+        let last = rows.as_chunks::<10>().0.last().unwrap();
+        (last[0].at(6), last[1].at(8), last[1].at(9))
+    };
+    let (dc, peak, phase) = run("V1 in 0 SIN(0 0.1 10meg)");
+    close(peak, 0.05592, 1e-5);
+    for source in [
+        "V1 in 0 SIN(0 0.1 10meg 0 0 30)",
+        // The Norton equivalent has a distinct OP bias and scaled SIN offset.
+        "V1 in 0 -0.02\nI1 0 out DC 0.2m SIN(0.01m 0.05m 10meg 0 0 30) m=2",
+    ] {
+        let (bias, amplitude, angle) = run(source);
+        close(bias, dc, 1e-10);
+        close(amplitude, peak, 1e-10);
+        close(angle, phase + 30., 1e-7);
     }
 }
 
@@ -18136,6 +18327,34 @@ fn compile_osdi_fixture(deck: &Deck, source: &std::path::Path) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1090_one_terminal_osdi_load_divides_the_supply() {
+    let deck = Deck::new("");
+    deck.write(
+        "load.va",
+        r#"`include "disciplines.vams"
+module gload(p);
+inout p; electrical p;
+parameter real g=1m;
+analog I(p) <+ g*V(p);
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("load.va"));
+    for source in [
+        "load\nV1 a 0 1\nR1 a o 1k\nN1 o mload\n.model mload gload g=1m",
+        "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R1 (a o) resistor r=1k
+N1 (o) mload
+model mload gload g=1m",
+    ] {
+        deck.write("test.sp", source);
+        let csv = output(deck.run_exact("dc", &["--osdi", "model.osdi", "--probe", "v(o)"]));
+        close(csv.lines().nth(1).unwrap().parse().unwrap(), 0.5, 1e-12);
+    }
 }
 
 #[test]
@@ -19743,6 +19962,93 @@ fn issue_1166_schmitt_timing_resolves_regeneration_even_on_a_coarse_print_grid()
 }
 
 #[test]
+fn issue_1516_capacitor_draw_has_no_bsim4_bias_shift() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let deck = Deck::new("two-stage Miller op amp in unity feedback
+.model nch nmos level=54 toxe=4.1n vth0=0.42 k1=0.55 k2=0.01 lpe0=0 xj=0.1u ngate=1e20 u0=0.035 vsat=9e4
+.model pch pmos level=54 toxe=4.1n vth0=-0.42 k1=0.55 k2=0.01 lpe0=0 xj=0.1u ngate=1e20 u0=0.0095 vsat=7e4
+Vdd vdd 0 1.5
+Vin inp 0 0.9
+Mb1 vbn vbn 0 0 nch w=4u l=1u
+Mb2 vbp vbn sr 0 nch w=4u l=1u m=4
+Rb sr 0 4k
+Mb3 vbn vbp vdd vdd pch w=10u l=1u
+Mb4 vbp vbp vdd vdd pch w=10u l=1u
+M1 x1 inm tail vdd pch w=20u l=0.5u m=2
+M2 x2 inp tail vdd pch w=20u l=0.5u m=2
+M3 x1 x1 0 0 nch w=5u l=0.5u m=2
+M4 x2 x1 0 0 nch w=5u l=0.5u m=2
+M5 tail vbp vdd vdd pch w=10u l=1u m=4
+M6 out x2 0 0 nch w=10u l=0.5u m=8
+M7 out vbp vdd vdd pch w=10u l=1u m=16
+Rz x2 zz 800
+Cc zz out 1p
+CL out 0 {2p*(1+agauss(0,0.01,1))}
+RL out 0 100k
+Vprobe out inm 0
+.stb Vprobe dec 50 1k 10g
+.end");
+    let csv = output(deck.run_exact("stbmatch", &["--osdi", lib.to_str().unwrap()]));
+    // Central differences of Tian margins with CL = 1.98 and 2.02 pF.
+    for (name, value, sigma) in [
+        ("unity_gain_hz", 50.34e6, 14e3),
+        ("phase_margin_deg", 80.02, 0.087),
+    ] {
+        let row = csv
+            .lines()
+            .find(|r| r.starts_with(&format!("\"{name}\",")))
+            .unwrap();
+        let fields: Vec<_> = row.split(',').collect();
+        close(fields[1].parse().unwrap(), value, value * 2e-4);
+        close(fields[2].parse().unwrap(), sigma, sigma * 0.01);
+    }
+}
+
+#[test]
+fn mixed_bsim4_mismatch_matches_spice_model_and_instance_draws() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let deck = Deck::new("");
+    for (width, threshold) in [("5u", "{0.45+dv}"), ("{5u+dv*1u}", "0.45")] {
+        let mos = format!(
+            ".param dv=agauss(0,0.01,1)
+M1 out g 0 0 nm w={width} l=0.5u
+.model nm nmos level=54 version=4.8 toxe=4n vth0={threshold} u0=0.04 k1=0.5 k2=0"
+        );
+        deck.write(
+            "test.sp",
+            &format!("amp\nVdd vdd 0 1.8\nVg g 0 dc 0.7 ac 1\nR1 vdd out 2k\n{mos}\n.end"),
+        );
+        deck.write(
+            "amp.scs",
+            &format!(
+                "simulator lang=spectre
+Vdd (vdd 0) vsource dc=1.8
+Vg (g 0) vsource dc=0.7 mag=1
+R1 (vdd out) resistor r=2k
+simulator lang=spice
+{mos}"
+            ),
+        );
+        for mode in ["dcmatch", "acmatch"] {
+            let mut args = vec!["--osdi", lib.to_str().unwrap(), "--probe", "v(out)"];
+            if mode == "acmatch" {
+                args.extend(["--start", "1k"]);
+            }
+            let reference = output(deck.run(mode, &args));
+            let slope = reference.lines().nth(1).unwrap().split(',').nth(4).unwrap();
+            assert!(slope.parse::<f64>().unwrap().abs() > 1e-5);
+            assert_eq!(output(deck.run_netlist("amp.scs", mode, &args)), reference);
+        }
+    }
+}
+
+#[test]
 fn issue_1188_off_bsim4_switch_preserves_ac_sensitivity_and_mismatch() {
     let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
     if !lib.is_file() {
@@ -20744,6 +21050,36 @@ E1 y 0 x1.{reference} 0 2
 }
 
 #[test]
+fn batch_sp_json_includes_complex_port_matrices_with_or_without_control() {
+    for card in [".sp lin 2 1meg 2meg", ".control\nsp lin 2 1meg 2meg\n.endc"] {
+        let deck = Deck::new(&format!(
+            "matched pad
+V1 a 0 DC 0 AC 1 portnum 1 z0 50
+V2 b 0 DC 0 AC 1 portnum 2 z0 50
+R1 a c 16.6667
+R2 c b 16.6667
+R3 c 0 66.6667
+{card}
+.end"
+        ));
+        let report = batch_report(&deck, &[]);
+        let table = &report["runs"].array()[0]["table"];
+        let columns = table["columns"].array();
+        assert_eq!(columns.len(), 25);
+        assert_eq!(columns[5]["name"].string(), "real(s_2_1)");
+        assert_eq!(columns[13]["name"].string(), "real(y_2_1)");
+        assert_eq!(columns[22]["name"].string(), "imag(z_2_1)");
+        let rows = table["rows"].array();
+        assert_eq!(rows.len(), 2);
+        for (row, hz) in rows.iter().zip([1e6, 2e6]) {
+            assert_eq!(row.at(0), hz);
+            assert!((row.at(5) - 0.5).abs() < 1e-6);
+            assert_eq!(row.at(6), 0.);
+        }
+    }
+}
+
+#[test]
 fn issue_1433_dotted_instance_probes_and_fork_names() {
     let deck = Deck::new(
         "bias
@@ -20810,4 +21146,68 @@ fn issue_1433_spef_coupling_and_aging_use_dotted_names() {
     deck.write("test.sp", "aging\nV1 in 0 .7\nV2 dd 0 1.8\nR1 dd out 1k\nM.1 out in 0 0 n w=10u l=1u\n.model n nmos(level=1 vto=.3 kp=200u)\n.end");
     let aging = |device: &str| output(deck.run("aging", &["--sens", "--device", device]));
     assert_eq!(aging("M.1"), aging("m%2e1"));
+}
+
+#[test]
+fn batch_four_json_retains_harmonic_frequency_and_phase() {
+    let deck =
+        Deck::new("sine\nV1 in 0 sin(0 1 1k)\nR1 in 0 1k\n.tran 10u 2m\n.four 1k v(in)\n.end");
+    let report = batch_report(&deck, &[]);
+    let table = &report["runs"].array()[1]["table"];
+    assert_eq!(table["columns"].array()[2]["name"].string(), "phase_deg");
+    let rows = table["rows"].array();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[1].at(0), 1e3);
+    assert!((rows[1].at(1) - 1.).abs() < 1e-5);
+    assert!((rows[1].at(2) + 90.).abs() < 1e-4);
+}
+
+#[cfg(unix)]
+#[test]
+fn gm_id_rebuilds_temperature_resistance_and_spectre_parameter_sweeps() {
+    let deck = Deck::new("");
+    compile_mock_mos(&deck.0.join("mos.osdi"));
+    let run = |cmd, threads| output(deck.run(cmd, &["--osdi", "mos.osdi", "--threads", threads]));
+    for (axis, prefix, rows) in [
+        ("temp 27 127 100", "temp,", 2),
+        ("Rd 1k 3k 2k", "rd,", 2),
+        ("Vg 0.7 0.9 0.2 temp 27 127 100", "temp,source_value,", 4),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "bias
+.model bin mos4
+Vd dd 0 0.9
+Vg g 0 0.7
+Rd dd d 1k
+M1 d g 0 0 bin rd=0
+.dc {axis}
+.end"
+            ),
+        );
+        let csv = run("gm-id", "1");
+        assert!(csv.starts_with(&format!("{prefix}instance,gm_S,")), "{csv}");
+        assert_eq!(csv.lines().count(), rows + 1);
+        assert_eq!(csv, run("dc", "4"));
+    }
+    deck.write(
+        "test.sp",
+        "simulator lang=spectre
+parameters rr=1k
+Vd (dd 0) vsource dc=0.9
+Vg (g 0) vsource dc=0.7
+Rd (dd d) resistor r=rr
+model bin mos4
+M1 (d g 0 0) bin rd=0
+save d
+a1 dc param=rr values=[1k 3k]",
+    );
+    let csv = run("gm-id", "4");
+    assert!(csv.starts_with("rr,instance,gm_S,"), "{csv}");
+    assert!(
+        csv.contains("\n1000,\"m1\",") && csv.contains("\n3000,\"m1\","),
+        "{csv}"
+    );
+    assert_eq!(csv, run("gm-id", "1"));
 }

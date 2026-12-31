@@ -204,6 +204,57 @@ const NETWORK: &str = "[Version] 2.0
 ";
 
 #[test]
+fn issue_1613_passivity_reads_network_samples_without_noise_or_information() {
+    let f = Fixture::new("");
+    let path = f.0.join("pad.s2p");
+    let audit = ["sp", "pad.s2p", "--passivity", "audit"];
+    let data = "0 0 0 0.5 0 0.5 0 0 0\n2 0 0 0.5 0 0.5 0 0 0";
+    let noise = "1 1.5 0.3 40 0.4\n2 2 0.3 60 0.5";
+    fs::write(&path, format!("# GHz S MA R 50\n{data}")).unwrap();
+    let expected = f.run(&audit, 0);
+    for header in ["#", "# GHz S MA", "# S MA GHz R 50", "\u{feff}# R 50"] {
+        fs::write(&path, format!("{header}\n{data}\n{noise}")).unwrap();
+        assert_eq!(f.run(&audit, 0), expected);
+    }
+    let v2 = format!(
+        "[Version] 2.0\n# MA\n[Number of Ports] 2\n[Two-Port Data Order] 21_12\n\
+         [Number of Frequencies] 2\n[Number of Noise Frequencies] 2\n\
+         [Begin Information]\n[Manufacturer] X\n[End Information]\n\
+         [Network Data]\n{data}\n[Noise Data]\n{noise}\n[End]"
+    );
+    fs::write(f.0.join("pad.ts"), &v2).unwrap();
+    assert_eq!(
+        f.run(&["sp", "pad.ts", "--passivity", "audit"], 0),
+        expected
+    );
+    f.run(
+        &[
+            "sp",
+            "pad.ts",
+            "--passivity",
+            "project",
+            "--touchstone",
+            "out.ts",
+        ],
+        0,
+    );
+    assert_eq!(
+        f.run(&["sp", "out.ts", "--passivity", "audit"], 0),
+        expected
+    );
+    for bad in [
+        v2.replace("# MA", "# MA RI"),
+        v2.replace("[End Information]", ""),
+        v2.replace("Frequencies] 2\n[Begin", "Frequencies] 1\n[Begin"),
+        v2.replace("60 0.5", "60 NaN"),
+        format!("#\n{data}\n{noise}\n{data}"),
+    ] {
+        fs::write(&path, bad).unwrap();
+        f.run(&audit, 3);
+    }
+}
+
+#[test]
 fn audit_grades_samples_and_projection_round_trips_order_phase_and_references() {
     let f = Fixture::new("");
     let path = f.0.join("in.s2p");

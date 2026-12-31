@@ -226,6 +226,139 @@ fn margins(report: &str) -> [f64; 4] {
     })
 }
 
+fn replayed_clock(launch: &str) -> Bench {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        &format!(
+            "`timescale 1ps/1ps
+module dut(input ck, output reg q);
+  initial q=0;
+  always @({launch} ck) q<=~q;
+endmodule"
+        ),
+    );
+    b.put(
+        "dut.sp",
+        "RC clock
+.param td=1n
+Vc ck 0 PULSE(0 1 {td} 100p 100p 900p 2n)
+R1 ck a 1k
+C1 a 0 100f
+Rq q 0 10k
+.tran 20p 10n
+.end",
+    );
+    b
+}
+
+fn replay_map(limits: &str) -> String {
+    format!(
+        r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":1.0}},"ports":{{
+        "a2d":[{{"port":"ck","node":"a"}}],"d2a":[{{"port":"q","node":"q"}}]}}}},
+        "checks":{{"setup_hold":[{{"name":"io","data":"q","clock":"ck",{limits}}}]}}}}"#
+    )
+}
+
+#[test]
+fn setup_hold_replayed_clock_cannot_follow_its_toggle_output() {
+    let b = replayed_clock("posedge");
+    let map = replay_map(r#""setup_ps":100,"hold_ps":0"#);
+    b.put("map.json", &map);
+    for (td, tick) in [
+        ("td=1.00005n", "1ps"),
+        ("td=1.0005n", "100fs"),
+        ("td=1.0005n", "10fs"),
+    ] {
+        let report = super::expect_code(
+            b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--tick",
+                    tick,
+                    "--set",
+                    td,
+                ],
+            ),
+            0,
+        );
+        let [setup, hold, wire_setup, wire_hold] = margins(&report);
+        assert!((setup - 1.9e-9).abs() <= 1e-12, "{report}");
+        assert!((wire_setup - 1.9e-9).abs() <= 1e-12, "{report}");
+        assert_eq!((hold, wire_hold), (0., 0.));
+    }
+    // Both thresholds of a 10 fs ramp precede the replayed root. Its
+    // near threshold still violates a 5 fs hold requirement.
+    b.put(
+        "map.json",
+        &map.replace(r#""vdd":1.0"#, r#""vdd":1.0,"tr_ps":0.01"#)
+            .replace(r#""hold_ps":0"#, r#""hold_ps":0.005"#),
+    );
+    let report = super::expect_code(
+        b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+                "--set",
+                "td=1.00005n",
+            ],
+        ),
+        1,
+    );
+    let [setup, hold, ..] = margins(&report);
+    assert!((setup - 1.9e-9).abs() < 1e-12, "{report}");
+    assert!((hold + 1.7e-15).abs() < 1e-18, "{report}");
+}
+
+#[test]
+fn replayed_clock_hold_counts_only_selected_capture_edges() {
+    // Each delay puts the launching edge just past DRIVE on replay. A falling
+    // launch is half a cycle after the default capture, but coincident with
+    // a falling capture. The 10 ns run has five rises and four falls.
+    for (launch, td, edge, captures, slack_ps) in [
+        ("posedge", "td=1.00005n", None, 5., -100.),
+        ("negedge", "td=1.00001n", None, 5., 900.),
+        ("negedge", "td=1.00001n", Some("falling"), 4., -100.),
+        ("negedge", "td=1.00001n", Some("both"), 9., -100.),
+    ] {
+        let b = replayed_clock(launch);
+        let mut limits = String::from(r#""hold_ps":100"#);
+        if let Some(edge) = edge {
+            limits.push_str(&format!(r#","clock_edge":"{edge}""#));
+        }
+        b.put("map.json", &replay_map(&limits));
+        let report = super::expect_code(
+            b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--json",
+                    "--set",
+                    td,
+                ],
+            ),
+            i32::from(slack_ps < 0.),
+        );
+        let doc = super::json::parse(&report);
+        let timing = &doc["summary"]["timing"].array()[0];
+        for domain in ["physical", "wire"] {
+            assert_eq!(timing[domain]["captures"].number(), captures, "{report}");
+            let hold = timing[domain]["worst"].array()[0]["slack_s"].number();
+            assert!((hold * 1e12 - slack_ps).abs() < 1., "{report}");
+        }
+    }
+}
+
 #[test]
 fn timing_checks_do_not_pass_with_dropped_delays_2104_2117() {
     let b = Bench::new();

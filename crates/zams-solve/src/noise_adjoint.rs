@@ -434,6 +434,12 @@ struct PortNoise {
     external: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ThermalSlope {
+    Relative(f64),
+    Short(Node, f64),
+}
+
 // Sparse partials at the operating point. Each AC derivative is either a
 // direct card derivative or a mixed derivative with respect to a bias.
 #[derive(Default)]
@@ -444,8 +450,8 @@ struct Model<'a> {
     ports: Vec<PortNoise>,
     ac: Vec<Stamp>,
     dc: Vec<(usize, Pair, f64)>,
-    // Source index, parameter column and logarithmic density derivative.
-    thermal: Vec<(usize, usize, f64)>,
+    // Source index, parameter column and density derivative.
+    thermal: Vec<(usize, usize, ThermalSlope)>,
     junctions: Vec<Junction>,
     channels: Vec<Channel<'a>>,
 }
@@ -541,25 +547,18 @@ impl<'a> Model<'a> {
         // The ordinary sweep groups series noise with the channel. The
         // adjoint needs the individual thermal powers for RD and RS.
         for (name, device) in series {
-            if let Device::Resistor(i, ..) = device {
+            if let Device::Resistor(i, _, scale) = device {
                 model.labels[i] = name.as_str().into();
-                model.add_thermal(
-                    &columns,
-                    &name,
-                    i,
-                    c.core.resistor_branches.contains_key(&i),
-                )?;
+                model.add_thermal(&columns, &name, c, i, scale)?;
             }
         }
         for (name, device) in devices {
             match device {
-                Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
-                    model.add_thermal(
-                        &columns,
-                        name,
-                        *i,
-                        c.core.resistor_branches.contains_key(i),
-                    )?;
+                Device::Resistor(i, _, scale) => {
+                    model.add_thermal(&columns, name, c, *i, *scale)?;
+                }
+                Device::DiodeSeries(i, area) => {
+                    model.add_thermal(&columns, name, c, *i, 1. / area)?;
                 }
                 Device::Diode { index, cap } => {
                     // Without avalanche both the current and conductance
@@ -695,8 +694,9 @@ impl<'a> Model<'a> {
         &mut self,
         columns: &BTreeMap<String, usize>,
         name: &str,
+        c: &Circuit,
         i: usize,
-        kvl: bool,
+        scale: f64,
     ) -> Result<()> {
         let j = columns
             .get(name)
@@ -711,8 +711,19 @@ impl<'a> Model<'a> {
             )));
         }
         // KVL voltage noise is proportional to R, KCL current noise to 1/R.
-        let sign = if kvl { 1. } else { -1. };
-        self.thermal.push((i, j, sign / self.parameters[j].1));
+        let nominal = self.parameters[j].1;
+        let slope = if nominal == 0. {
+            let (row, slope) = c.short_noise_partial(i, scale);
+            ThermalSlope::Short(row, slope)
+        } else {
+            let sign = if c.core.resistor_branches.contains_key(&i) {
+                1.
+            } else {
+                -1.
+            };
+            ThermalSlope::Relative(sign / nominal)
+        };
+        self.thermal.push((i, j, slope));
         Ok(())
     }
 
@@ -827,7 +838,10 @@ impl<'a> Model<'a> {
                 .get(i)
                 .filter(|(label, _)| label.as_ref() == name)
                 .ok_or_else(|| error(format!("missing or misplaced noise power for {name}")))?;
-            grad.direct[j] += slope * psd;
+            grad.direct[j] += match slope {
+                ThermalSlope::Relative(d) => d * psd,
+                ThermalSlope::Short(row, d) => h[row.0].power().weighted(d).value(),
+            };
         }
         for d in &self.junctions {
             let weight = difference(h, d.rows).norm2();
@@ -1511,6 +1525,7 @@ D1 out 0 det area=2
 
     #[test]
     fn missing_thermal_columns_and_permuted_labels_return_errors() -> Result<()> {
+        let c = parse_netlist("Rs in out 50\nRl out 0 2")?;
         let mut model = Model {
             labels: vec!["d1.rs".into(), "rs".into()],
             parameters: vec![("rs".into(), 50.), ("d1.rs".into(), 2.)],
@@ -1519,20 +1534,22 @@ D1 out 0 det area=2
         let columns = BTreeMap::from([("rs".into(), 0), ("d1.rs".into(), 1)]);
         for (i, name) in ["rs", "d1.rs"].into_iter().enumerate() {
             let err = model
-                .add_thermal(&BTreeMap::new(), name, i, false)
+                .add_thermal(&BTreeMap::new(), name, &c, i, 1.)
                 .unwrap_err();
             assert!(
                 err.to_string().contains("missing noise parameter column"),
                 "{err}"
             );
             for index in [i, 2] {
-                let err = model.add_thermal(&columns, name, index, false).unwrap_err();
+                let err = model
+                    .add_thermal(&columns, name, &c, index, 1.)
+                    .unwrap_err();
                 assert!(err.to_string().contains("label mismatch"), "{err}");
             }
         }
         assert!(model.thermal.is_empty());
         model.labels.swap(0, 1);
-        model.add_thermal(&columns, "rs", 0, false)?;
+        model.add_thermal(&columns, "rs", &c, 0, 1.)?;
         let reversed = [("d1.rs".into(), 1.), ("rs".into(), 2.)];
         let mut grad = Gradient {
             direct: vec![0.; 2],

@@ -203,6 +203,8 @@ impl HbPacPlan<'_> {
         system.pac_band(self.circuit, (self.k as i32 + l) as usize, rhs)
     }
     fn check_drive(&self, l: i32, rhs: &[Z]) -> Result<()> {
+        // PXF and incremental HB verification also prepare this plan.
+        self.circuit.reject_bjt_ptf("HB PAC")?;
         if l.unsigned_abs() as usize > self.k
             || rhs.len() != self.prepared.pattern.n
             || rhs.iter().any(|z| !z.is_finite())
@@ -248,6 +250,7 @@ impl Circuit {
     /// unresolved Jacobian error if independent sampling grids disagree on a
     /// retained conductance or charge coefficient beyond tolerance.
     pub fn hb_pac(&self, orbit: &HarmonicBalance, f_in: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        self.reject_bjt_ptf("HB PAC")?;
         let dim = self.core.init.len();
         if rhs.len() != dim || rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("invalid HB PAC drive"));
@@ -269,7 +272,7 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe)
+        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe, &[])
     }
 
     /// Signed transfer table as in hb_pxf, with the orbit certified
@@ -280,7 +283,8 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous)?;
+        let mut table =
+            self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous, &[])?;
         // Solve on the same basis as the timing adjoint, then report -K..K.
         let skip = table.points.len() / 2 - (orbit.harmonics.len() - 1);
         table.points.truncate(table.points.len() - skip);
@@ -342,7 +346,20 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise)?;
+        self.hb_noise_transfers_with_rows(orbit, f_out, output, &[])
+    }
+
+    /// Include unit RHS drives in assembled row order for noise attribution.
+    /// These columns need no physical source or modification of the orbit.
+    pub fn hb_noise_transfers_with_rows(
+        &self,
+        orbit: &HarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+        row_names: &[String],
+    ) -> Result<XfTable> {
+        let mut table =
+            self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise, row_names)?;
         // A balanced mixer can leave roundoff in a cancelled band. Noise
         // referral divides by |gain|². Scale each source separately so a
         // weak source remains usable alongside a much stronger one.
@@ -367,10 +384,18 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
         analysis: SidebandAnalysis,
+        row_names: &[String],
     ) -> Result<XfTable> {
         let selector = self.output_selector(output)?;
+        if !row_names.is_empty() && row_names.len() != selector.len() {
+            return Err(error("HB noise drive count does not match assembled rows"));
+        }
         let system = self.hb_sideband_system(orbit, f_out, analysis)?;
-        let (sources, drives) = self.xf_drives();
+        let (mut sources, mut drives) = self.xf_drives();
+        for (i, name) in row_names.iter().enumerate() {
+            sources.push(XfSource::Current(name.clone()));
+            drives.push(self.xf_row_drive(Node(i)));
+        }
         // Attribution must use the same refined transfer as the PSD,
         // including the low words on differential drive rows.
         let center = match analysis {
@@ -445,6 +470,9 @@ impl Circuit {
         orbit: &HarmonicBalance,
         analysis: SidebandAnalysis,
     ) -> Result<PreparedConversion> {
+        if matches!(analysis, SidebandAnalysis::Noise) {
+            self.reject_bjt_ptf("HB PNoise")?;
+        }
         let dim = self.core.init.len();
         let k = orbit.harmonics.len().saturating_sub(1);
         let f0 = orbit.frequency_hz;
@@ -768,6 +796,7 @@ struct MosGrid {
 
 impl MosGrid {
     fn new(c: &Circuit, x: &[Vec<Z>], panels: usize, retained: usize) -> Result<Self> {
+        use crate::{DeviceEval, Mos1};
         let state = |theta: f64| {
             let mut s: Vec<_> = x[0].iter().map(|z| z.re).collect();
             for (h, band) in x.iter().enumerate().skip(1) {
@@ -781,6 +810,29 @@ impl MosGrid {
         let mut cuts: Vec<_> = (0..=panels).map(|i| i as f64 / panels as f64).collect();
         let states = super::synthesize(x, panels);
         for (_, mos) in &c.core.mos1_group {
+            // The body diode leaves its reverse plateau over only 0.002 VT.
+            // Both edges can fall between consecutive quadrature nodes.
+            let mut junctions = Vec::new();
+            mos.dc_junctions(&mut |p, n, isat, vt| {
+                if isat > 0. && p != n {
+                    junctions.push((p, n, Mos1::junction_transition(vt)));
+                }
+            });
+            for (p, n, knots) in junctions {
+                let coeff: Vec<_> = x
+                    .iter()
+                    .map(|band| {
+                        let v = |pin: Node| band.get(pin.0).copied().unwrap_or_default();
+                        v(p) - v(n)
+                    })
+                    .collect();
+                let swing = 2. * coeff[1..].iter().map(|z| z.abs()).sum::<f64>();
+                if knots.iter().any(|k| (k - coeff[0].re).abs() <= swing) {
+                    let mut phases = Vec::new();
+                    super::tangent::region_phases(&coeff, &knots, &mut phases)?;
+                    cuts.extend(phases.into_iter().map(|theta| theta / TAU));
+                }
+            }
             let regions = |s: &[f64]| {
                 let v = mos.terminals.map(|node| crate::voltage(s, node));
                 let (_, _, u, vds) = mos.op_bias(&v);

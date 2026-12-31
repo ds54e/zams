@@ -825,16 +825,15 @@ impl Comparator {
         if offset_gain == 0. {
             return Err(error("zero input sensitivity at dynamic offset"));
         }
-        // With a long regeneration interval even a roundoff-sized change
-        // in the bracketed input can exceed the output residual target.
-        // Refer that residual back through the solved small-signal gain.
+        // Regeneration can magnify a single input rounding step beyond
+        // the output tolerance. Check the equivalent input error at the
+        // bracketed root, using the same gain as the implicit derivative.
         let residual = root.output().abs();
-        if residual > 1e-10 * self[Vdd]
-            && residual / offset_gain.abs() > 16. * f64::EPSILON * self[Vdd]
+        if residual > 1e-10 * latch.vdd
+            && (residual >= spec.v_th_dec
+                || residual / offset_gain.abs() > 16. * f64::EPSILON * latch.vdd)
         {
-            return Err(error(
-                "dynamic offset failed to converge to a zero differential",
-            ));
+            return Err(error("unresolved dynamic offset at input precision"));
         }
         let derivative = |key: &Parameter| -offset.p[key] / offset_gain;
         let d_v_os_dyn: Vec<_> = parameters.iter().map(derivative).collect();
@@ -1016,6 +1015,29 @@ mod tests {
         c[Vto(InputP)] += 0.02;
         let latch = Latch::new(&c, spec)?;
         assert!((latch.initial(spec.v_in)[TAIL] - 0.56775).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1570_regeneration_limits_offset_resolution_at_the_input() -> Result<()> {
+        for fast in [false, true] {
+            let mut cell = Comparator::default();
+            let mut spec = Strobe::default();
+            if fast {
+                cell[Vdd] = 1.5;
+                cell[Vcm] = 1.;
+                spec.clock_rise = 20e-12;
+                spec.v_in = 0.011;
+            } else {
+                spec.steps = 200;
+            }
+            let result = cell.analyze(spec, &[Vcm], &[], 1)?;
+            let [delay, offset, ..] = oracle(&cell, spec)?;
+            assert!((result.v_os_dyn - offset).abs() < 2e-15);
+            assert!((result.t_decision - delay).abs() < 1e-22);
+            let fd = central(&cell, spec, Vcm, 1e-5)?[1];
+            assert!((result.d_v_os_dyn[0] / fd - 1.).abs() < 1e-5);
+        }
         Ok(())
     }
 

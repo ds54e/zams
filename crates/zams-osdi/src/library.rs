@@ -561,6 +561,7 @@ pub(crate) struct Model {
     pub load_noise03: Option<Noise03>,
     pub electrical: Vec<bool>,
     pub non_voltage_potentials: Vec<usize>,
+    pub reference_nodes: Vec<usize>,
     pub implicit_states: Vec<usize>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
@@ -808,7 +809,7 @@ fn check_module_flags(flags: u32, version: AbiVersion, accept: bool) -> Result<(
 // particular, four-terminal VBIC keeps dt internal, after the substrate.
 fn thermal_override(model: &str, terminals: u32, i: usize, node: &str) -> bool {
     use crate::{VBIC_4T, VBIC_5T, VBIC_GENERIC};
-    if model == "hicumL2va" {
+    if matches!(model, "hicumL0va" | "hicumL2va") {
         return terminals == 5 && i == 4 && node == "tnode";
     }
     match (crate::vbic_module(model), terminals, node) {
@@ -1510,6 +1511,7 @@ impl Model {
             let mut nodes = Vec::new();
             let mut electrical = Vec::new();
             let mut non_voltage_potentials = Vec::new();
+            let mut reference_nodes = Vec::new();
             let mut only_non_electrical_terminals = d.num_terminals != 0;
             let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
@@ -1549,6 +1551,19 @@ impl Model {
                 if non_voltage {
                     non_voltage_potentials.push(i);
                 }
+                // OpenVAF folds a declared ground into the equations but
+                // retains its V/A descriptor. Only a completely unused
+                // internal potential can share the reference slot.
+                if class == SlotClass::Internal
+                    && potential_units == Some(b"V")
+                    && residual_units == Some(b"A")
+                    && n.resist_residual_off == u32::MAX
+                    && n.react_residual_off == u32::MAX
+                    && n.resist_limit_rhs_off == u32::MAX
+                    && n.react_limit_rhs_off == u32::MAX
+                {
+                    reference_nodes.push(i);
+                }
                 if i < d.num_terminals as usize {
                     only_non_electrical_terminals &= class == SlotClass::Thermal || non_voltage;
                 }
@@ -1586,6 +1601,7 @@ impl Model {
                             | ("hisimhv_va"|"hisimhv_n4_va"|"hisimhv_n5_va","qi"|"qb"|"qbd")
                             | ("hicumL2va", "xf1" | "xf2" | "xf" | "n1" | "n2")
                             | ("PSP103VA" | "PSP103TVA" | "PSPNQS103VA", "NOI")
+                            | ("PSP104VA", "noi")
                     ) || (matches!(node_name.as_str(), "xf1" | "xf2")
                         && crate::vbic_module(&model_name).is_some()));
                 nodes.push(node_name);
@@ -1721,6 +1737,14 @@ impl Model {
                     }
                 }
             }
+            // A control may have a column but no row. Keep both endpoints
+            // of every declared connection, even an inactive collapse.
+            reference_nodes.retain(|&i| {
+                let touches = |p: &OsdiNodePair| p.node_1 as usize == i || p.node_2 as usize == i;
+                !jac.iter().any(|j| touches(&j.nodes))
+                    && !pairs.iter().any(touches)
+                    && !noise_sources.iter().any(|(_, p)| touches(p))
+            });
             // A correlated source can drive another residual-free internal
             // equation (for example ddt of the noise voltage). Follow column
             // to row in descriptor space, before any circuit nodes are tied.
@@ -1875,6 +1899,7 @@ impl Model {
                 load_noise03: None,
                 electrical,
                 non_voltage_potentials,
+                reference_nodes,
                 implicit_states,
                 charge_offsets,
                 typed_noise: false,
@@ -2272,6 +2297,9 @@ fn mapping_verifies_device_aliases_against_the_backing_file() -> io::Result<()> 
 
 #[test]
 fn electrical_thermal_overrides_require_the_descriptor_and_port() {
+    assert!(thermal_override("hicumL0va", 5, 4, "tnode"));
+    assert!(!thermal_override("hicumL0va", 5, 3, "tnode"));
+    assert!(!thermal_override("hicumL0va", 5, 4, "s"));
     assert!(thermal_override("hicumL2va", 5, 4, "tnode"));
     assert!(thermal_override("vbic13_4t", 4, 7, "dt"));
     assert!(thermal_override("vbic13_5t", 5, 4, "dt"));

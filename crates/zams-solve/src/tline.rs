@@ -28,8 +28,6 @@ pub(super) struct Line {
     pub copies: f64,
     internal: bool,
     pub(super) dc_chord: bool,
-    // Representative differential voltage of this line's DC component.
-    dc_port: Port,
     pub currents: [Node; 2],
 }
 
@@ -100,6 +98,52 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    // A winding or jumper may be declared after the line. Contract
+    // passive DC shorts once all branches are known. Voltage sources
+    // must stay out of this forest, even when their DC value is zero.
+    pub(super) fn constrain_line_loops(&mut self) {
+        if self.tlines.is_empty()
+            || (self.inductors.is_empty() && self.resistor_branches.is_empty())
+        {
+            return;
+        }
+        let ground = self.init.len();
+        let mut sets = circuit_components::Components::new(ground + 1);
+        let pin = |node: Node| node.0.min(ground);
+        for &(p, n, ..) in &self.inductors {
+            sets.join(pin(p), pin(n));
+        }
+        for &i in self.resistor_branches.keys() {
+            let (p, n, r) = self.resistors[i];
+            if r == 0. {
+                sets.join(pin(p), pin(n));
+            }
+        }
+        for line in &mut self.tlines {
+            if line.dc_chord {
+                continue;
+            }
+            // Cancel a common terminal in Vp - Vn = Vq - Vm. The
+            // remaining pair is itself a short for subsequent lines.
+            let [(p, n), (q, m)] = line
+                .ports()
+                .map(|(a, b)| (sets.root(pin(a)), sets.root(pin(b))));
+            let (a, b) = if n == m {
+                (p, q)
+            } else if p == q {
+                (n, m)
+            } else if p == n {
+                (q, m)
+            } else if q == m {
+                (p, n)
+            } else {
+                continue;
+            };
+            line.dc_chord = a == b;
+            sets.join(a, b);
+        }
+    }
+
     /// Connect a differential lossless line and return its two port-current unknowns.
     /// A line completing a loop of ideal throughs carries zero current at DC.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
@@ -134,16 +178,57 @@ impl CircuitBuilder {
         for ((p, n), i) in ports.into_iter().zip(currents) {
             self.stamp_vccs(p, n, i, GROUND, 1.);
         }
-        let (dc_port, dc_chord) = Line::dc_link(&mut self.tlines, ports);
+        let dc_chord = self.dc_link(ports);
         self.tlines.push(Line {
             spec,
             copies,
             currents,
             internal: false,
-            dc_port,
             dc_chord,
         });
         Ok(currents)
+    }
+
+    // Share differential voltage components across ideal lines and
+    // scalar zero-R RLGC channels. Never fold in unrelated voltage laws.
+    pub(super) fn dc_link(&mut self, ports: [Port; 2]) -> bool {
+        const ZERO: Port = (GROUND, GROUND);
+        let reverse = |(p, n)| (n, p);
+        let lookup = |(p, n)| {
+            if p == n {
+                return Some(ZERO);
+            }
+            self.dc_links
+                .get(&(p, n))
+                .copied()
+                .or_else(|| self.dc_links.get(&(n, p)).copied().map(reverse))
+        };
+        let (root, chord) = match ports.map(lookup) {
+            [None, None] if ports[0] == reverse(ports[1]) => (ZERO, false),
+            [None, None] => (ports[0], ports[0] == ports[1]),
+            [Some(port), None] | [None, Some(port)] => (port, false),
+            [Some(a), Some(b)] if a == b => return true,
+            [Some(a), Some(b)] => {
+                // V = -V independently forces V = 0.
+                let (from, to) = if b == ZERO || a == reverse(b) {
+                    (a, ZERO)
+                } else {
+                    (b, a)
+                };
+                for port in self.dc_links.values_mut() {
+                    if *port == from {
+                        *port = to;
+                    } else if *port == reverse(from) {
+                        *port = reverse(to);
+                    }
+                }
+                (to, false)
+            }
+        };
+        for port in ports {
+            self.dc_links.insert(port, root);
+        }
+        chord
     }
 }
 
@@ -153,57 +238,6 @@ type Term = (Node, Node, f64);
 impl Line {
     fn ports(&self) -> [Port; 2] {
         [(self.spec.p1, self.spec.n1), (self.spec.p2, self.spec.n2)]
-    }
-
-    // Only earlier lines participate, preserving source-loop diagnostics.
-    // A component represents V(p) - V(n), including its reverse polarity.
-    fn dc_link(lines: &mut [Line], ports: [Port; 2]) -> (Port, bool) {
-        const ZERO: Port = (GROUND, GROUND);
-        let reverse = |(p, n)| (n, p);
-        let lookup = |(p, n)| {
-            if p == n {
-                return Some(ZERO);
-            }
-            // New terminals, including internal modal nodes, cannot occur
-            // on a line allocated before them.
-            let last = lines.last()?.currents[0];
-            if (p != GROUND && p >= last) || (n != GROUND && n >= last) {
-                return None;
-            }
-            lines.iter().rev().find_map(|line| {
-                let ends = line.ports();
-                if ends.contains(&(p, n)) {
-                    Some(line.dc_port)
-                } else if ends.contains(&(n, p)) {
-                    Some(reverse(line.dc_port))
-                } else {
-                    None
-                }
-            })
-        };
-        let (a, b) = match ports.map(lookup) {
-            [None, None] if ports[0] == reverse(ports[1]) => return (ZERO, false),
-            [None, None] => return (ports[0], ports[0] == ports[1]),
-            [Some(port), None] | [None, Some(port)] => return (port, false),
-            [Some(a), Some(b)] => (a, b),
-        };
-        if a == b {
-            return (a, true);
-        }
-        // Merge existing components. V = -V independently forces V = 0.
-        let (from, to) = if b == ZERO || a == reverse(b) {
-            (a, ZERO)
-        } else {
-            (b, a)
-        };
-        for line in lines {
-            if line.dc_port == from {
-                line.dc_port = to;
-            } else if line.dc_port == reverse(from) {
-                line.dc_port = reverse(to);
-            }
-        }
-        (to, false)
     }
 
     // The DC limit is an ideal differential through, even at nonzero DC current.
@@ -812,6 +846,16 @@ impl Circuit {
             .any(|h| h.corner(t))
     }
 
+    pub(super) fn delayed_jump_between(&self, start: f64, end: f64) -> bool {
+        self.core
+            .delays()
+            .zip(self.line_history.iter())
+            .any(|(td, h)| {
+                h.next_break(start)
+                    .is_some_and(|t| t < end && h.jump_arrives(t, td))
+            })
+    }
+
     pub(crate) fn line_jump_arrives(&self, t: f64) -> bool {
         self.core
             .delays()
@@ -938,6 +982,33 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::api::AmsError;
+
+    #[test]
+    fn passive_dc_line_loops_retain_their_ac_delay() -> Result<()> {
+        for (cards, expected) in [
+            (
+                "T1 a 0 0 0 z0=50 td=250p\nL1 a 0 7.957747n\nRL a 0 50",
+                (0.308624, 0.243029),
+            ),
+            (
+                "R1 a b 0\nT1 a 0 b 0 z0=50 td=1n\nRL b 0 50",
+                (0.327254, 0.237764),
+            ),
+            (
+                "O1 a 0 b 0 lo\n.model lo LTRA(R=0 L=250n G=0 C=100p LEN=0.2)\nR1 a b 0\nRL b 0 50",
+                (0.327254, 0.237764),
+            ),
+        ] {
+            let c = crate::parse_netlist(&format!("V1 s 0 DC 1 AC 1\nRs s a 50\n{cards}"))?;
+            let a = c.node("a").unwrap().0;
+            let ac = c.map_ac_frequencies(&[0., 8e8], None, 1, &Backend::Auto, |p| p.x[a])?;
+            let dc = if c.node("b").is_some() { 0.5 } else { 0. };
+            assert!((ac[0].re - dc).abs() < 1e-12);
+            assert!((ac[1].re - expected.0).abs() < 1e-6);
+            assert!((ac[1].im - expected.1).abs() < 1e-6);
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_line_parameters_fail_before_allocating_currents() {
@@ -1265,6 +1336,27 @@ mod tests {
         h.absorb_reflection(t, td);
         h.breaks.read(|b| assert_eq!(b, [td, later]));
         assert!(h.jump_arrives(td, td));
+    }
+
+    #[test]
+    fn only_a_smooth_tap_can_share_the_following_source_corner() -> Result<()> {
+        let first = 1_f64;
+        let second = first.next_up();
+        let mut b = CircuitBuilder::new();
+        let tap = b.delay_tap(first)?;
+        b.current(GROUND, tap.a, Source::Pwl(vec![(0., 1.), (second, 2.)]));
+        let mut c = b.build()?;
+        let mut x = c.initial();
+        x[tap.a.0] = 1.;
+        for dc in [true, false] {
+            c.initialize_lines(dc, &x);
+            assert_eq!(c.next_break(0.), Some(first));
+            assert_eq!(
+                c.coincident_break_end(first, second),
+                if dc { second } else { first }
+            );
+        }
+        Ok(())
     }
 
     #[test]

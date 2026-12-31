@@ -36,6 +36,35 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn issue_1618_behavioral_storage_has_private_state_and_rate_equations() {
+    let f = Fixture::new("storage");
+    for element in [
+        "B1 b 0 i=ddt(1p*v(b))",
+        "C1 b 0 c='1p*(1+v(b))'",
+        "L1 b 0 l='1u*(1+i(l1))'",
+    ] {
+        f.write(
+            "test.sp",
+            &format!("divider\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n{element}\n.op\n.end\n"),
+        );
+        for analysis in ["dc", "initial-dc", "tran"] {
+            let text = f.run(&["why", "--analysis", analysis], true);
+            assert!(
+                text.contains("No structural or ideal-conflict witness found."),
+                "{element}: {text}"
+            );
+        }
+    }
+    // With no DC path the same device must still leave b floating.
+    f.write(
+        "test.sp",
+        "floating\nV1 a 0 1\nB1 b 0 i=ddt(1p*v(b))\n.op\n.end",
+    );
+    let text = f.run(&["why"], true);
+    assert!(text.contains("structurally singular matrix"), "{text}");
+}
+
+#[test]
 fn implicit_dc_uses_the_bias_of_a_combined_source() {
     let f = Fixture::new("combined");
     let deck = "conflict\nV1 in 0 DC 2 AC 3 SIN(0 1 1k)\nV2 in 0 0\n";

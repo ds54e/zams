@@ -784,6 +784,7 @@ impl ForcedOrbit {
 
     /// Channel history is represented by K positive Fourier coefficients.
     pub fn shoot_with_harmonics(sim: &Simulator, config: Shooting, k: usize) -> Result<Self> {
+        sim.circuit.reject_bjt_ptf("PSS")?;
         sim.circuit.reject_osdi_delay()?;
         let end = sim.time + config.period;
         if !end.is_finite()
@@ -1051,6 +1052,11 @@ impl ShootingMesh {
         let mut sweep = StepWorkspace::default();
         let mut scale = vec![0.; floors.len()];
         let mut rhs = vec![0.; floors.len()];
+        // The first GMRES cycle still uses 32 vectors. A long RC line can
+        // have many more slow modes of I - Phi, lost at each short restart.
+        // Allow a wider retry, limiting the basis to 32 MiB or the original
+        // 32 vectors if those already require more space.
+        let restart = ((32 << 20) / std::mem::size_of_val(rhs.as_slice())).clamp(32, 256);
         loop {
             let endpoint = &orbit.steps.last().unwrap().state;
             for (i, (&b, &a)) in endpoint.iter().zip(orbit.initial.iter()).enumerate() {
@@ -1067,7 +1073,7 @@ impl ShootingMesh {
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
                 NEWTON_RTOL,
-                32,
+                restart,
                 |v, out| {
                     for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
                         *x = v * s;
@@ -2006,6 +2012,7 @@ impl AutonomousOrbit {
         crossings: usize,
         diffusion_rtol: Option<f64>,
     ) -> Result<Self> {
+        sim.circuit.reject_bjt_ptf("autonomous PSS")?;
         sim.circuit.reject_osdi_delay()?;
         let tol = cfg.shooting;
         if crossings == 0
@@ -4279,6 +4286,46 @@ mod tests {
         assert!(rejection(&dc, cfg).contains("DC"));
         sim.config.method = Method::BackwardEuler;
         assert!(rejection(&sim, cfg).contains("TR-BDF2"));
+        Ok(())
+    }
+
+    #[test]
+    fn pss_gmres_closes_a_long_rc_line() -> Result<()> {
+        let endpoint = |sections: usize, load: &str| -> Result<f64> {
+            use std::fmt::Write;
+            let mut deck = String::from(
+                "V1 in 0 SIN(0 1 1meg)\nR0 in a 100\nD1 a x0 dd\nCj x0 0 1p\n.model dd d is=1e-14\n",
+            );
+            for i in 1..=sections {
+                writeln!(deck, "R{i} x{} x{i} 1k\nC{i} x{i} 0 1n", i - 1).unwrap();
+            }
+            writeln!(deck, "Rt x{sections} 0 {load}").unwrap();
+            let circuit = crate::parse_netlist(&deck)?;
+            let x0 = circuit.node("x0").unwrap().0;
+            let config = Config {
+                initial_step: 5e-9,
+                max_step: 5e-9,
+                adaptive: false,
+                ..Config::default()
+            };
+            let sim = Simulator::new(circuit, config, vec![], false)?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1e-6,
+                    max_newton: 10,
+                    atol: 1e-9,
+                    rtol: 1e-7,
+                },
+            )?;
+            assert!(orbit.closure_error() <= 1.);
+            let end = orbit.samples().last().unwrap().1[x0];
+            Ok(end)
+        };
+        // At 1 MHz only DC reaches the last seventy sections.
+        let reference = endpoint(30, "71k")?;
+        assert!(reference > 0.3);
+        assert!((endpoint(100, "1k")? - reference).abs() < 1e-7);
         Ok(())
     }
 

@@ -62,6 +62,36 @@ pub fn read_regular_string(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+// Keep the regular-file checks and the caller's existing size limit.
+// Configuration, generated artifacts and cache receipts stay strict UTF-8.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SourceKind {
+    Deck,
+    Dspf,
+    Vector,
+    VerilogA,
+}
+
+impl SourceKind {
+    pub(crate) fn read_input(self, path: &Path) -> io::Result<String> {
+        self.read(path).map_err(|e| input_error(path, e))
+    }
+
+    pub(crate) fn read(self, path: &Path) -> io::Result<String> {
+        let bytes = match self {
+            Self::Vector => read_bounded_regular_file(path, MAX_DATA_BYTES)?,
+            Self::VerilogA => read_bounded_regular_file(path, MAX_CONFIG_BYTES)?,
+            Self::Deck | Self::Dspf => {
+                let mut bytes = Vec::new();
+                open_regular_file(path)?.read_to_end(&mut bytes)?;
+                bytes
+            }
+        };
+        check_snapshot(&bytes, self == Self::Deck, self)?;
+        Ok(SourceText::decode(bytes))
+    }
+}
+
 // A binary prefix or trailer can otherwise disappear in a title or comment.
 fn check_text(bytes: &[u8]) -> io::Result<()> {
     if let Some(&byte) = bytes.iter().find(|b| matches!(b, 0..=8 | 14..=31 | 127)) {
@@ -129,7 +159,7 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<String> {
     let bytes = read_bounded_regular_file(path, max_bytes)?;
     // Locate rejected control bytes without splitting valid inputs into lines.
-    check_text(&bytes).or_else(|_| check_records(&bytes, false))?;
+    check_text(&bytes).or_else(|_| check_records(&bytes, false, SourceKind::Deck))?;
     String::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -228,6 +258,7 @@ fn ntfs_deleted(path: &Path) -> bool {
 pub struct SourceText<R = BufReader<File>> {
     reader: R,
     first: bool,
+    block: Option<usize>,
 }
 
 /// Snapshot validation can fail before the parser has any source locations.
@@ -245,18 +276,19 @@ impl std::fmt::Display for InvalidSourceLine {
 
 impl std::error::Error for InvalidSourceLine {}
 
-fn check_snapshot(bytes: &[u8], first: bool) -> io::Result<()> {
+fn check_snapshot(bytes: &[u8], first: bool, kind: SourceKind) -> io::Result<()> {
     if check_text(bytes).is_ok() && std::str::from_utf8(bytes).is_ok() {
         return Ok(());
     }
-    check_records(bytes, first)
+    check_records(bytes, first, kind)
 }
 
-fn check_records(bytes: &[u8], first: bool) -> io::Result<()> {
+fn check_records(bytes: &[u8], first: bool, kind: SourceKind) -> io::Result<()> {
     // Locate legacy bytes and errors in the original snapshot. Match the
     // stream reader's CR, LF and CRLF boundaries without copying records.
     let mut line = 0;
     let mut after_cr = false;
+    let mut block = None;
     for record in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
         let crlf = after_cr && record == b"\n";
         after_cr = record.ends_with(b"\r");
@@ -264,7 +296,7 @@ fn check_records(bytes: &[u8], first: bool) -> io::Result<()> {
             continue;
         }
         line += 1;
-        check_record(record, first && line == 1)
+        check_record(record, first && line == 1, kind, &mut block)
             .map_err(|error| io::Error::new(error.kind(), InvalidSourceLine { line, error }))?;
     }
     Ok(())
@@ -273,7 +305,12 @@ fn check_records(bytes: &[u8], first: bool) -> io::Result<()> {
 // Legacy decks, PWL, Touchstone and PEX files can contain printable Latin-1
 // in titles and comments, even after a UTF-8 signature. Don't reinterpret
 // malformed device cards or binary signatures as Latin-1 identifiers.
-fn check_record(bytes: &[u8], first: bool) -> io::Result<()> {
+fn check_record(
+    bytes: &[u8],
+    first: bool,
+    kind: SourceKind,
+    block: &mut Option<usize>,
+) -> io::Result<()> {
     let line = bytes
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(bytes)
@@ -296,15 +333,46 @@ fn check_record(bytes: &[u8], first: bool) -> io::Result<()> {
         }
         return Err(error);
     }
-    let Err(error) = std::str::from_utf8(line) else {
-        return Ok(());
+    let c_comments = kind == SourceKind::VerilogA
+        || (kind == SourceKind::Deck
+            && (block.is_some()
+                || (!line.starts_with(b"*")
+                    && line.contains(&b'/')
+                    && line.windows(2).any(|p| p == b"/*"))));
+    let error = match std::str::from_utf8(line) {
+        Ok(text) => {
+            if c_comments {
+                let _ = crate::spectre_line(text, block, 1);
+            }
+            return Ok(());
+        }
+        Err(e) => e,
     };
     let prefix = &line[..error.valid_up_to()];
+    let comment = match kind {
+        SourceKind::Vector => prefix.starts_with(b"*") || prefix.contains(&b';'),
+        SourceKind::Dspf => prefix.starts_with(b"*") && !prefix.starts_with(b"*|"),
+        SourceKind::Deck if !c_comments => {
+            prefix.starts_with(b"*")
+                || prefix
+                    .split(u8::is_ascii_whitespace)
+                    .any(|word| matches!(word, [b'!' | b'#' | b';' | b'$', ..] | [b'/', b'/', ..]))
+        }
+        SourceKind::VerilogA | SourceKind::Deck => {
+            // NUL cannot occur in a checked record. Mark every undecodable run
+            // and require the quote-aware comment lexer to remove all of them,
+            // including on a line that resumes code after a block comment.
+            let mut marked = String::new();
+            for chunk in line.utf8_chunks() {
+                marked.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    marked.push('\0');
+                }
+            }
+            !crate::spectre_line(&marked, block, 1).contains('\0')
+        }
+    };
     let title = first && prefix.first().is_some_and(u8::is_ascii_alphabetic);
-    let comment = prefix.starts_with(b"*")
-        || prefix
-            .split(u8::is_ascii_whitespace)
-            .any(|word| matches!(word, [b'!' | b'#' | b';' | b'$', ..] | [b'/', b'/', ..]));
     // A single incomplete UTF-8 sequence can span several Latin-1 bytes.
     if !(title || comment)
         || line
@@ -334,6 +402,7 @@ impl SourceText {
         Ok(Self {
             reader,
             first: true,
+            block: None,
         })
     }
 
@@ -366,7 +435,7 @@ impl SourceText {
         if !self.reader.fill_buf()?.is_empty() {
             return Err(too_large());
         }
-        check_snapshot(&bytes, self.first)?;
+        check_snapshot(&bytes, self.first, SourceKind::Deck)?;
         Ok(bytes)
     }
 
@@ -410,6 +479,7 @@ impl SourceText {
         SourceText {
             reader: bytes,
             first: true,
+            block: None,
         }
     }
 }
@@ -469,7 +539,7 @@ impl<R: BufRead> SourceText<R> {
             bytes.push(b'\n');
         }
         let len = bytes.len();
-        check_record(&bytes, self.first)?;
+        check_record(&bytes, self.first, SourceKind::Deck, &mut self.block)?;
         let (text, utf8) = SourceText::decode_record(bytes, self.first);
         *line = text;
         self.first = false;
@@ -537,6 +607,43 @@ mod tests {
             std::env::temp_dir().join(format!("zams-source-text-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn spectre_legacy_block_comments_stop_at_code_in_snapshots_and_streams() -> io::Result<()> {
+        let data = b"simulator lang=spectre\r\n/* 25 \xb0C */\n/* note\r\n\xb5m */ r (a 0) resistor r=1k\n";
+        check_snapshot(data, true, SourceKind::Deck)?;
+        let mut source = SourceText::from_bytes(data);
+        let mut line = String::new();
+        for _ in 0..4 {
+            source.read_line(&mut line, 256)?;
+        }
+        assert_eq!(line, "µm */ r (a 0) resistor r=1k\n");
+        for bad in [
+            b"/* \xb0 */ r (a\xb0 0) resistor r=1k".as_slice(),
+            b"include \"/* \xb0 */\"",
+            b"/* \x90 */",
+            b"/* \0 */",
+        ] {
+            assert!(check_snapshot(bad, false, SourceKind::Deck).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn latin1_comments_do_not_relax_vec_dspf_or_verilog_data() {
+        for (kind, good, bad) in [
+            (
+                SourceKind::Vector,
+                &b"0 1;25 \xb0C"[..],
+                &b"vname a\xb0"[..],
+            ),
+            (SourceKind::Dspf, b"* 25 \xb0C", b"*|NET a\xb0 0"),
+            (SourceKind::VerilogA, b"// 25 \xb0C", b"module a\xb0;"),
+        ] {
+            check_snapshot(good, false, kind).unwrap();
+            assert!(check_snapshot(bad, false, kind).is_err());
+        }
     }
 
     #[test]

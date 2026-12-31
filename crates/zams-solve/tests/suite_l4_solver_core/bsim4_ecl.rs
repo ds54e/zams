@@ -21,6 +21,37 @@ fn close(actual: f64, reference: f64) {
 }
 
 #[test]
+fn osdi_rgatemod_off_pmos_pass_switch_converges_with_direct_newton() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    for mode in 0..=3 {
+        let mut deck = parse_spice_str(
+            &format!(
+                "off PMOS pass switch
+.model p pmos level=54 version=4.8 rgatemod={mode}
+Vdd v 0 1.2
+Vin a 0 0.2
+M1 o v a v p W=1u L=0.13u
+Rl o 0 1meg
+.op"
+            ),
+            None,
+        )?;
+        deck.libraries.push(path.clone());
+        let c = build_fixture(&deck)?;
+        let x = c.dc(0., &Backend::Sparse)?;
+        let out = c.node("o").unwrap().0;
+        close(x[out], 1.1999988e-6);
+        assert_eq!(c.dc_stats().stage, 0, "rgatemod={mode}");
+        assert!(c.dc_residual(0., &x)?.iter().all(|v| v.abs() < 1e-13));
+        // A sweep lacks the cold operating point's implicit PTC fallback.
+        for point in c.dc_sweep_values("vin", &[0.2, 0.4, 0.6], &Backend::Sparse)? {
+            close(point.x[out], x[out]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn terminal_op_matches_bias_derivatives_and_ac() -> Result<()> {
     let Some(path) = library() else { return Ok(()) };
     terminals(path)

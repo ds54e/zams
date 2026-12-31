@@ -4,8 +4,7 @@ use crate::{number, outcome, quoted, source_text, Exit};
 use std::io::{self, Write};
 use std::path::Path;
 use zams_solve::wide_touchstone::{
-    audit_passivity, enforce_passivity, parse_touchstone, PassivityReport, Touchstone,
-    MAX_WIDE_PORTS,
+    audit_passivity, enforce_passivity, PassivityReport, Touchstone, MAX_WIDE_PORTS,
 };
 
 pub(super) const FLAGS: &[&str] = &[
@@ -129,7 +128,7 @@ pub(super) fn run(flags: &Flags) -> Result<()> {
     let canonical = source_text::canonicalize_input(path)
         .map_err(|e| outcome::input(format!("{}: {e}", path.display())))?;
     let text = source_text::read_input_text(&canonical, source_text::MAX_DATA_BYTES)?;
-    let network = parse_touchstone(&text, input_ports)
+    let network = crate::touchstone::passivity_network(&text, input_ports)
         .map_err(|e| outcome::input(format!("{}: {e}", path.display())))?;
     drop(text);
     let ports = network.ports();

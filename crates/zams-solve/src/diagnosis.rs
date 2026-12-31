@@ -563,6 +563,43 @@ impl Circuit {
         self.projection_sources(VoltageProjection::Startup)
     }
 
+    // A chain of independent sources can prescribe a plate voltage even
+    // when its own source has no ground terminal. Floating source trees
+    // still have a free common mode and must retain their total charge.
+    pub(crate) fn prescribed_charge_rows(&self) -> Vec<bool> {
+        // UIC also releases rows whose impulses cancel in a weighted
+        // charge sum. Those rows can still carry state across a reset.
+        let mut driven = vec![false; self.core.init.len()];
+        for i in self.pinned_supply_branches().into_keys() {
+            driven[i] = self.differential(i);
+        }
+        driven
+    }
+
+    fn pinned_supply_branches(&self) -> BTreeMap<usize, usize> {
+        let c = &self.core;
+        // Orient each independent voltage tree toward ground. A change at
+        // a pinned junction flows into its supply (possibly a zero-volt
+        // meter), never sideways into another load on that rail.
+        let mut edges = BTreeMap::<Node, Vec<_>>::new();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+            edges.entry(p).or_default().push((n, law.row.0));
+            edges.entry(n).or_default().push((p, law.row.0));
+        }
+        let mut pinned = BTreeMap::new();
+        let mut pending = vec![GROUND];
+        while let Some(node) = pending.pop() {
+            for (next, branch) in edges.remove(&node).unwrap_or_default() {
+                if edges.contains_key(&next) {
+                    pinned.insert(next.0, branch);
+                    pending.push(next);
+                }
+            }
+        }
+        pinned
+    }
+
     pub(crate) fn voltage_jump_sources(&self) -> Result<UicSources> {
         self.projection_sources(VoltageProjection::VoltageJump)
     }
@@ -575,6 +612,85 @@ impl Circuit {
         })
     }
 
+    // A behavioral voltage law stores ddt's argument on a private row.
+    // Its KVL row can be empty in Q even when the output is a state.
+    fn uic_derivative_feedback(&self, rates: &mut Vec<Derivative>) -> BTreeSet<Node> {
+        let c = &self.core;
+        let mut feedback = BTreeSet::new();
+        if !c.q.derivatives.iter().any(|d| d.flux && d.gain != 0.) {
+            return feedback;
+        }
+        let pinned = self.pinned_supply_branches();
+        let mut currents = BTreeMap::<usize, Vec<usize>>::new();
+        for i in 0..c.init.len() {
+            if self.source_branch(i) {
+                continue;
+            }
+            let mut branches = c.g.row(i).iter().filter_map(|&(j, v)| {
+                (v != 0. && self.source_branch(j) && c.q.pat.row_is_empty(j)).then_some(j)
+            });
+            if let Some(&supply) = pinned.get(&i) {
+                for other in branches.filter(|&j| j != supply) {
+                    currents.entry(other).or_default().push(supply);
+                }
+            } else if c.q.pat.row_is_empty(i) {
+                // Storage can supply the current at a free node. Without
+                // storage, even a shunted junction couples series meters.
+                if let Some(first) = branches.next() {
+                    for other in branches {
+                        currents.entry(first).or_default().push(other);
+                        currents.entry(other).or_default().push(first);
+                    }
+                }
+            }
+        }
+        for device in &c.devices {
+            let dev = &device.0;
+            let pins = dev.nodes();
+            let [GROUND, row, ..] = *pins else { continue };
+            let Some(indices) = c.q.derivative_outputs.get(&row.0) else {
+                continue;
+            };
+            let Some(outputs) = self.voltage_source_pins(row.0) else {
+                continue;
+            };
+            let mut affected = BTreeSet::new();
+            let mut pending = vec![row.0];
+            while let Some(branch) = pending.pop() {
+                if affected.insert(branch) {
+                    pending.extend(currents.get(&branch).into_iter().flatten().copied());
+                }
+            }
+            let start = rates.len();
+            for &index in indices {
+                let d = c.q.derivatives[index];
+                let Some(z) = pins.iter().position(|&n| n == d.state) else {
+                    continue;
+                };
+                // Test only differentiated inputs. A feedforward ddt(v(in))
+                // can drive a capacitor even if the outer law reads v(out).
+                if pins.iter().enumerate().any(|(col, &pin)| {
+                    pin != GROUND
+                        && dev.resist_entry(z, col)
+                        && (outputs.contains(&c.representative(pin)) || affected.contains(&pin.0))
+                }) {
+                    feedback.insert(row);
+                    rates.truncate(start);
+                    break;
+                }
+                if dev.has_affine_derivative_arguments()
+                    && dev.is_time_invariant()
+                    && outputs
+                        .iter()
+                        .any(|&p| p != GROUND && self.differential(p.0))
+                {
+                    rates.push(d);
+                }
+            }
+        }
+        feedback
+    }
+
     fn projection_sources(&self, mode: VoltageProjection) -> Result<UicSources> {
         let event_trial = matches!(mode, VoltageProjection::EventTrial);
         let core = &self.core;
@@ -585,6 +701,7 @@ impl Circuit {
         let mut sets = circuit_components::Components::new(ground + 1);
         let mut released = vec![false; ground];
         let mut holds = UicHolds::default();
+        let mut rates = Vec::new();
         let mut connect = |p, n, hold: bool| {
             let [p, n] = [p, n].map(|node| core.representative(node));
             let [a, b] = [p, n].map(|pin| pin.0.min(ground));
@@ -606,13 +723,27 @@ impl Circuit {
                 }
             }
         };
-        if event_trial {
-            // Reserve the outputs of controlled and behavioral voltage laws
-            // too. Their controls need not be known until the Newton solve.
-            for law in core.kvl.iter().filter(|law| law.is_voltage_source) {
-                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+        if matches!(mode, VoltageProjection::VoltageJump) {
+            // A transient event must never reapply startup IC holds.
+            for (_, [p, n]) in self.impulse_branches() {
                 connect(p, n, false);
             }
+        } else {
+            // An algebraic E, H or B output can transfer charge just like
+            // an independent supply. Newton determines its voltage. Do not
+            // connect its controls or release a branch carrying flux.
+            let feedback = self.uic_derivative_feedback(&mut rates);
+            for law in &core.kvl {
+                if law.is_voltage_source
+                    && core.q.pat.row(law.row.0).is_empty()
+                    && !feedback.contains(&law.row)
+                {
+                    let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                    connect(p, n, false);
+                }
+            }
+        }
+        if event_trial {
             let pair = |p: Node, n: Node| (p.min(n), p.max(n));
             let overrides: BTreeSet<_> = core
                 .capacitor_ic
@@ -628,17 +759,6 @@ impl Circuit {
                 if !self.differential(pin.0) {
                     connect(pin, GROUND, true);
                 }
-            }
-        } else if matches!(mode, VoltageProjection::VoltageJump) {
-            // A dependent output plate must be free to follow the imposed
-            // jump. A transient event must never reapply startup IC holds.
-            for (_, [p, n]) in self.impulse_branches() {
-                connect(p, n, false);
-            }
-        } else {
-            for source in self.uic_voltages() {
-                let (p, n, _) = source?;
-                connect(p, n, false);
             }
         }
         // Hold the private Meyer rates at zero while solving the initial
@@ -696,6 +816,7 @@ impl Circuit {
             return Ok(UicSources {
                 holds,
                 impulse_columns,
+                rates,
                 released,
                 ..Default::default()
             });
@@ -725,6 +846,7 @@ impl Circuit {
             implicit_start: event_trial,
             holds,
             impulse_columns: Vec::new(),
+            rates,
             released,
             supernodes: floating.into_values().collect(),
         })

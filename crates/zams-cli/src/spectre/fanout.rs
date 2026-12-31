@@ -63,9 +63,12 @@ pub(super) fn check(lines: &[Line]) -> Result<()> {
         } else if line.closes_cell() {
             current = cells[current].parent.unwrap_or(0);
         } else if let Some(name) = model_name(line) {
+            // A SPICE wrapper and its model can share a name. Keep the
+            // wrapper visible to the expansion count in either order.
             cells[current]
                 .masters
-                .insert(name.to_ascii_lowercase(), None);
+                .entry(name.to_ascii_lowercase())
+                .or_insert(None);
         } else if let Ok(Some(name)) = master(line) {
             cells[current].calls.push((line, name));
         }
@@ -201,6 +204,9 @@ mod tests {
             let c = i - 1;
             src += &format!(".subckt c{i} a b\nx1 a b c{c}\nX2 a b C{c}\n.ends\n");
         }
+        let wrapped = format!("{src}.model C30 r rsh=100\nx0 a 0 c30\n");
+        let error = check(&lines(&wrapped).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("expansion limit"), "{error}");
         let error = load(&(src + "x0 a 0 c30\n")).unwrap_err().to_string();
         assert!(error.contains("expansion limit"), "{error}");
     }

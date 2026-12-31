@@ -277,11 +277,19 @@ pub(super) fn batch_analyses(
     };
     let mut common = Vec::new();
     let mut selected = Vec::new();
+    let mut cell_analyses = Vec::new();
     let mut openings = Vec::new();
     let mut spans = BTreeMap::new();
     let mut carrier = None;
     for (i, line) in lines.iter().enumerate() {
         let before = scope.sweeps.depth();
+        if !scope.depth.is_top() && !scope.depth.in_block() {
+            if let Some(Directive::Execute(run)) =
+                analysis(line, &scope.cells).map(Directive::parse)
+            {
+                cell_analyses.push((run, &line.origin));
+            }
+        }
         let card = scope.take_analysis(line)?;
         common.push(!card);
         if !card {
@@ -311,6 +319,9 @@ pub(super) fn batch_analyses(
         }
     }
     scope.sweeps.finish()?;
+    for (run, at) in cell_analyses {
+        run.check_cell_scope(Some(at), selected.iter().map(|&(_, _, kind, _)| kind))?;
+    }
     // A Fourier request inherits the preceding transient and its sweep,
     // or the first transient if the request precedes all of them.
     let mut transient = selected

@@ -1843,6 +1843,46 @@ R1 in out {{rl}}
 }
 
 #[test]
+fn issue_1529_wcd_correlated_common_source_reaches_stationarity() {
+    let case = Case::new(
+        "common source
+.param w=1.7u rd=5.7k vb=1
+V1 a 0 1.8
+Vg g 0 {vb}
+R1 a o {rd}
+M1 o g 0 0 mn w={w} l=1u
+.model mn nmos level=1 vto=0.4 kp=200u
+.op
+.end",
+    );
+    let run = |cov, n| {
+        let cmd = format!(
+            "opt case.sp --mode wcd --objective v(o)>=1.35;v(o)<=1.6 --param vb=0.8:1.2 \
+             --process w,rd --covariance 4.624e-15,-{cov};-{cov},51984 --threads {n} --json"
+        );
+        case.run(&cmd.split_whitespace().collect::<Vec<_>>(), 0)
+    };
+    // At correlation -0.6 the symmetric boundary just loses curvature.
+    // The two limits require factors 0.8 and 1.2 on both w and rd,
+    // giving a distance of 5 * sqrt(2 / (1 + rho)) in the ideal model.
+    let raw = run("9.3024e-6", 1);
+    assert_eq!(raw, run("9.3024e-6", 4));
+    assert_eq!(raw, run("9.3024e-6", 8));
+    let doc = parse(&raw);
+    let summary = &doc["summary"];
+    let beta = summary["min_beta_sigma"].number();
+    assert!((beta - 5. * 5_f64.sqrt()).abs() < 1e-5);
+    for p in summary["wcp"].array() {
+        assert!(p["kkt_residual"].number() <= 1e-11);
+        assert!(p["g"].number().abs() <= 1e-12);
+        assert!(p["min_tangent_curvature"].number() > 1e-9);
+    }
+    let distance = |cov| parse(&run(cov, 1))["summary"]["min_beta_sigma"].number();
+    assert!((distance("7.752e-6") - 10.).abs() < 1e-5);
+    assert!(distance("9.3e-6") < beta && beta < distance("9.4e-6"));
+}
+
+#[test]
 fn wcd_centers_correlated_divider_and_replays_both_certified_boundaries() {
     let b = Case::new(WCD_DECK);
     let run = |n| b.run(&[WCD_ARGS, &["--threads", n, "--json"]].concat(), 0);
@@ -1918,6 +1958,34 @@ const MINIMAX_ARGS: &[&str] = &[
     "--objective",
     "v(out)=0.5;v(out)>=0.2;i(vdd)>=-2m",
 ];
+
+#[test]
+fn issue_1551_minimax_grades_binding_limits_at_solver_precision() {
+    let c = Case::new(
+        "* common source
+.param rl=10k
+VDD vdd 0 1.8
+VG g 0 0.8
+RL vdd out 'rl'
+M1 out g 0 0 nch w=5u l=1u
+.model nch nmos level=1 vto=0.5 kp=200u lambda=0.05
+.end",
+    );
+    let solve = |limit, exit| {
+        let args = format!("opt case.sp --objective -i(vdd)*1e6;v(out)>={limit} --param rl=5k:40k --mode minimax-pvt --corners temp=-40,85 --json");
+        parse(&c.run(&args.split_whitespace().collect::<Vec<_>>(), exit))
+    };
+    for limit in ["0.46", "0.76"] {
+        let report = solve(limit, 0);
+        assert_eq!(report["status"].string(), "PASS");
+        let s = &report["summary"];
+        assert!(matches!(s["converged"], Json::True));
+        let margin = s["constraint_margins"][format!("v(out)>={limit}").as_str()].number();
+        assert!(margin.abs() < 1e-12);
+        assert_eq!(s["max_constraint_violation"].number(), (-margin).max(0.));
+    }
+    assert_eq!(solve("2.0", 4)["status"].string(), "ERROR");
+}
 
 #[test]
 fn issue_1365_minimax_pvt_current_units_give_the_same_optimum() {

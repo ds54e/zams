@@ -61,6 +61,15 @@ impl SweepGrid {
         (name == "temp" && !self.parameter_temp) || (name == "temper" && !self.independent_temper)
     }
 
+    /// Recognize candidate SPICE source axes before hierarchy expansion.
+    /// Both V.X1.V1 and X1.V1 must survive until the device can be bound.
+    pub fn source_candidate(name: &str) -> bool {
+        let source = |s: &str| s.starts_with(['v', 'V', 'i', 'I']);
+        source(name)
+            || name.starts_with(['x', 'X'])
+                && name.rsplit_once('.').is_some_and(|(_, leaf)| source(leaf))
+    }
+
     /// Match a normalized parameter name against the physical sweep axes.
     pub fn sweeps(&self, name: &str) -> bool {
         self.axes.iter().any(|(axis, _)| {
@@ -189,10 +198,10 @@ impl SweepGrid {
             };
             (*name, values, param.is_none())
         };
-        // Bare element tokens are matched against top-level cards after
-        // selection. Only parameter names require expression identifiers.
+        // Only parameter names require expression identifiers. Rebuilt DC
+        // grids can also carry a hierarchical source as the outer axis.
         let element = bare
-            && name.starts_with(['v', 'i', 'r', 'c', 'l'])
+            && (Self::source_candidate(name) || name.starts_with(['r', 'c', 'l']))
             && !name.contains(|c: char| c.is_whitespace() || c.is_control());
         let identifier = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');

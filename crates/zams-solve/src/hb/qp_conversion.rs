@@ -62,6 +62,7 @@ impl Circuit {
     /// Both conversion analyses check conductance and charge at every retained
     /// index difference on two independently phased sampling grids.
     pub fn hb_qpac(&self, orbit: &QpHarmonicBalance, f_in: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        self.reject_bjt_ptf("HB QPAC")?;
         if rhs.len() != self.core.init.len() || rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("invalid HB QPAC drive"));
         }

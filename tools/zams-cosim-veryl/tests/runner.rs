@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use zams_cosim_runner_core::PortValue;
 
 #[path = "../../zams-cosim-runner-core/tests/support/deliveries.rs"]
 mod deliveries;
@@ -501,5 +502,173 @@ fn wide_veryl_keeps_planes_at_word_edges() {
     assert_eq!(
         run(args, std::str::from_utf8(&input).unwrap()).as_bytes(),
         expected
+    );
+}
+
+fn logic(width: u32, a: u64, b: u64) -> PortValue {
+    use zams_cosim_runner_core::LogicVector;
+    PortValue::Logic(LogicVector::new(width, vec![a], vec![b]).unwrap())
+}
+
+fn check_steps(args: &str, steps: &[(Vec<PortValue>, PortValue)]) {
+    use zams_cosim_runner_core::FrameV4;
+    for engine in ["interp", "auto"]
+        .into_iter()
+        .chain(JIT_SUPPORTED.then_some("jit"))
+    {
+        let args = format!("--engine {engine} {args}");
+        let (request, reply) = deliveries::handshake(&args);
+        let mut input = request.into_bytes();
+        let mut expected = reply.into_bytes();
+        for (tick, (sense, drive)) in steps.iter().enumerate() {
+            let tick = tick as u64;
+            FrameV4::Sense {
+                tick,
+                values: sense.clone(),
+            }
+            .write_line(&mut input)
+            .unwrap();
+            FrameV4::Drive {
+                tick,
+                values: vec![drive.clone()],
+            }
+            .write_line(&mut expected)
+            .unwrap();
+        }
+        assert_eq!(
+            run(&args, std::str::from_utf8(&input).unwrap()),
+            String::from_utf8(expected).unwrap(),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn sync_low_only_resets_on_a_clock_with_known_zero() {
+    let step = |clk, a, b, q| (vec![logic(1, clk, 0), logic(1, a, b)], logic(4, q, 0));
+    check_steps(
+        "-s SyncLow edges.veryl",
+        &[
+            step(1, 0, 0, 0),
+            step(0, 1, 1, 0),
+            step(1, 1, 1, 1), // X
+            step(0, 0, 1, 1),
+            step(1, 0, 1, 2), // Z
+            step(0, 0, 0, 2),
+            step(1, 0, 0, 0),
+        ],
+    );
+}
+
+#[test]
+fn signed_difference_extends_from_its_own_width() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s SignedDiff words.veryl"),
+                "step n=14 k=4\nstep n=3 k=5\nstep n=5 k=3\n"
+            ),
+            "outputs q=250\noutputs q=254\noutputs q=2\n"
+        );
+    }
+}
+
+#[test]
+fn signed_quotient_and_remainder_keep_their_own_fields() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s PackedDiv words.veryl"),
+                "step s=226\nstep s=30\n"
+            ),
+            format!("outputs q={}\noutputs q={}\n", 0x4f95fe, 0x407502)
+        );
+    }
+}
+
+#[test]
+fn unknown_condition_merges_only_disagreeing_bits() {
+    let step = |a, b, q, mask| (vec![logic(1, a, b)], logic(4, q, mask));
+    check_steps(
+        "-s Merge words.veryl",
+        &[
+            step(0, 0, 6, 0),
+            step(1, 1, 0b1110, 0b1100), // X
+            step(1, 0, 10, 0),
+            step(0, 1, 0b1110, 0b1100), // Z
+        ],
+    );
+    // A Z/Z pair and a Z/X pair both become X.
+    check_steps("-s MergeZ words.veryl", &[step(1, 1, 0b1110, 0b1110)]);
+}
+
+#[test]
+fn nested_conditional_merges_computed_arms_only_when_ambiguous() {
+    let step = |a, b, s, q, mask| {
+        (
+            vec![
+                logic(1, a, b),
+                logic(1, s, 0),
+                logic(4, 9, 0),
+                logic(4, 6, 0),
+            ],
+            logic(4, q, mask),
+        )
+    };
+    check_steps(
+        "-s NestedMerge words.veryl",
+        &[
+            step(1, 1, 1, 0b1110, 0b1100),
+            step(1, 1, 0, 9, 0),
+            step(1, 0, 1, 10, 0),
+            step(0, 0, 1, 6, 0),
+        ],
+    );
+}
+
+#[test]
+fn ff_mux_samples_computed_arms_on_the_current_edge() {
+    let step = |clk, c, q| {
+        (
+            vec![logic(1, clk, 0), logic(1, c, 0), logic(4, 5, 0)],
+            logic(4, q, 0),
+        )
+    };
+    check_steps(
+        "-s FfMux mux.veryl",
+        &[
+            step(1, 0, 6),
+            step(0, 1, 6),
+            step(1, 1, 7),
+            step(0, 1, 7),
+            step(1, 1, 8),
+        ],
+    );
+}
+
+#[test]
+fn chained_instance_mux_inputs_settle_in_dependency_order() {
+    let step = |c, q| (vec![logic(1, c, 0), logic(4, 3, 0)], logic(4, q, 0));
+    check_steps("-s Chain mux.veryl", &[step(1, 7), step(0, 3)]);
+}
+
+#[test]
+fn ambiguous_mux_merges_equal_z_bits_as_x_for_every_arm_form() {
+    // Each pair is 1Z for a known selector and 1X for an ambiguous one.
+    let z = logic(2, 0b10, 0b01);
+    let step = |a, b, q| {
+        (
+            vec![logic(1, a, b), z.clone(), z.clone()],
+            logic(8, q, 0x55),
+        )
+    };
+    check_steps(
+        "-s MergeForms mux.veryl",
+        &[
+            step(0, 0, 0xaa),
+            step(1, 1, 0xff),
+            step(1, 0, 0xaa),
+            step(0, 1, 0xff),
+        ],
     );
 }

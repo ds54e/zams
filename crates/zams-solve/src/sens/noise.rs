@@ -12,6 +12,27 @@ fn inject(rhs: &mut [Z], (p, n): Pair, z: Z) {
 }
 
 impl Circuit {
+    // At a short the density vanishes. Its right derivative still drives
+    // the KVL row with 4 kT times the card-to-branch resistance scale.
+    pub(in crate::circuit) fn short_noise_partial(&self, i: usize, scale: f64) -> (Node, f64) {
+        let row = self.residual_row(self.core.resistor_branches[&i]);
+        if self
+            .core
+            .resistor_models
+            .get(&i)
+            .is_some_and(|m| !m.enabled)
+        {
+            return (row, 0.);
+        }
+        let kelvin = self
+            .core
+            .resistor_temperatures
+            .get(&i)
+            .copied()
+            .unwrap_or(self.core.temperature);
+        (row, crate::device::thermal_noise(kelvin, 1.) * scale)
+    }
+
     /// Output PSD and absolute derivatives per flattened card unit. With a
     /// reference source the objective is the input-referred PSD. Values and
     /// derivatives are real (imaginary parts of the table are zero).
@@ -123,23 +144,9 @@ impl Circuit {
                 for (name, device) in &c.core.sens_devices {
                     match device {
                         Device::Resistor(i, 0., scale) => {
-                            // At a short the density vanishes. Its right
-                            // derivative still drives the KVL row with
-                            // 4 kT times the card-to-branch resistance scale.
-                            if c.core.resistor_models.get(i).is_some_and(|m| !m.enabled) {
-                                continue;
-                            }
-                            let row = c.core.resistor_branches[i];
-                            let kelvin = c
-                                .core
-                                .resistor_temperatures
-                                .get(i)
-                                .copied()
-                                .unwrap_or(c.core.temperature);
+                            let (row, slope) = c.short_noise_partial(*i, *scale);
                             let j = index[name.as_str()];
-                            derivatives[j].re += weight(row, GROUND)
-                                * crate::device::thermal_noise(kelvin, 1.)
-                                * scale;
+                            derivatives[j].re += h[row.0].power().weighted(slope).value();
                         }
                         Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
                             let (p, n, s) = c.resistor_noise(*i);

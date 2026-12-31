@@ -170,3 +170,16 @@ module MuxGain(input logic en, input real vin, output real y, biased);
     assign y = en ? gain(vin) : 0.0;
     assign biased = en ? gain(vin) : 1.0;
 endmodule
+
+module Itor(input logic a, output logic [7:0] q, r);
+    logic [3:0] code;
+    localparam real SCALE = $itor(4'd10);
+    real v, w;
+    assign code = {a, 3'd3};
+    always_comb begin
+        v = $itor(code);
+        w = $itor($signed(code));
+    end
+    assign q = $rtoi(v * SCALE);
+    assign r = $rtoi(w * SCALE);
+endmodule

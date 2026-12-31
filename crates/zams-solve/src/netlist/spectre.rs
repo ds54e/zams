@@ -126,7 +126,9 @@ impl SpiceTemplate {
             }
             match words.as_slice() {
                 ["subckt" | ".subckt", name, ..] if !line.spice || words[0] == ".subckt" => {
-                    scopes[active].declare(name, Master::Subckt).map_err(at)?;
+                    scopes[active]
+                        .declare(name, Master::Subckt, line.spice)
+                        .map_err(at)?;
                     if !line.spice {
                         scopes[active].spectre_masters.insert(folded(name), name);
                     }
@@ -165,7 +167,9 @@ impl SpiceTemplate {
                             ),
                             _ => Master::Builtin(kind),
                         };
-                        scopes[active].declare(name, master).map_err(at)?;
+                        scopes[active]
+                            .declare(name, master, line.spice)
+                            .map_err(at)?;
                     }
                 }
                 ["model", name, ty, rest @ ..] if !line.spice => {
@@ -189,7 +193,9 @@ impl SpiceTemplate {
                             }
                         }
                     }
-                    scopes[active].declare(name, master).map_err(at)?;
+                    scopes[active]
+                        .declare(name, master, line.spice)
+                        .map_err(at)?;
                     scopes[active].spectre_masters.insert(folded(name), name);
                 }
                 ["model", ..] if !line.spice => {
@@ -376,19 +382,26 @@ fn spice_kind(ty: &str) -> Option<u8> {
 #[derive(Default)]
 struct Namespace<'a> {
     parent: Option<(usize, &'a str, &'a SourceLine)>,
-    masters: BTreeMap<String, Master>,
+    cells: BTreeMap<String, Master>,
+    models: BTreeMap<String, Master>,
     spectre_masters: BTreeMap<Cow<'a, str>, &'a str>,
     mos_families: BTreeSet<String>,
     params: BTreeMap<String, &'a str>,
 }
 
 impl Namespace<'_> {
-    fn declare(&mut self, name: &str, master: Master) -> Result<()> {
+    fn declare(&mut self, name: &str, master: Master, spice: bool) -> Result<()> {
         identifier(name)?;
-        if self
-            .masters
-            .insert(name.to_ascii_lowercase(), master)
-            .is_some()
+        let key = name.to_ascii_lowercase();
+        let (own, other) = if matches!(master, Master::Subckt) {
+            (&mut self.cells, &self.models)
+        } else {
+            (&mut self.models, &self.cells)
+        };
+        // SPICE distinguishes X calls from device models. Spectre has a
+        // single master namespace, even in a mixed-language scope.
+        if (other.contains_key(&key) && (!spice || self.spectre_masters.contains_key(key.as_str())))
+            || own.insert(key, master).is_some()
         {
             return Err(error(format!("duplicate Spectre declaration {name}")));
         }
@@ -850,7 +863,8 @@ fn lower<'a>(
             directive(".options", opts.join(" "))
         }
         [name, group, master, rest @ ..] if group.starts_with('(') && group.ends_with(')') => {
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '+' | '-'))
+            {
                 return Err(error(format!("unsupported Spectre instance name {name}")));
             }
             identifier(name)?;
@@ -870,7 +884,12 @@ fn lower<'a>(
             let mut p = Params::read(rest)?;
             let key = folded(master);
             let declared = loop {
-                if let Some(found) = scopes[scope].masters.get(key.as_ref()) {
+                let frame = &scopes[scope];
+                if let Some(found) = frame
+                    .cells
+                    .get(key.as_ref())
+                    .or_else(|| frame.models.get(key.as_ref()))
+                {
                     break Some(found);
                 }
                 if scopes[scope].mos_families.contains(key.as_ref()) {
@@ -1103,6 +1122,30 @@ reference (isolated 0) vsource mag=1",
         let ac =
             c.map_ac_frequencies(&[1e3], None, 1, &crate::linear::Backend::Auto, |p| p.x[v])?;
         assert_eq!(ac[0], Default::default());
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_only_spice_cells_and_models_have_separate_namespaces() -> Result<()> {
+        let parse = |s: &str| parse_spice_str(&format!("simulator lang=spectre\n{s}"), None);
+        let cell = ".subckt d1 p n\nD0 p n d1\n.ends";
+        let model = ".model D1 d is=1p";
+        for (first, last) in [(cell, model), (model, cell)] {
+            let deck = parse(&format!("simulator lang=spice\n{first}\n{last}\nX1 p 0 d1"))?;
+            assert_eq!(deck.elements()[0].kind, 'd');
+            let err =
+                parse(&format!("simulator lang=spice\n{first}\n{last}\n{first}")).unwrap_err();
+            assert!(err.to_string().contains("duplicate Spectre declaration"));
+        }
+        for bad in [
+            format!("model d1 diode\nsimulator lang=spice\n{cell}"),
+            format!("simulator lang=spice\n{model}\nsimulator lang=spectre\nsubckt d1 (p n)\nends"),
+        ] {
+            assert!(parse(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate Spectre declaration"));
+        }
         Ok(())
     }
 

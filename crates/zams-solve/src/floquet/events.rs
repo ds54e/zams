@@ -76,6 +76,7 @@ impl PeriodicOrbit {
         section: Section,
         strobe: bool,
     ) -> Result<(EventOrbit, Option<[CellTape; 2]>)> {
+        sim.circuit.reject_bjt_ptf("event shooting")?;
         if 0.5 * sim.config.max_step < sim.config.min_step
             || !cfg.period.is_finite()
             || cfg.period <= 0.
@@ -294,6 +295,18 @@ fn split_step(s: &Simulator, end: f64, cuts: &mut Vec<f64>, err: &crate::api::Am
     }
 }
 
+// A speculative state can overflow a junction stamp or make a tangent
+// singular. Transient errors may have a postmortem after the first line.
+fn retryable_trial(e: &CellError) -> bool {
+    match e {
+        CellError::PathChanged(_) | CellError::Grazing(_) => true,
+        CellError::Solver(crate::api::AmsError::ProtocolViolation(msg)) => {
+            crate::circuit::retryable_prediction_error(msg.lines().next().unwrap_or_default())
+        }
+        _ => false,
+    }
+}
+
 fn shoot_grid(
     sim: &mut Simulator,
     cfg: Shooting,
@@ -474,7 +487,7 @@ fn shoot_grid(
                         break;
                     }
                     Ok(_) => failure = error("event Newton line search stalled").into(),
-                    Err(e @ (CellError::PathChanged(_) | CellError::Grazing(_))) => failure = e,
+                    Err(e) if retryable_trial(&e) => failure = e,
                     Err(e) => return Err(e),
                 }
             }
@@ -488,6 +501,22 @@ fn shoot_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poincare_backtracking_keeps_fatal_errors_visible() {
+        let retries = |msg: &str| retryable_trial(&error(msg).into());
+        assert!(retries(
+            "non-finite sparse factor entry at ordered column 5"
+        ));
+        assert!(retries(
+            "invalid HELIX-LU input values\ntransient failure postmortem"
+        ));
+        assert!(!retries("OSDI fatal: invalid HELIX-LU input values"));
+        assert!(!retries(
+            "invalid event shooting configuration or delayed guard"
+        ));
+        assert!(!retryable_trial(&CellError::SingularProjection));
+    }
 
     #[test]
     fn a_cut_from_a_rejected_trial_does_not_discard_a_closed_grid() {

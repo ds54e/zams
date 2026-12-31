@@ -345,17 +345,17 @@ impl FrozenMatrix {
     // Linearize at an arbitrary instant and state, e.g. a frozen transient
     // snapshot. `new` is exactly `at(circuit, 0., bias)`.
     fn at(circuit: &Circuit, t: f64, bias: &[f64]) -> Result<Self> {
-        Self::at_with(circuit, t, bias, |_, _, _| {})
+        Self::freeze(circuit, t, bias, Analysis::Ac, None, false, |_, _, _| {})
     }
 
-    // Apply any KCL row operations before freezing both matrices in CSC order.
+    // The PZ pencil and its independent XF check must use the same rational model.
     fn at_with(
         circuit: &Circuit,
         t: f64,
         bias: &[f64],
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
-        Self::freeze(circuit, t, bias, Analysis::Ac, None, prepare)
+        Self::freeze(circuit, t, bias, Analysis::Ac, None, true, prepare)
     }
 
     fn freeze(
@@ -364,6 +364,7 @@ impl FrozenMatrix {
         bias: &[f64],
         analysis: Analysis,
         mesh: Option<&super::star_mesh::Mesh>,
+        rational_phase: bool,
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
         let mut ac_delays = Vec::new();
@@ -373,7 +374,33 @@ impl FrozenMatrix {
             analysis,
             None,
             circuit.core.osdi_absdelay.then_some(&mut ac_delays),
-            prepare,
+            |g, c, devices| {
+                if rational_phase {
+                    for bjt in &circuit.core.bjts {
+                        let Some([y, z]) = bjt.phase_rows() else {
+                            continue;
+                        };
+                        let td = bjt.excess_delay();
+                        // AC starts with identity state rows. Drive y+z by
+                        // (gm+go)*Vbe, with z=s*td*y and s*td*z/3 in row y.
+                        let local = terminal_bias(bjt.as_ref(), bias);
+                        let terms = bjt.excess_stamp(&local);
+                        let [(collector, _, _), (_, _, _), (emitter, _, _), _] = terms;
+                        for (row, col, gain) in terms {
+                            super::stamp(g, circuit.residual_row(row), col, -gain);
+                        }
+                        for (_, col, gain) in &terms[..2] {
+                            super::stamp(g, y, *col, -*gain);
+                        }
+                        super::stamp(g, circuit.residual_row(collector), y, 1.);
+                        super::stamp(g, circuit.residual_row(emitter), y, -1.);
+                        g.add(y.0, z.0, 1.);
+                        c.add(y.0, z.0, td / 3.);
+                        c.add(z.0, y.0, -td);
+                    }
+                }
+                prepare(g, c, devices);
+            },
         )?;
         let (g, c) = match mesh {
             Some(m) => m.pencil(&g, &c),
@@ -422,7 +449,7 @@ impl FrozenMatrix {
             add_delay(td, &[(Node(z), Node(y), -1.)], false)?;
         }
         for bjt in &circuit.core.bjts {
-            if bjt.excess_delay() != 0. {
+            if !rational_phase && bjt.excess_delay() != 0. {
                 let local = terminal_bias(bjt.as_ref(), bias);
                 let mut stamp = bjt.excess_stamp(&local);
                 for (row, _, _) in &mut stamp {
@@ -2499,7 +2526,8 @@ impl Circuit {
     ) -> Result<T> {
         self.with_sweep_state(|circuit| {
             let bias = circuit.operating_point(None, None, backend)?;
-            let matrix = FrozenMatrix::freeze(circuit, 0., &bias, analysis, None, |_, _, _| {})?;
+            let matrix =
+                FrozenMatrix::freeze(circuit, 0., &bias, analysis, None, false, |_, _, _| {})?;
             run(circuit, &bias, matrix)
         })
     }
@@ -2811,7 +2839,7 @@ impl Circuit {
             None if self.charge_closure.is_some() && !frequencies.contains(&0.) => self
                 .with_sweep_state(|c| {
                     let bias = c.ac_bias(backend)?;
-                    FrozenMatrix::freeze(c, 0., &bias, Analysis::Ac, mesh, |_, _, _| {})
+                    FrozenMatrix::freeze(c, 0., &bias, Analysis::Ac, mesh, false, |_, _, _| {})
                 })?,
             None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
             Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,
@@ -2898,6 +2926,13 @@ impl Circuit {
             })
         })?;
         Ok(XfTable { sources, points })
+    }
+
+    pub(super) fn xf_row_drive(&self, row: Node) -> XfDrive {
+        XfDrive {
+            rows: (self.residual_row(row), GROUND),
+            scale: 1.,
+        }
     }
 
     pub(crate) fn xf_drives(&self) -> (Vec<XfSource>, Vec<XfDrive>) {
@@ -3357,7 +3392,7 @@ impl Circuit {
         NoiseStreamPlan::build(n_freqs, sources, std::mem::size_of::<f64>()).ok()
     }
 
-    // Keep external terminations out of the DUT covariance used by SP and HB.
+    // Keep external terminations separate from the DUT covariance used by SP.
     // The Norton and series forms inject current and voltage respectively.
     pub(super) fn port_noise(
         &self,
@@ -3384,12 +3419,34 @@ impl Circuit {
         norton.chain(series)
     }
 
+    /// Port name, residual rows and one-sided thermal density, including silent ports.
+    /// Norton ports come first in sweep order, followed by series voltage ports.
+    /// Only anonymous Norton ports lack a name.
+    pub fn rf_port_noise(&self) -> impl Iterator<Item = (Option<&str>, (Node, Node, f64))> {
+        self.port_noise().enumerate().map(move |(i, (series, s))| {
+            let name = match series {
+                Some(port) => Some(port.name.as_str()),
+                None => self.core.rf_port_names.get(&i).map(String::as_str),
+            };
+            (name, (s.p, s.n, s.white))
+        })
+    }
+
     pub(super) fn stationary_noise(
         &self,
         bias: &[f64],
         mut labels: Option<&mut Vec<Arc<str>>>,
     ) -> Result<Vec<BiasNoise>> {
         let mut sources = self.noise_at_bias(bias, labels.as_deref_mut())?;
+        self.append_port_noise(&mut sources, labels)?;
+        Ok(sources)
+    }
+
+    pub(super) fn append_port_noise(
+        &self,
+        sources: &mut Vec<BiasNoise>,
+        mut labels: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<()> {
         for (i, (port, source)) in self.port_noise().enumerate() {
             if source.white == 0. {
                 continue;
@@ -3405,7 +3462,7 @@ impl Circuit {
             }
             sources.push(source);
         }
-        Ok(sources)
+        Ok(())
     }
 
     pub(super) fn noise_at_bias(
@@ -3568,7 +3625,9 @@ impl Circuit {
         let mut sources = Vec::new();
         // Assign identity before dropping phase-silent densities.
         let mut labels = Vec::new();
-        let local = self.bias_sources(bias, ids.is_some().then_some(&mut labels), model_flicker)?;
+        let mut local =
+            self.bias_sources(bias, ids.is_some().then_some(&mut labels), model_flicker)?;
+        self.append_port_noise(&mut local, ids.is_some().then_some(&mut labels))?;
         for (i, s) in local.into_iter().enumerate() {
             let white = if s.flicker.exp == 0. {
                 s.density(1.)?
@@ -3603,7 +3662,7 @@ impl Circuit {
             ));
         }
         let mut power = 0.;
-        for src in self.noise_at_bias(bias, None)? {
+        for src in self.stationary_noise(bias, None)? {
             if src.flicker.pwr > 0. {
                 return Err(error(
                     "phase diffusion does not support nonzero device flicker noise",
@@ -3983,8 +4042,8 @@ pub struct FrozenStability {
     /// Count of growing closed-loop modes, independent of probe observability.
     /// None for unresolved poles or a non-lumped or oversized pencil.
     pub rhp_poles: Option<usize>,
-    /// A pass requires a resolved pole check and a positive phase margin.
-    /// A missing phase crossing (e.g. two real poles) leaves GM empty.
+    /// A pass requires no growing modes and a complete unity-gain crossing.
+    /// Individual margins need not be positive for a stable closed loop.
     pub stable: Option<bool>,
 }
 
@@ -4200,7 +4259,6 @@ impl FrozenStability {
                 unity = Some((hz, pm));
             }
         };
-        let mut failed = rhp_poles.is_some_and(|n| n > 0);
         let mut unity_plateau = false;
         for &point in &points {
             // Warm up unwrapping from below the requested band and fill
@@ -4225,6 +4283,12 @@ impl FrozenStability {
                     }
                     sample(hz)?
                 };
+                // DC STB starts negative real gain at -180 degrees. The
+                // first warm-up sample can approach that ray from above,
+                // where atan2 alone would start a full turn higher.
+                if previous.is_none() && b.return_ratio.re < 0. {
+                    phase = -180.;
+                }
                 let a = previous.replace(b).unwrap_or(b);
                 let last = phase;
                 let before = a.return_ratio.abs();
@@ -4277,23 +4341,21 @@ impl FrozenStability {
                         if p.return_ratio.re < 0. {
                             let gm = -20. * p.return_ratio.abs().log10();
                             phase_crossing.get_or_insert((p.frequency_hz, gm));
-                            failed |= gm <= 0.;
                         }
                     }
                 }
             }
             phase_deg.push(phase);
         }
-        failed |= unity.is_some_and(|(_, pm)| pm <= 0.);
         if unity_plateau || points.len() == 1 {
             unity = None;
         }
-        let stable = if failed {
-            Some(false)
-        } else if rhp_poles == Some(0) && unity.is_some() && stop.return_ratio.abs() <= 1. {
-            Some(true)
-        } else {
-            None
+        // A single ray crossing cannot decide the net encirclement of -1.
+        // Use the closed-loop modes, retaining the sweep coverage requirement.
+        let stable = match rhp_poles {
+            Some(0) if unity.is_some() && stop.return_ratio.abs() <= 1. => Some(true),
+            Some(1..) => Some(false),
+            _ => None,
         };
         let (unity_gain_hz, phase_margin_deg) = unity.unzip();
         let (phase_crossing_hz, gain_margin_db) = phase_crossing.unzip();

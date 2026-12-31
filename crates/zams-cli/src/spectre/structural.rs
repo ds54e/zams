@@ -6,7 +6,7 @@ use super::{
     sweep, Template,
 };
 use crate::{
-    cards::{Cards, ControlRun, SourceMode},
+    cards::{Cards, ControlRun, PhaseUnits, SourceMode},
     front::{views, DrawKey},
     Result,
 };
@@ -426,6 +426,7 @@ struct Selection {
     path: Vec<bool>,
     lines: Option<Vec<Line>>,
     runs: Vec<ControlRun>,
+    phase_units: Option<Arc<PhaseUnits>>,
     deck_tran: bool,
     amsd: Option<(String, SourceLine)>,
 }
@@ -797,6 +798,9 @@ impl Epoch<'_> {
         }
         let path = flat.conditions.path.clone();
         let amsd = flat.amsd.take();
+        // Even an empty arm must not inherit the first arm's units.
+        let phase_units = (point && !cards.invocation.sequential && !transient)
+            .then(|| Arc::new(std::mem::take(&mut flat.control.units)));
         let lines = if let Some(index) = self.index {
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
@@ -818,6 +822,7 @@ impl Epoch<'_> {
             path,
             lines,
             runs,
+            phase_units,
             deck_tran,
             amsd,
         })
@@ -919,14 +924,19 @@ impl Epoch<'_> {
             // A .data table can belong to another analysis. Deferred SPICE
             // guards still need one complete selection, even without axes.
             let point;
-            let (lines, runs, deck_tran) = if source.nominal.is_empty() {
+            let (lines, runs, deck_tran, phase_units) = if source.nominal.is_empty() {
                 point = self.select(BTreeMap::new(), true, cards)?;
                 let lines = point
                     .lines
                     .ok_or("structural condition changes the alter analyses")?;
-                (lines, point.runs.as_slice(), point.deck_tran)
+                (
+                    lines,
+                    point.runs.as_slice(),
+                    point.deck_tran,
+                    point.phase_units,
+                )
             } else {
-                (lines, runs, false)
+                (lines, runs, false, None)
             };
             if guarded_batch {
                 return Template::compile_batch(&lines, dir, self.index, cards);
@@ -966,6 +976,7 @@ impl Epoch<'_> {
                 )?;
                 if let Some(template) = cards.spectre.last_mut() {
                     template.deck_tran = deck_tran;
+                    template.phase_units = phase_units.clone();
                 }
             }
             if let Some(config) = previous {
@@ -1117,6 +1128,7 @@ impl Epoch<'_> {
                     let Selection {
                         lines,
                         runs,
+                        phase_units,
                         deck_tran,
                         amsd,
                         path,
@@ -1189,6 +1201,7 @@ impl Epoch<'_> {
                             .pop()
                             .ok_or("conditional sweep requires a Spectre circuit")?;
                         template.deck_tran = deck_tran;
+                        template.phase_units = phase_units.clone();
                         validate_grid(&template, &grid, rows.as_ref())?;
                         // Independent batch points can save nodes local to each arm.
                         // A single DC parameter curve must retain the same outputs.
@@ -1274,10 +1287,9 @@ impl Epoch<'_> {
 // copies. Check unconditional declarations before either can hide an error.
 // Guarded models still belong to the selected body of each instance.
 pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
-    let declarations = front::Declarations::collect(lines, true)?;
+    let declarations = front::Declarations::unconditional(lines)?;
     let mut guards = super::parameters::Guards::default();
     let mut openings = Vec::new();
-    let mut models = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
         if guards.guarded(line) {
             continue;
@@ -1296,15 +1308,11 @@ pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
                 )
                 .into());
             }
-        } else if let Some(name) = front::model_name(line) {
-            if !line.spice && super::split(super::split(&line.text).1).1.is_empty() {
-                return Err(format!("{}: expected model name and type", line.origin).into());
-            }
-            if declarations.cell(i, name)
-                || !models.insert((openings.last().copied(), name.to_ascii_lowercase()))
-            {
-                return Err(format!("{}: duplicate model {name}", line.origin).into());
-            }
+        } else if !line.spice
+            && front::model_name(line).is_some()
+            && super::split(super::split(&line.text).1).1.is_empty()
+        {
+            return Err(format!("{}: expected model name and type", line.origin).into());
         }
     }
     if let Some(&start) = openings.last() {

@@ -134,11 +134,11 @@ impl TangentStep {
         )?;
         let n = biases[0].f.dim();
         let end_time = if let Some(g) = &step.guard {
-            let (velocity, rate) = guard_velocity(g, h, &biases, &stages, &mut vec![0.; n])?;
+            let (velocity, rate) = guard_velocity(g, &biases, &stages, &mut vec![0.; n])?;
             let mut ties = vec![];
             for tie in &g.ties {
                 let rate = normal_product(&tie.normal, &velocity);
-                if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
+                if !rate.is_finite() || rate.abs() <= g.min_rate {
                     return Err(CellError::Grazing(tie.event));
                 }
                 ties.push(CrossingTime {

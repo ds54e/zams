@@ -2046,6 +2046,32 @@ fn diode_roundoff_reaches_across_rs_but_not_ground_or_unrelated_loads() -> Resul
 }
 
 #[test]
+fn issue_1590_forward_junction_starts_at_zero_charge() -> Result<()> {
+    for uic in [true, false] {
+        let c = crate::parse_netlist(&format!(
+            "V1 i 0 2\nD1 i a dm\nC1 a 0 100p\n.model dm D\n.options temp=27\n{}",
+            if uic { "" } else { ".ic v(a)=0" }
+        ))?;
+        let a = c.node("a").unwrap();
+        let config = Config {
+            method: Method::SpiceTrap,
+            uic,
+            max_step: 5e-10,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], !uic)?;
+        assert_eq!(sim.voltage(a), 0.);
+        let first = sim.step(390e-9)?.0;
+        assert_eq!(first.method, Method::BackwardEuler);
+        assert!(first.end <= 1e-17);
+        sim.advance(390e-9)?;
+        // V + Vt ln(Is t / (C Vt)) after the initial boundary layer.
+        assert!((sim.voltage(a) - 1.4746).abs() < 2e-4);
+    }
+    Ok(())
+}
+
+#[test]
 fn spice_trap_diode_startup_resolves_device_charge_with_tiny_shunts() -> Result<()> {
     for (tt, shunt) in [("1n", ""), ("0", "C1 a 0 1e-21")] {
         let c = crate::parse_netlist(&format!(
@@ -2632,6 +2658,57 @@ fn native_switch_output_capacitor_keeps_full_lte() -> Result<()> {
         Ok(trace)
     };
     assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn package_inductance_at_mos_gate_edge() -> Result<()> {
+    for (supply, rg, model, reference) in [
+        (5, 10, "", 14.9907),
+        (5, 100, "cbd=1n rd=30m", 12.9486),
+        (48, 10, "cbd=1n rd=30m", 14.8857),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!(
+                "Package leads
+Vdc d 0 {supply}
+Ld d d2 10n
+Rl d2 d 1k
+M1 d2 g s s mm w=1 l=1u
+.model mm nmos level=1 vto=4 kp=20u cgso=2n cgdo=0.1n {model}
+Ls s 0 5n
+Rg dr g {rg}
+Vd dr 0 PWL(0 -5 1u -5 1.02u 15)
+.tran 10n 2u
+.end"
+            ),
+            None,
+        )?;
+        let circuit = deck.builtin_builder()?.build()?;
+        let gate = circuit.node("g").unwrap();
+        for method in [
+            Method::BackwardEuler,
+            Method::Gear2,
+            Method::TrBdf2,
+            Method::SpiceTrap,
+        ] {
+            let config = Config {
+                method,
+                ..deck.transient_config()?
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            while sim.time < 2e-6 {
+                let (step, _) = sim.step(2e-6)?;
+                if step.start < 1.5e-6 && step.end >= 1.5e-6 {
+                    let vg = step.node_at(gate, (1.5e-6 - step.start) / (step.end - step.start));
+                    assert!(
+                        (vg / reference - 1.).abs() < 0.01,
+                        "{method:?} {supply} {rg}: {vg}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -6592,4 +6669,122 @@ fn both_implicit_stages_have_the_same_charge_coefficient() {
         assert!((step.node_at(Node(0), u) - 0.5 * (u * h).powi(2)).abs() < 1e-15)
     }
     assert_eq!(sim.stats.rejected, 0);
+}
+
+#[test]
+fn memoryless_chain_propagates_through_a_single_edge() -> Result<()> {
+    let mut deck = String::from(
+        ".model n nmos vto=0.5 kp=100u
+         .model p pmos vto=-0.5 kp=50u
+         Vdd d 0 1.8
+         V1 n0 0 pulse(0 1.8 1u 1n 1n 1 2)\n",
+    );
+    for i in 0..100 {
+        let j = i + 1;
+        deck.push_str(&format!(
+            "MN{j} n{j} n{i} 0 0 n w=1u l=1u\nMP{j} n{j} n{i} d d p w=2u l=1u\n"
+        ));
+    }
+    let c = crate::parse_netlist(&deck)?;
+    let out = c.node("n100").unwrap();
+    let config = Config {
+        method: Method::SpiceTrap,
+        initial_step: 1e-9,
+        max_step: 1e-8,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, config, vec![], true)?;
+    assert!(sim.voltage(out).abs() < 1e-6);
+    sim.advance(1.1e-6)?;
+    assert!((sim.voltage(out) - 1.8).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn battery_capacitor_roundoff_does_not_collapse_trap_steps() -> Result<()> {
+    for (drive, expected) in [
+        ("Va a 0 3.96\nVg g 0 9", 3.96),
+        (
+            "Va s 0 3.96\nR0 s a 90m\nVg g 0 5\nI1 b 0 pulse(0.1 2 1 1m 1m 0.5 2)",
+            3.77594,
+        ),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!("battery\n{drive}\nR2 a b 40m\nC2 a b 30000\nCg g b 1n\n.tran 20m 4"),
+            None,
+        )?;
+        let c = deck.builtin_builder()?.build()?;
+        let b = c.node("b").unwrap();
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        let mut min = sim.voltage(b);
+        for _ in 0..1000 {
+            if sim.time == 4. {
+                break;
+            }
+            sim.step(4.)?;
+            min = min.min(sim.voltage(b));
+        }
+        assert_eq!(sim.time, 4.);
+        assert!((min - expected).abs() < 1e-5, "{min}");
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_jump_keeps_a_separate_loaded_diode_in_balance() -> Result<()> {
+    // References from the same diode circuit without the switch.
+    for (model, load, reference) in [
+        (
+            "is=1e-8 cjo=100p rs=50m",
+            "Cd d 0 100n\nCw w 0 1f",
+            0.400804,
+        ),
+        ("is=1e-8 cjo=1n rs=50m", "Cd d 0 100n\nCw w 0 1f", 0.157570),
+        ("is=1e-14 cjo=1n rs=5", ".options cshunt=1f", 0.155112),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!(
+                "independent switch and diode
+             Vm ma 0 pulse(0 1 .3u 1n 1n .4u 1u)
+             Vd d 0 1
+             S1 d b ma 0 sw
+             R1 b 0 1k
+             .model sw sw(vt=.5 vh=0 ron=1k roff=1e9)
+             V2 u 0 sin(0 1 1meg)
+             D2 u w d
+             R2 w 0 1k
+             {load}
+             .model d d({model})
+             .tran 10n 5u"
+            ),
+            None,
+        )?;
+        let c = deck.builtin_builder()?.build()?;
+        let w = c.node("w").unwrap();
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        sim.advance(5e-6)?;
+        let v = sim.voltage(w);
+        assert!((v - reference).abs() < 5e-5, "{model}: {v}");
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_settlement_reaches_the_end_of_a_deep_chain() -> Result<()> {
+    let mut deck = String::from("V1 n0 0 1\nVd d 0 1\n.model sm sw vt=0.5 vh=0.1 ron=1 roff=1e9\n");
+    for i in 0..100 {
+        let j = i + 1;
+        deck.push_str(&format!("S{j} d n{j} n{i} 0 sm\nR{j} n{j} 0 1k\n"));
+    }
+    let mut c = crate::parse_netlist(&deck)?;
+    let out = c.node("n100").unwrap();
+    let on = 1000. / 1001.;
+    let sim = Simulator::new(c.clone(), Config::default(), vec![], true)?;
+    assert!((sim.voltage(out) - on).abs() < 1e-12);
+    let sweep = c.dc_sweep_values("v1", &[1., 0.], &Backend::Auto)?;
+    assert!((sweep[0].x[out.0] - on).abs() < 1e-12);
+    assert!((sweep[1].x[out.0] - 1000. / (1e9 + 1000.)).abs() < 1e-12);
+    let bias = c.operating_point(None, None, &Backend::Auto)?;
+    assert!((bias[out.0] - on).abs() < 1e-12);
+    Ok(())
 }

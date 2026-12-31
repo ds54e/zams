@@ -86,7 +86,7 @@ impl Metric {
             return analysis::pex::op_voltage(deck, c, &self.name);
         };
         let r = deck.resistances(&c)?;
-        let mut readings = measure::start(&deck.measures, &m.analysis, &c)?;
+        let mut readings = measure::start_deck(deck, &m.analysis, &c)?;
         let selected = readings
             .iter()
             .position(|reading| reading.name() == m.name)
@@ -98,6 +98,7 @@ impl Metric {
                 let (mut config, _) = sim::measurement_config(deck, &c, flags, stop)?;
                 config.osdi_workers = 1;
                 let mut sim = sim::start_transient(deck, c, config, &r)?;
+                measure::track_terminals(&mut sim, &readings)?;
                 measure::sample_at(&mut readings, &sim.circuit, sim.time, &sim.x)?;
                 let jumps = sim::prepare_transient(&mut sim, deck, &r)?;
                 sim::advance(

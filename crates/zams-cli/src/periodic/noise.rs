@@ -235,6 +235,39 @@ pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
     Ok(())
 }
 
+fn load_ports(deck: &LoadedDeck, c: &Circuit, devices: &mut Vec<Device>) -> Result<()> {
+    let stamped: BTreeMap<_, _> = c
+        .rf_port_noise()
+        .filter_map(|(name, stamp)| Some((name?, stamp)))
+        .collect();
+    for (i, port) in deck.rf.ports.iter().enumerate() {
+        if deck.rf.external_load(i) {
+            continue;
+        }
+        let (p, n, density) = if i < deck.rf.analyzed_ports().len() {
+            // Use the assembled rows even when a drive has a private terminal.
+            *stamped
+                .get(port.name.as_str())
+                .ok_or_else(|| format!("missing RF port noise stamp for {}", port.name))?
+        } else {
+            // Unselected terminations are stamped as ordinary DUT resistors.
+            (
+                node(c, &port.pins[0])?,
+                node(c, &port.pins[1])?,
+                4. * 1.380649e-23 * deck.rf.noise_kelvin(port) / port.z0,
+            )
+        };
+        if density == 0. {
+            continue;
+        }
+        devices.push(Device {
+            name: port.name.clone(),
+            law: Law::Resistor(p, n, density),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn load(
     deck: &LoadedDeck,
     c: &mut Circuit,
@@ -283,16 +316,7 @@ pub(crate) fn load(
             });
         }
     }
-    for port in &deck.rf.ports[deck.rf.analyzed_ports().len()..] {
-        devices.push(Device {
-            name: port.name.clone(),
-            law: Law::Resistor(
-                node(c, &port.pins[0])?,
-                node(c, &port.pins[1])?,
-                4. * 1.380649e-23 * kelvin / port.z0,
-            ),
-        });
-    }
+    load_ports(deck, c, &mut devices)?;
     let mut instance = 0;
     let mut diode_index = 0;
     let mut transistors = c
@@ -468,6 +492,59 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_ports_keep_their_series_and_norton_noise_in_both_orders() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("mixed.sp");
+        for (v, p) in [(2, 1), (1, 2)] {
+            std::fs::write(
+                &path,
+                format!(
+                    "mixed ports
+V{v} a 0 dc 0 portnum {v} z0=50
+P{p} o 0 port={p} z0=50
+R9 a o 50
+V3 lo 0 SIN(0 1m 1meg)
+R3 lo 0 1k
+.end"
+                ),
+            )?;
+            let mut deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+            // HB normally stamps a Norton termination behind a private
+            // drive node. Stamp the V port on its series KVL row instead.
+            let drive = deck.rf.ports.remove(v - 1);
+            let mut b = deck.builder()?;
+            let [a, o] = ["a", "o"].map(|name| b.node(name));
+            let row = b.named_voltage(
+                &drive.name,
+                a,
+                GROUND,
+                zams_solve::Source::Dc(0.),
+                Default::default(),
+            )?;
+            b.sens_port_impedance(&drive.name, row, drive.z0, deck.rf.noise_kelvin(&drive))?;
+            deck.rf.ports.insert(v - 1, drive);
+            let circuit = b.build()?;
+            let orbit = circuit.harmonic_balance(1e6, 3)?;
+            let mut ports = Vec::new();
+            load_ports(&deck, &circuit, &mut ports)?;
+            assert_eq!(ports.len(), 2);
+            let unit = 4. * 1.380649e-23 * 290. * 50. / 9.;
+            for (name, expected) in [(format!("v{v}"), unit), (format!("p{p}"), 4. * unit)] {
+                let port = ports.iter_mut().find(|d| d.name == name).unwrap();
+                let noise = circuit.hb_pnoise(&orbit, 1e3, o, |t, x| {
+                    at(std::slice::from_mut(port), &circuit, t, x)
+                })?;
+                let psd = noise.output_psd;
+                assert!(
+                    (psd / expected - 1.).abs() < 2e-12,
+                    "{name}: {psd:e} != {expected:e}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn issue_1285_spectre_names_preserve_resistor_and_bjt_noise() -> Result<()> {

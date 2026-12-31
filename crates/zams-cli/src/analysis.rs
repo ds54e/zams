@@ -412,7 +412,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
   --analysis noise selects output PSD derivatives using the .noise grid and probe.
-  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
+  With .tran, use --probe 'tran(V(out))' or --analysis tran for final V(node) or I(branch).
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.",
@@ -1202,7 +1202,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             (cards, Some(rc.into()))
         } else {
             let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
-            if command == "dc"
+            if matches!(command, "dc" | "gm-id")
                 && dc_override(&flags)
                 && inputs
                     .0
@@ -1223,6 +1223,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     options.loaded();
     cards.invocation.command = match command {
         "dc" => Some("dc"),
+        "gm-id" if !dc_override(&flags) => Some("dc"),
         "dcmatch" => Some("dcmatch"),
         "sens" => Some("sens"),
         "stb" | "eye" if flags.contains_key("--sens") => Some("sens"),
@@ -1241,7 +1242,15 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let mc_transient = mc_analysis == Some("tran");
-    let mut requests = if matches!(command, "dc" | "ac") {
+    let control_outputs = match command {
+        "dc" | "ac" => true,
+        "op" => !["--info", "--devices", "--all-op"]
+            .iter()
+            .any(|k| flags.contains_key(*k)),
+        "noise" | "sp" => !transient_noise && !rf_sens,
+        _ => false,
+    };
+    let mut requests = if control_outputs {
         let outputs = crate::sim::control::requests(&cards, &flags)?;
         // Active destinations are already checked by sweep::run. Carry
         // existing, overridden declarations through guarded includes too.
@@ -1253,7 +1262,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
                 );
             }
         }
-        outputs.requests
+        // Single OP, noise and SP already have dedicated --raw-out writers.
+        // Still validate any declarations suppressed by that override.
+        if matches!(command, "op" | "noise" | "sp") && flags.contains_key("--raw-out") {
+            Vec::new()
+        } else {
+            outputs.requests
+        }
     } else {
         Vec::new()
     };
@@ -1475,6 +1490,9 @@ fn run_point(
     }
     if command == "op" {
         if let Some(request) = info::op_request(&deck, flags)? {
+            if !table.requests.is_empty() {
+                return Err("info cannot be combined with .control waveform output".into());
+            }
             return info::op(&deck, flags, table, request);
         }
     }
@@ -1493,11 +1511,14 @@ fn run_point(
         } else {
             dc_sweep(&deck, flags)?
         };
-        if command == "gm-id" && sweep.is_none() && !deck.standalone_dc_table {
+        // Temperature and resistance axes already bound by the grid do
+        // not leave a source sweep on the individual operating points.
+        let unswept = sweep.is_none() && table.rebuilt_dc[1].is_none();
+        if command == "gm-id" && unswept && !deck.standalone_dc_table {
             return Err("gm-id requires a .dc card or source sweep options".into());
         }
         if command == "dc"
-            && sweep.is_none()
+            && unswept
             && !deck.op
             && !deck.save_currents()
             && !deck.saves.requested()
@@ -1509,15 +1530,24 @@ fn run_point(
         if let Some(sweep) = &sweep {
             sweep.set_start(&mut deck)?;
         }
-        let circuit = table.dc_circuit(&deck, frequency_workers)?;
-        return op::table(
-            &deck,
-            command,
-            flags,
-            op::Bias::Solve(sweep),
-            table,
-            circuit,
-        );
+        let mut circuit = table.dc_circuit(&deck, frequency_workers)?;
+        let x;
+        let bias = if command == "op" && !table.requests.is_empty() {
+            // Sample the same bias for the requested files and the usual OP table.
+            let probes = table.waveform_selection(&deck, &circuit, flags, raw::Analysis::Op)?;
+            let labels = probes.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let names = labels.iter().map(String::as_str).collect::<Vec<_>>();
+            let signals = op::Signals::bind(&deck, &circuit, &[], &names)?;
+            x = table_dc_bias(&deck, &mut circuit, table)?;
+            deck.check_swept_bias(&circuit, &x)?;
+            let mut row = vec![0.; probes.len()];
+            signals.sample(&circuit, &x, &mut row)?;
+            table.raw.as_mut().ok_or("missing OP plot")?.row(&row)?;
+            op::Bias::Solved(&x)
+        } else {
+            op::Bias::Solve(sweep)
+        };
+        return op::table(&deck, command, flags, bias, table, circuit);
     }
     unreachable!()
 }
@@ -1795,6 +1825,7 @@ pub struct Table {
     run: usize,
     requests: std::sync::Arc<[raw::Request]>,
     raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
+    frequency_files: Vec<std::io::Cursor<Vec<u8>>>,
     op_requests: std::sync::Arc<[raw::Request]>,
     op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,
@@ -1819,11 +1850,11 @@ impl Table {
         parameters
             .iter()
             .map(|(name, nominal)| {
-                let name = deck.display_name(name);
+                let name = sens::parameter_label(deck, name);
                 if !nominal.is_finite() || !seen.insert(name.to_ascii_lowercase()) {
                     return Err(format!("invalid or ambiguous RF parameter {name}").into());
                 }
-                Ok(format!("{},{nominal}", hb::quoted(name, self.json)))
+                Ok(format!("{},{nominal}", hb::quoted(&name, self.json)))
             })
             .collect()
     }
@@ -2620,7 +2651,7 @@ impl crate::front::ParameterCurve<'_> {
     fn table(
         &self,
         mut deck: LoadedDeck,
-        flags: &Flags,
+        (command, flags): (&str, &Flags),
         table: &mut Table,
         workers: usize,
         axes: &[String],
@@ -2629,7 +2660,11 @@ impl crate::front::ParameterCurve<'_> {
         check_control_destinations(&deck, flags)?;
         self.bind(&mut deck)?;
         let c = table.dc_circuit(&deck, workers)?;
-        let mut readings = crate::measure::start_deck(&deck, "dc", &c)?;
+        let mut readings = if command == "dc" {
+            crate::measure::start_deck(&deck, "dc", &c)?
+        } else {
+            Vec::new()
+        };
         let waveform = flags.contains_key("--probe") || !table.requests.is_empty();
         let mut labels = Vec::new();
         if waveform {
@@ -2655,7 +2690,7 @@ impl crate::front::ParameterCurve<'_> {
                     table.prefix = table.coordinate_prefix(axes, &point.coordinates);
                 }
                 if !waveform {
-                    return op::table(point, "dc", flags, op::Bias::Solved(x), table, c);
+                    return op::table(point, command, flags, op::Bias::Solved(x), table, c);
                 }
                 let signals = op::Signals::bind(point, &c, &[], &labels)?;
                 row[0] = at;
@@ -3091,7 +3126,7 @@ pub(crate) fn embedded(
             table.orbit_cache = Some(std::mem::take(cache));
             let result = if matches!(kind, Hb | Pss) {
                 flags.insert("--spectrum".into(), String::new());
-                let labels = deck.saves.selected(deck, c);
+                let labels = deck.saves.hb_probes(deck, c);
                 if labels.is_empty() {
                     return Err("missing HB output".into());
                 }

@@ -46,6 +46,7 @@ impl Circuit {
         &'a self,
         orbit: &AutonomousOrbit,
     ) -> Result<Option<PhaseResponse<'a>>> {
+        self.reject_bjt_ptf("shooting phase noise")?;
         let radius = orbit.transverse_radius()?;
         // The slowest transverse decay is -ln(rho) * f0 / (2 pi).
         // If it lies above the entire period-noise band [0, f0/2],

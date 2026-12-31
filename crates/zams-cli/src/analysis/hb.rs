@@ -1391,6 +1391,8 @@ pub(super) fn rf_noise(
         return Err("RF noise figure requires two analyzed ports".into());
     }
     for (port, key) in deck.rf.ports.iter_mut().zip(["--rs", "--rl"]) {
+        // NF measures DUT noise. nf_rows adds the 290 K input reference once.
+        port.noise = Some(false);
         if let Some(value) = flags.get(key) {
             port.z0 = scalar(value)?;
         }

@@ -98,6 +98,68 @@ impl Circuit {
             .filter(|_| !self.is_purely_linear_for_lu_reuse())
     }
 
+    /// Accumulate the wire statistics and return this step's ground bounce.
+    /// A flat behavioral law that changes levels invalidates the dense
+    /// polynomial across that edge. Keep only the solved states there.
+    pub fn observe_emir_step(
+        &self,
+        traces: &mut [WireTrace],
+        step: &DenseStep,
+        right: &[f64],
+        pad: Node,
+        ground: Node,
+        previous_jump: &mut bool,
+    ) -> f64 {
+        let interpolated = matches!(step.method, crate::Method::SpiceTrap | crate::Method::Gear2);
+        let jump = self.has_behavioral_sources()
+            && !step.first.is_empty()
+            && !step.stage.is_empty()
+            && self.behavioral_jump([
+                (step.start, &step.first),
+                (step.time_at(step.middle), &step.stage),
+                (step.end, &step.last),
+            ]);
+        // The history-based midpoint on the next step still uses the
+        // pre-jump slope, even when both endpoints are on a flat plateau.
+        let after_jump = std::mem::replace(previous_jump, jump);
+        if jump || (interpolated && after_jump) {
+            let mut bounce = 0_f64;
+            let mut sample = |time, state: &[f64], previous: Option<(f64, &[f64])>| {
+                bounce = bounce.max(voltage(state, ground).abs());
+                for trace in &mut *traces {
+                    let (i, drop) = trace.dc(state, pad);
+                    trace.sample(time, i);
+                    trace.drop_v = trace.drop_v.max(drop);
+                    trace.cancellation_a = trace.cancellation_a.max(trace.current_roundoff(state));
+                    trace.history = CurrentHistory::default();
+                    if let Some((t, x)) = previous {
+                        // Integrate each chord without extending a slope
+                        // through a jump or into the next history midpoint.
+                        let j = trace.dc(x, pad).0;
+                        trace.integral += (time - t) * (i + j) / 2.;
+                        trace.square += (time - t) * (i * i + i * j + j * j) / 3.;
+                    }
+                }
+            };
+            let mut previous = (step.start, step.first.as_ref());
+            sample(step.start, &step.first, None);
+            if !interpolated {
+                let time = step.time_at(step.middle);
+                sample(time, &step.stage, Some(previous));
+                previous = (time, &step.stage);
+            }
+            sample(step.end, &step.last, Some(previous));
+            if !right.is_empty() {
+                sample(step.end, right, None);
+            }
+            return bounce;
+        }
+        for trace in traces {
+            trace.observe(step, right, pad);
+        }
+        peak_voltage(step, right, ground, GROUND)
+    }
+
     /// Input order is extraction order, including parallel resistors.
     pub fn wire_traces(&self, edges: &[(Node, Node, f64)]) -> Vec<WireTrace> {
         let rows = self.stiff_currents();

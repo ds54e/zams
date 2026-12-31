@@ -179,16 +179,13 @@ pub(super) fn run(
     if flags.contains_key("--pin-dbm") && deck_carrier {
         return Err("choose a deck SIN carrier or a port drive with --pin-dbm".into());
     }
-    let port_drive = if two_ports && !deck_carrier {
+    if two_ports && !deck_carrier {
         let port = &deck.rf.ports[0];
         let [p, n] = port.pins.each_ref().map(|s| b.node(s));
         let (_, _, peak) = large_signal::fixed_drive(flags, port.z0)?;
         let wave = AnalyticWaveform::parse("sin", &[0., peak / port.z0, fund], dt, dt)?;
         b.current(n, p, Source::Analytic(wave));
-        Some((p, n, peak / port.z0))
-    } else {
-        None
-    };
+    }
     let circuit = deck.finish_circuit(b)?;
     let (p, n) = hb::parse_signal(deck, &label)?.nodes(&circuit)?;
     circuit.set_osdi_workers(workers);
@@ -240,7 +237,7 @@ pub(super) fn run(
             let initial = circuit
                 .hb_envelope(fund, k, dt, &[gains[0].abs()])?
                 .remove(0);
-            let (bias, drive) = iq::forcing(deck, &circuit, port_drive)?;
+            let (bias, drive) = circuit.hb_envelope_forcing(fund)?;
             bias.set_osdi_workers(workers);
             (iq::solve(deck, &bias, &drive, initial, dt, &gains)?, None)
         };

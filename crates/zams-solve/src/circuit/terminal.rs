@@ -793,6 +793,102 @@ impl Circuit {
         })
     }
 
+    fn bjt_dc_stamp(&self, index: usize, x: &[f64]) -> Option<(&Bjt, Vec<f64>)> {
+        let b = self.core.bjts.get(index)?;
+        if x.len() != self.core.init.len() {
+            return None;
+        }
+        check_bias(x, b.nodes()).ok()?;
+        Some((b, stamp(b.as_ref(), x).jf))
+    }
+
+    /// Passive B-C, B-E and C-E conductances at the external pins, in
+    /// siemens. Exclude netlist GMIN and any separately controlled channel.
+    pub fn bjt_passive_branches(
+        &self,
+        index: usize,
+        x: &[f64],
+        controlled: bool,
+    ) -> Option<[f64; 3]> {
+        let (b, g) = self.bjt_dc_stamp(index, x)?;
+        let n = b.nodes().len();
+        let ext = b.external_pins();
+        // Sum the base rows to cancel the internal Rb stamp and its bias
+        // derivatives. Each off-diagonal then isolates one junction.
+        let junction = |pin: usize| {
+            let mut slope = -g[n + pin];
+            if ext[1] != 1 {
+                slope -= g[ext[1] * n + pin];
+            }
+            slope
+        };
+        let (bc, be) = (junction(0), junction(2));
+        // The weaker intrinsic C-E transfer excludes gain in either
+        // direction. The collector diagonal would also include B-C.
+        let (ce, ec) = (-g[2], -g[2 * n]);
+        if ![bc, be, ce, ec].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let ce = if controlled { 0. } else { ce.min(ec).max(0.) };
+
+        // Each star-delta step replaces one intrinsic vertex of the
+        // triangle with its external pin. Both incident branches share
+        // that contact, and their mutual path adds to the opposite edge.
+        let eliminate = |pin: usize, a: f64, b: f64, opposite: f64| {
+            let i = ext[pin];
+            if i == pin {
+                return Some((a, b, opposite));
+            }
+            let contact = g[i * n + i];
+            let sum = contact + a + b;
+            if !(contact > 0. && sum.is_finite()) {
+                return None;
+            }
+            let pair = |x: f64, y: f64| x.min(y) * (x.max(y) / sum);
+            Some((pair(contact, a), pair(contact, b), opposite + pair(a, b)))
+        };
+        let (bc, be, ce) = eliminate(1, bc.max(0.), be.max(0.), ce)?;
+        let (bc, ce, be) = eliminate(0, bc, ce, be)?;
+        let (be, ce, bc) = eliminate(2, be, ce, bc)?;
+        let branches = [bc, be, ce];
+        branches.into_iter().all(f64::is_finite).then_some(branches)
+    }
+
+    /// Small-signal base input with independent collector and emitter loads
+    /// in siemens. Infinity denotes a clamped terminal. Exclude netlist GMIN.
+    pub fn bjt_base_conductance(&self, index: usize, x: &[f64], loads: [f64; 2]) -> Option<f64> {
+        let (b, mut g) = self.bjt_dc_stamp(index, x)?;
+        let n = b.nodes().len();
+        let [c, base, e, sub] = b.external_pins();
+        let mut fixed = vec![base, sub];
+        for (pin, load) in [c, e].into_iter().zip(loads) {
+            if load.is_nan() || load < 0. {
+                return None;
+            }
+            if load == f64::INFINITY || b.nodes()[pin] == b.nodes()[base] {
+                fixed.push(pin);
+            } else {
+                g[pin * n + pin] += load;
+            }
+        }
+        // Eliminate the loaded C/E rows together with the private access
+        // nodes. Applying the terminal projection to G itself gives its
+        // Schur complement, preserving gm in both directions of operation.
+        let y = reduce(&g, g.clone(), &fixed).ok()?;
+        // Pins sharing the base lead move together and their currents add.
+        let mut input = 0.;
+        for (&pin, row) in fixed.iter().zip(y.chunks_exact(fixed.len())) {
+            if b.nodes()[pin] == b.nodes()[base] {
+                for (&other, slope) in fixed.iter().zip(row) {
+                    if b.nodes()[other] == b.nodes()[base] {
+                        input += slope;
+                    }
+                }
+            }
+        }
+        input.is_finite().then_some(input.max(0.))
+    }
+
     pub(super) fn with_osdi_bias<T>(
         &self,
         index: usize,

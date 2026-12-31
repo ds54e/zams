@@ -548,6 +548,13 @@ pub(super) fn run(
         }
         table.extended_row(&row);
     }
+    if !table.requests.is_empty() {
+        table.frequency_files = crate::batch_plan::FrequencyData::Ports(&points).encode(
+            deck,
+            table.run,
+            &table.requests,
+        )?;
+    }
     if let Some(file) = file {
         file.write(
             |_| Ok(()),

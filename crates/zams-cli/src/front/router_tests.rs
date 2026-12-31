@@ -2678,6 +2678,77 @@ X1 out in amp av=-2",
 }
 
 #[test]
+fn verify_ngspice_capacitor_binds_local_tnom_and_keeps_the_probe_live() -> Result<()> {
+    for (options, scale) in [("m=1", 1.), ("m=2 tc1=5m tc2=1u dtemp=10", 2.505)] {
+        let input = cards(&format!(
+            ".temp 77
+.subckt cell p base=1n
+.option tnom=37
+C1 p 0 C='base*(1+v(p))' {options}
+.ends
+X1 out cell base=2n"
+        ));
+        let template = Template::new(&input, 0)?;
+        let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        let cap = lines.iter().find(|l| l.text.starts_with("c1 ")).unwrap();
+        let mut law = Expr::parse(cap.text.strip_prefix("c1 p 0 C=").unwrap())?;
+        law.bind(&mut |e| match e {
+            Expr::Voltage(p, n) if p == "p" && n == "0" => Ok(Expr::Input(0)),
+            _ => Err(format!("unexpected operand {e:?}").into()),
+        })?;
+        let (value, slope) = law.eval(&[0.5], 0., 0);
+        assert!((value - 3e-9 * scale).abs() < 1e-22);
+        assert!((slope - 2e-9 * scale).abs() < 1e-22);
+    }
+    Ok(())
+}
+
+#[test]
+fn multiplied_subcircuit_halves_both_windings_and_preserves_coupling() -> Result<()> {
+    let input = cards(
+        ".subckt pair a b
+K1 L1 L2 0.75
+L1 a 0 2u
+L2 b 0 8u
+.ends
+X1 in out pair m=2",
+    );
+    let (deck, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    let windings = crate::devices::coupled_windings(&deck, &extra)?;
+    assert_eq!(windings["x1.l1"], 1e-6);
+    assert_eq!(windings["x1.l2"], 4e-6);
+    assert!(matches!(&extra[..], [(Extra::Mutual(_, _, _, 0.75), _)]));
+    Ok(())
+}
+
+#[test]
+fn verify_ngspice_inductor_uses_per_winding_current_in_a_multiplied_cell() -> Result<()> {
+    for (options, value, slope) in [("", 12e-6, 2e-6), ("m=2 tc1=5m", 5e-6, 0.625e-6)] {
+        let input = cards(&format!(
+            ".temp 77
+.subckt cell p base=8u
+.option tnom=27
+L1 p 0 L='base*(1+i(L1))' {options}
+.ends
+X1 out cell m=2"
+        ));
+        let template = Template::new(&input, 0)?;
+        let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        let winding = lines.iter().find(|l| l.text.starts_with("l1 ")).unwrap();
+        let mut law = Expr::parse(winding.text.strip_prefix("l1 p 0 L=").unwrap())?;
+        law.bind(&mut |e| match e {
+            Expr::Current(id) if id == "l1" => Ok(Expr::Input(0)),
+            _ => Err(format!("unexpected operand {e:?}").into()),
+        })?;
+        // At 4 A total, each winding carries 2 A or 1 A respectively.
+        let (l, dl_di) = law.eval(&[4.], 0., 0);
+        assert!((l - value).abs() < 1e-18, "{}", winding.text);
+        assert!((dl_di - slope).abs() < 1e-18, "{}", winding.text);
+    }
+    Ok(())
+}
+
+#[test]
 fn ngspice_nested_resistor_keeps_nominal_value_and_coefficients() -> Result<()> {
     let input = cards(
         ".options temp=127 tnom=27
@@ -2702,6 +2773,46 @@ X1 in out divider",
     assert_eq!(args[2].parse::<f64>()?, 1000.);
     assert_eq!(params["tc1"].parse::<f64>()?, 0.04);
     assert_eq!(params["dtemp"].parse::<f64>()?, -50.);
+    Ok(())
+}
+
+#[test]
+fn verify_ngspice_nested_copies_are_private_and_formal_m_stays_a_parameter() -> Result<()> {
+    let input = cards(
+        ".subckt leg p
+Xinner p leaf m=2
+.ends
+.subckt leaf p
+R1 p 0 1k
+.ends
+.subckt sized p m=1
+R1 p 0 {m*1k}
+.ends
+X1 out leg m=1.5
+X2 out leg
+X3 out sized m=3",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    for l in &*lines {
+        let (cmd, args) = split(&l.text);
+        if cmd.starts_with(['x', 'X']) && !cmd.eq_ignore_ascii_case("x3") {
+            assert!(
+                crate::cards::scalar_option(args, "m")?.is_none(),
+                "{}",
+                l.text
+            );
+        }
+    }
+    let deck = parse_spice_lines(lines.into_owned())?;
+    for (name, r) in [
+        ("x1.xinner.r1", 1000. / 3.),
+        ("x2.xinner.r1", 500.),
+        ("x3.r1", 3000.),
+    ] {
+        let e = deck.elements().iter().find(|e| e.name == name).unwrap();
+        assert_eq!(crate::expr::scalar(&e.args[0])?, r, "{name}");
+    }
     Ok(())
 }
 
@@ -3396,6 +3507,17 @@ E1 z 0 value={v(in)==v(ref)>=t}",
     for law in ["(a==b)>c", "a==(b>c)", "a==b && c>d", "if(a==b,c>d,0)"] {
         assert!(!mixed_comparison_chain(law), "{law}");
     }
+    Ok(())
+}
+
+#[test]
+fn reference_probe_copies_checks_the_trimmed_assignment_suffix() -> Result<()> {
+    let card = "B1 x 0 V=i(V1)  ";
+    assert_eq!(
+        reference_probe_copies(card, "V=i(V1)", 2.)?,
+        "B1 x 0 V=(i(V1)/2e0)"
+    );
+    assert!(reference_probe_copies(card, "V=i(V1)  ", 2.).is_err());
     Ok(())
 }
 

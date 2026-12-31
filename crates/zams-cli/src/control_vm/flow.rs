@@ -77,6 +77,43 @@ impl Flow {
             stack: vec![],
         })
     }
+
+    // Device reads need a live bias solution. Use the paired loop bounds
+    // even when the solve precedes the foreach that consumes its plot.
+    pub fn bind_devices(&self, program: &[(SourceLine, String)], vm: &mut State) -> Result<()> {
+        let mut loops = Vec::new();
+        let mut budget = Budget::default();
+        for (pc, (origin, text)) in program.iter().enumerate() {
+            let (cmd, args) = cards::split(text);
+            let reads = match cards::lowercase(cmd).as_ref() {
+                "foreach" => {
+                    let (name, list) = cards::split(args);
+                    loops.push((self.target[pc], name, list));
+                    continue;
+                }
+                "end" if loops.last().is_some_and(|&(end, ..)| end == pc) => {
+                    loops.pop();
+                    continue;
+                }
+                "print" | "let" | "wrdata" | "write" | "meas" | "measure" | "if" | "while"
+                | "dowhile" => args,
+                // An edit target such as @{$n}[w] is not a device read.
+                "alter" | "altermod" | "alterparam" => split_alter(args).1,
+                _ => continue,
+            };
+            for part in reads.split('@').skip(1) {
+                if let Some((device, _)) = part.split_once(']') {
+                    if device.contains('[') && !device.contains(char::is_whitespace) {
+                        let label = format!("@{}]", device.to_ascii_lowercase());
+                        vm.bind_device(label, &loops, &mut budget)
+                            .map_err(|e| format!("{origin}: .control {text}: {e}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Check both arms of data-dependent branches. Literal predicates
     // are known before solving, so do not bind analyses in the other arm.
     pub fn select(control: &mut cards::ControlState) -> Result<BTreeSet<cards::IncludeSite>> {
@@ -122,6 +159,79 @@ impl Flow {
             *at = kept;
         }
         Ok(sites)
+    }
+
+    fn leave_foreach(&mut self, vm: &mut State) {
+        let frame = self.stack.pop().unwrap();
+        vm.strings.remove(&frame.name);
+        if let Some(value) = frame.previous {
+            vm.strings.insert(frame.name, value);
+        }
+    }
+
+    // Compat binds the flat analysis cards before walking the dispatch
+    // table. Expand only those cards, using one representative binding per
+    // foreach. Never run a loop, solve a plot or process an output command.
+    pub fn bind_analyses(cards: &mut Cards) -> Result<()> {
+        let mut analyses = BTreeMap::new();
+        for line in &mut cards.lines {
+            if line.text.contains('$')
+                && matches!(Directive::line(&line.text), Directive::Execute(_))
+            {
+                if let Some(key) = site(line) {
+                    analyses.insert(key, line);
+                }
+            }
+        }
+        if analyses.is_empty() {
+            return Ok(());
+        }
+        let program = &cards.control.program;
+        let mut flow = Self::compile(program)?;
+        let mut vm = State::new(false, program);
+        for (pc, (origin, text)) in program.iter().enumerate() {
+            let (cmd, args) = cards::split(text);
+            let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
+            match cards::lowercase(cmd).as_ref() {
+                "foreach" => {
+                    flow.next(pc, program, &mut vm).map_err(located)?;
+                }
+                "end"
+                    if flow
+                        .stack
+                        .last()
+                        .is_some_and(|f| f.start == flow.target[pc]) =>
+                {
+                    flow.leave_foreach(&mut vm);
+                }
+                // Plot-dependent expressions can be unknown in the dry run.
+                // Require a value only when expanding an analysis that uses it.
+                "let" => {
+                    let _ = vm.let_binding(args);
+                }
+                "set" => {
+                    let _ = vm.expand(args).and_then(|s| vm.set(origin, &s));
+                }
+                "unset" | "unlet" => {
+                    for key in args.split_whitespace().map(str::to_ascii_lowercase) {
+                        if cmd.eq_ignore_ascii_case("unset") {
+                            vm.strings.remove(&key);
+                        } else {
+                            vm.plots.get_mut(&vm.current).unwrap().vars.remove(&key);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(line) = analyses.remove(&(origin.file.clone(), origin.line)) {
+                        line.text = vm.expand(&line.text).map_err(located)?;
+                        if analyses.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn next(
@@ -172,11 +282,7 @@ impl Flow {
                             vm.strings.insert(frame.name.clone(), value);
                             frame.start + 1
                         } else {
-                            let frame = self.stack.pop().unwrap();
-                            vm.strings.remove(&frame.name);
-                            if let Some(value) = frame.previous {
-                                vm.strings.insert(frame.name, value);
-                            }
+                            self.leave_foreach(vm);
                             pc + 1
                         }
                     }
@@ -353,8 +459,24 @@ fn replace(
     if !model && kind.starts_with('e') && matches!(param, "" | "gain") {
         return crate::devices::replace_e_gain(name, tail, &number);
     }
+    if !model && kind.starts_with('v') && param == "z0" {
+        let (source, mut options) = crate::front::split_voltage_port(name, tail)?;
+        // Walk key [=] value pairs so an operand named z0 stays an operand.
+        let mut i = 0;
+        while i < options.len() {
+            let key = options[i];
+            i += 1 + usize::from(options.get(i + 1) == Some(&"="));
+            if key.eq_ignore_ascii_case(param) {
+                *options.get_mut(i).ok_or("missing port impedance")? = &number;
+                return Ok(format!("{name} {source} {}", options.join(" ")));
+            }
+            i += 1;
+        }
+        return Ok(format!("{card} z0={number}"));
+    }
     if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
-        let ([p, n], rhs) = crate::front::source_prefix(tail)?;
+        let (source, port) = crate::front::split_voltage_port(name, tail)?;
+        let ([p, n], rhs) = crate::front::source_prefix(source)?;
         let mut tokens = crate::front::comma_fields(rhs)?;
         // AC and DC may be in either order. Preserve AC phase, waveform
         // arguments (including "PULSE (...)") and trailing source modifiers.
@@ -403,6 +525,7 @@ fn replace(
         } else {
             tokens[0] = &number;
         }
+        tokens.extend(port);
         return Ok(format!("{name} {p} {n} {}", tokens.join(" ")));
     }
     if !model && value_field(&kind, param) {
@@ -486,14 +609,24 @@ fn replace(
     Ok(format!("{prefix} {}", fields.join(" ")))
 }
 
+pub(super) fn split_alter(args: &str) -> (&str, &str) {
+    args.split_once('=').unwrap_or_else(|| cards::split(args))
+}
+
 pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
-    let (lhs, rhs) = args.split_once('=').unwrap_or_else(|| cards::split(args));
+    let (lhs, rhs) = split_alter(args);
     let (target, param) = cards::split(lhs.trim());
-    let (target, param) = target
-        .trim_start_matches('@')
-        .trim_end_matches(']')
-        .split_once('[')
-        .unwrap_or((target, param));
+    // Only @device[param] reserves the last bracket pair. Earlier pairs
+    // can index either the leaf device or a parent instance.
+    let (target, param) = if let Some(device) = target.strip_prefix('@') {
+        device
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .filter(|(_, key)| !key.is_empty() && param.is_empty())
+            .ok_or("invalid alter target")?
+    } else {
+        (target, param)
+    };
     if target.is_empty()
         || target.starts_with('.')
         || !param
@@ -506,6 +639,57 @@ pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
 }
 
 impl State {
+    fn bind_device(
+        &mut self,
+        label: String,
+        loops: &[(usize, &str, &str)],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if !label.contains('$') {
+            self.devices.insert(label);
+            return Ok(());
+        }
+        // Only vary names used by this probe. Repeated references share
+        // one value and an inner loop shadows the outer binding.
+        let mut bindings = BTreeMap::new();
+        let mut count = 1usize;
+        for tail in label.split('$').skip(1) {
+            let name = substitution_name(tail, false);
+            if bindings.contains_key(name) {
+                continue;
+            }
+            let Some((_, _, list)) = loops
+                .iter()
+                .rev()
+                .find(|(_, key, _)| key.eq_ignore_ascii_case(name))
+            else {
+                // Leave runtime-only substitutions to the consumer. A
+                // template is never a valid RAW observable.
+                return Ok(());
+            };
+            let values = crate::front::tokens(list)?;
+            count = count.saturating_mul(values.len());
+            crate::limits::points("control device probes", count)?;
+            bindings.insert(name, values);
+        }
+        // Reuse command expansion for both $name and {$name}. These
+        // temporary bindings are discarded before the program runs.
+        for mut i in 0..count {
+            for (&name, values) in &bindings {
+                self.strings
+                    .insert(name.into(), values[i % values.len()].into());
+                i /= values.len();
+            }
+            let probe = self.expand(&label)?;
+            budget.reserve(0, 1, probe.len())?;
+            if !probe.contains('$') {
+                self.devices.insert(probe.to_ascii_lowercase());
+            }
+        }
+        self.strings.clear();
+        Ok(())
+    }
+
     // A sweep shares its program counter and circuit edits. Compare the
     // actual decision (including substitutions) before committing either.
     // Keep the current plot's provenance without requiring identical

@@ -515,8 +515,21 @@ impl Job<'_> {
             .iter()
             .zip(&self.bench.inputs)
             .zip(&self.indices)
-            .map(|((plan, (name, _)), &index)| {
-                let deck = plan.study_trial(index, run, &params, &Default::default())?;
+            .map(|((plan, (name, (cards, _))), &index)| {
+                // read_project already routed each --set to the islands
+                // declaring it, including nominal from_test placeholders.
+                let local;
+                let bindings = if self.plans.len() > 1 {
+                    local = params
+                        .iter()
+                        .filter(|(key, _)| cards.sets.iter().any(|set| set.name == *key))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    &local
+                } else {
+                    &params
+                };
+                let deck = plan.study_trial(index, run, bindings, &Default::default())?;
                 if deck
                     .inputs
                     .iter()

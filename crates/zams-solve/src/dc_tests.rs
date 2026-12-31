@@ -800,6 +800,71 @@ fn dc_roundoff_never_relaxes_voltage_source_kvl() -> Result<()> {
 }
 
 #[test]
+fn dc_roundoff_on_high_voltage_series_resistors_keeps_net_kcl() -> Result<()> {
+    for (deck, rail, load, series) in [
+        (
+            "V1 a 0 400\nR1 a b 17u\nR2 b c 12u\nR3 c out 18.4u\nRL out 0 1.08meg",
+            400.,
+            1.08e6,
+            47.4e-6,
+        ),
+        (
+            "V1 a 0 3300\nR1 a out 100u\nRL out 0 1g",
+            3300.,
+            1e9,
+            100e-6,
+        ),
+    ] {
+        let c = crate::parse_netlist(deck)?;
+        let mut x = c.dc(0., &Backend::Auto)?;
+        let out = c.node("out").unwrap().0;
+        let supply = c.branch("v1").unwrap().0;
+        let current = rail / (load + series);
+        assert!((x[supply] + current).abs() < 1e-12, "{x:?}");
+        assert!((x[out] - (rail - current * series)).abs() <= 1e-12);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // A real imbalance cannot be attributed to the internal series drops.
+        x[supply] += 1e-10;
+        assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_roundoff_on_high_voltage_series_resistors_with_diode_keeps_local_kcl() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let rail = b.node("rail");
+    let mid = b.node("mid");
+    let out = b.node("out");
+    let bias = b.node("bias");
+    let supply = b.voltage(rail, GROUND, Source::Dc(3300.));
+    b.resistor(rail, mid, 1e-4);
+    b.resistor(mid, out, 1e-4);
+    b.current(out, GROUND, Source::Dc(1.1e-9));
+    b.diode(bias, GROUND, 1e-15, 0.026);
+    let c = b.build()?;
+    assert!(!c.core.passive_rlc);
+
+    // At 3300 V, one ulp across 100 microohms is about 4.55 nA.
+    // The 1.1 nA residuals exceed the cap but fit the series bound.
+    let mut x = c.initial();
+    x[rail.0] = 3300.;
+    x[mid.0] = 3300.;
+    x[out.0] = 3300.;
+    x[supply.0] = -1.1e-9;
+    assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+
+    // Raising the output by one ulp leaves net island KCL unchanged.
+    // The output residual is now 5.65 nA, beyond its single resistor's bound.
+    x[out.0] = x[out.0].next_up();
+    let r = c.dc_residual(0., &x)?;
+    assert!((5.6e-9..5.7e-9).contains(&r[out.0]));
+    assert!((r[rail.0] + r[mid.0] + r[out.0]).abs() < 1e-12);
+    assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    Ok(())
+}
+
+#[test]
 fn dc_roundoff_caps_large_jacobian_allowance() -> Result<()> {
     let c = one_port(|v| (1e15 * (v - 1.) + 1e-3, 1e15))?;
     let x = [1.];
@@ -4520,11 +4585,33 @@ MAR blb wl qb 0 nm w=0.5u l=0.15u
             let idd = x[c.branch("vdd").unwrap().0];
             // ngspice-47 reference for #1440. Both nodes move off the hinted rails.
             assert!((lo - 1.101_840_78e-9).abs() < 1e-15, "{low} = {lo:e}");
-            assert!((hi - 1.799_999_989_694_085).abs() < 1e-14, "{high} = {hi:e}");
+            assert!(
+                (hi - 1.799_999_989_694_085).abs() < 1e-14,
+                "{high} = {hi:e}"
+            );
             assert!((idd + 5.400_059_63e-12).abs() < 1e-18, "i(vdd) = {idd:e}");
             Ok(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
         };
         assert_eq!(solve(1)?, solve(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn off_bsim4_stack_with_noise_access_nodes_reaches_the_clean_bias() -> Result<()> {
+    for mode in [0, 1, 2] {
+        let c = crate::parse_netlist(&format!(
+            "Vdd y 0 1.8
+             M1 y 0 m 0 nch w=1u l=0.15u
+             M2 m 0 0 0 nch w=1u l=0.15u
+             .model nch nmos(level=54 vth0=0.45 tnoimod={mode})"
+        ))?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // ngspice-47 reference. Changing the thermal noise model must
+        // preserve the off-state divider bias with the default GMIN.
+        let mid = x[c.node("m").unwrap().0];
+        assert!((mid - 1.884383e-3).abs() < 1e-9, "mode={mode} m={mid}");
     }
     Ok(())
 }
@@ -5926,5 +6013,21 @@ fn rejected_bjt_feedback_restores_direct_device_history() -> Result<()> {
         assert_eq!(after[0].1.prev_solve(), before[0].1.prev_solve());
         assert_eq!(after[0].1.state_values(), before[0].1.state_values());
     }
+    Ok(())
+}
+
+#[test]
+fn long_wire_needs_a_resolved_dc_return() -> Result<()> {
+    let mut deck = String::new();
+    for i in 0..1000 {
+        deck.push_str(&format!("R{i} t{i} t{} 0.1\n", i + 1));
+    }
+    let floating = crate::parse_netlist(&deck)?;
+    assert!(floating.dc(0., &Backend::Sparse).is_err());
+    deck.push_str("V1 v 0 2\nRu v t0 10meg\nRd t1000 0 10meg");
+    let c = crate::parse_netlist(&deck)?;
+    let x = c.dc(0., &Backend::Sparse)?;
+    let far = x[c.node("t1000").unwrap().0];
+    assert!((far - 20e6 / (20e6 + 100.)).abs() < 1e-7, "{far}");
     Ok(())
 }

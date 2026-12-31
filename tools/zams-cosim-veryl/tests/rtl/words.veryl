@@ -56,3 +56,24 @@ module Unpacked (
 }
 
 module Wide (data: input logic<129>, word: output logic<129>,) { assign word = data; }
+
+module SignedDiff (n: input logic<4>, k: input logic<4>, q: output logic<8>) {
+    let e: signed logic<8> = $signed(n - k);
+    assign q = e as 8;
+}
+
+module PackedDiv (s: input signed logic<8>, q: output logic<24>) {
+    assign q = {4'h4, s / 8'sd4, 4'h5, s % 8'sd4};
+}
+
+module Merge (c: input logic, q: output logic<4>) {
+    assign q = if c ? 4'b1010 : 4'b0110;
+}
+
+module NestedMerge (c: input logic, s: input logic, a: input logic<4>, b: input logic<4>, q: output logic<4>) {
+    assign q = if (c & s) ? (a + 4'd1) : (if s ? b : a);
+}
+
+module MergeZ (c: input logic, q: output logic<4>) {
+    assign q = if c ? 4'b1zz0 : 4'b0zx0;
+}

@@ -7670,3 +7670,36 @@ R1 y 0 1k
         );
     }
 }
+
+#[test]
+fn cosim_measures_resistor_and_mos_currents_on_committed_steps() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module sar(input a, output y); assign y=a; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":4,"structure":{"ports":{"a2d":[{"port":"a","node":"g"}],"d2a":[]}}}"#,
+    );
+    b.put(
+        "dut.sp",
+        "device measurements
+Vdd vdd 0 1
+Vg g 0 PWL(0 0 1n 1 2n 0)
+R1 g 0 1k
+.model n nmos(level=1 vto=.4 kp=100u)
+M1 vdd g 0 0 n w=2u l=1u
+.tran 100p 3n
+.meas tran peak max @m1[id]
+.meas tran ir max i(R1)
+.end",
+    );
+    let report = json::parse(&success(b.cosim("dut.sp", &["--no-wave", "--json"])));
+    let results = &report["runs"].array()[0]["results"];
+    assert!(
+        (results["peak"].number() - 36e-6).abs() < 2e-12,
+        "{report:?}"
+    );
+    assert!((results["ir"].number() - 1e-3).abs() < 1e-15, "{report:?}");
+}

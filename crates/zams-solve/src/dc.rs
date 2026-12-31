@@ -681,6 +681,7 @@ pub(super) enum Watchdog {
     Disabled,
     Standard,
     ColdDirect,
+    AccessKcl,
     Wide,
 }
 
@@ -688,7 +689,7 @@ impl Watchdog {
     pub(super) fn radius(self) -> Option<TrustRegion> {
         let radius = match self {
             Self::Disabled => return None,
-            Self::Standard | Self::ColdDirect => 1.,
+            Self::Standard | Self::ColdDirect | Self::AccessKcl => 1.,
             Self::Wide => 64.,
         };
         Some(TrustRegion {
@@ -1099,6 +1100,28 @@ impl Circuit {
             .then(|| (8. * f64::EPSILON * magnitude).min(core.tolerances[2].min(1e-6)))
     }
 
+    // A passive series resistor sees the difference of two rounded
+    // potentials. At high common mode even half an ulp on each end can
+    // exceed the usual current cap. Count only reciprocal stiff links
+    // whose opposite terminal participates in the island KCL check.
+    fn series_roundoff(&self, a: &Matrix, x: &[f64], row: usize) -> f64 {
+        if self.core.thermal[row] {
+            return 0.;
+        }
+        let ulp = |v: f64| v.abs().next_up() - v.abs();
+        a.row(row)
+            .iter()
+            .filter(|&&(j, g)| {
+                j != row
+                    && g <= -STIFF_CONDUCTANCE
+                    && !self.source_branch(j)
+                    && !self.core.thermal[j]
+                    && a.get(j, row) == g
+            })
+            .map(|&(j, g)| -0.5 * g * (ulp(x[row]) + ulp(x[j])))
+            .sum()
+    }
+
     pub(super) fn dc_converged(
         &self,
         t: f64,
@@ -1154,16 +1177,29 @@ impl Circuit {
                         .control_roundoff(i, t, x, terms)
                         .is_some_and(|bound| r.abs() <= tol + bound);
                 }
-                // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
-                let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
-                if r.abs() > cap {
-                    return false;
-                }
                 // The physical residual uses both ends of each resistor.
                 // Restore them once for the row bound and island traversal.
                 if std::mem::replace(&mut w.dc_reduced, false) {
                     for leaf in w.dc_leaves.iter().chain(&w.dc_contacts) {
                         leaf.unreduce(w.matrix.entries_mut());
+                    }
+                }
+                // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
+                let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
+                if r.abs() > cap {
+                    let states = &self.core.indirect_states;
+                    let bound = if let Ok(k) = states.binary_search_by_key(&i, |&(row, _)| row) {
+                        // Only a private OSDI ddt(V(n)) = (a - V(n)) / td
+                        // equation measures a rate. A picosecond delay can
+                        // amplify one ulp of V(n). Count only the state term,
+                        // never the derivatives of the drive a.
+                        let col = states[k].1;
+                        8. * f64::EPSILON * (w.matrix.get(i, col) * x[col]).abs()
+                    } else {
+                        self.series_roundoff(&w.matrix, x, i)
+                    };
+                    if !bound.is_finite() || r.abs() > tol + bound {
+                        return false;
                     }
                 }
                 // A series drop may be only a few ulps of the two potentials.
@@ -1197,6 +1233,18 @@ impl Circuit {
                     .map(|&i| step(i).abs() / THERMAL_TRUST_RADIUS),
             )
             .fold(0., f64::max)
+    }
+
+    // The voltage drop across a BSIM4 access resistor can round to
+    // a few ulps. Its current error cancels in the terminal + private
+    // KCL sum, exposing progress on the weak intrinsic device currents.
+    fn bsim4_terminal_norm(&self, rows: &[f64], scratch: &mut Vec<f64>) -> f64 {
+        scratch.clear();
+        scratch.extend_from_slice(rows);
+        for batch in &self.core.bsim4_batches {
+            batch.sum_access_kcl(scratch);
+        }
+        norm(scratch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1268,6 +1316,11 @@ impl Circuit {
             if self.traits().osdi {
                 std::mem::swap(r, &mut flow.r);
             }
+            let terminal_norm = (matches!(terms.watchdog, Watchdog::AccessKcl)
+                && !w.limited
+                && alpha == 1.
+                && self.search_balanced(&flow.r, &flow.scale))
+            .then(|| self.bsim4_terminal_norm(&flow.r, r));
             let mut storage_failure = None;
             let mut uphill = None;
             for attempt in 0..32 {
@@ -1303,7 +1356,12 @@ impl Circuit {
                         && alpha == 1.
                         && size <= self.core.tolerances[2].min(1e-9);
                     if actual < initial
-                        || ((actual <= initial || polish)
+                        || ((actual <= initial
+                            || polish
+                            || (attempt == 0
+                                && terminal_norm.is_some_and(|before| {
+                                    self.bsim4_terminal_norm(&flow.r, r) < before
+                                })))
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
                         accepted = Some(actual);
@@ -2776,6 +2834,22 @@ impl Circuit {
                         return Ok(root);
                     }
                 }
+                // Keep the original root and rounding of every successful
+                // portfolio lane. Only a failed clean solve needs a second
+                // merit test for the built-in BSIM4 access resistors.
+                if terms.clean() && !self.traits().osdi && !self.core.bsim4_batches.is_empty() {
+                    let retry = DcTerms {
+                        watchdog: Watchdog::AccessKcl,
+                        ..search.terms
+                    };
+                    if let Ok(root) =
+                        self.record_stage("bsim4_access", || search.newton(guess, retry))
+                    {
+                        if self.dc_balanced(t, &root, terms)? {
+                            return Ok(root);
+                        }
+                    }
+                }
                 gmin_failures.push_str(&ptc_failure);
             }
             if let AmsError::ProtocolViolation(message) = &mut cause {
@@ -3060,7 +3134,13 @@ impl<'a> DcSearch<'a> {
         for _ in 0..c.core.itl1 {
             check_stop(self.stop)?;
             w.stamp(c, self.t, &x, Equation::Dc(self.terms));
-            if w.native_error.take().is_some() || w.limited {
+            if let Some(e) = w.native_error.take() {
+                if is_fatal_osdi_error(&e) {
+                    return Err(e);
+                }
+                break;
+            }
+            if w.limited {
                 break;
             }
             let balanced = c.dc_converged(self.t, &x, self.terms, &mut w, ResidualCheck::Standard);
@@ -3088,6 +3168,10 @@ impl<'a> DcSearch<'a> {
             }
             x = trial;
         }
+        // An unsuccessful unlimited stamp must not seed the next recovery
+        // lane with the trial's native device state.
+        drop(w);
+        self.resume()?;
         Ok(None)
     }
 
@@ -3290,7 +3374,7 @@ impl<'a> DcSearch<'a> {
             // Inspect the failed tangent before an SCC or access retry replaces it.
             failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
             failures.fatal = is_fatal_osdi_error(cause);
-            failures.retry_access |= !c.traits().osdi && c.needs_diode_access(cause);
+            failures.retry_access |= c.needs_diode_access(cause);
             c.describe_dc_tangent(cause);
         }
         result

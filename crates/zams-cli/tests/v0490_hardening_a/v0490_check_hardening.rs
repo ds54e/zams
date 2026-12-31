@@ -159,12 +159,17 @@ fn erc_highz_includes_device_access_resistance() {
     let diode = "D1 dd o dm\n.model dm d(is=1e-14 rs=2k)\nR1 o 0 1k";
     highz(diode, "1.4m", 0);
     highz(diode, "1.5m", 1);
-    // Both junctions conduct. The two contacts still limit the C-E
-    // contribution to less than 0.5 mS beside the 1 mS pull-down.
+    // Both junctions conduct. Only the C-E path crosses both contacts.
+    // B-C reaches the clamped base through Rc alone, giving 1.916 mS
+    // in total with the 1 mS pull-down.
     let bjt = "Vb b 0 .8\nR1 o 0 1k\nQ1 o b 0 np
 .model np npn(is=1e-14 bf=100 rc=1k re=1k)";
-    highz(bjt, "1.4m", 0);
-    highz(bjt, "1.5m", 1);
+    highz(bjt, "1.91m", 0);
+    highz(bjt, "1.92m", 1);
+    // A shared 5 kohm base contact reduces the total to 1.437 mS.
+    let shared = bjt.replace("bf=100", "bf=100 rb=5k");
+    highz(&shared, "1.4m", 0);
+    highz(&shared, "1.5m", 1);
 }
 
 #[test]

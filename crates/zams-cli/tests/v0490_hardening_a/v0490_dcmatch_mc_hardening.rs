@@ -704,6 +704,38 @@ M1 out g 0 0 mn w=2u l=1u m=2
 }
 
 #[test]
+fn diode_mismatch_keeps_noise_and_charge_draws_separate_from_dc_spread() {
+    let deck = "biased diode
+.param rr=agauss(1k,10,1)
+.model d1 d is=1e-14 rs=1 cjo=1p kf='agauss(1e-15,1e-16,1)' af='agauss(1,.1,1)'
++ tt='agauss(1n,.1n,1)' fc='agauss(.5,.01,1)'
+V1 in 0 1 AC 1
+R1 in a {rr}
+D1 a 0 d1
+.ac lin 1 100meg 100meg
+.end";
+    let probe = ["--probe", "v(a)"];
+    let (_, dc) = tables(deck, DC, &probe, 0);
+    let rows = dc["rows"].array();
+    assert_eq!(rows.len(), 5);
+    for (row, key) in rows.iter().zip(["af", "fc", "kf", "tt"]) {
+        assert_eq!(row.array()[0].string(), format!("d1.{key}.[0]"));
+        assert_eq!((row.at(4), row.at(5)), (0., 0.));
+    }
+    assert!((rows[4].at(3) - 0.0002449901661).abs() < 1e-12);
+    assert_eq!(rows[4].at(3), rows[4].at(4).abs());
+
+    // At this forward bias both the depletion knee and transit time
+    // affect the AC phasor, while KF and AF still have zero slopes.
+    let (_, ac) = tables(deck, &["mismatch", "ac"], &probe, 0);
+    let rows = ac["rows"].array();
+    assert_eq!(rows.len(), 5);
+    for (row, active) in rows.iter().zip([false, true, false, true]) {
+        assert_eq!(row.at(4).hypot(row.at(5)) > 0., active);
+    }
+}
+
+#[test]
 fn resistor_mismatch_uses_effective_ohms_once() {
     let divider = include_str!("../../../../tests/fixtures/issues/0916/divider.sp");
     let probe = ["--probe", "v(out)"];
@@ -950,6 +982,32 @@ cl (o 0) capacitor c=1n"
 }
 
 #[test]
+fn issue_1591_embedded_spice_draws_match_standalone_device_values() {
+    let args = ["--analysis", "ac", "--runs", "3", "--probe", "v(out)"];
+    for device in [
+        "C1 out 0 {1n*(1+agauss(0,0.01,1))}",
+        "L1 out 0 {gauss(1m,0.01,1)}",
+        "V2 out 0 AC {agauss(1,0.01,1)}",
+        "I1 out 0 AC {agauss(1m,10u,1)}",
+        "F1 out 0 V1 {gauss(1,0.01,1)}",
+        "H1 out 0 V1 {agauss(500,5,1)}",
+        "M1 out in 0 0 nm W={gauss(10u,0.01,1)} L=1u\n.model nm nmos level=1 vto=0.5 kp=100u",
+    ] {
+        let body = format!(
+            "V1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n{device}\n.ac lin 1 159155 159155\n.end"
+        );
+        let spice = run(&format!("random device\n{body}"), MC, &args, 0);
+        for header in [
+            "simulator lang=spice",
+            "simulator lang=spectre\nr0 (nref 0) resistor r=2k\nsimulator lang=spice",
+        ] {
+            let embedded = run_parallel(&format!("{header}\n{body}"), MC, &args, 0, &["4", "8"]);
+            assert_eq!(embedded, spice, "{device}");
+        }
+    }
+}
+
+#[test]
 fn statistical_copy_counts_project_the_complete_draw() {
     let bias = "copy count
 .param q=agauss(2,0.02,1)
@@ -1121,5 +1179,31 @@ K1 L1 L2 0.5
         let (tee_time, tee_spread) = run(&tee);
         relative(tee_time, time, 1e-10);
         relative(tee_spread, spread, 1e-8);
+    }
+}
+
+#[test]
+fn spectre_controlled_gain_draws_match_dc_and_transient_sigmas() {
+    for (cell, sigma) in [
+        ("G1 (0 b a 0) vccs gm=1m*(1+dv)", 0.028),
+        ("E1 (x 0 a 0) vcvs gain=1+dv\nR1 (x b) resistor r=1k", 0.028 / 3.),
+        ("R1 (a x) resistor r=1k\nVs (x b) vsource dc=0\nF1 (0 b) cccs gain=0.5*(1+dv) probe=Vs", 0.000875),
+        ("R2 (a x) resistor r=1k\nVs (x 0) vsource dc=0\nH1 (y 0) ccvs rm=1k*(1+dv) probe=Vs\nR1 (y b) resistor r=1k", 0.028 / 3.),
+    ] {
+        let deck = format!("simulator lang=spectre
+parameters dv=0
+statistics {{ mismatch {{ vary dv dist=gauss std=0.02 }} }}
+subckt cell (a b)
+{cell}
+ends cell
+V1 (in 0) vsource dc=0.7
+X1 (in out) cell
+R9 (out 0) resistor r=2k
+t1 tran stop=10n step=1n");
+        for mode in ["dc", "tran"] {
+            let csv = run_parallel(&deck, &["mismatch", mode], &["--probe", "v(out)"], 0, &["4", "8"]).0;
+            let row = csv.lines().find(|line| line.starts_with("\"mismatch.x1.dv\",")).unwrap();
+            relative(row.split(',').nth(3).unwrap().parse().unwrap(), sigma, 1e-8);
+        }
     }
 }

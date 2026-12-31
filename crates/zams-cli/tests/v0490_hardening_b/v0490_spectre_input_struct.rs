@@ -244,6 +244,31 @@ dut (out) cell"#;
     assert_eq!(accepted(deck.dc(body)), b"v(out)\n1\n");
 }
 
+#[test]
+fn scs_duplicate_models_are_checked_in_the_selected_branch() {
+    let deck = Deck::new();
+    let dc = |models: &str, fast| {
+        deck.dc(&format!(
+            "subckt divider (s p) fast=0
+{models}
+upper (s p) load
+lower (p 0) resistor r=1k
+ends divider
+supply (rail 0) vsource dc=1
+dut (rail out) divider fast={fast}"
+        ))
+    };
+    let arms = "if (fast) { model load resistor r=1k } else { model load resistor r=3k }";
+    assert_eq!(accepted(dc(arms, 1)), b"v(out)\n0.5\n");
+    assert_eq!(accepted(dc(arms, 0)), b"v(out)\n0.25\n");
+
+    let duplicate = "model load resistor r=1k\nmodel load resistor r=3k";
+    rejected(dc(duplicate, 1), 3, &["deck.scs:4: duplicate model load"]);
+    let guarded = format!("if (fast) {{\n{duplicate}\n}} else {{ model load resistor r=3k }}");
+    assert_eq!(accepted(dc(&guarded, 0)), b"v(out)\n0.25\n");
+    rejected(dc(&guarded, 1), 3, &["deck.scs:5: duplicate model load"]);
+}
+
 fn law(options: &str) -> String {
     format!(
         "parameters p=1 width=0

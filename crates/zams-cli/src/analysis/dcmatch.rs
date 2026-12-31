@@ -69,7 +69,8 @@ impl Axis {
         };
         // A later assignment (including a descriptor alias) wins. Label the
         // slot on an unconfigured builder; no device setup or OP is needed.
-        let mut marker = crate::native::instance(&deck.osdi_libraries, &card.model_type)?;
+        let descriptor = deck.osdi_descriptor(card);
+        let mut marker = crate::native::instance(&deck.osdi_libraries, descriptor)?;
         marker.set_real_param(scope, name, 0.)?;
         if *model {
             for (key, _) in &card.numeric[position + 1..] {
@@ -77,8 +78,7 @@ impl Axis {
             }
         } else {
             for [key, value] in &args[position + 1..] {
-                if !value.starts_with('"')
-                    && !crate::native::instance_temperature(&card.model_type, key)
+                if !value.starts_with('"') && !crate::native::instance_temperature(descriptor, key)
                 {
                     marker.set_param_numeric(scope, key, 1.)?;
                 }
@@ -173,7 +173,6 @@ fn changes(
 ) -> Result<Changes> {
     let dynamic = command != "dcmatch";
     let supports_pairs = matches!(command, "dcmatch" | "acmatch" | "tranmatch");
-    let gain_supported = matches!(command, "acmatch" | "stbmatch" | "hbmatch");
     let mut drives = Vec::new();
     let elements = center.elements();
     if elements.len() != side.elements().len() || center.libraries != side.libraries {
@@ -201,6 +200,16 @@ fn changes(
     for ((a, loc), (b, other)) in center.extra.iter().zip(&side.extra) {
         if loc != other || fixed_device(a) != fixed_device(b) {
             let at = loc.as_ref().map(|l| format!(" at {l}")).unwrap_or_default();
+            if command == "tranmatch" && a.step_predicates() != b.step_predicates() {
+                return Err(crate::outcome::execution(format!(
+                    "transient adjoint cannot differentiate a draw-dependent step time{at}"
+                )));
+            }
+            if command == "tranmatch" && matches!(a, crate::devices::Extra::Behavior { .. }) {
+                return Err(crate::outcome::execution(format!(
+                    "transient adjoint cannot differentiate a draw-dependent behavioral law{at}"
+                )));
+            }
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
         use crate::devices::Extra::{Laplace, Linear, Mos1, Mutual, Resistor};
@@ -297,14 +306,13 @@ fn changes(
                     .collect::<Vec<_>>();
                 let nominal = layouts[instance]
                     .get_or_init(|| {
-                        crate::native::configured_arena(center, e, &center.osdi_libraries, &pins)
+                        crate::native::configured_arena(center, e, &pins)
                             .map(|arena| Layout::of(&arena))
                             .map_err(|e| e.to_string())
                     })
                     .as_ref()
                     .map_err(Clone::clone)?;
-                let shifted =
-                    crate::native::configured_arena(side, f, &side.osdi_libraries, &pins)?;
+                let shifted = crate::native::configured_arena(side, f, &pins)?;
                 if nominal.collapsed != shifted.collapsed_pairs()
                     || nominal.mapping != shifted.scatter().node_mapping
                     || nominal.external != shifted.scatter().local_to_external
@@ -336,7 +344,7 @@ fn changes(
                 if a[1] != b[1] {
                     // A temperature draw changes setup itself. There is no
                     // descriptor slot to perturb on the nominal instance.
-                    if crate::native::instance_temperature(&model.model_type, &a[0]) {
+                    if crate::native::instance_temperature(center.osdi_descriptor(model), &a[0]) {
                         if !supports_pairs {
                             return Err(
                                 format!("unsupported temperature draw for {command}").into()
@@ -390,6 +398,11 @@ fn changes(
                     continue;
                 }
                 let (field, scale) = match (e.kind, model.model_type.as_str(), key.as_str()) {
+                    // Flicker coefficients never enter the deterministic stamps.
+                    // Charge affects dynamic analyses only. Keep the draw itself
+                    // so other devices sharing it still contribute.
+                    ('d', "d", "kf" | "af") => continue,
+                    ('d', "d", "cjo" | "vj" | "m" | "tt" | "fc") if !dynamic => continue,
                     // Re-elaborate the entire draw, including all instances
                     // sharing this model and any co-varying primitive axes.
                     (
@@ -399,18 +412,13 @@ fn changes(
                         | "u0",
                     )
                     | ('q', "npn" | "pnp", "bf")
+                    | ('d', "d", "tt" | "fc")
                         if supports_pairs =>
                     {
                         changes.paired = true;
                         continue;
                     }
-                    ('d', "d", k @ ("is" | "rs")) => (k, 1.),
-                    ('d', "d", k @ ("cjo" | "vj" | "m")) => {
-                        if !dynamic {
-                            continue;
-                        }
-                        (k, 1.)
-                    }
+                    ('d', "d", k @ ("is" | "rs" | "cjo" | "vj" | "m")) => (k, 1.),
                     ('d', "d", "n") => {
                         // The solver differentiates nominal Vt. Its diode stamp then
                         // scales both Vt and Is to the operating temperature.
@@ -473,9 +481,9 @@ fn changes(
                     e.name.clone()
                 }
                 'v' | 'i' if command == "tranmatch" && combined_sine(args) && i == 1 => continue,
-                'e' | 'g' if gain_supported && args.len() == 1 => e.name.clone(),
+                'e' | 'g' if args.len() == 1 => e.name.clone(),
                 // F/H retain the controlling branch as their first argument.
-                'f' | 'h' if gain_supported && args.len() == 2 && i == 1 => e.name.clone(),
+                'f' | 'h' if args.len() == 2 && i == 1 => e.name.clone(),
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }
@@ -882,10 +890,16 @@ pub(super) fn run(
             return Ok(());
         }
         Some(Ok(c))
-    } else if command == "tranmatch" && !ledger.is_empty() {
+    } else if command == "tranmatch" {
+        let c = deck.circuit()?;
+        // A terminal impulse invalidates the objective even without draws.
+        // transient_measure also checks the perturbed circuits.
+        if !flags.contains_key("--threshold") {
+            let (output, _) = deck.resolve_pair(readout.probe, &c)?;
+            sens::check_terminal_current(deck, &c, output)?;
+        }
         // A draw can move a pole across a step subdivision boundary.
         // Hold the nominal RL mesh fixed on both sides of the difference.
-        let c = deck.circuit()?;
         mesh = Some(tranmatch::mesh(deck, &c)?);
         Some(Ok(c))
     } else if command == "dcmatch" && !ledger.is_empty() {
@@ -1477,7 +1491,8 @@ fn transient_measure(
     {
         return Err("crossing options require --threshold".into());
     }
-    let target = tranmatch::voltage_probe(deck, &c, readout.probe)?;
+    let target = deck.resolve_pair(readout.probe, &c)?;
+    sens::check_terminal_current(deck, &c, target.0)?;
     let (mut sim, resistances, stop) = mesh.start(deck, c, workers)?;
     let Some(draws) = draws else {
         resistances
@@ -1687,5 +1702,86 @@ fn ac_draw_preserves_card_phase_at_zero_and_signed_magnitude() -> Result<()> {
     assert_eq!(hi.axes[&mag], (-1., 0.));
     assert_eq!(lo.axes[&phase], (30., -90.));
     assert_eq!(hi.axes[&phase], (30., 150.));
+    Ok(())
+}
+
+#[test]
+fn bsim4_dcmatch_instance_axes_match_central_draw_replay() -> Result<()> {
+    let lib = zams_cli::env_compat::osdi_dir(None)?.join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return Ok(());
+    }
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("mismatch.sp");
+    let flags = Flags::from([("--osdi".into(), lib.to_string_lossy().into_owned())]);
+    for (mos, sign) in [("nmos", 1.), ("pmos", -1.)] {
+        for (axis, mean, width, direction) in [("delvto", 0., 0.01, 1.), ("mulu0", 1., 0.05, -sign)]
+        {
+            std::fs::write(
+                &path,
+                format!(
+                    "BSIM4 mismatch\n.param draw=agauss({mean},{width},1)\n\
+                 .model dut {mos} level=54 vth0={}\nVdd dd 0 {}\nVg g 0 {}\n\
+                 Rload dd out 1k\nM1 out g 0 0 dut w=2u l=1u {axis}={{draw}}\n.end",
+                    sign * 0.45,
+                    sign * 1.5,
+                    sign * 1.1
+                ),
+            )?;
+            let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("dcmatch"))?;
+            let plan = DeckPlan::new(&cards, &flags, None)?;
+            let cache = crate::deck::ModelCache::default();
+            let elaborate = |side: &DrawLedger| plan.frozen_point(0, side, &cache);
+            let ledger = DrawLedger::default();
+            let mut deck = elaborate(&ledger)?;
+            let discovery = DrawLedger::default();
+            elaborate(&discovery)?;
+            let sites = discovery.sites();
+            let keys: BTreeSet<_> = sites.labels.keys().copied().collect();
+            assert_eq!(keys.len(), 1);
+            let key = *keys.first().unwrap();
+
+            // Independently replay opposite standardized Monte Carlo draws,
+            // rebuilding and solving the complete circuit on both sides.
+            let solve = |z| -> Result<_> {
+                let draw =
+                    DrawLedger::full_replay(BTreeMap::from([(key, z)]), BTreeMap::new(), &keys)?;
+                let shifted = elaborate(&draw)?;
+                draw.verify_replay()?;
+                let c = shifted.circuit()?;
+                assert_eq!(c.osdi_model_info(0).unwrap().name, "bsim4_ecl");
+                Ok(c.dc(0., &Backend::Auto)?[c.node("out").unwrap().0])
+            };
+            let h = 0.01;
+            let central = (solve(h)? - solve(-h)?) / (2. * h);
+            assert!(central * direction > 1e-6, "{mos} {axis}: {central:e}");
+
+            let mut table = Table::default();
+            run(
+                &mut deck,
+                ledger,
+                Readout {
+                    command: "dcmatch",
+                    probe: "v(out)",
+                    flags: &flags,
+                },
+                &mut table,
+                1,
+                elaborate,
+            )?;
+            let column = table
+                .columns
+                .iter()
+                .position(|k| k == "sensitivity")
+                .unwrap();
+            assert_eq!(table.rows.lines().count(), 1);
+            let actual: f64 = table.rows.trim().split(',').nth(column).unwrap().parse()?;
+            let relative = (actual / central - 1.).abs();
+            eprintln!(
+                "BSIM4 {mos} {axis}: dcmatch={actual:e} central={central:e} relative={relative:e}"
+            );
+            assert!(relative < 1e-6, "{mos} {axis}: {actual:e} vs {central:e}");
+        }
+    }
     Ok(())
 }

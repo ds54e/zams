@@ -372,6 +372,27 @@ transfer (out 0) xf start=1k stop=2k lin=2
 }
 
 #[test]
+fn issue_1595_data_continues_headers_and_incomplete_rows() {
+    let b = Bench::new();
+    let run = |table: &str| {
+        b.write(
+            "test.sp",
+            &format!("table\nV1 x 0 {{bias}}\nR1 x 0 {{load}}\n.data d {table}\n.enddata\n.dc data=d\n.end"),
+        );
+        b.ok(&["dc", "test.sp", "--probe", "i(v1)"])
+    };
+    let expected = run("bias load\n1 2k\n3 4k");
+    for table in [
+        "bias\n+ load\n1 2k\n3 4k",
+        "bias load\n1\n+ 2k\n3\n+ 4k",
+        "bias load\n+ 1 2k\n+ 3 4k",
+        "\n+ bias\n+ load\n+ 1\n+ 2k\n+ 3 4k",
+    ] {
+        assert_eq!(run(table), expected, "{table}");
+    }
+}
+
+#[test]
 fn compat_validates_single_analysis_hspice_sweeps_without_solving() {
     let b = Bench::new();
     let data = include_str!("../../../../tests/fixtures/issues/0875/data.sp");
@@ -403,6 +424,19 @@ fn compat_validates_single_analysis_hspice_sweeps_without_solving() {
         let (code, out, err) = b.run(&["compat", "test.sp"]);
         assert_eq!(code, 3, "{bad} {out} {err}");
         assert!(out.contains("unsupported"), "{out}");
+    }
+}
+
+#[test]
+fn issue_1592_monte_sweep_accepts_tabs_between_fields() {
+    let b = Bench::new();
+    for analysis in [".dc V1 0 1 1", ".ac lin 2 1k 2k", ".tran 1n 3n", ".dc"] {
+        let deck = format!(
+            "monte\n.param r=agauss(1k,100,3)\nV1 x 0 1 ac 1\nR1 x 0 {{r}}\n{analysis} sweep monte=3\n.end"
+        );
+        let expected = b.deck(&deck);
+        assert_eq!(expected.matches("\"analysis\":").count(), 3);
+        assert_eq!(b.deck(&deck.replace(" sweep", "\tSwEeP")), expected);
     }
 }
 
@@ -546,6 +580,31 @@ R1 x 0 1k
 }
 
 #[test]
+fn issue_1531_bisection_publishes_only_the_selected_assertions() {
+    let b = Bench::new();
+    for (goal, limit, code) in [(0.8, 1.2, 0), (0., 1.2, 0), (0.8, 0.7, 1)] {
+        b.write(
+            "test.sp",
+            &format!(
+                "trim
+.param x=opt1(1,0,2)
+.model search opt method=bisection
+V1 x 0 {{x}}
+R1 x 0 1k
+.tran 1n 3n sweep optimize=opt1 results=y model=search
+.meas tran y find v(x) at=2n goal={goal}
+.assert v(x) max={limit}
+.biaschk v(x) max=1.2"
+            ),
+        );
+        let (exit, json, err) = b.run(&["test.sp", "--json"]);
+        assert_eq!(exit, code, "{err} {json}");
+        assert_eq!(json.matches(r#""kind":"assert""#).count(), 2, "{json}");
+        assert_eq!(err.contains(".assert violated"), code == 1, "{err}");
+    }
+}
+
+#[test]
 fn zero_skew_bisection_scales_relout_to_the_initial_bracket() {
     let b = Bench::new();
     let skew = "* trim the second RC delay to match the first
@@ -676,6 +735,24 @@ R4 b 0 1k
 .lstb v1 v2 mode=differential lin 1 1 1",
     );
     assert!(out.contains("dm_to_cm_v_per_v"));
+}
+
+#[test]
+fn issue_1593_compat_follows_guarded_model_includes_at_top_level() {
+    let b = Bench::new();
+    b.write("models.inc", ".model qq npn(is=1e-15)");
+    b.write("models.lib", ".lib tt\n.include models.inc\n.endl tt");
+    for include in [".include models.inc", ".lib models.lib tt"] {
+        let deck = format!(
+            "corner\n.param f=1\nV1 a 0 1\nR1 a b 1k\n.if (f==1)\n{include}\n.endif\nQ1 b a 0 qq\n.op\n.end"
+        );
+        b.write("test.sp", &deck);
+        b.ok(&["compat", "test.sp"]);
+        b.write("test.sp", &deck.replace("f=1", "f=0"));
+        let (code, out, _) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{out}");
+        assert!(out.contains("unknown model qq"), "{out}");
+    }
 }
 
 #[test]
@@ -905,6 +982,41 @@ fn m44_assertions_require_tran_in_standalone_op_and_dc() {
 }
 
 #[test]
+fn issue_1635_compat_checks_results_against_the_analysis_and_circuit() {
+    let b = Bench::new();
+    let divider = "V1 in 0 1\nR1 in out 1k\nR2 out 0 1k";
+    let ports = "V1 in 0 portnum 1\nV2 out 0 portnum 2\nR1 in out 50";
+    for (circuit, analysis, result, missing) in [
+        (ports, "sp dec 1 1meg 10meg", "db(s_2_1)", "s_3_1"),
+        (divider, "tf v(out) v1", "gain+rin+rout", "gain2"),
+        (divider, "sens v(out)", "r1+r2", "r3"),
+        (divider, "dc r2 1k 3k 1k", "res-sweep", "gain"),
+        (divider, "dc v1 0 1 1", "v-sweep", "res-sweep"),
+        (ports, "op", "v(out)", "s_1_1"),
+        (divider, "op", "v(out)", "r1"),
+    ] {
+        let write = |expr: &str| {
+            b.write(
+                "test.sp",
+                &format!(
+                    "results\n{circuit}\n.control\n{analysis}\nlet g={expr}\nprint g\n.endc\n.end"
+                ),
+            );
+        };
+        write(result);
+        b.ok(&["compat", "test.sp"]);
+        b.ok(&["test.sp"]);
+        write(missing);
+        let (code, report, _) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{analysis}: {report}");
+        assert!(
+            report.contains(&format!("unknown vector {missing}")),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn compat_checks_control_functions_alter_values_and_measurements() {
     let b = Bench::new();
     let write = |program: &str| {
@@ -976,6 +1088,37 @@ measure tran span trig v(g) val=half cross=2 td=4n targ v(g) val=half cross=3 td
     // The width spans 9.05 to 11.05 ns. The earlier CROSS starts at 7.05 ns.
     assert!(out.contains(".meas width = 2.00000000e-9"), "{out}");
     assert!(out.contains(".meas span = 4.00000000e-9"), "{out}");
+}
+
+#[test]
+fn issue_1634_compat_validates_repeated_control_analyses_individually() {
+    let b = Bench::new();
+    for (analysis, reason) in [
+        ("noise v(out) v1 dec 1 1k 10k", "multiple .noise"),
+        ("tf v(out) v1", "duplicate .tf"),
+        ("sens v(out)", "duplicate .sens"),
+        ("sp dec 1 1meg 10meg", "multiple SP"),
+    ] {
+        let circuit = if analysis.starts_with("sp ") {
+            "V1 in 0 portnum 1\nV2 out 0 portnum 2\nR1 in out 50"
+        } else {
+            "V1 in 0 dc 0 ac 1\nR1 in out 1k\nC1 out 0 1n"
+        };
+        let write = |body: &str| b.write("test.sp", &format!("repeat\n{circuit}\n{body}\n.end"));
+        write(&format!(
+            ".control\n{analysis}\nalter r1=2k\n{analysis}\n.endc"
+        ));
+        b.ok(&["compat", "test.sp"]);
+        b.ok(&["test.sp"]);
+        write(&format!(".{analysis}\n.control\nrun\n{analysis}\n.endc"));
+        b.ok(&["compat", "test.sp"]);
+        for suffix in ["", "\n.control\nrun\n.endc"] {
+            write(&format!(".{analysis}\n.{analysis}{suffix}"));
+            let (code, report, _) = b.run(&["compat", "test.sp"]);
+            assert_eq!(code, 3, "{analysis}: {report}");
+            assert!(report.contains(reason), "{report}");
+        }
+    }
 }
 
 #[test]
@@ -1336,5 +1479,31 @@ fn m44_cosim_rejects_unsupported_limits_before_starting_the_backend() {
             err.contains("co.sp:4:") && err.contains("cosim") && err.contains(check),
             "{err}"
         );
+    }
+}
+
+#[test]
+fn compat_expands_control_analysis_variables_before_checking_measurements() {
+    let b = Bench::new();
+    for program in [
+        "foreach x 5n 10n\ntran 0.1n $x\nmeas tran m max v(b)\nend",
+        "let t=5n\ntran 0.1n $&t\nmeas tran m max v(b)",
+        "foreach x 5n 10n\nlet t=$x*2\ntran 0.1n $&t\nmeas tran m max v(b)\nend",
+    ] {
+        b.write(
+            "test.sp",
+            &format!("control\nV1 b 0 1\n.control\n{program}\nwrite unseen.raw v(b)\n.endc\n.end"),
+        );
+        let report = b.ok(&["compat", "test.sp"]);
+        assert!(report.contains("0 unsupported"), "{report}");
+        b.ok(&["compat", "test.sp", "--analysis", "tran"]);
+        assert!(!b.0.join("unseen.raw").exists());
+    }
+    for bad in ["tran 0.1n $missing", "let t=5n\ntran bad $&t"] {
+        b.write(
+            "test.sp",
+            &format!("bad\nV1 b 0 1\n.control\n{bad}\n.endc\n.end"),
+        );
+        assert_eq!(b.run(&["compat", "test.sp"]).0, 3);
     }
 }

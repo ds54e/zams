@@ -119,6 +119,46 @@ fn sprim_open_ladder_retains_the_dc_reflection_across_orders() {
 }
 
 #[test]
+fn sprim_milliohm_strap_matches_the_series_resistor_at_dc() {
+    let mut deck = String::from("* DC-open strap\n");
+    for i in 0..50 {
+        let next = i + 1;
+        writeln!(
+            deck,
+            "R{i} n{i} m{i} 1m\nL{i} m{i} n{next} 20p\nC{i} n{next} 0 8f"
+        )
+        .unwrap();
+    }
+    let f = Fixture::new(&deck);
+    for order in ["2", "4", "6"] {
+        let flags = [
+            "--ports",
+            "n0,n50",
+            "--fmax",
+            "10g",
+            "--sprim-order",
+            order,
+            "--touchstone-out",
+            "strap.s2p",
+            "--json",
+        ];
+        let doc = parse(&f.run(&[RC, &flags].concat(), 0));
+        let file = fs::read_to_string(f.0.join("strap.s2p")).unwrap();
+        let data = touchstone64::parse_touchstone(&file, Some(2)).unwrap();
+        let gain = touchstone64::check_passivity(&data, 1e-12);
+        assert!(gain.passive);
+        assert_eq!(doc["summary"]["max_sigma"].number(), gain.max_sigma);
+        // S11 = R/(2 Z0 + R), S21 = 1 - S11 for a series R.
+        let r = 0.05 / 100.05;
+        let dc = &data.samples()[0];
+        assert_eq!(dc.freq_hz, 0.);
+        for (&s, expected) in dc.s.iter().zip([r, 1. - r, 1. - r, r]) {
+            assert!((s - Z::new(expected, 0.)).abs() < 1e-12, "{order}: {s:?}");
+        }
+    }
+}
+
+#[test]
 fn sprim_reduces_the_ladder_and_preserves_complex_waves_and_port_order() {
     let f = ladder();
     let args = [RC, LINE, &["--sprim-order", "3", "--json"]].concat();

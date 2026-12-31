@@ -70,6 +70,7 @@ pub(super) fn operands(mut params: BTreeMap<String, String>) -> Result<String> {
 }
 
 pub(super) fn bind(
+    name: String,
     e: &SpiceElement,
     model: &ModelCard,
     origin: Option<SourceLine>,
@@ -117,7 +118,7 @@ pub(super) fn bind(
         .flat_map(|end| e.nodes.iter().skip(end).step_by(2).cloned())
         .collect();
     Ok(crate::mtline::Line {
-        name: e.name.clone(),
+        name,
         pins,
         data: crate::mtline::physical(m, length, matrices, multiplier)?,
         origin,

@@ -76,6 +76,7 @@ class WorkspaceGraph(GateTest):
     def setUp(self):
         super().setUp()
         self.copy_workspace()
+        self.copy("arch/track-locks.toml")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
         for manifest in self.repo.glob("crates/*/Cargo.toml"):
             self.write(manifest.parent / "src/lib.rs", SAFE)
@@ -84,6 +85,9 @@ class WorkspaceGraph(GateTest):
     def package(self, name, extra="", source=SAFE):
         self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n{extra}\n')
         self.write(f"crates/{name}/src/lib.rs", source)
+        lock = (self.repo / "Cargo.lock").read_text()
+        if f'name = "{name}"' not in lock:
+            self.write("Cargo.lock", lock + f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n')
 
     def dag(self, *args, error=None):
         self.check(sys.executable, DAG, *args, error=error)
@@ -94,7 +98,7 @@ class WorkspaceGraph(GateTest):
         try:
             os.chdir(self.repo)
             members, _, _ = workspace_graph()
-            totals = census(members, base or self.base)
+            totals = census(members, base or self.base, None, False)
             if base is None:
                 verify_head(totals)
         finally:
@@ -115,7 +119,7 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         for name in ("zams-api", "zams-lin"):
             self.write("Cargo.lock", lock.replace('name = "zams-pattern"', f'name = "{name}"'))
-            self.dag(error="expected exactly")
+            self.dag(error="undeclared or duplicate workspace package")
         self.write("Cargo.lock", lock.replace(' "zams-pattern",', ' "zams-api",'))
         self.dag(error="expected zams-solve dependencies")
 
@@ -190,8 +194,8 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         extra = '\n[[package]]\nname = "extra"\nversion = "1.0"\nsource = "registry+other"\n'
         duplicate = "[[package]]" + lock.split("[[package]]")[1]
-        # Keep the line count fixed so the pin checks see the extra packages.
-        for change in (lock.replace("\n\n", "\n", extra.count("\n")) + extra,
+        for change in (lock + extra, lock + duplicate,
+                       lock.replace("\n\n", "\n", extra.count("\n")) + extra,
                        lock.replace("\n\n", "\n", duplicate.count("\n")) + duplicate,
                        lock.replace("1.0.5", "1.0.6"), lock.replace("registry+", "git+", 1),
                        lock.replace("4e7648", "000000")):
@@ -203,6 +207,14 @@ class WorkspaceGraph(GateTest):
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text", lock[:-1] + "\r"):
             self.write("Cargo.lock", change)
             self.dag(error="70 lines ending with a newline")
+
+    def test_lock_layout_does_not_change_package_identity(self):
+        # Declared additions use the semantic pin budget beyond the G1 layout.
+        self.package("zams-ir")
+        lock = (self.repo / "Cargo.lock").read_text()
+        for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text"):
+            self.write("Cargo.lock", change)
+            self.dag()
 
     def test_external_edges_are_package_specific_in_lock_and_manifest(self):
         dep = '[dependencies]\nloader = { package = "libloading", version = "0.8.9" }'
@@ -217,7 +229,8 @@ class WorkspaceGraph(GateTest):
         self.dag(error="unapproved external dependency cfg-if")
         self.package("zams-osdi", dep)
         lock = (self.repo / "Cargo.lock").read_text()
-        self.write("Cargo.lock", lock.replace('name = "zams-osdi"', 'name = "zams-lin"'))
+        self.write("Cargo.lock", lock.replace('name = "zams-lin"',
+                                              'name = "zams-lin"\ndependencies = ["libloading"]'))
         self.dag(error="forbidden dependency zams-lin -> libloading")
 
     def test_manifest_cannot_add_external_crates_with_unchanged_lock(self):
@@ -289,6 +302,7 @@ class WorkspaceGraph(GateTest):
 class MigrationLedger(GateTest):
     def setUp(self):
         super().setUp()
+        self.copy("arch/test-dispositions.toml")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
         for name in ("zams-api", "zams-solve"):
             self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n')
@@ -308,6 +322,12 @@ class MigrationLedger(GateTest):
         for code in ("", CASE.replace("check", "renamed"), "// " + CASE):
             self.write(API, code)
             self.ledger(error="check: lost test")
+
+    def test_basename_exclusion_cannot_hide_a_crate_in_the_base(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["zams-api"]\n')
+        self.base = self.commit()
+        self.write(API, "")
+        self.ledger(error="check: lost test")
 
     def test_gating_module_loses_untouched_tests(self):
         self.write(API, "mod tests;")

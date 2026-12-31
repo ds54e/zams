@@ -1581,6 +1581,101 @@ I2 0 y PULSE(0 10u 100n 1n 1n 2u 5u)
 }
 
 #[test]
+fn issue_1192_inductive_cut_spans_series_meters_and_resistors() -> Result<()> {
+    for link in ["Vsense a u 0", "Rs a u 1"] {
+        for (source, startup) in [("PWL(0 0 10n 0 10n 1m)", ""), ("1m", "uic")] {
+            check_transient_methods(
+                &format!(
+                    "Current-driven winding
+I1 0 a {source}
+{link}
+L1 u b 1u
+R1 b 0 10
+.tran 1n 60n {startup}"
+                ),
+                |sim| {
+                    if startup.is_empty() {
+                        sim.advance(10e-9)?;
+                    }
+                    let v = |name| sim.voltage(sim.circuit.node(name).unwrap());
+                    assert!((v("b") - 0.01).abs() < 1e-12);
+                    assert!((v("u") - v("b")).abs() < 1e-12);
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    // A zero-volt probe between windings cannot change the conserved flux.
+    check_transient_methods(
+        "Series flux
+L1 a m 1u ic=3m
+Vsense m u 0
+L2 u 0 2u
+R1 a 0 10
+.tran 1n 200n uic",
+        |sim| {
+            for name in ["l1", "vsense", "l2"] {
+                assert!((sim.voltage(sim.circuit.branch(name).unwrap()) - 1e-3).abs() < 1e-14);
+            }
+            sim.advance(50e-9)?;
+            let v = sim.voltage(sim.circuit.node("a").unwrap());
+            check_output(sim, v, -0.01 * (-50_f64 / 300.).exp(), 1e-7, 3e-6);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn issue_1192_series_flux_with_a_conducting_diode() -> Result<()> {
+    // KCL equates the winding currents. Only the initial total flux
+    // fixes their common value, since the load voltage is free to move.
+    let deck = parse_spice_str(
+        "Series flux with a nonlinear return
+L1 a m 1u ic=3m
+Vsense m u 0
+L2 u 0 2u ic=0.75m
+R1 a 0 1k
+D1 0 a dm
+.model dm d(is=1e-14)
+.tran 1n 60n uic",
+        None,
+    )?;
+    let sim = simulator(&deck, 1)?;
+    let [i1, i2] = ["l1", "l2"].map(|name| sim.voltage(sim.circuit.branch(name).unwrap()));
+    let flux = 1e-6 * 3e-3 + 2e-6 * 0.75e-3;
+    assert!((i1 - 1.5e-3).abs() < 1e-14 && (i2 - 1.5e-3).abs() < 1e-14);
+    assert!((1e-6 * i1 + 2e-6 * i2 - flux).abs() < 1e-20);
+    let v = sim.voltage(sim.circuit.node("a").unwrap());
+    assert!(i1 + v / 1e3 > 0.8e-3); // Forward diode current by KCL.
+    Ok(())
+}
+
+#[test]
+fn issue_1192_only_a_cut_permits_a_flux_jump() -> Result<()> {
+    // A diode at the load does not touch the cut. A return at the
+    // injection node does, so the winding must keep its initial current.
+    for (extra, expected) in [("", 1e-3), ("Rsh a 0 10", 0.)] {
+        let deck = parse_spice_str(
+            &format!(
+                "Inductive cut
+I1 0 a 1m
+L1 a b 1u
+R1 b 0 10
+D1 b 0 dm
+.model dm d(is=1e-14)
+{extra}
+.tran 1n 60n uic"
+            ),
+            None,
+        )?;
+        let sim = simulator(&deck, 1)?;
+        let current = sim.voltage(sim.circuit.branch("l1").unwrap());
+        assert!((current - expected).abs() < 1e-14);
+    }
+    Ok(())
+}
+
+#[test]
 fn inductive_cut_obeys_the_outgoing_current() -> Result<()> {
     for (source, startup, edge) in [("PWL(0 0 10n 0 10n 1m)", "", 10e-9), ("1m", "uic", 0.)] {
         check_transient_methods(
@@ -1825,6 +1920,39 @@ R5 x 0 1",
     assert!(circuit.spice_resistor_probe(d, a, 5e-5).1.is_some());
     for (p, n) in [(d, b), (b, c), (c, d), (a, x)] {
         assert_eq!(circuit.spice_resistor_probe(p, n, 5e-5).1, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_1141_isolated_bridge_with_split_source_resistance() -> Result<()> {
+    // Same output as a single 0.22 ohm lead, including after turn-off.
+    for (line, reference) in [
+        ("Rs s x 0.11\nLs x a 100u\nRt t n 0.11", 13.19272),
+        ("Rs s x 0.11\nLs x a 1m\nRt t n 0.11", 14.90074),
+        ("Rs s x 0.11\nRt x a 0.11\nVsense t n 0", 13.13847),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Isolated bridge
+Vac s t sin(0 17 50)
+{line}
+D1 a p dm
+D2 n p dm
+D3 0 a dm
+D4 0 n dm
+C1 p 0 470u
+R1 p 0 50
+.model dm d(is=1e-9)
+.tran 20u 60m"
+            ),
+            |sim| {
+                advance_rectifier(sim, 59.9e-3)?;
+                let v = sim.voltage(sim.circuit.node("p").unwrap());
+                check_output(sim, v, reference, 0.002, 0.03);
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }

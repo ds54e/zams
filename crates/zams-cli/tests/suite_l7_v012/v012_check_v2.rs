@@ -117,6 +117,7 @@ fn pwl_checks_both_sets_of_knots_and_preserves_csv_digest() {
 5e-9,1
 ";
     dir.write("good.csv", reference);
+    dir.write("positive.csv", &reference.replacen("0,0\n", "", 1));
     dir.write("peak.csv", &reference.replace("0.6846", "0.6946"));
     dir.write("offset.csv", &reference.replace("4e-9,1", "4e-9,1.0015"));
     let result = dir.check(r#"
@@ -124,13 +125,21 @@ fn pwl_checks_both_sets_of_knots_and_preserves_csv_digest() {
         {"name":"peak","netlist":"divider.sp","golden_csv":"peak.csv","grid_mode":"pwl"},
         {"name":"strict","netlist":"divider.sp","golden_csv":"good.csv"},
         {"name":"offset","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl"},
-        {"name":"tight","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl","max_abs_v":0.001}
-    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL"], &["--determinism-threads","1,2"]);
+        {"name":"tight","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl","max_abs_v":0.001},
+        {"name":"strict-positive","netlist":"divider.sp","golden_csv":"positive.csv"},
+        {"name":"strict-peak","netlist":"divider.sp","golden_csv":"peak.csv"}
+    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL","INCONCLUSIVE","INCONCLUSIVE"], &["--determinism-threads","1,2"]);
     let cases = result["cases"].array();
     assert!(cases[0]["max_abs_error"].number() < 1e-10);
     assert!((cases[1]["max_abs_error"].number() - 0.01).abs() < 1e-10);
-    for case in cases {
-        assert_eq!(case["csv_sha256"].string(), cases[0]["csv_sha256"].string());
+    // Strict references with a zero row request the initial bias. All
+    // other cases keep the same positive print grid, even in strict mode.
+    let print = cases[0]["csv_sha256"].string();
+    let initial = cases[2]["csv_sha256"].string();
+    assert_ne!(initial, print);
+    for (i, case) in cases.iter().enumerate() {
+        let digest = if matches!(i, 2 | 6) { initial } else { print };
+        assert_eq!(case["csv_sha256"].string(), digest);
         assert!(matches!(case["determinism_0_ulp"], Json::True));
     }
 }

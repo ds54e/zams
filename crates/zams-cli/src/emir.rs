@@ -627,9 +627,14 @@ fn analyze(
     if use_amg && flags.contains_key("--thermal-audit") {
         return Err(crate::Exit::Usage.error("--thermal-audit requires auto or direct"));
     }
-    // Bind both clauses once. The audit and AMG continuity checks read
-    // the same explicit bias that the wire circuit uses for its DC solve.
-    let mut inputs = crate::deck::load_mixed_inputs(path, flags)?;
+    // A standalone thermal audit uses the nominal operating point, even
+    // when the deck also declares a Spectre DC parameter sweep. Wire
+    // checks need both the explicit bias and the transient waveform.
+    let mut inputs = if flags.contains_key("--parasitics") {
+        crate::deck::load_mixed_inputs(path, flags)?
+    } else {
+        crate::deck::load_inputs(path, flags, false, Some("op"))?
+    };
     if let Some(tables) = &inputs.0.pending_tables {
         let analysis = if tables.tran {
             "tran"
@@ -675,7 +680,7 @@ fn analyze(
     resistances.check_implicit_dc(&c)?;
     // Publish the binding checks and carry their verdict into the standalone
     // EM/IR envelope as well. A passing wire or thermal audit cannot clear it.
-    let mut status = match crate::soa::assess(&deck, crate::soa::Scope::Batch(0))? {
+    let mut status = match crate::soa::assess(&deck, crate::soa::Scope::Point(0))? {
         Some((true, _)) => Status::Fail,
         Some((false, _)) => Status::Inconclusive,
         None => Status::Pass,
@@ -867,12 +872,16 @@ fn analyze(
             let mut replay = None;
             if let (Some(method), Engine::Direct(sim)) = (refinement, &engine) {
                 let mut fine = traces.clone();
+                let mut previous_jump = false;
                 let result = sim.replay_peaks(stop, |step, right| {
-                    for trace in &mut fine {
-                        trace.observe(step, right, pad);
-                    }
-                    bounce =
-                        bounce.max(zams_solve::emir::peak_voltage(step, right, ground, GROUND));
+                    bounce = bounce.max(c.observe_emir_step(
+                        &mut fine,
+                        step,
+                        right,
+                        pad,
+                        ground,
+                        &mut previous_jump,
+                    ));
                     Ok(())
                 })?;
                 let count = result.steps;
@@ -890,6 +899,7 @@ fn analyze(
             let mut steps = 0;
             resolved = stop > 0.;
             let mut time = 0.;
+            let mut previous_jump = false;
             let mut at_break = scheduled(&c, time);
             let mut interval = 0;
             let mut part = 1;
@@ -964,10 +974,8 @@ fn analyze(
                         && step.first == *right
                         && (step.stage.is_empty() || step.first.as_ref() == step.stage.as_slice());
                 }
-                for trace in &mut traces {
-                    trace.observe(&step, right, pad);
-                }
-                let peak = zams_solve::emir::peak_voltage(&step, right, ground, GROUND);
+                let peak =
+                    c.observe_emir_step(&mut traces, &step, right, pad, ground, &mut previous_jump);
                 if use_amg {
                     amg_finite(peak, "ground bounce voltage")?;
                 }

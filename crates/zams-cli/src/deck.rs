@@ -6,6 +6,8 @@ pub(crate) mod probe;
 mod sens_rc;
 pub(crate) use sens_rc::SensRc;
 mod trial;
+#[cfg(all(test, unix))]
+pub(crate) mod trial_audit;
 pub(crate) use trial::TrialCircuit;
 mod typed;
 use crate::{cards::SourceMode, compile, devices::Observer, source_text, Result};
@@ -488,7 +490,7 @@ impl ProbePaths {
         };
         if !matches!(
             kind,
-            "v" | "V" | "i" | "I" | "r" | "R" | "l" | "L" | "e" | "E"
+            "v" | "V" | "i" | "I" | "r" | "R" | "l" | "L" | "e" | "E" | "h" | "H" | "b" | "B"
         ) || !path.starts_with(['x', 'X'])
         {
             return Ok(None);
@@ -637,7 +639,7 @@ impl LoadedDeck {
             .element_names()
             .filter_map(|name| {
                 let node = circuit.branch(name)?;
-                Some((self.probe_name(name).to_ascii_lowercase(), node))
+                Some((self.waveform_branch(name).to_ascii_lowercase(), node))
             })
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -686,8 +688,8 @@ impl LoadedDeck {
         }
         self.probe_index()?.nodes.lookup(name)
     }
-    // Fourier and waveform labels are probe expressions. Keep canonical
-    // component escapes in those labels, including for public aliases.
+    // Keep component escapes in the canonical probe name, including for
+    // public aliases. Waveform labels can shorten unambiguous leaf names.
     pub fn probe_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.display_names
             .get_or_init(|| {
@@ -887,6 +889,14 @@ impl LoadedDeck {
     }
 
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
+        self.set_source_bias(name, value, false)
+    }
+
+    pub(super) fn set_hb_source(&mut self, name: &str, value: f64) -> Result<()> {
+        self.set_source_bias(name, value, true)
+    }
+
+    fn set_source_bias(&mut self, name: &str, value: f64, hb: bool) -> Result<()> {
         self.op_bias.take();
         let name = self.element_name(name)?.to_owned();
         let (_, value) = self.source_bias(&name, value);
@@ -896,6 +906,11 @@ impl LoadedDeck {
             }
             port.dc = value;
             return Ok(());
+        }
+        // Port drives have only a DC bias and an optional AC phasor. For
+        // ordinary HB sources the solver must also edit the SIN offset.
+        if hb {
+            return Ok(self.base.set_hb_source(&name, value)?);
         }
         for (extra, _) in &mut self.extra {
             if let crate::devices::Extra::FileSource {
@@ -920,10 +935,11 @@ impl LoadedDeck {
     }
 
     pub fn assertion_circuit(&self) -> Result<Circuit> {
-        if self.transient_probes.is_some() || self.extra.is_empty() {
+        if self.transient_probes.is_some() && self.line_domain == crate::mtline::Domain::Transient {
             return self.circuit();
         }
-        self.finish_circuit(self.observed_builder(Observer::Assertions)?)
+        let (builder, _) = self.assemble(false, None, Some(Observer::Assertions))?;
+        self.finish_circuit(builder)
     }
 
     pub fn sensitivity_circuit(&self) -> Result<Circuit> {
@@ -1234,15 +1250,30 @@ impl LoadedDeck {
                 .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(ty)))
     }
 
-    fn builtin_bsim4(&self, card: &zams_solve::ModelCard) -> bool {
+    // Mixed Spectre decks can retain the original NMOS/PMOS level card.
+    // Use the solver's descriptor preference for both slot counting and
+    // replaying an instance during mismatch analysis.
+    fn bsim4_descriptor(&self, card: &zams_solve::ModelCard) -> Option<&'static str> {
         use zams_cli::pdk_install::Engine;
-        // Mixed Spectre decks can retain the original NMOS/PMOS level card.
-        // Match the solver's descriptor preference before counting OSDI slots.
         let ty = card.model_type.as_str();
-        Engine::for_card_with_strings(ty, &card.numeric, &card.strings) == Some(Engine::Bsim4)
-            && (ty != "bsim4" || !self.known_model_type(ty))
-            && !self.known_model_type("bsim4_ecl")
-            && (ty == "bsim4_ecl" || !self.known_model_type("bsim4va"))
+        if Engine::for_card_with_strings(ty, &card.numeric, &card.strings) != Some(Engine::Bsim4) {
+            return None;
+        }
+        Some(match ty {
+            "bsim4" if self.known_model_type(ty) => "bsim4",
+            "bsim4_ecl" => "bsim4_ecl",
+            _ if self.known_model_type("bsim4_ecl") => "bsim4_ecl",
+            _ => "bsim4va",
+        })
+    }
+
+    fn builtin_bsim4(&self, card: &zams_solve::ModelCard) -> bool {
+        self.bsim4_descriptor(card)
+            .is_some_and(|ty| !self.known_model_type(ty))
+    }
+
+    pub(super) fn osdi_descriptor<'a>(&self, card: &'a zams_solve::ModelCard) -> &'a str {
+        self.bsim4_descriptor(card).unwrap_or(&card.model_type)
     }
 
     pub(super) fn builtin_bsim4_instance(&self, e: &zams_solve::SpiceElement) -> bool {
@@ -1294,8 +1325,15 @@ impl LoadedDeck {
             return Ok(b);
         }
         self.rf.stamp(&mut b, observer.as_mut())?;
+        // Assertions run their own transient even for a frequency-domain
+        // analysis. Keep the requested analysis on its original line model.
+        let line_domain = if matches!(observer, Some(Observer::Assertions)) {
+            crate::mtline::Domain::Transient
+        } else {
+            self.line_domain
+        };
         for line in &self.rf.lines {
-            line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
+            line.stamp(&mut b, line_domain, channels.as_deref_mut())
                 .map_err(|e| {
                     format!(
                         "{}: {}: {e}",
@@ -1550,6 +1588,18 @@ pub(super) fn load_waveform_inputs(
         false,
         Some(analysis),
         InputMode::Sources(SourceMode::Waveform),
+    )
+}
+
+// Scope compares the same sweep points in both source modes. Selecting
+// an OP analysis here would discard Spectre DC parameter rows.
+pub(super) fn load_bias_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
+    load_inputs_with(
+        path,
+        flags,
+        false,
+        None,
+        InputMode::Sources(SourceMode::Bias),
     )
 }
 
@@ -2758,6 +2808,13 @@ impl<'a> DeckPlan<'a> {
             loaded.check_spice_names()?;
         }
         // Resolve after expansion, independently for every corner and .alter.
+        if let Some(name) = self.template.dc_outer_path(index)? {
+            let bias = *loaded
+                .coordinates
+                .get(name)
+                .ok_or("missing outer DC coordinate")?;
+            loaded.set_dc_source(name, bias)?;
+        }
         let mut inner = loaded.base.dc.take();
         let mut outer = loaded.base.dc2.take();
         let mut tf = loaded.base.tf.take();
@@ -2815,9 +2872,12 @@ impl<'a> DeckPlan<'a> {
         loaded.base.dc = inner;
         loaded.base.dc2 = outer;
         loaded.dc_list = dc_list;
+        let phase_units = spectre
+            .and_then(|t| t.phase_units.as_deref())
+            .or(self.phase_units);
         let mut measures = measures;
         for measure in &mut measures {
-            if let Some(units) = self.phase_units {
+            if let Some(units) = phase_units {
                 units.apply(measure);
             }
             measure

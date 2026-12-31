@@ -352,6 +352,7 @@ fn selecting_a_dc_bias_cannot_mask_malformed_literal_waveforms() {
         "PULSE (0) 1 0 0 0 2n 4n",
         "SIN(0 -1)",
         "EXP(0 1 0 0 .1p)",
+        "EXP(0 1 0 1n .1p)",
         "SFFM(0 1 1Meg 2 10k)",
     ] {
         let deck = format!("V1 out 0 AC 2 {wave} DC 4");

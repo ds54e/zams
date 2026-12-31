@@ -17,7 +17,7 @@ pub struct Port {
     pub noise: Option<bool>,
     pub noisetemp_k: f64,
     pub spectre: bool,
-    // Voltage-source ports retain their named drive outside SP sweeps.
+    // A voltage-source port owns a named current branch, even in SP sweeps.
     pub source_ac: Option<PortDrive>,
 }
 
@@ -272,9 +272,12 @@ impl Deck {
         }
         let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
         for p in &mut self.ports {
-            // Only analyzed ports are replaced by power-wave drives.
+            // Power waves replace the analyzed ports' AC phasors. Keep the
+            // series voltage branches for current controls and DC bias.
             if use_sp_ports && (selected.is_empty() || selected.contains_key(p.name.as_str())) {
-                p.source_ac = None;
+                if let Some(drive) = &mut p.source_ac {
+                    drive.polar = None;
+                }
             }
             if p.number.is_none() {
                 p.number = unused.next();
@@ -292,6 +295,14 @@ impl Deck {
         Ok(())
     }
 
+    pub fn external_load(&self, index: usize) -> bool {
+        self.load_pull && index == 1 || self.oscillator_load == Some(index)
+    }
+
+    pub fn noise_kelvin(&self, port: &Port) -> f64 {
+        port.noise_temperature(self.port_noise)
+    }
+
     pub fn stamp(
         &self,
         builder: &mut CircuitBuilder,
@@ -303,7 +314,7 @@ impl Deck {
             // --rs and --rl may have replaced the card impedance.
             port.check_reference()?;
             let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
-            if self.load_pull && i == 1 || self.oscillator_load == Some(i) {
+            if self.external_load(i) {
                 if port.dc != 0. {
                     return Err("load-pull output is DC-blocked; provide bias in the deck".into());
                 }
@@ -311,7 +322,7 @@ impl Deck {
             }
             let polar = port.source_ac.and_then(|drive| drive.polar);
             let ac = port.ac_phasor();
-            let kelvin = port.noise_temperature(self.port_noise);
+            let kelvin = self.noise_kelvin(port);
             if p == n {
                 return Err(format!("{}: RF port requires distinct terminals", port.name).into());
             }
@@ -346,7 +357,7 @@ impl Deck {
             };
             let stamp = if i < self.analyzed_ports().len() {
                 let index = builder
-                    .rf_port_at(p, negative, port.z0, dc, kelvin)
+                    .named_rf_port_at(&port.name, p, negative, port.z0, dc, kelvin)
                     .map_err(|e| format!("{}: {e}", port.name))?;
                 NoiseStamp::Port(index)
             } else {

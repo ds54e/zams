@@ -25,7 +25,7 @@ mod control_vm;
 pub mod embedded;
 pub(crate) use control_vm::{
     alter_args, alter_path, check_expression, check_vector_list, saved_vector, select_control,
-    DeviceEdits,
+    DeviceEdits, ExpressionTable, FrequencyData,
 };
 
 pub(crate) use crate::cli_support::deck_name;
@@ -393,8 +393,37 @@ impl FileKind {
 }
 
 impl Analysis {
+    // A cell's test bench cannot replace a grid supplied by the caller.
+    // Otherwise an unscheduled analysis would silently disappear in batch
+    // mode (or trigger the implicit operating point).
+    pub(crate) fn check_cell_scope(
+        self,
+        at: Option<&zams_solve::SourceLine>,
+        mut scheduled: impl Iterator<Item = Self>,
+    ) -> Result<()> {
+        if matches!(self, Self::Ac | Self::Dc | Self::Tran) && scheduled.any(|kind| kind == self) {
+            return Ok(());
+        }
+        Err(crate::front::located_at(
+            at,
+            format!(
+                "move the {} analysis from the subcircuit to the top level",
+                self.name()
+            ),
+        )
+        .into())
+    }
+
     pub(crate) fn measurement_analysis(self) -> &'static str {
         measure::plot_analysis(self.name())
+    }
+
+    // These analyses populate the report table without a waveform grid.
+    fn table_only(self) -> bool {
+        matches!(
+            self,
+            Self::Stb | Self::Xf | Self::Hb | Self::Pss | Self::Pnoise | Self::Hbxf
+        )
     }
 
     fn axis(self) -> AxisKind {
@@ -783,15 +812,19 @@ impl BatchPlan {
             }
         }
         let scoped = !cards.control.alter_starts.is_empty() && !cards.control.program.is_empty();
+        let mut cell_analyses = Vec::new();
         let directives: Vec<_> = cards
             .lines
             .iter()
             .map(|line| {
+                let directive = Directive::line(&line.text);
                 if depth.at_root(cards::split(&line.text).0) {
-                    Directive::line(&line.text)
-                } else {
-                    Directive::Configure
+                    return directive;
                 }
+                if let Directive::Execute(kind) = directive {
+                    cell_analyses.push((kind, line.source.as_ref()));
+                }
+                Directive::Configure
             })
             .collect();
         // A shared program dispatches one command across all analysis groups.
@@ -834,6 +867,9 @@ impl BatchPlan {
                     declared.push((kind, i));
                 }
             }
+        }
+        for (kind, at) in cell_analyses {
+            kind.check_cell_scope(at, declared.iter().map(|&(kind, _)| kind))?;
         }
         // An explicit command in one section must not suppress the deck
         // schedule in another. Keep the implicit analyses in a common prefix.
@@ -1283,7 +1319,7 @@ impl BatchPlan {
         let i = run.index;
         self.failure = Exit::Input;
         if let Some(state) = &mut vm {
-            state.begin_step();
+            state.begin_step(self.steps[i].analysis);
         }
         let scoped = self.steps[i].spectre;
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
@@ -1403,10 +1439,11 @@ impl BatchPlan {
                     if !bias_window && monte.replace(n).is_some() {
                         return Err(crate::front::located(line, "duplicate monte").into());
                     }
-                    let mut body = before.trim();
-                    if body.to_ascii_lowercase().ends_with(" sweep") {
-                        body = body[..body.len() - 6].trim();
-                    }
+                    let body = before.trim();
+                    let body = body
+                        .rsplit_once(char::is_whitespace)
+                        .filter(|(_, last)| last.eq_ignore_ascii_case("sweep"))
+                        .map_or(body, |(args, _)| args.trim_end());
                     line.text = if body.eq_ignore_ascii_case(".dc") {
                         ".op".into()
                     } else {
@@ -1467,13 +1504,6 @@ impl BatchPlan {
         let group = self.step_group(run.index);
         let kind = step.analysis;
         let analysis = step.measurement_analysis();
-        if let Some(state) = &vm {
-            // STB and XF report tables without RAW vectors. A program that
-            // only schedules analyses has no consumer for a captured plot.
-            if state.analyses_only && matches!(kind, Analysis::Stb | Analysis::Xf) {
-                vm = None;
-            }
-        }
         self.cards.dc_resistor = None;
         let shared_axis = if kind == Analysis::Dc {
             batch_dc_grid(&mut self.cards, vm.is_some())?
@@ -1630,7 +1660,7 @@ impl BatchPlan {
                                  run_index: usize,
                                  plots: &mut Vec<Plot>,
                                  failure: &mut Exit|
-             -> Result<Option<Run>> {
+             -> Result<Option<(Run, LoadedDeck)>> {
                 if let Some(curve) = &parameter {
                     curve.bind(&mut deck)?;
                 } else if let Some((axis, _)) = rebuild {
@@ -1723,20 +1753,11 @@ impl BatchPlan {
                     }
                     e
                 })?;
-                let mut soa = String::new();
                 if !deck.soa.is_empty() {
                     crate::soa::validate_assertions(&deck, &circuit, plan.batch_has_tran)?;
                     let transient = matches!(kind, Analysis::Tran | Analysis::Four);
                     if let Some(state) = &mut vm {
                         state.observe_assertions(&deck, transient);
-                    }
-                    if !self.options.validate && transient {
-                        *failure = Exit::Exec;
-                        let point = Some(run_index);
-                        #[cfg(feature = "embedded")]
-                        let point = point.filter(|_| !self.cards.embedded);
-                        soa = crate::soa::batch(&deck, point)?;
-                        *failure = Exit::Input;
                     }
                 }
                 let pending = match (&mut vm, kind) {
@@ -1761,7 +1782,6 @@ impl BatchPlan {
                 let (mut run, prior) = nested.remove(&trial).unwrap_or_else(|| {
                     (
                         Run {
-                            soa,
                             analysis: kind.name(),
                             table: crate::analysis::Table::batch(self.options.json || json_file),
                             coordinates: deck.coordinates.clone(),
@@ -1798,6 +1818,13 @@ impl BatchPlan {
                     }
                     return Ok(None);
                 }
+                let workers = self
+                    .options
+                    .workers
+                    .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers));
+                // Keep script settings and validation above, but only account
+                // for and store a live plot when this solve produces one.
+                let mut vm = vm.as_deref_mut().filter(|_| !kind.table_only());
                 let start = plots.len();
                 for dest in &step.writes {
                     let mut plot = Plot::new(dest, kind, &deck, &circuit, run_index, point)?;
@@ -1865,10 +1892,7 @@ impl BatchPlan {
                         rebuild: rebuild.clone(),
                         parameter: parameter.as_ref(),
                         outer_value,
-                        workers: self
-                            .options
-                            .workers
-                            .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers)),
+                        workers,
                         vm: vm.as_deref_mut(),
                     },
                 )?;
@@ -1916,7 +1940,7 @@ impl BatchPlan {
                     );
                 }
                 report.orbit_solves = self.orbits.solves();
-                Ok(Some(run))
+                Ok(Some((run, deck)))
             };
             for trial in 0..trials {
                 self.failure = Exit::Input;
@@ -1929,7 +1953,15 @@ impl BatchPlan {
                 };
                 let run_index = report.runs.len();
                 let mut evaluate = |deck, waves: &mut Vec<Plot>| {
-                    run_point(trial, deck, run_index, waves, &mut self.failure)
+                    // The VM appends a private capture after the named plots.
+                    // An early return can bypass state.store(), leaving that
+                    // capture with samples but no publication destination.
+                    let outputs = waves.len() + step.writes.len();
+                    let result = run_point(trial, deck, run_index, waves, &mut self.failure);
+                    if result.is_err() {
+                        waves.truncate(outputs);
+                    }
+                    result
                 };
                 let run = if let Some(search) = &self.search {
                     let bracket = search.bind(&deck)?;
@@ -1945,7 +1977,15 @@ impl BatchPlan {
                 } else {
                     evaluate(deck, plots)?
                 };
-                let Some(run) = run else { continue };
+                let Some((mut run, deck)) = run else { continue };
+                // Publishing checks also sets the process verdict. Only the
+                // selected trial owns a run, even for an exact endpoint hit.
+                if !deck.soa.is_empty() && matches!(kind, Analysis::Tran | Analysis::Four) {
+                    let point = Some(run_index);
+                    #[cfg(feature = "embedded")]
+                    let point = point.filter(|_| !self.cards.embedded);
+                    run.soa = crate::soa::batch(&deck, point)?;
+                }
                 for reason in run.measurements.diagnostics() {
                     report
                         .diagnostics
@@ -1986,7 +2026,9 @@ fn batch_dc_grid(cards: &mut Cards, control: bool) -> Result<Option<String>> {
             && fields[4].eq_ignore_ascii_case("temp");
         if outer_temp
             || crate::front::dc_resistor_pair(&fields)
-            || (control && crate::front::mixed_dc_axes(&fields))
+            // Keep a hierarchical outer source on the DC path. A separate
+            // batch .step would look for the unexpanded name at top level.
+            || (crate::front::mixed_dc_axes(&fields) && (control || fields[4].contains('.')))
             || dc.clone().next().is_some()
         {
             // As for a shared .dc temp, the explicit temperature sweep
@@ -2034,7 +2076,7 @@ fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit)
                 deck.resolve_pair(probe, circuit)?;
                 crate::analysis::prepare_sweep(deck, key, &BTreeMap::new())?;
             } else {
-                for signal in deck.saves.selected(deck, circuit) {
+                for signal in deck.saves.hb_probes(deck, circuit) {
                     deck.resolve_pair(&signal, circuit)
                         .map_err(|e| deck.saves.error(&signal, e))?;
                 }
@@ -2146,20 +2188,34 @@ struct SolveContext<'a> {
     vm: Option<&'a mut control_vm::State>,
 }
 
-fn record_spectra(spectra: &[crate::four::Spectrum], run: &mut Run, plots: &mut [Plot]) {
+fn record_spectra(
+    spectra: &[crate::four::Spectrum],
+    run: &mut Run,
+    plots: &mut [Plot],
+) -> Result<()> {
+    let labels = ["amplitude", "phase_deg", "thd_percent"];
+    run.table.columns(
+        std::iter::once("frequency_hz")
+            .chain(labels)
+            .map(String::from),
+    )?;
+    for plot in &mut *plots {
+        plot.labels = labels.map(String::from).into();
+    }
     for spectrum in spectra {
         run.results
             .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
         for (k, hz, amp, phase) in spectrum.harmonics() {
             run.points += 1;
             run.results.push((format!("h{k}({})", spectrum.label), amp));
+            let row = [hz, amp, phase, spectrum.thd];
+            run.table.sample(row);
             for plot in &mut *plots {
-                plot.labels = vec!["amplitude".into(), "phase_deg".into(), "thd_percent".into()];
-                plot.samples
-                    .extend([hz, amp, phase, spectrum.thd].map(Sample::Real));
+                plot.samples.extend(row.map(Sample::Real));
             }
         }
     }
+    Ok(())
 }
 
 fn solve<'a>(
@@ -2252,7 +2308,7 @@ fn solve<'a>(
             let spectra = four.spectra(index, point, || {
                 crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)
             })?;
-            record_spectra(&spectra, run, plots);
+            record_spectra(&spectra, run, plots)?;
         }
         Analysis::Tran => {
             // JSON uses the deck selection even when no waveform file is requested.
@@ -2497,31 +2553,44 @@ fn solve<'a>(
             // only when the conversion exists across the entire grid.
             let y = points.iter().all(|p| p.y.is_some());
             let z = points.iter().all(|p| p.z.is_some());
+            let n = deck.rf.analyzed_ports().len();
+            let mut labels = Vec::new();
             for (prefix, available) in [("s", true), ("y", y), ("z", z)] {
                 if available {
-                    let n = deck.rf.analyzed_ports().len();
                     for i in 1..=n {
                         for j in 1..=n {
-                            for plot in &mut *plots {
-                                plot.labels.push(format!("{prefix}_{i}_{j}"));
-                            }
+                            labels.push(format!("{prefix}_{i}_{j}"));
                         }
                     }
                 }
             }
-            for plot in plots {
-                plot.custom = Some(control_vm::RawSchema::ports(&plot.labels));
-                for point in &points {
+            if run.table.json {
+                run.table.columns(
+                    std::iter::once("frequency_hz".into()).chain(
+                        labels
+                            .iter()
+                            .flat_map(|label| [format!("real({label})"), format!("imag({label})")]),
+                    ),
+                )?;
+            }
+            for plot in &mut *plots {
+                plot.labels.clone_from(&labels);
+                plot.custom = Some(control_vm::RawSchema::ports(&labels));
+            }
+            for point in &points {
+                let values = std::iter::once(&point.s)
+                    .chain(point.y.as_ref().filter(|_| y))
+                    .chain(point.z.as_ref().filter(|_| z))
+                    .flatten()
+                    .flatten();
+                run.table.sample(
+                    std::iter::once(point.frequency_hz)
+                        .chain(values.clone().flat_map(|v| [v.re, v.im])),
+                );
+                for plot in &mut *plots {
                     plot.samples.push(Sample::Real(point.frequency_hz));
-                    let matrices = std::iter::once(&point.s)
-                        .chain(point.y.as_ref().filter(|_| y))
-                        .chain(point.z.as_ref().filter(|_| z));
-                    plot.samples.extend(
-                        matrices
-                            .flatten()
-                            .flatten()
-                            .map(|v| Sample::Complex(v.re, v.im)),
-                    );
+                    plot.samples
+                        .extend(values.clone().map(|v| Sample::Complex(v.re, v.im)));
                 }
             }
         }
@@ -2617,6 +2686,57 @@ struct Plot {
 }
 
 impl Plot {
+    fn empty_raw(analysis: RawAnalysis, title: String, coordinates: BTreeMap<String, f64>) -> Self {
+        Self {
+            file: PathBuf::new(),
+            kind: FileKind::Raw,
+            append: false,
+            control_case: None,
+            title,
+            analysis,
+            dc_label: None,
+            encoding: Encoding::Binary,
+            labels: vec![],
+            nodes: vec![],
+            bias: None,
+            values: vec![],
+            coordinates,
+            samples: vec![],
+            data: None,
+            custom: None,
+        }
+    }
+
+    fn store_ports(&mut self, points: &[zams_solve::PortPoint]) {
+        // A representation must exist across the whole grid. An open
+        // circuit, for example, may have no Z matrix.
+        let y = points.iter().all(|p| p.y.is_some());
+        let z = points.iter().all(|p| p.z.is_some());
+        let n = points.first().map_or(0, |p| p.s.len());
+        for (prefix, available) in [("s", true), ("y", y), ("z", z)] {
+            if available {
+                for i in 1..=n {
+                    for j in 1..=n {
+                        self.labels.push(format!("{prefix}_{i}_{j}"));
+                    }
+                }
+            }
+        }
+        self.custom = Some(control_vm::RawSchema::ports(&self.labels));
+        for point in points {
+            self.samples.push(Sample::Real(point.frequency_hz));
+            let matrices = std::iter::once(&point.s)
+                .chain(point.y.as_ref().filter(|_| y))
+                .chain(point.z.as_ref().filter(|_| z));
+            self.samples.extend(
+                matrices
+                    .flatten()
+                    .flatten()
+                    .map(|v| Sample::Complex(v.re, v.im)),
+            );
+        }
+    }
+
     // Encode implicit binary RAW in solver order, avoiding a second grid
     // of tagged samples. Device queries still need the full bias sampler.
     fn start_control_raw(
@@ -2665,7 +2785,11 @@ impl Plot {
             | Analysis::Pss
             | Analysis::Pnoise
             | Analysis::Hbxf => {
-                return Err(format!("use --json for embedded {}", kind.name()).into())
+                return Err(format!(
+                    "embedded {} has no waveform output, use --json for the result table",
+                    kind.name()
+                )
+                .into())
             }
             Analysis::Tf => (RawAnalysis::Tf, None),
             Analysis::Four => (RawAnalysis::Four, None),

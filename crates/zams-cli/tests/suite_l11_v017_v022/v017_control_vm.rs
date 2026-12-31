@@ -525,6 +525,42 @@ print v(y)"
 }
 
 #[test]
+fn issue_1617_alter_captures_device_reads_only_on_the_right() {
+    let b = Bench::new();
+    for edit in [
+        "alter v2 = @m1[id]*1k",
+        "alterparam bias = @m1[id]*1k\nreset",
+        "altermod nm vto = @m1[id]*1k",
+    ] {
+        let out = b.run(&format!(
+            "device feedback
+.param bias=1
+V1 in 0 1
+Rd in y 10k
+M1 y in 0 0 nm w=10u l=1u
+V2 q 0 {{bias}}
+.model nm nmos vto=0.5 kp=100u
+R9 y 0 1k
+.control
+op
+{edit}
+foreach n m1
+alter @{{$n}}[w] = 10u
+end
+op
+print v(q) v(y)
+.endc
+.end"
+        ));
+        if edit.starts_with("altermod") {
+            assert!(printed(&out, "v(y)")[0] < 0.06, "{out}");
+        } else {
+            assert!((printed(&out, "v(q)")[0] - 0.029852).abs() < 1e-6, "{out}");
+        }
+    }
+}
+
+#[test]
 fn altermod_changes_model_then_reset_restores_it() {
     let b = Bench::new();
     b.run(
@@ -686,6 +722,85 @@ wrdata results scaled v(x)
 }
 
 #[test]
+fn control_failed_sweeps_publish_named_outputs_and_prior_wrdata() {
+    for (law, sweep) in [
+        ("ln(1-time*1e6)", "tran 0.1u 2u"),
+        ("ln(1-v(in))", "dc V1 0 2 0.25"),
+    ] {
+        let b = Bench::new();
+        let deck = format!(
+            "interrupted sweep
+V1 in 0 0
+R1 in out 1k
+C1 out 0 1n
+B1 x 0 V={law}
+R2 x 0 1k
+.control
+op
+wrdata op.dat v(out)
+{sweep}
+.endc
+.end"
+        );
+        fs::write(b.0.join("x.json"), r#"{"status":"COMPLETED"}"#).unwrap();
+        let out = b
+            .command(&deck)
+            .args(["bench.sp", "-o", "x.json", "-o", "x.csv", "-r", "x.raw"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("missing output filename"),
+            "{out:?}"
+        );
+        let report = json::parse(&b.read("x.json"));
+        assert_eq!(report["status"].string(), "ERROR");
+        assert_eq!(report["exit_code"].number(), 4.);
+        assert_eq!(report["runs"].array().len(), 1);
+        assert_eq!(report["runs"].array()[0]["analysis"].string(), "op");
+        assert_eq!(report["artifacts"].array().len(), 3);
+        assert!(report["artifacts"]
+            .array()
+            .iter()
+            .all(|a| matches!(a["complete"], json::Json::False)));
+        assert!(b.read("x.csv").lines().count() > 2);
+        let raw = fs::read(b.0.join("x.raw")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&raw).matches("Plotname:").count(),
+            2
+        );
+        assert_eq!(b.numbers("op.dat").last(), Some(&0.));
+    }
+}
+
+#[test]
+fn issue_1604_control_file_commands_write_or_report_each_omission() {
+    let b = Bench::new();
+    let deck = "files\nV1 x 0 1\nR1 x 0 1k\n.control\nop\ngnuplot gp v(x)\nhardcopy h.ps v(x)\nwrite\n.endc\n.end";
+    let out = b.command(deck).arg("bench.sp").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    for site in [
+        "bench.sp:6: .control gnuplot",
+        "bench.sp:7: .control hardcopy",
+    ] {
+        assert!(log.contains(site), "{log}");
+    }
+    let raw = fs::read(b.0.join("rawspice.raw")).unwrap();
+    assert!(raw.starts_with(b"Title:"));
+    let out = b
+        .command(deck)
+        .args(["compat", "bench.sp"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let report = String::from_utf8(out.stdout).unwrap();
+    for text in ["gnuplot gp v(x)", "hardcopy h.ps v(x)", "2 silent ignores"] {
+        assert!(report.contains(text), "{report}");
+    }
+}
+
+#[test]
 fn control_errors_do_not_publish_partial_results() {
     for cmd in [
         "if 0\nop",
@@ -783,6 +898,41 @@ quit
                 && (v[2] - margin).abs() < 1.,
             "scale={scale} t={t} vdd={vdd} {v:?}"
         );
+    }
+}
+
+#[test]
+fn issue_1620_foreach_device_and_parameter_probes_are_bound_before_analysis() {
+    let b = Bench::new();
+    let deck = "device table
+Vd d 0 1.8
+Vg g 0 0.9
+Rd d x 1k
+M1 x g 0 0 nm w=10u l=1u
+M2 x g 0 0 nm w=20u l=1u
+.model nm nmos level=1 vto=0.5 kp=100u lambda=0.05
+.control
+op
+foreach n m1 m2
+  foreach p id gm gds
+    print @{$n}[$p]
+  end
+end
+tran 1n 10n
+foreach n m1 m2
+  let i = @{$n}[id]
+  print i[3]
+end
+.endc
+.end";
+    let out = b.run(deck);
+    let currents = printed(&out, "i[3]");
+    assert_eq!(currents.len(), 2);
+    for (name, current) in ["m1", "m2"].into_iter().zip(currents) {
+        let id = printed(&out, &format!("@{name}[id]"))[0];
+        assert!((current - id).abs() < 1e-12, "{out}");
+        assert!(printed(&out, &format!("@{name}[gm]"))[0] > id, "{out}");
+        assert!(printed(&out, &format!("@{name}[gds]"))[0] > 0., "{out}");
     }
 }
 
@@ -992,6 +1142,51 @@ end
 }
 
 #[test]
+fn sqrnoise_raw_units_follow_the_stored_plot_after_unset() {
+    let b = Bench::new();
+    for (source, input) in [("V1", "voltage"), ("I1", "current")] {
+        b.run(&format!(
+            "* divider noise
+{source} x 0 dc 0 ac 1
+R1 x y 1k
+R2 y 0 1k
+.control
+set filetype=ascii
+set sqrnoise
+noise v(y) {source} lin 2 1k 2k
+unset sqrnoise
+write total.raw
+setplot noise1
+write density.raw
+write in.raw inoise_spectrum
+noise v(y) {source} lin 2 1k 2k
+set sqrnoise
+write default.raw
+.endc
+.end"
+        ));
+        let total = b.read("total.raw");
+        let density = b.read("density.raw");
+        assert!(
+            total.contains("Plotname: Integrated Noise - V^2 or A^2"),
+            "{total}"
+        );
+        assert!(density.contains("Plotname: Noise Spectral Density Curves - (V^2 or A^2)/Hz"));
+        assert!(total.contains("onoise_total\tvoltage^2"));
+        assert!(total.contains(&format!("inoise_total\t{input}^2")));
+        assert!(density.contains("onoise_spectrum\tvoltage^2-density"));
+        for raw in [density, b.read("in.raw")] {
+            assert!(raw.contains(&format!("inoise_spectrum\t{input}^2-density")));
+        }
+        let default = b.read("default.raw");
+        assert!(
+            default.contains(&format!("inoise_total\t{input}\n")),
+            "{default}"
+        );
+    }
+}
+
+#[test]
 fn noise_exports_spectrum_by_name_and_active_totals_to_raw() {
     let b = Bench::new();
     let noise = "noise v(y) V1 lin 3 1 101";
@@ -1035,6 +1230,40 @@ write s.raw
         );
         assert!(b.read("s.raw").contains("onoise_spectrum"));
     }
+}
+
+#[test]
+fn issue_1633_dc_only_voltage_port_saves_the_drive_current() {
+    both_modes(
+        "loaded DC port
+V1 in 0 dc 1 portnum 1 z0 50
+R1 in 0 50
+.control
+op
+print i(v1)
+.endc
+.end",
+        |_, out| assert_eq!(printed(out, "i(v1)"), [-0.01]),
+    );
+}
+
+#[test]
+fn issue_1633_voltage_ports_save_the_drive_current_by_default() {
+    both_modes(
+        "loaded port
+V1 in 0 dc 1 ac 1 portnum 1 z0 50
+R1 in 0 50
+.control
+op
+print i(v1)
+wrdata current.txt i(v1)
+.endc
+.end",
+        |b, out| {
+            assert_eq!(printed(out, "i(v1)"), [-0.01]);
+            assert_eq!(b.numbers("current.txt").last(), Some(&-0.01));
+        },
+    );
 }
 
 #[test]
@@ -1217,6 +1446,34 @@ end
 }
 
 #[test]
+fn issue_1622_set_removes_value_quotes_before_substitution() {
+    let b = Bench::new();
+    let out = b.run(
+        r#"saved plot
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+set first = "$curplot" g = "$&v(out)"
+alter r2 = 3k
+op
+let delta = v(out) - {$first}.v(out)
+let twice = $g*2
+print delta twice
+setplot $first
+print v(out)
+wrdata {$first}_x.txt v(out)
+.endc
+.end"#,
+    );
+    assert_eq!(printed(&out, "delta"), [0.25]);
+    assert_eq!(printed(&out, "twice"), [1.]);
+    assert_eq!(printed(&out, "v(out)"), [0.5]);
+    assert_eq!(b.numbers("op1_x.txt").last(), Some(&0.5));
+}
+
+#[test]
 fn plot_variables_unitvec_and_foreach_filenames() {
     let b = Bench::new();
     b.run(
@@ -1252,6 +1509,33 @@ end
     assert!(
         err.contains("outside") && !outside.0.join("bad").exists(),
         "{err}"
+    );
+}
+
+#[test]
+fn issue_1621_ac_sensitivity_uses_frequency_for_expressions_and_wrdata() {
+    let b = Bench::new();
+    let out = b.run(
+        "AC sensitivity
+V1 in 0 dc 1 ac 1
+R1 in out 1k
+C1 out 0 1n
+R2 out 0 3k
+.control
+sens v(out) ac lin 2 10k 20k
+let khz = frequency/1k
+print khz
+set wr_vecnames
+wrdata sens.txt r1
+.endc
+.end",
+    );
+    assert_eq!(printed(&out, "khz"), [10., 20.]);
+    let data = b.read("sens.txt");
+    let header = data.lines().next().unwrap();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        ["frequency", "r1", "r1"]
     );
 }
 
@@ -1338,6 +1622,81 @@ fn control_sample_limit_precedes_large_transient_allocation() {
     assert!(String::from_utf8(report.stderr)
         .unwrap()
         .contains("control sample limit exceeded"));
+}
+
+#[test]
+fn issue_1624_bare_destroy_after_destroy_all_preserves_const() {
+    both_modes(
+        "constant plot
+V1 in 0 1
+.control
+let kept=42
+op
+destroy all
+destroy
+echo $curplot
+print kept
+.endc
+.end",
+        |_, out| {
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+            assert_eq!(printed(out, "kept"), [42.]);
+        },
+    );
+}
+
+#[test]
+fn issue_1624_destroy_const_preserves_op_and_the_fallback_plot() {
+    both_modes(
+        "constant plot
+V1 in 0 1
+.control
+let kept=42
+op
+destroy const
+echo $curplot
+print v(in)
+destroy all
+echo $curplot
+print kept
+.endc
+.end",
+        |_, out| {
+            assert!(out.lines().any(|line| line == "op1"), "{out}");
+            assert_eq!(printed(out, "v(in)"), [1.]);
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+            assert_eq!(printed(out, "kept"), [42.]);
+        },
+    );
+}
+
+#[test]
+fn issue_1624_destroy_selects_the_newest_remaining_plot() {
+    both_modes(
+        "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+alter r2=3k
+op
+setplot new
+destroy
+print v(out)
+destroy op2
+print v(out)
+wrdata prior.txt v(out)
+destroy
+echo $curplot
+.endc
+.end",
+        |b, out| {
+            assert_eq!(printed(out, "v(out)"), [0.75, 0.5]);
+            assert_eq!(b.numbers("prior.txt").last(), Some(&0.5));
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+        },
+    );
 }
 
 #[test]
@@ -1472,6 +1831,35 @@ echo $&bias $&ac1.mag[0] $&swing > source
 .end"
         ));
         assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
+fn issue_1632_alter_keeps_source_clauses_before_port_options() {
+    for spec in ["portnum 1 z0 50", "noise=off Z0=50 portnum=1", "portnum 1"] {
+        both_modes(
+            &format!(
+                "loaded port
+V1 in 0 {spec}
+R1 in 0 50
+.control
+alter v1=2
+op
+print v(in)
+alter @v1[ac]=2
+ac lin 1 1k 1k
+print vm(in)
+alter @v1[z0]=150
+op
+print v(in)
+.endc
+.end"
+            ),
+            |_, out| {
+                assert_eq!(printed(out, "v(in)"), [1., 0.5], "{spec}");
+                assert_eq!(printed(out, "vm(in)"), [1.], "{spec}");
+            },
+        );
     }
 }
 
@@ -1930,6 +2318,44 @@ print time
 }
 
 #[test]
+fn issue_1623_option_values_expand_at_each_execution() {
+    let b = Bench::new();
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+foreach r 1k 2k
+  option rshunt=$r
+  op
+  print v(out)
+end
+let g = 1k
+options rshunt=$&g
+op
+print v(out)
+reset
+foreach mode trap gear
+  foreach r 1e-3 1e-5
+    option method=$mode reltol=$r
+    tran 1u 10u
+    meas tran m max v(out)
+    print m
+  end
+end
+.endc
+.end";
+    let out = b.run(deck);
+    assert_eq!(printed(&out, "v(out)"), [1. / 3., 0.4, 1. / 3.]);
+    assert_eq!(printed(&out, "m"), [0.5; 4]);
+    let err = b.fail(&deck.replace("trap gear", "invalid"));
+    assert!(
+        err.contains("unsupported transient method invalid"),
+        "{err}"
+    );
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");
@@ -2364,6 +2790,29 @@ fn issue_956_alter_preserves_passive_models_and_temperature_coefficients() {
 }
 
 #[test]
+fn issue_1625_branch_substitutions_include_the_suffix_and_index() {
+    both_modes(
+        r#"divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+echo "i = $&v1#branch A"
+if $&v1#branch < 0
+let p = $&op1.v1#branch[0]*2
+print p
+end
+.endc
+.end"#,
+        |_, out| {
+            assert!(out.contains("i = -0.0005 A"), "{out}");
+            assert_eq!(printed(out, "p"), [-1e-3]);
+        },
+    );
+}
+
+#[test]
 fn echo_and_conditions_expand_complete_voltage_and_current_probes() {
     let deck = include_str!("../../../../tests/fixtures/issues/0955/echo.sp");
     let deck = deck.replace(
@@ -2490,6 +2939,38 @@ meas tran sample find v(out) when v(in)=v(ref)+gap rise=1
 .end";
     both_modes(deck, |_, out| {
         assert_eq!(printed(out, ".meas sample"), [1.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1616_alter_preserves_bus_indices_in_device_and_instance_names() {
+    let deck = "indexed dividers
+V1 in 0 1
+R1 in ref 1k
+R1[3] in a 1k
+.subckt cell p n
+R1 p n 1k
+.ends
+X1[3] in b cell
+R2 ref 0 1k
+R3 a 0 1k
+R4 b 0 1k
+.control
+alter r1[3] = 3k
+alter r.x1[3].r1 = 3k
+op
+print v(ref) v(a) v(b)
+alter r1[3] r = 1k
+alter @r.x1[3].r1[r] = 1k
+op
+print v(ref) v(a) v(b)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(ref)"), [0.5, 0.5]);
+        for label in ["v(a)", "v(b)"] {
+            assert_eq!(printed(out, label), [0.25, 0.5]);
+        }
     });
 }
 
@@ -2640,6 +3121,25 @@ fn alter_is_scoped_to_the_selected_instance_and_reports_the_edit_site() {
             && error.contains("unsupported alter target"),
         "{error}"
     );
+}
+
+#[test]
+fn issue_1603_echo_no_newline_joins_console_and_redirected_fields() {
+    let deck = r#"table
+.control
+echo -n "head "
+echo "-n"
+foreach r 1k 3k
+  echo -n "$r " >> table
+  echo -n "value " >> table
+  echo " " >> table
+end
+.endc
+.end"#;
+    both_modes(deck, |b, out| {
+        assert_eq!(out, "head -n\n");
+        assert_eq!(b.read("table"), "1k value  \n3k value  \n");
+    });
 }
 
 #[test]
@@ -2910,6 +3410,7 @@ COMMAND
             "set x=$&v(out)\nif $x > 0.8\necho PASS\nend",
             "meas op flag max v(out)\nif flag > 0.8\necho PASS\nend",
             "set temp=v(out)\nop",
+            "option rshunt=$&v(out)\nop",
             "while $&v(out) > 0.8\nquit\nend",
             "dowhile v(out) > 0.8\nend",
             "foreach value $&v(out)\necho $value\nend",
@@ -4178,5 +4679,320 @@ let tran1.first = 0.2
                 "{err}"
             );
         }
+    }
+}
+
+#[test]
+fn issue_1644_savecurrents_keeps_mos_bias_and_projects_hb_branches() {
+    let b = Bench::new();
+    let deck = "common source
+V1 g 0 DC 1.5 AC 1 SIN(1.5 .1 1meg)
+Vdd vdd 0 5
+Rd vdd d 5k
+M1 d g 0 0 mn W=10u L=1u
+.model mn nmos(level=1 vto=1 kp=100u)
+.options savecurrents
+.op
+.hb 1meg 3
+.end";
+    let out = success(
+        b.command(deck)
+            .args(["bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(out.contains("@m1[id]"), "{out}");
+    let report = json::parse(&out);
+    let hb = &report["runs"].array()[1];
+    assert_eq!(hb["analysis"].string(), "hb");
+    assert_eq!(hb["points"].number(), 20.);
+    let rows = hb["table"]["rows"].array();
+    assert!(rows.iter().any(|r| r.array()[0].string() == "i(vdd)"));
+    let drain = rows
+        .iter()
+        .filter(|r| r.array()[0].string() == "v(d)")
+        .map(|r| r.at(4))
+        .collect::<Vec<_>>();
+    assert_eq!(drain.len(), 4);
+    for (actual, expected) in drain.iter().zip([4.3625, 0.25, 0.0125]) {
+        assert!((actual - expected).abs() < 1e-7);
+    }
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn issue_1642_control_setup_preserves_embedded_analysis_tables() {
+    let b = Bench::new();
+    for card in [
+        ".hb 1meg 3",
+        ".stb Vp dec 1 1k 1meg",
+        ".xf v(b) dec 1 1k 1meg",
+    ] {
+        let deck = format!(
+            "RC\nV1 a 0 DC 0 AC 1 SIN(0 1 1meg)\nVp a a1 0\nR1 a1 b 1k\nC1 b 0 100p\n{card}\n.end"
+        );
+        let setup = deck.replace(".end", ".control\nset noaskquit\n.endc\n.end");
+        for flags in [vec!["bench.sp"], vec!["bench.sp", "--json"]] {
+            let run = |text| success(b.command(text).args(&flags).output().unwrap());
+            assert_eq!(run(&setup), run(&deck), "{card}");
+        }
+    }
+}
+
+#[test]
+fn issue_1640_four_and_assertions_use_the_transient_data_rows() {
+    let b = Bench::new();
+    let deck = "divider
+.param r1=1k
+V1 a 0 DC 1 AC 1 SIN(0 1 1meg)
+R1 a b {r1}
+R2 b 0 1k
+.data t r1
+1k
+3k
+.enddata
+.tran 10n 5u sweep data=t
+.four 1meg v(b)
+.end";
+    let out = success(
+        b.command(deck)
+            .args(["bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report = json::parse(&out);
+    let mut four = report["runs"]
+        .array()
+        .iter()
+        .filter(|r| r["analysis"].string() == "four");
+    for expected in [0.5, 0.25] {
+        let amplitude = four.next().unwrap()["results"]["h1(v(b))"].number();
+        assert!((amplitude - expected).abs() < 1e-3, "{out}");
+    }
+    assert!(four.next().is_none());
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+
+    let check = deck.replace(".four 1meg v(b)", ".assert v(b) max=5");
+    success(b.command(&check).args(["op", "bench.sp"]).output().unwrap());
+    let scans = check.replace(
+        ".assert",
+        ".ac lin 2 1k 2k\n.dc V1 0 1 1\n.noise v(b) V1 lin 2 1k 2k\n.assert",
+    );
+    for cmd in ["ac", "dc", "noise"] {
+        let mut run = b.command(&scans);
+        run.args([cmd, "bench.sp"]);
+        if cmd != "noise" {
+            run.args(["--probe", "v(b)"]);
+        }
+        success(run.output().unwrap());
+    }
+    let violation = check.replace("max=5", "max=0.4");
+    let out = b
+        .command(&violation)
+        .args(["op", "bench.sp"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn issue_1637_write_uses_the_qualified_plot_without_switching_plots() {
+    let b = Bench::new();
+    let prefix = "RC
+V1 in 0 dc 1 ac 1
+R1 in out 1k
+C1 out 0 1n
+.control
+set filetype=ascii
+op
+ac dec 1 1k 10k";
+    b.run(&format!(
+        "{prefix}
+write op.raw op1.v(out)
+echo $curplot > current
+setplot op1
+write reference.raw v(out)
+.endc
+.end"
+    ));
+    assert_eq!(b.read("op.raw"), b.read("reference.raw"));
+    assert_eq!(b.read("current").trim(), "ac1");
+    let err = b.fail(&format!(
+        "{prefix}\nwrite bad.raw op1.v(out) v(in)\n.endc\n.end"
+    ));
+    assert!(err.contains("incompatible vector scales"), "{err}");
+    assert!(!b.0.join("bad.raw").exists());
+}
+
+#[test]
+fn issue_1639_wrdata_expressions_match_the_direct_run() {
+    let b = Bench::new();
+    for (cmd, analysis, expr) in [
+        ("ac", "ac dec 1 10k 1meg", "vdb(out) vp(out) v(out)"),
+        ("dc", "dc v1 0 2 1", "v(in)*i(v1)"),
+        ("sim", "tran 1u 3u", "v(in) - v(out)"),
+    ] {
+        let deck = format!(
+            "RC
+V1 in 0 dc 0 ac 1 pwl(0 0 1u 1)
+R1 in out 1k
+C1 out 0 1n
+.control
+set wr_vecnames wr_singlescale
+{analysis}
+wrdata result {expr}
+.endc
+.end"
+        );
+        success(b.command(&deck).arg("bench.sp").output().unwrap());
+        let expected = b.read("result");
+        fs::remove_file(b.0.join("result")).unwrap();
+        success(b.command(&deck).args([cmd, "bench.sp"]).output().unwrap());
+        assert_eq!(b.read("result"), expected, "{cmd}");
+    }
+}
+
+#[test]
+fn issue_1638_noise_setplot_matches_direct_write_and_wrdata() {
+    let b = Bench::new();
+    let deck = "noise exports
+V1 in 0 ac 1
+R1 in out 1k
+C1 out 0 1n
+.control
+set filetype=ascii
+noise v(out) v1 lin 4 1k 4k
+setplot noise1
+write spectrum.raw
+write selected.raw onoise_spectrum
+wrdata spectrum.txt onoise_spectrum
+setplot noise2
+write total.raw
+wrdata total.txt onoise_total
+.endc
+.end";
+    success(b.command(deck).arg("bench.sp").output().unwrap());
+    let files = [
+        "spectrum.raw",
+        "selected.raw",
+        "spectrum.txt",
+        "total.raw",
+        "total.txt",
+    ];
+    let direct = files.map(|name| b.read(name));
+    assert!(direct[0].contains("onoise_spectrum"));
+    assert!(direct[1].contains("onoise_spectrum"));
+    assert!(direct[3].contains("onoise_total"));
+    for args in [
+        vec!["noise", "bench.sp"],
+        vec!["noise", "bench.sp", "--group-by", "instance"],
+    ] {
+        for name in files {
+            fs::remove_file(b.0.join(name)).unwrap();
+        }
+        success(b.command(deck).args(&args).output().unwrap());
+        for (name, expected) in files.into_iter().zip(&direct) {
+            assert_eq!(&b.read(name), expected, "{args:?} {name}");
+        }
+        assert!(b.read("spectrum.raw").contains("No. Points: 4"));
+        let data = b.numbers("spectrum.txt");
+        assert_eq!(data.len(), 8);
+        for (&[frequency, spectrum], hz) in data.as_chunks::<2>().0.iter().zip([1e3, 2e3, 3e3, 4e3])
+        {
+            assert_eq!(frequency, hz);
+            assert!(spectrum > 0.);
+        }
+    }
+}
+
+#[test]
+fn issue_1638_op_keeps_stdout_and_writes_only_its_own_plot() {
+    for dc in ["", ".dc V1 0 2 0.5"] {
+        for tran in ["tran 1n 3n", ".endc\n.control\ntran 1n 3n\n.endc\n.control"] {
+            let b = Bench::new();
+            let circuit = format!("mixed exports\nV1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n{dc}");
+            let run =
+                |deck: &str| success(b.command(deck).args(["op", "bench.sp"]).output().unwrap());
+            let plain = run(&format!("{circuit}\n.end"));
+            let deck = format!(
+                "{circuit}
+.control
+set filetype=ascii
+op
+write op.raw v(out)
+wrdata op.txt v(out)
+{tran}
+write tran.raw v(out)
+wrdata tran.txt v(out)
+.endc
+.end"
+            );
+            assert_eq!(run(&deck), plain, "{deck}");
+            assert!(b.read("op.raw").contains("Operating Point"));
+            assert_eq!(b.numbers("op.txt"), [1., 0.5]);
+            assert!(!b.0.join("tran.raw").exists());
+            assert!(!b.0.join("tran.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn issue_1638_op_noise_and_sp_publish_control_files() {
+    let b = Bench::new();
+    for (cmd, circuit, analysis, signal, plot) in [
+        (
+            "op",
+            "V1 in 0 1\nR1 in out 1k\nR2 out 0 1k",
+            "op",
+            "v(out)",
+            "Operating Point",
+        ),
+        (
+            "noise",
+            "V1 in 0 ac 1\nR1 in out 1k\nC1 out 0 1n",
+            "noise v(out) v1 dec 1 1k 10k",
+            "onoise_total",
+            "Integrated Noise",
+        ),
+        (
+            "sp",
+            "V1 in 0 ac 1 portnum 1 z0 50\nV2 out 0 ac 0 portnum 2 z0 50\nR1 in out 50",
+            "sp dec 1 1meg 10meg",
+            "s_2_1",
+            "SP Analysis",
+        ),
+    ] {
+        let selection = if cmd == "op" { " v(out)" } else { "" };
+        let deck = format!(
+            "exports\n{circuit}\n.control\nset filetype=ascii\n{analysis}\nwrite {cmd}.raw{selection}\nwrdata {cmd}.txt {signal}\n.endc\n.end"
+        );
+        success(b.command(&deck).args([cmd, "bench.sp"]).output().unwrap());
+        let raw = b.read(&format!("{cmd}.raw"));
+        assert!(raw.contains(plot) && raw.contains(signal), "{raw}");
+        let values = b.numbers(&format!("{cmd}.txt"));
+        match cmd {
+            "op" => assert_eq!(values, [1., 0.5]),
+            "noise" => assert!(values[1] > 0.),
+            _ => assert!((values[1] - 2. / 3.).abs() < 1e-6),
+        }
+        // An explicit CLI destination supersedes both deck commands.
+        fs::remove_file(b.0.join(format!("{cmd}.txt"))).unwrap();
+        success(
+            b.command(&deck)
+                .args([cmd, "bench.sp", "--raw-out", "override.raw"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!b.0.join(format!("{cmd}.txt")).exists());
     }
 }

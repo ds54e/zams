@@ -184,7 +184,7 @@ fn transient(
     let release = has_ic && !config.uic;
     let mut sim = Simulator::new(circuit, config, vec![], true)?;
     if release {
-        sim.jump()?;
+        sim.release_initial_clamps()?;
     }
     while sim.time < stop {
         let (step, _) = sim.step(stop)?;

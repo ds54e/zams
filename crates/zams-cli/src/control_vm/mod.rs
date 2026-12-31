@@ -10,6 +10,7 @@ use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list, saved_vector};
 pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
 pub(super) use output::RawSchema;
+pub(crate) use output::{ExpressionTable, FrequencyData};
 use std::rc::Rc;
 use zams_solve::SourceLine;
 
@@ -309,6 +310,9 @@ pub(super) struct State {
     assertions: BTreeMap<usize, bool>,
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
+    // Live plots in creation order across analysis kinds. The permanent
+    // const plot is always first, even after destroy all.
+    plot_order: Vec<String>,
     current: String,
     plot_suffix: usize,
     sweep_suffix: usize,
@@ -326,7 +330,6 @@ pub(super) struct State {
     four_commands: BTreeSet<String>,
     probe_choices: BTreeMap<String, BTreeSet<String>>,
     tran_readings_only: bool,
-    pub(super) analyses_only: bool,
     tran_samples_before: usize,
     accepted: Accepted,
 }
@@ -368,6 +371,7 @@ impl Data {
     fn scale_name(plot: &Plot, deck: &LoadedDeck, kind: &str) -> String {
         match kind {
             "ac" | "noise" | "sp" => "frequency",
+            "sens" if plot.analysis == RawAnalysis::Sens(true) => "frequency",
             "tran" => "time",
             "dc" if crate::analysis::temperature_axis(deck) => "temp-sweep",
             "dc" if matches!(plot.analysis, RawAnalysis::Dc(raw::Sweep::Parameter, _)) => {
@@ -532,24 +536,25 @@ impl Data {
     }
 }
 
+fn substitution_name(text: &str, vector: bool) -> &str {
+    let len = text
+        .bytes()
+        .take_while(|c| {
+            c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#'))
+        })
+        .count();
+    &text[..len]
+}
+
 impl State {
     fn new(batch: bool, program: &[(SourceLine, String)]) -> Self {
-        // Device asks need a live bias solution. Bind them before the
-        // solver drops the circuit, using the same sampler as .save.
-        let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
         let mut four_commands = BTreeSet::new();
         let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
         let mut tran_readings_only = true;
-        let mut analyses_only = true;
         for (_, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
-            analyses_only &= matches!(cmd.as_str(), "quit" | "reset" | "option" | "options")
-                || matches!(
-                    Directive::parse(&cmd),
-                    Directive::Run | Directive::Execute(_)
-                );
             // Only a straight-line program with no vector consumers can
             // dispense with a copy of the print grid. Check the actual
             // measurement bindings separately for each elaborated point.
@@ -590,27 +595,6 @@ impl State {
                     tran_commands.insert(args.to_owned());
                 }
             }
-            if !matches!(
-                cmd.as_str(),
-                "print"
-                    | "let"
-                    | "wrdata"
-                    | "write"
-                    | "meas"
-                    | "measure"
-                    | "if"
-                    | "while"
-                    | "dowhile"
-            ) {
-                continue;
-            }
-            for part in text.split('@').skip(1) {
-                if let Some((device, _)) = part.split_once(']') {
-                    if device.contains('[') && !device.contains(char::is_whitespace) {
-                        devices.insert(format!("@{}]", device.to_ascii_lowercase()));
-                    }
-                }
-            }
         }
         Self {
             budget: Default::default(),
@@ -632,6 +616,7 @@ impl State {
                     ..Default::default()
                 },
             )]),
+            plot_order: vec!["const".into()],
             current: "const".into(),
             plot_suffix: 1,
             sweep_suffix: 1,
@@ -643,12 +628,11 @@ impl State {
             ascii: false,
             append: false,
             wr: Default::default(),
-            devices,
+            devices: BTreeSet::new(),
             tran_commands,
             four_commands,
             probe_choices,
             tran_readings_only,
-            analyses_only,
             tran_samples_before: 0,
             accepted: Accepted::default(),
         }
@@ -937,7 +921,11 @@ impl State {
         self.assertions.values().any(|checked| !checked)
     }
 
-    pub(super) fn begin_step(&mut self) {
+    pub(super) fn begin_step(&mut self, kind: Analysis) {
+        if kind.table_only() {
+            // Do not silently export the preceding waveform as this result.
+            self.current = "const".into();
+        }
         self.sweeps.push(Vec::new());
     }
 
@@ -988,9 +976,16 @@ impl State {
         }
     }
 
+    fn insert_plot(&mut self, kind: &str, data: Data) -> String {
+        let name = self.plot_name(kind);
+        self.plots.insert(name.clone(), data);
+        self.plot_order.push(name.clone());
+        name
+    }
+
     pub(super) fn store<'a>(
         &mut self,
-        plot: Plot,
+        mut plot: Plot,
         deck: &LoadedDeck,
         run: &Run,
         (index, output, point): (usize, usize, SweepPoint),
@@ -998,7 +993,6 @@ impl State {
         pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
         let kind = run.analysis;
-        let mut name = self.plot_name(kind);
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             point,
@@ -1018,6 +1012,10 @@ impl State {
         let axes = plot.axes().len();
         let noise = kind == "noise";
         let scale = Data::scale_name(&plot, deck, kind);
+        // The script may change sqrnoise before writing either saved plot.
+        if let RawAnalysis::Noise { squared, .. } = &mut plot.analysis {
+            *squared = self.square;
+        }
         data.store_vectors(&plot, axes, noise, self.square);
         data.setup_axes(&plot, axes, scale);
         if noise {
@@ -1028,13 +1026,12 @@ impl State {
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
             let totals = data.integrated_noise();
-            self.plots.insert(name, data);
-            name = self.plot_name(kind);
+            self.insert_plot(kind, data);
             data = totals;
         }
-        self.plots.insert(name.clone(), data);
-        // Fourier readouts accompany the transient. Keep them addressable
-        // by plot name without changing the default for subsequent commands.
+        let name = self.insert_plot(kind, data);
+        // Fourier readouts participate in destroy order, but creating one
+        // keeps the transient selected for subsequent commands.
         if kind != "four" {
             self.current.clone_from(&name);
         }
@@ -1191,11 +1188,8 @@ impl State {
         while let Some((before, tail)) = rest.split_once('$') {
             let vector = tail.starts_with('&');
             let name = tail.strip_prefix('&').unwrap_or(tail);
-            let mut end = name
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || (vector && *c == b'.'))
-                .count();
-            let base = &name[..end];
+            let base = substitution_name(name, vector);
+            let mut end = base.len();
             // Keep the whole probe and any following sample index. Stop at
             // the matching delimiter so surrounding expression syntax stays intact.
             if vector && end > 0 {
@@ -1297,9 +1291,8 @@ impl State {
                     if name == "new" {
                         self.budget.reserve(1, 0, 0)?;
                         self.sweeps.clear();
-                        name = self.plot_name("unknown");
-                        self.plots.insert(
-                            name.clone(),
+                        name = self.insert_plot(
+                            "unknown",
                             Data {
                                 scale: self.plots["const"].scale.clone(),
                                 ..Default::default()
@@ -1313,6 +1306,12 @@ impl State {
                     self.current = name;
                 }
                 _ if !value.is_empty() => {
+                    // Quotes group a single field, even when its contents
+                    // are empty. Subsequent substitutions use the contents.
+                    let value = match value.chars().next() {
+                        Some(q @ ('\'' | '"')) => value[1..].strip_suffix(q).unwrap_or(value),
+                        _ => value,
+                    };
                     self.budget.reserve(0, 0, k.len() + value.len())?;
                     self.strings.insert(k.to_ascii_lowercase(), value.into());
                 }
@@ -1657,68 +1656,6 @@ impl State {
         Ok(())
     }
 
-    fn write_plot(
-        &mut self,
-        args: &str,
-        plan: &mut BatchPlan,
-        plots: &mut Vec<Plot>,
-        destinations: &mut BTreeSet<PathBuf>,
-    ) -> Result<()> {
-        let Some((_, file)) = plan
-            .options
-            .output
-            .iter()
-            .find(|(kind, _)| *kind == FileKind::Raw)
-        else {
-            return self.output("write", args, plan, plots, destinations);
-        };
-        let p = self.plots.get_mut(&self.current).unwrap();
-        let Some(src) = p.source.as_ref().filter(|_| !args.is_empty()) else {
-            return self.output("write", args, plan, plots, destinations);
-        };
-        if p.solved() {
-            // The run's first output can be a CSV or another non-RAW file.
-            p.output = plots
-                .iter()
-                .enumerate()
-                .skip(p.output)
-                .find(|(_, plot)| plot.kind == FileKind::Raw && plot.file == *file)
-                .map(|(i, _)| i)
-                .ok_or("missing RAW output for analysis")?;
-        } else {
-            // A user plot has no implicit output. Reserve a fresh slot for
-            // write_raw to fill without replacing a previous analysis.
-            p.output = plots.len();
-            plots.push(Plot {
-                file: file.clone(),
-                append: p.output > 0,
-                ..Plot::empty_raw(src.analysis)
-            });
-        }
-        let index = p.output;
-        let append = plots[index].append;
-        self.output("write", args, plan, plots, destinations)?;
-        plots[index].append = append;
-        Ok(())
-    }
-
-    fn check_output_expressions(&self, body: &str) -> Result<()> {
-        if body.is_empty() || body.eq_ignore_ascii_case("all") {
-            return Ok(());
-        }
-        if crate::deck::probe::list(body).any(str::is_empty) {
-            return Err("expected vector list".into());
-        }
-        // Check computed values before the text formatter stages any
-        // bytes. Simple lists of stored names need no extra evaluation.
-        if body.contains(['/', '%', '*', '^', '+', '-', '(']) {
-            for (_, v) in self.list(body)? {
-                check_finite(&v)?;
-            }
-        }
-        Ok(())
-    }
-
     fn command(
         &mut self,
         origin: &SourceLine,
@@ -1788,9 +1725,19 @@ impl State {
                 }
             }
             "destroy" => {
-                if args.eq_ignore_ascii_case("all") {
+                let target = if args.is_empty() {
+                    self.current.clone()
+                } else {
+                    args.to_ascii_lowercase()
+                };
+                // A bare destroy can also target the permanent plot.
+                if target == "const" {
+                    return Ok(());
+                }
+                if target == "all" {
                     self.plot_suffix = 1;
                     self.sweeps.clear();
+                    self.plot_order.truncate(1);
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;
@@ -1800,20 +1747,22 @@ impl State {
                     });
                 } else {
                     let targets = if args.is_empty() {
-                        self.sweep_plots(&self.current)
+                        self.sweep_plots(&target)
                     } else {
-                        vec![args.to_ascii_lowercase()]
+                        vec![target]
                     };
-                    for target in targets.into_iter().filter(|name| name != "const") {
+                    for target in targets {
                         let plot = self
                             .plots
                             .remove(&target)
                             .ok_or_else(|| format!("unknown plot {target}"))?;
                         self.budget.samples -= plot.samples;
                     }
+                    self.plot_order.retain(|name| self.plots.contains_key(name));
                 }
                 if !self.plots.contains_key(&self.current) {
-                    self.current = "const".into()
+                    let next = self.plot_order.last().map_or("const", String::as_str);
+                    next.clone_into(&mut self.current);
                 }
             }
             "meas" | "measure" => {
@@ -1828,14 +1777,13 @@ impl State {
                     if cmd.eq_ignore_ascii_case("write") {
                         // RAW vectors are resolved against the completed plot.
                         // Keep syntax and destination errors in their own phases.
-                        self.write_plot(&args, plan, plots, &mut destinations)
+                        self.output("write", &args, plan, plots, &mut destinations)
                             .inspect_err(|err| {
                                 if err.is::<expr::UnknownVector>() {
                                     plan.failure = Exit::Exec;
                                 }
                             })
                     } else {
-                        self.check_output_expressions(cards::file_arg(&args)?.1)?;
                         self.output("wrdata", &args, plan, plots, &mut destinations)
                     }
                 });
@@ -1885,7 +1833,7 @@ pub(crate) fn select_control(cards: &mut Cards) -> Result<()> {
             .spectre_batch
             .retain(|a| !skipped.contains(&(a.origin.file.clone(), a.origin.line)));
     }
-    Ok(())
+    flow::Flow::bind_analyses(cards)
 }
 
 pub(super) fn execute(
@@ -1940,6 +1888,7 @@ pub(super) fn execute(
         vm.budget = budget;
         vm.raw_budget = raw_budget;
         let flow = flow::Flow::compile(script)?;
+        flow.bind_devices(script, &mut vm)?;
         let mut session = Session {
             active: active.as_ref(),
             implicit_at: plan.cases[index]
@@ -1975,34 +1924,11 @@ struct Session<'a> {
     index: usize,
 }
 
-impl Plot {
-    fn empty_raw(analysis: RawAnalysis) -> Self {
-        Self {
-            file: PathBuf::new(),
-            kind: FileKind::Raw,
-            append: false,
-            control_case: None,
-            title: String::new(),
-            analysis,
-            dc_label: None,
-            encoding: Encoding::Binary,
-            labels: vec![],
-            nodes: vec![],
-            bias: None,
-            values: vec![],
-            coordinates: Default::default(),
-            samples: vec![],
-            data: None,
-            custom: None,
-        }
-    }
-}
-
 impl Session<'_> {
     fn fourier(&mut self, vm: &mut State, args: &str, step: usize) -> Result<()> {
         let current = vm.current.clone();
         let selected = vm.sweep_plots(&current);
-        vm.begin_step();
+        vm.begin_step(Analysis::Four);
         for name in selected {
             // Measurements and let bindings can differ at each sweep point.
             vm.current = name;
@@ -2019,10 +1945,12 @@ impl Session<'_> {
                 ..Run::default()
             };
             let output = self.plots.len();
-            let empty = || Plot {
-                title: meta.title.clone(),
-                coordinates: meta.coordinates.clone(),
-                ..Plot::empty_raw(RawAnalysis::Four)
+            let empty = || {
+                Plot::empty_raw(
+                    RawAnalysis::Four,
+                    meta.title.clone(),
+                    meta.coordinates.clone(),
+                )
             };
             let mut plot = empty();
             source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
@@ -2064,8 +1992,7 @@ impl Session<'_> {
                 };
                 self.plots.push(plot);
             }
-            let key = vm.plot_name("four");
-            vm.plots.insert(key.clone(), data);
+            let key = vm.insert_plot("four", data);
             vm.sweeps.last_mut().unwrap().push((point, key));
             self.report.runs.push(run);
         }
@@ -2304,6 +2231,14 @@ impl Session<'_> {
             if cmd.eq_ignore_ascii_case("quit") {
                 break;
             }
+            if let Some(reason) = cards::ControlBlock::ignored_output(cmd) {
+                let warning = format!("{origin}: .control {text}: {reason}");
+                if !self.report.warnings.contains(&warning) {
+                    writeln!(std::io::stderr(), "warning: {warning}")?;
+                    self.report.warnings.push(warning);
+                }
+                continue;
+            }
             let mut execute = || -> Result<()> {
                 if cmd.eq_ignore_ascii_case("let") {
                     return vm.let_binding(args);
@@ -2327,8 +2262,8 @@ impl Session<'_> {
                     // These commands select their plots before expanding operands.
                     "meas" | "measure" | "wrdata" | "write" => args,
                     _ => {
-                        expanded = if command == "set" {
-                            vm.shared_expansion("set", args)?
+                        expanded = if matches!(command.as_str(), "set" | "option" | "options") {
+                            vm.shared_expansion(&command, args)?
                         } else {
                             vm.expand(args)?
                         };

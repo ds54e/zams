@@ -6,7 +6,7 @@ use crate::{deck::Contributor, periodic::noise as devices, rf::NoiseChannel};
 use std::collections::BTreeMap;
 use zams_solve::{
     floquet::{NoiseSource, NoiseSpectrum},
-    Complex64 as Z, Source, XfSource, XfTable,
+    Complex64 as Z, XfSource, XfTable,
 };
 
 const KB: f64 = 1.380649e-23;
@@ -501,14 +501,6 @@ pub(super) fn run(
     let output = b.aux_unknown();
     b.vccs(output, GROUND, output, GROUND, 1.);
     b.vccs(output, GROUND, p, n, -1.);
-    let mut row_names = Vec::new();
-    if ranked {
-        for i in 0..output.0 {
-            let name = format!(" noise row {i}");
-            b.named_current(&name, GROUND, Node(i), Source::Dc(0.), Z::default())?;
-            row_names.push(name);
-        }
-    }
     let mut circuit = deck.finish_circuit(b)?;
     let native_lines = if ranked || deck.rf.native_line_meters {
         LinePower::collect(deck, &circuit)?
@@ -555,6 +547,15 @@ pub(super) fn run(
         .orbit(&circuit, fund, k)
         .map_err(super::driven_error)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
+    // Assembly can promote a stiff series resistance to its own KVL row.
+    // Use the final orbit dimension, including all such branch unknowns.
+    let row_names: Vec<_> = if ranked {
+        (0..hb.harmonics[0].len())
+            .map(|i| format!(" noise row {i}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     check_conversion_energy(&circuit, &hb, tolerance, "noise")?;
     let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
@@ -604,12 +605,12 @@ pub(super) fn run(
         deck,
         fund * k as f64 + offsets.iter().copied().fold(0., f64::max),
     );
-    // The solver folds DUT noise only. Spectre hbnoise also observes
-    // the port terminations. RF noise figure adds its own source below.
-    let port_noise = !rf && deck.rf.analyzed_ports().iter().any(|p| p.spectre);
+    // Both the device and model paths include the assembled port noise
+    // stamps. RF noise figure silences its two ports before adding the
+    // input reference in nf_rows.
     for hz in offsets {
-        let xf = (ranked || source.is_some() || rf || port_noise)
-            .then(|| circuit.hb_noise_transfers(&hb, hz, (output, GROUND)))
+        let xf = (ranked || source.is_some() || rf)
+            .then(|| circuit.hb_noise_transfers_with_rows(&hb, hz, (output, GROUND), &row_names))
             .transpose()?;
         let mut attribution = xf
             .as_ref()
@@ -617,7 +618,7 @@ pub(super) fn run(
             .map(|xf| Attribution::new(xf, &row_names, k, models.len()))
             .transpose()?;
         let mut sample = 0;
-        let mut point = if use_models {
+        let point = if use_models {
             // The device path includes intrinsic power laws and passive channels.
             // Each diagonal entry is the one-sided PSD of its probe.
             let p = circuit.hb_model_noise(&hb, hz, [(output, GROUND); 2], flicker)?;
@@ -640,35 +641,6 @@ pub(super) fn run(
             })?
         };
         let mut powers = Powers::new();
-        if port_noise {
-            let xf = xf.as_ref().unwrap();
-            for (i, source) in xf.sources.iter().enumerate() {
-                let XfSource::RfPort(index) = source else {
-                    continue;
-                };
-                let port = &deck.rf.ports[*index];
-                if !port.spectre {
-                    continue;
-                }
-                let density = 4. * KB * port.noise_temperature(deck.rf.port_noise) * port.z0;
-                for (j, band) in xf.points.iter().enumerate() {
-                    let psd = density * band.gains[i].abs().powi(2);
-                    if !psd.is_finite() {
-                        return Err(format!("non-finite HB port noise for {}", port.name).into());
-                    }
-                    point.output_psd += psd;
-                    if j.abs_diff(k) <= k / 2 {
-                        point.half_band_psd += psd;
-                    }
-                    if ranked && psd > 0. {
-                        powers.insert(
-                            (Contributor::element(port.name.clone()), j as i32 - k as i32),
-                            psd,
-                        );
-                    }
-                }
-            }
-        }
         check_truncation(hz, k, point.output_psd, point.half_band_psd, tolerance)?;
         let mut total = point.output_psd;
         if let Some(a) = attribution {

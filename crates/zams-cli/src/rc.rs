@@ -221,6 +221,7 @@ pub struct Network {
     detached: BTreeSet<String>,
     dspf: Option<reduction::Dspf>,
     divider: Option<char>,
+    delimiter: Option<char>,
     aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
@@ -272,6 +273,10 @@ impl PortTies {
 }
 
 impl Network {
+    fn delimiter(&self) -> char {
+        self.delimiter.unwrap_or(':')
+    }
+
     pub(crate) fn arena(&self) -> std::sync::Arc<zams_solve::NameArena> {
         self.names.clone()
     }
@@ -830,7 +835,8 @@ impl Network {
                         || !net.names.is_empty()
                         || dspf_state.owner.is_some()
                         || net.dspf_ground.is_some()
-                        || net.divider.is_some())
+                        || net.divider.is_some()
+                        || net.delimiter.is_some())
                 {
                     return Err(format!(
                         "{}:{count}: unexpected *SPEF after DSPF records",
@@ -1060,6 +1066,7 @@ impl Network {
         }
         net.formal_ports = subckt_seen.then_some(ordered);
         if !spef {
+            dspf_state.finish_net(&mut net)?;
             if let Some((&name, terminal)) = driven.first_key_value() {
                 if net.dspf_ground.as_deref() != Some(name) {
                     return Err("DSPF ground changed during import".into());
@@ -1074,13 +1081,12 @@ impl Network {
         // A partial extraction can reach a host net only through a branch
         // in another net's block. With an explicit divider, give that net
         // the same path as a declared owner. Keep pin and tap names literal.
-        let declared_divider = if spef {
-            spef_state.divider
-        } else {
-            net.divider
-        };
-        if let Some(divider) = declared_divider.filter(|_| !export) {
-            let delimiter = spef_state.delimiter.unwrap_or(':');
+        if spef {
+            net.divider = spef_state.divider;
+            net.delimiter = spef_state.delimiter;
+        }
+        if let Some(divider) = net.divider.filter(|_| !export) {
+            let delimiter = net.delimiter();
             for (name, id) in net.arena().iter() {
                 if name.starts_with('x') && !name.contains(delimiter) && !net.ports.contains(&id) {
                     net.record_owner(name, divider);
@@ -1144,7 +1150,7 @@ impl Network {
                 true
             });
             net.coordinates.shrink_to_fit();
-            map.finish(&net, spef_state.delimiter.unwrap_or(':'));
+            map.finish(&net);
             if !reduction {
                 map.restore(&net)
                     .map_err(|e| format!("{}: invalid wire provenance: {e}", path.display()))?;
@@ -1401,6 +1407,22 @@ impl Network {
     // Wait for the entire subcircuit header and all ground declarations.
     // A named formal return stays local only when exporting a subcircuit.
     fn resolve_ground(&mut self, reduction: bool) -> Result<()> {
+        // A capacitive pin can alias its owner, never a different named
+        // net or a ground terminal. Check after reading late declarations.
+        if !self.aliases.is_empty() {
+            for pin in &self.pins {
+                if let Some(&root) = self.aliases.get(&pin.node) {
+                    let tap = self.names.name(pin.node);
+                    if crate::front::is_spice_ground(tap)
+                        || self.dspf_ground.as_deref() == Some(tap)
+                        || self.defined.0.contains_key(tap)
+                        || self.names.name(root) != pin.net
+                    {
+                        return Err(format!("conflicting DSPF pin {tap} on net {}", pin.net).into());
+                    }
+                }
+            }
+        }
         let ground = self.dspf_ground.take().filter(|name| name != "0");
         for name in ground.iter().map(String::as_str).chain(["gnd"]) {
             let Some(&id) = self.names.get(name) else {
@@ -1417,6 +1439,11 @@ impl Network {
                 std::sync::Arc::make_mut(&mut self.names).rename(id, "0")?;
             } else {
                 let zero = self.id("0")?;
+                for target in self.aliases.values_mut() {
+                    if *target == id {
+                        *target = zero;
+                    }
+                }
                 self.aliases.insert(id, zero);
             }
         }
@@ -1667,18 +1694,53 @@ fn dspf_record<'a>(
 struct DspfState {
     owner: Option<String>,
     ports: BTreeSet<u32>,
+    pin_start: usize,
+    resistor_start: usize,
+    short_start: usize,
+    capacitor_start: usize,
+}
+
+impl DspfState {
+    // Both import paths resolve these aliases with the ground aliases, after
+    // all RC endpoints have been read. A resistive net still needs connected
+    // taps, and a floating return cannot acquire a DC path from a capacitor.
+    fn finish_net(&self, net: &mut Network) -> Result<()> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        if net.pins.len() > self.pin_start
+            && net.capacitors.len() > self.capacitor_start
+            && net.resistors.len() == self.resistor_start
+            && net.boundary_shorts.len() == self.short_start
+            && !crate::front::is_spice_ground(owner)
+        {
+            let root = net.intern(owner)?;
+            for pin in &net.pins[self.pin_start..] {
+                if pin.node != root {
+                    net.aliases.insert(pin.node, root);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<()> {
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
-    if cmd.eq_ignore_ascii_case("*|DIVIDER") {
-        let token = w.next().ok_or("missing DSPF divider")?;
+    if cmd.eq_ignore_ascii_case("*|DIVIDER") || cmd.eq_ignore_ascii_case("*|DELIMITER") {
+        let (field, kind) = if cmd.eq_ignore_ascii_case("*|DIVIDER") {
+            (&mut net.divider, "divider")
+        } else {
+            (&mut net.delimiter, "delimiter")
+        };
+        let invalid = || format!("invalid DSPF {kind}");
+        let token = w.next().ok_or_else(|| format!("missing DSPF {kind}"))?;
         let value = match token.strip_prefix('"') {
-            Some(quoted) => quoted.strip_suffix('"').ok_or("invalid DSPF divider")?,
+            Some(quoted) => quoted.strip_suffix('"').ok_or_else(invalid)?,
             None => token,
         };
-        net.divider = Some(value.parse().map_err(|_| "invalid DSPF divider")?);
+        *field = Some(value.parse().map_err(|_| invalid())?);
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {
@@ -1690,6 +1752,7 @@ fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|NET") {
+        state.finish_net(net)?;
         let owner_name = w.next().ok_or("missing DSPF net name")?;
         if let Some(map) = &mut net.wires {
             map.owner = owner_name.into();
@@ -1710,6 +1773,10 @@ fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<
         }
         net.begin_net(&name, net.divider.unwrap_or('/'));
         state.owner = Some(name);
+        state.pin_start = net.pins.len();
+        state.resistor_start = net.resistors.len();
+        state.short_start = net.boundary_shorts.len();
+        state.capacitor_start = net.capacitors.len();
         return Ok(());
     }
     let tag = cmd.split('(').next().unwrap_or(cmd);
@@ -2109,6 +2176,10 @@ impl SpefRecord {
                 (self.consecutive, self.breaks, self.width)
             }
         }
+        let complete_line = |start: usize, end: usize| {
+            fields[start].1 == fields[end - 1].1
+                && (end == self.len || fields[end - 1].1 != fields[end].1)
+        };
         let mut best = vec![None; self.len + 1];
         best[self.len] = Some(Suffix::default());
         for i in (0..self.len).rev() {
@@ -2132,10 +2203,6 @@ impl SpefRecord {
                 }
                 // A pair of complete physical records takes precedence over
                 // index guesses. Inspect at most four fields on each line.
-                let complete_line = |start: usize, end: usize| {
-                    fields[start].1 == fields[end - 1].1
-                        && (end == self.len || fields[end - 1].1 != fields[end].1)
-                };
                 let physical = at_start
                     && complete_line(i, j)
                     && [3, 4].into_iter().any(|n| {
@@ -2195,12 +2262,11 @@ impl SpefRecord {
                 pending.push((i + width, prefix, widths.len(), width));
             }
         }
-        // Exhaustive search found no matching total. If the budget stopped
-        // the search, check the ranked split in file order as a last resort.
-        if pending.is_empty() {
-            return Vec::new();
-        }
+        // A rounded total need not match even a complete set of physical
+        // records. Keep requiring an exact match for packed or wrapped data,
+        // including a possible dangling index on a line of its own.
         widths.clear();
+        let mut complete_lines = self.previous_cap_line != Some(fields[0].1);
         let mut sum = spef.cap_sum;
         let mut i = 0;
         while i < self.len {
@@ -2208,10 +2274,11 @@ impl SpefRecord {
                 return Vec::new();
             };
             widths.push(layout.width);
+            complete_lines &= complete_line(i, i + layout.width);
             i += layout.width;
             sum += value(i - 1).unwrap();
         }
-        if (sum - spef.cap_total).abs() > tolerance {
+        if !sum.is_finite() || (!complete_lines && (sum - spef.cap_total).abs() > tolerance) {
             return Vec::new();
         }
         widths

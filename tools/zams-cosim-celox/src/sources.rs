@@ -1,7 +1,7 @@
 mod real_mux;
 
 use super::Celox;
-use celox::Simulator;
+use celox::{ParserError, Simulator, SimulatorError, SimulatorErrorKind};
 use celox_sv_syntax::{lex, Declarations, ExprKind, Options, Preprocessor, SourceMap};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -170,27 +170,57 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
 // Celox 0.19 extends a reduction before applying the inversion. A
 // concatenation makes the entire unary expression self-determined so
 // the inversion operates on one bit even in a wider context.
-fn size_reductions(text: &mut String, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
-    if !["~|", "~&", "~^", "^~"].iter().any(|op| text.contains(op)) {
+fn size_operands(text: &mut String, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
+    if !["~|", "~&", "~^", "^~", "$itor"]
+        .iter()
+        .any(|op| text.contains(op))
+    {
         return Ok(());
     }
     let tree = Declarations::parse(text, path)?;
     let mut edits = Vec::new();
+    let mut runtime = None;
     for (_, expr) in tree.expression_nodes() {
-        if let ExprKind::Unary { operator, .. } = &expr.kind {
-            if matches!(operator.as_str(), "~|" | "~&" | "~^" | "^~") {
-                edits.push((tree.tokens[expr.tokens.start].origin.spelling.start, '{'));
-                edits.push((tree.tokens[expr.tokens.end - 1].origin.spelling.end, '}'));
+        let (range, open, close) = match &expr.kind {
+            ExprKind::Unary { operator, .. }
+                if matches!(operator.as_str(), "~|" | "~&" | "~^" | "^~") =>
+            {
+                (expr.tokens, "{", "}")
             }
-        }
+            // Celox's direct interpreter marks a narrow argument signed
+            // before extending it. Materialize the signed 32-bit formal
+            // first, using the argument's own sign for the extension.
+            ExprKind::Call {
+                expression,
+                arguments,
+            } if matches!(&tree.expression(*expression).kind, ExprKind::Name(n) if n.spelling == "$itor") =>
+            {
+                // Celox cannot fold integer casts in parameter initializers.
+                if !runtime.get_or_insert_with(|| real_mux::runtime_tokens(&tree))
+                    [expr.tokens.start]
+                {
+                    continue;
+                }
+                let [arg] = arguments.as_slice() else {
+                    continue;
+                };
+                let Some(value) = arg.value else { continue };
+                (tree.expression(value).tokens, "integer'(", ")")
+            }
+            _ => continue,
+        };
+        edits.push((tree.tokens[range.start].origin.spelling.start, open));
+        edits.push((tree.tokens[range.end - 1].origin.spelling.end, close));
     }
     if !edits.is_empty() {
-        edits.sort_unstable();
+        // Enclose an inverted reduction used as the entire argument
+        // inside the integer cast. Close the inner expression first.
+        edits.sort_by_key(|&(offset, text)| (offset, matches!(text, "{" | ")")));
         let mut sized = String::new();
         let mut from = 0;
-        for (offset, brace) in edits {
+        for (offset, insertion) in edits {
             sized.push_str(&text[from..offset]);
-            sized.push(brace);
+            sized.push_str(insertion);
             from = offset;
         }
         sized.push_str(&text[from..]);
@@ -257,7 +287,7 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
     }
     let mut sv_texts = sv_sources(design, sv_paths, &mut hash)?;
     for (text, path) in &mut sv_texts {
-        size_reductions(text, path, &mut hash)?;
+        size_operands(text, path, &mut hash)?;
     }
     real_mux::guard(&mut sv_texts, &mut hash)?;
     // Keep existing journals valid for unchanged designs, but never replay
@@ -269,21 +299,60 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
             *text = lowered;
         }
     }
-    let id = hash.finalize().to_string();
+    let mut marked = HashSet::new();
+    loop {
+        let mut identity = hash.clone();
+        if !marked.is_empty() {
+            for (text, _) in &veryl_texts {
+                field(&mut identity, text.as_bytes());
+            }
+        }
+        let id = identity.finalize().to_string();
+        let err = match build(design, &veryl_texts, &sv_texts, metadata.as_ref(), id) {
+            Ok(backend) => return Ok(backend),
+            Err(err) => err,
+        };
+        let Some(module) = err
+            .downcast_ref::<SimulatorError>()
+            .and_then(unresolved_width)
+        else {
+            return Err(err);
+        };
+        if !mixed
+            || module == design.top
+            || !marked.insert(module.to_owned())
+            || !super::veryl::mark_template(&mut veryl_texts, module)
+        {
+            return Err(err);
+        }
+    }
+}
 
+fn unresolved_width(err: &SimulatorError) -> Option<&str> {
+    match err.kind() {
+        SimulatorErrorKind::SIRParser(ParserError::UnresolvedWidth { module, .. }) => Some(module),
+        _ => None,
+    }
+}
+
+fn build(
+    design: &Design,
+    veryl_texts: &[(String, &Path)],
+    sv_texts: &[(String, &Path)],
+    metadata: Option<&Metadata>,
+    id: String,
+) -> Result<Box<dyn TypedBackend>> {
     // The builder is consumed by each build. Reuse the exact hashed sources
     // even if auto has to retry with the interpreter.
     let builder = || {
         let mut builder = match design.lang {
-            Language::Sv => Simulator::from_sv_sources(sources(&sv_texts), &design.top),
-            Language::Veryl => Simulator::from_sources(sources(&veryl_texts), &design.top),
-            Language::Mixed => Simulator::from_mixed_sources(
-                sources(&veryl_texts),
-                sources(&sv_texts),
-                &design.top,
-            ),
+            Language::Sv => Simulator::from_sv_sources(sources(sv_texts), &design.top),
+            Language::Veryl => Simulator::from_sources(sources(veryl_texts), &design.top),
+            Language::Mixed => {
+                Simulator::from_mixed_sources(sources(veryl_texts), sources(sv_texts), &design.top)
+            }
         };
-        if let Some(metadata) = &metadata {
+        if let Some(metadata) = metadata {
             builder = builder.with_metadata(metadata.clone());
         }
         for path in &design.observe {
@@ -306,7 +375,10 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         match builder().build_native() {
             Ok(sim) => return Ok(Box::new(Celox::new(sim, id)?)),
-            Err(err) if design.engine == Engine::Auto => {
+            Err(err)
+                if design.engine == Engine::Auto
+                    && (design.lang != Language::Mixed || unresolved_width(&err).is_none()) =>
+            {
                 eprintln!(
                     "celox-cosim: note: native engine unavailable ({err}), using interpreter"
                 );

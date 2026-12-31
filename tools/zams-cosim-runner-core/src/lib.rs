@@ -19,6 +19,9 @@ mod portable_sha;
 #[allow(dead_code)]
 #[path = "../../../crates/zams-cli/src/source_text.rs"]
 mod source_text;
+#[path = "../../../crates/zams-api/src/spectre_comments.rs"]
+mod spectre_comments;
+use spectre_comments::spectre_line;
 mod standalone;
 mod typed;
 mod wire;

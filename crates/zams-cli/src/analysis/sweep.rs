@@ -15,8 +15,24 @@ struct Point {
 
 struct PointError {
     code: crate::Exit,
-    message: String,
+    diagnostic: PointDiagnostic,
     keep_previous: bool,
+}
+
+// Keep the device, source location and hint when a worker returns a
+// structured error. Arbitrary deck errors need not implement Send.
+enum PointDiagnostic {
+    Coded(Box<crate::outcome::CodedError>),
+    Message(String),
+}
+
+impl PointError {
+    fn into_error(self) -> Box<dyn std::error::Error> {
+        match self.diagnostic {
+            PointDiagnostic::Coded(error) => error,
+            PointDiagnostic::Message(message) => self.code.error(message),
+        }
+    }
 }
 
 // Each rebuilt bias has a fresh circuit and bindings. Keep the actual samples
@@ -173,6 +189,7 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
 // analysis commits only whole points preceding a failed analysis.
 #[derive(Default)]
 struct Output {
+    frequency_output: bool,
     stable_orbit: bool,
     incomplete: bool,
     layout: crate::outcome::TableLayout,
@@ -256,7 +273,7 @@ impl Output {
             .collect()
     }
 
-    fn commit(&mut self, point: Point) -> Result<()> {
+    fn commit(&mut self, mut point: Point) -> Result<()> {
         let mut table = point.table;
         table.emit_phase_warning()?;
         // A DC source sweep can retain its prefix. Independent PXF offsets
@@ -303,18 +320,19 @@ impl Output {
         err.write_all(before)?;
         // Only the first failing point in deck order owns the report. Keep
         // the solved prefix even if publication changes the exit to Output.
-        let fail = |out: &mut Self, error: &PointError| {
+        let fail = |out: &mut Self, error: PointError| {
             out.incomplete = error.keep_previous || table.keep_partial_rows;
-            let cause = error.code.error(&error.message);
+            let code = error.code;
+            let cause = error.into_error();
             if let Some(output) = &table.forensics {
-                if error.code == crate::Exit::Exec {
+                if code == crate::Exit::Exec {
                     out.incomplete = true;
                     return Err(output.failure(cause, None, None));
                 }
             }
             Err(cause)
         };
-        if let Some(error) = point.error.as_ref().filter(|_| !partial) {
+        if let Some(error) = point.error.take_if(|_| !partial) {
             err.write_all(after)?;
             return fail(self, error);
         }
@@ -385,7 +403,14 @@ impl Output {
                 self.dc_raw = Some(curve);
             }
         } else if !self.raw.is_empty() {
-            let mut plots = table.raw.ok_or("missing RAW plot")?.finish()?;
+            let mut plots = if self.frequency_output {
+                table.frequency_files
+            } else {
+                table.raw.ok_or("missing RAW plot")?.finish()?
+            };
+            if plots.len() != table.requests.len() {
+                return Err("missing RAW plot".into());
+            }
             if let Some(op) = table.op_raw {
                 plots.extend(op.finish()?);
             }
@@ -424,7 +449,7 @@ impl Output {
             // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
-        if let Some(error) = &point.error {
+        if let Some(error) = point.error {
             return fail(self, error);
         }
         Ok(())
@@ -645,7 +670,7 @@ pub(super) fn run(
     let deck_dc = !super::dc_override(flags);
     let points = match command {
         "mc" => Some(plan.template.scalar_points()?),
-        "dc" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
+        "dc" | "gm-id" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
         _ => None,
     };
     let count = points
@@ -659,13 +684,12 @@ pub(super) fn run(
     }
     // A rebuilt DC curve has one table per bias, but only independent
     // curves can run in parallel. Keep the original table/run indices.
-    let rebuilt_dc = matches!(command, "dc" | "dcmatch")
-        && !flags.contains_key("--source")
-        && plan.template.has_dc_curves();
+    let rebuilt_dc =
+        matches!(command, "dc" | "gm-id" | "dcmatch") && deck_dc && plan.template.has_dc_curves();
     let dc_curves = rebuilt_dc
         .then(|| plan.template.scalar_points())
         .transpose()?;
-    let serial = matches!(command, "dc" | "op") && plan.template.serial_sweep();
+    let serial = matches!(command, "dc" | "gm-id" | "op") && plan.template.serial_sweep();
     let (outer, inner) = if serial {
         (1, budget)
     } else {
@@ -693,7 +717,10 @@ pub(super) fn run(
     let requests: std::sync::Arc<[_]> = requests.into();
     let op_requests: std::sync::Arc<[_]> = op_requests.into();
     let mut paths = BTreeSet::new();
-    let mut output = Output::default();
+    let mut output = Output {
+        frequency_output: matches!(command, "noise" | "sp"),
+        ..Default::default()
+    };
     for request in requests.iter().chain(op_requests.iter()) {
         let path = crate::output_path(request.file.as_ref()).map_err(crate::outcome::output)?;
         if !paths.insert(path.clone()) {
@@ -711,6 +738,7 @@ pub(super) fn run(
     let whole_points =
         !axes.is_empty() && matches!(command, "ac" | "xf" | "op" | "noise" | "sens" | "sp");
     let default_waveform = count > 1
+        && matches!(command, "ac" | "dc" | "op")
         && points.is_none()
         && !flags.contains_key("--probe")
         && requests.iter().any(raw::Request::all);
@@ -777,7 +805,18 @@ pub(super) fn run(
                 table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
             }
             if !axes.is_empty() {
-                writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
+                // check counts one "sweep" per independent measurement.
+                // Keep the coordinates of intermediate rebuilt DC biases
+                // without counting them as additional curves.
+                let label = if dc_curves
+                    .as_ref()
+                    .is_some_and(|starts| starts.binary_search(&i).is_err())
+                {
+                    "bias"
+                } else {
+                    "sweep"
+                };
+                writeln!(table.diagnostics, "{label} {i} {:?}", deck.coordinates)?;
             }
             // A standalone transient cannot see the modulated carrier or
             // swept drive used by the HB solve. Never grade the original SIN.
@@ -871,21 +910,29 @@ pub(super) fn run(
                 super::envelope::run(&mut deck, flags, &mut table, inner, &mut rows)?;
                 Ok(rows.flush()?)
             } else {
-                if command == "dc" && points.is_some() {
+                if matches!(command, "dc" | "gm-id") && points.is_some() {
                     if let Some(curve) = plan.template.parameter_curve(i, false)? {
-                        return curve.table(deck, flags, &mut table, inner, &axes, |j| {
-                            let point = plan.point(j, cache)?;
-                            check_paths(&point)?;
-                            super::check_control_destinations(&point, flags)?;
-                            crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
-                            Ok(point)
-                        });
+                        return curve.table(
+                            deck,
+                            (command, flags),
+                            &mut table,
+                            inner,
+                            &axes,
+                            |j| {
+                                let point = plan.point(j, cache)?;
+                                check_paths(&point)?;
+                                super::check_control_destinations(&point, flags)?;
+                                crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
+                                Ok(point)
+                            },
+                        );
                     }
                 }
                 let mut raw_curve = None;
                 if let Some(curves) = &dc_curves {
                     if let Some((axis, range)) = curve {
-                        if deck.measures.iter().any(|m| m.analysis == "dc") {
+                        table.rebuilt_dc[1] = Some(deck.coordinates[axis]);
+                        if command == "dc" && deck.measures.iter().any(|m| m.analysis == "dc") {
                             table.dc_sample = Some(Box::new(super::DcSample {
                                 specs: std::mem::take(&mut deck.measures),
                                 at: deck.coordinates[axis],
@@ -927,20 +974,23 @@ pub(super) fn run(
                 let code = crate::outcome::classify(e.as_ref());
                 let keep_previous =
                     location.is_some() && matches!(code, crate::Exit::Input | crate::Exit::Exec);
-                let message = if whole_points {
+                let error = if whole_points {
                     let at = location.unwrap_or_else(|| {
                         plan.template.point_parameters(i).map_or_else(
                             |_| format!("sweep {i}"),
                             |coords| sweep_location(i, &coords),
                         )
                     });
-                    format!("{at}: {e}")
+                    crate::outcome::context(at, e)
                 } else {
-                    e.to_string()
+                    e
                 };
                 PointError {
                     code,
-                    message,
+                    diagnostic: match error.downcast::<crate::outcome::CodedError>() {
+                        Ok(coded) => PointDiagnostic::Coded(coded),
+                        Err(other) => PointDiagnostic::Message(other.to_string()),
+                    },
                     keep_previous,
                 }
             }),
@@ -1042,7 +1092,7 @@ fn forensics_write_error_keeps_solver_diagnostic_and_partial_rows() -> Result<()
     std::fs::create_dir(path)?;
     let error = PointError {
         code: crate::Exit::Exec,
-        message: "singular matrix".into(),
+        diagnostic: PointDiagnostic::Message("singular matrix".into()),
         keep_previous: false,
     };
     let mut output = Output::default();
@@ -1057,6 +1107,36 @@ fn forensics_write_error_keeps_solver_diagnostic_and_partial_rows() -> Result<()
         .to_string()
         .contains("singular matrix\nfailure output: expected a regular file"));
     assert!(output.incomplete && output.rows.len() == 1);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn op_cannot_use_frequency_files_and_noise_requires_one_file_per_request() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let file = dir.0.join("plot.raw");
+    for (frequency_output, requests) in [(false, 1), (true, 2)] {
+        // One buffer matches the destination count in both cases.
+        let mut output = Output {
+            frequency_output,
+            raw: vec![raw::Destination::with_append(file.clone(), false)?],
+            ..Default::default()
+        };
+        let request = raw::Request {
+            file: file.clone(),
+            append: false,
+            format: raw::Format::Raw(false),
+            vectors: Vec::new(),
+            target: raw::Target::Analysis,
+        };
+        let table = Table {
+            requests: vec![request; requests].into(),
+            frequency_files: vec![io::Cursor::default()],
+            ..Default::default()
+        };
+        let error = output.commit(Point { table, error: None }).unwrap_err();
+        assert_eq!(error.to_string(), "missing RAW plot");
+    }
     Ok(())
 }
 

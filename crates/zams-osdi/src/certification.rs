@@ -112,7 +112,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x0c";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x0e";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -218,8 +218,8 @@ impl DiskRecord {
         });
         key.count(lib.descriptor_stride);
         if lib.version() == crate::AbiVersion::V0_5 {
-            // Earlier certificates could classify accept callbacks as pure.
-            key.0.push(1);
+            // Earlier 0.5 certificates could mark event-latched state as memoryless.
+            key.0.push(2);
         }
         let mut header = key.0.clone();
         let model = arena.model();
@@ -240,7 +240,7 @@ impl DiskRecord {
     fn read(&self) -> Option<PurityReport> {
         // Limit reads even for malformed files. The checksum covers the
         // expected image, ABI, schema, exact configuration and report.
-        let size = self.header.len() + 7 + 8 + 64;
+        let size = self.header.len() + 8 + 8 + 64;
         let mut bytes = Vec::with_capacity(size + 1);
         let meta = self.path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() != size as u64 {
@@ -258,7 +258,7 @@ impl DiskRecord {
         if sha256::digest(body).ok()?.as_bytes() != checksum {
             return None;
         }
-        let (flags, bits) = body[self.header.len()..].split_at(7);
+        let (flags, bits) = body[self.header.len()..].split_at(8);
         let max_col_sum = f64::from_le_bytes(bits.try_into().ok()?);
         if flags.iter().any(|&v| v > 1)
             || !max_col_sum.is_finite()
@@ -266,7 +266,7 @@ impl DiskRecord {
         {
             return None;
         }
-        let flags: [u8; 7] = flags.try_into().ok()?;
+        let flags: [u8; 8] = flags.try_into().ok()?;
         let [
             time_independent,
             repeatable,
@@ -275,6 +275,7 @@ impl DiskRecord {
             snapshot_replays,
             limiter_replays,
             charge_conserved,
+            unlimited_memoryless,
         ] = flags.map(|b| b != 0);
         if !snapshot_replays || !charge_conserved {
             return None;
@@ -296,6 +297,7 @@ impl DiskRecord {
             snapshot_replays,
             limiter_replays,
             charge_conserved,
+            unlimited_memoryless,
             max_col_sum,
         })
     }
@@ -310,6 +312,7 @@ impl DiskRecord {
                 report.snapshot_replays,
                 report.limiter_replays,
                 report.charge_conserved,
+                report.unlimited_memoryless,
             ]
             .map(u8::from),
         );
@@ -970,7 +973,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x0c");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x0e");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -979,7 +982,7 @@ mod tests {
         );
         // A flipped time-independence bit is still a legal Boolean. Only
         // the checksum distinguishes it from the qualified report.
-        let flag = end - 8 - 7;
+        let flag = end - 8 - 8;
         overwrite_preserving_stamp(&path, flag as u64, &[valid[flag] ^ 1]);
         assert_eq!(evals(), full);
         assert_eq!(fs::read(path).unwrap(), valid);
@@ -1019,7 +1022,7 @@ mod tests {
             bytes
         };
         let schema = CERTIFICATION_SCHEMA.len() - 1;
-        let flags = end - 8 - 7;
+        let flags = end - 8 - 8;
         for bad in [
             corrupt,
             replace(schema, &[2]),
@@ -1030,6 +1033,8 @@ mod tests {
             replace(schema, &[9]),             // high-voltage retries
             replace(schema, &[10]),            // consecutive clamped visits at A
             replace(schema, &[11]),            // single coarse secant for non-voltage potentials
+            replace(schema, &[12]),            // no separate time-history verdict
+            replace(schema, &[13]),            // only clamped Berkeley visits replayed
             replace(abi - 1, &[valid[abi - 1] ^ 1]),
             replace(abi, &[5]),
             replace(abi + 1, &0_u64.to_le_bytes()),

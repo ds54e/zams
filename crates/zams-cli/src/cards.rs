@@ -12,7 +12,7 @@ use crate::{
     Result,
 };
 pub(crate) use control::{
-    ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits,
+    ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits, WritePlot,
 };
 pub(crate) use spiceinit::{configure_startup, startup_args};
 use std::io::Write as _;
@@ -446,9 +446,9 @@ impl PhysicalCards {
     }
 }
 
-// Includes are executed immediately, so consume their continuations before
-// deciding whether .lib names a section or references another file.
-fn fold_include<'a>(
+// Readers that act on a card immediately (includes and cell headers)
+// need the full logical line before parsing its operands.
+pub(super) fn fold_continuations<'a>(
     head: &'a str,
     lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
     state: &mut PhysicalCards,
@@ -663,11 +663,14 @@ impl SaveSet {
         self.all_voltages || self.all_currents || (self.no_sub && self.labels.is_empty())
     }
 
-    fn collect(lines: &[SpiceLine]) -> Result<BTreeMap<String, Self>> {
+    fn collect(
+        lines: &[SpiceLine],
+        warnings: &Mutex<BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Self>> {
         let mut sets = BTreeMap::<String, Self>::new();
         for line in lines.iter().filter(|l| l.text.starts_with(OUTPUT)) {
             let (directive, args) = split(&line.text[OUTPUT.len()..]);
-            Self::add_output(&mut sets, directive, args, line.source.as_ref())?;
+            Self::add_output(&mut sets, directive, args, line.source.as_ref(), warnings)?;
         }
         Ok(sets)
     }
@@ -677,15 +680,30 @@ impl SaveSet {
         directive: &str,
         args: &str,
         source: Option<&SourceLine>,
+        warnings: &Mutex<BTreeSet<String>>,
     ) -> Result<()> {
         let (analysis, operands) = output_operands(directive, args);
-        let mut all = operands.is_empty();
+        let mut voltages = operands.is_empty();
+        let mut currents = operands.is_empty();
         let mut labels = Vec::new();
-        parse_signals(directive, args, false, |label| {
-            if label.eq_ignore_ascii_case("all") {
-                all = true;
-            } else if label.starts_with('@') || label.contains('(') {
-                labels.push(label.to_ascii_lowercase());
+        let mut warn = |label: &str| {
+            crate::front::record_warning(
+                warnings,
+                crate::front::located_at(
+                    source,
+                    format!("ignoring unsupported {directive} signal {label}"),
+                ),
+            );
+        };
+        parse_signals(directive, args, Some(&mut warn), |label| {
+            match lowercase(label).as_ref() {
+                "all" => (voltages, currents) = (true, true),
+                "allv" => voltages = true,
+                "alli" => currents = true,
+                _ if label.starts_with('@') || label.contains('(') => {
+                    labels.push(label.to_ascii_lowercase())
+                }
+                _ => {}
             }
         })?;
         for key in ["tran", "dc", "ac", "op", "noise", "hb", "pss"] {
@@ -693,8 +711,8 @@ impl SaveSet {
                 continue;
             }
             let set = sets.entry(key.into()).or_default();
-            set.all_voltages |= all;
-            set.all_currents |= all;
+            set.all_voltages |= voltages;
+            set.all_currents |= currents;
             for label in &labels {
                 set.insert(label.clone(), crate::front::located_at(source, directive));
             }
@@ -768,6 +786,25 @@ impl SaveSet {
     }
 
     pub fn selected(&self, deck: &crate::deck::LoadedDeck, c: &zams_solve::Circuit) -> Vec<String> {
+        self.select(deck, c, true)
+    }
+
+    // HB projects node and branch unknowns. Leave explicit device requests
+    // in the list for validation, but omit implicit MOS operating currents.
+    pub(crate) fn hb_probes(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        c: &zams_solve::Circuit,
+    ) -> Vec<String> {
+        self.select(deck, c, false)
+    }
+
+    fn select(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        c: &zams_solve::Circuit,
+        device_currents: bool,
+    ) -> Vec<String> {
         use crate::deck::Probe;
         let mut labels = Vec::new();
         let mut seen = HashSet::new();
@@ -802,7 +839,9 @@ impl SaveSet {
             add(current.unwrap_or_else(|| label.clone()));
         }
         for (probe, _) in deck.saved_currents(c) {
-            add(probe.to_string());
+            if device_currents || !matches!(probe, Probe::Device(_)) {
+                add(probe.to_string());
+            }
         }
         labels
     }
@@ -842,6 +881,7 @@ const SPECTRE_SWITCH: &str = ".spectre_switch";
 #[derive(Default)]
 pub(crate) struct OutputCard {
     pending: Option<(SourceLine, &'static str)>,
+    local_probe: bool,
     args: String,
     depth: usize,
     quote: Option<char>,
@@ -903,6 +943,7 @@ impl OutputCard {
             ".save" if subckt_depth == 0 => ".save",
             _ => return false,
         };
+        self.local_probe = subckt_depth != 0;
         self.pending = Some((source(), directive));
         self.args.clear();
         self.depth = 0;
@@ -927,6 +968,12 @@ impl OutputCard {
             let args = &self.args;
             parse_output_card(directive, args)
                 .map_err(|e| format!("{source}: invalid {directive} {args:?}: {e}"))?;
+            if self.local_probe {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {source}: ignoring .probe {args} inside .subckt"
+                );
+            }
         }
         Ok(())
     }
@@ -967,13 +1014,13 @@ fn advisory_probe(label: &str) -> bool {
 }
 
 fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::probe_core::Signal>> {
-    parse_signals(directive, args, false, |_| {})
+    parse_signals(directive, args, Some(&mut |_| {}), |_| {})
 }
 
 pub(crate) fn parse_signals(
     directive: &str,
     args: &str,
-    strict: bool,
+    mut ignored: Option<&mut dyn FnMut(&str)>,
     mut emit: impl FnMut(&str),
 ) -> Result<Vec<crate::probe_core::Signal>> {
     use crate::probe_core::Signal;
@@ -1015,6 +1062,7 @@ pub(crate) fn parse_signals(
             }
             // ngspice also accepts built-in vectors.
             if label.eq_ignore_ascii_case("all")
+                || (directive == ".probe" && matches!(lowercase(label).as_ref(), "allv" | "alli"))
                 || [
                     "onoise_spectrum",
                     "inoise_spectrum",
@@ -1028,13 +1076,16 @@ pub(crate) fn parse_signals(
                 continue;
             }
             if !Signal::supports(label, analysis) {
-                // Preserve advisory vendor calls such as .probe p(r1).
+                // Compatibility checks reject vendor calls. A run keeps the
+                // other signals and reports each omitted call at its source.
+                if directive == ".probe" && advisory_probe(label) {
+                    if let Some(ignore) = &mut ignored {
+                        ignore(label);
+                        continue;
+                    }
+                }
                 // Only control save accepts arbitrary bare vector names.
-                if (directive == ".probe"
-                    && (matches!(lowercase(label).as_ref(), "allv" | "alli")
-                        || (!strict && advisory_probe(label))))
-                    || (directive == "save"
-                        && crate::deck::probe::validate_name(label, "vector").is_ok())
+                if directive == "save" && crate::deck::probe::validate_name(label, "vector").is_ok()
                 {
                     continue;
                 }
@@ -2584,7 +2635,7 @@ impl Cards {
         if !deferred {
             self.control.check_sweep(self.analysis.as_deref())?;
             if outputs {
-                self.saves = SaveSet::collect(&self.lines)?;
+                self.saves = SaveSet::collect(&self.lines, &self.option_warnings)?;
             }
             return Ok(());
         }
@@ -2644,7 +2695,7 @@ impl Cards {
                 return Err(SpectreSwitch(line.source.clone().unwrap()).into());
             }
             {
-                let outputs = SaveSet::collect(&lines)?;
+                let outputs = SaveSet::collect(&lines, &self.option_warnings)?;
                 if point > 0 && outputs != self.saves {
                     return Err("conditional output cards change across sweep points".into());
                 }
@@ -3173,7 +3224,7 @@ impl ParsedCards {
         let mut subckts = Subckts::default();
         let mut previous = None::<usize>;
         let mut output = OutputCard::default();
-        let mut data = false;
+        let mut data = None::<crate::rows::DataLines>;
         let mut physical = PhysicalCards::default();
         while let Some((i, raw)) = lines.next() {
             let source = || SourceLine {
@@ -3192,7 +3243,7 @@ impl ParsedCards {
                     || cmd.eq_ignore_ascii_case("include")
                     || cmd.eq_ignore_ascii_case("pre_osdi")
             } {
-                folded = fold_include(raw, &mut lines, &mut physical);
+                folded = fold_continuations(raw, &mut lines, &mut physical);
                 SpiceComments::finish(&folded)
             } else {
                 raw
@@ -3210,14 +3261,14 @@ impl ParsedCards {
             }
             // The preceding card already belongs to the selected section.
             // Fold its continuations before allocating another command name.
-            if let Some(rest) = raw.strip_prefix('+').filter(|_| !data) {
+            if let Some(rest) = raw.strip_prefix('+').filter(|_| data.is_none()) {
                 if let Some(index) = previous {
                     append_continuation(&mut self.lines[index].text, rest);
                     continue;
                 }
             }
             subckts.flush(&mut self.lines)?;
-            let raw = if data || split(raw).0.eq_ignore_ascii_case(".data") {
+            let raw = if data.is_some() || split(raw).0.eq_ignore_ascii_case(".data") {
                 raw.split('$').next().unwrap().trim_end()
             } else {
                 raw
@@ -3320,7 +3371,7 @@ impl ParsedCards {
                         Ok(zams_solve::expr::ParsedScale::Scaled(n, power, 1))
                             if n.len() + zams_solve::expr::scale_len(power) == value.len())
             };
-            if !data && simple_rc(raw) {
+            if data.is_none() && simple_rc(raw) {
                 let mut last = (i, raw);
                 while let Some((j, next)) =
                     lines.next_if(|(_, next)| simple_rc(physical_card(next, None)))
@@ -3350,12 +3401,20 @@ impl ParsedCards {
             }
             // Keep enclosing boundaries visible even if the table is
             // missing .enddata. The row parser diagnoses the open table.
-            if data && !matches!(cmd.as_ref(), ".enddata" | ".ends" | ".end") {
-                self.lines
-                    .push(card(raw.strip_prefix('+').unwrap_or(raw).trim().into()));
+            if let Some(table) = data
+                .as_mut()
+                .filter(|_| !matches!(cmd.as_ref(), ".enddata" | ".ends" | ".end"))
+            {
+                let part = raw.strip_prefix('+');
+                let text = part.unwrap_or(raw).trim();
+                if table.continues(text, part.is_some()) {
+                    append_continuation(&mut self.lines.last_mut().unwrap().text, text);
+                } else {
+                    self.lines.push(card(text.into()));
+                }
                 continue;
             }
-            data = cmd == ".data";
+            data = (cmd == ".data").then(|| crate::rows::DataLines::new(args));
             if let Some(rest) = raw.strip_prefix('+') {
                 let index =
                     previous.ok_or_else(|| format!("{}: unexpected continuation", source()))?;

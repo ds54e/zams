@@ -283,7 +283,7 @@ fn validate_outputs(
         return Ok(());
     }
     let mut devices = Vec::new();
-    let signals = crate::cards::parse_signals(cmd, args, true, |label| {
+    let signals = crate::cards::parse_signals(cmd, args, None, |label| {
         if let Some((device, _)) = label.strip_prefix('@').and_then(|s| s.rsplit_once('[')) {
             devices.push(device.to_ascii_lowercase());
         }
@@ -316,6 +316,7 @@ type NoiseIssues = Rc<RefCell<BTreeMap<IncludeSite, String>>>;
 struct Inventory {
     entries: Vec<Entry>,
     sites: Sites,
+    ignored_outputs: Sites,
     noise: NoiseIssues,
 }
 
@@ -578,6 +579,7 @@ fn evaluate(
     let Inventory {
         entries,
         sites,
+        ignored_outputs,
         noise,
     } = report;
     let tran = source_lines(src).any(|(_, line)| {
@@ -736,8 +738,19 @@ fn evaluate(
         return Err(e);
     }
     crate::rc::stitch::substitute(&mut cards, flags)?;
-    if batch && controls.is_some() {
+    if controls.is_some() {
         crate::batch_plan::select_control(&mut cards)?;
+    }
+    for (origin, text) in &cards.control.program {
+        if let Some(reason) = crate::cards::ControlBlock::ignored_output(split(text).0) {
+            if ignored_outputs.insert((origin.file.clone(), origin.line)) {
+                entries.push(Entry {
+                    origin: origin.clone(),
+                    card: text.clone(),
+                    issue: Some(reason.into()),
+                });
+            }
+        }
     }
     use crate::cards::{Analysis, Directive};
     let controls = controls.map(|declarations| ControlProgram {
@@ -772,8 +785,53 @@ fn evaluate(
                     ".assert" | ".biaschk"
                 ),
             });
-    if batch && cards.control.program.is_empty() && needs_plan {
-        return crate::batch_plan::validate(cards, path, Some(checks));
+    if batch && needs_plan {
+        // The flat reader has one slot per noise, TF, sensitivity and SP
+        // analysis. Check repeated commands in their own batch steps. Leave
+        // repeated declarations together for the reader's duplicate checks
+        // after guard and .alter selection.
+        let commands: BTreeSet<_> = cards
+            .control
+            .program
+            .iter()
+            .map(|(s, _)| (&s.file, s.line))
+            .collect();
+        let mut scheduled = Vec::new();
+        let mut declared = BTreeSet::new();
+        let mut separate = commands.is_empty();
+        let mut top = crate::cards::top_level();
+        for line in &cards.lines {
+            if !top(split(&line.text).0) {
+                continue;
+            }
+            let Directive::Execute(kind) = Directive::line(&line.text) else {
+                continue;
+            };
+            if matches!(
+                kind,
+                Analysis::Noise | Analysis::Tf | Analysis::Sens | Analysis::Sp
+            ) {
+                let command = line
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| commands.contains(&(&s.file, s.line)));
+                if !command && !declared.insert(kind.measurement_analysis()) {
+                    separate = false;
+                    break;
+                }
+                separate |= scheduled.contains(&kind);
+            }
+            if !scheduled.contains(&kind) {
+                scheduled.push(kind);
+            }
+        }
+        if separate {
+            checks.program = controls.map(|mut program| {
+                program.scheduled.extend(scheduled);
+                program
+            });
+            return crate::batch_plan::validate(cards, path, Some(checks));
+        }
     }
     if batch {
         // The batch reader starts in transient mode to retain all directives.
@@ -1270,6 +1328,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     let Inventory {
         mut entries,
         mut sites,
+        ignored_outputs,
         noise,
     } = report;
     for (i, raw) in source_lines(&src) {
@@ -1364,7 +1423,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     for entry in &entries {
         sites.remove(&(entry.origin.file.clone(), entry.origin.line));
     }
-    let silent = sites.len();
+    let silent = sites.len() + ignored_outputs.len();
     for (file, line) in sites {
         entries.push(Entry {
             origin: SourceLine { file, line },

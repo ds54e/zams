@@ -273,6 +273,37 @@ fn uic_start(c: Circuit) -> Result<Simulator> {
 }
 
 #[test]
+fn issue_1578_uic_preserves_zero_lead_current_with_series_resistance() -> Result<()> {
+    for (stage, out, expected) in [
+        (
+            "Rd v d 1k\nM1 d v s s nm\n.model nm NMOS(VTO=1 KP=1m RS=0.1)",
+            "d",
+            1.127417,
+        ),
+        (
+            "Rc v c 1k\nRb v b 10k\nQ1 c b s nm\n.model nm NPN(BF=100 RE=0.1)",
+            "c",
+            0.071646,
+        ),
+    ] {
+        let c = parse_netlist(&format!("V1 v 0 5\n{stage}\nLs s 0 10n"))?;
+        let node = c.node(out).unwrap();
+        let lead = c.branch("ls").unwrap();
+        let config = Config {
+            uic: true,
+            method: Method::SpiceTrap,
+            max_step: 1e-6,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], false)?;
+        assert!(sim.voltage(lead).abs() < 1e-12);
+        sim.advance(90e-6)?;
+        assert!((sim.voltage(node) - expected).abs() < 2e-6);
+    }
+    Ok(())
+}
+
+#[test]
 fn uic_source_step_splits_across_uncharged_capacitive_divider() -> Result<()> {
     let c = parse_netlist("V1 a 0 1\nC1 a b 1p\nC2 b 0 1p")?;
     let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap());

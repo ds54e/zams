@@ -436,6 +436,133 @@ fn check_driver(deck: &str, extra: &[&str], exit: i32) {
 }
 
 #[test]
+fn issue_1527_dyn_highz_measures_bjt_base_junction_drive() {
+    for (kind, emitter, rail, current) in [("npn", "0", "vdd", "10u"), ("pnp", "vdd", "0", "-10u")]
+    {
+        let deck = format!("Ib 0 b {current}\nRc {rail} c 100\nQ1 c b {emitter} q\n.model q {kind} bf=100 is=1e-16");
+        // At 27 C the biased junction presents Ib / Vt, about 387 uS.
+        for (limit, exit) in [("300u", 0), ("400u", 1)] {
+            check("dyn_highz", &deck, &["--node", "b", "--g-min", limit], exit);
+        }
+    }
+    // Both junctions conduct, sharing one base resistor. At 10 uA
+    // the total input resistance is 10k + Vt/Ib, about 12.59 kohm.
+    let tied = "Ib 0 b 10u\nQ1 0 b 0 q\n.model q npn rb=10k bf=100 is=1e-16";
+    for (limit, exit) in [("79u", 0), ("80u", 1)] {
+        check("dyn_highz", tied, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_reflects_emitter_and_collector_resistance_into_the_base() {
+    for (kind, rail, supply, current) in [("npn", "0", "hi", "10u"), ("pnp", "hi", "0", "-10u")] {
+        for (collector, emitter, resistor, model) in [
+            (supply, "e", format!("Re e {rail} 1k"), ""),
+            (supply, rail, String::new(), "re=1k"),
+            ("c", supply, format!("Rc c {rail} 1k"), ""),
+            (rail, supply, String::new(), "rc=1k"),
+        ] {
+            let deck = format!(
+                "Vcc hi 0 3\nIb 0 b {current}\nQ1 {collector} b {emitter} q\n{resistor}\n.model q {kind} bf=100 br=100 is=1e-16 {model}"
+            );
+            // Rin = Vt/Ib + (BF + 1) Re = 103.59 kohm at 27 C.
+            // Swapping C and E gives the same result with BR and Rc.
+            for (limit, exit) in [("9.64u", 0), ("9.66u", 1)] {
+                check("dyn_highz", &deck, &["--node", "b", "--g-min", limit], exit);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_does_not_certify_a_coupled_emitter_load() {
+    let deck = "Vcc hi 0 3\nIb 0 b 10u\nQ1 hi b e q\nRe e 0 1k\nRfb b e 1meg\n.model q npn bf=100 is=1e-16";
+    // Rfb couples the base to the load. Only the Rfb + Re path is certain.
+    for (limit, exit) in [("0.9u", 0), ("100u", 5)] {
+        check("dyn_highz", deck, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_accounts_for_biased_fet_loads() {
+    // The conducting switch dominates Rp. The passive network alone cannot
+    // establish the base impedance, even across a series resistor.
+    let nmos = "M1 e hi 0 0 sw w=10u l=1u\n.model sw nmos level=1 vto=.5 kp=1m";
+    let pmos = "M1 e 0 hi hi sw w=10u l=1u\n.model sw pmos level=1 vto=-.5 kp=1m";
+    let jfet = "Rs e d 10\nJ1 d 0 0 sw\n.model sw njf vto=-1 beta=10m";
+    for (kind, current, pins, rail, switch) in [
+        ("npn", "10u", "hi b e", "0", nmos),
+        ("pnp", "-10u", "0 b e", "hi", pmos),
+        ("npn", "10u", "e b hi", "0", jfet),
+    ] {
+        let deck = format!(
+            "Vcc hi 0 3\nIb 0 b {current}\nQ1 {pins} q\nRp e {rail} 1g\n{switch}\n.model q {kind} bf=100 br=100 is=1e-16"
+        );
+        let d = check("dyn_highz", &deck, &["--node", "b", "--g-min", "100u"], 5);
+        assert_eq!(d["diagnostics"].array()[0]["object"].string(), "q1");
+        let driven = format!("{deck}\nRb b {rail} 1meg");
+        check("dyn_highz", &driven, &["--node", "b", "--g-min", "0.9u"], 0);
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_keeps_junctions_to_a_clamped_base() {
+    for (kind, base, current) in [("npn", "hi", "10u"), ("pnp", "0", "-10u")] {
+        let deck = format!(
+            "Vcc hi 0 3\nQ1 e {base} e q\nIload e 0 {current}\n.model q {kind} bf=100 br=100 is=1e-16"
+        );
+        // The tied C/E lead sees both junctions in parallel, Iload / Vt.
+        for (limit, exit) in [("300u", 0), ("400u", 1)] {
+            check("dyn_highz", &deck, &["--node", "e", "--g-min", limit], exit);
+        }
+        // Opening either terminal leaves the other junction connected.
+        for pins in [format!("open {base} e"), format!("e {base} open")] {
+            let open = deck.replace(&format!("e {base} e"), &pins);
+            check("dyn_highz", &open, &["--node", "e", "--g-min", "100u"], 0);
+        }
+    }
+    // Both junctions share one base contact, giving 10k + Vt/Iload.
+    let tied = "Q1 e vdd e q\nIload e 0 10u\n.model q npn rb=10k bf=100 is=1e-16";
+    for (limit, exit) in [("79u", 0), ("80u", 1)] {
+        check("dyn_highz", tied, &["--node", "e", "--g-min", limit], exit);
+    }
+    // A clamped collector and finite Re leave the B-E junction conducting
+    // even when the passive C-E channel alone has negligible slope.
+    let access = "Vcc hi 0 3\nQ1 hi vdd e q\nIload e 0 10u\n.model q npn re=1k bf=100 is=1e-16";
+    check("dyn_highz", access, &["--node", "e", "--g-min", "1u"], 0);
+}
+
+#[test]
+fn issue_1527_dyn_highz_counts_each_clamped_base_contact_once() {
+    for (kind, bias) in [("npn", "0.8"), ("pnp", "-0.8")] {
+        // Swap the gains with C/E so the Re case has the same intrinsic
+        // slopes. Both paths from the probe share one 100 ohm contact.
+        for (node, load, model) in [
+            ("c", "Re e 0 1", "bf=100 rc=100"),
+            ("e", "Rc c 0 1", "bf=1 br=100 re=100"),
+        ] {
+            let deck = format!(
+                "Vb b 0 {bias}\nQ1 c b e q\n{load}\nC1 {node} 0 1p\n.model q {kind} {model} is=1e-16"
+            );
+            check("dyn_highz", &deck, &["--node", node, "--g-min", "8m"], 0);
+            let d = check("dyn_highz", &deck, &["--node", node, "--g-min", "12m"], 1);
+            // At 27 C the intrinsic network and load add about 10.3 ohms.
+            let g = d["checks"].array()[1]["value"].number();
+            assert!((9.06e-3..9.08e-3).contains(&g), "{deck}: {g} S");
+        }
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_diode_connected_bjt_with_emitter_resistor() {
+    let deck = "Ib 0 b 10u\nQ1 b b e q\nRe e 0 1k\n.model q npn bf=100 is=1e-16";
+    // The common C/B lead sees Re + Vt/I, about 3.59 kohm.
+    for (limit, exit) in [("275u", 0), ("280u", 1)] {
+        check("dyn_highz", deck, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
 fn dyn_highz_saturated_bjt_holds_a_discharged_gate() {
     // At 18 mV the collector current settles to zero. Grounding the
     // base instead leaves the gate genuinely floating after M2 turns off.
@@ -668,6 +795,23 @@ fn dyn_dcpath() {
         assert!(d["summary"]["max_step"].number() <= d["summary"]["t_min"].number() / 2.);
     }
 }
+#[test]
+fn dyn_dcpath_splits_reversals_between_accepted_samples() {
+    // Both pulses exceed 1 mA for 883 ps. The reversal spends 17 ps below it.
+    for middle in ["", "0.9n 0"] {
+        let body = format!(
+            "V1 a 0 PWL(0 0 0.1n 1.2 0.8n 1.2 {middle} 1n -1.2 1.7n -1.2 1.8n 0 3n 0)\nR1 a 0 100"
+        );
+        check("dyn_dcpath", &body, &[], 0);
+        // A longer second pulse still fails, dated from the negative threshold.
+        let long = body.replace("1.7n", "2n").replace("1.8n", "2.1n");
+        let report = check("dyn_dcpath", &long, &[], 1);
+        let hit = &report["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "r1");
+        assert!((hit["t_s"].number() - 0.908333333e-9).abs() < 1e-15);
+    }
+}
+
 #[test]
 fn dyn_floatdcpath() {
     let m = ".model m nmos(level=1 vto=.3 kp=.01)\nMpath vdd g 0 0 m w=1u l=1u";
@@ -1361,6 +1505,23 @@ fn parasitic_resistors_join_gate_and_current_paths() {
     )
     .unwrap();
     gate.deterministic(&[&args[..], &["gate.dspf"]].concat(), 0);
+}
+
+#[test]
+fn slew_closes_a_touch_or_hold_at_either_entry_threshold() {
+    for (rail, threshold) in [(1, "0.9"), (0, "0.1")] {
+        for (leave, exit) in [(11, 5), (12, 5), (22, 1)] {
+            let f = Fixture::new(&format!(
+                "threshold return\nVdd vdd 0 1\nV1 a 0 PWL(0 {rail} 10n {rail} 11n {threshold} \
+                 {leave}n {threshold} {}n {rail} 60n {rail})\nR1 a 0 1k\n.tran 0.1n 60n\n.end\n",
+                leave + 1
+            ));
+            let report = f.deterministic(&["check", "--erc", "test.sp", "--rules", "slew"], exit);
+            if exit == 1 {
+                assert!((report["checks"].array()[1]["value"].number() - 11e-9).abs() < 1e-15);
+            }
+        }
+    }
 }
 
 #[test]

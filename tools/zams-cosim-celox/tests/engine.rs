@@ -783,3 +783,29 @@ fn bench_event_loop() {
 
 #[path = "engine/v4.rs"]
 mod v4;
+
+#[test]
+fn itor_extends_to_integer_before_interpreting_the_sign() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s Itor boundary.sv"),
+                "step a=1\nstep a=0\n"
+            ),
+            "outputs q=110 r=206\noutputs q=30 r=30\n"
+        );
+    }
+}
+
+#[test]
+fn generic_widths_survive_mixed_elaboration() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s GenericTop --sv-source child.sv mixed.veryl"),
+                "step d=5\nstep d=15\n"
+            ),
+            "outputs q=12\noutputs q=0\n"
+        );
+    }
+}

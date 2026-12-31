@@ -99,6 +99,7 @@ impl Options {
         let mut sim = resistances.start(circuit, config, vec![])?;
         resistances.advance(&mut sim, self.start)?;
         let (cross, estimate, swing, crossings) = seed(&mut sim, probe, stop, &resistances)?;
+        sim.circuit.settle_startup_pulses(sim.time, stop);
         // A nominal guess can be far outside Newton's basin at another corner.
         // Prefer the local estimate when successive cycles resolve the difference.
         let period = self

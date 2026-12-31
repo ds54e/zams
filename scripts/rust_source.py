@@ -17,7 +17,7 @@ def resolve(ref):
     return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
 
-def snapshots(base):
+def snapshots(base, *, cached=False):
     """Map repository paths to a Git revision, or None for working-tree reads.
 
     Share unchanged files between snapshots. Use the entire repository so
@@ -28,6 +28,13 @@ def snapshots(base):
 
     old = paths("ls-tree", "-r", "--name-only", "-z", base)
     changed = paths("diff", "--name-only", "--no-renames", "-z", base, "--")
+    if cached:
+        # Read index blobs for staged changes and for unstaged edits that
+        # would otherwise mask the index. Share only clean working files.
+        changed |= paths("diff", "--cached", "--name-only", "--no-renames", "-z", base, "--")
+        before = {p: base if p in changed else None for p in old}
+        after = {p: ":0" if p in changed else None for p in paths("ls-files", "--cached", "-z")}
+        return before, after
     others = paths("ls-files", "--others", "--exclude-standard", "-z")
     before = {p: base if p in changed else None for p in old}
     after = {p: None for p in old | changed | others if p.is_file()}
@@ -173,9 +180,10 @@ class TestFunction:
     inherited: tuple
     attributes: tuple
     body: str
+    body_tokens: tuple = ()
 
 
-def scan_source(path, module_dir, source, collect_tests=True):
+def scan_source(path, module_dir, source, collect_tests=True, *, keep_bodies=False):
     """Keep local test templates and edges separate from their caller's cfg.
 
     By default a child of foo.rs lives in foo/. A path attribute outside
@@ -253,7 +261,8 @@ def scan_source(path, module_dir, source, collect_tests=True):
             end = group_end(items, start)
             # Keep 'a b' distinct from 'ab' and preserve quoted data verbatim.
             digest = hashlib.sha256("\0".join(items[start:end]).encode()).hexdigest()
-            tests.append(TestFunction(modules, name, inherited, tuple(attrs), digest))
+            body = tuple(items[start:end]) if keep_bodies else ()
+            tests.append(TestFunction(modules, name, inherited, tuple(attrs), digest, body))
         attrs.clear()
         i += 1
     if stack:

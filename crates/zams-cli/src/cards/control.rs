@@ -38,8 +38,16 @@ enum Step {
     },
     Reset(SourceLine),
     Run(String, SourceLine),
+    NoisePlot(&'static str),
     Write(SourceLine),
     Measure(String, SourceLine),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WritePlot<'a> {
+    Default,
+    Analysis(&'a str, &'a SourceLine),
+    Noise(&'static str),
 }
 
 fn sweep_kind(analysis: Option<&str>) -> &str {
@@ -313,6 +321,21 @@ impl ControlState {
             .any(|s| matches!(s, Step::Run(k, _) if k == kind))
     }
 
+    // Follow the expanded program, including blocks which change the
+    // active plot without writing a file themselves.
+    pub(crate) fn write_plots(&self) -> impl Iterator<Item = WritePlot<'_>> {
+        let mut active = WritePlot::Default;
+        self.steps.iter().filter_map(move |step| {
+            match step {
+                Step::Run(kind, site) => active = WritePlot::Analysis(kind, site),
+                Step::NoisePlot(name) => active = WritePlot::Noise(name),
+                Step::Write(_) => return Some(active),
+                _ => {}
+            }
+            None
+        })
+    }
+
     // The mixed reader consumes the run markers while compiling each plot.
     // Retain their original order for routing write and wrdata in both readers.
     pub(crate) fn transient_sites(&self, deck: bool) -> impl Iterator<Item = (usize, &SourceLine)> {
@@ -427,6 +450,7 @@ impl ControlState {
             match step {
                 Step::Option { .. } => options = true,
                 Step::Reset(_) => options = false,
+                Step::NoisePlot(_) => {}
                 Step::Run(cmd, origin) => {
                     active = Some((options, cmd.as_str()));
                     if (cmd == kind || (deck && cmd == "run"))
@@ -698,6 +722,11 @@ fn analysis(name: &str) -> bool {
 }
 
 impl ControlBlock {
+    pub(crate) fn ignored_output(cmd: &str) -> Option<&'static str> {
+        (cmd.eq_ignore_ascii_case("gnuplot") || cmd.eq_ignore_ascii_case("hardcopy"))
+            .then_some("file output is unsupported, use wrdata FILE or write FILE")
+    }
+
     // The batch interpreter dispatches explicit sweeps separately and
     // still needs every ordinary analysis in place for a bare run.
     fn overrides_deck(&self, card: &str) -> bool {
@@ -782,12 +811,17 @@ impl ControlBlock {
             outputs: Vec::new(),
             steps: Vec::new(),
         };
-        Self::commands(invocation, lines, opening, args, |origin, command| {
+        Self::commands(invocation, lines, opening, args, |origin, mut command| {
             if !invocation.sequential && matches!(block.outputs.last(), Some((_, _, Output::Quit)))
             {
                 return Ok(());
             }
             if invocation.sequential {
+                // Use the ordinary RAW destination checks and staging for the
+                // ngspice default, including any explicit CLI override.
+                if command.eq_ignore_ascii_case("write") {
+                    command.push_str(" rawspice.raw");
+                }
                 block.program.push((origin.clone(), command.clone()));
                 let (cmd, args) = split(&command);
                 match lowercase(cmd).as_ref() {
@@ -929,6 +963,15 @@ impl ControlBlock {
             let kind = if cmd == "lstb" { "stb" } else { &cmd };
             self.steps.push(Step::Run(kind.to_string(), origin.clone()));
         }
+        if cmd == "setplot" {
+            if let Some(name) = ["noise1", "noise2"]
+                .into_iter()
+                .find(|name| args.eq_ignore_ascii_case(name))
+            {
+                self.steps.push(Step::NoisePlot(name));
+                return Ok(());
+            }
+        }
         let card = match cmd.as_ref() {
             "run" if args.is_empty() => {
                 self.first_run.get_or_insert(self.cards.len());
@@ -955,7 +998,7 @@ impl ControlBlock {
                 }
                 return Ok(());
             }
-            // Default output and listing settings have no effect in batch mode.
+            // Named analyses do not run the script's default write.
             "write" | "set" if args.is_empty() => return Ok(()),
             "save" | "write" | "wrdata" | "set" | "unset" | "quit" => {
                 let output = output_directive(&cmd, args, invocation).map_err(|e| {
@@ -1002,9 +1045,10 @@ impl ControlBlock {
                 })?;
                 return Ok(());
             }
-            // Historical display-only commands in xschem batch decks.
-            "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
-            | "acct" | "rusage" | "listing" => return Ok(()),
+            // The VM diagnoses skipped file commands only if reached.
+            name if Self::ignored_output(name).is_some() => return Ok(()),
+            "plot" | "iplot" | "echo" | "display" | "remzerovec" | "acct" | "rusage"
+            | "listing" => return Ok(()),
             "option" | "options" => {
                 let (temp, settings) = Self::option_settings(args, invocation).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
@@ -1212,11 +1256,14 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
                 }
                 settings.push((key.into_owned(), None));
             }
+            // The sequential VM calls this parser again after expanding
+            // the current loop variables, just as for numeric options.
             ("method", [_, "=", method])
-                if !matches!(
-                    lowercase(method).as_ref(),
-                    "gear" | "trap" | "be" | "bdf" | "trbdf2"
-                ) =>
+                if (!invocation.sequential || !method.contains('$'))
+                    && !matches!(
+                        lowercase(method).as_ref(),
+                        "gear" | "trap" | "be" | "bdf" | "trbdf2"
+                    ) =>
             {
                 return Err(format!("unsupported transient method {method}").into());
             }

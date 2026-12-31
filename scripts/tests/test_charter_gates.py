@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from scripts.check_test_migration_ledger import extract_tests
+
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = SCRIPTS.parent
@@ -48,15 +50,16 @@ class GateTest(unittest.TestCase):
         shutil.copy2(ROOT / path, target)
 
     def copy_workspace(self):
-        for path in ("Cargo.toml", "Cargo.lock", "VERSION"):
+        self.copy("arch/test-dispositions.toml")
+        for path in ("Cargo.lock", "Cargo.toml", "VERSION"):
             self.copy(path)
         for manifest in ROOT.glob("crates/*/Cargo.toml"):
             self.copy(manifest.relative_to(ROOT))
 
-    def check(self, *args, error=None):
+    def check(self, *args, error=None, error_code=1):
         proc = subprocess.run(args, cwd=self.repo, env=self.env, capture_output=True,
                               text=True, timeout=30)
-        self.assertEqual(proc.returncode, 1 if error else 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, error_code if error else 0, proc.stdout + proc.stderr)
         if error:
             self.assertIn(error, proc.stderr)
         return proc.stderr
@@ -290,6 +293,248 @@ class Invariants(GateTest):
         self.invariants(base)
 
 
+class TestDispositions(GateTest):
+    ledger = "arch/test-dispositions.toml"
+    approval = "arch/decisions.md"
+    feature = SOLVE + "legacy.rs"
+    implementation = "pub fn legacy_response() -> i32 { 42 }"
+    source = "crates/zams-solve/tests/old.rs"
+    dest = "crates/zams-solve/tests/new.rs"
+    attic_crates = ("attic/crates/zams-dead", "crates/zams-api/attic/crates/zams-dead")
+    case = "#[test] fn response() { assert_eq!(zams_solve::legacy::legacy_response(), 42); }"
+    oracle = "#[test] fn independent() { assert_eq!(6 * 7, 42); }"
+
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.write(LIB, "pub mod legacy;")
+        self.write(self.feature, self.implementation)
+        self.write(self.source, self.case)
+        self.refs = f'["{self.dest}::independent"]'
+        self.grant = (f"Founder approves removal of {self.feature}::legacy_response "
+                      f"and {self.source}::response with oracles {self.refs}")
+        self.write(self.approval, self.grant)
+        self.base = self.commit()
+        self.digest = next(extract_tests(self.source, self.case)).body
+        common = f'from = "{self.source}"\nname = "response"\nbody_sha256 = "{self.digest}"\n'
+        self.move = f'[[move]]\n{common}to = "{self.dest}"\n'
+        self.removal = (f'[[feature_removal]]\n{common}feature = "{self.feature}::legacy_response"\n'
+                        f'authorization = "{self.approval}"\noracles = {self.refs}\n')
+
+    def record(self, rows):
+        self.write(self.ledger, "schema = 1\n" + rows)
+
+    def verify(self, error=None):
+        self.check(sys.executable, SCRIPTS / "check_test_migration_ledger.py", self.base, error=error)
+
+    def invariants(self, error=None):
+        self.check(SCRIPTS / "check_invariants.sh", self.base, error=error)
+
+    def retire(self):
+        self.record(self.removal)
+        (self.repo / self.source).unlink()
+        (self.repo / self.feature).unlink()
+        self.write(LIB, "")
+        self.write(self.dest, self.oracle)
+
+    def test_move_preserves_tokens_and_cannot_mask_a_staged_change(self):
+        self.record(self.move)
+        (self.repo / self.source).unlink()
+        formatted = self.case.replace("42", "/* new layout */ 42")
+        self.write(self.dest, formatted)
+        self.verify()
+        self.invariants()
+        self.write(self.dest, self.case.replace("42", "43"))
+        self.git("add", "-A")
+        self.write(self.dest, formatted)
+        self.invariants("incompatible or reused move")
+        self.git("add", self.dest)
+        self.invariants()
+
+    def test_move_cannot_reuse_a_copy_or_narrow_coverage(self):
+        self.record(self.move)
+        self.write(self.dest, self.case)
+        self.verify("source test still present")
+        (self.repo / self.source).unlink()
+        for change in ("#[ignore]", "#[should_panic]", "#[cfg(unix)]"):
+            self.write(self.dest, change + self.case)
+            self.verify("incompatible or reused move")
+        self.write(self.dest, self.case.replace("response()", "other()"))
+        self.verify("expected one reachable direct test")
+        self.write(self.dest, self.case)
+        self.record(self.move * 2)
+        self.verify("reused move")
+        self.record(self.move.replace(self.digest, "0" * 64))
+        self.verify("body_sha256 mismatch")
+
+    def test_move_requires_a_root_relative_member_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        (self.repo / self.source).unlink()
+        for directory in self.attic_crates:
+            with self.subTest(directory=directory):
+                dest = directory + "/tests/new.rs"
+                self.write(directory + "/Cargo.toml", '[package]\nname = "zams-dead"\n')
+                self.write(dest, self.case)
+                self.record(self.move.replace(self.dest, dest))
+                self.verify(f"{dest}::response: expected one reachable direct test")
+
+        # A nested member is reachable when the root actually declares its full path.
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "crates/*/attic/crates/*"]\n')
+        self.verify()
+
+    def test_approved_oracles_require_a_root_relative_member_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        destinations = [d + "/tests/new.rs" for d in self.attic_crates]
+        self.write(self.approval, "\n".join(self.grant.replace(self.dest, d) for d in destinations))
+        self.base = self.commit()
+        self.retire()
+        for directory, dest in zip(self.attic_crates, destinations):
+            with self.subTest(directory=directory):
+                self.write(directory + "/Cargo.toml", '[package]\nname = "zams-dead"\n')
+                self.write(dest, self.oracle)
+                self.record(self.removal.replace(self.dest, dest))
+                self.verify(f"{dest}::independent: expected one reachable direct test")
+
+    def test_recursive_member_glob_fails_even_after_a_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "crates/**"]\n')
+        self.verify("unsupported recursive workspace member pattern")
+
+    def test_unknown_stale_or_unverified_dispositions_fail_closed(self):
+        self.verify()
+        for text, error in (("[[skip]]", "unknown schema"), ("[move]", "expected [[move]]"),
+                            (self.move + "verified = true", "move requires"),
+                            (self.move.replace("response", "missing"), "expected one reachable"),
+                            (self.move.replace(self.digest, "bad"), "invalid body_sha256")):
+            with self.subTest(text=text):
+                self.record(text)
+                self.verify(error)
+        (self.repo / self.ledger).unlink()
+        self.verify(self.ledger)
+
+    def test_feature_removal_is_scoped_and_history_cannot_be_replayed(self):
+        self.retire()
+        self.verify()
+        self.invariants()
+        self.base = self.commit("Retire legacy response")
+        self.verify()
+        self.record("")
+        self.verify("history changed")
+        self.record(self.removal * 2)
+        self.verify("expected one reachable direct test")
+        self.record(self.removal)
+        (self.repo / self.dest).unlink()
+        self.verify("independent: lost test")
+
+    def test_feature_and_test_must_both_be_deleted(self):
+        self.retire()
+        self.write(self.source, self.case)
+        self.verify("source test still present")
+        (self.repo / self.source).unlink()
+        for path in (self.feature, SOLVE + "renamed.rs"):
+            self.write(path, self.implementation)
+            self.verify("feature still defined")
+            (self.repo / path).unlink()
+        self.write(SOLVE + "renamed.rs", self.implementation.replace("legacy_response", "renamed"))
+        self.verify("implementation still present")
+        (self.repo / (SOLVE + "renamed.rs")).unlink()
+        self.record(self.removal.replace(self.digest, "0" * 64))
+        self.verify("body_sha256 mismatch")
+        self.record(self.removal * 2)
+        self.verify("duplicate disposition")
+
+    def test_removed_function_cannot_move_outside_crates(self):
+        self.retire()
+        path = "tools/probe/src/lib.rs"
+        self.write(path, self.implementation)
+        self.commit("Move the implementation into a tool")
+        self.verify("feature still defined in " + path)
+        self.write(path, self.implementation.replace("legacy_response", "renamed"))
+        self.verify("implementation still present in " + path)
+        self.invariants("feature still defined in " + path)
+
+    def reject_call_evidence(self, body):
+        case = "#[test] fn response() { " + body + " }"
+        self.write(self.source, case)
+        self.base = self.commit()
+        self.retire()
+        self.record(self.removal.replace(self.digest, next(extract_tests(self.source, case)).body))
+        self.verify("cannot verify the tested production function")
+
+    def test_unrelated_deleted_function_and_comment_are_insufficient(self):
+        self.reject_call_evidence("assert_eq!(6 * 7, 42); /* legacy_response() */")
+
+    def test_local_definition_is_not_a_call(self):
+        self.reject_call_evidence("fn legacy_response() -> i32 { 42 }")
+
+    def test_call_to_a_shadowing_local_function_is_insufficient(self):
+        self.reject_call_evidence("fn legacy_response() -> i32 { 42 } assert_eq!(legacy_response(), 42);")
+
+    def test_method_is_not_a_call_to_the_production_function(self):
+        self.write(LIB, "pub mod legacy; pub struct Other; "
+                   "impl Other { pub fn legacy_response(self) -> i32 { 42 } }")
+        self.reject_call_evidence("assert_eq!(zams_solve::Other.legacy_response(), 42);")
+
+    def test_item_cfg_cannot_justify_a_loss(self):
+        self.write(self.feature, "#[cfg(any())] " + self.implementation)
+        self.base = self.commit()
+        self.retire()
+        self.verify("cannot verify the tested production function")
+
+    def test_unreachable_base_feature_cannot_justify_a_loss(self):
+        self.write(LIB, "#[cfg(test)] mod legacy;")
+        self.base = self.commit()
+        self.retire()
+        self.verify("expected a base production function")
+
+    def test_authorization_must_be_specific_and_already_in_the_base(self):
+        self.write(self.approval, self.grant.replace("::response", "::other"))
+        self.base = self.commit()
+        self.retire()
+        self.write(self.approval, self.grant)
+        self.verify("missing base Founder or Charter authorization")
+        self.record(self.removal.replace(f'authorization = "{self.approval}"', ""))
+        self.verify("feature_removal requires")
+
+    def test_grant_without_oracle_names_is_insufficient(self):
+        self.write(self.approval, self.grant.split(" with oracles")[0])
+        self.base = self.commit()
+        self.retire()
+        self.verify("missing base Founder or Charter authorization")
+
+    def test_unapproved_oracle_cannot_replace_or_supplement_the_approved_one(self):
+        self.retire()
+        self.write(self.dest, self.oracle + "#[test] fn vacuous() { assert!(true); }")
+        self.write(self.approval, self.grant.replace("::independent", "::vacuous"))
+        for refs in (f'["{self.dest}::vacuous"]', f'["{self.dest}::independent", "{self.dest}::vacuous"]'):
+            self.record(self.removal.replace(self.refs, refs))
+            self.verify("missing base Founder or Charter authorization")
+
+    def test_charter_grant_and_multiple_oracles(self):
+        refs = f'["{self.dest}::independent", "{self.dest}::second"]'
+        self.write(self.approval, self.grant.replace("Founder", "Charter").replace(self.refs, refs))
+        self.base = self.commit()
+        self.retire()
+        self.verify("missing base Founder or Charter authorization")
+        self.record(self.removal.replace(self.refs, refs))
+        self.verify("expected one reachable direct test")
+        self.write(self.dest, self.oracle + "#[test] fn second() { assert_eq!(40 + 2, 42); }")
+        self.verify()
+
+    def test_all_oracles_must_be_reachable_independent_and_runnable(self):
+        self.retire()
+        ref = f'"{self.dest}::independent"'
+        for refs in ("", ref + ", " + ref):
+            self.record(self.removal.replace(ref, refs))
+            self.verify("distinct replacement oracles")
+        self.record(self.removal.split("oracles")[0])
+        self.verify("feature_removal requires")
+        self.record(self.removal)
+        for case in ("#[ignore]" + self.oracle, "#[cfg(any())]" + self.oracle,
+                     "#[test] fn independent() {}", self.case.replace("fn response", "fn independent")):
+            self.write(self.dest, case)
+            self.verify("independent runnable replacement oracle")
+
+
 class CrateRootCopies(GateTest):
     """The exception is for redundant routes, never for a missing definition."""
 
@@ -302,6 +547,7 @@ class CrateRootCopies(GateTest):
 
     def setUp(self):
         super().setUp()
+        self.copy("arch/test-dispositions.toml")
         self.write(self.manifest, self.cargo)
         self.write(self.root, self.case)
         self.write(self.wrapper, self.include)
@@ -459,14 +705,148 @@ class CrateRootCopies(GateTest):
                 self.verify(self.remove_wrapper(), fail=True)
 
 
+class WorkspaceLock(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.copy("arch/track-locks.toml")
+        self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.base = self.commit()
+        self.lock = (self.repo / "Cargo.lock").read_text()
+
+    def gates(self, lock, error=None):
+        self.write("Cargo.lock", lock)
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--base", self.base, error=error)
+        self.check(SCRIPTS / "check_invariants.sh", self.base, error=error)
+
+    def test_workspace_additions_use_declared_package_names(self):
+        version = (self.repo / "VERSION").read_text()
+        manifest = (self.repo / "Cargo.toml").read_text()
+        lock = self.lock
+        for name in ("zams-ir", "zams-lin", "zams-front"):
+            directory = "crates/" + name.removeprefix("zams-")
+            manifest = manifest.replace("members = [", f'members = ["{directory}",')
+            self.write(directory + "/Cargo.toml", f'[package]\nname = "{name}"\nversion.workspace = true\n')
+            self.write(directory + "/src/lib.rs", "#![forbid(unsafe_code)]")
+            lock += f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        self.write("Cargo.toml", manifest)
+        self.gates(self.lock, "missing workspace packages")
+        self.gates(lock)
+
+    def test_explicit_members_cannot_overlap_exclusions(self):
+        self.write("tools/evil/Cargo.toml", '[package]\nname = "evil"\n')
+        for exclusion in ("tools/evil", "./tools/evil/", "tools"):
+            with self.subTest(exclusion=exclusion):
+                self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "tools/evil"]\n'
+                           f'exclude = ["{exclusion}"]\n')
+                self.gates(self.lock, "explicit workspace member tools/evil overlaps exclude")
+
+    def test_glob_members_use_literal_root_relative_exclusions(self):
+        self.write("tools/evil/Cargo.toml", '[package]\nname = "evil"\n')
+        workspace = '[workspace]\nmembers = ["crates/*", "tools/*"]\n'
+        for exclusion in ("evil", "ev*", "*/evil", "tools/e*"):
+            with self.subTest(exclusion=exclusion):
+                self.write("Cargo.toml", workspace + f'exclude = ["{exclusion}"]\n')
+                self.check(sys.executable, SCRIPTS / "check_workspace_dag.py",
+                           error="workspace member outside crates: tools/evil")
+        self.write("Cargo.toml", workspace + 'exclude = ["zams-api", "./tools/evil/"]\n')
+        self.gates(self.lock)
+
+    def test_explicit_member_prefix_cannot_hide_an_excluded_child(self):
+        self.write("crates/zams-api/child/Cargo.toml", '[package]\nname = "child"\n')
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/zams-api", "crates/zams-api/ch*"]\n'
+                   'exclude = ["crates/zams-api/child"]\n')
+        self.gates(self.lock, "explicit workspace member crates/zams-api/child overlaps exclude")
+
+    def test_undeclared_local_and_incomplete_external(self):
+        self.gates(self.lock + '\n[[package]]\nname = "zams-pattern"\nversion = "1"\n',
+                   "undeclared or duplicate workspace package zams-pattern")
+        for field in ("checksum", "source"):
+            self.gates(self.lock + f'{field} = "unexpected"\n', "unexpected external pins")
+
+    def test_exact_external_multiset(self):
+        first = "[[package]]" + self.lock.split("[[package]]")[1]
+        for lock in (self.lock + first, self.lock + first.replace("cfg-if", "fourth"),
+                     self.lock.replace(first, "")):
+            self.gates(lock, "unexpected external pins")
+        for name in ("cfg-if", "libloading", "windows-link"):
+            package = self.lock.split(f'name = "{name}"', 1)[1].split("[[package]]")[0]
+            for field in ("version", "source", "checksum"):
+                with self.subTest(package=name, field=field):
+                    changed = package.replace(f'{field} = "', f'{field} = "changed-')
+                    self.gates(self.lock.replace(package, changed, 1), f"unexpected external pins for ['{name}']")
+
+
+class TrackLocks(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.copy("arch/track-locks.toml")
+        self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write(SOLVE + "condense.rs", "fn old() {}")
+        self.base = self.commit()
+
+    def dag(self, *args, error=None):
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--base", self.base,
+                   *args, error=error)
+
+    def test_ban_is_unconditional_and_cannot_be_removed(self):
+        self.write("tools/zams-fuzz/src/main.rs", "")
+        self.dag(error="banned path tools/zams-fuzz")
+        path = "arch/track-locks.toml"
+        policy = (ROOT / path).read_text()
+        for key in ("tools/zams-fuzz", "condense/", "schur_ddm.rs", "hb.rs", "hb/", "S2"):
+            with self.subTest(key=key):
+                self.write(path, policy.replace(key, "other"))
+                self.dag(error="invalid Rev 3.0 R3.6 track locks")
+
+    def test_ban_covers_dangling_symlink_and_unpopulated_submodule(self):
+        path = "tools/zams-fuzz"
+        (self.repo / "tools").mkdir()
+        (self.repo / path).symlink_to("missing")
+        self.commit("Add dangling symlink")
+        self.dag(error="banned path " + path)
+        (self.repo / path).unlink()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},{path}")
+        self.git("commit", "--quiet", "-m", "Replace symlink with gitlink")
+        self.dag(error="banned path " + path)
+
+    def test_track_requires_explicit_base_for_committed_edits(self):
+        path = SOLVE + "condense.rs"
+        self.write(path, "fn changed() {}")
+        self.commit("Edit locked solver code")
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--track", "S1",
+                   error="--track requires --base", error_code=2)
+        self.dag("--track", "S1", error="S1 feature work excluded in " + path)
+
+    def test_s1_and_s2_locks_allow_retirement_and_unrelated_paths(self):
+        self.dag("--track", "S1")
+        for path in ("condense.rs", "condense/deep/new.rs", "schur_ddm.rs"):
+            self.write(SOLVE + path, "fn new() {}")
+            for track in ("S1", "S2"):
+                self.dag("--track", track, error=f"{track} feature work excluded in {SOLVE}{path}")
+            (self.repo / (SOLVE + path)).unlink()
+        self.write(SOLVE + "condense_extra.rs", "")
+        self.dag("--track", "S2", "--post-f4b")
+
+    def test_hb_is_locked_only_after_f4b(self):
+        for path in ("hb.rs", "hb/new.rs"):
+            self.write(SOLVE + path, "fn new() {}")
+            self.dag("--track", "S2")
+            self.dag("--track", "S2", "--post-f4b", error="feature work excluded in " + SOLVE + path)
+            (self.repo / (SOLVE + path)).unlink()
+
+
 class DocsLock(GateTest):
     def setUp(self):
         super().setUp()
         # Supply the inputs to the version gate, without changing the checkout.
-        for path in ("scripts/check_docs.sh", "scripts/check_workspace_dag.py",
-                     "scripts/cargo_toml.py", "scripts/rust_source.py",
-                     "Cargo.toml", "VERSION", "Cargo.lock",
-                     "crates/zams-cli/Cargo.toml", "crates/zams-cli/src/cosim/map/schema.rs",
+        self.copy_workspace()
+        for path in ("scripts/check_docs.sh", "scripts/workspace_lock.py", "scripts/cargo_toml.py",
+                     "scripts/check_workspace_dag.py", "scripts/rust_source.py",
+                     "crates/zams-cli/src/cosim/map/schema.rs",
                      "docs/cosim-checks.md", "tests_icarus_vpi/solver_bridge/Cargo.lock",
                      CAPI + "Cargo.toml"):
             self.copy(path)
@@ -476,7 +856,7 @@ class DocsLock(GateTest):
     def test_root_requires_pattern_and_exact_pins(self):
         lock = (self.repo / "Cargo.lock").read_text()
         self.write("Cargo.lock", lock.replace('name = "zams-pattern"', 'name = "zams-api"'))
-        self.check("./scripts/check_docs.sh", error="Cargo.lock: expected exactly")
+        self.check("./scripts/check_docs.sh", error="Cargo.lock: undeclared or duplicate workspace package")
         self.write("Cargo.lock", lock.replace("1.0.5", "1.0.6"))
         self.check("./scripts/check_docs.sh", error="Cargo.lock: unexpected external pins")
         self.write("Cargo.lock", lock)
@@ -493,6 +873,11 @@ class DocsLock(GateTest):
         self.write(capi, lock + '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n'
                    'source = "registry+https://example.invalid"\n')
         self.check("./scripts/check_docs.sh", error=capi + ": unexpected external crates ['extra']")
+
+    def test_root_pin_checked_even_if_capi_matches(self):
+        for path in ("Cargo.lock", CAPI + "Cargo.lock"):
+            self.write(path, (ROOT / path).read_text().replace("4e7648", "000000"))
+        self.check("./scripts/check_docs.sh", error="Cargo.lock: unexpected external pins for ['cfg-if']")
 
     def test_requires_capi_lock(self):
         capi = CAPI + "Cargo.lock"

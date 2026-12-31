@@ -177,6 +177,63 @@ fn differential_headers_match_csv_files() {
 }
 
 #[test]
+fn verify_ngspice_omits_only_the_zams_check_cards() {
+    if !ngspice().is_file() && oracle::ngspice().is_none() {
+        return;
+    }
+    let bench = Bench::new("verify-checks");
+    let deck = |checks: &str| {
+        format!(
+            "RC
+V1 a 0 PULSE(0 1 10n 1n 1n 50n 100n)
+R1 a b 1k
+C1 b 0 1p
+{checks}
+.tran 1n 100n 0 0.05n
+.end"
+        )
+    };
+    let run = |checks| {
+        bench.output(
+            &deck(checks),
+            "sim",
+            &[
+                "--probe",
+                "v(b)",
+                "--verify-ngspice",
+                "--json-out",
+                "checks.json",
+            ],
+        )
+    };
+    let expected = success(run(""));
+    for card in [".ASSERT v(b) max=1.5", ".soa v(b) 2", ".biaschk v(b) 1.5"] {
+        assert_eq!(success(run(card)), expected, "{card}");
+    }
+    for card in [".assert v(b) max=0.1", ".biaschk v(b) 0.1"] {
+        let violated = run(card);
+        assert_eq!(violated.status.code(), Some(1), "{card}");
+        assert!(String::from_utf8_lossy(&violated.stderr).contains(".assert violated"));
+    }
+    // A passing assertion requests monitor evaluation in sim. Only the
+    // advisory limit fails. Explicit SOA analysis makes that limit binding.
+    let cards = ".assert v(b) 1.5\n.soa v(b) 0.1";
+    assert_eq!(success(run(cards)), expected);
+    let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
+    assert!(
+        checks.contains(r#""kind":"soa","status":"FAIL","binding":false"#),
+        "{checks}"
+    );
+    let violated = bench.output(&deck(cards), "sim", &["--soa", "--json-out", "checks.json"]);
+    assert_eq!(violated.status.code(), Some(1));
+    let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
+    assert!(
+        checks.contains(r#""kind":"soa","status":"FAIL","binding":true"#),
+        "{checks}"
+    );
+}
+
+#[test]
 fn verify_ngspice_samples_saved_resistor_current() {
     if !ngspice().is_file() && oracle::ngspice().is_none() {
         return;

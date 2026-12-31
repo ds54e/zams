@@ -146,6 +146,7 @@ pub(super) fn check_poles_into(
         return Ok(());
     }
     let step = scratch.get_or_insert_with(|| StepScratch::new(g.dim(), storage.len(), 0));
+    let dense = (g.dim() as u128).pow(3);
     let mut alpha = base;
     let mut first = fixed;
     loop {
@@ -156,8 +157,10 @@ pub(super) fn check_poles_into(
             // Overlap shifts so a mode below the QR zero cutoff cannot
             // jump straight into the excluded neighborhood of one.
             alpha = (alpha / f64::EPSILON.sqrt()).min(fast);
-            *work += (g.dim() as u128).pow(3);
-            if !alpha.is_finite() || *work > MAX_DENSE_WORK {
+            // Reserve a dense shift before pivoting. Debit the installed
+            // sparse factors below, so resistive wiring does not consume
+            // a dense eigensolve per algebraic unknown at every phase.
+            if !alpha.is_finite() || *work + dense > MAX_DENSE_WORK {
                 return Err(error("HB Floquet stability undecidable at fast pencil shift").into());
             }
         }
@@ -169,6 +172,9 @@ pub(super) fn check_poles_into(
             step_result = step.driven(pencil, storage, &[], alpha, alpha);
         }
         step_result.map_err(|e| error(format!("HB Floquet test requires a stable orbit: {e}")))?;
+        if !first {
+            *work += step.shift_work(dense);
+        }
         // b = alpha/(alpha-s). Slow poles round to b = 1 at fast shifts.
         if any_step_mode(&step.charge, |b| {
             (first || (b - Z::new(1., 0.)).abs() >= 0.5)

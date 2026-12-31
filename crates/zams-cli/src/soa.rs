@@ -187,7 +187,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
         &requested,
         None,
         workers,
-        Scope::Point(0),
+        Scope::Explicit(0),
     )?;
     writeln!(out, "{report}")?;
     verdict(failed)
@@ -206,7 +206,8 @@ fn verdict(failed: Option<(&Monitor, Exit)>) -> Result<()> {
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
     Point(usize),
-    Batch(usize),
+    // Only an explicit sim --soa request grades advisory monitors.
+    Explicit(usize),
     Session,
     Trial(usize),
     // Campaign workers also solve padding, pilot and spot-check trials.
@@ -315,7 +316,7 @@ pub(super) fn assess_on(
         if let Err(error) = verdict(failed) {
             match scope {
                 // Direct analyses keep collecting outputs and all binding checks.
-                Scope::Point(_) | Scope::Batch(_) => {
+                Scope::Point(_) | Scope::Explicit(_) => {
                     let _ = writeln!(std::io::stderr(), "{error}\n{report}");
                     return Ok(Some((failed.unwrap().1 == Exit::Fail, report)));
                 }
@@ -339,7 +340,7 @@ pub(super) fn batch(deck: &LoadedDeck, point: Option<usize>) -> Result<String> {
         &deck.soa,
         None,
         None,
-        point.map_or(Scope::Session, Scope::Batch),
+        point.map_or(Scope::Session, Scope::Point),
     )?;
     if let Err(error) = verdict(failed) {
         if point.is_none() {
@@ -447,7 +448,7 @@ fn evaluate<'a>(
                 if m.assertion { "assert" } else { "soa" },
                 exit,
             );
-            check.binding = m.assertion || !matches!(scope, Scope::Batch(_));
+            check.binding = m.assertion || matches!(scope, Scope::Explicit(_));
             check.t_s = Some(peak.time);
             check.dwell = Some(reading.dwell_s);
             check.object = Some(m.probe.clone());
@@ -474,7 +475,7 @@ fn evaluate<'a>(
                     check.margin = Some(peak.value - m.limit);
                 }
             }
-            if let Scope::Point(i) | Scope::Batch(i) | Scope::Trial(i) = scope {
+            if let Scope::Point(i) | Scope::Explicit(i) | Scope::Trial(i) = scope {
                 check.point = Some(i);
                 crate::outcome::check(check);
             }
