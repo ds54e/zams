@@ -81,6 +81,8 @@ With .option savecurrents, named branch currents supplement default or requested
   --restore FILE       Alias for --restart
   --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
                        auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
+  --noise-fmin HZ      Set the lowest flicker corner independently of stop time.
+                       Requires flicker noise and 0 < fmin < fmax. White noise is unchanged.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
@@ -298,6 +300,7 @@ fn parse_sim_flags(
             "--checkpoint-in",
             "--checkpoint-out",
             "--noise-fmax",
+            "--noise-fmin",
             "--noise-seed",
             "--noise-flicker",
             "--noise-scale",
@@ -488,6 +491,7 @@ fn apply_preset(
             "--save-state",
             "--incremental",
             "--noise-fmax",
+            "--noise-fmin",
             "--noise-seed",
             "--noise-flicker",
             "--noise-scale",
@@ -1757,6 +1761,7 @@ fn run_with_output(
         && !flags.contains_key("--temp")
         && !flags.contains_key("--typed-vams")
         && !flags.contains_key("--noise-fmax")
+        && !flags.contains_key("--noise-fmin")
         && !cards.rc_runs.is_empty()
         && !cards.control.present
         && cards.sets.is_empty()
@@ -2253,9 +2258,13 @@ fn run_with_output(
             let flicker = config.noise_flicker;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
                 let kind = if flicker { "white + flicker" } else { "white" };
+                let floor = config
+                    .noise_fmin
+                    .map(|hz| format!(" fmin={hz:e}"))
+                    .unwrap_or_default();
                 writeln!(
                     io::stderr(),
-                    "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
+                    "transient {kind} noise seed={seed} fmax={fmax:e}{floor} delta={:e} scale={:e}",
                     0.5 / fmax,
                     config.noise_scale
                 )?;
@@ -3289,9 +3298,14 @@ fn run_with_output(
                         } else {
                             "explicit"
                         };
+                        let floor = sim
+                            .config
+                            .noise_fmin
+                            .map(|hz| format!(r#","fmin_hz":{hz}"#))
+                            .unwrap_or_default();
                         write!(
                             metadata,
-                            r#","trannoise":{{"flicker":{flicker},"fmax_hz":{fmax},"seed":{},"scale":{}}},"noise_fmax_source":"{source}","cell_limited_steps":{}"#,
+                            r#","trannoise":{{"flicker":{flicker},"fmax_hz":{fmax}{floor},"seed":{},"scale":{}}},"noise_fmax_source":"{source}","cell_limited_steps":{}"#,
                             sim.config.white_noise_seed.unwrap(),
                             sim.config.noise_scale,
                             sim.stats.cell_limited_steps

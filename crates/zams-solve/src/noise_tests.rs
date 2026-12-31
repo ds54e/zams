@@ -459,3 +459,90 @@ fn retries_partition_the_original_draw() {
         }
     }
 }
+
+#[test]
+fn noise_fmin_pink_power_and_spectrum() -> crate::Result<()> {
+    let high = 1e8;
+    let kf = 2.5e-19;
+    let mut variances = Vec::new();
+    for low in [1e3, 1e4] {
+        let band = FlickerBand::new(low, high);
+        let bank = Bank::for_band(1., high, Some(&band))?;
+        let (a, _) = band.poles[POLES - 1];
+        assert_eq!(a, (-std::f64::consts::PI * (low / high)).exp());
+        // Exact sampled one-sided OU spectra. Test well inside the band,
+        // away from corner roll-off and the Nyquist aliases.
+        for f in [1e6, 2e6, 4e6] {
+            let s = (std::f64::consts::FRAC_PI_2 * f / high).sin();
+            let psd = bank
+                .weights
+                .iter()
+                .zip(band.poles)
+                .map(|(w, (a, sigma))| {
+                    kf * (w * sigma).powi(2) / ((1. - a).powi(2) + 4. * a * s * s) / high
+                })
+                .sum::<f64>();
+            assert!((psd * f / kf - 1.).abs() < 0.01, "{low} {f} {psd:e}");
+        }
+        // Independent, unit-variance stationary states. Integrating their
+        // spectra analytically avoids a seed or finite-window tolerance.
+        let variance = |b: &Bank| kf * b.weights.iter().map(|w| w * w).sum::<f64>();
+        let power = variance(&bank);
+        let expected = kf * (high / low).ln();
+        assert!((power.sqrt() / expected.sqrt() - 1.).abs() < 2e-15);
+        variances.push(power);
+        for exp in [0., 0.6, 1.000000000001, 1.7] {
+            let p = 1. - exp;
+            let expected = kf * low.powf(p) * (p * (high / low).ln()).exp_m1() / p;
+            let power = variance(&Bank::for_band(exp, high, Some(&band))?);
+            assert!((power / expected - 1.).abs() < 1e-14);
+        }
+    }
+    let ratio = (high / 1e3).ln() / (high / 1e4).ln();
+    assert!((variances[0] / variances[1] - ratio).abs() < 4e-15);
+    Ok(())
+}
+
+#[test]
+fn noise_fmin_replays_white_and_colored_currents_independently_of_stop() -> Result<()> {
+    let mut b = crate::CircuitBuilder::new();
+    let white = b.node("white");
+    let pink = b.node("pink");
+    b.resistor(white, crate::GROUND, 1000.);
+    b.capacitor(pink, crate::GROUND, 1.);
+    b.device(Box::new(Flicker(pink)));
+    let c = b.build()?;
+    let draws = |low, stop| -> Result<_> {
+        let config = crate::Config {
+            noise_fmin: low,
+            noise_stop: stop,
+            noise_fmax: Some(1e6),
+            white_noise_seed: Some(173),
+            ..Default::default()
+        };
+        let mut cell = None;
+        let mut draws = Vec::new();
+        for i in 0..64 {
+            let next = NoiseCell::freeze_band(
+                &c,
+                173,
+                1e6,
+                &config,
+                i as f64 * 5e-7,
+                &[0., 1.],
+                cell.as_ref(),
+            )?;
+            draws.push([white, pink].map(|n| next.current[n.0].to_bits()));
+            cell = Some(next);
+        }
+        Ok(draws)
+    };
+    let low = draws(Some(1e3), Some(1e-4))?;
+    assert_eq!(low, draws(Some(1e3), Some(0.1))?);
+    assert_eq!(low, draws(Some(1e3), None)?);
+    for other in [draws(None, None)?, draws(Some(1e4), None)?] {
+        assert!(low.iter().zip(&other).all(|(a, b)| a[0] == b[0]));
+        assert_ne!(low, other);
+    }
+    Ok(())
+}

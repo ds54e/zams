@@ -232,6 +232,11 @@ error if other noise settings are present. If a SPICE parameter named `auto`
 is in scope, use `{auto}` for its value or rename it to use the keyword.
 Spectre `tran noisefmax` always takes a number or expression.
 
+Use `--noise-flicker --noise-fmin 1k` to set the lowest flicker corner to 1 kHz
+independently of stop time. The value must be positive and below fmax.
+For a 1/f source the variance is `Kf * ln(fmax/fmin)`. White noise is unchanged.
+JSON includes `trannoise.fmin_hz` only with this flag. Repeat it on restart.
+
 With noise enabled, `sim --json-out FILE`
 reports `trannoise.fmax_hz`, `noise_fmax_source` (`auto` or `explicit`) and
 `cell_limited_steps` per run. The counter includes accepted steps that end

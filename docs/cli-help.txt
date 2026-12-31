@@ -136,6 +136,8 @@ With .option savecurrents, named branch currents supplement default or requested
   --restore FILE       Alias for --restart
   --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
                        auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
+  --noise-fmin HZ      Set the lowest flicker corner independently of stop time.
+                       Requires flicker noise and 0 < fmin < fmax. White noise is unchanged.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
@@ -1318,7 +1320,7 @@ Analog simulation and reporting
   --sweep [--json]               Scalar results at each deck corner
   --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
-  --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
+  --noise-fmax HZ  --noise-fmin HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --param-seed N  --variation all|process|mismatch
   --parasitics FILE             Add DSPF or SPEF RC to a single analog deck
   --dspf FILE                   Replace one matching cell with its DSPF devices and RC
@@ -1365,7 +1367,7 @@ and the committed trajectory and event log hashes.
 Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
 Named islands have independent local draws and share Spectre process variation.
 Binding cosim map checks can mark a row failed or unresolved independently of yield.
-Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
+Transient and cosim MC accept --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
 In tran and cosim, the draw replaces the selected waveform for the entire trial.
@@ -2867,7 +2869,7 @@ Analyze the final fundamental period of a .tran deck.
   FREQ must be positive and finite. One full period must fit between tstart and tstop.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
-  --noise-fmax, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
+  --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
 four integrates each dense step with Hermite quadrature. fft samples dense output on a
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.
@@ -2890,7 +2892,7 @@ Analyze the final fundamental period of a .tran deck.
   FREQ must be positive and finite. One full period must fit between tstart and tstop.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
-  --noise-fmax, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
+  --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
 four integrates each dense step with Hermite quadrature. fft samples dense output on a
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.

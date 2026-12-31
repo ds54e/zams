@@ -272,7 +272,7 @@ and the committed trajectory and event log hashes.
 Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
 Named islands have independent local draws and share Spectre process variation.
 Binding cosim map checks can mark a row failed or unresolved independently of yield.
-Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
+Transient and cosim MC accept --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
 In tran and cosim, the draw replaces the selected waveform for the entire trial.
@@ -493,6 +493,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--probe",
                 "--harmonics",
                 "--noise-fmax",
+                "--noise-fmin",
                 "--noise-seed",
                 "--noise-flicker",
                 "--noise-scale",
@@ -638,6 +639,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--levels",
                 "--pilot",
                 "--noise-fmax",
+                "--noise-fmin",
                 "--noise-seed",
                 "--noise-flicker",
                 "--noise-scale",
