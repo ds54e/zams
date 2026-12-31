@@ -224,12 +224,11 @@ impl PurityReport {
             for limit in [0, ENABLE_LIM] {
                 let mut repeats = true;
                 let mut independent_of_bias_history = true;
-                // Declared abstime use may only affect outputs outside the probe window.
-                // An accept callback can change history even when every
-                // speculative evaluation is perfectly repeatable.
-                let mut independent_of_time =
-                    !arena.model_uses_abstime() && !arena.has_accept() && !arena.has_events();
-                let mut independent_of_time_history = true;
+                // Speculative evaluations never exercise state latched on accept
+                // or at an event. Explicit abstime alone can still be periodic.
+                let no_accept_or_events = !arena.has_accept() && !arena.has_events();
+                let mut independent_of_time = !arena.model_uses_abstime() && no_accept_or_events;
+                let mut independent_of_time_history = num_states == 0 || no_accept_or_events;
                 let mut first_tran_time = None;
                 for (mode, time) in [
                     (ANALYSIS_DC, 0.0),

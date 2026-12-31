@@ -6172,6 +6172,53 @@ N1 a 0 mm
 }
 
 #[test]
+fn pss_rejects_event_latched_osdi_state() -> zams_cli::test_support::Result<()> {
+    let b = Bench::new();
+    // The second descriptor latches a transition on accept. Speculative
+    // evaluations alone see the same resistor at every probe point.
+    native::compile(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_compat.c"),
+        &b.0.join("latch.osdi"),
+        &["-DSTRIDE=400", "-DNO_NOISE", "-DCONTRACT"],
+    );
+    let deck = "event-latched resistor
+V1 in 0 DC 1 AC 1 SIN(1 0.1 1meg)
+R1 in o 1k
+C1 o 0 20p
+N1 o 0 m
+.model m resistor_2
+.control
+pre_osdi ./latch.osdi
+.endc
+.tran 5n 2u
+.end";
+    for mode in ["pss", "pac", "pnoise"] {
+        let mut args = vec!["--period", "1u", "--probe", "v(o)"];
+        if mode != "pss" {
+            args.extend(["--frequency", "10k"]);
+        }
+        let out = b.analysis(mode, "latch.sp", deck, &args);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{mode}: {msg}");
+        assert!(
+            msg.contains("requires smooth deterministic memoryless"),
+            "{mode}: {msg}"
+        );
+    }
+
+    // The circuit also guards callbacks, so check the device verdict itself.
+    let loaded =
+        zams_cli::test_support::deck::load_deck(&b.0.join("latch.sp"), &Default::default())?;
+    let arena = loaded.circuit()?.osdi_probe_arena(0)?;
+    assert!(arena.num_states() > 0 && arena.has_events() && arena.has_accept());
+    let report = arena.purity_report();
+    assert!(report.repeatable && report.snapshot_replays && report.limiter_replays);
+    assert!(!report.unlimited_memoryless);
+    Ok(())
+}
+
+#[test]
 fn pss_accepts_a_repeating_osdi_tone() {
     let b = Bench::new();
     periodic_osdi(&b);

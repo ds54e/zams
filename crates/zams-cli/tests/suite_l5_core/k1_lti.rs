@@ -192,15 +192,35 @@ C1 b 0 1p
 .tran 1n 100n 0 0.05n
 .end"
         );
-        bench.output(&deck, "sim", &["--probe", "v(b)", "--verify-ngspice"])
+        bench.output(
+            &deck,
+            "sim",
+            &[
+                "--probe",
+                "v(b)",
+                "--verify-ngspice",
+                "--json-out",
+                "checks.json",
+            ],
+        )
     };
     let expected = success(run(""));
     for card in [".ASSERT v(b) max=1.5", ".soa v(b) 2", ".biaschk v(b) 1.5"] {
         assert_eq!(success(run(card)), expected, "{card}");
     }
-    let violated = run(".assert v(b) max=0.1");
+    for card in [".assert v(b) max=0.1", ".biaschk v(b) 0.1"] {
+        let violated = run(card);
+        assert_eq!(violated.status.code(), Some(1), "{card}");
+        assert!(String::from_utf8_lossy(&violated.stderr).contains(".assert violated"));
+    }
+    // A passing assertion requests monitor evaluation in sim. Only the SOA limit fails.
+    let violated = run(".assert v(b) 1.5\n.soa v(b) 0.1");
     assert_eq!(violated.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&violated.stderr).contains(".assert violated"));
+    let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
+    assert!(
+        checks.contains(r#""kind":"soa","status":"FAIL""#),
+        "{checks}"
+    );
 }
 
 #[test]

@@ -218,8 +218,8 @@ impl DiskRecord {
         });
         key.count(lib.descriptor_stride);
         if lib.version() == crate::AbiVersion::V0_5 {
-            // Earlier certificates could classify accept callbacks as pure.
-            key.0.push(1);
+            // Earlier 0.5 certificates could mark event-latched state as memoryless.
+            key.0.push(2);
         }
         let mut header = key.0.clone();
         let model = arena.model();

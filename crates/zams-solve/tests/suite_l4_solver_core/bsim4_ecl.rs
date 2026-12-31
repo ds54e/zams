@@ -42,7 +42,7 @@ Rl o 0 1meg
         let out = c.node("o").unwrap().0;
         close(x[out], 1.1999988e-6);
         assert_eq!(c.dc_stats().stage, 0, "rgatemod={mode}");
-        assert!(c.dc_residual(0., &x)?.iter().all(|v| v.abs() < 1e-12));
+        assert!(c.dc_residual(0., &x)?.iter().all(|v| v.abs() < 1e-13));
         // A sweep lacks the cold operating point's implicit PTC fallback.
         for point in c.dc_sweep_values("vin", &[0.2, 0.4, 0.6], &Backend::Sparse)? {
             close(point.x[out], x[out]);
