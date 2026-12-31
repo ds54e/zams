@@ -283,7 +283,7 @@ fn validate_outputs(
         return Ok(());
     }
     let mut devices = Vec::new();
-    let signals = crate::cards::parse_signals(cmd, args, true, |label| {
+    let signals = crate::cards::parse_signals(cmd, args, None, |label| {
         if let Some((device, _)) = label.strip_prefix('@').and_then(|s| s.rsplit_once('[')) {
             devices.push(device.to_ascii_lowercase());
         }

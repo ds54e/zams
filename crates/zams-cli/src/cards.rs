@@ -663,11 +663,14 @@ impl SaveSet {
         self.all_voltages || self.all_currents || (self.no_sub && self.labels.is_empty())
     }
 
-    fn collect(lines: &[SpiceLine]) -> Result<BTreeMap<String, Self>> {
+    fn collect(
+        lines: &[SpiceLine],
+        warnings: &Mutex<BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Self>> {
         let mut sets = BTreeMap::<String, Self>::new();
         for line in lines.iter().filter(|l| l.text.starts_with(OUTPUT)) {
             let (directive, args) = split(&line.text[OUTPUT.len()..]);
-            Self::add_output(&mut sets, directive, args, line.source.as_ref())?;
+            Self::add_output(&mut sets, directive, args, line.source.as_ref(), warnings)?;
         }
         Ok(sets)
     }
@@ -677,15 +680,30 @@ impl SaveSet {
         directive: &str,
         args: &str,
         source: Option<&SourceLine>,
+        warnings: &Mutex<BTreeSet<String>>,
     ) -> Result<()> {
         let (analysis, operands) = output_operands(directive, args);
-        let mut all = operands.is_empty();
+        let mut voltages = operands.is_empty();
+        let mut currents = operands.is_empty();
         let mut labels = Vec::new();
-        parse_signals(directive, args, false, |label| {
-            if label.eq_ignore_ascii_case("all") {
-                all = true;
-            } else if label.starts_with('@') || label.contains('(') {
-                labels.push(label.to_ascii_lowercase());
+        let mut warn = |label: &str| {
+            crate::front::record_warning(
+                warnings,
+                crate::front::located_at(
+                    source,
+                    format!("ignoring unsupported {directive} signal {label}"),
+                ),
+            );
+        };
+        parse_signals(directive, args, Some(&mut warn), |label| {
+            match lowercase(label).as_ref() {
+                "all" => (voltages, currents) = (true, true),
+                "allv" => voltages = true,
+                "alli" => currents = true,
+                _ if label.starts_with('@') || label.contains('(') => {
+                    labels.push(label.to_ascii_lowercase())
+                }
+                _ => {}
             }
         })?;
         for key in ["tran", "dc", "ac", "op", "noise", "hb", "pss"] {
@@ -693,8 +711,8 @@ impl SaveSet {
                 continue;
             }
             let set = sets.entry(key.into()).or_default();
-            set.all_voltages |= all;
-            set.all_currents |= all;
+            set.all_voltages |= voltages;
+            set.all_currents |= currents;
             for label in &labels {
                 set.insert(label.clone(), crate::front::located_at(source, directive));
             }
@@ -842,6 +860,7 @@ const SPECTRE_SWITCH: &str = ".spectre_switch";
 #[derive(Default)]
 pub(crate) struct OutputCard {
     pending: Option<(SourceLine, &'static str)>,
+    local_probe: bool,
     args: String,
     depth: usize,
     quote: Option<char>,
@@ -903,6 +922,7 @@ impl OutputCard {
             ".save" if subckt_depth == 0 => ".save",
             _ => return false,
         };
+        self.local_probe = subckt_depth != 0;
         self.pending = Some((source(), directive));
         self.args.clear();
         self.depth = 0;
@@ -927,6 +947,12 @@ impl OutputCard {
             let args = &self.args;
             parse_output_card(directive, args)
                 .map_err(|e| format!("{source}: invalid {directive} {args:?}: {e}"))?;
+            if self.local_probe {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {source}: ignoring .probe {args} inside .subckt"
+                );
+            }
         }
         Ok(())
     }
@@ -967,13 +993,13 @@ fn advisory_probe(label: &str) -> bool {
 }
 
 fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::probe_core::Signal>> {
-    parse_signals(directive, args, false, |_| {})
+    parse_signals(directive, args, Some(&mut |_| {}), |_| {})
 }
 
 pub(crate) fn parse_signals(
     directive: &str,
     args: &str,
-    strict: bool,
+    mut ignored: Option<&mut dyn FnMut(&str)>,
     mut emit: impl FnMut(&str),
 ) -> Result<Vec<crate::probe_core::Signal>> {
     use crate::probe_core::Signal;
@@ -1015,6 +1041,7 @@ pub(crate) fn parse_signals(
             }
             // ngspice also accepts built-in vectors.
             if label.eq_ignore_ascii_case("all")
+                || (directive == ".probe" && matches!(lowercase(label).as_ref(), "allv" | "alli"))
                 || [
                     "onoise_spectrum",
                     "inoise_spectrum",
@@ -1028,13 +1055,16 @@ pub(crate) fn parse_signals(
                 continue;
             }
             if !Signal::supports(label, analysis) {
-                // Preserve advisory vendor calls such as .probe p(r1).
+                // Compatibility checks reject vendor calls. A run keeps the
+                // other signals and reports each omitted call at its source.
+                if directive == ".probe" && advisory_probe(label) {
+                    if let Some(ignore) = &mut ignored {
+                        ignore(label);
+                        continue;
+                    }
+                }
                 // Only control save accepts arbitrary bare vector names.
-                if (directive == ".probe"
-                    && (matches!(lowercase(label).as_ref(), "allv" | "alli")
-                        || (!strict && advisory_probe(label))))
-                    || (directive == "save"
-                        && crate::deck::probe::validate_name(label, "vector").is_ok())
+                if directive == "save" && crate::deck::probe::validate_name(label, "vector").is_ok()
                 {
                     continue;
                 }
@@ -2584,7 +2614,7 @@ impl Cards {
         if !deferred {
             self.control.check_sweep(self.analysis.as_deref())?;
             if outputs {
-                self.saves = SaveSet::collect(&self.lines)?;
+                self.saves = SaveSet::collect(&self.lines, &self.option_warnings)?;
             }
             return Ok(());
         }
@@ -2644,7 +2674,7 @@ impl Cards {
                 return Err(SpectreSwitch(line.source.clone().unwrap()).into());
             }
             {
-                let outputs = SaveSet::collect(&lines)?;
+                let outputs = SaveSet::collect(&lines, &self.option_warnings)?;
                 if point > 0 && outputs != self.saves {
                     return Err("conditional output cards change across sweep points".into());
                 }

@@ -536,3 +536,39 @@ fn batch_alter_descending_dc_and_zero_hz_linear_ac_preserve_csv_bytes() {
     assert_eq!(batch_csv(&b, &mixed, "1"), expected);
     assert_eq!(batch_csv(&b, &mixed, "4"), expected);
 }
+
+#[test]
+fn probe_warns_for_each_omitted_call_and_keeps_wildcards() {
+    let b = Bench::new();
+    b.deck(&format!(
+        "{RC}\n.tran 1n 2n\n.probe tran allv vr=par('v(in)-v(out)') p(r1)\n+ vv(in) @r1[p]"
+    ));
+    let out = b.run(&["case.sp", "-o", "wave.csv"], true);
+    let log = String::from_utf8(out.stderr).unwrap();
+    for call in ["par('v(in)-v(out)')", "p(r1)", "vv(in)"] {
+        assert!(
+            log.lines().any(|line| line.contains("case.sp:7:")
+                && line.contains(".probe")
+                && line.contains(call)),
+            "{log}"
+        );
+    }
+    assert!(b
+        .text("wave.csv")
+        .starts_with("time_s,v(in),v(out),@r1[p]\n"));
+    b.deck(&format!("{RC}\n.tran 1n 2n\n.probe alli v(out)"));
+    assert!(b
+        .ok(&["sim", "--netlist", "case.sp"])
+        .starts_with("time_s,i(vin),v(out)\n"));
+}
+
+#[test]
+fn probe_inside_subcircuit_reports_the_ignored_card() {
+    let b = Bench::new();
+    b.deck("V1 x 0 1\nX1 x cell\n.subckt cell p\nR1 p 0 1k\n.probe v(p)\n.ends\n.op");
+    let log = String::from_utf8(b.run(&["case.sp"], true).stderr).unwrap();
+    assert!(
+        log.contains("case.sp:6: ignoring .probe v(p) inside .subckt"),
+        "{log}"
+    );
+}

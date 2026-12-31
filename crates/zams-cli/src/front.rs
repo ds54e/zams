@@ -2503,7 +2503,7 @@ pub(crate) fn warn_option_once(cards: &Cards, warning: String) {
     record_warning(&cards.option_warnings, warning);
 }
 
-fn record_warning(warnings: &std::sync::Mutex<BTreeSet<String>>, warning: String) {
+pub(crate) fn record_warning(warnings: &std::sync::Mutex<BTreeSet<String>>, warning: String) {
     if warnings.lock().unwrap().insert(warning.clone()) {
         let _ = writeln!(std::io::stderr(), "warning: {warning}");
     }

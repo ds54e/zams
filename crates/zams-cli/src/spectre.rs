@@ -1724,6 +1724,7 @@ impl Template {
                         &directive,
                         args,
                         Some(&line.origin),
+                        &cards.option_warnings,
                     )?;
                 } else if spice_advisory(&directive) {
                     crate::front::warn_option_once(
