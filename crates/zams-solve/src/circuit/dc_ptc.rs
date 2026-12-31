@@ -44,6 +44,17 @@ impl Work {
         self.iterations >= MAX_ITERATIONS || self.factors + self.updates + 2 > MAX_FACTORS
     }
 
+    fn audit<T>(
+        &mut self,
+        check: impl FnOnce(&mut dc_root::Budget) -> dc_root::Check<T>,
+    ) -> dc_root::Check<T> {
+        let remaining = MAX_FACTORS - self.factors - self.updates;
+        let mut budget = dc_root::Budget(remaining);
+        let result = check(&mut budget);
+        self.factors += remaining - budget.0;
+        result
+    }
+
     fn solve(&mut self, j: &Matrix, rhs: &[f64]) -> Result<Vec<f64>> {
         if self
             .cache
@@ -75,13 +86,25 @@ impl Work {
             self.factors += 1;
             a.lu.ptc_repivot()?;
         }
-        a.valid = true;
         let mut dx = rhs.to_vec();
         a.lu.solve(&mut dx, &mut a.work);
-        let eta = j.backward_error(&dx, rhs);
+        // A sparse solve of a PEX network can lose the last bits of
+        // a small branch drop. Refine against the original matrix with
+        // the same LU. Never accept a trial above the backward-error cap.
+        let mut eta = j.backward_error(&dx, rhs);
+        if eta.is_finite() && eta > crate::linear::BACKWARD_LIMIT {
+            let mut residual = vec![0.; rhs.len()];
+            j.compensated_residual(&dx, rhs, &mut residual);
+            a.lu.solve(&mut residual, &mut a.work);
+            for (x, correction) in dx.iter_mut().zip(residual) {
+                *x += correction;
+            }
+            eta = j.backward_error(&dx, rhs);
+        }
         if !eta.is_finite() || eta > crate::linear::BACKWARD_LIMIT {
             return Err(error("PTC linear residual exceeds tolerance"));
         }
+        a.valid = true;
         Ok(dx)
     }
 }
@@ -89,10 +112,9 @@ impl Work {
 impl DcSearch<'_> {
     pub(super) fn implicit_ptc(&self, _seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
         check_stop(self.stop)?;
-        let mut cold = self.circuit.worker_without_probes(&[])?;
-        cold.disable_adjoint_bypass()?;
-        // Wave B holds a representative only while solving the external
-        // block. Here its equation is charge. Keep actual IC constraints.
+        // A shallow view retains the caller's workspace, model history
+        // and switch state. Release only holds appended by charge closure.
+        let mut caller = self.circuit.clone();
         let mut terms = DcTerms {
             swept: self.terms.swept,
             swept2: self.terms.swept2,
@@ -100,16 +122,12 @@ impl DcSearch<'_> {
             clamp_ic: self.terms.clamp_ic,
             ..DcTerms::CLEAN
         };
-        if terms.clamp_ic && cold.charge_closure.is_some() {
-            let held: Vec<_> = cold
-                .dc_clamps()
-                .iter()
-                .copied()
-                .filter(|n| !cold.is_charge_row(n.0))
-                .collect();
-            terms.clamp_ic = !held.is_empty();
-            cold.active_clamps = Some(held.into());
+        if let Some(count) = self.terms.physical_ic_count {
+            caller.active_clamps = Some(caller.dc_clamps()[..count].into());
+            terms.clamp_ic = count != 0;
         }
+        let mut cold = caller.worker_without_probes(&[])?;
+        cold.disable_adjoint_bypass()?;
         let path = DcSearch::with_history(
             &cold,
             self.t,
@@ -119,7 +137,7 @@ impl DcSearch<'_> {
             cold.sweep_snapshot(),
         );
         let mut work = Work::default();
-        let result = path.continue_dc(&mut work, require_rank);
+        let result = path.continue_dc(&mut work, require_rank, &caller);
         let mut w = self.circuit.workspace.lock().unwrap();
         w.lu_calls.0 += work.factors;
         w.lu_calls.1 += work.updates;
@@ -146,6 +164,9 @@ impl DcSearch<'_> {
         modes: &[dc_root::Mode],
     ) -> Result<(Vec<f64>, Vec<f64>, usize)> {
         let c = self.circuit;
+        assert!(modes
+            .windows(2)
+            .all(|pair| pair[0].index() < pair[1].index()));
         let mut x = old.to_vec();
         for iter in 0..16 {
             if work.exhausted() {
@@ -165,7 +186,9 @@ impl DcSearch<'_> {
             for i in 0..x.len() {
                 // Both physical C/h and the artificial diagonal have
                 // conductance units. Neither belongs in a Coulomb row.
-                if modes.binary_search_by_key(&i, dc_root::Mode::index).is_ok() {
+                if c.is_charge_row(i)
+                    || modes.binary_search_by_key(&i, dc_root::Mode::index).is_ok()
+                {
                     continue;
                 }
                 if !(self.terms.clamp_ic && c.dc_clamps().contains(&Node(i))) {
@@ -190,7 +213,12 @@ impl DcSearch<'_> {
         Err(error("implicit PTC Newton limit"))
     }
 
-    fn continue_dc(&self, work: &mut Work, require_rank: bool) -> Result<Vec<f64>> {
+    fn continue_dc(
+        &self,
+        work: &mut Work,
+        require_rank: bool,
+        caller: &Circuit,
+    ) -> Result<Vec<f64>> {
         let c = self.circuit;
         let mut old = vec![0.; c.core.init.len()];
         for &node in &c.core.ic_nodes {
@@ -236,11 +264,9 @@ impl DcSearch<'_> {
                     break;
                 }
                 self.resume()?;
-                let remaining = MAX_FACTORS - work.factors - work.updates;
-                let mut budget = dc_root::Budget(remaining);
-                let result = dc_root::probe(c, self.t, &x, self.terms, &mut budget);
-                work.factors += remaining - budget.0;
-                let probe = result.map_err(error)?;
+                let probe = work
+                    .audit(|budget| dc_root::probe(c, self.t, &x, self.terms, budget))
+                    .map_err(error)?;
                 // The audit can describe passive null modes even under
                 // strict DC policy. Only a planned island or a certified
                 // cutoff diffusion has authority to replace KCL here.
@@ -257,7 +283,11 @@ impl DcSearch<'_> {
                     continue;
                 }
                 self.resume()?;
-                let Ok(report) = c.accept_dc_root(self.t, &x, self.terms) else {
+                // The independent endpoint audit belongs to the original
+                // circuit, including its physical IC list and native history.
+                let Ok(report) = work.audit(|budget| {
+                    caller.accept_dc_root_with_budget(self.t, &x, self.terms, budget)
+                }) else {
                     continue;
                 };
                 if require_rank && report.index_two {
@@ -278,10 +308,13 @@ impl DcSearch<'_> {
 }
 
 fn passive(c: &Circuit) -> Vec<dc_root::Mode> {
-    c.charge_closure
+    let mut modes: Vec<_> = c
+        .charge_closure
         .iter()
         .flat_map(|plan| plan.components.iter().map(dc_root::Mode::passive))
-        .collect()
+        .collect();
+    modes.sort_unstable_by_key(dc_root::Mode::index);
+    modes
 }
 
 fn apply(c: &Circuit, x: &mut [f64], dx: Vec<f64>) {

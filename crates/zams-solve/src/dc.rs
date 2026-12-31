@@ -953,6 +953,16 @@ impl Circuit {
     // Only the source selections and explicit physical IC holds belong
     // to the endpoint. Search shunts, stepping and limiting end upstream.
     fn accept_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> dc_root::Check<dc_root::Report> {
+        self.accept_dc_root_with_budget(t, x, terms, &mut dc_root::Budget(u64::MAX))
+    }
+
+    fn accept_dc_root_with_budget(
+        &self,
+        t: f64,
+        x: &[f64],
+        terms: DcTerms,
+        budget: &mut dc_root::Budget,
+    ) -> dc_root::Check<dc_root::Report> {
         assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
         assert_eq!(terms.alpha, 1.);
         assert!(!terms.clamp_nodeset);
@@ -978,7 +988,7 @@ impl Circuit {
             sample
                 .disable_adjoint_bypass()
                 .map_err(|_| "clean bypass reset")?;
-            return dc_root::check(&sample, t, x, clean);
+            return dc_root::check(&sample, t, x, clean, budget);
         }
         if sample
             .workspace
@@ -992,7 +1002,7 @@ impl Circuit {
         }
         let entry = sample.sweep_snapshot();
         let bypass = sample.snapshot_bypass();
-        let verdict = dc_root::check(&sample, t, x, clean);
+        let verdict = dc_root::check(&sample, t, x, clean, budget);
         let restored = sample.native_restore(&entry);
         sample.restore_bypass(bypass.as_deref());
         restored.map_err(|_| "clean native rollback")?;
