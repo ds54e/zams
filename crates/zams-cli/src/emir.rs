@@ -872,12 +872,16 @@ fn analyze(
             let mut replay = None;
             if let (Some(method), Engine::Direct(sim)) = (refinement, &engine) {
                 let mut fine = traces.clone();
+                let mut previous_jump = false;
                 let result = sim.replay_peaks(stop, |step, right| {
-                    for trace in &mut fine {
-                        trace.observe(step, right, pad);
-                    }
-                    bounce =
-                        bounce.max(zams_solve::emir::peak_voltage(step, right, ground, GROUND));
+                    bounce = bounce.max(c.observe_emir_step(
+                        &mut fine,
+                        step,
+                        right,
+                        pad,
+                        ground,
+                        &mut previous_jump,
+                    ));
                     Ok(())
                 })?;
                 let count = result.steps;
@@ -895,6 +899,7 @@ fn analyze(
             let mut steps = 0;
             resolved = stop > 0.;
             let mut time = 0.;
+            let mut previous_jump = false;
             let mut at_break = scheduled(&c, time);
             let mut interval = 0;
             let mut part = 1;
@@ -969,10 +974,8 @@ fn analyze(
                         && step.first == *right
                         && (step.stage.is_empty() || step.first.as_ref() == step.stage.as_slice());
                 }
-                for trace in &mut traces {
-                    trace.observe(&step, right, pad);
-                }
-                let peak = zams_solve::emir::peak_voltage(&step, right, ground, GROUND);
+                let peak =
+                    c.observe_emir_step(&mut traces, &step, right, pad, ground, &mut previous_jump);
                 if use_amg {
                     amg_finite(peak, "ground bounce voltage")?;
                 }

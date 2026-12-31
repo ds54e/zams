@@ -505,3 +505,52 @@ fn issue_1566_amg_certifies_milliohm_vias_on_a_resistive_tree() {
         }
     }
 }
+
+#[test]
+fn issue_1565_switched_load_does_not_overshoot_its_two_levels() {
+    for method in ["", ".options method=be"] {
+        let f = Fixture::new(&format!(
+            "two-level load
+V1 vdd 0 1
+V2 g 0 PULSE(0 1 1n .1n .1n 1n 4n)
+B1 c 0 I='v(g)>0.5 ? 9m : 1m'
+{method}
+.tran 50p 10n
+.end"
+        ));
+        fs::write(f.0.join("grid.spef"), "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd c 2 W=1u layer=M1\n*END\n").unwrap();
+        fs::write(
+            f.0.join("metal.toml"),
+            "[M1]\navg=\"100 mA/um\"\nrms=\"100 mA/um\"\npeak=\"10 mA/um\"\n",
+        )
+        .unwrap();
+        let args = [
+            "emir",
+            "test.sp",
+            "--spef",
+            "grid.spef",
+            "--pad",
+            "vdd",
+            "--limits",
+            "metal.toml",
+            "--json",
+        ];
+        for (extra, code) in [(&[][..], 5), (&["--peak-basis", "refined"], 0)] {
+            let doc = parse(&f.run(&[&args[..], extra].concat(), code));
+            let wire = &doc["summary"]["segments"].array()[0];
+            assert!((wire["i_peak_a"].number() - 0.009).abs() < 1e-12);
+            assert!((wire["v_drop_v"].number() - 0.018).abs() < 1e-12);
+        }
+        // A genuine overload remains binding.
+        fs::write(
+            f.0.join("metal.toml"),
+            "[M1]\navg=\"100 mA/um\"\nrms=\"100 mA/um\"\npeak=\"8 mA/um\"\n",
+        )
+        .unwrap();
+        let doc = parse(&f.run(&args, 1));
+        assert_eq!(
+            doc["summary"]["segments"].array()[0]["status"].string(),
+            "FAIL"
+        );
+    }
+}
