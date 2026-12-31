@@ -1000,11 +1000,11 @@ impl State {
         self.sweeps.last_mut().unwrap().push(name);
     }
 
-    // Match lookup: a current vector (including a bare probe alias) takes
-    // precedence over a variable initialized before the first analysis.
+    // Match lookup for bare names. A local vector or node voltage shadows
+    // a shared variable, but an implicit branch-current alias does not.
     fn uses_const(&self, plot: &str, key: &str) -> bool {
         self.plots["const"].vars.contains_key(key)
-            && saved_vector(key, |name| self.plots[plot].vars.get(name)).is_none()
+            && expr::direct_vector(key, |name| self.plots[plot].vars.get(name)).is_none()
     }
 
     fn let_binding(&mut self, args: &str) -> Result<()> {

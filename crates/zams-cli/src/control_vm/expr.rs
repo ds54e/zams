@@ -306,13 +306,16 @@ pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Opt
     saved_vector_or_variable(key, get, None)
 }
 
+pub(super) fn direct_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    get(key).or_else(|| get(&format!("v({key})")))
+}
+
 fn saved_vector_or_variable<T>(
     key: &str,
     get: impl Fn(&str) -> Option<T>,
     variable: Option<T>,
 ) -> Option<T> {
-    get(key)
-        .or_else(|| get(&format!("v({key})")))
+    direct_vector(key, &get)
         .or(variable)
         .or_else(|| {
             get(&format!(
