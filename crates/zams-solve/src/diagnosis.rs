@@ -200,6 +200,12 @@ impl fmt::Display for IdealConflict {
     }
 }
 
+enum VoltageProjection {
+    Startup,
+    EventTrial,
+    VoltageJump,
+}
+
 impl Circuit {
     /// Inspect full-strength ideal voltage laws, closed contacts and active IC
     /// clamps without evaluating devices or changing solver state. Returns the
@@ -554,10 +560,23 @@ impl Circuit {
     /// An ideal source can transfer impulse charge between its terminals.
     /// Only a path to ground can change the component's total charge.
     pub(crate) fn uic_sources(&self) -> Result<UicSources> {
-        self.uic_projection_sources(false)
+        self.projection_sources(VoltageProjection::Startup)
+    }
+
+    pub(crate) fn voltage_jump_sources(&self) -> Result<UicSources> {
+        self.projection_sources(VoltageProjection::VoltageJump)
     }
 
     pub(super) fn uic_projection_sources(&self, event_trial: bool) -> Result<UicSources> {
+        self.projection_sources(if event_trial {
+            VoltageProjection::EventTrial
+        } else {
+            VoltageProjection::Startup
+        })
+    }
+
+    fn projection_sources(&self, mode: VoltageProjection) -> Result<UicSources> {
+        let event_trial = matches!(mode, VoltageProjection::EventTrial);
         let core = &self.core;
         if (core.kvl.is_empty() && !self.has_meyer_gates()) || core.q.pat.nnz() == 0 {
             return Ok(UicSources::default());
@@ -609,6 +628,12 @@ impl Circuit {
                 if !self.differential(pin.0) {
                     connect(pin, GROUND, true);
                 }
+            }
+        } else if matches!(mode, VoltageProjection::VoltageJump) {
+            // A dependent output plate must be free to follow the imposed
+            // jump. A transient event must never reapply startup IC holds.
+            for (_, [p, n]) in self.impulse_branches() {
+                connect(p, n, false);
             }
         } else {
             for source in self.uic_voltages() {

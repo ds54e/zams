@@ -2551,6 +2551,36 @@ impl Circuit {
             root.map(|x| (x, search.steps))
         };
         let result = (|| {
+            // On large cold MOS systems a deficient tangent or a floating
+            // charge constraint can defeat all four seeds of every static
+            // continuation. Try the moving C/h regularization once, before
+            // cloning and replaying the portfolio. Preserve explicit basin
+            // selection and the ordinary order for warm starts and sweeps.
+            let cold = last_attempt
+                && search.terms.cold_init
+                && (terms.clean() || self.charge_closure.is_some())
+                && terms.swept.is_none()
+                && terms.swept2.is_none()
+                && matches!(terms.pass, DcPass::Standard);
+            let rank_failure =
+                |e: &AmsError| matches!(e, AmsError::ProtocolViolation(s) if dc_rank_failure(s));
+            let early_ptc = cold
+                && self.traits().osdi
+                && self.large_dc_recovery()
+                && (rank_failure(&cause) || terms.physical_ic_count.is_some())
+                && !self.latch_scc
+                && self.nodeset_clamps().is_empty()
+                && self
+                    .core
+                    .recipes
+                    .iter()
+                    .any(|(r, _)| dc_root::native_mos(&r.model));
+            let mut ptc_failure = String::new();
+            if early_ptc {
+                if let Some(root) = search.try_ptc(guess, true, &mut ptc_failure)? {
+                    return Ok(root);
+                }
+            }
             let mut next = 0;
             let mut gmin_failures = String::new();
             let mut series_gmin = terms.clean() && self.use_series_gmin();
@@ -2731,49 +2761,19 @@ impl Circuit {
                         return Ok(root);
                     }
                 }
-                // Keep all existing choices of basin ahead of the cold
-                // restart, including the final triangular SCC polish.
-                let rank_failure =
-                    matches!(&cause, AmsError::ProtocolViolation(s) if dc_rank_failure(s));
-                let automatic = search.terms.cold_init
-                    && (terms.clean() || self.charge_closure.is_some())
-                    && terms.swept.is_none()
-                    && terms.swept2.is_none()
-                    && matches!(terms.pass, DcPass::Standard)
+                // A failed cold attempt is independent of the portfolio
+                // seeds. Keep its diagnostic without spending a second budget.
+                let automatic = cold
                     && (self.traits().osdi
-                        || (rank_failure
+                        || (rank_failure(&cause)
                             && (!self.core.mos1_group.is_empty()
                                 || !self.core.bsim4_batches.is_empty())));
-                if self.implicit_ptc || automatic {
-                    search.resume()?;
-                    let result =
-                        self.record_stage("implicit_ptc", || search.implicit_ptc(guess, automatic));
-                    search.resume()?;
-                    match result {
-                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                        Ok(root) => {
-                            let mut w = self.workspace.lock().unwrap();
-                            w.dc_stats.stage = 7;
-                            w.dc_stats.portfolio_index = None;
-                            return Ok(root);
-                        }
-                        // Preserve the established top-level error for
-                        // generic, automatically tried native limiters.
-                        Err(e)
-                            if self.implicit_ptc
-                                || !self.traits().osdi
-                                || !self.core.mos1_group.is_empty()
-                                || self
-                                    .core
-                                    .recipes
-                                    .iter()
-                                    .any(|(r, _)| dc_root::native_mos(&r.model)) =>
-                        {
-                            gmin_failures.push_str(&format!("; PTC: {e}"));
-                        }
-                        Err(_) => (),
+                if !early_ptc && (self.implicit_ptc || automatic) {
+                    if let Some(root) = search.try_ptc(guess, automatic, &mut ptc_failure)? {
+                        return Ok(root);
                     }
                 }
+                gmin_failures.push_str(&ptc_failure);
             }
             if let AmsError::ProtocolViolation(message) = &mut cause {
                 message.insert_str(

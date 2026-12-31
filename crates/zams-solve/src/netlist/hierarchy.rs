@@ -6,7 +6,7 @@ use super::{
 };
 use crate::circuit::SourceMultiplier;
 use crate::expr::{references_name, references_parameter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -37,7 +37,9 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 
 #[derive(Default)]
 struct Block {
-    instances: BTreeMap<String, usize>,
+    instances: BTreeMap<Arc<str>, usize>,
+    reusable: bool,
+    nominal_only: bool,
     globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
@@ -46,7 +48,7 @@ struct Block {
     local_tnom: Option<(String, Option<SourceLine>)>,
     geometry_scale: Option<(String, Option<SourceLine>)>,
     wnflag: Option<(String, Option<SourceLine>)>,
-    ports: Vec<String>,
+    ports: Arc<BTreeMap<String, usize>>,
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
     children: BTreeMap<String, Block>,
@@ -55,6 +57,72 @@ struct Block {
 }
 
 impl Block {
+    // Propagate private state through X calls, including forward references
+    // and calls to lexical siblings. Do not validate unused definitions here.
+    // The block tree is stationary during this pass. The work list follows
+    // call edges without recursion, even for cyclic or very deep input.
+    fn exclude_private_callees(&mut self) {
+        let mut callers = HashMap::<_, Vec<_>>::new();
+        let mut private = Vec::new();
+        let mut nominal = Vec::new();
+        let mut pending = vec![vec![&*self]];
+        while let Some(lexical) = pending.pop() {
+            for body in lexical.last().unwrap().children.values() {
+                let id = std::ptr::from_ref(body);
+                let mut path = lexical.clone();
+                path.push(body);
+                if body.nominal_only {
+                    nominal.push(id);
+                }
+                if !body.reusable {
+                    private.push(id);
+                } else if !body.instances.is_empty() {
+                    for card in &body.cards {
+                        if card.kind.unwrap_or(card.cmd.as_bytes()[0]) != b'x' {
+                            continue;
+                        }
+                        let target = reusable_callee(&card.args)
+                            .and_then(|sub| find_subcircuit(path.iter().copied(), &sub));
+                        if let Some((_, child)) = target {
+                            callers
+                                .entry(std::ptr::from_ref(child))
+                                .or_default()
+                                .push(id);
+                        } else {
+                            private.push(id);
+                            break;
+                        }
+                    }
+                }
+                if !body.children.is_empty() {
+                    pending.push(path);
+                }
+            }
+        }
+        let propagate = |mut pending: Vec<_>| {
+            let mut seen = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if seen.insert(id) {
+                    if let Some(parents) = callers.get(&id) {
+                        pending.extend(parents);
+                    }
+                }
+            }
+            seen
+        };
+        let excluded = propagate(private);
+        let conditional = propagate(nominal);
+        let mut blocks = vec![self];
+        while let Some(body) = blocks.pop() {
+            let id = std::ptr::from_ref(body);
+            body.nominal_only = conditional.contains(&id);
+            if excluded.contains(&id) {
+                body.reusable = false;
+            }
+            blocks.extend(body.children.values_mut());
+        }
+    }
+
     // A later instance can declare a global used by an earlier sibling.
     // Follow lexical bindings before flattening, visiting each definition
     // once even when many instances share it or the hierarchy has a cycle.
@@ -167,6 +235,7 @@ impl Block {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Card {
     pub(super) rc: Option<Arc<expansion::RcColumns>>,
     // Spectre selects device kind by master, independently of the instance name.
@@ -598,7 +667,9 @@ pub(super) fn parameter_card(args: &str) -> Result<Vec<(String, String)>> {
     Ok(params)
 }
 
-fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
+type Assignments = Vec<(String, String)>;
+
+fn header_assignments(w: &[&str]) -> Result<(Vec<String>, Assignments)> {
     let n = w
         .iter()
         .enumerate()
@@ -619,11 +690,67 @@ fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
     };
     Ok((
         names.iter().map(|s| s.to_ascii_lowercase()).collect(),
-        assignments(args)?.into_iter().collect(),
+        assignments(args)?,
     ))
 }
+
+fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
+    let (names, params) = header_assignments(w)?;
+    Ok((names, params.into_iter().collect()))
+}
+
+fn mismatch_switch(key: &str) -> bool {
+    matches!(
+        key,
+        "mc_mm_switch" | "mc_pr_switch" | "sw_stat_mismatch" | "sw_stat_global"
+    )
+}
+
+// A nested binding can enable mismatch even when its caller sees zero.
+fn private_binding(key: &str, rhs: &str) -> bool {
+    if mismatch_switch(key) {
+        !matches!(rhs, "0" | "0.0")
+    } else {
+        instance_dependent(rhs)
+    }
+}
+
+fn reusable_callee(args: &str) -> Option<String> {
+    let words = fields_with_pins(args, 0..usize::MAX).ok()?;
+    // Inspect every override before Definitions keeps only the last one.
+    // The general token scan treats even a literal-zero mc_* key as a draw.
+    let (mut names, params) = header_assignments(&words).ok()?;
+    if names.iter().any(|name| instance_dependent(name))
+        || params.iter().any(|(key, rhs)| {
+            private_binding(key, rhs) || (!mismatch_switch(key) && instance_dependent(key))
+        })
+    {
+        return None;
+    }
+    names.pop()
+}
+
+// Inspect the whole expression, including inactive branches and overridden
+// defaults. A nominal random draw may have exactly the bits of a literal.
+fn instance_dependent(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .any(|token| {
+            let lower;
+            let name = if token.bytes().any(|c| c.is_ascii_uppercase()) {
+                lower = token.to_ascii_lowercase();
+                lower.as_str()
+            } else {
+                token
+            };
+            super::expr::instance_dependent(name)
+                || matches!(name, "ic" | "temp" | "dtemp" | "initial_step")
+        })
+}
+
 fn block(
     cards: &mut impl Iterator<Item = Card>,
+    syntax: &mut model_pool::SyntaxPool,
     name: Option<&str>,
     scoped_globals: &mut bool,
     depth: usize,
@@ -654,15 +781,23 @@ fn block(
                 if body.children.contains_key(&child) {
                     return Err(at(error(format!("duplicate .subckt {child}"))));
                 }
-                let mut ports = BTreeSet::new();
-                for port in &names {
-                    if !ports.insert(port) {
+                let mut ports = BTreeMap::new();
+                for (i, port) in names.into_iter().enumerate() {
+                    if ports.contains_key(&port) {
                         return Err(at(error(format!(
                             "duplicate formal pin {port} in .subckt {child}"
                         ))));
                     }
+                    ports.insert(port, i);
                 }
-                let mut inner = block(cards, Some(&child), scoped_globals, depth + 1, spectre)?;
+                let mut inner = block(
+                    cards,
+                    syntax,
+                    Some(&child),
+                    scoped_globals,
+                    depth + 1,
+                    spectre,
+                )?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -673,7 +808,7 @@ fn block(
                 }
                 params.append_locals(&mut inner.params);
                 inner.params = params;
-                inner.ports = names;
+                inner.ports = Arc::new(ports);
                 if let Some((expr, source)) = &inner.temperature {
                     if SpiceTemplate::bind_spice_temperature(&mut inner.params, expr.clone(), false)
                     {
@@ -682,6 +817,25 @@ fn block(
                         }
                     }
                 }
+                // Only wrappers made entirely of MOS cards can relocate model names.
+                // Everything else with local declarations or directives must
+                // retain the instance's lexical state.
+                inner.reusable = !inner
+                    .params
+                    .iter()
+                    .any(|(key, rhs)| private_binding(key, rhs))
+                    && !inner
+                        .models
+                        .iter()
+                        .any(|model| model.instance_dependent(&mut inner.nominal_only))
+                    && inner.cards.iter().all(|card| {
+                        let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+                        // Check X arguments once when building the call graph.
+                        (inner.models.is_empty() || matches!(kind, b'm' | b'n'))
+                            && (kind == b'x'
+                                || (primitive_card(card) || card.rc.is_some())
+                                    && !instance_dependent(&card.args))
+                    });
                 body.children.insert(child, inner);
             }
             ".ends" => {
@@ -705,7 +859,9 @@ fn block(
             }
             // Validate each declaration once, including in unused cells.
             // Bind expressions only when entering the declaring scope.
-            ".model" => body.models.push(model_pool::Declaration::parse(card)?),
+            ".model" => body
+                .models
+                .push(model_pool::Declaration::parse(card, syntax)?),
             ".global" => {
                 let names = fields_with_pins(args, 0..usize::MAX)
                     .map_err(|e| super::located(card.source.as_ref(), e))?;
@@ -753,7 +909,10 @@ fn block(
             }
             _ => {
                 if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
-                    if let Some(first) = body.instances.insert(cmd.clone(), body.cards.len()) {
+                    if let Some(first) = body
+                        .instances
+                        .insert(Arc::from(cmd.as_str()), body.cards.len())
+                    {
                         return Err(super::duplicate_name(
                             "subcircuit instance",
                             cmd,
@@ -777,7 +936,6 @@ struct Declarations<'a> {
     local_tnom: Option<(f64, bool)>,
     geometry_scale: f64,
     wnflag: bool,
-    prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
     models: BTreeMap<String, ModelBinding>,
@@ -838,19 +996,35 @@ fn terminal_name(name: &str, spectre: bool) -> &str {
     }
 }
 
+// The evaluated scope is immutable. Paths, actual pins and qualified
+// declarations belong to a single invocation, even on a prototype hit.
 #[derive(Default)]
-struct Scope<'a> {
-    local_temp: Option<f64>,
+struct Scope {
     element_steps: Definitions,
-    // Spectre terminal spelling survives lowering to SPICE device syntax.
     spectre: bool,
     multiplier: f64,
-    prefix: u32,
-    ports: BTreeMap<String, (u32, String)>,
-    lexical: Vec<Arc<Declarations<'a>>>,
     values: ScopedValues,
+    ports: Arc<BTreeMap<String, usize>>,
+    prototype: Option<u32>,
 }
-impl Scope<'_> {
+
+#[derive(Default)]
+struct Instance<'a> {
+    scope: Arc<Scope>,
+    local_temp: Option<f64>,
+    prefix: u32,
+    actuals: Vec<(u32, String)>,
+    lexical: Vec<Arc<Declarations<'a>>>,
+}
+
+impl std::ops::Deref for Instance<'_> {
+    type Target = Scope;
+    fn deref(&self) -> &Scope {
+        &self.scope
+    }
+}
+
+impl Instance<'_> {
     fn qualify(&self, name: &str, paths: &Paths) -> String {
         if self.prefix == 0 {
             let mut local = super::escape_spice_name(name).into_owned();
@@ -869,7 +1043,8 @@ impl Scope<'_> {
     ) -> (u32, std::borrow::Cow<'a, str>) {
         if name == "0" {
             (0, "0".into())
-        } else if let Some((path, label)) = self.ports.get(name) {
+        } else if let Some(&slot) = self.ports.get(name) {
+            let (path, label) = &self.actuals[slot];
             (*path, label.as_str().into())
         } else if self.spectre && name.contains("\\.") {
             // A literal dot stays inside the component even when the name
@@ -1039,11 +1214,11 @@ impl Scope<'_> {
             .ok_or_else(|| error(format!("unknown model {name}")))
     }
 }
-pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
-    if let Some(template) = SpiceTemplate::spectre(src, path, dir, &mut BTreeSet::new())? {
+pub(super) fn parse(src: std::borrow::Cow<'_, str>, path: &Path, dir: &Path) -> Result<SpiceDeck> {
+    if let Some(template) = SpiceTemplate::spectre(&src, path, dir, &mut BTreeSet::new())? {
+        drop(src);
         return template.point(0);
     }
-    let template = SpiceTemplate::from_text(src, path, dir, true)?;
     // Embedded decks can identify their circuit with a short title in
     // lieu of a file name. Keep that context in the rename diagnostic.
     let label = src
@@ -1051,13 +1226,15 @@ pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
         .next()
         .filter(|_| path == Path::new("<input>"))
         .map(|s| s.trim_start_matches('*').trim())
-        .filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-    single_point(template, &[], label)
+        .filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_owned);
+    let template = SpiceTemplate::from_text(src, path, dir, true)?;
+    single_point(template, &[], label.as_deref())
 }
 
 pub(super) fn parse_untitled(src: &str) -> Result<SpiceDeck> {
     single_point(
-        SpiceTemplate::from_text(src, Path::new("<input>"), Path::new("."), false)?,
+        SpiceTemplate::from_text(src.into(), Path::new("<input>"), Path::new("."), false)?,
         &[],
         None,
     )
@@ -1068,16 +1245,35 @@ pub(super) fn single_point(
     ports: &[String],
     label: Option<&str>,
 ) -> Result<SpiceDeck> {
-    template
-        .root
-        .ports
-        .extend(ports.iter().map(|name| name.to_ascii_lowercase()));
+    if !ports.is_empty() {
+        let slots = Arc::make_mut(&mut template.root.ports);
+        slots.extend(ports.iter().map(|name| (name.to_ascii_lowercase(), 0)));
+        for (i, slot) in slots.values_mut().enumerate() {
+            *slot = i;
+        }
+    }
     if template.grid.point_count() != 1 {
         return Err(error(
             "multiple deck points; use SpiceTemplate to elaborate each sweep point",
         ));
     }
-    template.checked_point(template.grid(), 0, true, &[], label)
+    let deck = template.elaborate(template.grid(), 0, true, &[], Some(ModelPool::default()))?;
+    // The duplicate walk builds its own index. Release the single-use
+    // input cards and declarations before allocating that index.
+    drop(template);
+    check_duplicates(&deck, label)?;
+    Ok(deck)
+}
+
+fn check_duplicates(deck: &SpiceDeck, label: Option<&str>) -> Result<()> {
+    if let Some((name, first, second)) = deck.first_duplicate_element() {
+        let conflict = super::duplicate_element(&name, first, second);
+        return Err(match label {
+            Some(label) => error(format!("{conflict}. Rename the duplicate {label} element.")),
+            None => conflict,
+        });
+    }
+    Ok(())
 }
 
 type SweepPoint = (BTreeMap<String, f64>, SpiceDeck);
@@ -1233,19 +1429,29 @@ impl SpiceTemplate {
         if let Some(template) = Self::spectre(&src, path, dir, &mut BTreeSet::new())? {
             return Ok(template);
         }
-        Self::from_text(&src, path, dir, true)
+        Self::from_text(src.into(), path, dir, true)
     }
 
-    fn from_text(src: &str, path: &Path, dir: &Path, title: bool) -> Result<Self> {
-        let lines = logical_lines(src, path, title)?;
+    fn from_text(
+        src: std::borrow::Cow<'_, str>,
+        path: &Path,
+        dir: &Path,
+        title: bool,
+    ) -> Result<Self> {
+        let lines = logical_lines(&src, path, title)?;
         let pack = lines.clone().nth(PACK_THRESHOLD - 1).is_some();
-        Self::read(lines, dir, pack)
+        let cards = Self::read(lines, dir, pack)?;
+        // File-backed decks own the snapshot. No card borrows it after
+        // continuation folding, so release it before building the hierarchy.
+        drop(src);
+        Self::from_cards(cards, None)
     }
 
     /// Read title-free, continuation-folded cards supplied by a front end.
     pub fn from_lines(lines: Vec<SpiceLine>) -> Result<Self> {
         let pack = lines.len() >= PACK_THRESHOLD;
-        Self::read(lines.into_iter().map(owned_line), Path::new("."), pack)
+        let cards = Self::read(lines.into_iter().map(owned_line), Path::new("."), pack)?;
+        Self::from_cards(cards, None)
     }
 
     /// Consume title-free, continuation-folded SPICE cards directly from
@@ -1268,17 +1474,17 @@ impl SpiceTemplate {
                 }),
             )
         });
-        Self::read(lines, Path::new("."), pack)
+        Self::from_cards(Self::read(lines, Path::new("."), pack)?, None)
     }
 
     fn read<T: AsRef<str>>(
         lines: impl Iterator<Item = (T, Option<SourceLine>)>,
         dir: &Path,
         pack: bool,
-    ) -> Result<Self> {
+    ) -> Result<Vec<Card>> {
         let mut cards = Vec::new();
         read(lines.map(Ok), pack, dir, &mut vec![], &mut cards)?;
-        Self::from_cards(cards, None)
+        Ok(cards)
     }
 
     /// Bind an explicit SPICE temperature before resolving parameters. A
@@ -1319,11 +1525,13 @@ impl SpiceTemplate {
         let mut scoped_globals = false;
         let mut root = block(
             &mut cards.into_iter(),
+            &mut model_pool::SyntaxPool::default(),
             None,
             &mut scoped_globals,
             0,
             spectre,
         )?;
+        root.exclude_private_callees();
         let mut globals = std::mem::take(&mut root.globals).into_iter().collect();
         if scoped_globals {
             root.collect_globals(&mut globals)?;
@@ -1369,14 +1577,16 @@ impl SpiceTemplate {
                 }
             }
         }
-        let mut ordinary = Vec::with_capacity(root.cards.len());
         let mut temperatures = Vec::new();
         let mut sweep_cards = Vec::new();
         // An explicit Spectre temp axis also overrides a parameter named
         // temp. A temper axis leaves that parameter alone.
         let mut reads_temp = None;
         let mut reads_temper = None;
-        for card in root.cards {
+        // Compact ordinary cards into the input vector in source order.
+        let mut kept = 0;
+        for i in 0..root.cards.len() {
+            let card = &mut root.cards[i];
             let at = |e| super::located(card.source.as_ref(), e);
             let mut reads = super::expr::TemperatureReads::default();
             if grid
@@ -1393,15 +1603,21 @@ impl SpiceTemplate {
                         reads_temper.get_or_insert_with(|| card.source.clone());
                     }
                 }
-                sweep_cards.push(card);
-                continue;
-            }
-            if !spectre && card.cmd == ".temp" {
-                temperatures.push(card);
+                sweep_cards.push(std::mem::take(card));
+            } else if !spectre && card.cmd == ".temp" {
+                temperatures.push(std::mem::take(card));
             } else {
-                ordinary.push(card);
+                if kept != i {
+                    // Dotted terminal lookup follows instance slots after sweep extraction.
+                    if card.kind.unwrap_or(card.cmd.as_bytes()[0]) == b'x' {
+                        *root.instances.get_mut(card.cmd.as_str()).unwrap() = kept;
+                    }
+                    root.cards.swap(kept, i);
+                }
+                kept += 1;
             }
         }
+        root.cards.truncate(kept);
         // Grid operands are evaluated once, before any point coordinates
         // exist. Check after reading all axes so card order cannot matter.
         for (name, source, swept) in [
@@ -1426,8 +1642,7 @@ impl SpiceTemplate {
             }
         }
         // Apply the same precedence to device options as to expression bindings.
-        ordinary.extend(temperatures);
-        root.cards = ordinary;
+        root.cards.extend(temperatures);
         for name in std::mem::take(&mut grid.element_steps) {
             if root.step_element(&name)? {
                 grid.element_steps.push(name);
@@ -1533,26 +1748,26 @@ impl SpiceTemplate {
         let count = edited.as_ref().unwrap_or(&self.grid).point_count();
         Ok((0..count).map(move |index| {
             let grid = edited.as_ref().unwrap_or(&self.grid);
-            let deck = self.checked_point(grid, index, true, &values, None)?;
+            let deck = self.checked_point(grid, index, true, &values)?;
             Ok((grid.coordinates(index)?, deck))
         }))
     }
 
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(&self.grid, index, true, &[], None)
+        self.checked_point(&self.grid, index, true, &[])
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(&self.grid, index, false, &[], None)
+        self.checked_point(&self.grid, index, false, &[])
     }
 
     /// Override root parameters or temperature (degrees Celsius) before
     /// resolving dependent expressions, local models and device geometry.
     /// Each point starts at the template defaults and grid coordinates.
     pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        self.checked_point(&self.grid, index, true, values, None)
+        self.checked_point(&self.grid, index, true, values)
     }
 
     fn checked_point(
@@ -1561,19 +1776,10 @@ impl SpiceTemplate {
         index: usize,
         compact: bool,
         values: &[(&str, f64)],
-        label: Option<&str>,
     ) -> Result<SpiceDeck> {
         let deck = self.elaborate(grid, index, compact, values, Some(ModelPool::default()))?;
         if self.unique_elements.get().is_none() {
-            if let Some((name, first, second)) = deck.first_duplicate_element() {
-                let conflict = super::duplicate_element(&name, first, second);
-                return Err(match label {
-                    Some(label) => {
-                        error(format!("{conflict}. Rename the duplicate {label} element."))
-                    }
-                    None => conflict,
-                });
-            }
+            check_duplicates(&deck, None)?;
             let _ = self.unique_elements.set(());
         }
         Ok(deck)
@@ -1633,29 +1839,28 @@ impl SpiceTemplate {
         // Sweep values become decimal literals here. Preserve provenance for
         // parameter bindings only, since an element step cannot shadow a parameter.
         tainted.retain(|name| overrides.contains_key(name));
-        let scope = Scope {
-            element_steps,
-            spectre: self.spectre,
-            ports: self
+        let scope = Instance {
+            actuals: self
                 .root
                 .ports
-                .iter()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        (0, super::escape_spice_name(name).into_owned()),
-                    )
-                })
+                .keys()
+                .map(|name| (0, super::escape_spice_name(name).into_owned()))
                 .collect(),
-            multiplier: 1.,
-            values: super::expr::resolve_with_taint(
-                &ScopedValues::default(),
-                &self.root.params,
-                &overrides,
-                &self.root.origins,
-                tainted,
-                if aliases_temper { "temper" } else { "temp" },
-            )?,
+            scope: Arc::new(Scope {
+                element_steps,
+                spectre: self.spectre,
+                ports: self.root.ports.clone(),
+                multiplier: 1.,
+                values: super::expr::resolve_with_taint(
+                    &ScopedValues::default(),
+                    &self.root.params,
+                    &overrides,
+                    &self.root.origins,
+                    tainted,
+                    if aliases_temper { "temper" } else { "temp" },
+                )?,
+                prototype: None,
+            }),
             ..Default::default()
         };
         let mut deck = SpiceDeck {
@@ -1668,8 +1873,13 @@ impl SpiceTemplate {
         };
         let mut expansion = Elaborator {
             compact,
+            implicit_temp: !self.spectre
+                && self.root.scalar_temperature
+                && !self.declared_temp
+                && !overrides.contains_key("temp"),
             globals: &self.globals,
             compiler: Compiler::default(),
+            scopes: HashMap::new(),
             models,
             calls: 0,
             elements: 0,
@@ -1696,13 +1906,10 @@ impl SpiceTemplate {
             if !deck.options.contains_key("temp") && !self.root.params.contains_key("temper") {
                 let mut point = values.to_vec();
                 point.push(("temper", *temp));
-                return self.elaborate(
-                    grid,
-                    index,
-                    compact,
-                    &point,
-                    expansion.models.map(|_| ModelPool::default()),
-                );
+                let pool = expansion.models.is_some();
+                drop(expansion);
+                drop(deck);
+                return self.elaborate(grid, index, compact, &point, pool.then(ModelPool::default));
             }
         }
         Ok(deck)
@@ -1711,8 +1918,12 @@ impl SpiceTemplate {
 
 struct Elaborator<'a> {
     compact: bool,
+    implicit_temp: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
+    // Block addresses are stable for one point. ScopedValues hashes the
+    // whole caller chain and checks each floating-point binding by bits.
+    scopes: HashMap<(*const Block, u64, ScopedValues), Arc<Scope>>,
     models: Option<ModelPool>,
     calls: usize,
     elements: usize,
@@ -1721,7 +1932,7 @@ struct Elaborator<'a> {
 
 struct Call<'a> {
     body: &'a Block,
-    scope: Scope<'a>,
+    scope: Instance<'a>,
     remaining: &'a [Card],
     // Adjacent fingers and unit capacitors often have identical geometry.
     // Keep at most one resolution per caller. Pins and paths remain per call.
@@ -1752,7 +1963,7 @@ impl<'a> Elaborator<'a> {
         &mut self,
         deck: &mut SpiceDeck,
         body: &'a Block,
-        mut scope: Scope<'a>,
+        mut scope: Instance<'a>,
     ) -> Result<Call<'a>> {
         if let Some((_, source)) = &body.temperature {
             let temp = scope.num("temper")?;
@@ -1831,7 +2042,6 @@ impl<'a> Elaborator<'a> {
             local_tnom,
             geometry_scale,
             wnflag,
-            prefix: scope.prefix,
             families,
             block: body,
             // A finite literal starts with a digit, sign or decimal point.
@@ -1853,7 +2063,7 @@ impl<'a> Elaborator<'a> {
         })
     }
 
-    fn expand(&mut self, deck: &mut SpiceDeck, body: &'a Block, scope: Scope<'a>) -> Result<()> {
+    fn expand(&mut self, deck: &mut SpiceDeck, body: &'a Block, scope: Instance<'a>) -> Result<()> {
         let globals = self.globals;
         let mut active = vec![self.enter(deck, body, scope)?];
         let mut diode_nodes = BTreeMap::new();
@@ -2009,12 +2219,22 @@ impl<'a> Elaborator<'a> {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
                 }
+                let reusable = self.compact
+                    && inner.reusable
+                    && (scope.prefix == 0 || scope.prototype.is_some())
+                    && !scope.values.has_tainted_locals(self.implicit_temp)
+                    && !scope.lexical[1..=frame]
+                        .iter()
+                        .any(|f| !f.models.is_empty())
+                    && !params.values().any(|expr| instance_dependent(expr))
+                    && !implicit_m.as_deref().is_some_and(instance_dependent);
                 // Equality includes the call language and assignment positions.
                 let values = match &current.previous {
                     Some((block, args, values))
-                        if std::ptr::eq(*block, inner)
+                        if reusable
+                            && std::ptr::eq(*block, inner)
                             && *args == params
-                            && !values.has_tainted_locals() =>
+                            && !values.has_tainted_locals(self.implicit_temp) =>
                     {
                         values.clone()
                     }
@@ -2063,25 +2283,56 @@ impl<'a> Elaborator<'a> {
                         }));
                     }
                 }
-                current.previous = Some((inner, params, values.clone()));
+                // Check the resolved child frame, including overrides and
+                // shadowed switches. Never publish a private resolution to
+                // the adjacent-call cache or any of the prototype tables.
+                let reusable = reusable && (!inner.nominal_only || values.nominal_mismatch());
+                current.previous = reusable.then(|| (inner, params, values.clone()));
                 deck.instance_cells
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
-                let child = Scope {
+                let make_scope = |prototype| {
+                    Arc::new(Scope {
+                        values: values.clone(),
+                        multiplier,
+                        spectre: scope.spectre,
+                        ports: inner.ports.clone(),
+                        prototype,
+                        ..Default::default()
+                    })
+                };
+                let shared = if reusable && !values.has_tainted_locals(self.implicit_temp) {
+                    let id = self.scopes.len() as u32;
+                    let key = (
+                        std::ptr::from_ref(inner),
+                        multiplier.to_bits(),
+                        values.clone(),
+                    );
+                    self.scopes
+                        .entry(key)
+                        .or_insert_with(|| make_scope(Some(id)))
+                        .clone()
+                } else {
+                    make_scope(None)
+                };
+                let child = Instance {
+                    scope: shared,
                     local_temp: scope.local_temp,
-                    element_steps: Definitions::new(),
-                    spectre: scope.spectre,
-                    multiplier,
-                    prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
-                    ports: inner
-                        .ports
+                    prefix: deck.expansion.paths.child(
+                        scope.prefix,
+                        current
+                            .body
+                            .instances
+                            .get_key_value(cmd.as_str())
+                            .unwrap()
+                            .0,
+                    )?,
+                    actuals: names
                         .iter()
-                        .cloned()
-                        .zip(names.iter().map(|n| {
+                        .map(|n| {
                             let (path, label) = scope.terminal(terminal_name(n, explicit), globals);
                             (path, label.into())
-                        }))
+                        })
                         .collect(),
-                    values,
                     lexical: scope.lexical[..=frame].to_vec(),
                 };
                 let mut call = self.enter(deck, inner, child)?;
@@ -2129,7 +2380,7 @@ impl<'a> Elaborator<'a> {
 
 // A two-terminal diode without a model is valid. Only suspect a missing
 // cathode when the second token names a diode model in this lexical scope.
-fn ambiguous_diode(words: &[&str], scope: &Scope, deck: &SpiceDeck) -> bool {
+fn ambiguous_diode(words: &[&str], scope: &Instance, deck: &SpiceDeck) -> bool {
     let Ok((pins, _)) = instance_fields(b'd', words) else {
         return false;
     };
@@ -2363,7 +2614,7 @@ pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<Stri
     Ok(Some((key, value)))
 }
 
-fn positional_values(mut fields: &[&str], scope: &Scope) -> Result<Vec<f64>> {
+fn positional_values(mut fields: &[&str], scope: &Instance) -> Result<Vec<f64>> {
     let mut values = vec![];
     while !fields.is_empty() {
         values.push(scope.num(&next_expression(&mut fields)?)?);
@@ -2421,7 +2672,7 @@ fn frequency_bound(mut rest: &str, noise: bool) -> String {
 fn frequency_sweep(
     scale: &str,
     mut fields: &[&str],
-    scope: &Scope,
+    scope: &Instance,
     noise: bool,
 ) -> Result<AcSweep> {
     let scale = match scale.to_ascii_lowercase().as_str() {
@@ -2474,7 +2725,7 @@ fn frequency_sweep(
 }
 fn card(
     deck: &mut SpiceDeck,
-    scope: &Scope,
+    scope: &Instance,
     cmd: &str,
     w: &[&str],
     globals: &BTreeSet<String>,
@@ -2764,7 +3015,7 @@ fn card(
     }
     Ok(())
 }
-fn numeric_text(s: &str, scope: &Scope) -> Result<String> {
+fn numeric_text(s: &str, scope: &Instance) -> Result<String> {
     let s = super::expr::micro_suffixes(s, false)?;
     if crate::expr::number(&s).is_ok_and(f64::is_finite) {
         Ok(s.into_owned())
@@ -2776,7 +3027,7 @@ fn numeric_text(s: &str, scope: &Scope) -> Result<String> {
 // R and TD may follow the group or appear at the end of the list.
 fn pwl_args(
     rest: &[&str],
-    scope: &Scope,
+    scope: &Instance,
     level: impl Fn(&str) -> Result<String>,
 ) -> std::result::Result<Vec<String>, String> {
     fn split_options<'a, 'b>(fields: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str]) {
@@ -2836,7 +3087,7 @@ fn pwl_args(
 
 fn element(
     deck: &mut SpiceDeck,
-    scope: &Scope,
+    scope: &Instance,
     cmd: &str,
     kind: Option<u8>,
     w: &[&str],
@@ -3073,7 +3324,7 @@ fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
 // Spectre scale overrides the local geometry scale, even when an explicit
 // capacitance makes the dimensions irrelevant. SPICE scale multiplies C.
 fn capacitor_geometry(
-    scope: &Scope,
+    scope: &Instance,
     name: &str,
     args: &mut Vec<String>,
     spectre: bool,
@@ -3129,8 +3380,11 @@ fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
 // The circuit-only reader has already tokenized the source and resolved
 // its multiplier. Reuse the waveform and AC amplitude rules below.
 pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPrimitive> {
-    let scope = Scope {
-        multiplier,
+    let scope = Instance {
+        scope: Arc::new(Scope {
+            multiplier,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     primitive(&scope, &Default::default(), w[0], None, &w[1..], None, None)
@@ -3181,7 +3435,7 @@ fn stepped_passive<'a>(
 }
 
 fn primitive(
-    scope: &Scope,
+    scope: &Instance,
     models: &super::models::ModelTable,
     cmd: &str,
     explicit_kind: Option<u8>,
@@ -3859,6 +4113,31 @@ xb (b) outer scale=4",
                 .map(|e| e.args[0].parse::<f64>().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(values, [1000., 2., 10., 2000., 4., 10.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_compaction_preserves_forward_nested_terminal_paths() -> Result<()> {
+        let lines = super::logical_lines(
+            ".param r=1k
+.step param r list 1k 2k
+Rtop x1.x2.net.a 0 {r}
+X1 in parent
+.subckt parent p
+X2 p leaf
+.ends
+.subckt leaf q
+Rleaf q net.a 1k
+.ends",
+            Path::new("paths.sp"),
+            false,
+        )?;
+        let template = SpiceTemplate::from_stream(lines)?;
+        for deck in [template.point(0)?, template.point_flat(1)?] {
+            let devices = deck.elements();
+            assert_eq!(devices[0].nodes[0], "x1.x2.net%2ea");
+            assert_eq!(devices[0].nodes[0], devices[1].nodes[1]);
         }
         Ok(())
     }

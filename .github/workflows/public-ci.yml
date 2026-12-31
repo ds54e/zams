@@ -162,7 +162,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [solve-a, solve-b, solve-c, solve-d, cli-0, cli-1, cli-2, cli-3, cli-4]
+        leg: [solve-a, solve-b, solve-c, solve-d, cli-0, cli-1, cli-2, cli-3, cli-4, cli-5, cli-6]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -235,7 +235,7 @@ jobs:
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --lib --tests || rc=$?
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc || rc=$?
           exit "$rc"
-      # Windows Full 52749403971: share suite_l5_core and cap each leg at 24 harnesses.
+      # Keep CLI assignments identical to Windows Full, including the complementary filters.
       - name: Test zams-cli (cli-0)
         if: matrix.leg == 'cli-0'
         run: |
@@ -251,14 +251,9 @@ jobs:
           cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core \
             -- front:: m45_info_captab:: m46_study:: m47_crystal_resonator:: || rc=$?
           cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test emir_pdn_scaling --test suite_l10_dogfood --test v0490_hardening_b \
-            --test cosim --test pdk_char_opensta_signoff --test v032_finfet_gan_osdi \
-            --test workflow --test v020_pdk_install_doctor --test suite_l7_v012 \
+            --test suite_l10_dogfood --test v0490_hardening_b --test suite_l7_v012 \
             --test bjt_osdi_adjoint_cli --test v0440_shared_tape_mc --test v0440_rom_export \
-            --test determinism_cert_cli --test ac_recycling --test saltation_swcap_cli \
-            --test v0490_pdk_hardening --test v0490_acmi_bench_report --test v013_runner_v2_host \
-            --test v013_cross_backend_parity --test fork_study_cli --test sp_noise_sens \
-            --test v012_gui_op_dc_raw --test dwr_transient_cli || rc=$?
+            --test determinism_cert_cli --test ac_recycling --test saltation_swcap_cli || rc=$?
           exit "$rc"
       - name: Test zams-cli (cli-2)
         if: matrix.leg == 'cli-2'
@@ -269,25 +264,38 @@ jobs:
         if: matrix.leg == 'cli-3'
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test suite_l13_v028_v034 --test v014_real_corpus_osdi --test six_sigma_cli \
-            --test stb_eye_adjoint --test v0490_hardening_a --test pmic_aging_adjoint \
-            --test suite_l9_v015_v016 --test v025_complexity --test v0430_deck_center \
-            --test suite_l6_pdk --test char_power --test v0420_cosim_isolation \
-            --test v0380_cosim_power --test v014_pdk_install --test transient_screening \
-            --test v0400_tral_pdk_general --test v020_cross_os_paths --test why_pex_eco \
-            --test v0460_cli_native_bsim4 --test v015_b01_multirate_profile --test analog_fom_cli \
-            --test v0240_runner_v4 --test v0400_frozen_stb --test rom_methods
+            --test suite_l13_v028_v034 --test v014_real_corpus_osdi --test suite_l9_v015_v016 \
+            --test v025_complexity --test v0430_deck_center --test suite_l6_pdk \
+            --test char_power
       - name: Test zams-cli (cli-4)
         if: matrix.leg == 'cli-4'
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-cli \
             --test characterize_subckt --test suite_l4_cli --test suite_l11_v017_v022 \
-            --test char_lvf --test suite_l8_v013_v014 --test suite_l3_frontend \
-            --test v0390_rfic --test preset_vx_dormancy --test v0430_cosim_stb \
-            --test emir_sens --test v0440_sim_windows --test delta_pex_adjoint_cli \
-            --test pvt_pruning --test rc_spef_xy --test v0270_fst_surfer \
-            --test v012_gui_observable_raw --test emir_pdn --test v014_raw_all_analyses \
-            --test v012_cosim_fst_vectors
+            --test suite_l8_v013_v014 --test suite_l3_frontend --test v0390_rfic \
+            --test preset_vx_dormancy --test v0430_cosim_stb --test emir_sens \
+            --test v0440_sim_windows --test delta_pex_adjoint_cli --test pvt_pruning \
+            --test rc_spef_xy --test v0270_fst_surfer --test v012_gui_observable_raw \
+            --test emir_pdn --test v014_raw_all_analyses --test v012_cosim_fst_vectors
+      - name: Test zams-cli (cli-5)
+        if: matrix.leg == 'cli-5'
+        run: |
+          cargo test --offline --locked --no-fail-fast -p zams-cli \
+            --test emir_pdn_scaling --test dwr_transient_cli --test six_sigma_cli \
+            --test v032_finfet_gan_osdi --test v020_pdk_install_doctor --test v0490_pdk_hardening \
+            --test v0490_acmi_bench_report --test v013_runner_v2_host --test v013_cross_backend_parity \
+            --test fork_study_cli --test sp_noise_sens --test v012_gui_op_dc_raw \
+            --test v0420_cosim_isolation --test v0380_cosim_power --test v014_pdk_install
+      - name: Test zams-cli (cli-6)
+        if: matrix.leg == 'cli-6'
+        run: |
+          cargo test --offline --locked --no-fail-fast -p zams-cli \
+            --test cosim --test workflow --test pdk_char_opensta_signoff \
+            --test stb_eye_adjoint --test v0490_hardening_a --test pmic_aging_adjoint \
+            --test char_lvf --test transient_screening --test v0400_tral_pdk_general \
+            --test v020_cross_os_paths --test why_pex_eco --test v0460_cli_native_bsim4 \
+            --test v015_b01_multirate_profile --test analog_fom_cli --test v0240_runner_v4 \
+            --test v0400_frozen_stb --test rom_methods
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -359,7 +367,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.73.0"
+          test "$(./target/debug/zams --version)" = "zams 0.74.0"
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact || rc=$?
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked --no-fail-fast -p zams-cli --test v013_cross_backend_parity || rc=$?
@@ -441,7 +449,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [curated, static-release-smoke]
+        leg: [curated, curated-integration, static-release-smoke]
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -506,19 +514,27 @@ jobs:
         run: |
           cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test native OSDI libraries, Windows paths and CLI workflows
+      - name: Test native OSDI libraries and CLI unit tests
         if: matrix.leg == 'curated'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $rc = 0
           cargo test --offline --locked --no-fail-fast -p zams-osdi --lib --tests -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
-          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --bins `
-            --test v020_cross_os_paths --test v014_pdk_install --test v020_pdk_install_doctor `
-            --test v032_finfet_gan_osdi --test cosim --test workflow --test v0440_sim_windows `
-            -- --test-threads=4
+          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --bins -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
           exit $rc
+      - name: Test Windows paths and CLI workflows
+        if: matrix.leg == 'curated-integration'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test v020_cross_os_paths --test v014_pdk_install --test v020_pdk_install_doctor `
+            --test v032_finfet_gan_osdi --test cosim --test workflow `
+            --test v0440_sim_windows `
+            -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build static-CRT Windows release CLI and run smoke + zip checks
         if: matrix.leg == 'static-release-smoke'
         shell: bash
@@ -529,7 +545,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.73.0"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.74.0"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
@@ -560,7 +576,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.73.0"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.74.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -598,7 +614,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.73.0"
+        run: test "$(./target/release/zams --version)" = "zams 0.74.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench

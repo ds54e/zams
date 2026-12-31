@@ -1425,6 +1425,40 @@ mod tests {
     }
 
     #[test]
+    fn dc_ptc_cold_mos_rank_failure_precedes_static_replays() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("rail");
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        let floating = cutoff(&mut b, rail, "floating", 0.);
+        let weak = cutoff(&mut b, rail, "weak", 1e-12);
+        // Exercise the large native recovery order with a bank of off
+        // transistors. Only the floating drain needs a charge equation.
+        let path = std::path::Path::new("bsim_cutoff");
+        let mut cache = crate::DeckModelCache::default();
+        cache.register_library(path, &CircuitBuilder::mock_osdi_library("bsim_cutoff")?);
+        cache.attach_registered(&mut b, path)?;
+        for _ in 0..256 {
+            let pins = [rail, GROUND, GROUND, GROUND];
+            b.add_osdi_instance("bsim3v3", &[], &[], &[], &pins, 27.)?;
+        }
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Sparse)?;
+            let stats = c.dc_stats();
+            assert_eq!(stats.stage, 7);
+            assert!(stats.candidates.iter().all(|lane| lane.attempts == 0));
+            assert_eq!(c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap().open, 1);
+            assert!((x[floating.0] - 0.9).abs() < 1e-8);
+            assert!(x[weak.0].abs() < 1e-8);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(8)?);
+        Ok(())
+    }
+
+    #[test]
     fn ptc_releases_only_temporary_charge_holds() -> Result<()> {
         let mut b = CircuitBuilder::new();
         let rail = b.node("rail");

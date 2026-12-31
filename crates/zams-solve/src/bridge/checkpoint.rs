@@ -24,15 +24,20 @@ const DELIVERY_BYTES: usize = 2 * 16 + 3 * 8 + 1;
 /// A self-contained solver-bridge image for a compatibly configured bridge.
 /// Hosts can frame these bytes alongside their own digital scheduler state.
 #[derive(Clone, Debug)]
-pub struct BridgeCheckpoint(Vec<u8>);
+pub struct BridgeCheckpoint {
+    bytes: Vec<u8>,
+    // V1 hosts can compare the complete frame byte-for-byte. Keep the
+    // observer at the sealed anchor for direct, in-memory continuations.
+    charge: Vec<crate::SourceChargeLedger>,
+}
 
 impl BridgeCheckpoint {
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
     pub fn write_to(&self, mut out: impl Write) -> Result<()> {
-        out.write_all(&self.0)
+        out.write_all(&self.bytes)
             .map_err(|e| error(format!("writing bridge checkpoint: {e}")))
     }
 
@@ -70,7 +75,10 @@ impl BridgeCheckpoint {
         if body.len() < MAGIC.len() || *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
             return Err(error("invalid bridge checkpoint checksum"));
         }
-        Ok(Self(bytes))
+        Ok(Self {
+            bytes,
+            charge: Vec::new(),
+        })
     }
 }
 
@@ -91,7 +99,7 @@ impl BranchPort {
 impl AnalogSolverBridge {
     pub fn branch_port(&self) -> Result<BranchPort> {
         Ok(BranchPort {
-            image: self.capture_checkpoint(true)?.into(),
+            image: self.capture_checkpoint(true, false)?.into(),
             at: self.pinned_time(),
             rollbacks: self.metrics().rollback_count,
         })
@@ -157,13 +165,24 @@ impl AnalogSolverBridge {
     /// Capture after seal or seal_with_mesh. No DAE step is taken by the writer.
     /// For a finite poll depth the image also records the speculative mesh
     /// horizons. Up to 65,536 steps beyond the sealed intervals can be replayed.
+    /// Direct restore retains source charge. For persistence of the observer
+    /// through as_bytes or write_to, use [Self::checkpoint_with_source_charge].
     pub fn checkpoint(&self) -> Result<BridgeCheckpoint> {
-        self.capture_checkpoint(self.depth != usize::MAX)
+        self.capture_checkpoint(self.depth != usize::MAX, false)
+    }
+
+    /// Include each sealed group's charge history in the checksummed bytes.
+    pub fn checkpoint_with_source_charge(&self) -> Result<BridgeCheckpoint> {
+        self.capture_checkpoint(self.depth != usize::MAX, true)
     }
 
     // Branches must retain speculative work even under unbounded polling:
     // a later stimulus charges discarded steps against that horizon.
-    fn capture_checkpoint(&self, preserve_lookahead: bool) -> Result<BridgeCheckpoint> {
+    fn capture_checkpoint(
+        &self,
+        preserve_lookahead: bool,
+        encode_charge: bool,
+    ) -> Result<BridgeCheckpoint> {
         if self
             .groups
             .iter()
@@ -203,8 +222,9 @@ impl AnalogSolverBridge {
         }
         w.word(self.groups.len() as u64);
         let mut tails = Vec::new();
+        let mut charge = Vec::new();
         for (i, g) in self.groups.iter().enumerate() {
-            let tail = g.encode_checkpoint(&mut w)?;
+            let tail = g.encode_checkpoint(&mut w, (!encode_charge).then_some(&mut charge))?;
             if preserve_lookahead && !tail.is_empty() {
                 tails.resize(i, &[][..]);
                 tails.push(tail);
@@ -258,7 +278,7 @@ impl AnalogSolverBridge {
             }
         }
         w.word(fnv1a(FNV_OFFSET, &w.0));
-        Ok(BridgeCheckpoint(w.0))
+        Ok(BridgeCheckpoint { bytes: w.0, charge })
     }
 
     /// Restore all groups atomically. The caller supplies the same circuit,
@@ -350,7 +370,8 @@ impl AnalogSolverBridge {
         let mut groups = Vec::with_capacity(self.groups.len());
         let mut legacy_stops = Vec::new();
         for (i, g) in self.groups.iter().enumerate() {
-            let (group, tail) = g.decode_checkpoint(&mut r, phi, stop, &mut ramps)?;
+            let (group, tail) =
+                g.decode_checkpoint(&mut r, phi, stop, &mut ramps, checkpoint.charge.get(i))?;
             groups.push(group);
             if !tail.is_empty() {
                 legacy_stops.push((i, tail));
@@ -563,13 +584,17 @@ impl Timeline {
         Ok(sim)
     }
 
-    fn encode_checkpoint(&self, w: &mut Encoder) -> Result<&[(PhysTime, PhysTime)]> {
+    fn encode_checkpoint(
+        &self,
+        w: &mut Encoder,
+        separate_charge: Option<&mut Vec<crate::SourceChargeLedger>>,
+    ) -> Result<&[(PhysTime, PhysTime)]> {
         let left = &self.anchor;
         w.time(left.at);
         w.word(self.committed_hash());
         // Both LU promotion and affine probe anchors belong to the sealed
         // mark. Leave the live lookahead caches intact.
-        let disk = self.disk_template()?.save_bridge_group()?;
+        let disk = self.disk_template()?.encode_bridge_group(separate_charge)?;
         let successor = self
             .committed_dense
             .as_ref()
@@ -648,6 +673,7 @@ impl Timeline {
         phi: PhysTime,
         stop: Option<PhysTime>,
         ramps: &mut Decoder,
+        charge: Option<&crate::SourceChargeLedger>,
     ) -> Result<(Self, Vec<(PhysTime, PhysTime)>)> {
         let at = r.time()?;
         if at < self.origin || at > phi {
@@ -657,6 +683,9 @@ impl Timeline {
         let disk = r.blob()?;
         let mut sim = self.disk_template()?;
         sim.restore_bridge_group(disk, ramps)?;
+        if let Some(prefix) = charge {
+            sim.install_source_prefix(prefix.clone());
+        }
         sim.config.clone_from(&self.sim.config);
         sim.circuit.set_osdi_workers(sim.config.osdi_workers);
         let anchor = Mark {

@@ -17,6 +17,7 @@ pub struct PortableCheckpoint {
     x: Arc<[f64]>,
     path_word: Arc<[u8]>,
     trajectory_hash: u64,
+    source_charge: SourceChargeLedger,
     q: Arc<[f64]>,
     qdot: Arc<[f64]>,
     initial_dc: bool,
@@ -187,6 +188,14 @@ impl PortableCheckpoint {
         }
         let c = &self.controller;
         size_of::<Self>()
+            + slice(&self.source_charge.sources)
+            + self
+                .source_charge
+                .sources
+                .iter()
+                .filter_map(|s| s.name.as_deref())
+                .map(|n| slice(n.as_bytes()))
+                .sum::<usize>()
             + self.stats.failures.retained_bytes()
             + slice(&self.x)
             + slice(&self.path_word)
@@ -331,6 +340,7 @@ impl PortableCheckpoint {
             uic_warnings: Vec::new(),
             tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),
+            source_charge: self.source_charge.clone(),
             lineage,
             accepted,
             circuit,
@@ -697,6 +707,7 @@ impl Simulator {
                 path_word.into()
             },
             trajectory_hash: self.trajectory_hash,
+            source_charge: self.source_charge.clone(),
             initial_dc: a.initial_dc,
             uic_start: self.time == 0. && self.config.uic,
             floating_jump: self.circuit.floating_jump,

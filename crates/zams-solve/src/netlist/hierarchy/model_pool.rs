@@ -1,12 +1,12 @@
 //! Point-local interning. Syntax belongs to a declaration, evaluated values
 //! to a call, and only the validated immutable payload can cross scopes.
 use super::{
-    bins, error, fields, model_assignments, Bin, Card, ModelBinding, ModelCard, Result, Scope,
-    SourceLine, SpiceDeck,
+    bins, error, fields, model_assignments, Bin, Card, Instance, ModelBinding, ModelCard, Result,
+    Scope, SourceLine, SpiceDeck,
 };
 use crate::netlist::{expr::model_value, located, parameter_error, ModelSchema, ModelToken};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
@@ -98,34 +98,73 @@ impl ModelPool {
     }
 }
 
+type Operands = Arc<[(String, Input)]>;
+
 pub(super) struct Declaration {
     source: Option<SourceLine>,
     name: String,
     kind: String,
     native: bool,
     bounds: Vec<(String, String)>,
-    params: Vec<(String, Input)>,
+    params: Operands,
 }
 
+// A front end can emit the same .model in thousands of separate blocks.
+// Share only the ordered syntax. Each declaration keeps its origin, bin
+// bounds and lexical environment, even when it contains a draw. The index
+// dies before the first point is elaborated.
+#[derive(Default)]
+pub(super) struct SyntaxPool(HashSet<Operands>);
+
+#[derive(PartialEq, Eq, Hash)]
 enum Input {
-    Literal(f64),
+    Literal(u64), // exact bits, including the sign of zero
     Expression(String),
 }
 
 impl Input {
+    fn literal(text: &str) -> Option<f64> {
+        let token = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if token.is_empty() || crate::expr::numeric_token_len(token) != token.len() {
+            return None;
+        }
+        super::value(text, &Default::default()).ok()
+    }
+
     fn parse(key: &str, text: String) -> Self {
         // A release identifier is never a scalar, even if it looks numeric.
-        let token = text.strip_prefix(['+', '-']).unwrap_or(&text);
-        if key != "version"
-            && !token.is_empty()
-            && crate::expr::numeric_token_len(token) == token.len()
-        {
-            if let Ok(value) = super::value(&text, &Default::default()) {
-                return Self::Literal(value);
+        if key != "version" {
+            if let Some(value) = Self::literal(&text) {
+                return Self::Literal(value.to_bits());
             }
         }
         Self::Expression(text)
     }
+}
+
+// Recognize just a direct mismatch product at the start of a term. In
+// particular x^mc_mm_switch, a similarly named variable, a second draw or
+// another stateful operand must not qualify. This is a classification pass:
+// the normal expression parser still evaluates the entire original input.
+fn gated_mismatch(raw: &str) -> bool {
+    let text = ModelToken::lex(raw).text();
+    let switch = "mc_mm_switch";
+    let Some(offset) = crate::expr::name_offset(text, switch) else {
+        return false;
+    };
+    let before = text[..offset].trim_end();
+    let mut rest = &text[offset + switch.len()..];
+    if !(before.is_empty() || before.ends_with(['+', '-', '(']))
+        || super::instance_dependent(before)
+        || !crate::expr::take(&mut rest, "*")
+    {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let (function, args) = rest.split_at(crate::expr::identifier_len(rest));
+    function.eq_ignore_ascii_case("agauss")
+        && args.trim_start().starts_with('(')
+        && !super::instance_dependent(args)
 }
 
 pub(in crate::netlist) fn compact_model(
@@ -145,13 +184,19 @@ pub(in crate::netlist) fn compact_model(
 }
 
 impl Declaration {
-    pub(super) fn parse(line: Card) -> Result<Self> {
+    pub(super) fn parse(line: Card, syntax: &mut SyntaxPool) -> Result<Self> {
         let at = |e| located(line.source.as_ref(), e);
         let w = fields(&line.args).map_err(at)?;
         let [name, ty, rest @ ..] = &w[..] else {
             return Err(at(error("malformed .model")));
         };
-        Self::from_fields(name, ty, rest, line.source.clone()).map_err(at)
+        let mut declaration = Self::from_fields(name, ty, rest, line.source.clone()).map_err(at)?;
+        if let Some(params) = syntax.0.get(&declaration.params) {
+            declaration.params = params.clone();
+        } else {
+            syntax.0.insert(declaration.params.clone());
+        }
+        Ok(declaration)
     }
 
     fn from_fields(
@@ -179,6 +224,15 @@ impl Declaration {
         } else {
             vec![]
         };
+        // model_assignments rejects duplicate keys, including LEVEL.
+        // ModelSchema::parameter uses only kind, level and key. VERSION
+        // itself stays text, and a dynamic MOS level defers all folding.
+        let level = params
+            .iter()
+            .find(|(k, _)| k == "level")
+            .and_then(|(_, v)| Input::literal(v));
+        let known = level.is_some() || !matches!(kind.as_str(), "nmos" | "pmos");
+        let schema = ModelSchema::new(&kind, level, None);
         Ok(Self {
             source,
             name: name.into(),
@@ -188,8 +242,8 @@ impl Declaration {
             params: params
                 .into_iter()
                 .map(|(k, v)| {
-                    let input = if (!matches!(kind.as_str(), "nmos" | "pmos") || k == "level")
-                        && ModelSchema::new(&kind, None, None).parameter(&k).is_some()
+                    let input = if known
+                        && matches!(schema.parameter(&k), Some(ParamType::Real | ParamType::Int))
                     {
                         Input::parse(&k, v)
                     } else {
@@ -199,6 +253,25 @@ impl Declaration {
                 })
                 .collect(),
         })
+    }
+
+    pub(super) fn instance_dependent(&self, nominal_only: &mut bool) -> bool {
+        self.bounds
+            .iter()
+            .any(|(_, v)| super::instance_dependent(v))
+            || self.params.iter().any(|(_, input)| {
+                let Input::Expression(v) = input else {
+                    return false;
+                };
+                if !super::instance_dependent(v) {
+                    return false;
+                }
+                if matches!(self.kind.as_str(), "nmos" | "pmos") && gated_mismatch(v) {
+                    *nominal_only = true;
+                    return false;
+                }
+                true
+            })
     }
 
     pub(super) fn reads_argument(&self, name: &str) -> bool {
@@ -217,9 +290,20 @@ impl Declaration {
         tainted: &mut bool,
         scratch: &mut Scratch,
     ) -> Result<(ModelCard, Option<BinBounds>)> {
-        let mut num = |s: &str| model_value(ModelToken::lex(s).text(), &scope.values, tainted);
+        // A prototype requires untainted bindings through the whole call path.
+        // Native agauss validates all three arguments and returns the first
+        // without touching an RNG when sw_stat_mismatch=0. Seeded CLI draws
+        // have already run before this reader is entered. Only exempt this
+        // operand, never erase taint from TNOM or a different field.
+        let nominal = scope.prototype.is_some() && scope.values.nominal_mismatch();
+        let mut num = |s: &str| {
+            let mut private = false;
+            let result = model_value(ModelToken::lex(s).text(), &scope.values, &mut private);
+            *tainted |= private && !(nominal && gated_mismatch(s));
+            result
+        };
         let mut scalar = |k: &str, input: &Input| match input {
-            Input::Literal(n) => Ok(*n),
+            Input::Literal(bits) => Ok(f64::from_bits(*bits)),
             Input::Expression(v) => num(v).map_err(|e| parameter_error(k, v, e)),
         };
         // Select the schema first. Keep the original order when materializing
@@ -241,7 +325,7 @@ impl Declaration {
             strings: vec![],
         };
         card.numeric.reserve(self.params.len());
-        for (k, input) in &self.params {
+        for (k, input) in self.params.iter() {
             let ty = schema.parameter(k);
             match ty {
                 Some(ParamType::Version) => {
@@ -360,7 +444,7 @@ pub(super) fn declare(
     mut pool: Option<&mut ModelPool>,
     deck: &mut SpiceDeck,
     models: &[Declaration],
-    scope: &Scope,
+    scope: &Instance,
     local_tnom: Option<(f64, bool)>,
 ) -> Result<Declarations> {
     let mut declarations = Declarations::new();
