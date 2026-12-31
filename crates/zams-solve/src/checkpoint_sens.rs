@@ -1567,6 +1567,21 @@ impl Circuit {
     }
 }
 
+pub(crate) fn check_adjoint_endpoint(sim: &Simulator, step: &DenseStep) -> Result<()> {
+    if Arc::ptr_eq(&sim.x, &step.last)
+        || sim.x == step.last
+        || (step.method == Method::BackwardEuler
+            && sim
+                .circuit
+                .prescribed_voltage_step(&step.first, &step.last, &sim.x))
+    {
+        return Ok(());
+    }
+    Err(error(
+        "non-differentiable event projection inside transient adjoint",
+    ))
+}
+
 struct Frame {
     tral: TralStep,
     prior: [Option<f64>; 2],
@@ -1588,11 +1603,7 @@ impl Frame {
         if !dt.is_finite() || dt <= 0. {
             return Err(error("invalid step in checkpointed transient"));
         }
-        if !Arc::ptr_eq(&sim.x, &step.last) && sim.x != step.last {
-            return Err(error(
-                "non-differentiable event projection inside transient adjoint",
-            ));
-        }
+        check_adjoint_endpoint(sim, &step)?;
         let record = AcceptedStep {
             start: step.start,
             end: step.end,

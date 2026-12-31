@@ -1870,6 +1870,60 @@ C1 c 0 100p
 }
 
 #[test]
+fn issue_1652_prescribed_voltage_step_preserves_both_transient_adjoints() {
+    for (load, probe) in [
+        ("R1 a out 1k\nC1 out 0 500p", "v(out)"),
+        ("R1 a 0 1k\nC1 a 0 500p", "v(a)"),
+    ] {
+        let deck = format!(
+            "Fixed step
+B1 a 0 v='time>0.5u ? 1 : 0'
+{load}
+.tran 1n 1u 0 1n"
+        );
+        let terminal = |r| {
+            let d = Deck::new(&deck.replace("1k", &format!("{r}")));
+            last_value(&output(d.run("sim", &["--probe", probe])), 1)
+        };
+        let fd = (terminal(1001) - terminal(999)) / 2.;
+        // At one time constant, dV/dR = -1/(e R). A direct load has
+        // zero voltage sensitivity even as its branch current jumps.
+        let expected = if probe == "v(a)" {
+            0.
+        } else {
+            -(-1_f64).exp() / 1000.
+        };
+        close(fd, expected, 1e-9);
+        let sens = output(Deck::new(&deck).run("sens", &["--analysis", "tran", "--probe", probe]));
+        let row = sens.lines().find(|s| s.starts_with("\"r1\",")).unwrap();
+        close(row.split(',').nth(2).unwrap().parse().unwrap(), fd, 1e-9);
+        let mm = Deck::new(&deck.replace("1k", "{agauss(1k,10,1)}"));
+        let report = output(mm.run("tranmatch", &["--probe", probe]));
+        close(last_value(&report, 4), 10. * fd, 1e-8);
+    }
+}
+
+#[test]
+fn issue_1652_electrically_controlled_edges_still_reject_smooth_adjoints() {
+    let deck = "Moving edge
+V1 in 0 PWL(0 0 1u 1)
+B1 a 0 v='v(in)>0.5 ? 1 : 0'
+R1 a out 1k
+C1 out 0 500p
+.tran 1n 1u 0 1n";
+    for result in [
+        Deck::new(deck).run("sens", &["--analysis", "tran", "--probe", "v(out)"]),
+        Deck::new(&deck.replace("1k", "{agauss(1k,10,1)}"))
+            .run("tranmatch", &["--probe", "v(out)"]),
+    ] {
+        assert_eq!(result.status.code(), Some(4));
+        assert!(String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("switch jump"));
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(

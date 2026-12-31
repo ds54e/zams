@@ -9199,6 +9199,20 @@ impl Simulator {
                     )?;
                     accepted.circuit.clear_source_limit();
                     self.restore_hysteresis(&mut accepted, &switch_landing);
+                    // Euler already recorded a fixed-time voltage step. When
+                    // settling preserves the electrical state, retain the
+                    // empty device lists shared with the adjoint recording.
+                    if slope_only
+                        && voltage_step
+                        && self.circuit.switches.is_empty()
+                        && self.circuit.channels.is_empty()
+                        && self
+                            .circuit
+                            .prescribed_voltage_step(&self.x, &s.last, &accepted.x)
+                    {
+                        accepted.circuit.switches.clone_from(&self.circuit.switches);
+                        accepted.circuit.channels.clone_from(&self.circuit.channels);
+                    }
                     post = Some((accepted, cell));
                 }
             }
