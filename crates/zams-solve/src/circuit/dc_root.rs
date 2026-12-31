@@ -517,7 +517,22 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
             f[i] = current;
         }
     }
-    let report = descriptor(&jp, &cp, c.has_inductors())?;
+    let mut report = descriptor(&jp, &cp, c.has_inductors())?;
+    // Test the physical pencil above, including the loop flux. Each
+    // redundant winding KVL leaves one circulation free at DC. Use the
+    // builder's winding forest to check the selected zero chord currents
+    // in the Newton correction, independently of the physical KVL check.
+    for &chord in &c.core.dc_chords {
+        if terms.clamp_ic && c.dc_clamps().contains(&chord) {
+            continue;
+        }
+        report.open = report
+            .open
+            .checked_sub(1)
+            .ok_or("missing DC winding mode")?;
+        j.replace_row(chord.0, vec![(chord.0, 1.)]);
+        f[chord.0] = x[chord.0];
+    }
     if report.open != open.len() {
         return Err("uncertified DC null mode");
     }
@@ -782,6 +797,31 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap_err(), "more than 64 deficient DC pivots");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn winding_loop_requires_zero_dc_circulation_and_a_regular_pencil() -> Result<()> {
+        // With only windings incident on b the physical index-two
+        // warning must survive the DC circulation constraint.
+        let deck = "V1 in 0 1\nR1 in a 50\nL1 a b 10u\nL2 b c 10u\nL3 c a 10u\nR2 c 0 50";
+        for (load, warning) in [
+            ("R3 b 0 50", None),
+            ("", Some("regular index-two L/I cutset")),
+        ] {
+            let c = parse_netlist(&format!("{deck}\n{load}"))?;
+            let mut x = c.dc(0., &Backend::Sparse)?;
+            assert_eq!(c.dc_stats().clean_warning, warning);
+            assert_eq!(c.dc_stats().clean_open_modes, 0);
+            for name in ["l1", "l2", "l3"] {
+                x[c.branch(name).unwrap().0] += 1e-3;
+            }
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            assert_eq!(
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap_err(),
+                "clean Newton correction exceeds tolerance"
+            );
         }
         Ok(())
     }
