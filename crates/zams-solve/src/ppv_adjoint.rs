@@ -71,7 +71,7 @@ pub struct PpvAdjoint {
     pub ppv: Vec<Vec<f64>>,
     /// Maximum absolute defect in v^T (Q_k - Q_{k-1})/h = 1.
     pub normalization_error: f64,
-    /// Measured phase multiplier of the fixed-period discrete map.
+    /// Measured phase multiplier of the fixed-period variational map.
     /// Orbits with |mu - 1| > 1e-6 require mesh refinement.
     pub phase_multiplier: f64,
     /// Relative infinity norm of the left eigenvector residual in
@@ -190,6 +190,68 @@ struct Mesh {
     scale: Vec<f64>,
 }
 
+// A Meyer current is a piecewise-smooth partition f(V) times a private
+// rate r. A point derivative can put an entire interval on the wrong side
+// of a kink. Linearize along the centered phase chord with the discrete
+// product rule Δ(fr) = mean(f) Δr + mean(r) Δf. Keep the analytic voltage
+// tangent transverse to the chord. Removing common mode preserves voltage
+// translation invariance, and the paired stamps preserve terminal KCL.
+fn meyer_secant(c: &Circuit, g: &mut Matrix, states: [&[f64]; 3]) {
+    use crate::device::{DeviceEval, EvalPoint};
+    let mut stamp = LocalStamp::default();
+    for gate in c.meyer_gates() {
+        let [lo, x, hi] = states.map(|state| gate.nodes.map(|node| crate::voltage(state, node)));
+        let mut chord: [f64; 4] = std::array::from_fn(|i| hi[i] - lo[i]);
+        let common = chord.iter().sum::<f64>() / 4.;
+        chord.iter_mut().for_each(|d| *d -= common);
+        let norm2 = dot(&chord, &chord);
+        let peak = lo[..4]
+            .iter()
+            .chain(&hi[..4])
+            .fold(0_f64, |v, x| v.max(x.abs()));
+        if norm2 <= (32. * f64::EPSILON * peak).powi(2) {
+            continue;
+        }
+        // The last evaluation leaves the ordinary point tangent in stamp.
+        let pins = [0, 2, 3];
+        let [before, after, center] = [lo, hi, x].map(|bias| {
+            gate.evaluate(
+                &EvalPoint {
+                    x: &bias,
+                    time: 0.,
+                    init_lim: false,
+                    enable_lim: false,
+                    tran: true,
+                },
+                &mut stamp,
+            );
+            std::array::from_fn::<_, 3, _>(|k| stamp.jf[7 * pins[k] + 4 + k])
+        });
+        for (k, i) in pins.into_iter().enumerate() {
+            let rate = 4 + k;
+            let slope = &stamp.jf[i * 7..i * 7 + 4];
+            let change = lo[rate].midpoint(hi[rate]) * (after[k] - before[k]);
+            let correction = (change - dot(slope, &chord)) / norm2;
+            let mut add = |j: usize, value: f64| {
+                let col = gate.nodes[j];
+                if col == GROUND {
+                    return;
+                }
+                for (idx, sign) in [(i, 1.), (1, -1.)] {
+                    let row = c.residual_row(gate.nodes[idx]);
+                    if row != GROUND {
+                        g.add(row.0, col.0, sign * value);
+                    }
+                }
+            };
+            add(rate, before[k].midpoint(after[k]) - center[k]);
+            for (j, &d) in chord.iter().enumerate() {
+                add(j, correction * d);
+            }
+        }
+    }
+}
+
 impl Mesh {
     // Reconstruct each closed trajectory from its own seam. Check the fine
     // mesh against every published endpoint and both meshes at closure.
@@ -235,8 +297,6 @@ impl Mesh {
         sim.x = x0.into();
         sim.config.adaptive = false;
         let mut pool = LuTemplatePool::new();
-        let mut jac = sim.circuit.transient_jacobians(start, x0)?;
-        let mut q0 = sim.circuit.charges_at(start, x0)?;
         let mut samples = vec![Sample::new(start, sim.x.clone())];
         let mut steps = Vec::new();
         // Below the shooting norm's absolute/relative crossover, peak
@@ -271,15 +331,36 @@ impl Mesh {
             {
                 return Err(error("PPV replay diverged from verified shooting orbit"));
             }
-            // Linearize and contract on the same uninterrupted replay.
-            let state = &s.last;
             let tm = s.time_at(GAMMA);
-            let c = &sim.circuit;
-            let (gm, cm) = c.transient_jacobians(tm, &s.stage)?;
-            let (g0, c0) = std::mem::replace(&mut jac, c.transient_jacobians(time, state)?);
-            let qm = c.charges_at(tm, &s.stage)?;
-            let qe = c.charges_at(time, state)?;
-            let a = 2. / (GAMMA * (time - s.start));
+            low = low.min(s.last[p]).min(s.stage[p]);
+            high = high.max(s.last[p]).max(s.stage[p]);
+            samples.push(Sample::new(tm, s.stage.into()));
+            samples.push(Sample::new(time, s.last));
+        }
+        let c = &sim.circuit;
+        // Both neighbors must be from the same TR-BDF2 stage. Wrap the
+        // stencil at the periodic seam, skipping the repeated endpoint.
+        let meyer = c.has_meyer_gates();
+        let linearize = |i: usize| -> Result<_> {
+            let sample = &samples[i];
+            let (mut g, cap) = c.transient_jacobians(sample.time, &sample.state)?;
+            if meyer {
+                let left = &samples[(i + 2 * count - 2) % (2 * count)].state;
+                let right = &samples[(i + 2) % (2 * count)].state;
+                meyer_secant(c, &mut g, [left, &sample.state, right]);
+            }
+            Ok((g, cap))
+        };
+        let mut jac = linearize(0)?;
+        let mut q0 = c.charges_at(start, x0)?;
+        for i in 1..=count {
+            let mid = &samples[2 * i - 1];
+            let end = &samples[2 * i];
+            let (gm, cm) = linearize(2 * i - 1)?;
+            let (g0, c0) = std::mem::replace(&mut jac, linearize(2 * i)?);
+            let qm = c.charges_at(mid.time, &mid.state)?;
+            let qe = c.charges_at(end.time, &end.state)?;
+            let a = 2. / (GAMMA * (end.time - samples[2 * i - 2].time));
             let mut drive_m = Vec::with_capacity(n);
             let mut drive_e = Vec::with_capacity(n);
             let mut qdot = Vec::with_capacity(n);
@@ -289,7 +370,7 @@ impl Mesh {
                 drive_m.push(a * dm);
                 drive_e.push(a * (de - W * dm));
                 qdot.push(de / h);
-                scale[j] = scale[j].max(state[j].abs()).max(s.stage[j].abs());
+                scale[j] = scale[j].max(end.state[j].abs()).max(mid.state[j].abs());
             }
             q0 = qe;
             steps.push(Interval {
@@ -303,10 +384,6 @@ impl Mesh {
                 drive_e,
                 qdot,
             });
-            low = low.min(state[p]).min(s.stage[p]);
-            high = high.max(state[p]).max(s.stage[p]);
-            samples.push(Sample::new(tm, s.stage.into()));
-            samples.push(Sample::new(time, s.last));
         }
         if !matches(&sim.x, x0) {
             return Err(error("PPV replay diverged at the oscillator seam"));
@@ -560,7 +637,8 @@ impl PpvAdjoint {
 
     /// Reuse a converged orbit with the simulator and section used to
     /// shoot it. Independent parameters use the simulator's worker budget.
-    /// This differentiates the discrete fine trajectory. Use
+    /// This differentiates the fine trajectory using centered phase secants
+    /// for the piecewise Meyer partition when present. Use
     /// [Self::from_orbit_checked] to require N/2N agreement of the readouts.
     pub fn from_orbit(
         sim: &Simulator,

@@ -16348,7 +16348,7 @@ impl Circuit {
         Ok((x, changed))
     }
 
-    fn meyer_gates(&self) -> impl Iterator<Item = &MeyerGate> {
+    pub(crate) fn meyer_gates(&self) -> impl Iterator<Item = &MeyerGate> {
         self.core
             .sens_devices
             .ordinary()

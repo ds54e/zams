@@ -611,3 +611,88 @@ C1 y 0 5f
     let sensitivity = parameter(&result, "X0.C1")["normalized"].number();
     assert!((15. * sensitivity + 1.).abs() < 1e-4, "{sensitivity}");
 }
+
+#[test]
+fn issue_1571_meyer_gate_sensitivities_resolve_the_phase_mode() {
+    // Central differences from independent, +/-1% plain oscillator runs.
+    for (text, probe, axis, expected) in [
+        (
+            "cross-coupled LC oscillator
+Vdd vdd 0 1.2
+L1 vdd a 1n
+L2 vdd b 1n
+C1 a 0 1p
+C2 b 0 1p
+Rp1 a b 600
+M1 a b t 0 nn W=10u L=.2u
+M2 b a t 0 nn W=10u L=.2u
+It t 0 3m
+Ct t 0 0.2p
+Ik a 0 PWL(0 0 10p 1m 60p 1m 70p 0)
+.model nn nmos level=1 vto=.4 kp=300u lambda=.05 tox=4n cgso=.2n cgdo=.2n
+.options reltol=1e-6
+.tran 2p 12n 0 2p
+.end
+",
+            "v(a)",
+            "C1",
+            -1.209835e21,
+        ),
+        (
+            "three-stage CMOS ring oscillator
+Vdd vdd 0 1.8
+M1 b a 0 0 n W=2u L=.18u
+M2 b a vdd vdd p W=4u L=.18u
+M3 c b 0 0 n W=2u L=.18u
+M4 c b vdd vdd p W=4u L=.18u
+M5 a c 0 0 n W=2u L=.18u
+M6 a c vdd vdd p W=4u L=.18u
+C1 a 0 10f
+C2 b 0 10f
+C3 c 0 10f
+Ik a 0 PWL(0 0 10p 100u 60p 100u 70p 0)
+.model n nmos level=1 vto=.4 kp=300u lambda=.05 tox=4n cgso=.2n cgdo=.2n
+.model p pmos level=1 vto=-.4 kp=100u lambda=.05 tox=4n cgso=.2n cgdo=.2n
+.options reltol=1e-6
+.tran 1p 5n 0 1p
+.end
+",
+            "v(a)",
+            "C1",
+            -1.547875e23,
+        ),
+        (
+            "Colpitts oscillator
+Vdd vdd 0 2
+L1 vdd d 10n
+Rp vdd d 1k
+C1 d s 2p
+C2 s 0 4p
+Is s 0 1m
+Vg g 0 1.2
+M1 d g s 0 n W=20u L=.35u
+.model n nmos level=1 vto=.5 kp=200u lambda=.05 tox=7n cgso=.2n cgdo=.2n
+Ik d 0 PWL(0 0 10p 1m 200p 1m 210p 0)
+.options reltol=1e-6
+.tran 5p 60n 0 5p
+.end
+",
+            "v(d)",
+            "Rp",
+            -1.102096e4,
+        ),
+    ] {
+        let deck = Deck::new(text);
+        let out = deck.run(
+            &[
+                "osc", "osc.sp", "--probe", probe, "--sens", axis, "--format", "json",
+            ],
+            true,
+        );
+        let report = parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert!((report["f0_hz"].number() / deck.frequency(probe) - 1.).abs() < 1e-3);
+        assert!((report["certificate"]["phase_multiplier"].number() - 1.).abs() <= 1e-6);
+        let df = parameter(&report, axis)["df0_dp"].number();
+        assert!((df / expected - 1.).abs() < 0.002, "{df} vs {expected}");
+    }
+}
