@@ -484,8 +484,16 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
         for (flag, value) in &corner.options {
             match flag.as_str() {
                 "--json-out" if analysis == "sim" && value == "-" => {}
-                "--raw-out" | "--wave-out" | "--csv-out" | "--json-out" | "-o" | "--out"
-                | "--save-state" | "--info-out" => outputs.insert(Path::new(value))?,
+                "--raw-out"
+                | "--wave-out"
+                | "--csv-out"
+                | "--json-out"
+                | "-o"
+                | "--out"
+                | "--save-state"
+                | "--info-out"
+                | "--forensics-out"
+                | "--checkpoint-on-failure" => outputs.insert(Path::new(value))?,
                 _ => {}
             }
         }

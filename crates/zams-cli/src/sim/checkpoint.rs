@@ -104,14 +104,54 @@ impl<'a> Pending<'a> {
         // the CLI context. Validate both before creating any staging files.
         let mut context = deck.startup_identity(&sim.circuit)?;
         context.extend(measure::checkpoint::encode(readings)?);
-        let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)
-            .map_err(crate::outcome::output)?;
-        let tmp = stage.0.join("state");
-        sim.save_analog_with_context(
-            fs::File::create_new(&tmp).map_err(crate::outcome::output)?,
-            &context,
-        )
-        .map_err(|err| match &err {
+        publish(path, sim.time, |out| {
+            sim.save_analog_with_context(out, &context)
+        })?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+// A rejected trial can change counters and controller state even when
+// sim.time is unchanged. Keep the matching measurement accumulators too.
+pub(crate) struct Accepted {
+    time: f64,
+    state: std::sync::Arc<zams_solve::SimSnapshot>,
+    context: Vec<u8>,
+}
+
+impl Accepted {
+    pub(crate) fn capture(
+        sim: &Simulator,
+        deck: &LoadedDeck,
+        readings: &[measure::Reading],
+    ) -> Result<Self> {
+        let mut context = deck.startup_identity(&sim.circuit)?;
+        context.extend(measure::checkpoint::encode(readings)?);
+        Ok(Self {
+            time: sim.time,
+            state: sim.snapshot()?,
+            context,
+        })
+    }
+
+    pub(crate) fn save(&self, sim: &Simulator, path: &Path) -> Result<()> {
+        publish(path, self.time, |out| {
+            sim.save_analog_snapshot(&self.state, out, &self.context)
+        })
+    }
+}
+
+fn publish(
+    path: &Path,
+    time: f64,
+    write: impl FnOnce(fs::File) -> zams_solve::Result<()>,
+) -> Result<()> {
+    let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)
+        .map_err(crate::outcome::output)?;
+    let tmp = stage.0.join("state");
+    write(fs::File::create_new(&tmp).map_err(crate::outcome::output)?).map_err(
+        |err| match &err {
             // Only the writer's I/O failures are publication errors. Image
             // construction and solver validation retain their original class.
             zams_api::AmsError::ProtocolViolation(msg)
@@ -120,17 +160,16 @@ impl<'a> Pending<'a> {
                 crate::outcome::output(err)
             }
             _ => err.into(),
-        })?;
-        zams_cli::publish::replace_regular(&tmp, path).map_err(crate::outcome::output)?;
-        crate::outcome::artifact(path, path, true).map_err(crate::outcome::output)?;
-        let _ = writeln!(
-            std::io::stderr(),
-            "saved analog checkpoint at {:.17e} s",
-            sim.time
-        );
-        self.0 = None;
-        Ok(())
-    }
+        },
+    )?;
+    zams_cli::publish::replace_regular(&tmp, path).map_err(crate::outcome::output)?;
+    crate::outcome::artifact(path, path, true).map_err(crate::outcome::output)?;
+    let _ = writeln!(
+        std::io::stderr(),
+        "saved analog checkpoint at {:.17e} s",
+        time
+    );
+    Ok(())
 }
 
 #[cfg(test)]

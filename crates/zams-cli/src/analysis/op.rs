@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{dc_circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
+use super::{Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
 use crate::deck::{osdi_instance, Probe};
 use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1063,7 +1063,7 @@ pub fn write_raw(
     if let Some(sweep) = &sweep {
         sweep.set_start(&mut deck)?;
     }
-    let c = dc_circuit(&deck, workers)?;
+    let c = table.dc_circuit(&deck, workers)?;
     table.osdi_warnings.extend(deck.osdi_warnings(false));
     let saved = deck.saves.selected(&deck, &c);
     let mut labels = flags
@@ -1359,6 +1359,7 @@ pub(super) fn biases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::dc_circuit;
 
     #[test]
     fn vbic_op_outputs_recognize_only_supported_modules() {

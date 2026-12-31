@@ -3,6 +3,7 @@ mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod dwr;
 mod fixed_clock;
+pub(crate) mod forensics;
 pub(crate) mod noise;
 #[cfg(test)]
 mod sparse_lu_tests;
@@ -76,6 +77,11 @@ With .option savecurrents, named branch currents supplement default or requested
   --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
                        Use --profile to retain the trajectory hash for a profiled restart.
+  --forensics-out FILE Write zams.forensics/1 JSON on DC initialization or transient failure.
+                       Reports the five largest residuals. Worker count goes to stderr.
+  --checkpoint-on-failure FILE
+                       Save the last accepted transient endpoint for --restore on failure.
+                       No checkpoint before the first accepted step. Use a single transient.
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
@@ -299,6 +305,8 @@ fn parse_sim_flags(
             "--wave-format",
             "--wave-grid",
             "--save-state",
+            "--forensics-out",
+            "--checkpoint-on-failure",
             "--save-at",
             "--restart",
             "--restore",
@@ -499,6 +507,7 @@ fn apply_preset(
         for key in [
             "--restart",
             "--save-state",
+            "--checkpoint-on-failure",
             "--incremental",
             "--noise-fmax",
             "--noise-fmin",
@@ -970,7 +979,7 @@ fn case_insensitive_key(path: &Path) -> PathBuf {
 
 const FOLD_OUTPUT_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
-fn output_collision_key(path: &Path) -> PathBuf {
+pub(crate) fn output_collision_key(path: &Path) -> PathBuf {
     if FOLD_OUTPUT_CASE {
         case_insensitive_key(path)
     } else {
@@ -980,7 +989,10 @@ fn output_collision_key(path: &Path) -> PathBuf {
 
 // Canonical paths resolve symlinks, but two distinct names can still refer
 // to one inode. Only scan the reserved paths for an existing hard link.
-fn check_destination(path: &Path, reserved: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
+pub(crate) fn check_destination(
+    path: &Path,
+    reserved: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
     let collision = reserved.contains(&output_collision_key(path));
     #[cfg(unix)]
     let collision = collision || {
@@ -1613,6 +1625,14 @@ fn run_with_output(
         }
     }
     let mut options = crate::solver_options::SolverOptions::take(&mut flags)?;
+    let failure_checkpoint = flags.contains_key("--checkpoint-on-failure");
+    if failure_checkpoint || flags.contains_key("--forensics-out") {
+        for flag in ["--actimes", "--stbtimes", "--incremental"] {
+            if flags.contains_key(flag) {
+                return Err(format!("failure outputs cannot be combined with {flag}").into());
+            }
+        }
+    }
     let (solver_env, _) = solver_environment(options.explicit_batch())?;
     if flags.get("--preset").is_some_and(|p| p == "vx") {
         if clock_period.is_some()
@@ -1811,7 +1831,8 @@ fn run_with_output(
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
-        && (flags.contains_key("--save-state")
+        && (failure_checkpoint
+            || flags.contains_key("--save-state")
             || flags.contains_key("--restart")
             || cache_dir.is_some())
     {
@@ -1832,7 +1853,9 @@ fn run_with_output(
             return Err(format!("unsupported --wave-format {format}, use zwf").into());
         }
     }
-    if (flags.contains_key("--save-state") || flags.contains_key("--restart")) && !axes.is_empty() {
+    if (failure_checkpoint || flags.contains_key("--save-state") || flags.contains_key("--restart"))
+        && !axes.is_empty()
+    {
         return Err("analog disk restart requires a single sweep point".into());
     }
     let control::Outputs {
@@ -1936,6 +1959,14 @@ fn run_with_output(
     let save_state = flags
         .get("--save-state")
         .map(|s| dest(publish::regular_output_path(Path::new(s))?))
+        .transpose()?;
+    let forensics_path = flags
+        .get("--forensics-out")
+        .map(|s| dest(forensics::destination(s)?))
+        .transpose()?;
+    let failure_path = flags
+        .get("--checkpoint-on-failure")
+        .map(|s| dest(forensics::destination(s)?))
         .transpose()?;
     let mut raw = requests
         .iter()
@@ -2450,6 +2481,11 @@ fn run_with_output(
                 }
             }
             crate::outcome::phase(crate::Exit::Exec);
+            let mut failure = forensics::Outputs::new(
+                forensics_path.clone(),
+                failure_path.clone(),
+                solver_workers,
+            );
             let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
                 // The solver opens the trace inside initialization and reports
                 // creation failures as protocol errors, including on restart.
@@ -2472,10 +2508,21 @@ fn run_with_output(
                         sim.config.osdi_workers = solver_workers;
                         sim.circuit.set_osdi_workers(solver_workers);
                     }
+                    if let Some(output) = &failure {
+                        output.observe(&mut sim.circuit);
+                    }
                     Ok((sim, Some(context)))
                 } else {
+                    if let Some(output) = &failure {
+                        output.observe(&mut circuit);
+                    }
+                    let method = deck.uic.then_some(config.method);
                     let sim = start_transient(&deck, circuit, config, &resistances)
-                        .map_err(init_error)?;
+                        .map_err(init_error)
+                        .map_err(|e| match &failure {
+                            Some(output) => output.failure(e, None, method),
+                            None => e,
+                        })?;
                     Ok((sim, None))
                 }
             })?;
@@ -2580,6 +2627,9 @@ fn run_with_output(
             )
             .map_err(crate::outcome::input)?;
             pending.save(&sim, &measurements)?;
+            if let Some(output) = &mut failure {
+                output.accept(&sim, &deck, &measurements);
+            }
             if let Some((stage, path)) = staged_trace {
                 publish::replace_regular(&stage.0.join("trace"), path)
                     .map_err(crate::outcome::output)?;
@@ -2891,7 +2941,13 @@ fn run_with_output(
                     }
                     Ok(())
                 };
-                let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
+                let jumps =
+                    prepare_transient(&mut sim, &deck, &resistances).map_err(
+                        |e| match &failure {
+                            Some(output) => output.failure(e, Some(&sim), Some(sim.config.method)),
+                            None => e,
+                        },
+                    )?;
                 let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
                 let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
                 let print_stop = grid.end(&sim.config);
@@ -3114,6 +3170,9 @@ fn run_with_output(
                             )?;
                             if landing != Landing::Replay {
                                 pending.save(sim, measurements)?;
+                                if let Some(output) = &mut failure {
+                                    output.accept(sim, &deck, measurements);
+                                }
                             }
                             if let Some(cache) = cache.as_mut().filter(|_| !verify_cold) {
                                 cache.observe(sim, landing, measurements, &four, &rows)?;
@@ -3123,7 +3182,12 @@ fn run_with_output(
                     )
                 };
                 let ((), transient) =
-                    timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+                    timed(profile, "transient", || sim.with_mx_defect_governor(solve)).map_err(
+                        |e| match &failure {
+                            Some(output) => output.failure(e, Some(&sim), Some(sim.config.method)),
+                            None => e,
+                        },
+                    )?;
                 let SampleCursor {
                     mut row,
                     last_sample,

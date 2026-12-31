@@ -2240,6 +2240,9 @@ impl Circuit {
         self.validate_dc_guess(guess, origin)?;
         #[cfg(any(test, feature = "profiling-counters"))]
         let _profile = self.profile_dc();
+        if let Some(capture) = &self.forensics {
+            capture.begin_dc(None);
+        }
         self.workspace.lock().unwrap().dc_stats = DcStats::default();
         let stop = AtomicBool::new(false);
         let warm = terms.swept.is_some() && !terms.cold_init && self.traits().nonlinear();
@@ -3267,6 +3270,10 @@ impl<'a> DcSearch<'a> {
         failures: &mut DirectFailures,
     ) -> Result<Vec<f64>> {
         let c = self.circuit;
+        if let Some(capture) = &c.forensics {
+            // Stage 0 is direct Newton. Exclude warm probes and nodeset trials.
+            capture.begin_dc(Some(0));
+        }
         let mut result = if c.doctor.is_some() {
             c.dc_newton_traced(self.t, seed, self.backend, terms, self.stop)
                 .map_err(|(failure, iterate)| {
@@ -3277,6 +3284,9 @@ impl<'a> DcSearch<'a> {
             c.dc_newton(self.t, seed, self.backend, terms, self.stop)
         };
         if let Err(cause) = &mut result {
+            if let Some(capture) = &c.forensics {
+                capture.direct_failure();
+            }
             // Inspect the failed tangent before an SCC or access retry replaces it.
             failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
             failures.fatal = is_fatal_osdi_error(cause);
@@ -4455,6 +4465,26 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn forensics_isolates_direct_newton_from_probes_and_recovery() -> Result<()> {
+        let mut c = crate::parse_netlist("Vone out 0 1\nVtwo out 0 2")?;
+        let capture = FailureCapture::default();
+        c.set_failure_capture(&capture);
+        let stop = AtomicBool::new(false);
+        let search = DcSearch::new(&c, 0., &Backend::Auto, DcTerms::CLEAN, &stop);
+        let seed = c.initial();
+        assert!(search.newton(&seed, search.terms).is_err());
+        assert_eq!(capture.report().dc_stage, None);
+        assert!(search
+            .direct_newton(&seed, search.terms, &mut DirectFailures::default())
+            .is_err());
+        assert!(search.newton(&seed, search.terms).is_err());
+        let report = capture.report();
+        assert_eq!(report.dc_stage, Some(0));
+        assert_eq!(report.newton_iterations, 1);
+        Ok(())
+    }
 
     #[test]
     fn gmin_trials_recheck_a_stall_and_replay_an_interrupted_stage() -> Result<()> {

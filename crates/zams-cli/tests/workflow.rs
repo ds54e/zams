@@ -8627,3 +8627,316 @@ V1 vdd 0 1
         }
     }
 }
+
+mod failure_forensics {
+    use super::*;
+    use zams_cli::cosim_config::reader::Json;
+
+    const ARGS: &[&str] = &["sim", "--netlist", "bench.sp", "--probe", "v(out)"];
+    // Both behavioral rows lose their root at the same instant. The RC and
+    // integral exercise the numerical stencil and the CLI checkpoint context.
+    const DECK: &str = "Discontinuous load
+Vbias in 0 PWL(0 0 1n 0 2n 2 4n 2)
+R1 in out 1k
+C1 out 0 1p
+B1 bad 0 I=if(v(in)>1,if(v(bad)>0,v(bad)+1,v(bad)-1),v(bad))
+B2 tied 0 I=if(v(in)>1,if(v(tied)>0,v(tied)+1,v(tied)-1),v(tied))
+R2 silent 0 1k
+.meas tran charge INTEG v(out) from=0 to=3n
+.tran 0.1n 4n
+.end
+";
+
+    fn read_report(f: &Fixture) -> String {
+        let path = f.0.join("failure.json");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let mut reader = Json::new(&text, "failure");
+        reader.skip_value(8).unwrap();
+        assert!(reader.rest().is_empty());
+        text
+    }
+
+    fn fail(f: &Fixture, extra: &[&str]) -> Output {
+        let run = f.command(ARGS).args(extra).output().unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(4),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        run
+    }
+
+    #[test]
+    fn newton_forensics_and_last_accepted_checkpoint_replay_exactly() {
+        let f = Fixture::new();
+        fs::write(f.0.join("bench.sp"), DECK).unwrap();
+        let ordinary = fail(&f, &[]);
+        // Golden CSV and postmortem bytes from rc/v0.70.0.
+        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stdout), 0x94c6a4cc179b2a71);
+        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stderr), 0xada3946d58f3a75a);
+        let last = "0.0000000014999999999998492";
+        let reference = fail(
+            &f,
+            &[
+                "--save-state",
+                "reference.ckp",
+                "--save-at",
+                last,
+                "--wave-out",
+                "reference.zwf",
+                "--wave-grid",
+                "accepted",
+            ],
+        );
+        assert!(reference.stderr.ends_with(&ordinary.stderr));
+        let bytes = |name| fs::read(f.0.join(name)).unwrap();
+        let expected = bytes("reference.ckp");
+        assert!(expected.starts_with(b"ZAMSCKP\0"));
+        let reports = ["1", "4", "8"].map(|workers| {
+            let run = fail(
+                &f,
+                &[
+                    "--threads",
+                    workers,
+                    "--forensics-out",
+                    "failure.json",
+                    "--checkpoint-on-failure",
+                    "last.ckp",
+                ],
+            );
+            assert_eq!(run.stdout, ordinary.stdout);
+            assert!(run.stderr.ends_with(&ordinary.stderr));
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains(&format!("solver_threads={workers}"))
+            );
+            if workers == "1" {
+                assert_eq!(bytes("last.ckp"), expected);
+            }
+            read_report(&f)
+        });
+        let json = &reports[0];
+        assert_eq!(json, &reports[1]);
+        assert_eq!(json, &reports[2]);
+        for field in [
+            r#""phase":"transient""#,
+            r#""exit_reason":"Newton iteration limit"#,
+            r#""accepted_steps":62,"rejected_steps":61,"newton_iterations":100"#,
+            r#""method":"trap","dc_stage":0"#,
+            r#""checkpoint_written":true"#,
+        ] {
+            assert!(json.contains(field), "{json}");
+        }
+        assert!(json.contains(&format!(
+            r#""t_accepted":{last},"dt":0.0000000000000000000010000613605766105"#
+        )));
+        assert!(json.ends_with(concat!(
+            r#""residuals":[{"equation_index":4,"name":"bad","residual":-2,"dx":2,"ratio":2000000000000},"#,
+            r#"{"equation_index":5,"name":"tied","residual":-2,"dx":2,"ratio":2000000000000},"#,
+            r#"{"equation_index":0,"name":"in","residual":-0.00000000000000000002710505431213761,"dx":0,"ratio":0.00000002710505431213761},"#,
+            r#"{"equation_index":1,"name":"i(vbias)","residual":-0,"dx":0,"ratio":0},"#,
+            r#"{"equation_index":2,"name":"out","residual":-0,"dx":0,"ratio":0}]}"#,
+            "\n"
+        )), "{json}");
+
+        // Restore the 8-worker failure image with one worker. The next
+        // attempt fails immediately, without accepting the rejected trial.
+        let restored = fail(
+            &f,
+            &[
+                "--restore",
+                "last.ckp",
+                "--forensics-out",
+                "failure.json",
+                "--checkpoint-on-failure",
+                "again.ckp",
+            ],
+        );
+        assert_eq!(read_report(&f), *json);
+        assert_eq!(bytes("again.ckp"), expected);
+        assert!(restored.stderr.ends_with(&ordinary.stderr));
+
+        // Replay nonempty history from an earlier ordinary mark. The full
+        // accepted-grid suffix and the final disk image must be identical.
+        fail(&f, &["--save-state", "early.ckp", "--save-at", "1.4e-9"]);
+        fail(
+            &f,
+            &[
+                "--restore",
+                "early.ckp",
+                "--wave-out",
+                "tail.zwf",
+                "--wave-grid",
+                "accepted",
+                "--checkpoint-on-failure",
+                "tail.ckp",
+            ],
+        );
+        let query = |path| f.success(&["wave", "query", path, "--probe", "v(out)"]);
+        let tail = query("tail.zwf");
+        let (_, samples) = tail.split_once('\n').unwrap();
+        assert!(samples.lines().count() > 5);
+        assert!(query("reference.zwf").ends_with(samples));
+        assert_eq!(bytes("tail.ckp"), expected);
+    }
+
+    #[test]
+    fn two_failing_points_report_only_the_first_in_deck_order() {
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("bench.sp"),
+            "Conflicting supplies\n.param level=1\n.step param level list 7 3\n\
+             Vone out 0 1\nVtwo out 0 {level}\n.tran 1n 4n\n.op\n.end\n",
+        )
+        .unwrap();
+        for args in [
+            ARGS,
+            &["op", "bench.sp"],
+            &["dc", "bench.sp", "--probe", "v(out)"],
+        ] {
+            let reports = ["1", "4"].map(|workers| {
+                let run = f
+                    .command(args)
+                    .args(["--threads", workers, "--forensics-out", "failure.json"])
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&run.stderr);
+                assert_eq!(run.status.code(), Some(4), "{log}");
+                assert_eq!(log.matches("forensics solver_threads=").count(), 1, "{log}");
+                read_report(&f)
+            });
+            assert_eq!(reports[0], reports[1]);
+            assert!(reports[0].contains(r#""dc_stage":0,"#));
+            assert!(reports[0].contains(r#""name":"i(vtwo)","residual":-7,"#));
+        }
+    }
+
+    #[test]
+    fn singular_dc_and_first_step_do_not_publish_a_checkpoint() {
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        fs::write(
+            &path,
+            "Conflict\nVone out 0 1\nVtwo out 0 2\n.tran 1n 4n\n.op\n.end\n",
+        )
+        .unwrap();
+        let flags = [
+            "--forensics-out",
+            "failure.json",
+            "--checkpoint-on-failure",
+            "last.ckp",
+        ];
+        let run = fail(&f, &flags);
+        assert!(String::from_utf8_lossy(&run.stderr).contains("no accepted transient step"));
+        assert!(!f.0.join("last.ckp").exists());
+        let dc = read_report(&f);
+        assert!(dc.contains(
+            r#""checkpoint_written":false,"checkpoint_reason":"no accepted transient step""#
+        ));
+        assert!(dc.contains(r#""phase":"dc""#));
+        assert!(dc.contains(r#""accepted_steps":0"#));
+        assert!(dc.contains(r#""name":"i(vtwo)","residual":-2,"dx":null"#));
+        for args in [
+            &["op", "bench.sp"][..],
+            &["dc", "bench.sp", "--probe", "v(out)"],
+        ] {
+            let run = f.command(args).args(&flags[..2]).output().unwrap();
+            assert_eq!(run.status.code(), Some(4));
+            assert!(read_report(&f).contains(r#""phase":"dc""#));
+        }
+        fs::write(
+            &path,
+            "First trial\nB1 out 0 I=if(time>0,1,v(out))\n.tran 1n 4n\n.end\n",
+        )
+        .unwrap();
+        fs::write(f.0.join("last.ckp"), "prior").unwrap();
+        fail(&f, &flags);
+        let first = read_report(&f);
+        assert!(first.contains(r#""phase":"transient""#));
+        assert!(first.contains(r#""accepted_steps":0"#));
+        assert!(first.contains(r#""checkpoint_written":false"#));
+        assert_eq!(fs::read(f.0.join("last.ckp")).unwrap(), b"prior");
+    }
+
+    #[test]
+    fn minimum_step_failure_replays_and_source_step_preflight_is_transient() {
+        let f = Fixture::new();
+        let deck = "Underflow
+I1 0 out SIN(0 1 1e19)
+R1 out 0 1
+C1 out 0 1e-21
+.tran 1e-21 4e-20
+.end
+";
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let flags = [
+            "--forensics-out",
+            "failure.json",
+            "--checkpoint-on-failure",
+            "last.ckp",
+        ];
+        fail(&f, &flags);
+        let report = read_report(&f);
+        assert!(report.contains("LTE tolerance at minimum step"));
+        assert!(report.contains(r#""accepted_steps":2"#));
+        assert!(report.contains(r#""name":"out","residual":"#));
+        assert!(report.contains(r#""checkpoint_written":true"#));
+        let mut restore = flags.to_vec();
+        restore[3] = "again.ckp";
+        restore.extend(["--restore", "last.ckp"]);
+        fail(&f, &restore);
+        assert_eq!(report, read_report(&f));
+        let last = fs::read(f.0.join("last.ckp")).unwrap();
+        assert_eq!(last, fs::read(f.0.join("again.ckp")).unwrap());
+
+        fs::write(f.0.join("bench.sp"), deck.replace("1e19", "1e20")).unwrap();
+        fail(&f, &flags);
+        let preflight = read_report(&f);
+        assert!(preflight.contains("below the configured minimum"));
+        assert!(preflight.contains(r#""phase":"transient""#));
+        assert!(preflight.contains(r#""dc_stage":null"#));
+        assert!(preflight.contains(r#""checkpoint_written":false"#));
+        assert_eq!(last, fs::read(f.0.join("last.ckp")).unwrap());
+    }
+
+    #[test]
+    fn failure_destinations_are_reserved_and_success_leaves_them_untouched() {
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        let deck = "Stable\nV1 out 0 1\nR1 out 0 1k\n.tran 1n 3n\n.end\n";
+        fs::write(&path, deck).unwrap();
+        for args in [
+            &["--checkpoint-on-failure", "bench.sp"][..],
+            &["--checkpoint-on-failure", "missing/last.ckp"],
+            &["--forensics-out", "."],
+            &["--forensics-out", "same", "--checkpoint-on-failure", "same"],
+            &["--save-state", "same", "--checkpoint-on-failure", "same"],
+            &["--wave-out", "same", "--forensics-out", "same"],
+        ] {
+            let run = f.command(ARGS).args(args).output().unwrap();
+            assert_eq!(run.status.code(), Some(6), "{args:?}");
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), deck);
+        assert!(!f.0.join("same").exists());
+        let run = f.run(&["op", "bench.sp", "--checkpoint-on-failure", "invalid"]);
+        assert_eq!(run.status.code(), Some(2));
+        let before = f.run(ARGS);
+        let after = f
+            .command(ARGS)
+            .args([
+                "--checkpoint-on-failure",
+                "last.ckp",
+                "--forensics-out",
+                "failure.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(before.status.success() && after.status.success());
+        assert_eq!(before.stdout, after.stdout);
+        assert_eq!(before.stderr, after.stderr);
+        for name in ["last.ckp", "failure.json", "invalid"] {
+            assert!(!f.0.join(name).exists());
+        }
+    }
+}

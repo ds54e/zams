@@ -276,6 +276,7 @@ impl Circuit {
             }
         }
         let mut worker = self.clone();
+        worker.forensics = None;
         if cold {
             worker.restore_inputs()?;
             // A simulator already supplied its time-zero controls. Only

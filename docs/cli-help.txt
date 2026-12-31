@@ -131,6 +131,11 @@ With .option savecurrents, named branch currents supplement default or requested
   --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
                        Use --profile to retain the trajectory hash for a profiled restart.
+  --forensics-out FILE Write zams.forensics/1 JSON on DC initialization or transient failure.
+                       Reports the five largest residuals. Worker count goes to stderr.
+  --checkpoint-on-failure FILE
+                       Save the last accepted transient endpoint for --restore on failure.
+                       No checkpoint before the first accepted step. Use a single transient.
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
@@ -309,6 +314,7 @@ the edited deck or run a full solve and report the fallback reason.
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]
 Solve the DC bias. Accepts zams op FILE or --netlist FILE.
+  --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
 Show named node voltages and signed branch currents for ordinary circuits.
 Native OSDI decks default to device variables. .option savecurrents adds branch currents to saved signals.
   --probe EXPR          Select signals for --raw-out.
@@ -342,6 +348,7 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
 === zams dc --help (exit=0) ===
 Usage: zams dc --netlist FILE [OPTIONS]
 Solve the deck's .dc sweep, or a single operating point if absent.
+  --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
   --threads auto|N      Worker budget, 1 through 256 (default 20).
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
