@@ -379,6 +379,120 @@ pub(super) fn reports(corners: &[Corner], jobs: usize) -> Option<Vec<Output>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn pvt_corners_replay_after_failed_qualification() -> Result<()> {
+        use crate::deck::trial_audit as audit;
+        use crate::{outcome, Exit};
+
+        crate::command_tests::isolated(&[], || {
+            let dir = crate::Scratch::new()?;
+            let libraries = audit::libraries(&dir.0)?;
+            let mut corners = Vec::new();
+            for (name, temp, supply, offset, mode) in [
+                ("ff", -40, 1.9, -0.02, 0),
+                ("ss", 125, 1.5, 0.05, 2),
+                ("bad", 65, 1.7, 0.003, 0),
+            ] {
+                let file = dir.0.join(format!("{name}.sp"));
+                std::fs::write(
+                    &file,
+                    format!(
+                        "corner {name}
+.param vcc=1.8
+.model dut mos4 delvto={offset}
+N1 out gate 0 0 dut rd=10 stateful_mode={mode}
+Vdd dd 0 {{vcc}}
+{}",
+                        audit::LOAD
+                    ),
+                )?;
+                corners.push(Corner {
+                    name: name.into(),
+                    file: file.display().to_string(),
+                    options: vec![
+                        ("--probe".into(), "v(out),v(dd)".into()),
+                        ("--osdi".into(), libraries.clone()),
+                        ("--temp".into(), temp.to_string()),
+                        ("--set".into(), format!("vcc={supply}")),
+                    ],
+                });
+            }
+            let flags: Vec<_> = corners.iter().map(|c| options(c).unwrap()).collect();
+            let cards: Vec<_> = flags.iter().map(|f| load(f).unwrap()).collect();
+            let plans = || {
+                cards
+                    .iter()
+                    .zip(&flags)
+                    .map(|(c, f)| DeckPlan::new(c, f, None))
+                    .collect::<Result<Vec<_>>>()
+            };
+            // As in sim, native setup runs during input qualification.
+            outcome::phase(Exit::Input);
+            let mut cold = Vec::new();
+            let mut previews = Vec::new();
+            for (i, plan) in plans()?.into_iter().enumerate() {
+                let deck = plan.point(0, &plan.models)?;
+                cold.push(audit::observe(&deck, deck.circuit(), outcome::classify)?);
+                if cold[i].exit == Exit::Ok {
+                    let t = Template::new(&plan).unwrap();
+                    let row = transient(&t, &t.deck, &flags[i], &plan.template.axes(), 0)?;
+                    previews.push(row);
+                }
+            }
+            audit::check_references(&cold, Exit::Input);
+            assert_ne!(cold[0].qualification(), cold[1].qualification());
+            for workers in [1, 4, 8] {
+                for order in audit::ORDERS {
+                    let plans = plans()?;
+                    let template = Template::new(&plans[0]).unwrap();
+                    // reports() discards the entire preview on a failed bind.
+                    // Inspect every point before that reduction, including
+                    // the next X on the very same worker and cache.
+                    BranchPool::map_sweep(
+                        8,
+                        workers,
+                        || Ok(ModelCache::default()),
+                        |cache, _| {
+                            for i in order {
+                                let deck = plans[i].point(0, cache).unwrap();
+                                let actual =
+                                    audit::observe(&deck, template.bind(&deck), outcome::classify)
+                                        .unwrap();
+                                assert_eq!(actual, cold[i], "{workers}T {order:?} corner {i}");
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let mut sweep: Vec<_> = order
+                        .into_iter()
+                        .cycle()
+                        .take(8)
+                        .enumerate()
+                        .map(|(step, i)| Corner {
+                            name: format!("{}-{step}", corners[i].name),
+                            file: corners[i].file.clone(),
+                            options: corners[i].options.clone(),
+                        })
+                        .collect();
+                    assert!(reports(&sweep, workers).is_none());
+                    // The same study without the bad corner must take the
+                    // in-process path and publish every waveform and log.
+                    sweep.retain(|c| c.file != corners[2].file);
+                    let rows = reports(&sweep, workers).unwrap();
+                    assert_eq!(rows.len(), sweep.len());
+                    for (row, corner) in rows.iter().zip(&sweep) {
+                        let expected = &previews[usize::from(corner.file == corners[1].file)];
+                        assert!(row.status.success());
+                        assert_eq!(row.stdout, expected.body.as_bytes());
+                        assert_eq!(row.stderr, expected.log);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn supported_grid_is_solved_in_process_and_file_outputs_are_deferred() -> Result<()> {
         let scratch = crate::Scratch::new()?;

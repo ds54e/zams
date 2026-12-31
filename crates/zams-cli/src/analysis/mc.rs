@@ -1639,6 +1639,224 @@ C1 out 0 1p
     }
 
     #[cfg(unix)]
+    fn shuffled_native_trials(
+        variation: &str,
+        file: &str,
+        cards: &str,
+        ids: [u64; 3],
+    ) -> Result<()> {
+        use crate::deck::{trial_audit as audit, ModelCache, TrialCircuit};
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join(file);
+        std::fs::write(&path, format!("{cards}\nVdd dd 0 1.8\n{}", audit::LOAD))?;
+        let flags = Flags::from([
+            ("--analysis".into(), "tran".into()),
+            ("--variation".into(), variation.into()),
+            ("--param-seed".into(), "8732".into()),
+            ("--osdi".into(), audit::libraries(&dir.0)?),
+        ]);
+        let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("tran"))?;
+        let cold = ids
+            .into_iter()
+            .map(|id| -> Result<_> {
+                let plan = DeckPlan::new(&cards, &flags, None)?;
+                let die = plan.point_for_run(0, id, &plan.models)?;
+                audit::observe(&die, die.circuit(), trial_exit)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        audit::check_references(&cold, crate::Exit::Exec);
+        if variation == "mismatch" {
+            // The first instance has bias history, the second is pure.
+            assert_ne!(cold[0].qualification(), cold[1].qualification());
+        }
+
+        for workers in [1, 4, 8] {
+            for order in audit::ORDERS {
+                let plan = DeckPlan::new(&cards, &flags, None)?;
+                let base = plan.nominal_point(0, &plan.models)?;
+                // Give even the eighth worker a complete sequence. Reuse
+                // the nominal deck across ranges just as run() does.
+                let batches = trial_batches(32, workers, |range| {
+                    let template = TrialCircuit::new(&base);
+                    let cache = ModelCache::default();
+                    for i in range {
+                        let case = order[i as usize % order.len()];
+                        let die = plan.point_for_run(0, ids[case], &cache)?;
+                        let circuit = template.build(&die, false).map(|(c, _)| c);
+                        let actual = audit::observe(&die, circuit, trial_exit)?;
+                        assert_eq!(
+                            actual, cold[case],
+                            "{variation} {workers}T {order:?} trial {i}"
+                        );
+                    }
+                    Ok(audit::counts(&cache))
+                })?;
+                // Mismatch forks qualify the edited instances through the
+                // nominal recipe. Process draws rebuild on each range's cache.
+                if variation == "mismatch" {
+                    assert_eq!(audit::counts(&plan.models), (1, 3));
+                    assert_eq!(batches, vec![(0, 0); workers]);
+                } else {
+                    assert_eq!(audit::counts(&plan.models), (0, 0));
+                    assert_eq!(batches, vec![(2, 2); workers]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mismatch_trials_replay_after_failed_qualification() -> Result<()> {
+        shuffled_native_trials(
+            "mismatch",
+            "mismatch.sp",
+            "local threshold
+.param z=agauss(0,1,1)
+.model dut mos4
+N1 out gate 0 0 dut rd=10 stateful_mode={if(z< -0.4,2,0)} delvto={if(z>0.5,0.003,0.02*z)}",
+            [0, 1, 2],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_model_trials_replay_after_failed_qualification() -> Result<()> {
+        shuffled_native_trials(
+            "process",
+            "process.scs",
+            "simulator lang=spectre
+parameters z=0
+statistics { process { vary z dist=gauss std=1 } }
+simulator lang=spice
+.model dut mos4 delvto={if(z>0.5,0.003,0.02*z)}
+N1 out gate 0 0 dut rd=10",
+            [0, 1, 7],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sampled_subcircuit_tnom_rebuilds_the_native_model() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("scoped.sp");
+        std::fs::write(
+            &path,
+            "scoped tnom
+.param z=agauss(0,1,1)
+.subckt cell p
+.option tnom={if(z>0,77,27)}
+.model rcell resistor
+N1 p 0 rcell
+.ends
+Vdd dd 0 1.8
+R1 dd out 1k
+Xcell out cell
+.end",
+        )?;
+        let library = crate::deck::trial_audit::build(&dir.0, "resistor", &["-DTNOM_NOISE"])?;
+        let flags = Flags::from([
+            ("--analysis".into(), "op".into()),
+            ("--osdi".into(), library),
+            ("--probe".into(), "v(out)".into()),
+            ("--param-seed".into(), "8732".into()),
+            ("--runs".into(), "12".into()),
+        ]);
+        let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("dc"))?;
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let mut cold = String::new();
+        for i in mc_range(&flags)? {
+            let die = plan.point_for_run(0, i, &Default::default())?;
+            let mut c = die.circuit()?;
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            let v = voltage(&x, c.node("out").unwrap());
+            writeln!(cold, "{i},{v}")?;
+        }
+        // The fixture draws 1.5 kohm at 27 C and 1 kohm at 77 C.
+        assert!(cold.contains(",1.08\n") && cold.contains(",0.9\n"));
+        for workers in [1, 4, 8] {
+            let spool = Spool::new(workers, &flags)?;
+            let rows = run(
+                &plan,
+                0,
+                schema_deck(&plan, 0, &flags, &plan.models)?,
+                &flags,
+                &mut Table::default(),
+                &spool,
+            )?
+            .into_iter()
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<String>>()?;
+            spool.status()?;
+            assert_eq!(rows, cold, "{workers}T");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_model_cards_stay_bounded_and_match_cold_trials() -> Result<()> {
+        use crate::deck::{trial_audit as audit, ModelCache};
+        const LIMIT: usize = 1024;
+        const RUNS: usize = LIMIT + 32;
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("burst.sp");
+        std::fs::write(
+            &path,
+            format!(
+                "unique process draws
+.param shift=agauss(0,0.01,1)
+.model dut mos4 delvto={{shift}}
+N1 out gate 0 0 dut rd=10
+Vdd dd 0 1.8
+{}",
+                audit::LOAD
+            ),
+        )?;
+        let flags = Flags::from([
+            ("--param-seed".into(), "8732".into()),
+            ("--osdi".into(), audit::libraries(&dir.0)?),
+        ]);
+        let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("tran"))?;
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let mut cold = Vec::new();
+        let mut tuples = std::collections::BTreeSet::new();
+        for run in 0..RUNS {
+            let die = plan.point_for_run(0, run as u64, &ModelCache::default())?;
+            assert!(tuples.insert(die.models["dut"].numeric[0].1.to_bits()));
+            cold.push(audit::observe(&die, die.circuit(), trial_exit)?);
+            assert_eq!(cold[run].exit, crate::Exit::Ok);
+        }
+        for workers in [1, 4, 8] {
+            // Share the budget across all ranges so every worker count
+            // exercises admission at capacity, including concurrent misses.
+            let cache = ModelCache::default();
+            let check = |run: usize| -> Result<_> {
+                let die = plan.point_for_run(0, run as u64, &cache)?;
+                let actual = audit::observe(&die, die.circuit(), trial_exit)?;
+                assert_eq!(actual, cold[run], "{workers}T run {run}");
+                let counts = audit::counts(&cache);
+                assert!(counts.0 <= LIMIT && counts.1 <= LIMIT, "{counts:?}");
+                Ok(counts)
+            };
+            trial_batches(RUNS as u64, workers, |range| {
+                for i in range {
+                    let counts = check(i as usize)?;
+                    if workers == 1 {
+                        let expected = LIMIT.min(i as usize + 1);
+                        assert_eq!(counts, (expected, expected));
+                    }
+                }
+                Ok(())
+            })?;
+            for run in [0, LIMIT - 1, LIMIT, RUNS - 1] {
+                assert_eq!(check(run)?, (LIMIT, LIMIT));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn parameter_trials_match_cold_builds_across_layout_and_branch_changes() -> Result<()> {
         let dir = crate::Scratch::new()?;

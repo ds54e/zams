@@ -56,26 +56,20 @@ impl<'a> TrialCircuit<'a> {
                 return None;
             }
         }
-        if base.options != die.options
-            || base.libraries != die.libraries
-            || base.tran != die.tran
-            || base.capacitor_ic != die.capacitor_ic
+        // A subcircuit's sampled TEMP or TNOM can change native setup
+        // without changing the global options or any explicit model field.
+        if !base.same_non_element_state(die)
             || !base.ic.is_empty()
-            || !die.ic.is_empty()
             || base.elements().len() != die.elements().len()
-            || base.models.len() != die.models.len()
         {
             return None;
         }
-        for (name, a) in &base.models {
-            let b = die.models.get(name)?;
-            if a.model_type != b.model_type
-                || a.strings != b.strings
-                || a.numeric.len() != b.numeric.len()
-                || a.numeric
-                    .iter()
-                    .zip(&b.numeric)
-                    .any(|((k, x), (l, y))| k != l || x.to_bits() != y.to_bits())
+        // Model equality above checks names and order but equates signed zeros.
+        for (a, b) in base.models.values().zip(die.models.values()) {
+            if a.numeric
+                .iter()
+                .zip(&b.numeric)
+                .any(|((_, x), (_, y))| x.to_bits() != y.to_bits())
             {
                 return None;
             }

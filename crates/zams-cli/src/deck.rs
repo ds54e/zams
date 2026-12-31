@@ -6,6 +6,8 @@ pub(crate) mod probe;
 mod sens_rc;
 pub(crate) use sens_rc::SensRc;
 mod trial;
+#[cfg(all(test, unix))]
+pub(crate) mod trial_audit;
 pub(crate) use trial::TrialCircuit;
 mod typed;
 use crate::{cards::SourceMode, compile, devices::Observer, source_text, Result};

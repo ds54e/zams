@@ -857,6 +857,8 @@ struct ModelCard {
 }
 
 const MAX_LIBRARY_PATHS: usize = 64;
+// Per DeckModelCache, including all builders that share it. Keep the
+// first cards and build further distinct tuples without retaining them.
 const MAX_MODEL_CARDS: usize = 1024;
 
 type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTemplate>>>;
@@ -3167,6 +3169,12 @@ impl Circuit {
         let (recipe, _) = self.core.recipes.get(instance)
             .ok_or_else(|| error(format!("unknown OSDI instance {instance}")))?;
         recipe.build()
+    }
+
+    /// Qualification used by this circuit, including its own witness.
+    /// Reading it performs no setup or additional cache lookup.
+    pub fn osdi_qualification(&self, instance: usize) -> Option<&zams_osdi::PurityReport> {
+        self.core.recipes.get(instance).map(|(_, report)| report)
     }
 
     /// Temperature passed to setup_instance, including SPICE BSIM overrides.
