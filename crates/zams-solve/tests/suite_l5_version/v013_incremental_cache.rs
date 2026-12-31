@@ -76,6 +76,7 @@ fn bits(v: &[f64]) -> Vec<u64> {
 #[test]
 fn experimental_mx_controllers_prevent_prefix_reuse() -> Result<()> {
     for name in [
+        "ZAMS_MX_RADIUS_UV",
         "ZAMS_MX_LADDER_HYST",
         "ZAMS_MX_PROACTIVE_DAMP",
         "ZAMS_MX_CAL_GEAR",
@@ -83,25 +84,26 @@ fn experimental_mx_controllers_prevent_prefix_reuse() -> Result<()> {
         let err = zams_api::ZamsEnv::parse([(name, "1")]).unwrap_err();
         assert!(err.contains(name));
     }
-    // The native radius changes accepted Taylor references even when
-    // everything in the deck and the source prefix is identical.
-    let sim = adversary(84)?;
+    // The retired process override no longer changes prefix identity.
+    // A real controller change on the same deck still prevents reuse.
+    let mut sim = adversary(84)?;
     let key = PrefixCacheKey::compute(&sim, CUT, &PrefixInputs::default())?;
     if let Ok(baseline) = std::env::var("ZAMS_TEST_PREFIX_BASELINE") {
-        assert_ne!(key.as_hex(), baseline);
+        assert_eq!(key.as_hex(), baseline);
+        sim.config.step_ladder = !sim.config.step_ladder;
+        assert_ne!(
+            PrefixCacheKey::compute(&sim, CUT, &PrefixInputs::default())?,
+            key
+        );
         return Ok(());
     }
-    let radius = zams_api::ZamsEnv::from_env().unwrap().radius_uv;
     assert!(std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "v013_incremental_cache::experimental_mx_controllers_prevent_prefix_reuse"
         ])
         .env("ZAMS_TEST_PREFIX_BASELINE", key.as_hex())
-        .env(
-            "ZAMS_MX_RADIUS_UV",
-            if radius == 50. { "100" } else { "50" }
-        )
+        .env("ZAMS_MX_RADIUS_UV", "50")
         .status()
         .unwrap()
         .success());

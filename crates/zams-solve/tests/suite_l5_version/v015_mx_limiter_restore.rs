@@ -86,9 +86,16 @@ fn parity() -> Result<()> {
     let mut destination = start()?;
     assert!(destination.restart_analog(&bad[..]).is_err());
     assert_eq!(destination.time, 0.);
-    // Untagged historical images end with the empty context and checksum.
+    // A checkpoint without its policy must fail even with a valid checksum.
+    let mut unbound = image.clone();
+    unbound.drain(tag..unbound.len() - 16);
+    fix(&mut unbound);
+    assert!(destination.restart_analog(&unbound[..]).is_err());
+    assert_eq!(destination.time, 0.);
+    // The MX controller tag is optional. Remove its tag, reference step
+    // and reserved bytes, retaining the mandatory SOLVPOL2 record.
     let mut legacy = image.clone();
-    legacy.drain(tag..legacy.len() - 16);
+    legacy.drain(tag..tag + 8 + 8 + 12);
     fix(&mut legacy);
     destination.restart_analog(&legacy[..])?;
     verify_cold_equivalence(&cold, &destination)?;
