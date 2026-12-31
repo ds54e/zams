@@ -533,6 +533,27 @@ fn issue_1527_dyn_highz_keeps_junctions_to_a_clamped_base() {
 }
 
 #[test]
+fn issue_1527_dyn_highz_counts_each_clamped_base_contact_once() {
+    for (kind, bias) in [("npn", "0.8"), ("pnp", "-0.8")] {
+        // Swap the gains with C/E so the Re case has the same intrinsic
+        // slopes. Both paths from the probe share one 100 ohm contact.
+        for (node, load, model) in [
+            ("c", "Re e 0 1", "bf=100 rc=100"),
+            ("e", "Rc c 0 1", "bf=1 br=100 re=100"),
+        ] {
+            let deck = format!(
+                "Vb b 0 {bias}\nQ1 c b e q\n{load}\nC1 {node} 0 1p\n.model q {kind} {model} is=1e-16"
+            );
+            check("dyn_highz", &deck, &["--node", node, "--g-min", "8m"], 0);
+            let d = check("dyn_highz", &deck, &["--node", node, "--g-min", "12m"], 1);
+            // At 27 C the intrinsic network and load add about 10.3 ohms.
+            let g = d["checks"].array()[1]["value"].number();
+            assert!((9.06e-3..9.08e-3).contains(&g), "{deck}: {g} S");
+        }
+    }
+}
+
+#[test]
 fn issue_1527_dyn_highz_diode_connected_bjt_with_emitter_resistor() {
     let deck = "Ib 0 b 10u\nQ1 b b e q\nRe e 0 1k\n.model q npn bf=100 is=1e-16";
     // The common C/B lead sees Re + Vt/I, about 3.59 kohm.

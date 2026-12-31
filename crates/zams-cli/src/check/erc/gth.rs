@@ -111,8 +111,7 @@ impl<'a> Network<'a> {
                         });
                     if p.kind == 'q' {
                         // Defer all BJT branches until the external loads are known.
-                        let ce = if controlled { Some(0.) } else { g };
-                        bjts.push((i, [ids[a], ids[b], ids[end]], ce));
+                        bjts.push((i, [ids[a], ids[b], ids[end]], g, controlled));
                     }
                     if controlled {
                         if a != end {
@@ -178,7 +177,7 @@ impl<'a> Network<'a> {
             let loads = Bound::new(names.len(), &branches, false);
             let component = |i: usize| loads.vertices[loads.group[i]].component;
             let mut ports = vec![0; loads.components.len()];
-            for &(_, pins, _) in &bjts {
+            for &(_, pins, ..) in &bjts {
                 for pin in pins {
                     ports[component(pin)] += 1;
                 }
@@ -191,27 +190,27 @@ impl<'a> Network<'a> {
                     ports[component(edge.b)] += 1;
                 }
             }
-            for (part, [collector, base, emitter], ce) in bjts {
+            for (part, [collector, base, emitter], ce, controlled) in bjts {
                 let mut add = |a, b, g: Option<f64>| {
                     if a != b && g.is_none_or(|value| value > 0.) {
                         branches.push(Branch { a, b, part, g });
                     }
                 };
                 if loads.group[base] == 0 {
-                    let clamped = [collector, emitter].map(|i| loads.group[i] == 0);
-                    let [bc, be, via_base] = match parts[part].stamp {
-                        Stamp::Primitive(index) => c.bjt_base_junctions(index, x, clamped),
+                    let [bc, be, ce] = match parts[part].stamp {
+                        Stamp::Primitive(index) => c.bjt_passive_branches(index, x, controlled),
                         _ => None,
                     }
-                    .map(|gs| gs.map(|g| g.is_finite().then_some(g)))
+                    .map(|gs| gs.map(Some))
                     .unwrap_or_default();
                     add(base, collector, bc);
                     add(base, emitter, be);
-                    // The two C-E paths share the device's access resistors.
-                    add(collector, emitter, ce.zip(via_base).map(|(a, b)| a.max(b)));
+                    add(collector, emitter, ce);
                     continue;
                 }
-                add(collector, emitter, ce);
+                if !controlled {
+                    add(collector, emitter, ce);
+                }
                 let load = |i| {
                     if i == base || loads.group[i] == 0 {
                         Some(f64::INFINITY)
@@ -240,7 +239,7 @@ impl<'a> Network<'a> {
             .any(|e| e.g.is_none())
             .then(|| Bound::new(names.len(), &branches, true));
         // A saturated FET with zero gds can still control a load via gm.
-        biased.retain(|e| e.g != Some(0.));
+        biased.retain(|e| e.g.is_some_and(|v| v > 0.));
         let loaded = (!biased.is_empty()).then(|| {
             branches.extend(biased);
             Bound::new(names.len(), &branches, false)
