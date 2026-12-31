@@ -82,6 +82,29 @@ pub(super) fn micro_suffixes(text: &str, keep_units: bool) -> Result<Cow<'_, str
     Ok(Cow::Owned(out))
 }
 
+// Shared by syntax classification and dependency tracking. A draw can
+// appear behind several parameter aliases or in a nominal-only model.
+pub(super) fn instance_dependent(name: &str) -> bool {
+    matches!(
+        name,
+        "agauss"
+            | "gauss"
+            | "aunif"
+            | "unif"
+            | "limit"
+            | "rand"
+            | "random"
+            | "randn"
+            | "urand"
+            | "sgauss"
+            | "sunif"
+            | "white"
+            | "time"
+            | "temper"
+            | "hertz"
+    ) || name.starts_with("mc")
+}
+
 // Headers are collected from the assignment list in card order. Keep that
 // order separate from the sorted map used for deterministic dependency walks.
 // Body declarations and sweep bindings have no argument precedence.
@@ -452,10 +475,7 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
             }
             // Even nominal draws and deferred operands can coincide bitwise
             // with a constant. Mark the token before evaluating its arguments.
-            *self.tainted |= matches!(
-                key,
-                "agauss" | "gauss" | "aunif" | "unif" | "temper" | "hertz"
-            ) || key.starts_with("mc");
+            *self.tainted |= instance_dependent(key);
             if core::take(&mut self.rest, "(") {
                 return self.function(key, depth + 1);
             }

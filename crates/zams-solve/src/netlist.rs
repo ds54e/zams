@@ -2894,11 +2894,11 @@ pub fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
     let path = path.as_ref();
     let src =
         std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
-    hierarchy::parse(&src, path, path.parent().unwrap_or(Path::new(".")))
+    hierarchy::parse(src.into(), path, path.parent().unwrap_or(Path::new(".")))
 }
 pub fn parse_spice_str(src: &str, base_dir: Option<&Path>) -> Result<SpiceDeck> {
     hierarchy::parse(
-        src,
+        src.into(),
         Path::new("<input>"),
         base_dir.unwrap_or(Path::new(".")),
     )
@@ -3277,20 +3277,20 @@ impl SpiceDeck {
 
     /// Primitive kinds for inventory checks, in unspecified order.
     pub fn element_kinds(&self) -> impl Iterator<Item = char> + '_ {
-        self.kinds_and_args().map(|(kind, _)| kind)
+        self.kinds_and_args().map(|(kind, _, _)| kind)
     }
 
-    fn kinds_and_args(&self) -> impl Iterator<Item = (char, &[String])> {
+    fn kinds_and_args(&self) -> impl Iterator<Item = (char, &[String], u32)> {
         self.elements
             .iter()
-            .map(|e| (e.kind, e.args.as_slice()))
+            .map(|e| (e.kind, e.args.as_slice(), 0))
             .chain(self.expansion.kinds_and_args())
     }
 
     /// Check for line startup data without flattening repeated subcircuits.
     pub fn has_tline_ic(&self) -> bool {
         self.kinds_and_args()
-            .any(|(kind, args)| kind == 't' && args.iter().step_by(2).any(|key| key == "ic"))
+            .any(|(kind, args, _)| kind == 't' && args.iter().step_by(2).any(|key| key == "ic"))
     }
 
     /// Materialize and cache the ordered flat view on first access.
@@ -3874,11 +3874,14 @@ impl SpiceDeck {
         // their arguments without materializing the expanded netlist.
         let mut counts = SpiceCounts::default();
         let mut instances = BTreeMap::new();
-        for (kind, args) in self.kinds_and_args() {
+        for (kind, args, path) in self.kinds_and_args() {
             counts.record(kind);
             if matches!(kind, 'm' | 'n') {
                 if let Some(model) = args.first() {
-                    *instances.entry(model.as_str()).or_insert(0usize) += 1;
+                    let name = self.expansion.mos_model(path, model);
+                    if let Some((key, _)) = self.models.get_key_value(&name) {
+                        *instances.entry(key.as_str()).or_insert(0usize) += 1;
+                    }
                 }
             }
         }
@@ -4186,9 +4189,10 @@ impl SpiceDeck {
                         );
                     }
                     ('n' | 'm', [model, params @ ..]) => {
+                        let model = self.expansion.mos_model(element.path, model);
                         let (key, card) = self
                             .models
-                            .get_key_value(model)
+                            .get_key_value(&model)
                             .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
                         if element.kind == 'm' && card.is_mos1() {
                             return card
@@ -4245,7 +4249,7 @@ impl SpiceDeck {
                                         &card.model_type,
                                         &card.numeric,
                                         &card.strings,
-                                        self.osdi_tnom.get(*model).copied().or(b.tnom),
+                                        self.osdi_tnom.get(key).copied().or(b.tnom),
                                         element.nodes,
                                     )
                                     .map_err(|e| {
@@ -4274,7 +4278,7 @@ impl SpiceDeck {
                             .map_err(crate::circuit::native_error)
                             .map_err(|e| located(loc, e))?;
                         }
-                        if let Some(count) = instances.remove(*model) {
+                        if let Some(count) = instances.remove(key.as_str()) {
                             binding.reserve_instances(count)?;
                         }
                         b.add_osdi_instance_at(
