@@ -192,7 +192,10 @@ fn probes<'a>(edited: &str, saves: SaveSet, trace: &'a NetlistTrajectory) -> Res
     if all {
         // The trajectory supports lookup by name. Enumerate the elaborated
         // terminals only when all signals are needed, keeping canonical names.
-        let deck = zams_solve::parse_spice_str(edited, None)?;
+        let deck = zams_solve::SpiceTemplate::from_nominal_stream(
+            edited.lines().skip(1).map(|line| (line, None)),
+        )?
+        .point(0)?;
         let mut defaults = BTreeMap::new();
         for element in deck.elements() {
             for node in &element.nodes {

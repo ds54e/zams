@@ -333,7 +333,10 @@ fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
     if let Some(grid) = corners {
         lines.splice(..0, corner_axes(&lines, grid)?);
     }
-    Ok(SpiceTemplate::from_lines(lines)?.with_meyer_mos1())
+    Ok(
+        SpiceTemplate::from_nominal_stream(lines.into_iter().map(|l| (l.text, l.source)))?
+            .with_meyer_mos1(),
+    )
 }
 
 // The optimizer accepts SPICE decks. Keep the requested spelling for
@@ -350,7 +353,8 @@ fn axis_key(name: &str) -> &str {
 // names before creating .step cards, which could introduce an unused axis
 // for a misspelled parameter. Only finite numeric literals reach the cards.
 fn corner_axes(lines: &[SpiceLine], grid: &str) -> Result<Vec<SpiceLine>> {
-    let template = SpiceTemplate::from_stream(lines.iter().map(|l| (&l.text, l.source.clone())))?;
+    let template =
+        SpiceTemplate::from_nominal_stream(lines.iter().map(|l| (&l.text, l.source.clone())))?;
     let mut seen = BTreeSet::new();
     let mut axes = Vec::new();
     let mut first = Vec::new();

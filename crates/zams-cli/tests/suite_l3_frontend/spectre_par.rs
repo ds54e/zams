@@ -7272,3 +7272,36 @@ ac1 ac start=1K stop=2K lin=2"
         assert_eq!(invalid.status.code(), Some(3), "{invalid:?}");
     }
 }
+
+#[test]
+fn issue_1537_sampled_decks_never_default_unbound_agauss_to_the_mean() {
+    let source = "simulator lang=spectre
+V1 (in 0) vsource dc=1
+Rtop (in out) resistor r=1K";
+    let args = ["--probe", "v(out)"];
+    // These expressions reach the native reader without a sampling key.
+    // Even a second, valid SPICE draw must not hide a missing site.
+    for load in [
+        "R1 (out 0) resistor r=agauss(1000,100,1)",
+        "simulator lang=spice\nR1 out 0 rm l=1 w=1\n.model rm r rsh={agauss(1000,100,1)}",
+        "parameters rr=agauss(1000,100,1)\nR1 (out 0) resistor r=rr\nsimulator lang=spice\nRdraw out 0 {agauss(2k,100,1)}",
+    ] {
+        let deck = format!("{source}\n{load}");
+        for output in [
+            run("mc", &deck, &["--probe", "v(out)", "--runs", "4", "--seed", "42"]),
+            run("dcmatch", &deck, &args),
+        ] {
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("sw_stat_mismatch"), "{output:?}");
+        }
+    }
+
+    let sampled =
+        format!("{source}\nsimulator lang=spice\n.param rr=agauss(1000,100,1)\nR1 out 0 {{rr}}");
+    let draws = samples(&mc(&sampled, "v(out)", "mismatch", "4", "1"));
+    assert_ne!(draws[0], draws[1]);
+    let csv = success(run("dcmatch", &sampled, &args));
+    let row = csv.lines().nth(1).unwrap();
+    let sigma = row.split(',').nth(3).unwrap().parse::<f64>().unwrap();
+    assert!((sigma - 0.025).abs() < 1e-10, "{csv}");
+}
