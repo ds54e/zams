@@ -1,0 +1,998 @@
+//! Unlimited DC endpoint verification. All matrices here are sparse and
+//! private to the audit. No continuation stamp or cached LU is reused.
+use super::*;
+use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
+use circuit_components::Components;
+use voltage_forest::VoltageForest;
+
+const MAX_OPEN: usize = 64;
+// Inverse seconds, deliberately independent of any integration settings.
+const PENCIL_RATES: [f64; 2] = [1., 1e9];
+pub(super) type Check<T> = std::result::Result<T, &'static str>;
+
+#[derive(Debug, Default)]
+pub(super) struct Report {
+    pub open: usize,
+    pub index_two: bool,
+}
+
+// Scale both sides of each equation, then equilibrate columns. In
+// particular a femtosiemens diagonal is a unit pivot in its own row.
+// GP factors the actual nonzero pattern, never a dense rank surrogate.
+fn solve(a: &Matrix, rhs: &mut [f64]) -> Check<()> {
+    let n = a.dim();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut col = vec![0_f64; n];
+    let mut values = Vec::with_capacity(a.nnz());
+    let mut columns = Vec::with_capacity(a.nnz());
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0);
+    for (i, b) in rhs.iter_mut().enumerate() {
+        let scale = a.row(i).iter().fold(0_f64, |s, &(_, v)| s.max(v.abs()));
+        if !scale.is_finite() || scale == 0. {
+            return Err("deficient DC row");
+        }
+        *b /= scale;
+        for &(j, v) in a.row(i) {
+            if v != 0. {
+                let v = v / scale;
+                col[j] = col[j].max(v.abs());
+                columns.push(j);
+                values.push(v);
+            }
+        }
+        offsets.push(values.len());
+    }
+    let map = CscPattern::from_csr(n, &offsets, &columns).map_err(|_| "invalid DC pattern")?;
+    let mut numeric = vec![0.; values.len()];
+    for ((slot, j), v) in map.csr_to_csc.into_iter().zip(columns).zip(values) {
+        numeric[slot] = v / col[j];
+    }
+    let mut lu = GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
+    lu.factor(&numeric).map_err(|_| "singular DC pivot")?;
+    SparseLuBackend::solve(&lu, rhs, &mut vec![0.; n]);
+    for (d, s) in rhs.iter_mut().zip(col) {
+        *d /= s;
+        if !d.is_finite() {
+            return Err("non-finite DC correction");
+        }
+    }
+    Ok(())
+}
+
+fn full_rank(a: &Matrix) -> bool {
+    solve(a, &mut vec![0.; a.dim()]).is_ok()
+}
+
+type Row = BTreeMap<usize, f64>;
+
+fn row(a: &Matrix, i: usize) -> Row {
+    a.row(i).iter().copied().filter(|&(_, v)| v != 0.).collect()
+}
+
+fn subtract(dst: &mut Row, src: &Row, factor: f64) {
+    for (&j, &v) in src {
+        let old = dst.get(&j).copied().unwrap_or(0.);
+        let next = old - factor * v;
+        if next.abs() <= 32. * f64::EPSILON * old.abs() {
+            dst.remove(&j);
+        } else {
+            dst.insert(j, next);
+        }
+    }
+}
+
+// Sparse elimination on a deficient block only. For C, carry J through
+// the same row operations. The J rows left at zero C pivots are the
+// algebraic equations. Reduce their columns modulo the pivot rows of C
+// to obtain J_aa without materializing either nullspace basis.
+fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
+    let mut pivots = BTreeMap::<usize, (Row, Row)>::new();
+    let mut algebraic = Vec::new();
+    for i in 0..a.dim() {
+        let mut r = row(a, i);
+        let mut j = carry.map_or_else(Row::new, |j| row(j, i));
+        loop {
+            let Some((&col, &v)) = r.first_key_value() else {
+                algebraic.push(j);
+                if carry.is_none() && algebraic.len() > MAX_OPEN {
+                    return Err("more than 64 deficient DC pivots");
+                }
+                break;
+            };
+            let Some((p, q)) = pivots.get(&col) else {
+                pivots.insert(col, (r, j));
+                break;
+            };
+            let factor = v / p[&col];
+            if !factor.is_finite() {
+                return Err("invalid sparse elimination pivot");
+            }
+            subtract(&mut r, p, factor);
+            r.remove(&col);
+            subtract(&mut j, q, factor);
+        }
+    }
+    let mut aa = Matrix::new(algebraic.len());
+    if carry.is_some() {
+        let mut next = 0;
+        let mut free = vec![0; a.dim()];
+        for (i, k) in free.iter_mut().enumerate() {
+            if !pivots.contains_key(&i) {
+                *k = next;
+                next += 1;
+            }
+        }
+        for (i, mut r) in algebraic.into_iter().enumerate() {
+            while let Some((col, v)) = r.pop_first() {
+                if let Some((p, _)) = pivots.get(&col) {
+                    subtract(&mut r, p, v / p[&col]);
+                    r.remove(&col);
+                } else {
+                    aa.add(i, free[col], v);
+                }
+            }
+        }
+    }
+    Ok(aa)
+}
+
+fn pencil(j: &Matrix, c: &Matrix) -> Check<bool> {
+    for alpha in PENCIL_RATES {
+        let mut a = Matrix::new(j.dim());
+        a.add_scaled(j, 1.);
+        a.add_scaled(c, alpha);
+        if !full_rank(&a) {
+            return Err("singular projected DC pencil");
+        }
+    }
+    Ok(!full_rank(&eliminate(c, Some(j))?))
+}
+
+fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
+    let mut report = Report::default();
+    if full_rank(j) && !inductive {
+        return Ok(report);
+    }
+    // A block must be independent in both operators. A capacitor can
+    // connect two otherwise disjoint singular DC components.
+    let mut sets = Components::new(j.dim());
+    for a in [j, c] {
+        for i in 0..a.dim() {
+            for &(k, v) in a.row(i) {
+                if v != 0. {
+                    sets.join(i, k);
+                }
+            }
+        }
+    }
+    let mut blocks = BTreeMap::<usize, Vec<usize>>::new();
+    for i in 0..j.dim() {
+        blocks.entry(sets.root(i)).or_default().push(i);
+    }
+    let mut local = vec![usize::MAX; j.dim()];
+    for ids in blocks.values() {
+        for (k, &i) in ids.iter().enumerate() {
+            local[i] = k;
+        }
+        let block = |m: &Matrix| {
+            let mut a = Matrix::new(ids.len());
+            for (k, &i) in ids.iter().enumerate() {
+                a.gather_block_row(k, m.row(i), &local);
+            }
+            a
+        };
+        let g = block(j);
+        if !full_rank(&g) {
+            let k = eliminate(&g, None)?.dim();
+            report.open += k;
+            if report.open > MAX_OPEN {
+                return Err("more than 64 deficient DC pivots");
+            }
+            if k == 0 {
+                return Err("uncertified DC pivot");
+            }
+            report.index_two |= pencil(&g, &block(c))?;
+        } else if inductive {
+            // An L/I cutset may have a nonsingular DC Jacobian but a
+            // deficient algebraic block. A regular pencil is a warning.
+            let cap = block(c);
+            if !full_rank(&eliminate(&cap, Some(&g))?) {
+                report.index_two |= pencil(&g, &cap)?;
+            }
+        }
+        for &i in ids {
+            local[i] = usize::MAX;
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Default)]
+struct Cut {
+    nodes: Vec<usize>,
+    tangent: Row,
+    external: f64,
+    tail: f64,
+    magnitude: f64,
+    // A vanished derivative of a nonlinear device is not a KCL identity.
+    active: bool,
+}
+
+impl Cut {
+    fn inject(&mut self, current: f64) {
+        let (hi, lo) = crate::linear::two_sum(self.external, current);
+        self.external = hi;
+        self.tail += lo;
+        self.magnitude += current.abs();
+    }
+
+    fn derivative(&mut self, pin: Node, g: f64) {
+        if pin != GROUND && g != 0. {
+            *self.tangent.entry(pin.0).or_default() += g;
+        }
+    }
+}
+
+// Discover strong conducting groups before assembly. On a weak cut sum
+// *only* crossing branch stamps. A 1 S internal branch must never enter
+// the sum that determines a 1 fS common-mode pivot.
+fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageForest) -> Vec<Cut> {
+    let n = x.len();
+    let mut sets = Components::new(n + 1);
+    let mut first = vec![None; p.dim];
+    for (i, col) in p.column.iter().enumerate() {
+        if let Some(k) = *col {
+            sets.join(i, *first[k].get_or_insert(i));
+        } else {
+            sets.join(n, i);
+        }
+    }
+    for (node, _) in terms.clamps(c) {
+        sets.join(n, node.0);
+    }
+    let peak = |a: Node| {
+        if a == GROUND {
+            0.
+        } else {
+            j.get(a.0, a.0).abs()
+        }
+    };
+    for &(a, b, r) in &c.core.resistors {
+        if r >= 0. && r.recip() >= f64::EPSILON.sqrt() * peak(a).max(peak(b)) {
+            sets.join(a.0.min(n), b.0.min(n));
+        }
+    }
+    // Preserve general port, merged and delay equations verbatim.
+    for &(a, b) in &c.core.shorts {
+        sets.join(n, a.0.min(n));
+        sets.join(n, b.0.min(n));
+    }
+    for d in c.drivers.iter() {
+        for node in [d.pad, d.vdd, d.vss] {
+            sets.join(n, node.0.min(n));
+        }
+    }
+    for port in c.norton_ports() {
+        for node in [port.node, port.return_node] {
+            sets.join(n, node.0.min(n));
+        }
+    }
+    for line in &c.core.tlines {
+        let s = line.spec;
+        for node in [s.p1, s.n1, s.p2, s.n2] {
+            sets.join(n, node.0.min(n));
+        }
+    }
+    let ground = sets.root(n);
+    let mut groups = Vec::<Cut>::new();
+    let mut ids = vec![None; n + 1];
+    let mut at = vec![None; n + 1];
+    // Lumped rail currents follow the physical unknowns. Their defining
+    // equations are algebraic outputs, never floating KCL cuts.
+    for (i, slot) in at.iter_mut().take(c.physical_unknowns()).enumerate() {
+        let root = sets.root(i);
+        if root == ground
+            || c.core.current_rows[i]
+            || c.core.thermal[i]
+            || c.core.is_auxiliary_row(i)
+        {
+            continue;
+        }
+        let k = *ids[root].get_or_insert_with(|| {
+            groups.push(Cut::default());
+            groups.len() - 1
+        });
+        groups[k].nodes.push(i);
+        *slot = Some(k);
+    }
+    if groups.is_empty() {
+        return groups;
+    }
+    let id = |pin: Node| at[pin.0.min(n)];
+    let mut branch = |a: Node, b: Node, u: Node, v: Node, g: f64, current: f64, active: bool| {
+        if id(a) == id(b) {
+            return;
+        }
+        for (node, sign) in [(a, 1.), (b, -1.)] {
+            if let Some(k) = id(node) {
+                let cut = &mut groups[k];
+                cut.inject(sign * current);
+                cut.derivative(u, sign * g);
+                cut.derivative(v, -sign * g);
+                cut.active |= active;
+            }
+        }
+    };
+    for &(a, b, u, v, g) in &c.core.linear_branches {
+        branch(a, b, u, v, g, g * (voltage(x, u) - voltage(x, v)), g != 0.);
+    }
+    for (i, &(a, b, _)) in c.core.sources.iter().enumerate() {
+        branch(
+            a,
+            b,
+            GROUND,
+            GROUND,
+            0.,
+            -c.source_value(terms, i, t, false),
+            false,
+        );
+    }
+    for SmoothCurrent(a, b, law) in &c.core.smooth {
+        branch(*a, *b, GROUND, GROUND, 0., law(t, SourceLimit::Dc).0, false);
+    }
+    for d in &c.core.diodes {
+        let (_, i, g) = d.operating_point(x);
+        branch(d.p, d.n, d.p, d.n, g, i, true);
+    }
+    for (i, s) in c.switches.iter().enumerate() {
+        if let Some(&row) = c.core.switch_branches.get(&i) {
+            branch(s.p, s.n, row, GROUND, 1., x[row.0], true);
+        } else {
+            let g = s.resistance().recip();
+            branch(
+                s.p,
+                s.n,
+                s.p,
+                s.n,
+                g,
+                g * (voltage(x, s.p) - voltage(x, s.n)),
+                g != 0.,
+            );
+        }
+    }
+    let mut w = c.workspace.lock().unwrap();
+    for (dev, stamp) in c.core.devices.iter().zip(&w.prepared) {
+        let pins = dev.0.nodes();
+        for (i, &node) in pins.iter().enumerate() {
+            if let Some(k) = id(node) {
+                let cut = &mut groups[k];
+                cut.inject(stamp.out.f[i]);
+                for (l, &other) in pins.iter().enumerate() {
+                    cut.derivative(other, stamp.out.jf[i * pins.len() + l]);
+                    cut.active |= dev.0.resist_entry(i, l);
+                }
+            }
+        }
+    }
+    if let Some(native) = w.native.as_mut() {
+        let mut a = j.clone();
+        a.entries_mut().iter_mut().for_each(|e| e.1 = 0.);
+        native.resist(&mut a, &mut vec![0.; n], None);
+        for &i in c.core.layouts.iter().flat_map(|l| l.rows()) {
+            if let Some(k) = at[i] {
+                groups[k].active = true;
+            }
+        }
+        for (i, &k) in at[..n].iter().enumerate() {
+            if let Some(k) = k {
+                groups[k].inject(native.f[i]);
+                for &(l, v) in a.row(i) {
+                    groups[k].derivative(Node(l), v);
+                }
+            }
+        }
+    }
+    groups.retain_mut(|cut| {
+        cut.tangent.retain(|_, g| *g != 0.);
+        // Singletons already have a directly stamped row. Keep their
+        // open cuts to test conservation below the global current floor.
+        let scale = cut.nodes.iter().map(|&i| peak(Node(i))).fold(0., f64::max);
+        cut.tangent.is_empty()
+            || (cut.nodes.len() > 1
+                && cut
+                    .tangent
+                    .values()
+                    .all(|v| v.abs() <= f64::EPSILON.sqrt() * scale))
+    });
+    groups
+}
+
+fn charge_row(cap: &Matrix, nodes: &[usize]) -> Row {
+    let mut row = Row::new();
+    for &i in nodes {
+        for &(j, v) in cap.row(i) {
+            *row.entry(j).or_default() += v;
+        }
+    }
+    row.retain(|_, v| *v != 0.);
+    row
+}
+
+fn certify_storage(open: &[&Cut], cap: &Matrix) -> Check<()> {
+    // The compressed storage must be positive definite on the open
+    // coordinates. Positive individual diagonals alone miss floating loops.
+    let mut id = vec![None; cap.dim()];
+    for (k, cut) in open.iter().enumerate() {
+        for &i in &cut.nodes {
+            id[i] = Some(k);
+        }
+    }
+    let mut rows = vec![Row::new(); open.len()];
+    let mut scale = vec![0.; open.len()];
+    for (k, cut) in open.iter().enumerate() {
+        for (col, v) in charge_row(cap, &cut.nodes) {
+            if let Some(l) = id[col] {
+                *rows[k].entry(l).or_default() += v;
+                scale[k] += v.abs();
+            }
+        }
+        rows[k].entry(k).or_default();
+    }
+    charge_closure::Closure::certify_storage(rows, scale)
+        .map_err(|_| "unphysical open-mode storage")
+}
+
+pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Report> {
+    let p = VoltageForest::new(c, t, terms)
+        .map_err(|_| "invalid ideal voltage forest or source cycle")?;
+    if !crate::linear::all_finite(&p.offset) {
+        return Err("non-finite voltage tree offset");
+    }
+    let image = c.native_snapshot();
+    let q = c.charges_at(t, x).map_err(|_| "invalid unlimited charge")?;
+    c.native_restore(&image)
+        .map_err(|_| "charge history restore")?;
+    let cap = c
+        .capacitance(t, x)
+        .map_err(|_| "invalid unlimited capacitance")?;
+    c.native_restore(&image)
+        .map_err(|_| "capacitance history restore")?;
+    if !c
+        .dc_balanced(t, x, terms)
+        .map_err(|_| "unlimited DC evaluation")?
+    {
+        return Err("unbalanced clean KCL or KVL");
+    }
+    let (mut j, mut f) = {
+        let w = c.workspace.lock().unwrap();
+        if w.mode.limit || w.limited || w.used_probe_jacobian || w.used_probe_residual {
+            return Err("limited or bypassed clean stamp");
+        }
+        (w.matrix.clone(), w.newton_scratch.flow.r.clone())
+    };
+    c.check_island_charge(x)
+        .map_err(|_| "unbalanced island charge")?;
+    let mut flow = f.clone();
+    p.bottom_up(&mut flow, |_, _| {});
+    if !crate::linear::all_finite(&flow) {
+        return Err("non-finite voltage tree current");
+    }
+    let mut jp = p.project_jacobian(&j);
+    let mut cp = p.project_cap(&cap);
+    let cuts = cuts(c, t, terms, x, &j, &p);
+    let mut open = Vec::new();
+    for cut in &cuts {
+        let i = cut.nodes[0];
+        let k = p.column[i].ok_or("invalid projected cut")?;
+        let current = cut.external + cut.tail;
+        if cut.tangent.is_empty() {
+            if !current.is_finite() || current.abs() > 64. * f64::EPSILON * cut.magnitude {
+                return Err("external current into open island");
+            }
+            if cut.active && !c.is_charge_row(i) {
+                continue;
+            }
+            open.push(cut);
+        }
+        // Replace a projected row only after P has removed every internal
+        // source current. Keep the physical pencil in amperes and farads.
+        let project = |r: &Row| {
+            let mut projected = Row::new();
+            for (&col, &v) in r {
+                if let Some(l) = p.column[col] {
+                    *projected.entry(l).or_default() += v;
+                }
+            }
+            projected.into_iter().collect()
+        };
+        // Apply the same left row operation to C even when the only
+        // physical storage is on a different node of the component.
+        jp.replace_row(k, project(&cut.tangent));
+        cp.replace_row(k, project(&charge_row(&cap, &cut.nodes)));
+        if !cut.tangent.is_empty() {
+            j.replace_row(i, cut.tangent.iter().map(|(&l, &v)| (l, v)).collect());
+            f[i] = current;
+        }
+    }
+    let mut report = descriptor(&jp, &cp, c.has_inductors())?;
+    // Test the physical pencil above, including the loop flux. Each
+    // redundant winding KVL leaves one circulation free at DC. Use the
+    // builder's winding forest to check the selected zero chord currents
+    // in the Newton correction, independently of the physical KVL check.
+    for &chord in &c.core.dc_chords {
+        if terms.clamp_ic && c.dc_clamps().contains(&chord) {
+            continue;
+        }
+        report.open = report
+            .open
+            .checked_sub(1)
+            .ok_or("missing DC winding mode")?;
+        j.replace_row(chord.0, vec![(chord.0, 1.)]);
+        f[chord.0] = x[chord.0];
+    }
+    if report.open != open.len() {
+        return Err("uncertified DC null mode");
+    }
+    if !open.is_empty() {
+        certify_storage(&open, &cap)?;
+    }
+    for cut in open {
+        let i = cut.nodes[0];
+        let target = c
+            .charge_closure
+            .as_ref()
+            .and_then(|plan| plan.components.iter().find(|g| g.nodes[0].0 == i))
+            .map_or(0., |group| group.q_neutral);
+        let row = charge_row(&cap, &cut.nodes);
+        let scale = target.abs()
+            + row
+                .iter()
+                .map(|(&k, v)| v.abs() * (1. + x[k].abs()))
+                .sum::<f64>();
+        f[i] = summed_kcl(&cut.nodes, &q, &[]) - target;
+        if !f[i].is_finite() || f[i].abs() > 1e-8 * scale {
+            return Err("unbalanced neutral charge");
+        }
+        j.replace_row(i, row.into_iter().collect());
+    }
+    solve(&j, &mut f)?;
+    check_step(c, x, &f)?;
+    Ok(report)
+}
+
+fn check_step(c: &Circuit, x: &[f64], f: &[f64]) -> Check<()> {
+    let [reltol, abstol, vntol] = c.core.tolerances;
+    for (i, &d) in f.iter().enumerate() {
+        let floor = if c.core.current_rows[i] || i >= c.physical_unknowns() {
+            abstol
+        } else {
+            vntol
+        };
+        if !d.is_finite() || d.abs() > floor + reltol * x[i].abs() {
+            return Err("clean Newton correction exceeds tolerance");
+        }
+    }
+    Ok(())
+}
+
+// A sweep may have only independent one-row blocks after all prescribed
+// voltages are eliminated. Reuse an isolated SAMPLE workspace for these
+// blocks. No value, rank decision or factor is reused between biases.
+#[derive(Debug)]
+pub(super) struct DiagonalSweep {
+    sample: Circuit,
+    forest: VoltageForest,
+    q: Vec<f64>,
+    cap: Matrix,
+    dx: Vec<f64>,
+    flow: Vec<f64>,
+}
+
+impl DiagonalSweep {
+    pub(super) fn new(c: &Circuit) -> Option<Box<Self>> {
+        if c.traits().osdi
+            || c.has_inductors()
+            || !c.switches.is_empty()
+            || c.charge_closure.is_some()
+            || !c.core.shorts.is_empty()
+        {
+            return None;
+        }
+        let forest = VoltageForest::new(c, 0., DcTerms::CLEAN).ok()?;
+        // Each free voltage must be a singleton, and the only branch
+        // currents must be those eliminated by the forest.
+        if forest.column.iter().flatten().count() != forest.dim
+            || forest
+                .column
+                .iter()
+                .enumerate()
+                .any(|(i, k)| k.is_some() && (c.core.current_rows[i] || c.core.is_auxiliary_row(i)))
+        {
+            return None;
+        }
+        let n = forest.column.len();
+        Some(Box::new(Self {
+            sample: c.worker_without_probes(&[]).ok()?,
+            forest,
+            q: vec![0.; n],
+            cap: Matrix::new(n),
+            dx: vec![0.; n],
+            flow: vec![0.; n],
+        }))
+    }
+
+    // Fall back to the general certificate on coupling, a deficient
+    // pivot, or any KVL correction. The offsets themselves change with
+    // the sweep, so test the actual full-bias KVL at every point.
+    pub(super) fn check(&mut self, x: &[f64], terms: DcTerms) -> Option<Check<Report>> {
+        let c = &self.sample;
+        if !c.dc_balanced(0., x, terms).ok()? {
+            return Some(Err("unbalanced clean KCL or KVL"));
+        }
+        let mut w = c.workspace.lock().unwrap();
+        if w.mode.limit || w.limited || w.used_probe_jacobian || w.used_probe_residual {
+            return None;
+        }
+        let charge = c.transient_charge();
+        charge.linear_into(x, 1, &mut self.q).ok()?;
+        self.cap.reset_rows(x.len());
+        self.cap.add_scaled(&charge.lin, 1.);
+        for dev in &c.core.devices {
+            if !dev.0.has_nonlinear_charge() {
+                continue;
+            }
+            let nodes = dev.0.nodes();
+            let out = w.newton_scratch.flow.sample(&*dev.0, 0., x);
+            for (i, &pin) in nodes.iter().enumerate() {
+                inject(&mut self.q, pin, out.q[i]);
+                for (j, &other) in nodes.iter().enumerate() {
+                    stamp(&mut self.cap, pin, other, out.jq[i * nodes.len() + j]);
+                }
+            }
+        }
+        if !crate::linear::all_finite(&self.q)
+            || (0..x.len()).any(|i| self.cap.row(i).iter().any(|e| !e.1.is_finite()))
+        {
+            return None;
+        }
+        let j = &w.matrix;
+        let f = &w.newton_scratch.flow.r;
+        let cols = &self.forest.column;
+        self.dx.fill(0.);
+        for (i, col) in cols.iter().enumerate() {
+            if c.core.current_rows[i] && f[i] != 0. {
+                return None;
+            }
+            if col.is_some() {
+                let pivot = j.get(i, i);
+                if pivot == 0.
+                    || !pivot.is_finite()
+                    || j.row(i)
+                        .iter()
+                        .any(|&(k, v)| k != i && cols[k].is_some() && v != 0.)
+                {
+                    return None;
+                }
+                // Unit row equilibration of a scalar block.
+                self.dx[i] = f[i] / pivot;
+            }
+        }
+        // Recover the missing current corrections from the original KCL.
+        for (i, r) in self.flow.iter_mut().enumerate() {
+            *r = f[i] - j.boundary_product(i, &self.dx);
+        }
+        self.forest
+            .bottom_up(&mut self.flow, |i, v| self.dx[i] = -v);
+        Some(check_step(c, x, &self.dx).map(|()| Report::default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_netlist, Config, Simulator};
+
+    #[test]
+    fn lumped_rail_currents_keep_their_algebraic_rows() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        let ss = b.node("ss");
+        let pad = b.node("pad");
+        b.voltage(dd, GROUND, Source::Dc(1.));
+        b.voltage(ss, GROUND, Source::Dc(0.));
+        b.resistor(pad, GROUND, 50.);
+        let id = b.l2e(SsL2e::new(dd, pad, ss, 50., Coupling::Lumped));
+        let mut c = b.build()?;
+        for logic in [crate::Logic::High, crate::Logic::Low] {
+            c.driver_mut(id).drive(0., logic, 6, 6);
+            let mut x = c.dc(0., &Backend::Auto)?;
+            assert_eq!(c.dc_stats().clean_warning, None);
+            assert_eq!(c.dc_stats().clean_open_modes, 0);
+            x[c.physical_unknowns()] += 1e-3;
+            assert_eq!(
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap_err(),
+                "unbalanced clean KCL or KVL"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_gate_samples_in_the_owning_arena_and_restores_history() -> Result<()> {
+        for (model, name) in [("limiter", "limiter"), ("limit_history", "resistor")] {
+            let mut b = CircuitBuilder::with_mock_model(model)?;
+            let p = b.node("p");
+            b.add_osdi_instance(name, &[], &[], &[], &[p, p], 27.)?;
+            b.resistor(p, GROUND, 10.);
+            let c = b.build()?;
+            let entry = c.sweep_snapshot().unwrap();
+            c.accept_dc_root(0., &c.initial(), DcTerms::CLEAN).unwrap();
+            let after = c.sweep_snapshot().unwrap();
+            assert_eq!(entry[0].1.epoch(), after[0].1.epoch());
+            assert_eq!(entry[0].1.prev_solve(), after[0].1.prev_solve());
+            assert_eq!(entry[0].1.state_values(), after[0].1.state_values());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlimited_correction_detects_high_impedance_errors_and_internal_cancellation() -> Result<()>
+    {
+        for internal in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let z = if internal { b.node("z") } else { a };
+            if internal {
+                b.resistor(a, z, 1.);
+            }
+            b.resistor(z, GROUND, 1e15);
+            b.current(GROUND, a, Source::Dc(1e-12));
+            let c = b.build()?;
+            let zero = c.initial();
+            assert!(c.dc_balanced(0., &zero, DcTerms::CLEAN)?);
+            assert_eq!(
+                c.accept_dc_root(0., &zero, DcTerms::CLEAN).unwrap_err(),
+                "clean Newton correction exceeds tolerance"
+            );
+            let mut x = zero;
+            x[z.0] = 1000.;
+            x[a.0] = 1000. + if internal { 1e-12 } else { 0. };
+            c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conservation_storage_and_deficient_pivot_budget() -> Result<()> {
+        for (injected, storage, expected) in [
+            (0., 1e-15, None),
+            (1e-14, 1e-15, Some("external current into open island")),
+            (0., 0., Some("singular projected DC pencil")),
+        ] {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let z = b.node("z");
+            b.resistor(a, z, 1.);
+            b.current(GROUND, a, Source::Dc(injected));
+            b.capacitor(z, GROUND, storage);
+            let c = b.build()?;
+            let result = c.accept_dc_root(0., &c.initial(), DcTerms::CLEAN);
+            assert_eq!(result.err(), expected);
+        }
+        let c = parse_netlist("C1 x y 1p")?;
+        assert!(c.accept_dc_root(0., &c.initial(), DcTerms::CLEAN).is_err());
+        for n in [64, 65] {
+            let mut b = CircuitBuilder::new();
+            for i in 0..n {
+                let p = b.node(&format!("p{i}"));
+                b.capacitor(p, GROUND, 1e-15);
+            }
+            let c = b.build()?;
+            let result = c.accept_dc_root(0., &c.initial(), DcTerms::CLEAN);
+            if n == 64 {
+                assert_eq!(result.unwrap().open, 64);
+            } else {
+                assert_eq!(result.unwrap_err(), "more than 64 deficient DC pivots");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn winding_loop_requires_zero_dc_circulation_and_a_regular_pencil() -> Result<()> {
+        // With only windings incident on b the physical index-two
+        // warning must survive the DC circulation constraint.
+        let deck = "V1 in 0 1\nR1 in a 50\nL1 a b 10u\nL2 b c 10u\nL3 c a 10u\nR2 c 0 50";
+        for (load, warning) in [
+            ("R3 b 0 50", None),
+            ("", Some("regular index-two L/I cutset")),
+        ] {
+            let c = parse_netlist(&format!("{deck}\n{load}"))?;
+            let mut x = c.dc(0., &Backend::Sparse)?;
+            assert_eq!(c.dc_stats().clean_warning, warning);
+            assert_eq!(c.dc_stats().clean_open_modes, 0);
+            for name in ["l1", "l2", "l3"] {
+                x[c.branch(name).unwrap().0] += 1e-3;
+            }
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            assert_eq!(
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap_err(),
+                "clean Newton correction exceeds tolerance"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn algebraic_subblock_and_both_fixed_pencil_rates() -> Result<()> {
+        let c = parse_netlist("I1 0 x 1m\nL1 x 0 1u")?;
+        let root = c.dc(0., &Backend::Sparse)?;
+        assert!(
+            c.accept_dc_root(0., &root, DcTerms::CLEAN)
+                .unwrap()
+                .index_two
+        );
+        for alpha in PENCIL_RATES {
+            let mut g = Matrix::new(2);
+            let mut cap = Matrix::new(2);
+            g.add(0, 0, -alpha);
+            cap.add(0, 0, 1.);
+            cap.add(1, 1, 1.);
+            cap.add(1, 0, 0.5);
+            assert!(descriptor(&g, &cap, false).is_err());
+        }
+        let mut c = parse_netlist(
+            "V1 vdd 0 1.8\nC1 vdd 0 1p\nC2 vdd 0 2p\nC3 vdd a 1p\nR1 a b 1\nC4 b 0 1p",
+        )?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let x = c.ac_bias(&Backend::Auto)?;
+        let report = c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+        assert_eq!(report.open, 1);
+        assert!(!report.index_two);
+        assert_eq!(c.dc_stats().clean_open_modes, 1);
+        Ok(())
+    }
+
+    fn recover(c: &Circuit) -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let terms = DcTerms::CLEAN;
+        let nested = c.nested_dc(0., &Backend::Sparse, terms, &None)?;
+        assert_eq!(terms.g, 0.);
+        c.accept_dc_root(0., &nested, terms).unwrap();
+        for index in 0..=LANES {
+            // The SCC solver requires nonlinear blocks. The device hold
+            // exercises all four variants with the nonlinear channel.
+            if index % 5 == 4 && !c.traits().nl_static {
+                continue;
+            }
+            let mut search = DcSearch::new(c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+            let x = if index == LANES {
+                search.implicit_ptc(&c.initial(), true)?
+            } else {
+                search.lane(&c.initial(), index, false)?
+            };
+            assert_eq!(search.terms.g, 0.0, "lane {index}");
+            c.accept_dc_root(0., &x, search.terms).unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stable_latch_scc_releases_all_shunts() -> Result<()> {
+        use crate::MosType::{Nmos, Pmos};
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("vdd");
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        let a = b.node("a");
+        let z = b.node("z");
+        for (d, g) in [(a, z), (z, a)] {
+            b.mos1(Mos1::new(Pmos, d, g, rail, rail));
+            b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+        }
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        let search = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let root = search.latch_scc(&c.initial())?;
+        assert_eq!(search.terms.g, 0.);
+        c.accept_dc_root(0., &root, search.terms).unwrap();
+        Ok(())
+    }
+
+    fn hold(device: bool) -> Result<(f64, f64)> {
+        let mut b = CircuitBuilder::new();
+        b.set_netlist_gmin(1e-12)?;
+        let rail = b.node("vdd");
+        let control = b.node("control");
+        let pad = b.node("hold");
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        b.voltage(
+            control,
+            GROUND,
+            Source::Pwl(vec![(0., 1.), (1e-6, 1.), (1e-6, 0.)]),
+        );
+        b.switch(Switch {
+            p: rail,
+            n: pad,
+            control: Some((control, GROUND)),
+            ron: 1.,
+            roff: f64::INFINITY,
+            threshold: 0.5,
+            hysteresis: 0.,
+            on: true,
+        });
+        b.capacitor(pad, GROUND, 1e-12);
+        if device {
+            let mut m = Mos1::level1(crate::MosType::Nmos, [pad, GROUND, GROUND, GROUND]);
+            m.gmin = 1e-12;
+            m.isat = 0.;
+            m.vth = 0.5;
+            b.mos1(m);
+        }
+        let c = b.build()?;
+        let g = c.core.gmin;
+        recover(&c)?;
+        let mut s = Simulator::new(
+            c,
+            Config {
+                max_step: 1e-5,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        s.advance(1e-6)?;
+        let start = s.voltage(pad);
+        assert!((start - 1.8).abs() < 1e-8);
+        s.advance(1e-6 + 1e-3)?;
+        assert!(!s.circuit.switches[0].on);
+        Ok((start - s.voltage(pad), g))
+    }
+
+    #[test]
+    fn ideal_switch_hold_after_recovery() -> Result<()> {
+        let (drop, _) = hold(false)?;
+        eprintln!("ideal droop = {drop:e} V");
+        assert!(drop.abs() <= 9e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn device_hold_respects_junction_gmin_budget() -> Result<()> {
+        let (drop, gmin) = hold(true)?;
+        let paths = 1.;
+        let budget = paths * gmin * 1.8 * 1e-3 / 1e-12 + 9e-6;
+        eprintln!("device droop = {drop:e} V, budget = {budget:e} V");
+        assert!(drop > 1e-3 && drop <= budget);
+        Ok(())
+    }
+
+    #[test]
+    fn oss_spice_bench_step_zero_high_z_hold_after_recovery() -> Result<()> {
+        let c = parse_netlist("V1 x 0 1.8\nR1 x y 1k\nC1 y 0 1p")?;
+        recover(&c)?;
+        // oss-spice-bench verify_v02.py highz_charge_hold_deck.
+        let mut b = CircuitBuilder::new();
+        let pad = b.node("hold");
+        b.capacitor_ic(pad, GROUND, 1e-12, 1.8)?;
+        b.spice_ic(pad, 1.8);
+        let mut s = Simulator::new(
+            b.build()?,
+            Config {
+                uic: true,
+                initial_step: 1e-5,
+                max_step: 1e-5,
+                ..Config::default()
+            },
+            vec![],
+            false,
+        )?;
+        s.advance(1e-3)?;
+        let drop = 1.8 - s.voltage(pad);
+        eprintln!("oss-spice-bench droop = {drop:e} V");
+        assert!(drop.abs() <= 3e-3);
+        Ok(())
+    }
+}

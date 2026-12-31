@@ -3,6 +3,8 @@
 use super::*;
 #[path = "dc_local.rs"]
 mod dc_local;
+#[path = "circuit/dc_root.rs"]
+mod dc_root;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;
 use std::cmp::Reverse;
@@ -37,13 +39,23 @@ impl Circuit {
 pub(super) struct DcScratch {
     components: circuit_components::Components,
     block: BlockScratch,
+    audit: Option<Box<dc_root::DiagonalSweep>>,
 }
 
 impl DcScratch {
+    pub(super) fn begin_sweep(&mut self, circuit: &Circuit) {
+        self.audit = dc_root::DiagonalSweep::new(circuit);
+    }
+
+    pub(super) fn end_sweep(&mut self) {
+        self.audit = None;
+    }
+
     pub(super) fn new() -> Self {
         Self {
             components: circuit_components::Components::new(0),
             block: BlockScratch::new(),
+            audit: None,
         }
     }
 }
@@ -934,6 +946,92 @@ impl Circuit {
             .zip(scale)
             .enumerate()
             .all(|(i, (&r, &s))| self.search_row_balanced(i, r, s))
+    }
+
+    // Only the source selections and explicit physical IC holds belong
+    // to the endpoint. Search shunts, stepping and limiting end upstream.
+    fn accept_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> dc_root::Check<dc_root::Report> {
+        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        assert_eq!(terms.alpha, 1.);
+        assert!(!terms.clamp_nodeset);
+        let clean = DcTerms {
+            swept: terms.swept,
+            swept2: terms.swept2,
+            waveform_bias: terms.waveform_bias,
+            clamp_ic: terms.clamp_ic,
+            ..DcTerms::CLEAN
+        };
+        // A state snapshot is owned by its native arena. Memoryless
+        // unlimited laws (including limiter-only models) can use a cold
+        // private worker. Preserve true model history in its owning arena
+        // with separate numerical storage and unconditional rollback.
+        let history = self.stateful() && !self.core.disk_limiters;
+        let mut sample = if history {
+            self.replay_circuit()
+        } else {
+            self.worker_without_probes(&[])
+        }
+        .map_err(|_| "clean workspace setup")?;
+        if !history {
+            sample
+                .disable_adjoint_bypass()
+                .map_err(|_| "clean bypass reset")?;
+            return dc_root::check(&sample, t, x, clean);
+        }
+        if sample
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_mut()
+            .is_some_and(|n| !n.disable_sample_bypass())
+        {
+            return Err("cannot disable shared native adapter for DC audit");
+        }
+        let entry = sample.sweep_snapshot();
+        let bypass = sample.snapshot_bypass();
+        let replay = self
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .inner
+            .restore_dc_inputs(t, x, self.core.gmin);
+        let verdict = replay
+            .map_err(|_| "clean native replay")
+            .and_then(|()| dc_root::check(&sample, t, x, clean));
+        let restored = sample.native_restore(&entry);
+        sample.restore_bypass(bypass.as_deref());
+        restored.map_err(|_| "clean native rollback")?;
+        verdict
+    }
+
+    pub(super) fn audit_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) {
+        self.audit_dc_endpoint(t, x, terms, None);
+    }
+
+    pub(super) fn audit_dc_endpoint(
+        &self,
+        t: f64,
+        x: &[f64],
+        terms: DcTerms,
+        scratch: Option<&mut DcScratch>,
+    ) {
+        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        let result = scratch
+            .and_then(|s| s.audit.as_mut())
+            .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
+            .and_then(|s| s.check(x, terms))
+            .unwrap_or_else(|| self.accept_dc_root(t, x, terms));
+        let mut w = self.workspace.lock().unwrap();
+        w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
+        w.dc_stats.clean_warning = match &result {
+            Ok(r) if r.index_two => Some("regular index-two L/I cutset"),
+            Ok(_) => None,
+            Err(reason) => Some(*reason),
+        };
     }
 
     pub(super) fn dc_balanced(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<bool> {
@@ -2156,7 +2254,14 @@ impl Circuit {
                 result
             }
         };
-        result.inspect(|_| self.clear_dc_failure())
+        result.inspect(|root| {
+            self.clear_dc_failure();
+            // A physical .ic can be the final constraint even when a
+            // closure plan exists. Only defer for a pending projection.
+            if !terms.pending_charge_projection {
+                self.audit_dc_endpoint(t, root, terms, Some(scratch));
+            }
+        })
     }
 
     fn large_dc_recovery(&self) -> bool {
@@ -2771,7 +2876,7 @@ impl GroundedMesh {
             let mut active = vec![false; x.len()];
             dc_local::mark_pins(core, &mut active);
             for &Node(i) in &core.gmin_nodes {
-                if active[i] && local[i] != usize::MAX {
+                if active[i] && local[i] != usize::MAX && !c.is_charge_row(i) {
                     shunts.push(i);
                 }
             }
@@ -3828,7 +3933,7 @@ impl<'a> DcSearch<'a> {
             self.resume()?;
             let cap = c.capacitance(self.t, &x)?;
             for i in 0..x.len() {
-                if self.terms.clamp_ic && c.dc_clamps().contains(&Node(i)) {
+                if c.is_charge_row(i) || (self.terms.clamp_ic && c.dc_clamps().contains(&Node(i))) {
                     continue;
                 }
                 let mut dq = q[i] - q0[i];
@@ -4725,6 +4830,32 @@ mod recovery_tests {
                 assert!(!msg.contains("rail"), "{msg}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_ic_with_charge_plan_audits_the_selected_root() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 pad 0 1k\nC1 pad f 1p\n.ic v(pad)=1")?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let pad = c.node("pad").unwrap();
+        let f = c.node("f").unwrap();
+        assert!(c.is_charge_row(f.0));
+        let terms = DcTerms {
+            clamp_ic: true,
+            ..DcTerms::CLEAN
+        };
+        // Select the clamped solve directly, bypassing projection. Holding
+        // f at its initial zero leaves a detectable 1 pC charge mismatch.
+        c.active_clamps = Some(Arc::from([pad, f]));
+        let x = c.dc_op_with_terms(0., &c.initial(), &Backend::Auto, terms)?;
+        assert_eq!((x[pad.0], x[f.0]), (1., 0.));
+        assert_eq!(c.dc_stats().clean_warning, Some("unbalanced island charge"));
+
+        // Ordinary startup keeps the explicit .ic and audits after projection.
+        let x = c.initial_dc(&c.initial(), true, &Backend::Auto)?;
+        assert_eq!((x[pad.0], x[f.0]), (1., 1.));
+        assert_eq!(c.dc_stats().clean_warning, None);
+        assert_eq!(c.dc_stats().clean_open_modes, 1);
         Ok(())
     }
 

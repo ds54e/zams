@@ -40,10 +40,11 @@ impl Circuit {
             let [center] = group.nodes.as_slice() else {
                 continue;
             };
-            if group
-                .cuts
-                .iter()
-                .any(|&(_, p, c)| c <= 0. || centers.contains(&p))
+            if !group.gates.is_empty()
+                || group
+                    .cuts
+                    .iter()
+                    .any(|&(_, p, c)| c <= 0. || centers.contains(&p))
             {
                 continue;
             }
