@@ -490,14 +490,49 @@ fn ac_recycling_is_rejected_outside_ac_sweeps() {
         assert!(doc["runs"].array().is_empty(), "{text}");
         assert!(doc["artifacts"].array().is_empty(), "{text}");
     };
-    // Retired commands fail before report initialization, even with --json.
+    // Retired commands emit one zams.result/3 ERROR document under --json,
+    // and keep stdout empty in plain mode.
+    let retired_plain = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&f.0)
+        .args(["tran", "test.sp", "--recycle"])
+        .output()
+        .unwrap();
+    assert_eq!(retired_plain.status.code(), Some(2));
+    assert!(retired_plain.stdout.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&retired_plain.stderr)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["zams: tran replaced_by sim"]
+    );
     let retired = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&f.0)
         .args(["tran", "test.sp", "--recycle", "--json"])
         .output()
         .unwrap();
     assert_eq!(retired.status.code(), Some(2));
-    assert!(retired.stdout.is_empty());
+    let retired_text = std::str::from_utf8(&retired.stdout).unwrap();
+    let retired_doc = wave_a::json::parse(retired_text);
+    assert_eq!(
+        retired_doc["schema"].string(),
+        "zams.result/3",
+        "{retired_text}"
+    );
+    assert_eq!(retired_doc["status"].string(), "ERROR", "{retired_text}");
+    assert_eq!(
+        retired_doc["verdict"].string(),
+        "INCOMPLETE",
+        "{retired_text}"
+    );
+    assert_eq!(retired_doc["exit_code"].number(), 2., "{retired_text}");
+    let retired_diag = &retired_doc["diagnostics"].array()[0];
+    assert_eq!(retired_diag["code"].string(), "USAGE", "{retired_text}");
+    assert_eq!(
+        retired_diag["message"].string(),
+        "tran replaced_by sim",
+        "{retired_text}"
+    );
     assert_eq!(
         std::str::from_utf8(&retired.stderr)
             .unwrap()

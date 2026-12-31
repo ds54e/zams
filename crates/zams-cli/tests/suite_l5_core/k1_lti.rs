@@ -218,7 +218,7 @@ C1 b 0 1p
         checks.contains(r#""kind":"soa","status":"FAIL","binding":false"#),
         "{checks}"
     );
-    let violated = bench.output(&deck(cards), "sim", &["--soa", "--json-out", "checks.json"]);
+    let violated = bench.output(&deck(cards), "sim", &["--soa", "-o", "checks.json"]);
     assert_eq!(violated.status.code(), Some(1));
     let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
     assert!(

@@ -683,6 +683,7 @@ struct Circuit<'a> {
     resistances: Vec<crate::devices::resistance::Resistances>,
     producers: Vec<u32>,
     named_islands: bool,
+    workers: usize,
     step_budget: usize,
     reservation_ticks: u64,
     slot_groups: Vec<usize>,
@@ -1174,6 +1175,7 @@ impl<'a> Circuit<'a> {
             resistances,
             producers,
             named_islands,
+            workers: total,
             step_budget,
             reservation_ticks,
             slot_groups,
@@ -4248,6 +4250,7 @@ fn exchange(
                 0,
             )?;
             let mut observed = crate::sim::determinism(group);
+            observed.thread_count = Some(circuit.workers);
             observed.trajectory_hash = Some(format!("{:016x}", scalars.trajectory_hash));
             crate::outcome::report().observe(Some(policy), observed);
         }
