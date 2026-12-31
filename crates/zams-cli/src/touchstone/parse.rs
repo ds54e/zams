@@ -457,10 +457,13 @@ fn port_fields<'a>(
 }
 
 pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
-    // Only the validated extension determines the dimensions of the buffers.
     if !(1..=super::TOUCHSTONE_PORTS).contains(&n) {
         return Err("expected .s1p through .s64p".into());
     }
+    read_network(text, Some(n))
+}
+
+pub(super) fn read_network(text: &str, expected: Option<usize>) -> Result<Samples<'_>> {
     let mut lines = text
         .lines()
         .flat_map(|l| l.split('\r'))
@@ -482,17 +485,31 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
         (Version::Legacy, first)
     };
     let v2 = version != Version::Legacy;
-    let mut header = Header::options(options, n, v2)?;
     // Only the first option line applies, including across keyword and
     // record continuations. Keep the original line numbers for diagnostics.
     let mut raw = lines;
     let mut lines = raw.by_ref().filter(|(_, s)| !s.starts_with('#'));
-    if v2 {
+    let n = if v2 {
         let (_, ports) = lines.next().ok_or("missing [Number of Ports]")?;
         let (key, value) = keyword(ports)?;
-        if !key.eq_ignore_ascii_case("number of ports") || value.parse::<usize>()? != n {
+        let declared = key
+            .eq_ignore_ascii_case("number of ports")
+            .then(|| value.parse::<usize>())
+            .transpose()?;
+        if let Some(n) = expected.filter(|&n| declared != Some(n)) {
             return Err(format!("[Number of Ports] must match the .s{n}p extension").into());
         }
+        declared.ok_or("missing [Number of Ports]")?
+    } else {
+        expected.ok_or("missing .sNp port count")?
+    };
+    // A standalone .ts has no extension count. Bound its dimensions before
+    // allocating references or expanding a triangular matrix.
+    if !(1..=zams_solve::wide_touchstone::MAX_WIDE_PORTS).contains(&n) {
+        return Err("invalid Touchstone port count".into());
+    }
+    let mut header = Header::options(options, n, v2)?;
+    if v2 {
         let mut seen: Vec<&str> = Vec::with_capacity(8);
         let mut modes = None;
         loop {
