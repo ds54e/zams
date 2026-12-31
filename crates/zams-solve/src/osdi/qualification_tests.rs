@@ -1058,6 +1058,7 @@ fn psp103_pelgrom_build_speedup() -> Result<()> {
             let mut recipe = base.clone();
             let (_, v) = recipe
                 .instance
+                .make_mut()
                 .iter_mut()
                 .find(|(name, _)| name.eq_ignore_ascii_case("delvto"))
                 .unwrap();
