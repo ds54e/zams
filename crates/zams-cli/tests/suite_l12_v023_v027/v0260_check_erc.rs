@@ -484,6 +484,64 @@ fn issue_1527_dyn_highz_does_not_certify_a_coupled_emitter_load() {
 }
 
 #[test]
+fn issue_1527_dyn_highz_accounts_for_biased_fet_loads() {
+    // The conducting switch dominates Rp. The passive network alone cannot
+    // establish the base impedance, even across a series resistor.
+    let nmos = "M1 e hi 0 0 sw w=10u l=1u\n.model sw nmos level=1 vto=.5 kp=1m";
+    let pmos = "M1 e 0 hi hi sw w=10u l=1u\n.model sw pmos level=1 vto=-.5 kp=1m";
+    let jfet = "Rs e d 10\nJ1 d 0 0 sw\n.model sw njf vto=-1 beta=10m";
+    for (kind, current, pins, rail, switch) in [
+        ("npn", "10u", "hi b e", "0", nmos),
+        ("pnp", "-10u", "0 b e", "hi", pmos),
+        ("npn", "10u", "e b hi", "0", jfet),
+    ] {
+        let deck = format!(
+            "Vcc hi 0 3\nIb 0 b {current}\nQ1 {pins} q\nRp e {rail} 1g\n{switch}\n.model q {kind} bf=100 br=100 is=1e-16"
+        );
+        let d = check("dyn_highz", &deck, &["--node", "b", "--g-min", "100u"], 5);
+        assert_eq!(d["diagnostics"].array()[0]["object"].string(), "q1");
+        let driven = format!("{deck}\nRb b {rail} 1meg");
+        check("dyn_highz", &driven, &["--node", "b", "--g-min", "0.9u"], 0);
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_keeps_junctions_to_a_clamped_base() {
+    for (kind, base, current) in [("npn", "hi", "10u"), ("pnp", "0", "-10u")] {
+        let deck = format!(
+            "Vcc hi 0 3\nQ1 e {base} e q\nIload e 0 {current}\n.model q {kind} bf=100 br=100 is=1e-16"
+        );
+        // The tied C/E lead sees both junctions in parallel, Iload / Vt.
+        for (limit, exit) in [("300u", 0), ("400u", 1)] {
+            check("dyn_highz", &deck, &["--node", "e", "--g-min", limit], exit);
+        }
+        // Opening either terminal leaves the other junction connected.
+        for pins in [format!("open {base} e"), format!("e {base} open")] {
+            let open = deck.replace(&format!("e {base} e"), &pins);
+            check("dyn_highz", &open, &["--node", "e", "--g-min", "100u"], 0);
+        }
+    }
+    // Both junctions share one base contact, giving 10k + Vt/Iload.
+    let tied = "Q1 e vdd e q\nIload e 0 10u\n.model q npn rb=10k bf=100 is=1e-16";
+    for (limit, exit) in [("79u", 0), ("80u", 1)] {
+        check("dyn_highz", tied, &["--node", "e", "--g-min", limit], exit);
+    }
+    // A clamped collector and finite Re leave the B-E junction conducting
+    // even when the passive C-E channel alone has negligible slope.
+    let access = "Vcc hi 0 3\nQ1 hi vdd e q\nIload e 0 10u\n.model q npn re=1k bf=100 is=1e-16";
+    check("dyn_highz", access, &["--node", "e", "--g-min", "1u"], 0);
+}
+
+#[test]
+fn issue_1527_dyn_highz_diode_connected_bjt_with_emitter_resistor() {
+    let deck = "Ib 0 b 10u\nQ1 b b e q\nRe e 0 1k\n.model q npn bf=100 is=1e-16";
+    // The common C/B lead sees Re + Vt/I, about 3.59 kohm.
+    for (limit, exit) in [("275u", 0), ("280u", 1)] {
+        check("dyn_highz", deck, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
 fn dyn_highz_saturated_bjt_holds_a_discharged_gate() {
     // At 18 mV the collector current settles to zero. Grounding the
     // base instead leaves the gate genuinely floating after M2 turns off.

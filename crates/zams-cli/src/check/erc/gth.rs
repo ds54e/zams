@@ -72,7 +72,6 @@ impl<'a> Network<'a> {
         let mut branches = Vec::new();
         let mut biased = Vec::new();
         let mut bjts = Vec::new();
-        let mut ce = Vec::new();
         let mut connect = |part, a, b, g: Option<f64>| {
             let (a, b) = (ids[a], ids[b]);
             if a != b && g.is_none_or(|value| value > 0.) {
@@ -103,17 +102,20 @@ impl<'a> Network<'a> {
                         lines.push((i, p));
                     }
                 }
+                'q' if p.diode_connected_bjt() => connect(i, a, p.pins[2], g),
                 'm' | 'q' | 'j' if p.pins.len() >= 3 => {
                     let end = p.pins[2];
-                    if p.kind == 'q' {
-                        bjts.push((i, [ids[a], ids[b], ids[end]]));
-                    }
-                    if g.is_some()
+                    let controlled = g.is_some()
                         && s.drive.is_some_and(|d| {
                             d.current.is_finite() && d.current != 0. && (d.gm != 0. || d.gmbs != 0.)
-                        })
-                    {
-                        if a != end && g.is_some_and(|v| v > 0.) {
+                        });
+                    if p.kind == 'q' {
+                        // Defer all BJT branches until the external loads are known.
+                        let ce = if controlled { Some(0.) } else { g };
+                        bjts.push((i, [ids[a], ids[b], ids[end]], ce));
+                    }
+                    if controlled {
+                        if a != end {
                             biased.push(Branch {
                                 a: ids[a],
                                 b: ids[end],
@@ -121,17 +123,7 @@ impl<'a> Network<'a> {
                                 g,
                             });
                         }
-                    } else if p.kind == 'q' {
-                        // Keep this transistor's own channel out of its load.
-                        if a != end && g != Some(0.) {
-                            ce.push(Branch {
-                                a: ids[a],
-                                b: ids[end],
-                                part: i,
-                                g,
-                            });
-                        }
-                    } else {
+                    } else if p.kind != 'q' {
                         connect(i, a, end, g);
                     }
                 }
@@ -186,15 +178,40 @@ impl<'a> Network<'a> {
             let loads = Bound::new(names.len(), &branches, false);
             let component = |i: usize| loads.vertices[loads.group[i]].component;
             let mut ports = vec![0; loads.components.len()];
-            for &(_, pins) in &bjts {
+            for &(_, pins, _) in &bjts {
                 for pin in pins {
                     ports[component(pin)] += 1;
                 }
             }
-            for (part, [collector, base, emitter]) in bjts {
+            // A biased FET is absent from the passive bound. Either channel
+            // terminal makes its entire load component a multi-port.
+            for edge in &biased {
+                if matches!(parts[edge.part].kind, 'm' | 'j') {
+                    ports[component(edge.a)] += 1;
+                    ports[component(edge.b)] += 1;
+                }
+            }
+            for (part, [collector, base, emitter], ce) in bjts {
+                let mut add = |a, b, g: Option<f64>| {
+                    if a != b && g.is_none_or(|value| value > 0.) {
+                        branches.push(Branch { a, b, part, g });
+                    }
+                };
                 if loads.group[base] == 0 {
+                    let clamped = [collector, emitter].map(|i| loads.group[i] == 0);
+                    let [bc, be, via_base] = match parts[part].stamp {
+                        Stamp::Primitive(index) => c.bjt_base_junctions(index, x, clamped),
+                        _ => None,
+                    }
+                    .map(|gs| gs.map(|g| g.is_finite().then_some(g)))
+                    .unwrap_or_default();
+                    add(base, collector, bc);
+                    add(base, emitter, be);
+                    // The two C-E paths share the device's access resistors.
+                    add(collector, emitter, ce.zip(via_base).map(|(a, b)| a.max(b)));
                     continue;
                 }
+                add(collector, emitter, ce);
                 let load = |i| {
                     if i == base || loads.group[i] == 0 {
                         Some(f64::INFINITY)
@@ -210,16 +227,8 @@ impl<'a> Network<'a> {
                         .and_then(|(gc, ge)| c.bjt_base_conductance(index, x, [gc, ge])),
                     _ => None,
                 };
-                if g != Some(0.) {
-                    branches.push(Branch {
-                        a: base,
-                        b: 0,
-                        part,
-                        g,
-                    });
-                }
+                add(base, 0, g);
             }
-            branches.extend(ce);
         }
         // A biased controlled channel and its opposing load must not pool
         // their slopes to certify a drive. Keep the full small-signal G_th
@@ -230,6 +239,8 @@ impl<'a> Network<'a> {
             .iter()
             .any(|e| e.g.is_none())
             .then(|| Bound::new(names.len(), &branches, true));
+        // A saturated FET with zero gds can still control a load via gm.
+        biased.retain(|e| e.g != Some(0.));
         let loaded = (!biased.is_empty()).then(|| {
             branches.extend(biased);
             Bound::new(names.len(), &branches, false)

@@ -59,6 +59,10 @@ pub struct Part<'a> {
 }
 
 impl Part<'_> {
+    pub fn diode_connected_bjt(&self) -> bool {
+        self.kind == 'q' && matches!(self.pins.as_slice(), [c, b, e, ..] if b == c || b == e)
+    }
+
     pub fn osdi(&self) -> Option<usize> {
         match self.stamp {
             Stamp::Osdi(i) => Some(i),
@@ -502,6 +506,15 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                 }
                 'q' => {
                     let currents = bjt.get(index).cloned().unwrap_or_default();
+                    if p.diode_connected_bjt() {
+                        // A single two-terminal slope includes the tied lead's
+                        // current. A separate gm path would bypass series loads.
+                        return Sample {
+                            currents,
+                            conductance: c.bjt_base_conductance(index, x, [f64::INFINITY; 2]),
+                            ..Sample::default()
+                        };
+                    }
                     let point = c.bjt_point(index, x).ok();
                     let series = c.bjt_series_resistance(index);
                     let conductance = point.as_ref().and_then(|p| {

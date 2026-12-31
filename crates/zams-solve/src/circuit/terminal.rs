@@ -793,15 +793,63 @@ impl Circuit {
         })
     }
 
-    /// Small-signal base input with independent collector and emitter loads
-    /// in siemens. Infinity denotes a clamped terminal. Exclude netlist GMIN.
-    pub fn bjt_base_conductance(&self, index: usize, x: &[f64], loads: [f64; 2]) -> Option<f64> {
+    fn bjt_dc_stamp(&self, index: usize, x: &[f64]) -> Option<(&Bjt, Vec<f64>)> {
         let b = self.core.bjts.get(index)?;
         if x.len() != self.core.init.len() {
             return None;
         }
         check_bias(x, b.nodes()).ok()?;
-        let mut g = stamp(b.as_ref(), x).jf;
+        Some((b, stamp(b.as_ref(), x).jf))
+    }
+
+    /// Passive B-C, B-E and C-E branches through the clamped base, in
+    /// siemens at the external pins. The device stamp excludes netlist GMIN.
+    pub fn bjt_base_junctions(
+        &self,
+        index: usize,
+        x: &[f64],
+        clamped: [bool; 2],
+    ) -> Option<[f64; 3]> {
+        let (b, g) = self.bjt_dc_stamp(index, x)?;
+        let n = b.nodes().len();
+        let ext = b.external_pins();
+        let access = |pin: usize| {
+            let i = ext[pin];
+            if i == pin {
+                0.
+            } else {
+                g[i * n + i].recip()
+            }
+        };
+        // Sum the base rows to cancel the internal Rb stamp and its bias
+        // derivatives. Each off-diagonal then isolates one junction.
+        let junction = |pin: usize| {
+            let mut slope = -g[n + pin];
+            if ext[1] != 1 {
+                slope -= g[ext[1] * n + pin];
+            }
+            slope
+        };
+        let (mut bc, mut be, rb) = (junction(0), junction(2), access(1));
+        let series = b.ce_series_resistance();
+        if series > 0. && clamped[0] != clamped[1] {
+            // The passive C-E model uses one lumped contact pair. When it
+            // also ends at a rail, refer the junction through the same pair
+            // so the caller can take the stronger path without pooling them.
+            let slope = if clamped[0] { be } else { bc };
+            return Some([0., 0., slope / (1. + slope * (series + rb))]);
+        }
+        bc /= 1. + bc * access(0);
+        be /= 1. + be * access(2);
+        // Eliminate the shared base resistance once for both junctions.
+        let scale = 1. + rb * (bc + be);
+        Some([bc / scale, be / scale, bc * (rb * be / scale)])
+    }
+
+    /// Small-signal base input with independent collector and emitter loads
+    /// in siemens. Infinity denotes a clamped terminal. Exclude netlist GMIN.
+    pub fn bjt_base_conductance(&self, index: usize, x: &[f64], loads: [f64; 2]) -> Option<f64> {
+        let (b, mut g) = self.bjt_dc_stamp(index, x)?;
         let n = b.nodes().len();
         let [c, base, e, sub] = b.external_pins();
         let mut fixed = vec![base, sub];
@@ -819,11 +867,17 @@ impl Circuit {
         // nodes. Applying the terminal projection to G itself gives its
         // Schur complement, preserving gm in both directions of operation.
         let y = reduce(&g, g.clone(), &fixed).ok()?;
-        let input: f64 = fixed
-            .iter()
-            .zip(y)
-            .filter_map(|(&pin, slope)| (b.nodes()[pin] == b.nodes()[base]).then_some(slope))
-            .sum();
+        // Pins sharing the base lead move together and their currents add.
+        let mut input = 0.;
+        for (&pin, row) in fixed.iter().zip(y.chunks_exact(fixed.len())) {
+            if b.nodes()[pin] == b.nodes()[base] {
+                for (&other, slope) in fixed.iter().zip(row) {
+                    if b.nodes()[other] == b.nodes()[base] {
+                        input += slope;
+                    }
+                }
+            }
+        }
         input.is_finite().then_some(input.max(0.))
     }
 
