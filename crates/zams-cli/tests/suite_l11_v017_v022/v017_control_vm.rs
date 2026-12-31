@@ -1135,6 +1135,25 @@ write s.raw
 }
 
 #[test]
+fn issue_1633_voltage_ports_save_the_drive_current_by_default() {
+    both_modes(
+        "loaded port
+V1 in 0 dc 1 ac 1 portnum 1 z0 50
+R1 in 0 50
+.control
+op
+print i(v1)
+wrdata current.txt i(v1)
+.endc
+.end",
+        |b, out| {
+            assert_eq!(printed(out, "i(v1)"), [-0.01]);
+            assert_eq!(b.numbers("current.txt").last(), Some(&-0.01));
+        },
+    );
+}
+
+#[test]
 fn hierarchical_current_aliases_read_the_saved_branch_in_each_plot() {
     let b = Bench::new();
     let deck = "hierarchical source current

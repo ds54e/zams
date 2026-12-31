@@ -91,6 +91,10 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
     for e in deck.elements() {
         pins.extend(&e.nodes);
     }
+    let drives = deck.rf.ports.iter().filter(|p| p.source_ac.is_some());
+    for port in drives.clone() {
+        pins.extend(&port.pins);
+    }
     for line in &deck.rf.lines {
         pins.extend(&line.pins);
     }
@@ -121,6 +125,7 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .iter()
         .map(|e| &e.name)
         .chain(deck.extra.iter().filter_map(|(e, _)| e.branch_name()))
+        .chain(drives.map(|port| &port.name))
         .filter(|name| c.branch(name).is_some())
         .map(|name| deck.probe_name(name).to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
