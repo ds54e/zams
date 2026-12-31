@@ -259,6 +259,7 @@ crates/zams-vams/src/veryl.rs path crates/zams-vams/src/veryl/runner.rs
 crates/zams-vams/src/veryl/runner.rs path crates/zams-vams/src/veryl/scanner.rs
 tools/zams-cosim-runner-core/src/cli.rs path crates/zams-cli/src/cosim/filelist/parse.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-api/src/canonical.rs
+tools/zams-cosim-runner-core/src/lib.rs path crates/zams-api/src/spectre_comments.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/cosim/layout.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/portable_sha.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/source_text.rs
