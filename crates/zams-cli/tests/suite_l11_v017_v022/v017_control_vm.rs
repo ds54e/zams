@@ -4861,3 +4861,54 @@ wrdata result {expr}
         assert_eq!(b.read("result"), expected, "{cmd}");
     }
 }
+
+#[test]
+fn issue_1638_op_noise_and_sp_publish_control_files() {
+    let b = Bench::new();
+    for (cmd, circuit, analysis, signal, plot) in [
+        (
+            "op",
+            "V1 in 0 1\nR1 in out 1k\nR2 out 0 1k",
+            "op",
+            "v(out)",
+            "Operating Point",
+        ),
+        (
+            "noise",
+            "V1 in 0 ac 1\nR1 in out 1k\nC1 out 0 1n",
+            "noise v(out) v1 dec 1 1k 10k",
+            "onoise_total",
+            "Integrated Noise",
+        ),
+        (
+            "sp",
+            "V1 in 0 ac 1 portnum 1 z0 50\nV2 out 0 ac 0 portnum 2 z0 50\nR1 in out 50",
+            "sp dec 1 1meg 10meg",
+            "s_2_1",
+            "SP Analysis",
+        ),
+    ] {
+        let selection = if cmd == "op" { " v(out)" } else { "" };
+        let deck = format!(
+            "exports\n{circuit}\n.control\nset filetype=ascii\n{analysis}\nwrite {cmd}.raw{selection}\nwrdata {cmd}.txt {signal}\n.endc\n.end"
+        );
+        success(b.command(&deck).args([cmd, "bench.sp"]).output().unwrap());
+        let raw = b.read(&format!("{cmd}.raw"));
+        assert!(raw.contains(plot) && raw.contains(signal), "{raw}");
+        let values = b.numbers(&format!("{cmd}.txt"));
+        match cmd {
+            "op" => assert_eq!(values, [1., 0.5]),
+            "noise" => assert!(values[1] > 0.),
+            _ => assert!((values[1] - 2. / 3.).abs() < 1e-6),
+        }
+        // An explicit CLI destination supersedes both deck commands.
+        fs::remove_file(b.0.join(format!("{cmd}.txt"))).unwrap();
+        success(
+            b.command(&deck)
+                .args([cmd, "bench.sp", "--raw-out", "override.raw"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!b.0.join(format!("{cmd}.txt")).exists());
+    }
+}

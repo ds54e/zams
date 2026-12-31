@@ -18,10 +18,20 @@ fn noise_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
 }
 
 fn write_noise(
-    output: RawOutput<'_>,
-    analysis: raw::RawAnalysis,
+    table: &mut Table,
+    deck: &LoadedDeck,
+    source: &str,
+    output: Option<RawOutput<'_>>,
     points: &[[f64; 3]],
 ) -> Result<()> {
+    if !table.requests.is_empty() {
+        table.frequency_files = crate::batch_plan::FrequencyData::Noise(source, points).encode(
+            deck,
+            table.run,
+            &table.requests,
+        )?;
+    }
+    let Some(output) = output else { return Ok(()) };
     // The console reports power per Hz. SPICE3 noise vectors are amplitudes.
     let samples: Vec<_> = points
         .iter()
@@ -29,7 +39,7 @@ fn write_noise(
         .collect();
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let mut plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
-    plot.analysis = analysis;
+    plot.analysis = raw::RawAnalysis::noise(deck, source);
     output.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))
 }
 
@@ -711,10 +721,7 @@ pub(super) fn run(
                     );
                 }
                 grouped.write(table, "frequency_hz,output_psd,input_psd")?;
-                if let Some(file) = output_file {
-                    write_noise(file, raw::RawAnalysis::noise(deck, source), &samples)?;
-                }
-                return Ok(());
+                return write_noise(table, deck, source, output_file, &samples);
             }
             if flags.contains_key("--top-k") {
                 let k = usize::try_from(count(flags, "--top-k")?)?;
@@ -761,7 +768,7 @@ pub(super) fn run(
                         rank_noise(&names, &mut point.contributors, k);
                     }
                     let p = point.point;
-                    if output_file.is_some() {
+                    if output_file.is_some() || !table.requests.is_empty() {
                         samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
                     }
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);
@@ -785,10 +792,7 @@ pub(super) fn run(
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }
                 }
-                if let Some(file) = output_file {
-                    write_noise(file, raw::RawAnalysis::noise(deck, source), &samples)?;
-                }
-                return Ok(());
+                return write_noise(table, deck, source, output_file, &samples);
             }
             let points = if flags.contains_key("--modal-cert") {
                 let sweep = c
@@ -830,10 +834,7 @@ pub(super) fn run(
                 ["frequency_hz", "output_psd", "input_psd"].map(String::from),
                 &rows,
             )?;
-            if let Some(file) = output_file {
-                write_noise(file, raw::RawAnalysis::noise(deck, source), &rows)?;
-            }
-            Ok(())
+            write_noise(table, deck, source, output_file, &rows)
         }
         _ => unreachable!(),
     }

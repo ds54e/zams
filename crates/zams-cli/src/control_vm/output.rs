@@ -186,12 +186,7 @@ impl ExpressionTable {
 
     pub(crate) fn write(self, out: &mut impl Write) -> Result<()> {
         let mut vm = State::new(false, &[]);
-        vm.wr = self.options;
-        vm.units = match self.options.radians {
-            Some(true) => Units::Radians,
-            Some(false) => Units::Degrees,
-            None => Units::Native,
-        };
+        vm.configure_wrdata(self.options);
         let mut plot = Data {
             scale: Rc::new(self.grid),
             params: self.params,
@@ -217,6 +212,83 @@ impl ExpressionTable {
     }
 }
 
+// Bind already solved standalone frequency results to the same plot
+// names, units, integrated noise totals and vector selection as a deck run.
+pub(crate) enum FrequencyData<'a> {
+    Noise(&'a str, &'a [[f64; 3]]),
+    Ports(&'a [zams_solve::PortPoint]),
+}
+
+impl FrequencyData<'_> {
+    pub(crate) fn encode(
+        self,
+        deck: &LoadedDeck,
+        run: usize,
+        requests: &[Request],
+    ) -> Result<Vec<Cursor<Vec<u8>>>> {
+        let (kind, analysis) = match self {
+            Self::Noise(source, _) => (Analysis::Noise, RawAnalysis::noise(deck, source)),
+            Self::Ports(_) => (
+                Analysis::Sp,
+                RawAnalysis::Sp(deck.rf.analyzed_ports().len()),
+            ),
+        };
+        let mut plot = Plot::empty_raw(
+            analysis,
+            raw::plot_title(run, deck),
+            deck.coordinates.clone(),
+        );
+        match self {
+            Self::Noise(_, rows) => {
+                plot.labels = vec!["output_psd".into(), "input_psd".into()];
+                for &[hz, output, input] in rows {
+                    plot.samples
+                        .extend([hz, output.sqrt(), input.sqrt()].map(Sample::Real));
+                }
+            }
+            Self::Ports(points) => plot.store_ports(points),
+        }
+        let mut vm = State::new(false, &[]);
+        vm.begin_step(kind);
+        vm.budget.reserve(1, plot.samples.len(), 0)?;
+        let report = Run {
+            analysis: kind.name(),
+            ..Default::default()
+        };
+        vm.store(plot, deck, &report, (run, 0, SweepPoint::default()), vec![], std::iter::empty());
+        requests
+            .iter()
+            .map(|req| {
+                let body = req.vectors.join(" ");
+                let mut out = Cursor::default();
+                match req.format {
+                    Format::Data(options) => {
+                        vm.configure_wrdata(options);
+                        vm.wrdata(&body, &mut out)?;
+                    }
+                    Format::Raw(ascii) => {
+                        let (selected, _) = vm.raw_plot(&body, req.file.clone(), ascii)?;
+                        if let Some(schema) = &selected.custom {
+                            schema.write(&selected, &mut out)?;
+                        } else {
+                            // Standard noise spectra have two implicit RAW variables.
+                            raw::RawPlot {
+                                title: &selected.title,
+                                analysis: selected.analysis,
+                                encoding: selected.encoding,
+                                signals: &[],
+                                rows: &selected.rows().collect::<Vec<_>>(),
+                            }
+                            .write(&mut out, None)?;
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+}
+
 impl State {
     // A saved name may contain operators or resemble a qualified reference.
     // Only fall back to evaluation for saves spelled as derived probes.
@@ -236,6 +308,15 @@ impl State {
             .chain(p.all_names())
             .map(|key| Ok((key.to_owned(), self.saved_output(key)?)))
             .collect()
+    }
+
+    fn configure_wrdata(&mut self, options: raw::Wrdata) {
+        self.wr = options;
+        self.units = match options.radians {
+            Some(true) => Units::Radians,
+            Some(false) => Units::Degrees,
+            None => Units::Native,
+        };
     }
 
     fn wrdata(&self, args: &str, out: &mut impl Write) -> Result<()> {
@@ -464,28 +545,12 @@ impl State {
         }
         let p = &self.plots[owner];
         let src = p.source.as_ref().ok_or("write requires an analysis")?;
-        let mut plot = Plot {
-            file: path,
-            kind: FileKind::Raw,
-            append: self.append,
-            control_case: None,
-            title: src.title.clone(),
-            analysis: src.analysis,
-            dc_label: None,
-            encoding: if self.ascii || ascii {
-                Encoding::Ascii
-            } else {
-                Encoding::Binary
-            },
-            labels: vec![],
-            nodes: vec![],
-            bias: None,
-            values: vec![],
-            coordinates: src.coordinates.clone(),
-            samples: vec![],
-            data: None,
-            custom: None,
-        };
+        let mut plot = Plot::empty_raw(src.analysis, src.title.clone(), src.coordinates.clone());
+        plot.file = path;
+        plot.append = self.append;
+        if self.ascii || ascii {
+            plot.encoding = Encoding::Ascii;
+        }
         // Exported copies and retained VM vectors are independently
         // bounded. A single write can contain the entire live plot.
         self.raw_budget.reserve(

@@ -402,7 +402,10 @@ impl Output {
                 self.dc_raw = Some(curve);
             }
         } else if !self.raw.is_empty() {
-            let mut plots = table.raw.ok_or("missing RAW plot")?.finish()?;
+            let mut plots = match table.raw {
+                Some(streams) => streams.finish()?,
+                None => table.frequency_files,
+            };
             if let Some(op) = table.op_raw {
                 plots.extend(op.finish()?);
             }
@@ -728,6 +731,7 @@ pub(super) fn run(
     let whole_points =
         !axes.is_empty() && matches!(command, "ac" | "xf" | "op" | "noise" | "sens" | "sp");
     let default_waveform = count > 1
+        && matches!(command, "ac" | "dc" | "op")
         && points.is_none()
         && !flags.contains_key("--probe")
         && requests.iter().any(raw::Request::all);

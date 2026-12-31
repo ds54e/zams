@@ -25,7 +25,7 @@ mod control_vm;
 pub mod embedded;
 pub(crate) use control_vm::{
     alter_args, alter_path, check_expression, check_vector_list, saved_vector, select_control,
-    DeviceEdits, ExpressionTable,
+    DeviceEdits, ExpressionTable, FrequencyData,
 };
 
 pub(crate) use crate::cli_support::deck_name;
@@ -2658,6 +2658,57 @@ struct Plot {
 }
 
 impl Plot {
+    fn empty_raw(analysis: RawAnalysis, title: String, coordinates: BTreeMap<String, f64>) -> Self {
+        Self {
+            file: PathBuf::new(),
+            kind: FileKind::Raw,
+            append: false,
+            control_case: None,
+            title,
+            analysis,
+            dc_label: None,
+            encoding: Encoding::Binary,
+            labels: vec![],
+            nodes: vec![],
+            bias: None,
+            values: vec![],
+            coordinates,
+            samples: vec![],
+            data: None,
+            custom: None,
+        }
+    }
+
+    fn store_ports(&mut self, points: &[zams_solve::PortPoint]) {
+        // A representation must exist across the whole grid. An open
+        // circuit, for example, may have no Z matrix.
+        let y = points.iter().all(|p| p.y.is_some());
+        let z = points.iter().all(|p| p.z.is_some());
+        let n = points.first().map_or(0, |p| p.s.len());
+        for (prefix, available) in [("s", true), ("y", y), ("z", z)] {
+            if available {
+                for i in 1..=n {
+                    for j in 1..=n {
+                        self.labels.push(format!("{prefix}_{i}_{j}"));
+                    }
+                }
+            }
+        }
+        self.custom = Some(control_vm::RawSchema::ports(&self.labels));
+        for point in points {
+            self.samples.push(Sample::Real(point.frequency_hz));
+            let matrices = std::iter::once(&point.s)
+                .chain(point.y.as_ref().filter(|_| y))
+                .chain(point.z.as_ref().filter(|_| z));
+            self.samples.extend(
+                matrices
+                    .flatten()
+                    .flatten()
+                    .map(|v| Sample::Complex(v.re, v.im)),
+            );
+        }
+    }
+
     // Encode implicit binary RAW in solver order, avoiding a second grid
     // of tagged samples. Device queries still need the full bias sampler.
     fn start_control_raw(

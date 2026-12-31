@@ -1241,7 +1241,15 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let mc_transient = mc_analysis == Some("tran");
-    let mut requests = if matches!(command, "dc" | "ac") {
+    let control_outputs = match command {
+        "dc" | "ac" => true,
+        "op" => !["--info", "--devices", "--all-op"]
+            .iter()
+            .any(|k| flags.contains_key(*k)),
+        "noise" | "sp" => !transient_noise && !rf_sens,
+        _ => false,
+    };
+    let mut requests = if control_outputs {
         let outputs = crate::sim::control::requests(&cards, &flags)?;
         // Active destinations are already checked by sweep::run. Carry
         // existing, overridden declarations through guarded includes too.
@@ -1253,7 +1261,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
                 );
             }
         }
-        outputs.requests
+        // Single OP, noise and SP already have dedicated --raw-out writers.
+        // Still validate any declarations suppressed by that override.
+        if matches!(command, "op" | "noise" | "sp") && flags.contains_key("--raw-out") {
+            Vec::new()
+        } else {
+            outputs.requests
+        }
     } else {
         Vec::new()
     };
@@ -1475,6 +1489,9 @@ fn run_point(
     }
     if command == "op" {
         if let Some(request) = info::op_request(&deck, flags)? {
+            if !table.requests.is_empty() {
+                return Err("info cannot be combined with .control waveform output".into());
+            }
             return info::op(&deck, flags, table, request);
         }
     }
@@ -1509,15 +1526,24 @@ fn run_point(
         if let Some(sweep) = &sweep {
             sweep.set_start(&mut deck)?;
         }
-        let circuit = table.dc_circuit(&deck, frequency_workers)?;
-        return op::table(
-            &deck,
-            command,
-            flags,
-            op::Bias::Solve(sweep),
-            table,
-            circuit,
-        );
+        let mut circuit = table.dc_circuit(&deck, frequency_workers)?;
+        let x;
+        let bias = if command == "op" && !table.requests.is_empty() {
+            // Sample the same bias for the requested files and the usual OP table.
+            let probes = table.waveform_selection(&deck, &circuit, flags, raw::Analysis::Op)?;
+            let labels = probes.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let names = labels.iter().map(String::as_str).collect::<Vec<_>>();
+            let signals = op::Signals::bind(&deck, &circuit, &[], &names)?;
+            x = table_dc_bias(&deck, &mut circuit, table)?;
+            deck.check_swept_bias(&circuit, &x)?;
+            let mut row = vec![0.; probes.len()];
+            signals.sample(&circuit, &x, &mut row)?;
+            table.raw.as_mut().ok_or("missing OP plot")?.row(&row)?;
+            op::Bias::Solved(&x)
+        } else {
+            op::Bias::Solve(sweep)
+        };
+        return op::table(&deck, command, flags, bias, table, circuit);
     }
     unreachable!()
 }
@@ -1795,6 +1821,7 @@ pub struct Table {
     run: usize,
     requests: std::sync::Arc<[raw::Request]>,
     raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
+    frequency_files: Vec<std::io::Cursor<Vec<u8>>>,
     op_requests: std::sync::Arc<[raw::Request]>,
     op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,

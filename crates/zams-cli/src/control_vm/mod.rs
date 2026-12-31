@@ -9,8 +9,8 @@ use crate::measure::{MeasOutcome, Operand};
 use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list, saved_vector};
 pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
-pub(crate) use output::ExpressionTable;
 pub(super) use output::RawSchema;
+pub(crate) use output::{ExpressionTable, FrequencyData};
 use std::rc::Rc;
 use zams_solve::SourceLine;
 
@@ -1924,34 +1924,11 @@ struct Session<'a> {
     index: usize,
 }
 
-impl Plot {
-    fn empty_raw(analysis: RawAnalysis) -> Self {
-        Self {
-            file: PathBuf::new(),
-            kind: FileKind::Raw,
-            append: false,
-            control_case: None,
-            title: String::new(),
-            analysis,
-            dc_label: None,
-            encoding: Encoding::Binary,
-            labels: vec![],
-            nodes: vec![],
-            bias: None,
-            values: vec![],
-            coordinates: Default::default(),
-            samples: vec![],
-            data: None,
-            custom: None,
-        }
-    }
-}
-
 impl Session<'_> {
     fn fourier(&mut self, vm: &mut State, args: &str, step: usize) -> Result<()> {
         let current = vm.current.clone();
         let selected = vm.sweep_plots(&current);
-        vm.begin_step();
+        vm.begin_step(Analysis::Four);
         for name in selected {
             // Measurements and let bindings can differ at each sweep point.
             vm.current = name;
@@ -1968,10 +1945,8 @@ impl Session<'_> {
                 ..Run::default()
             };
             let output = self.plots.len();
-            let empty = || Plot {
-                title: meta.title.clone(),
-                coordinates: meta.coordinates.clone(),
-                ..Plot::empty_raw(RawAnalysis::Four)
+            let empty = || {
+                Plot::empty_raw(RawAnalysis::Four, meta.title.clone(), meta.coordinates.clone())
             };
             let mut plot = empty();
             source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
