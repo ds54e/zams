@@ -161,6 +161,79 @@ impl Flow {
         Ok(sites)
     }
 
+    fn leave_foreach(&mut self, vm: &mut State) {
+        let frame = self.stack.pop().unwrap();
+        vm.strings.remove(&frame.name);
+        if let Some(value) = frame.previous {
+            vm.strings.insert(frame.name, value);
+        }
+    }
+
+    // Compat binds the flat analysis cards before walking the dispatch
+    // table. Expand only those cards, using one representative binding per
+    // foreach. Never run a loop, solve a plot or process an output command.
+    pub fn bind_analyses(cards: &mut Cards) -> Result<()> {
+        let mut analyses = BTreeMap::new();
+        for line in &mut cards.lines {
+            if line.text.contains('$')
+                && matches!(Directive::line(&line.text), Directive::Execute(_))
+            {
+                if let Some(key) = site(line) {
+                    analyses.insert(key, line);
+                }
+            }
+        }
+        if analyses.is_empty() {
+            return Ok(());
+        }
+        let program = &cards.control.program;
+        let mut flow = Self::compile(program)?;
+        let mut vm = State::new(false, program);
+        for (pc, (origin, text)) in program.iter().enumerate() {
+            let (cmd, args) = cards::split(text);
+            let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
+            match cards::lowercase(cmd).as_ref() {
+                "foreach" => {
+                    flow.next(pc, program, &mut vm).map_err(located)?;
+                }
+                "end"
+                    if flow
+                        .stack
+                        .last()
+                        .is_some_and(|f| f.start == flow.target[pc]) =>
+                {
+                    flow.leave_foreach(&mut vm);
+                }
+                // Plot-dependent expressions can be unknown in the dry run.
+                // Require a value only when expanding an analysis that uses it.
+                "let" => {
+                    let _ = vm.let_binding(args);
+                }
+                "set" => {
+                    let _ = vm.expand(args).and_then(|s| vm.set(origin, &s));
+                }
+                "unset" | "unlet" => {
+                    for key in args.split_whitespace().map(str::to_ascii_lowercase) {
+                        if cmd.eq_ignore_ascii_case("unset") {
+                            vm.strings.remove(&key);
+                        } else {
+                            vm.plots.get_mut(&vm.current).unwrap().vars.remove(&key);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(line) = analyses.remove(&(origin.file.clone(), origin.line)) {
+                        line.text = vm.expand(&line.text).map_err(located)?;
+                        if analyses.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn next(
         &mut self,
         pc: usize,
@@ -209,11 +282,7 @@ impl Flow {
                             vm.strings.insert(frame.name.clone(), value);
                             frame.start + 1
                         } else {
-                            let frame = self.stack.pop().unwrap();
-                            vm.strings.remove(&frame.name);
-                            if let Some(value) = frame.previous {
-                                vm.strings.insert(frame.name, value);
-                            }
+                            self.leave_foreach(vm);
                             pc + 1
                         }
                     }

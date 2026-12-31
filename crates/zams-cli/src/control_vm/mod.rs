@@ -1833,7 +1833,7 @@ pub(crate) fn select_control(cards: &mut Cards) -> Result<()> {
             .spectre_batch
             .retain(|a| !skipped.contains(&(a.origin.file.clone(), a.origin.line)));
     }
-    Ok(())
+    flow::Flow::bind_analyses(cards)
 }
 
 pub(super) fn execute(

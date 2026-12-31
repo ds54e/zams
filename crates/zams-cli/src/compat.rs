@@ -738,7 +738,7 @@ fn evaluate(
         return Err(e);
     }
     crate::rc::stitch::substitute(&mut cards, flags)?;
-    if batch && controls.is_some() {
+    if controls.is_some() {
         crate::batch_plan::select_control(&mut cards)?;
     }
     for (origin, text) in &cards.control.program {

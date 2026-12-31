@@ -1481,3 +1481,29 @@ fn m44_cosim_rejects_unsupported_limits_before_starting_the_backend() {
         );
     }
 }
+
+#[test]
+fn compat_expands_control_analysis_variables_before_checking_measurements() {
+    let b = Bench::new();
+    for program in [
+        "foreach x 5n 10n\ntran 0.1n $x\nmeas tran m max v(b)\nend",
+        "let t=5n\ntran 0.1n $&t\nmeas tran m max v(b)",
+        "foreach x 5n 10n\nlet t=$x*2\ntran 0.1n $&t\nmeas tran m max v(b)\nend",
+    ] {
+        b.write(
+            "test.sp",
+            &format!("control\nV1 b 0 1\n.control\n{program}\nwrite unseen.raw v(b)\n.endc\n.end"),
+        );
+        let report = b.ok(&["compat", "test.sp"]);
+        assert!(report.contains("0 unsupported"), "{report}");
+        b.ok(&["compat", "test.sp", "--analysis", "tran"]);
+        assert!(!b.0.join("unseen.raw").exists());
+    }
+    for bad in ["tran 0.1n $missing", "let t=5n\ntran bad $&t"] {
+        b.write(
+            "test.sp",
+            &format!("bad\nV1 b 0 1\n.control\n{bad}\n.endc\n.end"),
+        );
+        assert_eq!(b.run(&["compat", "test.sp"]).0, 3);
+    }
+}
