@@ -3761,7 +3761,10 @@ impl Simulator {
             && c.reduced_preset.is_none()
             && self.config.errpreset == ErrPreset::Moderate
             && self.config.min_step < self.config.max_step;
-        let full_rc = cx && rc && history.len() == 2 && !c.is_corner(end);
+        // An OSDI winding stores flux on a current row without an L card.
+        // Keep the strict refinement check even on its grounded capacitors.
+        let cx_rc = cx && rc && !c.has_native_flow_storage();
+        let full_rc = cx_rc && history.len() == 2 && !c.is_corner(end);
         let scalar_cap = |i| {
             if full_rc && !c.diffusion_row(i) && HistoryTolerance::electrical(c, i) {
                 c.startup_rc(i).map(|(cap, _)| cap)
@@ -4093,7 +4096,7 @@ impl Simulator {
             && c.switches.is_empty()
             && tm - self.time >= self.config.min_step;
         let prev_h = self.time - old.time;
-        let cx_rc = cx && rc_budget.is_some()
+        let cx_rc = cx_rc && rc_budget.is_some()
             && err <= 1.
             && (0.8 * prev_h..=1.25 * prev_h).contains(&h)
             // At a coarse absolute clock the rounded split can be uneven.

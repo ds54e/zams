@@ -5452,9 +5452,9 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     assert!(
         strategy.lines().any(|line| {
             line.trim()
-                == "leg: [solve-a, solve-b, solve-c, solve-d, cli-0, cli-1, cli-2, cli-3, cli-4]"
+                == "leg: [solve-a, solve-b, solve-c, solve-d, cli-0, cli-1, cli-2, cli-3, cli-4, cli-5, cli-6]"
         }),
-        "public-ci.yml must run all nine Linux test legs"
+        "public-ci.yml must run all eleven Linux test legs"
     );
     assert!(
         public_ci.contains("Add-MpPreference -ExclusionPath"),

@@ -4367,6 +4367,7 @@ impl CircuitBuilder {
             thermal[n.0] = true;
         }
         let mut native_storage = vec![false; dim];
+        let mut has_native_flow_storage = false;
         let mut implicit_storage = Vec::new();
         let mut native_voltage_rows = Vec::new();
         let mut storage_rows: Vec<_> = (0..dim)
@@ -4411,6 +4412,7 @@ impl CircuitBuilder {
                     .enumerate()
                 {
                     native_storage[row as usize] |= storage_rows[start + slot];
+                    has_native_flow_storage |= class == SlotClass::Flow && storage_rows[start + slot];
                     let is_thermal = class == SlotClass::Thermal;
                     thermal.push(is_thermal);
                     thermal[row as usize] |= is_thermal;
@@ -4473,6 +4475,7 @@ impl CircuitBuilder {
                 }),
             has_behavioral_sources: !behavioral_sources.is_empty(),
             has_winding_laws: !winding_laws.is_empty(),
+            has_native_flow_storage,
             difference_inputs: self.difference_inputs,
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
@@ -5246,6 +5249,7 @@ struct DeviceLaws {
     die: thermal::Die,
     has_behavioral_sources: bool,
     has_winding_laws: bool,
+    has_native_flow_storage: bool,
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
@@ -18017,6 +18021,10 @@ impl Circuit {
                 }
                 (0..2).all(|j| mismatch[j] <= 1e-10 * scale[j])
             })
+    }
+
+    pub(crate) fn has_native_flow_storage(&self) -> bool {
+        self.core.has_native_flow_storage
     }
 
     pub(crate) fn has_inductors(&self) -> bool {
