@@ -321,6 +321,7 @@ impl Sweep<'_> {
             let index = start + offset;
             let step = frame.step;
             let h = step.end - step.start;
+            let stationary = crate::adjoint::stationary_tr_bdf2(&step);
             let (alpha, back) = match step.method {
                 Method::TrBdf2 => (2. / (GAMMA * h), 0.),
                 Method::BackwardEuler => (1. / h, 0.),
@@ -367,7 +368,7 @@ impl Sweep<'_> {
             match step.method {
                 Method::TrBdf2 => {
                     let (left_weight, middle_weight) =
-                        crate::adjoint::tr_bdf2_history_weights(alpha);
+                        crate::adjoint::tr_bdf2_history_weights(alpha, stationary);
                     seed.current.history(&left, &end.rhs, left_weight, 0.);
                     let time = step.start + GAMMA * h;
                     let matrices = jacobians(time, &step.stage)?;

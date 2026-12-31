@@ -1657,6 +1657,7 @@ impl Boundary {
     ) -> Result<()> {
         let mut step = frame.step;
         let h = step.end - step.start;
+        let stationary = crate::adjoint::stationary_tr_bdf2(&step);
         let previous_h = frame.previous.as_ref().map(|(t, _)| step.start - t);
         let (alpha, back) = match step.method {
             Method::TrBdf2 => (2. / (GAMMA * h), 0.),
@@ -1739,7 +1740,8 @@ impl Boundary {
         }
         match step.method {
             Method::TrBdf2 => {
-                let (left_weight, middle_weight) = crate::adjoint::tr_bdf2_history_weights(alpha);
+                let (left_weight, middle_weight) =
+                    crate::adjoint::tr_bdf2_history_weights(alpha, stationary);
                 self.current.history(&left, &end.rhs, left_weight, 0.);
                 let t = step.start + GAMMA * h;
                 let mut middle = tape.blank(n, true);

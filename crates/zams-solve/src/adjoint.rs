@@ -555,12 +555,25 @@ impl History {
     }
 }
 
+pub(crate) fn stationary_tr_bdf2(step: &crate::DenseStep) -> bool {
+    step.method == Method::TrBdf2
+        && step.first.as_ref() == step.stage.as_slice()
+        && step.first == step.last
+}
+
 // The forward BDF stage forms alpha * (left + weight * (middle - left)).
-// Keep the two history weights complementary. Rounding both products
-// independently can give a constant charge a nonzero terminal derivative.
-pub(crate) fn tr_bdf2_history_weights(alpha: f64) -> (f64, f64) {
-    let middle = alpha * (1. / (GAMMA * (2. - GAMMA)));
-    (alpha - middle, middle)
+// At a stationary step the difference vanishes. Use complementary weights
+// there so the adjoint of a settled branch current cancels a constant charge
+// exactly. Preserve the established rounding for moving trajectories.
+pub(crate) fn tr_bdf2_history_weights(alpha: f64, stationary: bool) -> (f64, f64) {
+    let weight = 1. / (GAMMA * (2. - GAMMA));
+    let middle = alpha * weight;
+    let left = if stationary {
+        alpha - middle
+    } else {
+        alpha * (1. - weight)
+    };
+    (left, middle)
 }
 
 // Gear indexes [older, left, end]. Other methods index [left, (TR stage), end].
@@ -569,6 +582,7 @@ fn stage_history(
     h: f64,
     stage: usize,
     older_h: Option<f64>,
+    stationary: bool,
 ) -> (f64, Vec<History>) {
     let single_parent = |alpha, flow| {
         (
@@ -585,7 +599,7 @@ fn stage_history(
         if stage == 1 {
             return single_parent(alpha, 1.);
         }
-        let (left, middle) = tr_bdf2_history_weights(alpha);
+        let (left, middle) = tr_bdf2_history_weights(alpha, stationary);
         (
             alpha,
             vec![
@@ -957,6 +971,7 @@ impl AdjointTape {
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;
+            let stationary = stationary_tr_bdf2(&step);
             if !Arc::ptr_eq(&step.first, &tape.biases[parent].x) {
                 tape.outgoing.insert(tape.steps.len(), step.first);
             }
@@ -972,7 +987,8 @@ impl AdjointTape {
                 .chain([(step.end, step.last, tral.end)])
                 .enumerate()
             {
-                let (alpha, mut history) = stage_history(step.method, h, i + 1, previous_h);
+                let (alpha, mut history) =
+                    stage_history(step.method, h, i + 1, previous_h, stationary);
                 if step.method == Method::Gear2 {
                     history[1].parent = parent;
                     if tape.steps.is_empty() {
@@ -1918,7 +1934,7 @@ mod tests {
     #[test]
     fn tr_bdf2_constant_charge_has_zero_stage_derivative() {
         for h in [1., 2., 1e-9, 1e-12] {
-            let (alpha, history) = stage_history(Method::TrBdf2, h, 2, None);
+            let (alpha, history) = stage_history(Method::TrBdf2, h, 2, None, true);
             assert_eq!(history[0].charge + history[1].charge, alpha);
         }
     }
