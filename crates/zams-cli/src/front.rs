@@ -6169,7 +6169,7 @@ pub(super) fn subckt_name(args: &str) -> &str {
         .unwrap_or_default()
 }
 
-fn subckt_header(args: &str) -> Result<(&str, Vec<String>, Defs)> {
+pub(super) fn subckt_header(args: &str) -> Result<(&str, Vec<String>, Defs)> {
     let name = subckt_name(args);
     if name.is_empty() {
         return Err("missing subcircuit name".into());

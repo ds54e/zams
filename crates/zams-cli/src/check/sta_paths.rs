@@ -132,7 +132,18 @@ fn prepare<'a>(
     }
     let models = zams_api::clean_canonicalize(&d.files["models"])?;
     let cells = zams_api::clean_canonicalize(&d.files["cells"])?;
-    let ports = circuit::subckts(&read_regular_string(&cells)?)?;
+    let library = circuit::subckts(&read_regular_string(&cells)?, cells.parent().unwrap())?;
+    let ports = library.ports;
+    // Keep the hashed input immutable and give both solvers identical bytes
+    // under the same deterministic include name in their working directories.
+    let cells = if let Some(text) = library.normalized {
+        let name = format!("cells-{}.sp", digest(text.as_bytes()));
+        fs::write(scratch.0.join(&name), &text)?;
+        fs::write(reference.join(&name), &text)?;
+        PathBuf::from(name)
+    } else {
+        cells
+    };
     let mut header = format!("OpenSTA path\n.lib \"{}\" {}\n.include \"{}\"\n.temp {}\n.option reltol=1e-5\nVrail vdd 0 {}\n",
         models.display(), d.section, cells.display(), d.corner["nom_temperature"], d.vdd()
     );

@@ -446,9 +446,9 @@ impl PhysicalCards {
     }
 }
 
-// Includes are executed immediately, so consume their continuations before
-// deciding whether .lib names a section or references another file.
-fn fold_include<'a>(
+// Readers that act on a card immediately (includes and cell headers)
+// need the full logical line before parsing its operands.
+pub(super) fn fold_continuations<'a>(
     head: &'a str,
     lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
     state: &mut PhysicalCards,
@@ -3192,7 +3192,7 @@ impl ParsedCards {
                     || cmd.eq_ignore_ascii_case("include")
                     || cmd.eq_ignore_ascii_case("pre_osdi")
             } {
-                folded = fold_include(raw, &mut lines, &mut physical);
+                folded = fold_continuations(raw, &mut lines, &mut physical);
                 SpiceComments::finish(&folded)
             } else {
                 raw

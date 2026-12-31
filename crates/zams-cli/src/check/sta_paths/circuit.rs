@@ -49,38 +49,91 @@ pub fn combinational_fanin(dump: &Dump) -> Result<BTreeMap<&str, Vec<&str>>> {
     Ok(fanin)
 }
 
-pub fn subckts(text: &str) -> Result<BTreeMap<String, Vec<String>>> {
+pub struct CellLibrary {
+    pub ports: BTreeMap<String, Vec<String>>,
+    pub normalized: Option<String>,
+}
+
+pub fn subckts(text: &str, dir: &Path) -> Result<CellLibrary> {
+    use crate::cards;
     let mut result = BTreeMap::new();
-    let mut current = None;
-    for line in text.lines() {
-        let mut words = line.split_whitespace();
-        let Some(first) = words.next() else { continue };
-        if first.eq_ignore_ascii_case(".subckt") {
-            let name = words
-                .next()
-                .ok_or("missing subckt name")?
-                .to_ascii_lowercase();
-            if result.insert(name.clone(), Vec::new()).is_some() {
+    let mut lines = text.split_inclusive('\n').enumerate().peekable();
+    let mut physical = cards::PhysicalCards::default();
+    let mut staged = String::with_capacity(text.len());
+    let mut changed = false;
+    while let Some((_, raw)) = lines.next() {
+        let line = physical.spice_line(raw, false);
+        let (cmd, args) = cards::split(line);
+        if cmd.eq_ignore_ascii_case(".subckt") || cmd.eq_ignore_ascii_case(".macro") {
+            let mut card = cards::fold_continuations(line, &mut lines, &mut physical).into_owned();
+            cards::normalize_spice_header(&mut card);
+            let (_, args) = cards::split(&card);
+            let (name, ports, _) = crate::front::subckt_header(args)?;
+            if result.insert(name.to_ascii_lowercase(), ports).is_some() {
                 return Err(format!("duplicate subckt {name}").into());
             }
-            current = Some(name);
-        } else if first != "+" {
-            current = None;
-        }
-        if let Some(name) = &current {
-            for word in words {
-                if word.contains('=')
-                    || word.eq_ignore_ascii_case("params:")
-                    || word.starts_with(['$', ';'])
-                {
-                    current = None;
-                    break;
-                }
-                result.get_mut(name).unwrap().push(word.to_owned());
+            // ngspice 47 silently treats adjacent comma-separated formals
+            // as a single name. Preserve defaults and the original directive
+            // so that .macro still pairs with .eom in the staged library.
+            let tail = &args[name.len()..];
+            let (pins, defaults) = tail.split_at(tail.find('=').unwrap_or(tail.len()));
+            changed |= pins.contains(',') || pins.starts_with('(');
+            writeln!(
+                staged,
+                "{cmd} {name} {}{defaults}",
+                pins.replace(',', " ").trim_start()
+            )?;
+        } else if cards::is_include(cmd) || cards::is_bare_include(cmd, args) {
+            // Moving the library to scratch must preserve relative includes.
+            let card = cards::fold_continuations(line, &mut lines, &mut physical);
+            let (_, args) = cards::split(&card);
+            let lib = cmd.eq_ignore_ascii_case(".lib");
+            let (file, rest) = cards::include_file(args, lib)?;
+            if lib && rest.is_empty() {
+                writeln!(staged, "{card}")?;
+            } else {
+                writeln!(
+                    staged,
+                    "{cmd} \"{}\" {rest}",
+                    cards::deck_path(dir, file).display()
+                )?;
             }
+        } else {
+            staged.push_str(raw);
         }
     }
-    Ok(result)
+    Ok(CellLibrary {
+        ports: result,
+        normalized: changed.then_some(staged),
+    })
+}
+
+#[test]
+fn sta_paths_reads_logical_spice_cell_headers() -> Result<()> {
+    for header in [
+        ".subckt BUF Y VDD A\n+VSS",
+        ".subckt BUF Y VDD A\n* supply\n+ VSS",
+        ".subckt BUF Y,VDD,A,VSS",
+        ".macro BUF Y VDD A VSS",
+        ".SUBCKT BUF (Y VDD A VSS) // buffer",
+        ".subckt BUF(Y,VDD,A,VSS) params:drive=1",
+    ] {
+        let cells = subckts(header, Path::new("."))?;
+        assert_eq!(cells.ports["buf"], ["y", "vdd", "a", "vss"], "{header}");
+    }
+    let src = ".subckt BUF Y,VDD,A,VSS params: gain={max(1,2)}\nR1 Y A 1k\n.ends\n";
+    let cells = subckts(src, Path::new("."))?;
+    assert_eq!(
+        cells.normalized.unwrap(),
+        src.replace("Y,VDD,A,VSS", "Y VDD A VSS")
+    );
+    let mac = ".macro BUF Y,VDD,A,VSS\n.eom\n";
+    assert_eq!(
+        subckts(mac, Path::new("."))?.normalized.unwrap(),
+        ".macro BUF Y VDD A VSS\n.eom\n"
+    );
+    assert!(subckts(".subckt BUF A Y\n.ends\n.macro buf Y A", Path::new(".")).is_err());
+    Ok(())
 }
 
 type Vector = BTreeMap<String, bool>;

@@ -200,7 +200,7 @@ impl CardCache {
             let (_, physical) = lines.find(|(i, _)| *i + 1 == origin.line)?;
             let mut state = PhysicalCards::default();
             let head = state.line(physical);
-            if hash.len() != 64 || fold_include(head, &mut lines, &mut state) != raw {
+            if hash.len() != 64 || fold_continuations(head, &mut lines, &mut state) != raw {
                 return None;
             }
             let (cmd, args) = split(raw);
