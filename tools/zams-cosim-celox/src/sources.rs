@@ -1,7 +1,7 @@
 mod real_mux;
 
 use super::Celox;
-use celox::Simulator;
+use celox::{ParserError, Simulator, SimulatorError, SimulatorErrorKind};
 use celox_sv_syntax::{lex, Declarations, ExprKind, Options, Preprocessor, SourceMap};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -299,21 +299,60 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
             *text = lowered;
         }
     }
-    let id = hash.finalize().to_string();
+    let mut marked = HashSet::new();
+    loop {
+        let mut identity = hash.clone();
+        if !marked.is_empty() {
+            for (text, _) in &veryl_texts {
+                field(&mut identity, text.as_bytes());
+            }
+        }
+        let id = identity.finalize().to_string();
+        let err = match build(design, &veryl_texts, &sv_texts, metadata.as_ref(), id) {
+            Ok(backend) => return Ok(backend),
+            Err(err) => err,
+        };
+        let Some(module) = err
+            .downcast_ref::<SimulatorError>()
+            .and_then(unresolved_width)
+        else {
+            return Err(err);
+        };
+        if !mixed
+            || module == design.top
+            || !marked.insert(module.to_owned())
+            || !super::veryl::mark_template(&mut veryl_texts, module)
+        {
+            return Err(err);
+        }
+    }
+}
 
+fn unresolved_width(err: &SimulatorError) -> Option<&str> {
+    match err.kind() {
+        SimulatorErrorKind::SIRParser(ParserError::UnresolvedWidth { module, .. }) => Some(module),
+        _ => None,
+    }
+}
+
+fn build(
+    design: &Design,
+    veryl_texts: &[(String, &Path)],
+    sv_texts: &[(String, &Path)],
+    metadata: Option<&Metadata>,
+    id: String,
+) -> Result<Box<dyn TypedBackend>> {
     // The builder is consumed by each build. Reuse the exact hashed sources
     // even if auto has to retry with the interpreter.
     let builder = || {
         let mut builder = match design.lang {
-            Language::Sv => Simulator::from_sv_sources(sources(&sv_texts), &design.top),
-            Language::Veryl => Simulator::from_sources(sources(&veryl_texts), &design.top),
-            Language::Mixed => Simulator::from_mixed_sources(
-                sources(&veryl_texts),
-                sources(&sv_texts),
-                &design.top,
-            ),
+            Language::Sv => Simulator::from_sv_sources(sources(sv_texts), &design.top),
+            Language::Veryl => Simulator::from_sources(sources(veryl_texts), &design.top),
+            Language::Mixed => {
+                Simulator::from_mixed_sources(sources(veryl_texts), sources(sv_texts), &design.top)
+            }
         };
-        if let Some(metadata) = &metadata {
+        if let Some(metadata) = metadata {
             builder = builder.with_metadata(metadata.clone());
         }
         for path in &design.observe {
@@ -336,7 +375,10 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         match builder().build_native() {
             Ok(sim) => return Ok(Box::new(Celox::new(sim, id)?)),
-            Err(err) if design.engine == Engine::Auto => {
+            Err(err)
+                if design.engine == Engine::Auto
+                    && (design.lang != Language::Mixed || unresolved_width(&err).is_none()) =>
+            {
                 eprintln!(
                     "celox-cosim: note: native engine unavailable ({err}), using interpreter"
                 );

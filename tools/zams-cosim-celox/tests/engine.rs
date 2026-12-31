@@ -796,3 +796,16 @@ fn itor_extends_to_integer_before_interpreting_the_sign() {
         );
     }
 }
+
+#[test]
+fn generic_widths_survive_mixed_elaboration() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s GenericTop --sv-source child.sv mixed.veryl"),
+                "step d=5\nstep d=15\n"
+            ),
+            "outputs q=12\noutputs q=0\n"
+        );
+    }
+}
