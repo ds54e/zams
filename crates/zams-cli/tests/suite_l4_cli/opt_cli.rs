@@ -1920,6 +1920,34 @@ const MINIMAX_ARGS: &[&str] = &[
 ];
 
 #[test]
+fn issue_1551_minimax_grades_binding_limits_at_solver_precision() {
+    let c = Case::new(
+        "* common source
+.param rl=10k
+VDD vdd 0 1.8
+VG g 0 0.8
+RL vdd out 'rl'
+M1 out g 0 0 nch w=5u l=1u
+.model nch nmos level=1 vto=0.5 kp=200u lambda=0.05
+.end",
+    );
+    let solve = |limit, exit| {
+        let args = format!("opt case.sp --objective -i(vdd)*1e6;v(out)>={limit} --param rl=5k:40k --mode minimax-pvt --corners temp=-40,85 --json");
+        parse(&c.run(&args.split_whitespace().collect::<Vec<_>>(), exit))
+    };
+    for limit in ["0.46", "0.76"] {
+        let report = solve(limit, 0);
+        assert_eq!(report["status"].string(), "PASS");
+        let s = &report["summary"];
+        assert!(matches!(s["converged"], Json::True));
+        let margin = s["constraint_margins"][format!("v(out)>={limit}").as_str()].number();
+        assert!(margin.abs() < 1e-12);
+        assert_eq!(s["max_constraint_violation"].number(), (-margin).max(0.));
+    }
+    assert_eq!(solve("2.0", 4)["status"].string(), "ERROR");
+}
+
+#[test]
 fn issue_1365_minimax_pvt_current_units_give_the_same_optimum() {
     let b = Case::new(
         "* divider: minimise the supply current over three supplies

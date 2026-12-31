@@ -1009,6 +1009,7 @@ struct Solution {
 struct Details {
     fields: BTreeMap<String, String>,
     lines: Vec<String>,
+    margin_tolerances: BTreeMap<String, f64>,
 }
 
 impl Details {
@@ -1022,6 +1023,7 @@ impl Details {
             lines: vec![format!(
                 "gradient_provenance=dc_adjoint  adjoint_engine={engine}"
             )],
+            ..Self::default()
         }
     }
 }
@@ -1683,6 +1685,11 @@ impl Problem {
                     .fold(f64::INFINITY, f64::min)
                     * unit(l);
                 violation = violation.max(-margin);
+                // Grade in the same units as the feasibility certificate.
+                // Keep the unrounded margin and violation in the report.
+                details
+                    .margin_tolerances
+                    .insert(l.label.clone(), config.tol * unit(l));
                 (l.label.clone(), margin)
             })
             .collect();
@@ -2190,10 +2197,20 @@ impl Solution {
             return Err(Exit::Exec.error("non-finite optimization result"));
         }
         for (name, &margin) in &self.margins {
+            let tolerance = self
+                .details
+                .margin_tolerances
+                .get(name)
+                .copied()
+                .unwrap_or(0.);
             let mut check = outcome::Check::new(
                 name,
                 "opt",
-                if margin >= 0. { Exit::Ok } else { Exit::Fail },
+                if margin >= -tolerance {
+                    Exit::Ok
+                } else {
+                    Exit::Fail
+                },
             );
             check.margin = Some(margin);
             if let Some(v) = variables.iter().find(|v| v.parameter == *name) {
