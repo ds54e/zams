@@ -139,6 +139,7 @@ impl Workspace {
             dc_scratch: None,
             floating_groups: Vec::new(),
             sparse: Default::default(),
+            uic_stats: Default::default(),
             lu_calls: (0, 0),
             other_factorizations: 0,
             #[cfg(test)]

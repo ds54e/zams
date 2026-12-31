@@ -39,6 +39,11 @@ pub use sens::{
 mod sweep;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
+#[path = "circuit/vsrc_forest.rs"]
+mod vsrc_forest;
+#[path = "circuit/uic_affine.rs"]
+mod uic_affine;
+pub use uic_affine::UicStats;
 #[path = "circuit/capacitance.rs"]
 mod capacitance;
 #[path = "circuit/terminal.rs"]
@@ -1470,6 +1475,7 @@ pub struct CircuitBuilder {
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     pub(crate) nodeset: BTreeMap<String, f64>,
     pub(crate) initial_conditions: Vec<(String, f64, Option<SourceLine>)>,
+    seeded_capacitor: bool,
     capacitor_ic: Vec<CapacitorIc>,
     jfet_ic: Vec<JfetIc>,
     names: crate::names::Nodes,
@@ -2426,6 +2432,7 @@ impl CircuitBuilder {
             return Ok(());
         }
         if let Some(v) = ic {
+            self.seeded_capacitor = true;
             let (node, value) = if p == GROUND {
                 (n, -v)
             } else {
@@ -4402,6 +4409,7 @@ impl CircuitBuilder {
             recipes: self.libraries.recipes.into(),
             bsim4_batches: self.libraries.bsim4_batches,
             nodeset,
+            seeded_capacitor: self.seeded_capacitor,
             capacitor_ic: self.capacitor_ic,
             jfet_ic: self.jfet_ic,
             heat_capacity,
@@ -5101,6 +5109,7 @@ struct DeviceLaws {
     dc_voltage_rows: Vec<usize>,
     gmin_nodes: Vec<Node>,
     nodeset: Vec<(Node, f64)>,
+    seeded_capacitor: bool,
     capacitor_ic: Vec<CapacitorIc>,
     jfet_ic: Vec<JfetIc>,
     stateful: bool,
@@ -10650,6 +10659,8 @@ enum FlowRequest<'a> {
     ),
     Defect(&'a [bool], &'a mut [f64]),
     Prepared(&'a [PreparedDevice], &'a mut [f64], usize),
+    // Keep low-order injections until the affine KCL sums are formed.
+    Uic(&'a [PreparedDevice], &'a mut [f64], usize),
     QpAc(&'a [f64], &'a mut [f64]),
     Floating(&'a Projection, &'a [f64], &'a mut Vec<f64>),
     Jump(&'a [f64]),
@@ -11865,6 +11876,7 @@ struct Workspace {
     newton_scratch: NewtonScratch,
     floating_groups: Vec<Vec<usize>>,
     sparse: FactorCaches,
+    uic_stats: UicStats,
     lu_calls: (u64, u64),
     other_factorizations: u64,
     #[cfg(test)]
@@ -12443,6 +12455,7 @@ impl Workspace {
             newton_scratch: NewtonScratch::new(core),
             floating_groups: Vec::new(),
             sparse: FactorCaches::default(),
+            uic_stats: UicStats::default(),
             lu_calls: (0, 0),
             other_factorizations: 0,
             #[cfg(test)]
@@ -19592,6 +19605,7 @@ impl Circuit {
         let mut screen = None;
         let mut floating = None;
         let mut devices = self.core.devices.as_slice();
+        let retain_tails = matches!(request, Some(FlowRequest::Uic(..)));
         let (mask, mut charge, jump, linear) = match request {
             Some(FlowRequest::Rails) => {
                 devices = &[];
@@ -19604,7 +19618,8 @@ impl Circuit {
                 screen = check;
                 (None, Some(q), None, x)
             }
-            Some(FlowRequest::Prepared(devices, q, budget)) => {
+            Some(FlowRequest::Prepared(devices, q, budget))
+            | Some(FlowRequest::Uic(devices, q, budget)) => {
                 workers = budget;
                 prepared = Some(devices);
                 (None, Some(q), None, x)
@@ -20065,7 +20080,7 @@ impl Circuit {
                             InjectionTails::add_row(r, low, i, -value);
                             *s += value.abs();
                         }
-                    } else if floating.is_none() {
+                    } else if floating.is_none() && !retain_tails {
                         for (sum, tail) in r.iter_mut().zip(low) {
                             *sum += *tail;
                         }
@@ -20174,6 +20189,7 @@ impl Circuit {
     ) -> Result<JumpSolution> {
         let target = JumpCharge {
             charge,
+            uic: !sources.implicit_start,
             mode: JumpSolve::Strict,
             sources: (!sources.released.is_empty()).then_some(sources),
             knees: &[],
@@ -20642,6 +20658,15 @@ impl Circuit {
         } else {
             w.prepare_linear_stage(self, eq, plan)
         };
+        // Only startup can use the affine projection. Ordinary jumps
+        // retain their own history, constraints and differentiated solve.
+        if let Equation::Jump(q, []) = eq {
+            if q.uic && t == 0. {
+                if let Some(solution) = self.try_uic_affine(guess, q, &mut w)? {
+                    return Ok(solution);
+                }
+            }
+        }
         // Ideal source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
@@ -20649,7 +20674,9 @@ impl Circuit {
         // cut. Rounded junction tangents can make even the first static
         // projection look invertible, so use rates throughout Newton.
         let (stamp, source_jump) = match eq {
-            Equation::Jump(q, current) if q.sources.is_some() || w.projection.clamped_winding => {
+            Equation::Jump(q, current)
+                if q.uic || q.sources.is_some() || w.projection.clamped_winding =>
+            {
                 (Equation::Differentiated(current), Some((q, current)))
             }
             _ => (eq, None),
@@ -23399,6 +23426,8 @@ struct UicHolds {
 
 #[derive(Default)]
 pub(crate) struct UicSources {
+    // The simulator can start without DC even when SPICE UIC is off.
+    pub(crate) implicit_start: bool,
     holds: UicHolds,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
@@ -23420,6 +23449,7 @@ pub(crate) struct JumpConstraints<'a> {
 
 #[derive(Clone, Copy)]
 struct JumpCharge<'a> {
+    uic: bool,
     mode: JumpSolve,
     knees: &'a [ChargeKnee],
     charge: &'a [f64],
@@ -23430,6 +23460,7 @@ impl<'a> JumpCharge<'a> {
     fn fixed(charge: &'a [f64]) -> Self {
         Self {
             charge,
+            uic: false,
             mode: JumpSolve::Strict,
             sources: None,
             knees: &[],

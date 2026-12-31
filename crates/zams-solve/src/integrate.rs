@@ -2768,7 +2768,9 @@ impl Simulator {
         let sources = if dc {
             Default::default()
         } else {
-            circuit.uic_sources()?
+            let mut sources = circuit.uic_sources()?;
+            sources.implicit_start = !config.uic;
+            sources
         };
         // The seed can contain unsolved branch currents. Keep the declared
         // hysteresis state until the first DC or charge-constrained solution.

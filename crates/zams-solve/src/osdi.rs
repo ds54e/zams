@@ -955,6 +955,16 @@ fn nominal_warning(
 }
 
 impl ArenaRecipe {
+    pub(super) fn uic_bsim4(&self) -> bool {
+        self.model.eq_ignore_ascii_case("bsim4_ecl")
+            && self.library.model_info().any(StrictDevice::berkeley)
+            && self.instance_strings.is_empty()
+            && !self
+                .instance
+                .iter()
+                .any(|(key, _)| key.to_ascii_lowercase().starts_with("ic"))
+    }
+
     // Replay all inputs (including aliases) so the last assignment wins in
     // card units. For an omitted axis the post-setup default is only a
     // candidate. The stencil checks its explicit center against the original.
@@ -7097,6 +7107,25 @@ impl BoundLayout {
             .iter()
             .zip(&self.layout.internal)
             .filter_map(|(&row, &internal)| internal.then_some(row))
+    }
+
+    // The Berkeley adapter advertises the union of resistive and reactive
+    // coordinates. Its quasi-static charge publication only writes intrinsic
+    // D/S/G/B, the two junctions and a distinct mid-gate when present.
+    pub(super) fn bsim4_charge_nodes(&self) -> Option<[Node; 7]> {
+        let map = &self.layout.node_mapping;
+        if map.len() != 11 || self.layout.entries.len() != 62 {
+            return None;
+        }
+        let mid = if map[7] == map[1] { 6 } else { 7 };
+        Some([4, 5, 6, 8, 9, 10, mid].map(|i| {
+            let slot = map[i];
+            if slot == abi::GROUND {
+                GROUND
+            } else {
+                Node(self.rows[slot as usize])
+            }
+        }))
     }
 
     pub(super) fn absolute_storage_rows(&self) -> impl Iterator<Item = usize> + '_ {
