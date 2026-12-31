@@ -223,14 +223,18 @@ impl Target {
             let x = if a.abs() < b.abs() { left } else { right };
             let r = self.residual(x);
             let slope = self.slope(x);
-            if r.abs() <= ROOT_TOL {
+            let (lo, hi) = (left.crossing.frequency_hz, right.crossing.frequency_hz);
+            // At adjacent frequencies injection roundoff can dominate the
+            // remaining log residual. As in frozen STB, accept only a small
+            // residual in a resolved bracket, never a jump across a pole.
+            let adjacent = lo.next_up() >= hi;
+            if r.abs() <= ROOT_TOL || (adjacent && r.abs() <= f64::EPSILON.sqrt()) {
                 if slope.abs() <= MIN_SLOPE {
                     return Err(error(format!("grazing {self:?} crossing")));
                 }
                 return Ok(x);
             }
-            let (lo, hi) = (left.crossing.frequency_hz, right.crossing.frequency_hz);
-            if lo.next_up() >= hi {
+            if adjacent {
                 break;
             }
             let next = x.crossing.frequency_hz * (1. - r / slope);

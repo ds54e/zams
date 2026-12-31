@@ -338,6 +338,34 @@ fn stb_moving_margins_match_ordinary_directed_and_tian_sweeps() {
 }
 
 #[test]
+fn issue_1515_tian_uses_the_resolved_unity_bracket() {
+    let csv = across_threads(
+        "linear LDO loop
+Gea 0 d2 0 fb 100u
+Rd d2 0 124k
+Cd d2 0 1.29p
+Gp 0 out d2 0 0.0645
+RL out 0 49.6
+Resr out co 0.00211
+Co co 0 0.128u
+Vprobe out fbt 0
+R1 fbt fb 50k
+R2 fb 0 50k
+Cfb fb 0 1p
+.stb Vprobe dec 40 100 300meg
+.end",
+        &["stb", "test.sp", "--tian", "--sens", "Cd"],
+    );
+    let data = json::parse(&csv);
+    let rows = data["rows"].array();
+    let metric = |name| rows.iter().find(|r| r.array()[0].string() == name).unwrap();
+    let unity = metric("unity_gain_hz");
+    assert!((unity.at(1) - 451030.).abs() < 5.);
+    assert!((unity.at(5) / -5.0836e16 - 1.).abs() < 2e-5);
+    assert!((metric("phase_margin_deg").at(1) - 64.789).abs() < 0.001);
+}
+
+#[test]
 fn stb_explicit_probe_and_log_band_work_without_a_card() {
     let args = &["stb", "test.sp", "--sens", "C1,C3", "--format", "json"][..];
     let expected = Fixture::new(AMP).run(args, 0);
