@@ -18331,6 +18331,34 @@ fn compile_osdi_fixture(deck: &Deck, source: &std::path::Path) {
 
 #[test]
 #[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1090_one_terminal_osdi_load_divides_the_supply() {
+    let deck = Deck::new("");
+    deck.write(
+        "load.va",
+        r#"`include "disciplines.vams"
+module gload(p);
+inout p; electrical p;
+parameter real g=1m;
+analog I(p) <+ g*V(p);
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("load.va"));
+    for source in [
+        "load\nV1 a 0 1\nR1 a o 1k\nN1 o mload\n.model mload gload g=1m",
+        "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R1 (a o) resistor r=1k
+N1 (o) mload
+model mload gload g=1m",
+    ] {
+        deck.write("test.sp", source);
+        let csv = output(deck.run_exact("dc", &["--osdi", "model.osdi", "--probe", "v(o)"]));
+        close(csv.lines().nth(1).unwrap().parse().unwrap(), 0.5, 1e-12);
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
 fn issue_1180_aging_uses_the_effective_fresh_threshold() {
     let deck = Deck::new("");
     compile_issue_model(&deck, "1180/mos.va");

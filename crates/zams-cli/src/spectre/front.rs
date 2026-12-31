@@ -1875,7 +1875,9 @@ impl Declarations {
                         if kind == Master::Mos1 {
                             self.device = Some(super::Device::Mos1);
                         }
-                        let name = self.name(name, 'm');
+                        // A single OSDI port has no MOS terminal pair.
+                        let one_port = kind == Master::Osdi && pin_names(nodes).count() == 1;
+                        let name = self.name(name, if one_port { 'n' } else { 'm' });
                         spice(format!(
                             "{name} {nodes} {master} {}",
                             Params::render_pairs(Params::read(rest)?.in_order(rest)?, false)?

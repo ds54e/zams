@@ -3966,8 +3966,13 @@ impl SpiceDeck {
                 let temp = self.ambient(name, temp);
                 b.temp_c = Some(temp);
                 let loc = element.location;
-                let p = element.nodes[0];
-                let n = element.nodes[1];
+                // Only two-terminal stamps use this pair. OSDI receives
+                // the original terminal slice, including a one-pin N card.
+                let (p, n) = match *element.nodes {
+                    [p, n, ..] => (p, n),
+                    [p] if element.kind == 'n' => (p, GROUND),
+                    _ => return Err(located(loc, error("missing terminals"))),
+                };
                 if matches!(element.kind, 's' | 'w' | 't' | 'o') {
                     crate::device::positive_parameter(
                         "instance multiplier",
