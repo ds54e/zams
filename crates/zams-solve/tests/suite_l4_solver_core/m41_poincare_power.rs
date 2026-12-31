@@ -455,6 +455,56 @@ fn capacitive_switch_node_cycle_work() {
 }
 
 #[test]
+fn poincare_mos_buck_resolves_body_charge_during_gate_ramps() {
+    let c = parse_netlist(
+        "Vin vi 0 12
+         Rin vi in 1m
+         Vgh gh0 sw pulse(0 8 100n 10n 10n 380n 1u)
+         Rgh gh0 gh 0.1
+         Vgl gl0 0 pulse(8 0 50n 10n 10n 480n 1u)
+         Rgl gl0 gl 0.1
+         M1 in gh sw sw nm w=20000u l=0.5u
+         M2 sw gl 0 0 nm w=20000u l=0.5u
+         L1 sw out 4.7u
+         C1 out 0 22u
+         Rld out 0 2
+         .model nm nmos(level=1 vto=1 kp=100u cgso=0.2n cgdo=0.2n cbd=200p cbs=200p)",
+    )
+    .unwrap();
+    let cfg = Config {
+        initial_step: 2e-9,
+        max_step: 2e-9,
+        adaptive: false,
+        method: Method::TrBdf2,
+        ..Default::default()
+    };
+    let sim = Simulator::new(c, cfg, vec![], true).unwrap();
+    let shooting = Shooting {
+        period: 1e-6,
+        rtol: 1e-7,
+        ..shot()
+    };
+    let orbit = PeriodicOrbit::shoot_events(&sim, shooting, None).unwrap();
+    let (a, b) = orbit.power_breakdown_with_config(&sim.config).unwrap();
+    for energy in [a, b] {
+        assert!(energy.residual <= 1e-3);
+        // Signed work from a 0.1 ns fixed mesh, in microjoules.
+        for (name, reference) in [
+            ("vin", -10.9023),
+            ("rld", 10.5019),
+            ("m1", 0.12647),
+            ("m2", 0.27191),
+        ] {
+            let row = energy.rows.iter().find(|r| r.instance == name).unwrap();
+            assert!(
+                (1e6 * row.total_j / reference - 1.).abs() < 0.005,
+                "{row:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn switch_energy_after_a_short_gate_corner() {
     // The ramp ends 10 ps after turn-on, well inside the 100 ps RC pulse.
     // The first full step follows the corner, possibly in the next period.

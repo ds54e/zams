@@ -465,7 +465,10 @@ impl CellTape {
         }
         super::check_jump(&sim.circuit, s.start)?;
         let index = self.path.events.len();
-        let source_corner = ledger && c.capacitive_source_corner(s.start);
+        // Adaptive cycle-energy replay projects source currents at fixed
+        // charge too. Keep both limits for quadrature at a gate corner.
+        let source_corner = (ledger || (sim.event_shooting && sim.config.adaptive))
+            && c.capacitive_source_corner(s.start);
         let projected = !Arc::ptr_eq(&s.first, &segment.last().x);
         if projected && !(source_corner && sim.circuit.same_devices(c)) {
             // A left-endpoint cascade has no isolated root on this step.
