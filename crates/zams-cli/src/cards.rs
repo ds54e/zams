@@ -786,6 +786,25 @@ impl SaveSet {
     }
 
     pub fn selected(&self, deck: &crate::deck::LoadedDeck, c: &zams_solve::Circuit) -> Vec<String> {
+        self.select(deck, c, true)
+    }
+
+    // HB projects node and branch unknowns. Leave explicit device requests
+    // in the list for validation, but omit implicit MOS operating currents.
+    pub(crate) fn hb_probes(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        c: &zams_solve::Circuit,
+    ) -> Vec<String> {
+        self.select(deck, c, false)
+    }
+
+    fn select(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        c: &zams_solve::Circuit,
+        device_currents: bool,
+    ) -> Vec<String> {
         use crate::deck::Probe;
         let mut labels = Vec::new();
         let mut seen = HashSet::new();
@@ -820,7 +839,9 @@ impl SaveSet {
             add(current.unwrap_or_else(|| label.clone()));
         }
         for (probe, _) in deck.saved_currents(c) {
-            add(probe.to_string());
+            if device_currents || !matches!(probe, Probe::Device(_)) {
+                add(probe.to_string());
+            }
         }
         labels
     }

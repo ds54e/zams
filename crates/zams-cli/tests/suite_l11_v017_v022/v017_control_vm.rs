@@ -4681,3 +4681,46 @@ let tran1.first = 0.2
         }
     }
 }
+
+#[test]
+fn issue_1644_savecurrents_keeps_mos_bias_and_projects_hb_branches() {
+    let b = Bench::new();
+    let deck = "common source
+V1 g 0 DC 1.5 AC 1 SIN(1.5 .1 1meg)
+Vdd vdd 0 5
+Rd vdd d 5k
+M1 d g 0 0 mn W=10u L=1u
+.model mn nmos(level=1 vto=1 kp=100u)
+.options savecurrents
+.op
+.hb 1meg 3
+.end";
+    let out = success(
+        b.command(deck)
+            .args(["bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(out.contains("@m1[id]"), "{out}");
+    let report = json::parse(&out);
+    let hb = &report["runs"].array()[1];
+    assert_eq!(hb["analysis"].string(), "hb");
+    assert_eq!(hb["points"].number(), 20.);
+    let rows = hb["table"]["rows"].array();
+    assert!(rows.iter().any(|r| r.array()[0].string() == "i(vdd)"));
+    let drain = rows
+        .iter()
+        .filter(|r| r.array()[0].string() == "v(d)")
+        .map(|r| r.at(4))
+        .collect::<Vec<_>>();
+    assert_eq!(drain.len(), 4);
+    for (actual, expected) in drain.iter().zip([4.3625, 0.25, 0.0125]) {
+        assert!((actual - expected).abs() < 1e-7);
+    }
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+}

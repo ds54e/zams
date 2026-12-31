@@ -2043,7 +2043,7 @@ fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit)
                 deck.resolve_pair(probe, circuit)?;
                 crate::analysis::prepare_sweep(deck, key, &BTreeMap::new())?;
             } else {
-                for signal in deck.saves.selected(deck, circuit) {
+                for signal in deck.saves.hb_probes(deck, circuit) {
                     deck.resolve_pair(&signal, circuit)
                         .map_err(|e| deck.saves.error(&signal, e))?;
                 }

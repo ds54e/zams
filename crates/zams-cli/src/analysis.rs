@@ -3091,7 +3091,7 @@ pub(crate) fn embedded(
             table.orbit_cache = Some(std::mem::take(cache));
             let result = if matches!(kind, Hb | Pss) {
                 flags.insert("--spectrum".into(), String::new());
-                let labels = deck.saves.selected(deck, c);
+                let labels = deck.saves.hb_probes(deck, c);
                 if labels.is_empty() {
                     return Err("missing HB output".into());
                 }
