@@ -580,6 +580,31 @@ R1 x 0 1k
 }
 
 #[test]
+fn issue_1531_bisection_publishes_only_the_selected_assertions() {
+    let b = Bench::new();
+    for (goal, limit, code) in [(0.8, 1.2, 0), (0., 1.2, 0), (0.8, 0.7, 1)] {
+        b.write(
+            "test.sp",
+            &format!(
+                "trim
+.param x=opt1(1,0,2)
+.model search opt method=bisection
+V1 x 0 {{x}}
+R1 x 0 1k
+.tran 1n 3n sweep optimize=opt1 results=y model=search
+.meas tran y find v(x) at=2n goal={goal}
+.assert v(x) max={limit}
+.biaschk v(x) max=1.2"
+            ),
+        );
+        let (exit, json, err) = b.run(&["test.sp", "--json"]);
+        assert_eq!(exit, code, "{err} {json}");
+        assert_eq!(json.matches(r#""kind":"assert""#).count(), 2, "{json}");
+        assert_eq!(err.contains(".assert violated"), code == 1, "{err}");
+    }
+}
+
+#[test]
 fn zero_skew_bisection_scales_relout_to_the_initial_bracket() {
     let b = Bench::new();
     let skew = "* trim the second RC delay to match the first

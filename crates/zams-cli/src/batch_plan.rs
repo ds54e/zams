@@ -1631,7 +1631,7 @@ impl BatchPlan {
                                  run_index: usize,
                                  plots: &mut Vec<Plot>,
                                  failure: &mut Exit|
-             -> Result<Option<Run>> {
+             -> Result<Option<(Run, LoadedDeck)>> {
                 if let Some(curve) = &parameter {
                     curve.bind(&mut deck)?;
                 } else if let Some((axis, _)) = rebuild {
@@ -1724,20 +1724,11 @@ impl BatchPlan {
                     }
                     e
                 })?;
-                let mut soa = String::new();
                 if !deck.soa.is_empty() {
                     crate::soa::validate_assertions(&deck, &circuit, plan.batch_has_tran)?;
                     let transient = matches!(kind, Analysis::Tran | Analysis::Four);
                     if let Some(state) = &mut vm {
                         state.observe_assertions(&deck, transient);
-                    }
-                    if !self.options.validate && transient {
-                        *failure = Exit::Exec;
-                        let point = Some(run_index);
-                        #[cfg(feature = "embedded")]
-                        let point = point.filter(|_| !self.cards.embedded);
-                        soa = crate::soa::batch(&deck, point)?;
-                        *failure = Exit::Input;
                     }
                 }
                 let pending = match (&mut vm, kind) {
@@ -1762,7 +1753,6 @@ impl BatchPlan {
                 let (mut run, prior) = nested.remove(&trial).unwrap_or_else(|| {
                     (
                         Run {
-                            soa,
                             analysis: kind.name(),
                             table: crate::analysis::Table::batch(self.options.json || json_file),
                             coordinates: deck.coordinates.clone(),
@@ -1917,7 +1907,7 @@ impl BatchPlan {
                     );
                 }
                 report.orbit_solves = self.orbits.solves();
-                Ok(Some(run))
+                Ok(Some((run, deck)))
             };
             for trial in 0..trials {
                 self.failure = Exit::Input;
@@ -1954,7 +1944,15 @@ impl BatchPlan {
                 } else {
                     evaluate(deck, plots)?
                 };
-                let Some(run) = run else { continue };
+                let Some((mut run, deck)) = run else { continue };
+                // Publishing checks also sets the process verdict. Only the
+                // selected trial owns a run, even for an exact endpoint hit.
+                if !deck.soa.is_empty() && matches!(kind, Analysis::Tran | Analysis::Four) {
+                    let point = Some(run_index);
+                    #[cfg(feature = "embedded")]
+                    let point = point.filter(|_| !self.cards.embedded);
+                    run.soa = crate::soa::batch(&deck, point)?;
+                }
                 for reason in run.measurements.diagnostics() {
                     report
                         .diagnostics
