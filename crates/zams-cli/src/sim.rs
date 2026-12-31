@@ -283,6 +283,7 @@ fn parse_sim_flags(
         "--raw-out",
         "--raw-ascii",
         "--strict-dc-float",
+        "--ngspice-compat",
         "--wave-grid",
         "--csv-initial",
         "--save-state",
@@ -1970,9 +1971,16 @@ fn run_with_stats(
                     .unwrap_or(0.),
                 tighten_initial_dc: preset.mx_defaults(),
                 mx_lumping: stats.lumped_caps > 0,
-                fold,
-                prune_stubs: solver.prune_stubs && !flags.contains_key("--strict-dc-float"),
-                rc_fmax: fmax,
+                fold: fold && !flags.contains_key("--strict-dc-float") && plan.typed_ir().is_none(),
+                prune_stubs: solver.prune_stubs
+                    && !flags.contains_key("--strict-dc-float")
+                    && cards.statistics.is_none()
+                    && plan.typed_ir().is_none(),
+                rc_fmax: if flags.contains_key("--strict-dc-float") || plan.typed_ir().is_some() {
+                    None
+                } else {
+                    fmax
+                },
                 ngspice_compat: flags.contains_key("--ngspice-compat"),
                 strict_dc_float: flags.contains_key("--strict-dc-float"),
                 ..deck_policy_inputs(&deck)?
@@ -2751,10 +2759,13 @@ fn run_with_stats(
                             grid: &grid,
                             accepted: accepted_grid,
                             probes: !nodes.is_empty(),
-                            live: live_pins
+                            live: profile
+                                || live_pins
                                 || measurements
                                     .iter()
                                     .any(crate::measure::Reading::needs_circuit)
+                                || export_counters
+                                || initial_lu.is_some()
                                 || !four.is_empty()
                                 || !jumps.is_empty()
                                 || !resistances.is_empty()

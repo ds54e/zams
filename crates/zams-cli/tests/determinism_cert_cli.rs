@@ -544,3 +544,253 @@ fn cx_observing_a_capacitor_leaf_preserves_every_accepted_sample() {
         assert_eq!(reference, solve(save, "v(out),v(leaf)"));
     }
 }
+
+fn sim_json(b: &Bench, args: &[&str]) -> Json {
+    let mut full = args.to_vec();
+    full.push("--json");
+    let out = b.run(&full, true);
+    let doc = json::parse(&String::from_utf8(out.stdout).unwrap());
+    assert_eq!(doc["schema"].string(), "zams.result/3");
+    assert_eq!(doc["status"].string(), "COMPLETED");
+    doc
+}
+
+#[test]
+fn sim_policy_inputs_reflect_statistics_strict_dc_float_and_ngspice_compat() {
+    let b = Bench::new();
+    let plain = b.0.join("plain.sp");
+    let stats_deck = b.0.join("stats.scs");
+    std::fs::write(
+        &plain,
+        concat!(
+            "* plain rc\n",
+            "V1 in 0 PULSE(0 1 0 1n 1n 5n 10n)\n",
+            "R1 in out 1k\n",
+            "C1 out 0 1p\n",
+            ".tran 1n 20n\n",
+            ".end\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &stats_deck,
+        concat!(
+            "simulator lang=spectre\n",
+            "parameters rval=1k\n",
+            "statistics {\n",
+            "  process {\n",
+            "    vary rval dist=gauss std=10\n",
+            "  }\n",
+            "}\n",
+            "V1 (in 0) vsource type=pulse val0=0 val1=1 rise=1n fall=1n width=5n period=10n\n",
+            "R1 (in out) resistor r=rval\n",
+            "C1 (out 0) capacitor c=1p\n",
+            "tr tran stop=20n step=1n\n",
+        ),
+    )
+    .unwrap();
+    let plain_s = plain.to_str().unwrap();
+    let stats_s = stats_deck.to_str().unwrap();
+    for preset in ["ax", "mx"] {
+        let base = sim_json(
+            &b,
+            &["sim", plain_s, "--probe", "v(out)", "--preset", preset],
+        );
+        let base_run = &base["runs"].array()[0];
+        let base_sha = base["resolved_policy"]["solvpol2_sha256"].string();
+        assert!(matches!(base_run["fold"], Json::True), "{preset} base fold");
+        assert!(
+            matches!(base_run["prune_stubs"], Json::True),
+            "{preset} base prune_stubs"
+        );
+
+        let stats = sim_json(
+            &b,
+            &["sim", stats_s, "--probe", "v(out)", "--preset", preset],
+        );
+        assert!(
+            matches!(stats["runs"].array()[0]["prune_stubs"], Json::False),
+            "{preset} statistics deck must record prune_stubs=false"
+        );
+
+        let strict = sim_json(
+            &b,
+            &[
+                "sim",
+                plain_s,
+                "--probe",
+                "v(out)",
+                "--preset",
+                preset,
+                "--strict-dc-float",
+            ],
+        );
+        let strict_run = &strict["runs"].array()[0];
+        assert!(
+            matches!(strict_run["fold"], Json::False),
+            "{preset} strict fold"
+        );
+        assert!(
+            matches!(strict_run["prune_stubs"], Json::False),
+            "{preset} strict prune_stubs"
+        );
+        assert!(
+            matches!(strict_run["rc_fmax"], Json::Null),
+            "{preset} strict rc_fmax"
+        );
+        assert_ne!(
+            strict["resolved_policy"]["solvpol2_sha256"].string(),
+            base_sha,
+            "{preset} strict-dc-float must change solvpol2_sha256"
+        );
+
+        let compat = sim_json(
+            &b,
+            &[
+                "sim",
+                plain_s,
+                "--probe",
+                "v(out)",
+                "--preset",
+                preset,
+                "--ngspice-compat",
+            ],
+        );
+        assert_ne!(
+            compat["resolved_policy"]["solvpol2_sha256"].string(),
+            base_sha,
+            "{preset} ngspice-compat must change solvpol2_sha256"
+        );
+    }
+}
+
+#[test]
+fn analog_checkpoint_saved_with_more_than_20_workers_restarts_with_fewer() {
+    let b = Bench::new();
+    let deck = b.0.join("rc.sp");
+    let ckpt = b.0.join("ckpt.bin");
+    std::fs::write(
+        &deck,
+        concat!(
+            "* checkpoint restart over 20 workers\n",
+            "V1 in 0 PULSE(0 1 0 1n 1n 5n 10n)\n",
+            "R1 in out 1k\n",
+            "C1 out 0 1p\n",
+            ".tran 1n 20n\n",
+            ".end\n",
+        ),
+    )
+    .unwrap();
+    let deck_s = deck.to_str().unwrap();
+    let ckpt_s = ckpt.to_str().unwrap();
+    let full = b.run(
+        &["sim", deck_s, "--probe", "v(out)", "--threads", "4"],
+        true,
+    );
+    b.run(
+        &[
+            "sim",
+            deck_s,
+            "--probe",
+            "v(out)",
+            "--threads",
+            "32",
+            "--save-state",
+            ckpt_s,
+            "--save-at",
+            "10n",
+        ],
+        true,
+    );
+    let resumed = b.run(
+        &[
+            "sim",
+            deck_s,
+            "--probe",
+            "v(out)",
+            "--threads",
+            "4",
+            "--restart",
+            ckpt_s,
+        ],
+        true,
+    );
+    let full_text = String::from_utf8(full.stdout).unwrap();
+    let resumed_text = String::from_utf8(resumed.stdout).unwrap();
+    assert_eq!(
+        full_text.lines().last(),
+        resumed_text.lines().last(),
+        "restarted final sample must match uninterrupted solve bit-for-bit"
+    );
+}
+
+#[test]
+fn clock_period_preserves_phase_counters_stale_lu_stats_and_trajectory_hash() {
+    let b = Bench::new();
+    let deck = b.0.join("clk.sp");
+    let mut clk = String::from(
+        "* periodic pulsed sparse ladder\n.model dmod d is=1e-14\nV1 n0 0 PULSE(0 1 0 1n 1n 4n 10n)\n",
+    );
+    for i in 0..70 {
+        let next = if i == 69 {
+            "out".to_string()
+        } else {
+            format!("n{}", i + 1)
+        };
+        clk.push_str(&format!("R{i} n{i} {next} 100\nC{i} {next} 0 0.1p\n"));
+    }
+    clk.push_str("Dout out 0 dmod\n.tran 1n 40n\n.end\n");
+    std::fs::write(&deck, clk).unwrap();
+    let deck_s = deck.to_str().unwrap();
+    let serial = sim_json(
+        &b,
+        &[
+            "sim",
+            deck_s,
+            "--probe",
+            "v(out)",
+            "--threads",
+            "1",
+            "--phase-counters",
+            "--sparse-lu-mode",
+            "stale-lu-gmres",
+        ],
+    );
+    let windowed = sim_json(
+        &b,
+        &[
+            "sim",
+            deck_s,
+            "--probe",
+            "v(out)",
+            "--threads",
+            "2",
+            "--clock-period",
+            "10n",
+            "--phase-counters",
+            "--sparse-lu-mode",
+            "stale-lu-gmres",
+        ],
+    );
+    let s_run = &serial["runs"].array()[0];
+    let w_run = &windowed["runs"].array()[0];
+    assert_eq!(w_run["sparse_lu_mode"].string(), "stale-lu-gmres");
+    assert!(
+        w_run["factor_calls"].number() > 0.,
+        "factor_calls must be nonzero"
+    );
+    assert_eq!(
+        w_run["factor_calls"].number(),
+        s_run["factor_calls"].number()
+    );
+    assert_eq!(
+        format!("{:?}", w_run["phase_counters"]),
+        format!("{:?}", s_run["phase_counters"]),
+        "phase_counters must match serial run"
+    );
+    assert_eq!(
+        windowed["determinism"]["trajectory_hash"].string(),
+        serial["determinism"]["trajectory_hash"].string(),
+        "trajectory_hash must match serial run bit-for-bit"
+    );
+}
