@@ -3150,3 +3150,37 @@ Rd vd o 10k
         5e-8,
     );
 }
+
+#[test]
+fn issue_1611_floating_charge_pair_survives_switch_edges() {
+    for (network, expected) in [
+        (
+            "R1 s a 1k\nR2 a b 2k\nR3 b 0 1k\nR4 b c 3k\nR5 c 0 1k
+.model sm sw(ron=10 roff=10meg vt=0.5)
+C1 a b Q='1p*v(a,b)'
+C2 b c 2p",
+            1.0524,
+        ),
+        (
+            "R1 s a 200\nR2 a b 3k\nR3 b 0 680\nR4 c 0 510\nR5 c b 4700
+.model sm sw(ron=20 roff=10meg vt=0.5)
+C2 a c 1p
+C1 a b Q='1p*(v(a,b)+0.05*v(a,b)^2)'",
+            0.79109,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "floating charge chain
+V1 s 0 5
+S1 b 0 g 0 sm
+Vg g 0 PULSE(0 1 10n 1n 1n 20n 50n)
+{network}
+.tran 1n 100n
+.meas tran v99 find v(b) at=99.9n"
+        ));
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let log = replay_transient(&deck, "v(b)", &["--method", method]);
+            close(measurement(&log, "v99"), expected, 2e-4);
+        }
+    }
+}

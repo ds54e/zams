@@ -2634,7 +2634,12 @@ impl DeviceEval for Behavior {
                 .any(|(i, _)| *i == col && row == col + 1)
     }
     fn charge_conserving_terminals(&self) -> bool {
-        !self.dynamic && self.derivatives.is_empty()
+        // A floating two-plate Q law stamps +Q and -Q, including for
+        // nonlinear Q. Keep its plates in the same charge component.
+        // Extra control inputs, flux rows and private ddt equations must
+        // not become connections between floating plates.
+        self.derivatives.is_empty()
+            && (!self.dynamic || (self.nodes.len() == 2 && !self.nodes.contains(&GROUND)))
     }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let m = self.nodes.len();
