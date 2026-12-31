@@ -808,7 +808,7 @@ fn check_module_flags(flags: u32, version: AbiVersion, accept: bool) -> Result<(
 // particular, four-terminal VBIC keeps dt internal, after the substrate.
 fn thermal_override(model: &str, terminals: u32, i: usize, node: &str) -> bool {
     use crate::{VBIC_4T, VBIC_5T, VBIC_GENERIC};
-    if model == "hicumL2va" {
+    if matches!(model, "hicumL0va" | "hicumL2va") {
         return terminals == 5 && i == 4 && node == "tnode";
     }
     match (crate::vbic_module(model), terminals, node) {
@@ -2272,6 +2272,9 @@ fn mapping_verifies_device_aliases_against_the_backing_file() -> io::Result<()> 
 
 #[test]
 fn electrical_thermal_overrides_require_the_descriptor_and_port() {
+    assert!(thermal_override("hicumL0va", 5, 4, "tnode"));
+    assert!(!thermal_override("hicumL0va", 5, 3, "tnode"));
+    assert!(!thermal_override("hicumL0va", 5, 4, "s"));
     assert!(thermal_override("hicumL2va", 5, 4, "tnode"));
     assert!(thermal_override("vbic13_4t", 4, 7, "dt"));
     assert!(thermal_override("vbic13_5t", 5, 4, "dt"));

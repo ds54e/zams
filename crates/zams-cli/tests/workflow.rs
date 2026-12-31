@@ -178,6 +178,34 @@ endmodule"#,
 }
 
 #[test]
+fn osdi_hicum_l0_thermal_pin_is_optional_with_and_without_self_heating() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module hicumL0va(c,b,e,s,tnode);
+  inout c,b,e,s,tnode; electrical c,b,e,s,tnode;
+  parameter integer flsh=0;
+  analog begin
+    I(c,e) <+ 1m*V(b,e) + 1u*V(c,e);
+    if (flsh==0) V(tnode) <+ 0;
+    else I(tnode) <+ V(tnode)/500 - 1m*V(c,e)*V(b,e) + ddt(1n*V(tnode));
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    for (pin, heat) in [("t", 0), ("t", 1), ("", 0), ("", 1)] {
+        let deck = format!(
+            "HICUM L0\n.model mm hicumL0va flsh={heat}\nN1 d b 0 0 {pin} mm\n\
+             Vdd vdd 0 2\nRl vdd d 200\nVb b 0 0.8\n.op\n.end"
+        );
+        let v = f.osdi_dc(&deck, "v(d)")[0];
+        assert!((v - 1.84 / 1.0002).abs() < 1e-10, "{pin} {heat} {v}");
+    }
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"
