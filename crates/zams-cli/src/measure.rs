@@ -1374,7 +1374,7 @@ fn sample_readings(
     if let Projection::Measurements(grid) = grid {
         if peaks {
             let mut windows = Peaks::start(readings, step, &sim.circuit)?;
-            grid.interior(step, &sim.config, jumps, |time| {
+            grid.interior([step.start, step.end], &sim.config, jumps, |time| {
                 let state = project(time)?;
                 windows.sample(&sim.circuit, time, &state)
             })?;
@@ -1382,6 +1382,91 @@ fn sample_readings(
         }
     }
     Ok(())
+}
+
+// Keep the incoming drive stamps for the interval that ends at a digital
+// exchange. Its final input update may already have replaced them at SEAL.
+pub(super) struct CommittedProjection {
+    grid: crate::probe_core::PrintGrid,
+    jumps: Vec<f64>,
+    config: zams_solve::Config,
+    generation: Option<u64>,
+    circuit: Circuit,
+}
+
+impl CommittedProjection {
+    pub(super) fn new(
+        deck: &LoadedDeck,
+        sim: &zams_solve::Simulator,
+        jumps: Vec<f64>,
+    ) -> Option<Self> {
+        let Projection::Measurements(grid) = crate::sim::measurement_projection(deck, sim) else {
+            return None;
+        };
+        Some(Self {
+            grid,
+            jumps,
+            config: sim.config.clone(),
+            generation: None,
+            circuit: sim.circuit.clone(),
+        })
+    }
+
+    pub(super) fn capture(&mut self, circuit: &Circuit, generation: u64) -> Result<()> {
+        // Keep numerical scratch private and reuse it across quiet seals.
+        if self.generation != Some(generation) {
+            self.circuit = circuit.worker_clone()?;
+            self.generation = Some(generation);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sample(
+        &self,
+        readings: &mut [Reading],
+        segment: &zams_solve::CommittedSegment,
+        tick: crate::cosim::Tick,
+    ) -> Result<()> {
+        let step = segment.step;
+        let times = [segment.start, segment.end].map(|t| tick.measure_seconds(t));
+        let [start, end] = times;
+        let c = &self.circuit;
+        let project = |t| c.solve_consistent_ic_at_jump(t, &step.first, &self.config.backend);
+        let mut peaks = Peaks(Vec::new());
+        for reading in readings {
+            let spec = reading.accumulator.spec;
+            if let Kind::Find(_, at) = spec.kind {
+                // A true mesh endpoint keeps its incoming limit. A seal
+                // inside a speculative step still needs the point solve.
+                if at >= spec.tran_start
+                    && start < at
+                    && (at < end || (at == end && segment.right_limit.is_none()))
+                {
+                    reading.sample_at(c, at, &project(at)?)?;
+                    continue;
+                }
+            } else if reading.needs_extrema(step) {
+                peaks.0.push(reading);
+                continue;
+            }
+            reading.sample_committed(segment, tick);
+        }
+        if !peaks.0.is_empty() {
+            if segment.fraction(segment.start) == 0. {
+                peaks.sample(c, start, &step.first)?;
+            }
+            self.grid.interior(times, &self.config, &self.jumps, |t| {
+                peaks.sample(c, t, &project(t)?)
+            })?;
+            if let Some(right) = segment.right_limit {
+                peaks.sample(c, end, &step.last)?;
+                peaks.sample(c, end, right)?;
+            } else {
+                peaks.sample(c, end, &project(end)?)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 // Scalar slots belong to one sweep/run. Only measurements consumed by
@@ -1662,7 +1747,17 @@ impl Reading<'_> {
         group: usize,
         at: zams_api::PhysTime,
         time: f64,
+        projected: bool,
     ) -> Result<()> {
+        // Projected windows already include the settled endpoint. Adding
+        // the dense interpolant at an interior seal can invent an extremum.
+        if projected
+            && time > 0.
+            && self.accumulator.spec.needs_projection(true)
+            && self.accumulator.prev.is_some_and(|(t, _)| t == time)
+        {
+            return Ok(());
+        }
         let values = self.try_operands(time, |node| bridge.group_voltage_at(group, at, node))?;
         let values = self.accumulator.spec.project_operands(time, values);
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {

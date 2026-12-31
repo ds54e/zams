@@ -218,3 +218,53 @@ fn power_only_voltage_traces_match_offline_exports() {
         }
     }
 }
+
+#[test]
+fn issue_1431_two_ac_snapshots_keep_the_settled_capacitor_current_quiet() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule sar(output reg q); initial begin q=0; #1000 q=1; end endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    for controlled in [true, false] {
+        let extra = if controlled {
+            "H1 h 0 Vb 1k\nRh h 0 1k\n.meas tran ipk max i(Vb) from=250n to=380n\n.meas tran irms rms i(Vb) from=250n to=380n"
+        } else {
+            ""
+        };
+        b.put(
+            "dut.sp",
+            &format!(
+                "Settled RC
+Vb b 0 0.5 AC 1
+Vdd vdd 0 1
+R1 q out 1k
+C1 out 0 1p
+Cb b out 0.1p
+{extra}
+.tran 10p 400n
+.ac dec 1 1meg 1g
+.end"
+            ),
+        );
+        let args = if controlled {
+            &["--max-step", "1n", "--probe", "v(h)"][..]
+        } else {
+            &["--probe", "v(out)"][..]
+        };
+        let out = b.compare_recordings(
+            &["dut.sv", "--digital-backend", "icarus"],
+            &[args, &["--actimes", "100n,200n"]].concat(),
+            &["4", "8"],
+        );
+        if controlled {
+            for name in ["ipk", "irms"] {
+                assert!(super::boundary::scalar(&out, name).abs() < 1e-12, "{out}");
+            }
+        }
+    }
+}

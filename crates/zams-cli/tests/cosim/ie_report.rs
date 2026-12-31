@@ -404,3 +404,49 @@ fn v060_ie_report_rejects_invalid_inherited_thresholds_before_output() {
         );
     }
 }
+
+#[test]
+fn issue_1376_absolute_thresholds_require_a_fixed_supply() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "Ramp\nVdd vdd 0 1.2\nVin in 0 PWL(0 0 10n 1.2)\nR1 q 0 1k\n.tran 10p 10n\n.end",
+    );
+    b.put(
+        "dut.sv",
+        "module sar(input a, output q); assign q=a; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"a","node":"in"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let run = |card: &str| {
+        b.put("c.cfg", &format!("amsd {{\n ie scope=* {card}\n}}\n"));
+        b.cosim(
+            "dut.sp",
+            &["--config", "c.cfg", "--digital-backend", "icarus"],
+        )
+    };
+    for card in ["vlo=0.3 vhi=0.9", "vsup=auto vhi=0.9"] {
+        let out = run(card);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(3) && err.contains("vsup"),
+            "{out:?}"
+        );
+    }
+    for card in [
+        "vsup=1.2 vlo=0.3 vhi=0.9",
+        "vsup=1.8 vlo=0.3 vhi=0.9",
+        "low_ratio=0.25 high_ratio=0.75",
+    ] {
+        success(run(card));
+        let edges = super::edges(&b.bytes("cosim.events"), "a");
+        assert_eq!(edges.len(), 1);
+        assert!(
+            (edges[0].0 - 7500.).abs() < 1e-6 && edges[0].1 == 1,
+            "{edges:?}"
+        );
+    }
+}

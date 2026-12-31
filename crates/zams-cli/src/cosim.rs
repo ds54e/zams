@@ -925,6 +925,7 @@ impl<'a> Circuit<'a> {
             adc: map.adc.as_ref().map(adc::Aperture::new),
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
+            projections: Vec::new(),
             four: Vec::new(),
         };
         let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
@@ -962,9 +963,7 @@ impl<'a> Circuit<'a> {
                 group.builder.current(
                     zams_solve::GROUND,
                     zams_solve::GROUND,
-                    zams_solve::Source::Pwl(
-                        jumps.into_iter().map(|td| (td.next_down(), 0.)).collect(),
-                    ),
+                    zams_solve::Source::Pwl(jumps.iter().map(|td| (td.next_down(), 0.)).collect()),
                 );
             }
             if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
@@ -1065,11 +1064,12 @@ impl<'a> Circuit<'a> {
             noisy |= config.noise_fmax.is_some();
             deck.validate_noise_config(&circuit, &config)?;
             let checks = deck.resistances(&circuit)?;
-            prepared.push((circuit, config, group.guards, checks));
+            prepared.push((deck, jumps, circuit, config, group.guards, checks));
         }
         // Bind every island's measurements before a numerical failure on one
         // die can interrupt initialization of the remaining groups.
-        for (i, (circuit, config, guards, checks)) in prepared.into_iter().enumerate() {
+        for (i, (deck, jumps, circuit, config, guards, checks)) in prepared.into_iter().enumerate()
+        {
             let sim = checks.start(circuit, config, guards).map_err(|err| {
                 let detail = err.to_string();
                 if detail.contains("singular") || detail.contains("operating point") {
@@ -1083,6 +1083,9 @@ impl<'a> Circuit<'a> {
                 }
                 TrialCircuitError(detail)
             })?;
+            scalars
+                .projections
+                .push(crate::measure::CommittedProjection::new(deck, &sim, jumps));
             for guard in sim.boundary_guards() {
                 if power.guard(guard.slot) {
                     continue;
@@ -1257,6 +1260,14 @@ impl<'a> Circuit<'a> {
     }
 
     fn open(&mut self, tick: SvTick) -> Result<Vec<AmsBoundaryEvent>> {
+        for (i, projection) in self.scalars.projections.iter_mut().enumerate() {
+            if let Some(projection) = projection {
+                projection.capture(
+                    &self.bridge.solver().group(i).unwrap().circuit,
+                    self.generation,
+                )?;
+            }
+        }
         let mut events = open_sample(
             &mut self.bridge,
             PhysTime::at(self.sealed),

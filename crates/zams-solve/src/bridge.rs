@@ -1032,12 +1032,48 @@ impl Timeline {
         Ok(end)
     }
 
+    // A long run of equal steps can land just short of an exchange.
+    // Differencing charge over that tail loses half the significand or
+    // more. Give Trap/Gear the preceding interval to split against the
+    // actual deadline, without revising a seal, input or delivery.
+    fn input_origin(&self, t: PhysTime, left: &Mark) -> Result<Option<Mark>> {
+        let config = &self.sim.config;
+        if left.at <= self.committed
+            || left.at == t
+            || !config.adaptive
+            || !matches!(
+                config.method,
+                crate::Method::SpiceTrap | crate::Method::Gear2
+            )
+            || config.white_noise_seed.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(step) = &left.dense else {
+            return Ok(None);
+        };
+        let tail = t.diff_sec(left.at, self.tick_sec);
+        if tail > f64::EPSILON.sqrt() * (step.end - step.start)
+            || self.sim.circuit.is_corner(step.end)
+        {
+            return Ok(None);
+        }
+        let (prev, _) = self.bracket(PhysTime(left.at.0 - 1))?;
+        Ok((prev.at >= self.committed
+            && self.input_log.last().is_none_or(|r| r.at <= prev.at)
+            && self.delivered.values().all(|d| d.recorded <= prev.at))
+        .then_some(prev))
+    }
+
     fn input_checkpoint(
         &self,
         t: PhysTime,
         incoming: &mut Option<Arc<crate::DenseStep>>,
     ) -> Result<(Simulator, Mark, Vec<Queued>)> {
-        let (left, right) = self.bracket(t)?;
+        let (original, right) = self.bracket(t)?;
+        let left = self
+            .input_origin(t, &original)?
+            .unwrap_or_else(|| original.clone());
         let mut sim = self.sim.replay(&left.state)?;
         let end = self.input_end(&sim, left.at, t, right.as_ref())?;
         // Publications already consumed by the digital side fix the guard
@@ -1095,7 +1131,7 @@ impl Timeline {
                 binding.observe(
                     &mut sim,
                     &dense,
-                    &left.state.x,
+                    &original.state.x,
                     |time| Ok(self.physical(time)? <= t),
                     &mut norton_events,
                     norton::MAX_DENSE_PUBLICATIONS,
@@ -2592,13 +2628,15 @@ impl AmsBridge for AnalogSolverBridge {
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
             // At a threshold the open interval determines the new level.
             // Re-sampling the equality during an unrelated drive must not
-            // undo that delivery. A real pad or rail jump still takes effect.
+            // undo that delivery. The root can round just before phi while
+            // its original dense interval still covers the exchange.
+            // A real pad or rail jump still takes effect.
             for (index, guard) in before.iter().enumerate() {
                 if guard.can_enter_x()
                     && group
                         .delivered
                         .get(&(guard.part, guard.slot))
-                        .is_some_and(|d| d.at == phi)
+                        .is_some_and(|d| d.at <= phi && phi <= d.recorded)
                     && guard.same_sample(&seed.x_minus, &sim.x)
                 {
                     sim.guards[index].restore(guard.memory());
