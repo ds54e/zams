@@ -330,9 +330,10 @@ fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
         .concat();
         let exported = unresolved(mc(EXCLUSIVE, &args));
         let doc = json::parse(&exported);
+        let expected_path = zams_api::clean_canonicalize(&path).unwrap();
         assert_eq!(
             doc["artifacts"].array()[0]["path"].string(),
-            path.to_str().unwrap()
+            expected_path.to_str().unwrap()
         );
         assert_eq!(
             exported.split_once(r#""artifacts":"#).unwrap().0,

@@ -15,6 +15,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
+  ZAMS_BUILD_SHA: ${{ github.sha }}
 
 jobs:
   prior-run:

@@ -3602,6 +3602,8 @@ X1 out cell";
         let sidecar = path.with_added_extension("sha256");
         std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
         let request = LibraryRequest::from_sidecar(&path, false)?;
+        #[cfg(not(target_os = "linux"))]
+        zams_osdi::set_staging_directory(std::env::temp_dir());
         std::fs::write(&path, b"replaced")?;
         std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
         let error = crate::front::ModelRouter::load_libraries(
