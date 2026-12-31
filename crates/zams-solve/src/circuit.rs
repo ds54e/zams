@@ -21566,6 +21566,13 @@ impl Circuit {
                     DcPass::Endpoint => 10,
                     DcPass::Sweep => 20,
                 },
+                // A flat transfer law can propagate a transition by only
+                // one stage per tangent. With no storage, reducing h cannot
+                // spread that work across steps. Leave room to verify the
+                // final stage after traversing the algebraic unknowns.
+                Equation::Transient(..) if self.core.q.pat.nnz() == 0 => {
+                    100.max(guess.len() + 3)
+                }
                 _ => 100,
             };
             let transient = matches!(eq, Equation::Transient(..));

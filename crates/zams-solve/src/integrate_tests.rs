@@ -6593,3 +6593,32 @@ fn both_implicit_stages_have_the_same_charge_coefficient() {
     }
     assert_eq!(sim.stats.rejected, 0);
 }
+
+#[test]
+fn memoryless_chain_propagates_through_a_single_edge() -> Result<()> {
+    let mut deck = String::from(
+        ".model n nmos vto=0.5 kp=100u
+         .model p pmos vto=-0.5 kp=50u
+         Vdd d 0 1.8
+         V1 n0 0 pulse(0 1.8 1u 1n 1n 1 2)\n",
+    );
+    for i in 0..100 {
+        let j = i + 1;
+        deck.push_str(&format!(
+            "MN{j} n{j} n{i} 0 0 n w=1u l=1u\nMP{j} n{j} n{i} d d p w=2u l=1u\n"
+        ));
+    }
+    let c = crate::parse_netlist(&deck)?;
+    let out = c.node("n100").unwrap();
+    let config = Config {
+        method: Method::SpiceTrap,
+        initial_step: 1e-9,
+        max_step: 1e-8,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, config, vec![], true)?;
+    assert!(sim.voltage(out).abs() < 1e-6);
+    sim.advance(1.1e-6)?;
+    assert!((sim.voltage(out) - 1.8).abs() < 1e-6);
+    Ok(())
+}
