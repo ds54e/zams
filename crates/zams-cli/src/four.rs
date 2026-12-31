@@ -11,7 +11,7 @@ pub(super) const HELP: &str = "Analyze the final fundamental period of a .tran d
   FREQ must be positive and finite. One full period must fit between tstart and tstop.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
-  --noise-fmax, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
+  --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
 four integrates each dense step with Hermite quadrature. fft samples dense output on a
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";

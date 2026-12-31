@@ -232,6 +232,10 @@ pub struct Config {
     /// The clock supports white noise and power laws with 0 <= exponent < 2.
     /// None selects the white-only SpiceTrap Wiener increments.
     pub noise_fmax: Option<f64>,
+    /// Optional lowest flicker corner in Hz. Requires a seeded flicker clock
+    /// with 0 < noise_fmin < noise_fmax and a span of at most 18 decades.
+    /// Does not limit white sources.
+    pub noise_fmin: Option<f64>,
     /// Include power-law sources on the noise clock. Direct solver calls
     /// retain the full spectrum by default. The CLI opts in explicitly.
     pub noise_flicker: bool,
@@ -283,6 +287,7 @@ impl Default for Config {
             observe_trajectory_hash: true,
             white_noise_seed: None,
             noise_fmax: None,
+            noise_fmin: None,
             noise_flicker: true,
             noise_stop: None,
             noise_names: Arc::default(),
@@ -304,6 +309,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// At most one decade per interval between adjacent flicker poles.
+    pub const MAX_NOISE_BAND_RATIO: f64 = 1e18;
+
     pub(crate) fn sqrt2_ladder(&self) -> bool {
         self.step_ladder && self.step_ladder_policy == StepLadder::Sqrt2
     }
@@ -392,6 +400,24 @@ impl Config {
     fn check_noise_horizon(&self, stop: f64) -> Result<()> {
         if !self.noise_scale.is_finite() || self.noise_scale < 0. {
             return Err(error("noise_scale must be finite and nonnegative"));
+        }
+        if let Some(low) = self.noise_fmin {
+            let Some(high) = self
+                .noise_fmax
+                .filter(|_| self.noise_flicker && self.white_noise_seed.is_some())
+            else {
+                return Err(error(
+                    "noise_fmin requires a seeded flicker clock with noise_fmax",
+                ));
+            };
+            if !low.is_finite() || low <= 0. || low >= high {
+                return Err(error(
+                    "noise_fmin must be finite, positive and below noise_fmax",
+                ));
+            }
+            if high / low > Self::MAX_NOISE_BAND_RATIO {
+                return Err(error("noise_fmax/noise_fmin must not exceed 1e18"));
+            }
         }
         if let Some(fmax) = self.noise_fmax {
             NoiseCell::width(fmax)?;
@@ -3378,6 +3404,7 @@ impl Simulator {
         self.controller.noise_cell.as_ref().is_some_and(|cell| {
             Some(cell.seed) != self.config.noise_seed()
                 || Some(cell.fmax) != self.config.noise_fmax
+                || cell.fmin() != self.config.noise_fmin
                 || cell.scale != self.config.noise_scale
         }) || ((matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
             || self.bdf_predictor()

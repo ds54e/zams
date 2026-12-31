@@ -206,7 +206,13 @@ impl PortableCheckpoint {
             + self.tral.as_deref().map_or(0, slice)
             + self.channel_history.as_deref().map_or(0, slice)
             + c.noise_cell.as_ref().map_or(0, |cell| {
-                slice(&cell.current) + slice(&cell.banks) + slice(&cell.fitted)
+                slice(&cell.current)
+                    + slice(&cell.banks)
+                    + slice(&cell.fitted)
+                    + cell
+                        .band
+                        .as_deref()
+                        .map_or(0, |b| slice(std::slice::from_ref(b)))
             })
             + slice(&c.delta)
             + slice(&c.alternating)
@@ -444,6 +450,9 @@ fn finish_key(
     }
     if let Some(fmax) = config.noise_fmax {
         params.words(&[u64::from_le_bytes(*b"NOISECLK"), fmax.to_bits()]);
+        if let Some(low) = config.noise_fmin {
+            params.words(&[u64::from_le_bytes(*b"NOISEMIN"), low.to_bits()]);
+        }
         if !config.noise_flicker {
             params.word(u64::from_le_bytes(*b"WHITECLK"));
         }

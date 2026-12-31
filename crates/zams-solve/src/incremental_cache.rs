@@ -297,6 +297,10 @@ fn encode_config(c: &Config, w: &mut Encoder) {
             w.word(value);
         }
     }
+    if let Some(low) = c.noise_fmin {
+        w.word(u64::from_le_bytes(*b"NOISEMIN"));
+        w.float(low);
+    }
     w.word(c.noise_names.len() as u64);
     for name in c.noise_names.iter() {
         w.blob(name.as_bytes());

@@ -2259,6 +2259,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--observe-out",
         "--wave-grid",
         "--max-step",
+        "--noise-fmin",
         "--noise-seed",
         "--noise-flicker",
         "--noise-scale",

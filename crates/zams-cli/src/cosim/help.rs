@@ -60,7 +60,7 @@ Analog simulation and reporting
   --sweep [--json]               Scalar results at each deck corner
   --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
-  --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
+  --noise-fmax HZ  --noise-fmin HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --param-seed N  --variation all|process|mismatch
   --parasitics FILE             Add DSPF or SPEF RC to a single analog deck
   --dspf FILE                   Replace one matching cell with its DSPF devices and RC
