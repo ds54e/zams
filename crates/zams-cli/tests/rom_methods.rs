@@ -301,6 +301,36 @@ fn pod_deim_updates_resistive_nodes_at_the_step() {
 }
 
 #[test]
+fn pod_deim_replays_a_mains_rectifier_at_full_rank() {
+    let b = Bench::new();
+    for peak in [48, 325] {
+        b.deck(&format!(
+            "Vin in 0 sin(0 {peak} 50)
+Rs in a 1
+D1 a out dd
+C1 out 0 100u
+RL out 0 1k
+.model dd d is=1n n=1.8
+.tran 100u 40m"
+        ));
+        let doc = json::parse(&b.ok(&[
+            "rom",
+            "case.sp",
+            "--method",
+            "pod-deim",
+            "--order",
+            "2",
+            "--threads",
+            "1",
+            "--json",
+        ]));
+        let s = &doc["summary"];
+        assert!(s["trajectory_relative_error"].number() < 1e-7, "{s:?}");
+        assert!(s["max_voltage_error_v"].number() < 1e-6, "{s:?}");
+    }
+}
+
+#[test]
 fn pod_deim_full_rank_lands_on_the_incoming_pwl_step() {
     let b = Bench::new();
     let voltage = "Vin in 0 PWL(0 0 10u 0 10u 1 50u 1)\nR1 in a 1k";

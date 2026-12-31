@@ -165,6 +165,14 @@ impl Block {
 }
 
 impl Balance {
+    fn step_residual(&self, last: &Self, k: f64, back: &[f64]) -> Vec<f64> {
+        self.flow
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f + k * (self.charge[i] - last.charge[i]) + back[i])
+            .collect()
+    }
+
     fn evaluate(circuit: &Circuit, time: f64, x: &[f64], rows: &[Node]) -> Result<Self> {
         let read = |values: Vec<f64>| rows.iter().map(|&row| voltage(&values, row)).collect();
         Ok(Balance {
@@ -333,25 +341,28 @@ impl Replay<'_> {
             .linear
             .balance(sources, t, &self.linear.block.state(&[], drive))?;
         let offset = self.sampled.block.state(&[], drive);
-        for _ in 0..64 {
+        let evaluate = |y: &[f64]| -> Result<_> {
             let mut x = lift(&self.sampled.trial, y);
             for (v, input) in x.iter_mut().zip(&offset) {
                 *v += input;
             }
             let b = self.balance(t, y, &x, &forcing)?;
+            Ok((x, b))
+        };
+        let Some(history) = history else {
+            return Ok(evaluate(y)?.1);
+        };
+        let norm = |v: &[f64]| v.iter().fold(0_f64, |a, v| a.hypot(*v));
+        let mut trial = vec![0.; y.len()];
+        for _ in 0..64 {
+            let (x, b) = evaluate(y)?;
             let (jac, residual) = match &history {
-                None => return Ok(b),
-                Some(History::Jump(incoming)) => {
+                History::Jump(incoming) => {
                     let (dg, dc) = self.sampled.tangents(t, &x)?;
                     self.jump_system(&b, incoming, &dg, &dc)?
                 }
-                Some(History::Step { last, k, back }) => {
-                    let residual: Vec<_> = b
-                        .flow
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| f + k * (b.charge[i] - last.charge[i]) + back[i])
-                        .collect();
+                History::Step { last, k, back } => {
+                    let residual = b.step_residual(last, *k, back);
                     if residual.iter().all(|r| r.abs() <= 1e-14) {
                         return Ok(b);
                     }
@@ -372,17 +383,39 @@ impl Replay<'_> {
                 }
             };
             let (delta, _) = linear::solve(&jac, &residual, &Backend::Auto)?;
-            let norm = delta.iter().fold(0_f64, |a, v| a.hypot(*v));
-            if !norm.is_finite() {
+            let update = norm(&delta);
+            if !update.is_finite() {
                 return Err("nonfinite POD-DEIM Newton update".into());
             }
-            if norm < 1e-12 {
+            // POD is orthonormal. Use a relative voltage tolerance too,
+            // since differencing biased charges loses absolute precision.
+            if update <= 1e-12 * (1. + norm(y)) {
                 return Ok(b);
             }
-            let damping = (0.1 / norm).min(1.);
-            for (a, step) in y.iter_mut().zip(delta) {
-                *a -= damping * step;
+            // Large common-mode motion can leave junction voltages nearly
+            // unchanged. Try the full step and backtrack on the actual
+            // reduced equations before resorting to the small local step.
+            let mut damping = 1.;
+            loop {
+                for ((v, a), step) in trial.iter_mut().zip(y.iter()).zip(&delta) {
+                    *v = a - damping * step;
+                }
+                if damping * update <= 0.1 {
+                    break;
+                }
+                let defect = evaluate(&trial).and_then(|(x, b)| match &history {
+                    History::Step { last, k, back } => Ok(b.step_residual(last, *k, back)),
+                    History::Jump(incoming) => {
+                        let (dg, dc) = self.sampled.tangents(t, &x)?;
+                        Ok(self.jump_system(&b, incoming, &dg, &dc)?.1)
+                    }
+                });
+                if defect.is_ok_and(|r| norm(&r) < norm(&residual)) {
+                    break;
+                }
+                damping *= 0.5;
             }
+            y.copy_from_slice(&trial);
         }
         Err(format!("POD-DEIM Newton did not converge at {t:e} s").into())
     }
