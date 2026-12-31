@@ -639,7 +639,7 @@ impl LoadedDeck {
             .element_names()
             .filter_map(|name| {
                 let node = circuit.branch(name)?;
-                Some((self.probe_name(name).to_ascii_lowercase(), node))
+                Some((self.waveform_branch(name).to_ascii_lowercase(), node))
             })
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -688,8 +688,8 @@ impl LoadedDeck {
         }
         self.probe_index()?.nodes.lookup(name)
     }
-    // Fourier and waveform labels are probe expressions. Keep canonical
-    // component escapes in those labels, including for public aliases.
+    // Keep component escapes in the canonical probe name, including for
+    // public aliases. Waveform labels can shorten unambiguous leaf names.
     pub fn probe_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.display_names
             .get_or_init(|| {

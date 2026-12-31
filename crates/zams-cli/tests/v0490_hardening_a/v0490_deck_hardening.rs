@@ -79,6 +79,46 @@ fn element_sweeps_accept_punctuation_without_relaxing_parameter_names() {
 }
 
 #[test]
+fn issue_1579_dotted_branch_labels_reach_control_and_wave_query() {
+    let b = Bench::new();
+    let circuit = "V1.0 in 0 1\nR1 in a.n1 1k\nR2 a.n1 0 1k";
+    b.deck(&format!("{circuit}\n.control\nop\nprint i(v1.0)\nprint v1.0#branch\nlet p=-v(in)*i(v1.0)\nprint p\n.endc"));
+    let report = json::parse(&b.ok(&["case.sp", "--json"]));
+    assert!(report["diagnostics"].array().is_empty());
+    let console = report["summary"]["console"].string();
+    let values: Vec<f64> = console
+        .lines()
+        .map(|line| line.split_once(" = ").unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(values, [-0.0005, -0.0005, 0.0005]);
+
+    b.deck(&format!("{circuit}\n.op\n.tran 1u 2u"));
+    let op = b.ok(&["op", "case.sp"]);
+    assert!(op.lines().next().unwrap().contains("i(v1.0)"), "{op}");
+    b.ok(&["case.sp", "-o", "trace.zwf"]);
+    let trace = b.ok(&["wave", "query", "trace.zwf", "--probe", "i(v1.0)"]);
+    assert_eq!(trace.lines().nth(1), Some("0,-0.0005"));
+
+    b.deck(&format!("{circuit}\n.option savecurrents\n.tran 1u 2u"));
+    b.ok(&[
+        "sim",
+        "case.sp",
+        "--probe",
+        "v(in)",
+        "--wave-out",
+        "sim.zwf",
+    ]);
+    assert_eq!(
+        b.ok(&["wave", "query", "sim.zwf", "--probe", "i(v1.0)"]),
+        trace
+    );
+
+    // A literal dot cannot create an empty path component.
+    b.deck("V1..0 in 0 1\nR1 in 0 1k\n.op");
+    assert!(b.ok(&["op", "case.sp"]).contains("i(v1%2e%2e0)"));
+}
+
+#[test]
 fn special_node_names_survive_probes_measurements_and_raw_output() {
     let b = Bench::new();
     for node in [

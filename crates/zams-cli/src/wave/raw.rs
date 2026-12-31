@@ -128,7 +128,7 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .chain(deck.extra.iter().filter_map(|(e, _)| e.branch_name()))
         .chain(drives.map(|port| &port.name))
         .filter(|name| c.branch(name).is_some())
-        .map(|name| deck.probe_name(name).to_ascii_lowercase())
+        .map(|name| deck.waveform_branch(name).to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     pins.into_iter()
         .filter_map(|name| deck.default_voltage(c, name))
@@ -761,7 +761,9 @@ fn start_plot<W: Write + Seek>(
         signals.push(match probe {
             Probe::Voltage(_) => probe.to_string(),
             Probe::Device(label) => label.clone(),
-            Probe::Current(branch) => format!("i({})", deck.probe_name(deck.element_name(branch)?)),
+            Probe::Current(branch) => {
+                format!("i({})", deck.waveform_branch(deck.element_name(branch)?))
+            }
         });
     }
     let title = plot_title(run, deck);

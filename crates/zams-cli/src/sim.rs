@@ -2272,7 +2272,7 @@ fn run_with_output(
                 // branch names that online .four reports while the mapping is available.
                 for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
                     if let Probe::Current(name) = probe {
-                        *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
+                        *label = format!("i({})", deck.waveform_branch(deck.element_name(name)?));
                     }
                 }
                 // Add a recording coordinate without changing the CSV schema

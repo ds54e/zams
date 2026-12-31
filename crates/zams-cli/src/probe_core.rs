@@ -60,11 +60,17 @@ impl LoadedDeck {
         // The extraction index can contain the literal spelling while the
         // circuit stores its escaped key. Check the public spelling without
         // registering a probe on a different node with the same path.
-        let label = waveform_node_label(name, |public| {
+        let label = waveform_name(name, "node", |public| {
             self.node_name(public)
                 .is_ok_and(|id| id == name || circuit.inspect_node_index(id) == Some(node.0))
         });
-        Some(Probe::Voltage(label))
+        Some(Probe::Voltage(label.into_owned()))
+    }
+
+    pub(crate) fn waveform_branch<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
+        waveform_name(self.probe_name(name), "branch", |public| {
+            self.element_name(public).is_ok_and(|id| id == name)
+        })
     }
 
     pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
@@ -188,12 +194,13 @@ impl Signal {
     }
     pub(crate) fn display_label(&self, deck: &LoadedDeck) -> String {
         match &self.probe {
-            Probe::Current(name) => format!("i({})", deck.probe_name(name)),
+            Probe::Current(name) => format!("i({})", deck.waveform_branch(name)),
             Probe::Voltage(p) => {
                 let label = |name: &str| {
-                    waveform_node_label(name, |public| {
+                    waveform_name(name, "node", |public| {
                         deck.node_name(public).is_ok_and(|id| id == name)
                     })
+                    .into_owned()
                 };
                 let p = label(p);
                 match &self.negative {
@@ -254,17 +261,21 @@ impl Signal {
     }
 }
 
-// Publish literal dots in the net name when the label still selects this
-// node. Keep canonical paths for instances that themselves contain dots.
-fn waveform_node_label(name: &str, selects_node: impl FnOnce(&str) -> bool) -> String {
-    let (path, net) = name.rsplit_once('.').unwrap_or(("", name));
-    if net.contains("%2e") && !path.contains("%2e") {
+// Publish literal dots only when the label still selects the same node or
+// branch. Keep canonical paths for instances that themselves contain dots.
+fn waveform_name<'a>(
+    name: &'a str,
+    role: &str,
+    selects: impl FnOnce(&str) -> bool,
+) -> Cow<'a, str> {
+    let (path, leaf) = name.rsplit_once('.').unwrap_or(("", name));
+    if leaf.contains("%2e") && !path.contains("%2e") {
         let public = name.replace("%2e", ".");
-        if crate::deck::probe::validate_name(&public, "node").is_ok() && selects_node(&public) {
-            return public;
+        if crate::deck::probe::validate_name(&public, role).is_ok() && selects(&public) {
+            return Cow::Owned(public);
         }
     }
-    name.to_owned()
+    Cow::Borrowed(name)
 }
 
 // Only the waveform header needs aliases. Coordinate lookup and JSON use
