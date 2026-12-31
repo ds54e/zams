@@ -2505,7 +2505,7 @@ impl CircuitBuilder {
             .names
             .values()
             .copied()
-            .filter(|n| *n != GROUND && !self.die.nodes.contains(n))
+            .filter(|n| *n != GROUND && !self.die.nodes.contains(n) && !self.shunt_exclusions.contains(n))
             .collect();
         nodes.sort_unstable();
         nodes.dedup();

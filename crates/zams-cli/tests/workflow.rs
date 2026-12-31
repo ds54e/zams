@@ -9294,3 +9294,42 @@ C1 out 0 1e-21
         }
     }
 }
+
+#[test]
+fn issue_1572_shunt_charge_excludes_par_observers() {
+    let f = Fixture::new();
+    for ac in ["", ".meas ac peak max par('-v(in)*i(v1)')"] {
+        let run = |shunt: &str, extra: &[&str]| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "supply power
+V1 in 0 PULSE(0 1.8 1n .1n .1n 5n 10n)
+R1 in out 1k
+C1 out 0 1p
+{shunt}
+.tran 10p 20n 0 10p
+.meas tran q avg par('-v(in)*i(v1)') from=0 to=20n
+{ac}
+.end"
+                ),
+            )
+            .unwrap();
+            let out = f
+                .command(&["sim", "bench.sp", "--probe", "v(out)"])
+                .args(extra)
+                .output()
+                .unwrap();
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{log}");
+            if !extra.is_empty() {
+                assert!(log.contains("on 2 named nodes"), "{log}");
+            }
+            log_field(&log, "q = ").parse::<f64>().unwrap()
+        };
+        let cards = run("Ca in 0 1f\nCb out 0 1f", &[]);
+        assert!((cards - 3.106e-4).abs() < 1e-7);
+        assert_eq!(run(".options cshunt=1f", &[]), cards);
+        assert_eq!(run("", &["--cmin", "1f"]), cards);
+    }
+}

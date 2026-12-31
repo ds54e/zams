@@ -1323,6 +1323,17 @@ pub fn stamp(
                 b.node_at(p, location.as_ref()),
                 b.node_at(n, location.as_ref()),
             );
+            // AC PAR outputs only observe the circuit. Even in a mixed
+            // analysis deck they must not acquire shunt charge or current.
+            if matches!(
+                e,
+                Extra::Behavior {
+                    kind: BehaviorKind::Measurement,
+                    ..
+                }
+            ) {
+                b.exclude_from_shunts(p);
+            }
             // Preserve a constant law and its origin in the constraint
             // graph. A separate behavioral stamp would hide the KVL row.
             let id = if let Some(l) = e.linear_inductance() {
