@@ -136,18 +136,19 @@ pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Paramet
 }
 
 // The mismatch solver starts at the requested grid. Recover the phase
-// branch at its refined crossing without changing derivatives.
-pub(super) fn align_phase_margin(
+// branch and orientation at its refined crossing.
+fn align_phase_margin(
     c: &Circuit,
     probe: &str,
     workers: usize,
+    backend: &Backend,
     r: &mut StbMismatch,
 ) -> Result<()> {
     if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
         let mut trace = lti::StabilityTrace::default();
         trace.batch(
             &[unity.value],
-            |hz| c.stb_sweep_with_workers(hz, probe, workers, &Backend::Auto),
+            |hz| c.stb_sweep_with_workers(hz, probe, workers, backend),
             |_, _| {},
         )?;
         // Match the solver's crossing direction before comparing turns.
@@ -164,8 +165,16 @@ pub(super) fn align_phase_margin(
                     p.return_ratio.abs() < 1.
                 }
             });
-        let margin = trace.margin_at_unity()?;
-        let margin = if rising { -margin } else { margin };
+        let (margin, reversed) = trace.margin_at_unity(rising)?;
+        // The solver orients rising crossings outward. Reflect the nominal
+        // and signed projections together when the trace chooses the other
+        // orientation at a resonant entry or a later passband.
+        if reversed != rising {
+            pm.value = -pm.value;
+            for value in pm.derivatives.iter_mut().chain(&mut pm.sensitivities) {
+                *value = -*value;
+            }
+        }
         pm.value += 360. * ((margin - pm.value) / 360.).round();
     }
     Ok(())
@@ -174,14 +183,26 @@ pub(super) fn align_phase_margin(
 // The solver refines the first simple crossing of each kind. Reuse its
 // samples to locate later brackets, then refine only those intervals with
 // the same draws and correlation. Compare margins after phase alignment.
-fn lowest_refined_margins(
-    grid: &[f64],
-    solve: impl Fn(&[f64]) -> Result<StbMismatch>,
-) -> Result<[Option<StbMetric>; 3]> {
+pub(super) fn lowest_refined_margins(
+    c: &Circuit,
+    (probe, grid): (&str, &[f64]),
+    parameters: &[Parameter],
+    columns: &[Vec<(usize, f64)>],
+    correlation: Option<&[Vec<f64>]>,
+    workers: usize,
+    backend: &Backend,
+) -> Result<StbMismatch> {
     fn lower(new: &Option<StbMetric>, old: &Option<StbMetric>) -> bool {
         matches!((new, old), (Some(a), Some(b)) if a.value < b.value)
     }
 
+    let solve = |hz: &[f64]| -> Result<StbMismatch> {
+        let mut r = c
+            .stb_refined_margins(hz, probe, parameters, columns, correlation, backend)
+            .map_err(crate::outcome::execution)?;
+        align_phase_margin(c, probe, workers, backend, &mut r)?;
+        Ok(r)
+    };
     let mut best = solve(grid)?;
     let mut trace = lti::StabilityTrace::default();
     for (i, p) in best.points.iter().enumerate() {
@@ -217,11 +238,7 @@ fn lowest_refined_margins(
             best.gain_margin_db = candidate.gain_margin_db;
         }
     }
-    Ok([
-        best.unity_gain_hz,
-        best.phase_margin_deg,
-        best.gain_margin_db,
-    ])
+    Ok(best)
 }
 
 pub(super) fn stability(
@@ -246,20 +263,16 @@ pub(super) fn stability(
             })
         })
     } else {
-        lowest_refined_margins(grid, |hz| {
-            let mut r = c
-                .stb_refined_margins(
-                    hz,
-                    probe,
-                    &parameters,
-                    &draws.columns,
-                    correlation,
-                    &Backend::Auto,
-                )
-                .map_err(crate::outcome::execution)?;
-            align_phase_margin(c, probe, workers, &mut r)?;
-            Ok(r)
-        })?
+        let r = lowest_refined_margins(
+            c,
+            (probe, grid),
+            &parameters,
+            &draws.columns,
+            correlation,
+            workers,
+            &Backend::Auto,
+        )?;
+        [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
     table.columns(
         [
@@ -639,6 +652,42 @@ fn rows(table: &mut Table, labels: &[String], p: AcMismatchPoint, extra: &[Optio
                 .chain(extra.iter().copied()),
         );
     }
+}
+
+#[test]
+fn reentered_phase_margin_derivatives_follow_the_rising_crossing() -> Result<()> {
+    // The RC pole ends the first passband. On the rising side of the LC
+    // resonance the phase is near -102 degrees, so the aligned margin
+    // increases with phase, reversing the initial rising convention.
+    let margin = |resistance: f64| -> Result<StbMetric> {
+        let circuit = zams_solve::parse_netlist(&format!(
+            "E1 a 0 0 fb 13
+R1 a b 1k
+C1 b 0 1n
+E2 c 0 b 0 1
+L2 c x 1u
+R2 x ret {resistance}
+C2 ret 0 40p
+Vprobe ret fb 0"
+        ))?;
+        let mut result = circuit.stb_refined_margins(
+            &[23e6, 25e6],
+            "vprobe",
+            &[Parameter::Primitive("r2".into())],
+            &[vec![(0, 0.01)]],
+            None,
+            &Backend::Auto,
+        )?;
+        align_phase_margin(&circuit, "vprobe", 1, &Backend::Auto, &mut result)?;
+        Ok(result.phase_margin_deg.unwrap())
+    };
+    let nominal = margin(3.)?;
+    assert!((nominal.value - 78.1743).abs() < 1e-4);
+    let delta = 1e-3;
+    let fd = (margin(3. + delta)?.value - margin(3. - delta)?.value) / (2. * delta);
+    assert!((nominal.derivatives[0] - fd).abs() < 1e-5);
+    assert!((nominal.sensitivities[0] - 0.01 * fd).abs() < 1e-7);
+    Ok(())
 }
 
 #[test]

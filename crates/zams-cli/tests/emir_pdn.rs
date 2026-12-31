@@ -32,6 +32,76 @@ fn load_ua(i: usize) -> usize {
 }
 
 #[test]
+fn milliohm_via_tracks_load_despite_common_mode_ripple() {
+    for (load, method, expected, exit) in [
+        ("I2 b 0 1m", "", [1e-3; 3], 0),
+        ("", "", [0.; 3], 0),
+        ("I2 b 0 1m", ".options method=trbdf2", [1e-3; 3], 0),
+        (
+            "I2 b 0 pwl(0 0 10n 4m)",
+            "",
+            [2e-3, 4e-3 / 3_f64.sqrt(), 4e-3],
+            1,
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "Via\nVpad vdd 0 1\nI1 a 0 sin(3m 2m 2.63g)\n{load}\n.tran 20p 10n\n{method}\n.end\n"
+        ));
+        fs::write(
+            f.0.join("via.spef"),
+            "*SPEF
+*R_UNIT 1 OHM
+*C_UNIT 1 PF
+*D_NET vdd 0
+*CAP
+1 a 3.67
+*RES
+1 vdd a 2 W=10u layer=M1
+4 a b 0.001 W=1u layer=M1
+*END\n",
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("metal.toml"),
+            "[M1]\navg=\"3 mA/um\"\nrms=\"3 mA/um\"\npeak=\"3 mA/um\"\n",
+        )
+        .unwrap();
+        let run = |n: &str| {
+            f.run(
+                &[
+                    "emir",
+                    "--netlist",
+                    "test.sp",
+                    "--spef",
+                    "via.spef",
+                    "--pad",
+                    "vdd",
+                    "--limits",
+                    "metal.toml",
+                    "--threads",
+                    n,
+                    "--json",
+                ],
+                exit,
+            )
+            .replacen(&format!(r#""threads":{n}"#), r#""threads":1"#, 1)
+        };
+        let baseline = run("1");
+        for n in ["4", "8"] {
+            assert_eq!(baseline, run(n));
+        }
+        let report = parse(&baseline);
+        assert!(matches!(report["summary"]["time_resolved"], Json::True));
+        let via = &report["summary"]["segments"].array()[1];
+        assert_eq!(via["segment_id"].string(), "4");
+        // There is no storage at b. KCL fixes all three moments to the load.
+        for (key, want) in ["i_avg_a", "i_rms_a", "i_peak_a"].into_iter().zip(expected) {
+            assert!((via[key].number() - want).abs() < 1e-11, "{baseline}");
+        }
+    }
+}
+
+#[test]
 fn emir_uses_nominal_spice_draws_for_wire_and_assertion() {
     let deck = "rail
 .param drive=1

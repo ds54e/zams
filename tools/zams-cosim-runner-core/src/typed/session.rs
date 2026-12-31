@@ -197,6 +197,7 @@ pub(crate) fn run<B: TypedBackend>(
         for binding in &captures {
             samples.push(drive(&backend, binding)?);
         }
+        backend.set_time_fs(u128::from(tick) * u128::from(quantum))?;
         backend.settle_typed(&current, Some(&previous))?;
         for binding in &captures {
             samples.push(drive(&backend, binding)?);

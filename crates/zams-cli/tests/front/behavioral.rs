@@ -1860,6 +1860,125 @@ fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     close(measurement(&log, "last"), 1. / (12. * 200e3), 3e-9);
 }
 
+#[test]
+fn pwl_resistance_in_series_with_an_inductor_obeys_ohms_law() {
+    let deck = Deck::new(
+        "PWL resistance in series with a winding
+I1 0 in 1m
+R1 in x R={pwl(time,0,1k,100n,2k,200n,2k)}
+L1 x 0 1u
+.tran 25n 100n
+.end",
+    );
+    // At a constant 1 mA the winding drops zero volts and V(in) tracks R1.
+    let csv = output(deck.run_exact("sim", &["--probe", "v(in)"]));
+    let mut rows = csv.lines().skip(1);
+    for expected in [1.25, 1.5, 1.75, 2.] {
+        let (_, voltage) = rows.next().unwrap().split_once(',').unwrap();
+        close(voltage.parse().unwrap(), expected, 1e-12);
+    }
+}
+
+#[test]
+fn single_point_pwl_coil_drive_is_an_input_error() {
+    let deck = Deck::new(
+        "Invalid one-point coil drive
+B1 0 x I={pwl(time,0,0)}
+L1 x 0 1u
+.tran 25n 200n
+.end",
+    );
+    let run = deck.run_exact("sim", &["--probe", "v(x)"]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("invalid function pwl or argument count"));
+}
+
+#[test]
+fn scaled_pwl_current_probe_matches_the_inductor_drive() {
+    let deck = Deck::new(
+        "scaled coil drive
+B1 0 x I={pwl(time,0,0,100n,0,200n,1m,1m,1m)} m=3
+L1 x 0 1u
+.tran 7n 600n
+.end",
+    );
+    let probes = "v(x),i(B1),i(L1)";
+    let serial = deck.run_exact("sim", &["--probe", probes]);
+    assert_eq!(
+        serial,
+        deck.run("sim", &["--probe", probes, "--threads", "8"])
+    );
+    let csv = output(serial);
+    for row in csv.lines().skip(1) {
+        let values: Vec<f64> = row.split(',').map(|v| v.parse().unwrap()).collect();
+        let t = values[0];
+        let current = 3e-3 * ((t - 100e-9) / 100e-9).clamp(0., 1.);
+        let voltage = if (100e-9..200e-9).contains(&t) {
+            0.03
+        } else {
+            0.
+        };
+        close(values[1], voltage, 1e-9);
+        close(values[2], current, 1e-12);
+        close(values[3], current, 1e-12);
+    }
+}
+
+#[test]
+fn behavioral_current_corners_preserve_inductor_voltage() {
+    let ramp = "B1 0 x I={pwl(time,0,0,100n,0,200n,1m,1m,1m)}";
+    for (source, series) in [
+        (ramp, false),
+        (ramp, true),
+        (
+            "Vc c 0 PWL(0 -1 1u 9)\nB1 0 x I={1m*max(0,min(1,v(c)))}",
+            false,
+        ),
+        (
+            "Vc c 0 PWL(0 -1 1u 9)\nG1 0 x VALUE={1m*max(0,min(1,v(c)))}",
+            false,
+        ),
+    ] {
+        let load = if series {
+            "L1 x y 1u\nR1 y 0 1"
+        } else {
+            "L1 x 0 1u"
+        };
+        let deck = Deck::new(&format!(
+            "coil\n{source}\n{load}\n.tran 7n 600n\n.meas tran pk max v(x)\n.meas tran v150 find v(x) at=150n\n.end"
+        ));
+        let run = deck.run_exact("sim", &["--probe", "v(x)"]);
+        assert_eq!(run, deck.run("sim", &["--probe", "v(x)", "--threads", "8"]));
+        let log = String::from_utf8_lossy(&run.stderr);
+        // L di/dt = 10 mV. A series ohm adds a linear ramp to 1 mV.
+        let drop = if series { 1e-3 } else { 0. };
+        close(measurement(&log, "pk"), 0.01 + drop, 1e-9);
+        close(measurement(&log, "v150"), 0.01 + drop / 2., 1e-9);
+        for row in output(run).lines().skip(1) {
+            let (time, value) = row.split_once(',').unwrap();
+            let t: f64 = time.parse().unwrap();
+            let expected = if t < 100e-9 {
+                0.
+            } else if t < 200e-9 {
+                0.01 + drop * (t - 100e-9) / 100e-9
+            } else {
+                drop
+            };
+            close(value.parse().unwrap(), expected, 1e-9);
+        }
+        let soa = deck.run("sim", &["--soa", "--probe", "v(x)", "--limit", "12m"]);
+        assert!(soa.status.success(), "{soa:?}");
+    }
+    // Unlike independent sources, expression PWL extrapolates the last
+    // segment. Keep the behavioral law and land on its slope change.
+    let deck = Deck::new(
+        "extrapolated ramp\nB1 0 x I={pwl(time,0,0,100n,0,200n,1m)}\nL1 x 0 1u\n.tran 7n 600n\n.end",
+    );
+    let csv = output(deck.run_exact("sim", &["--probe", "v(x)"]));
+    close(last_value(&csv, 1), 0.01, 1e-9);
+}
+
 fn startup_supply(gain: &str, cap: &str, load: &str) -> Deck {
     loaded_supply(gain, cap, "400k", load)
 }

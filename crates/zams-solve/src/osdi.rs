@@ -290,6 +290,7 @@ struct NativeBsim4 {
 }
 
 struct Bsim4Instance {
+    name: String,
     params: Bsim4Params<f64>,
     rows: [Node; 9],
     fingerprint: u64,
@@ -307,6 +308,17 @@ impl CircuitBuilder {
     /// loaded descriptors. Unsupported cards require explicit OSDI setup.
     pub fn set_native_bsim4(&mut self, enabled: bool) {
         self.libraries.native_bsim4.force = enabled;
+    }
+
+    /// Zero-bias threshold magnitudes in built-in BSIM4 assembly order,
+    /// after geometry binning and instance shifts, before tile packing.
+    pub fn native_bsim4_thresholds(&self) -> Vec<f64> {
+        self.libraries
+            .native_bsim4
+            .pending
+            .iter()
+            .map(|d| d.params.threshold())
+            .collect()
     }
 
     /// Observe full and residual-only tile evaluations, respectively. Counts
@@ -332,8 +344,8 @@ impl CircuitBuilder {
         model: &[(String, f64)],
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
-        temp_c: f64,
-        tnom_c: Option<f64>,
+        (temp_c, tnom_c): (f64, Option<f64>),
+        path: Option<&str>,
     ) -> Result<()> {
         Bsim::Bsim4.check_terminals(terminals)?;
         if terminals
@@ -368,6 +380,12 @@ impl CircuitBuilder {
             .map(|active| active.then(|| self.private_node()));
         let [d, g, s, b] = [terminals[0], terminals[1], terminals[2], terminals[3]];
         let [di, si, bi, sb, db] = private;
+        // A stiff access resistor can hold D' or S' within VNTOL of
+        // ground while the net terminal charge crosses zero. Give the
+        // Gear charge stencil a local absolute scale on those rows only.
+        for node in [di, si].into_iter().flatten() {
+            self.charge_atol(node, params.access_charge_atol(self.newton_tolerances()[2]));
+        }
         let rows = [
             d,
             g,
@@ -380,6 +398,7 @@ impl CircuitBuilder {
             db.unwrap_or(b),
         ];
         self.libraries.native_bsim4.pending.push(Bsim4Instance {
+            name: path.unwrap_or(descriptor).to_owned(),
             params,
             rows,
             fingerprint: digest.0,
@@ -397,8 +416,26 @@ impl CircuitBuilder {
                 gmin,
                 self.libraries.native_bsim4.counts.clone(),
             ));
-            self.register_device(None, batch.clone(), true);
+            // Keep the solver's lane order and checkpoint layout. Public pins
+            // can follow private rows from earlier lanes and may be shared.
+            let mut ports: Vec<_> = batch
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane[..4])
+                .copied()
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let index = self.register_device(None, batch.clone(), true);
             self.libraries.bsim4_batches.push(batch);
+            if ports.len() >= 2 {
+                let names = group
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.charge_devices.push((names, index, ports.into()));
+            }
         }
     }
 }
@@ -1928,8 +1965,14 @@ impl CircuitBuilder {
                         "expected numeric BSIM4 instance parameter {name}"
                     )));
                 }
-                return self
-                    .add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c);
+                return self.add_native_bsim4(
+                    descriptor,
+                    numeric,
+                    instance,
+                    terminals,
+                    (temp_c, *tnom_c),
+                    path,
+                );
             }
         };
         let lib = &card.library;
@@ -2196,6 +2239,98 @@ impl Circuit {
             .recipes
             .iter()
             .all(|(_, report)| report.periodic_memoryless())
+    }
+
+    // Only forced shooting checks the prescribed period separately. Allow
+    // time dependence alone, keeping the history and replay requirements.
+    pub(crate) fn forced_shooting_memoryless(&self) -> bool {
+        !self.has_delay_history()
+            && !self.core.osdi_accept
+            && !self.core.osdi_events
+            && !self.core.osdi_absdelay
+            && self.core.recipes.iter().all(|(_, r)| {
+                r.periodic_memoryless()
+                    || (!r.time_independent
+                        && r.num_states == 0
+                        && r.repeatable
+                        && r.bias_independent
+                        && r.snapshot_replays
+                        && r.limiter_replays)
+            })
+    }
+
+    // Compare individual stamps before scatter so opposing currents cannot
+    // cancel. Use private instances and hold the bias fixed across each pair.
+    pub(super) fn osdi_forcing_repeats(&self, start: f64, period: f64, x: &[f64]) -> Result<bool> {
+        if !self.core.osdi_may_depend_on_time {
+            return Ok(true);
+        }
+        for (recipe, report) in self.core.recipes.iter() {
+            let mut arena = recipe.build()?;
+            if !arena.stamp_may_depend_on_time() {
+                continue;
+            }
+            let map = arena.scatter();
+            let local: Vec<_> = map
+                .local_to_external
+                .iter()
+                .map(|&i| x[i as usize])
+                .collect();
+            // Both the current and slope can vanish at the starting bias.
+            let mut excited = vec![0.; local.len()];
+            for (i, &class) in map.slot_class.iter().enumerate() {
+                if class == zams_osdi::SlotClass::Terminal {
+                    excited[i] = 0.05 / (1 + i) as f64;
+                }
+            }
+            let entry = arena.snapshot();
+            let mut sample =
+                |bias: &[f64], t: f64, reset: bool, values: &mut Vec<f64>| -> Result<()> {
+                    if reset {
+                        arena.restore(&entry).map_err(native_error)?;
+                    }
+                    let stamp = arena
+                        .eval_with_gmin(bias, t, abi::ANALYSIS_TRAN, self.core.gmin)
+                        .map_err(native_error)?;
+                    values.clear();
+                    for part in [stamp.f, stamp.q, stamp.jr, stamp.jq] {
+                        values.extend_from_slice(part);
+                    }
+                    values.push(stamp.bound_step.unwrap_or(0.));
+                    Ok(())
+                };
+            for bias in [&local, &excited] {
+                let (mut a, mut b, mut replay) = (Vec::new(), Vec::new(), Vec::new());
+                let mut errors = Vec::new();
+                // Midpoints avoid sampling opposite sides of a clock edge
+                // because of roundoff. Scale each coefficient independently.
+                for i in 0..64 {
+                    let t = start + period * ((i as f64 + 0.5) / 64.);
+                    sample(bias, t + period, true, &mut b)?;
+                    sample(bias, t, true, &mut a)?;
+                    if !report.time_independent {
+                        // A dependence on the previous evaluation time also
+                        // fails the purity time probe. Exclude that history.
+                        sample(bias, t + period, false, &mut replay)?;
+                        if replay != b {
+                            return Ok(false);
+                        }
+                    }
+                    errors.resize(a.len(), (0_f64, 0_f64));
+                    for ((scale, diff), (&u, &v)) in errors.iter_mut().zip(a.iter().zip(&b)) {
+                        if !u.is_finite() || !v.is_finite() {
+                            return Ok(false);
+                        }
+                        *scale = scale.max(u.abs()).max(v.abs());
+                        *diff = diff.max((u - v).abs());
+                    }
+                }
+                if errors.iter().any(|&(scale, diff)| diff > 1e-10 * scale) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn hash_noise_sources(&self, hash: &mut crate::fingerprint::Digest) {

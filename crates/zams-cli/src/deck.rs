@@ -1661,10 +1661,12 @@ fn load_inputs_with(
             || flags.contains_key("--live") && !flags.contains_key("--analysis")
         {
             // The initial bias or transient binding is not an analysis
-            // selection. Keep every SPICE table for the single-point check.
+            // selection. Keep SPICE tables and Spectre sweeps for the
+            // single-point check, regardless of the enclosed analysis.
             let mut cards = crate::cards::Cards {
                 stream_rc: true,
                 pending_overrides,
+                inventory_sweeps: true,
                 analysis: analysis.map(str::to_owned),
                 // ERC checks the operating point and can also follow a trajectory.
                 source_override: flags.contains_key("--erc").then_some(SourceMode::Both),
@@ -1673,7 +1675,11 @@ fn load_inputs_with(
             crate::cards::Cards::load_root(&mut cards, path, None, None)?;
             return Ok(cards);
         }
-        crate::cards::Cards {
+        // Noise sensitivity takes its rows from .noise. Keep sensitivity
+        // elaboration and parameter axes once the sweep has been selected.
+        let noise_sens =
+            analysis == Some("sens") && flags.get("--analysis").is_some_and(|a| a == "noise");
+        let mut cards = crate::cards::Cards {
             sens_rc,
             pending_overrides,
             ..Default::default()
@@ -1681,11 +1687,15 @@ fn load_inputs_with(
         .load_with_options(
             path,
             meters,
-            analysis,
+            if noise_sens { Some("noise") } else { analysis },
             source_override,
             sampled,
             check_ie_invariance,
-        )
+        )?;
+        if noise_sens {
+            cards.analysis = Some("sens".into());
+        }
+        Ok(cards)
     };
     let mut cards = if let Some(file) = flags.get("--config") {
         let config_path = zams_api::clean_canonicalize(Path::new(file))
@@ -1931,13 +1941,18 @@ impl<'a> DeckPlan<'a> {
             .unwrap_or(0);
         // Every chunk uses the same sweep shape. Only the trial draws
         // and their output indices start at --firstrun.
+        let variation = crate::spectre::statistics::Variation::parse(
+            flags.get("--variation").map_or("all", String::as_str),
+        )?;
         let key = crate::front::DrawKey::new(seed, 0);
         let build = |grid_key: crate::front::DrawKey| {
             crate::front::Template::with_pins(
                 cards,
                 seed,
                 parasitics.clone().filter(|rc| rc.needs_binding()),
-                grid_key.in_island(&cards.draw_island),
+                grid_key
+                    .with_variation(Some(variation))
+                    .in_island(&cards.draw_island),
             )
         };
         let template = match build(grid.map_or(key, |ledger| key.frozen(ledger))) {
@@ -2025,10 +2040,17 @@ impl<'a> DeckPlan<'a> {
             draw_island: &cards.draw_island,
             // The sequential VM applies units itself as it executes each command.
             phase_units: (!cards.invocation.sequential).then_some(&cards.control.units),
-            line_domain: crate::mtline::Domain::Transient,
+            // Study trials and design stencils build their own plans without
+            // passing through the standalone noise command's domain override.
+            line_domain: if cards.analysis.as_deref() == Some("noise") {
+                crate::mtline::Domain::Frequency
+            } else {
+                crate::mtline::Domain::Transient
+            },
             transient: cards.analysis.as_deref() == Some("tran"),
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
                 || cards.invocation.command == Some("pac")
+                || flags.contains_key("--actimes")
                 || flags.contains_key("--design"),
             batch_has_tran: false,
             standalone_dc_table: cards.rows.as_ref().is_some_and(|r| r.standalone_dc_table),
@@ -2037,9 +2059,7 @@ impl<'a> DeckPlan<'a> {
             resample_params: cards.statistics.is_some() || spice_draws,
             mismatch: &cards.mismatch,
             statistics: cards.statistics.as_deref(),
-            variation: crate::spectre::statistics::Variation::parse(
-                flags.get("--variation").map_or("all", String::as_str),
-            )?,
+            variation,
             inputs,
             models: Default::default(),
             sourcepath: &cards.preloaded.sourcepath,
@@ -2269,7 +2289,7 @@ impl<'a> DeckPlan<'a> {
                 trial
             });
         let elaborate = || {
-            let key = key.in_island(self.draw_island);
+            let key = key.with_variation(variation).in_island(self.draw_island);
             let mut inputs = self.inputs.clone();
             let (sampled, coordinates) =
                 match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
@@ -2355,7 +2375,10 @@ impl<'a> DeckPlan<'a> {
         }
         if uic {
             crate::cards::parasitics::seed_series_capacitors(&mut deck);
-            // Newton guesses must never supply stored charge in a UIC run.
+        }
+        // Saltation projects stored charge without enabling .tran UIC.
+        // Neither startup may use Newton guesses as capacitor voltages.
+        if uic || self.flags.get("--startup").is_some_and(|s| s == "charge") {
             extra.retain(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)));
         }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);

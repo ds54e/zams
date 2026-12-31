@@ -610,6 +610,33 @@ R2 y 0 1k
 }
 
 #[test]
+fn spectre_checks_override_names_in_later_corners() {
+    let case = Case::new();
+    case.plan(1000., 900., 1100.);
+    case.write(
+        "divider.scs",
+        "simulator lang=spectre
+parameters rt=1k vb=1
+Vdd (in 0) vsource dc=vb
+Rhigh (in y) resistor r=rt
+Rlow (y 0) resistor r=1k
+op1 dc
+",
+    );
+    let targets = r#"{"deck":"divider.scs","analysis":"op","threads":2,
+        "corners":[{"name":"tt"},{"name":"hi","params":{"vdd":1.4}}],
+        "specs":[{"metric":"v(y)","min":0.42,"max":0.58}]}"#;
+    case.write("targets.json", targets);
+    let error = case.run(3, &[]);
+    assert!(
+        error.contains("corner hi") && error.contains("vdd"),
+        "{error}"
+    );
+    case.write("targets.json", &targets.replace("vdd", "vb"));
+    assert!(case.run(1, &[]).contains("SPECS_NOT_MET"));
+}
+
+#[test]
 fn spectre_applies_temperature_and_case_sensitive_parameters_without_source_edits() {
     let case = Case::new();
     let source = "simulator lang=spectre

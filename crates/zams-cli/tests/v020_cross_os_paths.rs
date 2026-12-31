@@ -312,6 +312,11 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
             checks.contains(&format!(r#""zams-$RELEASE_TAG-{target}""#)),
             "{target}"
         );
+        assert_eq!(
+            checks.contains(&format!(r#""zams-cosim-runners-$RELEASE_TAG-{target}""#)),
+            target != "macos-aarch64.tar.gz",
+            "{target}"
+        );
     }
     for marker in [
         MAC,
@@ -347,8 +352,21 @@ try:
 except ModuleNotFoundError:
     raise SystemExit(0)
 jobs = {p.stem: yaml.safe_load(p.read_text(encoding="utf-8"))["jobs"] for p in pathlib.Path(".").glob("*.yml")}
-matrix = jobs["release"]["build"]["strategy"]["matrix"]
-assert {"package": "cli", "platform": {"os": "macos", "arch": "aarch64", "runner": "macos-15"}} in matrix["include"]
+release = jobs["release"]
+matrix = release["build"]["strategy"]["matrix"]
+platforms = release["package-cosim-runners"]["strategy"]["matrix"]["platform"]
+mac = {"os": "macos", "arch": "aarch64", "runner": "macos-15"}
+assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox"]
+assert matrix["include"] == [{"package": "cli", "platform": mac}]
+assert platforms == [
+    {"os": "linux", "arch": "x86_64", "runner": "ubuntu-24.04"},
+    {"os": "linux", "arch": "aarch64", "runner": "ubuntu-24.04-arm"},
+    {"os": "windows", "arch": "x86_64", "runner": "windows-latest"},
+]
+assert platforms == [{k: p[k] for k in ("os", "arch", "runner")} for p in matrix["platform"]]
+assert release["package-cosim-runners"]["steps"][-2]["run"] == next(
+    s["run"] for s in release["build"]["steps"] if s.get("name") == "Checksum the tested archive"
+)
 archive = jobs["osdi-archive"]
 assert {x["arch"] for x in archive["archive"]["strategy"]["matrix"]["include"]} == {"x86_64", "aarch64"}
 mac = archive["archive-macos"]

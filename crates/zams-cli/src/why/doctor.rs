@@ -97,7 +97,7 @@ fn row_name(r: &Residual, parts: &[Part]) -> (String, &'static str) {
 
 pub(super) fn publish(deck: &LoadedDeck, c: Option<&Circuit>, err: Option<String>) -> Result<()> {
     let mut trace = c.map(Circuit::convergence_trace).unwrap_or_default();
-    let parts = inventory::parts(deck, c);
+    let parts = inventory::parts(deck, c, std::iter::empty());
     let describe = |r: &Residual| {
         let (name, kind) = row_name(r, &parts);
         format!(

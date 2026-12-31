@@ -7,7 +7,7 @@ individual findings.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.69.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.70.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -80,10 +80,29 @@ cannot determine junction bias, ERC also tries an operating point. With
 `.tran`, `bulk_diode` also checks bias at accepted transient steps.
 With `--parasitics FILE`, ERC follows SPEF and DSPF resistors to device pins.
 
-`level_shifter` and the default `slew` swing use ground-referenced source
-highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
-level and AM the upper envelope. Use `--vdd` to set the swing for a
-specific domain or when a source has no finite high level.
+`level_shifter` uses ground-referenced source highs. SIN and SFFM use
+offset plus absolute amplitude, EXP the higher level and AM the upper
+envelope. For `slew`, either terminal may be grounded and a stack of DC
+sources adds with the sign of each voltage drop. Positive logic uses
+ground and the highest level among sources whose low is at least 0 V.
+A waveform with a negative low uses its own low and high. For example,
+a −1.2 V to 0 V signal crosses −1.08 V and −0.12 V, even alongside a
+1.8 V supply.
+
+`--vdd` sets the swing while preserving each drive's low reference. Use it
+to select a positive supply domain or when a source has no finite high
+level or a stack has multiple varying sources. ERC traces loads through
+passive connections and transistor channels, stopping at ideal drives.
+If a load has conflicting references, including separate positive and
+negative DC rails, `slew` reports INCONCLUSIVE. With `--node`, the reported
+`vdd` is the selected swing. Otherwise it is the largest swing.
+
+For a PMOS receiver, `level_shifter` compares the highest voltage reachable
+at either channel end with the lowest independent gate high.
+A zero-volt meter preserves the supply net. This lets a
+buffer track a switched supply while still checking a separate selector
+leg. Ground and nonpositive DC biases are returns. A waveform can have
+a zero or negative logic high.
 
 Use `--rules pex_ports` for two opt-in static checks on SPICE subcircuits.
 `disconnected_port` reports a port with only capacitors or no elements.
@@ -114,14 +133,23 @@ Unavailable current data makes the path checks inconclusive unless a known
 path already proves a violation.
 `dyn_floatdcpath` checks for a high-impedance gate controlling a device on
 such a path. `dyn_nodecap` checks capacitance at sampled biases, including
-the terminal contributions of `C=`, `Q=` and `ddt` current laws. `slew`
+the terminal contributions of `C=`, `Q=` and `ddt` current laws. It refers
+junction storage through access resistances to the external pins and
+combines pins tied to the same net. Built-in BSIM4 devices also contribute
+to the net pairs in `op --info captab`. `slew`
 checks rising and falling 10–90% transitions against the specified swing.
 If an edge starts inside the band, returns through its entry threshold or
 remains unfinished at the stop time, the observed duration is a lower
 bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule
-inconclusive. If neither threshold is observed, ERC requires a monotone
-excursion of at least 1% of the swing to distinguish a partial edge from
-small bias ripple.
+inconclusive. If neither threshold is observed, ERC requires an excursion
+of at least 1% of the swing to distinguish a partial edge from small bias
+ripple. ERC starts an inferred edge at the last sample within `vntol` of
+the initial voltage before departure. Small steps accumulate because the
+initial voltage stays fixed. A reversal requires a drop from the running
+peak or a rise from the running minimum greater than `vntol`. ERC ends the
+preceding edge at its last advance of more than `vntol` and starts the
+return edge at the last sample within `vntol` of the peak or minimum.
+This excludes a noisy hold at the turn from both durations.
 Use `--node out` to select a net for high impedance, capacitance and slew.
 See [check help](cli-help.txt) for units and defaults.
 

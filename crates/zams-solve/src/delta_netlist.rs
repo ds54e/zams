@@ -533,6 +533,7 @@ fn build(
     }
     let mut c = CircuitBuilder::new().build()?;
     let mut parsed = None;
+    let template = template.with_meyer_mos1();
     // The empty model cache only admits built-in devices. The callback sees
     // the exact expanded, parameter-bound cards used for this assembly.
     c.apply_parameters_with(&template, 0, &[], &DeckModelCache::default(), |deck, b| {

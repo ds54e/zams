@@ -19,7 +19,8 @@ pub struct SweepGrid {
     // Equal list entries can have different origins. Allocate flags only
     // for axes with a stochastic or deferred dependency.
     tainted: BTreeMap<String, Vec<bool>>,
-    pub(super) source_steps: Vec<String>,
+    // Bare candidates until the hierarchy resolves element vs parameter.
+    pub(super) element_steps: Vec<String>,
     points: usize,
     scalar_temperature: Option<String>,
     // A user-defined Spectre parameter named temper has no temperature units.
@@ -30,7 +31,7 @@ impl Default for SweepGrid {
         Self {
             axes: Vec::new(),
             tainted: BTreeMap::new(),
-            source_steps: Vec::new(),
+            element_steps: Vec::new(),
             points: 1,
             scalar_temperature: None,
             independent_temper: false,
@@ -201,8 +202,8 @@ impl SweepGrid {
             .points
             .checked_mul(values.len())
             .ok_or_else(|| error("sweep size overflow"))?;
-        if bare && name.starts_with(['v', 'i']) {
-            self.source_steps.push(name.into());
+        if bare && !temperature {
+            self.element_steps.push(name.into());
         }
         if range_tainted {
             flags = vec![true; values.len()];

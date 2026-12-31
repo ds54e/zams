@@ -252,6 +252,83 @@ fn cold_home_bsim4_inverter_passes_all_erc_rules() {
 }
 
 #[test]
+fn builtin_bsim4_shared_pins_match_ac_in_nodecap_and_captab() {
+    let b = Bench::new();
+    b.deck(
+        ".model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186 rsh=25
+Vg g 0 1.2
+Vd1 d1 0 0.6
+Vd2 d2 0 0.8
+M1 d1 g 0 0 mn w=1.1u l=160n nrd=2 nrs=1 ad=0.25p
+M2 d2 g 0 0 mn w=2u l=160n nrd=3 nrs=2 ad=0.5p
+M3 d2 g 0 0 mn w=1u l=160n nrd=1 nrs=2 ad=0.3p
+C1 d2 0 1f
+.tran 10p 30p",
+    );
+    let run = |args: &[&str]| {
+        let out = isolated(&b, args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run(&["op", "case.sp", "--info", "captab"]);
+    assert!(!text.contains("built-in BSIM4"), "{text}");
+    let table = json::parse(&text);
+    assert!(table["rows"].array().is_empty());
+    assert!(table["omitted"].array().is_empty());
+    for node in ["g", "d1", "d2"] {
+        // Independent diagonal from the imaginary supply current at 10 Hz.
+        let source = format!("v{node}");
+        let csv = run(&[
+            "ac",
+            "case.sp",
+            "--source",
+            &source,
+            "--probe",
+            &format!("i({source})"),
+            "--start",
+            "10",
+        ]);
+        let im: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ac = -im / (10. * std::f64::consts::TAU);
+        assert!(ac > 0., "{node} {csv}");
+        let report = erc(
+            &b,
+            &["--rules", "dyn_nodecap", "--node", node, "--cap-max", "0"],
+            1,
+        );
+        let hit = &report["checks"].array()[1];
+        assert_eq!(hit["object"].string(), node);
+        let pairs = table["pairs"]
+            .array()
+            .iter()
+            .map(|p| {
+                if p["i"].string() == node {
+                    p["total"].number()
+                } else if p["j"].string() == node {
+                    p["total_ji"].number()
+                } else {
+                    0.
+                }
+            })
+            .sum::<f64>();
+        for value in [hit["value"].number(), pairs] {
+            assert!(
+                (value - ac).abs() < 1e-7 * ac,
+                "{node}: {value:e} vs {ac:e}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cold_home_mixed_mos1_and_bsim4_inverter_keeps_polarity() {
     let b = Bench::new();
     // The PMOS comes first, but the only MOS1 stamp is the NMOS.

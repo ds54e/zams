@@ -133,7 +133,7 @@ pub(super) fn run(
     phase_batch(frequencies, None, solve, |point, requested| {
         if !requested {
             for (trace, gain) in traces.iter_mut().zip(point.gains) {
-                trace.unwrap_phase(gain);
+                trace.track_phase(point.frequency_hz, gain);
             }
             return Ok(());
         }

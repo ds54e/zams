@@ -201,6 +201,73 @@ fn ngspice_verification_resolves_exp_edges_on_the_print_grid() {
 }
 
 #[test]
+fn ngspice_verification_checks_resistor_power_in_watts() {
+    if !has_ngspice() {
+        return;
+    }
+    // The two parsers disagree on the braced denominator. The difference
+    // in R2 power is about 0.35 mW, below the voltage tolerance.
+    let deck = "* divider
+V1 a 0 0.8
+.param k=1
+R1 a e r='1k*(1+v(e))/{k+9}'
+R2 e 0 1k
+.tran 1n 3n
+.end
+";
+    let args = ["sim", "dut.sp", "--probe", "@r2[p]", "--verify-ngspice"];
+    let c = Case::new(deck);
+    for extra in [&[][..], &["--rtol", "0"]] {
+        let out = c.run(&[&args[..], extra].concat());
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{log}");
+        assert!(
+            log.contains("ngspice mismatch") && log.contains("@r2[p]"),
+            "{log}"
+        );
+    }
+    c.success(&[&args[..], &["--atol", "2e-3"]].concat());
+    Case::new(&deck.replace("{k+9}", "(k+9)")).success(&args);
+}
+
+#[test]
+fn ngspice_verification_preserves_braced_denominators() {
+    if !has_ngspice() {
+        return;
+    }
+    let args = ["sim", "dut.sp", "--probe", "v(e)", "--verify-ngspice"];
+    for source in [
+        "B1 e 0 V=v(a)/{k+1}",
+        "E1 e 0 value='v(a)/{k+1}'",
+        "G1 0 e cur='1m*v(a)/{k+1}'",
+    ] {
+        let deck =
+            format!("* law\nV1 a 0 0.8\n.param k=2\n{source}\nR1 e 0 1k\n.tran 1n 3n\n.end\n");
+        let out = Case::new(&deck).run(&args);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{source}: {log}");
+        assert!(log.contains("ngspice mismatch"), "{source}: {log}");
+        Case::new(&deck.replace("{k+1}", "(k+1)")).success(&args);
+    }
+}
+
+#[test]
+fn ngspice_verification_translates_dialect_functions_with_embedded_braces() {
+    if !has_ngspice() {
+        return;
+    }
+    let deck = "* IF requires translation to a conditional in ngspice
+V1 a 0 0.8
+.param k=2
+B1 e 0 V=if(v(a)>0,{k+1}*v(a),0)
+R1 e 0 1k
+.tran 1n 3n
+.end
+";
+    Case::new(deck).success(&["sim", "dut.sp", "--probe", "v(e)", "--verify-ngspice"]);
+}
+
+#[test]
 fn ngspice_verification_exposes_mixed_comparison_precedence() {
     if !has_ngspice() {
         return;

@@ -180,6 +180,28 @@ fn behavioral_passives_and_mos_capacitor_close_the_three_pole_loop() {
 }
 
 #[test]
+fn typed_amplifier_in_the_return_path_is_disclosed() {
+    let c = Case::new(&UNSTABLE.replace("G1 a 0 fb 0 .01", ""));
+    std::fs::write(
+        c.0.join("amp.vams"),
+        "module ea(inout electrical fb,a);
+         analog I(a) <+ 0.01*V(fb);
+         endmodule",
+    )
+    .unwrap();
+    let r = c.identical(
+        &["stb", "--loops", "--typed-vams", "amp.vams", "--top", "ea"],
+        5,
+    );
+    assert_eq!(r["status"].string(), "INCONCLUSIVE");
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["device"].string(), "ea");
+    assert_eq!(skipped[0]["file"].string(), "amp.vams");
+    assert!(skipped[0]["reason"].string().contains("typed"));
+}
+
+#[test]
 fn remote_control_in_a_passive_law_is_disclosed() {
     let deck = UNSTABLE.replace("Rfb out fb 1k", "Rfb out fb r={1k+v(a)}");
     let r = Case::new(&deck).identical(&["stb", "--loops"], 5);
@@ -897,6 +919,64 @@ fn parallel_paths_through_gate_and_drain_resistors_share_one_break() {
 const AC_COUPLED: &str = include_str!("../../../../tests/fixtures/issues/934/loop.sp");
 
 #[test]
+fn phase_margin_starts_a_new_turn_at_the_second_passband() {
+    let deck = "two passbands
+Vin in 0 dc 0 ac 1
+E1 a 0 in fb 13.367
+R1 a b 1k
+C1 b 0 1n
+E2 c 0 b 0 1
+L2 c c1 405.28n
+R2 c1 d 90.946
+C2 d 0 100p
+E3 e 0 d 0 1
+L3 e e1 405.28n
+R3 e1 f 90.946
+C3 f 0 100p
+E5 i 0 f 0 1
+L5 i i1 1u
+R5 i1 ret 3
+C5 ret 0 40p
+Vprobe ret fb 0
+.stb Vprobe dec 1000 10k 60meg
+.end
+";
+    let third = deck.replace(
+        "E5 i 0 f",
+        "E4 h 0 f 0 1\nL4 h h1 405.28n\nR4 h1 j 90.946\nC4 j 0 100p\nE5 i 0 j",
+    );
+    // The second passband starts on opposite sides of the positive real
+    // axis. The lowest margin moves to the last exit with the extra LC.
+    for (net, expected, hz, lowest) in [
+        (deck, [80.1, 112.9, 116.4], 2.136e6, 80.1),
+        (third.as_str(), [73.1, 142.5, 41.1], 25.409e6, 41.1),
+    ] {
+        let case = Case::new(net);
+        let csv = case.cli(&["stb", "test.sp"], 0);
+        let margins: Vec<f64> = csv
+            .lines()
+            .filter_map(|s| s.split(',').nth(6)?.parse().ok())
+            .collect();
+        assert_eq!(margins.len(), 3);
+        for (pm, target) in margins.into_iter().zip(expected) {
+            assert!((pm - target).abs() < 0.2, "{pm} vs {target}");
+        }
+        let r = case.report(&["stb", "--loops"], 0);
+        let measured = &r["summary"]["loops"].array()[0];
+        assert!((measured["phase_margin_deg"].number() - lowest).abs() < 0.2);
+        assert!((measured["unity_gain_hz"].number() - hz).abs() < 2e3);
+
+        let varied = Case::new(&net.replace("ret 3", "ret {agauss(3,0.03,3)}"));
+        let mismatch = wave_b::json::parse(
+            &varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0),
+        );
+        let rows = mismatch["rows"].array();
+        assert!((rows[0].at(1) - hz).abs() < 2e3);
+        assert!((rows[1].at(1) - lowest).abs() < 0.2);
+    }
+}
+
+#[test]
 fn ac_coupled_loop_keeps_the_lowest_margin_and_its_frequency() {
     let two_poles = AC_COUPLED.replace(
         "E4 d 0 c 0 1\nR3 d e 1k\nC3 e 0 159.155n\nE3 y 0 e",
@@ -1141,4 +1221,140 @@ C1 d 0 1n
     );
     let r = Case::new(&no_feedback).identical(&["stb", "--loops"], 0);
     assert!(r["summary"]["loops"].array().is_empty());
+}
+
+#[test]
+fn loop_control_through_mos_bulk_matches_manual_probe() {
+    let deck = "body bias
+VDD vdd 0 1.8
+VG g 0 0.75
+R1 vdd d 20k
+M1 d g 0 b mn w=10u l=1u
+.model mn nmos level=1 vto=0.5 kp=200u gamma=0.6 phi=0.7
+G1 0 b d ref 1m
+VREF ref 0 1.0
+Rb b 0 100k
+Cb b 0 1p
+Cd d 0 1p
+.ac dec 50 1 10g
+.end";
+    let report = Case::new(deck).report(&["stb", "--loops"], 0);
+    let loops = report["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    let l = &loops[0];
+    assert_eq!(l["break_pin"]["terminal"].string(), "bulk");
+    let manual = deck
+        .replace("b d ref", "b cut ref")
+        .replace(".ac", "Vp d cut 0\n.stb Vp");
+    let csv = Case::new(&manual).cli(&["stb", "--tian", "test.sp"], 0);
+    let pm = csv
+        .lines()
+        .skip(1)
+        .find_map(|s| s.split(',').nth(6)?.parse::<f64>().ok())
+        .unwrap();
+    assert!((pm - 9.51).abs() < 0.05);
+    assert!((l["phase_margin_deg"].number() - pm).abs() < 0.01);
+    let off = Case::new(&deck.replace("gamma=0.6", "gamma=0")).report(&["stb", "--loops"], 0);
+    assert!(off["summary"]["loops"].array().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn loop_control_on_fourth_osdi_pin() {
+    // The negative control drives the negative output with gm = 1 uS.
+    let c = Case::new(
+        "four-pin transconductor
+pre_osdi vccs.osdi
+.model amp vccs
+N1 0 0 out fb amp
+R1 out 0 10meg
+C1 out 0 1p
+Rf out fb 1k
+.ac dec 40 1 1G
+.end",
+    );
+    compile_mock(&c, "vccs", &[]);
+    let report = c.report(&["stb", "--loops"], 0);
+    let loops = report["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0]["break_pin"]["node"].string(), "fb");
+    assert!((loops[0]["dc_gain"].number() - 10.).abs() < 1e-4);
+}
+
+#[test]
+fn resonant_loop_with_subunity_dc_gain_keeps_positive_entry_margin() {
+    // T = 0.8 / (1 + sRC + s²LC). The two unity roots have phases
+    // -11.14 and -147.38 degrees, both on the initial lag branch.
+    let deck = "resonant feedback
+V1 in 0 0 ac 1
+E1 e 0 in fb 0.8
+L1 e x 10u
+R1 x out 33.333
+C1 out 0 1n
+Vprobe out fb 0
+.stb Vprobe dec 200 1k 100meg
+.end";
+    let c = Case::new(deck);
+    let csv = c.cli(&["stb", "test.sp"], 0);
+    let pm: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split(',').nth(6)?.parse().ok())
+        .collect();
+    assert_eq!(pm.len(), 2);
+    assert!((pm[0] - 168.86).abs() < 0.02, "{pm:?}");
+    assert!((pm[1] - 32.62).abs() < 0.02, "{pm:?}");
+    let report = c.report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["phase_margin_deg"].number() - pm[1]).abs() < 1e-8);
+    assert!((l["unity_gain_hz"].number() - 2.059e6).abs() < 1e3);
+
+    let varied = Case::new(&deck.replace("33.333", "{agauss(33.333,1,3)}"));
+    let report =
+        wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
+    assert!((report["rows"].array()[1].at(1) - 32.62).abs() < 0.02);
+    let mc = varied.cli(
+        &[
+            "mc",
+            "test.sp",
+            "--analysis",
+            "stb",
+            "--runs",
+            "4",
+            "--seed",
+            "1",
+            "--spec",
+            "phase_margin_deg > 20",
+        ],
+        0,
+    );
+    assert!(mc.lines().last().unwrap().ends_with(",4,1"), "{mc}");
+    // Isolate the rising crossing, then include both roots so the lower
+    // margin selects the exit. Differentiate |1 - w²LC + jwRC|² = 0.8²
+    // along each root to check the sign and magnitude of dPM/dR.
+    let param = deck.replace("R1 x out 33.333", ".param r=33.333\nR1 x out {r}");
+    let design = |net: &str| {
+        wave_b::json::parse(&Case::new(net).cli(
+            &[
+                "sens",
+                "test.sp",
+                "--design",
+                "r",
+                "--probe",
+                "pm",
+                "--analysis",
+                "stb",
+            ],
+            0,
+        ))
+    };
+    let entry = design(&param.replace("100meg", "1meg"));
+    let payload = &entry["payload"];
+    assert!((payload["values"].at(0) - pm[0]).abs() < 0.001);
+    assert!((payload["parameters"].array()[0]["derivatives"].at(0) + 0.364312).abs() < 1e-5);
+
+    let full = design(&param);
+    let payload = &full["payload"];
+    assert!((payload["values"].at(0) - 32.619741).abs() < 0.001);
+    assert!((payload["parameters"].array()[0]["derivatives"].at(0) - 1.016318).abs() < 1e-5);
 }

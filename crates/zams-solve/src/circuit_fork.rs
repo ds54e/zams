@@ -208,6 +208,7 @@ impl Circuit {
         self.source_limit = SourceLimit::Normal;
         self.trapped_flux.clear();
         self.floating_jump = None;
+        self.meyer_seed = None;
         self.tral = None;
         self.hb_transient_control = None;
         if !self.line_history.is_empty() {

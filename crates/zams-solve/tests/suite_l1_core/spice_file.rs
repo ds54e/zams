@@ -1141,3 +1141,57 @@ V2 b 0 0 PULSE(2 4 10n 10n 10n 300n 500n)
     }
     Ok(())
 }
+
+#[test]
+fn hierarchical_globals_require_a_reachable_declaration() -> zams_solve::Result<()> {
+    for (instance, expected) in [("", "x1.bias"), ("X2 in wrapper", "bias")] {
+        let deck = parse_spice_str(
+            &format!(
+                "global declared in a later sibling's nested cell
+                .subckt cell p
+                R1 p bias 1k
+                .ends
+                .subckt wrapper p
+                .subckt spare q
+                .global BIAS
+                R2 q bias 1k
+                .ends
+                Xs p spare
+                .ends
+                Vbias bias 0 0.2
+                X1 in cell
+                {instance}"
+            ),
+            None,
+        )?;
+        let r = deck.elements().iter().find(|e| e.name == "x1.r1").unwrap();
+        assert_eq!(r.nodes, ["in", expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn hierarchical_body_parameter_m_overrides_without_replication() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "body parameter and enclosing multiplier
+        .param copies=5
+        .subckt load p copies=1
+        .param M=2
+        R1 p 0 {1k*m}
+        .ends
+        .subckt pair a b
+        X1 a load m=4
+        X2 b load
+        X3 a load copies=3 m=copies
+        X4 b load m=copies copies=3
+        .ends
+        Xp out ref pair m=2",
+        None,
+    )?;
+    let elements = deck.elements();
+    assert_eq!(elements[0].args, ["2000"]);
+    assert_eq!(elements[1].args, ["1000"]);
+    assert_eq!(elements[2].args, ["1500"]);
+    assert_eq!(elements[3].args, ["2500"]);
+    Ok(())
+}

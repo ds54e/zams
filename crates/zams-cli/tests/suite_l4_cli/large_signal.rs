@@ -1244,3 +1244,61 @@ fn shooting_ip3_rejects_overlapping_pac_sidebands() {
         );
     }
 }
+
+#[test]
+fn hb_drive_overrides_cannot_certify_deck_amplitude_assertions() {
+    let dir = crate::test_dir::create("hb-assert");
+    let deck = "divider
+V1 in 0 SIN(0 1 1meg)
+R1 in out 1k
+R2 out 0 9k
+.assert v(out) 1.0
+.tran 10n 4u
+.end";
+    let run = |cmd, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                cmd,
+                "d.sp",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--probe",
+                "v(out)",
+            ])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(dir.join("d.sp"), deck).unwrap();
+    assert!(run("hb", &[]).status.success());
+    let mesh = ["--dtau", "2u", "--points", "16"];
+    let cases = [
+        (
+            "hb",
+            [&["--envelope", "--am", "0.5,31250"][..], &mesh].concat(),
+        ),
+        (
+            "rf",
+            [&["--engine", "envlp", "--pwl", "0,1;30u,3"][..], &mesh].concat(),
+        ),
+        (
+            "hb",
+            vec!["--drive-amplitudes", "0.5,1,2,5", "--drive-source", "V1"],
+        ),
+    ];
+    for (cmd, flags) in &cases {
+        let out = run(cmd, flags);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains(".assert") && msg.contains("drive"), "{msg}");
+        assert!(out.stdout.is_empty());
+    }
+    std::fs::write(dir.join("d.sp"), deck.replace(".assert", ".soa")).unwrap();
+    for (cmd, flags) in &cases {
+        assert!(run(cmd, flags).status.success());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

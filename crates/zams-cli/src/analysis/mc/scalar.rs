@@ -200,7 +200,10 @@ impl<'a> ScalarRequest<'a> {
     ) -> Result<()> {
         self.params = params;
         self.dc_row = plan.template.dc_row(index)?;
-        self.rebuilt = if let Some(curve) = plan.template.parameter_curve(index, true)? {
+        self.rebuilt = if let Some(curve) = plan
+            .template
+            .parameter_curve(index, !plan.template.reduce_parameter_curve())?
+        {
             Some((plan, RebuiltCurve::Parameter(curve)))
         } else {
             plan.template
@@ -349,8 +352,11 @@ impl<'a> ScalarRequest<'a> {
                         }
                         Ok(point)
                     },
-                    |at, x, c, _| {
-                        crate::measure::sample_at(&mut measures, &c, at, x)?;
+                    |at, x, c, point| {
+                        for m in &mut measures {
+                            m.sample_rebuilt(point, &c, at, x)?;
+                        }
+                        let nodes = point.resolve_probes(&self.probes, &c)?;
                         for (v, &node) in probes.iter_mut().zip(&nodes) {
                             *v = Some(voltage(x, node));
                         }
@@ -485,7 +491,7 @@ impl<'a> ScalarRequest<'a> {
                 let card = deck.stb.as_ref().ok_or("missing .stb")?;
                 let mut trace = lti::StabilityTrace::default();
                 let mut selected = None;
-                let mut lowest_phase_margin = None;
+                let mut margins = [None; 4];
                 // Each grid, including retries and refinements, solves its own bias.
                 let mut sweep = |grid: &[f64]| {
                     counted_dc(&mut c, counters, |c| {
@@ -494,19 +500,11 @@ impl<'a> ScalarRequest<'a> {
                 };
                 frequency_batches(deck, "stb", card.sweep, |hz| {
                     trace.batch(hz, &mut sweep, |_, fields| {
-                        // Keep the limiting signed margin and its frequency
-                        // together across batches. Ties keep the earlier crossing.
-                        match self.stb_field {
-                            4 | 5 => {
-                                if fields[5].is_some_and(|pm| {
-                                    lowest_phase_margin.is_none_or(|best| pm < best)
-                                }) {
-                                    lowest_phase_margin = fields[5];
-                                    selected = fields[self.stb_field];
-                                }
-                            }
-                            0..=3 => selected = fields[self.stb_field],
-                            _ => selected = selected.or(fields[self.stb_field]),
+                        if self.stb_field < 4 {
+                            selected = fields[self.stb_field];
+                        } else {
+                            lti::StabilityTrace::keep_lowest(&mut margins, fields);
+                            selected = margins[self.stb_field - 4];
                         }
                     })
                 })?;

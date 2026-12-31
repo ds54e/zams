@@ -851,61 +851,92 @@ impl State {
         self.sweeps.last_mut().unwrap().push(name);
     }
 
+    // Match lookup: a current vector (including a bare probe alias) takes
+    // precedence over a variable initialized before the first analysis.
+    fn uses_const(&self, plot: &str, key: &str) -> bool {
+        self.plots["const"].vars.contains_key(key)
+            && saved_vector(key, |name| self.plots[plot].vars.get(name)).is_none()
+    }
+
     fn let_binding(&mut self, args: &str) -> Result<()> {
         let (name, rhs) = args
             .split_once('=')
             .ok_or("expected let NAME = expression")?;
-        let name = self.expand(name)?;
-        let key = name.split_once('[').map_or(name.as_str(), |(key, _)| key);
-        // A numeric prefix would be read back as a literal.
-        let variable = key.trim().rsplit_once('.').map_or(key.trim(), |(_, k)| k);
-        if variable.starts_with(|c: char| c.is_ascii_digit()) {
-            return Err(format!("invalid let name {name}").into());
-        }
-        let current = self.current.clone();
-        // Qualified assignments and existing const variables have a single
-        // destination, including loop counters updated after a stepped run.
-        let plots = if key.contains('.')
-            || self.plots["const"]
-                .vars
-                .contains_key(&key.trim().to_ascii_lowercase())
-        {
-            vec![current.clone()]
-        } else {
-            self.sweep_plots(&current)
-        };
-        for plot in plots {
-            self.current = plot;
-            let rhs = self.expand(rhs)?;
-            check_delimiters(&rhs)?;
-            let value = self.eval(&rhs)?;
-            check_finite(&value)?;
-            self.assign(&name, value, true)?;
-        }
-        self.current = current;
-        Ok(())
-    }
-
-    fn assign(&mut self, name: &str, v: Vector, from_let: bool) -> Result<()> {
-        let name = name.trim().to_ascii_lowercase();
-        let (name, index) = match name.split_once('[') {
-            Some((name, index)) => {
+        let name = self
+            .shared_expansion("let target", name)?
+            .trim()
+            .to_ascii_lowercase();
+        let (key, index) = match name.split_once('[') {
+            Some((key, index)) => {
                 let index = index.strip_suffix(']').ok_or("missing ]")?;
                 check_delimiters(index)?;
-                let i = self.scalar(index)?;
-                if i < 0. || i.fract() != 0. {
-                    return Err("invalid vector index".into());
-                }
-                (name, Some(i as usize))
+                (key, Some(index))
             }
             None => (name.as_str(), None),
         };
-        let default = if self.plots["const"].vars.contains_key(name) {
-            "const"
-        } else {
-            &self.current
+        // A numeric prefix would be read back as a literal.
+        let variable = key.split_once('.').map_or(key, |(_, k)| k);
+        if variable.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(format!("invalid let name {name}").into());
+        }
+        let evaluate = |vm: &Self| -> Result<_> {
+            let rhs = vm.expand(rhs)?;
+            check_delimiters(&rhs)?;
+            let value = vm.eval(&rhs)?;
+            check_finite(&value)?;
+            let index = if let Some(index) = index {
+                let i = vm.scalar(index)?;
+                if i < 0. || i.fract() != 0. {
+                    return Err("invalid vector index".into());
+                }
+                Some(i as usize)
+            } else {
+                None
+            };
+            Ok((value, index))
         };
-        let (plot, key) = name.split_once('.').unwrap_or((default, name));
+        let current = self.current.clone();
+        let plots = self.sweep_plots(&current);
+        // A failed .meas can leave a local binding on only some plots.
+        // If any plot shadows the constant, write locally on every plot.
+        let shared = key.starts_with("const.")
+            || (!key.contains('.') && plots.iter().all(|plot| self.uses_const(plot, key)));
+        if shared {
+            // Check both the value and the subscript before changing a
+            // shared vector. Every run must see the same old counter.
+            let ((value, index), ()) = self.shared_value("let assignment", |vm| {
+                let (mut value, index) = evaluate(vm)?;
+                if plots.len() > 1 && value.scale.as_ref().is_some_and(|axis| axis.bias) {
+                    // Operating points act as scalars even at different biases.
+                    value.scale = None;
+                }
+                Ok(((value, index), ()))
+            })?;
+            return self.assign(&format!("const.{variable}"), value, index, true);
+        }
+        if key.contains('.') {
+            let (value, index) = evaluate(self)?;
+            return self.assign(key, value, index, true);
+        }
+        let result = plots.into_iter().try_for_each(|plot| {
+            self.current = plot;
+            let (value, index) = evaluate(self)?;
+            self.assign(key, value, index, true)
+        });
+        self.current = current;
+        result
+    }
+
+    fn assign(
+        &mut self,
+        name: &str,
+        v: Vector,
+        index: Option<usize>,
+        from_let: bool,
+    ) -> Result<()> {
+        let name = name.trim().to_ascii_lowercase();
+        let name = name.as_str();
+        let (plot, key) = name.split_once('.').unwrap_or((&self.current, name));
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(format!("invalid let name {name}").into());
         }
@@ -943,7 +974,7 @@ impl State {
     fn plot_local(&self, key: &str) -> bool {
         !key.split_once('.')
             .is_some_and(|(plot, _)| self.plots.contains_key(plot))
-            && !self.plots["const"].vars.contains_key(key)
+            && !self.uses_const(&self.current, key)
             && !matches!(key, "pi" | "j")
     }
 
@@ -1049,7 +1080,11 @@ impl State {
                         .workers
                         .min(std::thread::available_parallelism().map_or(1, usize::from));
                 }
-                "temp" => self.temp = Some(Temperature::Set(self.scalar(value)?, origin.clone())),
+                "temp" => {
+                    let (temp, ()) =
+                        self.shared_value("set temp", |vm| Ok((vm.scalar(value)?, ())))?;
+                    self.temp = Some(Temperature::Set(temp, origin.clone()));
+                }
                 "sqrnoise" => self.square = true,
                 "appendwrite" => self.append = true,
                 "filetype" => {
@@ -1135,16 +1170,27 @@ impl State {
         };
         *failure = Exit::Exec;
         let saved = self.current.clone();
-        for name in self.sweep_plots(&selected) {
+        let plots = self.sweep_plots(&selected);
+        let swept = plots.len() > 1;
+        for name in plots {
             self.current = name;
-            let Some((key, values)) = self.measure_current(body, report)? else {
+            let Some((key, values)) = self.measure_current(body, report, swept)? else {
                 continue;
             };
+            // Like deck .meas, a sweep must keep one result per plot.
+            // A pre-existing constant cannot hold all the readings.
+            let assign = |vm: &mut Self, values| {
+                if !swept && vm.uses_const(&vm.current, &key) {
+                    vm.assign(&format!("const.{key}"), values, None, false)
+                } else {
+                    vm.assign(&key, values, None, false)
+                }
+            };
             if self.current == selected && selected != saved {
-                self.assign(&key, values.clone(), false)?;
+                assign(self, values.clone())?;
                 self.current.clone_from(&saved);
             }
-            self.assign(&key, values, false)?;
+            assign(self, values)?;
         }
         self.current = saved;
         Ok(())
@@ -1154,6 +1200,7 @@ impl State {
         &mut self,
         body: &str,
         report: &mut Report,
+        swept: bool,
     ) -> Result<Option<(String, Vector)>> {
         let p = &self.plots[&self.current];
         let kind = report.runs[p.run].analysis;
@@ -1220,7 +1267,9 @@ impl State {
             let plot = self.plots.get_mut(&self.current).unwrap();
             plot.vars.remove(&spec.name);
             plot.unresolved.insert(spec.name.clone());
-            self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
+            if !swept {
+                self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
+            }
             Ok(None)
         } else {
             Ok(Some((spec.name, Vector::real(values))))
@@ -1438,9 +1487,6 @@ impl State {
         plots: &mut Vec<Plot>,
     ) -> Result<()> {
         match cmd.to_ascii_lowercase().as_str() {
-            "alter" | "alterparam" | "altermod" => {
-                self.alter(origin, &cmd.to_ascii_lowercase(), args)?
-            }
             "reset" => {
                 self.reset();
                 // Build every analysis between resets from the same draw.
@@ -1796,7 +1842,15 @@ impl Session<'_> {
                 if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
                     return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
                 }
-                let expanded = vm.expand(args)?;
+                let command = cmd.to_ascii_lowercase();
+                if matches!(command.as_str(), "alter" | "alterparam" | "altermod") {
+                    return vm.alter(origin, &command, args);
+                }
+                let expanded = if command == "set" {
+                    vm.shared_expansion("set", args)?
+                } else {
+                    vm.expand(args)?
+                };
                 let args = expanded.as_str();
                 let site = (origin.file.clone(), origin.line);
                 if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {

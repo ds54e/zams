@@ -6812,3 +6812,99 @@ fn issue_0944_mixed_spice_axes_follow_each_spectre_trial() {
         }
     }
 }
+
+#[test]
+fn issue_1428_mc_measures_one_parameter_curve_per_corner() {
+    let deck = "simulator lang=spectre
+parameters vin=0 dr=0
+statistics { mismatch { vary dr dist=gauss std=0.01 } }
+V1 (in 0) vsource dc=vin
+R1 (in out) resistor r=1k*(1+dr)
+R2 (out 0) resistor r=1k
+d1 dc param=vin start=0.5 stop=2 step=0.5";
+    let args = ["--runs", "4", "--probe", "v(out)"];
+    assert_eq!(
+        success(run("mc", deck, &args)),
+        success(run("mc", deck.split(" param=").next().unwrap(), &args))
+    );
+    let measured = format!("{deck}\nsimulator lang=spice\n.meas dc span pp v(out)");
+    let grade = |deck| {
+        let out = run(
+            "mc",
+            deck,
+            &[
+                "--analysis",
+                "dc",
+                "--runs",
+                "4",
+                "--spec",
+                "span < 0.5",
+                "--min-yield",
+                "90",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        grade(&measured),
+        grade(&measured.replace("param=vin", "dev=V1"))
+    );
+}
+
+#[test]
+fn issue_1428_mismatch_parameter_curve_keeps_switch_history() {
+    let deck = SWITCH
+        .replace(
+            "parameters level=0",
+            "parameters level=0 dr=0\nstatistics { mismatch { vary dr dist=gauss std=0.01 } }",
+        )
+        .replace("Rload out 0 1k", "Rload out 0 {1k*(1+dr)}")
+        + "\nbias dc param=level values=[0 1 0.5]";
+    let rows = |deck| success(run("dcmatch", deck, &["--probe", "v(out)"]));
+    let actual = rows(&deck);
+    assert_eq!(actual.lines().count(), 4);
+    assert_eq!(actual, rows(&deck.replace("param=level", "dev=gate")));
+}
+
+#[test]
+fn issue_1428_paired_mismatch_keeps_switch_history_per_draw_and_sign() {
+    // Both draws change a MOS1 threshold, forcing paired solves. At 0.7 V
+    // only +a and -b turn on the switch. Each side must retain its state
+    // on returning to 0.5 V, inside the hysteresis band.
+    let deck = "simulator lang=spectre
+parameters level=0 a=0 b=0
+statistics { mismatch { vary a dist=gauss std=0.01 vary b dist=gauss std=0.01 } }
+gate (ctrl bias) vsource dc=level
+offset (bias 0) vsource dc=a-b
+simulator lang=spice
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+simulator lang=spectre
+model nch nmos vto=0.45+a+b kp=.0001 lambda=0
+device (out rail 0 0) nch w=2u l=1u
+bias dc param=level values=[0 0.7 0.5]";
+    let rows = |deck: &str, threads| {
+        success(run(
+            "dcmatch",
+            deck,
+            &["--probe", "v(out)", "--threads", threads],
+        ))
+    };
+    let reference = rows(&deck.replace("param=level", "dev=gate"), "1");
+    let sensitivities: Vec<_> = reference
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').nth(5).unwrap().parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(sensitivities.len(), 6);
+    assert!(
+        sensitivities[4] > 490. && sensitivities[5] < -490.,
+        "{reference}"
+    );
+    for threads in ["1", "4", "8"] {
+        assert_eq!(rows(deck, threads), reference, "{threads} threads");
+    }
+}

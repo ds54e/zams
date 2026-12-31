@@ -631,9 +631,10 @@ pub(super) fn run(
         None
     };
     let writer = crate::result_output()?;
+    let deck_dc = !super::dc_override(flags);
     let points = match command {
         "mc" => Some(plan.template.scalar_points()?),
-        "dc" if !super::dc_override(flags) => plan.template.parameter_starts()?,
+        "dc" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
         _ => None,
     };
     let count = points
@@ -690,7 +691,7 @@ pub(super) fn run(
             raw::Destination::with_append(path, request.append).map_err(crate::outcome::output)?,
         );
     }
-    let axes = if matches!(command, "mc" | "dcmatch") {
+    let axes = if command == "mc" || (command == "dcmatch" && deck_dc) {
         plan.template.scalar_axes()
     } else {
         plan.template.axes()
@@ -753,6 +754,16 @@ pub(super) fn run(
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
+            // A standalone transient cannot see the modulated carrier or
+            // swept drive used by the HB solve. Never grade the original SIN.
+            if command == "envlp" || flags.contains_key("--drive-amplitudes") {
+                if let Some(monitor) = deck.soa.iter().find(|m| m.assertion) {
+                    return Err(crate::Exit::Input.error(crate::front::located_at(
+                        monitor.origin.as_ref(),
+                        ".assert or .biaschk is unsupported with envelope or swept HB drive",
+                    )));
+                }
+            }
             // MC must check the actual sampled circuit, not its schema deck.
             if command != "mc" {
                 crate::soa::check_assertions(&deck, crate::soa::Scope::Point(i))?;
@@ -769,7 +780,35 @@ pub(super) fn run(
                     flags,
                     command,
                 };
-                if command == "dcmatch" {
+                if command == "dcmatch" && deck_dc {
+                    if let Some(curve) = plan.template.parameter_curve(i, false)? {
+                        let mut history = super::dcmatch::CurveHistory::default();
+                        let mut sample = |j, mut deck: super::LoadedDeck, ledger| {
+                            table.run = j;
+                            let at = *deck
+                                .coordinates
+                                .get(curve.axis)
+                                .ok_or("missing DC coordinate")?;
+                            table.rebuilt_dc = [None, Some(at)];
+                            super::dcmatch::run_point(
+                                &mut deck,
+                                ledger,
+                                readout,
+                                &mut table,
+                                inner,
+                                |side| plan.frozen_point(j, side, cache),
+                                Some(&mut history),
+                            )
+                        };
+                        sample(i, deck, ledger)?;
+                        for j in curve.points.skip(1) {
+                            let ledger = crate::front::DrawLedger::default();
+                            let point = plan.frozen_point(j, &ledger, cache)?;
+                            crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
+                            sample(j, point, ledger)?;
+                        }
+                        return Ok(());
+                    }
                     if super::temperature_axis(&deck)
                         || deck
                             .dc2

@@ -188,6 +188,18 @@ pub fn canonicalize_input(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Keep the directory of a linked entry file for relative references.
+/// Use the canonical target for snapshots and include cycle detection.
+pub fn input_paths(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let target = canonicalize_input(path)?;
+    let origin = if let Some(name) = path.file_name().filter(|_| path.is_symlink()) {
+        canonicalize_input(&path.with_file_name("."))?.join(name)
+    } else {
+        target.clone()
+    };
+    Ok((origin, target))
+}
+
 fn resolve_live(
     path: &Path,
     mut resolve: impl FnMut(&Path) -> io::Result<PathBuf>,

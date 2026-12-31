@@ -12,7 +12,7 @@ use zams_solve::{voltage, ChannelDrive, Circuit, MosType, SourceLine, SpiceEleme
 // particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
 pub enum Stamp<'a> {
     Primitive(usize),
-    Jfet(Box<dyn Fn([f64; 3]) -> ChannelDrive>),
+    Jfet(usize, Box<dyn Fn([f64; 3]) -> ChannelDrive>),
     Osdi(usize),
     Bsim4(Rc<Bsim4Probe<'a>>),
 }
@@ -30,35 +30,20 @@ pub struct Mos {
 }
 
 impl Mos {
-    fn bsim4(deck: &LoadedDeck, e: &SpiceElement) -> Self {
+    fn bsim4(deck: &LoadedDeck, e: &SpiceElement, threshold: Option<f64>) -> Self {
         let kind = if model_polarity(deck, e) < 0. {
             MosType::Pmos
         } else {
             MosType::Nmos
         };
-        // Use the declared zero-bias threshold for the static domain check.
-        // Respect BSIM4 aliases and last assignment within each scope.
-        let param = |names: &[&str]| {
+        // Retain the inconclusive verdict for an undeclared threshold.
+        let threshold = threshold.filter(|_| {
             deck.models[&e.args[0]]
                 .numeric
                 .iter()
-                .rev()
-                .find(|(k, _)| names.contains(&k.as_str()))
-                .map(|(_, v)| *v)
-        };
-        let shifts = ["delvto", "delvt0"];
-        let (params, _) = e.args[1..].as_chunks::<2>();
-        let shift = params
-            .iter()
-            .rev()
-            .find(|[key, _]| shifts.contains(&key.as_str()))
-            .and_then(|[_, value]| crate::expr::scalar(value).ok())
-            .or_else(|| param(&shifts))
-            .unwrap_or_default();
-        Self {
-            kind,
-            threshold: param(&["vth0", "vtho"]).map(|v| (v + shift).abs()),
-        }
+                .any(|(key, _)| matches!(key.as_str(), "vth0" | "vtho"))
+        });
+        Self { kind, threshold }
     }
 }
 
@@ -94,7 +79,22 @@ fn ltra_resistance(deck: &LoadedDeck, e: &SpiceElement) -> Option<f64> {
     (r.is_finite() && r > 0.).then_some(r)
 }
 
-pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
+// Only a VCCS sensing its own terminal difference is a conductance.
+fn vccs_conductance(p: &str, n: &str, cp: &str, cn: &str, gain: f64) -> Option<f64> {
+    if (p, n) == (cp, cn) {
+        Some(gain)
+    } else if (p, n) == (cn, cp) {
+        Some(-gain)
+    } else {
+        None
+    }
+}
+
+pub fn parts<'a>(
+    deck: &'a LoadedDeck,
+    c: Option<&Circuit>,
+    mut bsim4_thresholds: impl Iterator<Item = f64>,
+) -> Vec<Part<'a>> {
     let mut counts = BTreeMap::new();
     let mut models = c.into_iter().flat_map(Circuit::mos_models);
     let mut primitive = |kind: char| {
@@ -111,7 +111,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
         } else {
             None
         };
-        (Stamp::Primitive(index), mos)
+        (index, mos)
     };
     let mut probes = BTreeMap::new();
     let mut parts = vec![];
@@ -119,7 +119,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     for e in deck.elements() {
         let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
             // Share a four-terminal probe for identical expanded cards.
-            let mos = Mos::bsim4(deck, e);
+            let mos = Mos::bsim4(deck, e, bsim4_thresholds.next());
             let probe = probes.entry(e.args.as_slice()).or_insert_with(|| {
                 Rc::new(Bsim4Probe {
                     deck,
@@ -130,11 +130,12 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             });
             (Stamp::Bsim4(probe.clone()), Some(mos))
         } else if e.kind == 'j' && c.is_some() {
-            // A device with private RD/RS rows has no external-only probe.
-            // Keep the ordinary missing-sample path for that case.
+            // Both variants occupy a JFET charge slot. Private RD/RS
+            // rows only prevent the external-only channel probe.
+            let (i, _) = primitive(e.kind);
             match deck.jfet_channel_drive(e) {
-                Ok(channel) => (Stamp::Jfet(Box::new(channel)), None),
-                Err(_) => primitive(e.kind),
+                Ok(channel) => (Stamp::Jfet(i, Box::new(channel)), None),
+                Err(_) => (Stamp::Primitive(i), None),
             }
         } else if c.is_some() && osdi_instance(deck, e) {
             // Assembly order is authoritative. Probe aliases are for user
@@ -143,7 +144,8 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             native += 1;
             (Stamp::Osdi(i), None)
         } else {
-            primitive(e.kind)
+            let (i, mos) = primitive(e.kind);
+            (Stamp::Primitive(i), mos)
         };
         let mut pins: Vec<_> = e.nodes.iter().map(String::as_str).collect();
         let mut kind = if mos.is_some() { 'm' } else { e.kind };
@@ -161,6 +163,13 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
                 }
             }
         }
+        let scalar = || e.args.first().and_then(|s| crate::expr::scalar(s).ok());
+        let value = match (e.kind, pins.as_slice()) {
+            ('o', _) => ltra_resistance(deck, e),
+            ('g', [p, n, cp, cn]) => scalar().and_then(|g| vccs_conductance(p, n, cp, cn, g)),
+            ('g', _) => None,
+            _ => scalar(),
+        };
         parts.push(Part {
             name: &e.name,
             kind,
@@ -168,11 +177,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             loc: e.location.as_ref(),
             stamp,
             mos,
-            value: if e.kind == 'o' {
-                ltra_resistance(deck, e)
-            } else {
-                e.args.first().and_then(|s| crate::expr::scalar(s).ok())
-            },
+            value,
             law: None,
         });
     }
@@ -221,17 +226,10 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
                 control: Control::Voltage { p: cp, n: cn, td },
                 gain,
             } => {
-                // Only an instantaneous VCCS sensing its own terminal
-                // difference has a two-terminal conductance. Keep the
-                // controlled stamp for its signed branch current.
                 let g = if td.is_some_and(|delay| delay > 0.) {
                     None
-                } else if (p, n) == (cp, cn) {
-                    Some(*gain)
-                } else if (p, n) == (cn, cp) {
-                    Some(-gain)
                 } else {
-                    None
+                    vccs_conductance(p, n, cp, cn, *gain)
                 };
                 (name, 'g', vec![p, n], None, g)
             }
@@ -269,14 +267,14 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             ),
             _ => continue,
         };
-        let (stamp, mos) = primitive(kind);
+        let (i, mos) = primitive(kind);
         parts.push(Part {
             name,
             kind,
             pins,
             law,
             value,
-            stamp,
+            stamp: Stamp::Primitive(i),
             mos,
             loc: loc.as_ref(),
         });
@@ -459,7 +457,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             };
             let index = match &p.stamp {
                 Stamp::Primitive(i) => *i,
-                Stamp::Jfet(probe) => {
+                Stamp::Jfet(_, probe) => {
                     let [d, g, s] = p.pins.as_slice() else {
                         return Sample::default();
                     };
@@ -536,7 +534,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 's' | 'w' => {
-                    let g = c.switch_conductance(index);
+                    let g = c.switch_conductance_at(index, x);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 'd' => c.diode_bias(index, x).map_or_else(

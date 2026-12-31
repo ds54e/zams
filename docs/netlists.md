@@ -71,7 +71,7 @@ Rlower out 0 {rload}
 .end
 ```
 
-Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
+Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. When you open a root deck or a `study run` manifest through a symbolic link, relative paths in that file start in the link's directory. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
 
 Zams ignores local `.spiceinit` files in the working and deck directories.
 Use `--spiceinit PATH` to select a trusted startup file explicitly. Otherwise
@@ -141,8 +141,12 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output
   controls `post`, `probe` and `ingold` retain the selected Zams output format.
   A `.data` table applies only to the analysis that references it. For
-  example, `.dc data=cases` leaves the nominal parameters and temperature
-  in place for HB, RF and pole-zero analyses.
+  example, `.dc data=cases` supplies rows to `zams dc`, `zams sens` in DC
+  mode and `zams mismatch dc`. It leaves the nominal parameters and temperature
+  in place for `zams op`, HB, RF and pole-zero analyses. If a parameter
+  exists only in the DC table, `zams op` exits with code 3 when the circuit
+  needs it. Define a nominal value with `.param` or use `zams dc` to run
+  the rows. `zams sens --analysis noise` uses the table on the `.noise` card.
   Supply plaintext without `.protect` or `.unprotect` markers.
 * **LTspice** supports parameter list steps, measurements, coupled coils,
   `Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.
@@ -279,7 +283,7 @@ Spectre evaluates every subcircuit argument in the caller's scope, including the
 
 Use `PAT(high low delay rise fall period bBITS)` for a binary sequence. All six numeric fields accept parameters, as in `PAT({vdd} 0 0 0.1n 0.1n {tb} b10)`.
 
-Inline `PWL`, SPICE `PWL FILE=` and Spectre `type=pwl file=` linearly interpolate finite pairs at nondecreasing nonnegative times and hold the endpoint levels. Repeated times step to the last level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
+Inline `PWL`, SPICE `PWL FILE=` and Spectre `type=pwl file=` linearly interpolate finite pairs at nondecreasing nonnegative times and hold the endpoint levels. Repeated times step to the last level. For a repeating `PWL` with `R=`, a print point exactly at a vertical step uses the incoming level. The next interval starts at the outgoing level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
 
 B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `log10`, `sgn`, `nint`, `pwr`, `u` and `uramp`. `pwl(x,x0,y0,x1,y1,...)` interpolates linearly on strictly increasing coordinates and extrapolates end segments. `ddt(expr)` differentiates in time, yielding zero at DC and multiplying by jω in AC.
 

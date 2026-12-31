@@ -131,6 +131,29 @@ impl Fixture {
 }
 
 #[test]
+fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
+    let f = Fixture::new();
+    let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"
+module r(p,n); inout p,n; electrical p,n; parameter real r=1k; analog I(p,n) <+ V(p,n)/r; endmodule
+module c(p,n); inout p,n; electrical p,n; parameter real cj=1p; analog I(p,n) <+ ddt(cj*V(p,n)); endmodule"#);
+    for card in ["r r=2k", "c cj=5p"] {
+        let deck = format!("passive model name\nV1 a 0 1\nN1 a 0 mm\n.model mm {card}\n.op\n.end");
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let mut args = vec!["dc", "bench.sp", "--probe", "i(v1)"];
+        if compiled {
+            args.extend(["--osdi", "names.osdi"]);
+        }
+        let run = f.run(&args);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{log}");
+        assert!(
+            log.contains("ambiguous .model mm") && log.contains("OSDI"),
+            "{log}"
+        );
+    }
+}
+
+#[test]
 fn two_terminal_osdi_only_deck_has_captab_but_no_transistor_margins() {
     let f = Fixture::new();
     if !f.compile_osdi(
@@ -2157,6 +2180,46 @@ Rload out 0 1k
 .tran 100n 2u";
 
 #[test]
+fn issue_925_ngspice_checks_the_default_bsim4_bin_independently() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let deck = "multi-finger bin
+.model nch.1 nmos level=54 lmin=90n lmax=1u wmin=0.1u wmax=1u vth0=0.3 k1=.53 k2=-.0186
+.model nch.2 nmos level=54 lmin=90n lmax=1u wmin=1u wmax=10u vth0=0.5 k1=.53 k2=-.0186
+Vdd dd 0 1.2
+Vin g 0 PWL(0 0 1n 1.2)
+R1 dd out 1k
+M1 out g 0 0 nch w=5u l=0.5u nf=10
+.tran 10p 2n
+.print tran v(out)
+.end";
+    let args = ["sim", "bench.sp", "--verify-ngspice"];
+    let write = |text| fs::write(f.0.join("bench.sp"), text).unwrap();
+    write(deck.to_owned());
+    let run = f.run(&args);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success()
+            && ["nch.1", "nch.2", "W/NF", "wnflag"]
+                .iter()
+                .all(|word| log.contains(word)),
+        "{log}"
+    );
+    for (flag, expected) in [(0, 0.67825), (1, 0.42009)] {
+        write(deck.replace(".tran", &format!(".option wnflag={flag}\n.tran")));
+        let csv = f.success(&args);
+        let last = csv.lines().last().unwrap().split_once(',').unwrap().1;
+        assert!((last.parse::<f64>().unwrap() - expected).abs() < 1e-4);
+    }
+    write(deck.replace("nf=10", "nf=2"));
+    f.success(&args);
+    write(deck.replace("0 nch w=", "0 nch.1 w="));
+    f.success(&args);
+}
+
+#[test]
 fn issue_1225_ngspice_verifies_local_mos1_nominal_temperature() {
     if !ngspice_available() {
         return;
@@ -2289,6 +2352,42 @@ Q1 out out 0 qm 2
         .unwrap();
         let (csv, _) = f.repeatable(&["sim", "bench.sp", "--verify-ngspice"]);
         assert_eq!(&csv, reference, "{card}");
+    }
+}
+
+#[test]
+fn issue_1760_ngspice_solves_at_delayed_line_arrivals() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    for (line, arrival) in [
+        ("T1 b 0 c 0 Z0=50 TD=100n", 200e-9),
+        (
+            "O1 b 0 c 0 lt\n.model lt ltra r=0.5 l=250n c=100p len=10",
+            150e-9,
+        ),
+    ] {
+        let deck = format!(
+            "pulse through a transmission line
+V1 a 0 PULSE(0 1 100n 10n 10n 600n 2u)
+R1 a b 25
+{line}
+R2 c 0 100
+.tran 10n 2u 0 2n
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--probe", "v(c)", "--verify-ngspice"]);
+        let edge = csv
+            .lines()
+            .skip(1)
+            .find_map(|row| {
+                let (time, value) = row.split_once(',')?;
+                ((time.parse::<f64>().ok()? - arrival).abs() < 1e-18).then_some(value)
+            })
+            .unwrap();
+        assert!(edge.parse::<f64>().unwrap().abs() < 1e-9);
     }
 }
 
@@ -5024,7 +5123,9 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     }
     let release = include_str!("../../../.github/workflows/release.yml");
     assert!(release.contains("CARGO_INCREMENTAL: \"0\""));
-    assert!(!release.contains("sccache") && !release.contains("RUSTC_WRAPPER"));
+    for forbidden in ["sccache", "RUSTC_WRAPPER", "actions/cache"] {
+        assert!(!release.contains(forbidden), "{forbidden}");
+    }
 }
 
 #[test]
@@ -5061,12 +5162,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (before_publish, publish) = release.split_once("\n  publish:\n").unwrap();
     let (before_verify, verify) = before_publish.split_once("\n  verify:\n").unwrap();
     let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
+    let (build, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
     assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!before_publish.contains("contents: write"));
     assert!(!before_publish.contains("gh release"));
     assert!(!before_publish.contains("secrets."));
-    assert!(verify.contains("needs: [preflight, build, linux-smoke]"));
+    assert!(verify.contains("needs: [preflight, build, package-cosim-runners, linux-smoke]"));
     assert!(!verify.contains("if:"));
     let (download, archive_checks) = verify.split_once("      - &verify-archives\n").unwrap();
     assert!(
@@ -5095,6 +5197,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         }
         assert_eq!(lines.next().unwrap(), format!("runner: {runner}"));
         let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        assert!(package.contains(&format!("- {{os: {os}, arch: {arch}, runner: {runner}}}")));
         for package in ["zams", "zams-cosim-runners"] {
             let asset = format!(r#""{package}-$RELEASE_TAG-{os}-{arch}.{ext}""#);
             assert!(assets.contains(&asset.as_str()), "{asset}");
@@ -5121,6 +5224,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             "actions/checkout",
             "actions/upload-artifact",
             "actions/upload-artifact",
+            "actions/upload-artifact",
+            "actions/checkout",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/upload-artifact",
             "actions/download-artifact",
             "actions/download-artifact",
             "actions/download-artifact",
@@ -5129,7 +5237,15 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     );
     assert!(build.contains("needs: preflight"));
     assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
-    assert!(build.contains("package: [cli, cosim-runners]"));
+    assert!(build.contains("package: [cli, cosim-veryl, cosim-celox]"));
+    assert!(package.contains("needs: [preflight, build]"));
+    for backend in ["veryl", "celox"] {
+        assert!(package.contains(&format!("name: intermediate-cosim-{backend}-")));
+    }
+    assert!(package.contains("name: release-cosim-runners-"));
+    assert!(package.contains("ZAMS_COSIM_RUNNER_V4"));
+    assert!(package.contains("unpacked/zams-xezim -V"));
+    assert!(download.contains("pattern: release-*"));
     assert!(!release.contains("RELEASE_COSIM_RUNNERS"));
     assert!(build.contains("build --release --locked"));
     assert!(build.contains("+crt-static"));
@@ -5147,7 +5263,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
-    for job in [build, smoke, verify, publish] {
+    for job in [build, package, smoke, verify, publish] {
         assert!(job.contains("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}"));
     }
     for marker in [
@@ -6672,6 +6788,35 @@ fn ngspice_verification_keeps_source_steps_out_of_parameters() {
         false,
     );
     assert!(explicit.contains(".param vdd=2e0"), "{explicit}");
+}
+
+#[test]
+fn issue_1755_gear_advances_past_bsim4_access_node_edges() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "CMOS inverter, gear, tnoimod=1
+.model n nmos level=54 vth0=.45 tnoimod=1
+.model p pmos level=54 vth0=-.45 u0=.01 tnoimod=1
+vdd dd 0 1.8
+va a 0 pulse(0 1.8 .5n 50p 50p 2n 4n)
+mp y a dd dd p l=.18u w=1.8u ad=.72p as=.72p pd=4.4u ps=4.4u
+mn y a 0 0 n l=.18u w=.9u ad=.36p as=.36p pd=2.6u ps=2.6u
+cl y 0 5f
+.options method=gear
+.tran 5p 8n
+.meas tran v1 find v(y) at=1.7n
+.meas tran v2 find v(y) at=3.7n
+.end",
+    )
+    .unwrap();
+    let (csv, log) = f.repeatable(&["sim", "bench.sp", "--probe", "v(y)"]);
+    for (name, expected, tolerance) in [("v1 = ", 1.0009e-9, 1e-11), ("v2 = ", 1.8, 1e-6)] {
+        let value = log_field(&log, name).parse::<f64>().unwrap();
+        assert!((value - expected).abs() < tolerance, "{log}");
+    }
+    let last = csv.lines().last().unwrap().split_once(',').unwrap().0;
+    assert_eq!(last.parse::<f64>().unwrap(), 8e-9);
 }
 
 #[cfg(unix)]

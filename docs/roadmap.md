@@ -4,20 +4,16 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.70.0
+## v0.71.0
 
-Strengthen verification across solver analyses, sweeps and compact models.
-Compare results with independent references and make skipped or inconclusive
-checks visible. Continue to address incorrect results in netlists, measurements
-and mixed-signal workflows.
+Record reproducible accuracy and phase-timing baselines for the current
+solver. Use them to evaluate changes to workspace package boundaries.
 
 ## Workspace packages
 
-Record reproducible accuracy and phase-timing baselines once the fixes above
-have shipped, then pilot one leaf-package extraction behind the interfaces
-checked by the workspace dependency rules and evaluate the results before
-proceeding. Move tests with the code they cover and compare solver results
-and timings with the recorded baselines after each move.
+Pilot a leaf-package extraction within the workspace dependency rules.
+Move tests with the code they cover and compare solver results and timings
+with the recorded baselines before proceeding.
 
 ## Shared circuit equations
 

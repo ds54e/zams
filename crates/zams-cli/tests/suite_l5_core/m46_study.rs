@@ -90,6 +90,48 @@ fn records(mut ledger: &[u8]) -> Vec<Vec<u8>> {
     frames
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_deck_uses_the_corner_include() {
+    let f = Case::new();
+    fs::create_dir(f.0.join("ss")).unwrap();
+    f.write(
+        "tb.sp",
+        "divider\n.include params.inc\nV1 in 0 1\nR1 in out {rx}\nR2 out 0 1k\n.op\n.end",
+    );
+    f.write("params.inc", ".param rx=1k");
+    f.write("ss/params.inc", ".param rx=3k");
+    std::os::unix::fs::symlink("../tb.sp", f.0.join("ss/tb.sp")).unwrap();
+    let out = f.check(&["op", "--netlist", "ss/tb.sp"], 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().nth(1), Some("1,0.25,-0.00025"));
+    f.write("ss/params.inc", ".include tb.sp");
+    let cycle = f.check(&["op", "--netlist", "ss/tb.sp"], 3);
+    assert!(String::from_utf8_lossy(&cycle.stderr).contains("cyclic include"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_study_uses_the_corner_deck() {
+    let f = Case::new();
+    fs::create_dir(f.0.join("ss")).unwrap();
+    let deck = "divider\nV1 in 0 1\nXdut in out cell\n.subckt cell in out\nR1 in out 1k\nR2 out 0 3k\n.ends\n.op\n.end";
+    f.write("d.sp", deck);
+    f.write("ss/d.sp", deck.replace("3k", "1k"));
+    f.write(
+        "s.json",
+        manifest(
+            r#"{"name":"t","netlist":"d.sp","analysis":"dc","capture":["v(out)"],"calc":[]}"#,
+            r#"{"name":"lo","test":"t","calc":"v(out)","min":0.7,"max":0.8}"#,
+            1,
+        ),
+    );
+    std::os::unix::fs::symlink("../s.json", f.0.join("ss/s.json")).unwrap();
+    let out = f.check(&["study", "run", "ss/s.json", "--out", "results"], 1);
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), 0.5);
+}
+
 #[test]
 fn m46_shared_draws_bit_identical_across_seven_analyses() {
     let f = Case::new();
@@ -423,6 +465,204 @@ fn study_run_binds_digital_probes_to_declared_packed_indices() {
             assert!(String::from_utf8_lossy(&err.stderr).contains(&probe));
             assert!(!f.0.join("bad").exists());
         }
+    }
+}
+
+fn island_study(f: &Case, bias: &str) -> String {
+    f.write(
+        "a.sp",
+        format!("load\n.param {bias}=9k\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut out cell\nVdd vdd 0 1\nR2 vdd x 1k\nR3 x 0 {{{bias}}}\n.tran 1p 20p\n.end\n"),
+    );
+    f.write(
+        "b.sp",
+        "divider\n.param rl=1k\nVdd vdd 0 1\nR1 vdd in 1k\nR2 in 0 {rl}\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule dut(input a, output q); assign q=a; endmodule\n",
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"islands":{"ia":"a.sp","ib":"b.sp"},
+        "ports":{"a2d":[{"port":"a","node":"ib.in"}],"d2a":[{"port":"q","node":"ia.out"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"a.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["v(ia.out)","v(ia.x)"]}"#,
+        r#"{"name":"high","test":"t","calc":"v(ia.out)","min":0.8},
+        {"name":"bias","test":"t","calc":"v(ia.x)","min":0.8}"#,
+        1,
+    )
+}
+
+#[test]
+fn study_cosim_sweeps_the_product_of_island_points() {
+    let f = Case::new();
+    let study = island_study(&f, "ra").replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
+    let report = f.run(&study, "second", 1);
+    assert_eq!(report["points"].array().len(), 2);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+
+    let product = study.replace(r#""rl":"#, r#""ra":["9k","1k"],"rl":"#);
+    let report = f.run(&product, "both", 1);
+    assert_eq!(report["points"].array().len(), 4);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.25);
+    f.check(
+        &[
+            "study", "replay", "both", "--test", "t", "--point", "3", "--run", "0",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn study_cosim_keeps_same_named_island_overrides_on_resume_and_sweep() {
+    let f = Case::new();
+    let study =
+        island_study(&f, "rl").replace(r#""sets":{}"#, r#""sets":{"ia.rl":"9k","ib.rl":"10k"}"#);
+    f.run(&study, "out", 0);
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let unchanged = f.check(&resume, 0);
+    assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+    f.write("study.json", study.replace("9k", "1k"));
+    let changed = f.check(&resume, 1);
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("solved_chunks=1"));
+    let report = json::parse(std::str::from_utf8(&changed.stdout).unwrap());
+    assert_eq!(report["overall"]["specs"].array()[1]["mean"].number(), 0.5);
+
+    let sweep = study.replace(r#""9k""#, r#"["9k","1k"]"#);
+    let report = f.run(&sweep, "sweep", 1);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+    for (point, expected) in report["points"].array().iter().zip(["9000", "1000"]) {
+        let sets = &point["coordinate"]["sets"];
+        assert_eq!(sets["ia.rl"].string(), expected);
+        assert_eq!(sets["ib.rl"].string(), "10000");
+    }
+}
+
+fn digital_study(f: &Case, level: char) -> String {
+    f.write(
+        "pad.sp",
+        "loads\nVdd vdd 0 1\n.subckt cell a b\nR1 a 0 1k\nR2 b 0 1k\n.ends\nXdut x y cell\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        format!("`timescale 1ps/1ps\nmodule dut(output q, output logic Q); assign q=1; initial Q=1'b{level}; endmodule\n"),
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"x"},{"port":"Q","node":"y"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"pad.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["d(q)","d(Q)"]}"#,
+        r#"{"name":"high","test":"t","calc":"d(Q)","min":0.5}"#,
+        1,
+    )
+}
+
+fn digital_mc(f: &Case, probes: &str, code: i32) -> Output {
+    f.check(
+        &[
+            "mc",
+            "--analysis",
+            "cosim",
+            "--digital-backend",
+            "icarus",
+            "--netlist",
+            "pad.sp",
+            "--sv",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+            "--runs",
+            "1",
+            "--min-yield",
+            "100",
+            "--probe",
+            probes,
+            "--spec",
+            "d(Q) > 0.5",
+        ],
+        code,
+    )
+}
+
+#[test]
+fn cosim_limits_distinguish_hdl_port_case_in_mc_and_study() {
+    let f = Case::new();
+    let study = digital_study(&f, '0');
+    let report = f.run(&study, "out", 1);
+    assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), 0.);
+    digital_mc(&f, "d(q),d(Q)", 1);
+    let unknown = digital_mc(&f, "d(q)", 2);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown --spec measurement"));
+}
+
+#[test]
+fn cosim_limits_reject_unknown_and_high_impedance_logic_in_mc_and_study() {
+    let f = Case::new();
+    for level in ['x', 'z'] {
+        let study = digital_study(&f, level);
+        let mc = digital_mc(&f, "d(Q)", 1);
+        let csv = std::str::from_utf8(&mc.stdout).unwrap();
+        let mut lines = csv.lines();
+        let row: std::collections::BTreeMap<_, _> = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(lines.next().unwrap().split(','))
+            .collect();
+        assert_eq!(row["d(Q)_count"], "0");
+        assert_eq!(row["unresolved"], "1");
+        assert_eq!(row["yield"], "0");
+
+        let report = f.run(&study, &level.to_string(), 5);
+        let overall = &report["overall"];
+        assert_eq!(overall["joint_yield"].number(), 0.);
+        let spec = &overall["specs"].array()[0];
+        assert_eq!(spec["unresolved"].number(), 1.);
+        assert!(matches!(spec["worst_margin"], Json::Null));
+    }
+    let high = digital_study(&f, '1');
+    digital_mc(&f, "d(Q)", 0);
+    assert_eq!(
+        f.run(&high, "high", 0)["overall"]["joint_yield"].number(),
+        1.
+    );
+}
+
+#[test]
+fn study_cosim_device_uses_the_test_netlist_or_explicit_island() {
+    let f = Case::new();
+    island_study(&f, "ra");
+    f.write(
+        "b.sp",
+        "other load\n.subckt cell p\nR1 p 0 2k\n.ends\nVdd vdd 0 1\nXdut vdd cell\nVin in 0 1\n.tran 1p 20p\n.end\n",
+    );
+    for (probe, value, code) in [
+        ("xdut.r1", 2000., 1),
+        ("ib.xdut.r1", 2000., 1),
+        ("ia.xdut.r1", 1000., 0),
+    ] {
+        let study = manifest(
+            &format!(
+                r#"{{"name":"t","netlist":"b.sp","analysis":{{"kind":"cosim","top":"dut",
+            "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"}},
+            "capture":[{{"name":"r","kind":"device","probe":"{probe}"}}]}}"#
+            ),
+            r#"{"name":"max","test":"t","calc":"r","max":1500}"#,
+            1,
+        );
+        let report = f.run(&study, probe, code);
+        assert_eq!(
+            report["overall"]["specs"].array()[0]["mean"].number(),
+            value
+        );
     }
 }
 
@@ -790,6 +1030,74 @@ endmodule
             let fresh = f.check(&["study", "run", "study.json", "--out", &cold], 1);
             assert_eq!(changed.stdout, fresh.stdout);
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1361_study_resume_rediscovers_redirected_deck_inputs() {
+    use std::os::unix::fs::symlink;
+    for (directive, file, contents, source) in [
+        (
+            ".lib 'current/r.lib' tt",
+            "r.lib",
+            ".lib tt\n.param rload=1k\n.endl tt\n",
+            "1",
+        ),
+        (
+            ".include 'current/load.inc'",
+            "load.inc",
+            ".param rload=1k\n",
+            "1",
+        ),
+        (
+            ".param rload=1k",
+            "v.txt",
+            "0 1\n1n 1\n",
+            "PWL FILE=\"current/v.txt\"",
+        ),
+    ] {
+        let f = Case::new();
+        for dir in ["old", "new"] {
+            fs::create_dir(f.0.join(dir)).unwrap();
+        }
+        f.write(&format!("old/{file}"), contents);
+        f.write(
+            &format!("new/{file}"),
+            contents.replace("1k", "3k").replace(" 1\n", " 1.5\n"),
+        );
+        let link = f.0.join("current");
+        symlink("old", &link).unwrap();
+        f.write(
+            "d.sp",
+            format!(
+                "divider
+{directive}
+V1 in 0 {source}
+Xdut in out div
+.subckt div a b
+R1 a b {{agauss(1000,10,1)}}
+R2 b 0 {{rload}}
+.ends
+.tran 10p 1n
+.end"
+            ),
+        );
+        let study = manifest(
+            r#"{"name":"t","netlist":"d.sp","analysis":"tran","capture":[{"name":"vout","probe":"v(out)"}]}"#,
+            r#"{"name":"vout","test":"t","calc":"vout","max":0.6}"#,
+            16,
+        );
+        f.run(&study, "out", 0);
+        fs::remove_file(&link).unwrap();
+        symlink("new", &link).unwrap();
+        let args = ["study", "run", "study.json", "--out", "out", "--resume"];
+        let resumed = f.check(&args, 1);
+        assert!(!String::from_utf8_lossy(&resumed.stderr).contains("solved_chunks=0"));
+        let cached = f.check(&args, 1);
+        assert!(String::from_utf8_lossy(&cached.stderr).contains("solved_chunks=0"));
+        fs::remove_file(link).unwrap();
+        f.check(&args, 3);
     }
 }
 
@@ -1474,6 +1782,44 @@ fn issue_1190_nested_dc_requires_an_explicit_outer_step() {
         .map(|p| p["metrics"].array()[0]["mean"].number())
         .collect();
     assert_eq!(peaks, [0.5, 3., 5.5]);
+}
+
+#[test]
+fn settling_uses_the_last_band_entry_on_both_sides_of_a_jump() {
+    let f = Case::new();
+    let plan = manifest(
+        r#"{"name":"t","netlist":"step.sp","analysis":"tran",
+            "capture":[{"name":"s","kind":"settling","probe":"v(out)","initial":0,"final":1,"bits":3}],
+            "calc":[{"name":"ts","input":"s","op":"settling"}]}"#,
+        r#"{"name":"ts","test":"t","calc":"ts","max":1e-7}"#,
+        1,
+    );
+    for (name, edge, expected_ns) in [
+        ("jump", "600n 0.93 600n 1", 600.),
+        ("deep", "600n 0.90 600n 1", 600.),
+        ("ramp", "600n 0.93 601n 1", 600. + (0.9375 - 0.93) / 0.07),
+    ] {
+        f.write(
+            "step.sp",
+            format!(
+                "sag
+V1 out 0 PWL(0 0 10n 1 500n 1 {edge})
+Xdut out cell
+.subckt cell o
+Rl o 0 1meg
+.ends
+.tran 20n 1u
+.end"
+            ),
+        );
+        let report = f.run(&plan, name, 1);
+        let spec = &report["overall"]["specs"].array()[0];
+        assert_eq!(spec["yield"].number(), 0.);
+        assert!(
+            (spec["mean"].number() * 1e9 - expected_ns).abs() < 1e-8,
+            "{spec:?}"
+        );
+    }
 }
 
 #[test]
@@ -2907,4 +3253,193 @@ fn faults_dc_requires_a_dc_card() {
     c.write("monitor.sp", MONITOR.replace(".op", ".dc Vin 0 1 1"));
     c.write("plan.json", plan);
     c.check(&["study", "faults", "plan.json", "--json"], 0);
+}
+
+#[test]
+fn issue_1457_faults_restore_data_columns_between_injections() {
+    let c = Case::new();
+    c.write(
+        "d.sp",
+        "one data row
+.param r=1k g=1
+V1 in 0 1
+R1 in out {r}
+R2 out 0 1k
+R3 out 0 {1meg*g}
+.data d r
+1k
+.enddata
+.dc V1 0 1 0.5 sweep data=d
+.end\n",
+    );
+    c.write(
+        "plan.json",
+        r#"{"deck":"d.sp","analysis":"dc","probe":"v(out)",
+        "detect_delta":0.1,"min_coverage":0.6,"faults":[
+        {"name":"before","kind":"param","param":"g","value":2},
+        {"name":"r3k","kind":"param","param":"r","value":3000},
+        {"name":"after","kind":"param","param":"g","value":2}]}"#,
+    );
+    let out = c.check(&["study", "faults", "plan.json", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let summary = &doc["summary"];
+    let rows = summary["faults"].array();
+    assert_eq!(rows[0]["value"].number(), rows[2]["value"].number());
+    assert_eq!(rows[1]["status"].string(), "detected");
+    assert_eq!(summary["fault_summary"]["coverage"].number(), 1. / 3.);
+}
+
+#[test]
+fn issue_1463_noise_mask_does_not_change_other_calculations() {
+    let c = Case::new();
+    c.write(
+        "n.sp",
+        "rising noise
+.subckt dut in out
+R1 in out 1k
+L1 out 0 100u
+.ends
+V1 in 0 DC 0 AC 1
+Xdut in out dut
+.noise v(out) V1 dec 2 1k 100meg
+.end\n",
+    );
+    let test = r#"{"name":"n","analysis":"noise","netlist":"n.sp",
+        "capture":[{"name":"p","kind":"psd","probe":"output_psd","unit":"V^2/Hz","grid":[1e3,1e5,1e6,1e7]}],
+        "calc":[{"name":"at1meg","op":"value","input":"p","index":2},
+                {"name":"avg","op":"mean","input":"p"}]}"#;
+    let specs = r#"{"name":"at1meg","test":"n","calc":"at1meg","max":1e-18},
+                   {"name":"avg","test":"n","calc":"avg","max":1}"#;
+    let mask = r#",{"name":"m","op":"mask","input":"p","unit":"V^2/Hz","mask":[[1e3,-100],[1e4,-100],[2e4,-100],[1e7,-100]]}"#;
+    let masked = test.strip_suffix("]}").unwrap().to_owned() + mask + "]}";
+    let before = c.run(&manifest(test, specs, 1), "before", 1);
+    let after = c.run(&manifest(&masked, specs, 1), "after", 1);
+    for i in 0..2 {
+        let mean = |report: &Json| report["overall"]["specs"].array()[i]["mean"].number();
+        assert_eq!(mean(&before), mean(&after));
+    }
+    // A breakpoint cannot make an out-of-range capture index valid.
+    c.write(
+        "study.json",
+        manifest(&masked.replace(r#""index":2"#, r#""index":4"#), specs, 1),
+    );
+    c.check(&["study", "run", "study.json", "--out", "invalid"], 3);
+}
+
+#[test]
+fn issue_1463_deck_noise_grid_survives_report_and_mask_removal() {
+    let c = Case::new();
+    // Put the pole inside the 100–200 Hz sweep so a 125 Hz sample changes
+    // both the second value and the mean if it leaks into the capture.
+    c.write("n.sp", DECK.replace("C1 out 0 1p", "C1 out 0 2u"));
+    let study = |mask| {
+        let test = format!(
+            r#"{{"name":"n","analysis":"noise","netlist":"n.sp",
+                "capture":[{{"name":"p","kind":"psd","probe":"output_psd","unit":"V^2/Hz"}}],
+                "calc":[{{"name":"at200","op":"value","input":"p","index":1}},
+                        {{"name":"avg","op":"mean","input":"p"}}{mask}]}}"#
+        );
+        manifest(
+            &test,
+            r#"{"name":"at200","test":"n","calc":"at200","min":0},
+               {"name":"avg","test":"n","calc":"avg","min":0}"#,
+            1,
+        )
+    };
+    let results =
+        |report: &Json| [0, 1].map(|i| report["overall"]["specs"].array()[i]["mean"].number());
+    let check_lock = |dir: &str, solved: &[f64]| {
+        let lock = c.bytes(&format!("{dir}/study.lock.json"));
+        let lock = json::parse(std::str::from_utf8(&lock).unwrap());
+        let test = &lock["tests"].array()[0];
+        let grid = |g: &Json| g.array().iter().map(Json::number).collect::<Vec<_>>();
+        assert_eq!(grid(&test["noise_grid"]), [100., 200.]);
+        assert_eq!(grid(&test["grids"].array()[0]), solved);
+    };
+    let expected = results(&c.run(&study(""), "plain", 0));
+    assert!(expected[0] > 0. && expected[0] < expected[1]);
+    check_lock("plain", &[100., 200.]);
+
+    let mask = r#",{"name":"m","op":"mask","input":"p","unit":"V^2/Hz","mask":[[100,-100],[125,-100],[200,-100]]}"#;
+    assert_eq!(results(&c.run(&study(mask), "out", 0)), expected);
+    check_lock("out", &[100., 125., 200.]);
+    let ledgers = c.ledgers("out", "n");
+    let check_report = |args: &[&str]| {
+        let output = c.check(args, 0);
+        let report = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(results(&report), expected);
+    };
+    check_report(&["study", "report", "out"]);
+    c.write("study.json", study(""));
+    check_report(&["study", "run", "study.json", "--out", "out", "--resume"]);
+    check_lock("out", &[100., 125., 200.]);
+    assert_eq!(c.ledgers("out", "n"), ledgers);
+    check_report(&["study", "report", "out"]);
+}
+
+#[test]
+fn lossy_pair_noise_matches_frequency_domain_in_study_and_design() {
+    let c = Case::new();
+    let test = r#"{"name":"n","netlist":"pair.sp","analysis":"noise",
+        "capture":[{"name":"y","kind":"psd","unit":"V^2/Hz","probe":"output_psd"}],
+        "calc":[{"name":"f1meg","op":"value","input":"y","index":0}]}"#;
+    let limit = r#"{"name":"lim","test":"n","calc":"f1meg","max":4.2e-19}"#;
+    for (out, skin) in [("ohmic", ""), ("skin", " Rs=1u 0 1u")] {
+        c.write(
+            "pair.sp",
+            format!(
+                "unequal lossy pair
+V1 in 0 DC 0 AC 1
+Rs in a0 {{rs}}
+.param rs=50
+W1 N=2 a0 a1 0 b0 b1 0 RLGCMODEL=wm L=0.2
+R1 a1 0 50
+R2 b0 0 50
+R3 b1 0 50
+.model wm W MODELTYPE=RLGC N=2 Lo=280n 40n 320n Co=120p -10p 120p Ro=30 0 30{skin}
+.subckt dut a
+Ra a 0 {{agauss(1k,10,1)}}
+.ends
+Xdut x dut
+Vx x 0 0
+.noise v(b0) V1 dec 1 1meg 1g
+.end
+"
+            ),
+        );
+        let noise = c.check(&["noise", "pair.sp"], 0);
+        let psd: f64 = std::str::from_utf8(&noise.stdout)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Nyquist noise for the measured 26.415 ohm output resistance.
+        assert!((psd / (4. * 1.380649e-23 * 300.15 * 26.415) - 1.).abs() < 1e-4);
+        let sens = c.check(
+            &[
+                "sens",
+                "pair.sp",
+                "--design",
+                "rs",
+                "--probe",
+                "v(b0)",
+                "--analysis",
+                "noise",
+                "--source",
+                "V1",
+                "--start",
+                "1meg",
+            ],
+            0,
+        );
+        let design = json::parse(std::str::from_utf8(&sens.stdout).unwrap());
+        let report = c.run(&manifest(test, limit, 1), out, 1);
+        assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), psd);
+        assert_eq!(design["payload"]["values"].at(0), psd);
+    }
 }

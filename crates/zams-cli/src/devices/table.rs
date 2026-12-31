@@ -112,7 +112,7 @@ impl<'a> Card<'a> {
                     return Err(format!("unknown interpolation {arg}").into());
                 });
             } else if current && name.eq_ignore_ascii_case("m") && multiplier.is_none() {
-                multiplier = Some(value(usize::MAX, arg)?);
+                multiplier = Some(value(super::SOURCE_M_INDEX, arg)?);
             } else {
                 return Err(format!("unexpected or duplicate option {name}").into());
             }

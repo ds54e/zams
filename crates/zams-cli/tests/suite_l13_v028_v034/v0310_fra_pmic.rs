@@ -547,6 +547,75 @@ Rck ck 0 1k
 }
 
 #[test]
+fn pmic_device_limits_require_soa() {
+    let b = Bench::new("device-limits");
+    b.put("power.sp", POWER);
+    for kind in [
+        "load_step",
+        "line_step",
+        "soft_start",
+        "short_circuit",
+        "psrr",
+    ] {
+        b.put(
+            "plan.json",
+            &format!(
+                r#"{{"schema":"zams.pmic/1","tests":[{{"name":"t","netlist":"power.sp",
+                "devices":[{{"name":"R1","voltage":"v(x)","current":"i(Vtap)",
+                            "max_v":0.1,"max_i":0.1,"max_w":0.1}}],
+                "kind":"{kind}","probe":"v(x)","current":"i(Vtap)","target":1,"band":0.01,
+                "source":"Vin","frequencies":[1000],"release":"0.5u"}}]}}"#
+            ),
+        );
+        let error = b.run(&["study", "pmic", "plan.json", "--json"], 3);
+        assert!(
+            error.contains("devices") && error.contains("soa"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn soft_start_loads_nodesets_and_line_ics_as_for_explicit_uic() {
+    let b = Bench::new("soft-uic");
+    b.put("plan.json", r#"{"schema":"zams.pmic/1","tests":[
+{"name":"buck","kind":"soft_start","netlist":"buck.sp","probe":"v(out)","target":4.545,"band":0.05,"current":"i(Vin)","limits":{"max_inrush_a":3}},
+{"name":"line","kind":"soft_start","netlist":"line.sp","probe":"v(out)","target":5,"band":0.05,"current":"i(Vin)","limits":{"max_drop_v":1}}]}"#);
+    let run = |suffix: &str| {
+        let source = "startup\nVin in 0 PULSE(0 5 0 1u 1u 1 2)";
+        b.put(
+            "buck.sp",
+            &format!(
+                "{source}
+R1 in a 0.5
+L1 a out 1u
+C1 out 0 10u
+Rl out 0 5
+.nodeset v(out)=4
+.tran 0.1u 100u{suffix}
+.end"
+            ),
+        );
+        b.put(
+            "line.sp",
+            &format!(
+                "{source}
+R1 in a 50
+T1 a 0 out 0 z0=50 td=5u ic=2,0,2,0
+Rl out 0 1meg
+.tran 0.1u 40u{suffix}
+.end"
+            ),
+        );
+        b.run(&["pmic", "plan.json"], 1)
+    };
+    let control = run(" uic");
+    assert!(control.contains("FAIL buck.max_inrush_a"), "{control}");
+    assert!(control.contains("FAIL line.max_drop_v"), "{control}");
+    assert_eq!(run(""), control);
+}
+
+#[test]
 fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
     let b = Bench::new("study");
     b.put(

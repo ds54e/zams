@@ -917,3 +917,57 @@ fn rfic_optional_sg13g2_psp103_drain_efficiency_matches_transient_dft() {
         close(at("efficiency_pct"), drain, 0.02);
     }
 }
+
+#[test]
+fn unilateral_gate_reflection_leaves_stability_factors_undefined() {
+    let f = Fixture::new();
+    let test = r#"{"name":"gate","netlist":"cs.sp","kind":"lna",
+        "frequencies_hz":["1meg","10meg","100meg","1g","10g"],"limits":{"min_mu":1}}"#;
+    for (z, gate) in [(50, ""), (75, ""), (50, "Cgs g 0 50f"), (50, "Rg g 0 1meg")] {
+        let path = f.file(
+            "cs.sp",
+            &format!(
+                "common source
+P1 g 0 port=1 z0={z} dc=1
+Vdd vdd 0 3
+M1 d g 0 0 mn w=20u l=1u
+.model mn nmos(level=1 vto=0.6 kp=100u lambda=0.02)
+{gate}
+Rd vdd d 2k
+P2 d 0 port=2 z0=50
+.sp dec 1 1meg 10g
+.end"
+            ),
+        );
+        let lossy = gate.starts_with('R');
+        let sp = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .arg("sp")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(sp.status.success(), "{sp:?}");
+        let csv = String::from_utf8(sp.stdout).unwrap();
+        assert_eq!(csv.lines().count(), 6);
+        for line in csv.lines().skip(1) {
+            let fields: Vec<f64> = line.split(',').map(|s| s.parse().unwrap()).collect();
+            let (k, mu) = (fields[14], fields[16]);
+            if lossy {
+                assert_eq!(k, f64::INFINITY);
+                close(mu, fields[7].hypot(fields[8]).recip(), 1e-12);
+            } else {
+                assert!(k.is_nan() && mu.is_nan(), "{line}");
+            }
+        }
+        let doc = f.study(test, if lossy { 0 } else { 5 });
+        let run = &doc["runs"].array()[0];
+        for i in 0..5 {
+            if lossy {
+                close(cell(run, i, "mu").number(), 1.1232, 1e-4);
+                assert_eq!(cell(run, i, "stable").number(), 1.);
+            } else {
+                assert!(matches!(cell(run, i, "mu"), Json::Null));
+                assert!(matches!(cell(run, i, "stable"), Json::Null));
+            }
+        }
+    }
+}

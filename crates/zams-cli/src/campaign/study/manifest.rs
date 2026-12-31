@@ -85,24 +85,40 @@ fn capture(j: &mut Json) -> Result<Capture> {
     if j.rest().starts_with('"') {
         c.probe = j.string()?;
     } else {
+        // Kind may come last. Check presence even for explicit zero values.
+        let mut start = None;
+        let mut unit = None;
         j.object(|k, j| {
             match k {
                 "name" => c.name = j.string()?,
                 "kind" => c.kind = j.string()?.to_ascii_lowercase(),
                 "probe" => c.probe = j.string()?,
                 "n" => c.n = j.number()?.parse()?,
-                "start" | "t0" => c.start = value(j)?,
+                "start" | "t0" => start = Some(value(j)?),
                 "step" => c.step = Some(value(j)?),
                 "bits" => c.bits = j.number()?.parse()?,
                 "initial" => c.initial = value(j)?,
                 "final" => c.target = value(j)?,
-                "grid" => c.grid = j.array(value)?,
+                "grid" => {
+                    c.grid = j.array(value)?;
+                    if c.grid.is_empty() {
+                        return Err("empty capture grid".into());
+                    }
+                }
                 "drives" => c.drives = j.string()?,
-                "unit" => c.unit = j.string()?,
+                "unit" => unit = Some(j.string()?),
                 _ => return Err(format!("unknown capture field {k}").into()),
             }
             Ok(())
         })?;
+        if unit.is_some() && c.kind != "psd" {
+            return Err(format!("capture unit does not apply to {}", c.kind).into());
+        }
+        if start.is_some() && !matches!(c.kind.as_str(), "samples" | "strobe" | "settling") {
+            return Err(format!("capture start/t0 does not apply to {}", c.kind).into());
+        }
+        c.start = start.unwrap_or_default();
+        c.unit = unit.unwrap_or_default();
     }
     if c.name.is_empty() {
         c.name.clone_from(&c.probe)
@@ -257,6 +273,12 @@ fn test(j: &mut Json) -> Result<Test> {
     }
     let mut names = BTreeSet::new();
     for c in &t.capture {
+        if !c.grid.is_empty()
+            && (!matches!(t.analysis.as_str(), "ac" | "stb" | "noise")
+                || matches!(c.kind.as_str(), "measure" | "device"))
+        {
+            return Err(format!("capture grid does not apply to {} {}", t.analysis, c.kind).into());
+        }
         let valid = match c.kind.as_str() {
             "scalar" | "device" => true,
             "measure" => matches!(t.analysis.as_str(), "dc" | "tran" | "ac" | "cosim"),
@@ -462,6 +484,29 @@ impl Study {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rejects_unused_fields() {
+        let parse = |analysis: &str, fields: &str| {
+            let src = format!(
+                r#"{{"name":"t","netlist":"t.sp","capture":[{{"probe":"q",{fields}}}],"analysis":"{analysis}"}}"#
+            );
+            test(&mut Json::new(&src, "study"))
+        };
+        for (analysis, fields, key) in [
+            ("noise", r#""unit":"V/√Hz""#, "unit"),
+            ("tran", r#""start":"1u""#, "start"),
+            ("tran", r#""t0":0,"kind":"scalar""#, "t0"),
+            ("tran", r#""kind":"samples","n":1,"grid":["1u"]"#, "grid"),
+            ("ac", r#""kind":"measure","grid":[1000]"#, "grid"),
+        ] {
+            let err = parse(analysis, fields).unwrap_err().to_string();
+            assert!(err.contains(key), "{err}");
+        }
+        parse("noise", r#""unit":"V/√Hz","kind":"psd","grid":[1000]"#).unwrap();
+        parse("ac", r#""grid":[1000]"#).unwrap();
+        parse("tran", r#""start":"1u","kind":"samples","n":1"#).unwrap();
+    }
 
     #[test]
     fn from_test_orders_multiple_inputs_and_rejects_set_collisions() -> Result<()> {

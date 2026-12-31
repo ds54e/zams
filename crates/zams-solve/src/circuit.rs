@@ -1502,7 +1502,7 @@ pub struct CircuitBuilder {
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
     jfets: Vec<Arc<crate::device::jfet::Jfet>>,
-    charge_devices: Vec<(String, usize, usize)>,
+    charge_devices: Vec<(String, usize, Box<[usize]>)>,
     devices: Vec<Device>,
     mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
@@ -1843,6 +1843,10 @@ impl CircuitBuilder {
     }
     pub fn resistor_count(&self) -> usize {
         self.resistors.len()
+    }
+
+    pub fn has_inductors(&self) -> bool {
+        !self.inductors.is_empty()
     }
 
     /// Bind streams only after a transient-noise TICER replacement. Surviving
@@ -4379,6 +4383,10 @@ impl CircuitBuilder {
                 .any(|(r, _)| r.library.version() == zams_osdi::AbiVersion::V0_5),
             osdi_accept: self.arenas.iter().any(zams_osdi::OsdiArena::has_accept),
             osdi_events: self.arenas.iter().any(zams_osdi::OsdiArena::has_events),
+            osdi_may_depend_on_time: self
+                .arenas
+                .iter()
+                .any(zams_osdi::OsdiArena::stamp_may_depend_on_time),
             osdi_final_step: self
                 .arenas
                 .iter()
@@ -4733,6 +4741,7 @@ impl CircuitBuilder {
             source_limit: SourceLimit::Normal,
             trapped_flux: Vec::new(),
             floating_jump: None,
+            meyer_seed: None,
             sparse_lu_mode: Default::default(),
             ordering_policy: Default::default(),
             linear_capacity: 1,
@@ -5099,6 +5108,7 @@ struct DeviceLaws {
     osdi05: bool,
     osdi_accept: bool,
     osdi_events: bool,
+    osdi_may_depend_on_time: bool,
     osdi_absdelay: bool,
     osdi_final_step: bool,
     diode_charge_count: usize,
@@ -5131,7 +5141,7 @@ struct DeviceLaws {
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
     jfets: Vec<Arc<crate::device::jfet::Jfet>>,
-    charge_devices: Vec<(String, usize, usize)>,
+    charge_devices: Vec<(String, usize, Box<[usize]>)>,
     devices: Vec<Device>,
     mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
@@ -5468,6 +5478,7 @@ pub struct Circuit {
     trapped_flux: Vec<(Node, f64)>,
     // Belongs to the accepted circuit snapshot, never to its shared workspace.
     pub(crate) floating_jump: Option<f64>,
+    pub(crate) meyer_seed: Option<Arc<[f64]>>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
     pub(crate) ordering_policy: crate::OrderingPolicy,
@@ -15850,11 +15861,8 @@ impl Circuit {
             let trial = self.worker_clone()?;
             let mut seed = state.to_vec();
             trial.seed_uic_devices(&mut seed);
-            if !event_trial && trial.has_meyer_gates() {
-                return Ok(seed);
-            }
             let sources = trial.uic_projection_sources(event_trial)?;
-            let (jump, _, _) = trial.initial_uic_jump(&seed, followed, &sources, backend)?;
+            let (jump, _, _) = trial.initial_uic_jump(&mut seed, followed, &sources, backend)?;
             Ok(jump.x)
         };
         project(true)
@@ -15866,7 +15874,7 @@ impl Circuit {
     // native state before retrying both Q and the jump from declared values.
     pub(crate) fn initial_uic_jump(
         &self,
-        seed: &[f64],
+        seed: &mut [f64],
         followed: bool,
         sources: &UicSources,
         backend: &Backend,
@@ -15884,9 +15892,9 @@ impl Circuit {
         match project(seed, false) {
             Err(_) if followed => {
                 self.native_restore(&original)?;
-                let mut declared = self.initial();
-                self.seed_uic_devices(&mut declared);
-                project(&declared, true)
+                seed.copy_from_slice(&self.core.init);
+                self.seed_uic_devices(seed);
+                project(seed, true)
             }
             result => result,
         }
@@ -15994,19 +16002,22 @@ impl Circuit {
             .then(|| core.mos1_group.len() + self.meyer_gates().count() + core.diode_charge_count)
     }
 
-    pub(crate) fn meyer_start(&self, x: &[f64]) -> Result<(Self, Vec<f64>)> {
-        // The first Newton tangent needs the driven gate bias, especially
-        // for a common source node with no independent storage. Only the
-        // guess sees these voltages. History still uses the declared IC.
-        let mut guess = x.to_vec();
-        self.seed_uic_supplies(&mut guess, &mut vec![false; x.len()])?;
+    pub(crate) fn restore_meyer_history(&self, q: &mut [f64], initial: &[f64]) {
+        for gate in self.meyer_gates() {
+            for rate in &gate.nodes[4..] {
+                q[rate.0] = initial[rate.0];
+            }
+        }
+    }
+
+    pub(crate) fn meyer_start(&self, seed: &[f64]) -> Self {
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
         for gate in self.meyer_gates() {
-            core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
+            core.devices[gate.index] = Device(Arc::new(gate.at_start(seed)));
             core.damping_devices.push(gate.index);
         }
-        Ok((start, guess))
+        start
     }
 
     pub(crate) fn initial_charge(&self, x: &[f64]) -> Result<Vec<f64>> {
@@ -17640,8 +17651,8 @@ impl Circuit {
             })
     }
 
-    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64) -> Result<()> {
-        if !self.forcing_repeats(start, period) {
+    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64, x: &[f64]) -> Result<()> {
+        if !self.forcing_repeats(start, period) || !self.osdi_forcing_repeats(start, period, x)? {
             return Err(error(
                 "prescribed forcing does not repeat at the requested period",
             ));
@@ -17667,7 +17678,11 @@ impl Circuit {
     // A flat load permits clock skips only up to its next knot. Comparing
     // endpoint values alone would miss a pulse wholly inside a macro-step.
     pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {
-        if !self.core.smooth.is_empty() || !self.device_forcing_repeats(period) {
+        // Agreement on earlier cycles cannot bound a delayed OSDI pulse.
+        if self.core.osdi_may_depend_on_time
+            || !self.core.smooth.is_empty()
+            || !self.device_forcing_repeats(period)
+        {
             return start;
         }
         let mut limit = f64::INFINITY;
@@ -17734,7 +17749,9 @@ impl Circuit {
     }
 
     pub(crate) fn has_opaque_time_law(&self) -> bool {
-        self.core.devices.iter().any(|d| !d.0.soa_time_resolved()) || !self.core.smooth.is_empty()
+        self.core.osdi_may_depend_on_time
+            || self.core.devices.iter().any(|d| !d.0.soa_time_resolved())
+            || !self.core.smooth.is_empty()
     }
 
     /// Structural dependency block of each transient unknown, in solve order.
@@ -17785,6 +17802,7 @@ impl Circuit {
                 .sources
                 .iter()
                 .any(|(_, _, s)| !matches!(s, Source::Dc(_)))
+                || self.core.osdi_may_depend_on_time
                 || self.core.devices.iter().any(|d| !d.0.is_time_invariant())
                 || self.next_drive_break(time).is_some())
     }
@@ -17838,7 +17856,8 @@ impl Circuit {
     pub(crate) fn has_driven_nonlinear_component(&self, time: f64, uic: bool) -> bool {
         // Releasing initial charge or flux can drive a nonlinear transition
         // even when every independent source stays at its DC value.
-        if uic || !self.core.ic_nodes.is_empty() {
+        // An OSDI stamp can itself supply the drive on a DC-only deck.
+        if uic || !self.core.ic_nodes.is_empty() || self.core.osdi_may_depend_on_time {
             return self.traits().nonlinear();
         }
         if !self.has_driven_nonlinearity(time) {
@@ -18693,9 +18712,19 @@ impl Circuit {
         self.pulse_resets_after(time.next_down()).any(|t| t == time)
     }
 
-    // Only the incoming trial sees the left limit. Keep the actual time for
-    // all other sources, device evaluations and coincident events.
-    pub(crate) fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
+    /// A vertical knot within a repeating PWL has two levels at the
+    /// same time. Look up the incoming segment in the actual cycle.
+    pub fn is_repeating_pwl_jump(&self, time: f64) -> bool {
+        self.core.periodic_current_jumps.iter().any(|&i| {
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return false };
+            let [_, (end, incoming)] = p.segment(time.next_down()).0;
+            end == time && incoming != p.value(time)
+        })
+    }
+
+    /// Return the incoming source view for a step landing on a jump.
+    /// Keep the actual time for other sources and device evaluations.
+    pub fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
         let jumps = &self.core.source_jumps;
         let fixed = jumps.get(jumps.partition_point(|&t| t <= start)).copied();
         let periodic = self
@@ -18718,6 +18747,15 @@ impl Circuit {
         (td <= end).then(|| Self {
             source_limit: SourceLimit::Incoming { start, end, onset: Some(td) },
             ..self.clone()
+        })
+    }
+
+    // Current steps and changes of slope also trigger a projection, but
+    // only a voltage discontinuity can require an ideal source impulse.
+    pub(crate) fn voltage_source_jump(&self, incoming: &Self, t: f64) -> bool {
+        self.core.q.pat.nnz() != 0 && self.startup_voltage_sources().any(|(_, i)| {
+            incoming.source_value(DcTerms::CLEAN, i, t, true)
+                != self.source_value(DcTerms::CLEAN, i, t, true)
         })
     }
 
@@ -20093,7 +20131,7 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         Ok(self
-            .jump_with_current(t, guess, charge, &[], &[], backend)?
+            .jump_with_current(t, guess, charge, &[], Default::default(), backend)?
             .x)
     }
 
@@ -20116,11 +20154,12 @@ impl Circuit {
         guess: &[f64],
         charge: &[f64],
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<JumpSolution> {
         let target = JumpCharge {
-            knees,
+            knees: constraints.knees,
+            sources: constraints.sources.filter(|s| !s.released.is_empty()),
             ..JumpCharge::fixed(charge)
         };
         self.project_jump(t, guess, target, current, backend)
@@ -20603,7 +20642,7 @@ impl Circuit {
         } else {
             w.prepare_linear_stage(self, eq, plan)
         };
-        // UIC source impulses replace nodal charge constraints with KVL
+        // Ideal source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
         // An internal clamp cannot set the common voltage of an inductive
@@ -22912,12 +22951,12 @@ impl Circuit {
         t: f64,
         seed: &JumpSeed,
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..32 {
             let JumpSolution { x, floating_group } =
-                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, knees, backend)
+                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
                     .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
             if floating_group {
                 self.record_floating_jump(t);
@@ -23371,6 +23410,12 @@ struct ChargeComponent {
     rows: Vec<usize>,
     // Empty for a floating component. Otherwise only the small shunt survives.
     column_sums: BTreeMap<usize, f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JumpConstraints<'a> {
+    pub knees: &'a [ChargeKnee],
+    pub sources: Option<&'a UicSources>,
 }
 
 #[derive(Clone, Copy)]

@@ -316,22 +316,24 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
 // Keep symbolic .param cards for repeated elaboration. The CLI reader
 // resolves includes and continuations and consumes .save/.print directives.
 fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
-    let (cards, _) = crate::deck::load_inputs(path, &BTreeMap::new(), false, None)?;
+    let (mut cards, _) = crate::deck::load_inputs(path, &BTreeMap::new(), false, None)?;
     if cards.rows.is_some() {
         return Err("opt does not support data-table sweeps".into());
     }
-    let mut lines = cards.spice_lines()?.to_vec();
-    lines.retain(|line| !cards::study_output(line));
-    for line in &mut lines {
-        if cards::is_include(cards::split(&line.text).0) {
-            return Err("opt does not support deferred includes".into());
-        }
-        crate::front::normalize_spice_units(line)?;
+    if cards
+        .lines
+        .iter()
+        .any(|line| cards::is_include(cards::split(&line.text).0))
+    {
+        return Err("opt does not support deferred includes".into());
     }
+    cards.prepare_spice_study("opt")?;
+    let mut lines = cards.lines;
+    lines.retain(|line| !cards::study_output(line));
     if let Some(grid) = corners {
         lines.splice(..0, corner_axes(&lines, grid)?);
     }
-    Ok(SpiceTemplate::from_lines(lines)?)
+    Ok(SpiceTemplate::from_lines(lines)?.with_meyer_mos1())
 }
 
 // The optimizer accepts SPICE decks. Keep the requested spelling for
@@ -1043,6 +1045,20 @@ fn response_scale(value: f64, unit_gradient: &[f64]) -> f64 {
     }
 }
 
+fn normalize_pareto_constraint(plane: &mut Metric, scale: f64) -> Solve<()> {
+    if !scale.is_finite() || scale <= 0. {
+        return Err(invalid("invalid Pareto constraint scale"));
+    }
+    for x in std::iter::once(&mut plane.value).chain(&mut plane.gradient) {
+        let normalized = *x / scale;
+        if !normalized.is_finite() || (normalized == 0. && *x != 0.) {
+            return Err(invalid("unrepresentable Pareto constraint scale"));
+        }
+        *x = normalized;
+    }
+    Ok(())
+}
+
 impl Problem {
     fn named(&self, values: &[f64]) -> String {
         let parameters: BTreeMap<_, _> = self
@@ -1096,12 +1112,23 @@ impl Problem {
             spice_evals: 0, // A cache hit in either sweep. Count the solve once below.
             ..measure(initial)?
         };
+        // Constraint planes compete with normalized objectives. Freeze one
+        // scale per plane for both sweeps, including limits at zero.
+        let scales: Vec<_> = start
+            .constraints
+            .iter()
+            .map(|g| response_scale(g.value, &self.scaled(&g.gradient)))
+            .collect();
         let evaluate = |x: &[f64]| {
-            if x == initial {
-                Ok(start.clone())
+            let mut eval = if x == initial {
+                start.clone()
             } else {
-                measure(x)
+                measure(x)?
+            };
+            for (g, &scale) in eval.constraints.iter_mut().zip(&scales) {
+                normalize_pareto_constraint(g, scale)?;
             }
+            Ok(eval)
         };
         let endpoints = ParetoConfig {
             workers,
@@ -1133,8 +1160,8 @@ impl Problem {
             ..Default::default()
         };
         let front = pareto_adjoint::optimize(initial, &bounds, &config, evaluate)?;
-        // Certify in the sweep's unit box and normalized objectives. Keep the
-        // original multipliers and tradeoff for the physical gradients below.
+        // Only the residual uses normalized objectives and the unit box.
+        // Report objective gradients, alpha and tradeoff from the physical KKT solve.
         let unit_bounds = vec![[0., 1.]; bounds.len()];
         let mut residuals = Vec::with_capacity(front.pareto_points);
         for p in &front.points {
@@ -1168,7 +1195,8 @@ impl Problem {
                 .limits
                 .iter()
                 .zip(&p.constraints)
-                .map(|(l, g)| (l.label.clone(), -g))
+                .zip(&scales)
+                .map(|((l, g), scale)| (l.label.clone(), -g * scale))
                 .collect::<BTreeMap<_, _>>()
         };
         let mut details = Details::dc("pareto", "Circuit::dc_design");
@@ -1543,6 +1571,16 @@ impl Problem {
         let bounds: Vec<_> = self.variables.iter().map(|v| v.bounds.into()).collect();
         let cost = self.spec.cost.as_ref().unwrap();
         let limits = &self.spec.limits;
+        // The elastic penalty compares all limits in a single maximum.
+        // Scale small bounds and their tangents together so a voltage
+        // violation cannot hide a comparable fractional current violation.
+        let unit = |limit: &Limit| {
+            if limit.bound == 0. {
+                1.
+            } else {
+                limit.bound.abs().min(1.)
+            }
+        };
         let config = MinimaxConfig {
             workers,
             max_evaluations: budget,
@@ -1567,7 +1605,7 @@ impl Problem {
                     .collect::<Solve<Vec<_>>>()?;
                 Ok(CornerResponse {
                     objective: cost.value(&y, 0.),
-                    constraints: limits.iter().map(|l| -l.margin(&y)).collect(),
+                    constraints: limits.iter().map(|l| -l.margin(&y) / unit(l)).collect(),
                 })
             },
             |(i, vars), x| {
@@ -1579,7 +1617,7 @@ impl Problem {
                         .collect(),
                     constraints: limits
                         .iter()
-                        .map(|l| dy[l.probe].iter().map(|d| -l.sign * d).collect())
+                        .map(|l| dy[l.probe].iter().map(|d| -l.sign * d / unit(l)).collect())
                         .collect(),
                 })
             },
@@ -1630,11 +1668,10 @@ impl Problem {
                 "kkt_stationarity_residual".into(),
                 report.kkt_stationarity_residual.to_string(),
             ),
-            (
-                "max_constraint_violation".into(),
-                report.max_constraint_violation.to_string(),
-            ),
         ]);
+        // Convert the signed margins back to the user's units before
+        // computing the largest reported violation.
+        let mut violation = 0_f64;
         let margins = limits
             .iter()
             .enumerate()
@@ -1643,10 +1680,15 @@ impl Problem {
                     .responses
                     .iter()
                     .map(|row| -row.constraints[j])
-                    .fold(f64::INFINITY, f64::min);
+                    .fold(f64::INFINITY, f64::min)
+                    * unit(l);
+                violation = violation.max(-margin);
                 (l.label.clone(), margin)
             })
             .collect();
+        details
+            .fields
+            .insert("max_constraint_violation".into(), violation.to_string());
         Ok(Solution {
             x: report.x,
             initial_objective: report.initial_t,
@@ -2225,6 +2267,29 @@ impl Solution {
         }
         Ok(())
     }
+}
+
+#[test]
+fn pareto_constraint_scaling_checks_values_and_derivatives() {
+    let scaled = |value, derivative, scale| {
+        let mut plane = Metric {
+            value,
+            gradient: vec![derivative],
+        };
+        normalize_pareto_constraint(&mut plane, scale).map(|()| plane)
+    };
+    assert_eq!(response_scale(0., &[0.]), 1.);
+    for scale in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(scaled(0., 0., scale).is_err());
+    }
+    let tiny = f64::from_bits(1);
+    for (x, scale) in [(1., tiny), (tiny, 2.)] {
+        assert!(scaled(x, 0., scale).is_err());
+        assert!(scaled(0., x, scale).is_err());
+    }
+    let plane = scaled(tiny, -tiny, tiny).unwrap();
+    assert_eq!(plane.value, 1.);
+    assert_eq!(plane.gradient, [-1.]);
 }
 
 #[test]

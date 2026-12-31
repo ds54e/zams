@@ -5,7 +5,7 @@ use super::{
     PathBuf, Result, SourceLine, SpiceComments, SpiceDeck, SpiceElement, SpiceLine,
 };
 use crate::circuit::SourceMultiplier;
-use crate::expr::references_name;
+use crate::expr::{references_name, references_parameter};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 #[derive(Default)]
 struct Block {
     instances: BTreeMap<String, Option<SourceLine>>,
-    formal_m: bool,
+    globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
     temperature: Option<(String, Option<SourceLine>)>,
@@ -54,6 +54,91 @@ struct Block {
 }
 
 impl Block {
+    // A later instance can declare a global used by an earlier sibling.
+    // Follow lexical bindings before flattening, visiting each definition
+    // once even when many instances share it or the hierarchy has a cycle.
+    fn collect_globals(&self, globals: &mut BTreeSet<String>) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![vec![self]];
+        while let Some(lexical) = pending.pop() {
+            let body = lexical.last().unwrap();
+            globals.extend(body.globals.iter().cloned());
+            for card in &body.cards {
+                if card.kind.unwrap_or(card.cmd.as_bytes()[0]) != b'x' {
+                    continue;
+                }
+                let at = |e| super::located(card.source.as_ref(), e);
+                let words = fields_with_pins(&card.args, 0..usize::MAX).map_err(at)?;
+                let (names, _) = header(&words).map_err(at)?;
+                let sub = names
+                    .last()
+                    .ok_or_else(|| at(error("missing subcircuit name")))?;
+                if let Some((frame, child)) = find_subcircuit(lexical.iter().copied(), sub) {
+                    if seen.insert(std::ptr::from_ref(child)) {
+                        let mut scope = lexical[..=frame].to_vec();
+                        scope.push(child);
+                        pending.push(scope);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reads_free_parameter(&self, name: &str) -> bool {
+        !self.params.contains_key(name)
+            && (self.reads_argument(name)
+                || self
+                    .children
+                    .values()
+                    .any(|child| child.reads_free_parameter(name)))
+    }
+
+    fn step_element(&self, name: &str) -> Result<bool> {
+        if !name.starts_with(['r', 'c', 'l', 'v', 'i']) {
+            return Ok(false);
+        }
+        for card in &self.cards {
+            if !card
+                .rc
+                .as_ref()
+                .map_or_else(|| card.cmd == name, |rc| rc.contains(name))
+            {
+                continue;
+            }
+            let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+            if matches!(kind, b'v' | b'i') {
+                return Ok(true);
+            }
+            if matches!(kind, b'r' | b'c' | b'l') {
+                if !self.params.contains_key(name) {
+                    return Ok(true);
+                }
+                // Packed passives have literal values. For other passives,
+                // CL out 0 {ceff} with ceff={cl/2} still sweeps cl.
+                if card.rc.is_none() {
+                    let fields = fields_with_pins(&card.args, 0..2)?;
+                    let (args, _) = instance_fields(kind, &fields)?;
+                    if args
+                        .get(2..)
+                        .is_some_and(|rhs| references_parameter(&rhs.join(" "), name, &self.params))
+                    {
+                        return Ok(false);
+                    }
+                }
+                // A reference elsewhere (including another .param) makes
+                // choosing the literal element silently freeze that use.
+                if self.reads_argument(name) {
+                    return Err(error(format!(
+                        "ambiguous .step target {name}: both a passive and a parameter used elsewhere. Use .step param {name} to sweep the parameter"
+                    )));
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // Check this body only. A free argument is inherited by instantiated
     // descendants, never by an unused subcircuit definition.
     fn reads_argument(&self, name: &str) -> bool {
@@ -539,7 +624,7 @@ fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
 fn block(
     cards: &mut impl Iterator<Item = Card>,
     name: Option<&str>,
-    globals: &mut BTreeSet<String>,
+    scoped_globals: &mut bool,
     depth: usize,
     spectre: bool,
 ) -> Result<Block> {
@@ -576,7 +661,7 @@ fn block(
                         ))));
                     }
                 }
-                let mut inner = block(cards, Some(&child), globals, depth + 1, spectre)?;
+                let mut inner = block(cards, Some(&child), scoped_globals, depth + 1, spectre)?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -585,7 +670,6 @@ fn block(
                             .or_insert_with(|| loc.clone());
                     }
                 }
-                inner.formal_m = params.contains_key("m");
                 params.append_locals(&mut inner.params);
                 inner.params = params;
                 inner.ports = names;
@@ -630,7 +714,9 @@ fn block(
                         error("expected .global node names"),
                     ));
                 }
-                globals.extend(names.into_iter().map(str::to_ascii_lowercase));
+                *scoped_globals |= name.is_some();
+                body.globals
+                    .extend(names.into_iter().map(str::to_ascii_lowercase));
             }
             ".temp" => {
                 let at = |e| super::located(card.source.as_ref(), e);
@@ -722,6 +808,20 @@ fn gf180_model(name: &str) -> Option<std::borrow::Cow<'static, str>> {
     })
 }
 
+fn find_subcircuit<'a>(
+    lexical: impl DoubleEndedIterator<Item = &'a Block> + ExactSizeIterator + Clone,
+    sub: &str,
+) -> Option<(usize, &'a Block)> {
+    let find = |key: &str| {
+        lexical
+            .clone()
+            .enumerate()
+            .rev()
+            .find_map(|(i, block)| block.children.get(key).map(|child| (i, child)))
+    };
+    find(sub).or_else(|| gf180_model(sub).as_deref().and_then(find))
+}
+
 enum MosModel<'a> {
     Exact(&'a ModelBinding),
     Family(&'a BinFamily),
@@ -740,7 +840,7 @@ fn terminal_name(name: &str, spectre: bool) -> &str {
 #[derive(Default)]
 struct Scope<'a> {
     local_temp: Option<f64>,
-    source_steps: Definitions,
+    element_steps: Definitions,
     // Spectre terminal spelling survives lowering to SPICE device syntax.
     spectre: bool,
     multiplier: f64,
@@ -932,6 +1032,7 @@ pub(super) fn single_point(
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
+    meyer_mos1: bool,
     root: Block,
     spectre: bool,
     globals: BTreeSet<String>,
@@ -1161,8 +1262,18 @@ impl SpiceTemplate {
         spectre_params: Option<&BTreeMap<String, &str>>,
     ) -> Result<Self> {
         let spectre = spectre_params.is_some();
-        let mut globals = BTreeSet::new();
-        let mut root = block(&mut cards.into_iter(), None, &mut globals, 0, spectre)?;
+        let mut scoped_globals = false;
+        let mut root = block(
+            &mut cards.into_iter(),
+            None,
+            &mut scoped_globals,
+            0,
+            spectre,
+        )?;
+        let mut globals = std::mem::take(&mut root.globals).into_iter().collect();
+        if scoped_globals {
+            root.collect_globals(&mut globals)?;
+        }
         // Native parameters and embedded .param cards have both been lowered
         // to .param. Only the SPICE declaration shadows a temperature sweep.
         let declared_temp = root.params.contains_key("temp")
@@ -1258,25 +1369,33 @@ impl SpiceTemplate {
                 ));
             }
         }
-        // A bare axis such as "vth" can also be a parameter when no
-        // top-level independent source has that name.
-        grid.source_steps.retain(|name| {
-            ordinary
-                .iter()
-                .any(|card| card.cmd == *name && matches!(card.kind, None | Some(b'v' | b'i')))
-        });
         // Apply the same precedence to device options as to expression bindings.
         ordinary.extend(temperatures);
         root.cards = ordinary;
+        for name in std::mem::take(&mut grid.element_steps) {
+            if root.step_element(&name)? {
+                grid.element_steps.push(name);
+            } else if !root.params.contains_key(&name) && !root.reads_free_parameter(&name) {
+                return Err(error(format!("unknown .step target {name}")));
+            }
+        }
         Ok(Self {
             root,
             spectre,
             globals,
             grid,
             unique_elements: Default::default(),
+            meyer_mos1: false,
             declared_temp,
             declared_temper: !spectre && declared_temper,
         })
+    }
+
+    /// Use the SPICE Meyer gate law for level-one TOX cards at every
+    /// elaborated point, including parameter edits and cold rebuilds.
+    pub fn with_meyer_mos1(mut self) -> Self {
+        self.meyer_mos1 = true;
+        self
     }
 
     pub fn grid(&self) -> &super::SweepGrid {
@@ -1370,16 +1489,16 @@ impl SpiceTemplate {
                 }
             }
         }
-        let (source_steps, mut overrides) =
-            super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
+        let (element_steps, mut overrides) =
+            super::expr::sweep_bindings(&coordinates, &self.grid.element_steps);
         if self.declared_temp {
             overrides.remove("temp");
         }
         // Sweep values become decimal literals here. Preserve provenance for
-        // parameter bindings only, since a source step cannot shadow a parameter.
+        // parameter bindings only, since an element step cannot shadow a parameter.
         tainted.retain(|name| overrides.contains_key(name));
         let scope = Scope {
-            source_steps,
+            element_steps,
             spectre: self.spectre,
             ports: self
                 .root
@@ -1404,6 +1523,7 @@ impl SpiceTemplate {
             ..Default::default()
         };
         let mut deck = SpiceDeck {
+            meyer_mos1: self.meyer_mos1,
             parameters: scope.values.root_parameters(),
             elements: Vec::with_capacity(
                 self.root.cards.iter().filter(|c| primitive_card(c)).count(),
@@ -1623,7 +1743,11 @@ impl<'a> Elaborator<'a> {
             if let Some(rc) = &first.rc {
                 current.remaining = rest;
                 self.charge(rc.len())?;
-                if self.compact && scope.multiplier == 1. && !rc.models(scope) {
+                if self.compact
+                    && scope.multiplier == 1.
+                    && !rc.models(scope)
+                    && !scope.element_steps.keys().any(|name| rc.contains(name))
+                {
                     self.compiler.emit_rc(deck, scope, first, rc, globals)?;
                 } else {
                     for i in 0..rc.len() {
@@ -1679,15 +1803,8 @@ impl<'a> Elaborator<'a> {
                 let sub = names
                     .pop()
                     .ok_or_else(|| at(error("missing subcircuit name")))?;
-                let find = |key: &str| {
-                    scope
-                        .lexical
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find_map(|(i, frame)| frame.block.children.get(key).map(|b| (i, b)))
-                };
-                let definition = find(&sub).or_else(|| gf180_model(&sub).as_deref().and_then(find));
+                let definition =
+                    find_subcircuit(scope.lexical.iter().map(|frame| frame.block), &sub);
                 if !explicit
                     && definition.is_none()
                     && names.len() == 4
@@ -1737,12 +1854,13 @@ impl<'a> Elaborator<'a> {
                         names.len()
                     ))));
                 }
-                // Undeclared m replicates the whole instance. SPICE formals
-                // live on the header. Spectre also allows local parameters
-                // to be overridden, so a declared m there is a formal too.
+                // Only an m absent from both header and body replicates the instance.
                 let mut multiplier = scope.multiplier;
-                let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
-                let implicit_m = if formal_m { None } else { params.remove("m") };
+                let implicit_m = if inner.params.contains_key("m") {
+                    None
+                } else {
+                    params.remove("m")
+                };
                 if explicit {
                     params.spectre_call = true;
                     if let Some(key) = params.keys().find(|k| !inner.params.contains_key(*k)) {
@@ -1808,7 +1926,7 @@ impl<'a> Elaborator<'a> {
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {
                     local_temp: scope.local_temp,
-                    source_steps: Definitions::new(),
+                    element_steps: Definitions::new(),
                     spectre: scope.spectre,
                     multiplier,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
@@ -2594,6 +2712,12 @@ fn element(
         source,
         Some((&deck.expansion.paths, globals)),
     )?;
+    if matches!(element.kind, 'v' | 'i')
+        && scope.element_steps.contains_key(cmd)
+        && element.args.iter().any(|arg| super::is_waveform(arg))
+    {
+        deck.stepped_waveform.get_or_insert_with(|| cmd.to_owned());
+    }
     if let Some(polar) = polar {
         deck.ac_sources
             .insert(deck.elements.len() + deck.expansion.element_count(), polar);
@@ -2825,6 +2949,50 @@ pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPr
     primitive(&scope, &Default::default(), w[0], None, &w[1..], None, None)
 }
 
+// Replace only a scalar nominal, keeping modifiers and initial conditions.
+// A model alone, a table or a charge/flux law has no scalar to sweep.
+fn stepped_passive<'a>(
+    cmd: &str,
+    kind: u8,
+    args: &[&'a str],
+    value: &'a str,
+    model: impl Fn(&str) -> bool,
+) -> Result<Vec<&'a str>> {
+    let invalid = || error(format!("cannot .step {cmd} without a scalar nominal value"));
+    let mut keys = args
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1] == "=")
+        .peekable();
+    let positional = keys.peek().map_or(args.len(), |(i, _)| *i);
+    let mut nominal = None;
+    while let Some((i, pair)) = keys.next() {
+        let key = pair[0].to_ascii_lowercase();
+        if key == "q" || key == "flux" {
+            return Err(invalid());
+        }
+        if key.as_bytes() == [kind] || (kind == b'c' && key == "cap") {
+            let end = keys.peek().map_or(args.len(), |(j, _)| *j);
+            if i + 2 >= end || nominal.replace(i + 2..end).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    let range = match (&args[..positional], nominal) {
+        ([], Some(range)) => range,
+        ([name], Some(range)) if model(name) => range,
+        ([name], None) if model(name) => return Err(invalid()),
+        ([a, _], None) if kind == b'r' && model(a) => 1..2,
+        ([_, b], None) if kind == b'r' && model(b) => 0..1,
+        ([first, ..], None) if !first.eq_ignore_ascii_case("table") => 0..positional,
+        _ => return Err(invalid()),
+    };
+    super::expr::check_syntax(&args[range.clone()].join(" "))?;
+    let mut stepped = args.to_vec();
+    stepped.splice(range, [value]);
+    Ok(stepped)
+}
+
 fn primitive(
     scope: &Scope,
     models: &super::models::ModelTable,
@@ -2964,13 +3132,20 @@ fn primitive(
     let mut args = poly.as_ref().map_or(&w[count..], |poly| &poly.coefficients);
     let mut bias;
     let mut excitation = None;
+    let stepped;
+    if matches!(kind, b'r' | b'c' | b'l') {
+        if let Some(value) = scope.element_steps.get(cmd) {
+            stepped = stepped_passive(cmd, kind, args, value, |key| lookup_model(key).is_some())?;
+            args = &stepped;
+        }
+    }
 
     if matches!(kind, b'v' | b'i') {
         let (source, fields) = split_ac(args);
         bias = source;
         // Use the sweep coordinate as the DC expression before applying
         // current multiplicity. Leave AC and transient clauses intact.
-        if let Some(dc) = scope.source_steps.get(cmd) {
+        if let Some(dc) = scope.element_steps.get(cmd) {
             let end = bias
                 .iter()
                 .position(|v| super::is_waveform(v))

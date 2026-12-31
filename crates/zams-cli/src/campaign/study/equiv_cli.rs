@@ -1,6 +1,10 @@
 //! File and command-line boundary for the single-probe kernel.
 use super::equiv::{compare, Limits, Mode, Report, Trace};
-use crate::{number, Result};
+use crate::{
+    number,
+    wave::raw::{Observable, RawType},
+    Result,
+};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -19,7 +23,7 @@ a and b waveform paths relative to the manifest or absolute, and optional proces
 voltage_v and temp_c. Name and process are nonempty strings of at most 256 bytes.
 Exit 0 if all pass, 1 for mismatch, 3 for invalid input. The first corner with the
 highest nonzero exit is worst_corner (null on success).
-Each file must contain one time_s run and one corresponding signal.
+Each file must contain one time_s run and one voltage signal.
 Tube mode requires equal spans. --delta-t bounds the shift of the whole recording
 given by the difference in start times. With a common start, compare at zero shift.
 On identical time axes each sample pair must agree within --epsilon-v.
@@ -70,6 +74,9 @@ fn read(path: &Path) -> Result<(Vec<f64>, Vec<f64>)> {
     let mut reader = Reader::open(open_regular(path)?)?;
     let time = reader.time_column()?;
     if reader.run_count() != 1 || reader.labels().len() != 2 {
+        return Err(HELP.into());
+    }
+    if Observable::parse(&reader.labels()[1 - time])?.kind() != RawType::Voltage {
         return Err(HELP.into());
     }
     let rows = reader.run_rows(0)?;

@@ -126,6 +126,9 @@ impl RcColumns {
     pub(super) fn len(&self) -> usize {
         self.kind.len()
     }
+    pub(super) fn contains(&self, name: &str) -> bool {
+        name.starts_with(['r', 'c']) && (0..self.len()).any(|i| self.name(i) == name)
+    }
     fn name(&self, i: usize) -> &str {
         let [a, b, _] = self.spans[i];
         &self.bytes[a as usize..b as usize]
@@ -1183,12 +1186,17 @@ mod tests {
 
     #[test]
     fn implicit_multiplier_obeys_argument_order_without_shadowing_local_m() -> Result<()> {
+        // The local m belongs to a descendant. Declaring it on leaf itself
+        // would make the two calls override a formal instead of replicating.
         let t = template(
             ".param copies=5
              .subckt outer p
               .subckt leaf p copies=1
+              .subckt unit n
               .param m=60
-              R1 p 0 m
+              R1 n 0 m
+              .ends
+              Xr p unit
               C1 p 0 plate m=0
               C2 p 0 plate m={copies}
               .model plate C(cap=1p)

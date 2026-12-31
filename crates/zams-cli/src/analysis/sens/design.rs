@@ -298,21 +298,22 @@ impl Request<'_> {
         if self.analysis == "stb" {
             let grid = lti::prepare_sweep(deck, "stb", self.flags)?;
             let probe = &deck.stb.as_ref().ok_or("missing .stb")?.probe;
-            let mut report = if let Some(keys) = keys {
-                let params: Vec<_> = keys
-                    .iter()
-                    .cloned()
-                    .map(AcMismatchParameter::Primitive)
-                    .collect();
-                c.stb_refined_margins(&grid, probe, &params, &[vec![(0, 1.)]], None, backend)
-                    .map_err(crate::outcome::execution)?
-            } else {
-                c.stb_refined_margins(&grid, probe, &[], &[], None, backend)
-                    .map_err(crate::outcome::execution)?
-            };
-            if self.probes.contains(&"pm") {
-                super::super::acmatch::align_phase_margin(&c, probe, self.workers, &mut report)?;
-            }
+            let params: Vec<_> = keys
+                .into_iter()
+                .flatten()
+                .cloned()
+                .map(AcMismatchParameter::Primitive)
+                .collect();
+            let columns = [vec![(0, 1.)]];
+            let report = super::super::acmatch::lowest_refined_margins(
+                &c,
+                (probe, &grid),
+                &params,
+                if grad { &columns } else { &[] },
+                None,
+                self.workers,
+                backend,
+            )?;
             return self
                 .probes
                 .iter()

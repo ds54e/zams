@@ -139,6 +139,32 @@ fn switched_transient_moves_landings_and_preserves_charge() {
 }
 
 #[test]
+fn charge_startup_ignores_nodeset_guesses() {
+    let deck = "switched RC
+V1 in 0 1
+Vg g 0 PULSE(0 1 0.3u 10.3n 10.7n 0.3u 1u)
+R1 in out 1k
+C1 out 0 1n
+S1 out a g 0 sw
+Ra a 0 1k
+.model sw sw vt=0.5 vh=0.1377 ron=1 roff=1g
+.tran 1n 1u
+.end";
+    let run = |text: &str| {
+        Fixture::new(text).run(
+            &["swcap", "test.sp", "--startup", "charge", "--param", "R1"],
+            0,
+        )
+    };
+    let plain = run(deck);
+    assert_eq!(
+        run(&deck.replace(".tran", ".nodeset v(out)=0.9\n.tran")),
+        plain
+    );
+    assert_ne!(run(&deck.replace(".tran", ".ic v(out)=0.9\n.tran")), plain);
+}
+
+#[test]
 fn current_feedback_buck_moves_events_with_inductance_and_threshold() {
     // The sensed current must start from the inductor IC. This converter
     // has no settled DC contact state.

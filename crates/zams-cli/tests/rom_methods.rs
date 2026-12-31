@@ -232,6 +232,99 @@ fn pod_deim_replays_diode_and_mos1_transients_with_identical_worker_reports() {
     }
 }
 
+fn full_rank_replay(b: &Bench) -> Json {
+    let run = |workers| {
+        b.ok(&[
+            "rom",
+            "case.sp",
+            "--method",
+            "pod-deim",
+            "--order",
+            "2",
+            "--threads",
+            workers,
+            "--json",
+        ])
+    };
+    let report = run("1");
+    assert_eq!(report, run("4"));
+    assert_eq!(report, run("8"));
+    let doc = json::parse(&report);
+    let s = &doc["summary"];
+    assert_eq!(s["original_order"].number(), 2.);
+    assert_eq!(s["reduced_order"].number(), 2.);
+    assert!(s["max_voltage_error_v"].number() < 1e-9, "{report}");
+    assert!(s["trajectory_relative_error"].number() < 1e-9, "{report}");
+    doc
+}
+
+fn check_half_volt_jump(network: &str) {
+    let b = Bench::new();
+    b.deck(&format!(
+        "Vin in 0 PWL(0 0 10u 0 10u 1 50u 1)
+{network}
+D1 b 0 dd
+.model dd d is=1e-14
+.tran 0.5u 50u"
+    ));
+    let run = |workers| b.ok(&["sim", "case.sp", "--probe", "v(a)", "--threads", workers]);
+    let csv = run("1");
+    assert_eq!(csv, run("4"));
+    assert_eq!(csv, run("8"));
+    // Check the right limit in the full trajectory. The replay certificate
+    // bounds the lifted error at every accepted point, including this edge.
+    let mut samples = csv.lines().skip(1).map(|row| {
+        let (t, v) = row.split_once(',').unwrap();
+        (t.parse::<f64>().unwrap(), v.parse::<f64>().unwrap())
+    });
+    let (t, before) = samples.nth(18).unwrap();
+    assert!((t - 9.5e-6).abs() < 1e-18 && before.abs() < 1e-9);
+    let (t, edge) = samples.next().unwrap();
+    assert!(
+        (t - 10e-6).abs() < 1e-18 && (edge - 0.5).abs() < 1e-9,
+        "{t} {edge}"
+    );
+    full_rank_replay(&b);
+}
+
+#[test]
+fn pod_deim_conserves_charge_across_a_capacitively_coupled_step() {
+    check_half_volt_jump("C1 in a 1n\nC2 a 0 1n\nR1 a 0 1k\nR2 a b 1k\nC3 b 0 1n");
+}
+
+#[test]
+fn pod_deim_updates_resistive_nodes_at_the_step() {
+    // A capacitor at b mixes the dynamic and algebraic rows in POD coordinates.
+    check_half_volt_jump("R1 in a 1k\nR2 a b 1k\nC3 b 0 1n");
+    // Purely resistive divider with an independent, biased diode branch.
+    check_half_volt_jump("R1 in a 1k\nR2 a 0 1k\nVbias bias 0 1\nR3 bias b 1k");
+}
+
+#[test]
+fn pod_deim_full_rank_lands_on_the_incoming_pwl_step() {
+    let b = Bench::new();
+    let voltage = "Vin in 0 PWL(0 0 10u 0 10u 1 50u 1)\nR1 in a 1k";
+    let current = "Iin 0 a PWL(0 0 10u 0 10u 1m 50u 1m)\nR1 a 0 1k";
+    for (source, stop) in [(voltage, "10.2u"), (voltage, "50u"), (current, "50u")] {
+        b.deck(&format!(
+            "{source}
+C1 a 0 1n
+R2 a b 1k
+C2 b 0 1n
+D1 b 0 dd
+.model dd d is=1e-14
+.tran 0.5u {stop}"
+        ));
+        let doc = full_rank_replay(&b);
+        let s = &doc["summary"];
+        if stop == "10.2u" {
+            // Independent tight-tolerance transient, 0.2 us into the step.
+            assert!((s["reduced_final_v"].at(0) - 0.1659).abs() < 1e-4);
+            assert!((s["reduced_final_v"].at(1) - 0.0165).abs() < 1e-4);
+        }
+    }
+}
+
 #[test]
 fn pod_deim_current_drive_and_junction_charge_replay_at_full_rank() {
     let b = Bench::new();

@@ -1,7 +1,7 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
 use crate::circuit::{
-    ChargeKnee, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
+    JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
 };
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
@@ -1827,6 +1827,13 @@ type Differences = [f64; 2];
 type LteScore = (LteKind, usize, f64);
 type LteMeasurement = (f64, Option<[TopFive; 3]>);
 
+// Independent Euler solves from the same Q(0-) give x(s) = jump + a*s +
+// b*s² + O(s³). This difference cancels the plateau and linear motion.
+// The quadratic contributes 3*b*h²/8, so scale to the BE error b*h²/2.
+fn meyer_defect(quarter: f64, half: f64, full: f64) -> f64 {
+    (4. / 3.) * ((full - half) - 2. * (half - quarter)).abs()
+}
+
 // Multiplying by a rounded reciprocal can change a step decision. Only
 // binary powers have an exact reciprocal (when representable). Keep the
 // original single division for every other interval, including sums.
@@ -2084,6 +2091,7 @@ struct Trial {
     floating_group: bool,
     smooth_mx: bool,
     source_jump: bool,
+    voltage_jump: bool,
     restart_after_decay: bool,
     max_c_igid_squared: f64,
     // The solver vectors return to Newton on either rejection or commit.
@@ -2216,9 +2224,9 @@ pub(crate) enum DriveChange {
 }
 
 enum JumpKind<'a> {
-    HoldCurrent(Option<&'a NoiseCell>, &'a [ChargeKnee]),
+    HoldCurrent(Option<&'a NoiseCell>, JumpConstraints<'a>),
     CellStart(Option<&'a NoiseCell>),
-    Event(Option<&'a NoiseCell>, &'a [ChargeKnee]),
+    Event(Option<&'a NoiseCell>, JumpConstraints<'a>),
 }
 
 // A VAMS guard may use the same (part, slot, driver) as an SV receiver.
@@ -2293,11 +2301,11 @@ fn settle_events(
     let mut previous = seed.x_minus.clone();
     let mut project = !matches!(kind, JumpKind::CellStart(_));
     let mut hold_noise = matches!(kind, JumpKind::HoldCurrent(..));
-    let (mut cell, knees) = match kind {
-        JumpKind::Event(held, knees) | JumpKind::HoldCurrent(held, knees) => {
-            (held.filter(|_| clock.is_some()).cloned(), knees)
+    let (mut cell, constraints) = match kind {
+        JumpKind::Event(held, constraints) | JumpKind::HoldCurrent(held, constraints) => {
+            (held.filter(|_| clock.is_some()).cloned(), constraints)
         }
-        JumpKind::CellStart(held) => (held.cloned(), &[][..]),
+        JumpKind::CellStart(held) => (held.cloned(), JumpConstraints::default()),
     };
     for _ in 0..32 {
         // A zero-time event changes the circuit under the previously held
@@ -2315,7 +2323,7 @@ fn settle_events(
                 )
             });
             let target = exact_seed.as_ref().unwrap_or(seed);
-            let result = circuit.settled_jump(t, target, current, knees, &config.backend);
+            let result = circuit.settled_jump(t, target, current, constraints, &config.backend);
             match (result, retry) {
                 (Err(e), Some((image, switches, floating_jump)))
                     if !crate::circuit::is_fatal_osdi_error(&e) =>
@@ -2330,7 +2338,7 @@ fn settle_events(
                         q_minus: q.into(),
                     });
                     circuit
-                        .settled_jump(t, target, current, knees, &config.backend)?
+                        .settled_jump(t, target, current, constraints, &config.backend)?
                         .into()
                 }
                 (result, _) => result?.into(),
@@ -2346,7 +2354,7 @@ fn settle_events(
                     &x,
                     &exact_seed.as_ref().unwrap_or(seed).q_minus,
                     &frozen.current,
-                    knees,
+                    constraints,
                     &config.backend,
                 )?;
                 if jump.floating_group {
@@ -2757,12 +2765,7 @@ impl Simulator {
             circuit.seed_uic_devices(&mut x);
         }
         let mut initial_charge = Vec::new();
-        // The three Meyer rate histories are voltage differences, not
-        // independent conserved charges. Projecting each at t=0 would
-        // clamp even an ideal gate source to its pre-step voltage. Keep
-        // the declared state for the first implicit UIC interval instead.
-        let meyer_start = config.uic && circuit.has_meyer_gates();
-        let sources = if dc || meyer_start {
+        let sources = if dc {
             Default::default()
         } else {
             circuit.uic_sources()?
@@ -2773,17 +2776,22 @@ impl Simulator {
         for iter in 0..32 {
             if dc {
                 x = circuit.initial_dc(&x, iter == 0, &config.backend)?;
-            } else if !meyer_start {
+            } else {
                 // Keep the first successful charge fixed across switch events.
                 let jump = if iter == 0 {
                     let (jump, charge, retried) = circuit.initial_uic_jump(
-                        &x,
+                        &mut x,
                         !followed.is_empty(),
                         &sources,
                         &config.backend,
                     )?;
                     if retried {
                         uic_warnings.extend(followed.iter().map(|&i| (i, "uic jump failed with terminal bias, retrying from the declared initial state")));
+                    }
+                    // Keep the exact seed that supplied Q, including device
+                    // initialization and any retry from the declared state.
+                    if config.uic && circuit.has_meyer_gates() {
+                        circuit.meyer_seed = Some(std::mem::take(&mut x).into());
                     }
                     initial_charge = charge;
                     jump
@@ -2860,6 +2868,11 @@ impl Simulator {
         circuit.native_exact_step(false);
         let mut accepted = accepted?;
         accepted.initial_dc = dc;
+        // Publish the solved bias, but integrate the initial gate impulse
+        // from the declared voltage differences on the first Euler step.
+        if !dc && circuit.meyer_seed.is_some() {
+            circuit.restore_meyer_history(Arc::make_mut(&mut accepted.q), &initial_charge);
+        }
         let norton: Vec<_> = circuit
             .norton_ports()
             .iter()
@@ -3107,8 +3120,8 @@ impl Simulator {
         let held = self.controller.noise_cell.as_ref();
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
-            DriveChange::Slope => JumpKind::HoldCurrent(held, &[]),
-            DriveChange::Jump => JumpKind::Event(held, &[]),
+            DriveChange::Slope => JumpKind::HoldCurrent(held, JumpConstraints::default()),
+            DriveChange::Jump => JumpKind::Event(held, JumpConstraints::default()),
         };
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
@@ -3260,7 +3273,10 @@ impl Simulator {
                 &seed,
                 true,
                 &self.config,
-                JumpKind::Event(self.controller.noise_cell.as_ref(), &[]),
+                JumpKind::Event(
+                    self.controller.noise_cell.as_ref(),
+                    JumpConstraints::default(),
+                ),
                 events,
             )?;
             self.restore_hysteresis(&mut accepted, switches);
@@ -5295,7 +5311,7 @@ impl Simulator {
     fn project_flux_corner(&self, c: &Circuit, q: &[f64]) -> Result<crate::circuit::JumpSolution> {
         let t = self.time;
         let backend = &self.config.backend;
-        let failure = match c.jump_with_current(t, &self.x, q, &[], &[], backend) {
+        let failure = match c.jump_with_current(t, &self.x, q, &[], Default::default(), backend) {
             Ok(right) => return Ok(right),
             Err(e) => e,
         };
@@ -5324,7 +5340,14 @@ impl Simulator {
         if storage.product(&shift).iter().any(|&v| v != 0.) {
             return Err(failure);
         }
-        let mut jump = c.jump_with_current(t, &self.x, q, &g.product(&shift), &[], backend)?;
+        let mut jump = c.jump_with_current(
+            t,
+            &self.x,
+            q,
+            &g.product(&shift),
+            Default::default(),
+            backend,
+        )?;
         let right = &mut jump.x;
         for (x, d) in right.iter_mut().zip(shift) {
             *x -= d;
@@ -5377,9 +5400,11 @@ impl Simulator {
             .unwrap_or(&self.circuit);
         // Average the two endpoint partitions only in the startup solve.
         // The accepted endpoint and all later steps use the ordinary law.
-        let startup = (t == 0. && self.config.uic && c.has_meyer_gates())
-            .then(|| c.meyer_start(&self.x))
-            .transpose()?;
+        let startup = c
+            .meyer_seed
+            .as_deref()
+            .filter(|_| t == 0.)
+            .map(|seed| c.meyer_start(seed));
         let cell = self.controller.noise_cell.as_ref();
         let mut max_c_igid_squared = cell.map_or(0., |c| c.max_c2);
         // An auxiliary solve can end at the same time as the adopted step
@@ -5475,7 +5500,7 @@ impl Simulator {
                 }
             }
             let (circuit, guess) = match &startup {
-                Some((circuit, guess)) => (circuit, guess.as_slice()),
+                Some(circuit) => (circuit, self.x.as_ref()),
                 None => (c, prediction.unwrap_or(base)),
             };
             let _newton = Integrate::Newton.enter();
@@ -5484,11 +5509,7 @@ impl Simulator {
                 .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))
         };
         let sample = self.current_sample()?;
-        let initial = startup
-            .as_ref()
-            .map(|_| c.initial_charge(&self.x))
-            .transpose()?;
-        let q = initial.as_deref().unwrap_or(&sample.q);
+        let q = sample.q.as_ref();
         let linear_charge = match &mut scratch.linear_charge {
             Some((topology, plan)) if Arc::ptr_eq(topology, &c.topology) => plan.as_ref(),
             cache => cache
@@ -5541,7 +5562,14 @@ impl Simulator {
                 self.project_flux_corner(c, q)?
             } else {
                 let project = |target: &[f64]| {
-                    c.jump_with_current(t, &self.x, target, &[], &[], &self.config.backend)
+                    c.jump_with_current(
+                        t,
+                        &self.x,
+                        target,
+                        &[],
+                        Default::default(),
+                        &self.config.backend,
+                    )
                 };
                 match project(q) {
                     Err(e)
@@ -5714,6 +5742,7 @@ impl Simulator {
         let probe_diode = isolated && self.control_diode_current() && c.has_behavioral_sources();
         let mut probe_mid = None;
         let mut refined_charge = None;
+        let mut startup_samples = None;
         let mut sampled_midpoint = false;
         let mut dense_rate = None;
         let mut observed_stage = None;
@@ -6041,7 +6070,24 @@ impl Simulator {
             }
             Method::BackwardEuler => {
                 let tm = t + 0.5 * h;
-                let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
+                let half = if self.config.adaptive && startup.is_some() {
+                    // Sample the same averaged Meyer law at three step sizes.
+                    // Keep the accepted endpoint on the original full step.
+                    let mut probe = |n: f64| -> std::result::Result<_, TrialFailure> {
+                        let time = t + h / n;
+                        let history = c.fill_active(&mut scratch.history, |i| n * q[i] / h);
+                        let solved =
+                            stage(Auxiliary, time, &first, None, n / h, history, 1., &mut None)?;
+                        let x = c.midpoint_state(solved);
+                        let charge = c.charges_at(time, &x)?;
+                        c.native_restore(&sample.native)?;
+                        Ok((x, charge))
+                    };
+                    let (quarter, quarter_charge) = probe(4.)?;
+                    let (mid, half_charge) = probe(2.)?;
+                    startup_samples = Some((quarter, quarter_charge, half_charge));
+                    Some(mid)
+                } else if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
                     let history = c.fill_active(&mut scratch.history, |i| 2. * q[i] / h);
                     let half = stage(Auxiliary, tm, &first, None, 2. / h, history, 1., &mut None)?;
                     let mid = c.midpoint_state(half);
@@ -6185,7 +6231,7 @@ impl Simulator {
                     &last,
                     &endpoint.charge,
                     &[],
-                    &[],
+                    Default::default(),
                     &self.config.backend,
                 )?;
                 for (i, (&x, y)) in right.x.iter().zip(&mut last).enumerate() {
@@ -6279,7 +6325,7 @@ impl Simulator {
         // physical TR stage.
         let observed = if let Some((time, k, rhs)) = observed_stage {
             c.native_restore(&sample.native)?;
-            let circuit = startup.as_ref().map_or(c, |(circuit, _)| circuit);
+            let circuit = startup.as_ref().unwrap_or(c);
             let backend = &self.config.backend;
             let solved = circuit
                 .factored_stage(time, &mid, k, &rhs, backend, &mut None)
@@ -6413,13 +6459,19 @@ impl Simulator {
                 .into_iter()
                 .flatten()
                 .map(|(i, score)| (LteKind::Algebraic, i, score));
-            let supplies = self.supply_current_error(
-                end,
-                [&first, &last],
-                [&qdot, fe],
-                &mut scratch.supplies,
-                (&mut scratch.bias, &mut scratch.residual),
-            )?;
+            // The pre-jump supply chord can cross a different operating
+            // region even at vanishing h. Check solved currents instead.
+            let supplies = if startup_samples.is_some() {
+                None
+            } else {
+                self.supply_current_error(
+                    end,
+                    [&first, &last],
+                    [&qdot, fe],
+                    &mut scratch.supplies,
+                    (&mut scratch.bias, &mut scratch.residual),
+                )?
+            };
             // A memoryless limiter or comparator can have a fast edge even
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
@@ -6840,7 +6892,7 @@ impl Simulator {
             } else {
                 // Embed a third-order quadrature of F through the three stage samples.
                 // Normalize the charge defect in units of the row's charge tolerance.
-                if !sampled_midpoint {
+                if !sampled_midpoint && startup_samples.is_none() {
                     c.flow_into(t + h * m, mid, &mut scratch.residual)?;
                     c.native_restore(&endpoint.native)?;
                 }
@@ -6851,6 +6903,9 @@ impl Simulator {
                     .then(|| c.capacitance(end, &last))
                     .transpose()?;
                 let charge_defect = |i: usize| {
+                    if let Some((_, quarter, half)) = &startup_samples {
+                        return meyer_defect(quarter[i], half[i], qe[i]);
+                    }
                     let flow = w0 * -qdot[i] + wm * fm[i] + we * fe[i];
                     let flow = cell.map_or(flow, |c| flow - c.current[i]);
                     let defect = (qe[i] - q[i] + h * flow).abs();
@@ -6918,6 +6973,23 @@ impl Simulator {
                         };
                         if scale > 0. {
                             Some((LteKind::Charge, i, charge_defect(i) / scale))
+                        } else if let Some((quarter, _, _)) = &startup_samples {
+                            // An ammeter may carry a 1/h impulse. Also check
+                            // its delivered charge, normalized by h.
+                            let mut defect = meyer_defect(quarter[i], mid[i], last[i]);
+                            let atol = if c.source_branch(i) {
+                                defect = defect.min(meyer_defect(
+                                    0.25 * quarter[i],
+                                    0.5 * mid[i],
+                                    last[i],
+                                ));
+                                c.current_tolerance()
+                                    .max(crate::circuit::DEVICE_CHARGE_FLOOR / h)
+                            } else {
+                                c.interpolation_atol(i, self.config.atol)
+                            };
+                            let scale = atol + self.config.rtol * first[i].abs().max(last[i].abs());
+                            Some((LteKind::Algebraic, i, defect / scale))
                         } else if isolated
                             && ((c.traits().osdi && c.drives_differentiated_charge(i))
                                 || (self.sampled_clock && !c.trap_storage(i)))
@@ -7007,6 +7079,7 @@ impl Simulator {
             floating_group,
             smooth_mx,
             source_jump,
+            voltage_jump: source_jump && self.circuit.voltage_source_jump(c, end),
             restart_after_decay,
             max_c_igid_squared,
             first,
@@ -7576,7 +7649,7 @@ impl Simulator {
         }
         // Source coalescing must never move a native event by even one ULP.
         cap = cap.min(native_break.unwrap_or(limit));
-        let meyer_start = self.time == 0. && self.config.uic && self.circuit.has_meyer_gates();
+        let meyer_start = self.time == 0. && self.circuit.meyer_seed.is_some();
         if meyer_start {
             next_h = next_h.min((0.01 * self.config.max_step).max(floor));
         }
@@ -7676,6 +7749,7 @@ impl Simulator {
         // Trap and Gear use backward Euler for their first interval.
         let mut uic = (self.time == 0.
             && self.config.uic
+            && !meyer_start
             && self.config.adaptive
             && self.circuit.traits().osdi
             && matches!(
@@ -7850,6 +7924,7 @@ impl Simulator {
                 floating_group,
                 smooth_mx,
                 source_jump,
+                voltage_jump,
                 restart_after_decay,
                 max_c_igid_squared,
                 first,
@@ -8069,7 +8144,7 @@ impl Simulator {
                 }
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (meyer_start || escaping || impulse) && euler;
+            let waive_lte = (escaping || impulse) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 self.stats.failures.record(end, h, Failure::Lte(top));
@@ -8580,10 +8655,19 @@ impl Simulator {
                     let early_tap = end < cell_end
                         && held.is_some_and(|cell| cell.end_at(end) == end)
                         && self.circuit.tap_corner(end);
+                    // An ideal voltage step can supply impulse charge to its
+                    // own terminals. As at startup, conserve free plates and
+                    // floating supernode totals, without releasing them on
+                    // ordinary switch events or explicit charge projections.
+                    let sources = voltage_jump.then(|| circuit.uic_sources()).transpose()?;
+                    let constraints = JumpConstraints {
+                        knees: &knees,
+                        sources: sources.as_ref(),
+                    };
                     let kind = if slope_only || early_tap {
-                        JumpKind::HoldCurrent(held, &knees)
+                        JumpKind::HoldCurrent(held, constraints)
                     } else {
-                        JumpKind::Event(held, &knees)
+                        JumpKind::Event(held, constraints)
                     };
                     let (mut accepted, cell) = settle_events(
                         &mut circuit,
@@ -8924,7 +9008,7 @@ impl Simulator {
                 let recovery = 1.25;
                 self.controller.next_h = self.controller.next_h.min((recovery * h).max(floor));
             }
-            if waive_lte {
+            if waive_lte || meyer_start {
                 self.controller.finish_uic_escape(h);
             }
             self.controller.next_h = self.controller.next_h.min(self.accepted.bound_step);

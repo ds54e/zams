@@ -65,14 +65,33 @@ fn dc_grid(deck: &LoadedDeck) -> Result<Vec<f64>> {
     }
 }
 
-fn device(deck: &LoadedDeck, c: &Capture) -> Result<f64> {
-    let name = deck.element_name(&c.probe)?;
+fn device(deck: &LoadedDeck, probe: &str) -> Result<f64> {
+    let name = deck.element_name(probe)?;
     let element = deck
         .elements()
         .iter()
         .find(|e| e.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("unknown device {name}"))?;
     crate::expr::scalar(element.args.first().ok_or("missing device value")?)
+}
+
+fn island_device(
+    decks: &[(String, LoadedDeck)],
+    netlist: Option<usize>,
+    probe: &str,
+) -> Result<f64> {
+    let (i, local) = crate::cosim::address(
+        decks.iter().map(|(name, _)| name.as_str()),
+        probe,
+        netlist,
+        |i, path| {
+            let deck = &decks[i].1;
+            let name = deck.element_name(path)?;
+            Ok(deck.element_names().any(|e| e.eq_ignore_ascii_case(name)))
+        },
+    )
+    .map_err(|e| format!("device capture {probe}: {e}"))?;
+    device(&decks[i].1, local)
 }
 
 fn ratio(deck: &LoadedDeck, c: &Capture) -> Result<acmatch::Ratio> {
@@ -126,7 +145,12 @@ impl Test {
             .collect()
     }
 
-    pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
+    pub fn grids(
+        &self,
+        decks: &[(String, LoadedDeck)],
+        netlist: Option<usize>,
+    ) -> Result<(Grids, Vec<f64>)> {
+        let deck = &decks[0].1;
         let a = self.analysis.as_str();
         if a == "pss" {
             crate::periodic::forced_period(
@@ -138,11 +162,12 @@ impl Test {
         }
         let circuit = deck.circuit()?;
         let mut grids = Vec::new();
+        let mut noise_grid = Vec::new();
         for c in &self.capture {
             let kind = c.kind.as_str();
             let mut g = Vec::new();
             if kind == "device" {
-                device(deck, c)?;
+                island_device(decks, netlist, &c.probe)?;
             } else if kind == "measure" {
                 if a != "cosim"
                     && !deck
@@ -183,6 +208,11 @@ impl Test {
                         {
                             return Err("expected input_psd or output_psd and .noise".into());
                         }
+                        // All implicit PSD captures share the deck's .noise sweep.
+                        // Keep it independent of the masks in this revision.
+                        if kind == "psd" && c.grid.is_empty() && noise_grid.is_empty() {
+                            noise_grid.clone_from(&g);
+                        }
                         for calc in self
                             .calc
                             .iter()
@@ -216,11 +246,11 @@ impl Test {
             }
             grids.push(g);
         }
-        self.validate_grids(&grids)?;
-        Ok(grids)
+        Ok((grids, noise_grid))
     }
 
-    pub fn validate_grids(&self, grids: &Grids) -> Result<usize> {
+    pub fn validate_grids(&self, snapshot: &Snapshot) -> Result<usize> {
+        let grids = &snapshot.grids;
         if self.capture.len() != grids.len() {
             return Err("wrong capture grid count".into());
         }
@@ -232,7 +262,12 @@ impl Test {
                 return Err("capture must fit 65535 words per trial".into());
             }
             for calc in self.calc.iter().filter(|x| x.input == c.name) {
-                calc.validate(c, g)?;
+                let grid = if calc.op == "mask" {
+                    g
+                } else {
+                    snapshot.capture_grid(c, g)
+                };
+                calc.validate(c, grid)?;
             }
         }
         Ok(total)
@@ -264,7 +299,7 @@ impl Job<'_> {
                 .iter()
                 .map(|cap| {
                     if cap.kind == "device" {
-                        device(&deck, cap)
+                        device(&deck, &cap.probe)
                     } else {
                         let pair = deck.resolve_pair(&cap.probe, &sim.circuit)?;
                         Ok(voltage_difference(x, pair))
@@ -277,7 +312,7 @@ impl Job<'_> {
             let kind = cap.kind.as_str();
             let probe = &cap.probe;
             if kind == "device" {
-                values.push(device(&deck, cap)?);
+                values.push(device(&deck, &cap.probe)?);
                 continue;
             }
             let mut c = deck.circuit()?;
@@ -298,7 +333,7 @@ impl Job<'_> {
                 }
                 let mut request = ScalarRequest::new(a, &deck, &options)?;
                 if a == "dc" {
-                    request.dc_grid(&self.plans[0], self.index, params)?
+                    request.dc_grid(&self.plans[0], self.indices[0], params)?
                 }
                 let bound = request.bind(&deck, &c)?;
                 let names = request.labels(&deck);
@@ -359,6 +394,7 @@ impl Job<'_> {
                         r.advance(&mut sim, cap.start)?;
                         let mut settling =
                             calc::Settling::new(cap, voltage_difference(&sim.x, pair));
+                        let mut left = sim.snapshot()?;
                         crate::sim::advance(
                             &mut sim,
                             &deck,
@@ -366,8 +402,17 @@ impl Job<'_> {
                             &jumps,
                             &r,
                             &mut [],
-                            |sim, _, _, _| {
-                                settling.sample(sim.time, voltage_difference(&sim.x, pair));
+                            |sim, step, _, _| {
+                                let mut sample = |t, x: &[f64]| {
+                                    settling.sample(t, voltage_difference(x, pair));
+                                };
+                                sample(step.start, &step.first);
+                                sim.visit_peak_samples(&left, step, &[pair], &mut sample)?;
+                                // At a jump the incoming and outgoing states
+                                // share a time. Never interpolate across it.
+                                sample(step.end, &step.last);
+                                sample(sim.time, &sim.x);
+                                left = sim.snapshot()?;
                                 Ok(())
                             },
                         )?;
@@ -469,12 +514,8 @@ impl Job<'_> {
             .plans
             .iter()
             .zip(&self.bench.inputs)
-            .map(|(plan, (name, _))| {
-                let index = if plan.template.point_count() == 1 {
-                    0
-                } else {
-                    self.index
-                };
+            .zip(&self.indices)
+            .map(|((plan, (name, _)), &index)| {
                 let deck = plan.study_trial(index, run, &params, &Default::default())?;
                 if deck
                     .inputs
@@ -529,12 +570,12 @@ impl Job<'_> {
             .iter()
             .map(|c| {
                 if c.kind == "device" {
-                    return device(&decks[0].1, c);
+                    return island_device(&decks, self.bench.netlist_island, &c.probe);
                 }
                 result
                     .values
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&c.probe))
+                    .find(|(name, _)| crate::cosim::scalar_matches(name, &c.probe))
                     .map(|(_, v)| v.unwrap_or(f64::NAN))
                     .ok_or_else(|| format!("unknown cosim scalar {}", c.probe).into())
             })

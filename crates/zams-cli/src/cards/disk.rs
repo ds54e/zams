@@ -735,10 +735,8 @@ mod tests {
                 .set(Disk::open_directory(self.cache.0.clone()))
                 .unwrap();
             let mut cards = Cards::default();
-            cards.read_root(
-                &zams_api::clean_canonicalize(&self.pdk.0.join("deck.sp"))?,
-                &mut cache,
-            )?;
+            let path = zams_api::clean_canonicalize(&self.pdk.0.join("deck.sp"))?;
+            cards.read_root(&path, &path, &mut cache)?;
             cards.preloaded = cache;
             Ok(cards)
         }

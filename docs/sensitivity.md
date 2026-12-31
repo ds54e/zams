@@ -85,8 +85,10 @@ network stays fixed as parameters change.
   `zams sens amp.sp --design width --analysis ac --source Vin --start 1meg --probe 'v(out)'`.
   AC design sensitivity accepts `--source` but uses all the deck's AC phasors.
   To isolate `Vin`, set `AC 1` on that source and omit AC drive on the others.
-* Use `--analysis stb --probe 'ugbw;pm'` with a .stb sweep for unity gain in
-  Hz and phase margin in degrees, including crossing movement.
+* Use `--analysis stb --probe 'ugbw;pm'` with a .stb sweep. Zams selects the
+  lowest phase margin in degrees (`pm`) and its unity gain frequency in Hz
+  (`ugbw`). Derivatives include the movement of that crossing. Use `gm` for
+  the lowest gain margin in dB.
 * Use `--analysis noise --start 1meg --source Vin` for one output PSD. Set `--probe 'v(out)'` or use the output from the deck’s `.noise` card.
 * Use `--analysis tran --probe 'v(out);rise(out,0.5)'` with .tran for a
   terminal value and first rising crossing in seconds. Use `fall` for a

@@ -1920,6 +1920,82 @@ const MINIMAX_ARGS: &[&str] = &[
 ];
 
 #[test]
+fn issue_1365_minimax_pvt_current_units_give_the_same_optimum() {
+    let b = Case::new(
+        "* divider: minimise the supply current over three supplies
+.param r=2meg vdd=1.8
+Vdd vdd 0 {vdd}
+R1 vdd out {r}
+R2 out 0 {r}
+.step param vdd list 1.6 1.8 2.0
+.end",
+    );
+    for objective in ["-i(vdd)", "-i(vdd)*1e6"] {
+        let raw = b.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "minimax-pvt",
+                "--param",
+                "r=100k:20meg",
+                "--objective",
+                objective,
+                "--json",
+            ],
+            0,
+        );
+        let report = parse(&raw);
+        let s = &report["summary"];
+        assert!(matches!(s["converged"], Json::True));
+        assert_eq!(s["parameters"]["r"].number(), 20e6, "{raw}");
+        assert!(s["objective"].number() < s["initial_objective"].number());
+    }
+}
+
+#[test]
+fn issue_1365_minimax_pvt_reaches_a_current_limit_alongside_a_voltage_limit() {
+    let b = Case::new(
+        "* loaded divider and a second branch
+.param ra=5k rb=5k
+VDD vdd 0 5
+VM vdd a 0
+Ra a out {ra}
+Rb out 0 {rb}
+RL out 0 2k
+VN vdd b 0
+Rn b 0 {rb}
+.op
+.end",
+    );
+    let raw = b.run(
+        &[
+            "opt",
+            "case.sp",
+            "--mode",
+            "minimax-pvt",
+            "--corners",
+            "temp=27",
+            "--param",
+            "ra=1k:9k",
+            "--param",
+            "rb=1k:9k",
+            "--objective",
+            "1e3*(i(vm)+i(vn));v(vdd,out)<=3.5;i(vn)>=1.2m",
+            "--json",
+        ],
+        0,
+    );
+    let report = parse(&raw);
+    let s = &report["summary"];
+    let ra = s["parameters"]["ra"].number();
+    let rb = s["parameters"]["rb"].number();
+    let load = 1. / (1. / rb + 1. / 2000.);
+    assert!((5. / rb - 1.2e-3).abs() <= 1e-9, "{raw}");
+    assert!((5. * ra / (ra + load) - 3.5).abs() <= 1e-8, "{raw}");
+}
+
+#[test]
 fn minimax_pvt_certifies_competing_extrema_on_all_27_dc_corners() {
     let b = Case::new(MINIMAX_DECK);
     let run = |n| b.run(&[MINIMAX_ARGS, &["--threads", n, "--json"]].concat(), 0);
@@ -2245,6 +2321,9 @@ fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
             let [vm, im] = dc(r - 0.01);
             assert!((dp / (-1.2 * (ip - im) / 0.02) - 1.).abs() < 1e-6);
             assert!((dv / (-(vp - vm) / 0.02) - 1.).abs() < 1e-6);
+            // The reported multipliers balance W/ohm and V/ohm derivatives.
+            let weighted_dp = alpha.at(0) * dp;
+            assert!((weighted_dp + alpha.at(1) * dv).abs() < 1e-10 * weighted_dp.abs());
             assert!((p["tradeoff"].number() - dv / dp).abs() < 1e-7);
         }
         pairs.push([power, neg_v]);
@@ -2289,6 +2368,52 @@ fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
         "Pareto {} points, hypervolume {area}, {calls} DC solves, 1T = 4T",
         points.len()
     );
+}
+
+#[test]
+fn pareto_inactive_current_limit_preserves_the_front() {
+    let b = Case::new(
+        "divider with a one ohm current sensor
+.param ra=2k rb=2k
+VDD vdd 0 1
+EX y 0 s t 1000
+RY y 0 1k
+VM vdd s 0
+RS s t 1
+R1 t out {ra}
+R2 out 0 {rb}
+.op
+.end
+",
+    );
+    let run = |limit: &str| {
+        let objective = format!("i(vm);-v(out){limit}");
+        let args = [
+            &PARETO_ARGS[..4],
+            &["--param", "ra=1k:4k", "--param", "rb=1k:4k"],
+            &["--weights", "5", "--json", "--objective", &objective],
+        ]
+        .concat();
+        parse(&b.run(&args, 0))
+    };
+    let control = run("");
+    let expected = &control["summary"];
+    // Even the largest possible current (1/2001 A) is below the limit.
+    for (limit, scale) in [("i(vm)<=1m", 1.), ("v(y)<=1", 1000.)] {
+        let doc = run(&format!(";{limit}"));
+        let s = &doc["summary"];
+        let points = s["frontier"].array();
+        let vmax = -points.last().unwrap()["objectives"].at(1);
+        assert!((vmax - 4000. / 5001.).abs() < 1e-8, "{limit}: {vmax}");
+        assert_eq!(points.len(), expected["frontier"].array().len());
+        for (p, q) in points.iter().zip(expected["frontier"].array()) {
+            for i in 0..2 {
+                assert!((p["objectives"].at(i) - q["objectives"].at(i)).abs() < 1e-9);
+            }
+            let margin = p["constraint_margins"][limit].number();
+            assert!((margin / scale - (1e-3 - p["objectives"].at(0))).abs() < 1e-12);
+        }
+    }
 }
 
 // With nearly opposing current gradients, the middle point still admits
@@ -2548,5 +2673,165 @@ fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
             .string()
             .contains(reason));
         assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
+    }
+}
+
+#[test]
+fn issue_1685_wcd_selects_the_closer_opposite_failure_boundary() {
+    let c = Case::new(
+        "two diode paths
+.param vs=0.9 rl=10k r1=10k
+V1 a 0 {vs}
+V2 b 0 {-3*vs}
+R1 a c {r1}
+D1 c o dm
+D2 b o dm
+RL o 0 {rl}
+.model dm d is=1e-14
+.op
+.end\n",
+    );
+    let run = |threads| {
+        c.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "wcd",
+                "--param",
+                "rl=8k:12k",
+                "--process",
+                "vs,r1",
+                "--covariance",
+                "0.16,0;0,1e4",
+                "--objective",
+                "v(o)<=1.5",
+                "--sigma",
+                "6",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            1,
+        )
+        .replace(&format!(r#""threads":{threads}"#), r#""threads":1"#)
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    assert_eq!(raw, run("8"));
+    let doc = parse(&raw);
+    let s = &doc["summary"];
+    // D2 alone reaches the limit near vs = -0.704 V, about 4 sigma below 0.9 V.
+    assert!((s["min_beta_sigma"].number() - 4.01).abs() < 0.01, "{raw}");
+    assert!((s["wcp"].array()[0]["s"]["vs"].number() + 0.704).abs() < 0.002);
+    assert!(s["constraint_margins"]["beta>=6"].number() < 0.);
+}
+
+#[test]
+fn study_commands_preserve_file_waveform_samples() {
+    let deck = "* file drive
+.param r=1k
+V1 in 0 PWL FILE=\"drive.txt\"
+R1 in out {r}
+R2 out 0 1k
+C1 out 0 1p
+.tran 100p 10n
+.end";
+    let file = Case::new(deck);
+    fs::write(file.0.join("drive.txt"), "0 0\n1n 1\n").unwrap();
+    let inline = Case::new(&deck.replace("FILE=\"drive.txt\"", "(0 0 1n 1)"));
+    for cmd in [
+        "delta case.sp case.sp",
+        "fork campaign case.sp --at 2n --branch r=2k --probe v(out)",
+        "opt case.sp --objective v(out)=0.4 --param r=100:10k --budget 40",
+        "yield case.sp --analysis tran --node out --vary r=50 --upper 0.6 --samples 512 --target-sigma 2",
+    ] {
+        let args = format!("{cmd} --threads 1 --json");
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert_eq!(file.run(&args, 0), inline.run(&args, 0), "{cmd}");
+    }
+    let current = deck
+        .replace("V1 in 0", "I1 0 in DC 0 AC 1")
+        .replace("drive.txt\"", "drive.txt\" td=1n m=2");
+    fs::write(file.0.join("case.sp"), &current).unwrap();
+    let plain = Case::new(&current.replace("FILE=\"drive.txt\"", "(0 0 1n 1)"));
+    let args = ["delta", "case.sp", "case.sp", "--json"];
+    assert_eq!(file.run(&args, 0), plain.run(&args, 0));
+}
+
+#[test]
+fn study_commands_preserve_parameters_after_model_bin_bounds() {
+    let case = Case::new(
+        "* binned MOS
+.param rl=10k
+Vdd dd 0 1.8
+Vg g 0 0.8
+Rl dd out {rl}
+M1 out g 0 0 nb w=2u l=0.6u
+.model nb.1 nmos level=1 lmin=0.1u lmax=5u wmin=0.05u wmax=3u
++ vto=0.6 kp=100u
+.model nb.2 nmos level=1 lmin=0.1u lmax=5u wmin=3u wmax=100u vto=0.55 kp=100u
+.end",
+    );
+    let report = case.run(
+        &[
+            "yield",
+            "case.sp",
+            "--node",
+            "out",
+            "--vary",
+            "rl=1k",
+            "--upper",
+            "1.7",
+            "--target-sigma",
+            "3",
+            "--json",
+        ],
+        4,
+    );
+    assert!(report.contains("strictly safe nominal"), "{report}");
+}
+
+#[test]
+fn study_commands_apply_element_sweeps_to_each_corner() {
+    let deck = "divider
+.param ra=1k vs=1
+V1 in 0 {vs}
+R1 in out {ra}
+R2 out 0 1k
+.step R2 list 1k 3k
+.op
+.end";
+    let args = "opt case.sp --mode minimax-pvt --param ra=900:1100 --objective v(out) --json";
+    let report = parse(&Case::new(deck).run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+    let summary = &report["summary"];
+    let ra = summary["parameters"]["ra"].number();
+    let corners = summary["corners"].array();
+    assert_eq!(corners.len(), 2);
+    for (row, r) in corners.iter().zip([1000., 3000.]) {
+        assert!((row["objective"].number() - r / (ra + r)).abs() < 1e-14);
+    }
+    let case = Case::new(
+        &deck
+            .replace("1k 3k", "3k")
+            .replace(".op", "C1 out 0 1p\n.tran 0.1n 20n"),
+    );
+    let cmd =
+        "yield case.sp --node out --vary vs=10m --upper 0.53 --samples 512 --target-sigma 3 --json";
+    assert!(case
+        .run(&cmd.split_whitespace().collect::<Vec<_>>(), 4)
+        .contains("strictly safe nominal"));
+    for cmd in [
+        "delta case.sp case.sp",
+        "fork campaign case.sp --at 10n --branch vs=1 --probe v(out)",
+    ] {
+        let args = format!("{cmd} --json");
+        let doc = parse(&case.run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+        let out = if cmd.starts_with("delta") {
+            doc["summary"]["endpoints"]["v(out)"].number()
+        } else {
+            doc["runs"].array()[0]["final_v"].number()
+        };
+        assert!((out - 0.75).abs() < 1e-12, "{cmd}: {out}");
     }
 }

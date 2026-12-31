@@ -86,7 +86,7 @@ Each list ranks wires by decreasing magnitude of `fractional_impact`, the signed
 
 `--thermal-sens` is short for `--self-heating --sens`. Both direct and AMG grids can use this combination. The `temperature` objective selects the hotter of the steady and transient rises. Its electrical derivatives include current redistribution and resistance feedback. The shared `--rth-ambient` derivative is `d_t_max_d_rth_w` in K/(K/W). Only the active wire's independent shunt contributes. For the opening example, the drop derivative is 0.001 V/Ω and the rise is about 0.001 K at the default 100 K/W.
 
-Use unreduced linear RC grids with independent sources, starting at DC without jumps or initial conditions. The adjoint holds accepted times fixed. Use `.option method=trbdf2` for peaks inside a step. Each solve uses one worker and `--threads` schedules independent adjoint outputs. Run native device audits and one-way heating estimates separately.
+Use unreduced linear RC grids with independent sources, starting at DC without jumps or initial conditions. The adjoint holds accepted times fixed. For trap and Gear2, a wire current peak set by the midpoint limiter includes the dependence on the preceding step. Use `.option method=trbdf2` for other peaks inside a step. Each solve uses one worker and `--threads` schedules independent adjoint outputs. Run native device audits and one-way heating estimates separately.
 
 ## DC thermal audit
 

@@ -69,6 +69,40 @@ fn oracle(rule: &str, planted: &str, near: &str, unknown: &str, args: &[&str]) {
     check(rule, CLEAN, args, 0);
 }
 #[test]
+fn floating_gate_distinguishes_spectre_vccs_control_pins() {
+    for (pins, gm, code) in [
+        ("0 g in 0", "1u", 1),
+        ("g 0 in 0", "-1u", 1),
+        ("g 0 g 0", "1u", 0),
+        ("g 0 g 0", "-1u", 1),
+        ("0 g g 0", "-1u", 0),
+    ] {
+        let f = Fixture::new("");
+        std::fs::write(
+            f.0.join("gate.scs"),
+            format!(
+                "simulator lang=spectre
+model n mos1 type=n vto=.5
+V1 (vdd 0) vsource dc=1
+VI (in 0) vsource dc=0.5
+G1 ({pins}) vccs gm={gm}
+M1 (vdd g 0 0) n w=1u l=1u
+C1 (g 0) capacitor c=1p
+t1 tran stop=20n\n"
+            ),
+        )
+        .unwrap();
+        let doc = f.deterministic(
+            &["check", "--erc", "gate.scs", "--rules", "floating_gate"],
+            code,
+        );
+        if code == 1 {
+            assert_eq!(doc["checks"].array()[1]["object"].string(), "m1");
+        }
+    }
+}
+
+#[test]
 fn floating_gate() {
     let m = ".model m nmos(level=1 vto=.4)\nMgate vdd g 0 0 m w=1u l=1u";
     oracle(
@@ -146,11 +180,121 @@ RL vdd d 1k
 }
 
 #[test]
+fn level_shifter_checks_nonpositive_signal_highs() {
+    for (low, high, source, drop) in [
+        ("-1.65", "0", "vp", 1.65),
+        ("-3.3", "-1.5", "0", 1.5),
+        ("-1.65", "0.01", "vp", 1.64),
+    ] {
+        for (gate, link) in [
+            ("in", ""),
+            ("gate", "Rpass in gate 1k"),
+            ("gate", "Mpass gate 0 in vp mp w=2u l=0.2u"),
+        ] {
+            let body = format!(
+                ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.65
+Vin in 0 pulse({low} {high} 1n .1n .1n 5n 10n)
+{link}
+MP2 b {gate} {source} {source} mp w=2u l=0.2u"
+            );
+            let doc = check("level_shifter", &body, &[], 1);
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp2");
+            assert!((hit["value"].number() - drop).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn level_shifter() {
     let m = ".model m pmos(level=1 vto=-.3)\nMrecv out gate vdd vdd m w=1u l=1u\nR1 out 0 10k";
     let drive =
         |v: &str| format!("{m}\nVlow l 0 {v}\nMdriver n 0 l l m w=1u l=1u\nRpass n gate 1k");
     oracle("level_shifter", &drive(".699"), &drive(".701"), m, &[]);
+}
+
+#[test]
+fn level_shifter_keeps_the_lowest_gate_domain_through_a_selector() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MP2 b c hi hi mp w=2u l=0.2u";
+    let low = "MA c s lo hi mp w=2u l=0.2u";
+    let high = "MB c sb hi hi mp w=2u l=0.2u";
+    for legs in [
+        format!("{low}\n{high}"),
+        format!("{high}\n{low}"),
+        format!("{low}\nEunknown x 0 hi 0 0.8\nRpass x c 1k"),
+        format!("{low}\n{}", high.replace("sb hi", "sb lo")),
+        low.into(),
+    ] {
+        let doc = check("level_shifter", &format!("{mux}\n{legs}"), &[], 1);
+        let hit = doc["checks"]
+            .array()
+            .iter()
+            .find(|c| matches!(&c["object"], Json::String(name) if name == "mp2"))
+            .unwrap();
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+    check("level_shifter", &format!("{mux}\n{high}"), &[], 0);
+    // A gate tied to its own source sees the same selection on both pins.
+    let tied = mux.replace("MP2 b c hi hi", "MP2 b c c c");
+    check(
+        "level_shifter",
+        &format!("{tied}\n{}\n{high}", low.replace("c s", "c 0")),
+        &[],
+        0,
+    );
+}
+
+#[test]
+fn level_shifter_tracks_the_selected_supply_through_a_buffer() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MA vx s lo hi mp w=2u l=0.2u
+MB vx sb hi hi mp w=2u l=0.2u
+Vin in 0 pulse(0 3.3 1n .1n .1n 5n 10n)
+MP1 g in vx vx mp w=2u l=0.2u";
+    for (supply, link) in [
+        ("vx", ""),
+        ("measured", "Vm1 vx tap 0\nVm2 measured tap DC 0"),
+    ] {
+        let body = format!("{mux}\n{link}\nMP2 out g {supply} {supply} mp w=2u l=0.2u");
+        check("level_shifter", &body, &[], 0);
+        // A separate pull-up to lo can still leave MP2 on at 3.3 V.
+        let doc = check("level_shifter", &format!("{body}\nRleg lo g 1k"), &[], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 1.);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "mp2");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn level_shifter_ignores_gate_pull_downs_to_return_rails() {
+    for (rail, bias) in [
+        ("0", ""),
+        ("vss", "VSS vss 0 0"),
+        ("vss", "VSS vss 0 DC -1.65"),
+        ("vss", "VSS 0 vss 1.65"),
+    ] {
+        let body = format!(
+            ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.8
+{bias}
+Vin in 0 pulse(0 1.8 1n .1n .1n 5n 10n)
+MP1 g in vp vp mp w=2u l=0.2u
+RPD g {rail} 100k
+MP2 out g vp vp mp w=2u l=0.2u"
+        );
+        check("level_shifter", &body, &[], 0);
+    }
 }
 
 #[test]
@@ -551,6 +695,61 @@ fn dyn_nodecap() {
         &["--cap-max", "1p"],
     );
 }
+#[test]
+fn dyn_nodecap_refers_series_junctions_to_external_pins() {
+    for (device, limit, expected) in [
+        ("D1 a 0 dd\n.model dd d cjo=10p rs=5", "5p", 10e-12),
+        (
+            "J1 a 0 0 jj\n.model jj njf vto=-0.1 beta=1u cgd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+        (
+            "Q1 vdd a 0 qq\n.model qq npn is=1e-18 cje=1p cjc=5p rb=100",
+            "2p",
+            4.78e-12,
+        ),
+        (
+            "M1 a 0 0 0 nn w=1u l=1u\n.model nn nmos level=1 cbd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+    ] {
+        for extra in ["", "D9 0 vdd dz\n.model dz d"] {
+            let body = format!("R1 a 0 1k\n{device}\n{extra}");
+            let doc = check(
+                "dyn_nodecap",
+                &body,
+                &["--node", "a", "--cap-max", limit],
+                1,
+            );
+            let hit = &doc["checks"].array()[1];
+            let cap = hit["value"].number();
+            assert!((cap - expected).abs() < 0.01e-12, "{body}: {cap:e}");
+        }
+    }
+}
+#[test]
+fn dyn_nodecap_counts_each_jfet_and_shunt_once() {
+    let body = ".options cshunt=2p
+R1 a 0 1k
+R2 b 0 1k
+J1 a 0 0 j1
+J2 b 0 0 j2
+J3 a 0 0 j3
+.model j1 njf vto=-0.1 beta=1u cgd=3p
+.model j2 njf vto=-0.1 beta=1u cgd=11p rd=5
+.model j3 njf vto=-0.1 beta=1u cgd=7p";
+    // At zero bias Gds = 2 beta |Vto|. The external Cgd contribution
+    // is attenuated twice through RD. The shunt is on the public pin.
+    let b = 2e-12 + 11e-12 / (1.0_f64 + 5. * 2. * 1e-6 * 0.1).powi(2);
+    for (node, expected) in [("a", 12e-12), ("b", b)] {
+        let doc = check("dyn_nodecap", body, &["--node", node, "--cap-max", "0"], 1);
+        let cap = doc["checks"].array()[1]["value"].number();
+        assert!((cap - expected).abs() < 1e-20, "{node}: {cap:e}");
+    }
+}
+
 #[test]
 fn dyn_nodecap_keeps_meyer_storage_in_mixed_decks() {
     for extra in [
@@ -1033,7 +1232,7 @@ fn nodecap_reduces_derivative_rows_at_each_bias() {
         assert!(hit["t_s"].number() > 1e-9);
         assert!((1.5e-12..1.6e-12).contains(&hit["value"].number()));
     }
-    // A diode selects the full Jacobian. Count each direct Q stamp only once.
+    // Count each direct Q stamp only once in a mixed deck.
     let mixed = deck.replace(
         law,
         &format!("{law}\nC3 b 0 0.2p\nC4 b 0 q='0.3p*v(b)'\nD1 0 in d\n.model d d"),
@@ -1370,5 +1569,560 @@ fn default_erc_remains_the_original_eight_rules() {
         for name in rules.split(',') {
             assert!(default.contains(name));
         }
+    }
+}
+
+#[test]
+fn dyn_nodecap_counts_intrinsic_storage_behind_access_resistors() {
+    for extra in ["", "D1 0 vdd dz\n.model dz d"] {
+        let body = format!(
+            "{extra}
+Vcc c 0 3.3
+Vb b 0 1.05
+Q1 c b e qn
+Re e 0 200
+.model qn npn is=1e-16 bf=120 cje=20f cjc=15f tf=15p rb=80"
+        );
+        let report = check(
+            "dyn_nodecap",
+            &format!("{body}\nCe e 0 3p"),
+            &["--node", "e", "--cap-max", "1p"],
+            1,
+        );
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF of fixed storage plus about 0.8 pF of base-emitter charge.
+        assert!((3.75e-12..3.85e-12).contains(&cap), "{cap}");
+        check("dyn_nodecap", &body, &[], 0);
+
+        let mos = format!(
+            "{extra}
+Vd d 0 3.3
+Vg g 0 1.5
+M1 d g s 0 n w=2000u l=1u
+Rs s 0 1k
+Cs s 0 3p
+.model n nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n rs=100"
+        );
+        let report = check("dyn_nodecap", &mos, &["--node", "s", "--cap-max", "5p"], 1);
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF fixed + 2 pF overlap + 2/3 of the oxide capacitance.
+        assert!((9.5e-12..9.7e-12).contains(&cap), "{cap}");
+    }
+}
+
+#[test]
+fn smooth_switch_drives_nodes_and_carries_supply_current() {
+    for switch in [
+        "Vc c 0 1.2\nS1 vdd x c 0 sw\n.model sw sw vt=0.6 vh=-0.1",
+        "Ic 0 c 1.2m\nVs c 0 0\nW1 vdd x Vs sw\n.model sw csw it=0.6m ih=-0.1m",
+    ] {
+        let deck = format!("{switch} ron=100 roff=1e13");
+        let short = format!("{deck}\nR1 x 0 1");
+        // Exclude the current switch's independent 1.2 mA control loop.
+        let doc = check("dyn_dcpath", &short, &["--i-min", "2m"], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 2.);
+        check("dyn_highz", &format!("{deck}\nC1 x 0 1p"), &[], 0);
+        // At the transition center half the on conductance gives about 5 mA.
+        let middle = short.replace("1.2", "0.6");
+        check("dyn_dcpath", &middle, &["--i-min", "4m"], 1);
+        check("dyn_dcpath", &middle, &["--i-min", "6m"], 0);
+        check("dyn_dcpath", &short.replace("1.2", "0.1"), &[], 0);
+    }
+}
+
+#[test]
+fn level_shifter_checks_both_ends_of_pmos_selectors() {
+    for channel in ["out enb vh", "vh enb out"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Ven enb 0 PULSE(0 1.2 1n 1n 1n 20n 40n)
+Vb gl 0 0
+MA {channel} vh p W=10u L=1u
+MB out gl vl vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "ma");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+
+    // Reversing the pull-up that drives a downstream gate must also
+    // preserve that gate's high level.
+    for pullup in ["g 0 vl", "vl 0 g"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Mdrive {pullup} vl p W=10u L=1u
+Mrecv out g vh vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        assert_eq!(doc["checks"].array()[1]["object"].string(), "mrecv");
+    }
+}
+
+#[test]
+fn level_shifter_uses_binned_bsim4_threshold() {
+    for (model, exit) in [
+        ("vth0=-0.4", 1),
+        ("vth0=-0.7 lvth0=0.3", 1),
+        ("vth0=-0.7 wvth0=3", 1),
+        ("vth0=-0.7 pvth0=3", 1),
+        ("vtho=-0.7 lvtho=0.15 lint=0.25u", 1),
+        ("vth0=-0.7 binunit=2 wvth0=3u", 1),
+        ("vth0=-0.7", 0),
+        ("vth0=-0.4 lvth0=-0.3", 0),
+    ] {
+        let deck = format!(
+            ".model p pmos level=54 toxe=5n {model}
+VH vh 0 1.8
+VG g 0 1.2
+MP out g vh vh p w=10u l=1u
+RL out 0 10k"
+        );
+        let doc = check("level_shifter", &deck, &[], exit);
+        if exit == 1 {
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp");
+            assert!((hit["max"].number() - 0.4).abs() < 1e-12);
+        }
+    }
+    // The same model can supply different thresholds in one circuit.
+    let mixed = ".model p pmos level=54 toxe=5n vth0=-0.7 lvth0=0.3
+.model n nmos level=54 toxe=5n vth0=0.8
+VH vh 0 1.8
+VG g 0 1.2
+MN out g 0 0 n w=2u l=1u
+Mlong d g vh vh p w=10u l=4u
+Mshort out g vh vh p w=10u l=1u
+Mshift y g vh vh p w=10u l=1u delvt0=-0.3";
+    let doc = check("level_shifter", mixed, &[], 1);
+    assert_eq!(doc["summary"]["violations"].number(), 1.);
+    assert_eq!(doc["checks"].array()[1]["object"].string(), "mshort");
+}
+
+#[test]
+fn slew_measures_the_swing_from_a_negative_low() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for levels in ["-1.2 0", "0 -1.2", "-0.6 0.6", "0 1.2"] {
+        let f = Fixture::new(&format!(
+            "shifted logic\nVin in 0 pulse({levels} 5n 30n 30n 100n 300n)\n\
+             R1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&["--vdd", "1.2"][..], &[]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            assert_eq!(d["summary"]["vdd"].number(), 1.2);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    let mixed = Fixture::new(
+        "mixed rails\nVneg n 0 pwl(0 -1.2 30n 0)\nVpos x 0 pwl(0 0 30n 1.2)\n.tran 1n 40n\n.end\n",
+    );
+    let d = mixed.deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 2.);
+}
+
+#[test]
+fn slew_follows_reversed_and_stacked_supplies() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "o",
+    ];
+    for supply in [
+        "Vdd 0 vdd -3.3",
+        "Va va 0 1.2\nVdd vdd va 2.1",
+        "Vdd va vdd -2.1\nVa 0 va -1.2",
+        "Vdd vdd 0 3.3",
+    ] {
+        let f = Fixture::new(&format!(
+            "inverter\n{supply}\nVin in 0 pulse(0 1.2 20n 0.1n 0.1n 100n 300n)\n\
+             M1 o in 0 0 nm w=1000u l=1u\nRl vdd o 5k\nCl o 0 1p\n\
+             .model nm nmos level=1 vto=0.5 kp=200u\n.tran 0.5n 250n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        assert!((d["summary"]["vdd"].number() - 3.3).abs() < 1e-12);
+        // The pull-up charges the output through 5 kohm and 1 pF.
+        let rise = d["checks"].array()[1]["value"].number();
+        assert!((rise - 5e-9 * 9_f64.ln()).abs() < 0.05e-9);
+        f.deterministic(&[&args[..], &["--vdd", "1.2"]].concat(), 0);
+    }
+}
+
+#[test]
+fn slew_grades_an_inferred_edge_before_a_reversal() {
+    for (peak, sag) in [("1.5", "1.49"), ("0.3", "0.31")] {
+        let f = Fixture::new(&format!(
+            "reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 100n {peak} 102n {sag} 130n {sag})\n\
+             R1 n 0 1k\n.tran 1n 130n\n.end\n"
+        ));
+        let args = [
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ];
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["value"].number() - 100e-9).abs() < 1e-15);
+        // With neither threshold observed, this is only a lower bound.
+        f.deterministic(&[&args[..], &["--slew-max", "110n"]].concat(), 5);
+    }
+}
+
+#[test]
+fn slew_tracks_midband_motion_below_the_per_step_voltage_tolerance() {
+    // Scale vntol and the step cap together to keep the 1 ms ramp inexpensive.
+    // Each step moves at most 0.45 mV, below the 1 mV Newton tolerance.
+    for end in ["1.8", "0"] {
+        let f = Fixture::new(&format!(
+            "slow ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 1.01m {end})\n\
+             R1 n 0 1k\n.options vntol=1m\n.tran 1u 1.01m\n.end\n"
+        ));
+        let d = f.deterministic(
+            &[
+                "check", "--erc", "test.sp", "--rules", "slew", "--node", "n", "--t-min", "1u",
+            ],
+            1,
+        );
+        let hit = &d["checks"].array()[1];
+        // The last sample within 1 mV precedes departure by at most one step.
+        let start = hit["t_s"].number();
+        let departure = 10e-6 + 1e-3 / 900.;
+        assert!((departure - 0.5e-6..=departure).contains(&start));
+        assert!((start + hit["value"].number() - 810e-6).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn dyn_highz_dates_hysteretic_switches_at_the_control_crossing() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "dyn_highz",
+        "--node",
+        "x",
+        "--t-min",
+        "100n",
+    ];
+    for mesh in ["", " 0 1n"] {
+        let run = |model: &str, control: &str, exit| {
+            Fixture::new(&format!(
+                "switched load\n.model sw sw {model} ron=100 roff=1e13\nVDD vdd 0 1\n\
+                 Vc c 0 pwl({control})\nS1 x vdd c 0 sw\nC1 x 0 1p\n.tran 1u 1u{mesh}\n.end\n"
+            ))
+            .deterministic(&args, exit)
+        };
+        // Both closing thresholds are 0.6 V, reached at 130 ns.
+        for model in ["vt=0.6 vh=0", "vt=0.5 vh=0.1"] {
+            run(model, "0 0 260n 1.2", 1);
+        }
+        // Open at 300 ns, then either reclose after 70 ns or stay open.
+        let model = "vt=0.6 vh=0";
+        run(model, "0 1.2 150n 1.2 370n 0.32 370.2n 1.2", 0);
+        let d = run(model, "0 1.2 150n 1.2 370n 0.32", 1);
+        assert!((d["checks"].array()[1]["t_s"].number() - 300e-9).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn slew_counts_crossings_at_pwl_and_switch_jumps() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    let pwl = |points: &str| format!("VDD vdd 0 1\nV1 x 0 pwl({points})\nR1 x 0 1k");
+    let deck = |body: &str| Fixture::new(&format!("jump\n{body}\n.tran 1n 300n\n.end\n"));
+    for body in [
+        pwl("0 0 100n 0.8 100n 1 200n 1 201n 0 300n 0"),
+        ".model sw sw vt=0.5 vh=0 ron=1 roff=1e12\n\
+         VDD vdd 0 pwl(0 1 250n 1 251n 0 300n 0)\n\
+         Va a 0 pwl(0 0 100n 0.8 300n 0.8)\nR1 a x 1k\n\
+         Vc c 0 pwl(0 0 99.9n 0 100.1n 1 300n 1)\nS1 vdd x c 0 sw"
+            .into(),
+    ] {
+        let d = deck(&body).deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["t_s"].number() - 12.5e-9).abs() < 1e-12);
+        assert!((hit["value"].number() - 87.5e-9).abs() < 1e-12);
+    }
+    deck(&pwl("0 1 100n 1 101n 0.5 101n 0 300n 0")).deterministic(&args, 0);
+    // A single jump through both thresholds takes zero time.
+    let minimum = [&args[..], &["--slew-min", "1p"]].concat();
+    let run = |time: &str, stop: &str, exit| {
+        let wave = pwl(&format!("0 0 {time} 0 {time} 1 300n 1"));
+        Fixture::new(&format!("step\n{wave}\n.tran 1n {stop}\n.end\n"))
+            .deterministic(&minimum, exit)
+    };
+    for stop in ["300n", "100n"] {
+        let d = run("100n", stop, 1);
+        assert_eq!(d["checks"].array()[1]["value"].number(), 0.);
+    }
+    // A distinct knot just beyond the requested window must stay excluded.
+    run("1.0000000000000001e-7", "100n", 0);
+}
+
+#[test]
+fn slew_keeps_ground_referenced_logic_separate_from_bipolar_sources() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (points, exit) in [
+        ("0 1.8 20n 1.8 21n 0", 0),
+        ("0 0 20n 0 21n 0.8 121n 1.8", 1),
+    ] {
+        let signal = format!("V1 x 0 pwl({points})");
+        let mut sources = ["VDD vdd 0 1.8", "Vin in 0 sin(0 0.9 1meg)", &signal];
+        for _ in 0..2 {
+            let deck = format!(
+                "mixed reference\n{}\nR1 x 0 1k\n.tran 1n 250n\n.end\n",
+                sources.join("\n")
+            );
+            let f = Fixture::new(&deck);
+            for flags in [&[][..], &["--vdd", "1.8"]] {
+                let cmd = [&args[..], flags].concat();
+                let d = f.deterministic(&cmd, exit);
+                assert_eq!(d["summary"]["vdd"].number(), 1.8);
+                if exit == 0 {
+                    // A tighter minimum proves the clean fall was actually measured.
+                    let d = f.deterministic(&[&cmd[..], &["--slew-min", "0.81n"]].concat(), 1);
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.1e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 0.8e-9).abs() < 1e-15);
+                } else {
+                    // 0.18 V at 20.225 ns and 1.62 V at 103 ns.
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.225e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 82.775e-9).abs() < 1e-15);
+                }
+            }
+            sources.reverse();
+        }
+    }
+}
+
+#[test]
+fn slew_selects_the_local_reference_across_a_passive_load() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (sources, width) in [
+        (
+            "VDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)",
+            "1.2",
+        ),
+        (
+            "Vin in 0 pulse(0 1.8 5n 30n 30n 100n 300n)\nVa a 0 sin(0 2 1meg)",
+            "1.8",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed load\n{sources}\nR1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&[][..], &["--vdd", width]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    // A single width cannot disambiguate two different low levels.
+    for sources in [
+        "VDD vdd 0 1.8\nVin in 0 sin(0 0.9 1meg)",
+        "VDD vdd 0 0.9\nVin in 0 -0.9",
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed drivers\n{sources}\nR1 in x 1k\nR2 vdd x 1k\n.tran 1n 250n\n.end\n",
+        ));
+        for flags in [&[][..], &["--vdd", "1.8"]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 5);
+            assert!(d["checks"].array()[0]["reason"]
+                .string()
+                .contains("Ambiguous slew reference on x"));
+        }
+    }
+
+    // Both domains must retain their own thresholds in one unfiltered run.
+    let mixed = "mixed logic\nVDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)\n\
+                 Vx x 0 pwl(0 3.3 20n 3.3 21n 0)\n.tran 1n 250n\n.end\n";
+    let d = Fixture::new(mixed).deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 1.);
+    let hit = &d["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "in");
+    assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+
+    // A violation on one drive could mask an ambiguous reference elsewhere.
+    let clean = Fixture::new(&mixed.replace("30n 30n", "1n 1n"));
+    let d = clean.deterministic(&args[..5], 0);
+    assert_eq!(d["summary"]["violations"].number(), 0.);
+    assert!(d["checks"]
+        .array()
+        .iter()
+        .all(|c| c["status"].string() == "PASS"));
+}
+
+fn check_noisy_hold(points: &str) {
+    let f = Fixture::new(&format!(
+        "noisy hold\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+    ));
+    // The entry threshold is unobserved, so the short edge is inconclusive.
+    let d = f.deterministic(
+        &[
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ],
+        5,
+    );
+    assert_eq!(d["summary"]["violations"].number(), 0., "{points}");
+}
+
+#[test]
+fn slew_excludes_noisy_holds_before_motion_and_at_turns() {
+    for points in [
+        "0 0.9 1n 0.9000001 2n 0.9 20n 0.9 21n 1.8",
+        "0 0.9 1n 0.8999999 2n 0.9 20n 0.9 21n 0",
+        "0 0.9 1n 1.5 2n 1.4999999 20n 1.4999999 21n 0",
+        "0 0.9 1n 0.3 2n 0.3000001 20n 0.3000001 21n 1.8",
+        "0 0.9 1n 1.5 18n 1.5 19n 1.5000001 20n 1.5 21n 0",
+    ] {
+        check_noisy_hold(points);
+    }
+}
+
+// Each sample is within 1 uV of the bias, but the pair spans 1.2 uV.
+#[test]
+fn slew_two_sided_noise_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 3n 0.9 20n 0.9 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_held_at_lower_bias_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 20n 0.8999994 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_before_rise() {
+    check_noisy_hold("0 0.9 1n 0.8999994 2n 0.9000006 3n 0.9 20n 0.9 21n 1.8");
+}
+
+#[test]
+fn slew_two_sided_noise_at_peak() {
+    check_noisy_hold("0 0.9 1n 1.5000006 2n 1.4999994 3n 1.5 20n 1.5 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_at_trough() {
+    check_noisy_hold("0 0.9 1n 0.2999994 2n 0.3000006 3n 0.3 20n 0.3 21n 1.8");
+}
+
+#[test]
+fn slew_ignores_sub_tolerance_retreats_from_an_inferred_extremum() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+    ];
+    for points in [
+        "0 0.9 4n 1.2 30n 1.1999999 34n 1.8",
+        "0 0.9 4n 0.6 30n 0.6000001 34n 0",
+    ] {
+        let f = Fixture::new(&format!(
+            "small sag\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!(hit["t_s"].number() < 1e-15);
+        assert!((hit["value"].number() - 32.8e-9).abs() < 1e-15);
+    }
+    // The retreat reaches 1 uV at 14 ns. The last sample within that
+    // tolerance starts the falling edge, which crosses 0.18 V at 32.8 ns.
+    let f = Fixture::new(
+        "slow reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 1.2 4n 1.5 24n 1.499998 34n 0)\n\
+         R1 n 0 1k\n.tran 1n 40n\n.end\n",
+    );
+    for t_min in ["1n", "0.1n"] {
+        let d = f.deterministic(&[&args[..], &["--t-min", t_min]].concat(), 1);
+        let hit = &d["checks"].array()[1];
+        let step = d["summary"]["max_step"].number();
+        let start = hit["t_s"].number();
+        let duration = hit["value"].number();
+        assert!((14e-9 - step..=14e-9).contains(&start));
+        assert!((duration - 18.8e-9).abs() <= step);
+        assert!((start + duration - 32.8e-9).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn slew_tracks_a_slow_midband_rc_ramp_through_a_small_sag() {
+    // At 0.9 V/ms and a step cap of at most 1 us, every step moves
+    // less than vntol. The 100 uV sag must not split the ramp in two.
+    for ramp in [
+        "410u 1.26 450u 1.2599 1.05m 1.7999",
+        "410u 0.54 450u 0.5401 1.05m 0.0001",
+    ] {
+        let f = Fixture::new(&format!(
+            "RC ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 {ramp})\n\
+             R1 n x 1k\nC1 x 0 1n\n.options vntol=1m\n.tran 1u 1.05m\n.end\n",
+        ));
+        for t_min in ["0.5u", "1u", "2u"] {
+            let d = f.deterministic(
+                &[
+                    "check",
+                    "--erc",
+                    "test.sp",
+                    "--rules",
+                    "slew",
+                    "--node",
+                    "x",
+                    "--t-min",
+                    t_min,
+                    "--slew-max",
+                    "600u",
+                ],
+                1,
+            );
+            let hit = &d["checks"].array()[1];
+            // After 400 time constants the RC output lags the ramp by 1 us.
+            let crossing = 450e-6 + 0.3601 / 900. + 1e-6;
+            // The output moves 1 mV about 2 us into the ramp. Allow one
+            // step (at most 1 us) for the last sample inside the deadband.
+            let start = hit["t_s"].number();
+            assert!((11e-6..=12e-6).contains(&start));
+            assert!((start + hit["value"].number() - crossing).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn slew_grades_a_tstop_jump_with_a_capacitive_mos_load() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "slew",
+        "--node",
+        "x",
+        "--slew-min",
+        "1p",
+    ];
+    // Vmark forces a stop at exactly 1e-7 s. The rounded 100n PWL
+    // jump then needs a final step of one ulp to reach the same bound.
+    for (time, exit) in [("100n", 1), ("1.0000000000000001e-7", 0)] {
+        let f = Fixture::new(&format!(
+            "loaded gate\nVDD vdd 0 1\nV1 x 0 pwl(0 0 {time} 0 {time} 1 300n 1)\n\
+             .model n nmos level=1 vto=0.4 kp=200u\nM1 out x 0 0 n w=10u l=1u\n\
+             R1 vdd out 1k\nC1 out 0 1p\nVmark mark 0 pwl(0 0 1e-7 0 2e-7 0.1)\n\
+             .tran 1n 100n\n.end\n"
+        ));
+        let d = f.deterministic(&args, exit);
+        if exit == 1 {
+            let hit = &d["checks"].array()[1];
+            assert_eq!(hit["t_s"].number(), 1e-7_f64.next_up());
+            assert_eq!(hit["value"].number(), 0.);
+        }
+        // No time has elapsed for the output capacitance to discharge.
+        f.deterministic(&[&args[..6], &["out"]].concat(), 0);
     }
 }

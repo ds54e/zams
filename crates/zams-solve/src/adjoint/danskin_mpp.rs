@@ -836,7 +836,7 @@ fn search_starts(
                 }
                 SearchOutcome::OutsideRadius => outside = true,
                 SearchOutcome::Cutoff => {
-                    // Only optimization checks violated seeds by ray below.
+                    // Standalone callers also need to know about skipped tangents.
                     found.cutoff |=
                         midpoint.is_none() && (kind == SearchKind::Standalone || seed.state.g > 0.);
                 }
@@ -855,6 +855,35 @@ fn search_starts(
                 found.stalled_probe |= unresolved;
             } else {
                 stalled |= unresolved;
+            }
+        }
+        if kind == SearchKind::Standalone {
+            // A projection can cross nominal and converge on the wrong side.
+            // Keep every failed start inside the best radius. Outside it,
+            // check_violation probes just inside that radius, even if the
+            // start overshot a failure band. Skip affine probes and rays
+            // where the search already located a nearer crossing.
+            for start in seeds {
+                let seed = &start.point;
+                let check = if seed.beta > best {
+                    let covered =
+                        found.points.iter().any(|p| {
+                            p.limit == limit
+                                && p.beta <= seed.beta
+                                && seed.u.iter().zip(&p.u).all(|(s, u)| {
+                                    (s * (p.beta / seed.beta) - u).abs() <= cfg.tolerance
+                                })
+                        });
+                    !covered
+                        && !seed
+                            .state
+                            .follows_tangent(nominal, &seed.u, cfg.start_radius)
+                } else {
+                    seed.state.g <= 0.
+                };
+                if check {
+                    violated.push((seed.clone(), false));
+                }
             }
         }
         // Check the tightest known bound first. Retain every direction,

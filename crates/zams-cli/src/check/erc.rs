@@ -15,8 +15,7 @@ use std::{
     path::Path,
 };
 use zams_solve::{
-    voltage, AnalyticWaveform, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine,
-    TerminalCaps,
+    voltage, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine, TerminalCaps,
 };
 
 const DEFAULT_RULES: [&str; 8] = [
@@ -223,29 +222,6 @@ fn check_geometry(deck: &deck::LoadedDeck) -> Result<()> {
     Ok(())
 }
 
-// Read the bound waveform, including any explicit DC prefix, using the
-// same .tran defaults as the independent source stamp.
-fn analytic_levels(deck: &deck::LoadedDeck) -> Result<BTreeMap<&str, Option<f64>>> {
-    let (step, stop) = deck.tran.unwrap_or((1e-12, 1.));
-    let mut levels = BTreeMap::new();
-    for e in deck.elements().iter().filter(|e| e.kind == 'v') {
-        let Some(i) = e
-            .args
-            .iter()
-            .position(|a| matches!(a.as_str(), "sin" | "exp" | "sffm" | "am"))
-        else {
-            continue;
-        };
-        let params = e.args[i + 1..]
-            .iter()
-            .map(|v| crate::expr::scalar(v))
-            .collect::<Result<Vec<_>>>()?;
-        let wave = AnalyticWaveform::parse(&e.args[i], &params, step, stop)?;
-        levels.insert(e.name.as_str(), wave.high_level());
-    }
-    Ok(levels)
-}
-
 // Use the same terminal spellings and resistance values as the extraction
 // stamp. SPEF zero-ohm aliases have already been merged into the endpoints.
 struct Wire<'a> {
@@ -401,7 +377,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     check_geometry(&deck)?;
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
-    let c = deck.circuit()?;
+    let builder = deck.builder()?;
+    let thresholds = builder.native_bsim4_thresholds();
+    let c = deck.finish_circuit(builder)?;
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
     }
@@ -414,7 +392,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     c.set_osdi_workers(workers);
     let wires = extracted_wires(&deck)?;
-    let mut parts = inventory::parts(&deck, Some(&c));
+    let mut parts = inventory::parts(&deck, Some(&c), thresholds.into_iter());
     // Only the ideal LTRA realization exposes a line branch. W-lines live
     // outside the primitive inventory ('w' there is a current switch).
     for p in &mut parts {
@@ -446,7 +424,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         mos: None,
         law: None,
     }));
-    let levels = analytic_levels(&deck)?;
     let mut rails = BTreeMap::from([("0", 0.)]);
     let mut domains = rails.clone();
     let mut swing_known = true;
@@ -461,18 +438,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match *p.pins.as_slice() {
             [a, "0"] if a != "0" => {
                 rails.insert(a, v);
-                let high = levels
-                    .get(p.name)
-                    .copied()
-                    .unwrap_or_else(|| c.source_high(p.name).or(Some(v)));
-                if let Some(high) = high {
+                if let Some(high) = c.source_high(p.name).filter(|v| v.is_finite()) {
                     domains.insert(a, high);
                 } else {
                     report.missing(LEVEL, p, "a finite high level");
-                    if l.vdd == 0. {
-                        swing_known = false;
-                        report.missing(SLEW, p, "a finite high level");
-                    }
+                    swing_known = false;
                 }
             }
             ["0", b] if b != "0" => {
@@ -484,10 +454,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             _ => (),
         }
     }
-    // Keep the established slew reference separate from reversed DC biases.
-    if l.vdd == 0. && swing_known {
-        l.vdd = domains.values().copied().fold(0., f64::max);
-    }
+    let bands = if report.rules.contains_key(&SLEW) {
+        l.slew_reference(&parts, &c, &mut report)
+    } else {
+        if l.vdd == 0. && swing_known {
+            l.vdd = domains.values().copied().fold(0., f64::max);
+        }
+        Vec::new()
+    };
     domains.extend(reversed);
     if report.rules.keys().any(|&i| i <= BULK) {
         let analysis = if deck.uic {
@@ -559,7 +533,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         && parts.iter().any(|p| p.kind == 'm');
     if dynamic || transient_bulk {
         let run = || -> Result<()> {
-            let (_, stop) = deck.tran.ok_or("dynamic ERC requires a .tran trajectory")?;
+            let (_, mut stop) = deck.tran.ok_or("dynamic ERC requires a .tran trajectory")?;
+            if report.rules.contains_key(&SLEW)
+                && c.next_break(stop) == Some(stop.next_up())
+                && pwl_jump_at_stop(&deck, stop)?
+            {
+                stop = stop.next_up();
+            }
             let mut config = deck.transient_config()?;
             config.osdi_workers = workers;
             if stop < l.t {
@@ -572,12 +552,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             outcome::field("max_step", crate::json_number(Some(config.max_step)));
             let resistance = deck.resistances(&c)?;
             let mut sim = crate::sim::start_transient(&deck, c, config, &resistance)?;
-            let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report);
+            let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report, bands);
             monitor.observe(&parts, &sim, None, &l, &mut report)?;
             while sim.time < stop {
+                let before = (!monitor.bands.is_empty()).then(|| sim.x.clone());
                 let (step, _) = sim.step(stop)?;
                 resistance.check_endpoint(&sim, &step)?;
-                monitor.slew(&step, &parts, &sim.circuit, &l, &mut report);
+                if let Some(before) = before {
+                    monitor.slew(&step, &before, &parts, &sim, &l, &mut report);
+                }
                 monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
             }
             monitor.finish_slew(&sim, &parts, &l, &mut report);
@@ -591,6 +574,26 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     report.finish()
+}
+
+// PWL stamps preserve coefficient rounding for replay, while .tran uses
+// decimal scaling. Include a jump stamped one ulp late only when its bound
+// time equals TSTOP. A genuinely later knot must stay outside the window.
+fn pwl_jump_at_stop(deck: &deck::LoadedDeck, stop: f64) -> Result<bool> {
+    for e in deck.elements() {
+        let Some(zams_solve::Source::Pwl(points)) = e.pwl()? else {
+            continue;
+        };
+        let first = points.partition_point(|&(t, _)| t <= stop);
+        let end = points.partition_point(|&(t, _)| t <= stop.next_up());
+        if end > first + 1 && points[first].1 != points[end - 1].1 {
+            let time = e.args.iter().skip_while(|s| *s != "pwl").nth(1 + 2 * first);
+            if time.is_some_and(|s| crate::expr::scalar(s).ok() == Some(stop)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 type Graph<'a> = BTreeMap<&'a str, Vec<&'a str>>;
@@ -661,16 +664,28 @@ fn reach_avoiding<'a>(
     start: impl IntoIterator<Item = &'a str>,
     rails: &BTreeSet<&str>,
 ) -> BTreeSet<&'a str> {
+    reach_until(graph, start, rails).0
+}
+
+// Return the reachable nodes before the boundary and whether any path hit it.
+fn reach_until<'a>(
+    graph: &Graph<'a>,
+    start: impl IntoIterator<Item = &'a str>,
+    boundary: &BTreeSet<&str>,
+) -> (BTreeSet<&'a str>, bool) {
     let mut todo: Vec<_> = start.into_iter().collect();
     let mut visited = BTreeSet::new();
+    let mut hit = false;
     while let Some(node) = todo.pop() {
-        if !rails.contains(node) && visited.insert(node) {
+        if boundary.contains(node) {
+            hit = true;
+        } else if visited.insert(node) {
             if let Some(next) = graph.get(node) {
                 todo.extend(next);
             }
         }
     }
-    visited
+    (visited, hit)
 }
 fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
     edges.entry(a).or_default().push(b);
@@ -832,6 +847,7 @@ fn source_links<'a>(
     parts: &[Part<'a>],
     links: &mut Vec<(&'a str, &'a str)>,
     unknown: &mut BTreeSet<&'a str>,
+    meters: &mut Graph<'a>,
 ) {
     let mut resolved = BTreeSet::new();
     for e in deck.elements() {
@@ -843,6 +859,7 @@ fn source_links<'a>(
                     _ => None,
                 };
                 if dc == Some(0.) {
+                    link(meters, a, b);
                     links.extend([(a.as_str(), b.as_str()), (b.as_str(), a.as_str())]);
                     resolved.insert(e.name.as_str());
                 }
@@ -893,13 +910,14 @@ fn static_checks<'a>(
     deck: &'a deck::LoadedDeck,
     c: &Circuit,
     rails: &BTreeMap<&str, f64>,
-    mut domains: BTreeMap<&'a str, f64>,
+    highs: BTreeMap<&'a str, f64>,
     out: &mut Report,
 ) {
     let mut graph = Graph::new();
     let mut drivers = Vec::new();
     let mut unknown = BTreeSet::new();
-    source_links(deck, parts, &mut drivers, &mut unknown);
+    let mut meters = Graph::new();
+    source_links(deck, parts, &mut drivers, &mut unknown, &mut meters);
     unknown.retain(|node| !rails.contains_key(node));
     let mut unresolved = Vec::new();
     for p in parts {
@@ -931,7 +949,9 @@ fn static_checks<'a>(
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
                 if p.mos.as_ref().is_some_and(|m| m.kind == MosType::Pmos) {
-                    drivers.push((p.pins[2], p.pins[0]));
+                    // Either diffusion can be the supply side of a pass gate.
+                    let (d, s) = (p.pins[0], p.pins[2]);
+                    drivers.extend([(s, d), (d, s)]);
                 }
             }
             'q' => {
@@ -958,27 +978,23 @@ fn static_checks<'a>(
         }
     }
     let floating = c.unreferenced_nodes();
-    // Propagate high levels from supply pins through pull-ups and passive nets.
-    loop {
-        let mut changed = false;
-        for &(a, b) in &drivers {
-            if rails.contains_key(b) {
-                continue;
-            }
-            // A second, lower supply cannot establish the domain when
-            // another source of unknown swing also reaches this node.
-            if unknown.contains(a) {
-                changed |= unknown.insert(b);
-            }
-            if let Some(&v) = domains.get(a) {
-                if v > domains.get(b).copied().unwrap_or(0.) {
-                    domains.insert(b, v);
-                    changed = true;
-                }
-            }
+    // Walk upstream from each pin. Fixed rails end a path, and the visited
+    // set bounds the walk even for cyclic pass networks.
+    assert!(highs.values().all(|v| v.is_finite()));
+    let mut upstream = Graph::new();
+    for (from, to) in drivers {
+        if !rails.contains_key(to) {
+            upstream.entry(to).or_default().push(from);
         }
-        if !changed {
-            break;
+    }
+    // A nonpositive DC rail can supply a receiver, but a pull-down to it
+    // is not a logic high. Waveforms can have a real zero or negative high.
+    let mut returns = BTreeSet::from(["0"]);
+    for p in parts.iter().filter(|p| p.kind == 'v') {
+        if let [pin, "0"] | ["0", pin] = *p.pins.as_slice() {
+            if highs.get(pin).is_some_and(|&v| v <= 0.) && c.source_is_dc(p.name) {
+                returns.insert(pin);
+            }
         }
     }
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
@@ -996,18 +1012,53 @@ fn static_checks<'a>(
             }
         }
         let Some(model) = &p.mos else { continue };
-        if gate == "0" || model.kind != MosType::Pmos {
+        if model.kind != MosType::Pmos || gate == "0" || !out.rules.contains_key(&LEVEL) {
             continue;
         }
-        let source = p.pins[2];
-        let (Some(&driver), Some(&receiver)) = (domains.get(gate), domains.get(source)) else {
+        // Either diffusion can supply a pass gate. Trace each side without
+        // crossing the receiver itself, so a lower, independent rail on
+        // the other side can still drive the gate.
+        let (d, s) = (p.pins[0], p.pins[2]);
+        let mut supplies = BTreeSet::new();
+        let mut tracking = BTreeSet::new();
+        let mut receiver = None;
+        for (end, other) in [(d, s), (s, d)] {
+            let mut blocked = BTreeSet::from([other]);
+            blocked.remove(end);
+            let side = reach_avoiding(&upstream, [end], &blocked);
+            let high = side
+                .iter()
+                .filter_map(|n| highs.get(n).copied())
+                .reduce(f64::max);
+            supplies.extend(side);
+            if high > receiver {
+                tracking.clear();
+                receiver = high;
+            }
+            if high == receiver {
+                tracking.extend(reach(&meters, [end]));
+            }
+        }
+        // A high derived from the receiver's own selected supply tracks
+        // that supply. Cut every path through it, including meter aliases.
+        let (inputs, tracks) = reach_until(&upstream, [gate], &tracking);
+        let driver = inputs
+            .difference(&returns)
+            .filter_map(|n| highs.get(n).copied())
+            .reduce(f64::min);
+        let Some(driver) = driver else {
+            // Distinguish a tracking or tied-low gate from an undriven one.
+            if !inputs.is_disjoint(&unknown) || (!tracks && inputs.is_disjoint(&returns)) {
+                out.missing(LEVEL, p, "resolved supply domain");
+            }
+            continue;
+        };
+        let Some(receiver) = receiver else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
-        // A known receiver rail is a lower bound on its highest supply.
-        // Another leg can only increase the drop, unless the gate itself
-        // has an unresolved driver.
-        if !unknown.contains(gate) && driver > 0. && receiver > driver {
+        // An unknown leg can only increase the worst known drop.
+        if receiver > driver {
             let Some(threshold) = model.threshold else {
                 out.missing(LEVEL, p, "PMOS threshold");
                 continue;
@@ -1024,17 +1075,106 @@ fn static_checks<'a>(
                 continue;
             }
         }
-        if unknown.contains(gate) || unknown.contains(source) {
+        if !inputs.is_disjoint(&unknown) || !supplies.is_disjoint(&unknown) {
             out.missing(LEVEL, p, "resolved supply domain");
         }
     }
     bulk_checks(parts, 0., |s| rails.get(s).copied(), out);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SlewReference {
+    base: f64,
+    swing: f64,
+}
+
+struct SlewBand {
+    name: String,
+    node: zams_solve::Node,
+    reference: SlewReference,
+    transition: Option<Transition>,
+}
+
 struct Transition {
     rising: bool,
     start: f64,
-    inferred_from: Option<(zams_solve::Node, f64)>,
+    inferred: Option<Excursion>,
+}
+
+struct Excursion {
+    initial: f64,
+    extreme: f64,
+    extreme_time: f64,
+    last_advance: (f64, f64),
+}
+
+impl Transition {
+    // Without a threshold crossing, require a net excursion large enough
+    // to distinguish an incomplete edge from small bias ripple.
+    fn significant(&self, swing: f64) -> bool {
+        self.inferred
+            .as_ref()
+            .is_none_or(|e| (e.extreme - e.initial).abs() >= 0.01 * swing)
+    }
+
+    // Only inferred edges can reverse in the band. Accumulate the retreat
+    // from the running extremum. On reversal, return the preceding interval
+    // without counting a noisy plateau against either edge.
+    fn advance(
+        &mut self,
+        (start, left): (f64, f64),
+        (time, value): (f64, f64),
+        swing: f64,
+        deadband: f64,
+    ) -> Option<(f64, f64)> {
+        let e = self.inferred.as_mut()?;
+        // A return to a noisy peak or trough can also delay departure.
+        if (left - e.initial).abs() <= deadband {
+            self.start = start;
+            e.last_advance.0 = start;
+        }
+        // Keep the extremum at the initial voltage until departure. Two
+        // samples inside the deadband can be more than one deadband apart.
+        if e.extreme == e.initial {
+            if (value - e.initial).abs() <= deadband {
+                return None;
+            }
+            self.rising = value > e.initial;
+        }
+        if (left - e.extreme).abs() <= deadband {
+            // Date the next edge from the last sample on a noisy plateau.
+            e.extreme_time = start;
+        }
+        let retreat = if self.rising {
+            e.extreme - value
+        } else {
+            value - e.extreme
+        };
+        if retreat <= 0. {
+            e.extreme = value;
+            e.extreme_time = time;
+            // A new high or low within the noise need not extend this edge.
+            // Compare against the last advance so slow motion still adds up.
+            if (value - e.last_advance.1).abs() > deadband {
+                e.last_advance = (time, value);
+            }
+        } else if retreat > deadband {
+            let end = e.last_advance.0;
+            let next = Self {
+                rising: !self.rising,
+                start: e.extreme_time,
+                inferred: Some(Excursion {
+                    initial: e.extreme,
+                    extreme: value,
+                    extreme_time: time,
+                    last_advance: (time, value),
+                }),
+            };
+            let previous = std::mem::replace(self, next);
+            return previous.significant(swing).then_some((previous.start, end));
+        }
+        None
+    }
 }
 
 struct Active<'a> {
@@ -1049,8 +1189,9 @@ struct Interval {
 
 #[derive(Default)]
 struct Monitor {
+    switches: Vec<bool>,
     since: BTreeMap<(usize, String), Interval>,
-    transitions: BTreeMap<String, Transition>,
+    bands: Vec<SlewBand>,
     series: BTreeMap<String, zams_solve::Node>,
     distributed: BTreeSet<zams_solve::Node>,
 }
@@ -1069,30 +1210,19 @@ fn add_caps(values: &mut [f64], caps: &TerminalCaps) {
 }
 
 fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
-    // The full Jacobian includes direct Q stamps, but C= and behavioral
-    // ddt currents put their charge on private derivative rows. Refer those
-    // rows back to the public terminals with the same reduction as captab.
-    let full = parts
-        .iter()
-        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
-    let mut values = if full {
-        c.node_capacitances(t, x)?
+    // Refer each device to its public pins before summing. A diagonal
+    // of the global Jacobian would miss charge behind series resistance.
+    // For BJTs and MOS1 with access resistors, use intrinsic charge
+    // plates. Reducing the channel admittance would also fold in gm.
+    let intrinsic = c.has_transistor_access_resistors();
+    let mut values = if intrinsic {
+        c.transistor_load_capacitances(x)?
     } else {
         vec![0.; x.len()]
     };
     for (name, caps) in c.charge_caps(x, t) {
         let caps = caps.map_err(|e| format!("{name}: {e}"))?;
-        if !full || caps.reduction == zams_solve::Reduction::Schur1 {
-            add_caps(&mut values, &caps);
-        }
-    }
-    if full {
-        // The channel and junctions are already in the diagonal. Only
-        // the intrinsic Meyer gate uses separate rate equations.
-        for caps in c.meyer_caps(x) {
-            add_caps(&mut values, &caps?);
-        }
-        return Ok(values);
+        add_caps(&mut values, &caps);
     }
     for &(p, n, cap) in c.fixed_capacitors() {
         if p != n {
@@ -1114,10 +1244,13 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
                 }
                 c.osdi_caps(i, x)
             }
+            Stamp::Primitive(_) if intrinsic && matches!(p.kind, 'm' | 'q') => continue,
             Stamp::Primitive(_) if p.kind == 'm' => {
                 mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
             }
             Stamp::Primitive(i) if p.kind == 'q' => c.bjt_point(i, x).map(|p| p.caps),
+            Stamp::Primitive(i) if p.kind == 'd' => c.diode_caps(i, x),
+            Stamp::Jfet(i, _) | Stamp::Primitive(i) if p.kind == 'j' => c.jfet_caps(i, x),
             _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;
@@ -1132,14 +1265,160 @@ fn origin<'a>(parts: &[Part<'a>], node: &str) -> Option<&'a SourceLine> {
         .find(|p| p.pins.contains(&node))
         .and_then(|p| p.loc)
 }
+
+fn extend_slew_domains<'a>(
+    parts: &[Part<'a>],
+    rails: &BTreeSet<&str>,
+    drives: &mut BTreeMap<&'a str, SlewReference>,
+) {
+    // Trace passive paths and channel terminals, never controls.
+    // Stop at each ideal drive so a shared rail cannot join loads.
+    let mut graph = Graph::new();
+    for p in parts {
+        let pins = match (p.kind, p.pins.as_slice()) {
+            ('r' | 'l' | 's' | 'w' | 'd', &[a, b, ..]) => Some((a, b)),
+            ('m' | 'j', &[d, _, s, ..]) => Some((d, s)),
+            ('t' | 'o', _) => through(p),
+            _ => None,
+        };
+        if let Some((a, b)) = pins {
+            link(&mut graph, a, b);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    for &pin in graph.keys() {
+        if rails.contains(pin) || visited.contains(pin) {
+            continue;
+        }
+        let component = reach_avoiding(&graph, [pin], rails);
+        visited.extend(component.iter().copied());
+        let mut refs = component
+            .iter()
+            .flat_map(|n| &graph[n])
+            .filter_map(|n| drives.get(n));
+        let reference = refs
+            .next()
+            .filter(|first| refs.all(|r| r == *first))
+            .copied();
+
+        if let Some(reference) = reference {
+            drives.extend(component.into_iter().map(|n| (n, reference)));
+        }
+    }
+}
+
 impl Limits {
+    fn slew_reference(&mut self, parts: &[Part], c: &Circuit, out: &mut Report) -> Vec<SlewBand> {
+        // V(a) - V(b) is the source waveform. Walk only the component tied
+        // to ground, reversing both the sign and the extrema when needed.
+        let mut links = BTreeMap::new();
+        // The inventory also classifies behavioral voltage outputs as 'v'.
+        for p in parts
+            .iter()
+            .filter(|p| p.kind == 'v' && c.source_bias(p.name, 0., false).is_some())
+        {
+            let &[a, b] = p.pins.as_slice() else { continue };
+            links.entry(b).or_insert_with(Vec::new).push((a, p, false));
+            links.entry(a).or_insert_with(Vec::new).push((b, p, true));
+        }
+        let mut seen = BTreeSet::from(["0"]);
+        let mut stack = vec![("0", 0., 0.)];
+        let mut levels = Vec::new();
+        let mut positive = 0_f64;
+        while let Some((node, min, max)) = stack.pop() {
+            for &(other, p, reverse) in links.get(node).into_iter().flatten() {
+                if !seen.insert(other) {
+                    continue;
+                }
+                // Two varying sources need not attain their extrema together.
+                let Some((lo, hi)) = c
+                    .source_levels(p.name)
+                    .filter(|(lo, hi)| min == max || lo == hi)
+                else {
+                    if self.vdd == 0. {
+                        out.missing(SLEW, p, "a finite ground-referenced swing");
+                        return Vec::new();
+                    }
+                    continue;
+                };
+                let (low, high) = if reverse {
+                    (min - hi, max - lo)
+                } else {
+                    (min + lo, max + hi)
+                };
+                stack.push((other, low, high));
+                if low >= 0. {
+                    positive = positive.max(high);
+                }
+                levels.push((other, low, high));
+            }
+        }
+
+        // A bipolar source defines its own low and swing. It contributes
+        // neither to the high of positive logic nor to another source's low.
+        let mut drives = BTreeMap::new();
+        for (name, low, high) in levels {
+            let (base, width) = if low >= 0. {
+                (0., positive)
+            } else {
+                (low, if low == high { -low } else { high - low })
+            };
+            let swing = if self.vdd > 0. { self.vdd } else { width };
+            if swing > 0. {
+                drives.insert(name, SlewReference { base, swing });
+            }
+        }
+        if self.vdd == 0. {
+            self.vdd = drives.values().map(|r| r.swing).fold(0., f64::max);
+        }
+        if self.vdd <= 0. || !self.vdd.is_finite() {
+            out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
+            return Vec::new();
+        }
+        let positive_only = drives.values().all(|r| r.base == 0.);
+        if !positive_only {
+            extend_slew_domains(parts, &seen, &mut drives);
+        }
+        let mut bands = Vec::new();
+        for (name, node) in c.named_nodes().filter(|(name, _)| self.selected(name)) {
+            let reference = if positive_only {
+                Some(SlewReference {
+                    base: 0.,
+                    swing: self.vdd,
+                })
+            } else {
+                drives.get(name).copied()
+            };
+            let Some(reference) = reference else {
+                out.unknown(SLEW, &format!("Ambiguous slew reference on {name}"));
+                continue;
+            };
+            bands.push(SlewBand {
+                name: name.to_owned(),
+                node,
+                reference,
+                transition: None,
+            });
+        }
+        if let [band] = &bands[..] {
+            self.vdd = band.reference.swing;
+        }
+        bands
+    }
+
     fn selected(&self, node: &str) -> bool {
         self.node.as_ref().is_none_or(|n| n == node)
     }
 }
 
 impl Monitor {
-    fn new(parts: &[Part], c: &Circuit, l: &Limits, out: &mut Report) -> Self {
+    fn new(
+        parts: &[Part],
+        c: &Circuit,
+        l: &Limits,
+        out: &mut Report,
+        bands: Vec<SlewBand>,
+    ) -> Self {
         // Stiff branches solve directly for current. In particular a
         // jumper's zero voltage drop cannot recover its current via V/R.
         let series = parts
@@ -1174,6 +1453,7 @@ impl Monitor {
             }
         }
         Self {
+            bands,
             series,
             distributed,
             ..Self::default()
@@ -1213,6 +1493,16 @@ impl Monitor {
             return Ok(());
         }
         let active = Self::active(parts, c, x, t, l, out, &self.series);
+        // The solver lands discrete crossings on step boundaries. The
+        // endpoint already sees the new contacts, while the dense interior
+        // retains the incoming state. Sample the stage to include events
+        // that landed at the left boundary (e.g. a PWL corner).
+        let incoming = std::mem::replace(&mut self.switches, c.switch_state_snapshot());
+        let interior = step
+            .filter(|_| incoming != self.switches)
+            .map(|step| c.with_switch_bias(&incoming, &step.stage))
+            .transpose()?;
+        let c = interior.as_ref().unwrap_or(c);
         // A hit can start or end between accepted samples. Bracket changes on
         // the dense step instead of rounding the duration to two mesh points.
         let crossing = |key: &(usize, String), entering: bool, out: &mut Report| {
@@ -1438,68 +1728,73 @@ impl Monitor {
         l: &Limits,
         out: &mut Report,
     ) {
-        for (name, edge) in &self.transitions {
-            if let Some((node, initial)) = edge.inferred_from {
-                // Neither threshold was observed. Do not turn small bias
-                // fluctuations into a digital edge solely because time passed.
-                if (voltage(&sim.x, node) - initial).abs() < 0.01 * l.vdd {
-                    continue;
-                }
+        for band in &self.bands {
+            if let Some(edge) = band
+                .transition
+                .as_ref()
+                .filter(|e| e.significant(band.reference.swing))
+            {
+                out.slew_interval(parts, &band.name, edge.start, sim.time, l.slew, false);
             }
-            out.slew_interval(parts, name, edge.start, sim.time, l.slew, false);
         }
     }
 
     fn slew(
         &mut self,
         step: &DenseStep,
+        before: &[f64],
         parts: &[Part],
-        c: &Circuit,
+        sim: &zams_solve::Simulator,
         l: &Limits,
         out: &mut Report,
     ) {
-        if !out.rules.contains_key(&SLEW) {
-            return;
-        }
-        if l.vdd <= 0. {
-            out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
-            return;
-        }
-        for (name, node) in c.named_nodes().filter(|(n, _)| l.selected(n)) {
+        let deadband = sim.circuit.newton_tolerances()[2];
+        for band in &mut self.bands {
+            let (name, node) = (band.name.as_str(), band.node);
+            let SlewReference { base, swing } = band.reference;
+            let (low, high) = (base + 0.1 * swing, base + 0.9 * swing);
             // Split the dense quadratic at its vertex so each bracket is monotone.
             let at = |u| step.node_at(node, u);
             let (y0, ym, y1) = (at(0.), at(0.5), at(1.));
-            let (low, high) = (0.1 * l.vdd, 0.9 * l.vdd);
             let a = 2. * (y1 + y0 - 2. * ym);
             let vertex = (a + y0 - y1) / (2. * a);
-            let mut cuts = vec![0.];
-            if vertex > 0. && vertex < 1. {
-                cuts.push(vertex);
-            }
-            cuts.push(1.);
-            for w in cuts.windows(2) {
-                let (u, v) = (w[0], w[1]);
-                let (left, right) = (at(u), at(v));
+            let (turn, peak) = if vertex > 0. && vertex < 1. {
+                (vertex, at(vertex))
+            } else {
+                (1., y1)
+            };
+            // Projection may change the voltage at either boundary. Feed
+            // those jumps through the same edge tracker at zero elapsed time.
+            for (u, left, v, right) in [
+                (0., voltage(before, node), 0., y0),
+                (0., y0, turn, peak),
+                (turn, peak, 1., y1),
+                (1., y1, 1., voltage(&sim.x, node)),
+            ] {
+                if left == right {
+                    continue;
+                }
                 let rising = right > left;
                 let (entry, exit) = if rising { (low, high) } else { (high, low) };
-                // A node initially inside the band can be held before it
-                // moves. Infer only monotone excursions. Keep an observed
-                // entry through reversals until the signal leaves the band.
-                if (right - left).abs() > c.newton_tolerances()[2]
-                    && (left == entry || (low < left && left < high))
-                    && self
-                        .transitions
-                        .get(name)
-                        .is_none_or(|edge| edge.inferred_from.is_some() && edge.rising != rising)
-                {
-                    self.transitions.insert(
-                        name.into(),
-                        Transition {
-                            rising,
-                            start: step.time_at(u),
-                            inferred_from: (left != entry).then_some((node, left)),
-                        },
-                    );
+                // Start on any motion, even when each step is below vntol.
+                // Keep a witnessed entry until the signal leaves the band.
+                if left == entry || (low < left && left < high) {
+                    let start = step.time_at(u);
+                    let edge = band.transition.get_or_insert(Transition {
+                        rising,
+                        start,
+                        inferred: (left != entry).then_some(Excursion {
+                            initial: left,
+                            extreme: left,
+                            extreme_time: start,
+                            last_advance: (start, left),
+                        }),
+                    });
+                    if let Some((begin, end)) =
+                        edge.advance((start, left), (step.time_at(v), right), swing, deadband)
+                    {
+                        out.slew_interval(parts, name, begin, end, l.slew, false);
+                    }
                 }
                 for (start, target) in [(true, entry), (false, exit)] {
                     if !(if rising {
@@ -1512,6 +1807,9 @@ impl Monitor {
                     let (mut lo, mut hi) = (u, v);
                     for _ in 0..52 {
                         let mid = (lo + hi) * 0.5;
+                        if mid == lo || mid == hi {
+                            break;
+                        }
                         if (at(mid) < target) == rising {
                             lo = mid
                         } else {
@@ -1520,15 +1818,12 @@ impl Monitor {
                     }
                     let t = step.time_at(hi);
                     if start {
-                        self.transitions.insert(
-                            name.into(),
-                            Transition {
-                                rising,
-                                start: t,
-                                inferred_from: None,
-                            },
-                        );
-                    } else if let Some(edge) = self.transitions.remove(name) {
+                        band.transition = Some(Transition {
+                            rising,
+                            start: t,
+                            inferred: None,
+                        });
+                    } else if let Some(edge) = band.transition.take() {
                         // Returning through the entry threshold ends an
                         // incomplete edge. Its elapsed time still bounds slew.
                         out.slew_interval(
@@ -1537,7 +1832,7 @@ impl Monitor {
                             edge.start,
                             t,
                             l.slew,
-                            edge.rising == rising && edge.inferred_from.is_none(),
+                            edge.rising == rising && edge.inferred.is_none(),
                         );
                     }
                 }

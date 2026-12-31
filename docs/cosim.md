@@ -159,6 +159,10 @@ For Icarus, Zams recognizes the simulator's error location and time/scope
 lines even when the process exits successfully. In Monte Carlo runs, a
 digital simulation error marks that trial `failed` and other trials continue.
 
+In studies and MC summaries, only logic 0 and 1 supply numeric measurements
+for a final `d(port)` probe. X and Z are unresolved and cannot satisfy numeric
+limits. Raw MC rows and waveform recordings retain all four logic states.
+
 Select Verilator with `--digital-backend verilator`.
 DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
 with `--sync sv`. This backend rejects `--veryl` and `--sync vpi`.
@@ -446,9 +450,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.69.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.70.0
   with:
-    version: v0.69.0
+    version: v0.70.0
     cosim-runners: 'true'
 ```
 

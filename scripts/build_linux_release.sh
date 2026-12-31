@@ -6,11 +6,16 @@ set -euo pipefail
 test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
 test "$(uname -m)" = "${ARCH:?}"
 export PATH="/opt/python/cp311-cp311/bin:$HOME/.cargo/bin:$PATH"
-curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal \
-  --default-host "$ARCH-unknown-linux-gnu" --default-toolchain 1.100.0 --no-modify-path
+install_rust() {
+  curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    --default-host "$ARCH-unknown-linux-gnu" --default-toolchain "$1" --no-modify-path
+  # Capture the compiler inside the container for the host-side packager.
+  rustc +"$1" -Vv > rustc-version.txt
+}
 
 case "$1" in
   cli)
+    install_rust 1.100.0
     cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
     scripts/check_glibc_max.py target/release/zams target/release/zams-bench
 
@@ -19,13 +24,11 @@ case "$1" in
       -lm -o target/release/resistor.osdi
     scripts/check_glibc_max.py target/release/resistor.osdi
     ;;
-  cosim-runners)
+  cosim-veryl)
+    install_rust 1.100.0
     dnf -y install jq
-    rustup toolchain install 1.100.1 --profile minimal
     cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
     scripts/check_glibc_max.py tools/zams-cosim-veryl/target/release/veryl-cosim
-    cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
-    scripts/check_glibc_max.py tools/zams-cosim-celox/target/release/celox-cosim
 
     export RUNNER_TEMP=/tmp
     tools/zams-cosim-xezim/build.sh
@@ -33,5 +36,10 @@ case "$1" in
     install -Dm755 /tmp/zams-xezim target/release/zams-xezim
     install -Dm644 /tmp/xezim-src/LICENSE target/release/xezim-LICENSE
     ;;
-  *) echo "Expected cli or cosim-runners" >&2; exit 2 ;;
+  cosim-celox)
+    install_rust 1.100.1
+    cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
+    scripts/check_glibc_max.py tools/zams-cosim-celox/target/release/celox-cosim
+    ;;
+  *) echo "Expected cli, cosim-veryl or cosim-celox" >&2; exit 2 ;;
 esac

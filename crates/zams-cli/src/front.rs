@@ -3056,7 +3056,8 @@ impl<'a> Template<'a> {
                     let header = step_header(split(&line.text).1).unwrap();
                     let name = header.name.to_ascii_lowercase();
                     let binding = if sources::step_source(split(&line.text).1).is_some()
-                        && sources::step_target(root, &name) != sources::StepTarget::Parameter
+                        && sources::checked_step_target(root, &name, line)?
+                            != sources::StepTarget::Parameter
                     {
                         ParamBinding::Root
                     } else {
@@ -4157,17 +4158,31 @@ impl<'a> Template<'a> {
         Err(format!("missing outer dc axis {axis}").into())
     }
 
+    // Probe-only MC exposes each bias. A DC measurement needs the entire
+    // inline scan, and mismatch reports the coordinate inside its table.
+    pub(crate) fn reduce_parameter_curve(&self) -> bool {
+        self.cards.invocation.command == Some("dcmatch")
+            || self.cards.scalar_dc
+                && self.cards.spectre.iter().any(|t| {
+                    t.measurements
+                        .iter()
+                        .any(|(args, ..)| split(args).0.eq_ignore_ascii_case("dc"))
+                })
+    }
+
     // Schedule one trial per outer point. Each trial owns all bias
     // samples on its inner DC curve, including repeated LIST entries.
     pub(crate) fn scalar_points(&self) -> Result<Vec<usize>> {
         let mut points = Vec::new();
         let mut i = 0;
         while i < self.point_count() {
-            // Scalar DC reports one row per inline parameter value, in
-            // the same corner and curve order as the direct DC table.
             if self.cards.scalar_dc {
                 if let Some(curve) = self.parameter_curve(i, false)? {
-                    points.extend(curve.points);
+                    if self.reduce_parameter_curve() {
+                        points.push(i);
+                    } else {
+                        points.extend(curve.points);
+                    }
                     i = curve.next;
                     continue;
                 }
@@ -4245,7 +4260,9 @@ impl<'a> Template<'a> {
                 .chain(
                     self.rows
                         .into_iter()
-                        .flat_map(|r| r.labels())
+                        .flat_map(|r| r.axes())
+                        .filter(|a| !(scalar && a.dc_parameter && self.reduce_parameter_curve()))
+                        .flat_map(|a| a.name.iter().chain(&a.columns))
                         .chain(
                             self.grid()
                                 .axes()
@@ -4592,7 +4609,7 @@ impl<'a> Template<'a> {
         variation: Variation,
     ) -> Result<Env> {
         let (case, point, alter) = self.case(index)?;
-        let key = self.draw_key(run);
+        let key = self.draw_key(run).with_variation(Some(variation));
         let mut coordinates = if let Some(stats) = case
             .spectre_at(point)?
             .and_then(|t| t.statistics.as_deref())
@@ -5215,6 +5232,35 @@ fn parse_bound_lines(
     Ok(deck)
 }
 
+// Keep symbolic bias, timing and multiplicity on the same side of the
+// restored PWL clause as on an ordinary inline source.
+pub(crate) fn inline_file_waveform(
+    text: &str,
+    points: &crate::spectre::pwl::Points,
+) -> Result<String> {
+    let (text, multiplier) = if text.starts_with(['i', 'I']) {
+        crate::cards::take_scalar_option(text, "m")?
+    } else {
+        (Cow::Borrowed(text), None)
+    };
+    let (name, args) = split(&text);
+    let source = sources::Clauses::file(name, args)?;
+    let [p, n] = source.pins;
+    let prefix = format!(
+        "{name} {p} {n} {} {}",
+        source.dc.join(" "),
+        source.ac.join(" ")
+    );
+    let mut line = crate::spectre::pwl::Files::inline(&prefix, points)?;
+    if !source.pwl_options.is_empty() {
+        write!(line, " {}", source.pwl_options.join(" "))?;
+    }
+    if let Some(m) = multiplier {
+        write!(line, " m={m}")?;
+    }
+    Ok(line)
+}
+
 // The native reader accepts scale factors but not trailing unit labels.
 // Restrict rewriting to values so terminals, model names and probes survive.
 pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
@@ -5444,17 +5490,41 @@ fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> 
         // Reprinting the parsed tree imposes our own precedence on ngspice.
         // Keep the original grouping even in a private .subckt definition,
         // where the reference deck also carries the scoped .params.
-        let power_chain = assignment.matches("**").count() + assignment.matches('^').count() >= 2
-            && !dialect_expression(assignment);
+        let power_chain = assignment.matches("**").count() + assignment.matches('^').count() >= 2;
         let comparisons = mixed_comparison_chain(assignment);
-        if (cmd.starts_with('b') || crate::devices::eg_value(assignment).is_some())
-            && (power_chain || comparisons)
-        {
-            if !statistical_expression(assignment) {
+        let law = if cmd.starts_with('b') {
+            // B syntax has already required a leading V= or I=. A trailing
+            // current multiplier is separate from the expression.
+            let (_, rhs) = assignment.split_once('=').ok_or("missing B source law")?;
+            Some(
+                crate::cards::scalar_option(rhs, "M")?.map_or(rhs, |(law, _, _)| {
+                    law.trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+                }),
+            )
+        } else {
+            crate::devices::eg_value(assignment)
+        };
+        // ngspice substitutes an embedded {expression} without grouping it.
+        // Braces around the entire law are just SPICE delimiters.
+        let embedded_braces = law.is_some_and(|rhs| {
+            let rhs = rhs.trim();
+            let body = if rhs.starts_with('{') && grouped_operand(rhs) {
+                &rhs[1..rhs.len() - 1]
+            } else {
+                rhs
+            };
+            body.contains('{')
+        });
+        if law.is_some() && (power_chain || comparisons || embedded_braces) {
+            if statistical_expression(assignment) {
+                if embedded_braces {
+                    return Err("replace embedded braces with parentheses before verifying a statistical source law with ngspice".into());
+                }
+                if comparisons {
+                    return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());
+                }
+            } else if comparisons || !dialect_expression(assignment) {
                 return Ok(original.to_owned());
-            }
-            if comparisons {
-                return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());
             }
         }
     }
@@ -10453,14 +10523,7 @@ impl<'a> Expansion<'a> {
                 }
             }
         }
-        std::mem::take(&mut self.bins).render(
-            out,
-            self.scale.unwrap_or(1.),
-            self.seed,
-            self.reference,
-            &mut self.router,
-            self.model_cache.as_mut(),
-        )?;
+        std::mem::take(&mut self.bins).render(out, self)?;
         if let Some(cache) = &mut self.model_cache {
             cache.reads.clear();
         }
@@ -12065,7 +12128,8 @@ impl<'a> Expansion<'a> {
                     };
                     let name = name.to_ascii_lowercase();
                     if sources::step_target(b, &name) == sources::StepTarget::Deferred
-                        && sources::step_target(&block, &name) == sources::StepTarget::Parameter
+                        && sources::checked_step_target(&block, &name, line)?
+                            == sources::StepTarget::Parameter
                         && !matches!(block.binding(&name), ParamBinding::Root)
                         && !matches!(b.binding(&name), ParamBinding::Root)
                     {
@@ -13531,7 +13595,17 @@ impl<'a> Expansion<'a> {
                             }
                         },
                         |s| scope.value(s, key),
-                        |index, s| scope.value(s, key.indexed(index as u64)),
+                        |index, s| {
+                            let value = scope.value(s, key.indexed(index as u64))?;
+                            // G, F and behavioral current sources fold local M
+                            // into the gain or expression before scope checks.
+                            if index == crate::devices::SOURCE_M_INDEX
+                                && c.starts_with(['g', 'f', 'b'])
+                            {
+                                key.audit_copies(&instance_name, value);
+                            }
+                            Ok(value)
+                        },
                         |nominal, local| {
                             // F sums outputs as well as probe currents. H
                             // shares a voltage and only divides the probe.
@@ -13840,10 +13914,24 @@ impl<'a> Expansion<'a> {
                 _ if c.starts_with(['n', 'm']) => {
                     let (pos, mut defs) = mos_header(&c, a, &frames).map_err(|e| located(l, e))?;
                     self.bins.instance_wnflag |= defs.iter().any(|(k, _)| k == "wnflag");
+                    let model = pos
+                        .last()
+                        .and_then(|name| Frame::declaration(&frames, name));
+                    // R/C cards are lowered to type-only declarations above.
+                    // An OSDI instance cannot recover the discarded parameters.
+                    if let Some((_, line)) = model {
+                        let args = split(&line.text).1;
+                        let (kind, fields) = model_parts(args);
+                        if passive::model_kind(kind).is_some() && !fields.is_empty() {
+                            let name = split(args).0;
+                            return Err(located(
+                                line,
+                                format!("ambiguous .model {name} {kind} for OSDI instance {c}, rename the module to avoid the built-in passive type"),
+                            )
+                            .into());
+                        }
+                    }
                     if !self.reference && !defs.is_empty() {
-                        let model = pos
-                            .last()
-                            .and_then(|name| Frame::declaration(&frames, name));
                         // These native CMC models expose Verilog-A $mfactor
                         // for SPICE M. Resolve the model in the instance scope.
                         if model.is_some_and(|(_, l)| cmc_mfactor(split(&l.text).1)) {

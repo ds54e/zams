@@ -432,6 +432,7 @@ struct Deck {
 
 fn parse_cards(cards: &[String]) -> zams_solve::Result<SpiceTemplate> {
     SpiceTemplate::from_stream(cards.iter().map(|line| (line, None)))
+        .map(SpiceTemplate::with_meyer_mos1)
 }
 
 // Restrict card edits to unambiguous top-level elements. A local definition
@@ -505,7 +506,9 @@ impl Deck {
                 line,
             })
         });
-        let template = SpiceTemplate::from_stream(cards.iter().zip(origins)).map_err(bad_deck)?;
+        let template = SpiceTemplate::from_stream(cards.iter().zip(origins))
+            .map_err(bad_deck)?
+            .with_meyer_mos1();
         if template.grid().point_count() != 1 {
             return Err(unsupported("use one deck point per request"));
         }
@@ -568,7 +571,8 @@ impl Deck {
                 .enumerate()
                 .filter(|(i, _)| *i != index)
                 .map(|(_, card)| (card, None)),
-        )?;
+        )?
+        .with_meyer_mos1();
         Ok(Point::build(
             &template,
             overrides,

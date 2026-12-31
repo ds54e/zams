@@ -83,14 +83,16 @@ struct Bench {
     deck_flags: Flags,
     corner: Corner,
     inputs: Vec<(String, crate::deck::Inputs)>,
+    netlist_island: Option<usize>,
     session: Option<Session>,
 }
 struct Job<'a> {
     test: &'a Test,
     bench: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     grids: Grids,
+    noise_grid: Vec<f64>,
     sweep: Sweep,
     params: storage::Parameters,
     inputs: BTreeSet<PathBuf>,
@@ -221,6 +223,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
         let flags = &mut corner.flags;
         let mut deck_flags = flags.clone();
         deck_flags.remove("--top");
+        let mut netlist_island = None;
         let (inputs, session) = if t.analysis == "cosim" {
             let probes = t
                 .capture
@@ -232,11 +235,16 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 flags.insert("--probe".into(), probes.join(","));
             }
             let clock = crate::cosim::Clock::from_flags(flags)?;
+            let netlist = crate::source_text::canonicalize_input(Path::new(&flags["--netlist"]))?;
+            let mut matches = Vec::new();
             let (map, inputs) = crate::cosim::read_project(
                 flags,
                 &[],
                 &deck_flags,
-                |island, (mut cards, rc), map, needs| {
+                |island, path, (mut cards, rc), map, needs| {
+                    if path == netlist {
+                        matches.push(island.to_owned());
+                    }
                     keep_defaults(&mut cards, t);
                     let config = cards.cosim_config.clone();
                     let probe = if needs {
@@ -252,6 +260,11 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                     Ok(((cards, rc), config, probe))
                 },
             )?;
+            // Multiple named islands can instantiate the same file. In that
+            // case a device capture needs an explicit island qualifier.
+            if let [root] = matches.as_slice() {
+                netlist_island = inputs.iter().position(|(name, _)| name == root);
+            }
             let session = Session::new(flags, map, clock.quantum.seconds(), clock)?;
             (inputs, Some(session))
         } else {
@@ -274,6 +287,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
             deck_flags,
             corner,
             inputs,
+            netlist_island,
             session,
         });
     }
@@ -355,7 +369,7 @@ fn prepare<'a>(
     t: &'a Test,
     b: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     sites: &mut Option<Sites>,
 ) -> Result<(Job<'a>, Location)> {
     let mut decks = vec![];
@@ -364,12 +378,7 @@ fn prepare<'a>(
     let mut found = Sites::new();
     let prefix = format!("{}.", s.dut);
     let mut has_dut = false;
-    for (plan, (name, (cards, _))) in plans.iter().zip(&b.inputs) {
-        let at = if plan.template.point_count() == 1 {
-            0
-        } else {
-            index
-        };
+    for ((plan, (name, (cards, _))), &at) in plans.iter().zip(&b.inputs).zip(&indices) {
         let ledger = crate::front::DrawLedger::default();
         let params = defaults(cards, plan, at)?;
         let deck = plan.frozen_study_trial(at, &ledger, &params)?;
@@ -399,28 +408,46 @@ fn prepare<'a>(
         .options
         .get("temp")
         .map_or(Ok(27.), |v| crate::expr::scalar(v))?;
-    let mut overrides = BTreeMap::new();
-    for ((_, (source, _)), (_, deck)) in b.inputs.iter().zip(&decks) {
+    // Let a sweep replace only its own island's initial value.
+    let mut values = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (i, ((name, (source, _)), (_, deck))) in b.inputs.iter().zip(&decks).enumerate() {
         for set in &source.sets {
             if !t.params.contains_key(&set.name) {
-                overrides.insert(set.name.clone(), set.initial.to_string());
+                values
+                    .entry(&set.name)
+                    .or_default()
+                    .insert(name, set.initial);
             }
         }
         for (key, value) in &deck.coordinates {
-            if key != "temp"
+            if (key != "temp" || i != 0)
                 && !t.params.contains_key(key)
-                && !plans[0]
+                && !plans[i]
                     .template
-                    .dc_curve(index)?
+                    .dc_curve(indices[i])?
                     .is_some_and(|(axis, _)| key == axis)
             {
-                overrides.insert(key.clone(), value.to_string());
+                values.entry(key).or_default().insert(name, *value);
             }
+        }
+    }
+    let mut overrides = BTreeMap::new();
+    for (key, islands) in values {
+        // Unique unqualified axes still join with ordinary analog tests.
+        let shared = islands.len() > 1;
+        for (name, value) in islands {
+            let qualified = crate::cosim::qualified(name, key);
+            let label = if shared || key == "temp" || s.sets.contains_key(&qualified) {
+                qualified
+            } else {
+                key.clone()
+            };
+            overrides.insert(label, value.to_string());
         }
     }
     let (_, (source, _)) = &b.inputs[0];
     let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
-    let grids = t.grids(deck)?;
+    let (grids, noise_grid) = t.grids(&decks, b.netlist_island)?;
     let sweep = if t.params.is_empty() {
         Sweep::new()
     } else {
@@ -442,7 +469,7 @@ fn prepare<'a>(
     let location = Location {
         corner: b.corner.name.clone(),
         temperature,
-        probe_temp: dc_probe_temperature(&plans[0], index)?,
+        probe_temp: dc_probe_temperature(&plans[0], indices[0])?,
         overrides,
         files: fp.input_hashes().to_vec(),
         sv_sha256,
@@ -465,8 +492,9 @@ fn prepare<'a>(
             test: t,
             bench: b,
             plans,
-            index,
+            indices,
             grids,
+            noise_grid,
             sweep,
             params: Default::default(),
             inputs,
@@ -493,7 +521,7 @@ fn execute(
     resume: bool,
     threads: usize,
     replay: Option<Replay>,
-) -> Result<Vec<Snapshot>> {
+) -> Result<(Vec<Snapshot>, Option<Vec<LedgerReader>>)> {
     let base = path.parent().ok_or("missing study path")?;
     let tests = s
         .tests
@@ -525,16 +553,32 @@ fn execute(
         let mut snapshot = Snapshot::default();
         for b in benches {
             let p = plans.next().unwrap();
-            let indices = p[0].template.scalar_points()?;
-            crate::limits::trials(jobs.len() + indices.len(), s.runs)?;
-            for index in indices {
-                let (job, location) = prepare(s, test, b, p, index, &mut sites)?;
+            let axes = p
+                .iter()
+                .map(|plan| plan.template.scalar_points())
+                .collect::<Result<Vec<_>>>()?;
+            let count = axes
+                .iter()
+                .fold(1usize, |n, axis| n.saturating_mul(axis.len()));
+            crate::limits::trials(jobs.len().saturating_add(count), s.runs)?;
+            // Match cosim --sweep order, with the first island varying fastest.
+            for mut point in 0..count {
+                let indices = axes
+                    .iter()
+                    .map(|axis| {
+                        let index = axis[point % axis.len()];
+                        point /= axis.len();
+                        index
+                    })
+                    .collect();
+                let (job, location) = prepare(s, test, b, p, indices, &mut sites)?;
                 if jobs.is_empty() {
-                    snapshot.grids = job.grids.clone()
-                } else if snapshot.grids != job.grids {
+                    snapshot.grids = job.grids.clone();
+                    snapshot.noise_grid = job.noise_grid.clone();
+                } else if snapshot.grids != job.grids || snapshot.noise_grid != job.noise_grid {
                     return Err("capture grid differs across points".into());
                 }
-                let width = test.validate_grids(&job.grids)?;
+                let width = test.validate_grids(&snapshot)?;
                 words += (width + test.params.len()) as u64
                     * s.runs.next_multiple_of(CHUNK_TRIALS as u64);
                 if words > 1 << 26 {
@@ -553,7 +597,36 @@ fn execute(
         job.grids.clone_from(r.grids);
         job.params = r.params;
         *r.result = Some(job.trial(r.run)?);
-        return Ok(snapshots);
+        return Ok((snapshots, None));
+    }
+    // A symlink or environment variable can redirect an include or PWL
+    // file while all previously hashed paths remain unchanged. Compare
+    // the freshly elaborated dependencies before reusing a complete run.
+    if resume && dir.join("study.lock.json").exists() {
+        let (previous, old, saved) = storage::read(dir)?;
+        if path == previous
+            && same_inputs(&old, s)
+            && saved
+                .iter()
+                .map(|t| &t.points)
+                .eq(snapshots.iter().map(|t| &t.points))
+        {
+            // Keep the solved grids when a report-only mask drops breakpoints.
+            if let Some(readers) = storage::complete_readers(dir, s, &saved)? {
+                validate_spec_inputs(s, &saved)?;
+                for t in &s.tests {
+                    writeln!(
+                        std::io::stderr(),
+                        "study {}: solved_chunks=0 spot_checks=0",
+                        t.name
+                    )?;
+                }
+                if old != *s {
+                    storage::save(dir, path, src, &saved)?;
+                }
+                return Ok((saved, Some(readers)));
+            }
+        }
     }
     validate_spec_inputs(s, &snapshots)?;
     // An oversized lock must not cost a solve or leave campaigns behind.
@@ -625,7 +698,7 @@ fn execute(
             readers.push(LedgerReader::read_only(&path, &fp, &points)?);
         }
     }
-    Ok(snapshots)
+    Ok((snapshots, None))
 }
 
 fn same_inputs(a: &Study, b: &Study) -> bool {
@@ -785,8 +858,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     let dir = Path::new(if cmd == "run" { get("--out")? } else { input });
     crate::outcome::phase(crate::Exit::Input);
     let (path, mut s, snapshots) = if cmd == "run" {
-        let path = zams_api::clean_canonicalize(Path::new(input))?;
-        let src = crate::source_text::read_input_text(&path, crate::source_text::MAX_CONFIG_BYTES)?;
+        let (path, target) = crate::source_text::input_paths(Path::new(input))?;
+        let src =
+            crate::source_text::read_input_text(&target, crate::source_text::MAX_CONFIG_BYTES)?;
         let study = Study::parse(&src)?;
         validate_plan(&study)?;
         let resume = flags.contains_key("--resume");
@@ -794,28 +868,10 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
             return Err("study exists, use --resume".into());
         }
         let threads = crate::analysis::threads(&flags)?;
-        if resume && dir.join("study.lock.json").exists() {
-            let (previous, old, snapshots) = storage::read(dir)?;
-            // Reuse the exact solved grids even when a revised mask drops
-            // breakpoints. A new unsolved frequency needs a capture edit.
-            if path == previous && same_inputs(&old, &study) {
-                if let Some(readers) = storage::complete_readers(dir, &study, &snapshots)? {
-                    validate_spec_inputs(&study, &snapshots)?;
-                    for t in &study.tests {
-                        writeln!(
-                            std::io::stderr(),
-                            "study {}: solved_chunks=0 spot_checks=0",
-                            t.name
-                        )?;
-                    }
-                    if old != study {
-                        storage::save(dir, &path, &src, &snapshots)?;
-                    }
-                    return reduce::report(&study, &snapshots, &readers, dir, &path);
-                }
-            }
+        let (snapshots, cached) = execute(&study, &path, &src, dir, resume, threads, None)?;
+        if let Some(readers) = cached {
+            return reduce::report(&study, &snapshots, &readers, dir, &path);
         }
-        let snapshots = execute(&study, &path, &src, dir, resume, threads, None)?;
         storage::save(dir, &path, &src, &snapshots)?;
         (path, study, snapshots)
     } else {

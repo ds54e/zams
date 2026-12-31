@@ -53,7 +53,7 @@ impl Spec {
     pub fn bind(&self, metrics: &mut Vec<String>, nominal: usize, resample: bool) -> Result<Limit> {
         let column = match metrics
             .iter()
-            .position(|s| self.name.eq_ignore_ascii_case(s))
+            .position(|s| crate::cosim::scalar_matches(s, &self.name))
         {
             Some(index) => index,
             None if resample => {

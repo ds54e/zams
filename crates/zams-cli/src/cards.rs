@@ -170,6 +170,7 @@ pub struct Cards {
     pub(crate) stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
+    pub(crate) scalar_temp_override: Option<f64>,
     pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
@@ -180,6 +181,8 @@ pub struct Cards {
     pub(crate) rows: Option<crate::rows::RowAxis>,
     pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
+    // Bind sources for the initial solve without filtering Spectre sweeps.
+    pub(crate) inventory_sweeps: bool,
     // A batch analysis absent from the base runs only where declared.
     pub(crate) alter_analysis: Option<Analysis>,
     // A case-local .control program selects one original .alter ordinal.
@@ -1670,9 +1673,9 @@ fn spice_batch_card<'a>(
 
 // Use the same SPICE card for an up-front analysis and a metric selected
 // after reading the deck. Source bias is a separate choice.
-fn table_analysis(analysis: &str) -> &str {
+pub(crate) fn table_analysis(analysis: &str) -> &str {
     match analysis {
-        "sens" | "dcmatch" | "op" => "dc",
+        "sens" | "dcmatch" => "dc",
         "acmatch" | "ac-sens" => "ac",
         "hbmatch" => "hb",
         "settling" | "oscillator" => "tran",
@@ -1685,6 +1688,7 @@ impl Cards {
         if let Some(tables) = self.pending_tables.take() {
             self.full_lines.take();
             self.rows = tables.select(&mut self.lines, Some(table_analysis(analysis)))?;
+            self.override_data_columns();
         }
         Ok(())
     }
@@ -1766,9 +1770,30 @@ impl Cards {
             let lines = std::mem::take(&mut self.lines);
             self.resolve_study_includes(command, lines, &mut Vec::new())?;
         }
-        self.lines
-            .iter_mut()
-            .try_for_each(crate::front::normalize_spice_units)
+        // Stitch while subcircuit definitions and their source locations
+        // are still available, before any study serializes its netlist.
+        crate::rc::stitch::substitute(self, &BTreeMap::new())?;
+        // The study readers receive only SPICE cards. Restore the symbolic
+        // model tails and waveform samples held separately by the CLI.
+        for line in &mut self.lines {
+            let cmd = split(&line.text).0;
+            if cmd.eq_ignore_ascii_case(".model") {
+                if let Some(bin) = line
+                    .source
+                    .as_ref()
+                    .and_then(|loc| self.preloaded.bins.get(&(loc.line, loc.file.clone())))
+                {
+                    line.text.clone_from(&bin.selected().text);
+                }
+            } else if cmd.starts_with(['V', 'v', 'I', 'i']) {
+                if let Some((source, points)) = self.waves.source(line, &mut self.inputs)? {
+                    line.text = crate::front::inline_file_waveform(&source.text, &points)
+                        .map_err(|e| crate::front::located(line, e))?;
+                }
+            }
+            crate::front::normalize_spice_units(line)?;
+        }
+        Ok(())
     }
 
     // Includes inside guards and subcircuits still need their physical
@@ -1809,6 +1834,7 @@ impl Cards {
             }
             let selected = Self::included(&include, &mut self.preloaded, &mut self.replay)?;
             self.control.present |= selected.control.present;
+            self.stitches.extend(selected.stitches);
             active.push(include.target);
             self.resolve_study_includes(command, selected.lines, active)?;
             active.pop();
@@ -1953,7 +1979,7 @@ impl Cards {
         analysis: Option<&str>,
         corner: Option<&Path>,
     ) -> Result<()> {
-        let path = crate::source_text::canonicalize_input(path)
+        let (path, target) = crate::source_text::input_paths(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let init = spiceinit::Startup::read(&path)?;
         cards.inputs.extend(init.file);
@@ -1977,9 +2003,14 @@ impl Cards {
                     line: 1,
                 },
             };
-            cards.read_include(&include, &mut vec![(path.clone(), None)], &mut cache, None)?;
+            cards.read_include(
+                &include,
+                &mut vec![(target.clone(), None)],
+                &mut cache,
+                None,
+            )?;
         }
-        let read = cards.read_root(&path, &mut cache);
+        let read = cards.read_root(&path, &target, &mut cache);
         if corner.is_some() && !cards.spectre.is_empty() {
             return Err("--corner requires a SPICE root deck".into());
         }
@@ -2024,7 +2055,7 @@ impl Cards {
             campaign: Some(Arc::default()),
             ..Default::default()
         };
-        cards.read_root(path, &mut cache)?;
+        cards.read_root(path, path, &mut cache)?;
         for line in &cards.lines {
             if crate::spectre::pwl::Files::file_card(line)?.is_some() {
                 return Err(crate::embedded::Error::Unsupported("external PWL file".into()).into());
@@ -2676,10 +2707,10 @@ impl Cards {
         Ok(())
     }
 
-    fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
+    fn read_root(&mut self, path: &Path, target: &Path, cache: &mut CardCache) -> Result<()> {
         cache.invocation = self.invocation;
-        self.inputs.insert(path.to_owned());
-        let src = cache.read_source(path, true)?.clone();
+        self.inputs.insert(target.to_owned());
+        let src = cache.read_source(target, true)?.clone();
         let header = crate::spectre::spice_alter_header(&src)
             .or_else(|| spice_function_header(self.invocation, path, &src, cache));
         let batch = if header.is_none() {
@@ -2753,7 +2784,7 @@ impl Cards {
             cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
         } else {
-            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None)?;
+            self.append(&parsed, &mut vec![(target.to_owned(), None)], cache, None)?;
         }
         result?;
         // Card-indexed rewrites and guarded sections need the complete

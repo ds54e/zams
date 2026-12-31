@@ -347,6 +347,12 @@ impl Simulator {
             }
             if monitors.iter().any(|m| !m.peak.time_resolved) {
                 self.with_isolated_replay(&mark, &mut None, |sim| {
+                    // Double the time resolution of the first replay while
+                    // splitting voltage changes from an opaque OSDI drive.
+                    if opaque && sim.circuit.traits().osdi {
+                        let spacing = ((stop - sim.time) / 8192.).max(sim.config.min_step);
+                        sim.config.max_step = sim.config.max_step.min(spacing);
+                    }
                     sim.refine_steps(stop, |step, right| {
                         for m in &mut monitors {
                             m.observe_step(step, right)?;

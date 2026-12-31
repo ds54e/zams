@@ -34,6 +34,8 @@ impl InternalClock {
 struct Celox<B: SimBackend> {
     id: String,
     sim: Simulator<B>,
+    time_slots: Vec<SignalRef>,
+    precision_fs: u128,
     ports: Vec<Port>,
     signals: Vec<SignalRef>,
     real: Vec<bool>,
@@ -45,7 +47,19 @@ struct Celox<B: SimBackend> {
 }
 
 impl<B: SimBackend> Celox<B> {
-    fn new(sim: Simulator<B>, id: String) -> Result<Self> {
+    fn new(sim: Simulator<B>, mut id: String) -> Result<Self> {
+        let program = sim.program();
+        let precision_fs = 10u128.pow((program.design.time_precision.exponent() + 15) as u32);
+        let time_slots: Vec<_> = program
+            .runtime_schema
+            .time_slots
+            .iter()
+            .map(|addr| sim.backend_ref().resolve_signal(addr))
+            .collect();
+        if !time_slots.is_empty() {
+            // A snapshot from the old constant-zero clock has stale HDL state.
+            id.push_str("-host-time-v1");
+        }
         let mut ports = Vec::new();
         let mut signals = Vec::new();
         let mut real = Vec::new();
@@ -104,6 +118,8 @@ impl<B: SimBackend> Celox<B> {
         Ok(Self {
             id,
             sim,
+            time_slots,
+            precision_fs,
             previous_data: vec![0; ports.len()],
             ports,
             signals,

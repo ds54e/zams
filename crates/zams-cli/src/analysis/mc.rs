@@ -216,7 +216,7 @@ impl Writer<'_> {
                 let Some(index) = self
                     .metrics
                     .iter()
-                    .position(|s| s.eq_ignore_ascii_case(label))
+                    .position(|s| crate::cosim::scalar_matches(s, label))
                 else {
                     return Err(format!("MC run {run} changed the measurement columns"));
                 };

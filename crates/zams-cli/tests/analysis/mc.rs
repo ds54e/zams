@@ -1648,3 +1648,213 @@ V1 out 0 {level}
         assert_eq!(level, value);
     }
 }
+
+#[test]
+fn issue_1687_process_excludes_local_spice_draws_in_mixed_decks() {
+    let d = Deck::new();
+    d.write(
+        "simulator lang=spectre
+parameters p=1
+statistics { process { vary p dist=gauss std=0.1 } }
+simulator lang=spice
+.subckt cell o
+.param dr=agauss(0,0.1,1)
+R1 vdd o '1k*p'
+R2 o 0 '1k*p*(1+dr)'
+V1 vdd 0 1
+.ends
+X1 a cell
+X2 b cell
+E1 d 0 a b 1
+simulator lang=spectre
+Vproc (proc 0) vsource dc=p
+op1 dc",
+    );
+    let run = |mode, threads| {
+        d.run(
+            "mc",
+            &[
+                "--probe",
+                "v(d),v(proc)",
+                "--runs",
+                "16",
+                "--seed",
+                "7",
+                "--variation",
+                mode,
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    for mode in ["process", "mismatch", "all"] {
+        let csv = run(mode, "1");
+        assert_eq!(csv, run(mode, "4"));
+        assert_eq!(csv, run(mode, "8"));
+        let mut varied = [false; 2];
+        for row in csv.lines().skip(1) {
+            let mut fields = row.split(',').skip(1);
+            let mut value = || fields.next().unwrap().parse::<f64>().unwrap();
+            varied[0] |= value() != 0.;
+            varied[1] |= value() != 1.;
+        }
+        assert_eq!(varied, [mode != "process", mode != "mismatch"], "{csv}");
+    }
+    let qmc = |threads| {
+        d.run(
+            "mc",
+            &[
+                "--method",
+                "qmc",
+                "--variation",
+                "process",
+                "--runs",
+                "64",
+                "--seed",
+                "7",
+                "--probe",
+                "v(d)",
+                "--spec",
+                "v(d) < 20m",
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    let csv = qmc("1");
+    assert_eq!(csv, qmc("4"));
+    assert_eq!(csv, qmc("8"));
+    let mut lines = csv.lines();
+    let failure = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|k| k == "p_fail")
+        .unwrap();
+    assert_eq!(lines.next().unwrap().split(',').nth(failure), Some("0"));
+}
+
+const RESONANT_LOOP: &str = "loop with parasitic resonance at 10 MHz
+.param k=1000 a=27
+E1 a 0 0 fb {k}
+R1 a b 1k
+C1 b 0 159.155n
+E2 c 0 b 0 1
+R2 c d 1k
+C2 d 0 53.0516p
+E3 e 0 d 0 1
+R3 e f 1k
+C3 f 0 53.0516p
+G5 0 h1 d 0 {a/5k}
+R5 h1 0 5k
+L5 h1 0 795.775n
+C5 h1 0 318.31p
+E6 out x f 0 1
+E7 x 0 h1 0 1
+Vp out fb 0
+Rl fb 0 1k
+.stb Vp dec 4000 100k 100meg
+.end";
+
+#[test]
+fn issue_1688_mc_grades_lowest_gain_margin_and_its_frequency() {
+    let d = Deck::new();
+    d.write(RESONANT_LOOP);
+    let grade = |threads| {
+        d.report(
+            "mc",
+            &[
+                "--analysis",
+                "stb",
+                "--runs",
+                "2",
+                "--threads",
+                threads,
+                "--probe",
+                "gain_margin_db",
+                "--spec",
+                "gain_margin_db > 10",
+                "--min-yield",
+                "90",
+            ],
+            |out| {
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            },
+        )
+    };
+    let csv = grade("1");
+    assert_eq!(csv, grade("4"));
+    assert_eq!(csv, grade("8"));
+    let hz = d.run(
+        "mc",
+        &[
+            "--analysis",
+            "stb",
+            "--runs",
+            "1",
+            "--probe",
+            "phase_crossing_hz",
+        ],
+    );
+    let f = hz
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next_back()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!((f - 10.01e6).abs() < 1e4, "{hz}");
+}
+
+#[test]
+fn issue_1688_design_uses_limiting_crossings_and_their_derivatives() {
+    let d = Deck::new();
+    let design = |param, probes, threads| {
+        d.run(
+            "sens",
+            &[
+                "--design",
+                param,
+                "--analysis",
+                "stb",
+                "--probe",
+                probes,
+                "--threads",
+                threads,
+            ],
+        )
+        .replace(&format!(r#""threads":{threads}"#), r#""threads":1"#)
+    };
+    d.write(RESONANT_LOOP);
+    let gm = design("k", "gm", "1");
+    assert_eq!(gm, design("k", "gm", "4"));
+    assert_eq!(gm, design("k", "gm", "8"));
+    assert!(
+        (json::parse(&gm)["payload"]["values"].at(0) - 2.53).abs() < 0.02,
+        "{gm}"
+    );
+    let deck = include_str!("../../../../tests/fixtures/issues/934/loop.sp")
+        .replace("0 fb 1000", "0 q 1000\nVp fb q 0")
+        .replace("R2 b c 1k", ".param r2=1k\nR2 b c {r2}")
+        .replace(".end", ".stb Vp dec 100 1 1meg\n.end");
+    d.write(&deck);
+    let raw = design("r2", "ugbw;pm", "1");
+    assert_eq!(raw, design("r2", "ugbw;pm", "4"));
+    assert_eq!(raw, design("r2", "ugbw;pm", "8"));
+    let report = &json::parse(&raw)["payload"];
+    assert!((report["values"].at(0) - 9761.).abs() < 2., "{raw}");
+    assert!((report["values"].at(1) + 53.32).abs() < 0.02, "{raw}");
+    let shifted = [999.9, 1000.1].map(|r| {
+        d.write(&deck.replace("r2=1k", &format!("r2={r}")));
+        json::parse(&design("r2", "ugbw;pm", "1"))
+    });
+    for i in 0..2 {
+        let fd =
+            (shifted[1]["payload"]["values"].at(i) - shifted[0]["payload"]["values"].at(i)) / 0.2;
+        let adjoint = report["parameters"].array()[0]["derivatives"].at(i);
+        assert!((adjoint / fd - 1.).abs() < 1e-4, "{adjoint} vs {fd}");
+    }
+}

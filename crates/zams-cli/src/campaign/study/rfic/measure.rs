@@ -57,10 +57,11 @@ fn small_signal(deck: &LoadedDeck, grid: &[f64], rs: f64) -> Result<Vec<Vec<f64>
             let b1f = sp::b1f(&p, margins);
             // K has no finite denominator for a unilateral device. The two
             // diagonal reflection margins then decide stability independently.
-            let stable = if p.s[0][1] == Z::default() || p.s[1][0] == Z::default() {
-                f64::from(margins.iter().all(|&m| m > 0.))
-            } else if k.is_nan() || !b1f.is_finite() {
+            // An indeterminate 0/0 at unit reflection has no reliable sign.
+            let stable = if k.is_nan() || !b1f.is_finite() {
                 f64::NAN
+            } else if p.s[0][1] == Z::default() || p.s[1][0] == Z::default() {
+                f64::from(margins.iter().all(|&m| m > 0.))
             } else {
                 f64::from(k > 1. && b1f > 0.)
             };
