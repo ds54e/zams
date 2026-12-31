@@ -2452,6 +2452,16 @@ fn run_with_output(
                 }
             })?;
             if profile {
+                let uic = sim.circuit.uic_stats();
+                if uic.u1_used + uic.u1_fallback > 0 {
+                    writeln!(
+                        io::stderr(),
+                        "profile uic u1_used={} u1_fallback={} u1_factorizations={}",
+                        uic.u1_used,
+                        uic.u1_fallback,
+                        uic.u1_factorizations
+                    )?;
+                }
                 let dc = sim.circuit.dc_stats();
                 let portfolio = dc
                     .portfolio_index

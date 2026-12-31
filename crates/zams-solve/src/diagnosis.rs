@@ -648,6 +648,7 @@ impl Circuit {
             return Ok(UicSources::default());
         }
         Ok(UicSources {
+            implicit_start: event_trial,
             holds,
             released,
             supernodes: floating.into_values().collect(),
