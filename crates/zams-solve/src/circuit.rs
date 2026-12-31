@@ -14587,6 +14587,26 @@ impl Workspace {
         }
         Ok(solution)
     }
+
+    // A weak return cannot be recovered reliably by subtracting large
+    // opposing source currents. On a stalled linear-charge jump, add
+    // the same terminal KCLs as the transient projection before solving.
+    // Keep the original jump stamp intact for the unlimited residual test.
+    fn solve_return_jump(&self, plan: &Backend) -> Result<(Vec<f64>, Metrics)> {
+        let mut a = self.projection.matrix.clone();
+        let mut b = self.rhs.clone();
+        for &(pin, row) in &self.floating.as_ref().unwrap().terminals {
+            if self.projection.terminals.contains(&(pin, row)) {
+                continue;
+            }
+            for &(j, g) in self.matrix.row(pin) {
+                a.add(row, j, g);
+            }
+            b[row] += self.rhs[pin];
+        }
+        crate::linear::solve(&a, &b, plan)
+    }
+
     fn system(&self, eq: Equation) -> (&Matrix, &[f64]) {
         (
             eq.matrix(&self.matrix, &self.projection, self.floating.as_ref()),
@@ -20807,6 +20827,11 @@ impl Circuit {
     ) -> Result<JumpSolution> {
         let target = JumpCharge {
             knees: constraints.knees,
+            mode: if constraints.refine_return {
+                JumpSolve::Refined
+            } else {
+                JumpSolve::Strict
+            },
             sources: constraints.sources.filter(|s| !s.released.is_empty()),
             ..JumpCharge::fixed(charge)
         };
@@ -21509,14 +21534,20 @@ impl Circuit {
                 } else {
                     Vec::new()
                 };
-                // In a clamp, subtracting G*x can lose the difference of
-                // two winding currents before stamping the open diode.
                 // Retry a stalled jump in absolute coordinates. Keep the
                 // same unlimited balance and fixed-flux checks.
-                let absolute_jump = iter >= 8
-                    && matches!(eq, Equation::Jump(..))
+                let refine_return = matches!(eq, Equation::Jump(q, _)
+                    if mode == JumpSolve::Refined || q.mode == JumpSolve::Refined)
                     && !self.traits().osdi
-                    && !self.diode_windings().is_empty();
+                    && !self.traits().nl_charge
+                    && w.floating.as_ref().is_some_and(|p| !p.terminals.is_empty());
+                // In a clamp, subtracting G*x can lose the difference of
+                // two winding currents before stamping the open diode.
+                let absolute_jump = refine_return
+                    || (iter >= 8
+                        && matches!(eq, Equation::Jump(..))
+                        && !self.traits().osdi
+                        && !self.diode_windings().is_empty());
                 let delta = nonlinear && source_jump.is_none() && !absolute_jump;
                 if self.stateful() && matches!(tangent, Tangent::Retry) {
                     w.restore_chord(arenas.as_deref_mut().unwrap(), followup_image.as_ref())?;
@@ -21732,6 +21763,7 @@ impl Circuit {
                         Metrics::default(),
                     )),
                     (_, Some(solution)) => Ok(solution),
+                    (_, None) if refine_return => w.solve_return_jump(plan),
                     (_, None) => {
                         // A singular trial invalidates the numeric factors.
                         // On rollback start a new pivot search, retaining the
@@ -24215,6 +24247,7 @@ struct ChargeComponent {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JumpConstraints<'a> {
+    pub refine_return: bool,
     pub knees: &'a [ChargeKnee],
     pub sources: Option<&'a UicSources>,
 }

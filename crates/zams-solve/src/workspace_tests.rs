@@ -80,6 +80,66 @@ fn floating_jump_follows_snapshots_and_checkpoints() -> Result<()> {
 }
 
 #[test]
+fn isolated_pulse_load_with_an_unrelated_charge_free_device() -> Result<()> {
+    let diode = "D2 y 0 dd\n.model dd d(is=1e-14)";
+    let mos = "M2 y 0 0 0 nm w=1u l=1u\n.model nm nmos(level=1)";
+    // The resistor-only control gives 0.637455 V after discharge
+    // through 0.1 ohm. With 10 milliohms it settles within 1 nV of zero.
+    for (device, series, isolation, expected) in [
+        (diode, "0.1", "100meg", 0.637455),
+        (mos, "0.1", "100meg", 0.637455),
+        (diode, "0.1", "1g", 0.637455),
+        (mos, "0.1", "1g", 0.637455),
+        (diode, "10m", "100meg", 0.),
+    ] {
+        let text = format!(
+            "Isolated pulse load
+             Vp s g PULSE(0 12 1u 50n 50n 5u 10u)
+             Rs s o {series}
+             Co o g 10u
+             Rl o g 100
+             Riso g 0 {isolation}
+             R9 y 0 10k
+             {device}"
+        );
+        let c = crate::parse_spice_str(&text, None)?
+            .builtin_builder()?
+            .build()?;
+        let out = c.node("o").unwrap();
+        let ret = c.node("g").unwrap();
+        for method in [
+            crate::Method::SpiceTrap,
+            crate::Method::TrBdf2,
+            crate::Method::BackwardEuler,
+        ] {
+            let config = crate::Config {
+                method,
+                initial_step: 10e-9,
+                max_step: 10e-9,
+                ..Default::default()
+            };
+            let mut sim = crate::Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            sim.advance(29e-6)?;
+            let voltage = sim.voltage(out) - sim.voltage(ret);
+            // First-order Euler has a larger discretization error and
+            // depends on the final clipped interval at the 29 us stop.
+            let (target, tol) = if expected == 0. {
+                (0., 1e-9)
+            } else if method == crate::Method::BackwardEuler {
+                (0.64585, 1e-4)
+            } else {
+                (expected, 1e-5)
+            };
+            assert!(
+                (voltage - target).abs() < tol,
+                "{method:?} {series} {isolation} {voltage}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn floating_charge_components() -> Result<()> {
     let c = crate::parse_netlist(
         "Ca a 0 1p\nCb b 0 1p\nCw wl 0 1p\nVwl wl 0 1\nCz z 0 1p\nRx x 0 1k",

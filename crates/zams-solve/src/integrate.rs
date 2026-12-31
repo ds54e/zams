@@ -5818,7 +5818,12 @@ impl Simulator {
                         &self.x,
                         target,
                         &[],
-                        Default::default(),
+                        JumpConstraints {
+                            // Further cutbacks cannot correct a common-mode
+                            // error in the algebraic limit at fixed charge.
+                            refine_return: rejected_edge.is_some() && corner,
+                            ..Default::default()
+                        },
                         &self.config.backend,
                     )
                 };
@@ -9041,6 +9046,7 @@ impl Simulator {
                     let constraints = JumpConstraints {
                         knees: &knees,
                         sources: sources.as_ref(),
+                        ..Default::default()
                     };
                     let kind = if slope_only || early_tap {
                         JumpKind::HoldCurrent(held, constraints)
