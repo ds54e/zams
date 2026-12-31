@@ -926,6 +926,7 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
             assert_eq!(summary["shard_index"].number(), k as f64);
             assert_eq!(summary["shard_count"].number(), m as f64);
             assert_eq!(summary["total_cases"].number(), 8.);
+            assert_eq!(summary["rank_top_k"].number(), 0.);
             assert!(summary["global_case_indices"]
                 .array()
                 .iter()
@@ -969,6 +970,20 @@ fn campaign_shards_reject_invalid_incomplete_or_inconsistent_inputs() {
     }
     c.reject(&["campaign", "--shard"], 2, "--shard");
     c.reject(&["campaign", "--merge-shards"], 2, "--merge-shards");
+    for extra in [&[][..], &["--shard", "1/1"]] {
+        c.reject(
+            &[
+                &["campaign"][..],
+                MATRIX,
+                &["--campaign", "out", "--rank-top-k", "0"],
+                extra,
+            ]
+            .concat(),
+            2,
+            "--rank-top-k requires a positive",
+        );
+        assert!(!c.0.join("out").exists());
+    }
     let run = |dir: &str, part: &str, extra: &[&str]| {
         c.run(
             &[
@@ -1040,6 +1055,45 @@ fn campaign_shards_reproduce_failed_checks_after_removing_inputs() {
     assert_eq!(invoke(&["--merge-shards", "q", "p"], 1), full);
 }
 
+// Compare against a fresh serial run. Shard capture succeeds even when the
+// resulting campaign reports failed or inconclusive checks.
+fn compare_shards(c: &Case, name: &str, options: &[&str], code: i32) -> json::Json {
+    let run = |dir: &str, args: &[&str], expected| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(["campaign", "--json", "--campaign", dir])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{dir}: {out:?}");
+        out.stdout
+    };
+    let args = [
+        &["--analysis", "dc", "--probe", "v(out)", "--seed", "34"][..],
+        options,
+    ]
+    .concat();
+    let full = run(name, &[&args[..], &["--threads", "1"]].concat(), code);
+    let root = format!("{name}-parts");
+    for k in 1..=2 {
+        run(
+            &format!("{root}/{k}"),
+            &[&args[..], &["--shard", &format!("{k}/2"), "--threads", "4"]].concat(),
+            0,
+        );
+    }
+    let out = format!("{name}-merged");
+    assert_eq!(run(&out, &["--merge-shards", &root], code), full);
+    for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
+        assert!(
+            fs::read(c.0.join(&out).join(file)).unwrap()
+                == fs::read(c.0.join(name).join(file)).unwrap(),
+            "{name}: merged {file} differs from serial"
+        );
+    }
+    json::parse(std::str::from_utf8(&full).unwrap())
+}
+
 #[test]
 fn campaign_shards_use_the_global_stopping_look_and_high_sigma_proposals() {
     let c = Case::new();
@@ -1047,77 +1101,114 @@ fn campaign_shards_use_the_global_stopping_look_and_high_sigma_proposals() {
         "normal.sp",
         "normal\nV1 out 0 {agauss(0,1,1)}\nR1 out 0 1k\n.end\n",
     );
-    for (name, options) in [
-        (
-            "early",
-            &["--auto-stop", "--min-yield", "0.5", "--rank-top-k", "2"][..],
-        ),
-        ("rare", &["--high-sigma"][..]),
-        ("scaled", &["--scaled-sigma"][..]),
-    ] {
-        let run = |dir: &str, extra: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&c.0)
-                .args([
-                    "campaign",
-                    "--json",
-                    "--analysis",
-                    "dc",
-                    "--probe",
-                    "v(out)",
+    let normal = |name, runs, spec, options: &[&str], code| {
+        compare_shards(
+            &c,
+            name,
+            &[
+                &[
                     "--netlist",
                     "normal.sp",
-                    "--runs",
-                    "128",
                     "--temp",
                     "27,-40,77",
-                    "--seed",
-                    "34",
+                    "--runs",
+                    runs,
                     "--spec",
-                    "v(out) < 6",
-                    "--campaign",
-                    dir,
-                ])
-                .args(options)
-                .args(extra)
-                .output()
-                .unwrap()
-        };
-        let full = run(name, &["--threads", "1"]);
-        assert!(matches!(full.status.code(), Some(0 | 5)), "{full:?}");
-        if name == "early" {
-            let report = json::parse(std::str::from_utf8(&full.stdout).unwrap());
-            assert_eq!(report["summary"]["runs"].number(), 64.);
-        }
-        let root = format!("{name}-parts");
-        for k in 1..=2 {
-            let part = run(
-                &format!("{root}/{k}"),
-                &["--shard", &format!("{k}/2"), "--threads", "4"],
-            );
-            assert!(part.status.success(), "{part:?}");
-        }
-        let out = format!("{name}-merged");
-        let merged = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&c.0)
-            .args([
-                "campaign",
-                "--json",
-                "--merge-shards",
-                &root,
-                "--campaign",
-                &out,
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(merged.status, full.status, "{merged:?}");
-        assert_eq!(merged.stdout, full.stdout);
-        for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
-            assert_eq!(
-                fs::read(c.0.join(&out).join(file)).unwrap(),
-                fs::read(c.0.join(name).join(file)).unwrap(),
-                "{name}: {file}"
-            );
+                    spec,
+                ][..],
+                options,
+            ]
+            .concat(),
+            code,
+        )
+    };
+    let stop = ["--auto-stop", "--min-yield", "0.5"];
+    let multi = normal("multi", "256", "v(out) < 0", &stop, 5);
+    assert_eq!(multi["summary"]["points"].array().len(), 3);
+    assert!(multi["summary"]["runs"].number() > 64.);
+    let middle = normal("middle", "256", "v(out) < 0.6", &stop, 0);
+    assert_eq!(middle["summary"]["runs"].number(), 128.);
+    let early = normal(
+        "early",
+        "128",
+        "v(out) < 6",
+        &[&stop[..], &["--rank-top-k", "2"]].concat(),
+        0,
+    );
+    assert_eq!(early["summary"]["runs"].number(), 64.);
+    normal("rare", "128", "v(out) < 6", &["--high-sigma"], 5);
+    normal("scaled", "128", "v(out) < 6", &["--scaled-sigma"], 5);
+}
+
+#[test]
+fn campaign_shard_rankings_use_finite_samples_across_trial_statuses() {
+    let c = Case::new();
+    // The quadratic response exposes both sigma and the count-dependent
+    // threshold. The opaque transient leaves the RC assertion undecidable.
+    c.write(
+        "test.sp",
+        "quadratic draw
+V1 out 0 {agauss(0,1,1)^2}
+R1 out 0 1k
+Vdraw draw 0 {agauss(0.5,1,1)}
+Rcheck draw draw r='1k*(v(draw)-0.25)'
+Vin in 0 PWL(0 0 1n 1)
+R2 in sig 1k
+C1 sig 0 1p
+.tran 100p 1n
+.assert v(sig) 1.1
+.assert v(out) 1.1
+Bopaque x 0 v=exp(-1e24*(time-0.345n)^2)
+.end\n",
+    );
+    let report = compare_shards(
+        &c,
+        "ranked",
+        &["--netlist", "test.sp", "--runs", "31", "--rank-top-k", "2"],
+        4,
+    );
+    let point = &report["summary"]["points"].array()[0];
+    for key in ["assertion_failures", "assertion_unknown", "solver_failures"] {
+        assert!(point[key].number() > 0., "{key}");
+    }
+    let metric = &point["metrics"].array()[0];
+    let count = metric["count"].number();
+    assert_eq!(count, 31. - point["solver_failures"].number());
+    let rank = &metric["ranking"];
+    assert_eq!(rank["status"].string(), "nonlinear");
+    assert_eq!(rank["campaign_sigma"].number(), metric["sigma"].number());
+    assert_eq!(rank["threshold"].number(), 3. / (2. * count).sqrt() + 0.10);
+}
+
+#[test]
+fn campaign_shards_preserve_zero_dimension_and_unsupported_proposals() {
+    for (deck, dimension, veto) in [
+        ("constant\nV1 out 0 1\nR1 out 0 1k\n.end\n", 0., "no_gradient"),
+        (
+            "simulator lang=spectre
+parameters a=0 b=0
+statistics { process { vary a dist=gauss std=1 vary b dist=gauss std=1 correlate param=[a b] cc=1 truncate tr=4 } }
+Source (out 0) vsource dc=(a+b)\n",
+            2.,
+            "unsupported_distribution",
+        ),
+    ] {
+        let c = Case::new();
+        c.write("test.sp", deck);
+        let report = compare_shards(
+            &c,
+            "rare",
+            &["--netlist", "test.sp", "--runs", "31", "--high-sigma", "--spec", "v(out) < 6"],
+            5,
+        );
+        let shard = json::parse(&c.read("rare-parts/1/shard.json"));
+        let case = &shard["cases"].array()[0];
+        assert_eq!(case["dimension"].number(), dimension);
+        assert_eq!(case["veto"].string(), veto);
+        let point = &report["summary"]["points"].array()[0];
+        assert_eq!(point["reason"].string(), veto);
+        if veto == "unsupported_distribution" {
+            assert_eq!(point["trials"].number(), 0.);
         }
     }
 }

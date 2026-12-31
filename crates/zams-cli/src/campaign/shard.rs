@@ -25,6 +25,7 @@ fn sha(text: &str) -> String {
 
 impl Recipe {
     fn fields(&self) -> String {
+        // The CLI requires a positive --rank-top-k, so zero denotes omission.
         format!(
             r#""runs":{},"specs":[{}],"rank_top_k":{}"#,
             self.runs,
@@ -533,6 +534,7 @@ fn reduce(
         }
     }
     let limits = bind_specs(&recipe.specs, &mut fp.metric_names)?;
+    let mut prefixes = Vec::new();
     let (runs, metadata) = if let Some(target) = fp.settings.get("min_yield") {
         let rule_flags = Flags::from([
             ("--auto-stop".into(), String::new()),
@@ -544,10 +546,12 @@ fn reduce(
         ]);
         let rule = stop::parse(&rule_flags, false, &recipe.specs, recipe.runs)?
             .ok_or("invalid stopping rule")?;
-        rule.run(&mut reader, points.len(), &limits, |reader, _, _| {
+        rule.run(&mut reader, points.len(), &limits, |reader, n, _| {
+            prefixes.push(n);
             Ok(reader)
         })?
     } else {
+        prefixes.push(recipe.runs);
         (recipe.runs, String::new())
     };
     let result = recipe.render(&reader, &cases, &fp, &limits, runs, &metadata)?;
@@ -558,10 +562,17 @@ fn reduce(
         }
         let mut ledger =
             Campaign::open(dir, &fp, &points, false).map_err(|e| campaign_error(e, false))?;
-        for (i, id, trials) in reader.ordered_chunks() {
-            if u64::from(id) * (CHUNK_TRIALS as u64) < runs {
-                ledger.append(i, id, trials).map_err(outcome::output)?;
+        // Serial solve visits all points at each look, skipping chunks already
+        // written by earlier looks. A fixed budget has just one prefix.
+        let mut first = 0;
+        for n in prefixes {
+            let end = n.div_ceil(CHUNK_TRIALS as u64) as u32;
+            for (i, id, trials) in reader.ordered_chunks() {
+                if (first..end).contains(&id) {
+                    ledger.append(i, id, trials).map_err(outcome::output)?;
+                }
             }
+            first = end;
         }
         output = Some(ledger);
     }

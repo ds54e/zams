@@ -2257,9 +2257,11 @@ shard.json records shard_index, shard_count, total_cases, global_case_indices
 and campaign_fingerprint. Keep it with campaign.json and trials.zlg.
 Supply all M directories or shard.json paths in any order, or their parent
 directory. Include empty tail shards. Merge checks coverage before reporting.
-Auto-stop shards sample to --runs. Merge applies the full matrix stopping rule.
+Shard exit 0 means capture succeeded. Merge evaluates specs and stopping rules
+across the full matrix. With --auto-stop, each shard samples up to --runs.
 Merge writes report.json and report.csv in a new --campaign DIR or prints
 the report without DIR. Match --threads for identical --json provenance.
+Merged trials.zlg matches a fresh, unsharded serial run (--threads 1) byte for byte.
 Auto-stop compares joint yield to P (0 < P < 1). Looks double from 64 to --runs.
 Use --alpha for the total error budget across all points (default 0.05).
 High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
