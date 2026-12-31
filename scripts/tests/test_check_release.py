@@ -2,8 +2,10 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -14,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 CARGO = r'''#!/usr/bin/env bash
 set -eu
 echo "$CARGO_TARGET_DIR|$*" >> calls
+if [[ ${ZAMS_PARALLEL_T3:-0} == 1 ]]; then
+  [[ ${RUSTC_WRAPPER-unset} == "" ]] || exit 96
+  [[ ! -v ZAMS_BIN ]] || exit 97
+fi
 if [[ $1 == metadata ]]; then
   printf '{"workspace_members":["cli"],"packages":[{"id":"cli","name":"zams-cli","version":"%s"}],"target_directory":"%s"}\n' "$VERSION" "$CARGO_TARGET_DIR"
   exit
@@ -22,6 +28,12 @@ if [[ ${ZAMS_PARALLEL_T3:-0} == 1 ]]; then
   [[ $CARGO_INCREMENTAL == 0 && $CARGO_BUILD_BUILD_DIR == "$CARGO_TARGET_DIR" ]] || exit 98
 fi
 if [[ $* == "build --offline --locked --workspace --release" || $1 == clippy ]]; then
+  if [[ -n ${HOLD:-} ]]; then
+    trap 'touch "$1.$HOLD.stopped"; exit 143' TERM
+    touch "$1.$HOLD.ready"
+    sleep 10
+    exit 95
+  fi
   if [[ ${ZAMS_PARALLEL_T3:-0} == 1 ]]; then
     touch "$1"
     for ((i = 0; i < 200; i++)); do
@@ -54,7 +66,7 @@ class ReleaseGate(unittest.TestCase):
         for name, body in {
             "cargo": CARGO,
             "setup_osdi_toolchain.sh": "#!/bin/sh\nexit 0\n",
-            "check_docs.sh": '#!/bin/sh\necho "$CARGO_TARGET_DIR|docs ${ZAMS_BIN:-}" >> calls\n',
+            "check_docs.sh": '#!/bin/sh\necho "$CARGO_TARGET_DIR|docs ${ZAMS_BIN-unset}" >> calls\n',
         }.items():
             (scripts / name).write_text(body)
             (scripts / name).chmod(0o755)
@@ -66,14 +78,16 @@ class ReleaseGate(unittest.TestCase):
         self.target = self.root / "slot a"
         self.calls = self.root / "calls"
 
-    def gate(self, rc=0, **overrides):
+    def gate_args(self, **overrides):
         env = {"PATH": f"{self.root}/scripts:{os.environ['PATH']}", "TMPDIR": str(self.root),
                "VERSION": (ROOT / "VERSION").read_text().strip(),
                "CARGO_TARGET_DIR": self.target.name, "CARGO_BUILD_BUILD_DIR": "shared",
                "CARGO_INCREMENTAL": "0", "ZAMS_PARALLEL_T3": "1", **overrides}
-        result = subprocess.run(
-            ["bash", "scripts/check_release.sh"], cwd=self.root, text=True, timeout=20,
-            capture_output=True, env={k: v for k, v in env.items() if v is not None})
+        return dict(args=["bash", "scripts/check_release.sh"], cwd=self.root, text=True,
+                    env={k: v for k, v in env.items() if v is not None})
+
+    def gate(self, rc=0, **overrides):
+        result = subprocess.run(**self.gate_args(**overrides), timeout=20, capture_output=True)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -102,10 +116,29 @@ class ReleaseGate(unittest.TestCase):
 
     def test_guardrails_and_binary_replacement(self):
         for override in ({"CARGO_INCREMENTAL": "1"}, {"CARGO_INCREMENTAL": None},
-                         {"RUSTC_WRAPPER": ""}, {"RUSTC_WRAPPER": "wrap"}):
+                         {"RUSTC_WRAPPER": "wrap"}):
             self.gate(rc=2, **override)
             self.assertFalse(self.calls.exists())
+        self.assertIn("SHA-256 verified", self.gate(RUSTC_WRAPPER=""))
         self.assertIn("SHA-256 changed", self.gate(rc=1, TAMPER="1"))
+
+    def test_interrupt_stops_both_cargo_jobs(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                jobs = [f"{cmd}.{sig.name}" for cmd in ("build", "clippy")]
+                with subprocess.Popen(**self.gate_args(HOLD=sig.name), stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as gate:
+                    deadline = time.monotonic() + 5
+                    while not all((self.root / f"{job}.ready").exists() for job in jobs):
+                        self.assertIsNone(gate.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    gate.send_signal(sig)  # Only the gate receives the interrupt directly.
+                    stdout, stderr = gate.communicate(timeout=5)
+                    self.assertEqual(gate.returncode, 128 + sig, stdout + stderr)
+                for job in jobs:
+                    self.assertTrue((self.root / f"{job}.stopped").exists(), job)
+                self.assertNotIn("--verify", self.calls.read_text())
 
     def test_disallow_aliased_targets(self):
         self.target.mkdir()

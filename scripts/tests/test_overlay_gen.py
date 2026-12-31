@@ -52,6 +52,13 @@ class OverlayGen(unittest.TestCase):
         self.assertCountEqual(output.splitlines()[-1].split(" --test ")[1:], expected)
         self.assertEqual(output, self.run_gen("--check"))
 
+    def test_serial_cli_matches_t3_pool(self):
+        scripts = Path(__file__).resolve().parents[1]
+        overlay = runpy.run_path(str(scripts / "dev/overlay_gen.py"))
+        pool = runpy.run_path(str(scripts / "run_t3_pool.py"))
+        cli = {path.stem for path in overlay["CLI_TESTS"].glob("*.rs")}
+        self.assertEqual(overlay["SERIAL_CLI"], pool["SERIAL_LANE"] & cli)
+
     def test_partition(self):
         files = {
             "portable.rs": '#![cfg(unix)]\n// crate::example\nconst CODE: &str = r#"fn main() {}"#;',

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from a checkout with a populated Cargo cache and the pinned OSDI bundle.
 # For separate dev and release builds under the selected Cargo target, use
-# env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 ZAMS_PARALLEL_T3=1 ./scripts/check_release.sh
+# RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ZAMS_PARALLEL_T3=1 ./scripts/check_release.sh
 set -euo pipefail
 unset CDPATH
 if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
@@ -75,10 +75,13 @@ parallel=${ZAMS_PARALLEL_T3:-0}
 case "$parallel" in
   0) ;;
   1)
-    if [[ ${CARGO_INCREMENTAL:-} != 0 || -v RUSTC_WRAPPER ]]; then
-      echo "Parallel T3 requires CARGO_INCREMENTAL=0 and RUSTC_WRAPPER unset" >&2
+    if [[ ${CARGO_INCREMENTAL:-} != 0 || -n ${RUSTC_WRAPPER:-} ]]; then
+      echo "Parallel T3 requires CARGO_INCREMENTAL=0 and RUSTC_WRAPPER unset or empty" >&2
       exit 2
     fi
+    # An empty override also disables build.rustc-wrapper in Cargo config.
+    export RUSTC_WRAPPER=""
+    unset ZAMS_BIN
     ;;
   *) echo "ZAMS_PARALLEL_T3 must be 0 or 1" >&2; exit 2 ;;
 esac
@@ -113,7 +116,11 @@ target_dir=$(release_target)
 
 dev_checks() {
   cargo fmt --all -- --check
-  ./scripts/check_docs.sh
+  if (( parallel )); then
+    ZAMS_BIN="" ./scripts/check_docs.sh
+  else
+    ./scripts/check_docs.sh
+  fi
 
   local cli_features core=tools/zams-cosim-runner-core/Cargo.toml
   CARGO_NET_OFFLINE=true cargo fmt --manifest-path "$core" --all -- --check
@@ -144,6 +151,15 @@ release_sha256() {
   sha256sum < "$REL_BIN" | cut -d ' ' -f1
 }
 
+stop_t3_jobs() {
+  trap '' INT TERM
+  local pgid
+  for pgid in $(jobs -p); do
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+  done
+  wait
+}
+
 if (( parallel )); then
   # Use disjoint children of the selected Cargo target, including custom slots.
   mkdir -p "$target_dir"
@@ -155,21 +171,28 @@ if (( parallel )); then
     exit 1
   fi
 
-  unset ZAMS_BIN
+  # Give each job its own process group so cleanup reaches Cargo and rustc
+  # even when the dev shell is waiting for a foreground command.
+  trap stop_t3_jobs EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  set -m
   # Override any shared build.build-dir as well as Cargo's final output path.
   CARGO_TARGET_DIR="$TARGET_T3_REL" CARGO_BUILD_BUILD_DIR="$TARGET_T3_REL" \
-    cargo build --offline --locked --workspace --release &
+    cargo build --offline --locked --workspace --release </dev/null &
   rel_pid=$!
   (
-    export CARGO_TARGET_DIR="$TARGET_T3_DEV" CARGO_BUILD_BUILD_DIR="$TARGET_T3_DEV" ZAMS_BIN=""
+    export CARGO_TARGET_DIR="$TARGET_T3_DEV" CARGO_BUILD_BUILD_DIR="$TARGET_T3_DEV"
     dev_checks
-  ) &
+  ) </dev/null &
   dev_pid=$!
+  set +m
 
   # Reap both jobs even when the first fails under errexit.
   rel_rc=0 dev_rc=0
   wait "$rel_pid" || rel_rc=$?
   wait "$dev_pid" || dev_rc=$?
+  trap - INT TERM EXIT
   if (( rel_rc || dev_rc )); then
     echo "Parallel T3 failed (release=$rel_rc dev=$dev_rc)" >&2
     exit "$((rel_rc ? rel_rc : dev_rc))"
