@@ -40,15 +40,26 @@ pub(super) fn prepare(
         }
         Ok(())
     };
+    let phasor = |(mag, phase)| Z::unit_degrees(phase) * mag;
     for (i, e) in deck.elements().iter().enumerate() {
-        let declared = deck
-            .ac_polar(i)
-            .map(|(mag, phase)| Z::unit_degrees(phase) * mag);
+        let declared = deck.ac_polar(i).map(phasor);
         if declared != e.ac || (e.ac.is_some() && !matches!(e.kind, 'v' | 'i')) {
             return Err(input(format!("AC excitation mismatch for {}", e.name)));
         }
         if matches!(e.kind, 'v' | 'i') {
             bind(&e.name, e.kind == 'v', &e.nodes, e.ac.unwrap_or_default())?;
+        }
+    }
+    // Only voltage-source ports stamp a named branch behind the impedance.
+    // Even a DC-only port must participate in binding a named unit drive.
+    for port in &deck.rf.ports {
+        if let Some(drive) = port.source_ac {
+            bind(
+                &port.name,
+                true,
+                &port.pins,
+                drive.polar.map(phasor).unwrap_or_default(),
+            )?;
         }
     }
     for (device, _) in &deck.extra {

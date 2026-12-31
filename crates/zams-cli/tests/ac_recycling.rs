@@ -87,6 +87,21 @@ fn check_sweep(deck: &str, probes: &str, count: usize) -> (f64, wave_a::json::Js
 }
 
 #[test]
+fn ac_recycling_binds_phased_and_dc_only_voltage_ports() {
+    let deck = "RC voltage ports
+V1 in 0 dc 0 ac 1 30 portnum 1 z0 50
+V2 in 0 dc 0 portnum 2 z0 50
+C1 in 0 1n
+I2 0 in dc 0 ac 0.02
+.ac lin 65 1meg 2meg
+.end";
+    let (_, doc) = check_sweep(deck, "v(in),i(V1),i(V2)", 65);
+    let first = &doc["rows"].array()[0];
+    assert!((first.at(1) - 0.948870).abs() < 1e-6);
+    assert!((first.at(2) - 0.100952).abs() < 1e-6);
+}
+
+#[test]
 fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
     let f = Fixture::new(AMPLIFIER);
     let args = ["ac", "test.sp", "--probe", "v(out),v(a),i(Vin),i(L2)"];
