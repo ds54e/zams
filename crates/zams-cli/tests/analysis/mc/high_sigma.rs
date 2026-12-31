@@ -322,3 +322,29 @@ fn ordinary_mc_still_accepts_disabled_variation_and_keeps_compact_rows() {
         "{\"schema_version\":1,\"columns\":[\"run\",\"v(out)\"],\"rows\":[[0,1]\n,[1,1]\n]}\n"
     );
 }
+
+#[test]
+fn issue_1568_sorm_finds_the_boundary_inside_a_truncated_tail() {
+    let deck = Deck::new();
+    // Invert the conditional CDF on [-tr,tr] at ln(1.5)/0.2 and 0.5/0.2.
+    for (law, cut, beta) in [
+        ("lnorm", "", 2.02791930),
+        ("gauss", "truncate tr=4", 2.50178853),
+        ("gauss", "truncate tr=5", 2.50001615),
+    ] {
+        deck.write(&format!(
+            "simulator lang=spectre
+parameters x=1
+statistics {{ process {{ vary x dist={law} std=0.2 }} {cut} }}
+V1 (a 0) vsource dc=x
+R1 (a 0) resistor r=1k
+op1 dc"
+        ));
+        let data = report(&deck, "sorm", &["--spec", "v(a) < 1.5"]);
+        assert!((cell(&data, "beta_form").number() - beta).abs() < 1e-8);
+        assert_eq!(
+            cell(&data, "p_fail_sorm").number(),
+            cell(&data, "p_fail_form").number()
+        );
+    }
+}

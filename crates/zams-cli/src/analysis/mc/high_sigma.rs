@@ -6,7 +6,7 @@ use crate::{
     probe_core::voltage_difference,
 };
 use zams_solve::{
-    adjoint::danskin_mpp::{evaluate_with_grad_and_culprits, LimitState, MppConfig, MppRegime},
+    adjoint::danskin_mpp::{search_with_flat_probes, LimitState, MppConfig, MppRegime},
     high_sigma::beta,
     high_sigma_ais::{AisConfig, Mode},
     sorm_yield::{SormConfig, SormProposal},
@@ -312,7 +312,7 @@ impl<'a> Experiment<'a> {
             ..Default::default()
         };
         let report =
-            evaluate_with_grad_and_culprits(&[spec.threshold], self.keys.len(), &search, |u, p| {
+            search_with_flat_probes(&[spec.threshold], self.keys.len(), &search, |u, p| {
                 self.state(spec, u, p[0]).map_err(solver_error)
             })
             .map_err(crate::outcome::execution)?;
