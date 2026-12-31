@@ -12907,6 +12907,13 @@ mod tral_tests;
 
 #[cfg(test)]
 impl CircuitBuilder {
+    pub(crate) fn attach_bsim4_fixture(&mut self, path: &Path) -> Result<()> {
+        let adapter = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        assert_eq!(path, adapter);
+        *self = tests::with_osdi_fixture(std::mem::take(self), &adapter)?;
+        Ok(())
+    }
+
     pub(crate) fn mock_osdi_library(name: &str) -> Result<Arc<OsdiLibrary>> {
         Ok(tests::delayed_resistor(name)?.libraries.loaded[0]
             .library

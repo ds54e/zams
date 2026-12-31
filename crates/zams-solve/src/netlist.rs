@@ -3862,6 +3862,12 @@ impl SpiceDeck {
         self.check_output(circuit)
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_bsim4_fixture(&self) -> Result<Circuit> {
+        self.builder_with(CircuitBuilder::attach_bsim4_fixture)?
+            .build()
+    }
+
     pub(crate) fn builtin_builder(&self) -> Result<CircuitBuilder> {
         let reject = || error("native libraries require the explicit deck builder");
         if !self.libraries.is_empty() {

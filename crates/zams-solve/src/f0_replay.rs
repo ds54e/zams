@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 mod conservation;
 mod s0;
+mod sky130;
 
 const STEPS: [f64; 6] = [1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8];
 const FLOOR: f64 = 1e-10;
