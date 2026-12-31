@@ -133,6 +133,42 @@ fn explicit_temp_step_overrides_only_the_declared_parameter() -> Result<()> {
 }
 
 #[test]
+fn edited_sweep_keeps_parameter_temp_separate_from_ambient_temper() -> Result<()> {
+    let text = ".param temp=3\n.step param temp list -300 0\n.step param temper list 27 77\nV1 a 0 {temp+temper}";
+    let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+    for (edit, value, axis, expected) in [
+        ("temper", 55., "temp", [-300., 0.]),
+        ("temp", -500., "temper", [27., 77.]),
+    ] {
+        let params = [(edit.to_owned(), value)].into_iter().collect();
+        let points = template.sweep_with_parameters(&params)?;
+        assert_eq!(points.len(), expected.len());
+        for (point, coordinate) in points.zip(expected) {
+            let (axes, deck) = point?;
+            assert_eq!(axes.len(), 1);
+            assert_eq!(axes[axis], coordinate);
+            assert_eq!(deck.parameters[axis], coordinate);
+            assert_eq!(deck.parameters[edit], value);
+            assert_eq!(deck.options["temp"], deck.parameters["temper"].to_string());
+            assert_eq!(deck.elements()[0].args[0], (coordinate + value).to_string());
+        }
+    }
+    // A parameter grid can use the edited, unswept ambient temperature.
+    let text = ".param temp=3\n.temp 27\n.step param temp list {temper} 0\nV1 a 0 {temp+temper}";
+    let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+    let params = [("temper".to_owned(), 55.)].into_iter().collect();
+    let points = template.sweep_with_parameters(&params)?;
+    assert_eq!(points.len(), 2);
+    for (point, value) in points.zip([55., 0.]) {
+        let (axes, deck) = point?;
+        assert_eq!(axes["temp"], value);
+        assert_eq!(deck.parameters["temper"], 55.);
+        assert_eq!(deck.elements()[0].args[0], (value + 55.).to_string());
+    }
+    Ok(())
+}
+
+#[test]
 fn parse_netlist_rejects_multiple_temperature_or_parameter_points() -> Result<()> {
     for axes in [
         ".temp 27 77",

@@ -1464,7 +1464,10 @@ impl SpiceTemplate {
         let aliases_temper = self.grid.is_temperature("temper");
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
-            if aliases_temper && self.grid.is_temperature(&name) {
+            // A declared .step param temp can coexist with an ambient
+            // temper axis. Only collapse both names when they are aliases.
+            if aliases_temper && self.grid.is_temperature("temp") && self.grid.is_temperature(&name)
+            {
                 replaced.extend(["temp".to_owned(), "temper".to_owned()]);
                 defs.insert("temper".into(), value.to_string());
                 if !self.declared_temp {
@@ -1480,6 +1483,11 @@ impl SpiceTemplate {
         } else {
             super::SweepGrid::with_independent_temper()
         };
+        let sweeps_temper =
+            aliases_temper && self.grid.sweeps("temper") && !replaced.contains("temper");
+        let sweeps_temp = self.spectre
+            && self.grid.axes().iter().any(|(axis, _)| axis == "temp")
+            && !replaced.contains("temp");
         for (card, (name, _)) in self.sweep_cards.iter().zip(self.grid.axes()) {
             if replaced.contains(name) {
                 continue;
@@ -1490,10 +1498,10 @@ impl SpiceTemplate {
             })
             .map_err(|e| super::located(card.source.as_ref(), e))?;
             // An edit can activate a previously unused conditional operand.
-            if card.cmd == ".step" && self.grid.sweeps("temp") && !replaced.contains("temp") {
+            if card.cmd == ".step" {
                 for (key, read) in [
-                    ("temper", reads.temper && aliases_temper),
-                    ("temp", reads.temp && self.spectre),
+                    ("temper", reads.temper && sweeps_temper),
+                    ("temp", reads.temp && sweeps_temp),
                 ] {
                     if read {
                         return Err(super::located(
