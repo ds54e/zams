@@ -103,8 +103,20 @@ fn skipped_capacitors_do_not_reuse_sensitivity_slots() -> Result<()> {
 }
 
 #[test]
+fn netlist_shorted_negative_magic_caps_add_no_charge_or_sensitivity() -> Result<()> {
+    let cards = "R1 out 0 1k\nC1 out 0 1p\nC2 gnd Gnd -0.12f\nC3 out OUT -1p";
+    for c in [parse_netlist(cards)?, build_deck(cards)?] {
+        let out = c.node("out").unwrap();
+        assert_eq!(c.linear_capacitance(out.0), Some(1e-12));
+        let table = c.dc_sensitivity((out, GROUND), &crate::linear::Backend::Auto)?;
+        assert_eq!(table.parameters, [("r1".into(), 1e3), ("c1".into(), 1e-12)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_capacitance_is_rejected_even_on_a_short() {
-    for card in ["C3 a b -1f", "C4 a a -1f", "C5 a a NaN", "C6 a a Inf"] {
+    for card in ["C3 a b -1f", "C5 a a NaN", "C6 a a Inf"] {
         assert!(parse_netlist(card).is_err(), "{card}");
         assert!(build_deck(card).is_err(), "{card}");
     }

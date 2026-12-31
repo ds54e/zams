@@ -574,6 +574,7 @@ fn capacitor_noops_leave_initial_state_and_storage_unchanged() -> Result<()> {
     b.ic(a, 0.75);
     b.capacitor(a, n, -0.);
     b.capacitor(a, a, 10e-15);
+    b.capacitor(a, a, -1e-15);
     b.capacitor_ic(a, n, 0., None)?;
     b.capacitor_ic(a, GROUND, 0., 0.)?;
     assert!(b.capacitor_ic(a, n, 0., 1.).is_err());
@@ -594,20 +595,26 @@ fn capacitor_ic_seeds_only_active_capacitors() -> Result<()> {
     b.capacitor_ic(GROUND, n, 1e-12, -0.25)?;
     b.capacitor_ic(p, n, 1e-12, 0.5)?;
     assert!(b.capacitor_ic(p, n, 0., f64::NAN).is_err());
-    assert!(b.capacitor_ic(p, p, -1e-15, None).is_err());
+    b.capacitor_ic(p, p, -1e-15, None)?;
+    b.capacitor_ic(p, p, -1e-15, 0.)?;
+    assert!(b.capacitor_ic(p, p, -1e-15, 1.).is_err());
     assert_eq!(b.build()?.initial(), [0.75, 0.25]);
     Ok(())
 }
 
 #[test]
 fn capacitor_noops_still_validate_values_and_nodes() {
-    for value in [-1e-15, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut b = CircuitBuilder::new();
         let a = b.node("a");
         b.capacitor(a, a, value);
         assert!(b.build().is_err(), "accepted {value}");
     }
-    for (p, n, c) in [(GROUND, Node(1), 0.), (Node(1), Node(1), 1.)] {
+    for (p, n, c) in [
+        (GROUND, Node(1), 0.),
+        (Node(1), Node(1), 1.),
+        (Node(1), Node(1), -1.),
+    ] {
         let mut b = CircuitBuilder::new();
         b.capacitor(p, n, c);
         assert!(b.build().is_err());

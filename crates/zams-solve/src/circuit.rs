@@ -2531,7 +2531,7 @@ impl CircuitBuilder {
         c: f64,
         ic: impl Into<Option<f64>>,
     ) -> Result<()> {
-        if !self.allocated_terminals(p, n) || !c.is_finite() || (p == n && c < 0.) {
+        if !self.allocated_terminals(p, n) || !c.is_finite() {
             return Err(error("invalid capacitor terminals or capacitance"));
         }
         let ic = ic.into();
@@ -2597,18 +2597,7 @@ impl CircuitBuilder {
             self.q.push((p, p, c));
             return false;
         }
-        if c < 0. {
-            if p == n {
-                let node = capacitance::node_name(&self.names, p);
-                self.invalid_device.get_or_insert_with(|| {
-                    error(format!(
-                        "invalid device parameter: negative capacitance {c:e} F on shorted node {node}"
-                    ))
-                });
-                return false;
-            }
-            self.has_negative_capacitance = true;
-        }
+        // A shorted capacitor contributes no charge, regardless of sign.
         if c == 0. || p == n {
             // Retain only unresolved terminals for the final dimension check.
             if !self.allocated_terminals(p, n) {
@@ -2616,6 +2605,7 @@ impl CircuitBuilder {
             }
             return false;
         }
+        self.has_negative_capacitance |= c < 0.;
         self.q.extend(Self::quad(p, n, p, n, c));
         self.capacitors.push((p, n, c));
         self.caps.push((p, n));
