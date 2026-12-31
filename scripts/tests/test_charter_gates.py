@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from scripts.check_test_migration_ledger import extract_tests
+
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = SCRIPTS.parent
@@ -48,6 +50,7 @@ class GateTest(unittest.TestCase):
         shutil.copy2(ROOT / path, target)
 
     def copy_workspace(self):
+        self.copy("arch/test-dispositions.toml")
         for path in ("Cargo.lock", "Cargo.toml", "VERSION"):
             self.copy(path)
         for manifest in ROOT.glob("crates/*/Cargo.toml"):
@@ -290,6 +293,167 @@ class Invariants(GateTest):
         self.invariants(base)
 
 
+class TestDispositions(GateTest):
+    ledger = "arch/test-dispositions.toml"
+    approval = "arch/decisions.md"
+    feature = SOLVE + "legacy.rs"
+    implementation = "pub fn legacy_response() -> i32 { 42 }"
+    source = "crates/zams-solve/tests/old.rs"
+    dest = "crates/zams-solve/tests/new.rs"
+    case = "#[test] fn response() { assert_eq!(zams_solve::legacy::legacy_response(), 42); }"
+    oracle = "#[test] fn independent() { assert_eq!(6 * 7, 42); }"
+
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.write(LIB, "pub mod legacy;")
+        self.write(self.feature, self.implementation)
+        self.write(self.source, self.case)
+        self.grant = (f"Founder approves removal of {self.feature}::legacy_response "
+                      f"and {self.source}::response")
+        self.write(self.approval, self.grant)
+        self.base = self.commit()
+        self.digest = next(extract_tests(self.source, self.case)).body
+        common = f'from = "{self.source}"\nname = "response"\nbody_sha256 = "{self.digest}"\n'
+        self.move = f'[[move]]\n{common}to = "{self.dest}"\n'
+        self.removal = (f'[[feature_removal]]\n{common}feature = "{self.feature}::legacy_response"\n'
+                        f'authorization = "{self.approval}"\noracles = ["{self.dest}::independent"]\n')
+
+    def record(self, rows):
+        self.write(self.ledger, "schema = 1\n" + rows)
+
+    def verify(self, error=None):
+        self.check(sys.executable, SCRIPTS / "check_test_migration_ledger.py", self.base, error=error)
+
+    def invariants(self, error=None):
+        self.check(SCRIPTS / "check_invariants.sh", self.base, error=error)
+
+    def retire(self):
+        self.record(self.removal)
+        (self.repo / self.source).unlink()
+        (self.repo / self.feature).unlink()
+        self.write(LIB, "")
+        self.write(self.dest, self.oracle)
+
+    def test_move_preserves_tokens_and_cannot_mask_a_staged_change(self):
+        self.record(self.move)
+        (self.repo / self.source).unlink()
+        formatted = self.case.replace("42", "/* new layout */ 42")
+        self.write(self.dest, formatted)
+        self.verify()
+        self.invariants()
+        self.write(self.dest, self.case.replace("42", "43"))
+        self.git("add", "-A")
+        self.write(self.dest, formatted)
+        self.invariants("incompatible or reused move")
+        self.git("add", self.dest)
+        self.invariants()
+
+    def test_move_cannot_reuse_a_copy_or_narrow_coverage(self):
+        self.record(self.move)
+        self.write(self.dest, self.case)
+        self.verify("source test still present")
+        (self.repo / self.source).unlink()
+        for change in ("#[ignore]", "#[should_panic]", "#[cfg(unix)]"):
+            self.write(self.dest, change + self.case)
+            self.verify("incompatible or reused move")
+        self.write(self.dest, self.case.replace("response()", "other()"))
+        self.verify("expected one reachable direct test")
+        self.write(self.dest, self.case)
+        self.record(self.move * 2)
+        self.verify("reused move")
+        self.record(self.move.replace(self.digest, "0" * 64))
+        self.verify("body_sha256 mismatch")
+
+    def test_unknown_stale_or_unverified_dispositions_fail_closed(self):
+        self.verify()
+        for text, error in (("[[skip]]", "unknown schema"), ("[move]", "expected [[move]]"),
+                            (self.move + "verified = true", "move requires"),
+                            (self.move.replace("response", "missing"), "expected one reachable"),
+                            (self.move.replace(self.digest, "bad"), "invalid body_sha256")):
+            with self.subTest(text=text):
+                self.record(text)
+                self.verify(error)
+        (self.repo / self.ledger).unlink()
+        self.verify(self.ledger)
+
+    def test_feature_removal_is_scoped_and_history_cannot_be_replayed(self):
+        self.retire()
+        self.verify()
+        self.invariants()
+        self.base = self.commit("Retire legacy response")
+        self.verify()
+        self.record("")
+        self.verify("history changed")
+        self.record(self.removal * 2)
+        self.verify("expected one reachable direct test")
+        self.record(self.removal)
+        (self.repo / self.dest).unlink()
+        self.verify("independent: lost test")
+
+    def test_feature_and_test_must_both_be_deleted(self):
+        self.retire()
+        self.write(self.source, self.case)
+        self.verify("source test still present")
+        (self.repo / self.source).unlink()
+        for path in (self.feature, SOLVE + "renamed.rs"):
+            self.write(path, self.implementation)
+            self.verify("feature still defined")
+            (self.repo / path).unlink()
+        self.write(SOLVE + "renamed.rs", self.implementation.replace("legacy_response", "renamed"))
+        self.verify("implementation still present")
+        (self.repo / (SOLVE + "renamed.rs")).unlink()
+        self.record(self.removal.replace(self.digest, "0" * 64))
+        self.verify("body_sha256 mismatch")
+        self.record(self.removal * 2)
+        self.verify("duplicate disposition")
+
+    def test_unrelated_deleted_function_and_comment_are_insufficient(self):
+        case = self.case.replace("zams_solve::legacy::legacy_response()", "6 * 7 /* legacy_response() */")
+        self.write(self.source, case)
+        self.base = self.commit()
+        self.retire()
+        self.record(self.removal.replace(self.digest, next(extract_tests(self.source, case)).body))
+        self.verify("cannot verify the tested production function")
+
+    def test_unreachable_base_feature_cannot_justify_a_loss(self):
+        self.write(LIB, "#[cfg(test)] mod legacy;")
+        self.base = self.commit()
+        self.retire()
+        self.verify("expected a base production function")
+
+    def test_authorization_must_be_specific_and_already_in_the_base(self):
+        self.write(self.approval, self.grant.replace("::response", "::other"))
+        self.base = self.commit()
+        self.retire()
+        self.write(self.approval, self.grant)
+        self.verify("missing base Founder or Charter authorization")
+        self.record(self.removal.replace(f'authorization = "{self.approval}"', ""))
+        self.verify("feature_removal requires")
+
+    def test_charter_grant_and_multiple_oracles(self):
+        self.write(self.approval, self.grant.replace("Founder", "Charter"))
+        self.base = self.commit()
+        self.retire()
+        self.write(self.dest, self.oracle + "#[test] fn second() { assert_eq!(40 + 2, 42); }")
+        self.record(self.removal.replace('::independent"]', f'::independent", "{self.dest}::second"]'))
+        self.verify()
+
+    def test_all_oracles_must_be_reachable_independent_and_runnable(self):
+        self.retire()
+        ref = f'"{self.dest}::independent"'
+        for refs in ("", ref + ", " + ref, ref + ', "missing.rs::new"'):
+            self.record(self.removal.replace(ref, refs))
+            self.verify("expected one reachable" if "missing" in refs else "distinct replacement oracles")
+        self.record(self.removal.split("oracles")[0])
+        self.verify("feature_removal requires")
+        self.record(self.removal)
+        for case in ("#[ignore]" + self.oracle, "#[cfg(any())]" + self.oracle,
+                     "#[test] fn independent() {}", self.case.replace("fn response", "fn independent")):
+            self.write(self.dest, case)
+            self.verify("independent runnable replacement oracle")
+
+
 class CrateRootCopies(GateTest):
     """The exception is for redundant routes, never for a missing definition."""
 
@@ -302,6 +466,7 @@ class CrateRootCopies(GateTest):
 
     def setUp(self):
         super().setUp()
+        self.copy("arch/test-dispositions.toml")
         self.write(self.manifest, self.cargo)
         self.write(self.root, self.case)
         self.write(self.wrapper, self.include)

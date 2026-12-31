@@ -300,6 +300,7 @@ class WorkspaceGraph(GateTest):
 class MigrationLedger(GateTest):
     def setUp(self):
         super().setUp()
+        self.copy("arch/test-dispositions.toml")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
         for name in ("zams-api", "zams-solve"):
             self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n')
