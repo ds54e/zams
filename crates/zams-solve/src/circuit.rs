@@ -1451,6 +1451,7 @@ pub struct CircuitBuilder {
     probe_stiff_links: bool,
     die: thermal::Die,
     tlines: Vec<Line>,
+    dc_links: BTreeMap<(Node, Node), (Node, Node)>,
     delay_taps: Vec<DelayTap>,
     channels: Vec<crate::passive::Channel>,
     pub(crate) tran_stop: Option<f64>,
@@ -2996,7 +2997,11 @@ impl CircuitBuilder {
             // voltage-wave unknown per port, including for an ideal through.
             waves.push(self.scattering_port(port, GROUND, z0, 2. / z0, 1.));
         }
-        Ok(self.add_channel(waves, z0, model))
+        let chord = model.is_dc_through()
+            && self.dc_link([(ports[0], GROUND), (ports[1], GROUND)]);
+        let id = self.add_channel(waves, z0, model);
+        self.channels[id.0].dc_chord = chord;
+        Ok(id)
     }
 
     /// Record the first scattering device for analysis-specific diagnostics.
@@ -3032,7 +3037,14 @@ impl CircuitBuilder {
                 self.scattering_port(p, n, z0, 2. * inv_root, inv_root)
             })
             .collect();
-        Ok(self.add_channel(waves, 1., model))
+        // Exchanging the two DC scattering rows preserves the shunt
+        // response only with the same wave normalization at both ends.
+        let chord = model.is_dc_through()
+            && ports[0].2 == ports[1].2
+            && self.dc_link([0, 1].map(|i| (ports[i].0, ports[i].1)));
+        let id = self.add_channel(waves, 1., model);
+        self.channels[id.0].dc_chord = chord;
+        Ok(id)
     }
 
     pub(crate) fn scattering_port(
