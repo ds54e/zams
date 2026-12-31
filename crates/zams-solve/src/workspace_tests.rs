@@ -2479,6 +2479,76 @@ fn coincident_pulse_end_merges_three_source_rc_corner() -> Result<()> {
 }
 
 #[test]
+fn coincident_periodic_and_delayed_edges_preserve_triangle_current() -> Result<()> {
+    for clock in [
+        "Vc c 0 PWL(0 0 8.5n 1 42.5n 1 51n 0 85n 0) R=0",
+        "",
+    ] {
+        let text = format!(
+            "Triangle and unrelated clocks
+             Vt t 0 PULSE(0 1 0 42.5n 42.5n 0 85n)
+             Vm t u 0
+             C2 u 0 42.5p
+             Va a 0 PULSE(0 1 0 8.5n 8.5n 34n 85n)
+             Ra a 0 1k
+             {clock}
+             Rc c 0 1k"
+        );
+        let mut b = crate::parse_spice_str(&text, None)?.builtin_builder()?;
+        if clock.is_empty() {
+            // G2 0 c a 0 1m TD=85n, as stamped by the CLI.
+            let (a, c) = (b.node("a"), b.node("c"));
+            let tap = b.delay_tap(85. * 1e-9)?;
+            b.vccs(tap.a, GROUND, a, GROUND, -1.);
+            b.vccs(GROUND, c, tap.y, GROUND, 1e-3);
+        }
+        let c = b.build()?;
+        let meter = c.branch("vm").unwrap();
+        for method in [crate::Method::SpiceTrap, crate::Method::TrBdf2] {
+            let config = crate::Config {
+                method,
+                initial_step: 1.7e-9,
+                max_step: 1.7e-9,
+                ..Default::default()
+            };
+            let mut sim = crate::Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            // 42.5 pF * (+/-1 V / 42.5 ns) on every linear segment.
+            while sim.time < 850e-9 {
+                let step = sim.step(850e-9)?.0;
+                let current = step.last[meter.0];
+                assert!(
+                    (current.abs() - 1e-3).abs() < 1e-10,
+                    "{clock} {method:?} t={} i={current}",
+                    step.end
+                );
+            }
+            assert!(sim.stats.min_accepted > 1e-16);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coincident_repeating_knots_preserve_short_ramps_and_jumps() -> Result<()> {
+    let first = 1_f64;
+    let last = first.next_up();
+    for (points, expected) in [
+        ("1 1".to_string(), last),
+        (format!("1 1 {last} 0"), first),
+        ("1 0 1 1".to_string(), first),
+    ] {
+        let c = crate::parse_netlist(&format!(
+            "I1 0 p PWL(0 0 {points} 2 0) R=0
+             I2 0 p PWL(0 0 {last} 1 3 0) R=0
+             R1 p 0 1"
+        ))?;
+        assert_eq!(c.coincident_break_end(first, last), expected);
+        assert_eq!(c.coincident_pulse_end(first, last, false), first);
+    }
+    Ok(())
+}
+
+#[test]
 fn coincident_clocks_preserve_short_pulses_and_pwl_knots() -> Result<()> {
     let first = 1_f64;
     let last = first.next_up().next_up();

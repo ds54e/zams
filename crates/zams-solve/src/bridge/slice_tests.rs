@@ -213,6 +213,31 @@ fn mid_cell_noise_replays_evicted_mesh_and_restores_clipped_successor() -> Resul
 }
 
 #[test]
+fn digital_edges_share_the_analog_triangle_corner() -> Result<()> {
+    let c = crate::parse_netlist("Vt t 0 PULSE(0 1 0 7.5n 7.5n 0 15n)\nVm t u 0\nC2 u 0 7.5p")?;
+    let meter = c.branch("vm").unwrap();
+    let cfg = Config {
+        method: Method::SpiceTrap,
+        initial_step: 0.3e-9,
+        max_step: 0.3e-9,
+        ..Config::default()
+    };
+    let sim = Simulator::new(c, cfg, vec![], true)?;
+    let mut b = AnalogSolverBridge::new(sim, 1e-12, 64)?;
+    let group = &mut b.groups[0];
+    for i in 1..20 {
+        let tick = PhysTime::at(SvTick(i * 7500));
+        group.advance(tick)?;
+        let (mut replay, _, _) = group.input_checkpoint(tick, &mut None)?;
+        assert!(replay.circuit.is_corner(replay.time), "{i} {}", replay.time);
+        let step = replay.step(150e-9)?.0;
+        assert!(step.end - step.start > 1e-16);
+        assert!((step.last[meter.0].abs() - 1e-3).abs() < 1e-10);
+    }
+    Ok(())
+}
+
+#[test]
 fn ideal_sine_jitter_floor_keeps_the_noise_cell_mesh() -> Result<()> {
     let c = crate::parse_netlist("* ideal clock\nVclk clk 0 SIN(0 1 100meg)")?;
     let clk = c.node("clk").unwrap();

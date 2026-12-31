@@ -812,6 +812,16 @@ impl Circuit {
             .any(|h| h.corner(t))
     }
 
+    pub(super) fn delayed_jump_between(&self, start: f64, end: f64) -> bool {
+        self.core
+            .delays()
+            .zip(self.line_history.iter())
+            .any(|(td, h)| {
+                h.next_break(start)
+                    .is_some_and(|t| t < end && h.jump_arrives(t, td))
+            })
+    }
+
     pub(crate) fn line_jump_arrives(&self, t: f64) -> bool {
         self.core
             .delays()
@@ -1265,6 +1275,27 @@ mod tests {
         h.absorb_reflection(t, td);
         h.breaks.read(|b| assert_eq!(b, [td, later]));
         assert!(h.jump_arrives(td, td));
+    }
+
+    #[test]
+    fn only_a_smooth_tap_can_share_the_following_source_corner() -> Result<()> {
+        let first = 1_f64;
+        let second = first.next_up();
+        let mut b = CircuitBuilder::new();
+        let tap = b.delay_tap(first)?;
+        b.current(GROUND, tap.a, Source::Pwl(vec![(0., 1.), (second, 2.)]));
+        let mut c = b.build()?;
+        let mut x = c.initial();
+        x[tap.a.0] = 1.;
+        for dc in [true, false] {
+            c.initialize_lines(dc, &x);
+            assert_eq!(c.next_break(0.), Some(first));
+            assert_eq!(
+                c.coincident_break_end(first, second),
+                if dc { second } else { first }
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -1019,6 +1019,18 @@ impl Timeline {
         let Some(next) = right.map(|m| m.state.time) else {
             return Ok(end);
         };
+        // A whole-tick input can round to either side of a smooth clock
+        // edge. Keep its exact host stamp and reuse the natural analog
+        // endpoint, avoiding a charge difference over a rounding gap.
+        if sim.config.adaptive && !sim.config.noise_clock_enabled() && t.0.is_multiple_of(ONE_TICK)
+        {
+            let slack = (crate::circuit::SOURCE_SNAP_REL * end).min(0.25 * self.tick_sec);
+            for edge in [sim.time, next] {
+                if (edge - end).abs() <= slack && sim.circuit.isolated_clock_corner(edge) {
+                    return Ok(edge);
+                }
+            }
+        }
         let slack = (crate::circuit::SOURCE_SNAP_REL * next).min(0.25 * (end - sim.time));
         if next <= end || next - end > slack {
             return Ok(end);

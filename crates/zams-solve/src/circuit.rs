@@ -19495,32 +19495,17 @@ impl Circuit {
     }
 
     pub(crate) fn coincident_break_end(&self, corner: f64, latest: f64) -> f64 {
-        // Different line modes can return the same smooth reflection one
-        // ulp apart. There is no intermediate time for a stage or secant.
-        // Keep exact landings for jumps, delay taps and other event sources.
-        let adjacent = corner.next_up();
-        if self.core.tlines.len() >= 2 && adjacent <= latest {
-            let (lines, taps) = self.line_history.split_at(self.core.tlines.len());
-            if lines.iter().any(|h| h.corner(corner))
-                && lines.iter().any(|h| h.corner(adjacent))
-                && !taps.iter().any(|h| h.corner(corner))
-                && !self.source_corner(corner)
-                && self.next_segmented_break(corner.next_down()) != Some(corner)
-                && !self.line_jump_arrives(corner)
-            {
-                return adjacent;
-            }
-        }
         self.coincident_pulse_end(corner, latest, true)
     }
 
-    // Independent pulse clocks can compute the same edge a few ulps apart.
-    // Fixed meshes retain all explicit knots and line arrivals.
+    // Independent clocks can compute the same edge a few ulps apart.
+    // Use the last represented time so every generator advances past it.
+    // Fixed meshes retain explicit knots and line arrivals.
     pub(crate) fn coincident_pulse_end(&self, corner: f64, latest: f64, adaptive: bool) -> f64 {
-        if latest <= corner || !self.core.has_periodic_source {
+        if latest <= corner || (!self.core.has_periodic_source && self.line_history.is_empty()) {
             return corner;
         }
-        let Some(next) = self.next_source_break(corner).filter(|&t| t <= latest) else {
+        let Some(next) = self.next_break(corner).filter(|&t| t <= latest) else {
             return corner;
         };
         let start = corner.next_down();
@@ -19533,31 +19518,42 @@ impl Circuit {
         {
             return next;
         }
-        let mut pulse_end = None;
+        // Never swallow both ends of a short ramp from one generator.
+        // Test the whole window, independent of source or launch order.
+        let mut end = corner;
         for (_, _, source) in &self.core.sources {
-            if let Source::RepeatingPwl(p) = source {
-                if p.next_break(start).is_some_and(|t| t <= latest) {
-                    return corner;
-                }
-            }
-            let Source::Pulse(pulse) = source else {
+            let Some(edge) = source.next_periodic_break(start).filter(|&t| t <= latest) else {
                 continue;
             };
-            if let Some(edge) = pulse.next_break(start).filter(|&t| t <= latest) {
-                if pulse.next_break(edge).is_some_and(|t| t <= latest) {
+            if source
+                .next_periodic_break(edge)
+                .is_some_and(|t| t <= latest)
+            {
+                return corner;
+            }
+            if let Source::RepeatingPwl(p) = source {
+                if !adaptive || p.reset_level(edge).is_some() || self.is_repeating_pwl_jump(edge) {
                     return corner;
                 }
-                pulse_end = Some(edge.max(pulse_end.unwrap_or(corner)));
             }
+            end = end.max(edge);
         }
-        let Some(end) = pulse_end else { return corner };
+        // A TD tap and a line reflection are both launch + flight time.
+        // Only smooth arrivals can move. A jump still owns its exact time.
+        for history in self.line_history.iter() {
+            let Some(edge) = history.next_break(start).filter(|&t| t <= latest) else {
+                continue;
+            };
+            if !adaptive || history.next_break(edge).is_some_and(|t| t <= latest) {
+                return corner;
+            }
+            end = end.max(edge);
+        }
         let knots = &self.core.breaks;
         let first = knots.partition_point(|&v| v < corner);
         if let Some(&knot) = knots.get(first).filter(|&&t| t <= latest) {
-            // Only adaptive steps can combine a pulse and a continuous fixed
-            // corner. Both latest edges can be one ULP after an earlier
-            // pulse. Require adjacent times with no second
-            // fixed knot or repeating seam hidden in the rounding window.
+            // Keep the adjacent-only rule for a single explicit continuous
+            // knot. Two fixed knots can encode an intentional short edge.
             if adaptive
                 && knot.max(end) == corner.next_up()
                 && knots.get(first + 1).is_none_or(|&t| t > latest)
@@ -19566,36 +19562,37 @@ impl Circuit {
                     .source_jumps
                     .binary_search_by(|t| t.total_cmp(&knot))
                     .is_err()
-                && self
-                    .next_event_break(start)
-                    .is_none_or(|t| t > corner.next_up())
             {
-                return corner.next_up();
-            }
-            if knot <= end {
+                end = corner.next_up();
+            } else if knot <= end {
                 return corner;
             }
         }
         if self.next_drive_break(start).is_some_and(|t| t <= end)
             || self.next_segmented_break(start).is_some_and(|t| t <= end)
-        {
-            return corner;
-        }
-        // A smooth line reflection can round to the immediate predecessor
-        // of the pulse edge. There is no representable time between them.
-        if self.line_history.iter().enumerate().any(|(i, h)| {
-            h.next_break(start).is_some_and(|t| {
-                t <= end
-                    && (!adaptive
-                        || i >= self.core.tlines.len()
-                        || t != corner
-                        || corner.next_up() != end)
-            })
-        }) || self.line_jump_arrives(corner)
+            || self.delayed_jump_between(start, end)
         {
             return corner;
         }
         end
+    }
+
+    // A digital input can clip an adaptive step on either side of a
+    // periodic corner. Only an isolated change of slope may share its
+    // analog endpoint. Preserve jumps, timers and explicit short ramps.
+    pub(crate) fn isolated_clock_corner(&self, t: f64) -> bool {
+        let slack = SOURCE_SNAP_REL * t;
+        let start = (t - slack).next_down();
+        let knots = &self.core.breaks;
+        self.next_periodic_break(start) == Some(t)
+            && self.next_periodic_break(t).is_none_or(|b| b > t + slack)
+            && self.next_event_break(start).is_none_or(|b| b > t + slack)
+            && knots
+                .get(knots.partition_point(|&b| b <= start))
+                .is_none_or(|&b| b > t + slack)
+            && !self.is_pulse_reset(t)
+            && !self.is_repeating_pwl_jump(t)
+            && self.pwl_resets_at(t).next().is_none()
     }
 
     // Driver events and waves in flight have exact arrival times. A
