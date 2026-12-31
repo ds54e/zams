@@ -2356,6 +2356,9 @@ impl Template {
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".soa")
                     || name.eq_ignore_ascii_case(".assert")
+                    // Top-level saves have already been collected. Bind local
+                    // probes in each instance, just like local measurements.
+                    || (name.eq_ignore_ascii_case(".save") && !declarations.top_level(index))
                     || spice_device(name, args)
                 {
                     spice_devices.insert(index);
@@ -3257,6 +3260,34 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spice_cell_saves_bind_to_each_spectre_instance() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("saves.scs");
+        std::fs::write(
+            &path,
+            "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+X1 a out c
+X2 a 0 c
+.subckt c a b
+R1 a n 500
+R3 n b 500
+.save v(n)
+.ends",
+        )?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        assert_eq!(deck.saves.labels, ["v(x1.n)", "v(x2.n)"]);
+        let mut c = deck.circuit()?;
+        let x = c.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+        for (node, expected) in [("x1.n", 0.75), ("x2.n", 0.5)] {
+            assert!((x[c.node(node).unwrap().0] - expected).abs() < 1e-12);
+        }
+        Ok(())
+    }
 
     #[test]
     fn device_alters_preserve_alias_order_through_lowering() -> Result<()> {

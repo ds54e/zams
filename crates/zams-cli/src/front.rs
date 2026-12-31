@@ -10498,6 +10498,7 @@ impl<'a> Expansion<'a> {
             .append(&mut devices.rf.sensitivity_nominals);
         self.measurement_declarations = devices.measurement_declarations;
         self.measures.append(&mut devices.measures);
+        self.scoped_saves.append(&mut devices.scoped_saves);
         self.soa.append(&mut devices.soa);
         self.current_multipliers
             .append(&mut devices.current_multipliers);
