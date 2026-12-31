@@ -3125,7 +3125,13 @@ impl<'a> DcSearch<'a> {
         for _ in 0..c.core.itl1 {
             check_stop(self.stop)?;
             w.stamp(c, self.t, &x, Equation::Dc(self.terms));
-            if w.native_error.take().is_some() || w.limited {
+            if let Some(e) = w.native_error.take() {
+                if is_fatal_osdi_error(&e) {
+                    return Err(e);
+                }
+                break;
+            }
+            if w.limited {
                 break;
             }
             let balanced = c.dc_converged(self.t, &x, self.terms, &mut w, ResidualCheck::Standard);
@@ -3153,6 +3159,10 @@ impl<'a> DcSearch<'a> {
             }
             x = trial;
         }
+        // An unsuccessful unlimited stamp must not seed the next recovery
+        // lane with the trial's native device state.
+        drop(w);
+        self.resume()?;
         Ok(None)
     }
 
@@ -3355,7 +3365,7 @@ impl<'a> DcSearch<'a> {
             // Inspect the failed tangent before an SCC or access retry replaces it.
             failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
             failures.fatal = is_fatal_osdi_error(cause);
-            failures.retry_access |= !c.traits().osdi && c.needs_diode_access(cause);
+            failures.retry_access |= c.needs_diode_access(cause);
             c.describe_dc_tangent(cause);
         }
         result

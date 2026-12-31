@@ -315,3 +315,43 @@ cq q 0 1.59f
         );
     }
 }
+
+#[test]
+fn dc_bsim4_inverter_with_series_esd_clamps_recovers_weak_gate_bias() {
+    let library = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !library.is_file() {
+        eprintln!("optional Berkeley adapter missing at {}", library.display());
+        return;
+    }
+    let dir = native::build_dir();
+    for rs in [0.568, 1., 5.] {
+        let deck = format!(
+            "ESD clamps on an undriven CMOS input
+{BSIM4_CARDS}
+Vdd vdd 0 1.8
+D1 q vdd esd
+D2 0 q esd
+MP o q vdd vdd bp W=5u L=0.18u
+MN o q 0 0 bn W=2u L=0.18u
+.model esd D(IS=2.52n RS={rs} N=1.752 CJO=4p M=0.4 TT=20n BV=100 IBV=100u)
+.op
+.end"
+        );
+        fs::write(dir.join("pad.sp"), deck).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["dc", "pad.sp", "--probe", "v(q),v(o)", "--osdi"])
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rs={rs}: {out:?}");
+        let csv = String::from_utf8(out.stdout).unwrap();
+        let (gate, output) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
+        // Matched clamps set midrail. Explicit series resistors give 0.532226 V.
+        assert!((gate.parse::<f64>().unwrap() - 0.9).abs() < 1e-6, "{csv}");
+        assert!(
+            (output.parse::<f64>().unwrap() - 0.532226).abs() < 1e-5,
+            "{csv}"
+        );
+    }
+}
