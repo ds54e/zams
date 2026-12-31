@@ -2,6 +2,19 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## v0.76.0 (2026-12-31)
+
+This P0/P1 correctness sweep covers solver startup, model evaluation and analysis results. See the [release notes](.github/release-notes/v0.76.0.md) for changes that can affect existing decks.
+
+- **Checks.** Plain `zams sim` reports `.soa` violations as advisory (`"binding": false`) only when a mandatory check such as `.assert` triggers evaluation. Pass `--soa` to run the checks explicitly and make violations binding (exit 1). Strict checks now include the zero-time row in `csv_sha256` whenever the reference contains it. Update pinned digests for those checks.
+- **Solver.** Conserve charge through controlled voltage outputs at UIC startup, retain derivative feedback and account for winding flux across series elements. Bracket switched behavioral voltages at predicate crossings.
+- **OSDI and PDKs.** Replay BSIM4 gate limiter inputs, check temperature response between audit corners and reject event-latched state in forced shooting.
+- **RF, HB and PSS.** Carry termination noise through periodic analyses, separate the IQ carrier from the harmonic balance bias and land switch crossings at coincident source corners.
+- **Sensitivity and mismatch.** Support final branch currents in transient derivatives, reject moving voltage steps in transient adjoints and differentiate Spectre controlled-source gains in DC and transient mismatch.
+- **Co-simulation.** Sample device currents on committed steps. Preserve reset conditions and expression widths in Veryl and bind integer arguments to Celox `$itor` calls.
+- **Control output.** Route RAW and `wrdata` exports to the selected analysis and noise plot. Use rebuilt DC curves for gm/Id tables.
+- **Verification.** The F0 state-replay verifier checks flow and charge Jacobians per residual row. Rev 3.0 workspace checks enforce dependency pins, package boundaries and test migration records.
+
 ## [0.75.0] - 2026-12-31
 
 See the [release notes](.github/release-notes/v0.75.0.md) for restart and campaign guidance.
