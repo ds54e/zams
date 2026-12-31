@@ -41,6 +41,11 @@ impl VoltageForest {
             }
         });
         for (law, index) in c.startup_voltage_sources() {
+            // A branch-current IC replaces this KVL with a current
+            // equation until release. It imposes no voltage edge.
+            if terms.clamp_ic && c.dc_clamps().contains(&law.row) {
+                continue;
+            }
             let row = law.row.0;
             let (_, _, p, m, _) = c.core.linear_branches[law.voltage_term];
             let (a, b) = (p.0.min(n), m.0.min(n));
@@ -203,6 +208,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [5., -2., 3.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn held_source_current_breaks_a_cycle_only_during_initialization() -> Result<()> {
+        use crate::{linear::Backend, CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.voltage(out, GROUND, Source::Dc(0.));
+        let held = b.voltage(out, GROUND, Source::Dc(1.));
+        b.spice_ic(held, 0.);
+        let mut c = b.build()?;
+        let x = c.initial_dc(&c.initial(), true, &Backend::Auto)?;
+        assert_eq!(x[out.0], 0.);
+        assert_eq!(c.dc_stats().clean_warning, None);
+        assert!(VoltageForest::new(&c, 0., DcTerms::CLEAN).is_err());
         Ok(())
     }
 
