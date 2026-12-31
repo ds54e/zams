@@ -63,6 +63,7 @@ class ReleaseTests(unittest.TestCase):
             "Conductance `0.0 S`, supply 1.8 V and a `1 ms` hold canary.\n"
             "The hold canary runs for 1 ms. The F2 threshold is defined externally.\n"
             "The pulse lasts 350 ns. Each output record contains 32 bytes.\n"
+            "simulation time 350 ns. The ngspice-compatible fast path is enabled.\n"
             "The memory layout changed. Coverage reached 90%.\n"
         )
         check(NOTE + text, CHANGELOG + text)
@@ -91,21 +92,24 @@ class ReleaseTests(unittest.TestCase):
 
     def test_competitors_and_implied_results(self):
         for claim in ("faster than ngspice", "slower than Xyce", "outperforms LTspice",
-                      "2x vs ngspice-47", "less peak memory than Spectre",
+                      "2x vs ngspice-47", "less peak memory than Spectre", "twice as fast as ngspice",
                       "met F2 threshold", "cleared F2 gate", "passed the F2 gate", "F2 threshold was met",
-                      "F2 gate: PASS"):
+                      "F2 gate: PASS", "meets F2", "F2: PASS"):
             self.assert_rejected_in_both(claim)
 
     def test_performance_ratios_and_percentages(self):
         for claim in ("9.75× faster", "20% faster", "2x slower", "speedup of 3×", "memory fell by 15%",
                       "RSS declined 25 percent", "wall time dropped 30%", "**9.75×**\nfaster",
-                      "wall-clock ratio 4:1", "2.5X throughput"):
+                      "wall-clock ratio 4:1", "2.5X throughput", "2× as fast as v0.76.0", "20% quicker",
+                      "solve time fell 20%", "CPU time fell 20%", "solver time fell 20%",
+                      "simulation time fell 20%", "execution time ratio 2:1"):
             self.assert_rejected_in_both(claim)
 
     def test_absolute_measurements(self):
         for claim in ("1510 ms", "295.9 MiB", "40.39 s", "1510ms", "elapsed 3 seconds", "RSS: 0.5 GiB",
                       "wall time for the hold canary was 1 ms", "1 ms hold took 1510 ms",
-                      "The hold canary took 1510 ms", "elapsed 250 µs", "RSS was 120000 bytes"):
+                      "The hold canary took 1510 ms", "elapsed 250 µs", "RSS was 120000 bytes",
+                      "RSS 295.9 megabytes", "1 mebibyte", "wall time 1m23s"):
             self.assert_rejected_in_both(claim)
 
 

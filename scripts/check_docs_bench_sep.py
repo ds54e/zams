@@ -28,13 +28,15 @@ def check_links(path: str, text: str) -> None:
 
 
 _LEGACY = re.compile(r"##\s+Benchmarks\s*\(v0\.67\.0|\bNo\s+v\d+\.\d+\.\d+\S*\s+benchmark was run\b", re.I)
-_GATE = r"F\d+[- ](?:(?:performance|speedup) )?(?:threshold|gate|target)"
+_GATE = r"F\d+(?:[- ](?:(?:performance|speedup) )?(?:threshold|gate|target))?"
 _PASS = r"(?:met|meets?|pass(?:ed|es)?|clear(?:ed|s)?|exceed(?:ed|s)?)"
 _GATE_PASS = re.compile(rf"\b(?:{_PASS} (?:the )?{_GATE}|{_GATE}:? (?:(?:was|is) )?{_PASS})\b", re.I)
 
-_SPEED_CHANGE = r"faster|slower|speed[- ]?ups?|slow[- ]?downs?"
+_SPEED_CHANGE = r"faster|as fast|quicker|slower|speed[- ]?ups?|slow[- ]?downs?"
 _RESOURCE = r"wall(?:[- ]?(?:time|clock))?|RSS|memory|RAM|run[- ]?time|elapsed|throughput|latency|performance|speed"
 _PERFORMANCE = re.compile(rf"\b(?:{_SPEED_CHANGE}|{_RESOURCE})\b", re.I)
+# Simulation time can also describe a circuit interval, so only gate ratios and percentages.
+_COMPUTE_TIME = re.compile(r"\b(?:solver?|simulation|CPU|execution) time\b", re.I)
 _COMPETITOR = re.compile(
     r"\b(?:ngspice|xyce|ltspice|hspice|pspice|qspice|spectre|qucs|competitors?|other simulators?)\b", re.I)
 _COMPARISON = re.compile(
@@ -46,8 +48,8 @@ _NUMBER = r"(?<![\w.])(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
 _MULTIPLIER = re.compile(rf"{_NUMBER}\s*(?:[x×](?!\w|\s*\d)|times\b|:\s*\d+\b)", re.I)
 _PERCENT = re.compile(rf"{_NUMBER}\s*(?:%|percent\b)", re.I)
 # Unit case matters in a circuit description (S = siemens, s = seconds).
-_MEMORY = re.compile(rf"{_NUMBER}\s*[kKMGT]i?B\b")
-_TIME = re.compile(rf"{_NUMBER}\s*(?:ms|s|msec|secs?|milliseconds?|seconds?)\b")
+_MEMORY = re.compile(rf"{_NUMBER}\s*(?:[kKMGT]i?B|(?i:(?:kilo|mega|giga|kibi|mebi|gibi)bytes?))\b")
+_TIME = re.compile(rf"{_NUMBER}\s*(?:ms|s|msec|secs?|milliseconds?|seconds?|m\d+s)\b")
 # Short times and byte counts also appear as circuit and file format details.
 _SCOPED_UNITS = re.compile(rf"{_NUMBER}\s*(?:[uµμnp]s|minutes?|min|hours?|B|bytes?)\b")
 # A hold interval describes simulated time. Exempt only the duration attached
@@ -71,7 +73,7 @@ def _check_claims(path: str, text: str) -> None:
             reason = "benchmark gate result"
         elif _COMPETITOR.search(clause) and (_COMPARISON.search(clause) or multiplier):
             reason = "competitor performance comparison"
-        elif perf and (multiplier or _PERCENT.search(clause)):
+        elif (perf or _COMPUTE_TIME.search(clause)) and (multiplier or _PERCENT.search(clause)):
             reason = "performance ratio or percentage"
         elif _MEMORY.search(clause):
             reason = "absolute memory measurement"
