@@ -43,6 +43,8 @@ pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunct
 mod capacitance;
 #[path = "circuit/charge_closure.rs"]
 mod charge_closure;
+#[path = "circuit/voltage_forest.rs"]
+mod voltage_forest;
 pub use charge_closure::FloatPolicy;
 #[path = "circuit/star_mesh.rs"]
 mod star_mesh;
@@ -11386,6 +11388,10 @@ pub struct DcSteps {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DcStats {
+    /// CLEAN audit of the selected root, including regular index-two warnings.
+    pub clean_warning: Option<&'static str>,
+    /// Independent, charge-certified open coordinates at the selected root.
+    pub clean_open_modes: usize,
     pub steps: DcSteps,
     /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
     /// 5 for SCC, 6 for nested source stepping, 7 for implicit PTC, 8 for latch SCC.
@@ -13086,7 +13092,7 @@ impl Workspace {
         }
         let entries = self.matrix.entries_mut();
         if perturb.g != 0. {
-            for i in perturb.shunts(&circuit.core) {
+            for i in circuit.dc_shunts(perturb) {
                 let k = self.voltage_slots[i.0];
                 entries[k].1 += perturb.g;
                 if delta {
@@ -15899,9 +15905,9 @@ impl Circuit {
             None
         };
         let project = |x: &[f64], retried| {
-            let charge = self.initial_charge(x)?;
-            let jump = self.uic_jump(x, &charge, sources, backend)?;
-            Ok((jump, charge, retried))
+            let q_uic = self.initial_charge(x)?;
+            let jump = self.uic_jump(x, &q_uic, sources, backend)?;
+            Ok((jump, q_uic, retried))
         };
         match project(seed, false) {
             Err(_) if followed => {
@@ -19949,7 +19955,7 @@ impl Circuit {
             }
         }
         if terms.g != 0. {
-            for i in terms.shunts(&self.core) {
+            for i in self.dc_shunts(terms) {
                 add(*i, terms.g * x[i.0]);
             }
         }

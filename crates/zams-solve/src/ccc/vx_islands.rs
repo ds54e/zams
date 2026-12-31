@@ -516,7 +516,7 @@ impl Topology {
             .peekable();
         c.visit_connections(|stamp, rows| {
             use super::super::Stamp;
-            let capacitor = matches!((stamp,rows), (Stamp::Other,[a,b])
+            let capacitor = matches!((stamp,rows), (Stamp::Capacitor,[a,b])
                 if caps.next_if(|&&(p,q,_)| (p,q) == (*a,*b)).is_some());
             // Defer both directions until every other stamp has been
             // checked. In particular a parallel resistor must win even

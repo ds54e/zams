@@ -1,0 +1,292 @@
+//! Cold backward Euler continuation. Only the accepted state and charge,
+//! and a pattern-checked sparse factor, live across time steps.
+use super::*;
+use crate::sparse_lu::{CscPattern, GpLu, RefactorStatus, SparseLuBackend};
+
+const MAX_ITERATIONS: usize = 1024;
+const MAX_FACTORS: u64 = 768;
+const PSEUDO: f64 = 1e-12;
+
+#[derive(Default)]
+struct Work {
+    iterations: usize,
+    factors: u64,
+    updates: u64,
+    cache: Option<Cache>,
+}
+
+struct Cache {
+    pattern: Matrix,
+    slots: Vec<usize>,
+    values: Vec<f64>,
+    lu: GpLu,
+    work: Vec<f64>,
+    valid: bool,
+}
+
+impl Cache {
+    fn new(j: &Matrix) -> Result<Self> {
+        let map = CscPattern::from_matrix(j)?;
+        Ok(Self {
+            pattern: j.clone(),
+            slots: map.csr_to_csc,
+            values: vec![0.; j.nnz()],
+            lu: GpLu::analyze(&map.pattern)?,
+            work: vec![0.; j.dim()],
+            valid: false,
+        })
+    }
+}
+
+impl Work {
+    fn exhausted(&self) -> bool {
+        // Reserve both the attempted update and a possible automatic repivot.
+        self.iterations >= MAX_ITERATIONS || self.factors + self.updates + 2 > MAX_FACTORS
+    }
+
+    fn solve(&mut self, j: &Matrix, rhs: &[f64]) -> Result<Vec<f64>> {
+        if self
+            .cache
+            .as_ref()
+            .is_none_or(|a| !a.pattern.same_pattern(j))
+        {
+            self.cache = Some(Cache::new(j)?);
+        }
+        let a = self.cache.as_mut().unwrap();
+        let entries = (0..j.dim()).flat_map(|i| j.row(i));
+        for (&slot, &(_, v)) in a.slots.iter().zip(entries) {
+            a.values[slot] = v;
+        }
+        if std::mem::take(&mut a.valid) {
+            self.updates += 1;
+            let status = a.lu.refactor(&a.values);
+            if !matches!(status, Ok(RefactorStatus::Reused)) {
+                self.factors += 1;
+            }
+            status?;
+        } else {
+            self.factors += 1;
+            a.lu.factor(&a.values)?;
+        }
+        if a.lu.ptc_growth() {
+            if self.factors + self.updates >= MAX_FACTORS {
+                return Err(error("PTC factorization budget exhausted"));
+            }
+            self.factors += 1;
+            a.lu.ptc_repivot()?;
+        }
+        a.valid = true;
+        let mut dx = rhs.to_vec();
+        a.lu.solve(&mut dx, &mut a.work);
+        let eta = j.backward_error(&dx, rhs);
+        if !eta.is_finite() || eta > crate::linear::BACKWARD_LIMIT {
+            return Err(error("PTC linear residual exceeds tolerance"));
+        }
+        Ok(dx)
+    }
+}
+
+impl DcSearch<'_> {
+    pub(super) fn implicit_ptc(&self, _seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
+        check_stop(self.stop)?;
+        let mut cold = self.circuit.worker_without_probes(&[])?;
+        cold.disable_adjoint_bypass()?;
+        // Wave B holds a representative only while solving the external
+        // block. Here its equation is charge. Keep actual IC constraints.
+        let mut terms = DcTerms {
+            swept: self.terms.swept,
+            swept2: self.terms.swept2,
+            waveform_bias: self.terms.waveform_bias,
+            clamp_ic: self.terms.clamp_ic,
+            ..DcTerms::CLEAN
+        };
+        if terms.clamp_ic && cold.charge_closure.is_some() {
+            let held: Vec<_> = cold
+                .dc_clamps()
+                .iter()
+                .copied()
+                .filter(|n| !cold.is_charge_row(n.0))
+                .collect();
+            terms.clamp_ic = !held.is_empty();
+            cold.active_clamps = Some(held.into());
+        }
+        let path = DcSearch::with_history(
+            &cold,
+            self.t,
+            self.backend,
+            terms,
+            self.stop,
+            cold.sweep_snapshot(),
+        );
+        let mut work = Work::default();
+        let result = path.continue_dc(&mut work, require_rank);
+        let mut w = self.circuit.workspace.lock().unwrap();
+        w.lu_calls.0 += work.factors;
+        w.lu_calls.1 += work.updates;
+        w.dc_stats.iterations += work.iterations;
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn implicit_step(
+        &self,
+        old: &[f64],
+        q0: &[f64],
+        h: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+        self.step(&mut Work::default(), old, q0, h, &passive(self.circuit))
+    }
+
+    fn step(
+        &self,
+        work: &mut Work,
+        old: &[f64],
+        q0: &[f64],
+        h: f64,
+        modes: &[dc_root::Mode],
+    ) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+        let c = self.circuit;
+        let mut x = old.to_vec();
+        for iter in 0..16 {
+            if work.exhausted() {
+                break;
+            }
+            work.iterations += 1;
+            let (mut f, mut scale) = self.sample(&x)?;
+            let mut j = self.tangent(&x)?;
+            self.resume()?;
+            let q = c.charges_at(self.t, &x)?;
+            self.resume()?;
+            let cap = c.capacitance(self.t, &x)?;
+            let mut balanced = true;
+            for mode in modes {
+                balanced &= mode.stamp(&x, &q, &cap, &mut j, &mut f);
+            }
+            for i in 0..x.len() {
+                // Both physical C/h and the artificial diagonal have
+                // conductance units. Neither belongs in a Coulomb row.
+                if modes.binary_search_by_key(&i, dc_root::Mode::index).is_ok() {
+                    continue;
+                }
+                if !(self.terms.clamp_ic && c.dc_clamps().contains(&Node(i))) {
+                    let mut dq = q[i] - q0[i];
+                    for &(col, v) in cap.row(i) {
+                        j.add(i, col, v / h);
+                    }
+                    if c.core.is_dc_voltage_row(i) && c.core.representative(Node(i)) == Node(i) {
+                        dq += PSEUDO * (x[i] - old[i]);
+                        j.add(i, i, PSEUDO / h);
+                    }
+                    f[i] += dq / h;
+                    scale[i] += (dq / h).abs();
+                }
+                balanced &= c.search_row_balanced(i, f[i], scale[i]);
+            }
+            if balanced {
+                return Ok((x, q, iter));
+            }
+            apply(c, &mut x, work.solve(&j, &f)?);
+        }
+        Err(error("implicit PTC Newton limit"))
+    }
+
+    fn continue_dc(&self, work: &mut Work, require_rank: bool) -> Result<Vec<f64>> {
+        let c = self.circuit;
+        let mut old = vec![0.; c.core.init.len()];
+        for &node in &c.core.ic_nodes {
+            old[node.0] = c.core.init[node.0];
+        }
+        let mut modes = passive(c);
+        let mut q0 = c.charges_at(self.t, &old)?;
+        let mut h = 1e-10_f64;
+        for _ in 0..160 {
+            if work.exhausted() || h < 1e-22 {
+                break;
+            }
+            let (mut x, q, iter) = match self.step(work, &old, &q0, h, &modes) {
+                Ok(step) => step,
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(_) => {
+                    // Discard the whole Newton trajectory. The next step
+                    // starts from the last accepted (x,Q) and cold image.
+                    h *= 0.25;
+                    continue;
+                }
+            };
+            old.clone_from(&x);
+            q0 = q;
+            h = (h * if iter <= 4 {
+                2.
+            } else if iter <= 9 {
+                1.25
+            } else {
+                0.5
+            })
+            .min(1e9);
+
+            // Never use a partial polish as the next time step's history.
+            // Strongly coupled storage can still be moving below ABSTOL.
+            for _ in 0..8 {
+                if work.exhausted() {
+                    break;
+                }
+                work.iterations += 1;
+                self.resume()?;
+                if !c.dc_balanced(self.t, &x, self.terms)? {
+                    break;
+                }
+                self.resume()?;
+                let remaining = MAX_FACTORS - work.factors - work.updates;
+                let mut budget = dc_root::Budget(remaining);
+                let result = dc_root::probe(c, self.t, &x, self.terms, &mut budget);
+                work.factors += remaining - budget.0;
+                let probe = result.map_err(error)?;
+                // The audit can describe passive null modes even under
+                // strict DC policy. Only a planned island or a certified
+                // cutoff diffusion has authority to replace KCL here.
+                if probe
+                    .modes
+                    .iter()
+                    .any(|m| !m.cutoff && !c.is_charge_row(m.index()))
+                {
+                    return Err(error("unplanned floating DC node"));
+                }
+                modes = probe.modes;
+                apply(c, &mut x, probe.dx);
+                if probe.verdict.is_err() {
+                    continue;
+                }
+                self.resume()?;
+                let Ok(report) = c.accept_dc_root(self.t, &x, self.terms) else {
+                    continue;
+                };
+                if require_rank && report.index_two {
+                    return Err(error("PTC requires an index-one operating point"));
+                }
+                if !self.stable_feedback(&self.tangent(&x)?) {
+                    return Err(error("unstable differential mode after PTC"));
+                }
+                return Ok(x);
+            }
+        }
+        Err(error(format!(
+            "implicit PTC budget exhausted ({} iterations, {} factorizations)",
+            work.iterations,
+            work.factors + work.updates
+        )))
+    }
+}
+
+fn passive(c: &Circuit) -> Vec<dc_root::Mode> {
+    c.charge_closure
+        .iter()
+        .flat_map(|plan| plan.components.iter().map(dc_root::Mode::passive))
+        .collect()
+}
+
+fn apply(c: &Circuit, x: &mut [f64], dx: Vec<f64>) {
+    let damping = 1. / c.excursion(&dx).max(1.);
+    for (v, d) in x.iter_mut().zip(dx) {
+        *v = corrected(*v, damping * d);
+    }
+}

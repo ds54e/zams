@@ -8139,6 +8139,15 @@ impl Circuit {
 }
 
 impl Native {
+    // Only on a freshly allocated numerical workspace. Its generic
+    // tangent cache is private even when the arena owns model history.
+    // Adapter policy on the shared pool must never be changed here.
+    pub(super) fn disable_sample_bypass(&mut self) -> bool {
+        self.bypass = None;
+        let arenas = self.pool.lock().unwrap();
+        arenas.bsim4_preset == 0 && arenas.strict.is_empty() && self.vx.is_none()
+    }
+
     pub(super) fn snapshot_bypass(&self) -> Option<Arc<BypassSnapshot>> {
         let arenas = self.pool.lock().unwrap();
         if arenas.bsim4_preset == 0 {
