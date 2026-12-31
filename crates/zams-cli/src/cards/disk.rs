@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn issue_1464_root_end_is_independent_of_cached_include_syntax() -> Result<()> {
         let fixture = Fixture::new()?;
-        let leaf = fixture.pdk.0.join("leaf.inc").canonicalize()?;
+        let leaf = zams_api::clean_canonicalize(&fixture.pdk.0.join("leaf.inc"))?;
         fs::write(&leaf, "* shared\nR1 a 0 1k\n.end\nR2 b 0 1k\n")?;
         fs::write(
             fixture.pdk.0.join("deck.sp"),
@@ -787,7 +787,7 @@ mod tests {
             assert_eq!(read(&mut cache, &leaf)?, ["R1 a 0 1k"]);
             assert!(cache.sections.is_empty());
             assert_eq!(cache.disk.hits, 0);
-            let root = fixture.pdk.0.join("deck.sp").canonicalize()?;
+            let root = zams_api::clean_canonicalize(&fixture.pdk.0.join("deck.sp"))?;
             assert_eq!(read(&mut cache, &root)?, ["R1 a 0 1k", "R2 b 0 1k"]);
             assert!(cache.sections.contains_key(&(leaf.clone(), None)));
             assert_eq!(read(&mut cache, &leaf)?, ["R1 a 0 1k"]);
