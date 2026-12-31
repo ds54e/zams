@@ -446,9 +446,10 @@ impl Circuit {
         } else {
             vec![]
         };
+        let physical = terms;
+        terms.physical_ic_count = Some(held.len());
         held.extend(plan.components.iter().map(|g| g.nodes[0]));
         let previous = self.active_clamps.replace(held.into());
-        let physical = terms;
         terms.clamp_ic = true;
         terms.pending_charge_projection = true;
         let result = solve(self, terms);

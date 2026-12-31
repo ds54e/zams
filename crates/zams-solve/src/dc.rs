@@ -3,6 +3,8 @@
 use super::*;
 #[path = "dc_local.rs"]
 mod dc_local;
+#[path = "circuit/dc_ptc.rs"]
+mod dc_ptc;
 #[path = "circuit/dc_root.rs"]
 mod dc_root;
 use crate::api::AmsError;
@@ -901,9 +903,9 @@ impl StiffIslands {
 }
 
 impl Circuit {
-    /// Enable backward Euler pseudo-time recovery after nested DC fails.
-    /// When releasing a transient to DC, try charge continuation before
-    /// shunting storage nodes. Disabled by default.
+    /// Request backward Euler pseudo-time recovery after the DC portfolio.
+    /// Cold native and rank-deficient CMOS solves also have automatic
+    /// recovery. Explicit recovery is disabled by default.
     pub fn set_implicit_ptc(&mut self, enabled: bool) {
         self.implicit_ptc = enabled;
     }
@@ -951,6 +953,16 @@ impl Circuit {
     // Only the source selections and explicit physical IC holds belong
     // to the endpoint. Search shunts, stepping and limiting end upstream.
     fn accept_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> dc_root::Check<dc_root::Report> {
+        self.accept_dc_root_with_budget(t, x, terms, &mut dc_root::Budget(u64::MAX))
+    }
+
+    fn accept_dc_root_with_budget(
+        &self,
+        t: f64,
+        x: &[f64],
+        terms: DcTerms,
+        budget: &mut dc_root::Budget,
+    ) -> dc_root::Check<dc_root::Report> {
         assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
         assert_eq!(terms.alpha, 1.);
         assert!(!terms.clamp_nodeset);
@@ -976,7 +988,7 @@ impl Circuit {
             sample
                 .disable_adjoint_bypass()
                 .map_err(|_| "clean bypass reset")?;
-            return dc_root::check(&sample, t, x, clean);
+            return dc_root::check(&sample, t, x, clean, budget);
         }
         if sample
             .workspace
@@ -1001,7 +1013,7 @@ impl Circuit {
             .restore_dc_inputs(t, x, self.core.gmin);
         let verdict = replay
             .map_err(|_| "clean native replay")
-            .and_then(|()| dc_root::check(&sample, t, x, clean));
+            .and_then(|()| dc_root::check(&sample, t, x, clean, budget));
         let restored = sample.native_restore(&entry);
         sample.restore_bypass(bypass.as_deref());
         restored.map_err(|_| "clean native rollback")?;
@@ -2464,13 +2476,12 @@ impl Circuit {
         // pulse. First hold the sources at their final values and let the
         // transient charge relax. Verify the clean DC equations on release.
         if search.continuing_transient() {
-            for stage in [3, 7, 1] {
+            for stage in [3, 1] {
                 let trial = match stage {
                     3 => self.record_stage("pta", || {
                         let seed = search.pta(guess, 1e-10)?;
                         search.newton(&seed, terms)
                     }),
-                    7 => self.record_stage("implicit_ptc", || search.implicit_ptc(guess, false)),
                     // Weakly conducting internal nodes may still need
                     // regularization. Start at the release end of the
                     // ladder to avoid overwhelming the latch feedback.
@@ -2686,69 +2697,19 @@ impl Circuit {
                     Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                     Err(_) => (), // Preserve the original portfolio diagnostic.
                 }
-                for (stage, enabled) in [(7, self.implicit_ptc), (8, self.latch_scc)] {
-                    if !enabled {
-                        continue;
-                    }
-                    self.native_restore(history)?;
-                    let recovery =
-                        DcSearch::with_history(self, t, backend, terms, stop, history.clone());
-                    let result = if stage == 7 {
-                        self.record_stage("implicit_ptc", || recovery.implicit_ptc(guess, false))
-                    } else {
-                        self.record_stage("latch_scc", || recovery.latch_scc(guess))
-                    };
-                    self.native_restore(history)?;
+                if self.latch_scc {
+                    search.resume()?;
+                    let result = self.record_stage("latch_scc", || search.latch_scc(guess));
+                    search.resume()?;
                     match result {
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                         Ok(root) if self.dc_balanced(t, &root, terms)? => {
                             let mut w = self.workspace.lock().unwrap();
-                            w.dc_stats.stage = stage;
+                            w.dc_stats.stage = 8;
                             w.dc_stats.portfolio_index = None;
                             return Ok(root);
                         }
                         _ => (),
-                    }
-                }
-                // The original search still owns the cold flag. Leave
-                // warm starts, swept biases and explicit recovery alone.
-                if !self.implicit_ptc
-                    && self.traits().osdi
-                    && search.terms.cold_init
-                    && terms.clean()
-                    && terms.swept.is_none()
-                    && terms.swept2.is_none()
-                    && matches!(terms.pass, DcPass::Standard)
-                {
-                    search.resume()?;
-                    // Even a stateless limiter can update prev_solve. Save
-                    // every arena here, after the existing lanes have failed.
-                    let recovery = DcSearch::with_history(
-                        self,
-                        t,
-                        backend,
-                        terms,
-                        stop,
-                        self.sweep_snapshot(),
-                    );
-                    let result = self.record_stage("implicit_ptc", || {
-                        let root = recovery.implicit_ptc(guess, true)?;
-                        recovery.resume()?;
-                        if !self.dc_balanced(t, &root, terms)? {
-                            return Err(error("implicit PTC failed the unshunted residual check"));
-                        }
-                        Ok(root)
-                    });
-                    recovery.resume()?;
-                    match result {
-                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                        Ok(root) => {
-                            let mut w = self.workspace.lock().unwrap();
-                            w.dc_stats.stage = 7;
-                            w.dc_stats.portfolio_index = None;
-                            return Ok(root);
-                        }
-                        _ => (), // Keep the original exhaustion diagnostic.
                     }
                 }
                 // In a triangular cascade, propagating an upstream roundoff
@@ -2770,6 +2731,49 @@ impl Circuit {
                     }) {
                         self.workspace.lock().unwrap().dc_stats.stage = 5;
                         return Ok(root);
+                    }
+                }
+                // Keep all existing choices of basin ahead of the cold
+                // restart, including the final triangular SCC polish.
+                let rank_failure =
+                    matches!(&cause, AmsError::ProtocolViolation(s) if dc_rank_failure(s));
+                let automatic = search.terms.cold_init
+                    && (terms.clean() || self.charge_closure.is_some())
+                    && terms.swept.is_none()
+                    && terms.swept2.is_none()
+                    && matches!(terms.pass, DcPass::Standard)
+                    && (self.traits().osdi
+                        || (rank_failure
+                            && (!self.core.mos1_group.is_empty()
+                                || !self.core.bsim4_batches.is_empty())));
+                if self.implicit_ptc || automatic {
+                    search.resume()?;
+                    let result =
+                        self.record_stage("implicit_ptc", || search.implicit_ptc(guess, automatic));
+                    search.resume()?;
+                    match result {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok(root) => {
+                            let mut w = self.workspace.lock().unwrap();
+                            w.dc_stats.stage = 7;
+                            w.dc_stats.portfolio_index = None;
+                            return Ok(root);
+                        }
+                        // Preserve the established top-level error for
+                        // generic, automatically tried native limiters.
+                        Err(e)
+                            if self.implicit_ptc
+                                || !self.traits().osdi
+                                || !self.core.mos1_group.is_empty()
+                                || self
+                                    .core
+                                    .recipes
+                                    .iter()
+                                    .any(|(r, _)| dc_root::native_mos(&r.model)) =>
+                        {
+                            gmin_failures.push_str(&format!("; PTC: {e}"));
+                        }
+                        Err(_) => (),
                     }
                 }
             }
@@ -3914,59 +3918,6 @@ impl<'a> DcSearch<'a> {
         Err(error("pseudo-time continuation stalled"))
     }
 
-    // Backward Euler on the physical Q plus a small diagonal pseudo
-    // capacitance. Each inner Newton solve keeps the accepted (x,Q) fixed.
-    // A cutback discards the entire iterate, including native history.
-    fn implicit_step(
-        &self,
-        old: &[f64],
-        q0: &[f64],
-        h: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>, usize)> {
-        let c = self.circuit;
-        let mut x = old.to_vec();
-        for iter in 0..16 {
-            let (mut r, mut scale) = self.sample(&x)?;
-            let mut j = self.tangent(&x)?;
-            self.resume()?;
-            let q = c.charges_at(self.t, &x)?;
-            self.resume()?;
-            let cap = c.capacitance(self.t, &x)?;
-            for i in 0..x.len() {
-                if c.is_charge_row(i) || (self.terms.clamp_ic && c.dc_clamps().contains(&Node(i))) {
-                    continue;
-                }
-                let mut dq = q[i] - q0[i];
-                for &(col, v) in cap.row(i) {
-                    j.add(i, col, v / h);
-                }
-                // Unlike the ordinary Gmin ladder, this moving shunt also
-                // covers private OSDI potentials (e.g. GP), never flow or
-                // temperature rows. It vanishes at a stationary bias.
-                if c.core.is_dc_voltage_row(i) && c.core.representative(Node(i)) == Node(i) {
-                    const PSEUDO: f64 = 1e-12;
-                    dq += PSEUDO * (x[i] - old[i]);
-                    j.add(i, i, PSEUDO / h);
-                }
-                r[i] += dq / h;
-                scale[i] += (dq / h).abs();
-            }
-            if c.search_balanced(&r, &scale) {
-                return Ok((x, q, iter));
-            }
-            for v in &mut r {
-                *v = -*v;
-            }
-            let (dx, _) =
-                Factorization::with_workers(&j, self.backend, self.workers)?.solve(&j, &r)?;
-            let damping = 1. / c.excursion(&dx).max(1.);
-            for (v, d) in x.iter_mut().zip(dx) {
-                *v += damping * d;
-            }
-        }
-        Err(error("implicit pseudo-time Newton limit"))
-    }
-
     // A small residual can also describe a metastable latch. Check
     // reciprocal inverting paths even outside the pair we seeded.
     fn stable_feedback(&self, j: &Matrix) -> bool {
@@ -3994,64 +3945,6 @@ impl<'a> DcSearch<'a> {
             && self.terms.clean()
             && self.terms.swept.is_none()
             && self.terms.swept2.is_none()
-    }
-
-    fn implicit_ptc(&self, seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
-        let mut x = seed.to_vec();
-        let mut q = self.circuit.charges_at(self.t, &x)?;
-        let mut h = 1e-10;
-        for _ in 0..160 {
-            match self.implicit_step(&x, &q, h) {
-                Ok((next, charge, iters)) => {
-                    x = next;
-                    q = charge;
-                    // A weak storage node can still be moving when
-                    // its current drops below ABSTOL. Probe the clean
-                    // endpoint from each accepted continuation step.
-                    let root = if self.continuing_transient() {
-                        self.try_endpoint(
-                            &x,
-                            DcTerms {
-                                watchdog: Watchdog::Disabled,
-                                ..self.terms
-                            },
-                        )?
-                    } else {
-                        let (r, scale) = self.sample(&x)?;
-                        self.circuit
-                            .search_balanced(&r, &scale)
-                            .then(|| self.newton(&x, self.terms))
-                            .transpose()?
-                    };
-                    if let Some(root) = root {
-                        let j = self.tangent(&root)?;
-                        // An automatic recovery must have full rank even
-                        // after the pseudo-time diagonal has been removed.
-                        if require_rank {
-                            crate::linear::check_live_rank(&j)?;
-                        }
-                        if !self.stable_feedback(&j) {
-                            return Err(error("unstable differential mode after PTC"));
-                        }
-                        return Ok(root);
-                    }
-                    h = (h * if iters <= 4 {
-                        2.
-                    } else if iters <= 9 {
-                        1.25
-                    } else {
-                        0.5
-                    })
-                    .min(1e9);
-                }
-                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                Err(_) => h *= 0.25,
-            }
-            if h < 1e-22 {
-                break;
-            }
-        }
-        Err(error("implicit pseudo-time continuation stalled"))
     }
 
     // Select reciprocally coupled voltage unknowns within a matched SCC.
