@@ -372,6 +372,27 @@ transfer (out 0) xf start=1k stop=2k lin=2
 }
 
 #[test]
+fn issue_1595_data_continues_headers_and_incomplete_rows() {
+    let b = Bench::new();
+    let run = |table: &str| {
+        b.write(
+            "test.sp",
+            &format!("table\nV1 x 0 {{bias}}\nR1 x 0 {{load}}\n.data d {table}\n.enddata\n.dc data=d\n.end"),
+        );
+        b.ok(&["dc", "test.sp", "--probe", "i(v1)"])
+    };
+    let expected = run("bias load\n1 2k\n3 4k");
+    for table in [
+        "bias\n+ load\n1 2k\n3 4k",
+        "bias load\n1\n+ 2k\n3\n+ 4k",
+        "bias load\n+ 1 2k\n+ 3 4k",
+        "\n+ bias\n+ load\n+ 1\n+ 2k\n+ 3 4k",
+    ] {
+        assert_eq!(run(table), expected, "{table}");
+    }
+}
+
+#[test]
 fn compat_validates_single_analysis_hspice_sweeps_without_solving() {
     let b = Bench::new();
     let data = include_str!("../../../../tests/fixtures/issues/0875/data.sp");

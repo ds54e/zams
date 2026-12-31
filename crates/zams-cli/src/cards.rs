@@ -3203,7 +3203,7 @@ impl ParsedCards {
         let mut subckts = Subckts::default();
         let mut previous = None::<usize>;
         let mut output = OutputCard::default();
-        let mut data = false;
+        let mut data = None::<crate::rows::DataLines>;
         let mut physical = PhysicalCards::default();
         while let Some((i, raw)) = lines.next() {
             let source = || SourceLine {
@@ -3240,14 +3240,14 @@ impl ParsedCards {
             }
             // The preceding card already belongs to the selected section.
             // Fold its continuations before allocating another command name.
-            if let Some(rest) = raw.strip_prefix('+').filter(|_| !data) {
+            if let Some(rest) = raw.strip_prefix('+').filter(|_| data.is_none()) {
                 if let Some(index) = previous {
                     append_continuation(&mut self.lines[index].text, rest);
                     continue;
                 }
             }
             subckts.flush(&mut self.lines)?;
-            let raw = if data || split(raw).0.eq_ignore_ascii_case(".data") {
+            let raw = if data.is_some() || split(raw).0.eq_ignore_ascii_case(".data") {
                 raw.split('$').next().unwrap().trim_end()
             } else {
                 raw
@@ -3350,7 +3350,7 @@ impl ParsedCards {
                         Ok(zams_solve::expr::ParsedScale::Scaled(n, power, 1))
                             if n.len() + zams_solve::expr::scale_len(power) == value.len())
             };
-            if !data && simple_rc(raw) {
+            if data.is_none() && simple_rc(raw) {
                 let mut last = (i, raw);
                 while let Some((j, next)) =
                     lines.next_if(|(_, next)| simple_rc(physical_card(next, None)))
@@ -3380,12 +3380,20 @@ impl ParsedCards {
             }
             // Keep enclosing boundaries visible even if the table is
             // missing .enddata. The row parser diagnoses the open table.
-            if data && !matches!(cmd.as_ref(), ".enddata" | ".ends" | ".end") {
-                self.lines
-                    .push(card(raw.strip_prefix('+').unwrap_or(raw).trim().into()));
+            if let Some(table) = data
+                .as_mut()
+                .filter(|_| !matches!(cmd.as_ref(), ".enddata" | ".ends" | ".end"))
+            {
+                let part = raw.strip_prefix('+');
+                let text = part.unwrap_or(raw).trim();
+                if table.continues(text, part.is_some()) {
+                    append_continuation(&mut self.lines.last_mut().unwrap().text, text);
+                } else {
+                    self.lines.push(card(text.into()));
+                }
                 continue;
             }
-            data = cmd == ".data";
+            data = (cmd == ".data").then(|| crate::rows::DataLines::new(args));
             if let Some(rest) = raw.strip_prefix('+') {
                 let index =
                     previous.ok_or_else(|| format!("{}: unexpected continuation", source()))?;
