@@ -4015,6 +4015,7 @@ impl CircuitBuilder {
         let numerical_shunts = shunt_start..self.linear_branches.len();
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
+        self.constrain_line_loops();
         let winding_laws = self.winding_laws();
         let flux_loops = self.constrain_parallel_flux(&winding_laws)?;
         // A parallel chord already has an integrated flux constraint in place of KVL.

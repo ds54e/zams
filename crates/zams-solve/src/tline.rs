@@ -100,6 +100,52 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    // A winding or jumper may be declared after the line. Contract
+    // passive DC shorts once all branches are known. Voltage sources
+    // must stay out of this forest, even when their DC value is zero.
+    pub(super) fn constrain_line_loops(&mut self) {
+        if self.tlines.is_empty()
+            || (self.inductors.is_empty() && self.resistor_branches.is_empty())
+        {
+            return;
+        }
+        let ground = self.init.len();
+        let mut sets = circuit_components::Components::new(ground + 1);
+        let pin = |node: Node| node.0.min(ground);
+        for &(p, n, ..) in &self.inductors {
+            sets.join(pin(p), pin(n));
+        }
+        for &i in self.resistor_branches.keys() {
+            let (p, n, r) = self.resistors[i];
+            if r == 0. {
+                sets.join(pin(p), pin(n));
+            }
+        }
+        for line in &mut self.tlines {
+            if line.dc_chord {
+                continue;
+            }
+            // Cancel a common terminal in Vp - Vn = Vq - Vm. The
+            // remaining pair is itself a short for subsequent lines.
+            let [(p, n), (q, m)] = line
+                .ports()
+                .map(|(a, b)| (sets.root(pin(a)), sets.root(pin(b))));
+            let (a, b) = if n == m {
+                (p, q)
+            } else if p == q {
+                (n, m)
+            } else if p == n {
+                (q, m)
+            } else if q == m {
+                (p, n)
+            } else {
+                continue;
+            };
+            line.dc_chord = a == b;
+            sets.join(a, b);
+        }
+    }
+
     /// Connect a differential lossless line and return its two port-current unknowns.
     /// A line completing a loop of ideal throughs carries zero current at DC.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
@@ -948,6 +994,33 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::api::AmsError;
+
+    #[test]
+    fn passive_dc_line_loops_retain_their_ac_delay() -> Result<()> {
+        for (cards, expected) in [
+            (
+                "T1 a 0 0 0 z0=50 td=250p\nL1 a 0 7.957747n\nRL a 0 50",
+                (0.308624, 0.243029),
+            ),
+            (
+                "R1 a b 0\nT1 a 0 b 0 z0=50 td=1n\nRL b 0 50",
+                (0.327254, 0.237764),
+            ),
+            (
+                "O1 a 0 b 0 lo\n.model lo LTRA(R=0 L=250n G=0 C=100p LEN=0.2)\nR1 a b 0\nRL b 0 50",
+                (0.327254, 0.237764),
+            ),
+        ] {
+            let c = crate::parse_netlist(&format!("V1 s 0 DC 1 AC 1\nRs s a 50\n{cards}"))?;
+            let a = c.node("a").unwrap().0;
+            let ac = c.map_ac_frequencies(&[0., 8e8], None, 1, &Backend::Auto, |p| p.x[a])?;
+            let dc = if c.node("b").is_some() { 0.5 } else { 0. };
+            assert!((ac[0].re - dc).abs() < 1e-12);
+            assert!((ac[1].re - expected.0).abs() < 1e-6);
+            assert!((ac[1].im - expected.1).abs() < 1e-6);
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_line_parameters_fail_before_allocating_currents() {
