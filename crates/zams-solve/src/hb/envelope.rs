@@ -17,6 +17,7 @@ pub struct EnvelopeWork {
 }
 
 type Samples = Vec<Vec<f64>>;
+const NEWTON_RTOL: f64 = 1e-11;
 
 pub(super) struct ChargeHistory {
     previous: Samples,
@@ -143,6 +144,25 @@ impl Step<'_> {
         for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
             if linear {
                 self.linear_balance(&mut e, row, x, gain, flow[row]);
+                if mode != SampleMode::LineSearch {
+                    // The DC flow may be the difference of nearly equal
+                    // biased voltages. Keep its rounding allowance in DC
+                    // alone, independent of even a tiny carrier.
+                    let rtol = if mode == SampleMode::Verify {
+                        VERIFY_RTOL
+                    } else {
+                        NEWTON_RTOL
+                    };
+                    let (g, c) = &self.driven.jacobian;
+                    let magnitude = |m: &Matrix| {
+                        m.row(row)
+                            .iter()
+                            .map(|&(j, a)| (a * x[0][j].re).abs())
+                            .sum::<f64>()
+                    };
+                    e.scale[0][row] +=
+                        (f64::EPSILON / rtol) * (magnitude(g) + self.alpha * magnitude(c));
+                }
             } else {
                 self.history.nonlinear_bdf(grid, row);
                 for (h, r) in e.residual.iter_mut().enumerate() {
@@ -225,12 +245,8 @@ impl Step<'_> {
                 } else {
                     Z::default()
                 };
-                self.driven.linear_balance(
-                    row,
-                    h as f64 * system.omega,
-                    state,
-                    (rhs, rhs.abs()),
-                )
+                self.driven
+                    .linear_balance(row, h as f64 * system.omega, state, (rhs, rhs.abs()))
             };
             for &(j, cap) in self.driven.jacobian.1.row(row) {
                 let previous = self.previous[h][j];
@@ -255,6 +271,12 @@ impl Step<'_> {
 impl HbNewton for Step<'_> {
     type Gain = f64;
 
+    fn dc_rails(&self) -> Vec<usize> {
+        // The slow derivative changes charge rows only. Fixed voltage
+        // constraints still have exactly zero AC at every envelope point.
+        self.driven.dc_rails()
+    }
+
     fn newton_sample(
         &self,
         x: &[Vec<Z>],
@@ -262,28 +284,14 @@ impl HbNewton for Step<'_> {
         mode: SampleMode,
         grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
-        const RTOL: f64 = 1e-11;
-        let mut e = self.evaluate_into(x, gain, mode, grid)?;
-        if mode == SampleMode::Newton {
-            // A DC correction smaller than an ulp of a biased terminal
-            // cannot change its stored charge. Allow for that subtraction
-            // only in the DC bin, independent of even a tiny AC drive.
-            for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
-                if linear {
-                    for &(j, cap) in self.driven.jacobian.1.row(row) {
-                        e.scale[0][row] +=
-                            (f64::EPSILON / RTOL) * self.alpha * (cap * x[0][j].re).abs();
-                    }
-                }
-            }
-        }
+        let e = self.evaluate_into(x, gain, mode, grid)?;
         let converged = mode == SampleMode::Newton
             && scaled_peak(
                 &e.residual,
                 &e.scale,
                 &e.roundoff,
                 self.driven.system.omega,
-                RTOL,
+                NEWTON_RTOL,
             ) <= 1.;
         grid.spare.scale = e.scale;
         grid.spare.roundoff = e.roundoff;
@@ -510,6 +518,63 @@ impl Simulator {
 mod tests {
     use super::*;
     use crate::{AnalyticWaveform, CircuitBuilder, NonlinearCapacitor};
+
+    #[test]
+    fn envelope_feedback_matches_the_norton_bias() -> Result<()> {
+        let run = |buffer: &str| -> Result<_> {
+            let c = crate::parse_netlist(&format!(
+                "Vcc vcc 0 5
+                 Vin in 0 sin(0 20m 1meg)
+                 Rs in s 50
+                 Ci s b 100n
+                 Rb vb b 3k
+                 Q1 c b e q
+                 Re e 0 330
+                 Rc vcc c 2k
+                 Cl c 0 20p
+                 Vref ref 0 1
+                 {buffer}
+                 Cb vb 0 1n
+                 .model q npn is=1e-15 bf=100 vaf=50 cje=1p cjc=0.5p tf=20p rb=50"
+            ))?;
+            let points = c.hb_envelope(1e6, 9, 4e-6, &[1., 1.25, 0.8])?;
+            let output = c.node("c").unwrap().0;
+            Ok(points
+                .into_iter()
+                .map(|p| p.harmonics[1][output])
+                .collect::<Vec<_>>())
+        };
+        let expected = run("Gb 0 vb ref vb 1\nRo vb 0 1k")?;
+        for (v, reference) in run("Eb x 0 ref vb 1000\nRo x vb 1k")?
+            .into_iter()
+            .zip(expected)
+        {
+            assert!((v - reference).abs() < 1e-10);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn envelope_preserves_an_isolated_feedback_bias() -> Result<()> {
+        let signal =
+            "V1 in 0 sin(0 0.1 1meg)\nR1 in c 1k\nD1 c 0 dd\n.model dd d cjo=1p\nC1 c 0 100p";
+        let buffer = "Vr vr 0 1\nEb x 0 vr vb 100\nRo x vb 1k\nCb vb 0 1n";
+        let plain = crate::parse_netlist(signal)?;
+        let biased = crate::parse_netlist(&format!("{signal}\n{buffer}"))?;
+        let gains = [1., 1.25, 0.8];
+        let reference = plain.hb_envelope(1e6, 9, 4e-6, &gains)?;
+        let points = biased.hb_envelope(1e6, 9, 4e-6, &gains)?;
+        let vb = biased.node("vb").unwrap().0;
+        for (point, expected) in points.iter().zip(reference) {
+            assert!((point.harmonics[0][vb].re - 100. / 101.).abs() < 1e-12);
+            for (a, b) in point.harmonics.iter().zip(expected.harmonics) {
+                assert!(
+                    (a[biased.node("c").unwrap().0] - b[plain.node("c").unwrap().0]).abs() < 1e-12
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn clamped_arm_current_does_not_shift_charge_history_between_phases() -> Result<()> {
