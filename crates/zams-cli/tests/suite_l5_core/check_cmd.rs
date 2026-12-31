@@ -1752,6 +1752,39 @@ fn issue_963_current_multiplier_does_not_create_a_second_draw() {
 }
 
 #[test]
+fn scope_keeps_spectre_dc_parameter_rows_in_both_source_views() {
+    let dir = Fixture::new();
+    for analysis in ["t1 tran stop=1u", "a1 ac start=1 stop=10 dec=1"] {
+        dir.write(
+            "scan.scs",
+            &format!(
+                "simulator lang=spectre
+parameters rl=1k rr=1k
+statistics {{ mismatch {{ vary rr dist=gauss std=20 }} }}
+V1 (a 0) vsource dc=1 type=pulse val0=0 val1=1 rise=1n fall=1n width=1u period=2u
+R1 (a out) resistor r=rr
+R2 (out 0) resistor r=rl
+s0 dc param=rl start=500 stop=2k step=500
+{analysis}"
+            ),
+        );
+        let doc = json::parse(&dir.check(&["scope", "scan.scs", "--json"], 0));
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 4);
+        for (point, row) in checks.iter().enumerate() {
+            assert_eq!(row["point"].number(), point as f64);
+            assert_eq!(row["name"].string(), "rr");
+            assert_eq!(row["object"].string(), "r1");
+            assert_eq!(row["value"].number(), 1.);
+        }
+    }
+    // No thermal devices, so the nominal audit must return an empty report.
+    let out = dir.invoke(&["emir", "--thermal-audit", "--netlist", "scan.scs"], 5);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert!(doc["payload"]["thermal"].array().is_empty());
+}
+
+#[test]
 fn issue_1009_stat_scope_checks_source_clauses_used_by_declared_analyses() {
     let dir = Fixture::new();
     let bias = "V1 a 0 DC {0.7+agauss(0,0.01,1)} AC 1 SIN(0.7 0.1 1k)";

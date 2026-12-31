@@ -1570,6 +1570,18 @@ pub(super) fn load_waveform_inputs(
     )
 }
 
+// Scope compares the same sweep points in both source modes. Selecting
+// an OP analysis here would discard Spectre DC parameter rows.
+pub(super) fn load_bias_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
+    load_inputs_with(
+        path,
+        flags,
+        false,
+        None,
+        InputMode::Sources(SourceMode::Bias),
+    )
+}
+
 /// EM/IR and PEX choose between bias and waveform after reading the deck.
 /// Spectre can lower sources during that read, before a metric is selected.
 pub(super) fn load_mixed_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {

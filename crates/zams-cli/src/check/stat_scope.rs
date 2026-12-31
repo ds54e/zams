@@ -67,8 +67,7 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
     // Keep the waveform elaboration for draw discovery, including a draw
     // on a waveform that a DC-only deck never uses. Bind a second view only
     // when the declared analyses also need independent-source biases.
-    let bias_inputs =
-        std::cell::LazyCell::new(|| deck::load_inputs(path, &flags, false, Some("op")));
+    let bias_inputs = std::cell::LazyCell::new(|| deck::load_bias_inputs(path, &flags));
     let mut bias_plan = None;
     let mut checks = Vec::new();
     let mut active_sites = 0;

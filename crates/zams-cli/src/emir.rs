@@ -627,9 +627,14 @@ fn analyze(
     if use_amg && flags.contains_key("--thermal-audit") {
         return Err(crate::Exit::Usage.error("--thermal-audit requires auto or direct"));
     }
-    // Bind both clauses once. The audit and AMG continuity checks read
-    // the same explicit bias that the wire circuit uses for its DC solve.
-    let mut inputs = crate::deck::load_mixed_inputs(path, flags)?;
+    // A standalone thermal audit uses the nominal operating point, even
+    // when the deck also declares a Spectre DC parameter sweep. Wire
+    // checks need both the explicit bias and the transient waveform.
+    let mut inputs = if flags.contains_key("--parasitics") {
+        crate::deck::load_mixed_inputs(path, flags)?
+    } else {
+        crate::deck::load_inputs(path, flags, false, Some("op"))?
+    };
     if let Some(tables) = &inputs.0.pending_tables {
         let analysis = if tables.tran {
             "tran"
