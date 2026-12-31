@@ -1964,3 +1964,70 @@ R2 out 0 1k
         }
     }
 }
+
+#[test]
+fn issue_1564_strict_golden_checks_the_optional_initial_bias() {
+    let dir = Fixture::new();
+    dir.write(
+        "ramp.sp",
+        "ramp
+V1 a 0 PWL(0 0.5 1u 1)
+R1 a b 1k
+R2 b 0 1k
+C1 b 0 1p
+.tran 100n 1u
+.save v(b)
+.end",
+    );
+    let args = [
+        "--netlist",
+        "ramp.sp",
+        "--golden-csv",
+        "ramp.csv",
+        "--max-abs-v",
+        "0",
+    ];
+    dir.invoke(&["sim", "ramp.sp", "-o", "ramp.csv"], 0);
+    dir.check(&args, 0);
+    dir.invoke(&["ramp.sp", "-o", "ramp.csv"], 0);
+    let csv = fs::read_to_string(dir.0.join("ramp.csv")).unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let initial = lines.next().unwrap();
+    assert_eq!(
+        initial.split(',').next().unwrap().parse::<f64>().unwrap(),
+        0.
+    );
+    assert!(dir.check(&args, 0).contains("PASS ramp"));
+    dir.write("ramp.csv", &csv.replacen(initial, "0,0.4", 1));
+    dir.check(&args, 1);
+    dir.write(
+        "ramp.csv",
+        &format!(
+            "{header}\n{initial}\n{}",
+            lines.skip(1).collect::<Vec<_>>().join("\n")
+        ),
+    );
+    dir.check(&args, 5);
+    // A forced prefix stop can move the adaptive mesh. Use a constant
+    // divider to require exact agreement across both cold and warm runs.
+    dir.write("divider.csv", "time_s,v(out)\n0,1\n1e-9,1\n2e-9,1\n");
+    let cached = [
+        INCREMENTAL,
+        &[
+            "--netlist",
+            "divider.sp",
+            "--golden-csv",
+            "divider.csv",
+            "--max-abs-v",
+            "0",
+            "--verify-cold",
+        ],
+    ]
+    .concat();
+    for hit in [false, true] {
+        let text = dir.check(&cached, 0);
+        assert!(text.contains(&format!(r#""cache_hit":{hit}"#)));
+        assert!(text.contains(r#""verify_cold_0_ulp":true"#));
+    }
+}

@@ -1090,6 +1090,23 @@ fn default_probes(path: &Path, osdi: Option<&str>, analysis: Analysis) -> Result
 }
 
 impl Case {
+    // Direct deck CSV includes the initial bias, while sim normally starts
+    // at the first print step. Request exactly the reference's convention.
+    // Leave malformed rows to compare_v2 so determinism is still reported.
+    fn initial_row(&self) -> bool {
+        let Some(path) = &self.golden_csv else {
+            return false;
+        };
+        if self.checks.analysis != Analysis::Tran || self.checks.interpolate == Some(true) {
+            return false;
+        }
+        let first_time = || -> Result<Option<f64>> {
+            let mut csv = CurveReader::new(BufReader::new(input(path)?), Analysis::Tran)?;
+            Ok(csv.read()?.map(|row| row[csv.header.axes.len() - 1]))
+        };
+        matches!(first_time(), Ok(Some(0.)))
+    }
+
     fn selection(&self, analysis: Analysis, osdi: Option<&str>) -> Result<Option<String>> {
         if let (None, Some(path)) = (&self.probe, &self.golden_csv) {
             let header = Header::read(&mut BufReader::new(input(path)?), analysis)?;
@@ -1448,6 +1465,17 @@ impl<'a> Run<'a> {
         let (config, mut four) = transient_config(deck, &mut circuit, flags, stop)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
+        // The cached prefix contains only positive print times. Emit the
+        // initial state before a resume or the release of startup clamps.
+        if flags.contains_key("--csv-initial") && deck.tran_start == 0. {
+            let mut line = String::new();
+            append_csv_fields(&mut line, coords);
+            append_csv_fields(&mut line, &[0.]);
+            for &(p, n, law) in &nodes {
+                append_csv_fields(&mut line, &[law.value(sim.voltage(p) - sim.voltage(n))]);
+            }
+            writeln!(csv, "{line}")?;
+        }
         let mut measurements = measure::start(&deck.measures, "tran", &sim.circuit)?;
         for reading in &four {
             reading.check_restart(time)?;
@@ -1820,6 +1848,7 @@ impl Report {
         let bounds = &case.checks.meas;
         input(&case.netlist).map_err(crate::outcome::input)?;
         let probe = case.selection(analysis, osdi)?;
+        let initial_row = case.initial_row();
         let scratch = Scratch::new()?;
         let path = scratch.0.join("wave.csv");
         let mut identical = true;
@@ -1838,6 +1867,9 @@ impl Report {
                 ),
                 ("--threads".into(), workers.to_string()),
             ]);
+            if initial_row {
+                flags.insert("--csv-initial".into(), "on".into());
+            }
             if let Some(probe) = &probe {
                 flags.insert("--probe".into(), probe.clone());
             }
