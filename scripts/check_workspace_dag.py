@@ -259,8 +259,34 @@ def check_growth(name, location, added):
         raise ValueError(f"{location}: added restricted constructs {dict(added)}")
 
 
-def census(members, base):
+def check_track_locks(before, after, track, post_f4b):
+    path = Path("arch/track-locks.toml")
+    policy = read_toml(path, read_source(path))
+    # Do not let a change to the lock itself silently lift an R3.6 exclusion.
+    src = "crates/zams-solve/src/"
+    rules = policy.get("feature_exclusions", {})
+    required = {
+        "tracks": ["S1", "S2"],
+        "always": [src + "condense.rs", src + "condense/", src + "schur_ddm.rs"],
+        "post_f4b": [src + "hb.rs", src + "hb/"],
+    }
+    if (set(policy) != {"schema", "banned", "feature_exclusions"}
+            or type(policy["schema"]) is not int or policy["schema"] != 1
+            or policy["banned"] != ["tools/zams-fuzz"] or set(rules) != set(required)
+            or any(not isinstance(rules[k], list) or sorted(rules[k]) != v for k, v in required.items())):
+        raise ValueError(f"{path}: invalid Rev 3.0 R3.6 track locks")
+    excluded = rules["always"] + (rules["post_f4b"] if post_f4b else [])
+    for file in sorted(after):
+        if any(file.is_relative_to(root) for root in policy["banned"]):
+            raise ValueError(f"{path}: banned path {file}")
+        if track in rules["tracks"] and (file not in before or before[file]):
+            if any(file.is_relative_to(p) if p.endswith("/") else file == Path(p) for p in excluded):
+                raise ValueError(f"{path}: {track} feature work excluded in {file}")
+
+
+def census(members, base, track, post_f4b):
     before, after = snapshots(base)
+    check_track_locks(before, after, track, post_f4b)
     graph = ModuleGraph()
     totals = {}
     for name, (directory, manifest) in members.items():
@@ -316,12 +342,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--base", help="compare source files with this Git revision")
     mode.add_argument("--verify-head", action="store_true", help="verify the current census (default)")
+    parser.add_argument("--track", choices=("S1", "S2"), help="check feature changes on this track")
+    parser.add_argument("--post-f4b", action="store_true", help="apply the legacy HB lock after F4b")
     args = parser.parse_args()
+    if args.post_f4b and not args.track:
+        parser.error("--post-f4b requires --track")
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
     members = workspace()
     check_lock_edges(check_lock(members))
     base = resolve(args.base if args.base is not None else "HEAD")
-    totals = census(members, base)
+    totals = census(members, base, args.track, args.post_f4b)
     if args.base is None:
         verify_head(totals)
     print(f"Workspace DAG OK: {len(members)} packages, {len(PINS)} external pins, "

@@ -463,6 +463,7 @@ class WorkspaceLock(GateTest):
     def setUp(self):
         super().setUp()
         self.copy_workspace()
+        self.copy("arch/track-locks.toml")
         self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
         self.base = self.commit()
         self.lock = (self.repo / "Cargo.lock").read_text()
@@ -503,6 +504,47 @@ class WorkspaceLock(GateTest):
                 with self.subTest(package=name, field=field):
                     changed = package.replace(f'{field} = "', f'{field} = "changed-')
                     self.gates(self.lock.replace(package, changed, 1), f"unexpected external pins for ['{name}']")
+
+
+class TrackLocks(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.copy("arch/track-locks.toml")
+        self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write(SOLVE + "condense.rs", "fn old() {}")
+        self.base = self.commit()
+
+    def dag(self, *args, error=None):
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--base", self.base,
+                   *args, error=error)
+
+    def test_ban_is_unconditional_and_cannot_be_removed(self):
+        self.write("tools/zams-fuzz/src/main.rs", "")
+        self.dag(error="banned path tools/zams-fuzz")
+        path = "arch/track-locks.toml"
+        policy = (ROOT / path).read_text()
+        for key in ("tools/zams-fuzz", "condense/", "schur_ddm.rs", "hb.rs", "hb/", "S2"):
+            with self.subTest(key=key):
+                self.write(path, policy.replace(key, "other"))
+                self.dag(error="invalid Rev 3.0 R3.6 track locks")
+
+    def test_s1_and_s2_locks_allow_retirement_and_unrelated_paths(self):
+        self.dag("--track", "S1")
+        for path in ("condense.rs", "condense/deep/new.rs", "schur_ddm.rs"):
+            self.write(SOLVE + path, "fn new() {}")
+            for track in ("S1", "S2"):
+                self.dag("--track", track, error=f"{track} feature work excluded in {SOLVE}{path}")
+            (self.repo / (SOLVE + path)).unlink()
+        self.write(SOLVE + "condense_extra.rs", "")
+        self.dag("--track", "S2", "--post-f4b")
+
+    def test_hb_is_locked_only_after_f4b(self):
+        for path in ("hb.rs", "hb/new.rs"):
+            self.write(SOLVE + path, "fn new() {}")
+            self.dag("--track", "S2")
+            self.dag("--track", "S2", "--post-f4b", error="feature work excluded in " + SOLVE + path)
+            (self.repo / (SOLVE + path)).unlink()
 
 
 class DocsLock(GateTest):

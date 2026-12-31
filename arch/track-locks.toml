@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rev 3.0 R3.6. Paths are repository relative. A trailing slash covers a
+# whole subtree. tools/zams-fuzz is unscheduled and banned on every track.
+# Run check_workspace_dag.py --base REF --track S1 (or S2) on feature work.
+# Add --post-f4b once F4b has landed. Deleting legacy files is permitted.
+schema = 1
+banned = ["tools/zams-fuzz"]
+
+[feature_exclusions]
+tracks = ["S1", "S2"]
+always = [
+    "crates/zams-solve/src/condense.rs",
+    "crates/zams-solve/src/condense/",
+    "crates/zams-solve/src/schur_ddm.rs",
+]
+post_f4b = [
+    "crates/zams-solve/src/hb.rs",
+    "crates/zams-solve/src/hb/",
+]

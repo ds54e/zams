@@ -76,6 +76,7 @@ class WorkspaceGraph(GateTest):
     def setUp(self):
         super().setUp()
         self.copy_workspace()
+        self.copy("arch/track-locks.toml")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
         for manifest in self.repo.glob("crates/*/Cargo.toml"):
             self.write(manifest.parent / "src/lib.rs", SAFE)
