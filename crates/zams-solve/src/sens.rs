@@ -474,6 +474,11 @@ mod dc_rhs {
             Self { numerator, divisor }
         }
 
+        // A nonzero resistance derivative can underflow before contraction.
+        pub(super) fn is_zero(self) -> bool {
+            self.numerator == 0.
+        }
+
         pub(super) fn value(self) -> f64 {
             self.numerator / self.divisor
         }

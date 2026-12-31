@@ -19806,6 +19806,52 @@ fn issue_1166_schmitt_timing_resolves_regeneration_even_on_a_coarse_print_grid()
 }
 
 #[test]
+fn issue_1516_capacitor_draw_has_no_bsim4_bias_shift() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let deck = Deck::new("two-stage Miller op amp in unity feedback
+.model nch nmos level=54 toxe=4.1n vth0=0.42 k1=0.55 k2=0.01 lpe0=0 xj=0.1u ngate=1e20 u0=0.035 vsat=9e4
+.model pch pmos level=54 toxe=4.1n vth0=-0.42 k1=0.55 k2=0.01 lpe0=0 xj=0.1u ngate=1e20 u0=0.0095 vsat=7e4
+Vdd vdd 0 1.5
+Vin inp 0 0.9
+Mb1 vbn vbn 0 0 nch w=4u l=1u
+Mb2 vbp vbn sr 0 nch w=4u l=1u m=4
+Rb sr 0 4k
+Mb3 vbn vbp vdd vdd pch w=10u l=1u
+Mb4 vbp vbp vdd vdd pch w=10u l=1u
+M1 x1 inm tail vdd pch w=20u l=0.5u m=2
+M2 x2 inp tail vdd pch w=20u l=0.5u m=2
+M3 x1 x1 0 0 nch w=5u l=0.5u m=2
+M4 x2 x1 0 0 nch w=5u l=0.5u m=2
+M5 tail vbp vdd vdd pch w=10u l=1u m=4
+M6 out x2 0 0 nch w=10u l=0.5u m=8
+M7 out vbp vdd vdd pch w=10u l=1u m=16
+Rz x2 zz 800
+Cc zz out 1p
+CL out 0 {2p*(1+agauss(0,0.01,1))}
+RL out 0 100k
+Vprobe out inm 0
+.stb Vprobe dec 50 1k 10g
+.end");
+    let csv = output(deck.run_exact("stbmatch", &["--osdi", lib.to_str().unwrap()]));
+    // Central differences of Tian margins with CL = 1.98 and 2.02 pF.
+    for (name, value, sigma) in [
+        ("unity_gain_hz", 50.34e6, 14e3),
+        ("phase_margin_deg", 80.02, 0.087),
+    ] {
+        let row = csv
+            .lines()
+            .find(|r| r.starts_with(&format!("\"{name}\",")))
+            .unwrap();
+        let fields: Vec<_> = row.split(',').collect();
+        close(fields[1].parse().unwrap(), value, value * 2e-4);
+        close(fields[2].parse().unwrap(), sigma, sigma * 0.01);
+    }
+}
+
+#[test]
 fn mixed_bsim4_mismatch_matches_spice_model_and_instance_draws() {
     let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
     if !lib.is_file() {

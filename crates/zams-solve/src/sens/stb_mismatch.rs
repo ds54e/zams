@@ -91,7 +91,10 @@ impl Circuit {
             } else {
                 c.ac_mismatch_partials(parameters, bias)?
             };
-            let dc = (!parameters.is_empty() && c.traits().nonlinear())
+            // The bias adjoint contracts only with -∂Fdc/∂p. Pure charge
+            // parameters have no such term, even in a nonlinear loop. Avoid
+            // differencing device Jacobians for an identically zero product.
+            let dc = (c.traits().nonlinear() && parts.stamps.iter().any(|s| !s.dc.is_zero()))
                 .then(|| AdjointLu::factor(&c.jacobians(0., bias)?.0))
                 .transpose()?;
             let sample = |worker: &Circuit, hz: f64, lu: &ComplexGpLu, work: &mut [Z]| {
