@@ -16241,6 +16241,15 @@ impl Circuit {
             .unwrap_or_else(|_| state.to_vec())
     }
 
+    // Held private variables (for example the coefficient of a Verilog-A
+    // ddt) can have a nonzero seed without any initial terminal voltage.
+    // They must not cause supply-connected storage to be precharged.
+    fn uic_terminal_bias(&self) -> bool {
+        self.core.init.iter().enumerate().any(|(i, &v)| {
+            v != 0. && self.core.private_nodes.binary_search(&Node(i)).is_err()
+        })
+    }
+
     // Sampling Q can itself reject a speculative OSDI terminal bias. Restore
     // native state before retrying both Q and the jump from declared values.
     pub(crate) fn initial_uic_jump(
@@ -16250,7 +16259,17 @@ impl Circuit {
         sources: &UicSources,
         backend: &Backend,
     ) -> Result<(JumpSolution, Vec<f64>, bool)> {
-        let original = if followed {
+        let cold_mos = !sources.implicit_start
+            && !followed
+            && self.core.ic_nodes.is_empty()
+            && !self.core.layouts.is_empty()
+            && !self.uic_terminal_bias()
+            && self
+                .core
+                .recipes
+                .iter()
+                .any(|(r, _)| zams_osdi::mos::is_bsim4(&r.model));
+        let original = if followed || cold_mos {
             self.native_snapshot()
         } else {
             None
@@ -16261,6 +16280,11 @@ impl Circuit {
             Ok((jump, q_uic, retried))
         };
         match project(seed, false) {
+            Err(err) if cold_mos => {
+                self.native_restore(&original)?;
+                self.cold_mos_jump(seed, sources, backend, &original)
+                    .map_err(|_| err)
+            }
             Err(_) if followed => {
                 self.native_restore(&original)?;
                 seed.copy_from_slice(&self.core.init);
@@ -16269,6 +16293,74 @@ impl Circuit {
             }
             result => result,
         }
+    }
+
+    // A cold MOS bulk can have no solution for its zero-bias intrinsic
+    // charge once the ideal supply steps. Keep Q(0) on every terminal and
+    // every other device. Only undeclared private MOS nodes can obtain
+    // their initial condition from the local static equations.
+    fn cold_mos_jump(
+        &self,
+        seed: &[f64],
+        sources: &UicSources,
+        backend: &Backend,
+        original: &Option<crate::integrate::NativeImage>,
+    ) -> Result<(JumpSolution, Vec<f64>, bool)> {
+        let core = &self.core;
+        let mut q = self.initial_charge(seed)?;
+        let mut x = seed.to_vec();
+        self.seed_uic_supplies(&mut x, &mut vec![false; seed.len()])?;
+        let mut fixed = vec![true; seed.len()];
+        for ((recipe, _), layout) in core.recipes.iter().zip(core.layouts.iter()) {
+            if zams_osdi::mos::is_bsim4(&recipe.model)
+                && layout.rows().iter().any(|&i| x[i] != seed[i])
+            {
+                for i in layout.internal_rows() {
+                    if !core.thermal[i]
+                        && !layout.has_flow_row(i)
+                        && self.residual_row(Node(i)) == Node(i)
+                    {
+                        fixed[i] = false;
+                    }
+                }
+            }
+        }
+        if !fixed.contains(&false) {
+            return Err(error("no private MOS bias to initialize"));
+        }
+        // First try the supply-informed Newton iterate with the original
+        // charge everywhere. If that fails, alternate the local KCL solve
+        // with the strict global projection until the two biases agree.
+        for iter in 0..32 {
+            self.native_restore(original)?;
+            {
+                let mut w = self.workspace.lock().unwrap();
+                let native = w.native.as_mut().unwrap();
+                if !native
+                    .follow_terminals(&core.layouts, &mut x, &fixed, core.gmin)?
+                    .is_empty()
+                {
+                    return Err(error("private MOS bias failed"));
+                }
+                if iter > 0 {
+                    native.eval(0., &x, EvalMode::SAMPLE, core.gmin, false)?;
+                    for (i, &held) in fixed.iter().enumerate() {
+                        if !held {
+                            q[i] = native.q[i];
+                        }
+                    }
+                }
+            }
+            let jump = match self.uic_jump(&x, &q, sources, backend) {
+                Err(_) if iter == 0 => continue,
+                result => result?,
+            };
+            if iter == 0 || self.small_update(&x, &jump.x) {
+                return Ok((jump, q, false));
+            }
+            x = jump.x;
+        }
+        Err(error("private MOS initialization did not settle"))
     }
 
     pub(crate) fn seed_uic_devices(&self, state: &mut [f64]) {
@@ -16286,7 +16378,7 @@ impl Circuit {
     ) -> Result<(Vec<f64>, Vec<usize>)> {
         let mut x = self.initial();
         let core = &self.core;
-        let bias_terminals = x.iter().any(|&v| v != 0.);
+        let bias_terminals = self.uic_terminal_bias();
         if core.layouts.is_empty()
             || (!bias_terminals && !core.layouts.iter().any(|l| l.has_implicit_storage()))
         {

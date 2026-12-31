@@ -6900,3 +6900,79 @@ Cc2 a2 b2 10f
         assert!(error < 1e-6 * power, "column {column}: {error} / {power}");
     }
 }
+
+#[test]
+fn issue_1560_uic_starts_bsim4_with_private_body_or_gate_nodes() {
+    let path = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !path.is_file() {
+        eprintln!("skipping optional model, missing {}", path.display());
+        return;
+    }
+    let b = Bench::new();
+    for network in ["rbodymod=1", "rgatemod=2"] {
+        let deck = format!(
+            "inverter
+.model n nmos level=54 {network}
+.model p pmos level=54 {network}
+Vd v 0 1.8
+Vg g 0 0
+M1 o g 0 0 n W=2u L=.18u
+M2 o g v v p W=4u L=.18u
+C1 o 0 20f
+.tran 10p 1n uic
+.end"
+        );
+        let run = |threads| {
+            success(b.analysis(
+                "sim",
+                "inv.sp",
+                &deck,
+                &[
+                    "--osdi",
+                    path.to_str().unwrap(),
+                    "--probe",
+                    "v(o)",
+                    "--threads",
+                    threads,
+                ],
+            ))
+        };
+        let one = run("1");
+        for threads in ["4", "8"] {
+            assert_eq!(one, run(threads));
+        }
+        let rows = csv(&one);
+        let last = rows.last().unwrap();
+        assert_eq!(last[0], 1e-9);
+        assert!((last[1] - 1.8).abs() < 1e-6, "{network} {last:?}");
+        // A supply step must still transfer charge to a floating plate.
+        // Precharging at 1.8 V would leave sense at zero instead of 0.9 V.
+        let path = path.to_str().unwrap();
+        let args = ["--osdi", path, "--probe", "v(sense)"];
+        let coupled = deck.replace(".tran", "Cg sense 0 1p\nRbleed sense 0 1meg\n.tran");
+        let plate = coupled.replace(".tran", "Cx v sense 1p\n.tran");
+        let expected = 0.9 * (-1e-9_f64 / 2e-6).exp();
+        let check = |deck: &str, flags: &[&str]| {
+            let trace = success(b.analysis("sim", "coupled.sp", deck, flags));
+            let sense = csv(&trace).last().unwrap()[1];
+            assert!((sense - expected).abs() < 1e-8, "{network} {sense}");
+        };
+        check(&plate, &args);
+        // A nonzero event slot is a private coefficient, not a node IC.
+        fs::write(
+            b.0.join("plate.va"),
+            "module m(inout electrical sense,v);
+real c;
+analog begin
+  @(initial_step) c=1p;
+  I(sense,v)<+ddt(c*V(sense,v));
+end
+endmodule",
+        )
+        .unwrap();
+        check(
+            &coupled,
+            &[&args[..], &["--typed-vams", "plate.va"]].concat(),
+        );
+    }
+}
