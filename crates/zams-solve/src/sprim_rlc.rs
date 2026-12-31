@@ -15,7 +15,7 @@
 //! [Touchstone export](crate::wide_touchstone::export_sprim_touchstone).
 
 use crate::complex::ComplexSum;
-use crate::linear::{all_finite, parallel, symmetric_jacobi, Matrix};
+use crate::linear::{all_finite, compensated_row, parallel, symmetric_jacobi, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, HelixLu, SparseLuBackend};
 use crate::Complex64 as Z;
 use std::collections::BTreeMap;
@@ -177,7 +177,18 @@ fn append(q: &mut Columns, mut v: Vec<f64>, tol: f64) -> Result<()> {
 
 fn project(a: &Matrix, left: &Columns, right: &Columns, symmetric: bool) -> Result<Matrix> {
     let mut out = Matrix::new(left.len());
-    let av: Columns = right.iter().map(|x| a.product(x)).collect();
+    // On a low-resistance line, adjacent voltages in a DC basis vector
+    // nearly coincide. Recover the product tails before the large branch
+    // currents cancel. Refining the reduced solve cannot repair a lost
+    // port current in the projected matrix.
+    let av: Columns = right
+        .iter()
+        .map(|x| {
+            (0..a.dim())
+                .map(|i| -compensated_row(a.row(i).iter().copied(), x, 0.).0)
+                .collect()
+        })
+        .collect();
     for (i, u) in left.iter().enumerate() {
         let width = if symmetric { i + 1 } else { av.len() };
         for (j, v) in av[..width].iter().enumerate() {
