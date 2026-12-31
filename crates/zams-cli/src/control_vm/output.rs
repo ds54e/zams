@@ -118,6 +118,105 @@ impl RawName<'_> {
     }
 }
 
+// A standalone analysis may run on a worker. Keep its inputs portable
+// until the ordered writer can evaluate them on one shared control scale.
+pub(crate) struct ExpressionTable {
+    body: String,
+    options: raw::Wrdata,
+    grid: Scale,
+    params: BTreeMap<String, f64>,
+    columns: Vec<(String, Vec<Complex64>)>,
+    complex: bool,
+    budget: Budget,
+}
+
+impl ExpressionTable {
+    pub(crate) fn bind<T>(
+        body: String,
+        options: raw::Wrdata,
+        deck: &LoadedDeck,
+        scale: &str,
+        complex: bool,
+        mut bind: impl FnMut(&str) -> Result<T>,
+    ) -> Result<(Self, Vec<T>)> {
+        let names = std::cell::RefCell::new(BTreeSet::new());
+        check_vector_list(&body.to_ascii_lowercase(), |name| {
+            names.borrow_mut().insert(name.to_owned());
+            Ok(())
+        })?;
+        let mut columns = Vec::new();
+        let mut fields = Vec::new();
+        let mut params = BTreeMap::new();
+        for name in names.into_inner() {
+            if name == scale || matches!(name.as_str(), "pi" | "j" | "v(0)" | "v(gnd)") {
+                continue;
+            }
+            if let Some(value) = deck.parameters.get(&name) {
+                params.insert(name, *value);
+                continue;
+            }
+            fields.push(bind(&name)?);
+            columns.push((name, Vec::new()));
+        }
+        Ok((
+            Self {
+                body,
+                options,
+                grid: Scale {
+                    name: scale.to_owned(),
+                    ..Default::default()
+                },
+                params,
+                columns,
+                complex,
+                budget: Budget::default(),
+            },
+            fields,
+        ))
+    }
+
+    pub(crate) fn push(&mut self, x: f64, values: impl Iterator<Item = Complex64>) -> Result<()> {
+        self.budget.reserve(0, self.columns.len() + 1, 0)?;
+        self.grid.axis.push(x);
+        for ((_, column), value) in self.columns.iter_mut().zip(values) {
+            column.push(value);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(self, out: &mut impl Write) -> Result<()> {
+        let mut vm = State::new(false, &[]);
+        vm.wr = self.options;
+        vm.units = match self.options.radians {
+            Some(true) => Units::Radians,
+            Some(false) => Units::Degrees,
+            None => Units::Native,
+        };
+        let mut plot = Data {
+            scale: Rc::new(self.grid),
+            params: self.params,
+            ..Default::default()
+        };
+        let mut axis = Vector::real(plot.scale.axis.clone());
+        axis.scale = Some(plot.scale.clone());
+        plot.vars.insert(plot.scale.name.clone(), axis);
+        for (name, data) in self.columns {
+            plot.vars.insert(
+                name,
+                Vector {
+                    data,
+                    complex: self.complex,
+                    scale: Some(plot.scale.clone()),
+                    open_resistance: false,
+                },
+            );
+        }
+        vm.current = "analysis".into();
+        vm.plots.insert(vm.current.clone(), plot);
+        vm.wrdata(&self.body, out)
+    }
+}
+
 impl State {
     // A saved name may contain operators or resemble a qualified reference.
     // Only fall back to evaluation for saves spelled as derived probes.
@@ -139,11 +238,14 @@ impl State {
             .collect()
     }
 
-    fn wrdata(&self, args: &str, out: &mut Vec<u8>) -> Result<()> {
+    fn wrdata(&self, args: &str, out: &mut impl Write) -> Result<()> {
         let p = &self.plots[&self.current];
         let vectors = if args.is_empty() || args.eq_ignore_ascii_case("all") {
             self.all_vectors(false)?
         } else {
+            if crate::deck::probe::list(args).any(str::is_empty) {
+                return Err("expected vector list".into());
+            }
             self.list(args)?
         };
         let scale = vectors
@@ -153,6 +255,7 @@ impl State {
         let rows = vectors.iter().map(|(_, v)| v.data.len()).max().unwrap_or(1);
         let mut names = vec![];
         for (i, (name, v)) in vectors.iter().enumerate() {
+            check_finite(v)?;
             v.check_scale(scale)?;
             if v.data.len() != 1 && v.data.len() != rows {
                 return Err("incompatible vector lengths".into());

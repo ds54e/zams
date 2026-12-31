@@ -4833,3 +4833,31 @@ write reference.raw v(out)
     assert!(err.contains("incompatible vector scales"), "{err}");
     assert!(!b.0.join("bad.raw").exists());
 }
+
+#[test]
+fn issue_1639_wrdata_expressions_match_the_direct_run() {
+    let b = Bench::new();
+    for (cmd, analysis, expr) in [
+        ("ac", "ac dec 1 10k 1meg", "vdb(out) vp(out) v(out)"),
+        ("dc", "dc v1 0 2 1", "v(in)*i(v1)"),
+        ("sim", "tran 1u 3u", "v(in) - v(out)"),
+    ] {
+        let deck = format!(
+            "RC
+V1 in 0 dc 0 ac 1 pwl(0 0 1u 1)
+R1 in out 1k
+C1 out 0 1n
+.control
+set wr_vecnames wr_singlescale
+{analysis}
+wrdata result {expr}
+.endc
+.end"
+        );
+        success(b.command(&deck).arg("bench.sp").output().unwrap());
+        let expected = b.read("result");
+        fs::remove_file(b.0.join("result")).unwrap();
+        success(b.command(&deck).args([cmd, "bench.sp"]).output().unwrap());
+        assert_eq!(b.read("result"), expected, "{cmd}");
+    }
+}

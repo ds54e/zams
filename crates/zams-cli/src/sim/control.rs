@@ -323,6 +323,9 @@ fn collect(
                         "filetype" => ascii = value.as_deref() == Some("ascii"),
                         "appendwrite" => append = true,
                         "wr_vecnames" => data.names = true,
+                        "units" => {
+                            data.radians = value.as_ref().map(|v| v.eq_ignore_ascii_case("radians"))
+                        }
                         "wr_singlescale" => data.single = true,
                         "numdgt" => {
                             data.precision = value

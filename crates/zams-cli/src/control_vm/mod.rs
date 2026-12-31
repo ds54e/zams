@@ -9,6 +9,7 @@ use crate::measure::{MeasOutcome, Operand};
 use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list, saved_vector};
 pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
+pub(crate) use output::ExpressionTable;
 pub(super) use output::RawSchema;
 use std::rc::Rc;
 use zams_solve::SourceLine;
@@ -1655,23 +1656,6 @@ impl State {
         Ok(())
     }
 
-    fn check_output_expressions(&self, body: &str) -> Result<()> {
-        if body.is_empty() || body.eq_ignore_ascii_case("all") {
-            return Ok(());
-        }
-        if crate::deck::probe::list(body).any(str::is_empty) {
-            return Err("expected vector list".into());
-        }
-        // Check computed values before the text formatter stages any
-        // bytes. Simple lists of stored names need no extra evaluation.
-        if body.contains(['/', '%', '*', '^', '+', '-', '(']) {
-            for (_, v) in self.list(body)? {
-                check_finite(&v)?;
-            }
-        }
-        Ok(())
-    }
-
     fn command(
         &mut self,
         origin: &SourceLine,
@@ -1800,7 +1784,6 @@ impl State {
                                 }
                             })
                     } else {
-                        self.check_output_expressions(cards::file_arg(&args)?.1)?;
                         self.output("wrdata", &args, plan, plots, &mut destinations)
                     }
                 });

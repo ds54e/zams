@@ -1356,6 +1356,7 @@ pub(crate) struct Wrdata {
     pub names: bool,
     pub single: bool,
     pub precision: usize,
+    pub radians: Option<bool>,
 }
 
 impl Default for Wrdata {
@@ -1364,6 +1365,7 @@ impl Default for Wrdata {
             names: false,
             single: false,
             precision: 16,
+            radians: None,
         }
     }
 }
@@ -1401,11 +1403,37 @@ impl Field {
     }
 }
 
+// Only computed wrdata lists need a retained grid (e.g. for deriv and
+// continuous phase). Capture just their operands, in the shared solver layout.
+struct ComputedData {
+    scale: Field,
+    fields: Vec<Field>,
+    complex: bool,
+    table: crate::batch_plan::ExpressionTable,
+}
+
+impl ComputedData {
+    fn row(&mut self, row: &[f64]) -> Result<()> {
+        self.table.push(
+            self.scale.value(row),
+            self.fields.iter().map(|field| {
+                let im = if self.complex {
+                    Field(field.0 + 1, field.1.map(|n| n + 1)).value(row)
+                } else {
+                    0.
+                };
+                zams_solve::Complex64::new(field.value(row), im)
+            }),
+        )
+    }
+}
+
 enum Stream<W> {
     Direct(Plot<W>, usize),
     Bias(Plot<W>, usize, Box<StreamOpvars>),
     Raw(Plot<W>, Vec<Field>),
     Data(W, Vec<Field>, usize),
+    Expressions(W, Box<ComputedData>),
 }
 
 pub(crate) struct Plots<W> {
@@ -1561,6 +1589,34 @@ impl Request {
             {
                 scale = name;
                 scale_field = Field(layout.index(Probe::Voltage(name.clone())), None);
+            }
+        }
+        if let Format::Data(options) = self.format {
+            let computed = self.vectors.iter().any(|label| {
+                if label.contains(['(', '@']) {
+                    Probe::waveform(label).is_err()
+                } else {
+                    !label.eq_ignore_ascii_case(scale) && label.contains(['+', '-', '*', '/', '^'])
+                }
+            });
+            if computed {
+                let (table, fields) = crate::batch_plan::ExpressionTable::bind(
+                    self.vectors.join(" "),
+                    options,
+                    deck,
+                    scale,
+                    stride == 2,
+                    |name| layout.resolve(name).map(|(field, _)| field),
+                )?;
+                return Ok(Stream::Expressions(
+                    writer,
+                    Box::new(ComputedData {
+                        scale: scale_field,
+                        fields,
+                        complex: stride == 2,
+                        table,
+                    }),
+                ));
             }
         }
         let mut add = |label: &str, field: Field, probe: Option<Probe>| {
@@ -1790,6 +1846,7 @@ impl<W: Write + Seek> Plots<W> {
                     self.scratch.extend(fields.iter().map(|f| f.value(row)));
                     plot.row(&self.scratch)?;
                 }
+                Stream::Expressions(_, data) => data.row(row)?,
                 Stream::Data(out, fields, precision) => {
                     for field in fields {
                         write!(out, " {:.*e}", *precision, field.value(row))?;
@@ -1809,6 +1866,10 @@ impl<W: Write + Seek> Plots<W> {
                     Ok(plot.finish()?)
                 }
                 Stream::Data(writer, ..) => Ok(writer),
+                Stream::Expressions(mut writer, data) => {
+                    data.table.write(&mut writer)?;
+                    Ok(writer)
+                }
             })
             .collect()
     }
