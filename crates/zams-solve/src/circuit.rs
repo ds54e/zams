@@ -11321,6 +11321,64 @@ fn summed_kcl(group: &[usize], values: &[f64], tails: &[f64]) -> f64 {
     sum + tail
 }
 
+// At a cut consisting of windings and current sources, KCL can require
+// an instantaneous change of flux. All nodes joined by resistors or
+// voltage sources share a single voltage impulse. Their common finite
+// voltage rate is free, so its column can carry that impulse instead.
+#[derive(Debug, Default)]
+struct InductiveCuts {
+    references: BTreeSet<usize>,
+    windings: BTreeMap<usize, [Option<usize>; 2]>,
+    plate_rates: Vec<usize>,
+}
+
+impl Circuit {
+    fn inductive_cuts(&self) -> InductiveCuts {
+        use circuit_components::Stamp;
+        let mut cuts = InductiveCuts::default();
+        if !self.has_inductors() || !self.core.shorts.is_empty() || self.traits().osdi {
+            return cuts;
+        }
+        let n = self.core.init.len();
+        let mut edges = self.core.caps.clone();
+        self.visit_connections(|stamp, pins| match stamp {
+            Stamp::Linear(i) => {
+                let (row, _, a, b, _) = self.core.linear_branches[i];
+                if self.core.is_inductor_row(row.0) {
+                    // Include singleton cuts without joining the two ends.
+                    edges.extend([(a, a), (b, b)]);
+                } else {
+                    edges.push((a, b));
+                }
+            }
+            // Never infer isolation from a device's zero tangent at one bias.
+            Stamp::Other => edges.extend(pins.iter().map(|&pin| (pin, GROUND))),
+            Stamp::Capacitor | Stamp::Source(_) => {}
+        });
+        let mut reference = vec![None; n];
+        for group in floating_caps(n, &edges) {
+            if let Some(&i) = group.iter().find(|&&i| self.differential(i)) {
+                // Keep the refined solve's rate reference for floating plates.
+                if self.core.passive_rlc && self.is_purely_linear_for_lu_reuse() {
+                    cuts.plate_rates.push(i);
+                }
+            } else {
+                for &i in &group {
+                    reference[i] = Some(group[0]);
+                }
+            }
+        }
+        for &(p, n, branch, _) in &self.core.inductors {
+            let ends = [p, n].map(|pin| reference.get(pin.0).copied().flatten());
+            if ends[0] != ends[1] {
+                cuts.references.extend(ends.into_iter().flatten());
+                cuts.windings.insert(branch.0, ends);
+            }
+        }
+        cuts
+    }
+}
+
 // A floating capacitor component retains one summed KCL row. Jump
 // equations replace differential rows with specified charges, while
 // transient equations retain G + kC except for dependent winding fluxes.
@@ -11335,6 +11393,7 @@ struct Projection {
     // Algebraic terminal KCL added to the floating rows.
     terminals: Vec<(usize, usize)>,
     clamped_winding: bool,
+    cuts: std::sync::OnceLock<InductiveCuts>,
     // Primary and secondary KVL rows and the signed turns ratio.
     perfect_couplings: Vec<(usize, usize, f64)>,
 }
@@ -11510,6 +11569,7 @@ impl Projection {
             summed,
             terminals,
             clamped_winding,
+            cuts: Default::default(),
             perfect_couplings,
         }
     }
@@ -22903,8 +22963,15 @@ impl Circuit {
                             a.backward_error(&y, b) <= 1e-10
                         }
                         _ => (0..y.len()).all(|i| {
-                            if source_jump.is_some_and(|(q, _)| q.released(i)) {
-                                // The differentiated solve verifies KCL and supernode charge.
+                            if source_jump.is_some_and(|(q, _)| q.released(i))
+                                || (differentiated.is_some()
+                                    && w.projection
+                                        .cuts
+                                        .get()
+                                        .is_some_and(|c| c.windings.contains_key(&i)))
+                            {
+                                // The differentiated solve below verifies the conserved
+                                // supernode charge and integrated KVL with impulses.
                                 return true;
                             }
                             let floor = if matches!(eq, Equation::Jump(..))
@@ -24176,6 +24243,10 @@ impl Circuit {
         let mut equations = vec![];
         let mut kcl_rows = Vec::new();
         let floor: f64 = if native.is_some() { 1e-26 } else { 0. };
+        let cuts = workspace
+            .projection
+            .cuts
+            .get_or_init(|| self.inductive_cuts());
         let derivative = |ids: &[usize]| {
             let mut r = BTreeMap::new();
             let rhs = summed_kcl(ids, &db, &tails.0);
@@ -24184,12 +24255,13 @@ impl Circuit {
                     *r.entry(j).or_insert(0.) += v
                 }
                 for &(j, v) in g.row(i) {
-                    *r.entry(n + j).or_insert(0.) += v
+                    if !cuts.references.contains(&j) {
+                        *r.entry(n + j).or_insert(0.) += v
+                    }
                 }
             }
             (r, rhs, floor)
         };
-        let winding = |i| self.source_branch(i) && self.differential(i);
         // Linearize the conserved quantity itself: sum both the charge
         // Jacobian and the nonlinear offset in stable node order.
         let charge_equation = |rows: &[usize]| {
@@ -24282,17 +24354,11 @@ impl Circuit {
                     } else {
                         charge_equation(&[i])
                     };
-                    if winding(i) && self.core.passive_rlc && self.core.shorts.is_empty() {
-                        // At a node incident only on windings and current
-                        // sources the voltage rate is free. Use its column
-                        // for the voltage impulse in integrated KVL,
-                        // -L i+ + (impulse_p - impulse_n) = -L i-. The
-                        // differentiated KCL still sets the finite voltage.
-                        for &(j, sign) in g.row(i) {
-                            if !self.source_branch(j)
-                                && !self.differential(j)
-                                && g.row(j).iter().all(|&(k, _)| winding(k))
-                            {
+                    if let Some(&[p, neg]) = cuts.windings.get(&i) {
+                        // -L i+ + (impulse_p - impulse_n) = -L i-.
+                        // Differentiated KCL still fixes the finite voltage.
+                        for (pin, sign) in [(p, 1.), (neg, -1.)] {
+                            if let Some(j) = pin {
                                 charge.0.insert(n + j, sign);
                             }
                         }
@@ -24339,25 +24405,9 @@ impl Circuit {
             }
             equations.push(law)
         }
-        if target.mode == JumpSolve::Refined
-            && self.has_inductors()
-            && self.core.passive_rlc
-            && self.is_purely_linear_for_lu_reuse()
-        {
-            // A winding's KVL contains the terminal voltages, never their
-            // rates. A common shift of all voltage rates on the other side
-            // of an inductive cutset is therefore free. Choose one rate
-            // reference before pivoting, leaving all state equations intact.
-            let mut edges = self.core.caps.clone();
-            for &(p, _, a, b, _) in &self.core.linear_branches {
-                if p == GROUND || !self.source_branch(p.0) || !self.differential(p.0) {
-                    edges.push((a, b));
-                }
-            }
-            for group in floating_caps(n, &edges) {
-                if let Some(i) = group.into_iter().find(|&i| self.differential(i)) {
-                    equations.push((BTreeMap::from([(n + i, 1.)]), 0., 0.));
-                }
+        if target.mode == JumpSolve::Refined {
+            for &i in &cuts.plate_rates {
+                equations.push((BTreeMap::from([(n + i, 1.)]), 0., 0.));
             }
         }
         for &(primary, secondary, turns) in &workspace.projection.perfect_couplings {

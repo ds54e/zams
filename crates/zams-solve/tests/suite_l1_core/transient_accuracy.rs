@@ -1581,6 +1581,76 @@ I2 0 y PULSE(0 10u 100n 1n 1n 2u 5u)
 }
 
 #[test]
+fn issue_1192_inductive_cut_spans_series_meters_and_resistors() -> Result<()> {
+    for link in ["Vsense a u 0", "Rs a u 1"] {
+        for (source, startup) in [("PWL(0 0 10n 0 10n 1m)", ""), ("1m", "uic")] {
+            check_transient_methods(
+                &format!(
+                    "Current-driven winding
+I1 0 a {source}
+{link}
+L1 u b 1u
+R1 b 0 10
+.tran 1n 60n {startup}"
+                ),
+                |sim| {
+                    if startup.is_empty() {
+                        sim.advance(10e-9)?;
+                    }
+                    let v = |name| sim.voltage(sim.circuit.node(name).unwrap());
+                    assert!((v("b") - 0.01).abs() < 1e-12);
+                    assert!((v("u") - v("b")).abs() < 1e-12);
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    // A zero-volt probe between windings cannot change the conserved flux.
+    check_transient_methods(
+        "Series flux
+L1 a m 1u ic=3m
+Vsense m u 0
+L2 u 0 2u
+R1 a 0 10
+.tran 1n 200n uic",
+        |sim| {
+            for name in ["l1", "vsense", "l2"] {
+                assert!((sim.voltage(sim.circuit.branch(name).unwrap()) - 1e-3).abs() < 1e-14);
+            }
+            sim.advance(50e-9)?;
+            let v = sim.voltage(sim.circuit.node("a").unwrap());
+            check_output(sim, v, -0.01 * (-50_f64 / 300.).exp(), 1e-7, 3e-6);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn issue_1192_only_a_cut_permits_a_flux_jump() -> Result<()> {
+    // A diode at the load does not touch the cut. A return at the
+    // injection node does, so the winding must keep its initial current.
+    for (extra, expected) in [("", 1e-3), ("Rsh a 0 10", 0.)] {
+        let deck = parse_spice_str(
+            &format!(
+                "Inductive cut
+I1 0 a 1m
+L1 a b 1u
+R1 b 0 10
+D1 b 0 dm
+.model dm d(is=1e-14)
+{extra}
+.tran 1n 60n uic"
+            ),
+            None,
+        )?;
+        let sim = simulator(&deck, 1)?;
+        let current = sim.voltage(sim.circuit.branch("l1").unwrap());
+        assert!((current - expected).abs() < 1e-14);
+    }
+    Ok(())
+}
+
+#[test]
 fn inductive_cut_obeys_the_outgoing_current() -> Result<()> {
     for (source, startup, edge) in [("PWL(0 0 10n 0 10n 1m)", "", 10e-9), ("1m", "uic", 0.)] {
         check_transient_methods(
