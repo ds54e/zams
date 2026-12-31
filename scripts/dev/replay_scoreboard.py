@@ -305,28 +305,35 @@ def score_metric(pairs, metric, *, same_binary=False):
     for pair in pairs:
         left, right = pair["legs"]
         if left["verdict"] != "PASS" or right["verdict"] != "PASS":
-            return {"classification": "FAIL"}
+            return {"classification": "FAIL", "normal_classification": "FAIL"}
         if pair["order"] == "BA":
             left, right = right, left
         target = control if pair["order"] == "AA" else deltas
         target.append(right[metric] - left[metric])
     inputs.require(len(deltas) == len(control) >= 5)
-    if same_binary:
-        # All comparison legs are also A/A samples. Include them in the
-        # observed spread so an identical binary cannot claim a speedup.
-        control.extend(deltas)
+    # Keep the control independent of the comparisons, even for identical
+    # binaries. Report any signal the normal rule would have produced.
     median = statistics.median(deltas)
     noise = max(map(abs, control))
     unanimous = all(x > 0 for x in deltas) or all(x < 0 for x in deltas)
     classification = "INCONCLUSIVE"
     if unanimous and abs(median) > noise:
         classification = "IMPROVEMENT" if median < 0 else "REGRESSION"
-    return {"classification": classification, "paired_deltas": deltas, "median_delta": median,
+    return {"classification": "INCONCLUSIVE" if same_binary else classification,
+            "normal_classification": classification, "paired_deltas": deltas, "median_delta": median,
             "aa_deltas": control, "max_aa_spread": noise, "unanimous_sign": unanimous,
             "exceeds_noise": abs(median) > noise}
 
 
-def benchmark(binaries, plan, decks):
+def binary_hashes(binaries):
+    return dict(binary_a_sha256=inputs.file_sha256(binaries["A"]),
+                binary_b_sha256=inputs.file_sha256(binaries["B"]))
+
+
+def benchmark(binaries, plan, decks, *, identity=None):
+    if identity is None:
+        identity = binary_hashes(binaries)
+    same_binary = identity["binary_a_sha256"] == identity["binary_b_sha256"]
     pairs = []
     baseline = None
     for order in plan["order"]:
@@ -341,11 +348,15 @@ def benchmark(binaries, plan, decks):
                     leg.update(verdict="FAIL", reason="trajectory changed from first valid leg")
             legs.append(leg)
         pairs.append({"order": order, "legs": legs})
-    metrics = {m: score_metric(pairs, m, same_binary=binaries["A"] == binaries["B"])
+    metrics = {m: score_metric(pairs, m, same_binary=same_binary)
                for m in plan["metrics"]}
-    states = {m["classification"] for m in metrics.values()}
-    classification = min(states, key=plan["priority"].index)
-    return {"pairs": pairs, "metrics": metrics, "classification": classification}
+
+    def overall(key):
+        return min((m[key] for m in metrics.values()), key=plan["priority"].index)
+
+    return {"pairs": pairs, "metrics": metrics, "same_binary": same_binary,
+            "classification": overall("classification"),
+            "normal_classification": overall("normal_classification")}
 
 
 def self_test(binary):
@@ -364,16 +375,20 @@ def self_test(binary):
     if hasattr(os, "wait4"):
         control = benchmark({"A": binary, "B": binary}, benchmark_plan(5), [canary()])
         aa, metrics = control["classification"], control["metrics"]
+        normal = control["normal_classification"]
     else:
         # Keep the sign/spread control test available on hosts without wait4.
         leg = dict(verdict="PASS", wall_ns=1)
         pairs = [dict(order=o, legs=[leg, leg]) for o in benchmark_plan(5)["order"]]
-        metrics = {"wall_ns": score_metric(pairs, "wall_ns")}
+        metrics = {"wall_ns": score_metric(pairs, "wall_ns", same_binary=True)}
         aa = metrics["wall_ns"]["classification"]
-    ok &= aa == "INCONCLUSIVE"
+        normal = metrics["wall_ns"]["normal_classification"]
+    ok &= aa == "INCONCLUSIVE" and all(
+        m["normal_classification"] == "INCONCLUSIVE" for m in metrics.values())
     return dict(schema="zams.replay.selftest/1", corpus_class="synthetic_selftest",
                 eligible_for_rev3_claim=False, verdict="PASS" if ok else "FAIL",
-                verdicts=observed, aa_classification=aa, aa_metrics=metrics,
+                verdicts=observed, aa_classification=aa, aa_normal_classification=normal,
+                aa_metrics=metrics,
                 canary=clean, injected_shunt=shunt)
 
 
@@ -383,9 +398,7 @@ def provenance(binaries):
     head = read("git", "rev-parse", "HEAD")
     return dict(host=socket.gethostname(), head_sha=head, tree_sha=read("git", "rev-parse", head+"^{tree}"),
                 cargo_incremental=0, cargo_lock_sha256=inputs.file_sha256(inputs.ROOT / "Cargo.lock"),
-                rustc_version=read("rustc", "-vV"),
-                binary_a_sha256=inputs.file_sha256(binaries["A"]),
-                binary_b_sha256=inputs.file_sha256(binaries["B"]))
+                rustc_version=read("rustc", "-vV"), **binary_hashes(binaries))
 
 
 def scoreboard(frozen, binary_hash, raw_dir, results):
@@ -436,7 +449,8 @@ def run(argv):
     if args.self_test:
         report = self_test(executable(args.zams))
         inputs.publish(out, report)
-        print("Self-test", report["verdict"], "A/A", report["aa_classification"])
+        print("Self-test", report["verdict"], "A/A", report["aa_classification"],
+              "normal rule", report["aa_normal_classification"])
         return 0 if report["verdict"] == "PASS" else 1
 
     if source:
@@ -462,10 +476,10 @@ def run(argv):
                       manifest_sha256=frozen["manifest_sha256"] if source else decks[0].spec["sha256"],
                       plan=plan, provenance=identity, classification="INCOMPLETE")
         inputs.publish(out, report)
-        report.update(benchmark(binaries, plan, decks))
+        report.update(benchmark(binaries, plan, decks, identity=identity))
         inputs.require(identity == provenance(binaries), "changed session provenance")
         inputs.publish(out, report)
-        print("AB/BA", report["classification"])
+        print("AB/BA", report["classification"], "normal rule", report["normal_classification"])
         return 0 if report["classification"] == "IMPROVEMENT" else 1
 
     binary = executable(args.zams)

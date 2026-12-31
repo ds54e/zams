@@ -117,6 +117,17 @@ class Corpus(unittest.TestCase):
             self.cli([*self.replay_args[:-1], path], 2)
         self.assertEqual(self.top.read_text(), TOP)
 
+    def test_publish_cleans_temporary_file_on_failure(self):
+        inputs.publish(self.out, {"old": True})
+        before = set(self.directory.iterdir())
+        with mock.patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            inputs.publish(self.out, {"new": True})
+        self.assertEqual(set(self.directory.iterdir()), before)
+        self.assertEqual(inputs.read_json(self.out), {"old": True})
+        inputs.publish(self.out, {"new": True})
+        self.assertEqual(set(self.directory.iterdir()), before)
+        self.assertEqual(inputs.read_json(self.out), {"new": True})
+
     def test_unique_keys_and_unfrozen_input(self):
         for obj in (dict(self.data, frozen=False), dict(self.data, frozen=True), self.data):
             write(self.frozen, obj)
@@ -147,7 +158,17 @@ class Corpus(unittest.TestCase):
         self.verify(2, extra)
         write(path, dict(ATTEST, manifest_sha256=score["manifest_sha256"],
                          scoreboard_sha256=inputs.file_sha256(self.out)))
-        self.assertIs(self.verify(extra=extra)["eligible_for_rev3_claim"], True)
+        zams, ngspice = ["--zams", sys.executable], ["--ngspice", sys.executable]
+        for supplied in ([], zams, ngspice):
+            report = self.verify(extra=extra + supplied)
+            self.assertIs(report["eligible_for_rev3_claim"], False)
+            self.assertEqual("unverified Zams binary" in report["ineligible_reasons"],
+                             "--zams" not in supplied)
+            self.assertEqual("unverified ngspice binary" in report["ineligible_reasons"],
+                             "--ngspice" not in supplied)
+        self.verify(2, extra + zams + ["--ngspice", self.top])
+        self.verify(2, extra + ngspice + ["--zams", self.top])
+        self.assertIs(self.verify(extra=extra + zams + ngspice)["eligible_for_rev3_claim"], True)
 
     def test_immutable_receipt_and_salt(self):
         self.freeze()
@@ -191,6 +212,23 @@ class Corpus(unittest.TestCase):
         with mock.patch.object(board, "simulate", side_effect=op_output):
             self.cli(args, 0)
 
+    def test_quarantine_matches_renamed_fork_without_disclosure(self):
+        args = [*self.freeze_args, "--ngspice", sys.executable, "--quarantine", self.blocked]
+        for fork, selector in (("upstream", dict(repo="UPSTREAM")),
+                               ("upstream", dict(org="Upstream")),
+                               ("upstream", dict(repo="privatecorp/upstream")),
+                               ("origin/upstream", dict(repo="Origin/Upstream")),
+                               ("origin/upstream", dict(repo="upstream")),
+                               ("origin/upstream", dict(org="ORIGIN"))):
+            self.record["fork_root"] = fork
+            write(self.draft, self.data)
+            write(self.blocked, [selector])
+            with mock.patch.object(inputs, "precheck") as runner:
+                msg = self.cli(args, 2)
+                runner.assert_not_called()
+            self.assertEqual(msg.strip(), "quarantine match")
+            self.assertFalse(self.frozen.exists())
+
     def test_paths_symlinks_and_pins(self):
         (self.root / "alias").symlink_to(self.root, target_is_directory=True)
         (self.root / "escape.sp").symlink_to(self.top)
@@ -227,6 +265,31 @@ class Corpus(unittest.TestCase):
         (self.root / "LICENSE").unlink()
         self.freeze(2)
 
+    def test_non_spdx_license_must_match_declared_grant(self):
+        license_file = self.root / "LICENSE"
+        mit = "Permission is hereby granted, free of charge, to any person obtaining a copy"
+        apache = "Apache License\nVersion 2.0, January 2004"
+        bsd = "Redistribution and use in source and binary forms, with or without modification"
+        for spdx, grant in (("MIT", mit), ("Apache-2.0", apache), ("BSD-2-Clause", bsd),
+                            ("BSD-3-Clause", bsd + "\nNeither the name may be used to endorse or promote"),
+                            ("ISC", "Permission to use, copy, modify, and/or distribute this software "
+                             "for any purpose with or without fee is hereby granted"),
+                            ("CC0-1.0", "CC0 1.0 Universal")):
+            with self.subTest(spdx=spdx):
+                license_file.write_text(grant)
+                inputs.prepare(self.root, dict(self.record, spdx=spdx), inputs.DEV, [])
+                other = "Apache-2.0" if spdx == "MIT" else "MIT"
+                self.assertIn("license mismatch", self.freeze(2, decks=[dict(self.record, spdx=other)]))
+        for spdx in ("MIT", "Apache-2.0"):
+            self.record["spdx"] = spdx
+            for text in ("unidentified terms", "GNU GENERAL PUBLIC LICENSE Version 3",
+                         "GNU AFFERO GENERAL PUBLIC LICENSE", "GNU Lesser General Public License",
+                         "PolyForm Noncommercial License 1.0.0", mit + "\nGPLv3",
+                         apache + "\nAGPL-3.0", "SPDX-License-Identifier: " + spdx + "\nLGPL"):
+                with self.subTest(spdx=spdx, text=text):
+                    license_file.write_text(text)
+                    self.assertIn("license mismatch", self.freeze(2))
+
     def test_active_library_closure_and_inactive_shunt(self):
         lib = self.root / "Models.lib"
         lib.write_text(".lib tt\n.param gain=1\n.endl tt\n.lib ss\n.opt RShunt=1e15\n.endl ss\n")
@@ -259,6 +322,54 @@ class Corpus(unittest.TestCase):
         (self.root / "local.rc").write_text("set gshunt=1f\n")
         self.assertIn("INELIGIBLE_SHUNT", self.freeze(2))
         init.write_text("set gmin=1e-12\n")
+        self.freeze()
+
+    def reject_in_top_and_include(self, text):
+        for included in (False, True):
+            with self.subTest(included=included, text=text):
+                if included:
+                    self.top.write_text("* divider\n.include extra.inc\n" + TOP)
+                    (self.root / "extra.inc").write_bytes((text + "\n").encode())
+                else:
+                    self.top.write_bytes((text + "\n" + TOP).encode())
+                self.assertIn("INELIGIBLE_SHUNT", self.freeze(2))
+
+    def test_title_backslash_in_top_and_include(self):
+        for option in ("rshunt=1e15", "gshunt=1f", "cshunt=1f",
+                       "gmin=2p", "gmindc=2p", "rforce=1e12"):
+            self.reject_in_top_and_include("my title \\\n.opt " + option)
+
+    def test_dot_title_backslash_in_top_and_include(self):
+        self.reject_in_top_and_include(".title divider \\ \t\r\n  .OpTiOn GSHUNT=1f")
+        self.reject_in_top_and_include(".title divider \\\n// comment\n .include hidden.inc")
+
+    def test_param_backslash_in_top_and_include(self):
+        self.reject_in_top_and_include(".param gain=1 \\\n.OPTIONS gmindc=1n")
+        self.reject_in_top_and_include(".param gain=1 \\\n offset=2 \\\n.opt rforce=1e12")
+        self.reject_in_top_and_include(".param gain=1 \\\n gshunt=1f")
+        self.reject_in_top_and_include(".param gain=1 \\\n offset=2\n+ gmin=1n")
+        self.reject_in_top_and_include(".param gain=1 \\\n+ .opt rshunt=1e15")
+        self.reject_in_top_and_include(".opt reltol=1e-4 gm\\\nin=1n")
+        self.top.write_bytes(b"* divider\r\nsimulatorOptions options reltol=1e-4 \\\r\n"
+                             b"  gmindc=1p gshunt=0\r\n" + TOP.encode())
+        self.freeze()
+
+    def test_form_feed_and_control_characters_in_top_and_include(self):
+        for char in ("\f", "\v", "\x85", "\x00", "\x1c", "\r", "\u2028", "\u2029"):
+            self.reject_in_top_and_include(".opt reltol=1e-4" + char + "gshunt=1f")
+            self.reject_in_top_and_include("divider \\" + char + "\n.opt cshunt=1f")
+
+    def test_overlay_rejects_behavioral_sources(self):
+        self.record["overlay"] = "overlay.sp"
+        overlay = self.root / "overlay.sp"
+        for text in ("I1 out 0 cur='1e-15*v(out)'", "V1 out 0 V=v(out)",
+                     "I1 out 0 I=1e-15*v(out)", "V1 out 0 DC {v(out)}",
+                     "I1 out 0 1n\n+ cur='v(out)'", "I1 out 0 PWL(0 0 1n v(out))"):
+            with self.subTest(text=text):
+                overlay.write_text(text)
+                self.assertIn("invalid overlay", self.freeze(2))
+        overlay.write_text("V1 in 0 DC 1.8 AC 1 0\nI1 b 0 -2nA\n"
+                           "V2 clk 0 pulse(0 1 0 1n 1n 5n 10n)\nI2 b 0 PWL(0,0 1n,1p)")
         self.freeze()
 
     def test_overlay_allowlist_and_pdk_shadow(self):
@@ -379,6 +490,7 @@ class Engine(unittest.TestCase):
         self.assertIs(report["eligible_for_rev3_claim"], False)
         self.assertEqual(report["verdicts"], {s: s for s in board.VERDICTS})
         self.assertEqual(report["aa_classification"], "INCONCLUSIVE")
+        self.assertEqual(report["aa_normal_classification"], "INCONCLUSIVE")
         self.assertEqual(report["canary"]["verdict"], "PASS")
         self.assertEqual(report["injected_shunt"]["verdict"], "FAIL")
         for run in report["injected_shunt"]["runs"]:
@@ -462,6 +574,50 @@ class Benchmark(unittest.TestCase):
             self.assertEqual(metric["classification"], expected)
             self.assertEqual(metric["paired_deltas"], deltas)
             self.assertEqual(metric["max_aa_spread"], 3)
+            control = board.score_metric(pairs, "wall_ns", same_binary=True)
+            self.assertEqual(control["classification"], "INCONCLUSIVE")
+            self.assertEqual(control["normal_classification"], expected)
+            self.assertEqual(control["aa_deltas"], [2, -3, 1, 0, 0])
+            self.assertEqual(control["max_aa_spread"], 3)
+
+    def test_identical_copies_use_hashes_and_expose_normal_rule(self):
+        def measure(label, binary, decks):
+            return leg(label, 100 if label == "A" else 90)
+
+        with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+              mock.patch.object(subprocess, "check_output", return_value="fixed"),
+              mock.patch.object(board, "measure_leg", side_effect=measure),
+              mock.patch.object(os, "wait4", create=True)):
+            a, b, out = (Path(tmp) / name for name in ("a", "b", "bench.json"))
+            a.write_bytes(b"same contents")
+            a.chmod(0o700)
+            shutil.copy(a, b)
+            args = ["--ab-ba", "--binary-a", str(a), "--binary-b", str(b), "--out", str(out)]
+            self.assertEqual(board.main(args), 1)
+            report = inputs.read_json(out)
+            self.assertIs(report["same_binary"], True)
+            self.assertEqual(report["classification"], "INCONCLUSIVE")
+            self.assertEqual(report["normal_classification"], "IMPROVEMENT")
+            b.write_bytes(b"different contents")
+            self.assertEqual(board.main(args), 0)
+            report = inputs.read_json(out)
+            self.assertIs(report["same_binary"], False)
+            self.assertEqual(report["classification"], "IMPROVEMENT")
+
+    def test_self_test_detects_normal_rule_signal_on_identical_binary(self):
+        fixtures = [{"verdict": "PASS"}, {"verdict": "FAIL", "runs": [
+            {"verdict": "FAIL", "permanent_shunt_s": 1e-15}]}]
+
+        def measure(label, binary, decks):
+            return leg(label, 100 if label == "A" else 110)
+
+        with (mock.patch.object(board, "replay", return_value={"decks": fixtures}),
+              mock.patch.object(os, "wait4", create=True),
+              mock.patch.object(board, "measure_leg", side_effect=measure)):
+            report = board.self_test(Path(sys.executable))
+        self.assertEqual(report["aa_classification"], "INCONCLUSIVE")
+        self.assertEqual(report["aa_normal_classification"], "REGRESSION")
+        self.assertEqual(report["verdict"], "FAIL")
 
     def test_trajectory_and_leg_failure_override_metrics(self):
         plan = board.benchmark_plan(5)
@@ -471,7 +627,7 @@ class Benchmark(unittest.TestCase):
             if verdict == "PASS":
                 legs[index] = leg("B", 90, digest="b")
             with mock.patch.object(board, "measure_leg", side_effect=legs) as runner:
-                report = board.benchmark({"A": "a", "B": "b"}, plan, [board.canary()])
+                report = board.benchmark(dict.fromkeys("AB", Path(sys.executable)), plan, [board.canary()])
             self.assertEqual(runner.call_count, 20)
             self.assertEqual(report["classification"], "FAIL")
 
@@ -483,12 +639,13 @@ class Benchmark(unittest.TestCase):
                     "--out", str(out)]
             self.assertEqual(board.main([*args, "--pairs", "4"]), 2)
             for status, code in (("INCONCLUSIVE", 1), ("FAIL", 1), ("REGRESSION", 1), ("IMPROVEMENT", 0)):
-                def measure(binaries, plan, decks):
+                def measure(binaries, plan, decks, *, identity):
                     saved = inputs.read_json(out)
                     self.assertEqual(saved["classification"], "INCOMPLETE")
                     self.assertEqual(saved["plan"], board.benchmark_plan(5))
+                    self.assertEqual(saved["provenance"], identity)
                     self.assertEqual(saved["threads"], [1, 4, 8])
-                    return dict(classification=status, pairs=[], metrics={})
+                    return dict(classification=status, normal_classification=status, pairs=[], metrics={})
                 with mock.patch.object(board, "benchmark", side_effect=measure), mock.patch.object(
                         board, "provenance", return_value={"head": "fixed"}):
                     self.assertEqual(board.main(args), code)
@@ -505,9 +662,12 @@ class Benchmark(unittest.TestCase):
             self.assertEqual(child.returncode, 1, child.stderr)
             report = inputs.read_json(path)
         self.assertEqual(report["classification"], "INCONCLUSIVE")
+        self.assertIs(report["same_binary"], True)
         self.assertEqual([p["order"] for p in report["pairs"]], board.benchmark_plan(5)["order"])
         for metric in report["metrics"].values():
-            self.assertFalse(metric["exceeds_noise"])
+            self.assertEqual(len(metric["aa_deltas"]), 5)
+            self.assertEqual(metric["exceeds_noise"],
+                             abs(metric["median_delta"]) > metric["max_aa_spread"])
 
 
 class Firewall(GateTest):
@@ -538,20 +698,53 @@ class Firewall(GateTest):
         self.check(self.gate, self.base, error="private path")
         self.check(self.gate, "--replay-only", self.base, error="private path")
 
-    def test_both_private_schemas_in_commits(self):
-        for schema in ("replay.manifest/1", "zams.replay.scoreboard/1"):
+    def test_private_schemas_in_commits(self):
+        for schema in ("replay.manifest/1", "zams.replay.scoreboard/1", "zams.replay.ab-ba/1"):
             self.write("private.json", json.dumps({"schema": schema}, indent=2).replace("/", "\\/"))
             self.commit("Private output")
             self.check(self.gate, self.base, error="private replay JSON")
 
+    def test_private_schema_in_added_log_lines(self):
+        for schema in ("replay.manifest/1", "zams.replay.scoreboard/1", "zams.replay.ab-ba/1"):
+            for snippet in (json.dumps(dict(schema=schema), indent=2), json.dumps(schema)):
+                self.write("run.log", "logged report\n" + snippet + "\nend\n")
+                self.check(self.gate, "--replay-only", self.base, error="private replay JSON")
+
+    def test_private_replay_captures(self):
+        self.write("ordinary/session.json", "{}")
+        self.check(self.gate, "--replay-only", self.base)
+        for path in ("replay-raw-run/0.1.json", "tests/fixtures/replay-raw-copy/trace.txt",
+                     "crates/zams-cli/pdk/replay/session.json", "replay/logs/session.json",
+                     "replay/0.1.raw", "tests/fixtures/0.8.raw"):
+            with self.subTest(path=path):
+                self.write(path, "capture\x00")
+                self.check(self.gate, "--replay-only", self.base, error="private replay artifact")
+                (self.repo / path).unlink()
+        self.write("replay-raw-run/session.json", "{}")
+        self.commit("Raw capture")
+        self.check(self.gate, self.base, error="private replay artifact")
+
     def test_deck_limit_and_grandfathered_paths(self):
         body = "R1 a b 1\n"
-        for directory in ("tests/fixtures", "crates/zams-cli/pdk"):
-            self.write(directory + "/large.sp", self.private[1] + "\n" + body*101)
+        directories = ("tests/fixtures", "crates/zams-cli/pdk")
+        for directory in directories:
+            self.write(directory + "/large.sp", body*101)
         self.write("selftest/control.sp", body*101)
         self.write("short.scs", body*100)
         self.commit("Allowed")
         self.check(self.gate, self.base)
+        for directory in directories:
+            for content, error in ((self.private[1], "private path"),
+                                   (json.dumps(dict(schema="replay.manifest/1")), "private replay JSON")):
+                path = directory + "/private.json"
+                self.write(path, content)
+                self.check(self.gate, "--replay-only", self.base, error=error)
+                self.git("add", path)
+                self.check(self.gate, "--replay-only", self.base, error=error)
+                self.commit("Private data")
+                self.check(self.gate, self.base, error=error)
+                (self.repo / path).unlink()
+                self.commit("Remove private data")
         for extension in (".sp", ".cir", ".scs"):
             name = "large" + extension
             self.write(name, body*101)

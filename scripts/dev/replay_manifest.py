@@ -6,13 +6,16 @@ A draft has schema replay.manifest/1, corpus_class, decks, optional reserve_pool
 and off_host_custody=true. Each record requires id, org, repo, fork_root,
 prior_zams_exposure (boolean), path, spdx, extraction_class and command.
 Paths are relative to the corpus root. license_path defaults to LICENSE.
-Optional overlay is a separate file. sim/dc/ac/noise require points, start,
-stop for one linear grid and optionally a RAW probe name (default v(out)).
+Optional overlay is a separate file with literal, independent V/I sources.
+Spectre backslash continuations must start a new assignment on the next line.
+sim/dc/ac/noise require points, start, stop for one linear grid and optionally
+a RAW probe name (default v(out)).
 op has one point. Supplied sha256 and norm_sha256 pins must match.
 
 Quarantine is a nonempty array of selectors with org, repo and/or norm_sha256.
-Any match stops the entire operation before publication. No source names or
-diagnostics from the corpus are interpolated into contract errors.
+Selectors also check the original fork owner and repository. Any match stops
+the entire operation before publication. No source names or diagnostics from
+the corpus are interpolated into contract errors.
 """
 
 from dataclasses import dataclass
@@ -32,7 +35,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 BLIND = "open_pdk_blind_rc1"
 DEV = "open_pdk_dev"
-SPDX = {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0"}
+# Without an explicit identifier, require a recognizable grant or version
+# heading for the declared license. The BSD grants also share a common stem.
+LICENSE_MARKERS = {
+    "Apache-2.0": r"\bapache license,? version 2\.0\b",
+    "MIT": r"\bpermission is hereby granted,? free of charge\b",
+    "BSD-2-Clause": r"\bredistribution and use in source and binary forms\b",
+    "BSD-3-Clause": r"\bredistribution and use in source and binary forms\b",
+    "ISC": r"\bpermission to use, copy, modify, and/or distribute this software for any purpose\b",
+    "CC0-1.0": r"\bcc0 1\.0 universal\b",
+}
 SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -75,8 +87,11 @@ def digest(obj):
 
 
 def file_sha256(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def checked(path):
@@ -105,11 +120,17 @@ def publish(path, report, *, frozen=False):
             stream.write(data)
         path.chmod(0o400)
     else:
-        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
-                                         delete_on_close=False) as stream:
-            stream.write(data)
-            stream.close()
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                             delete=False)
+        try:
+            try:
+                stream.write(data)
+            finally:
+                stream.close()
             os.replace(stream.name, path)
+        except BaseException:
+            Path(stream.name).unlink(missing_ok=True)
+            raise
 
 
 def quarantine(path):
@@ -137,30 +158,60 @@ def relative(name):
     return path
 
 
-def logical_lines(text):
-    """Fold both continuation syntaxes before interpreting a directive."""
+SHUNT = re.compile(r"\b(rshunt|gshunt|cshunt|gmin|gmindc|rforce)\b")
+INELIGIBLE = "INELIGIBLE_SHUNT"
+
+
+def logical_lines(text, *, overlay=False):
+    """Keep SPICE card boundaries unambiguous when folding Spectre assignments."""
+    text = text.replace("\r\n", "\n")
+    # splitlines() would turn embedded whitespace such as form-feed into a
+    # new card, detaching option assignments from the directive being checked.
+    require(not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]", text), INELIGIBLE)
     current = ""
     continued = False
-    for line in text.splitlines():
+    has_backslash = False
+
+    def finish():
+        # Inspect the complete card, including any subsequent '+' lines.
+        # Shunt assignments must reach the options branch in scan().
+        if has_backslash and SHUNT.search(current.casefold()):
+            head = current.split(maxsplit=1)[0].casefold()
+            spectre = (head not in ("parameters", "subckt", "include", "source")
+                       and re.match(r"(?:\w+\s+)?options\b", current, re.I))
+            require(head.startswith(".opt") or spectre, INELIGIBLE)
+        return current
+
+    for line in text.split("\n"):
         line = line.strip()
+        # A leading '*' after a backslash can be multiplication in Spectre.
+        require(not (continued and line.startswith("*")), INELIGIBLE)
         if not line or line.startswith(("*", "//", ";")):
             continue
         line = re.split(r"//|;|\s+\$(?=\s|$)", line, 1)[0].strip()
-        if line.startswith("+"):
+        if continued:
+            # A fresh SPICE directive (including an include) must never be
+            # swallowed by a title, parameter declaration or other card.
+            require(re.match(r"[a-z_]\w*\s*=", line, re.I), INELIGIBLE)
+            current += " " + line
+        elif line.startswith("+"):
             require(current, "orphan continuation")
             current += " " + line[1:].strip()
-        elif continued:
-            current += " " + line
         else:
             if current:
-                yield current
+                yield finish()
             current = line
+            has_backslash = False
         continued = current.endswith("\\")
         if continued:
+            require(not overlay, "invalid overlay")
+            # Disallow an escape in the middle of a token, e.g. a split key.
+            require(current.endswith((" \\", "\t\\")), INELIGIBLE)
             current = current[:-1].rstrip()
-    require(not continued, "dangling continuation")
+            has_backslash = True
+    require(not continued, INELIGIBLE)
     if current:
-        yield current
+        yield finish()
 
 
 def normalized(text):
@@ -168,11 +219,30 @@ def normalized(text):
     return sha256("\n".join(re.sub(r"\s*=\s*", "=", line) for line in lines).encode())
 
 
-SHUNT = re.compile(r"\b(rshunt|gshunt|cshunt|gmin|gmindc|rforce)\b")
 ASSIGN = re.compile(r"\b([a-z_]\w*)\s*=\s*(.*?)(?=[,\s]+[a-z_]\w*\s*=|$)")
-NUMBER = re.compile(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(meg|[tgkmunpf])?(?:s|f|ohm)?")
+SCALED = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(meg|[tgkmunpf])?"
+NUMBER = re.compile(SCALED + r"(?:s|f|ohm)?")
 SCALE = dict(t=12, g=9, meg=6, k=3, m=-3, u=-6, n=-9, p=-12, f=-15)
-INELIGIBLE = "INELIGIBLE_SHUNT"
+
+
+def independent_source(line):
+    """Only literal DC/AC values and numeric, inline waveforms may drive an overlay."""
+    parts = line.split(maxsplit=3)
+    if len(parts) != 4 or parts[0] in ("include", "if", "inline"):
+        return False
+    name, pos, neg, value = parts
+    if not name.startswith(("v", "i")) or not all(
+            re.fullmatch(r"[\w./:+\[\]-]+", token) for token in (name, pos, neg)):
+        return False
+    literal = SCALED + "[av]?"
+    ac = rf"ac\s+{literal}(?:\s+{literal})?"
+    if re.fullmatch(rf"(?:dc\s+)?{literal}(?:\s+{ac})?|{ac}", value):
+        return True
+    waveform = re.fullmatch(r"(pulse|sin|exp|pwl)\s*\(([^()]*)\)", value)
+    if not waveform:
+        return False
+    args = re.split(r"[\s,]+", waveform[2].strip())
+    return all(re.fullmatch(SCALED + r"(?:[avs]|hz)?", arg) for arg in args)
 
 
 def check_options(lines, params):
@@ -300,16 +370,12 @@ class Closure:
 
     def overlay(self, path):
         text = self.read(path)
-        # A Spectre continuation can hide a new SPICE card. The overlay
-        # grammar is SPICE only, so reject mixed syntax before joining.
-        require(not re.search(r"\\[ \t]*$", text, re.M), "invalid overlay")
         ended = False
-        for source in logical_lines(text):
+        for source in logical_lines(text, overlay=True):
             line = source.casefold()
-            require(not ended and re.match(
-                r"^(?:\.(tran|ac|dc|op|save|probe|meas|temp|param)\b|\.end$"
-                r"|(?!include\b|if\b|inline\b)[vi]\S*\s+\S+\s+\S+\s+\S+)", line)
-                and not SHUNT.search(line) and "$" not in line, "invalid overlay")
+            directive = re.match(r"\.(tran|ac|dc|op|save|probe|meas|temp|param)\b|\.end$", line)
+            require(not ended and (directive or independent_source(line))
+                    and not SHUNT.search(line) and "$" not in line, "invalid overlay")
             ended = line == ".end"
             if line.startswith(".param"):
                 names = {k for k, _ in ASSIGN.findall(line)}
@@ -337,6 +403,20 @@ REQUIRED = {"id", "org", "repo", "fork_root", "path", "prior_zams_exposure",
 PINS = {"sha256", "norm_sha256", "read_closure_sha256"}
 
 
+def check_license(spdx, text):
+    plain = " ".join(text.casefold().split())
+    require(not re.search(r"polyform|\bgeneral public licen[cs]e\b|\b[al]?gpl(?:v?\d+)?\b",
+                          plain), "license mismatch")
+    declared = re.findall(r"SPDX-License-Identifier:[ \t]*([^\r\n]*)", text, re.I)
+    if declared:
+        require(all(s.strip() == spdx for s in declared), "license mismatch")
+    else:
+        require(re.search(LICENSE_MARKERS[spdx], plain), "license mismatch")
+        if spdx.startswith("BSD-"):
+            third_clause = "endorse or promote" in plain
+            require(third_clause == (spdx == "BSD-3-Clause"), "license mismatch")
+
+
 def prepare(root, record, corpus, blocked):
     keys(record, REQUIRED, PINS | {"license_path", "overlay", "points", "start", "stop", "probe"})
     spec = record.copy()
@@ -357,19 +437,20 @@ def prepare(root, record, corpus, blocked):
     rel = relative(spec["path"])
     text = closure.read(rel)
     norm = normalized(text)
+    fork = spec["fork_root"]
+    owner, _, project = fork.partition("/")
+    values = {"org": [spec["org"], owner],
+              "repo": [spec["repo"], spec["org"] + "/" + spec["repo"],
+                       fork, project, spec["org"] + "/" + fork],
+              "norm_sha256": [norm]}
     for entry in blocked:
-        values = {"org": [spec["org"]], "repo": [spec["repo"], spec["org"] + "/" + spec["repo"]],
-                  "norm_sha256": [norm]}
         require(not any(value.casefold() in map(str.casefold, values[key])
                         for key, value in entry.items()), "quarantine match")
-    require(spec["spdx"] in SPDX, "disallowed SPDX")
+    require(spec["spdx"] in LICENSE_MARKERS, "disallowed SPDX")
     license_file = relative(spec.get("license_path", "LICENSE"))
     require(license_file.name.startswith("LICENSE") and checked(root / license_file).is_file(),
             "missing license")
-    license_text = closure.read(license_file)
-    declared = re.findall(r"SPDX-License-Identifier:\s*([^\r\n]+)", license_text)
-    require(license_text.strip() and not re.search(r"(?i)polyform", license_text)
-            and all(s.strip() == spec["spdx"] for s in declared), "license mismatch")
+    check_license(spec["spdx"], closure.read(license_file))
     closure.scan(rel)
     measured = next(kind for kind in ("real_rc_pex", "real_c_pex", "lvs_only", "schematic_only")
                     if kind in closure.extractions)

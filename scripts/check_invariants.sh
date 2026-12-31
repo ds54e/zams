@@ -36,16 +36,29 @@ def git(*args):
 # Public replay firewall. Check the actual merge-base patch even when the
 # working copy or index has already removed a committed leak.
 private = re.compile(r'/(?:home|Users|srv/zams-private)/|[A-Z]:\\')
-schemas = {'replay.manifest/1', 'zams.replay.scoreboard/1'}
-grandfathered = ('tests/fixtures/', 'crates/zams-cli/pdk/')
+schemas = {'replay.manifest/1', 'zams.replay.scoreboard/1', 'zams.replay.ab-ba/1'}
+schema_line = re.compile(r'(?:^[ \t]*|"schema"\s*:\s*)"(?:' + '|'.join(map(re.escape, schemas))
+                         + r')"', re.M)
+deck_length_exempt = ('tests/fixtures/', 'crates/zams-cli/pdk/')
+
+def check_artifact(name):
+    # Reject raw captures before loading a potentially large binary diff.
+    path = pathlib.PurePosixPath(name.lower())
+    if (any(part.startswith('replay-raw-') for part in path.parts) or path.suffix == '.raw'
+            or (path.name == 'session.json' and any('replay' in part for part in path.parent.parts))):
+        sys.exit(f'{name}: private replay artifact')
 
 def public_file(name, content, additions):
     if private.search(additions):
         sys.exit(f'{name}: private path in added lines')
     path = pathlib.PurePosixPath(name.lower())
-    if path.suffix in ('.sp', '.cir', '.scs') and len(content.splitlines()) > 100:
-        if 'selftest' not in path.parts and not path.stem.startswith('selftest_'):
-            sys.exit(f'{name}: replay deck exceeds 100 lines')
+    if (path.suffix in ('.sp', '.cir', '.scs') and not name.startswith(deck_length_exempt)
+            and 'selftest' not in path.parts and not path.stem.startswith('selftest_')
+            and len(content.splitlines()) > 100):
+        sys.exit(f'{name}: replay deck exceeds 100 lines')
+    # Reports may also be pasted into logs, Markdown or JSON Lines.
+    if schema_line.search(additions.replace(r'\/', '/')):
+        sys.exit(f'{name}: private replay JSON')
     # Inspect the complete JSON object, including escaped or duplicate keys.
     if content.lstrip('\ufeff \t\r\n').startswith(('{', '[')):
         def inspect(pairs):
@@ -68,8 +81,7 @@ for revision, source in [([base+'...HEAD'], 'HEAD:'), (['--cached', 'HEAD'], ':'
     options = ['--no-renames', '--no-ext-diff', '--no-textconv', *revision]
     changed = git('diff', '--name-only', '--diff-filter=AMT', '-z', *options, '--')
     for name in changed.split('\0')[:-1]:
-        if name.startswith(grandfathered):
-            continue
+        check_artifact(name)
         patch = git('--literal-pathspecs', 'diff', '--unified=0', '--no-color', '--text',
                     *options, '--', name)
         # Skip file headers, including +++ paths. A payload may itself start with ++.
@@ -78,9 +90,9 @@ for revision, source in [([base+'...HEAD'], 'HEAD:'), (['--cached', 'HEAD'], ':'
         content = git('show', source+name) if source else working_file(name)
         public_file(name, content, additions)
 for name in git('ls-files', '--others', '--exclude-standard', '-z').split('\0')[:-1]:
-    if not name.startswith(grandfathered):
-        content = working_file(name)
-        public_file(name, content, content)
+    check_artifact(name)
+    content = working_file(name)
+    public_file(name, content, content)
 PY
 if "$replay_only"; then
     exit 0

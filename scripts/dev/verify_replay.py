@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rebuild a replay scoreboard from frozen inputs and private child captures.
 
-Pass --zams and --ngspice to verify the recorded executable hashes locally.
-Blind RC1 eligibility also requires an independently supplied --attestation
+Blind RC1 eligibility requires both --zams and --ngspice to verify the recorded
+executable hashes locally, and an independently supplied --attestation
 from the off-host custodian. This trusted JSON states auditor, off_host_custody
 (true), manifest_sha256 (freeze receipt) and scoreboard_sha256 (file bytes).
 The auditor's identity and custody must be established outside this tool.
@@ -63,8 +63,13 @@ def verify(args):
     reasons = []
     if not blind:
         reasons.append("non-blind corpus")
-    elif not args.attestation:
-        reasons.append("missing independent custody attestation")
+    else:
+        if not args.attestation:
+            reasons.append("missing independent custody attestation")
+        if not args.zams:
+            reasons.append("unverified Zams binary")
+        if not args.ngspice:
+            reasons.append("unverified ngspice binary")
     if results["verdict"] != "PASS":
         reasons.append("non-PASS replay")
     return dict(schema="zams.replay.verification/1", corpus_class=frozen["corpus_class"],
