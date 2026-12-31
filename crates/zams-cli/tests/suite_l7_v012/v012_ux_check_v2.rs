@@ -52,6 +52,29 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn issue_1552_manifest_grades_each_rebuilt_dc_curve_once() {
+    let dir = Fixture::new();
+    dir.write(
+        "cases.json",
+        r#"{"schema_version":2,"cases":[{"name":"span","netlist":"divider.sp",
+        "analysis":"dc","probe":"v(a)","meas":[{"name":"span","min":0.99,"max":1.01}]}]}"#,
+    );
+    for sweep in ["temp 0 100 25", "R1 1k 2k 250"] {
+        let deck = format!(
+            "* span\n.param drive=1m\nI1 0 a {{drive}}\nR1 a 0 1k tc1=0.01\n.dc {sweep}\n.meas dc span pp v(a)\n.end"
+        );
+        dir.write("divider.sp", &deck);
+        assert!(dir.check(MANIFEST, 0).starts_with("PASS span"));
+        // The second outer step doubles the span and must still be graded.
+        dir.write(
+            "divider.sp",
+            &deck.replace(".end", ".step param drive list 1m 2m\n.end"),
+        );
+        assert!(dir.check(MANIFEST, 1).starts_with("FAIL span"));
+    }
+}
+
+#[test]
 fn dc_golden_round_trips_named_sweeps_and_stepped_operating_points() {
     let dir = Fixture::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0867/divider.sp");

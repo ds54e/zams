@@ -777,7 +777,18 @@ pub(super) fn run(
                 table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
             }
             if !axes.is_empty() {
-                writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
+                // check counts one "sweep" per independent measurement.
+                // Keep the coordinates of intermediate rebuilt DC biases
+                // without counting them as additional curves.
+                let label = if dc_curves
+                    .as_ref()
+                    .is_some_and(|starts| starts.binary_search(&i).is_err())
+                {
+                    "bias"
+                } else {
+                    "sweep"
+                };
+                writeln!(table.diagnostics, "{label} {i} {:?}", deck.coordinates)?;
             }
             // A standalone transient cannot see the modulated carrier or
             // swept drive used by the HB solve. Never grade the original SIN.
