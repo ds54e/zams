@@ -549,6 +549,19 @@ impl Circuit {
 }
 
 impl Bsim4Device {
+    // Add each private drain/source KCL to its external terminal once.
+    // Ground has no KCL row, so its private node keeps its own residual.
+    pub(super) fn sum_access_kcl(&self, residual: &mut [f64]) {
+        for &[d, _, s, _, di, si, ..] in &self.lanes {
+            for (pin, inner) in [(d, di), (s, si)] {
+                let terminal = self.nodes[pin];
+                if pin != inner && terminal != GROUND {
+                    residual[terminal.0] += std::mem::take(&mut residual[self.nodes[inner].0]);
+                }
+            }
+        }
+    }
+
     fn new(group: &[Bsim4Instance], gmin: f64, counts: Option<Arc<[AtomicU64; 2]>>) -> Self {
         let mut nodes = Vec::new();
         let mut params = Vec::with_capacity(group.len());

@@ -681,6 +681,7 @@ pub(super) enum Watchdog {
     Disabled,
     Standard,
     ColdDirect,
+    AccessKcl,
     Wide,
 }
 
@@ -688,7 +689,7 @@ impl Watchdog {
     pub(super) fn radius(self) -> Option<TrustRegion> {
         let radius = match self {
             Self::Disabled => return None,
-            Self::Standard | Self::ColdDirect => 1.,
+            Self::Standard | Self::ColdDirect | Self::AccessKcl => 1.,
             Self::Wide => 64.,
         };
         Some(TrustRegion {
@@ -1227,6 +1228,18 @@ impl Circuit {
             .fold(0., f64::max)
     }
 
+    // The voltage drop across a BSIM4 access resistor can round to
+    // a few ulps. Its current error cancels in the terminal + private
+    // KCL sum, exposing progress on the weak intrinsic device currents.
+    fn bsim4_terminal_norm(&self, rows: &[f64], scratch: &mut Vec<f64>) -> f64 {
+        scratch.clear();
+        scratch.extend_from_slice(rows);
+        for batch in &self.core.bsim4_batches {
+            batch.sum_access_kcl(scratch);
+        }
+        norm(scratch)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn watchdog(
         &self,
@@ -1296,6 +1309,11 @@ impl Circuit {
             if self.traits().osdi {
                 std::mem::swap(r, &mut flow.r);
             }
+            let terminal_norm = (matches!(terms.watchdog, Watchdog::AccessKcl)
+                && !w.limited
+                && alpha == 1.
+                && self.search_balanced(&flow.r, &flow.scale))
+                .then(|| self.bsim4_terminal_norm(&flow.r, r));
             let mut storage_failure = None;
             let mut uphill = None;
             for attempt in 0..32 {
@@ -1331,7 +1349,12 @@ impl Circuit {
                         && alpha == 1.
                         && size <= self.core.tolerances[2].min(1e-9);
                     if actual < initial
-                        || ((actual <= initial || polish)
+                        || ((actual <= initial
+                            || polish
+                            || (attempt == 0
+                                && terminal_norm.is_some_and(|before| {
+                                    self.bsim4_terminal_norm(&flow.r, r) < before
+                                })))
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
                         accepted = Some(actual);
@@ -2802,6 +2825,20 @@ impl Circuit {
                 if !early_ptc && (self.implicit_ptc || automatic) {
                     if let Some(root) = search.try_ptc(guess, automatic, &mut ptc_failure)? {
                         return Ok(root);
+                    }
+                }
+                // Keep the original root and rounding of every successful
+                // portfolio lane. Only a failed clean solve needs a second
+                // merit test for the built-in BSIM4 access resistors.
+                if terms.clean() && !self.traits().osdi && !self.core.bsim4_batches.is_empty() {
+                    let retry = DcTerms {
+                        watchdog: Watchdog::AccessKcl,
+                        ..search.terms
+                    };
+                    if let Ok(root) = self.record_stage("bsim4_access", || search.newton(guess, retry)) {
+                        if self.dc_balanced(t, &root, terms)? {
+                            return Ok(root);
+                        }
                     }
                 }
                 gmin_failures.push_str(&ptc_failure);

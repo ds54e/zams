@@ -4556,6 +4556,25 @@ MAR blb wl qb 0 nm w=0.5u l=0.15u
 }
 
 #[test]
+fn off_bsim4_stack_with_noise_access_nodes_reaches_the_clean_bias() -> Result<()> {
+    for mode in [0, 1, 2] {
+        let c = crate::parse_netlist(&format!(
+            "Vdd y 0 1.8
+             M1 y 0 m 0 nch w=1u l=0.15u
+             M2 m 0 0 0 nch w=1u l=0.15u
+             .model nch nmos(level=54 vth0=0.45 tnoimod={mode})"
+        ))?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // ngspice-47 reference. Changing the thermal noise model must
+        // preserve the off-state divider bias with the default GMIN.
+        let mid = x[c.node("m").unwrap().0];
+        assert!((mid - 1.884383e-3).abs() < 1e-9, "mode={mode} m={mid}");
+    }
+    Ok(())
+}
+
+#[test]
 fn nodeset_survives_an_unrelated_builtin_bsim4_device() -> Result<()> {
     let c = crate::parse_netlist(
         "VDD vdd 0 1.8
