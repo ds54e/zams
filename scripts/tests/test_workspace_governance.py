@@ -93,7 +93,7 @@ class WorkspaceGraph(GateTest):
         self.check(sys.executable, DAG, *args, error=error)
 
     def future_workspace(self, base=None):
-        # Exercise the broader TARGET boundaries independently of G1 admission.
+        # Exercise the broader TARGET boundaries independently of current admission.
         original = Path.cwd()
         try:
             os.chdir(self.repo)
@@ -113,14 +113,61 @@ class WorkspaceGraph(GateTest):
         self.package("zams-pattern")
         manifest = self.repo / "crates/zams-solve/Cargo.toml"
         self.write(manifest, manifest.read_text().replace('zams-pattern = { path = "../zams-pattern" }', ''))
-        self.dag(error="expected the G1 workspace graph")
+        self.dag(error="expected the current workspace graph")
+
+    def test_linear_solver_edges_and_track_lock(self):
+        lin = "crates/zams-lin/Cargo.toml"
+        solve = "crates/zams-solve/Cargo.toml"
+        for path, dep in ((lin, "zams-api"), (lin, "zams-pattern"), (solve, "zams-lin")):
+            manifest = (self.repo / path).read_text()
+            self.write(path, "\n".join(line for line in manifest.splitlines()
+                                       if not line.startswith(dep + " =")))
+            self.dag(error="expected the current workspace graph")
+            self.write(path, manifest)
+        self.package("zams-lin", '[dependencies]\nzams-solve = { path = "../zams-solve" }')
+        self.dag(error="dependency cycle")
+        self.copy(lin)
+        self.package("zams-lin", '[dependencies]\nzams-detmath = { path = "../zams-detmath" }')
+        self.dag(error="forbidden dependency zams-lin -> zams-detmath")
+        self.copy(lin)
+        locks = "arch/track-locks.toml"
+        self.write(locks, (self.repo / locks).read_text().replace("zams-lin", "zams-ir"))
+        self.dag(error="invalid Rev 3.0 R3.6 track locks")
+
+    def test_linear_split_credits_only_removed_identical_assertions(self):
+        manifest = "crates/zams-lin/Cargo.toml"
+        src = "crates/zams-solve/src/kernel.rs"
+        dest = "crates/zams-lin/src/kernel.rs"
+        checks = "debug_assert!(ok); debug_assert_eq!(i, j);"
+        (self.repo / manifest).unlink()
+        self.write(src, checks)
+        base = self.commit()
+        self.copy(manifest)
+        self.write(src, "")
+        self.write(dest, checks)
+        self.dag("--base", base)
+        self.check(SCRIPTS / "check_invariants.sh", base)
+        self.git("add", "-A")
+        self.check(SCRIPTS / "check_invariants.sh", base)
+        for old, new in ((checks, checks), (checks.replace("ok", "other"), checks),
+                         ("", checks.replace("ok", "other")),
+                         ("", checks + "debug_assert!(ok);")):
+            with self.subTest(old=old, new=new):
+                self.write(src, old)
+                self.write(dest, new)
+                self.dag("--base", base, error=dest + ": added restricted")
+                self.check(SCRIPTS / "check_invariants.sh", base, error=dest + " added restricted")
+        # A restored working tree must not mask a duplicate in the index.
+        self.git("add", "-A")
+        self.write(dest, checks)
+        self.check(SCRIPTS / "check_invariants.sh", base, error=dest + " added restricted")
 
     def test_exact_internal_packages_and_edges(self):
         lock = (self.repo / "Cargo.lock").read_text()
         for name in ("zams-api", "zams-lin"):
             self.write("Cargo.lock", lock.replace('name = "zams-pattern"', f'name = "{name}"'))
             self.dag(error="undeclared or duplicate workspace package")
-        self.write("Cargo.lock", lock.replace(' "zams-pattern",', ' "zams-api",'))
+        self.write("Cargo.lock", lock.replace(' "zams-lin",', ' "zams-api",'))
         self.dag(error="expected zams-solve dependencies")
 
     def test_all_target_and_legacy_edges_can_coexist(self):
@@ -129,7 +176,7 @@ class WorkspaceGraph(GateTest):
             lines = [f'{dep} = {{ path = "../{dep}" }}' for dep in sorted(edges)]
             self.package(name, "\n".join(["[dependencies]", *lines]))
         self.future_workspace()
-        self.dag(error="expected the G1 workspace graph")
+        self.dag(error="expected the current workspace graph")
 
     def test_cycles_include_target_and_aliased_dependencies(self):
         self.package("zams-api", """[target.'cfg(target_os = "linux")'.build-dependencies]
@@ -206,10 +253,10 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text", lock[:-1] + "\r"):
             self.write("Cargo.lock", change)
-            self.dag(error="70 lines ending with a newline")
+            self.dag(error="79 lines ending with a newline")
 
     def test_lock_layout_does_not_change_package_identity(self):
-        # Declared additions use the semantic pin budget beyond the G1 layout.
+        # Declared additions use the semantic pin budget beyond the current layout.
         self.package("zams-ir")
         lock = (self.repo / "Cargo.lock").read_text()
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text"):
@@ -224,13 +271,12 @@ class WorkspaceGraph(GateTest):
         for name in ("zams-lin", "zams-api", "zams-detmath"):
             self.package(name, dep)
             self.dag(error=f"{name}: unapproved external dependency libloading")
-            self.package(name)
+            self.copy(f"crates/{name}/Cargo.toml")
         self.package("zams-osdi", '[dependencies]\ncfg-if = "1.0.5"')
         self.dag(error="unapproved external dependency cfg-if")
         self.package("zams-osdi", dep)
         lock = (self.repo / "Cargo.lock").read_text()
-        self.write("Cargo.lock", lock.replace('name = "zams-lin"',
-                                              'name = "zams-lin"\ndependencies = ["libloading"]'))
+        self.write("Cargo.lock", lock.replace(' "zams-pattern",', ' "libloading",', 1))
         self.dag(error="forbidden dependency zams-lin -> libloading")
 
     def test_manifest_cannot_add_external_crates_with_unchanged_lock(self):

@@ -1,6 +1,7 @@
 //! Projection of independent stationary processes onto discrete shooting adjoints.
 use super::*;
 use crate::complex::{ComplexSum, ScaledPower};
+use crate::device::NoiseDensity;
 #[cfg(test)]
 use crate::PowerLaw;
 use crate::{Circuit, HbPhaseNoisePoint};

@@ -73,17 +73,25 @@ class Invariants(GateTest):
     def invariants(self, base, error=None):
         return self.check(SCRIPTS / "check_invariants.sh", base, error=error)
 
-    def test_only_the_pattern_split_can_change_the_lock(self):
+    def test_only_the_pattern_and_linear_splits_can_change_the_lock(self):
         lock = (self.repo / "Cargo.lock").read_text()
         version = (self.repo / "VERSION").read_text().strip()
         leaf = f'[[package]]\nname = "zams-pattern"\nversion = "{version}"\n\n'
-        old = lock.replace(leaf, "").replace(' "zams-pattern",\n', "")
+        lin = (f'[[package]]\nname = "zams-lin"\nversion = "{version}"\n'
+               'dependencies = [\n "zams-api",\n "zams-pattern",\n]\n\n')
+        pattern = lock.replace(lin, "").replace(' "zams-lin",\n', "")
+        self.assertEqual(len(pattern.splitlines()), 70)
+        old = pattern.replace(leaf, "").replace(' "zams-pattern",\n', "")
         self.assertEqual(len(old.splitlines()), 65)
         self.write("Cargo.lock", old)
         base = self.commit()
         self.write("Cargo.lock", lock)
         self.invariants(base)
-        split = self.commit("Add pattern")
+        self.write("Cargo.lock", pattern)
+        g1 = self.commit("Add pattern")
+        self.write("Cargo.lock", lock)
+        self.invariants(g1)
+        split = self.commit("Add linear solver")
         self.invariants(split)
         for change, error in (
             (lock.replace("1.0.5", "1.0.6"), "unexpected external pins"),
@@ -91,7 +99,7 @@ class Invariants(GateTest):
             (lock.replace("version = 4", "version  = 4"), "Cargo.lock changed"),
         ):
             self.write("Cargo.lock", change)
-            for ref in (base, split):
+            for ref in (base, g1, split):
                 with self.subTest(error=error, ref=ref):
                     self.invariants(ref, error=error)
 
@@ -307,6 +315,7 @@ class TestDispositions(GateTest):
     def setUp(self):
         super().setUp()
         self.copy_workspace()
+        self.record("")  # This fixture has its own append-only move history.
         self.write(LIB, "pub mod legacy;")
         self.write(self.feature, self.implementation)
         self.write(self.source, self.case)
@@ -712,6 +721,7 @@ class WorkspaceLock(GateTest):
         self.copy("arch/track-locks.toml")
         self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
         self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-lin/src/lib.rs", "#![forbid(unsafe_code)]")
         self.base = self.commit()
         self.lock = (self.repo / "Cargo.lock").read_text()
 
@@ -724,7 +734,7 @@ class WorkspaceLock(GateTest):
         version = (self.repo / "VERSION").read_text()
         manifest = (self.repo / "Cargo.toml").read_text()
         lock = self.lock
-        for name in ("zams-ir", "zams-lin", "zams-front"):
+        for name in ("zams-ir", "zams-dae", "zams-front"):
             directory = "crates/" + name.removeprefix("zams-")
             manifest = manifest.replace("members = [", f'members = ["{directory}",')
             self.write(directory + "/Cargo.toml", f'[package]\nname = "{name}"\nversion.workspace = true\n')
@@ -785,6 +795,7 @@ class TrackLocks(GateTest):
         self.copy("arch/track-locks.toml")
         self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
         self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-lin/src/lib.rs", "#![forbid(unsafe_code)]")
         self.write(SOLVE + "condense.rs", "fn old() {}")
         self.base = self.commit()
 

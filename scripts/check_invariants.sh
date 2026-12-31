@@ -23,11 +23,13 @@ printf 'invariants base: %s\n' "$base" >&2
 git diff --exit-code "$base" -- 'docs/status.*' docs/timings.json 'docs/subsystems.*'
 python3 - "$base" "$script_dir" <<'PY'
 from collections import Counter
+from functools import cache
 import pathlib, re, subprocess, sys
 
 base = sys.argv[1]
 sys.path.insert(0, sys.argv[2])
-from check_workspace_dag import CURRENT, check_lock_edges, workspace
+from check_workspace_dag import CURRENT, check_lock_edges, moved_assertions, workspace
+from rust_source import snapshots
 from workspace_lock import check_lock
 from check_test_migration_ledger import check_ledger
 
@@ -63,8 +65,7 @@ try:
 except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(str(error))
 
-# Permit only the G1 package and solve edge when crossing the split.
-# Once the base includes the leaf, only workspace versions may change.
+# Replay only the exact pattern and linear solver splits missing from the base.
 old_version = git('show', base+':VERSION').strip()
 version = pathlib.Path('VERSION').read_text().strip()
 expected = git('show', base+':Cargo.lock').replace(f'version = "{old_version}"', f'version = "{version}"')
@@ -73,8 +74,15 @@ if 'name = "zams-pattern"' not in expected:
     solve = (f'[[package]]\nname = "zams-solve"\nversion = "{version}"\n'
              'dependencies = [\n "zams-api",\n "zams-osdi",\n')
     expected = expected.replace(solve + ']', pattern + solve + ' "zams-pattern",\n]', 1)
+if 'name = "zams-lin"' not in expected:
+    lin = (f'[[package]]\nname = "zams-lin"\nversion = "{version}"\n'
+           'dependencies = [\n "zams-api",\n "zams-pattern",\n]\n\n')
+    osdi = '[[package]]\nname = "zams-osdi"'
+    solve = (f'[[package]]\nname = "zams-solve"\nversion = "{version}"\n'
+             'dependencies = [\n "zams-api",\n')
+    expected = expected.replace(osdi, lin + osdi, 1).replace(solve, solve + ' "zams-lin",\n', 1)
 if members.keys() == CURRENT.keys() and pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
-    sys.exit('Cargo.lock changed beyond the G1 split or workspace version bump')
+    sys.exit('Cargo.lock changed beyond the pattern and linear solver splits or workspace version bump')
 
 # Count raw identifiers and test templates such as fn $name() as well.
 tests = re.compile(r'#\s*\[\s*test\s*\]\s*(?:#\[[^\n]*?\]\s*)*'
@@ -101,7 +109,11 @@ def rust_changes(cached):
     for path in untracked.split('\0')[:-1]:
         yield 'A', path
 
-def check_rust(path, before, after, dispositions):
+@cache
+def assertion_snapshots(cached):
+    return snapshots(base, cached=cached)
+
+def check_rust(path, before, after, dispositions, cached):
     if path.startswith('crates/'):
         added = Counter(feature.findall(after)) - Counter(feature.findall(before))
         if added:
@@ -118,6 +130,8 @@ def check_rust(path, before, after, dispositions):
     else:
         return
     added = Counter(restricted.findall(after)) - Counter(restricted.findall(before))
+    if added and path.startswith('crates/zams-lin/src/'):
+        added -= moved_assertions(pathlib.Path(path), after, *assertion_snapshots(cached))
     if added:
         sys.exit(f'{path} added restricted tokens {added}')
 
@@ -139,6 +153,6 @@ for cached in (True, False):
             after = git('show', ':'+path)
         else:
             after = pathlib.Path(path).read_text(encoding='utf-8')
-        check_rust(path, before, after, dispositions)
+        check_rust(path, before, after, dispositions, cached)
 print('invariants OK against', base)
 PY

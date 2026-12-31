@@ -6,15 +6,12 @@ use crate::linear::{parallel, parallel_chunks, parallel_jobs, workers_for};
 // Budget branch and block solves in rows, and cheaper coupling sums in
 // terms. The 512-row batches and 256-term segments retain their layout.
 const ROWS_PER_LANE: usize = 1024;
-const BATCH_ROWS: usize = 512;
+pub(super) use zams_lin::sparse_lu::solve_plan::{solve_tail, BATCH_ROWS, SPARSE_MIN};
 const SEGMENT_TERMS: usize = 256;
 // The solution permutation costs about a nanosecond per row. Waking the
 // lanes for it only pays well above the size where the sweeps scale.
 const PERMUTE_CHUNK: usize = 4096;
 const PERMUTE_MIN: usize = 8 * PERMUTE_CHUNK;
-// A single batch needs neither parallel scheduling nor segmented sums.
-// Keep smaller startup factors on the serial path without building events.
-pub(super) const SPARSE_MIN: usize = BATCH_ROWS;
 
 #[inline]
 pub(super) fn gather(lu: &HelixLu, rhs: &[f64], work: &mut [f64]) {
@@ -229,36 +226,6 @@ impl Subtrees {
             solve_tail(x, self.first, cut, column, |i| self.local(i));
         }
         branches(x, false);
-    }
-}
-
-// Solve the remaining pivots after all earlier forward updates. The
-// backward sweep can also write into the permuted subtree prefix.
-pub(super) fn solve_tail<'a, I: SolveRow + 'a>(
-    x: &mut [f64],
-    first: usize,
-    cut: usize,
-    column: &impl Fn(usize) -> Column<'a, I>,
-    slot: impl Fn(usize) -> usize,
-) {
-    let end = first + x.len();
-    for k in cut..end {
-        let v = x[k - first];
-        if v != 0. {
-            for (i, l) in column(k).lower() {
-                x[i - first] -= l * v;
-            }
-        }
-    }
-    for k in (cut..end).rev() {
-        let c = column(k);
-        let v = x[k - first] / c.values[c.diagonal];
-        x[k - first] = v;
-        if v != 0. {
-            for (i, u) in c.upper() {
-                x[slot(i)] -= u * v;
-            }
-        }
     }
 }
 

@@ -313,8 +313,12 @@ impl PowerLaw {
     }
 }
 
-impl crate::complex::ScaledPower {
-    pub(crate) fn density(self, hz: f64, exp: f64) -> crate::Result<f64> {
+pub(crate) trait NoiseDensity {
+    fn density(self, hz: f64, exp: f64) -> crate::Result<f64>;
+}
+
+impl NoiseDensity for crate::complex::ScaledPower {
+    fn density(self, hz: f64, exp: f64) -> crate::Result<f64> {
         // A DC sideband is singular even when its projected power vanishes.
         if !hz.is_finite() || hz <= 0. {
             return Err(crate::error(format!(

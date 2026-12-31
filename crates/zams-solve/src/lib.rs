@@ -57,7 +57,7 @@ mod circuit {
     pub mod trannoise_adjoint;
     pub mod uic_adjoint;
 }
-mod complex;
+use zams_lin::complex;
 mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;

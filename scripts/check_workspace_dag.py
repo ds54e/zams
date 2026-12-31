@@ -32,7 +32,7 @@ else:
 LEGACY = {
     "zams-api": set(),
     "zams-osdi": set(),
-    "zams-solve": {"zams-api", "zams-osdi", "zams-pattern"},
+    "zams-solve": {"zams-api", "zams-lin", "zams-osdi", "zams-pattern"},
     "zams-vams": {"zams-api"},
 }
 TARGET = {
@@ -46,7 +46,7 @@ TARGET = {
     "zams-models": {"zams-dev", "zams-device-ir", "zams-detmath"},
     "zams-dir-interp": {"zams-dev", "zams-device-ir", "zams-detmath"},
     "zams-osdi-legacy": {"zams-dev", "zams-device-ir", "zams-detmath"},
-    "zams-lin": {"zams-pattern", "zams-detmath"},
+    "zams-lin": {"zams-api", "zams-pattern"},
     "zams-dae": {"zams-ir", "zams-dev", "zams-pattern", "zams-lin", "zams-detmath"},
     "zams-analyses": {"zams-dae", "zams-ir", "zams-lin", "zams-detmath", "zams-result"},
     "zams-result": {"zams-ir", "zams-detmath"},
@@ -55,9 +55,10 @@ TARGET = {
                  "zams-analyses", "zams-result", "zams-detmath"},
 }
 ALLOWED = {**LEGACY, **TARGET}
-# Keep the G1 graph exact while allowing declared additions under TARGET.
+# Keep the current graph exact while allowing declared additions under TARGET.
 CURRENT = {
     **LEGACY,
+    "zams-lin": TARGET["zams-lin"],
     "zams-pattern": set(),
     "zams-detmath": set(),
     "zams-cli": {"zams-api", "zams-osdi", "zams-solve", "zams-vams"},
@@ -76,7 +77,7 @@ EXTERNAL = {
 
 def check_lock_edges(packages):
     local = {p["name"] for p in packages if "source" not in p}
-    g1 = local == CURRENT.keys()
+    current = local == CURRENT.keys()
     version = Path("VERSION").read_text(encoding="utf-8").strip()
     for package in packages:
         name = package["name"]
@@ -84,16 +85,16 @@ def check_lock_edges(packages):
             child = dep.split()[0]
             if child not in EXTERNAL.get(name, set()) and child not in ALLOWED.get(name, set()):
                 raise ValueError(f"Cargo.lock: forbidden dependency {name} -> {child}")
-        if g1:
+        if current:
             edges = CURRENT.get(name, set()) | EXTERNAL.get(name, set())
             if Counter(package.get("dependencies", [])) != Counter(edges):
                 raise ValueError(f"Cargo.lock: expected {name} dependencies {sorted(edges)}")
             if name in CURRENT and package["version"] != version:
                 raise ValueError(f"Cargo.lock: expected exactly {sorted(CURRENT)} at version {version}")
-    if g1:
+    if current:
         text = Path("Cargo.lock").read_bytes()
-        if text.count(b"\n") != 70 or not text.endswith(b"\n"):
-            raise ValueError("Cargo.lock: expected 70 lines ending with a newline")
+        if text.count(b"\n") != 79 or not text.endswith(b"\n"):
+            raise ValueError("Cargo.lock: expected 79 lines ending with a newline")
 
 
 def dependencies(manifest, directory, shared):
@@ -188,7 +189,7 @@ def workspace():
     if (not CURRENT.keys() <= graph.keys()
             or any(graph[name] & CURRENT.keys() != edges for name, edges in CURRENT.items())
             or ("zams-osdi", "libloading") not in external):
-        raise ValueError(f"expected the G1 workspace graph, got {graph} and {external}")
+        raise ValueError(f"expected the current workspace graph, got {graph} and {external}")
     return members
 
 
@@ -271,7 +272,10 @@ def check_track_locks(before, after, track, post_f4b):
         "always": [src + "condense.rs", src + "condense/", src + "schur_ddm.rs"],
         "post_f4b": [src + "hb.rs", src + "hb/"],
     }
-    if (set(policy) != {"schema", "banned", "feature_exclusions"}
+    linear = {"package": "zams-lin", "dependencies": sorted(CURRENT["zams-lin"]),
+              "consumer": "zams-solve"}
+    if (set(policy) != {"schema", "banned", "feature_exclusions", "linear_solver"}
+            or policy["linear_solver"] != linear or linear["package"] not in CURRENT[linear["consumer"]]
             or type(policy["schema"]) is not int or policy["schema"] != 1
             or policy["banned"] != ["tools/zams-fuzz"] or set(rules) != set(required)
             or any(not isinstance(rules[k], list) or sorted(rules[k]) != v for k, v in required.items())):
@@ -287,6 +291,30 @@ def check_track_locks(before, after, track, post_f4b):
         if track in rules["tracks"] and (file not in before or before[file]):
             if any(file.is_relative_to(p) if p.endswith("/") else file == Path(p) for p in excluded):
                 raise ValueError(f"{path}: {track} feature work excluded in {file}")
+
+
+def moved_assertions(path, source, before, after):
+    """Credit only identical macro calls removed from the corresponding solve file."""
+    root = Path("crates/zams-lin/src")
+    if (not path.is_relative_to(root) or path in before
+            or Path("crates/zams-lin/Cargo.toml") in before or "debug_assert" not in source):
+        return Counter()
+    origin = Path("crates/zams-solve/src") / path.relative_to(root)
+    if origin not in before or not before[origin]:
+        return Counter()
+
+    def calls(text):
+        items = list(tokens(text))
+        return Counter(tuple(items[i:group_end(items, i+2)]) for i, t in enumerate(items)
+                       if t in ("debug_assert", "debug_assert_eq") and items[i+1:i+3] == ["!", "("])
+
+    original = calls(read_source(origin, before[origin]))
+    retained = calls(read_source(origin, after[origin])) if origin in after else Counter()
+    # Replacing a call in the source while moving it would still grow the total.
+    if retained - original:
+        return Counter()
+    moved = (original - retained) & calls(source)
+    return Counter(call[0] + "!" for call in moved.elements())
 
 
 def census(members, base, track, post_f4b):
@@ -312,7 +340,10 @@ def census(members, base, track, post_f4b):
             counts.update(current)
             if current and (path not in previous or before[path]):
                 old = read_source(path, before[path]) if path in previous else ""
-                check_growth(name, path, current - restricted(old))
+                added = current - restricted(old)
+                if name == "zams-lin" and added:
+                    added -= moved_assertions(path, read_source(path), before, after)
+                check_growth(name, path, added)
         totals[name] = counts
     return totals
 
@@ -322,11 +353,12 @@ def census(members, base, track, post_f4b):
 REGISTER = {
     "zams-api": {"ZAMS_*": 17, "thread_local!": 1},
     "zams-detmath": {"unsafe": 2, 'extern "C"': 2},
+    "zams-lin": {"debug_assert!": 3, "debug_assert_eq!": 4},
     "zams-osdi": {"unsafe": 138, 'extern "C"': 31, 'extern "system"': 1, "ZAMS_*": 25,
                   "debug_assert!": 1, "debug_assert_eq!": 3, "thread_local!": 1,
                   'target_feature(enable="sha,ssse3,sse4.1")': 1},
     "zams-solve": {"unsafe": 170, 'extern "C"': 1, 'extern "system"': 1, "ZAMS_*": 32,
-                   "thread_local!": 14, "debug_assert!": 44, "debug_assert_eq!": 45,
+                   "thread_local!": 14, "debug_assert!": 41, "debug_assert_eq!": 41,
                    'target_feature(enable="sha,ssse3,sse4.1")': 1},
     "zams-vams": {"ZAMS_*": 1, "debug_assert!": 2, "thread_local!": 1},
     "zams-cli": {"unsafe": 27, 'extern "C"': 3, "ZAMS_*": 113, "debug_assert!": 3,

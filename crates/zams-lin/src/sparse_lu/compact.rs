@@ -6,8 +6,8 @@ use super::panel::{Column, ColumnPattern};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(super) const U16_SLOTS: usize = u16::MAX as usize + 1;
-pub(super) const MAX_SLOTS: usize = 2 * U16_SLOTS;
+pub const U16_SLOTS: usize = u16::MAX as usize + 1;
+pub const MAX_SLOTS: usize = 2 * U16_SLOTS;
 
 const COLUMN_SLOTS: usize = u8::MAX as usize + 1;
 const TILE_ROWS: usize = 8;
@@ -165,7 +165,7 @@ struct Scatter<I> {
     // Dense suffix: four first L slots per tile. The column length
     // determines how many lanes are live in the last tile.
     tiles: Vec<[I; 4]>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     scalar: bool,
 }
 
@@ -180,7 +180,7 @@ impl<I: Copy + Into<u32>> Scatter<I> {
                 &self.destinations[c.dst_start as usize..],
             )
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.scalar {
             let (indexed, mut rows) = indexed();
             let x = &mut x[..c.end - c.start];
@@ -369,7 +369,7 @@ impl Sweep {
     }
 }
 
-pub(super) struct CompactPattern {
+pub struct CompactPattern {
     // Only the serial sweeps stream these narrow indices. General Column
     // views retain native row numbers for pivot checks, packing and transpose.
     sweep: Vec<Sweep>,
@@ -396,14 +396,14 @@ struct PivotWord {
     minimum: f64,
 }
 
-pub(super) struct Compact {
+pub struct Compact {
     pattern: Arc<CompactPattern>,
     state: Vec<ColumnState>,
     values: Vec<f64>,
     off_values: Vec<f64>,
     column_scratch: Vec<f64>,
     // Unreached +0 divided by a finite pivot, in output column order.
-    pub(super) zero_solution: Vec<f64>,
+    pub zero_solution: Vec<f64>,
     words: Vec<PivotWord>,
     // One bit per dirty PivotWord. A successor can set a later bit
     // while the current word is being eliminated.
@@ -427,13 +427,13 @@ impl CompactPattern {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn uses_u32(&self) -> bool {
         matches!(self.products, Products::U32(_))
     }
 
-    #[cfg(test)]
-    pub(super) fn use_scalar(&mut self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_scalar(&mut self) {
         match &mut self.products {
             Products::U16(p) => p.scalar = true,
             Products::U32(p) => p.scalar = true,
@@ -511,7 +511,7 @@ impl CompactPattern {
             // rounding up their suffixes uses at most MAX_SLOTS / 3 tiles.
             let tile_start = u16::try_from(tiles.len()).ok()?;
             let dst_start = destinations.len() as u32;
-            if split != 0 && (!band || cfg!(test)) {
+            if split != 0 && (!band || cfg!(any(test, feature = "test-support"))) {
                 for (s, &row) in c.rows.iter().enumerate() {
                     slots[row] = I::try_from(s).ok()?;
                 }
@@ -528,11 +528,11 @@ impl CompactPattern {
                 let offset = I::try_from(lower.start).ok()?;
                 if u < split {
                     // Tests retain the independent one-pivot oracle.
-                    if pack_prefix && !cfg!(test) {
+                    if pack_prefix && !cfg!(any(test, feature = "test-support")) {
                         continue;
                     }
                     products.push([offset, I::try_from(lower.len()).ok()?]);
-                    if band && !cfg!(test) {
+                    if band && !cfg!(any(test, feature = "test-support")) {
                         continue;
                     }
                     for m in lower {
@@ -594,14 +594,14 @@ impl CompactPattern {
                 packed,
                 destinations,
                 tiles,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 scalar: false,
             }),
             scratch_len,
         })
     }
 
-    pub(super) fn with_dependencies(
+    pub fn with_dependencies(
         mut self,
         successors: &[Vec<usize>],
         off_block: &[Vec<(usize, usize)>],
@@ -777,8 +777,8 @@ impl Compact {
         (self.values[c.diag], self.entries(c.start..c.diag))
     }
 
-    pub(super) fn has_sweep(&self) -> bool {
-        #[cfg(test)]
+    pub fn has_sweep(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
         if match &self.pattern.products {
             Products::U16(p) => p.scalar,
             Products::U32(p) => p.scalar,
@@ -796,7 +796,7 @@ impl Compact {
     }
 
     #[inline(never)]
-    pub(super) fn sweep(&self, block: Range<usize>, work: &mut [f64]) {
+    pub fn sweep(&self, block: Range<usize>, work: &mut [f64]) {
         let a = &self.values;
         let rows = &self.pattern.indices;
         // Off-block couplings only reach earlier blocks.

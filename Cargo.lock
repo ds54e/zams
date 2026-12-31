@@ -43,6 +43,14 @@ name = "zams-detmath"
 version = "0.76.0"
 
 [[package]]
+name = "zams-lin"
+version = "0.76.0"
+dependencies = [
+ "zams-api",
+ "zams-pattern",
+]
+
+[[package]]
 name = "zams-osdi"
 version = "0.76.0"
 dependencies = [
@@ -58,6 +66,7 @@ name = "zams-solve"
 version = "0.76.0"
 dependencies = [
  "zams-api",
+ "zams-lin",
  "zams-osdi",
  "zams-pattern",
 ]
