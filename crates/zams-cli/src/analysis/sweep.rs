@@ -648,8 +648,9 @@ pub(super) fn run(
     }
     // A rebuilt DC curve has one table per bias, but only independent
     // curves can run in parallel. Keep the original table/run indices.
-    let rebuilt_dc =
-        command == "dc" && !flags.contains_key("--source") && plan.template.has_dc_curves();
+    let rebuilt_dc = matches!(command, "dc" | "dcmatch")
+        && !flags.contains_key("--source")
+        && plan.template.has_dc_curves();
     let dc_curves = rebuilt_dc
         .then(|| plan.template.scalar_points())
         .transpose()?;
@@ -710,7 +711,7 @@ pub(super) fn run(
         }
         Ok(())
     };
-    let point = |i, cache: &ModelCache, history: &mut Option<Box<super::RebuiltDc>>| {
+    let point = |i, cache: &ModelCache, history: &mut Option<Box<super::DcContinuation>>| {
         let mut table = Table {
             run: i,
             requests: requests.clone(),
@@ -768,6 +769,18 @@ pub(super) fn run(
             if command != "mc" {
                 crate::soa::check_assertions(&deck, crate::soa::Scope::Point(i))?;
             }
+            let curve = if dc_curves.is_some() {
+                plan.template.dc_curve(i)?
+            } else {
+                None
+            };
+            let mut carry = false;
+            if let Some((_, range)) = &curve {
+                carry = i + 1 < range.end;
+                if range.len() > 1 {
+                    table.dc_continuation = Some(history.take().unwrap_or_default());
+                }
+            }
             if mismatch {
                 let probe = if command == "stbmatch" {
                     super::lti::stb_probe(&deck, flags)?
@@ -782,7 +795,7 @@ pub(super) fn run(
                 };
                 if command == "dcmatch" && deck_dc {
                     if let Some(curve) = plan.template.parameter_curve(i, false)? {
-                        let mut history = super::dcmatch::CurveHistory::default();
+                        table.dc_continuation = Some(Box::default());
                         let mut sample = |j, mut deck: super::LoadedDeck, ledger| {
                             table.run = j;
                             let at = *deck
@@ -790,14 +803,13 @@ pub(super) fn run(
                                 .get(curve.axis)
                                 .ok_or("missing DC coordinate")?;
                             table.rebuilt_dc = [None, Some(at)];
-                            super::dcmatch::run_point(
+                            super::dcmatch::run(
                                 &mut deck,
                                 ledger,
                                 readout,
                                 &mut table,
                                 inner,
                                 |side| plan.frozen_point(j, side, cache),
-                                Some(&mut history),
                             )
                         };
                         sample(i, deck, ledger)?;
@@ -823,7 +835,9 @@ pub(super) fn run(
                 }
                 super::dcmatch::run(&mut deck, ledger, readout, &mut table, inner, |side| {
                     plan.frozen_point(i, side, cache)
-                })
+                })?;
+                *history = table.dc_continuation.take().filter(|_| carry);
+                Ok(())
             } else if let Some(spool) = &spool {
                 table.mc_files = super::mc::run(plan, i, deck, flags, &mut table, spool)?;
                 Ok(())
@@ -844,14 +858,9 @@ pub(super) fn run(
                         });
                     }
                 }
-                let mut carry = false;
                 let mut raw_curve = None;
                 if let Some(curves) = &dc_curves {
-                    if let Some((axis, range)) = plan.template.dc_curve(i)? {
-                        carry = i + 1 < range.end;
-                        if range.len() > 1 {
-                            table.dc_continuation = Some(history.take().unwrap_or_default());
-                        }
+                    if let Some((axis, range)) = curve {
                         if deck.measures.iter().any(|m| m.analysis == "dc") {
                             table.dc_sample = Some(Box::new(super::DcSample {
                                 specs: std::mem::take(&mut deck.measures),
@@ -963,7 +972,7 @@ fn run_parallel(
     count: usize,
     workers: usize,
     curves: Option<&[usize]>,
-    point: impl Fn(usize, &ModelCache, &mut Option<Box<super::RebuiltDc>>) -> Point + Sync,
+    point: impl Fn(usize, &ModelCache, &mut Option<Box<super::DcContinuation>>) -> Point + Sync,
     output: &mut Output,
 ) -> Result<()> {
     // Each worker owns a contiguous deck range and its cache. Only the

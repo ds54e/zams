@@ -22,6 +22,13 @@ same derivative. Connecting both pins to the same node gives a zero
 derivative. Transient tables include the gains of Spectre `vccs`, `vcvs`,
 `cccs` and `ccvs` sources and their SPICE equivalents.
 
+Transient tables also include diode `rs` when a series branch exists,
+JFET `vto`, `beta`, `lambda` and `is`, and BJT `is`, `bf`, `br` and active
+Early voltage and series resistances. Voltage- and current-controlled
+switches expose `ron` and finite `roff`. A discrete switch must stay in the
+same state throughout the recorded transient. Omit `--checkpoints` for
+both fixed-state and smooth switches. They require the full tape.
+
 For SPICE R, C, L, F and G cards, the value and derivative refer to the nominal card value before parallel copies are merged. For example, `C1 out 0 1n m=3` reports a value of 1 nF. Changing that card by 1 pF changes the total capacitance by 3 pF. The derivative includes this factor and any scaling from enclosing subcircuit calls.
 
 For scalar R, C and L cards in Spectre and embedded SPICE, `sens` and
@@ -92,8 +99,9 @@ network stays fixed as parameters change.
 * Use `--analysis noise --start 1meg --source Vin` for one output PSD. Set `--probe 'v(out)'` or use the output from the deck’s `.noise` card.
 * Use `--analysis tran --probe 'v(out);rise(out,0.5)'` with .tran for a
   terminal value and first rising crossing in seconds. Use `fall` for a
-  falling crossing. The reverse sweeps share one tape and hold the accepted
-  adaptive grid fixed. Memory scales with the number of stages.
+  falling crossing. Both names are case-insensitive. The reverse sweeps
+  share one tape and hold the accepted adaptive grid fixed. Memory scales
+  with the number of stages.
 
 The card map includes all devices sharing a parameter. Optional
 `--diffusion-depth 100n` replaces MOS diffusion areas and perimeters using
@@ -111,9 +119,28 @@ table supplies the nominal values for its columns.
 If any use of a parameter lacks an adjoint derivative, the whole column
 uses central differences of the full simulation (`central_fd`). For example,
 a parameter shared by a resistor and a coupling coefficient or a transient
-stop time requires two additional forward solves. At a bin boundary, the
-fallback uses a second-order one-sided stencil within the selected cell
-(`interior_fd`). A missing threshold crossing or loop metric stops
+stop time normally requires two additional forward solves. At a bin boundary,
+Zams uses a second-order one-sided difference within the selected cell
+(`interior_fd`).
+
+Independent adaptive time grids can amplify integration error in either
+transient difference. If step counts differ, steps are repeatedly rejected
+or adjacent slopes disagree beyond the numerical tolerance, Zams compares
+two spacings at tighter relative tolerances. It reduces the spacing if a
+wider step leaves the model bin or parameter domain. One-sided differences
+include a new nominal solve at each tolerance. The `fallback` field records
+this refinement.
+
+Zams reports exit 5 (`INCONCLUSIVE`) if the refined slopes differ by more
+than 5% and their difference over the wider span exceeds four times
+`rtol * abs(nominal) + atol`. Here `rtol` is the tighter of the deck setting
+and 1e-7. The absolute tolerance is `vntol` for voltages and `abstol` for
+currents. For crossings, Zams converts `vntol` to seconds using the local
+slew rate, `vntol / |dv/dt|`. It uses the smaller estimate from the two
+initial stencil points, with the minimum time step as a lower bound.
+Instantaneous jumps use the minimum time step.
+
+A missing threshold crossing or loop metric stops
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
 when `mismatch tran` cannot find a requested trigger or target crossing.
 

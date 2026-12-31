@@ -713,6 +713,9 @@ pub struct AdjointTape {
     // TR-BDF2 already stores the stage in biases. Keep other dense samples
     // separate so they do not change the public stage or heatmap indexing.
     dense: Vec<(Midpoint, Vec<f64>, TralStage)>,
+    // At source corners the outgoing polynomial can start at a different
+    // voltage than the incoming bias at the same time.
+    projections: Vec<(usize, Arc<[f64]>)>,
     injectable: Vec<bool>,
 }
 
@@ -884,6 +887,7 @@ impl AdjointTape {
             stages: vec![],
             steps: vec![],
             dense: vec![],
+            projections: vec![],
             injectable,
         };
         while let Some(&strobe) = stops.first() {
@@ -897,6 +901,9 @@ impl AdjointTape {
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;
+            if !Arc::ptr_eq(&step.first, &tape.biases[parent].x) {
+                tape.projections.push((parent, step.first));
+            }
             let middle = if step.method == Method::TrBdf2 {
                 tape.dense.push((kind, Vec::new(), TralStage::default()));
                 Some((step.start + GAMMA * h, step.stage.into(), tral.middle))
@@ -1026,6 +1033,32 @@ impl AdjointTape {
             left = right;
         }
         let value = measurement.value()?;
+        if let TransientObjective::Crossing {
+            node,
+            threshold,
+            direction,
+        } = objective
+        {
+            for (parent, outgoing) in &self.projections {
+                let incoming = &self.biases[*parent];
+                if incoming.t >= value {
+                    break;
+                }
+                let left = incoming.x[node.0];
+                let right = outgoing[node.0];
+                if (direction != CrossingDirection::Falling
+                    && left < threshold
+                    && right >= threshold)
+                    || (direction != CrossingDirection::Rising
+                        && left > threshold
+                        && right <= threshold)
+                {
+                    return Err(crate::api::AmsError::CrossingUnresolved(
+                        "threshold crossing at a source projection requires paired forward solves",
+                    ));
+                }
+            }
+        }
         if params.is_empty() && workers > 0 {
             return Ok((value, Vec::new()));
         }

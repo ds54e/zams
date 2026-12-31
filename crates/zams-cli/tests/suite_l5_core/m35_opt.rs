@@ -892,3 +892,363 @@ fn m35_1_divider_gradient_against_centered_difference() {
         assert!(relative <= 2.3e-9, "{load} ohm load: {relative:e}");
     }
 }
+
+#[test]
+fn design_resistor_includes_enclosing_parallel_copies() {
+    for (inner, local) in [(1, 1), (3, 1), (3, 2)] {
+        let body = format!(
+            "V1 in 0 1
+X1 in out outer m=2
+.subckt outer a b
+X2 a b inner m={inner}
+.ends
+.subckt inner a b
+R1 a b {{rr}} m={local}
+.ends
+RL out 0 10k"
+        );
+        let (r, fd) = resistor_fd(&body, &["rr", "--probe", "v(out)"]);
+        assert_eq!(r.methods, ["adjoint"]);
+        let copies = f64::from(2 * inner * local);
+        let expected = -10_000. * copies / (10_000. * copies + 1000.).powi(2);
+        let d = r.columns[0][0];
+        assert!(
+            (d / expected - 1.).abs() < 1e-8,
+            "{body}: {d} vs {expected}"
+        );
+        assert!((d / fd - 1.).abs() < 1e-8, "{body}: {d} vs {fd}");
+    }
+}
+
+#[test]
+fn design_uic_precharges_nonlinear_and_ddt_storage() {
+    let solve = |storage| {
+        let deck = Temp::write(&format!(
+            "* discharge
+.param r=1k
+{storage}
+R1 o 0 {{r}}
+.ic v(o)=2
+.tran 1n 1u uic
+.end\n"
+        ));
+        let args = ["r", "--analysis", "tran", "--probe", "v(o)"];
+        let (r, _) = design(&deck, &args);
+        let (values, _) = design(&deck, &[&args[..], &["--values"]].concat());
+        assert_eq!(r.y, values.y);
+        assert_eq!(r.methods, ["central_fd"]);
+        [r.y[0], r.columns[0][0]]
+    };
+    for (storage, equivalent) in [
+        ("C1 o 0 C='1n*(1+2*v(o))'", "C1 o 0 Q='1n*(x+x*x)'"),
+        ("B1 o 0 I={1n*ddt(v(o))}", "C1 o 0 1n"),
+    ] {
+        for (actual, expected) in solve(storage).into_iter().zip(solve(equivalent)) {
+            assert!(
+                (actual / expected - 1.).abs() < 1e-3,
+                "{storage}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn design_crossings_include_slope_jumps_at_source_corners() {
+    let check = |body, probes, expected: &[f64]| {
+        let deck = Temp::write(&format!(
+            "* source corner\n.param r=1k\n{body}\n.tran 50n 10u\n.end\n"
+        ));
+        let args = ["r", "--analysis", "tran", "--probe", probes];
+        let (r, _) = design(&deck, &args);
+        let (values, _) = design(&deck, &[&args[..], &["--values"]].concat());
+        assert_eq!(values.y, r.y);
+        assert_eq!(r.y.len(), expected.len());
+        for (i, &time) in expected.iter().enumerate() {
+            assert!((r.y[i] - time).abs() < 1e-18, "{r:?}");
+            assert_eq!(r.columns[0][i], 0.);
+        }
+    };
+    check(
+        "V1 a m PULSE(0 1 1u 0.1u 0.1u 1 2)
+E1 m 0 y 0 1
+V2 z 0 PULSE(0 1 5u 0.1u 0.1u 1 2)
+R2 z y {r}
+C2 y 0 0.3n
+C1 a 0 10p
+H1 e 0 V1 -50
+Re e 0 1k",
+        "rise(e,1m);fall(e,1m)",
+        &[1e-6, 1.1e-6],
+    );
+    let coil = "I1 0 e PULSE(0 1m 1u .1u .1u 2u 10u)
+L1 e x 10u
+Re x 0 {r}";
+    check(coil, "rise(e,50m)", &[1e-6]);
+    // A TR-BDF2 tape used to interpolate through the jump as a smooth rise.
+    check(
+        &format!("{coil}\n.options method=trbdf2"),
+        "rise(e,50m)",
+        &[1e-6],
+    );
+}
+
+#[test]
+fn design_transient_coupling_difference_resolves_the_signal() {
+    let deck = Temp::write(
+        "* coupled inductors
+.param k=0.4
+V1 in 0 PULSE(0 1 1n .1n .1n 8n 20n)
+R1 in a 50
+L1 a x 200n
+C1 x 0 1p
+L2 out 0 200n
+K1 L1 L2 {k}
+C2 out 0 1p
+R2 out 0 1000
+.tran .1n 17n
+.end\n",
+    );
+    let (r, _) = design(&deck, &["k", "--analysis", "tran", "--probe", "v(out)"]);
+    assert_eq!(r.methods, ["central_fd"]);
+    // Gear at reltol=1e-7 gives 4.332 and 4.900 mV at k=0.396 and 0.404.
+    let reference = (4.900e-3 - 4.332e-3) / 0.008;
+    let d = r.columns[0][0];
+    assert!((d / reference - 1.).abs() < 0.02, "{d} vs {reference}");
+}
+
+#[test]
+fn design_transient_rejects_an_unresolved_finite_difference() {
+    let deck = Temp::write(
+        "* discontinuous drive
+.param p=1
+V1 in 0 {if(p>1,1,0)}
+R1 in out 1k
+C1 out 0 1p
+.tran 1n 10n
+.end\n",
+    );
+    assert_unresolved_transient(&deck, "v(out)");
+}
+
+#[test]
+fn design_resistor_with_variable_inherited_copies_uses_full_difference() {
+    // At rr=1k the series resistance is rr / (1 + rr/1k). Its slope
+    // includes the change in the number of copies and is 1/4, not 1/2.
+    let (r, fd) = resistor_fd(
+        "V1 in 0 1
+X1 in out outer m={1+rr/1000}
+.subckt outer a b
+R1 a b {rr}
+.ends
+RL out 0 1k",
+        &["rr", "--probe", "v(out)"],
+    );
+    assert_eq!(r.methods, ["central_fd"]);
+    let d = r.columns[0][0];
+    assert!((d * 9000. + 1.).abs() < 1e-8, "{r:?}");
+    assert_eq!(d, fd);
+}
+
+#[test]
+fn design_crossing_after_opposite_projection_keeps_the_adjoint() {
+    for (current, bias, probe) in [("-1m", "2", "rise(e,-50m)"), ("1m", "-2", "fall(e,50m)")] {
+        let deck = Temp::write(&format!(
+            "* projection opposite to the requested edge
+.param r=1k
+I1 0 e PULSE(0 {current} 1u .1u .1u 20u 30u)
+L1 e x 10u
+Re x bias {{r}}
+V1 bias 0 PWL(0 0 2u 0 4u {bias})
+.options method=trbdf2
+.tran 50n 5u
+.end\n"
+        ));
+        let (r, _) = design(&deck, &["r", "--analysis", "tran", "--probe", probe]);
+        // After the negative (positive) jump, the bias ramp crosses at
+        // 2 us + (R * 1 mA - 50 mV) / (1 V/us) in either polarity.
+        assert_eq!(r.methods, ["adjoint"], "{r:?}");
+        assert!((r.y[0] - 2.95e-6).abs() < 1e-18, "{r:?}");
+        assert!((r.columns[0][0] - 1e-9).abs() < 1e-18, "{r:?}");
+    }
+}
+
+#[test]
+fn design_transient_insensitive_probe_survives_unequal_grids() {
+    // At half swing the 1 ns RC slews at 0.5 V/ns or just 5 mV/ns.
+    // Each stop time splits the step counts of the initial stencil.
+    for (swing, stop, probes, tolerance, slope_b) in [
+        (1_f64, "1.295565n", "v(a);v(b)", 5e-5, -0.231802),
+        (1., "1.295565n", "rise(a,0.5);v(b)", 5e-14, -0.231802),
+        (0.01, "1.286084n", "rise(a,5m);v(b)", 5e-13, -0.00234281),
+        (-0.01, "1.286084n", "fall(a,-5m);v(b)", 5e-13, 0.00234281),
+    ] {
+        let deck = Temp::write(&format!(
+            "* independent RCs on one adaptive grid
+.param p=1
+V1 in 0 pulse(0 {swing} 0.1n 0.1n 0.1n 20n 40n)
+R1 in a 1k
+C1 a 0 1p
+R2 in b {{p*500}}
+C2 b 0 1p
+.tran 0.4n {stop} uic
+.end\n",
+        ));
+        let args = ["p", "--analysis", "tran", "--probe", probes];
+        let steps = |set| {
+            design(&deck, &[&args[..], &["--set", set, "--values"]].concat())
+                .0
+                .work
+                .accepted
+        };
+        assert_ne!(steps("p=0.99999"), steps("p=1.00001"));
+        let (r, _) = design(&deck, &args);
+        assert_eq!(r.work.central, 6);
+        // The shared ideal drive isolates a. For b, differentiate the RC
+        // ramp response swing * (1 - tau/tr * (exp(-(t-tr)/tau) - exp(-t/tau))).
+        let d = &r.columns[0];
+        assert!(d[0].abs() < tolerance, "{r:?}");
+        assert!((d[1] - slope_b).abs() < 1e-4 * swing.abs(), "{r:?}");
+    }
+}
+
+#[test]
+fn design_transient_stationary_point_avoids_spurious_refinement() {
+    let deck = Temp::write(
+        "* stationary voltage with a nonzero third derivative
+.param p=1
+V1 x 0 {1+(p-1)*(p-1)*p}
+R1 x 0 1k
+.tran 1n 10n
+.end\n",
+    );
+    let (r, _) = design(&deck, &["p", "--analysis", "tran", "--probe", "v(x)"]);
+    assert_eq!(r.work.central, 2);
+    assert!(r.columns[0][0].abs() < 1e-8, "{r:?}");
+}
+
+#[test]
+fn design_transient_refined_stationary_point_at_zero_volts() {
+    // The unrelated RC forces refinement. Even with no integration
+    // error the two central slopes of p*(p-1)^2 differ by 75%.
+    let deck = Temp::write(
+        "* zero-voltage stationary point
+.param p=1
+Vx x 0 {(p-1)*(p-1)*p}
+Rx x 0 1k
+V1 in 0 pulse(0 1 0.1n 0.1n 0.1n 20n 40n)
+R1 in a 1k
+C1 a 0 1p
+.tran .4n 1.3n uic
+.end\n",
+    );
+    let (r, _) = design(&deck, &["p", "--analysis", "tran", "--probe", "v(x)"]);
+    assert_eq!(r.work.central, 6);
+    assert!(r.columns[0][0].abs() < 1e-6, "{r:?}");
+}
+
+const BIN_MODELS: &str = "Vdd dd 0 1.8
+Vg g 0 0.8
+R1 dd out 5k
+.model nch.1 nmos level=1 lmin=0 lmax=2u wmin=0 wmax=2u vto=0.4 kp=100u
+.model nch.2 nmos level=1 lmin=0 lmax=2u wmin=2u wmax=5u vto=0.6 kp=100u
+M1 out g 0 0 nch w={p*2u} l=1u";
+
+#[test]
+fn design_transient_refinement_stays_inside_bin_and_coupling_domain() {
+    for (p, body) in [
+        ("1.0005", BIN_MODELS),
+        ("0.9995", "L1 a 0 1u\nL2 b 0 1u\nK1 L1 L2 {p}"),
+    ] {
+        // A 0.1% step leaves the cell or exceeds unity coupling. Large
+        // curvature triggers refinement, but the central slope is exactly 1.
+        let deck = Temp::write(&format!(
+            "* narrow domain
+.param p={p}
+{body}
+V1 x 0 {{p-{p}+1e5*(p-{p})*(p-{p})}}
+R2 x 0 1k
+.tran 1n 10n uic
+.end\n"
+        ));
+        let (r, _) = design(&deck, &["p", "--analysis", "tran", "--probe", "v(x)"]);
+        assert_eq!(r.methods, ["central_fd"]);
+        assert!(r.work.central >= 6, "{r:?}");
+        assert!((r.columns[0][0] - 1.).abs() < 1e-8, "{r:?}");
+    }
+}
+
+fn unresolved_transient(body: &str, probe: &str) {
+    let deck = Temp::write(&format!(
+        "* discontinuous readout\n.param p=1\n{body}\n.tran .1n 5n uic\n.end\n"
+    ));
+    assert_unresolved_transient(&deck, probe);
+}
+
+fn assert_unresolved_transient(deck: &Temp, probe: &str) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sens")
+        .arg(&deck.0)
+        .args(["--analysis", "tran", "--design", "p", "--probe", probe])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("unresolved transient finite difference for p"));
+}
+
+#[test]
+fn design_transient_disagreement_uses_probe_units_and_deck_tolerances() {
+    // One nanosecond is significant here even though 1e-9 < vntol.
+    unresolved_transient(
+        "V1 x 0 pulse(0 1 {if(p>1,2n,1n)} 1n 1n 20n 40n)\nR1 x 0 1k",
+        "rise(x,0.5)",
+    );
+    let step = "V1 x 0 {if(p>1,1n,0)}\nR1 x 0 1";
+    unresolved_transient(step, "i(V1)");
+    unresolved_transient(&format!("{step}\n.options vntol=1e-13"), "v(x)");
+}
+
+#[test]
+fn design_transient_uppercase_crossings_reject_timing_jumps() {
+    for probe in ["RISE(x,0.5)", "FALL(x,0.5)"] {
+        unresolved_transient(
+            "V1 x 0 pulse(0 1 {if(p>1,2n,1n)} 1n 1n 1n 40n)\nR1 x 0 1k",
+            probe,
+        );
+    }
+}
+
+#[test]
+fn design_transient_rejects_discontinuities_on_either_interior_stencil() {
+    for (w, op) in [("p", ">"), ("(2-p)", "<")] {
+        let models = BIN_MODELS.replace("p*2u", &format!("{w}*2u"));
+        unresolved_transient(
+            &format!("{models}\nV1 x 0 {{if(p{op}1,1,0)}}\nR2 x 0 1k"),
+            "v(x)",
+        );
+    }
+}
+
+#[test]
+fn design_transient_refines_inside_selected_bin() {
+    let deck = Temp::write(&format!(
+        "* one-sided stationary point and linear MOS width response
+.param p=1
+{BIN_MODELS}
+Vx x 0 {{(p-1)*(p-1)*p}}
+Rx x 0 1k
+V1 in 0 pulse(0 1 .1n .1n .1n 20n 40n)
+R3 in a 1k
+C3 a 0 1p
+.tran .4n 1.3n uic
+.end\n"
+    ));
+    let (r, _) = design(
+        &deck,
+        &["p", "--analysis", "tran", "--probe", "v(x);v(out)"],
+    );
+    assert_eq!(r.methods, ["interior_fd"]);
+    assert!(r.work.central > 2, "{r:?}");
+    assert!(r.columns[0][0].abs() < 1e-6, "{r:?}");
+    assert!((r.columns[0][1] + 0.02).abs() < 1e-7, "{r:?}");
+}

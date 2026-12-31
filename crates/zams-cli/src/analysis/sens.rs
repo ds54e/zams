@@ -481,6 +481,7 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
             _ => {}
         }
     }
+    params.extend(c.transient_device_parameters().into_iter().map(primitive));
     let (labels, params) = params.into_iter().unzip();
     Ok(TransientAxes {
         labels,
