@@ -50,11 +50,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zams-pattern"
+version = "0.74.0"
+
+[[package]]
 name = "zams-solve"
 version = "0.74.0"
 dependencies = [
  "zams-api",
  "zams-osdi",
+ "zams-pattern",
 ]
 
 [[package]]

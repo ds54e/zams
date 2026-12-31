@@ -16,6 +16,7 @@ verify-driver-breaks = []
 [dependencies]
 zams-api = { path = "../zams-api" }
 zams-osdi = { path = "../zams-osdi" }
+zams-pattern = { path = "../zams-pattern" }
 
 
 [[bench]]

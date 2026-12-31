@@ -4,6 +4,7 @@ members = [
     "crates/zams-api",
     "crates/zams-detmath",
     "crates/zams-osdi",
+    "crates/zams-pattern",
     "crates/zams-solve",
     "crates/zams-vams",
     "crates/zams-cli",
@@ -19,6 +20,9 @@ opt-level = 1
 debug = 0
 
 [profile.dev.package.zams-solve]
+opt-level = 2
+
+[profile.dev.package.zams-pattern]
 opt-level = 2
 
 [profile.dev.package.zams-osdi]

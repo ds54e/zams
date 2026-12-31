@@ -1,0 +1,6 @@
+[package]
+repository.workspace = true
+name = "zams-pattern"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"

@@ -121,63 +121,11 @@ fn symmetric_fill(a: &CscPattern, perm: &[usize], row: &[usize]) -> usize {
 }
 
 pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
-    let mut blocks = Vec::new();
-    visit_blocks(a, matched, |block| blocks.push(std::mem::take(block)));
-    blocks
+    zams_pattern::btf(&a.as_view(), matched)
 }
 
-/// Tarjan's stack emits sinks first. A column-to-matched-row edge therefore
-/// points into the same block or an earlier block (upper triangular form).
-fn visit_blocks(a: &CscPattern, matched: &[usize], mut emit: impl FnMut(&mut Vec<usize>)) {
-    let owner = inverse(matched);
-    let mut number = vec![NONE; a.n];
-    let mut low = vec![0; a.n];
-    let mut pending = Vec::new();
-    let mut on_stack = vec![false; a.n];
-    let mut dfs = Vec::new();
-    let mut block = Vec::new();
-    let mut time = 0;
-    for root in 0..a.n {
-        if number[root] != NONE {
-            continue;
-        }
-        dfs.push((root, a.column(root)));
-        while let Some((v, edges)) = dfs.last_mut() {
-            let v = *v;
-            if number[v] == NONE {
-                number[v] = time;
-                low[v] = time;
-                time += 1;
-                pending.push(v);
-                on_stack[v] = true;
-            }
-            if let Some(s) = edges.next() {
-                let w = owner[a.row_idx[s]];
-                if number[w] == NONE {
-                    dfs.push((w, a.column(w)));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(number[w]);
-                }
-            } else {
-                if low[v] == number[v] {
-                    block.clear();
-                    loop {
-                        let w = pending.pop().unwrap();
-                        on_stack[w] = false;
-                        block.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    emit(&mut block);
-                }
-                dfs.pop();
-                if let Some((parent, _)) = dfs.last() {
-                    low[*parent] = low[*parent].min(low[v]);
-                }
-            }
-        }
-    }
+fn visit_blocks(a: &CscPattern, matched: &[usize], emit: impl FnMut(&mut Vec<usize>)) {
+    zams_pattern::visit_blocks(&a.as_view(), matched, emit)
 }
 
 type Priority = (usize, usize);

@@ -117,7 +117,7 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-pattern/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
       - name: Fetch locked dependencies
