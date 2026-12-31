@@ -374,10 +374,15 @@ impl Study {
                     } else {
                         vec![scalar(j)?]
                     };
+                    // Map island names are case-sensitive. Only the local
+                    // SPICE parameter participates in case folding.
+                    let mut key = key.to_owned();
+                    let start = key.find('.').map_or(0, |i| i + 1);
+                    key[start..].make_ascii_lowercase();
                     if values.is_empty()
                         || key.contains(['=', '\0'])
                         || values.iter().any(|v| v.contains('\0'))
-                        || s.sets.insert(key.to_ascii_lowercase(), values).is_some()
+                        || s.sets.insert(key, values).is_some()
                     {
                         return Err("invalid set axis".into());
                     }

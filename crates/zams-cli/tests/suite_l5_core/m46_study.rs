@@ -3563,3 +3563,18 @@ Vx x 0 0
         assert_eq!(design["payload"]["values"].at(0), psd);
     }
 }
+
+#[test]
+fn issue_1532_study_set_preserves_island_case_and_folds_the_parameter() {
+    let f = Case::new();
+    let study = island_study(&f, "rl")
+        .replace("ia.", "IA.")
+        .replace(r#""sets":{}"#, r#""sets":{"IA.RL":"3k","ia.rl":"10k"}"#);
+    let map = fs::read_to_string(f.0.join("map.json")).unwrap();
+    f.write("map.json", map.replace("ia", "IA").replace("ib", "ia"));
+    let report = f.run(&study, "out", 1);
+    let sets = &report["points"].array()[0]["coordinate"]["sets"];
+    assert_eq!(sets["IA.rl"].string(), "3000");
+    assert_eq!(sets["ia.rl"].string(), "10000");
+    assert_eq!(report["overall"]["specs"].array()[1]["mean"].number(), 0.75);
+}
