@@ -2,6 +2,17 @@
 # Strict Linux gate for the portable cold-home test. Requires a systemd user
 # manager with seccomp and permission to create user and network namespaces.
 set -euo pipefail
+
+# systemd-run -E passes an empty string for an unset TMPDIR. The test
+# changes directories before spawning its copy of zams, so use an absolute path.
+if [[ -n ${TMPDIR:-} ]]; then
+    TMPDIR=$(realpath -e -- "$TMPDIR")
+else
+    TMPDIR=$(mktemp -d)
+    trap 'rmdir -- "$TMPDIR"' EXIT
+fi
+export TMPDIR
+
 cd "$(dirname "$0")/.."
 host=$(rustc -vV | sed -n 's/^host: //p')
 [[ $host == *-linux-* ]] || { echo "Linux host required" >&2; exit 1; }
