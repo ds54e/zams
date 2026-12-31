@@ -6843,3 +6843,60 @@ Cf v 0 50p
         assert!((cell(&text, 0, "sigma_dT_s") / (c / f0).sqrt() - 1.).abs() < 1e-6);
     }
 }
+
+#[test]
+fn issue_1567_coupled_lc_pi_sections_round_trip_through_touchstone() {
+    let b = Bench::new();
+    let deck = "coupled LC pair
+P1 a0 0 port=1 z0=50 dc=0
+P2 b0 0 port=2 z0=50 dc=0
+P3 a2 0 port=3 z0=50 dc=0
+P4 b2 0 port=4 z0=50 dc=0
+Ca0 a0 0 50f
+Cb0 b0 0 50f
+Cc0 a0 b0 10f
+La1 a0 xa1 250p
+Ra1 xa1 a1 .5
+Lb1 b0 xb1 250p
+Rb1 xb1 b1 .5
+K1 La1 Lb1 .2
+Ca1 a1 0 100f
+Cb1 b1 0 100f
+Cc1 a1 b1 20f
+La2 a1 xa2 250p
+Ra2 xa2 a2 .5
+Lb2 b1 xb2 250p
+Rb2 xb2 b2 .5
+K2 La2 Lb2 .2
+Ca2 a2 0 50f
+Cb2 b2 0 50f
+Cc2 a2 b2 10f
+.end";
+    let sweep = [
+        "--start", "0.1g", "--stop", "10g", "--points", "100", "--scale", "lin",
+    ];
+    let reference = csv(&success(b.run(
+        "lc.sp",
+        deck,
+        &[&sweep[..], &["--touchstone", "lc.s4p"]].concat(),
+    )));
+    let fitted = format!(
+        "fitted pair\n{}\nY1 a0 0 b0 0 a2 0 b2 0 nport file=\"lc.s4p\"\n.end",
+        deck.lines().skip(1).take(4).collect::<Vec<_>>().join("\n")
+    );
+    let actual = csv(&success(b.run("fit.sp", &fitted, &sweep)));
+    assert_eq!(actual.len(), 100);
+    // Include the weak cross-coupling paths and held-out frequencies.
+    for column in (1..33).step_by(2) {
+        let mut error = 0.;
+        let mut power = 0.;
+        for (row, want) in actual.iter().zip(&reference) {
+            assert_eq!(row[0], want[0]);
+            for i in [column, column + 1] {
+                error += (row[i] - want[i]).powi(2);
+                power += want[i].powi(2);
+            }
+        }
+        assert!(error < 1e-6 * power, "column {column}: {error} / {power}");
+    }
+}

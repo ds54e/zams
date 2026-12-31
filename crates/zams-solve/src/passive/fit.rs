@@ -401,7 +401,20 @@ pub(super) fn fit(
         if d.len() != n || d.iter().any(|v| !v.is_finite() || *v < 0.) {
             return Err(error("expected a finite nonnegative delay for each port"));
         }
-        fit_core(&w, data, order, d, through, peak, score)
+        let balanced =
+            n == 4 && through.is_none() && d == [0.; 4] && order > 0 && order.is_multiple_of(4);
+        let model = fit_core(&w, data, order, d, through, peak, score);
+        if balanced {
+            let residual = model.as_ref().map_or(f64::INFINITY, score);
+            if residual > 1e-6 {
+                if let Some(modal) = fit_balanced(hz, data, order / 4, peak) {
+                    if score(&modal) < residual {
+                        return Ok(modal);
+                    }
+                }
+            }
+        }
+        model
     };
     if let Some(d) = delays {
         return candidate(d.to_vec());
@@ -430,6 +443,56 @@ pub(super) fn fit(
         }
     }
     delayed
+}
+
+// In an end-symmetric coupled pair the four parity channels can have
+// distinct, nearly coincident poles. Fitting a common denominator to weak
+// crosstalk and strong through paths can lose those poles. Diagonalize
+// with the orthonormal Walsh basis used by modal_bound, then reassemble
+// the scalar fits and certify the complete realization in port space.
+fn fit_balanced(hz: &[f64], data: &[C], order: usize, peak: f64) -> Option<PassiveModel> {
+    let matrices = data.as_chunks::<16>().0;
+    let parity = |index: usize| (index / 4) ^ (index % 4);
+    if matrices.iter().any(|s| {
+        s.iter()
+            .enumerate()
+            .any(|(i, &z)| (z - s[parity(i)]).abs() > 128. * f64::EPSILON * peak)
+    }) {
+        return None;
+    }
+    let mut direct = vec![0.; 16];
+    let mut scale = 1_f64;
+    let mut modes = Vec::new();
+    for k in 0..4 {
+        // Outer product of column k with itself. Each entry is +/- 1/4.
+        let projector = std::array::from_fn::<_, 16, _>(|i| {
+            if (parity(i) & k).count_ones().is_multiple_of(2) {
+                0.25
+            } else {
+                -0.25
+            }
+        });
+        let samples: Vec<_> = matrices
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .zip(projector)
+                    .fold(C::default(), |sum, (&z, p)| sum + z * p)
+            })
+            .collect();
+        let scalar = PassiveModel::fit(1, hz, &samples, order, Some(&[0.])).ok()?;
+        scale = scale.min(scalar.passivity_scale());
+        for (d, p) in direct.iter_mut().zip(projector) {
+            *d += scalar.direct[0] * p;
+        }
+        modes.extend(scalar.modes.into_iter().map(|m| Mode {
+            pole: m.pole,
+            residue: projector.map(|p| m.residue[0] * p).to_vec(),
+        }));
+    }
+    let mut model = PassiveModel::from_modes(vec![0.; 4], direct, modes).ok()?;
+    model.scale *= scale;
+    Some(model)
 }
 
 fn fit_core(
