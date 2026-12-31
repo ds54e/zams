@@ -15936,6 +15936,28 @@ C1 p 0 10p
 }
 
 #[test]
+fn issue_1511_forced_choke_keeps_adaptive_voltage_and_sigma() {
+    for load in [
+        "V9 z 0 1\nR9 z y 1k\nD9 y 0 dm\n.model dm d is=1e-14",
+        "E9 y 0 a 0 1\nR9 y 0 1k",
+    ] {
+        let deck = Deck::new(&format!(
+            "Forced choke at two full periods
+Iin 0 a SIN(0 1m 100meg)
+L1 a 0 {{agauss(1u,10n,1)}}
+{load}
+.tran 0.5n 20n
+.end"
+        ));
+        let csv = output(deck.run_exact("tranmatch", &["--probe", "v(a)"]));
+        let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        let peak = 1e-6 * std::f64::consts::TAU * 100e6 * 1e-3;
+        close(fields[1].parse().unwrap(), peak, 1e-4);
+        close(fields[3].parse().unwrap(), 0.01 * peak, 1e-6);
+    }
+}
+
+#[test]
 fn tranmatch_forced_inductor_lands_on_decimal_stop() {
     for (step, stop) in [
         ("100p", "1u"),

@@ -19568,6 +19568,38 @@ impl Circuit {
         })
     }
 
+    // A KCL row containing just one winding fixes its current even when
+    // other rows sense the terminal voltage. Only the incident analytic
+    // current drives set the time scale of the differentiated constraint.
+    pub(crate) fn forced_winding_frequency(&self) -> f64 {
+        if !self.has_inductors() {
+            return 0.;
+        }
+        let forced = |pin: Node| {
+            let pin = self.residual_row(pin);
+            if pin == GROUND || self.source_branch(pin.0) || self.differential(pin.0) {
+                return false;
+            }
+            let mut terms = self.core.g.row(pin.0).iter().filter(|(_, g)| *g != 0.);
+            terms
+                .next()
+                .is_some_and(|&(j, _)| self.core.is_inductor_row(j))
+                && terms.next().is_none()
+        };
+        self.core
+            .sources
+            .iter()
+            .filter_map(|&(p, n, ref s)| match s {
+                Source::Analytic(w)
+                    if w.breaks()[0] < self.core.channel_stop && (forced(p) || forced(n)) =>
+                {
+                    Some(w.max_frequency())
+                }
+                _ => None,
+            })
+            .fold(0., f64::max)
+    }
+
     pub(crate) fn max_source_step(&self) -> f64 {
         // The channel substeps resolve all incoming boundaries. Also
         // resolve the shortest driven pulse at the external ports, on

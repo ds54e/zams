@@ -2797,6 +2797,17 @@ impl Simulator {
         circuit.check_startup_rows()?;
         circuit.reset_channels(dc, prepare_band)?;
         config.max_step = config.max_step.min(circuit.max_source_step());
+        if config.adaptive && config.method == Method::TrBdf2 {
+            // The BDF endpoint approximates L di/dt with O((ωh)²) error.
+            // TR carries that voltage into the next midpoint. Near a zero,
+            // cutting only the new step cannot reduce the inherited error.
+            // Bound the incoming phase step as well, retaining all LTE tests.
+            let hz = circuit.forced_winding_frequency();
+            if hz > 0. {
+                let bound = config.rtol.sqrt() / (std::f64::consts::TAU * hz);
+                config.max_step = config.max_step.min(bound.max(config.min_step));
+            }
+        }
         if config.min_step > config.max_step {
             if let Some(capture) = &circuit.forensics {
                 capture.trial(0., 0., config.method, None);
