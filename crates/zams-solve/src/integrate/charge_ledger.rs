@@ -32,6 +32,9 @@ pub struct SourceChargeLedger {
     /// Net electrical nodal charge at the origin and current right limit, in C.
     pub initial_charge: f64,
     pub stored_charge: f64,
+    /// An ideal voltage loop made impulse currents indeterminate. The
+    /// reported integrals omit those impulses for the rest of this ledger.
+    pub unresolved_impulse: bool,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +51,8 @@ pub(crate) struct SourceChargeWindow {
     steps: usize,
     gear: Vec<GearStep>,
     increments: Vec<f64>,
+    initial_charge: Option<f64>,
+    unresolved_impulse: bool,
 }
 
 #[derive(Debug)]
@@ -73,7 +78,12 @@ impl SourceChargeWindow {
                 src.accumulate();
             }
         }
+        // A window starting at DC can activate a modal layout.
+        if let Some(dc) = self.initial_charge {
+            ledger.initial_charge = dc;
+        }
         ledger.steps += self.steps as u64;
+        ledger.unresolved_impulse |= self.unresolved_impulse;
     }
 }
 
@@ -129,7 +139,8 @@ impl SourceChargeLedger {
 
     /// Net source delivery less the change in stored charge, in C. This
     /// includes charge leaving through other paths to ground (e.g. a load
-    /// resistor). It measures conservation directly for a closed return.
+    /// resistor). It measures conservation directly for a closed return
+    /// when [Self::unresolved_impulse] is false.
     pub fn residual(&self) -> f64 {
         self.delivered() - self.stored_change()
     }
@@ -142,61 +153,25 @@ impl SourceChargeLedger {
             sources,
             initial_charge,
             stored_charge: initial_charge,
+            unresolved_impulse: false,
         }
     }
 
-    // The original disk format already carries the time, accepted count
-    // and minimum step. For a uniform BE mesh with prescribed currents and
-    // zero initial charge those fields suffice to replay the sum, including
-    // compensation. The writer verifies the entire reconstruction before
-    // omitting the extension. Bound the work even for untrusted counters.
-    pub(super) fn uniform_be(
-        &self,
-        c: &Circuit,
-        config: &super::Config,
-        stats: &super::Stats,
-        time: f64,
-    ) -> Option<Self> {
-        let steps = stats.accepted;
-        let h = stats.min_accepted;
-        if config.method != Method::BackwardEuler
-            || config.adaptive
-            || config.uic
-            || steps == 0
-            || h <= 0.
-            || h * steps as f64 != time
-            || self.sources.is_empty()
-            || steps.saturating_mul(self.sources.len() as u64) > 65_536
-            || self
-                .sources
-                .iter()
-                .any(|src| src.branch.is_some() || c.transient_current(src.index, 0.) != 0.)
-        {
-            return None;
-        }
-        let mut sources = self.sources.to_vec();
-        for src in &mut sources {
-            src.charge = 0.;
-            src.compensation = 0.;
-            for i in 1..=steps {
-                src.increment = h * (src.sign * c.transient_current(src.index, h * i as f64));
-                src.accumulate();
-            }
-        }
-        Some(Self {
-            steps,
-            sources: sources.into(),
-            initial_charge: 0.,
-            stored_charge: self.stored_charge,
-        })
-    }
+    // Circuit sizes fit below the top bit. Leave the original encoding
+    // intact for every ledger with fully determined branch currents.
+    const UNRESOLVED: u64 = 1 << 63;
 
     // Metadata is reconstructed from the destination circuit. Only the
     // compensated integral, Gear history and reference charge cross the wire.
     pub(super) fn encode(&self, w: &mut Encoder) {
         w.word(self.steps);
         w.float(self.initial_charge);
-        w.word(self.sources.len() as u64);
+        let flag = if self.unresolved_impulse {
+            Self::UNRESOLVED
+        } else {
+            0
+        };
+        w.word(self.sources.len() as u64 | flag);
         for src in self.sources.iter() {
             w.float(src.charge);
             w.float(src.compensation);
@@ -207,7 +182,12 @@ impl SourceChargeLedger {
     pub(super) fn decode(&mut self, r: &mut Decoder) -> crate::Result<()> {
         self.steps = r.word()?;
         self.initial_charge = r.finite()?;
-        if self.steps == 0 || self.steps == u64::MAX || r.size()? != self.sources.len() {
+        let count = r.word()?;
+        self.unresolved_impulse = count & Self::UNRESOLVED != 0;
+        if self.steps == 0
+            || self.steps == u64::MAX
+            || count & !Self::UNRESOLVED != self.sources.len() as u64
+        {
             return Err(invalid());
         }
         for src in Arc::make_mut(&mut self.sources) {
@@ -237,8 +217,9 @@ impl SourceChargeLedger {
                 coefficients: gear_coefficients(h, previous_h),
                 samples: Vec::with_capacity(sources.len()),
             });
-        for (i, src) in sources.iter_mut().enumerate() {
-            let [start, stage, end] = scratch.currents.get(i).copied().unwrap_or_else(|| {
+        let mut captured = scratch.currents.drain(..);
+        for src in sources.iter_mut() {
+            let [start, stage, end] = captured.next().unwrap_or_else(|| {
                 src.currents(
                     [c, c],
                     step.start..step.end,
@@ -265,10 +246,15 @@ impl SourceChargeLedger {
                 }
             };
         }
-        if let Some((left, right)) = jump {
-            Self::add_impulses(sources, left, right, gear.as_mut());
-        }
+        let unresolved = jump.is_some_and(|(left, right)| {
+            !Self::add_impulses(c, sources, left, right, gear.as_mut())
+        });
+        self.unresolved_impulse |= unresolved;
         if let Some(window) = &mut scratch.window {
+            if step.start == 0. {
+                window.initial_charge = Some(self.initial_charge);
+            }
+            window.unresolved_impulse |= unresolved;
             if let Some(record) = gear {
                 window.gear.push(record);
             } else {
@@ -290,18 +276,25 @@ impl SourceChargeLedger {
     // projection. Peel leaf terminals so series sources share the transfer
     // without counting a floating transfer twice at the ground boundary.
     fn add_impulses(
+        c: &Circuit,
         sources: &mut [SourceCharge],
         left: &[f64],
         right: &[f64],
         mut gear: Option<&mut GearStep>,
-    ) {
-        let mut nodes = BTreeMap::new();
-        for (edge, src) in sources
+    ) -> bool {
+        let reported: BTreeMap<_, _> = sources
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.branch.is_some())
-        {
-            for pin in src.terminals {
+            .filter_map(|(i, src)| Some((src.branch?, i)))
+            .collect();
+        let branches: Vec<_> = c.impulse_branches().collect();
+        let mut nodes = BTreeMap::new();
+        let mut unresolved = branches.len();
+        for (edge, &(_, pins)) in branches.iter().enumerate() {
+            if pins[0] == pins[1] {
+                continue;
+            }
+            for pin in pins {
                 if pin != GROUND {
                     let (_, incident) = nodes
                         .entry(pin)
@@ -320,12 +313,19 @@ impl SourceChargeLedger {
                 continue;
             };
             let Some(&edge) = edges.first() else { continue };
-            let src = &mut sources[edge];
-            let [p, n] = src.terminals;
-            let impulse = if pin == p { delta } else { -delta };
-            src.increment += impulse;
-            if let Some(record) = &mut gear {
-                record.samples[edge][1] = impulse;
+            unresolved -= 1;
+            let (row, [p, n]) = branches[edge];
+            if let Some(&i) = reported.get(&row) {
+                let src = &mut sources[i];
+                let impulse = if pin == src.terminals[0] {
+                    delta
+                } else {
+                    -delta
+                };
+                src.increment += impulse;
+                if let Some(record) = &mut gear {
+                    record.samples[i][1] = impulse;
+                }
             }
             let other = if pin == p { n } else { p };
             if let Some((charge, remaining)) = nodes.get_mut(&other) {
@@ -336,6 +336,7 @@ impl SourceChargeLedger {
                 }
             }
         }
+        unresolved == 0
     }
 }
 
@@ -414,6 +415,265 @@ mod tests {
     use Method::{BackwardEuler, Gear2, SpiceTrap, TrBdf2, Trapezoidal};
 
     #[test]
+    fn voltage_impulse_crosses_a_dependent_branch() -> Result<()> {
+        let c = parse_netlist("V1 a 0 PWL(0 0 1 0 1 1 2 1)\nE1 b a c 0 1\nRc c 0 1k\nC1 b 0 1u")?;
+        let b = c.node("b").unwrap();
+        let config = Config {
+            method: BackwardEuler,
+            initial_step: 0.25,
+            max_step: 0.25,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.advance(1.)?;
+        assert_eq!(sim.voltage(b), 1.);
+        let book = sim.source_charge_ledger();
+        assert_eq!(book.sources.len(), 1);
+        assert!(!book.unresolved_impulse);
+        assert_eq!(book.get("V1").unwrap().charge, 1e-6);
+        assert_eq!(book.residual(), 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn only_independent_voltage_laws_are_reported() -> Result<()> {
+        let mut builder = crate::CircuitBuilder::new();
+        let a = builder.node("a");
+        let b = builder.node("b");
+        builder.voltage(a, GROUND, crate::Source::Dc(1.));
+        builder.dependent_voltage_with_offset("B1", b, a, 0.1)?;
+        let c = builder.build()?;
+        assert_eq!(c.impulse_branches().count(), 2);
+        let sources: Vec<_> = c.charge_sources().collect();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].terminals, [a, GROUND]);
+        Ok(())
+    }
+
+    #[test]
+    fn voltage_loop_flags_indeterminate_impulses_across_replay() -> Result<()> {
+        // Two parallel ideal laws have no unique current split. Exercise
+        // the observer directly without requiring a singular MNA solve.
+        let c = parse_netlist("V1 a 0 0\nE1 a 0 c 0 1\nRc c 0 1k\nC1 a 0 1u")?;
+        let left = c.initial();
+        let mut right = left.clone();
+        right[c.node("a").unwrap().0] = 1e-6;
+        let s = DenseStep {
+            start: 0.,
+            middle: 0.5,
+            end: 1.,
+            method: BackwardEuler,
+            first: left.clone().into(),
+            stage: left.clone(),
+            last: left.clone().into(),
+        };
+        let mut book = SourceChargeLedger::new(&c, &left);
+        let mut prefix = book.clone();
+        let mut scratch = SourceScratch {
+            window: Some(Box::default()),
+            ..Default::default()
+        };
+        book.commit(&s, 0., &c, &mut scratch, 1e-6, Some((&left, &right)));
+        assert!(book.unresolved_impulse);
+        scratch.window.unwrap().append(&mut prefix);
+        assert!(prefix.unresolved_impulse);
+        let mut bytes = Encoder(Vec::new());
+        book.encode(&mut bytes);
+        let mut restored = SourceChargeLedger::new(&c, &right);
+        restored.decode(&mut Decoder(&bytes.0))?;
+        assert_eq!(restored, book);
+        Ok(())
+    }
+
+    fn biased_current() -> Result<Simulator> {
+        let c = parse_netlist("I1 0 a PWL(0 0 1 1u)\nR1 a 0 10k\nC1 a 0 1u\n.ic V(a)=2")?;
+        let config = Config {
+            method: BackwardEuler,
+            adaptive: false,
+            initial_step: 0.0625,
+            max_step: 0.0625,
+            ..Config::default()
+        };
+        Simulator::new(c, config, vec![], true)
+    }
+
+    fn assert_fresh(sim: &Simulator) {
+        let book = sim.source_charge_ledger();
+        let a = sim.circuit.node("a").unwrap();
+        assert_ne!(sim.accepted_charge()[a.0], 0.);
+        assert_eq!(book.initial_charge, sim.accepted_charge()[a.0]);
+        assert_eq!(book.steps, 0);
+        assert_eq!(book.delivered(), 0.);
+        assert_eq!(book.residual(), 0.);
+    }
+
+    #[test]
+    fn legacy_checkpoint_does_not_invent_zero_bias_history() -> Result<()> {
+        let mut sim = biased_current()?;
+        assert_eq!(sim.source_charge_ledger().initial_charge, 2e-6);
+        sim.advance(0.5)?;
+        let mut image = Vec::new();
+        sim.save_analog(&mut image)?;
+        assert!(!image.windows(8).any(|w| w == b"SRCCHG01"));
+        sim.advance(1.)?;
+        sim.restart_analog(&image[..])?;
+        assert_fresh(&sim);
+        Ok(())
+    }
+
+    #[test]
+    fn untagged_bridge_bytes_start_at_restored_bias() -> Result<()> {
+        use crate::{
+            api::{PhysTime, SvTick},
+            AnalogSolverBridge, BridgeCheckpoint,
+        };
+        let build = || AnalogSolverBridge::new(biased_current()?, 0.0625, 4);
+        let mut live = build()?;
+        let at = PhysTime::at(SvTick(8));
+        live.drain_through(at, &[])?;
+        live.seal_with_mesh(at, 0, &[], |_, _| {})?;
+        let image = BridgeCheckpoint::read_from(live.checkpoint()?.as_bytes())?;
+        let mut other = build()?;
+        other.restore_checkpoint(&image)?;
+        assert_fresh(other.simulator());
+        Ok(())
+    }
+
+    #[test]
+    fn biased_rc_ladder_retains_charge_in_active_modal_coordinates() -> Result<()> {
+        use std::fmt::Write;
+        let mut deck = String::from("V1 n0 0 PWL(0 1 8p 1 32p 2)\n");
+        for i in 1..=128 {
+            writeln!(deck, "R{i} n{} n{i} 1\nC{i} n{i} 0 1f", i - 1).unwrap();
+        }
+        let mut c = parse_netlist(&deck)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 4e-12,
+        }));
+        let config = Config {
+            method: BackwardEuler,
+            reduced_newton: true,
+            initial_step: 1e-12,
+            max_step: 1e-12,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        let mut prefix = sim.source_charge_ledger().clone();
+        assert!((prefix.initial_charge - 128e-15).abs() < 1e-25);
+        let (_, window) = sim.record_source_window(|sim| {
+            while sim.time < 40e-12 {
+                sim.step(40e-12)?;
+                assert!(sim.circuit.evolution.is_some());
+                let book = sim.source_charge_ledger();
+                assert!(book.residual().abs() < 2e-27, "{book:?}");
+            }
+            Ok(())
+        })?;
+        let book = sim.source_charge_ledger();
+        assert!(book.stored_change() > 1e-13);
+        window.append(&mut prefix);
+        assert_eq!(prefix.initial_charge, book.initial_charge);
+        assert_eq!(prefix.sources, book.sources);
+        let mut disk = Vec::new();
+        sim.save_analog_with_source_charge(&mut disk)?;
+        let (cold, _) = Simulator::from_analog_checkpoint(
+            sim.circuit.worker_clone()?,
+            sim.config.clone(),
+            true,
+            disk.as_slice(),
+        )?;
+        assert!(cold.circuit.evolution.is_some());
+        assert_eq!(cold.source_charge_ledger(), sim.source_charge_ledger());
+        Ok(())
+    }
+
+    #[test]
+    fn trap_integrates_the_raw_current_of_a_directly_driven_plate() -> Result<()> {
+        for method in [Trapezoidal, SpiceTrap] {
+            let c = parse_netlist("V1 v 0 SIN(0 1 1)\nC1 v 0 1u")?;
+            let v = c.node("v").unwrap();
+            let config = Config {
+                method,
+                initial_step: 0.01,
+                max_step: 0.01,
+                adaptive: true,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(c, config, vec![], true)?;
+            let row = sim
+                .source_charge_ledger()
+                .get("V1")
+                .unwrap()
+                .branch
+                .unwrap()
+                .0;
+            let mut checked = 0;
+            let mut recovered = false;
+            while sim.time < 0.4 {
+                let q = sim.accepted_charge()[v.0];
+                let rate = sim.accepted_qdot()[v.0];
+                let (s, _) = sim.step(0.4)?;
+                if s.method != method || s.start == 0. {
+                    continue;
+                }
+                checked += 1;
+                let h = s.end - s.start;
+                let delta = sim.accepted_charge()[v.0] - q;
+                // KCL on this single plate gives the exact integral of the
+                // raw branch current, even if dense output recovers its slope.
+                let src = sim.source_charge_ledger().get("V1").unwrap();
+                assert!(
+                    (-s.first[row] - rate).abs() < 1e-18,
+                    "{method:?} {} {rate}",
+                    s.first[row]
+                );
+                assert!(
+                    (src.increment - delta).abs() < 1e-21,
+                    "{method:?} {src:?} {delta:e}"
+                );
+                recovered |= (0.5 * h * (rate - s.last[row]) - delta).abs() > 1e-18;
+            }
+            assert!(checked > 2);
+            if method == SpiceTrap {
+                assert!(recovered);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_consumes_captured_currents() -> Result<()> {
+        let c = parse_netlist("V1 v 0 PWL(0 0 1 1)\nC1 v 0 1u")?;
+        let config = Config {
+            method: SpiceTrap,
+            initial_step: 0.125,
+            max_step: 0.125,
+            adaptive: true,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.step(0.5)?;
+        assert!(sim.scratch.source.currents.capacity() > 0);
+        assert!(sim.scratch.source.currents.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn default_voltage_checkpoint_omits_observer_bytes() -> Result<()> {
+        let mut sim = pump(Gear2, 1)?;
+        sim.advance(2e-9)?;
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        assert!(!bytes.windows(8).any(|w| w == b"SRCCHG01"));
+        let mut context = Vec::new();
+        sim.save_analog_with_context(&mut context, b"measurement")?;
+        assert!(!context.windows(8).any(|w| w == b"SRCCHG01"));
+        Ok(())
+    }
+
+    #[test]
     fn rc_delivery_matches_both_charge_and_discharge_on_a_variable_mesh() -> Result<()> {
         for method in [BackwardEuler, Trapezoidal, SpiceTrap, TrBdf2, Gear2] {
             let c = parse_netlist("V1 v 0 PWL(0 0 1m 1 2m 0)\nR1 v n 1k\nC1 n 0 1u")?;
@@ -428,6 +688,7 @@ mod tests {
             let mut sim = Simulator::new(c, config, vec![], true)?;
             assert_eq!(sim.x.len(), 3);
             let mut peak = 0_f64;
+            let mut worst = 0_f64;
             let mut released = 0_f64;
             let mut used = false;
             for stop in [0.11e-3, 0.27e-3, 1e-3, 1.34e-3, 2e-3, 5e-3] {
@@ -441,12 +702,20 @@ mod tests {
                     released = released.min(source.increment);
                     assert_eq!(book.steps, sim.stats.accepted);
                     assert!(
-                        (source.charge - expected).abs() <= 1e-12,
-                        "{method:?} {book:?} {expected:e}"
+                        source.charge.is_finite()
+                            && expected.is_finite()
+                            && book.residual().is_finite()
                     );
-                    assert!(book.residual().abs() <= 1e-12);
+                    worst = worst
+                        .max((source.charge - expected).abs())
+                        .max(book.residual().abs());
                 }
             }
+            let ulp = peak.next_up() - peak;
+            assert!(
+                worst <= 8. * ulp,
+                "{method:?} {worst:e} C, peak ULP {ulp:e} C"
+            );
             assert!(used && peak > 4e-7 && released < -1e-9);
         }
         Ok(())
@@ -484,12 +753,20 @@ mod tests {
             ..Config::default()
         };
         let mut sim = Simulator::new(c, config, vec![], true)?;
-        for (stop, tagged) in [(0.5, false), (0.53, true)] {
+        for stop in [0.5, 0.53] {
             sim.advance(stop)?;
             let saved = sim.source_charge_ledger().clone();
+            let portable = sim.checkpoint(&[])?;
             let mut image = Vec::new();
             sim.save_analog(&mut image)?;
-            assert_eq!(image.windows(8).any(|w| w == b"SRCCHG01"), tagged);
+            assert!(!image.windows(8).any(|w| w == b"SRCCHG01"));
+            sim.restart_analog(&image[..])?;
+            assert_fresh(&sim);
+            sim.resume(&portable)?;
+            assert_eq!(sim.source_charge_ledger(), &saved);
+            image.clear();
+            sim.save_analog_with_source_charge(&mut image)?;
+            assert!(image.windows(8).any(|w| w == b"SRCCHG01"));
             sim.advance(1.)?;
             let expected = sim.source_charge_ledger().clone();
             sim.restart_analog(&image[..])?;
@@ -604,7 +881,7 @@ Rload out 0 100k",
             let mark = sim.snapshot()?;
             let portable = sim.checkpoint(&[])?;
             let mut image = Vec::new();
-            sim.save_analog(&mut image)?;
+            sim.save_analog_with_source_charge(&mut image)?;
             // Exercise a discarded full trial with real stage currents.
             sim.trial(sim.time + 1e-12, method, false, false, &[])
                 .map_err(|e| e.cause)?;

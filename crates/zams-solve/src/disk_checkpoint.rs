@@ -141,16 +141,25 @@ impl Simulator {
     }
 
     /// Write numerical continuation state for an independently built compatible
-    /// analog simulator. The caller owns atomic file publication.
+    /// analog simulator. The caller owns atomic file publication. Restoring
+    /// these legacy bytes starts a fresh source charge ledger at the cut.
+    /// Use [Self::save_analog_with_source_charge] to retain its history.
     pub fn save_analog(&self, out: impl Write) -> Result<()> {
         self.save_analog_with_context(out, &[])
+    }
+
+    /// Include the source charge ledger in the checksummed analog image.
+    /// Older readers do not understand this optional section.
+    pub fn save_analog_with_source_charge(&self, out: impl Write) -> Result<()> {
+        let (cp, tral) = self.disk_template()?;
+        self.write_disk(out, &[], &cp, tral.as_ref(), true)
     }
 
     /// Include caller-owned continuation data (for example, measurement integrals)
     /// in the same checksummed image as the numerical state.
     pub fn save_analog_with_context(&self, out: impl Write, context: &[u8]) -> Result<()> {
         let (cp, tral) = self.disk_template()?;
-        self.write_disk(out, context, &cp, tral.as_ref())
+        self.write_disk(out, context, &cp, tral.as_ref(), false)
     }
 
     pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
@@ -164,7 +173,11 @@ impl Simulator {
         let (cp, tral) = self.capture_checkpoint(&[])?;
         let mut context = Encoder(Vec::new());
         cp.encode_boundary(&mut context, self.circuit.norton_ports())?;
-        self.encode_disk(None, &context.0, &cp, tral.as_ref(), separate_charge)
+        let include_charge = separate_charge.is_none();
+        if let Some(ledgers) = separate_charge {
+            ledgers.push(cp.source_charge.clone());
+        }
+        self.encode_disk(None, &context.0, &cp, tral.as_ref(), include_charge)
     }
 
     fn write_disk(
@@ -173,6 +186,7 @@ impl Simulator {
         context: &[u8],
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
+        include_charge: bool,
     ) -> Result<()> {
         let mut boundary = Encoder(Vec::new());
         let events = !self.circuit.event_bindings.is_empty();
@@ -184,7 +198,7 @@ impl Simulator {
             context,
             cp,
             tral,
-            None,
+            include_charge,
         )?;
         out.write_all(&image)
             .and_then(|_| out.flush())
@@ -197,7 +211,7 @@ impl Simulator {
         context: &[u8],
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
-        separate_charge: Option<&mut Vec<SourceChargeLedger>>,
+        include_charge: bool,
     ) -> Result<Vec<u8>> {
         let limit = self.disk_image_limit(cp);
         // The live stencil is a good estimate even when only partly populated.
@@ -317,17 +331,7 @@ impl Simulator {
         for count in [counts.newton, counts.bound_step, counts.ringing] {
             w.word(count);
         }
-        // Keep the existing device sections adjacent to their context.
-        if let Some(ledgers) = separate_charge {
-            ledgers.push(cp.source_charge.clone());
-        } else if !cp.source_charge.sources.is_empty()
-            && cp.source_charge.steps != 0
-            && cp
-                .source_charge
-                .uniform_be(&self.circuit, &self.config, &cp.stats, cp.time)
-                .as_ref()
-                != Some(&cp.source_charge)
-        {
+        if include_charge && cp.source_charge.steps != 0 {
             w.0.extend_from_slice(SOURCE_CHARGE);
             cp.source_charge.encode(&mut w);
         }
@@ -814,23 +818,10 @@ impl Simulator {
             .into_iter()
             .try_fold(cp.stats.rejected, u64::checked_sub)
             .ok_or_else(invalid)?;
-        // A legacy image without reconstructible history starts a new
-        // diagnostic at the restored charge, independent of the live template.
-        let launch_charge = cp.source_charge.initial_charge;
-        cp.source_charge = SourceChargeLedger::new(&circuit, &cp.q);
-        if let Some(rest) = r.0.strip_prefix(SOURCE_CHARGE) {
-            r.0 = rest;
+        let has_charge = r.0.starts_with(SOURCE_CHARGE);
+        if has_charge {
+            r.0 = &r.0[SOURCE_CHARGE.len()..];
             cp.source_charge.decode(&mut r)?;
-        } else if cp.source_charge.sources.is_empty() {
-            // A passive discharge has no per-source history. The compatible
-            // simulator supplies the launch charge, the image supplies Q(t).
-            cp.source_charge.initial_charge = launch_charge;
-            cp.source_charge.steps = cp.stats.accepted;
-        } else if let Some(replayed) =
-            cp.source_charge
-                .uniform_be(&circuit, &self.config, &cp.stats, cp.time)
-        {
-            cp.source_charge = replayed;
         }
         if !circuit.line_history.is_empty() {
             if r.word()? != LINE_HISTORY {
@@ -968,6 +959,13 @@ impl Simulator {
             })
             .transpose()?;
         self.install_checkpoint(&cp, circuit, state);
+        // Only the restored layout knows which Q slots are modal. Legacy
+        // bytes prove neither the launch charge nor the quadrature history.
+        if has_charge {
+            self.source_charge.stored_charge = self.circuit.net_electrical_charge(&cp.q);
+        } else {
+            self.source_charge = SourceChargeLedger::new(&self.circuit, &cp.q);
+        }
         self.circuit
             .install_probe_replay(self.config.condense, replay);
         // Restoring the TRAL counters clears endpoint residency. Publish
@@ -1243,7 +1241,7 @@ mod tests {
                 for bad in $values {
                     $field = bad;
                     let mut image = Vec::new();
-                    sim.write_disk(&mut image, &[], &cp, tral.as_ref())?;
+                    sim.write_disk(&mut image, &[], &cp, tral.as_ref(), false)?;
                     assert!(
                         sim.restart_analog(&image[..]).is_err(),
                         "{} = {bad}",
@@ -1521,7 +1519,7 @@ fn disk_limiter_replay_uses_the_accepted_anchor_and_checks_every_bit() -> Result
     assert_eq!(states, &[bias, -bias]);
     states[1] = f64::from_bits(states[1].to_bits() ^ 1);
     let mut corrupt = Vec::new();
-    replay.write_disk(&mut corrupt, &[], &cp, tral.as_ref())?;
+    replay.write_disk(&mut corrupt, &[], &cp, tral.as_ref(), false)?;
     let arena_bits = |sim: &Simulator| {
         limiter_values(&sim.circuit.native_snapshot().unwrap())
             .map(f64::to_bits)
@@ -1682,7 +1680,7 @@ fn osdi_v052_fnv_checkpoint_restores_only_the_matching_library() -> Result<()> {
         assert_ne!(params, cp.static_params_hash);
         cp.static_params_hash = params;
         let mut image = Vec::new();
-        sim.write_disk(&mut image, &[], &cp, tral.as_ref())?;
+        sim.write_disk(&mut image, &[], &cp, tral.as_ref(), false)?;
         Ok(image)
     };
     let fnv = fnv1a(FNV_OFFSET, &bytes);
@@ -1846,7 +1844,7 @@ fn invalid_certified_tral_images_leave_the_live_restart_state_intact() -> Result
     let mut invalid_images = Vec::new();
     for bad in [future, overflow, missing] {
         let mut bytes = Vec::new();
-        sim.write_disk(&mut bytes, &[], &cp, Some(&bad))?;
+        sim.write_disk(&mut bytes, &[], &cp, Some(&bad), false)?;
         invalid_images.push(bytes);
     }
     // Fail after reading the anchors and counters too. The extra byte is
@@ -1892,11 +1890,11 @@ fn delayed_modulation_rejects_legacy_pre_delay_checkpoint() -> Result<()> {
         )?;
         let (mut cp, tral) = sim.disk_template()?;
         let mut bytes = Vec::new();
-        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref())?;
+        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref(), false)?;
         sim.restart_analog(bytes.as_slice())?;
         cp.static_params_hash = legacy;
         bytes.clear();
-        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref())?;
+        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref(), false)?;
         let err = sim.restart_analog(bytes.as_slice()).unwrap_err();
         assert!(err
             .to_string()
@@ -2037,7 +2035,7 @@ fn invalid_disk_controller_and_counters_do_not_rewind_live_state() -> Result<()>
     // Recompute the checksum through the writer to reach semantic validation.
     let reject = |sim: &mut Simulator, bad: &PortableCheckpoint| -> Result<()> {
         let mut bytes = Vec::new();
-        sim.write_disk(&mut bytes, &[], bad, tral.as_ref())?;
+        sim.write_disk(&mut bytes, &[], bad, tral.as_ref(), false)?;
         assert!(sim.restart_analog(&bytes[..]).is_err());
         assert_eq!(save(sim)?, before);
         Ok(())
@@ -2056,7 +2054,7 @@ fn invalid_disk_controller_and_counters_do_not_rewind_live_state() -> Result<()>
     let mut limit = cp.clone();
     limit.controller.damp = (DefectGovernor::MAX_STATE << 2) | 3;
     let mut bytes = Vec::new();
-    sim.write_disk(&mut bytes, &[], &limit, tral.as_ref())?;
+    sim.write_disk(&mut bytes, &[], &limit, tral.as_ref(), false)?;
     sim.restart_analog(&bytes[..])?;
     assert_eq!(sim.controller.damp, limit.controller.damp);
     sim.restart_analog(&before[..])?;

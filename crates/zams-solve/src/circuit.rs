@@ -5538,6 +5538,7 @@ pub(crate) struct ModalLayout {
     padding_factors: Vec<u64>,
     charge: ChargeModel,
     flow: FlowRows,
+    electrical_charge_rows: std::sync::OnceLock<Box<[usize]>>,
     storage: Vec<bool>,
     connections: Vec<(Node, Node)>,
     history: std::sync::OnceLock<HistoryLte>,
@@ -5696,6 +5697,7 @@ impl ModalLayout {
             active_rows,
             padding_factors,
             charge,
+            electrical_charge_rows: Default::default(),
             storage,
             connections,
             flow: FlowRows::bind(n, &branches),
@@ -18284,6 +18286,21 @@ impl Circuit {
         }
     }
 
+    // A dependent voltage law can carry the same impulse as a supply
+    // in series with it. Its control terminals are not on the current path.
+    pub(crate) fn impulse_branches(&self) -> impl Iterator<Item = (Node, [Node; 2])> + '_ {
+        self.core
+            .kvl
+            .iter()
+            .filter(|law| law.is_voltage_source)
+            .map(|law| {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                (law.row, p, n)
+            })
+            .chain(self.ideal_jumpers())
+            .map(|(row, p, n)| (row, [p, n].map(|pin| self.residual_row(pin))))
+    }
+
     // Independent currents are stored in RHS injection order. The RHS of
     // a voltage law instead names a KVL row, whose unknown is its current.
     pub(crate) fn charge_sources(&self) -> impl Iterator<Item = crate::SourceCharge> + '_ {
@@ -18302,7 +18319,12 @@ impl Circuit {
                     if names[i].is_none()
                         && !anonymous
                             .get_or_insert_with(|| {
+                                // A named branch without a named source (e.g.
+                                // a behavioral offset) is not an anonymous supply.
+                                let named: std::collections::BTreeSet<_> =
+                                    self.core.branches.values().copied().collect();
                                 self.startup_voltage_sources()
+                                    .filter(|(law, _)| !named.contains(&law.row))
                                     .map(|(_, index)| index)
                                     .collect::<std::collections::BTreeSet<_>>()
                             })
@@ -18331,8 +18353,17 @@ impl Circuit {
     // Only physical KCL equations are in coulombs. Exclude branch flux,
     // thermal energy and private rate/integrator rows, including native flows.
     pub(crate) fn net_electrical_charge(&self, q: &[f64]) -> f64 {
-        let rows = self.core.plans.electrical_charge_rows.get_or_init(|| {
-            let mut include = self.core.storage_rows[..self.physical_unknowns()].to_vec();
+        // Reduction moves interior charge onto the retained ports. A
+        // purely resistive port can acquire storage in the new coordinates.
+        let (cache, storage) = match &self.evolution {
+            Some(m) => (&m.electrical_charge_rows, &m.storage),
+            None => (
+                &self.core.plans.electrical_charge_rows,
+                &self.core.storage_rows,
+            ),
+        };
+        let rows = cache.get_or_init(|| {
+            let mut include = storage[..self.physical_unknowns()].to_vec();
             for layout in self.core.layouts.iter() {
                 for &i in layout.rows() {
                     if i < include.len() && layout.has_flow_row(i) {
@@ -18348,6 +18379,7 @@ impl Circuit {
             (0..include.len())
                 .filter(|&i| {
                     include[i]
+                        && !self.modal_slot(i)
                         && !self.core.thermal[i]
                         && !self.source_branch(i)
                         && !self.integrator_storage(i)
@@ -18355,7 +18387,7 @@ impl Circuit {
                 })
                 .collect()
         });
-        compensated_sum(rows.iter().filter(|&&i| !self.modal_slot(i)).map(|&i| q[i]))
+        compensated_sum(rows.iter().map(|&i| q[i]))
     }
 
     pub(crate) fn euler_current_correction(&self, index: usize, t: f64, end: f64) -> f64 {

@@ -7290,6 +7290,10 @@ impl Simulator {
             };
             self.accepted = Accepted::sample(&self.circuit, 0., self.x.clone())?;
             self.accepted.initial_dc = true;
+            // Both sides of the balance must use the same DC coordinates.
+            let dc = self.circuit.net_electrical_charge(&self.accepted.q);
+            self.source_charge.initial_charge = dc;
+            self.source_charge.stored_charge = dc;
         }
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
@@ -8688,7 +8692,9 @@ impl Simulator {
                     // own terminals. As at startup, conserve free plates and
                     // floating supernode totals, without releasing them on
                     // ordinary switch events or explicit charge projections.
-                    let sources = voltage_jump.then(|| circuit.uic_sources()).transpose()?;
+                    let sources = voltage_jump
+                        .then(|| circuit.voltage_jump_sources())
+                        .transpose()?;
                     let constraints = JumpConstraints {
                         knees: &knees,
                         sources: sources.as_ref(),
