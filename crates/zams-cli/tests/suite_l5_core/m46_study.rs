@@ -2918,6 +2918,35 @@ Vwl wl 0 1
 }
 
 #[test]
+fn sram_clamped_qb_accepts_a_milliohm_shunt_in_hold_and_read() {
+    let c = Case::new();
+    let cell = "loaded inverter
+Vqb s 0 0
+Rw s qb 1m
+Rload qb 0 6k
+Bq q 0 V=0.6*(1-tanh(18*(v(qb)-0.6)))
+.end";
+    let mode = r#"{"deck":"cell.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)","min_snm_v":0.15}"#;
+    c.write(
+        "plan",
+        format!(r#"{{"vdd":1.2,"sweep_points":201,"hold":{mode},"read":{mode}}}"#),
+    );
+    let margins = |deck: &str, exit| {
+        c.write("cell.sp", deck);
+        let run = c.check(&["study", "sram", "plan", "--json"], exit);
+        let doc = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+        let summary = &doc["summary"]["sram_yield"];
+        ["hold_snm_v", "read_snm_v"].map(|name| summary[name]["mean"].number())
+    };
+    let direct = margins(&cell.replace("Vqb s 0 0\nRw s qb 1m", "Vqb qb 0 0"), 0);
+    for (actual, expected) in margins(cell, 0).into_iter().zip(direct) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+    // A real voltage divider still has to supply its own second curve.
+    assert_eq!(margins(&cell.replace("qb 1m", "qb 1k"), 1), [0., 0.]);
+}
+
+#[test]
 fn sram_coincident_butterfly_has_no_margin_at_nonbinary_supply() {
     let c = Case::new();
     c.write(

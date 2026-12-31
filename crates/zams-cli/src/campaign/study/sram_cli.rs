@@ -284,11 +284,17 @@ impl Mode {
         Ok(if self.write() {
             write_margin(&samples, p.vdd)
         } else {
-            // A clamped QB measures the input of a single inverter. With
-            // two independent outputs, QB supplies the opposite VTC.
-            let symmetric = samples
-                .iter()
-                .all(|&(x, _, b)| (b - x).abs() <= 1e-8 * p.vdd);
+            // A clamp can have a small series drop. Require QB to track
+            // the entire sweep within 0.1% of the rail and a quarter step,
+            // so adjacent input windows cannot overlap. Mirror the transfer
+            // at the measured input voltage, including the drop.
+            let tolerance = (0.001 * p.vdd).min(0.25 * p.vdd / last as f64);
+            let symmetric = samples.iter().all(|&(x, _, b)| (b - x).abs() <= tolerance);
+            if symmetric {
+                for (x, _, qb) in &mut samples {
+                    *x = *qb;
+                }
+            }
             butterfly(&samples, symmetric)
         })
     }
