@@ -1275,7 +1275,7 @@ pub fn stamp(
             } else {
                 b.named_current(name, p, n, wave, *ac)?;
             }
-            b.record_sens_source(name, *polar)?;
+            b.record_sens_file_source(name, *polar)?;
         }
         if let Extra::Linear {
             name,
