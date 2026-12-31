@@ -1177,24 +1177,6 @@ impl Circuit {
                         .control_roundoff(i, t, x, terms)
                         .is_some_and(|bound| r.abs() <= tol + bound);
                 }
-                // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
-                let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
-                if r.abs() > cap && !self.core.passive_rlc {
-                    // An indirect ddt(V(n)) = (a - V(n)) / td row is a
-                    // rate. Even one ulp of V(n) can exceed the current
-                    // ceiling after division by a picosecond delay. Bound
-                    // this exception by the state term alone, never by
-                    // large derivatives of the drive a or by another row.
-                    let states = &self.core.indirect_states;
-                    let Ok(k) = states.binary_search_by_key(&i, |&(row, _)| row) else {
-                        return false;
-                    };
-                    let col = states[k].1;
-                    let rate = w.matrix.get(i, col) * x[col];
-                    if !rate.is_finite() || r.abs() > tol + 8. * f64::EPSILON * rate.abs() {
-                        return false;
-                    }
-                }
                 // The physical residual uses both ends of each resistor.
                 // Restore them once for the row bound and island traversal.
                 if std::mem::replace(&mut w.dc_reduced, false) {
@@ -1202,8 +1184,20 @@ impl Circuit {
                         leaf.unreduce(w.matrix.entries_mut());
                     }
                 }
-                if r.abs() > cap && self.core.passive_rlc {
-                    let bound = self.series_roundoff(&w.matrix, x, i);
+                // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
+                let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
+                if r.abs() > cap {
+                    let states = &self.core.indirect_states;
+                    let bound = if let Ok(k) = states.binary_search_by_key(&i, |&(row, _)| row) {
+                        // Only a private OSDI ddt(V(n)) = (a - V(n)) / td
+                        // equation measures a rate. A picosecond delay can
+                        // amplify one ulp of V(n). Count only the state term,
+                        // never the derivatives of the drive a.
+                        let col = states[k].1;
+                        8. * f64::EPSILON * (w.matrix.get(i, col) * x[col]).abs()
+                    } else {
+                        self.series_roundoff(&w.matrix, x, i)
+                    };
                     if !bound.is_finite() || r.abs() > tol + bound {
                         return false;
                     }

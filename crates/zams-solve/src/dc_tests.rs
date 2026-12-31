@@ -831,6 +831,40 @@ fn dc_roundoff_on_high_voltage_series_resistors_keeps_net_kcl() -> Result<()> {
 }
 
 #[test]
+fn dc_roundoff_on_high_voltage_series_resistors_with_diode_keeps_local_kcl() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let rail = b.node("rail");
+    let mid = b.node("mid");
+    let out = b.node("out");
+    let bias = b.node("bias");
+    let supply = b.voltage(rail, GROUND, Source::Dc(3300.));
+    b.resistor(rail, mid, 1e-4);
+    b.resistor(mid, out, 1e-4);
+    b.current(out, GROUND, Source::Dc(1.1e-9));
+    b.diode(bias, GROUND, 1e-15, 0.026);
+    let c = b.build()?;
+    assert!(!c.core.passive_rlc);
+
+    // At 3300 V, one ulp across 100 microohms is about 4.55 nA.
+    // The 1.1 nA residuals exceed the cap but fit the series bound.
+    let mut x = c.initial();
+    x[rail.0] = 3300.;
+    x[mid.0] = 3300.;
+    x[out.0] = 3300.;
+    x[supply.0] = -1.1e-9;
+    assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+
+    // Raising the output by one ulp leaves net island KCL unchanged.
+    // The output residual is now 5.65 nA, beyond its single resistor's bound.
+    x[out.0] = x[out.0].next_up();
+    let r = c.dc_residual(0., &x)?;
+    assert!((5.6e-9..5.7e-9).contains(&r[out.0]));
+    assert!((r[rail.0] + r[mid.0] + r[out.0]).abs() < 1e-12);
+    assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    Ok(())
+}
+
+#[test]
 fn dc_roundoff_caps_large_jacobian_allowance() -> Result<()> {
     let c = one_port(|v| (1e15 * (v - 1.) + 1e-3, 1e15))?;
     let x = [1.];
