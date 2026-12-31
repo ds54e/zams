@@ -781,7 +781,7 @@ fn transient_requires_a_tran_card_and_a_ground_referenced_voltage() {
         (src.clone(), "v(0)", "V(node)"),
         (src.clone(), "i(missing)", "unknown probe"),
         (src.clone(), "i(vbias,mid)", "exactly one branch"),
-        (src, "v(out,mid)", "ground"),
+        (src.clone(), "v(out,mid)", "ground"),
     ] {
         let out = run(&text, &["--probe", &format!("tran({probe},checkpoints=4)")]);
         let error = String::from_utf8(out.stderr).unwrap();

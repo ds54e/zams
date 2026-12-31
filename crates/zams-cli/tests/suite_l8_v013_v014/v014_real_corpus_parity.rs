@@ -532,10 +532,19 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
             let closed = zams(dir, &analysis);
             assert!(closed.status.success(), "{id}: {closed:?}");
             let diagnostic = String::from_utf8(closed.stderr).unwrap();
-            assert!(diagnostic.contains("passive charge closure"), "{id}: {diagnostic}");
+            assert!(
+                diagnostic.contains("passive charge closure"),
+                "{id}: {diagnostic}"
+            );
             if id == "pex_dac" {
-                assert!(diagnostic.contains("passive charge closure at out"), "{diagnostic}");
-                assert!(diagnostic.contains("artificial shunt 0.0 S"), "{diagnostic}");
+                assert!(
+                    diagnostic.contains("passive charge closure at out"),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("artificial shunt 0.0 S"),
+                    "{diagnostic}"
+                );
             }
             analysis.push("--strict-dc-float");
         }

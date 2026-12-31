@@ -638,6 +638,12 @@ fn sim_policy_inputs_reflect_statistics_strict_dc_float_and_ngspice_compat() {
             matches!(strict_run["rc_fmax"], Json::Null),
             "{preset} strict rc_fmax"
         );
+        if preset == "mx" {
+            assert!(
+                base_run["rc_fmax"].number() > 0.,
+                "mx baseline must record finite rc_fmax before --strict-dc-float clears it"
+            );
+        }
         assert_ne!(
             strict["resolved_policy"]["solvpol2_sha256"].string(),
             base_sha,
@@ -701,6 +707,13 @@ fn analog_checkpoint_saved_with_more_than_20_workers_restarts_with_fewer() {
             "10n",
         ],
         true,
+    );
+    let raw_ckpt = std::fs::read(&ckpt).unwrap();
+    assert!(raw_ckpt.starts_with(b"ZAMSCKP\0"));
+    let saved_workers = u64::from_le_bytes(raw_ckpt[24..32].try_into().unwrap());
+    assert_eq!(
+        saved_workers, 32,
+        "checkpoint header must preserve saved worker count > 20"
     );
     let resumed = b.run(
         &[
@@ -783,6 +796,10 @@ fn clock_period_preserves_phase_counters_stale_lu_stats_and_trajectory_hash() {
         w_run["factor_calls"].number(),
         s_run["factor_calls"].number()
     );
+    assert!(
+        matches!(w_run["phase_counters"], Json::Object(_)),
+        "phase_counters must be a non-null object"
+    );
     assert_eq!(
         format!("{:?}", w_run["phase_counters"]),
         format!("{:?}", s_run["phase_counters"]),
@@ -792,5 +809,33 @@ fn clock_period_preserves_phase_counters_stale_lu_stats_and_trajectory_hash() {
         windowed["determinism"]["trajectory_hash"].string(),
         serial["determinism"]["trajectory_hash"].string(),
         "trajectory_hash must match serial run bit-for-bit"
+    );
+    let profiled = b.run(
+        &[
+            "sim",
+            deck_s,
+            "--probe",
+            "v(out)",
+            "--threads",
+            "2",
+            "--clock-period",
+            "10n",
+            "--sparse-lu-mode",
+            "stale-lu-gmres",
+            "--profile",
+            "--json",
+        ],
+        true,
+    );
+    let prof_doc = json::parse(&String::from_utf8(profiled.stdout).unwrap());
+    let prof_err = String::from_utf8(profiled.stderr).unwrap();
+    let expected_hash = serial["determinism"]["trajectory_hash"].string();
+    assert_eq!(
+        prof_doc["determinism"]["trajectory_hash"].string(),
+        expected_hash
+    );
+    assert!(
+        prof_err.contains("profile ") && prof_err.contains(expected_hash),
+        "clock-period --profile must emit live profile stats and trajectory hash: {prof_err}"
     );
 }
