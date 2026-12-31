@@ -557,49 +557,55 @@ impl Circuit {
                 break;
             }
         }
-        self.derivative_step(t, &left, t, &right)
+        let mut steps = self.derivative_steps(t, &left, t, &right);
+        steps.next().is_some()
     }
 
-    pub(crate) fn derivative_step(
-        &self,
+    pub(crate) fn derivative_steps<'a>(
+        &'a self,
         start: f64,
-        first: &[f64],
+        first: &'a [f64],
         end: f64,
-        last: &[f64],
-    ) -> bool {
+        last: &'a [f64],
+    ) -> impl Iterator<Item = DerivativeLaw> + 'a {
         let mut left = Vec::new();
         let mut right = Vec::new();
-        self.core.derivative_guards.iter().any(|guard| {
+        self.core.derivative_guards.iter().filter_map(move |guard| {
             left.clear();
             right.clear();
             for &node in guard.inputs.iter() {
                 left.push(super::voltage(first, node));
                 right.push(super::voltage(last, node));
             }
-            guard.levels.iter().any(|level| {
-                let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
-                    return false;
-                };
-                // A knee can itself be at zero. Include the chord's
-                // magnitude when allowing for the last rounded midpoint.
-                let scale = a
-                    .abs()
-                    .max(b.abs())
-                    .max((guard.value)(start, &left).abs())
-                    .max((guard.value)(end, &right).abs());
-                let roundoff = 64. * f64::EPSILON * scale;
-                // Subtracting nearly equal control voltages can lose
-                // many more bits than the law itself, especially at Q=0.
-                let allowance = match guard.law {
-                    DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
-                    DerivativeLaw::Current => self.current_tolerance(),
-                    DerivativeLaw::Voltage => self.core.flux_rate_atol,
-                    // The instantaneous R row has no absolute current or
-                    // voltage allowance. Ignore only arithmetic roundoff.
-                    DerivativeLaw::Resistance => 0.,
-                };
-                (a - b).abs() > roundoff.max(allowance)
-            })
+            guard
+                .levels
+                .iter()
+                .any(|level| {
+                    let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
+                        return false;
+                    };
+                    // A knee can itself be at zero. Include the chord's
+                    // magnitude when allowing for the last rounded midpoint.
+                    let scale = a
+                        .abs()
+                        .max(b.abs())
+                        .max((guard.value)(start, &left).abs())
+                        .max((guard.value)(end, &right).abs());
+                    let roundoff = 64. * f64::EPSILON * scale;
+                    // Subtracting nearly equal control voltages can lose
+                    // many more bits than the law itself, especially at Q=0.
+                    let allowance = match guard.law {
+                        DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
+                        DerivativeLaw::Current => self.current_tolerance(),
+                        DerivativeLaw::Voltage => self.core.flux_rate_atol,
+                        // The instantaneous R row has no absolute current or
+                        // voltage allowance. Ignore only arithmetic roundoff.
+                        DerivativeLaw::Resistance => 0.,
+                        DerivativeLaw::SwitchedVoltage(_) => self.core.tolerances[2],
+                    };
+                    (a - b).abs() > roundoff.max(allowance)
+                })
+                .then_some(guard.law)
         })
     }
 

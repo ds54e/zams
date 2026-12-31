@@ -8621,7 +8621,10 @@ impl Simulator {
                 };
             let impulse = voltage_step
                 || integral_reset
-                || (self.adaptive_analog() && c.derivative_step(self.time, &first, end, &last));
+                || (self.adaptive_analog()
+                    && c.derivative_steps(self.time, &first, end, &last)
+                        .next()
+                        .is_some());
             if impulse {
                 let resolution = self.behavioral_step_resolution();
                 if h > resolution || !euler {
@@ -8945,18 +8948,28 @@ impl Simulator {
                     s.stage[i] = s.first[i] + middle * (s.last[i] - s.first[i]);
                 }
             }
-            if voltage_step && self.circuit.has_storage() {
+            if impulse && self.circuit.has_storage() {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite
                 // outgoing current by projecting the new charge below.
+                let mut switched = self
+                    .circuit
+                    .derivative_steps(self.time, &self.x, end, &s.last)
+                    .filter_map(|law| match law {
+                        crate::DerivativeLaw::SwitchedVoltage(row) => Some(row),
+                        _ => None,
+                    })
+                    .peekable();
+                let meters = (voltage_step || switched.peek().is_some()).then(|| {
+                    self.circuit
+                        .stepped_charge_meters(&self.accepted.q, &scratch.endpoint.charge)
+                });
                 for row in self
                     .circuit
                     .voltage_steps(&self.x, &s.last)
                     .chain(native_steps)
-                    .chain(
-                        self.circuit
-                            .stepped_charge_meters(&self.accepted.q, &scratch.endpoint.charge),
-                    )
+                    .chain(switched)
+                    .chain(meters.into_iter().flatten())
                 {
                     Arc::make_mut(&mut s.first)[row.0] = s.last[row.0];
                     s.stage[row.0] = s.last[row.0];

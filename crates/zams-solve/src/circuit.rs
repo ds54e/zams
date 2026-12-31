@@ -747,6 +747,8 @@ pub enum DerivativeLaw {
     Current,
     Voltage,
     Resistance,
+    /// A voltage output whose branch carries the load impulse.
+    SwitchedVoltage(Node),
 }
 
 // A behavioral derivative has two private unknowns, z = argument and

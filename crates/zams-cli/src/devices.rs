@@ -1776,12 +1776,21 @@ pub fn stamp(
                         b.prescribed_slope_guards(&ports, guards.predicates());
                     }
                 }
-                if transient
-                    && voltage_law
-                    && delay.is_none()
-                    && crate::expr::knots::discrete_levels(&expr)
-                {
-                    b.stepped_voltage(nodes[1])?;
+                if transient && voltage_law && delay.is_none() {
+                    if crate::expr::knots::discrete_levels(&expr) {
+                        b.stepped_voltage(nodes[1])?;
+                    } else if !continuous_voltage && derivatives.is_empty() {
+                        // A selected rail may move smoothly between edges.
+                        // Test the law on both sides of each predicate, so
+                        // only the discontinuity transfers impulse charge.
+                        discrete_guards(
+                            &expr,
+                            &nodes,
+                            b,
+                            DerivativeLaw::SwitchedVoltage(nodes[1]),
+                            false,
+                        );
+                    }
                 }
                 // A history polynomial through a steep voltage law can overshoot
                 // either rail. Evaluate the law on the dense control voltages,

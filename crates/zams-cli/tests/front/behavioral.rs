@@ -3207,3 +3207,32 @@ C2 b 0 1p
         close(measurement(&log, "load"), 2. * (1. - (-5_f64).exp()), 2e-5);
     }
 }
+
+#[test]
+fn issue_1587_switched_supply_tracks_ripple_between_edges() {
+    for (driver, load) in [
+        ("B1 o 0 V", "C1 o 0 10p"),
+        (
+            "E1 o 0 VALUE",
+            "M1 q o 0 0 nm w=10u l=1u
+Vd vd 0 1.8
+Rd vd q 10k
+.model nm nmos level=1 vto=0.4 kp=200u tox=10n",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "switched supply
+V1 a 0 PULSE(0 1 10n 10n 10n 40n 100n)
+V2 s 0 SIN(1 10m 7meg)
+{driver}={{v(a)>0.5?v(s):0}}
+{load}
+.tran 1n 200n
+.meas tran area INTEG v(o) FROM=0 TO=100n"
+        ));
+        // Integrate the supply only over the high interval, 15 to 65 ns.
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let log = replay_transient(&deck, "v(o)", &["--method", method]);
+            close(measurement(&log, "area"), 5.03980e-8, 2e-13);
+        }
+    }
+}
