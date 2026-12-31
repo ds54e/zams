@@ -540,9 +540,11 @@ fn inspect_deck(
             report.circuit = Some(c.clone());
         }
         live::validate_outputs(deck, &c, solve)?;
-        // DC ignores startup clamps. Qualify explicit ICs against the initial
-        // voltage laws as well before declaring the deck healthy.
-        if analysis != ConstraintAnalysis::Jump && !deck.ic.is_empty() {
+        // A UIC transient projects the initial state without the DC voltage
+        // laws (in particular, an inductor can start with nonzero voltage).
+        let check_initial_dc = analysis != ConstraintAnalysis::Jump
+            && !(analysis == ConstraintAnalysis::Transient && deck.uic);
+        if check_initial_dc && !deck.ic.is_empty() {
             if let Some(conflict) = c.ideal_constraint_conflict(0., ConstraintAnalysis::InitialDc) {
                 for term in &conflict.terms {
                     if term.origin.starts_with("initial condition ") {
