@@ -481,3 +481,41 @@ D1 out 0 det
         "{err}"
     );
 }
+
+#[test]
+fn issue_1517_dc_load_controls_remain_live_for_pxf_and_pac() {
+    let deck = |load: &str| {
+        format!(
+            "supply controlled load
+VDD vdd 0 DC 2
+VIN in 0 DC 0.5 SIN(0.5 0.1 1meg)
+{load}
+R1 in out 1k
+C1 out 0 100p
+.end"
+        )
+    };
+    let read = |load, extra: &[&str]| {
+        let mut args = vec![
+            "hb",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "5",
+            "--probe",
+            "v(out)",
+        ];
+        args.extend(extra);
+        run(&deck(load), &args)
+    };
+    for load in ["B1 out 0 I=1m*v(out)*v(vdd)", "R2 out 0 R={1k/v(vdd)}"] {
+        // At DC Vout = 1/6 and Gout = 3 mS. The 1 kHz pole correction
+        // changes the real gains by less than 2e-8.
+        let pxf = success(read(load, &["--pxf", "1k"]));
+        let pac = success(read(load, &["--pac", "1k", "--source", "VDD"]));
+        assert!((value(&pxf, 10, "real") + 1. / 18.).abs() < 2e-8);
+        assert!((value(&pxf, 11, "real") - 1. / 3.).abs() < 2e-8);
+        assert!((value(&pac, 5, "real") + 1. / 18.).abs() < 2e-8);
+    }
+    rejected(read("B1 out 0 I=-1m*v(out)*v(vdd)", &["--pxf", "1k"]));
+}

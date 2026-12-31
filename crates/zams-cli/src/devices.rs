@@ -2344,18 +2344,24 @@ impl DeviceEval for Behavior {
     }
 
     fn has_constant_feedback(&self, fixed: &dyn Fn(Node) -> bool) -> bool {
-        // ddt arguments have their own equations by now. A storage
-        // coefficient may depend only on ideal DC voltages for this proof.
-        self.has_nonlinear_charge()
-            && self.resistor.is_none()
-            && self.is_time_invariant()
-            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
-            && affine_expression(&self.expr, false, &|coefficient| {
-                self.nodes
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &node)| !coefficient.reads_input(i) || fixed(node))
-            })
+        // ddt arguments have their own equations. Only the homogeneous
+        // stability test can hold a DC control fixed: conversion still
+        // needs the derivative with respect to that supply.
+        if !self.is_time_invariant() || !self.derivatives.iter().all(|(_, arg)| affine_law(arg)) {
+            return false;
+        }
+        let prescribed = |expr: &Expr| {
+            self.nodes
+                .iter()
+                .enumerate()
+                .all(|(i, &node)| !expr.reads_input(i) || fixed(node))
+        };
+        if self.resistor.is_some() {
+            // I = (Vp - Vn) / R requires the entire resistance to be fixed.
+            prescribed(&self.expr)
+        } else {
+            affine_expression(&self.expr, false, &prescribed)
+        }
     }
 
     fn read_only_terminal(&self, row: usize) -> bool {
