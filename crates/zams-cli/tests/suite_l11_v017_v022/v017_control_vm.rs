@@ -4743,3 +4743,64 @@ fn issue_1642_control_setup_preserves_embedded_analysis_tables() {
         }
     }
 }
+
+#[test]
+fn issue_1640_four_and_assertions_use_the_transient_data_rows() {
+    let b = Bench::new();
+    let deck = "divider
+.param r1=1k
+V1 a 0 DC 1 AC 1 SIN(0 1 1meg)
+R1 a b {r1}
+R2 b 0 1k
+.data t r1
+1k
+3k
+.enddata
+.tran 10n 5u sweep data=t
+.four 1meg v(b)
+.end";
+    let out = success(
+        b.command(deck)
+            .args(["bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report = json::parse(&out);
+    let mut four = report["runs"]
+        .array()
+        .iter()
+        .filter(|r| r["analysis"].string() == "four");
+    for expected in [0.5, 0.25] {
+        let amplitude = four.next().unwrap()["results"]["h1(v(b))"].number();
+        assert!((amplitude - expected).abs() < 1e-3, "{out}");
+    }
+    assert!(four.next().is_none());
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+
+    let check = deck.replace(".four 1meg v(b)", ".assert v(b) max=5");
+    success(b.command(&check).args(["op", "bench.sp"]).output().unwrap());
+    let scans = check.replace(
+        ".assert",
+        ".ac lin 2 1k 2k\n.dc V1 0 1 1\n.noise v(b) V1 lin 2 1k 2k\n.assert",
+    );
+    for cmd in ["ac", "dc", "noise"] {
+        let mut run = b.command(&scans);
+        run.args([cmd, "bench.sp"]);
+        if cmd != "noise" {
+            run.args(["--probe", "v(b)"]);
+        }
+        success(run.output().unwrap());
+    }
+    let violation = check.replace("max=5", "max=0.4");
+    let out = b
+        .command(&violation)
+        .args(["op", "bench.sp"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

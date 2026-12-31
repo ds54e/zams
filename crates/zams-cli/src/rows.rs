@@ -380,6 +380,12 @@ pub(crate) fn read_hspice(
     } else {
         analysis
     };
+    // Fourier analysis consumes the transient window. Standalone analyses
+    // also replay that window for assertions, including each table row.
+    let needs_tran = analysis == Some("four")
+        || lines
+            .iter()
+            .any(|line| split(&line.text).0.eq_ignore_ascii_case(".assert"));
     let mut ordinary = Vec::with_capacity(lines.len());
     let mut cards = std::mem::take(lines).into_iter();
     let mut subckts = 0usize;
@@ -521,7 +527,7 @@ pub(crate) fn read_hspice(
             if !after.trim().is_empty() {
                 return Err(format!("{at}: expected data=NAME at end of analysis").into());
             }
-            if analysis.is_some_and(|k| k != &cmd[1..]) {
+            if analysis.is_some_and(|k| k != &cmd[1..]) && !(needs_tran && cmd == ".tran") {
                 continue;
             }
             if !top_level {
