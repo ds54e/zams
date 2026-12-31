@@ -556,15 +556,19 @@ fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_
 // the settled state carries the outgoing current. They are different
 // objectives even when every voltage agrees.
 pub(super) fn check_terminal_current(deck: &LoadedDeck, c: &Circuit, output: Node) -> Result<()> {
+    // A series meter can carry the same impulse as the driving branch.
+    // The tape has no proof that an arbitrary branch is isolated from it.
+    if !c.branch_rows().any(|row| row == output) {
+        return Ok(());
+    }
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     for (name, expr) in deck.extra.iter().filter_map(|(e, _)| e.voltage_law()) {
-        if c.branch(name) == Some(output)
-            && expr.independent(true)
+        if expr.independent(true)
             && crate::expr::knots::discrete_levels(expr)
             && expr.value(&[], stop.next_down()) != expr.value(&[], stop)
         {
             return Err(crate::outcome::execution(format!(
-                "terminal current i({name}) is discontinuous at the voltage step"
+                "cannot evaluate terminal current at the voltage step on {name}"
             )));
         }
     }

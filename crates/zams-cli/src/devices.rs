@@ -822,6 +822,12 @@ impl Extra {
                 td,
             });
         }
+        // A live input may own a draw even when another device already
+        // contributed an axis to the mismatch ledger.
+        let seed = match adjoint {
+            Some(TransientAdjoint::Mismatch(key)) => Some(key),
+            _ => None,
+        };
         let mut explicit_pins = None;
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
@@ -850,7 +856,7 @@ impl Extra {
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
-                Some((kind == b'e', Expr::parse_live(rhs, false)?))
+                Some((kind == b'e', Expr::parse_live_with_seed(rhs, false, seed)?))
             } else {
                 table::Card::recognize(tail)
                     .map(|card| {
@@ -863,7 +869,7 @@ impl Extra {
                         // TABLE reads options before its alternating x,y
                         // fields and applies M to each ordinate before fitting.
                         let scale = std::cell::Cell::new(1.);
-                        card.expression(kind == b'g', |i, s| {
+                        card.expression(kind == b'g', seed, |i, s| {
                             if i == SOURCE_M_INDEX {
                                 let m = multiplier_value(s)?;
                                 scale.set(m);
@@ -881,12 +887,6 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if let Some(voltage) = b_voltage {
-            // Register inline draws on the same ledger as named parameters.
-            // The mismatch stencil compares the elaborated predicates.
-            let seed = match adjoint {
-                Some(TransientAdjoint::Mismatch(key)) if voltage => Some(key),
-                _ => None,
-            };
             let expr = Expr::parse_live_with_seed(tail, true, seed)
                 .map_err(|e| format!("{name}: B source: {e}"))?;
             Some((voltage, expr))
@@ -3028,7 +3028,7 @@ R1 out 0 1k
         use super::*;
         let mut table = table::Card::recognize("TABLE {v(n)} = (0,0) (1,1)")
             .unwrap()
-            .expression(false, |_, value| scalar(value))?;
+            .expression(false, None, |_, value| scalar(value))?;
         table.bind(&mut |_| Ok(Expr::Input(0)))?;
         assert!(!table.is_ax_static_qr_allowed());
         Ok(())

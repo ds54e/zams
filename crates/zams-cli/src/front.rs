@@ -11090,7 +11090,8 @@ impl<'a> Expansion<'a> {
                 return Err(format!("unsupported ic on behavioral {cmd}").into());
             }
             let expr = if charge_or_flux {
-                Expr::parse_live(nominal, false)?
+                let draw = (self.transient_adjoint == Some("mismatch")).then(|| seed.named(kind));
+                Expr::parse_live_with_seed(nominal, false, draw)?
             } else {
                 scope.expressions.passive(nominal, seed.named(kind))?
             };

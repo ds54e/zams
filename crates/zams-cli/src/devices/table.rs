@@ -96,6 +96,7 @@ impl<'a> Card<'a> {
     pub(super) fn expression(
         &self,
         current: bool,
+        seed: Option<crate::front::DrawKey<'_>>,
         value: impl Fn(usize, &str) -> Result<f64>,
     ) -> Result<Expr> {
         let fields = table_fields(self.tail)?;
@@ -148,7 +149,7 @@ impl<'a> Card<'a> {
             return Err("expected complete TABLE (x,y) pairs".into());
         }
         let (input, fraction) = match self.input {
-            Input::Expression(s) => (Expr::parse_live(s, false)?, 0.1),
+            Input::Expression(s) => (Expr::parse_live_with_seed(s, false, seed)?, 0.1),
             // ngspice-47 uses a narrower smoothing band for the explicit
             // four-node E syntax. Its G parser only accepts TABLE {expr}.
             Input::Nodes(p, n) => (
@@ -430,7 +431,7 @@ mod tests {
         // interpolant is (3x² - x³)/2, including at the flat left clamp.
         let mut expr = Card::recognize("TABLE {2*v(in)} = ((0,0)(1,1)(2,3)) interp=PCHIP")
             .unwrap()
-            .expression(false, |_, s| crate::expr::scalar(s))
+            .expression(false, None, |_, s| crate::expr::scalar(s))
             .unwrap();
         expr.bind(&mut |_| Ok(Expr::Input(0))).unwrap();
         for i in 0..=128 {
@@ -532,7 +533,7 @@ mod tests {
             assert!(
                 Card::recognize(&format!("TABLE {{v(x)}} {list}"))
                     .unwrap()
-                    .expression(false, |_, s| crate::expr::scalar(s))
+                    .expression(false, None, |_, s| crate::expr::scalar(s))
                     .is_err(),
                 "{list}"
             );

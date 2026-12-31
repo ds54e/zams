@@ -1918,6 +1918,8 @@ C1 out 0 500p
         Deck::new(&named.replace("td=0.5u", "td=agauss(0.5u,1n,1)"))
             .run("tranmatch", &["--probe", "v(out)"]),
         Deck::new(&named).run("sens", &["--analysis", "tran", "--probe", "v(out)"]),
+        Deck::new(&named).run("sens", &["--probe", "tran(v(out))"]),
+        Deck::new(&format!("{named}\n.sens v(out)")).run("sens", &["--probe", "tran()"]),
     ] {
         assert_eq!(run.status.code(), Some(4), "{run:?}");
         assert!(String::from_utf8(run.stderr).unwrap().contains("step time"));
@@ -1938,6 +1940,73 @@ C1 out 0 500p
     let fixed = Deck::new(&named.replace("1k", "{agauss(1k,10,1)}"));
     let mm = output(fixed.run("tranmatch", &["--probe", "v(out)"]));
     close(last_value(&mm, 4), -0.01 / std::f64::consts::E, 1e-8);
+}
+
+#[test]
+fn issue_1652_series_ammeter_rejects_terminal_impulse() {
+    let source = "Series ammeter
+B1 a 0 v='time>=1u ? 1 : 0'
+VS a b 0
+R1 b 0 1k
+C1 b 0 500p
+.tran 1n 1u 0 1n";
+    let mismatch = source.replace("1k", "{agauss(1k,10,1)}");
+    for run in [
+        Deck::new(source).run("sens", &["--analysis", "tran", "--probe", "i(vs)"]),
+        Deck::new(source).run("tranmatch", &["--probe", "i(vs)"]),
+        Deck::new(&mismatch).run("tranmatch", &["--probe", "i(vs)"]),
+    ] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("terminal current"));
+    }
+
+    // An earlier edge is settled, but a crossing still requires voltage.
+    let settled = Deck::new(&mismatch.replace("time>=1u", "time>0.5u"));
+    let run = settled.run("tranmatch", &["--probe", "i(b1)", "--threshold", "0.5"]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(String::from_utf8(run.stderr)
+        .unwrap()
+        .contains("voltage probe"));
+}
+
+#[test]
+fn issue_1652_inline_mismatch_draws_cannot_hide_behind_a_resistor() {
+    for (law, input, diagnostic) in [
+        (
+            "E1 a 0 VOL='time>{agauss(0.5u,1n,1)} ? 1 : 0'",
+            "a",
+            "step time",
+        ),
+        (
+            "B1 0 out I='{agauss(1m,10u,1)}'",
+            "0",
+            "draw-dependent behavioral law",
+        ),
+        (
+            "G1 0 out CUR='{agauss(1m,10u,1)}'",
+            "0",
+            "draw-dependent behavioral law",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "Inline draw
+{law}
+R1 out {input} {{agauss(1k,10,1)}}
+C1 out 0 500p
+.tran 1n 1u 0 1n"
+        ));
+        let run = deck.run("tranmatch", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(4), "{law}: {run:?}");
+        let err = String::from_utf8(run.stderr).unwrap();
+        let device = law.split_whitespace().next().unwrap().to_ascii_lowercase();
+        assert!(
+            err.contains(&format!("mismatch draw {device}.")),
+            "{law}: {err}"
+        );
+        assert!(err.contains(diagnostic), "{law}: {err}");
+    }
 }
 
 #[test]

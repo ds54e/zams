@@ -206,6 +206,11 @@ fn changes(
                     "transient adjoint cannot differentiate a draw-dependent step time{at}"
                 )));
             }
+            if command == "tranmatch" && matches!(a, crate::devices::Extra::Behavior { .. }) {
+                return Err(crate::outcome::execution(format!(
+                    "transient adjoint cannot differentiate a draw-dependent behavioral law{at}"
+                )));
+            }
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
         use crate::devices::Extra::{Laplace, Linear, Mos1, Mutual, Resistor};
@@ -886,10 +891,16 @@ pub(super) fn run(
             return Ok(());
         }
         Some(Ok(c))
-    } else if command == "tranmatch" && !ledger.is_empty() {
+    } else if command == "tranmatch" {
+        let c = deck.circuit()?;
+        // A terminal impulse invalidates the objective even without draws.
+        // transient_measure also checks the perturbed circuits.
+        if !flags.contains_key("--threshold") {
+            let (output, _) = deck.resolve_pair(readout.probe, &c)?;
+            sens::check_terminal_current(deck, &c, output)?;
+        }
         // A draw can move a pole across a step subdivision boundary.
         // Hold the nominal RL mesh fixed on both sides of the difference.
-        let c = deck.circuit()?;
         mesh = Some(tranmatch::mesh(deck, &c)?);
         Some(Ok(c))
     } else if command == "dcmatch" && !ledger.is_empty() {
