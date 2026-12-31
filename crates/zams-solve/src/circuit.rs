@@ -41,6 +41,11 @@ pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunct
 
 #[path = "circuit/capacitance.rs"]
 mod capacitance;
+#[path = "circuit/charge_closure.rs"]
+mod charge_closure;
+pub use charge_closure::FloatPolicy;
+#[path = "circuit/star_mesh.rs"]
+mod star_mesh;
 #[path = "circuit/terminal.rs"]
 mod terminal;
 pub use terminal::{CapLaw, DevicePoint, Mos1Probe, Mos1Sample, Reduction, TerminalCaps};
@@ -4722,6 +4727,8 @@ impl CircuitBuilder {
             rail_rows: None,
             line_history,
             active_clamps: None,
+            charge_closure: None,
+            star_mesh: None,
             tight_initial_dc: false,
             adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
@@ -5464,6 +5471,8 @@ pub struct Circuit {
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
     active_clamps: Option<Arc<[Node]>>,
+    charge_closure: Option<Arc<charge_closure::Closure>>,
+    star_mesh: Option<Arc<star_mesh::Mesh>>,
     tight_initial_dc: bool,
     pub(crate) line_history: Arc<[LineHistory]>,
     pub(crate) channels: Arc<[crate::passive::Channel]>,
@@ -13932,9 +13941,13 @@ impl Workspace {
         let csc = self
             .direct_csc
             .then(|| Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref()));
+        // A small linear star can use the same local plan as the native
+        // direct CSC path. Keep the ordinary full solve available on failure.
+        let gathered = (csc.is_none() && self.stars_active() && eq.positive_transient())
+            .then(|| crate::linear::Csc::from(a).values);
         let mut rank_check = None;
         if let (Some(state), Some(values), Equation::Transient(k, _)) =
-            (&mut self.condense, csc, eq)
+            (&mut self.condense, csc.or(gathered.as_deref()), eq)
         {
             if state.active() {
                 let mut y = self.newton_scratch.take_iterate();
@@ -15804,9 +15817,10 @@ impl Circuit {
             waveform_bias: true,
             ..DcTerms::CLEAN
         };
-        let result = self
-            .seed_nodeset_switches(0., backend, terms)
-            .and_then(|()| self.dc_op_with_terms(0., guess, backend, terms));
+        let result = self.with_charge_closure(terms, |c, terms| {
+            c.seed_nodeset_switches(0., backend, terms)?;
+            c.dc_op_with_terms(0., guess, backend, terms)
+        });
         if tighten {
             Arc::make_mut(&mut self.core).tolerances[0] = transient;
         }
@@ -19326,7 +19340,7 @@ impl Circuit {
             }
             None => (None, None),
         };
-        let mut terms = DcTerms {
+        let terms = DcTerms {
             swept,
             cold_init: guess.is_none(),
             ..DcTerms::CLEAN
@@ -19338,6 +19352,17 @@ impl Circuit {
         if terms.cold_init && swept.is_some() && self.traits().osdi {
             *self = self.worker_without_probes(&[])?;
         }
+        self.settle_bias(t, guess, backend, terms, prev_bias)
+    }
+
+    fn settle_bias(
+        &mut self,
+        t: f64,
+        guess: Option<&[f64]>,
+        backend: &Backend,
+        mut terms: DcTerms,
+        prev_bias: Option<f64>,
+    ) -> Result<Vec<f64>> {
         self.seed_nodeset_switches(t, backend, terms)?;
         self.with_dc_scratch(|c, scratch| {
             let mut x = c.dc_op_with_scratch(
@@ -20687,7 +20712,16 @@ impl Circuit {
             && matches!(eq, Equation::Transient(..))
             && w.shorts.is_empty()
             && self.implicit_rows().is_empty();
-        w.prepare_condense(self, direct);
+        let stars = self.star_mesh.as_ref().is_some_and(|mesh| {
+            eq.positive_transient()
+                && w.floating.is_none()
+                && w.shorts.is_empty()
+                && !ordered
+                && w.prepare_stars(mesh)
+        });
+        if !stars {
+            w.prepare_condense(self, direct);
+        }
         // Rapid motion can skip a configured TRAL trial. In that case
         // the native evaluator uses the ordinary inline bypass policy.
         let bypass = matches!(eq, Equation::Transient(..))

@@ -2692,6 +2692,9 @@ impl Simulator {
             return Err(error("invalid receiver minimum span or X dwell"));
         }
         let dc = dc && !config.uic;
+        if !dc {
+            circuit.plan_floats(crate::FloatPolicy::StrictConductive, &[])?;
+        }
         circuit.check_startup_rows()?;
         circuit.reset_channels(dc, prepare_band)?;
         config.max_step = config.max_step.min(circuit.max_source_step());
@@ -8689,6 +8692,7 @@ impl Simulator {
             // Every retry, cut and event projection is now resolved. Use the
             // right limit for a jump and publish the post-accept snapshot.
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
+            endpoint.circuit.check_island_charge(&endpoint.x)?;
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
             endpoint.circuit.accept_dormancy(
                 &self.x,
