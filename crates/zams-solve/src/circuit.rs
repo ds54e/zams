@@ -18543,6 +18543,27 @@ impl Circuit {
         })
     }
 
+    // A breakpoint on a different source cannot turn a crossing into
+    // a touch inside a prescribed linear ramp. Exclude both ramp ends.
+    pub(crate) fn prescribed_ramp(&self, p: Node, n: Node, t: f64) -> bool {
+        let interior = |points: &[(f64, f64)]| {
+            let i = points.partition_point(|&(time, _)| time <= t);
+            i > 0 && i < points.len() && points[i - 1].0 < t && points[i - 1].1 != points[i].1
+        };
+        self.startup_voltage_sources().any(|(law, index)| {
+            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+            if (p, n) != (a, b) && (p, n) != (b, a) {
+                return false;
+            }
+            match &self.core.sources[index].2 {
+                Source::Pulse(w) => interior(&w.points(t)),
+                Source::Pwl(points) => interior(points),
+                Source::RepeatingPwl(w) => interior(&w.segment(t).0),
+                _ => false,
+            }
+        })
+    }
+
     /// Storage elsewhere in the circuit does not bound the width of a driven nonlinear peak.
     pub fn has_driven_nonlinearity(&self, time: f64) -> bool {
         self.traits().nonlinear()

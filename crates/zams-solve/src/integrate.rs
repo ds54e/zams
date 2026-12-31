@@ -9008,17 +9008,24 @@ impl Simulator {
                     // crossing. Use one canonical time for complementary contacts.
                     let slope = 2. * poly.a + poly.b;
                     let snap = snap_switch
-                        && smooth_end
                         && slope != 0.
                         && (slope > 0.) != sw.on
-                        && g(1.).abs() * h <= slope.abs() * slack;
+                        && g(1.).abs() * h <= slope.abs() * slack
+                        && (smooth_end
+                            || (self.event_shooting
+                                && end != cell_end
+                                && self.circuit.prescribed_ramp(p, n, end)));
                     for u in poly.roots().into_iter().chain(snap.then_some(1.)) {
                         let slope = 2. * poly.a * u + poly.b;
                         if slope != 0. && (slope > 0.) != sw.on {
-                            // At a corner the incoming slope cannot distinguish
-                            // a crossing from a touch. Let the outgoing segment
-                            // decide at u=0, just as for an initial threshold.
-                            if !smooth_end && g(1.) == 0. && (2. * poly.a + poly.b) * slope > 0. {
+                            // Unless a prescribed ramp continues through the
+                            // corner, only the outgoing segment distinguishes
+                            // a crossing from a touch at threshold.
+                            if !smooth_end
+                                && !snap
+                                && g(1.) == 0.
+                                && (2. * poly.a + poly.b) * slope > 0.
+                            {
                                 continue;
                             }
                             let mut t = s.time_at(u);

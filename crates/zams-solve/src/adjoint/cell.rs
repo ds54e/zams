@@ -489,8 +489,34 @@ impl CellTape {
         let (guard, observed) = landing(c, sim, &s, edges, index, policy, min_rate)?;
         let jumped = !sim.circuit.same_devices(c);
         let fixed = s.end == end || c.is_corner(s.end);
-        if (jumped && guard.is_none()) || (fixed && guard.is_some()) {
+        if jumped && guard.is_none() {
             return Err(CellError::PathChanged(index));
+        }
+        if let Some(g) = guard.as_ref().filter(|_| fixed) {
+            // A prescribed clock crossing cannot move relative to a forcing
+            // corner under a perturbation of the shooting state. Retain the
+            // landing and its normal for a PAC drive on the clock itself.
+            let clock = |event: usize| {
+                let Event::Guard {
+                    id: GuardId::Switch(i),
+                    ..
+                } = observed[event - index]
+                else {
+                    return false;
+                };
+                c.switches[i]
+                    .discrete_control()
+                    .is_some_and(|(p, n)| c.prescribed_ramp(p, n, s.end))
+            };
+            if !sim.event_shooting
+                || policy != TiePolicy::Commuting
+                || s.end == end
+                || !c.fixed_corner(s.end)
+                || !clock(g.event)
+                || g.ties.iter().any(|tie| !clock(tie.event))
+            {
+                return Err(CellError::PathChanged(index));
+            }
         }
         let origin = guard.as_ref().map(|g| g.event);
         let corner_origin = segment.corner_origin(s.end, end, index)?;

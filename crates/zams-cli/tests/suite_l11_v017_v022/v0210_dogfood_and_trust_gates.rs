@@ -851,3 +851,57 @@ Cx x 0 7p\nRc x n260 1k\nBx x 0 I=-{coeff}*v(clk)*v(x)\n.tran 4n 1u\n.end\n"
         );
     }
 }
+
+#[test]
+fn issue_1522_prescribed_switch_crossing_at_another_clock_corner() {
+    let deck = "clocked RC
+V1 in 0 DC 1
+Va a 0 PULSE(0 1 100n 2n 2n 400n 1u)
+Vb b 0 PULSE(0 1 101n 2n 2n 500n 1u)
+R1 in x 1k
+C1 x 0 100p
+S1 x 0 a 0 sm
+.model sm sw vt=0.5 vh=0 ron=100 roff=1meg
+.options method=trbdf2
+.tran 1n 5u 0 1n
+.end";
+    let strobe = |deck: &str, probe: &str| {
+        let args = format!("pss --netlist a.sp --period 1u --poincare --probe {probe}");
+        let csv = ok(run(deck, &args));
+        csv.lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap()
+    };
+    for corner in ["99n", "101n", "101.5n"] {
+        let v = strobe(&deck.replace("101n", corner), "v(x)");
+        assert!((v - 0.99273).abs() < 1e-4, "{corner}: {v}");
+    }
+
+    // The falling high-side gate and rising low-side gate each cross
+    // during the other gate's edge. The second landing can round late.
+    let half = "half bridge
+Vin in 0 DC 5
+Vh gh 0 PULSE(0 1 100n 2n 2n 396n 1u)
+Vl gl 0 PULSE(0 1 499n 2n 2n 580n 1u)
+S1 in sw gh 0 sm
+S2 sw 0 gl 0 sm
+Csw sw 0 100p
+Rsw sw 0 10k
+L1 sw out 10u
+C1 out 0 1u
+R1 out 0 5
+.model sm sw vt=0.5 vh=0 ron=0.1 roff=1meg
+.options method=trbdf2
+.tran 1n 5u 0 1n
+.end";
+    let v = strobe(half, "v(out)");
+    for delay in ["498.9999n", "499.0001n"] {
+        let control = strobe(&half.replace("499n", delay), "v(out)");
+        assert!((v - control).abs() < 1e-5, "{v} vs {control}");
+    }
+}
