@@ -119,6 +119,20 @@ M1 d g 0 0 nm w=10u l=1u";
 }
 
 #[test]
+fn explicit_temp_step_overrides_only_the_declared_parameter() -> Result<()> {
+    let text = ".step lin param TEMP -300 0 300\n.param temp=3\n.temp 55\nV1 a 0 {temp+temper}";
+    let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+    assert!(!template.grid().sweeps("temper"));
+    for (index, value) in [-300., 0.].into_iter().enumerate() {
+        let deck = template.point(index)?;
+        assert_eq!(deck.parameters["temp"], value);
+        assert_eq!(deck.parameters["temper"], 55.);
+        assert_eq!(deck.elements()[0].args[0], (value + 55.).to_string());
+    }
+    Ok(())
+}
+
+#[test]
 fn parse_netlist_rejects_multiple_temperature_or_parameter_points() -> Result<()> {
     for axes in [
         ".temp 27 77",

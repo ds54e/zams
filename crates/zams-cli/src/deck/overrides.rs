@@ -117,6 +117,14 @@ impl Cards {
             return Ok(());
         };
         self.full_lines.take();
+        // A forward declaration can make .step param temp independent of --temp.
+        let mut depth = crate::cards::SpiceDepth::default();
+        let declared_temp = self.lines.iter().any(|line| {
+            let (cmd, args) = split(&line.text);
+            depth.at_root(cmd)
+                && (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params"))
+                && crate::front::param_defs(args).is_ok_and(|defs| defs.contains_key("temp"))
+        });
         let mut depth = crate::cards::SpiceDepth::default();
         let mut kept = Vec::with_capacity(self.lines.len());
         for mut line in std::mem::take(&mut self.lines) {
@@ -124,7 +132,10 @@ impl Cards {
             if depth.at_root(cmd) {
                 if cmd.eq_ignore_ascii_case(".temp")
                     || (cmd.eq_ignore_ascii_case(".step")
-                        && crate::front::is_temperature_step(args))
+                        && crate::front::step_header(args).is_some_and(|step| {
+                            step.is_temperature()
+                                && !(declared_temp && step.selects_temp_parameter())
+                        }))
                 {
                     continue;
                 }

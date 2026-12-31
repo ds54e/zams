@@ -1811,6 +1811,33 @@ fn temperature_expressions_are_checked_at_each_point_before_devices() -> Result<
 }
 
 #[test]
+fn issue_1409_explicit_temp_parameter_step_preserves_ambient() -> Result<()> {
+    for (step, override_temp, parameter, ambient) in [
+        ("param temp", None, [3., 4.], [27., 27.]),
+        ("param TEMP", Some("55"), [3., 4.], [55., 55.]),
+        ("temp", None, [3., 3.], [3., 4.]),
+    ] {
+        let mut input = cards(&format!(
+            ".param temp=3\nV1 a 0 {{temp}}\nV2 b 0 {{temper}}\n.step {step} list 3 4\n.op"
+        ));
+        if let Some(value) = override_temp {
+            crate::deck::apply_overrides(
+                &mut input,
+                &BTreeMap::from([("--temp".into(), value.into())]),
+            )?;
+        }
+        let template = Template::new(&input, 0)?;
+        assert_eq!(template.point_count(), 2);
+        for i in 0..2 {
+            let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+            assert_eq!(deck.elements()[0].args[0].parse::<f64>()?, parameter[i]);
+            assert_eq!(deck.elements()[1].args[0].parse::<f64>()?, ambient[i]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn temperature_sweeps_preserve_cold_corners_and_repeated_values() -> Result<()> {
     for directive in [".temp", ".step temp list"] {
         let input = cards(&format!("{directive} -273.149999 -40 0 85 -40\nR1 a 0 1k"));
