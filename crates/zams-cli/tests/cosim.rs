@@ -323,6 +323,26 @@ mod boundary {
     }
 
     #[test]
+    fn projected_windows_keep_the_negative_turn_between_print_samples() {
+        let b = with_unrelated_output();
+        // The inverted sine reaches -1 V at 250 ns, between 17 ns samples.
+        // Its peak-to-peak window ends before it crosses back through zero.
+        b.put(
+            "dut.sp",
+            "gate\nVdd vdd 0 1\nRq q 0 1meg\nVen en 0 PULSE(0 1 20n 1n 1n 900n 2u)\n\
+             B1 o 0 V={v(en)>0.5?sin(6.283185307179586e6*time):0}\nR1 o 0 1k\n\
+             .tran 17n 600n 0 17n\n.meas tran lo min v(0,o) from=200n to=300n\n\
+             .meas tran swing pp v(0,o) from=0 to=450n\n\
+             .meas tran sample find v(0,o) at=251.5n\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus"]);
+        assert!((scalar(&out, "lo") + 1.).abs() < 1e-5, "{out}");
+        assert!((scalar(&out, "swing") - 1.).abs() < 1e-5, "{out}");
+        let expected = -(std::f64::consts::TAU * 0.2515).sin();
+        assert!((scalar(&out, "sample") - expected).abs() < 1e-12, "{out}");
+    }
+
+    #[test]
     fn unrelated_output_preserves_analog_transient_corrections() {
         let b = with_unrelated_output();
         for (circuit, expected) in [

@@ -547,9 +547,10 @@ therefore counts toward `CROSS`, `RISE` or `FALL`.
 
 For memoryless analog circuits with nonlinear sources, `FIND AT` evaluates
 the circuit at the requested time. `MIN`, `MAX` and `PP` also sample the
-`.tran` print grid between solver steps. These extra samples are used only
-for measurements. A peak narrower than the print interval can still fall
-between samples.
+`.tran` print grid between solver steps. When the interpolated signal
+turns between samples, Zams evaluates the circuit at the estimated
+turning time. These extra samples are used only for measurements.
+A peak narrower than the print interval can still fall between samples.
 
 Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to the map's `observe.probes`. Each deck selects nodes on its own island. Recordings require explicit voltage probes. Wildcards, branch currents and device vectors are unsupported. For a deck shared with `sim`, disable automatic current recording with `.option savecurrents=off` before running `cosim`.
 

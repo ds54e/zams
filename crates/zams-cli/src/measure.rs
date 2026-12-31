@@ -1427,7 +1427,8 @@ impl CommittedProjection {
         let [start, end] = times;
         let c = &self.circuit;
         let project = |t| c.solve_consistent_ic_at_jump(t, &step.first, &self.config.backend);
-        let mut peaks = Peaks(Vec::new());
+        let [u0, u1] = [segment.start, segment.end].map(|t| segment.fraction(t));
+        let mut peaks = Vec::new();
         for reading in readings {
             let spec = reading.accumulator.spec;
             if let Kind::Find(_, at) = spec.kind {
@@ -1441,27 +1442,49 @@ impl CommittedProjection {
                     continue;
                 }
             } else if reading.needs_extrema(step) {
-                peaks.0.push(reading);
+                // A smooth extremum can lie between print samples. Use the
+                // dense curve only to locate it, since the polynomial may
+                // overshoot the physical signal at a switch.
+                let turn = interior_turn(reading.curves(step)[0], u0, u1)
+                    .map(|u| interpolate(start, end, (u - u0) / (u1 - u0)));
+                peaks.push((reading, turn));
                 continue;
             }
             reading.sample_committed(segment, tick, jumps);
         }
-        if !peaks.0.is_empty() {
-            if segment.fraction(segment.start) == 0. {
-                peaks.sample(c, start, &step.first)?;
+        if !peaks.is_empty() {
+            // Insert each probe's turn in time order, once, without adding
+            // its samples to other probes or crossing a seal.
+            let mut previous = start;
+            let mut sample = |time: f64, state: &[f64]| -> Result<()> {
+                for (reading, turn) in &mut peaks {
+                    if let Some(t) = turn.filter(|&t| previous < t && t < time) {
+                        reading.sample_at(c, t, &project(t)?)?;
+                    }
+                    reading.sample_at(c, time, state)?;
+                }
+                previous = time;
+                Ok(())
+            };
+            if u0 == 0. {
+                sample(start, &step.first)?;
             }
-            self.grid.interior(times, &self.config, jumps, |t| {
-                peaks.sample(c, t, &project(t)?)
-            })?;
+            self.grid
+                .interior(times, &self.config, jumps, |t| sample(t, &project(t)?))?;
             if let Some(right) = segment.right_limit {
-                peaks.sample(c, end, &step.last)?;
-                peaks.sample(c, end, right)?;
+                sample(end, &step.last)?;
+                sample(end, right)?;
             } else {
-                peaks.sample(c, end, &project(end)?)?;
+                sample(end, &project(end)?)?;
             }
         }
         Ok(())
     }
+}
+
+fn interior_turn(q: Quadratic, u0: f64, u1: f64) -> Option<f64> {
+    let u = -0.5 * q.b / q.a;
+    (u0 < u && u < u1).then_some(u)
 }
 
 // Scalar slots belong to one sweep/run. Only measurements consumed by
@@ -1718,14 +1741,7 @@ impl Reading<'_> {
         }
         // Split on extrema of either differential probe (TRIG and TARG
         // can refer to different signals). Each resulting arc is monotone.
-        let mut cuts = curves.map(|q| {
-            let v = -0.5 * q.b / q.a;
-            if u0 < v && v < u1 {
-                v
-            } else {
-                u1
-            }
-        });
+        let mut cuts = curves.map(|q| interior_turn(q, u0, u1).unwrap_or(u1));
         cuts.sort_by(f64::total_cmp);
         let (mut u, mut t, mut x) = (u0, t0, start);
         for end in [cuts[0], cuts[1], u1] {
