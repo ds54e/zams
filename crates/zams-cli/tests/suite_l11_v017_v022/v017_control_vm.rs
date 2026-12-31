@@ -4996,3 +4996,27 @@ fn issue_1638_op_noise_and_sp_publish_control_files() {
         assert!(!b.0.join(format!("{cmd}.txt")).exists());
     }
 }
+
+#[test]
+fn issue_1521_run_shares_each_transient_measurement_with_its_dc_plot() {
+    let deck = "two analyses per step
+.param rr=1k
+V1 in 0 dc 1 sin(0 1 10k)
+R1 in out {rr}
+R2 out 0 1k
+.step param rr list 1k 3k
+.tran 1u 200u
+.dc V1 0 1 1
+.control
+run
+meas tran pk max v(out)
+print pk
+let y = pk*2
+print y
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "pk"), [0.5, 0.25], "{out}");
+        assert_eq!(printed(out, "y"), [1., 0.5], "{out}");
+    });
+}
