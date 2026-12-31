@@ -450,6 +450,7 @@ impl Circuit {
         let previous = self.active_clamps.replace(held.into());
         let physical = terms;
         terms.clamp_ic = true;
+        terms.pending_charge_projection = true;
         let result = solve(self, terms);
         self.active_clamps = previous;
         let mut x = result?;

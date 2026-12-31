@@ -23292,6 +23292,9 @@ struct DcTerms {
     swept2: Option<(usize, f64)>,
     cold_init: bool,
     clamp_ic: bool,
+    // Only with_charge_closure installs temporary coordinates and
+    // takes responsibility for auditing the projected endpoint.
+    pending_charge_projection: bool,
     clamp_nodeset: bool,
     waveform_bias: bool,
     watchdog: dc::Watchdog,
@@ -23311,6 +23314,7 @@ impl DcTerms {
         swept2: None,
         cold_init: false,
         clamp_ic: false,
+        pending_charge_projection: false,
         clamp_nodeset: false,
         waveform_bias: false,
         watchdog: dc::Watchdog::Standard,

@@ -2245,9 +2245,9 @@ impl Circuit {
         };
         result.inspect(|root| {
             self.clear_dc_failure();
-            // The closure worker still has artificial coordinate holds.
-            // Verify once, after it installs the physical charge solution.
-            if !(terms.clamp_ic && self.charge_closure.is_some()) {
+            // A physical .ic can be the final constraint even when a
+            // closure plan exists. Only defer for a pending projection.
+            if !terms.pending_charge_projection {
                 self.audit_dc_endpoint(t, root, terms, Some(scratch));
             }
         })
@@ -4819,6 +4819,32 @@ mod recovery_tests {
                 assert!(!msg.contains("rail"), "{msg}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_ic_with_charge_plan_audits_the_selected_root() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 pad 0 1k\nC1 pad f 1p\n.ic v(pad)=1")?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let pad = c.node("pad").unwrap();
+        let f = c.node("f").unwrap();
+        assert!(c.is_charge_row(f.0));
+        let terms = DcTerms {
+            clamp_ic: true,
+            ..DcTerms::CLEAN
+        };
+        // Select the clamped solve directly, bypassing projection. Holding
+        // f at its initial zero leaves a detectable 1 pC charge mismatch.
+        c.active_clamps = Some(Arc::from([pad, f]));
+        let x = c.dc_op_with_terms(0., &c.initial(), &Backend::Auto, terms)?;
+        assert_eq!((x[pad.0], x[f.0]), (1., 0.));
+        assert_eq!(c.dc_stats().clean_warning, Some("unbalanced island charge"));
+
+        // Ordinary startup keeps the explicit .ic and audits after projection.
+        let x = c.initial_dc(&c.initial(), true, &Backend::Auto)?;
+        assert_eq!((x[pad.0], x[f.0]), (1., 1.));
+        assert_eq!(c.dc_stats().clean_warning, None);
+        assert_eq!(c.dc_stats().clean_open_modes, 1);
         Ok(())
     }
 
