@@ -69,14 +69,25 @@ fn redirect(args: &str, echo: bool) -> Result<(String, Option<(&str, bool)>)> {
 }
 
 impl Text {
-    fn stage(self, plan: &mut BatchPlan, path: PathBuf) {
-        if self.append {
-            if let Some(prior) = plan.text.get_mut(&path) {
-                prior.bytes.extend(self.bytes);
-                return;
+    fn stage(mut self, plan: &mut BatchPlan, path: PathBuf) {
+        self.case = plan.cards.alter_case;
+        if let Some(prior) = plan.text.get_mut(&path) {
+            // A fresh VM owns only this case's suffix. Preserve the first
+            // write's decision about appending to an existing disk file.
+            if prior.case != self.case {
+                prior.case = self.case;
+                prior.case_start = prior.bytes.len();
             }
+            if !self.append {
+                prior.bytes.truncate(prior.case_start);
+                if prior.case_start == 0 {
+                    prior.append = false;
+                }
+            }
+            prior.bytes.extend(self.bytes);
+        } else {
+            plan.text.insert(path, self);
         }
-        plan.text.insert(path, self);
     }
 }
 
@@ -207,7 +218,7 @@ impl State {
                 let path = Self::destination(file, false, plan)?;
                 let entry = files.entry(path).or_insert_with(|| Text {
                     append,
-                    bytes: Vec::new(),
+                    ..Default::default()
                 });
                 entry.bytes.extend(bytes);
             } else {
@@ -263,6 +274,7 @@ impl State {
             Text {
                 append: self.append,
                 bytes,
+                ..Default::default()
             }
             .stage(plan, path);
         }
@@ -284,6 +296,7 @@ impl State {
             file: path,
             kind: FileKind::Raw,
             append,
+            control_case: plan.cards.alter_case,
             title: src.title.clone(),
             analysis: src.analysis,
             dc_label: None,

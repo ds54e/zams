@@ -16,6 +16,8 @@ use zams_solve::SourceLine;
 pub(super) struct Text {
     pub bytes: Vec<u8>,
     pub append: bool,
+    case: Option<usize>,
+    case_start: usize,
 }
 
 #[derive(Default, PartialEq)]
@@ -202,7 +204,7 @@ pub(super) struct State {
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
     current: String,
-    counts: BTreeMap<String, usize>,
+    plot_suffix: usize,
     units: Units,
     pub workers: usize,
     square: bool,
@@ -494,7 +496,7 @@ impl State {
                 },
             )]),
             current: "const".into(),
-            counts: Default::default(),
+            plot_suffix: 1,
             units: if batch { Units::Radians } else { Units::Native },
             workers: 1,
             square: false,
@@ -673,21 +675,31 @@ impl State {
         let options = self.options.iter().chain(temp);
         if !cards.spectre.is_empty() {
             let replace_temp = matches!(self.temp, Some(Temperature::Set(..)));
-            return crate::spectre::Template::with_batch_options(cards, options, replace_temp);
+            return crate::spectre::Template::with_batch_edits(cards, options, replace_temp);
         }
         if matches!(self.temp, Some(Temperature::Option(_))) {
             // Keep an earlier deck temperature from shadowing the VM
             // setting when function binding replays declarations in order.
             let mut top = cards::top_level();
-            let mut base = true;
             cards.lines.retain(|card| {
                 let cmd = cards::split(&card.text).0;
-                base &= !cmd.eq_ignore_ascii_case(".alter");
-                !base || !top(cmd) || !cmd.eq_ignore_ascii_case(".temp")
+                !top(cmd) || !cmd.eq_ignore_ascii_case(".temp")
             });
         }
-        for line in options {
+        if let Some(line) = temp {
             cards.insert_base(line.clone());
+        }
+        // Each case overlays its cards on the base before the script runs.
+        // Append executed options after the overlay as well as the base.
+        if !self.options.is_empty() {
+            let lines = std::mem::take(&mut cards.lines);
+            for line in lines {
+                if cards::split(&line.text).0.eq_ignore_ascii_case(".alter") {
+                    cards.lines.extend_from_slice(&self.options);
+                }
+                cards.lines.push(line);
+            }
+            cards.lines.extend_from_slice(&self.options);
         }
         Ok(None)
     }
@@ -796,6 +808,18 @@ impl State {
             .unwrap_or_else(|| vec![selected.to_owned()])
     }
 
+    // ngspice shares the suffix across plot types and advances it only
+    // when the proposed name is already in use.
+    fn plot_name(&mut self, kind: &str) -> String {
+        loop {
+            let name = format!("{kind}{}", self.plot_suffix);
+            if !self.plots.contains_key(&name) {
+                return name;
+            }
+            self.plot_suffix += 1;
+        }
+    }
+
     pub(super) fn store<'a>(
         &mut self,
         plot: Plot,
@@ -806,9 +830,7 @@ impl State {
         pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
         let kind = run.analysis;
-        let count = self.counts.entry(kind.into()).or_default();
-        *count += 1;
-        let mut name = format!("{kind}{count}");
+        let mut name = self.plot_name(kind);
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
@@ -836,10 +858,9 @@ impl State {
         // ngspice makes the integrated noise plot current. Keep the totals
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
-            *count += 1;
             let totals = data.integrated_noise();
             self.plots.insert(name, data);
-            name = format!("noise{count}");
+            name = self.plot_name(kind);
             data = totals;
         }
         self.plots.insert(name.clone(), data);
@@ -1099,9 +1120,7 @@ impl State {
                     let mut name = value.to_ascii_lowercase();
                     if name == "new" {
                         self.budget.reserve(1, 0, 0)?;
-                        let count = self.counts.entry("unknown".into()).or_default();
-                        *count += 1;
-                        name = format!("unknown{count}");
+                        name = self.plot_name("unknown");
                         self.plots.insert(
                             name.clone(),
                             Data {
@@ -1439,6 +1458,7 @@ impl State {
                 file: file.clone(),
                 kind: FileKind::Raw,
                 append: p.output > 0,
+                control_case: None,
                 title: String::new(),
                 analysis: src.analysis,
                 dc_label: None,
@@ -1541,6 +1561,7 @@ impl State {
                     args.to_ascii_lowercase()
                 };
                 if target == "all" {
+                    self.plot_suffix = 1;
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;

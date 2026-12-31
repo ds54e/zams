@@ -2556,3 +2556,227 @@ print const.flag
         assert_eq!(printed(out, "const.flag"), [0.]);
     });
 }
+
+#[test]
+fn issue_1386_plot_suffix_advances_on_name_collision_across_analyses() {
+    let b = Bench::new();
+    b.run(
+        "mixed plots
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k
+.control
+op
+alter r2 = 3k
+op
+dc v1 0 1 0.5
+alter r2 = 9k
+dc v1 0 1 0.5
+let first = dc2.v(out)[2]
+echo $&first > value
+echo $curplot > names
+set curplot=new
+echo $curplot >> names
+destroy all
+dc v1 0 1 0.5
+echo $curplot >> names
+.endc
+.end",
+    );
+    assert_eq!(b.numbers("value"), [0.75]);
+    assert_eq!(
+        b.read("names").lines().collect::<Vec<_>>(),
+        ["dc3", "unknown3", "dc1"]
+    );
+}
+
+#[test]
+fn issue_1388_mixed_control_edits_apply_to_the_next_analysis() {
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k tc1=10m
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.control
+op
+print v(out)
+alter r2 = 4k
+op
+print v(out)
+reset
+alter v1 = 4
+op
+print v(out)
+reset
+option temp=77
+op
+print v(out)
+.endc";
+    both_modes(deck, |_, out| {
+        let values = printed(out, "v(out)");
+        assert_eq!(values.len(), 4, "{out}");
+        for (got, want) in values.into_iter().zip([0.5, 0.8, 2., 0.4]) {
+            assert!((got - want).abs() < 1e-12, "{out}");
+        }
+    });
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+    let bad = b
+        .command(&deck.replace("alter r2", "alter nosuch"))
+        .arg("bench.sp")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("nosuch"));
+}
+
+#[test]
+fn issue_1389_control_edits_override_case_and_conditional_cards() {
+    let diode = "model edits
+v1 in 0 dc 1
+r1 in out 1k
+d1 out 0 dm";
+    for (model, commands, overlay) in [
+        (
+            ".model dm d is=1e-14",
+            "",
+            ".alter leaky\n.model dm d is=1e-12",
+        ),
+        (
+            ".param hot=1\n.if (hot)\n.model dm d is=1e-12\n.else\n.model dm d is=1e-14\n.endif",
+            "alterparam hot=0\nreset\naltermod dm is=1e-10\nop\nprint v(out)",
+            "",
+        ),
+    ] {
+        let deck = format!("{diode}\n{model}\n.control\naltermod dm is=1e-10\nop\nprint v(out)\n{commands}\n.endc\n{overlay}\n.end");
+        both_modes(&deck, |_, out| {
+            let bias = printed(out, "v(out)");
+            assert_eq!(bias.len(), 2, "{out}");
+            assert!((bias[0] - 0.403528).abs() < 1e-6, "{out}");
+            assert_eq!(bias[0].to_bits(), bias[1].to_bits(), "{out}");
+        });
+    }
+    for (command, card, expected) in [
+        ("option temp=50", ".temp 85", 1.23 / 2.23),
+        ("option rshunt=1k", ".options rshunt=500", 1. / 3.),
+    ] {
+        let deck = format!(
+            "case options
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k tc1=10m
+.control
+{command}
+op
+print v(out)
+.endc
+.alter local
+{card}
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), 2, "{out}");
+            assert!(values.iter().all(|v| (v - expected).abs() < 1e-12), "{out}");
+        });
+    }
+}
+
+#[test]
+fn issue_1390_structural_control_binds_each_analysis_and_sweep_point() {
+    let deck = |circuit, analyses, commands| {
+        format!(
+            "simulator lang=spectre
+parameters rr=1k
+{circuit}
+r1 (in out) resistor r=rr
+if (rr > 1500) {{ r9 (out 0) resistor r=1k }}
+{analyses}
+simulator lang=spice
+.control
+{commands}
+.endc"
+        )
+    };
+    let op = deck(
+        "v1 (in 0) vsource type=sine dc=1 sinedc=0.2 ampl=0.5 freq=10k
+r2 (out 0) resistor r=1k",
+        "",
+        "op\nprint v(out)",
+    );
+    both_modes(&op, |_, out| assert_eq!(printed(out, "v(out)"), [0.5]));
+    let ac = deck(
+        "v1 (in 0) vsource type=pulse dc=2 val0=0 val1=1 delay=1u period=10u width=5u mag=1
+D1 (out 0) dd
+model dd diode is=1e-14",
+        "",
+        "ac lin 1 1k 1k\nprint vm(out)",
+    );
+    both_modes(&ac, |_, out| {
+        assert!((printed(out, "vm(out)")[0] - 0.01897).abs() < 1e-5, "{out}");
+    });
+    for analyses in [
+        "s1 sweep param=rr values=[1k 2k] {\nd1 dc\n}",
+        "s1 sweep param=rr values=[1k 2k] {\na1 ac start=1k stop=10k dec=1\nd1 dc\n}",
+        "d1 dc\nal alter param=rr value=2k\nd2 dc",
+    ] {
+        let input = deck(
+            "v1 (in 0) vsource dc=1 mag=1\nr2 (out 0) resistor r=1k",
+            analyses,
+            "run\nprint v(out)",
+        );
+        both_modes(&input, |_, out| {
+            let values = printed(out, "v(out)");
+            assert!((values.last().unwrap() - 0.2).abs() < 1e-12, "{out}");
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+            if analyses.contains("a1 ac") {
+                assert_eq!(out.matches("ac  2 points").count(), 2, "{out}");
+            }
+            if analyses.starts_with("s1") {
+                assert_eq!(values.len(), 2, "{out}");
+                assert_eq!(values[0], 0.5, "{out}");
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1391_inherited_control_files_keep_previous_cases() {
+    let deck = "case output
+.param rr=1k
+v1 in 0 dc 1
+r1 in out {rr}
+r2 out 0 1k
+.control
+op
+wrdata a.txt v(in)
+write a.raw v(in)
+echo replaced > e.txt
+wrdata a.txt v(out)
+write a.raw v(out)
+echo v = $&v(out) > e.txt
+print v(out) > p.txt
+.endc
+.alter one
+.param rr=3k
+.alter two
+.param rr=9k
+.control
+op
+echo own $&v(out)
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        assert!(out.contains("own 0.1"), "{out}");
+        assert_eq!(b.read("e.txt"), "v = 0.5\nv = 0.25\n");
+        assert_eq!(printed(&b.read("p.txt"), "v(out)"), [0.5, 0.25]);
+        assert_eq!(b.numbers("a.txt"), [1., 0.5, 1., 0.25]);
+        let raw = fs::read(b.0.join("a.raw")).unwrap();
+        assert_eq!(raw.windows(9).filter(|w| *w == b"Plotname:").count(), 2);
+    });
+}

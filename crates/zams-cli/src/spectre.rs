@@ -885,35 +885,9 @@ impl BatchSelection {
 pub(crate) struct BatchAnalysis {
     pub kind: crate::cards::Analysis,
     pub origin: SourceLine,
-    // Structural sweeps share the template compiled for the selected arms.
+    // Index of the template compiled for this analysis and its selected arms.
     pub point: Option<usize>,
     pub selection: Option<BatchSelection>,
-}
-
-impl BatchAnalysis {
-    fn shared(
-        mut kind: crate::cards::Analysis,
-        origin: &SourceLine,
-        lines: &[input::Line],
-    ) -> Self {
-        if kind == crate::cards::Analysis::Dc
-            && lines.iter().any(|l| {
-                if l.spice {
-                    split(&l.text).0.eq_ignore_ascii_case(".op")
-                } else {
-                    split(&l.text).1 == "dc"
-                }
-            })
-        {
-            kind = crate::cards::Analysis::Op;
-        }
-        Self {
-            kind,
-            origin: origin.clone(),
-            point: None,
-            selection: None,
-        }
-    }
 }
 
 pub struct Template {
@@ -1441,9 +1415,10 @@ impl Template {
         wanted: Option<&str>,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
-        let vm_options = cards.control.program.iter().any(|(_, command)| {
+        let vm_edits = cards.control.program.iter().any(|(_, command)| {
             let (name, args) = split(command);
-            name.eq_ignore_ascii_case("option")
+            name.eq_ignore_ascii_case("alter")
+                || name.eq_ignore_ascii_case("option")
                 || name.eq_ignore_ascii_case("options")
                 || name.eq_ignore_ascii_case("set")
                     && crate::front::comma_fields(args).is_ok_and(|fields| {
@@ -1452,7 +1427,7 @@ impl Template {
                             .any(|w| w[0].eq_ignore_ascii_case("temp") && w[1] == "=")
                     })
         });
-        cards.batch_source = vm_options.then(|| {
+        cards.batch_source = vm_edits.then(|| {
             Box::new(BatchSource {
                 lines: lines.clone(),
                 dir: dir.into(),
@@ -1578,26 +1553,30 @@ impl Template {
         Ok(())
     }
 
-    pub(crate) fn with_batch_options<'a>(
+    pub(crate) fn with_batch_edits<'a>(
         cards: &crate::cards::Cards,
-        mut options: impl Iterator<Item = &'a SpiceLine>,
+        options: impl Iterator<Item = &'a SpiceLine>,
         replace_temp: bool,
     ) -> Result<Option<Vec<Self>>> {
-        let Some(first) = options.next() else {
+        let options: Vec<_> = options.collect();
+        if options.is_empty() && cards.device_edits.is_empty() {
             return Ok(None);
-        };
-        let unsupported = || {
-            crate::front::located(
+        }
+        let unsupported = || match options.first() {
+            Some(first) => crate::front::located(
                 first,
                 "batch option cannot change a preselected Spectre sweep",
-            )
+            ),
+            None => "alter cannot change a preselected Spectre sweep".into(),
         };
         let [template] = cards.spectre.as_slice() else {
             return Err(unsupported().into());
         };
         let input = cards.batch_source.as_ref().ok_or_else(unsupported)?;
         let mut lines = input.lines.clone();
-        let options: Vec<_> = std::iter::once(first).chain(options).collect();
+        if !cards.device_edits.is_empty() {
+            alter::control_devices(&mut lines, &cards.device_edits)?;
+        }
         if options.iter().any(|line| split(&line.text).0 == ".temp") {
             // A control temperature replaces the scalar default before binding
             // guards. Only set temp also replaces a temperature step.
@@ -1612,7 +1591,7 @@ impl Template {
                             && crate::front::is_temperature_step(args)))
             });
         }
-        for line in options {
+        for line in &options {
             let origin = line.source.clone().ok_or("missing batch option origin")?;
             lines.push(input::Line::directive(line.text.clone(), origin));
         }

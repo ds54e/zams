@@ -504,8 +504,8 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
 }
 
 // Only a winning SPICE .param temp shadows the operating temperature.
-pub(super) fn defaults_with_temperature(
-    lines: &[Line],
+pub(super) fn defaults_with_temperature<'a>(
+    lines: impl IntoIterator<Item = &'a Line>,
 ) -> Result<(BTreeMap<String, String>, bool)> {
     let mut defs = BTreeMap::new();
     let mut operating = None;

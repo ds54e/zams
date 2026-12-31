@@ -200,10 +200,9 @@ impl Declarations {
                     }
                     if !target.contains('$')
                         && !self.scopes[0].devices.contains(target)
-                        && !(target.contains('.')
-                            && deck.element_names().any(|name| {
-                                name.eq_ignore_ascii_case(crate::batch_plan::alter_path(target))
-                            }))
+                        && !deck.element_names().any(|name| {
+                            name.eq_ignore_ascii_case(crate::batch_plan::alter_path(target))
+                        })
                     {
                         return Err(located(format!("unknown alter target {target}").into()).into());
                     }

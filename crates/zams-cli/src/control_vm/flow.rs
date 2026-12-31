@@ -206,6 +206,21 @@ impl DeviceEdits {
         self.0.push(edit);
     }
 
+    pub(crate) fn spectre_value(&self, field: &str) -> Result<f64> {
+        for edit in &self.0 {
+            if !edit.param.is_empty()
+                && edit.param != field
+                && !matches!(
+                    (field, edit.param.as_str()),
+                    ("r", "resistance") | ("c", "capacitance") | ("l", "inductance")
+                )
+            {
+                return Err(format!("{}: expected Spectre parameter {field}", edit.command).into());
+            }
+        }
+        Ok(self.0.last().unwrap().value)
+    }
+
     pub(crate) fn missing(&self, name: &str) -> String {
         format!("{}: unknown alter target {name}", self.0[0].command)
     }
@@ -278,21 +293,10 @@ impl Edits {
             )?;
         }
         cards.device_edits.clone_from(&self.devices);
-        for (key, edits) in &self.models {
-            let mut depth = cards::SpiceDepth::default();
-            let line = cards
-                .lines
-                .iter_mut()
-                .find(|line| {
-                    let (cmd, args) = cards::split(&line.text);
-                    depth.at_root(cmd)
-                        && cmd.eq_ignore_ascii_case(".model")
-                        && cards::split(args).0.eq_ignore_ascii_case(key)
-                })
-                .ok_or_else(|| edits.missing(key))?;
-            crate::front::bins::Card::materialize_for_edit(line, &mut cards.preloaded.bins);
-            *line = edits.apply(line, true, |_, _| false)?;
+        if !cards.spectre.is_empty() && !self.models.is_empty() {
+            return Err("altermod cannot change a preselected Spectre model".into());
         }
+        cards.model_edits.clone_from(&self.models);
         Ok(())
     }
 }

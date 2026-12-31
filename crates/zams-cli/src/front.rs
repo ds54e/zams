@@ -3172,6 +3172,7 @@ impl<'a> Template<'a> {
         };
         let mut specialize = !cards.sets.is_empty()
             || !cards.device_edits.is_empty()
+            || !cards.model_edits.is_empty()
             || deferred_views.is_some()
             || swaps.is_some()
             || cards.rows.is_some()
@@ -4868,6 +4869,9 @@ impl<'a> Template<'a> {
                 let mut out = Vec::new();
                 if !self.cards.device_edits.is_empty() {
                     data.device_edits = Some(&self.cards.device_edits);
+                }
+                if !self.cards.model_edits.is_empty() {
+                    data.model_edits = Some(&self.cards.model_edits);
                 }
                 data.render_point(
                     root,
@@ -10149,6 +10153,7 @@ struct Expansion<'a> {
     views: Option<Box<views::Resolver>>,
     control: Option<ControlSelection<'a>>,
     device_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
+    model_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
     edited: BTreeSet<String>,
     hb_spectrum: bool,
     dc_replaced: bool,
@@ -11728,6 +11733,7 @@ impl<'a> Expansion<'a> {
                 grid_temperature: self.grid_temperature,
                 control: self.control.take(),
                 device_edits: self.device_edits,
+                model_edits: self.model_edits,
                 statistics: self.statistics,
                 seed: self.seed,
                 waves: self.waves,
@@ -12435,6 +12441,31 @@ impl<'a> Expansion<'a> {
                     .map(Option::unwrap_or_default)
                 })?;
             &merged
+        };
+        // Patch the winning root declarations before either model binding
+        // or device rendering reads them. Local models keep their own scope.
+        let mut replacements = Vec::new();
+        let mut selected;
+        let lines = if let Some(edits) = self.model_edits.filter(|_| outer.is_empty()) {
+            selected = lines.clone();
+            for (name, edit) in edits {
+                let index = lines
+                    .iter()
+                    .position(|line| {
+                        let (cmd, args) = split(&line.text);
+                        cmd.eq_ignore_ascii_case(".model")
+                            && split(args).0.eq_ignore_ascii_case(name)
+                    })
+                    .ok_or_else(|| edit.missing(name))?;
+                let line = bins::Card::materialize_for_edit(lines[index], &b.bin_cards);
+                replacements.push((index, edit.apply(line, true, |_, _| false)?));
+            }
+            for (index, line) in &replacements {
+                selected[*index] = line;
+            }
+            &selected
+        } else {
+            lines
         };
         if let Some(config) = b.deferred_views {
             self.views = Some(Box::new(views::Resolver::new(config)?));
