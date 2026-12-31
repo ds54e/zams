@@ -57,8 +57,8 @@ impl Models {
         fields: &[&str],
         frames: &[Frame<'_, '_>],
         (seed, instance_key): (DrawKey, DrawKey),
-        ic: Option<f64>,
-        stepped: Option<&str>,
+        (ic, stepped): (Option<f64>, Option<&str>),
+        ngspice: bool,
     ) -> Result<Option<Binding>> {
         let name = lowercase(split(&device.text).0);
         let cmd = name.as_ref();
@@ -212,6 +212,9 @@ impl Models {
                 return Err(format!("{cmd}: {field} must be finite and positive").into());
             }
         }
+        // Native hierarchy applies the enclosing copies after geometry
+        // binding. The ngspice reference has no implicit X multiplier.
+        let copies = if ngspice { scope.multiplier } else { 1. };
         let geometry = if resistor {
             if m <= 0. {
                 return Err(format!("{cmd}: m must be positive").into());
@@ -228,7 +231,7 @@ impl Models {
                 }));
             }
             let multiplier = factor * scale / m;
-            let geometry = resistor::Geometry::bind(cmd, &model, &instance, multiplier)?;
+            let geometry = resistor::Geometry::bind(cmd, &model, &instance, multiplier / copies)?;
             // Sheet resistance needs the final deck scale and offset convention.
             let axis = (multiplier != 1. || scope.multiplier != 1.)
                 .then(|| (scope.name(cmd), multiplier / scope.multiplier));
@@ -246,7 +249,12 @@ impl Models {
                 }
             }
             Geometry::C(capacitor::Geometry::bind(
-                cmd, name, &model, &instance, multiplier, ic,
+                cmd,
+                name,
+                &model,
+                &instance,
+                multiplier * copies,
+                ic,
             )?)
         };
         self.devices

@@ -2778,6 +2778,64 @@ X1 in e b c amp av=-2
 }
 
 #[test]
+fn verify_ngspice_multiplied_subcircuits_preserve_branch_currents() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let sense = "Vs p s 0\nRs s 0 10k";
+    for (body, expected) in [
+        ("X2 p unit m=2".to_owned(), 0.2),
+        (
+            "M2 p in 0 0 nm w=2u l=1u m=2\n.model nm nmos(level=1 vto=0.5 kp=100u)".to_owned(),
+            0.9,
+        ),
+        (format!("{sense}\nF1 p 0 Vs 0.5"), 1. / 1.3),
+        (format!("{sense}\nB1 p 0 I='0.5*i(Vs)'"), 1. / 1.3),
+        // The quadratic law must see half the total current before
+        // summing its two outputs. Keep the braced coefficient symbolic.
+        (
+            format!("{sense}\n.param k=5k\nB1 p 0 I={{k}}*i(Vs)*i(Vs)"),
+            0.782329983,
+        ),
+        (format!("{sense}\nRz p z 10k\nH1 z 0 Vs 5k"), 1. / 1.3),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "two parallel legs
+V1 in 0 1
+R1 in out 1k
+X1 out in leg m=2
+.subckt leg p in
+{body}
+.ends
+.subckt unit p
+R2 p 0 1k
+.ends
+C1 out 0 1p
+.tran 1n 5n
+.end"
+            ),
+        )
+        .unwrap();
+        let probe = if body.starts_with("Vs") {
+            "v(out),i(x1.vs)"
+        } else {
+            "v(out)"
+        };
+        let csv = f.success(&["sim", "bench.sp", "--probe", probe, "--verify-ngspice"]);
+        let mut row = csv.lines().last().unwrap().split(',').skip(1);
+        let v = row.next().unwrap().parse::<f64>().unwrap();
+        assert!((v - expected).abs() < 1e-7, "{body}: {v}");
+        if body.starts_with("Vs") {
+            let i = row.next().unwrap().parse::<f64>().unwrap();
+            assert!((i - 2. * v / 1e4).abs() < 1e-12, "{body}: {i}");
+        }
+    }
+}
+
+#[test]
 fn ngspice_verifies_mixed_hierarchical_and_escaped_probes() {
     if !ngspice_available() {
         return;

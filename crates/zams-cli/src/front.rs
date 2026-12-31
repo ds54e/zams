@@ -2286,6 +2286,7 @@ enum Body<'a> {
     },
     Spectre(&'a crate::spectre::Template),
     Native {
+        multiplied_call: bool,
         template: SpiceTemplate,
         prepared: Box<PreparedLines>,
         measurements: Box<[&'a SpiceLine]>,
@@ -3375,7 +3376,13 @@ impl<'a> Template<'a> {
             root.stream = stream;
             root.swaps = swaps;
             root.deferred_views = deferred_views;
-            Self::specialized(root, grid_key, cards, !uic && !expand_reference, 0)?
+            Self::specialized(
+                root,
+                grid_key,
+                cards,
+                !uic && !expand_reference && !multiplied_call,
+                0,
+            )?
         } else {
             let mut sources = Sources::new(cards.lines.iter().map(|l| l.text.as_str()), cards);
             sources.mode = sources.mode.with_assertions(
@@ -3408,6 +3415,7 @@ impl<'a> Template<'a> {
             }
             lines.iter_mut().try_for_each(normalize_spice_units)?;
             Body::Native {
+                multiplied_call,
                 template: if cards.rc_runs.is_empty() {
                     SpiceTemplate::from_lines(lines)
                 } else {
@@ -4330,7 +4338,12 @@ impl<'a> Template<'a> {
         // Specialized references already emit all bound parameters and
         // apply source steps directly. Only raw SPICE needs grid overrides.
         let (case, point, _) = self.case(index)?;
-        if let Body::Native { template, .. } = &case.body {
+        if let Body::Native {
+            template,
+            multiplied_call: false,
+            ..
+        } = &case.body
+        {
             for (name, value) in template.grid().coordinates(point)? {
                 lines.to_mut().push(SpiceLine {
                     text: format!(".param {name}={value:e}"),
@@ -4392,7 +4405,11 @@ impl<'a> Template<'a> {
     ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
         let (case, point, _) = self.case(index)?;
         let specialized;
-        let body = if instance.is_some() && matches!(case.body, Body::Native { .. }) {
+        // Each multiplied call needs a private reference definition. Keep
+        // native solver elaboration independent of this ngspice workaround.
+        let body = if matches!(case.body, Body::Native { multiplied_call, .. }
+            if instance.is_some() || ngspice && multiplied_call)
+        {
             specialized = Template::specialized(
                 Block::indexed(
                     &mut cards.spice_lines()?.iter(),
@@ -4831,6 +4848,7 @@ impl<'a> Template<'a> {
                 measurements,
                 four,
                 soa,
+                ..
             } => {
                 data.rf.noise_origin = prepared.noise_origin.clone();
                 let mut deck = template.point(index).map_err(analysis_cards::diagnostic)?;
@@ -5578,9 +5596,37 @@ fn plain_voltage_control(args: &str) -> bool {
         && fields.next().is_none()
 }
 
-fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> {
+// Keep ngspice's own precedence for ambiguous laws. Scale just the
+// current probes, treating a complete V(...) or I(...) as one token.
+fn reference_probe_copies(original: &str, mut assignment: &str, copies: f64) -> String {
+    let original = original.trim_end();
+    let mut text = original[..original.len() - assignment.len()].to_owned();
+    while let Some(c) = assignment.chars().next() {
+        let n = if c.is_ascii_alphabetic() || c == '_' {
+            crate::expr::identifier_or_probe_len(assignment)
+        } else {
+            c.len_utf8()
+        };
+        let (token, rest) = assignment.split_at(n);
+        if matches!(c, 'i' | 'I') && token[1..].trim_start().starts_with('(') {
+            text.push_str(&format!("({token}/{copies:e})"));
+        } else {
+            text.push_str(token);
+        }
+        assignment = rest;
+    }
+    text
+}
+
+fn reference_source(
+    cmd: &str,
+    extra: &Extra,
+    original: &str,
+    scope: &Scope,
+    key: DrawKey,
+) -> Result<String> {
     use crate::devices::{BehaviorKind, Control};
-    if matches!(extra, Extra::Behavior { .. }) {
+    if let Extra::Behavior { kind, .. } = extra {
         let (_, args) = split(original);
         let (_, _, assignment) = crate::cards::positional_pair(args);
         // Reprinting the parsed tree imposes our own precedence on ngspice.
@@ -5620,7 +5666,14 @@ fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> 
                     return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());
                 }
             } else if comparisons || !dialect_expression(assignment) {
-                return Ok(original.to_owned());
+                if scope.multiplier == 1. {
+                    return Ok(original.to_owned());
+                }
+                let mut text = reference_probe_copies(original, assignment, scope.multiplier);
+                if matches!(kind, BehaviorKind::Current) {
+                    instance::ngspice_copies(&mut text, scope, key)?;
+                }
+                return Ok(text);
             }
         }
     }
@@ -10822,10 +10875,14 @@ impl<'a> Expansion<'a> {
                     binding.to_mut()[index].declarations = &declarations;
                 }
             }
-            match self
-                .passives
-                .bind(line, &fields, &binding, (self.seed, seed), ic, stepped)?
-            {
+            match self.passives.bind(
+                line,
+                &fields,
+                &binding,
+                (self.seed, seed),
+                (ic, stepped),
+                self.ngspice,
+            )? {
                 Some(passive::Binding::Resistance { law, factor }) => {
                     modeled_law = Some((law, factor))
                 }
@@ -10950,13 +11007,20 @@ impl<'a> Expansion<'a> {
             // and inverts its temperature factor. Keep the probes live and
             // apply the local correction once in the reference expression.
             let (label, scale) = match kind {
-                "c" if self.ngspice && cap_modifiers => ("C", factor * m),
-                "r" if self.ngspice && (from_model || tc1 != 0. || tc2 != 0.) => ("R", factor / m),
+                "c" if self.ngspice && (cap_modifiers || scope.multiplier != 1.) => {
+                    ("C", factor * m * scope.multiplier)
+                }
+                "r" if self.ngspice
+                    && (from_model || tc1 != 0. || tc2 != 0. || scope.multiplier != 1.) =>
+                {
+                    ("R", factor / m / scope.multiplier)
+                }
                 _ => return Ok(Some(line.text.clone())),
             };
             let mut expr = scope.expressions.passive(nominal, seed.named(kind))?;
             expr.bind(&mut |e| match e {
                 Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
+                Expr::Current(id) => Ok(Expr::per_copy_current(id.clone(), scope.multiplier)),
                 _ => Ok(e.clone()),
             })?;
             let law = reference_law(&expr)?;
@@ -11056,6 +11120,11 @@ impl<'a> Expansion<'a> {
             };
             nominals.insert(scope.name(&cmd), (x, scale));
         }
+        let m = if self.ngspice {
+            m * scope.multiplier
+        } else {
+            m
+        };
         if kind == "l" && m != 1. {
             // Mixed-language expansion passes text to the native reader,
             // so let it scale both the inductance and the initial current.
@@ -13787,7 +13856,7 @@ impl<'a> Expansion<'a> {
                             write!(call, " {name}={rhs}")?;
                         }
                     }
-                    if let Some(m) = multiplier {
+                    if let Some(m) = multiplier.filter(|_| !self.ngspice) {
                         call.push_str(&format!(" m={m:e}"));
                     }
                     out.push(rendered(call));
@@ -13850,6 +13919,14 @@ impl<'a> Expansion<'a> {
                         },
                     )
                     .map_err(|e| located(l, e))?;
+                    if (!self.reference || self.ngspice) && scope.multiplier != 1. {
+                        // Branch currents in the reference are totals too. F
+                        // cancels the two factors, H divides the control, and
+                        // behavioral laws read each current per copy.
+                        extra
+                            .apply_multiplicity(scope.multiplier)
+                            .map_err(|e| located(l, e))?;
+                    }
                     if self.reference {
                         if matches!(
                             &extra,
@@ -13889,8 +13966,8 @@ impl<'a> Expansion<'a> {
                                     .map(rendered),
                             );
                         } else if self.ngspice {
-                            let text =
-                                reference_source(&c, &extra, &l.text).map_err(|e| located(l, e))?;
+                            let text = reference_source(&c, &extra, &l.text, &scope, key)
+                                .map_err(|e| located(l, e))?;
                             out.push(rendered(text));
                         } else {
                             out.push(l.clone());
@@ -13899,10 +13976,6 @@ impl<'a> Expansion<'a> {
                     if let Extra::Mutual(name, ..) = &extra {
                         self.coupling_multipliers
                             .insert(name.clone(), scope.multiplier);
-                    } else if !self.reference && scope.multiplier != 1. {
-                        extra
-                            .apply_multiplicity(scope.multiplier)
-                            .map_err(|e| located(l, e))?;
                     }
                     self.extra.push((extra, l.source.clone()));
                 }
@@ -14257,6 +14330,18 @@ impl<'a> Expansion<'a> {
                 },
                 source: None,
             });
+        }
+        if self.ngspice && scope.multiplier != 1. {
+            // Nested definitions are appended below, after their own pass.
+            // Only native devices here still need an explicit instance M.
+            for line in &mut *out {
+                let (cmd, _) = split(&line.text);
+                if cmd.starts_with(['m', 'M', 'd', 'D', 'q', 'Q', 'j', 'J', 'i', 'I']) {
+                    let key = scope_key.named(cmd);
+                    instance::ngspice_copies(&mut line.text, &scope, key)
+                        .map_err(|e| located(line, e))?;
+                }
+            }
         }
         if !models.exact.is_empty() || local_wnflag.is_some() {
             let table = shared.unwrap_or_else(|| {

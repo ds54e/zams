@@ -2732,6 +2732,46 @@ X1 in out divider",
 }
 
 #[test]
+fn verify_ngspice_nested_copies_are_private_and_formal_m_stays_a_parameter() -> Result<()> {
+    let input = cards(
+        ".subckt leg p
+Xinner p leaf m=2
+.ends
+.subckt leaf p
+R1 p 0 1k
+.ends
+.subckt sized p m=1
+R1 p 0 {m*1k}
+.ends
+X1 out leg m=1.5
+X2 out leg
+X3 out sized m=3",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    for l in &*lines {
+        let (cmd, args) = split(&l.text);
+        if cmd.starts_with(['x', 'X']) && !cmd.eq_ignore_ascii_case("x3") {
+            assert!(
+                crate::cards::scalar_option(args, "m")?.is_none(),
+                "{}",
+                l.text
+            );
+        }
+    }
+    let deck = parse_spice_lines(lines.into_owned())?;
+    for (name, r) in [
+        ("x1.xinner.r1", 1000. / 3.),
+        ("x2.xinner.r1", 500.),
+        ("x3.r1", 3000.),
+    ] {
+        let e = deck.elements().iter().find(|e| e.name == name).unwrap();
+        assert_eq!(crate::expr::scalar(&e.args[0])?, r, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn reference_cards_apply_local_and_inherited_copies_once() -> Result<()> {
     let input = cards(
         ".subckt cell a
