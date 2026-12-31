@@ -670,7 +670,7 @@ pub(super) fn run(
     let deck_dc = !super::dc_override(flags);
     let points = match command {
         "mc" => Some(plan.template.scalar_points()?),
-        "dc" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
+        "dc" | "gm-id" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
         _ => None,
     };
     let count = points
@@ -684,13 +684,12 @@ pub(super) fn run(
     }
     // A rebuilt DC curve has one table per bias, but only independent
     // curves can run in parallel. Keep the original table/run indices.
-    let rebuilt_dc = matches!(command, "dc" | "dcmatch")
-        && !flags.contains_key("--source")
-        && plan.template.has_dc_curves();
+    let rebuilt_dc =
+        matches!(command, "dc" | "gm-id" | "dcmatch") && deck_dc && plan.template.has_dc_curves();
     let dc_curves = rebuilt_dc
         .then(|| plan.template.scalar_points())
         .transpose()?;
-    let serial = matches!(command, "dc" | "op") && plan.template.serial_sweep();
+    let serial = matches!(command, "dc" | "gm-id" | "op") && plan.template.serial_sweep();
     let (outer, inner) = if serial {
         (1, budget)
     } else {
@@ -911,21 +910,29 @@ pub(super) fn run(
                 super::envelope::run(&mut deck, flags, &mut table, inner, &mut rows)?;
                 Ok(rows.flush()?)
             } else {
-                if command == "dc" && points.is_some() {
+                if matches!(command, "dc" | "gm-id") && points.is_some() {
                     if let Some(curve) = plan.template.parameter_curve(i, false)? {
-                        return curve.table(deck, flags, &mut table, inner, &axes, |j| {
-                            let point = plan.point(j, cache)?;
-                            check_paths(&point)?;
-                            super::check_control_destinations(&point, flags)?;
-                            crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
-                            Ok(point)
-                        });
+                        return curve.table(
+                            deck,
+                            (command, flags),
+                            &mut table,
+                            inner,
+                            &axes,
+                            |j| {
+                                let point = plan.point(j, cache)?;
+                                check_paths(&point)?;
+                                super::check_control_destinations(&point, flags)?;
+                                crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
+                                Ok(point)
+                            },
+                        );
                     }
                 }
                 let mut raw_curve = None;
                 if let Some(curves) = &dc_curves {
                     if let Some((axis, range)) = curve {
-                        if deck.measures.iter().any(|m| m.analysis == "dc") {
+                        table.rebuilt_dc[1] = Some(deck.coordinates[axis]);
+                        if command == "dc" && deck.measures.iter().any(|m| m.analysis == "dc") {
                             table.dc_sample = Some(Box::new(super::DcSample {
                                 specs: std::mem::take(&mut deck.measures),
                                 at: deck.coordinates[axis],

@@ -21161,3 +21161,53 @@ fn batch_four_json_retains_harmonic_frequency_and_phase() {
     assert!((rows[1].at(1) - 1.).abs() < 1e-5);
     assert!((rows[1].at(2) + 90.).abs() < 1e-4);
 }
+
+#[cfg(unix)]
+#[test]
+fn gm_id_rebuilds_temperature_resistance_and_spectre_parameter_sweeps() {
+    let deck = Deck::new("");
+    compile_mock_mos(&deck.0.join("mos.osdi"));
+    let run = |cmd, threads| output(deck.run(cmd, &["--osdi", "mos.osdi", "--threads", threads]));
+    for (axis, prefix, rows) in [
+        ("temp 27 127 100", "temp,", 2),
+        ("Rd 1k 3k 2k", "rd,", 2),
+        ("Vg 0.7 0.9 0.2 temp 27 127 100", "temp,source_value,", 4),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "bias
+.model bin mos4
+Vd dd 0 0.9
+Vg g 0 0.7
+Rd dd d 1k
+M1 d g 0 0 bin rd=0
+.dc {axis}
+.end"
+            ),
+        );
+        let csv = run("gm-id", "1");
+        assert!(csv.starts_with(&format!("{prefix}instance,gm_S,")), "{csv}");
+        assert_eq!(csv.lines().count(), rows + 1);
+        assert_eq!(csv, run("dc", "4"));
+    }
+    deck.write(
+        "test.sp",
+        "simulator lang=spectre
+parameters rr=1k
+Vd (dd 0) vsource dc=0.9
+Vg (g 0) vsource dc=0.7
+Rd (dd d) resistor r=rr
+model bin mos4
+M1 (d g 0 0) bin rd=0
+save d
+a1 dc param=rr values=[1k 3k]",
+    );
+    let csv = run("gm-id", "4");
+    assert!(csv.starts_with("rr,instance,gm_S,"), "{csv}");
+    assert!(
+        csv.contains("\n1000,\"m1\",") && csv.contains("\n3000,\"m1\","),
+        "{csv}"
+    );
+    assert_eq!(csv, run("gm-id", "1"));
+}

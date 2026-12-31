@@ -1202,7 +1202,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             (cards, Some(rc.into()))
         } else {
             let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
-            if command == "dc"
+            if matches!(command, "dc" | "gm-id")
                 && dc_override(&flags)
                 && inputs
                     .0
@@ -1223,6 +1223,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     options.loaded();
     cards.invocation.command = match command {
         "dc" => Some("dc"),
+        "gm-id" if !dc_override(&flags) => Some("dc"),
         "dcmatch" => Some("dcmatch"),
         "sens" => Some("sens"),
         "stb" | "eye" if flags.contains_key("--sens") => Some("sens"),
@@ -1510,11 +1511,14 @@ fn run_point(
         } else {
             dc_sweep(&deck, flags)?
         };
-        if command == "gm-id" && sweep.is_none() && !deck.standalone_dc_table {
+        // Temperature and resistance axes already bound by the grid do
+        // not leave a source sweep on the individual operating points.
+        let unswept = sweep.is_none() && table.rebuilt_dc[1].is_none();
+        if command == "gm-id" && unswept && !deck.standalone_dc_table {
             return Err("gm-id requires a .dc card or source sweep options".into());
         }
         if command == "dc"
-            && sweep.is_none()
+            && unswept
             && !deck.op
             && !deck.save_currents()
             && !deck.saves.requested()
@@ -2647,7 +2651,7 @@ impl crate::front::ParameterCurve<'_> {
     fn table(
         &self,
         mut deck: LoadedDeck,
-        flags: &Flags,
+        (command, flags): (&str, &Flags),
         table: &mut Table,
         workers: usize,
         axes: &[String],
@@ -2656,7 +2660,11 @@ impl crate::front::ParameterCurve<'_> {
         check_control_destinations(&deck, flags)?;
         self.bind(&mut deck)?;
         let c = table.dc_circuit(&deck, workers)?;
-        let mut readings = crate::measure::start_deck(&deck, "dc", &c)?;
+        let mut readings = if command == "dc" {
+            crate::measure::start_deck(&deck, "dc", &c)?
+        } else {
+            Vec::new()
+        };
         let waveform = flags.contains_key("--probe") || !table.requests.is_empty();
         let mut labels = Vec::new();
         if waveform {
@@ -2682,7 +2690,7 @@ impl crate::front::ParameterCurve<'_> {
                     table.prefix = table.coordinate_prefix(axes, &point.coordinates);
                 }
                 if !waveform {
-                    return op::table(point, "dc", flags, op::Bias::Solved(x), table, c);
+                    return op::table(point, command, flags, op::Bias::Solved(x), table, c);
                 }
                 let signals = op::Signals::bind(point, &c, &[], &labels)?;
                 row[0] = at;
