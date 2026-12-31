@@ -91,23 +91,32 @@ For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` 
 
 ## Floating passive nodes
 
-By default, `sim` and positive-frequency `ac` can start an unobserved, linear
-R/C island with no conductive reference. The same choice applies separately
-to each `.tran` and `.ac` card in a batch deck. Use `--strict-dc-float` on
-either command or the deck invocation to require a conductive reference.
-An AC grid containing zero, DC operating points and sweeps, pole-zero,
-harmonic balance and periodic steady state retain the conductive check.
+By default, `sim` and positive-frequency `ac` can start unobserved R/C
+islands and insulated MOS inputs with no conductive reference. The same
+choice applies separately to each `.tran` and `.ac` card in a batch deck.
+Use `--strict-dc-float` on either command or the deck invocation to require
+a conductive reference. An AC grid containing zero, DC operating points
+and sweeps, pole-zero, harmonic balance and periodic steady state retain
+the conductive check.
 
-At startup each resistively connected component has a common potential.
-After solving the driven network, Zams sets those potentials so each
-component has zero net charge (`Q_0 = 0`). Every floating component needs
-a capacitive path to a referenced node. Signed capacitance must give a
-positive definite projected matrix. The solver adds no shunt conductance.
-Transient steps retain the individual resistor drops and capacitor charges.
+Each resistively connected component starts at a common potential with
+its net charge set to the sum of its terminal charges at zero bias. For
+linear capacitors this is zero. Capacitive coupling between unused inputs
+keeps a separate charge constraint for each input. A gate can control a
+conducting channel, so Zams solves the charge constraints and channel
+currents together and checks the resulting DC operating point. An island
+needs a capacitive path to a reference. When only inter-pin capacitors
+are explicit, positive gate capacitance can provide that reference.
+Signed capacitance must give a positive definite projected matrix. The
+solver adds no shunt conductance. Transient steps retain the individual
+resistor drops and capacitor charges.
 
-An active device, a source or its control pins, an initial condition, a
-nodeset or an explicit probe on the island disqualifies it. This includes
-either terminal of a differential probe and explicit `.save` signals.
+Eligible gate terminals include MOS1 with charge-based storage, BSIM3
+and the Berkeley BSIM4 adapter with gate current and gate resistance
+disabled. Other active terminals, a source or its control pins, an
+initial condition, a nodeset or an explicit probe on the island disqualify
+it. This includes either terminal of a differential probe and explicit
+`.save` signals.
 Wildcard and implicit save-all output keep every RAW column. The startup
 diagnostic names a floating node and reports the charge assumption.
 

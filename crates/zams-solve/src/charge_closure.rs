@@ -3,7 +3,7 @@
 //! columns (or to an external potential) survive multiplication by P^T.
 use super::{
     circuit_components::{Components, Stamp},
-    evaluate, voltage, Backend, Circuit, DcTerms, EvalMode, LocalStamp, Mos1, Node, GROUND,
+    compensated_sum, voltage, Backend, Circuit, DcTerms, Node, GROUND,
 };
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,12 +34,15 @@ pub(super) struct Component {
     // One target per island. DC uses sum Q_i(0). Explicit .ic holds
     // supersede this plan and UIC samples its own initial charge.
     pub(super) q_neutral: f64,
-    pub(super) gates: Vec<Arc<Mos1>>,
+    pub(super) has_gate: bool,
 }
 
 #[derive(Debug)]
 pub(super) struct Closure {
     pub(super) components: Vec<Component>,
+    // Coupled startup limits Newton excursions at device terminals.
+    // A purely linear island needs only the capacitance factor.
+    pub(super) coupled_terminals: Option<Vec<bool>>,
     factor: Vec<Pivot>,
 }
 
@@ -51,35 +54,37 @@ struct Pivot {
 }
 
 impl Component {
-    fn gate_charge(&self, x: &[f64]) -> (f64, f64) {
-        let mut local = Vec::new();
-        let mut out = LocalStamp::default();
-        let (mut q, mut slope) = (0., 0.);
-        for gate in &self.gates {
-            evaluate(gate.as_ref(), 0., x, EvalMode::SAMPLE, &mut local, &mut out);
-            q += out.q[1];
-            slope += out.jq[5];
-        }
-        (q, slope)
+    fn charge(&self, q: &[f64]) -> f64 {
+        compensated_sum(self.nodes.iter().map(|n| q[n.0]))
     }
 
-    fn balance(&self, x: &[f64]) -> (f64, f64, f64) {
-        // Internal plates cancel exactly. Subtract the island target once,
-        // outside both the terminal sum and the cut loop.
-        let (q, mut slope) = self.gate_charge(x);
-        let mut residual = q - self.q_neutral;
-        let mut scale = q.abs() + self.q_neutral.abs();
+    fn balance(&self, x: &[f64], q: &[f64]) -> (f64, f64) {
+        // For linear islands cancel internal plates exactly. For gates
+        // use the actual terminal charge at the accepted state, including
+        // gate/channel coupling. Subtract the component target only once.
+        let mut residual = -self.q_neutral;
+        let mut scale = self.q_neutral.abs();
+        if self.has_gate {
+            let charge = self.charge(q);
+            residual += charge;
+            scale += charge.abs();
+        }
         for &(p, n, c) in &self.cuts {
             let (a, b) = (x[p.0], voltage(x, n));
-            residual += c * (a - b);
-            slope += c;
+            if !self.has_gate {
+                residual += c * (a - b);
+            }
             scale += c.abs() * (1. + a.abs() + b.abs());
         }
-        (residual, slope, scale)
+        (residual, scale)
     }
 }
 
 impl Closure {
+    pub(super) fn coupled(&self) -> bool {
+        self.coupled_terminals.is_some()
+    }
+
     pub(super) fn certify_storage(rows: Vec<BTreeMap<usize, f64>>, scale: Vec<f64>) -> Result<()> {
         Self::factor(rows, scale, true).map(drop)
     }
@@ -167,26 +172,12 @@ impl Closure {
                 x[node.0] = v[p.index];
             }
         }
-        // A certified insulated gate is a singleton with only external
-        // plates. Its scalar charge law can be nonlinear.
-        for group in self.components.iter().filter(|g| !g.gates.is_empty()) {
-            for _ in 0..32 {
-                let (r, slope, scale) = group.balance(x);
-                if !slope.is_finite() || slope <= 0. {
-                    return Err(error("non-positive floating gate capacitance"));
-                }
-                if r.abs() <= 1e-13 * scale {
-                    break;
-                }
-                x[group.nodes[0].0] -= r / slope;
-            }
-        }
-        self.check(x)
+        self.check(x, &[])
     }
 
-    fn check(&self, x: &[f64]) -> Result<()> {
+    fn check(&self, x: &[f64], q: &[f64]) -> Result<()> {
         for group in &self.components {
-            let (residual, _, scale) = group.balance(x);
+            let (residual, scale) = group.balance(x, q);
             // Scale by incident charge at a one-volt floor, so even a
             // sub-fF island is checked independently of global chgtol.
             if !residual.is_finite() || !scale.is_finite() || residual.abs() > 1e-8 * scale {
@@ -200,15 +191,38 @@ impl Closure {
     }
 }
 
-// Only the registered MOS1 stamp is exempt. A behavioral element
-// with identical terminal numbers must still veto the projection.
-fn gate_stamp(models: &[Arc<Mos1>], pins: &[Node]) -> bool {
-    models
-        .iter()
-        .any(|m| std::ptr::eq(pins, m.terminals.as_slice()))
-}
-
 impl Circuit {
+    // Identify the owning stamp, never just its terminal numbers or a
+    // locally vanishing derivative. Reject tied pins and gate-resistance
+    // models whose external gate does not own all the terminal charge.
+    pub(super) fn insulated_gate(&self, stamp: Stamp) -> Option<Node> {
+        let [d, g, s, b] = match stamp {
+            Stamp::Device(i) => {
+                let models = &self.core.mos1_group;
+                let k = models.binary_search_by_key(&i, |m| m.0).ok()?;
+                let m = &models[k].1;
+                // The separate Meyer stamp is not an integrable Q(V).
+                if m.meyer_cox != 0. {
+                    return None;
+                }
+                m.terminals
+            }
+            Stamp::Native(i) => {
+                let r = &self.core.recipes.get(i)?.0;
+                let bsim4 = r.uic_bsim4()
+                    && ["igcmod", "igbmod", "rgatemod"]
+                        .iter()
+                        .all(|key| r.selector(key, 0.) == 0.);
+                if !bsim4 && !zams_osdi::mos::is_bsim3(&r.model) {
+                    return None;
+                }
+                self.osdi_mos_terminals(i)?
+            }
+            _ => return None,
+        };
+        (g != GROUND && ![d, s, b].contains(&g)).then_some(g)
+    }
+
     /// The immutable core can be shared with a strict worker. Filter at
     /// every consumer of its shunt list, including the series-only ladder.
     pub(super) fn is_charge_row(&self, row: usize) -> bool {
@@ -264,32 +278,6 @@ impl Circuit {
             .copied()
             .filter(|n| sets.root(n.0) != reference)
             .collect();
-        // The general DC connectivity witness treats every device pin as
-        // potentially conductive. Narrow that rule only for a MOS capacitor:
-        // with D=S the channel cannot feed back into the external solve,
-        // and MOS1 has identically zero gate current for every bias.
-        let mut gates = BTreeMap::<Node, Vec<Arc<Mos1>>>::new();
-        for (_, m) in &core.mos1_group {
-            let [d, g, s, b] = m.terminals;
-            if d == s && g != GROUND && g != d && g != b && m.meyer_cox == 0. {
-                gates.entry(g).or_default().push(m.clone());
-            }
-        }
-        if !gates.is_empty() {
-            self.visit_connections(|stamp, pins| {
-                if matches!(stamp, Stamp::Capacitor) {
-                    return;
-                }
-                for pin in pins {
-                    if let Some(models) = gates.get(pin) {
-                        if !gate_stamp(models, pins) {
-                            gates.remove(pin);
-                        }
-                    }
-                }
-            });
-            nodes.extend(gates.keys().copied());
-        }
         if nodes.is_empty() {
             return Ok(None);
         }
@@ -299,14 +287,12 @@ impl Circuit {
         let mut ids = BTreeMap::new();
         let mut components = Vec::new();
         for node in nodes {
-            let gate = gates.contains_key(&node);
-            let key = (gate, if gate { node.0 } else { sets.root(node.0) });
-            let i = *ids.entry(key).or_insert_with(|| {
+            let i = *ids.entry(sets.root(node.0)).or_insert_with(|| {
                 components.push(Component {
                     nodes: vec![],
                     cuts: vec![],
                     q_neutral: 0.,
-                    gates: gates.get(&node).cloned().unwrap_or_default(),
+                    has_gate: false,
                 });
                 components.len() - 1
             });
@@ -350,7 +336,13 @@ impl Circuit {
             }
         }
         let mut veto = probes.iter().any(|p| series.contains(p));
+        let mut terminals = vec![false; dim + 1];
         self.visit_connections(|stamp, pins| {
+            if matches!(stamp, Stamp::Device(_) | Stamp::Native(_) | Stamp::Other) {
+                for pin in pins {
+                    terminals[pin.0.min(dim)] = true;
+                }
+            }
             if !pins.iter().any(|p| touches(p) || series.contains(p)) {
                 return;
             }
@@ -365,11 +357,16 @@ impl Circuit {
                         veto = true;
                     }
                 }
-                Stamp::Other
-                    if pins
-                        .get(1)
-                        .and_then(|g| gates.get(g))
-                        .is_some_and(|models| gate_stamp(models, pins)) => {}
+                Stamp::Device(_) | Stamp::Native(_) => {
+                    let gate = self.insulated_gate(stamp);
+                    for &p in pins {
+                        if let Some(i) = component(p) {
+                            veto |= Some(p) != gate;
+                            components[i].has_gate = true;
+                        }
+                        veto |= series.contains(&p);
+                    }
+                }
                 Stamp::Source(_) | Stamp::Other => veto = true,
             }
         });
@@ -389,10 +386,6 @@ impl Circuit {
             if i == j || c == 0. {
                 continue;
             }
-            if i != external && j != external && (gates.contains_key(&p) || gates.contains_key(&n))
-            {
-                return Ok(None);
-            }
             signed |= c < 0.;
             graph.join(i, j);
             for (i, j, p, n) in [(i, j, p, n), (j, i, n, p)] {
@@ -407,24 +400,60 @@ impl Circuit {
                 }
             }
         }
-        if !gates.is_empty() {
+        let coupled = components.iter().any(|g| g.has_gate);
+        if coupled {
+            // Sampling the zero-bias target must not advance native history.
+            let mut sample = self.worker_without_probes(&[])?;
+            sample.disable_adjoint_bypass()?;
             let zero = vec![0.; dim];
-            for group in &mut components {
-                group.q_neutral = group.gate_charge(&zero).0;
+            let q0 = sample.charges_at(0., &zero)?;
+            for group in components.iter_mut().filter(|g| g.has_gate) {
+                group.q_neutral = group.charge(&q0);
+            }
+            // An inter-pin capacitor alone cannot set common mode. If
+            // there is no external plate, test the actual gate storage
+            // under a common shift of all the floating coordinates. The
+            // endpoint audit certifies the full projected C again at bias.
+            let reference = graph.root(external);
+            if (0..external).any(|i| graph.root(i) != reference) {
+                let cap = sample.capacitance(0., &zero)?;
+                for (i, group) in components.iter().enumerate() {
+                    if !group.has_gate
+                        || group.cuts.is_empty()
+                        || graph.root(i) == graph.root(external)
+                    {
+                        continue;
+                    }
+                    let entries = group
+                        .nodes
+                        .iter()
+                        .flat_map(|n| cap.row(n.0))
+                        .filter(|(col, _)| index[*col].is_some());
+                    let scale = entries.clone().map(|(_, v)| v.abs()).sum::<f64>();
+                    let storage = compensated_sum(entries.map(|&(_, v)| v));
+                    if storage > 64. * f64::EPSILON * scale {
+                        graph.join(i, external);
+                        *rows[i].entry(i).or_default() += storage;
+                        incident[i] += storage;
+                    }
+                }
             }
         }
-        // A pure floating C network still has an unconstrained common mode.
         let ground = graph.root(external);
         if (0..external).any(|i| graph.root(i) != ground) {
             return Ok(None);
         }
         let factor = Closure::factor(rows, incident, signed)?;
-        Ok(Some(Closure { components, factor }))
+        Ok(Some(Closure {
+            components,
+            coupled_terminals: coupled.then_some(terminals),
+            factor,
+        }))
     }
 
-    pub(crate) fn check_island_charge(&self, x: &[f64]) -> Result<()> {
+    pub(crate) fn check_island_charge(&self, x: &[f64], q: &[f64]) -> Result<()> {
         if let Some(plan) = &self.charge_closure {
-            plan.check(x)?;
+            plan.check(x, q)?;
         }
         Ok(())
     }
@@ -441,6 +470,15 @@ impl Circuit {
         let Some(plan) = self.charge_closure.clone() else {
             return solve(self, terms);
         };
+        if plan.coupled() {
+            // A gate can control the external operating point. Install no
+            // temporary holds and never re-project the coupled endpoint.
+            let physical = terms;
+            terms.pending_charge_projection = true;
+            let x = solve(self, terms)?;
+            self.audit_dc_root(0., &x, physical);
+            return Ok(x);
+        }
         let mut held = if terms.clamp_ic {
             self.dc_clamps().to_vec()
         } else {
@@ -659,7 +697,7 @@ mod tests {
 
     #[test]
     fn floating_mos_gate_matches_slow_supply_ramp_and_capacitive_divider() -> Result<()> {
-        use crate::{MosType, Source};
+        use crate::{Mos1, MosType, Source};
         let build = |source, mos: bool| -> Result<_> {
             let mut b = CircuitBuilder::new();
             let vdd = b.node("vdd");

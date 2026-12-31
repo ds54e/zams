@@ -1898,11 +1898,23 @@ impl Circuit {
         }
         // Other models may sense absolute potentials. Treat their terminals
         // as possible references without hiding unrelated passive islands.
-        for node in core.devices.iter().flat_map(|d| d.0.nodes()) {
-            sets.join(node.0.min(ground), ground);
+        // An insulated gate controls channel current but cannot supply
+        // its own KCL. Its other connections still participate as usual.
+        for (i, d) in core.devices.iter().enumerate() {
+            let gate = self.insulated_gate(circuit_components::Stamp::Device(i));
+            for &node in d.0.nodes() {
+                if Some(node) != gate {
+                    sets.join(node.0.min(ground), ground);
+                }
+            }
         }
-        for &row in core.layouts.iter().flat_map(|l| l.rows()) {
-            sets.join(row, ground);
+        for (i, layout) in core.layouts.iter().enumerate() {
+            let gate = self.insulated_gate(circuit_components::Stamp::Native(i));
+            for &row in layout.rows() {
+                if Some(Node(row)) != gate {
+                    sets.join(row, ground);
+                }
+            }
         }
         for &node in core.wave_rows.iter().flat_map(|rows| rows.iter()) {
             sets.join(node.0, ground);
@@ -2309,7 +2321,15 @@ impl Circuit {
         } else {
             DcSearch::new(self, t, backend, terms, &stop)
         };
-        let result = if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
+        let result = if terms.pending_charge_projection
+            && self.charge_closure.as_ref().is_some_and(|p| p.coupled())
+        {
+            // Moving a gate after solving its channel would invalidate KCL.
+            // Solve the physical charge rows and the external bias together.
+            let result = search.ptc_stage(guess, true);
+            search.resume()?;
+            result
+        } else if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
             cache.get_or_solve(self, t, terms, backend, || {
                 self.dc_attempt(guess, &search, prev_bias, scratch, true)
             })

@@ -11384,7 +11384,9 @@ impl Circuit {
                 }
             }
             // Never infer isolation from a device's zero tangent at one bias.
-            Stamp::Other => edges.extend(pins.iter().map(|&pin| (pin, GROUND))),
+            Stamp::Device(_) | Stamp::Native(_) | Stamp::Other => {
+                edges.extend(pins.iter().map(|&pin| (pin, GROUND)))
+            }
             Stamp::Capacitor | Stamp::Source(_) => {}
         });
         let mut reference = vec![None; n];
@@ -24214,7 +24216,10 @@ impl Circuit {
                             Stamp::Source(k) => {
                                 !matches!(self.core.sources[k].2, Source::Analytic(_))
                             }
-                            Stamp::Capacitor | Stamp::Other => false,
+                            Stamp::Capacitor
+                            | Stamp::Device(_)
+                            | Stamp::Native(_)
+                            | Stamp::Other => false,
                         };
                     }
                 });

@@ -502,8 +502,8 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
         let file = dir.join("circuit.sp");
         fs::write(&file, &bad).unwrap();
 
-        // Static inspection reports findings successfully. A live solve and
-        // the ordinary analysis must both fail without printing a plausible CSV.
+        // Static inspection reports findings successfully. A live audit
+        // and a conductive solve must fail without printing a plausible CSV.
         let inspection = zams(dir, &["why"]);
         assert!(inspection.status.success(), "{id}: {inspection:?}");
         assert!(inspection.stderr.is_empty(), "{id}: {inspection:?}");
@@ -520,7 +520,17 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
             "dc"
         };
         let probe = case["probes"].string().split(',').next().unwrap();
-        for args in [&["why", "--live"][..], &[command, "--probe", probe]] {
+        let mut solve = vec![command, "--probe", probe];
+        if matches!(id, "pex_chain" | "sky130_ldo") {
+            // Removing the gate feed leaves a charge-conserving input.
+            // The default transient can start it. Require a DC path to
+            // diagnose the broken wire, as the automatic live audit does.
+            let closed = zams(dir, &solve);
+            assert!(closed.status.success(), "{id}: {closed:?}");
+            assert!(String::from_utf8_lossy(&closed.stderr).contains("passive charge closure"));
+            solve.push("--strict-dc-float");
+        }
+        for args in [&["why", "--live"][..], &solve] {
             let failure = zams(dir, args);
             assert_eq!(failure.status.code(), Some(4), "{id} {args:?}: {failure:?}");
             assert!(failure.stdout.is_empty(), "{id} {args:?}: {failure:?}");

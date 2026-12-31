@@ -120,16 +120,11 @@ impl DcSearch<'_> {
     ) -> Result<Option<Vec<f64>>> {
         let c = self.circuit;
         self.resume()?;
-        let result = c.record_stage("implicit_ptc", || self.implicit_ptc(guess, require_rank));
+        let result = self.ptc_stage(guess, require_rank);
         self.resume()?;
         match result {
             Err(e) if is_fatal_osdi_error(&e) => Err(e),
-            Ok(root) => {
-                let mut w = c.workspace.lock().unwrap();
-                w.dc_stats.stage = 7;
-                w.dc_stats.portfolio_index = None;
-                Ok(Some(root))
-            }
+            Ok(root) => Ok(Some(root)),
             Err(e) => {
                 // Keep the original error for generic native limiters.
                 if c.implicit_ptc
@@ -145,6 +140,16 @@ impl DcSearch<'_> {
                 Ok(None)
             }
         }
+    }
+
+    pub(super) fn ptc_stage(&self, guess: &[f64], require_rank: bool) -> Result<Vec<f64>> {
+        let c = self.circuit;
+        c.record_stage("implicit_ptc", || self.implicit_ptc(guess, require_rank))
+            .inspect(|_| {
+                let mut w = c.workspace.lock().unwrap();
+                w.dc_stats.stage = 7;
+                w.dc_stats.portfolio_index = None;
+            })
     }
 
     pub(super) fn implicit_ptc(&self, _seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
@@ -242,7 +247,10 @@ impl DcSearch<'_> {
                 }
                 balanced &= c.search_row_balanced(i, f[i], scale[i]);
             }
-            if balanced {
+            // The incident plate charge can be much smaller than the
+            // gate tangent used by Mode::stamp. Finish that correction
+            // here before advancing history or probing the DC endpoint.
+            if balanced && c.check_island_charge(&x, &q).is_ok() {
                 return Ok((x, q, iter));
             }
             apply(c, &mut x, work.solve(&j, &f)?);
@@ -355,7 +363,18 @@ fn passive(c: &Circuit) -> Vec<dc_root::Mode> {
 }
 
 fn apply(c: &Circuit, x: &mut [f64], dx: Vec<f64>) {
-    let damping = 1. / c.excursion(&dx).max(1.);
+    // A disconnected high-gain driver can move many volts even with
+    // arbitrarily small h. Limit the step at the actual device pins
+    // in the coupled solve, so linear feed voltages cannot stall it.
+    let excursion = match c
+        .charge_closure
+        .as_ref()
+        .and_then(|p| p.coupled_terminals.as_deref())
+    {
+        Some(pins) => c.excursion_by(|i| if pins[i] { dx[i] } else { 0. }),
+        None => c.excursion(&dx),
+    };
+    let damping = 1. / excursion.max(1.);
     for (v, d) in x.iter_mut().zip(dx) {
         *v = corrected(*v, damping * d);
     }

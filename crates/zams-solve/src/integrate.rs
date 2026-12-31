@@ -9298,7 +9298,9 @@ impl Simulator {
                 })
                 .transpose()?;
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
-            endpoint.circuit.check_island_charge(&endpoint.x)?;
+            endpoint
+                .circuit
+                .check_island_charge(&endpoint.x, &endpoint.q)?;
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
             endpoint.circuit.accept_dormancy(
                 &self.x,

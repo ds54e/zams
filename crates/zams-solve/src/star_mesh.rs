@@ -40,7 +40,7 @@ impl Circuit {
             let [center] = group.nodes.as_slice() else {
                 continue;
             };
-            if !group.gates.is_empty()
+            if group.has_gate
                 || group
                     .cuts
                     .iter()
