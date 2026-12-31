@@ -22,9 +22,9 @@ Cdac dac hold 200f
 .end
 ";
 
-fn run(dir: &Path, preset: &str, threads: usize, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(dir)
+fn command(dir: &Path, preset: &str, threads: usize, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    cmd.current_dir(dir)
         .args([
             "sim",
             "--netlist",
@@ -35,7 +35,19 @@ fn run(dir: &Path, preset: &str, threads: usize, extra: &[&str]) -> Output {
             "--threads",
         ])
         .arg(threads.to_string())
-        .args(extra)
+        .args(extra);
+    cmd
+}
+
+fn run(dir: &Path, preset: &str, threads: usize, extra: &[&str]) -> Output {
+    command(dir, preset, threads, extra).output().unwrap()
+}
+
+// Compare dormancy against MX on the same integration mesh. MX still
+// scales explicit TMAX by six unless the multiplier is set to one.
+fn mx_at_deck_limit(dir: &Path, extra: &[&str]) -> Output {
+    command(dir, "mx", 1, extra)
+        .env("ZAMS_MX_MAX_STEP", "1")
         .output()
         .unwrap()
 }
@@ -193,13 +205,19 @@ fn ax_static_qr_rejects_mixed_unsupported_laws() {
 fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     let dir = fixture::build_dir();
     let deck = controlled_load("Cg out 0 Q='100f*(x+v(ctl)*v(ctl))'\nRg out 0 R='1k+200*v(ctl)'");
+    // Reproduce the original VX golden at its historical effective 12 ps.
+    // Also pin the same circuit at the declared 2 ps below.
+    fs::write(dir.join("dut.sp"), deck.replace("0 2p", "0 12p")).unwrap();
+    let (_, legacy) = success(run(&dir, "vx", 1, &[]));
+    assert_eq!(field(&legacy, "reduced_newton_active="), "false");
+    assert_eq!(field(&legacy, "trajectory_hash="), "d110023d4a9ca89a");
     fs::write(dir.join("dut.sp"), deck).unwrap();
     // Hash all accepted states, including the unobserved passive voltage.
     for (preset, options, hash) in [
         ("cx", &[][..], "4028ed29d042981a"),
         ("cx", &["--reduced-newton", "on"], "29c3c0abeda4ced2"),
         ("mx", &[], "d110023d4a9ca89a"),
-        ("vx", &[], "d110023d4a9ca89a"),
+        ("vx", &[], "694a6e266f90406a"),
         ("ax", &["--reduced-newton", "auto"], "4028ed29d042981a"),
         ("ax", &["--reduced-newton", "off"], "4028ed29d042981a"),
         ("ax", &["--tral", "on"], "b582ba93ada9dbf1"),
@@ -317,7 +335,8 @@ fn legacy_trajectories_match_base0_and_vx_is_explicit() {
     }
     let (a, log) = success(run(&dir, "vx", 1, &[]));
     assert_eq!(field(&log, "dormant_evals="), "0");
-    assert_eq!(a, success(run(&dir, "mx", 1, &[])).0);
+    assert_eq!(field(&log, "trajectory_hash="), "c6e2c266f92ac3f2");
+    assert_eq!(a, success(mx_at_deck_limit(&dir, &[])).0);
     let alias = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
         .args(["dut.sp", "--preset", "vx", "-o", "out.csv"])
@@ -513,16 +532,14 @@ fn check_mos_plate(lib: &Path, mock: bool) {
             );
         }
     }
-    for (preset, tol) in [("mx", 1e-6), ("cx", 5e-5)] {
-        let reference = samples(&simulate(preset, 1).0);
-        assert_eq!(actual.len(), reference.len());
-        for (row, want) in actual.iter().zip(reference) {
-            assert_eq!(row[0].to_bits(), want[0].to_bits());
-            for i in 1..4 {
-                assert!((row[i] - want[i]).abs() < tol, "{preset} {row:?} {want:?}");
-            }
-        }
-    }
+    let mx = success(mx_at_deck_limit(&dir, &["--osdi", lib.to_str().unwrap()])).0;
+    compare_wave(&wave, &mx, 1e-6);
+    compare_wave(&wave, &simulate("cx", 1).0, 5e-5);
+    // Retain the original comparison at the former 3 ps effective ceiling too.
+    let legacy_mx = simulate("mx", 1).0;
+    let legacy = floating_plates(1, "2.5n").replace("0.5p uic", "3p uic");
+    fs::write(dir.join("dut.sp"), legacy).unwrap();
+    compare_wave(&simulate("vx", 1).0, &legacy_mx, 1e-6);
     // Cross the parallel dispatch threshold and include a partial batch.
     fs::write(dir.join("dut.sp"), floating_plates(129, "2.5n")).unwrap();
     let (serial, log) = simulate("vx", 1);

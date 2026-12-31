@@ -7154,6 +7154,8 @@ struct ReducedNewton {
     index: Vec<usize>,
     assembler: Option<condense::reduced::ReducedDomainAssembler<true>>,
     fuse_charge: bool,
+    // Independent passive plates (row, shunt conductance, self capacitance).
+    vx_plates: Vec<(usize, f64, f64)>,
     linear_prefix: usize,
     sparse_charge_rows: Option<Vec<usize>>,
     symbolic: crate::linear::ReducedPlan,
@@ -7370,6 +7372,7 @@ impl ReducedNewton {
         self.mapped_history = true;
         self.bi.resize(self.interior.len(), 0.);
         self.fuse_charge = false;
+        self.vx_plates.clear();
         self.linear_prefix = layout.charge.linear_prefix();
         self.sparse_charge_rows = Some(
             layout
@@ -7577,6 +7580,22 @@ impl ReducedNewton {
                     .iter()
                     .all(|&(j, _)| i == j || index[j] < m)
             });
+        // Only a scalar passive interior with all other plates on the
+        // boundary can be refined without changing another interior equation.
+        let mut vx_plates = Vec::new();
+        if circuit.adapter_mode == zams_api::AdapterMode::Vx && circuit.modal_rc.is_none() {
+            for &i in &interior {
+                let g = match core.g.row(i) {
+                    [] => 0.,
+                    &[(j, g)] if j == i && g >= 0. => g,
+                    _ => continue,
+                };
+                let row = core.q.lin.row(i);
+                if row.len() > 1 && row.iter().all(|&(j, _)| i == j || kept[j]) {
+                    vx_plates.push((i, g, core.q.lin.get(i, i)));
+                }
+            }
+        }
         // A densely coupled boundary can hide thousands of empty private
         // rows behind a large nnz. Count populated rows for these banks,
         // keeping floating plates even when their linear row is empty.
@@ -7899,6 +7918,7 @@ impl ReducedNewton {
             row_norms,
             assembler,
             fuse_charge,
+            vx_plates,
             linear_prefix: core.q.linear_prefix(),
             sparse_charge_rows,
             values: vec![0.; h.nnz()],
@@ -8769,6 +8789,7 @@ impl ReducedNewton {
         // splitting the charge output into disjoint contiguous row ranges.
         let workers = assembler.workers();
         if self.fuse_charge
+            && self.vx_plates.is_empty()
             && self.sparse_charge_rows.is_none()
             && charge.lin.product_workers(workers) == 1
         {
@@ -8784,6 +8805,17 @@ impl ReducedNewton {
             assembler.expand_interior(k, &self.xb, interior, self.mapped_history, |i, value| {
                 y[i] = value;
             })?;
+            // With a sub-ulp return, rounding (k*C)*V in the Schur
+            // expansion against k*(C*V) in history can accumulate a charge
+            // bias over many capped steps. Refine once in the physical
+            // equation before sampling either plate and checking KCL.
+            for &(i, g, c) in &self.vx_plates {
+                let kc = k * c;
+                if kc.is_normal() && g <= f64::EPSILON * kc {
+                    let residual = (history[i] - k * charge.linear_row(i, y)) - g * y[i];
+                    y[i] += residual / (kc + g);
+                }
+            }
             if self.fuse_charge {
                 self.linear_charge_into(charge, &self.y, q, workers)?;
             }
@@ -9397,6 +9429,9 @@ impl ReducedNewton {
             // need saving for the next stage's entry chord check.
             if let Some(assembler) = &mut self.assembler {
                 assembler.take_expanded_interior(&mut self.bi);
+                for &(i, _, _) in &self.vx_plates {
+                    self.bi[self.index[i] - self.boundary.len()] = self.y[i];
+                }
             }
         }
         std::mem::swap(&mut endpoint, &mut self.y);

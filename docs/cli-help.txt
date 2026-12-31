@@ -216,8 +216,10 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
-                           vx uses mx time and RC settings with solver-managed
-                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           vx honors an explicit .tran TMAX. Otherwise it uses
+                           mx step scaling. It keeps mx tolerances and RC settings
+                           with solver-managed OSDI dormancy.
+                           Requires --reduced-newton on and --tral off.
                            Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
