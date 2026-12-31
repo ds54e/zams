@@ -1,5 +1,6 @@
 //! Lower a nominal or sheet resistor to one linear resistance in ohms.
 use super::*;
+use zams_solve::ResistorGeometry;
 
 // A sub-ohm series resistor amplifies the common-mode voltage in each
 // of the two G*V terms. The HB roundoff allowance on those terms can
@@ -38,22 +39,6 @@ pub(super) fn hb_branch(
 pub(super) const VOLTAGE_COEFFICIENTS: [&str; 4] = ["p2", "q2", "p3", "q3"];
 const NOISE_FIELDS: [&str; 6] = ["af", "kf", "ef", "noise", "sw_et", "isnoisy"];
 
-pub(super) fn model_field(field: &str) -> Result<&str> {
-    Ok(match field {
-        "tc1r" => "tc1",
-        "tc2r" => "tc2",
-        "tref" => "tnom",
-        "narrow" | "short" => field,
-        "dlr" => "dl",
-        "w" => "defw",
-        "r" => "res",
-        "noisy" => "isnoisy",
-        "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
-        _ if NOISE_FIELDS.contains(&field) || VOLTAGE_COEFFICIENTS.contains(&field) => field,
-        _ => return Err(format!("unsupported resistor model parameter {field}").into()),
-    })
-}
-
 // Retain the drawn dimensions until the final scale and offset convention
 // are known, including for a behavioral R with explicit L and W.
 pub(super) struct Noise {
@@ -88,43 +73,16 @@ impl Noise {
             })
     }
 
-    pub fn resolve(&self, scale: f64, per_side: bool) -> Result<Option<zams_solve::ResistorNoise>> {
+    pub fn resolve(&self, scale: f64, legacy: bool) -> Result<Option<zams_solve::ResistorNoise>> {
         let model = &self.model;
         let (l, w) = if let Some(length) = self.length {
-            (
-                length * scale - Offset::bind(model, "short", "dl").total(per_side),
-                self.width
-                    .map_or(*model.get("defw").unwrap_or(&10e-6), |x| x * scale)
-                    - Offset::bind(model, "narrow", "dw").total(per_side),
-            )
+            ResistorGeometry::bind(|key| model.get(key).copied())
+                .effective(length, self.width, scale, legacy)
         } else {
             (1., 1.)
         };
         zams_solve::ResistorNoise::from_model(|k| model.get(k).copied(), l, w, self.copies)
             .map_err(|e| located_at(self.origin.as_ref(), e).into())
-    }
-}
-
-// SPICE narrow/short apply at each edge. Only the deck's dw/dl
-// convention depends on the final res2dw option.
-pub(super) enum Offset {
-    PerSide(f64),
-    Deck(f64),
-}
-
-impl Offset {
-    fn bind(model: &Env, edge: &str, deck: &str) -> Self {
-        match model.get(edge) {
-            Some(&x) => Self::PerSide(x),
-            None => Self::Deck(*model.get(deck).unwrap_or(&0.)),
-        }
-    }
-
-    fn total(&self, per_side: bool) -> f64 {
-        match *self {
-            Self::Deck(x) if !per_side => x,
-            Self::Deck(x) | Self::PerSide(x) => 2. * x,
-        }
     }
 }
 
@@ -137,9 +95,7 @@ pub(super) enum Geometry {
         ohms_per_square: f64,
         length: f64,
         width: Option<f64>,
-        default_width: f64,
-        dl: Offset,
-        dw: Offset,
+        geometry: ResistorGeometry,
     },
 }
 
@@ -170,13 +126,11 @@ impl Geometry {
             ohms_per_square: rsh * multiplier,
             length,
             width,
-            default_width,
-            dl: Offset::bind(model, "short", "dl"),
-            dw: Offset::bind(model, "narrow", "dw"),
+            geometry: ResistorGeometry::bind(|key| model.get(key).copied()),
         })
     }
 
-    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
+    pub fn resistance(&self, scale: f64, legacy: bool) -> Result<f64> {
         let r = match *self {
             Self::Fixed {
                 nominal,
@@ -186,14 +140,9 @@ impl Geometry {
                 ohms_per_square,
                 length,
                 width,
-                default_width,
-                ref dl,
-                ref dw,
+                geometry,
             } => {
-                // Only drawn dimensions are in deck units. Model offsets and
-                // the model's default width are already in metres.
-                let l = length * scale - dl.total(per_side);
-                let w = width.map_or(default_width, |drawn| drawn * scale) - dw.total(per_side);
+                let (l, w) = geometry.effective(length, width, scale, legacy);
                 for (field, x) in [("effective length", l), ("effective width", w)] {
                     if !x.is_finite() || x <= 0. {
                         return Err(format!("{field} must be finite and positive").into());

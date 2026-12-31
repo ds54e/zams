@@ -40,6 +40,15 @@ impl Template {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err("non-identifier".into());
             }
+            // Only freeze declared numeric fields. The ordinary binder
+            // retains lexical text and scope for descriptor-only inputs.
+            let schema = zams_solve::ModelSchema::new(kind, None, None);
+            if !matches!(
+                schema.parameter(&name.to_ascii_lowercase()),
+                Some(zams_osdi::ParamType::Real | zams_osdi::ParamType::Int)
+            ) {
+                return Err("requires descriptor binding".into());
+            }
             let x = if grouped_operand(rhs) {
                 dynamic.push((numeric.len(), rhs.to_string()));
                 0.

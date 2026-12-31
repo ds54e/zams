@@ -1426,7 +1426,7 @@ fn res2dw_counts_only_dl_and_dw_per_side_and_rejects_invalid_flags() -> Result<(
         ".subckt cell p\nR1 p 0 film l=10 w=6\n.ends\nX1 a cell",
     ] {
         for (option, expected) in [
-            ("", 225.),
+            ("", 400.),
             (".option res2dw=0", 225.),
             (".options res2dw=1", 400.),
         ] {

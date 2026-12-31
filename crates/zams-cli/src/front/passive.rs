@@ -28,8 +28,8 @@ pub(super) struct Models {
     pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) capacitor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
-    warned_models: HashSet<String>,
-    pub(super) resistor_offsets_per_side: bool,
+    pub(super) warnings: BTreeSet<String>,
+    pub(super) legacy_resistor_offsets: bool,
 }
 
 pub(super) enum Binding {
@@ -108,23 +108,45 @@ impl Models {
         let mut model = Env::new();
         let key = seed.named(&frame.scope.path).named(name);
         let mut ignored = Vec::new();
+        let mut assignments = Vec::new();
         visit_model_params(fields, |field, expr| {
-            let field = field.to_ascii_lowercase();
-            if resistor && resistor::VOLTAGE_COEFFICIENTS.contains(&field.as_str()) {
-                // ngspice does not evaluate these SKY130 model extensions.
-                ignored.push(field);
-                return Ok(());
-            }
-            let field = if resistor {
-                resistor::model_field(&field)?
-            } else {
-                capacitor::model_field(&field)?
-            };
-            let x = frame.scope.value(&expr.join(" "), key.named(field))?;
-            model.insert(field.into(), x);
+            assignments.push((field.to_ascii_lowercase(), expr.join(" ")));
             Ok(())
         })
         .map_err(|e| located(line, e))?;
+        if resistor && zams_solve::ResistorGeometry::select(&mut assignments) {
+            let warning = located(
+                line,
+                format!(
+                    ".model {name}: {}",
+                    zams_solve::ResistorGeometry::DL_WARNING
+                ),
+            );
+            self.warnings.insert(warning);
+        }
+        assignments
+            .into_iter()
+            .try_for_each(|(field, expr)| -> Result<()> {
+                if resistor && resistor::VOLTAGE_COEFFICIENTS.contains(&field.as_str()) {
+                    // ngspice does not evaluate these SKY130 model extensions.
+                    ignored.push(field);
+                    return Ok(());
+                }
+                let kind = if resistor { "r" } else { "c" };
+                let Some((field, ty)) = zams_solve::passive_parameter(kind, &field) else {
+                    // Unknown operands remain on the declaration, never in the numeric environment.
+                    return Ok(());
+                };
+                let x = frame
+                    .scope
+                    .value(zams_solve::ModelToken::lex(&expr).text(), key.named(field))?;
+                let x = ty
+                    .numeric(x)
+                    .ok_or_else(|| format!("expected integer model parameter {field}, got {x}"))?;
+                model.insert(field.into(), x);
+                Ok(())
+            })
+            .map_err(|e| located(line, e))?;
         if !ignored.is_empty() {
             let warning = located(
                 line,
@@ -133,9 +155,7 @@ impl Models {
                     ignored.join(", ")
                 ),
             );
-            if self.warned_models.insert(warning.clone()) {
-                let _ = writeln!(std::io::stderr(), "warning: {warning}");
-            }
+            self.warnings.insert(warning);
         }
 
         let scope = frames.last().unwrap().scope;
@@ -267,7 +287,7 @@ impl Models {
                     match geometry {
                         Geometry::R(g) => {
                             let r = g
-                                .resistance(scale, self.resistor_offsets_per_side)
+                                .resistance(scale, self.legacy_resistor_offsets)
                                 .map_err(|e| located(line, format!("{cmd}: {e}")))?;
                             write!(line.text, " {r:e}")?;
                         }
