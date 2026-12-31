@@ -551,6 +551,8 @@ fn transient_config(
         config.initial_step = (0.01 * config.max_step).max(config.min_step);
     }
     config.osdi_workers = workers;
+    config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
+    config.observe_trajectory_hash = crate::outcome::json();
     solver.configure_analysis(&mut config);
     Ok(config)
 }
@@ -663,6 +665,7 @@ fn transient(
             .map_err(crate::outcome::execution)?;
         (gradients, 0, None)
     };
+    crate::sim::observe_run(&sim, 0)?;
     // The number of accepted steps (and thus the peak) can vary by sweep point.
     let metadata = table.json.then_some("checkpoints_used");
     table.columns(

@@ -116,12 +116,13 @@ The Berkeley BSIM4 adapter requires `trnqsmod=0` with gate current and
 gate resistance disabled. Non-quasi-static models carry part of the gate
 charge through a relaxation current.
 
-Other active terminals, a source or its control pins, an
-initial condition, a nodeset or an explicit probe on the island disqualify
-it. This includes either terminal of a differential probe and explicit
-`.save` signals.
-Wildcard and implicit save-all output keep every RAW column. The startup
-diagnostic names a floating node and reports the charge assumption.
+Other active terminals, a source or its control pins, an initial condition or
+a nodeset on the island disqualify it. In AC, an explicit probe or `.save`
+on either terminal also disqualifies the island. In a transient, `--probe`
+and `.save` select outputs without changing the initial charge law. With
+`cx`, both leave the accepted trajectory unchanged. Wildcard and implicit
+save-all output keep every RAW column. The startup diagnostic names a
+floating node and reports the charge assumption.
 
 Use `zams why --netlist FILE` to see the structural DC witness together
 with the startup explanation. The automatic live audit, `--analysis dc` and
@@ -135,7 +136,7 @@ zams cert circuit.sp --probe out --preset ax --thread-set 1,4 --out proof.json
 zams cert circuit.sp --verify proof.json --json
 ```
 
-Choose `cx` (default), `ax` or `mx` for `cert`. For one transient run, D0 compares two independent single-worker solves.
+Choose `cx` (default) or `ax` for `cert`. For one transient run, D0 compares two independent single-worker solves.
 D1 checks the same preset across the requested worker counts. Both compare
 every print time, node voltage and the first crossing time halfway between
 the minimum and maximum sampled voltages. A flat trace uses its first time.

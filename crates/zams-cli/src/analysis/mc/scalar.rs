@@ -238,6 +238,21 @@ impl<'a> ScalarRequest<'a> {
         ))
     }
 
+    pub(in crate::analysis) fn transient_config(
+        &self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+    ) -> Result<zams_solve::Config> {
+        let (_, stop) = deck.tran.ok_or("missing .tran")?;
+        let (mut config, _) = crate::solver_options::Surface::McTran
+            .measurement_config(deck, c, self.flags, stop)
+            .map_err(TrialInputError)?;
+        config.osdi_workers = 1;
+        config.observe_trajectory_hash =
+            crate::outcome::json() && !self.flags.contains_key("--campaign");
+        Ok(config)
+    }
+
     pub(super) fn transient(
         &self,
         deck: &LoadedDeck,
@@ -249,10 +264,7 @@ impl<'a> ScalarRequest<'a> {
     ) -> Result<zams_solve::Simulator> {
         let resistances = deck.resistances(&c)?;
         let (_, stop) = deck.tran.ok_or("missing .tran")?;
-        let (mut config, _) = crate::solver_options::Surface::McTran
-            .measurement_config(deck, &c, self.flags, stop)
-            .map_err(TrialInputError)?;
-        config.osdi_workers = 1;
+        let mut config = self.transient_config(deck, &c)?;
         crate::sim::noise::seed_trial(&mut config, run);
         fidelity.configure_steps(&mut config);
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
@@ -399,6 +411,9 @@ impl<'a> ScalarRequest<'a> {
         }
         if self.analysis == "tran" {
             let sim = self.transient(deck, c, &mut measures, run, counters, Fidelity::Reference)?;
+            if sim.config.observe_trajectory_hash {
+                crate::sim::observe_run(&sim, 0)?;
+            }
             for (v, &n) in probes.iter_mut().zip(&nodes) {
                 *v = Some(sim.voltage(n));
             }

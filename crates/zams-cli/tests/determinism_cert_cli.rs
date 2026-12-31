@@ -381,3 +381,166 @@ fn invalid_options_deck_and_certificate_do_not_publish() {
     );
     assert!(!b.0.join("bad.json").exists());
 }
+
+#[test]
+fn live_ax_verification_uses_the_same_evidence_as_sim() {
+    use zams_api::result_v3::{ResultV3, VerificationVerdict};
+    let b = Bench::new();
+    b.deck(SWITCH);
+    let common = ["case.sp", "--probe", "v(out)", "--preset", "ax", "--json"];
+    let sim = b.ok(&[&["sim"][..], &common, &["--threads", "4"]].concat());
+    let reference = ResultV3::from_json(&sim).unwrap();
+    // Independently encoded provenance must agree with the manifest.
+    for bad in [
+        sim.replacen(r#""threads":4"#, r#""threads":1"#, 1),
+        sim.replacen(r#""exit_code":0"#, r#""exit_code":2"#, 1),
+        sim.replacen(r#""command":"sim","#, "", 1),
+        sim.replacen(
+            r#""command":"sim""#,
+            r#""command":"sim","command":"sim""#,
+            1,
+        ),
+    ] {
+        assert!(ResultV3::from_json(&bad).is_err());
+    }
+    assert_eq!(
+        reference,
+        ResultV3::from_json(&reference.to_json().unwrap()).unwrap()
+    );
+    assert_eq!(reference.git_sha.as_deref(), Some(env!("BUILD_GIT_SHA")));
+    assert!(reference
+        .git_sha
+        .as_ref()
+        .unwrap()
+        .bytes()
+        .any(|b| b != b'0'));
+    let policy = reference.resolved_policy.as_ref().unwrap();
+    assert_eq!(policy.preset, "ax");
+    let digest = policy.solvpol2_sha256.as_deref().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().any(|b| b != b'0'));
+    assert_eq!(reference.determinism.thread_count, Some(4));
+    let hash = reference.determinism.trajectory_hash.as_deref().unwrap();
+    assert_ne!(hash, format!("{:016x}", zams_solve::FNV_OFFSET));
+    for cmd in [&["check", "--netlist"][..], &["cert"][..]] {
+        let text = b.ok(&[cmd, &common, &["--thread-set", "1,4"]].concat());
+        let manifest = ResultV3::from_json(&text).unwrap();
+        assert_eq!(manifest.verdict, VerificationVerdict::Pass, "{text}");
+        assert_eq!(manifest.git_sha, reference.git_sha);
+        assert_eq!(manifest.resolved_policy, reference.resolved_policy);
+        assert_eq!(manifest.determinism, reference.determinism);
+        assert!(ResultV3::from_json(&text.replace(r#""threads":4"#, r#""threads":1"#)).is_err());
+        assert!(
+            ResultV3::from_json(&text.replace(r#""exit_code":0"#, r#""exit_code":2"#)).is_err()
+        );
+    }
+    let cached = [
+        "check",
+        "--netlist",
+        "case.sp",
+        "--probe",
+        "v(out)",
+        "--preset",
+        "ax",
+        "--thread-set",
+        "1,4",
+        "--incremental",
+        "--cache-dir",
+        "cache",
+        "--json",
+    ];
+    let first = ResultV3::from_json(&b.ok(&cached)).unwrap();
+    assert_eq!(first.verdict, VerificationVerdict::Pass);
+    assert_eq!(first.resolved_policy.as_ref().unwrap().preset, "ax");
+    assert_eq!(first, ResultV3::from_json(&b.ok(&cached)).unwrap());
+}
+
+#[test]
+fn startup_failures_emit_one_incomplete_usage_report() {
+    use zams_api::result_v3::{ResultV3, VerificationVerdict};
+    let b = Bench::new();
+    for (command, needle) in [
+        (
+            b.command(&["sim", "--json", "--accuracy", "fast"]),
+            "--accuracy",
+        ),
+        (
+            {
+                let mut cmd = b.command(&["sim", "--json", "case.sp"]);
+                cmd.env("ZAMS_BOGUS", "1");
+                cmd
+            },
+            "ZAMS_BOGUS",
+        ),
+    ] {
+        let mut command = command;
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let manifest = ResultV3::from_json(text).unwrap();
+        assert_eq!(manifest.verdict, VerificationVerdict::Incomplete);
+        assert!(manifest.resolved_policy.is_none());
+        assert_eq!(manifest.determinism.thread_count, None);
+        assert!(manifest.determinism.trajectory_hash.is_none());
+        let doc = json::parse(text);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["exit_code"].number(), 2.);
+        assert_eq!(doc["diagnostics"].array().len(), 1);
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(needle));
+    }
+}
+
+#[test]
+fn cx_observing_a_capacitor_leaf_preserves_every_accepted_sample() {
+    use zams_api::result_v3::ResultV3;
+    let b = Bench::new();
+    let solve = |save: &str, probe: &str| {
+        b.deck(&format!("V1 in 0 PULSE(0 1 1n 0.1n 0.1n 2n 5n)\nR1 in out 1k\nC1 out 0 1p\nCstub out leaf 2p\n.tran 0.1n 5n\n{save}"));
+        let text = b.ok(&[
+            "sim",
+            "case.sp",
+            "--preset",
+            "cx",
+            "--probe",
+            probe,
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "run.zwf",
+            "--json",
+        ]);
+        let manifest = ResultV3::from_json(&text).unwrap();
+        assert_eq!(
+            manifest
+                .resolved_policy
+                .as_ref()
+                .unwrap()
+                .pruned_floating_stubs,
+            0
+        );
+        assert!(manifest.determinism.trajectory_hash.is_some());
+        let mut wave = Reader::open(File::open(b.0.join("run.zwf")).unwrap()).unwrap();
+        let col = wave
+            .labels()
+            .iter()
+            .position(|label| label == "v(out)")
+            .unwrap();
+        assert!(wave.rows() > 2);
+        let bits = [wave.time_column().unwrap(), col].map(|index| {
+            wave.samples(index, 0..wave.rows())
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>()
+        });
+        (manifest, bits)
+    };
+    let reference = solve("", "v(out)");
+    for save in ["", ".save v(leaf)"] {
+        assert_eq!(reference, solve(save, "v(out)"));
+        assert_eq!(reference, solve(save, "v(out),v(leaf)"));
+    }
+}

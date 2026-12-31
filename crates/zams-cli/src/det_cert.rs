@@ -62,8 +62,9 @@ impl Plan {
         let preset = match solver.preset {
             TransientPreset::Cx => Preset::Cx,
             TransientPreset::Ax => Preset::Ax,
-            TransientPreset::Mx => Preset::Mx,
-            TransientPreset::Vx => return Err("--preset requires cx, ax or mx".into()),
+            TransientPreset::Mx | TransientPreset::Vx => {
+                return Err("--preset requires cx or ax".into())
+            }
         };
         let mut threads = workers
             .split(',')
@@ -111,7 +112,7 @@ impl Plan {
         Self::new(probe, preset, workers)
     }
 
-    // Use the ordinary transient command so all three preset expansions,
+    // Use the ordinary transient command so both preset expansions,
     // device models and initial conditions follow sim, with no shared state.
     fn solve(&self, exe: &Path, deck: &Path, threads: usize) -> Result<(Trace, TrialStats)> {
         let dir = Scratch::new()?;
@@ -133,7 +134,9 @@ impl Plan {
                 String::from_utf8_lossy(diagnostics).trim()
             )));
         }
-        let stats = TrialStats::parse(std::str::from_utf8(&output.stdout)?, threads)?;
+        let text = std::str::from_utf8(&output.stdout)?;
+        let stats = TrialStats::parse(text, threads)?;
+        outcome::report().observe_child(text, Some(threads))?;
         let mut wave = Reader::open(File::open(path)?)?;
         if wave.run_count() != 1 || wave.rows() == 0 {
             return Err(outcome::input("cert requires a single nonempty .tran run"));
@@ -455,7 +458,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         d0,
         d1,
     } = plan.certify(&exe, deck, &binary_id)?;
-    outcome::report().threads = trials.iter().map(|t| t.threads).max();
     let reference = first.run(&plan, &binary_id, trials[0].threads);
     let d0_pass = check("D0StrictZeroUlp", &d0, None);
     let d1_pass = check("D1SameBinaryCrossThread", &d1, None);
@@ -523,6 +525,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         None
     };
     let passed = d0_pass && d1_pass && verified.unwrap_or(true);
+    if passed {
+        // Check the same evidence before any PASS escapes to a certificate
+        // file or plain stdout, even when no JSON summary was requested.
+        let manifest = machine::manifest(&outcome::report(), true)?;
+        if !manifest.verdict.is_pass()
+            || manifest.resolved_policy.is_none_or(|p| p.preset != preset)
+        {
+            return Err(outcome::execution(
+                "incomplete or inconsistent certificate provenance",
+            ));
+        }
+    }
     outcome::phase(Exit::Output);
     if let Some(path) = out.filter(|_| passed) {
         let certificate = format!(

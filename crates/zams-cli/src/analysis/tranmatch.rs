@@ -143,15 +143,16 @@ pub(super) struct Mesh {
 pub(super) fn mesh(deck: &LoadedDeck, c: &Circuit, flags: Option<&Flags>) -> Result<Mesh> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut config = deck.transient_config()?;
+    config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
+    config.observe_trajectory_hash = crate::outcome::json();
     if let Some(flags) = flags {
         crate::solver_options::Surface::MismatchTran
             .resolve(flags)?
             .configure_analysis(&mut config);
     }
-    // Time-domain noise shares this mesh but always records TR-BDF2.
-    if flags.is_none() {
-        config.method = zams_solve::Method::TrBdf2;
-    }
+    // Both the mismatch adjoint and time-domain noise require a TR-BDF2
+    // tape, regardless of the ordinary transient method selected by the deck.
+    config.method = zams_solve::Method::TrBdf2;
     let elements = deck.elements();
     let mut windings = elements
         .iter()
@@ -220,6 +221,10 @@ pub(super) fn start(deck: &LoadedDeck, c: Circuit, workers: usize) -> Result<Tra
 }
 
 impl Mesh {
+    pub(super) fn policy(&self, circuit: &Circuit) -> Result<zams_api::ResolvedSolverPolicy> {
+        Ok(circuit.resolved_policy(&self.config)?)
+    }
+
     pub(super) fn measure(
         &self,
         deck: &LoadedDeck,
@@ -231,6 +236,7 @@ impl Mesh {
         let (target, trigger) = crossings(deck, &c, readout.probe, readout.flags)?;
         let (mut sim, resistances, stop) = self.start(deck, c, workers)?;
         let tape = resistances.record(&mut sim, stop)?;
+        crate::sim::observe_run(&sim, 0)?;
         Ok(match trigger {
             Some(t) => tape.delay_gradient(&t, &target, parameters, workers)?,
             None => tape.crossing_gradient(&target, parameters, workers)?,
@@ -253,4 +259,25 @@ impl Mesh {
         }
         Ok((sim, resistances, self.stop))
     }
+}
+
+#[test]
+fn mismatch_mesh_overrides_gear_and_trap_for_both_presets() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("mesh.sp");
+    for method in ["gear", "trap"] {
+        std::fs::write(
+            &path,
+            format!("mesh\n.options method={method}\nR1 a 0 1k\n.tran 1n 5n\n.end\n"),
+        )?;
+        let deck = crate::deck::load_deck(&path, &Flags::new())?;
+        assert_ne!(deck.transient_config()?.method, zams_solve::Method::TrBdf2);
+        for preset in ["cx", "ax"] {
+            let flags = Flags::from([("--preset".into(), preset.into())]);
+            let resolved = mesh(&deck, &deck.circuit()?, Some(&flags))?;
+            assert_eq!(resolved.config.method, zams_solve::Method::TrBdf2);
+            assert_eq!(resolved.config.step_ladder, preset == "ax");
+        }
+    }
+    Ok(())
 }

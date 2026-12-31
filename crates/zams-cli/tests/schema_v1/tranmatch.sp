@@ -1,3 +1,3 @@
-Project the crossing on the original TR-BDF2 mesh
-.option method=trbdf2
+Mismatch must use its TR-BDF2 mesh even on a Gear deck
+.option method=gear
 .include divider.sp

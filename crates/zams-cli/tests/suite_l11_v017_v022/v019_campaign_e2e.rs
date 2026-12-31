@@ -840,3 +840,36 @@ Y1 out 0 nport file="absent.s1p"
         assert!(!f.0.join("out").join(file).exists());
     }
 }
+
+#[test]
+fn transient_resume_binds_the_resolved_solver_policy() {
+    let f = Fixture::new();
+    let run = |dir: &str, extra: &[&str]| {
+        let mut cmd = f.command(dir, 1, 1);
+        cmd.args([
+            "--corner",
+            "TT=tt.sp",
+            "--analysis",
+            "tran",
+            "--probe",
+            "v(out)",
+        ])
+        .args(extra);
+        cmd
+    };
+    let digest = |dir: &str| {
+        let doc = json::parse(std::str::from_utf8(&f.read(dir, "campaign.json")).unwrap());
+        let hash = doc["campaign"]["settings"]["solver_policy"].string();
+        assert_eq!(hash.len(), 64);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        hash.to_owned()
+    };
+    success(&mut run("out", &[]));
+    let before = f.ledger("out");
+    success(&mut run("out", &["--preset", "cx", "--resume"]));
+    let err = expect_exit(&mut run("out", &["--preset", "ax", "--resume"]), 3);
+    assert!(err.contains("settings.solver_policy"), "{err}");
+    assert_eq!(before, f.ledger("out"));
+    success(&mut run("ax", &["--preset", "ax"]));
+    assert_ne!(digest("out"), digest("ax"));
+}

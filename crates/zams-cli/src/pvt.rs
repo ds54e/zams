@@ -279,6 +279,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .unwrap_or_default();
                 if crate::outcome::json() {
                     let mut parent = crate::outcome::report();
+                    if let Some(text) = report.filter(|_| output.status.success() && !soa) {
+                        // Parallelism can be across trials instead of inside a
+                        // solve. The child reports its own resolved worker budget.
+                        parent.observe_child(text, None)?;
+                    }
                     if let Some(items) = fields.get("diagnostics") {
                         parent
                             .diagnostics

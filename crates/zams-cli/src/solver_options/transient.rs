@@ -53,6 +53,7 @@ impl Surface {
         stop: f64,
     ) -> Result<(Config, Vec<crate::four::Reading>)> {
         let mut config = deck.noise_config(circuit, flags, stop)?;
+        config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
         self.resolve(flags)?.configure_analysis(&mut config);
         let four = crate::sim::configure_measurements(deck, circuit, stop, &mut config)?;
         Ok((config, four))
@@ -158,18 +159,6 @@ impl Preset {
             Some("vx") if surface.full() => Ok(Self::Vx),
             _ if surface.full() => Err(Exit::Usage.error("--preset requires cx, ax, mx or vx")),
             _ => Err(Exit::Usage.error("--preset requires cx or ax")),
-        }
-    }
-
-    pub(crate) fn report_policy(self, customized: bool) -> zams_api::result_v3::ResolvedPolicy {
-        zams_api::result_v3::ResolvedPolicy {
-            preset: format!("{self:?}").to_lowercase(),
-            customized,
-            solvpol2_sha256: None,
-            topology_digest: None,
-            artifact_digest: None,
-            pruned_floating_stubs: 0,
-            permanent_shunt_siemens: 0.,
         }
     }
 
@@ -324,12 +313,7 @@ pub(crate) fn validate_surface(args: &[String]) -> Result<()> {
             inputs.insert(pair[0].clone(), pair[1].clone());
         }
     }
-    let solver = resolve_preset(MODE, surface, &mut inputs)?;
-    if crate::outcome::json() {
-        // A grouped analysis can have many circuits. Describe its common
-        // settings without attaching a single point's digest to the group.
-        crate::outcome::report().policy = Some(solver.preset.report_policy(solver.customized));
-    }
+    resolve_preset(MODE, surface, &mut inputs)?;
     Ok(())
 }
 

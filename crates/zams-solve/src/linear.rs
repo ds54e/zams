@@ -4238,6 +4238,7 @@ impl Dispatch {
     }
 
     fn worker(&self, index: usize, mut seen: u64, helper: &Helper) {
+        crate::determinism_cert::fp_control_word_ok();
         let parked = &helper.parked;
         let budget = helper_spin();
         let mut start: Option<Instant> = None;

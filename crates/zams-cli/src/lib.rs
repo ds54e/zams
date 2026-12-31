@@ -385,7 +385,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
        zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
        zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
        zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
-       zams pdk inspect --osdi FILE [--format csv | --json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json]
 {}",
                 help::INSTALL
             )?;
@@ -522,12 +522,6 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     transient_preset_alias(&mut args);
-    if let Err(e) = env_compat::validate_startup(env::vars_os().map(|(key, _)| key))
-        .and_then(|_| help::validate_public(&args))
-    {
-        let _ = writeln!(io::stderr(), "zams: {e}");
-        return Exit::Usage.code();
-    }
     let json = args.iter().any(|arg| arg == "--json");
     let (files, reports) = if analysis::passive_step::handles(&args) || det_cert::handles(&args) {
         (false, Vec::new())
@@ -559,7 +553,11 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     outcome::report().no_clobber = command == "cosim" && args.iter().any(|a| a == "--no-clobber");
     // Taking the writer transfers the stream permanently, even if RPC
     // unwinds. Until that point it remains available for usage errors.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut writer))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env_compat::validate_startup(env::vars_os().map(|(key, _)| key))?;
+        help::validate_public(&args)?;
+        run(&mut writer)
+    })) {
         Ok(Ok(code)) => {
             let mut r = outcome::report();
             if code != ExitCode::SUCCESS {

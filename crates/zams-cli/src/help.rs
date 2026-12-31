@@ -297,6 +297,7 @@ pub fn invocation(parser: &str) -> &str {
 }
 
 pub fn validate_public(args: &[String]) -> crate::Result<()> {
+    let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     let mut words = args
         .iter()
         .map(String::as_str)
@@ -336,6 +337,13 @@ pub fn validate_public(args: &[String]) -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn retired_flags_stop_at_builder_arguments() {
+    let args = ["pdk", "build", "--", "--workers", "4"].map(String::from);
+    validate_public(&args).unwrap();
+    assert!(validate_public(&["pdk", "build", "--workers", "4"].map(String::from)).is_err());
 }
 
 pub const FORK_USAGE: &str =

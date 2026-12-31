@@ -321,8 +321,14 @@ fn invalid_line_sections_are_rejected_before_install() -> Result<()> {
     let tag = image.windows(8).position(|b| b == b"TLINHST1").unwrap();
     let word = |i| u64::from_le_bytes(image[i..i + 8].try_into().unwrap()) as usize;
     let len = word(tag + 8);
+    let policy = tag + 16 + len;
+    let context = policy + 8 + word(policy);
     assert_eq!(
-        &image[tag + 16 + len..image.len() - 8],
+        &image[policy + 8..context],
+        zams_api::encode_solvpol2(&source.circuit.resolved_policy(&source.config)?).unwrap()
+    );
+    assert_eq!(
+        &image[context..image.len() - 8],
         b"\x07\0\0\0\0\0\0\0context"
     );
     let endpoints = word(tag + 32);

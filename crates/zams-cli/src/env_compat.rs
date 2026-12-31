@@ -9,8 +9,8 @@ use std::{
 
 pub(crate) const PREFIX: &str = "ZAMS_";
 
-// Exact suffixes from the startup manifest. Testing and retired solver
-// overrides are deliberately absent. LIB remains until the second wave.
+// Exact suffixes from the startup manifest, including named TEST_* and
+// REQUIRE_* harness settings. Retired solver overrides are excluded.
 pub(crate) const STARTUP_ALLOWLIST: &[&str] = &[
     // class_a_locator
     "CACHE_DIR",

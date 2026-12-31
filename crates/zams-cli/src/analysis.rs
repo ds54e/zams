@@ -126,8 +126,7 @@ const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point i
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
   --max-ops N           Fail if more than N roots are found.
-                       (default on). Off limits the entire analysis to one worker.
-                       Source biases stay in order to preserve continuation and hysteresis.
+  Source biases stay in order to preserve continuation and hysteresis.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
   --probe EXPR          Select v(node) or i(branch).
   --instance NAME       Select one flattened device for the operating-point table.

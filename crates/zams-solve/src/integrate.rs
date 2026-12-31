@@ -2773,6 +2773,7 @@ impl Simulator {
         dc: bool,
         prepare_band: bool,
     ) -> Result<Self> {
+        crate::determinism_cert::fp_control_word_ok();
         // A fresh run may consume a live simulator's circuit. Share the
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.

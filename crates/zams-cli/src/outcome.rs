@@ -283,13 +283,51 @@ pub struct Outcome {
     pub body: Vec<u8>,
     pub table: Option<TableLayout>,
     pub policy: Option<zams_api::result_v3::ResolvedPolicy>,
-    pub trajectory: Option<u64>,
+    pub determinism: Option<zams_api::result_v3::Determinism>,
     pub no_clobber: bool,
     pub json_files: Vec<std::path::PathBuf>,
     pub csv_files: Vec<std::path::PathBuf>,
     pub report_conflict: Option<String>,
 }
 impl Outcome {
+    // A single manifest describes only evidence common to all runs. Never
+    // silently certify the last point of a heterogeneous sweep.
+    pub fn observe(
+        &mut self,
+        policy: Option<zams_api::result_v3::ResolvedPolicy>,
+        d: zams_api::result_v3::Determinism,
+    ) {
+        if let Some(previous) = &mut self.determinism {
+            if self.policy != policy {
+                self.policy = None;
+            }
+            if previous.trajectory_hash != d.trajectory_hash {
+                previous.trajectory_hash = None;
+            }
+            previous.thread_count = previous
+                .thread_count
+                .zip(d.thread_count)
+                .map(|(a, b)| a.max(b));
+            previous.fp_control_word_ok &= d.fp_control_word_ok;
+            self.threads = previous.thread_count;
+        } else {
+            self.threads = d.thread_count;
+            self.policy = policy;
+            self.determinism = Some(d);
+        }
+    }
+
+    pub fn observe_child(&mut self, text: &str, requested: Option<usize>) -> Result<()> {
+        let child = zams_api::result_v3::ResultV3::from_json(text)?;
+        if child.git_sha.as_deref() != option_env!("BUILD_GIT_SHA")
+            || requested.is_some_and(|n| child.determinism.thread_count != Some(n))
+        {
+            return Err("child build or solver worker count mismatch".into());
+        }
+        self.observe(child.resolved_policy, child.determinism);
+        Ok(())
+    }
+
     /// Project the result/2 fields for the manifest adapter. Pass the renderer's
     /// final binding flag, which includes checks from nested study reports.
     pub fn result_v2(&self, checked: bool) -> zams_api::result_v3::ResultV2<'static> {
@@ -385,7 +423,7 @@ pub fn start(json: bool, threads: Option<usize>) {
         json,
         phase: Mutex::new(Exit::Usage),
         report: Mutex::new(Outcome {
-            threads: Some(threads.unwrap_or(1)),
+            threads,
             ..Default::default()
         }),
     });
@@ -570,6 +608,10 @@ fn result_v2_projection_matches_live_envelope() {
             let provenance = object(live["provenance"]).unwrap();
             let source = report.result_v2(binding);
             assert_eq!(live["schema"], r#""zams.result/3""#);
+            if binding && exit == Exit::Ok {
+                assert_eq!(live["verdict"], r#""INCOMPLETE""#);
+                assert_eq!(live["resolved_policy"], "null");
+            }
             assert_eq!(live["status"], quoted(source.status));
             assert_eq!(live["exit_code"], source.exit_code.to_string());
             assert_eq!(provenance["zams_version"], quoted(source.zams_version));

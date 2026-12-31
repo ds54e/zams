@@ -49,6 +49,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let path = flags.remove("--netlist").ok_or("missing audit deck")?;
     let workers = crate::analysis::threads(&flags)?;
+    if outcome::json() {
+        outcome::report().threads = Some(workers);
+    }
     let vdd = flags
         .get("--vdd")
         .map_or(Ok(1.2), |v| sample_number("--vdd", v))?;

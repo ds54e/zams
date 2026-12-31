@@ -113,7 +113,7 @@ def unified(report, code=0):
     assert document["schema"] == "zams.result/3" and document["exit_code"] == code
     assert not document["truncated"]
     workers = document["provenance"].pop("threads")
-    assert document["determinism"].pop("thread_count") == (workers or 1)
+    assert document["determinism"].pop("thread_count") == workers
     return document
 
 

@@ -341,8 +341,7 @@ Solve the deck's .dc sweep, or a single operating point if absent.
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
   --max-ops N           Fail if more than N roots are found.
-                       (default on). Off limits the entire analysis to one worker.
-                       Source biases stay in order to preserve continuation and hysteresis.
+  Source biases stay in order to preserve continuation and hysteresis.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
   --probe EXPR          Select v(node) or i(branch).
   --instance NAME       Select one flattened device for the operating-point table.
@@ -1796,7 +1795,7 @@ Usage: zams pdk install|build|rollback|compile|check-bin|rc|doctor|inspect [OPTI
        zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
        zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
        zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
-       zams pdk inspect --osdi FILE [--format csv | --json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json]
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
@@ -2083,7 +2082,7 @@ Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.
 Usage: zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk inspect --osdi FILE [--format csv | --json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
@@ -2237,7 +2236,7 @@ keeps the native sim report for timing comparisons.
 === zams study mc --help (exit=0) ===
 Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     [--temp -40,27,125] [--set NAME=VALUE[,VALUE...] ...]
-    --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
+    --analysis dc|ac|tran [--preset cx|ax] [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
     [--auto-stop --min-yield P [--alpha 0.05]]
@@ -2811,7 +2810,7 @@ Usage: zams pdk check-bin --netlist FILE --instance NAME --axis l|w --length M -
 Length, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.
 
 === zams pdk inspect --help (exit=0) ===
-Usage: zams pdk inspect --osdi FILE [--format csv | --json | --json]
+Usage: zams pdk inspect --osdi FILE [--format csv | --json]
 Repeat --osdi to list operating-point outputs from multiple trusted libraries.
 
 === zams study equiv --help (exit=0) ===

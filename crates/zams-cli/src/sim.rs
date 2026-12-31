@@ -1212,13 +1212,15 @@ pub(crate) fn deck_policy_inputs(deck: &LoadedDeck) -> Result<zams_solve::Policy
 pub(crate) fn append_run_policy(
     metadata: &mut String,
     sim: &Simulator,
-    preset: Preset,
     customized: bool,
     stats_pruned: usize,
 ) -> Result<zams_api::result_v3::ResolvedPolicy> {
     let policy = sim.circuit.resolved_policy(&sim.config)?;
-    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let digest = hex(policy.digest()?);
+    let report = report_policy(&policy, customized, stats_pruned)?;
+    let digest = report
+        .solvpol2_sha256
+        .as_deref()
+        .ok_or("missing policy digest")?;
     let c = &sim.config;
     let rc_fmax = policy
         .rc_fmax
@@ -1251,12 +1253,21 @@ pub(crate) fn append_run_policy(
         c.mx_step_policy.unwrap_or(false),
         c.tral.is_some_and(|t| t.certify)
     )?;
+    Ok(report)
+}
+
+pub(crate) fn report_policy(
+    policy: &zams_api::ResolvedSolverPolicy,
+    customized: bool,
+    stats_pruned: usize,
+) -> Result<zams_api::result_v3::ResolvedPolicy> {
+    use zams_cli::pdk_install::hex;
     Ok(zams_api::result_v3::ResolvedPolicy {
-        preset: format!("{preset:?}").to_lowercase(),
+        preset: format!("{:?}", policy.preset).to_lowercase(),
         customized,
-        solvpol2_sha256: Some(digest),
-        topology_digest: Some(hex(policy.topology_digest)),
-        artifact_digest: Some(hex(policy.artifact_digest)),
+        solvpol2_sha256: Some(hex(&policy.digest()?)),
+        topology_digest: Some(hex(&policy.topology_digest)),
+        artifact_digest: Some(hex(&policy.artifact_digest)),
         pruned_floating_stubs: stats_pruned as u64,
         permanent_shunt_siemens: policy
             .shunt_policy
@@ -1264,6 +1275,22 @@ pub(crate) fn append_run_policy(
             .filter(|r| *r > 0.)
             .map_or(0., f64::recip),
     })
+}
+
+pub(crate) fn determinism(sim: &Simulator) -> zams_api::result_v3::Determinism {
+    zams_api::result_v3::Determinism {
+        thread_count: Some(sim.config.osdi_workers),
+        trajectory_hash: sim.trajectory_digest().map(|hash| format!("{hash:016x}")),
+        fp_control_word_ok: zams_solve::determinism_cert::fp_control_word_ok(),
+    }
+}
+
+pub(crate) fn observe_run(sim: &Simulator, pruned: usize) -> Result<()> {
+    if crate::outcome::json() {
+        let policy = report_policy(&sim.circuit.resolved_policy(&sim.config)?, false, pruned)?;
+        crate::outcome::report().observe(Some(policy), determinism(sim));
+    }
+    Ok(())
 }
 
 pub(crate) fn append_ordering(metadata: &mut String, sim: &Simulator) {
@@ -3081,13 +3108,10 @@ fn run_with_stats(
                         let policy = append_run_policy(
                             &mut metadata,
                             &sim,
-                            preset,
                             solver.customized,
                             stats_pruned,
                         )?;
-                        let mut report = crate::outcome::report();
-                        report.trajectory = sim.trajectory_digest();
-                        report.policy = Some(policy);
+                        crate::outcome::report().observe(Some(policy), determinism(&sim));
                     }
                     append_ordering(&mut metadata, &sim);
                     if let Some((resolved, soa)) = &assertion {

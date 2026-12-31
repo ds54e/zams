@@ -666,34 +666,41 @@ impl StudyChecks {
     }
 }
 
-// Probe the binary64 behavior required by the solver without platform-specific
-// register access. Exercise both tie directions and gradual underflow.
-fn fp_control_word_ok() -> bool {
-    use std::hint::black_box;
-    let half = black_box(f64::EPSILON / 2.);
-    let one = black_box(1_f64);
-    one + half == one
-        && one.next_up() + half == one.next_up().next_up()
-        && black_box(f64::MIN_POSITIVE) * black_box(0.5) > 0.
-        && black_box(f64::from_bits(1)) * black_box(2.) == f64::from_bits(2)
-}
-
-fn manifest(r: &Outcome, checked: bool) -> Result<String> {
-    use zams_api::result_v3::{Determinism, ResultV3};
-    let policy = r
+pub(crate) fn manifest(r: &Outcome, checked: bool) -> Result<zams_api::result_v3::ResultV3> {
+    use zams_api::result_v3::{Determinism, ResultV3, VerificationVerdict};
+    let fp_control_word_ok = zams_solve::determinism_cert::fp_control_word_ok();
+    let mut determinism = r.determinism.clone().unwrap_or(Determinism {
+        thread_count: r.threads,
+        trajectory_hash: None,
+        fp_control_word_ok,
+    });
+    determinism.fp_control_word_ok &= fp_control_word_ok;
+    let git_sha = option_env!("BUILD_GIT_SHA").filter(|sha| !sha.bytes().all(|b| b == b'0'));
+    // A passing command check (e.g. static inspection) need not have run
+    // a transient. Only award verification credit for complete evidence.
+    let missing = r
         .policy
-        .clone()
-        .unwrap_or_else(|| crate::solver_options::Preset::Cx.report_policy(false));
-    let determinism = Determinism {
-        thread_count: r.threads.unwrap_or(1),
-        // The FNV offset is the hash of an empty trajectory.
-        trajectory_hash: format!("{:016x}", r.trajectory.unwrap_or(zams_solve::FNV_OFFSET)),
-        fp_control_word_ok: fp_control_word_ok(),
-    };
-    let git_sha =
-        option_env!("BUILD_GIT_SHA").unwrap_or("0000000000000000000000000000000000000000");
-    let result = ResultV3::from_v2(r.result_v2(checked), git_sha, policy, determinism, None)?;
-    Ok(result.to_json()?)
+        .as_ref()
+        .and_then(|p| p.solvpol2_sha256.as_ref())
+        .is_none()
+        || determinism.thread_count.is_none()
+        || determinism.trajectory_hash.is_none();
+    let mut result = ResultV3::from_v2(
+        r.result_v2(checked && !missing),
+        git_sha,
+        r.policy.clone(),
+        determinism,
+        None,
+    )?;
+    if checked && r.exit == Exit::Ok {
+        if git_sha.is_none() {
+            return Err("missing build Git identity for PASS".into());
+        }
+        if missing {
+            result.verdict = VerificationVerdict::Incomplete;
+        }
+    }
+    Ok(result)
 }
 
 pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<String> {
@@ -849,7 +856,7 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
     let extra = entries(r.provenance.iter().map(|(k, v)| (k, report_value(v))));
     let sep = if extra.is_empty() { "" } else { "," };
     let summary = entries(summary.iter().map(|(k, v)| (k, *v)));
-    let manifest = manifest(r, checked)?;
+    let manifest = manifest(r, checked)?.to_json()?;
     let fields = manifest
         .strip_suffix('}')
         .ok_or("invalid result manifest")?;
@@ -1021,6 +1028,9 @@ pub fn finish(command: &str, args: &[String]) -> String {
     let mut r = outcome::report();
     render(command, &text, &r, true).unwrap_or_else(|e| {
         r.record(Exit::Exec, &e.to_string());
+        // Malformed evidence must not prevent the error envelope itself.
+        r.determinism = None;
+        r.policy = None;
         render(command, "", &r, true).expect("empty report")
     })
 }

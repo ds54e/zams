@@ -1399,8 +1399,10 @@ impl<'a> Run<'a> {
         sim::write_csv_header(&mut csv, &labels)?;
         for point in 0..plan.template.point_count() {
             let mut deck = plan.point(point, &plan.models)?;
+            let mut pruned = 0;
             if solver.optimize {
                 let stats = plan.template.take_optimizations(point)?;
+                pruned = stats.floating_stubs;
                 if mx {
                     if let Some(network) = stats.network {
                         deck.parasitics = Some(network.into());
@@ -1422,7 +1424,7 @@ impl<'a> Run<'a> {
                     self.results.assertion_failure = Some((violated, soa));
                 }
             }
-            self.point(&deck, flags, &solver, &probes, &coords, &mut csv)?;
+            self.point(&deck, flags, (&solver, pruned), &probes, &coords, &mut csv)?;
         }
         csv.flush()?;
         Ok(())
@@ -1432,7 +1434,7 @@ impl<'a> Run<'a> {
         &mut self,
         deck: &deck::LoadedDeck,
         flags: &BTreeMap<String, String>,
-        solver: &SolverOptions,
+        (solver, pruned): (&SolverOptions, usize),
         probes: &[deck::Probe],
         coords: &[f64],
         csv: &mut dyn Write,
@@ -1587,6 +1589,7 @@ impl<'a> Run<'a> {
         if next != u64::MAX {
             return Err("waveform did not reach tstop".into());
         }
+        sim::observe_run(&sim, pruned)?;
         self.results.points += 1;
         for reading in measurements {
             if let Ok((name, value)) = reading.finish() {
@@ -1612,6 +1615,12 @@ fn transient_config(
     stop: f64,
 ) -> Result<(zams_solve::Config, Vec<crate::four::Reading>)> {
     let mut config = deck.noise_config(circuit, flags, stop)?;
+    config.policy_inputs = zams_solve::PolicyInputs {
+        fold: solver.fold,
+        prune_stubs: solver.prune_stubs,
+        rc_fmax: solver.rc_fmax,
+        ..sim::deck_policy_inputs(deck)?
+    };
     solver.configure_analysis(&mut config);
     if solver.preset != Preset::Cx {
         config.step_ladder = solver.step_ladder;
@@ -1739,7 +1748,12 @@ fn simulate(
     let diagnostics = crate::outcome::child_diagnostics(&output.stderr);
     io::stderr().write_all(diagnostics)?;
     if analysis == Analysis::Tran && matches!(output.status.code(), Some(0 | 1 | 5)) {
-        results.transient(&fs::read_to_string(path.with_extension("json"))?)?;
+        let text = fs::read_to_string(path.with_extension("json"))?;
+        results.transient(&text)?;
+        if crate::outcome::json() {
+            crate::outcome::report()
+                .observe_child(&text, Some(crate::analysis::threads(flags)?))?;
+        }
     }
     if !output.status.success()
         && output.status.code() != Some(5)
@@ -1836,6 +1850,16 @@ impl Report {
         let mut cold_s = 0.;
         let mut cold_identical = true;
         for &workers in threads {
+            if analysis != Analysis::Tran && crate::outcome::json() {
+                crate::outcome::report().observe(
+                    None,
+                    zams_api::result_v3::Determinism {
+                        thread_count: Some(workers),
+                        trajectory_hash: None,
+                        fp_control_word_ok: zams_solve::determinism_cert::fp_control_word_ok(),
+                    },
+                );
+            }
             let mut flags = BTreeMap::from([
                 (
                     "--netlist".into(),

@@ -449,6 +449,7 @@ pub(crate) fn transient_config(
         &Default::default(),
         stop,
     )?;
+    config.observe_trajectory_hash = crate::outcome::json();
     super::noise::seed_trial(&mut config, trial);
     Ok(config)
 }
@@ -531,7 +532,7 @@ pub(crate) fn transient(
     if !finished {
         return Err("missing transient endpoint".into());
     }
-    Ok(())
+    super::observe_run(&sim, 0)
 }
 
 // A bare run expands only dot analyses, never the explicit commands from

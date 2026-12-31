@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Shared targets can also move between checkouts with older ref mtimes.
+    println!("cargo:rerun-if-env-changed=PWD");
 
     // A linked worktree may keep HEAD and the branch in different directories.
     let git = |args: &[&str]| {
@@ -10,6 +12,8 @@ fn main() {
     };
     if let Some(head) = git(&["rev-parse", "HEAD"]) {
         println!("cargo:rustc-env=BUILD_GIT_SHA={head}");
+        // Packing can remove a loose ref without modifying HEAD. Track the
+        // common packed file when present and the loose path even if packed.
         for name in [
             Some("HEAD".to_owned()),
             git(&["symbolic-ref", "-q", "HEAD"]),
@@ -17,7 +21,17 @@ fn main() {
         .into_iter()
         .flatten()
         {
-            if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+            if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", &name]) {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+        if let Some(path) = git(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "packed-refs",
+        ]) {
+            if std::path::Path::new(&path).is_file() {
                 println!("cargo:rerun-if-changed={path}");
             }
         }

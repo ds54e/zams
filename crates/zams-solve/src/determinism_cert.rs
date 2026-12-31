@@ -1,6 +1,25 @@
 //! CI certificates for one waveform and one timing measurement on a common print grid.
 //! Preserve the original bits, including signed zeros, through capture and replay.
 
+/// Probe the binary64 behavior required by the solver without platform-specific
+/// register access. Exercise both tie directions and gradual underflow.
+/// Remember any failing solver lane for the lifetime of the CLI process.
+pub fn fp_control_word_ok() -> bool {
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let half = black_box(f64::EPSILON / 2.);
+    let one = black_box(1_f64);
+    let ok = one + half == one
+        && one.next_up() + half == one.next_up().next_up()
+        && black_box(f64::MIN_POSITIVE) * black_box(0.5) > 0.
+        && black_box(f64::from_bits(1)) * black_box(2.) == f64::from_bits(2);
+    if !ok {
+        FAILED.store(true, Ordering::Relaxed);
+    }
+    !FAILED.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeterminismClass {
     D0StrictZeroUlp,

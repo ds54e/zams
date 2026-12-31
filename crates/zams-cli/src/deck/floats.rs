@@ -97,11 +97,11 @@ impl LoadedDeck {
                 .saves
                 .labels
                 .iter()
-                // A transient .save selects output only. In particular it must
-                // not change the initial charge law for a capacitor leaf.
-                .filter(|_| kind != Tran)
                 .map(String::as_str)
                 .chain(cli)
+                // Transient .save and --probe select outputs only. Neither
+                // may change the initial charge law for a capacitor leaf.
+                .filter(|_| kind != Tran)
                 .chain(vectors)
             {
                 if self.float_probe(c, kind, label, &mut probes).is_none() {
@@ -259,7 +259,7 @@ mod tests {
         for kind in [Analysis::Tran, Analysis::Ac] {
             for (key, value, allowed) in [
                 ("--probe", "v(in)", true),
-                ("--probe", "v(in,mid)", false),
+                ("--probe", "v(in,mid)", kind == Analysis::Tran),
                 ("--strict-dc-float", "on", false),
             ] {
                 let cli = BTreeMap::from([(key.into(), value.into())]);

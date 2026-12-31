@@ -357,11 +357,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     {
         return Err("invalid ERC duration, limits or supply".into());
     }
-    let workers = if f.contains_key("--threads") {
-        crate::analysis::threads(&f)?
-    } else {
-        1
-    };
+    let workers = crate::analysis::threads(&f)?;
+    if outcome::json() {
+        outcome::report().threads = Some(workers);
+    }
     let path = Path::new(f.get("--netlist").ok_or("missing --netlist")?);
     outcome::phase(Exit::Input);
     if !ignored.is_empty() || report.rules.keys().any(|&i| i >= DEFAULT_RULES.len()) {
@@ -542,6 +541,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             let mut config = deck.transient_config()?;
             config.osdi_workers = workers;
+            config.policy_inputs = crate::sim::deck_policy_inputs(&deck)?;
+            config.observe_trajectory_hash = outcome::json();
             if stop < l.t {
                 for i in HIGHZ..=FLOAT_PATH {
                     report.unknown(i, "The .tran interval is shorter than --t-min");
@@ -564,7 +565,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
             }
             monitor.finish_slew(&sim, &parts, &l, &mut report);
-            Ok(())
+            crate::sim::observe_run(&sim, 0)
         };
         if let Err(e) = run() {
             let first = if transient_bulk { BULK } else { HIGHZ };

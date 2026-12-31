@@ -1559,9 +1559,11 @@ fn transient_measure(
         resistances
             .advance(&mut sim, stop)
             .map_err(crate::outcome::execution)?;
+        crate::sim::observe_run(&sim, 0)?;
         return Ok((voltage_difference(&sim.x, target), None));
     };
     let tape = resistances.record(&mut sim, stop)?;
+    crate::sim::observe_run(&sim, 0)?;
     let (p, n) = target;
     let value = voltage_difference(&sim.x, (p, n));
     let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];

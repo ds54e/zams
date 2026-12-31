@@ -541,9 +541,11 @@ mod osdi_bypass {
         }
         let on = std::env::var_os("ZAMS_OSDI_BYPASS").is_some();
         let reference = quiet_bank(1, Some(false))?;
-        let run = quiet_bank(1, None)?;
-        assert_eq!(run, quiet_bank(20, None)?);
-        assert_eq!(run, quiet_bank(1, Some(on))?);
+        // Retired process overrides must have no effect on a fresh builder.
+        assert_eq!(quiet_bank(1, None)?, reference);
+        assert_eq!(quiet_bank(20, None)?, reference);
+        let run = quiet_bank(1, Some(on))?;
+        assert_eq!(run, quiet_bank(20, Some(on))?);
         assert_eq!(reference.2, 0);
         if on {
             assert!(
@@ -837,18 +839,6 @@ mod osdi_bypass {
 
     #[test]
     fn separated_misses_share_one_native_batch_per_tile() -> Result<()> {
-        // The batch switch is latched on first use. Isolate it from other tests.
-        const CHILD: &str = "ZAMS_TEST_INDEXED_BATCH_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
-                .env("ZAMS_OSDI_BATCH", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return Ok(());
-        }
         let source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_quadratic.c");
         let path = crate::native::build_dir().join("batch_probe.osdi");
@@ -874,7 +864,9 @@ mod osdi_bypass {
                 max_step: h,
                 ..config(workers)
             };
-            let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+            let circuit = b.build()?;
+            circuit.set_osdi_batch_policy(zams_osdi::BatchPolicy::Native);
+            let mut sim = Simulator::new(circuit, cfg, vec![], true)?;
             sim.step(2. * h)?;
             assert_eq!(sim.time, h);
             Ok((

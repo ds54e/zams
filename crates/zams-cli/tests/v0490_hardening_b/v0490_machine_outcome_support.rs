@@ -237,8 +237,8 @@ fn dc_preserves_wire_format_and_changes_only_declared_worker_count() {
         let expected = format!(
             concat!(
                 r#"{{"schema":"zams.result/3","zams_version":"{0}","git_sha":"{2}","verdict":"VACUOUS","#,
-                r#""resolved_policy":{{"preset":"cx","customized":false,"solvpol2_sha256":null,"topology_digest":null,"artifact_digest":null,"pruned_floating_stubs":0,"permanent_shunt_siemens":0}},"#,
-                r#""determinism":{{"thread_count":{1},"trajectory_hash":"cbf29ce484222325","fp_control_word_ok":true}},"rules_lock":null,"command":"dc","status":"COMPLETED","exit_code":0,"#,
+                r#""resolved_policy":null,"#,
+                r#""determinism":{{"thread_count":{1},"trajectory_hash":null,"fp_control_word_ok":true}},"rules_lock":null,"command":"dc","status":"COMPLETED","exit_code":0,"#,
                 r#""provenance":{{"zams_version":"{}","threads":{}}},"summary":{{}},"#,
                 r#""runs":[{{"analysis":"dc","index":0,"coordinates":{{}},"metrics":[],"#,
                 r#""table":{{"columns":[{{"name":"source_value","unit":null}},{{"name":"v(out)","unit":"V"}}],"#,

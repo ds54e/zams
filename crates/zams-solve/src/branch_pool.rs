@@ -45,6 +45,7 @@ impl BranchPool {
         let (initial, rest) = rows.split_at_mut(lanes);
         let pending = Mutex::new((lanes..).zip(rest));
         let run = |i, slot: &mut Option<T>| {
+            crate::determinism_cert::fp_control_word_ok();
             let mut worker = initialize().map_err(|e| (i, e))?;
             let jobs = std::iter::from_fn(|| pending.lock().unwrap().next());
             for (index, out) in std::iter::once((i, slot)).chain(jobs) {
@@ -160,6 +161,7 @@ impl BranchPool {
                     .spawn_scoped(scope, move || loop {
                         let job = jobs.lock().unwrap().next();
                         let Some((index, job)) = job else { break };
+                        crate::determinism_cert::fp_control_word_ok();
                         let result = branch(&mut sim.start_branch(root, tral.clone()), job);
                         let failed = result.is_err();
                         if tx.send((index, result)).is_err() || failed {

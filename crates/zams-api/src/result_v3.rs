@@ -64,8 +64,8 @@ pub struct ResolvedPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Determinism {
-    pub thread_count: usize,
-    pub trajectory_hash: String,
+    pub thread_count: Option<usize>,
+    pub trajectory_hash: Option<String>,
     pub fp_control_word_ok: bool,
 }
 
@@ -81,15 +81,15 @@ pub struct CausalRulesLock {
 pub struct ResultV3 {
     pub schema: String,
     pub zams_version: String,
-    pub git_sha: String,
+    pub git_sha: Option<String>,
     pub verdict: VerificationVerdict,
-    pub resolved_policy: ResolvedPolicy,
+    pub resolved_policy: Option<ResolvedPolicy>,
     pub determinism: Determinism,
     pub rules_lock: Option<CausalRulesLock>,
 }
 
 /// The part of the CLI's result/2 envelope needed to build a manifest.
-/// A withheld worker count must be supplied by the actual run.
+/// A withheld worker count must stay absent in both places.
 #[derive(Clone, Copy, Debug)]
 pub struct ResultV2<'a> {
     pub zams_version: &'a str,
@@ -98,33 +98,36 @@ pub struct ResultV2<'a> {
     pub threads: Option<usize>,
 }
 
-impl ResultV3 {
-    pub fn from_v2(
-        source: ResultV2<'_>,
-        git_sha: &str,
-        resolved_policy: ResolvedPolicy,
-        determinism: Determinism,
-        rules_lock: Option<CausalRulesLock>,
-    ) -> Result<Self, String> {
+impl ResultV2<'_> {
+    fn verdict(self) -> Result<VerificationVerdict, String> {
         use VerificationVerdict::*;
-        let verdict = match (source.status, source.exit_code) {
+        Ok(match (self.status, self.exit_code) {
             ("PASS", 0) => Pass,
-            ("COMPLETED", 0) => Vacuous, // No binding checks.
+            ("COMPLETED", 0) => Vacuous,
             ("FAIL", 1) => Fail,
             ("INCONCLUSIVE", 5) => Unknown,
             ("ERROR", 2 | 3 | 4 | 6) => Incomplete,
             _ => return Err("invalid result/2 status and exit code".into()),
-        };
-        if source
-            .threads
-            .is_some_and(|n| n != determinism.thread_count)
-        {
+        })
+    }
+}
+
+impl ResultV3 {
+    pub fn from_v2(
+        source: ResultV2<'_>,
+        git_sha: Option<&str>,
+        resolved_policy: Option<ResolvedPolicy>,
+        determinism: Determinism,
+        rules_lock: Option<CausalRulesLock>,
+    ) -> Result<Self, String> {
+        let verdict = source.verdict()?;
+        if source.threads != determinism.thread_count {
             return Err("thread count differs from result/2 provenance".into());
         }
         let manifest = Self {
             schema: SCHEMA.into(),
             zams_version: source.zams_version.into(),
-            git_sha: git_sha.into(),
+            git_sha: git_sha.map(str::to_owned),
             verdict,
             resolved_policy,
             determinism,
@@ -138,42 +141,44 @@ impl ResultV3 {
         if self.schema != SCHEMA {
             return Err(format!("expected {SCHEMA}"));
         }
-        if self.zams_version.trim().is_empty() || self.resolved_policy.preset.trim().is_empty() {
-            return Err("missing version or solver preset".into());
+        if self.zams_version.trim().is_empty() {
+            return Err("missing version".into());
         }
-        if !matches!(self.git_sha.len(), 40 | 64) || !is_hex(&self.git_sha) {
-            return Err("expected full Git object ID for git_sha".into());
-        }
-        let policy = &self.resolved_policy;
-        if policy
-            .solvpol2_sha256
-            .as_deref()
-            .is_some_and(|s| !is_sha256(s))
-        {
-            return Err("invalid solvpol2_sha256".into());
-        }
-        for value in [&policy.topology_digest, &policy.artifact_digest]
-            .into_iter()
-            .flatten()
-        {
-            if !is_hex(value) {
-                return Err("expected non-empty hex digest".into());
+        if let Some(sha) = &self.git_sha {
+            if !matches!(sha.len(), 40 | 64) || !is_hex(sha) || sha.bytes().all(|b| b == b'0') {
+                return Err("expected nonzero full Git object ID for git_sha".into());
             }
         }
-        if self.verdict.is_pass() && !self.determinism.fp_control_word_ok {
-            return Err("PASS requires a valid floating-point control word".into());
+        if let Some(policy) = &self.resolved_policy {
+            policy.validate()?;
         }
-        if !policy.permanent_shunt_siemens.is_finite() || policy.permanent_shunt_siemens < 0.0 {
-            return Err("expected finite nonnegative permanent_shunt_siemens".into());
-        }
-        if !(1..=256).contains(&self.determinism.thread_count)
-            || !is_hex(&self.determinism.trajectory_hash)
+        let d = &self.determinism;
+        if d.thread_count.is_some_and(|n| !(1..=256).contains(&n))
+            || d.trajectory_hash
+                .as_deref()
+                .is_some_and(|s| !is_hex(s) || s.len() != 16)
         {
-            return Err("missing thread count or trajectory hash".into());
+            return Err("invalid thread count or trajectory hash".into());
+        }
+        if self.verdict.is_pass() {
+            if !d.fp_control_word_ok {
+                return Err("PASS requires a valid floating-point control word".into());
+            }
+            if self.git_sha.is_none() || d.thread_count.is_none() || d.trajectory_hash.is_none() {
+                return Err("PASS requires Git identity, thread count and trajectory".into());
+            }
+            let policy = self
+                .resolved_policy
+                .as_ref()
+                .ok_or("PASS requires a solver policy")?;
+            if policy.solvpol2_sha256.is_none() {
+                return Err("PASS requires solvpol2_sha256".into());
+            }
+            policy.validate_unbiased()?;
         }
         if let Some(lock) = &self.rules_lock {
-            if lock.binary_git_sha != self.git_sha
-                || lock.rules_hash_commit.len() != self.git_sha.len()
+            if Some(&lock.binary_git_sha) != self.git_sha.as_ref()
+                || lock.rules_hash_commit.len() != lock.binary_git_sha.len()
                 || !is_hex(&lock.rules_hash_commit)
                 || !is_sha256(&lock.rules_hash_sha256)
             {
@@ -182,11 +187,6 @@ impl ResultV3 {
             if self.verdict.is_pass() && !lock.ancestor_verified {
                 return Err("PASS with unverified rules lock".into());
             }
-        }
-        // PASS is an unbiased certification. Other verdicts may record
-        // the actual shunt used by an uncertified run.
-        if self.verdict.is_pass() {
-            policy.validate_unbiased()?;
         }
         Ok(())
     }
@@ -198,6 +198,8 @@ impl ResultV3 {
         Ok(self.encode())
     }
 
+    /// Decode a standalone manifest or the verification fields of a full
+    /// CLI document. Command-specific payloads are validated but not retained.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let mut reader = Reader(text);
         let manifest = Self::decode(&mut reader)?;
@@ -210,6 +212,31 @@ impl ResultV3 {
 }
 
 impl ResolvedPolicy {
+    fn validate(&self) -> Result<(), String> {
+        if self.preset.trim().is_empty() {
+            return Err("missing solver preset".into());
+        }
+        if self
+            .solvpol2_sha256
+            .as_deref()
+            .is_some_and(|s| !is_sha256(s) || s.bytes().all(|b| b == b'0'))
+        {
+            return Err("invalid solvpol2_sha256".into());
+        }
+        for value in [&self.topology_digest, &self.artifact_digest]
+            .into_iter()
+            .flatten()
+        {
+            if !is_hex(value) {
+                return Err("expected non-empty hex digest".into());
+            }
+        }
+        if !self.permanent_shunt_siemens.is_finite() || self.permanent_shunt_siemens < 0.0 {
+            return Err("expected finite nonnegative permanent_shunt_siemens".into());
+        }
+        Ok(())
+    }
+
     /// Apply this check to any explicit unbiased claim, even on a failed check.
     pub fn validate_unbiased(&self) -> Result<(), String> {
         if self.permanent_shunt_siemens != 0.0 {
@@ -230,14 +257,14 @@ fn is_sha256(s: &str) -> bool {
 }
 
 // Each field list fixes both the output order and the exact set of required
-// input keys. The types bound parsing depth, with no arbitrary JSON subtrees.
+// input keys. Only the root can also contain the CLI envelope fields.
 trait Json: Sized {
     fn encode(&self) -> String;
     fn decode(reader: &mut Reader<'_>) -> Result<Self, String>;
 }
 
 macro_rules! json_object {
-    ($ty:ty { $($field:ident),+ $(,)? }) => {
+    ($ty:ty { $($field:ident),+ $(,)? } $(; $envelope:ident)?) => {
         impl Json for $ty {
             fn encode(&self) -> String {
                 let fields = [$(format!("\"{}\":{}", stringify!($field), self.$field.encode())),+];
@@ -246,12 +273,14 @@ macro_rules! json_object {
 
             fn decode(reader: &mut Reader<'_>) -> Result<Self, String> {
                 $(let mut $field = None;)+
+                $(let mut $envelope = Envelope::default();)?
                 reader.expect("{")?;
                 loop {
                     let key = reader.string()?;
                     reader.expect(":")?;
                     match key.as_str() {
                         $(stringify!($field) if $field.is_none() => $field = Some(Json::decode(reader)?),)+
+                        $(_ if $envelope.read(&key, reader)? => (),)?
                         _ => return Err(format!("duplicate or unknown field {key:?}")),
                     }
                     if reader.eat("}") {
@@ -259,9 +288,11 @@ macro_rules! json_object {
                     }
                     reader.expect(",")?;
                 }
-                Ok(Self {
+                let result = Self {
                     $($field: $field.ok_or(concat!("missing field ", stringify!($field)))?,)+
-                })
+                };
+                $($envelope.check(&result)?;)?
+                Ok(result)
             }
         }
     };
@@ -275,7 +306,7 @@ json_object!(ResultV3 {
     resolved_policy,
     determinism,
     rules_lock,
-});
+}; envelope);
 json_object!(ResolvedPolicy {
     preset,
     customized,
@@ -296,6 +327,91 @@ json_object!(CausalRulesLock {
     binary_git_sha,
     ancestor_verified,
 });
+
+// Do not accept arbitrary extra manifest keys. A live document adds one
+// complete, flat envelope with independently encoded status and provenance.
+#[derive(Default)]
+struct Envelope {
+    seen: std::collections::BTreeSet<String>,
+    status: String,
+    exit: u8,
+    version: String,
+    threads: Option<Option<usize>>,
+}
+
+impl Envelope {
+    fn read(&mut self, key: &str, reader: &mut Reader<'_>) -> Result<bool, String> {
+        if !self.seen.insert(key.to_owned()) {
+            return Err(format!("duplicate envelope field {key:?}"));
+        }
+        match key {
+            "command" => {
+                reader.string()?;
+            }
+            "status" => self.status = reader.string()?,
+            "exit_code" => self.exit = reader.number()?.parse().map_err(|_| "invalid exit_code")?,
+            "provenance" => {
+                reader.expect("{")?;
+                let mut keys = std::collections::BTreeSet::new();
+                loop {
+                    let name = reader.string()?;
+                    reader.expect(":")?;
+                    if !keys.insert(name.clone()) {
+                        return Err("duplicate provenance field".into());
+                    }
+                    match name.as_str() {
+                        "zams_version" => self.version = reader.string()?,
+                        "threads" => self.threads = Some(Json::decode(reader)?),
+                        _ => reader.skip_value(0)?,
+                    }
+                    if reader.eat("}") {
+                        break;
+                    }
+                    reader.expect(",")?;
+                }
+            }
+            "summary" if reader.rest().starts_with('{') => reader.skip_value(0)?,
+            "runs" | "checks" | "diagnostics" | "artifacts" if reader.rest().starts_with('[') => {
+                reader.skip_value(0)?
+            }
+            "total_rows" => {
+                u64::decode(reader)?;
+            }
+            "truncated" => {
+                bool::decode(reader)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn check(&self, result: &ResultV3) -> Result<(), String> {
+        if self.seen.is_empty() {
+            return Ok(());
+        }
+        if self.seen.len() != 11
+            || self.version != result.zams_version
+            || self.threads != Some(result.determinism.thread_count)
+        {
+            return Err("incomplete CLI envelope or inconsistent provenance".into());
+        }
+        let source = ResultV2 {
+            status: &self.status,
+            exit_code: self.exit,
+            zams_version: &self.version,
+            threads: result.determinism.thread_count,
+        };
+        let expected = source.verdict()?;
+        // A binding command can succeed without supplying a certifiable
+        // transient (for example a static file check).
+        if result.verdict != expected
+            && !(expected.is_pass() && result.verdict == VerificationVerdict::Incomplete)
+        {
+            return Err("CLI status and verification verdict disagree".into());
+        }
+        Ok(())
+    }
+}
 
 impl<T: Json> Json for Option<T> {
     fn encode(&self) -> String {
@@ -431,6 +547,42 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    // Bound nesting and consume the full JSON grammar, even for discarded
+    // payloads. Braces and escaped quotes inside strings are not delimiters.
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth >= 128 {
+            return Err("excessive CLI payload nesting".into());
+        }
+        if self.rest().starts_with('"') {
+            self.string()?;
+        } else if self.eat("{") {
+            if !self.eat("}") {
+                loop {
+                    self.string()?;
+                    self.expect(":")?;
+                    self.skip_value(depth + 1)?;
+                    if self.eat("}") {
+                        break;
+                    }
+                    self.expect(",")?;
+                }
+            }
+        } else if self.eat("[") {
+            if !self.eat("]") {
+                loop {
+                    self.skip_value(depth + 1)?;
+                    if self.eat("]") {
+                        break;
+                    }
+                    self.expect(",")?;
+                }
+            }
+        } else if !self.eat("true") && !self.eat("false") && !self.eat("null") {
+            self.number()?;
+        }
+        Ok(())
+    }
+
     fn number(&mut self) -> Result<&'a str, String> {
         fn digits(s: &str) -> Result<&str, String> {
             let tail = s.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -515,20 +667,20 @@ mod tests {
         ResultV3 {
             schema: SCHEMA.into(),
             zams_version: "0.77.0".into(),
-            git_sha: "a".repeat(40),
+            git_sha: Some("a".repeat(40)),
             verdict,
-            resolved_policy: ResolvedPolicy {
+            resolved_policy: Some(ResolvedPolicy {
                 preset: "cx".into(),
                 customized: false,
-                solvpol2_sha256: None,
+                solvpol2_sha256: Some("1".repeat(64)),
                 topology_digest: None,
                 artifact_digest: None,
                 pruned_floating_stubs: u64::MAX,
                 permanent_shunt_siemens: 0.0,
-            },
+            }),
             determinism: Determinism {
-                thread_count: 4,
-                trajectory_hash: "fedcba9876543210".into(),
+                thread_count: Some(4),
+                trajectory_hash: Some("fedcba9876543210".into()),
                 fp_control_word_ok: true,
             },
             rules_lock: None,
@@ -558,7 +710,7 @@ mod tests {
         let expected = concat!(
             r#"{"schema":"zams.result/3","zams_version":"0.77.0","#,
             r#""git_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verdict":"PASS","#,
-            r#""resolved_policy":{"preset":"cx","customized":false,"solvpol2_sha256":null,"#,
+            r#""resolved_policy":{"preset":"cx","customized":false,"solvpol2_sha256":"1111111111111111111111111111111111111111111111111111111111111111","#,
             r#""topology_digest":null,"artifact_digest":null,"pruned_floating_stubs":18446744073709551615,"#,
             r#""permanent_shunt_siemens":0},"determinism":{"thread_count":4,"#,
             r#""trajectory_hash":"fedcba9876543210","fp_control_word_ok":true},"rules_lock":null}"#,
@@ -577,7 +729,7 @@ mod tests {
     #[test]
     fn round_trip_escapes_and_lock_identity() {
         let mut result = manifest(Pass);
-        let policy = &mut result.resolved_policy;
+        let policy = result.resolved_policy.as_mut().unwrap();
         policy.customized = true;
         policy.solvpol2_sha256 = Some("1".repeat(64));
         policy.topology_digest = Some("0123".into());
@@ -586,7 +738,7 @@ mod tests {
         result.rules_lock = Some(CausalRulesLock {
             rules_hash_sha256: "2".repeat(64),
             rules_hash_commit: "b".repeat(40),
-            binary_git_sha: result.git_sha.clone(),
+            binary_git_sha: result.git_sha.clone().unwrap(),
             ancestor_verified: true,
         });
         let canonical = result.to_json().unwrap();
@@ -595,7 +747,7 @@ mod tests {
         for bad in [r"\ud83d", r"\udca1", r"\ud83d\u0061", r"\q", "\n"] {
             assert!(ResultV3::from_json(&canonical.replace('💡', bad)).is_err());
         }
-        let other_binary = canonical.replacen(&result.git_sha, &"c".repeat(40), 1);
+        let other_binary = canonical.replacen(result.git_sha.as_ref().unwrap(), &"c".repeat(40), 1);
         assert!(ResultV3::from_json(&other_binary).is_err());
         result.rules_lock.as_mut().unwrap().ancestor_verified = false;
         assert!(result.to_json().is_err());
@@ -645,20 +797,55 @@ mod tests {
             let invalid = json.replace(":0}", &format!(":{token}}}"));
             assert!(ResultV3::from_json(&invalid).is_err(), "{token}");
         }
-        result.resolved_policy.permanent_shunt_siemens = 1e-12;
+        result
+            .resolved_policy
+            .as_mut()
+            .unwrap()
+            .permanent_shunt_siemens = 1e-12;
         assert!(result.to_json().is_err());
         result.verdict = Incomplete;
-        assert!(result.resolved_policy.validate_unbiased().is_err());
+        assert!(result
+            .resolved_policy
+            .as_ref()
+            .unwrap()
+            .validate_unbiased()
+            .is_err());
         for shunt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-            result.resolved_policy.permanent_shunt_siemens = shunt;
+            result
+                .resolved_policy
+                .as_mut()
+                .unwrap()
+                .permanent_shunt_siemens = shunt;
             assert!(result.to_json().is_err());
         }
         for shunt in [f64::from_bits(1), 1e-12, f64::MAX] {
-            result.resolved_policy.permanent_shunt_siemens = shunt;
+            result
+                .resolved_policy
+                .as_mut()
+                .unwrap()
+                .permanent_shunt_siemens = shunt;
             assert_eq!(
                 ResultV3::from_json(&result.to_json().unwrap()).unwrap(),
                 result
             );
+        }
+    }
+
+    #[test]
+    fn pass_requires_observed_provenance() {
+        for missing in 0..7 {
+            let mut r = manifest(Pass);
+            match missing {
+                0 => r.git_sha = Some("0".repeat(40)),
+                1 => r.git_sha = None,
+                2 => r.resolved_policy = None,
+                3 => r.resolved_policy.as_mut().unwrap().solvpol2_sha256 = None,
+                4 => r.resolved_policy.as_mut().unwrap().solvpol2_sha256 = Some("0".repeat(64)),
+                5 => r.determinism.thread_count = None,
+                _ => r.determinism.trajectory_hash = None,
+            }
+            assert!(r.to_json().is_err());
+            assert!(ResultV3::from_json(&r.encode()).is_err());
         }
     }
 
@@ -673,7 +860,7 @@ mod tests {
                     exit_code,
                     threads,
                 },
-                &expected.git_sha,
+                expected.git_sha.as_deref(),
                 expected.resolved_policy.clone(),
                 expected.determinism.clone(),
                 None,
@@ -691,7 +878,7 @@ mod tests {
         ] {
             assert_eq!(upgrade(status, exit, Some(4)).unwrap(), manifest(verdict));
         }
-        assert_eq!(upgrade("COMPLETED", 0, None).unwrap(), manifest(Vacuous));
+        assert!(upgrade("COMPLETED", 0, None).is_err());
         assert!(upgrade("PASS", 1, Some(4)).is_err());
         assert!(upgrade("PASS", 0, Some(1)).is_err());
     }

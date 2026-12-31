@@ -1784,6 +1784,9 @@ impl BatchPlan {
                     .options
                     .workers
                     .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers));
+                if crate::outcome::json() {
+                    crate::outcome::report().threads = Some(workers);
+                }
                 // Keep script settings and validation above, but only account
                 // for and store a live plot when this solve produces one.
                 let mut vm = vm.as_deref_mut().filter(|_| !kind.table_only());
@@ -2289,6 +2292,7 @@ fn solve<'a>(
             let mut state = (table.is_some() || plots.iter().any(|p| p.bias.is_some()))
                 .then(|| circuit.initial());
             let mut config = control::transient_config(deck, &circuit, trial.unwrap_or(0))?;
+            config.osdi_workers = workers;
             let mut projections = vm
                 .as_mut()
                 .map(|vm| vm.projections(deck, &circuit, &mut config))

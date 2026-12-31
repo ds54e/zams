@@ -105,6 +105,9 @@ pub struct Deck {
 }
 
 fn options(workers: usize) -> Outcome<Options> {
+    #[cfg(not(target_os = "linux"))]
+    zams_osdi::set_staging_directory(std::env::temp_dir());
+
     if !(1..=256).contains(&workers) {
         return Err(Error::Invalid("expected 1..256 workers".into()));
     }

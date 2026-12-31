@@ -8463,6 +8463,17 @@ impl Circuit {
         Ok(())
     }
 
+    /// Select callback dispatch for this native pool. Configure each independent
+    /// worker clone before use. Dispatch, like worker count, is execution-only.
+    pub fn set_osdi_batch_policy(&self, policy: zams_osdi::BatchPolicy) {
+        let w = self.workspace.lock().unwrap();
+        if let Some(native) = &w.native {
+            for arena in &mut native.inner.pool.lock().unwrap().devices {
+                arena.set_batch_policy(policy);
+            }
+        }
+    }
+
     fn with_adapter_bypass<T>(&self, f: impl FnOnce(&Native, &Arenas) -> T) -> Option<T> {
         let w = self.workspace.lock().unwrap();
         // Dereferencing WorkspaceNative would revoke endpoint residency.

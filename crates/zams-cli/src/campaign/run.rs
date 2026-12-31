@@ -36,7 +36,7 @@ use zams_cli::campaign::{
 
 const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     [--temp -40,27,125] [--set NAME=VALUE[,VALUE...] ...]
-    --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
+    --analysis dc|ac|tran [--preset cx|ax] [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
     [--auto-stop --min-yield P [--alpha 0.05]]
@@ -475,6 +475,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             "--temp",
             "--set",
             "--analysis",
+            "--preset",
             "--probe",
             "--runs",
             "--seed",
@@ -541,6 +542,12 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     if !matches!(analysis.as_str(), "dc" | "ac" | "tran") {
         return Err("--analysis requires dc, ac or tran".into());
     }
+    if flags.contains_key("--preset") {
+        if extract || analysis != "tran" {
+            return Err(crate::Exit::Usage.error("--preset requires study mc --analysis tran"));
+        }
+        crate::solver_options::Surface::McTran.resolve(&flags)?;
+    }
     let scaled = flags.contains_key("--scaled-sigma");
     let high = scaled || flags.contains_key("--high-sigma");
     if high && (specs.is_empty() || flags.contains_key("--rank-top-k")) {
@@ -570,6 +577,9 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         flags.insert("--variation".into(), variation.clone());
     }
     flags.insert("--threads".into(), "1".into());
+    if crate::outcome::json() {
+        crate::outcome::report().threads = Some(super::threads(&flags)?);
+    }
     flags.insert("--param-seed".into(), seed.to_string());
     let path = Path::new(super::required(&flags, "--netlist")?);
     let sources = parse_corners(&flags, corners)?;
@@ -639,6 +649,22 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
                     &corner.flags,
                 )?;
             }
+            if analysis == "tran" && !extract {
+                // Bind each nominal circuit using the trial's own config path.
+                // Timing measurements use the forced TR-BDF2 mesh.
+                let policy = if timing {
+                    super::tranmatch::mesh(&deck, &circuit, Some(&corner.flags))?
+                        .policy(&circuit)?
+                } else {
+                    circuit.resolved_policy(&request.transient_config(&deck, &circuit)?)?
+                };
+                let key = if points.is_empty() {
+                    "solver_policy".into()
+                } else {
+                    format!("solver_policy.{}", points.len())
+                };
+                settings.insert(key, zams_cli::pdk_install::hex(&policy.digest()?));
+            }
             let point = Point {
                 sampling: None,
                 selected: shard.is_none_or(|s| s.contains(points.len())),
@@ -704,7 +730,9 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     if let Some(rule) = &rule {
         rule.lock(&mut settings, &specs, points.len());
     }
-    settings.insert("solver_policy".into(), "SOLVPOL2".into());
+    if analysis == "tran" {
+        settings.insert("solver_policy_schema".into(), "SOLVPOL2".into());
+    }
     let mut fp = CampaignFingerprint {
         binary_identity: binary_identity()?.into(),
         analysis_kind: analysis.clone(),

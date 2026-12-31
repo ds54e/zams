@@ -182,6 +182,8 @@ impl Request<'_> {
         let vntol = config.atol;
         config.uic = deck.uic;
         config.osdi_workers = self.workers;
+        config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
+        config.observe_trajectory_hash = crate::outcome::json();
         let axes = keys.map(|_| transient_parameters(deck, &c)).transpose()?;
         let resistances = deck.resistances(&c)?;
         let mut sim = if deck.uic {
@@ -200,6 +202,7 @@ impl Request<'_> {
             work.accepted += sim.stats.accepted;
             work.rejected += sim.stats.rejected;
             let tape = recording?;
+            crate::sim::observe_run(&sim, 0)?;
             let mut names = Vec::new();
             let mut params = Vec::new();
             for (name, param) in axes.labels.into_iter().zip(axes.params) {
@@ -300,6 +303,7 @@ impl Request<'_> {
         }
         work.accepted += sim.stats.accepted;
         work.rejected += sim.stats.rejected;
+        crate::sim::observe_run(&sim, 0)?;
         objectives
             .into_iter()
             .zip(hits)
@@ -1004,6 +1008,9 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         analysis: flags.get("--analysis").map_or("dc", String::as_str),
         probes: Vec::new(),
     };
+    if crate::outcome::json() {
+        crate::outcome::report().threads = Some(req.workers);
+    }
     let values_only = flags.contains_key("--values");
     let emit_dir = flags.get("--emit-ngspice");
     let screening = emit_dir.is_some() || flags.contains_key("--top-k");

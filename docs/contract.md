@@ -91,7 +91,7 @@ input error.
 | --- | --- |
 | `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
 | `git_sha`, `zams_version`, `verdict` | Build identity and verification verdict. A completed run without binding checks is vacuous. |
-| `resolved_policy` | Preset, expert customization, policy and circuit digests, pruned stub count and permanent shunt conductance in siemens. Missing digests are null. |
+| `resolved_policy` | Preset, expert customization, policy and circuit digests, pruned stub count and permanent shunt conductance in siemens. Null when no single policy describes the runs. |
 | `determinism` | Thread count, trajectory hash and floating-point checks. A failed floating-point check precludes PASS. |
 | `rules_lock` | Causal rule evidence when supplied. |
 | `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial and `hb --imd3` uses one per independent grid. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude the worker counts in provenance and determinism when comparing runs. |
@@ -100,6 +100,20 @@ input error.
 | `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |
 | `diagnostics` | Code, severity, file, line, object, time in seconds (`t_s`), message and hint. Unknown details are null. |
 | `artifacts` | Path, format, bytes, SHA-256 and completeness of published files. A report excludes its own digest. |
+
+The command `status` reports binding check outcomes. The verification
+`verdict` requires additional evidence for `PASS` including a nonzero Git
+identity, a SOLVPOL2 digest, worker count and trajectory hash. Absent
+evidence is null. A successful static check or a group of different
+trajectories can therefore have `status` of `PASS` with an `INCOMPLETE`
+verification verdict. For thread sets the count is the largest solver
+budget used. Only evidence shared by all runs is reported for the policy
+and trajectory. Use `ResultV3::from_json` to read the verification fields
+from a full CLI document or a standalone manifest.
+
+For `study mc --analysis tran`, choose `--preset cx` (default) or
+`--preset ax`. The campaign stores the resolved SOLVPOL2 digest of each
+nominal point. Changing the preset invalidates `--resume`.
 
 ### Deck and demo results
 

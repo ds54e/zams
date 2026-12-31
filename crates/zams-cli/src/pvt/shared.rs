@@ -113,6 +113,10 @@ impl Template {
 }
 
 struct Row {
+    evidence: Option<(
+        zams_api::result_v3::ResolvedPolicy,
+        zams_api::result_v3::Determinism,
+    )>,
     body: String,
     log: Vec<u8>,
 }
@@ -186,8 +190,7 @@ fn transient(
     } else {
         1
     };
-    config.policy_inputs = sim::deck_policy_inputs(deck)?;
-    config.observe_trajectory_hash = false;
+    config.observe_trajectory_hash = crate::outcome::json();
     let resistances = deck.resistances(&circuit)?;
     let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
     // Probes on purely algebraic decks request projection on the print
@@ -272,18 +275,19 @@ fn transient(
     }
     measures.report(&mut log)?;
     if !json {
-        return Ok(Row { body, log });
+        return Ok(Row {
+            body,
+            log,
+            evidence: None,
+        });
     }
-    if crate::outcome::json() {
-        sim::append_run_policy(
-            &mut metadata,
-            &sim,
-            crate::solver_options::Preset::Cx,
-            false,
-            0,
-        )?;
+    let evidence = if crate::outcome::json() {
+        let policy = sim::append_run_policy(&mut metadata, &sim, false, 0)?;
         sim::append_ordering(&mut metadata, &sim);
-    }
+        Some((policy, sim::determinism(&sim)))
+    } else {
+        None
+    };
     let stats = sim.tral_stats();
     let body = format!(
         r#"{{"tstop":{stop:e},"t_last":{stop:e},"tral_enabled":{},"latent_hits":{},"active_evals":{}{metadata}{}}}"#,
@@ -292,7 +296,11 @@ fn transient(
         stats.active_evals,
         measures.fields()
     );
-    Ok(Row { body, log })
+    Ok(Row {
+        body,
+        log,
+        evidence,
+    })
 }
 
 fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
@@ -301,7 +309,11 @@ fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
     if json {
         body.push_str(r#"{"runs":["#);
     }
+    let mut outcome = crate::outcome::Outcome::default();
     for (i, row) in rows.into_iter().enumerate() {
+        if let Some((policy, d)) = row.evidence {
+            outcome.observe(Some(policy), d);
+        }
         if json && i != 0 {
             body.push(',');
         }
@@ -310,7 +322,7 @@ fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
     }
     if json {
         body.push_str("]}");
-        body = crate::machine::render("sim", &body, &Default::default(), false).ok()?;
+        body = crate::machine::render("sim", &body, &outcome, false).ok()?;
     }
     Some(Output {
         status: Default::default(),
@@ -494,10 +506,13 @@ Vdd dd 0 {{vcc}}
                         let expected = &previews[usize::from(corner.file == corners[1].file)];
                         assert!(row.status.success());
                         let body = if flags[0].contains_key("--json") {
+                            let mut report = outcome::Outcome::default();
+                            let (policy, d) = expected.evidence.clone().unwrap();
+                            report.observe(Some(policy), d);
                             crate::machine::render(
                                 "sim",
                                 &format!(r#"{{"runs":[{}]}}"#, expected.body),
-                                &Default::default(),
+                                &report,
                                 false,
                             )?
                         } else {

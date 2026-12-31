@@ -1862,6 +1862,7 @@ fn configure(
 ) -> Result<zams_solve::Config> {
     let workers = ac_stb::transient_workers(flags)?;
     let mut config = deck.transient_noise_settings(flags, end)?;
+    config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
     config.osdi_workers = workers;
     if let Some(step) = flags.get("--max-step") {
         let value = step.strip_suffix('s').unwrap_or(step);
@@ -4238,6 +4239,18 @@ fn exchange(
         cut.report(circuit.bridge.solver().metrics().rollback_count, out)?;
     }
     if crate::outcome::json() && !matches!(recording.mode, RecordingMode::Verify) {
+        // Use the committed bridge history, excluding speculative rollbacks.
+        for i in 0..decks.len() {
+            let group = circuit.bridge.solver().group(i).unwrap();
+            let policy = crate::sim::report_policy(
+                &group.circuit.resolved_policy(&group.config)?,
+                false,
+                0,
+            )?;
+            let mut observed = crate::sim::determinism(group);
+            observed.trajectory_hash = Some(format!("{:016x}", scalars.trajectory_hash));
+            crate::outcome::report().observe(Some(policy), observed);
+        }
         if !circuit.scalars.timing.is_empty() {
             let details = circuit
                 .scalars
