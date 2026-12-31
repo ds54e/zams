@@ -999,11 +999,14 @@ impl Scope<'_> {
     // Device setup applies the root scale to the whole deck. Express local
     // geometry in those units so the same physical dimensions reach setup.
     fn local_geometry_factor(&self) -> f64 {
+        self.geometry_factor(self.geometry_scale())
+    }
+    fn geometry_factor(&self, scale: f64) -> f64 {
         let root = self
             .lexical
             .first()
             .map_or(1., |frame| frame.geometry_scale);
-        self.geometry_scale() / root
+        scale / root
     }
     fn wnflag(&self) -> bool {
         // BSIM4 bins use finger width unless a lexical option requests total width.
@@ -2955,6 +2958,32 @@ fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
     Ok(())
 }
 
+// Spectre scale overrides the local geometry scale, even when an explicit
+// capacitance makes the dimensions irrelevant. SPICE scale multiplies C.
+fn capacitor_geometry(
+    scope: &Scope,
+    name: &str,
+    args: &mut Vec<String>,
+    spectre: bool,
+) -> Result<()> {
+    let start = args.len() % 2;
+    let mut scale = scope.geometry_scale();
+    if spectre {
+        if let Some(i) = args[start..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|[key, _]| key == "scale")
+        {
+            let i = start + 2 * i;
+            scale = super::number(&args[i + 1])?;
+            crate::device::positive_parameter(name, "scale", scale)?;
+            args.drain(i..i + 2);
+        }
+    }
+    scale_geometry(&mut args[start..], scope.geometry_factor(scale))
+}
+
 // Model-backed devices take an instance parameter. Merge it with a local
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
 fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
@@ -3357,9 +3386,8 @@ fn primitive(
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
-            // Semiconductor capacitors also use the deck scale at setup.
             if kind == b'c' {
-                scale_geometry(&mut e[1..], scope.local_geometry_factor())?;
+                capacitor_geometry(scope, cmd, &mut e, explicit_kind.is_some())?;
             }
             model_multiplier(&mut e, m, kind)?;
         }
@@ -3381,6 +3409,9 @@ fn primitive(
                 e.push(numeric_text(&pos.join(" "), scope)?);
             }
             model_instance_args(kind, fields, &mut e, |s| scope.num(s))?;
+            if explicit_kind == Some(b'c') {
+                capacitor_geometry(scope, cmd, &mut e, true)?;
+            }
             model_multiplier(&mut e, m, kind)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {

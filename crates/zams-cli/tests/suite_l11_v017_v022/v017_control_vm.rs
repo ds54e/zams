@@ -80,9 +80,9 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) {
+fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) -> [json::Json; 3] {
     let b = Bench::new();
-    let reports = ["1", "4"].map(|workers| {
+    let reports = ["1", "4", "8"].map(|workers| {
         let mut cmd = b.command(deck);
         if batch {
             cmd.arg("-b");
@@ -95,15 +95,17 @@ fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) 
         json::parse(&success(out))
     });
     for &(run, name, reference) in expected {
-        let [one, four] = reports
+        let [one, four, eight] = reports
             .each_ref()
             .map(|report| report["runs"].array()[run]["measurements"][name].number());
         assert_eq!(one.to_bits(), four.to_bits(), "{name}");
+        assert_eq!(one.to_bits(), eight.to_bits(), "{name}");
         assert!(
             (one - reference).abs() <= 1e-12 * reference.abs().max(1.),
             "{name}: {one} vs {reference}"
         );
     }
+    reports
 }
 
 #[test]
@@ -3494,4 +3496,550 @@ end
         let rows: Vec<_> = out.lines().filter(|s| s.starts_with("vdd ")).collect();
         assert_eq!(rows, ["vdd 1 vcc 1", "vdd 2 vcc 2", "vdd 3 vcc 3"]);
     });
+}
+
+#[test]
+fn issue_1476_unset_units_restores_trig_and_mode_specific_phase() {
+    let deck = "phase
+V1 in 0 AC 1
+R1 in out 1k
+C1 out 0 1n
+.control
+ac lin 1 159154.943091895 159154.943091895
+set units=degrees
+print vp(out)
+unset UNITS
+let pf = cos(pi/3)
+print pf
+if pf < 0.8
+echo LOW
+end
+print vp(out)
+.endc
+.end";
+    let b = Bench::new();
+    for (output, phase) in [
+        (
+            success(b.command(deck).arg("bench.sp").output().unwrap()),
+            -45.,
+        ),
+        (b.run(deck), -std::f64::consts::FRAC_PI_4),
+    ] {
+        assert!((printed(&output, "pf")[0] - 0.5).abs() < 1e-12, "{output}");
+        assert!(output.contains("LOW\n"), "{output}");
+        let phases = printed(&output, "vp(out)");
+        assert_eq!(phases.len(), 2);
+        assert!((phases[0] + 45.).abs() < 1e-10 && (phases[1] - phase).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn issue_1477_all_reads_hyphenated_sensitivities_literally() {
+    let deck = "sensitivity
+V1 in 0 1
+R1 in out 1k
+R1-2 out 0 1k
+.control
+sens v(out)
+print all > values
+wrdata table all
+set filetype=ascii
+write signals.raw all
+let difference = r1-2
+print difference
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        let raw = b.read("signals.raw");
+        let (header, data) = raw.split_once("Values:").unwrap();
+        assert!(header.contains("\tr1-2\t"), "{header}");
+        for value in [
+            printed(&b.read("values"), "r1-2")[0],
+            *b.numbers("table").last().unwrap(),
+            data.split_whitespace().last().unwrap().parse().unwrap(),
+        ] {
+            assert!((value - 2.5e-4).abs() < 1e-15, "{value}");
+        }
+        assert!((printed(out, "difference")[0] + 2.00025).abs() < 1e-14);
+    });
+}
+
+#[test]
+fn issue_1477_parameter_sweep_axis_in_all_and_expressions() {
+    let deck = "simulator lang=spectre
+parameters rp=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=rp
+r2 (out 0) resistor r=1k
+d1 dc param=rp start=1k stop=3k step=1k
+simulator lang=spice
+.control
+run
+print all > values
+let g = v(out)*param-sweep
+print g
+.endc";
+    both_modes(deck, |b, out| {
+        assert_eq!(
+            printed(&b.read("values"), "param-sweep"),
+            [1000., 2000., 3000.]
+        );
+        let g = printed(out, "g");
+        assert_eq!(g.len(), 3);
+        for (value, expected) in g.iter().zip([500., 2000. / 3., 750.]) {
+            assert!((value - expected).abs() < 1e-10, "{out}");
+        }
+    });
+}
+
+#[test]
+fn issue_1478_setscale_and_unlet_apply_to_each_live_plot() {
+    for cases in [".step param rr list 1k 3k", ".alter load\n.param rr=3k"] {
+        let deck = format!(
+            "divider
+.param rr=1k
+V1 in 0 1
+R1 in out {{rr}}
+R2 out 0 1k
+.control
+op
+setscale out
+wrdata currents i(v1)
+dc v1 0 1 0.5
+let tmp = v(out)*1000
+let mv = tmp*2
+unlet tmp
+wrdata values all
+.endc
+{cases}
+.end"
+        );
+        both_modes(&deck, |b, _| {
+            assert_eq!(b.numbers("currents"), [0.5, -0.0005, 0.25, -0.00025]);
+            let values = b.read("values");
+            assert_eq!(values.lines().count(), 6);
+            for (row, mv) in values.lines().zip([0., 500., 1000., 0., 250., 500.]) {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                assert_eq!(fields.len(), 8, "{row}");
+                assert_eq!(fields[7].parse::<f64>().unwrap(), mv);
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1478_destroy_respects_sweep_and_explicit_selection() {
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step R2 list 1k 3k
+.control
+op
+destroy
+setplot op1
+print v(out)
+.endc
+.end";
+    let err = Bench::new().fail(deck);
+    assert!(err.contains("unknown plot op1"), "{err}");
+    for command in ["destroy op2", "setplot op2\ndestroy"] {
+        both_modes(&deck.replace("destroy", command), |_, out| {
+            assert_eq!(printed(out, "v(out)"), [0.5]);
+        });
+    }
+}
+
+#[test]
+fn issue_1481_measurement_thresholds_expand_on_the_measured_plot() {
+    let deck = "half ramp
+.param rr=1k
+V1 in 0 pwl(0 0 10u 1)
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+tran 0.1u 10u
+let half = maximum(v(out))/2
+meas tran t50 when v(out)=$&half
+print t50
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        let times = printed(out, "t50");
+        assert_eq!(times.len(), 2);
+        assert!(times.iter().all(|t| (t - 5e-6).abs() < 1e-15), "{out}");
+    });
+}
+
+#[test]
+fn issue_1481_output_substitutions_and_append_are_per_destination() {
+    let deck = "one file per plot
+.param rr=1k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+op
+let bias = v(out)
+set filetype=ascii
+wrdata w_op2.txt v(in)
+write op2.raw v(in)
+wrdata w_$curplot.txt v(out)+$&bias
+write $curplot.raw v(out)+$&bias
+wrdata shared.txt v(out)+$&bias
+.endc
+.end";
+    both_modes(deck, |b, _| {
+        assert_eq!(b.numbers("shared.txt"), [1., 1., 1., 1.5]);
+        for (plot, value) in [("op1", 1.), ("op2", 1.5)] {
+            assert_eq!(b.numbers(&format!("w_{plot}.txt")), [1., value]);
+            let raw = b.read(&format!("{plot}.raw"));
+            assert_eq!(raw.matches("Values:").count(), 1, "{raw}");
+            assert_eq!(
+                raw.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap(),
+                value
+            );
+        }
+    });
+}
+
+#[test]
+fn issue_1482_alter_overrides_direct_element_steps_until_reset() {
+    for (axis, edit, alias, swept, first, second) in [
+        (
+            "R2 list 1k 3k",
+            "r2 = 9k",
+            "@r2[resistance] = 4k",
+            [0.5, 0.75],
+            0.9,
+            0.8,
+        ),
+        ("V1 list 1 2", "v1 = 10", "@v1[dc] = 4", [0.5, 1.], 5., 2.),
+    ] {
+        let deck = format!(
+            "direct element step
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step {axis}
+.control
+op
+print v(out)
+alter {edit}
+op
+print v(out)
+alter {alias}
+op
+print v(out)
+reset
+op
+print v(out)
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let [a, b] = swept;
+            let expected = [a, b, first, first, second, second, a, b];
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), expected.len(), "{out}");
+            for (value, reference) in values.iter().zip(expected) {
+                assert!((value - reference).abs() < 1e-14, "{out}");
+            }
+        });
+    }
+    // Editing the AC magnitude must leave the stepped DC bias intact.
+    let deck = "separate source fields
+V1 in 0 dc 1 ac 1
+R1 in 0 1k
+.step V1 list 1 2
+.control
+alter v1 ac = 3
+op
+print v(in)
+.endc
+.end";
+    both_modes(deck, |_, out| assert_eq!(printed(out, "v(in)"), [1., 2.]));
+}
+
+#[test]
+fn issue_1482_altermod_does_not_override_a_same_named_device_step() {
+    let deck = "separate model and device edits
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.model r2 R r=2k
+R3 in tap 1k
+R4 tap 0 r2
+.step R2 list 1k 3k
+.control
+altermod r2 r=4k
+op
+print v(out) v(tap)
+alter r2=9k
+altermod r2 r=1k
+op
+print v(out) v(tap)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [0.5, 0.75, 0.9, 0.9]);
+        assert_eq!(printed(out, "v(tap)"), [0.8, 0.8, 0.5, 0.5]);
+    });
+}
+
+#[test]
+fn issue_1481_meas_expands_on_active_ac_before_reading_tran() {
+    for commands in [
+        ".control\ntran 0.1u 10u\nac lin 2 1 2",
+        ".tran 0.1u 10u\n.ac lin 2 1 2\n.control\nrun",
+        ".tran 0.1u 10u\n.ac lin 2 1 2\n.control",
+    ] {
+        for shadow in ["", "let tran1.thr = 0.1"] {
+            let deck = format!(
+                "active threshold
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+{commands}
+{shadow}
+let thr = 0.5
+meas tran t_$curplot when v(in)=$&thr
+print t_ac1
+echo $curplot
+.endc
+.end"
+            );
+            success(
+                Bench::new()
+                    .command(&deck)
+                    .args(["compat", "bench.sp"])
+                    .output()
+                    .unwrap(),
+            );
+            both_modes(&deck, |_, out| {
+                assert!(out.lines().any(|line| line == "ac1"), "{out}");
+                assert!((printed(out, "t_ac1")[0] - 5e-6).abs() < 1e-15, "{out}");
+            });
+        }
+    }
+}
+
+#[test]
+fn issue_1481_let_updates_each_measured_value_before_const() {
+    let deck = "scale crossing times to microseconds
+.param level=1
+V1 in 0 pwl(0 0 10u {level})
+R1 in 0 1k
+.control
+let t1 = 0
+tran 0.1u 10u
+meas tran t1 when v(in)=0.5
+let t1 = t1*1e6
+print t1
+print const.t1
+.endc
+.end";
+    let stepped = deck.replace(".control", ".step param level list 1 2 4\n.control");
+    for (input, expected) in [(deck, &[5.][..]), (stepped.as_str(), &[5., 2.5, 1.25][..])] {
+        both_modes(input, |_, out| {
+            let times = printed(out, "t1");
+            assert_eq!(times.len(), expected.len(), "{out}");
+            for (time, reference) in times.iter().zip(expected) {
+                assert!((time - reference).abs() < 1e-12, "{out}");
+            }
+            assert_eq!(printed(out, "const.t1"), [0.]);
+        });
+    }
+}
+
+#[test]
+fn issue_1481_cross_analysis_results_follow_original_sweep_points() {
+    let deck = "one threshold per AC plot
+.param level=0.2
+.step param level list 0.2 0.5 0.8
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+let thr = 0.1
+ac lin 2 1 2
+let thr = level
+meas tran t1 when v(in)=$&thr
+measure tran t2 find v(in) at=$&t1
+print t1 t2
+.endc
+.end";
+    for batch in [false, true] {
+        check_measurements(
+            deck,
+            batch,
+            &[
+                (0, "t1", 2e-6),
+                (0, "t2", 0.2),
+                (1, "t1", 5e-6),
+                (1, "t2", 0.5),
+                (2, "t1", 8e-6),
+                (2, "t2", 0.8),
+            ],
+        );
+    }
+    both_modes(deck, |_, out| {
+        let times = printed(out, "t1");
+        let levels = printed(out, "t2");
+        assert_eq!((times.len(), levels.len()), (3, 3), "{out}");
+        for (i, expected) in [0.2, 0.5, 0.8].into_iter().enumerate() {
+            assert!((times[i] - expected * 1e-5).abs() < 1e-15, "{out}");
+            assert!((levels[i] - expected).abs() < 1e-12, "{out}");
+        }
+    });
+    // The first AC plot is gone and the second transient is gone. The
+    // remaining third plots must still pair, even with holes on both sides.
+    let sparse = deck
+        .replace("meas tran", "destroy ac1\ndestroy tran2\nmeas tran")
+        .replace("print t1 t2", "print ac3.t2");
+    check_measurements(&sparse, true, &[(0, "t2", 0.1), (2, "t2", 0.8)]);
+    let ac_only = deck.replace("let thr = 0.1\n", "");
+    let selected = ac_only.replace("meas tran", "setplot ac2\nmeas tran");
+    // A row present only in the transient never had an AC sibling.
+    let rows = ac_only
+        .replace(
+            ".step param level list 0.2 0.5 0.8",
+            ".data levels level\n0.5\n0.8\n0.2\n.enddata",
+        )
+        .replace("tran 0.1u 10u", "tran 0.1u 10u sweep data=levels")
+        .replace("let thr = level", "let thr = 0.5");
+    for (input, point, skipped) in [(&selected, 1, [0, 2]), (&rows, 0, [1, 2])] {
+        for batch in [false, true] {
+            for report in
+                check_measurements(input, batch, &[(point, "t1", 5e-6), (point, "t2", 0.5)])
+            {
+                for run in skipped {
+                    let measurements = &report["runs"].array()[run]["measurements"];
+                    assert!(
+                        matches!(measurements, json::Json::Object(m) if !m.contains_key("t1")),
+                        "run {run}: {measurements:?}"
+                    );
+                }
+            }
+        }
+    }
+    let initialized = deck.replace(".control", ".control\nlet t1=0");
+    check_measurements(
+        &initialized,
+        true,
+        &[(0, "t2", 0.2), (1, "t2", 0.5), (2, "t2", 0.8)],
+    );
+    let cases = deck
+        .replace(".step param level list 0.2 0.5 0.8", "")
+        .replace(".endc", ".endc\n.alter high\n.param level=0.8");
+    check_measurements(&cases, true, &[(0, "t2", 0.2), (1, "t2", 0.8)]);
+}
+
+#[test]
+fn issue_1481_destroy_preserves_the_step_index_of_rebuilt_dc_curves() {
+    let deck = "rebuilt dc and live op
+.param pick=1k
+.step param pick list 1k 2k 3k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+dc R1 1k 3k 1k
+let at_r = 3k
+op
+let at_r = pick
+destroy op1
+destroy dc3
+meas dc sample find v(out) at=$&at_r
+print op2.sample
+.endc
+.end";
+    // DC1 falls back to its own 3k limit. DC2 must still find OP2's 2k.
+    check_measurements(deck, true, &[(0, "sample", 0.25), (1, "sample", 1. / 3.)]);
+}
+
+#[test]
+fn issue_1481_unresolved_result_clears_the_active_copy() {
+    let deck = "stale measurement
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+ac lin 2 1 2
+meas tran t1 when v(in)=0.5
+meas tran t1 when v(in)=2
+echo $&t1 > stale
+.endc
+.end";
+    let b = Bench::new();
+    let err = b.fail(deck);
+    assert!(err.contains("unknown vector t1 in ac1"), "{err}");
+    assert!(!b.0.join("stale").exists());
+}
+
+#[test]
+fn issue_1481_multiword_meas_prefix_keeps_per_point_substitutions() {
+    // No print sample sees this pulse. The expanded prefix must bind the
+    // native probe before solving, just like a literal "meas tran".
+    let deck = r#"measurement prefix
+.param level=0.2
+.step param level list 0.2 0.5
+V1 in 0 pwl(0 0 1u 0 2u 1 3u 0 10u 0)
+R1 in 0 1k
+.control
+set cmd = "tran t50"
+tran 5u 10u
+meas $cmd when v(in)=$&level
+.endc
+.end"#;
+    for batch in [false, true] {
+        check_measurements(deck, batch, &[(0, "t50", 1.2e-6), (1, "t50", 1.5e-6)]);
+    }
+}
+
+#[test]
+fn issue_1481_failed_argument_expansion_is_an_input_error() {
+    for command in [
+        "meas $&missing t1 max v(in)",
+        "meas tran t1 when v(in)=$&missing",
+        "measure tran t1 when v(in)=$&first",
+        "wrdata $&missing v(in)",
+        "write bad.raw v(in)+$&first",
+    ] {
+        let deck = format!(
+            "invalid substitution
+.param level=0.2
+.step param level list 0.2 0.5
+V1 in 0 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+let tran1.first = 0.2
+{command}
+.endc
+.end"
+        );
+        for flags in [&[][..], &["-b"]] {
+            let b = Bench::new();
+            let out = b
+                .command(&deck)
+                .args(flags)
+                .args(["bench.sp", "--json"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(3), "{command}: {out:?}");
+            let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(report["exit_code"].number(), 3.);
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                err.contains("unknown vector") && err.contains("bench.sp:9:"),
+                "{err}"
+            );
+        }
+    }
 }

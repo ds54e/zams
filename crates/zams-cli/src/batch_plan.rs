@@ -1856,11 +1856,17 @@ impl BatchPlan {
                     run.measurements.record(cards);
                 }
                 if let Some(state) = &mut vm {
+                    let (case, step) =
+                        plan.template.control_point(point, shared_axis.as_deref())?;
                     state.store(
                         plots.pop().unwrap(),
                         &deck,
                         &run,
-                        (run_index, start),
+                        (
+                            run_index,
+                            start,
+                            control_vm::SweepPoint { case, step, trial },
+                        ),
                         selected,
                         pending.into_iter().zip(control),
                     );

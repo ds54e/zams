@@ -29,8 +29,16 @@ struct Scale {
     outer: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SweepPoint {
+    pub case: usize,
+    pub step: usize,
+    pub trial: u64,
+}
+
 #[derive(Default)]
 struct Data {
+    point: SweepPoint,
     run: usize,
     output: usize,
     // Samples charged to this plot can be returned on destroy. The run
@@ -276,14 +284,24 @@ enum Units {
     Degrees,
 }
 
+impl Units {
+    fn default_for(batch: bool) -> Self {
+        if batch {
+            Self::Radians
+        } else {
+            Self::Native
+        }
+    }
+}
+
 pub(super) struct State {
     budget: Budget,
     // Staged files survive destroy and accumulate across appendwrite.
     raw_budget: Budget,
     resets: u64,
     group_start: usize,
-    // One group per analysis invocation, in deck point order.
-    sweeps: Vec<Vec<String>>,
+    // Keep the original points even after destroy removes the plot data.
+    sweeps: Vec<Vec<(SweepPoint, String)>>,
     edits: flow::Edits,
     pub(super) saves: cards::SaveSet,
     // A mandatory limit seen on a non-transient plot still needs a
@@ -293,6 +311,7 @@ pub(super) struct State {
     plots: BTreeMap<String, Data>,
     current: String,
     plot_suffix: usize,
+    sweep_suffix: usize,
     units: Units,
     pub workers: usize,
     square: bool,
@@ -486,6 +505,7 @@ impl Data {
             accepted: Accepted::default(),
             unresolved: BTreeSet::new(),
             restricted_saves: false,
+            point: self.point,
             run: self.run,
             output: self.output,
             samples: 0,
@@ -565,9 +585,9 @@ impl State {
                 four_commands.insert(args.to_owned());
             }
             if matches!(cmd.as_str(), "meas" | "measure") {
-                let (analysis, body) = cards::split(args);
-                if analysis.eq_ignore_ascii_case("tran") {
-                    tran_commands.insert(body.to_owned());
+                let analysis = cards::split(args).0;
+                if analysis.eq_ignore_ascii_case("tran") || analysis.contains('$') {
+                    tran_commands.insert(args.to_owned());
                 }
             }
             if !matches!(
@@ -614,7 +634,8 @@ impl State {
             )]),
             current: "const".into(),
             plot_suffix: 1,
-            units: if batch { Units::Radians } else { Units::Native },
+            sweep_suffix: 1,
+            units: Units::default_for(batch),
             workers: 1,
             square: false,
             temp: None,
@@ -654,11 +675,19 @@ impl State {
             }),
             ..Default::default()
         };
-        for body in &self.tran_commands {
+        for args in &self.tran_commands {
+            // A dynamic prefix may already be available before the solve.
+            // Otherwise defer binding until the command actually executes.
+            let Ok((target, body)) = self.measurement_args(args) else {
+                continue;
+            };
+            if target != "tran" {
+                continue;
+            }
             // Only literal limits are immutable. Even an existing deck
             // parameter can be shadowed by a let before the command runs.
-            if body.contains('$') {
-                let template = Accepted::template(body)?;
+            if args.contains('$') {
+                let template = Accepted::template(&body)?;
                 self.accepted
                     .bind(&format!("tran {template}"), deck, c, &self.probe_choices)?;
                 if let Ok(expanded) = self.expand(&template) {
@@ -685,7 +714,7 @@ impl State {
             self.budget.reserve(0, 1, body.len())?;
             spec.default_tran_start(deck.tran_start);
             deck.measures.push(spec);
-            pending.push(body.clone());
+            pending.push(body);
         }
         Ok(pending)
     }
@@ -921,14 +950,25 @@ impl State {
         self.sweeps.push(Vec::new());
     }
 
-    fn sweep_plots(&self, selected: &str) -> Vec<String> {
+    fn sweep_group(&self, selected: &str) -> Option<&[(SweepPoint, String)]> {
         self.sweeps
             .iter()
             .rev()
-            .find(|group| group.last().is_some_and(|name| name == selected))
+            .find(|group| {
+                group
+                    .iter()
+                    .rfind(|(_, name)| self.plots.contains_key(name))
+                    .is_some_and(|(_, name)| name == selected)
+            })
+            .map(Vec::as_slice)
+    }
+
+    fn sweep_plots(&self, selected: &str) -> Vec<String> {
+        self.sweep_group(selected)
             .map(|group| {
                 group
                     .iter()
+                    .map(|(_, name)| name)
                     .filter(|name| self.plots.contains_key(*name))
                     .cloned()
                     .collect()
@@ -939,12 +979,21 @@ impl State {
     // ngspice shares the suffix across plot types and advances it only
     // when the proposed name is already in use.
     fn plot_name(&mut self, kind: &str) -> String {
+        // Siblings of one invocation need unique names without advancing
+        // the next analysis past the first point (tran1..3, then ac1..3).
+        let first = self.sweeps.last().is_none_or(Vec::is_empty);
+        if first {
+            self.sweep_suffix = self.plot_suffix;
+        }
         loop {
-            let name = format!("{kind}{}", self.plot_suffix);
+            let name = format!("{kind}{}", self.sweep_suffix);
             if !self.plots.contains_key(&name) {
+                if first {
+                    self.plot_suffix = self.sweep_suffix;
+                }
                 return name;
             }
-            self.plot_suffix += 1;
+            self.sweep_suffix += 1;
         }
     }
 
@@ -953,7 +1002,7 @@ impl State {
         plot: Plot,
         deck: &LoadedDeck,
         run: &Run,
-        (index, output): (usize, usize),
+        (index, output, point): (usize, usize, SweepPoint),
         selected: Vec<String>,
         pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
@@ -961,6 +1010,7 @@ impl State {
         let mut name = self.plot_name(kind);
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
+            point,
             run: index,
             output,
             samples: if kind == "tran" {
@@ -997,7 +1047,7 @@ impl State {
         if kind != "four" {
             self.current.clone_from(&name);
         }
-        self.sweeps.last_mut().unwrap().push(name);
+        self.sweeps.last_mut().unwrap().push((point, name));
     }
 
     // Match lookup for bare names. A local vector or node voltage shadows
@@ -1024,7 +1074,7 @@ impl State {
             None => (name.as_str(), None),
         };
         // A numeric prefix would be read back as a literal.
-        let variable = key.split_once('.').map_or(key, |(_, k)| k);
+        let variable = key.rsplit_once('.').map_or(key, |(_, k)| k);
         if variable.starts_with(|c: char| c.is_ascii_digit()) {
             return Err(format!("invalid let name {name}").into());
         }
@@ -1118,6 +1168,13 @@ impl State {
     }
     fn expand(&self, text: &str) -> Result<String> {
         self.expand_output(text).map(|(expanded, _)| expanded)
+    }
+
+    // A previous point may already have executed successfully. Substitution
+    // errors still describe the input command, whichever point failed.
+    fn expand_argument(&self, text: &str, failure: &mut Exit) -> Result<String> {
+        *failure = Exit::Input;
+        self.expand(text)
     }
 
     fn plot_local(&self, key: &str) -> bool {
@@ -1248,6 +1305,7 @@ impl State {
                     let mut name = value.to_ascii_lowercase();
                     if name == "new" {
                         self.budget.reserve(1, 0, 0)?;
+                        self.sweeps.clear();
                         name = self.plot_name("unknown");
                         self.plots.insert(
                             name.clone(),
@@ -1272,6 +1330,20 @@ impl State {
         }
         Ok(())
     }
+    // A string variable may supply several words, e.g. "tran t50".
+    // Defer the remaining substitutions until the sweep point is known.
+    fn measurement_args(&self, args: &str) -> Result<(String, String)> {
+        let (head, tail) = cards::split(args);
+        let head = self.expand(head)?;
+        let (target, prefix) = cards::split(head.trim_matches(['"', '\'']));
+        let body = if prefix.is_empty() {
+            tail.to_owned()
+        } else {
+            format!("{prefix} {tail}")
+        };
+        Ok((target.to_ascii_lowercase(), body))
+    }
+
     fn measure(
         &mut self,
         args: &str,
@@ -1279,35 +1351,40 @@ impl State {
         group_start: usize,
         failure: &mut Exit,
     ) -> Result<()> {
-        let p = &self.plots[&self.current];
-        let (target, body) = cards::split(args);
-        // Plot selection is a deck error even after an earlier solve.
         *failure = Exit::Input;
+        let (target, body) = self.measurement_args(args)?;
+        let p = &self.plots[&self.current];
         if !p.solved() {
             return Err("meas must follow run or a matching analysis".into());
         }
         let active = report.runs[p.run].analysis;
-        // A run can produce several plots. Resolve operands against the
-        // latest matching plot in this run and preserve curplot for write.
-        let selected = if target.eq_ignore_ascii_case(active) {
+        let group = self.sweep_group(&self.current);
+        // Select the latest matching analysis without changing curplot.
+        let selected = if target == active {
             self.current.clone()
         } else {
-            let live = self.plots.iter().filter(|(_, plot)| plot.solved());
+            // setplot selects just one point, even when other siblings live.
+            let live = self
+                .plots
+                .iter()
+                .filter(|(_, plot)| plot.solved() && (group.is_some() || plot.point == p.point));
             let in_group = |name: &str, plot: &Data| {
                 name == self.current || (p.run >= group_start && plot.run >= group_start)
             };
-            // Only widen the search when this run could supply an operating
-            // point as a DC fallback. A separate AC run still cannot supply DC.
-            let prefer_sweep = target.eq_ignore_ascii_case("dc")
+            // A standalone command such as ac can follow the transient.
+            // Keep the separate DC fallback restricted to groups with an OP.
+            let prior_tran = target == "tran";
+            let prefer_sweep = target == "dc"
                 && live.clone().any(|(name, plot)| {
                     in_group(name, plot) && report.runs[plot.run].analysis == "op"
                 });
             let plots = live
                 .filter(|(name, plot)| {
-                    in_group(name, plot) || (prefer_sweep && report.runs[plot.run].analysis == "dc")
+                    let kind = report.runs[plot.run].analysis;
+                    in_group(name, plot) || prior_tran || (prefer_sweep && kind == "dc")
                 })
                 .map(|(name, plot)| (plot.run, report.runs[plot.run].analysis, name));
-            measurement_plot(target, plots)
+            measurement_plot(&target, plots)
                 .ok_or_else(|| {
                     format!(
                         "meas {target} must follow a matching analysis, active plot is {active}"
@@ -1315,38 +1392,47 @@ impl State {
                 })?
                 .clone()
         };
-        *failure = Exit::Exec;
         let saved = self.current.clone();
-        let plots = self.sweep_plots(&selected);
-        let swept = plots.len() > 1;
-        for name in plots {
-            self.current = name;
-            let Some((key, values)) = self.measure_current(body, report, swept)? else {
-                continue;
-            };
-            // Like deck .meas, a sweep must keep one result per plot.
-            // A pre-existing constant cannot hold all the readings.
-            let assign = |vm: &mut Self, values| {
-                if !swept && vm.uses_const(&vm.current, &key) {
-                    vm.assign(&format!("const.{key}"), values, None, false)
-                } else {
-                    vm.assign(&key, values, None, false)
-                }
-            };
-            if self.current == selected && selected != saved {
-                assign(self, values.clone())?;
-                self.current.clone_from(&saved);
+        let mut siblings = BTreeMap::new();
+        if selected != saved {
+            if let Some(group) = group {
+                siblings.extend(group.iter().cloned());
+            } else {
+                siblings.insert(p.point, saved.clone());
             }
-            assign(self, values)?;
         }
+        let plots = self.sweep_plots(&selected);
+        let swept = plots.len() > 1 || siblings.len() > 1;
+        let result = plots.into_iter().try_for_each(|name| {
+            // A destroyed sibling falls back to the measured plot. A point
+            // outside the active selection must not be measured at all.
+            let active = match siblings.get(&self.plots[&name].point) {
+                Some(sibling) if self.plots.contains_key(sibling) => sibling,
+                None if selected != saved => return Ok(()),
+                _ => &name,
+            };
+            self.current.clone_from(active);
+            let body = self.expand_argument(&body, failure)?;
+            self.current.clone_from(&name);
+            *failure = Exit::Exec;
+            let Some((key, values)) = self.measure_current(&body, report, active, swept)? else {
+                return Ok(());
+            };
+            if active != &name {
+                self.assign(&key, values.clone(), None, false)?;
+                self.current.clone_from(active);
+            }
+            self.assign(&key, values, None, false)
+        });
         self.current = saved;
-        Ok(())
+        result
     }
 
     fn measure_current(
         &mut self,
         body: &str,
         report: &mut Report,
+        active: &str,
         swept: bool,
     ) -> Result<Option<(String, Vector)>> {
         let p = &self.plots[&self.current];
@@ -1411,9 +1497,11 @@ impl State {
         }
         if unresolved {
             // Never expose a stale or partially populated result vector.
-            let plot = self.plots.get_mut(&self.current).unwrap();
-            plot.vars.remove(&spec.name);
-            plot.unresolved.insert(spec.name.clone());
+            for name in [self.current.as_str(), active] {
+                let plot = self.plots.get_mut(name).unwrap();
+                plot.vars.remove(&spec.name);
+                plot.unresolved.insert(spec.name.clone());
+            }
             if !swept {
                 self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
             }
@@ -1579,6 +1667,7 @@ impl State {
         args: &str,
         plan: &mut BatchPlan,
         plots: &mut Vec<Plot>,
+        destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         let Some((_, file)) = plan
             .options
@@ -1586,11 +1675,11 @@ impl State {
             .iter()
             .find(|(kind, _)| *kind == FileKind::Raw)
         else {
-            return self.output("write", args, plan, plots);
+            return self.output("write", args, plan, plots, destinations);
         };
         let p = self.plots.get_mut(&self.current).unwrap();
         let Some(src) = p.source.as_ref().filter(|_| !args.is_empty()) else {
-            return self.output("write", args, plan, plots);
+            return self.output("write", args, plan, plots, destinations);
         };
         if p.solved() {
             // The run's first output can be a CSV or another non-RAW file.
@@ -1613,7 +1702,7 @@ impl State {
         }
         let index = p.output;
         let append = plots[index].append;
-        self.output("write", args, plan, plots)?;
+        self.output("write", args, plan, plots, destinations)?;
         plots[index].append = append;
         Ok(())
     }
@@ -1658,6 +1747,7 @@ impl State {
             "unset" => {
                 for key in args.split_whitespace() {
                     match key.to_ascii_lowercase().as_str() {
+                        "units" => self.units = Units::default_for(plan.options.batch),
                         "filetype" => self.ascii = false,
                         "appendwrite" => self.append = false,
                         "sqrnoise" => self.square = false,
@@ -1673,7 +1763,15 @@ impl State {
             }
             "setplot" if args.eq_ignore_ascii_case("new") => self.set(origin, "curplot=new")?,
             "setplot" => self.set_plot(args)?,
-            "setscale" => self.set_scale(args)?,
+            "setscale" => {
+                let current = self.current.clone();
+                let result = self.sweep_plots(&current).into_iter().try_for_each(|plot| {
+                    self.current = plot;
+                    self.set_scale(args)
+                });
+                self.current = current;
+                result?;
+            }
             "setcs" => self.set_metadata(args)?,
             "settype" => self.set_type(args)?,
             // Unit abbreviations affect interactive display only.
@@ -1684,22 +1782,20 @@ impl State {
                 if args.is_empty() {
                     return Err("unlet requires a vector name".into());
                 }
-                for key in args.split_whitespace() {
-                    let p = self.plots.get_mut(&self.current).unwrap();
-                    let key = key.to_ascii_lowercase();
-                    p.vars.remove(&key);
-                    p.let_names.remove(&key);
-                    p.saved.retain(|name| !name.eq_ignore_ascii_case(&key));
+                let names = args.to_ascii_lowercase();
+                for plot in self.sweep_plots(&self.current) {
+                    let p = self.plots.get_mut(&plot).unwrap();
+                    for key in names.split_whitespace() {
+                        p.vars.remove(key);
+                        p.let_names.remove(key);
+                        p.saved.retain(|name| !name.eq_ignore_ascii_case(key));
+                    }
                 }
             }
             "destroy" => {
-                let target = if args.is_empty() {
-                    self.current.clone()
-                } else {
-                    args.to_ascii_lowercase()
-                };
-                if target == "all" {
+                if args.eq_ignore_ascii_case("all") {
                     self.plot_suffix = 1;
+                    self.sweeps.clear();
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;
@@ -1707,12 +1803,19 @@ impl State {
                         self.budget.samples -= plot.samples;
                         false
                     });
-                } else if target != "const" {
-                    let plot = self
-                        .plots
-                        .remove(&target)
-                        .ok_or_else(|| format!("unknown plot {target}"))?;
-                    self.budget.samples -= plot.samples;
+                } else {
+                    let targets = if args.is_empty() {
+                        self.sweep_plots(&self.current)
+                    } else {
+                        vec![args.to_ascii_lowercase()]
+                    };
+                    for target in targets.into_iter().filter(|name| name != "const") {
+                        let plot = self
+                            .plots
+                            .remove(&target)
+                            .ok_or_else(|| format!("unknown plot {target}"))?;
+                        self.budget.samples -= plot.samples;
+                    }
                 }
                 if !self.plots.contains_key(&self.current) {
                     self.current = "const".into()
@@ -1722,26 +1825,27 @@ impl State {
                 self.measure(args, report, self.group_start, &mut plan.failure)?
             }
             "wrdata" | "write" => {
-                let append = self.append;
+                let mut destinations = BTreeSet::new();
                 let current = self.current.clone();
-                for name in self.sweep_plots(&current) {
+                let result = self.sweep_plots(&current).into_iter().try_for_each(|name| {
                     self.current = name;
+                    let args = self.expand_argument(args, &mut plan.failure)?;
                     if cmd.eq_ignore_ascii_case("write") {
                         // RAW vectors are resolved against the completed plot.
                         // Keep syntax and destination errors in their own phases.
-                        self.write_plot(args, plan, plots).inspect_err(|err| {
-                            if err.is::<expr::UnknownVector>() {
-                                plan.failure = Exit::Exec;
-                            }
-                        })?;
+                        self.write_plot(&args, plan, plots, &mut destinations)
+                            .inspect_err(|err| {
+                                if err.is::<expr::UnknownVector>() {
+                                    plan.failure = Exit::Exec;
+                                }
+                            })
                     } else {
-                        self.check_output_expressions(cards::file_arg(args)?.1)?;
-                        self.output("wrdata", args, plan, plots)?;
+                        self.check_output_expressions(cards::file_arg(&args)?.1)?;
+                        self.output("wrdata", &args, plan, plots, &mut destinations)
                     }
-                    self.append = true;
-                }
+                });
                 self.current = current;
-                self.append = append;
+                result?;
             }
             _ => {}
         }
@@ -1918,7 +2022,9 @@ impl Session<'_> {
             };
             let mut plot = empty();
             source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
+            let point = source.point;
             let mut data = Data {
+                point,
                 run: self.report.runs.len(),
                 output,
                 samples: plot.samples.len(),
@@ -1956,7 +2062,7 @@ impl Session<'_> {
             }
             let key = vm.plot_name("four");
             vm.plots.insert(key.clone(), data);
-            vm.sweeps.last_mut().unwrap().push(key);
+            vm.sweeps.last_mut().unwrap().push((point, key));
             self.report.runs.push(run);
         }
         vm.current = current;
@@ -2098,6 +2204,7 @@ impl Session<'_> {
     fn validate(&mut self, program: &[(SourceLine, String)], vm: &mut State) -> Result<()> {
         let mut active = 0..0;
         let mut dynamic_plot = false;
+        let mut saw_tran = false;
         for (pc, (origin, text)) in program.iter().enumerate() {
             if self.implicit_at == Some(pc) {
                 self.implicit(vm)?;
@@ -2115,6 +2222,7 @@ impl Session<'_> {
                 for i in range.clone() {
                     self.step(i, vm, self.active)?;
                     selects_plot |= self.plan.steps[i].analysis != Analysis::Four;
+                    saw_tran |= self.plan.steps[i].analysis == Analysis::Tran;
                 }
                 if selects_plot {
                     active = range;
@@ -2135,7 +2243,10 @@ impl Session<'_> {
                     let group = active
                         .clone()
                         .map(|i| (i, self.plan.steps[i].analysis.name(), i));
-                    if !target.contains('$') && measurement_plot(target, group).is_none() {
+                    if !target.contains('$')
+                        && !(saw_tran && target.eq_ignore_ascii_case("tran"))
+                        && measurement_plot(target, group).is_none()
+                    {
                         return Err(error("meas must follow run or a matching analysis").into());
                     }
                 }
@@ -2207,12 +2318,19 @@ impl Session<'_> {
                 if matches!(command.as_str(), "alter" | "alterparam" | "altermod") {
                     return vm.alter(origin, &command, args);
                 }
-                let expanded = if command == "set" {
-                    vm.shared_expansion("set", args)?
-                } else {
-                    vm.expand(args)?
+                let expanded;
+                let args = match command.as_str() {
+                    // These commands select their plots before expanding operands.
+                    "meas" | "measure" | "wrdata" | "write" => args,
+                    _ => {
+                        expanded = if command == "set" {
+                            vm.shared_expansion("set", args)?
+                        } else {
+                            vm.expand(args)?
+                        };
+                        &expanded
+                    }
                 };
-                let args = expanded.as_str();
                 if let Some(range) = dispatch {
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
@@ -2279,8 +2397,13 @@ run
                 index: 0,
             }
             .dispatch(range, &mut vm)?;
+            let names: Vec<Vec<_>> = vm
+                .sweeps
+                .iter()
+                .map(|group| group.iter().map(|(_, name)| name.as_str()).collect())
+                .collect();
             assert_eq!(
-                vm.sweeps,
+                names,
                 [vec![first_slot], last_slot.to_vec()],
                 "{grid} {short} {long}"
             );

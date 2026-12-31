@@ -1012,6 +1012,9 @@ fn lower<'a>(
                 return Err(error(format!("{master} requires two terminals")));
             }
             let mut args = args;
+            if kind == b'c' && p.0.contains_key("scale") {
+                write!(args, " scale={{{}}}", p.take("scale")?).unwrap();
+            }
             if kind == b'c' && p.0.contains_key("ic") {
                 write!(args, " ic={{{}}}", p.take("ic")?).unwrap();
             }

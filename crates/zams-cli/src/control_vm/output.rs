@@ -104,7 +104,21 @@ impl Data {
     }
 }
 
+enum RawName<'a> {
+    Stored(&'a str),
+    Expression(Cow<'a, str>),
+}
+
 impl State {
+    // A saved name may contain operators or resemble a qualified reference.
+    // Only fall back to evaluation for saves spelled as derived probes.
+    fn saved_output(&self, key: &str) -> Result<Vector> {
+        self.plots[&self.current]
+            .vars
+            .get(&key.to_ascii_lowercase())
+            .map_or_else(|| self.eval(key), |v| Ok(v.clone()))
+    }
+
     fn all_vectors(&self, include_axes: bool) -> Result<Vec<(String, Vector)>> {
         let p = &self.plots[&self.current];
         let axes = p.source.as_ref().map_or(0, |src| src.axes);
@@ -112,7 +126,7 @@ impl State {
             .into_iter()
             .take(if include_axes { axes } else { 0 })
             .chain(p.all_names())
-            .map(|key| Ok((key.to_owned(), self.eval(key)?)))
+            .map(|key| Ok((key.to_owned(), self.saved_output(key)?)))
             .collect()
     }
 
@@ -258,21 +272,25 @@ impl State {
         args: &str,
         plan: &mut BatchPlan,
         plots: &mut Vec<Plot>,
+        destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         if cmd == "write" && args.is_empty() {
             return Ok(());
         }
         let (file, rest) = cards::file_arg(args)?;
+        // Without appendwrite, replace each destination once per command.
+        let mut append = |path: &Path| self.append || !destinations.insert(path.to_owned());
         if cmd == "write" {
             let path = Self::destination(file, true, plan)?;
-            self.write_raw(args, path, self.append, plan, plots)?;
+            let append = append(&path);
+            self.write_raw(args, path, append, plan, plots)?;
         } else {
             let mut bytes = vec![];
             self.wrdata(rest, &mut bytes)?;
             let path = Self::destination(file, false, plan)?;
             self.budget.reserve(0, 0, bytes.len())?;
             Text {
-                append: self.append,
+                append: append(&path),
                 bytes,
                 ..Default::default()
             }
@@ -356,7 +374,7 @@ impl State {
         Ok(())
     }
 
-    fn raw_names<'a>(rest: &'a str, p: &'a Data, src: &Metadata) -> Result<Vec<Cow<'a, str>>> {
+    fn raw_names<'a>(rest: &'a str, p: &'a Data, src: &Metadata) -> Result<Vec<RawName<'a>>> {
         let mut names = Vec::new();
         let fields = crate::front::comma_fields(if rest.is_empty() { "all" } else { rest })?;
         // A separate operator connects its operands. Keep a signed vector
@@ -377,7 +395,7 @@ impl State {
                 names.extend(
                     p.all_names()
                         .filter(|key| !explicit(key))
-                        .map(Cow::Borrowed),
+                        .map(RawName::Stored),
                 );
                 // SP starts with the port matrices. Include derived
                 // spectra such as Cseries and Rseries on the same grid.
@@ -388,11 +406,11 @@ impl State {
                             && !p.let_names.contains(key)
                             && !explicit(key)
                             && v.data.len() == p.scale.axis.len())
-                        .then_some(Cow::Borrowed(key.as_str()))
+                        .then_some(RawName::Stored(key.as_str()))
                     }));
                 }
             } else if src.axes == 0 || !name.eq_ignore_ascii_case(&p.scale.name) {
-                names.push(name);
+                names.push(RawName::Expression(name));
             }
         }
         if names.is_empty() {
@@ -406,7 +424,7 @@ impl State {
         plot: &mut Plot,
         p: &Data,
         src: &Metadata,
-        names: Vec<Cow<'_, str>>,
+        names: Vec<RawName<'_>>,
     ) -> Result<Vec<Vector>> {
         let mut fields = vec![];
         let mut types = vec![];
@@ -432,8 +450,11 @@ impl State {
         }
         let mut custom = p.plot_name.is_some()
             || (matches!(src.analysis, RawAnalysis::Noise { .. }) && src.axes == 0);
-        for name in &names {
-            let v = self.eval(name)?;
+        for field in &names {
+            let (name, v) = match field {
+                RawName::Stored(key) => (*key, self.saved_output(key)?),
+                RawName::Expression(expr) => (expr.as_ref(), self.eval(expr)?),
+            };
             check_finite(&v)?;
             let (label, kind) = Self::raw_label(name, p, src, &mut custom);
             let label = if let Some(t) = p.types.get(&label) {

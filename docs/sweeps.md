@@ -66,6 +66,20 @@ A sweep shares one control flow and one set of circuit edits. After an analysis,
 
 Substitutions in `set` and writes to shared `const` variables must also agree across plots. For example, `let count=count+1` increments a shared counter once. If any plot has its own vector or measurement named `count`, an unqualified `let count=...` writes a local value on every plot and leaves `const.count` unchanged.
 
+With AC active after a transient, `meas tran t1 when v(out)=$&thr` reads
+`thr` from the AC plot at each sweep point and finds the crossing on the
+matching transient. Both plots receive `t1`, so a subsequent
+`meas tran t2 find v(in) at=$&t1` uses that point's crossing time.
+After `setplot ac2`, only the matching transient is measured. In a sweep,
+destroying an AC plot makes substitutions at that point use the transient
+plot. Points outside the AC sweep are skipped. A failed substitution in
+`meas`, `write` or `wrdata` gives input error 3.
+
+If `let t1 = 0` initializes `const.t1` before a transient, `meas tran t1`
+creates a separate value on each measured plot. On those plots,
+`let t1 = t1*1e6` updates each local value. A new AC plot created afterward
+still reads the initial zero until it gets its own `t1`.
+
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 
 After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. The `l` in `alter @m1[l] = 2u` sets channel length. It also selects length on modeled resistors and capacitors, and inductance on inductors. `reset` discards device edits and applies pending `alterparam` values.

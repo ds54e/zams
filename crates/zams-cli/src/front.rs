@@ -3816,6 +3816,25 @@ impl<'a> Template<'a> {
         }
         Ok((self, index, None))
     }
+
+    // Control plots from different analyses share the outer deck point.
+    // Rebuilt DC axes are samples of a plot, not additional sweep points.
+    pub(super) fn control_point(
+        &self,
+        index: usize,
+        shared_axis: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let (case, mut step, ordinal) = self.case(index)?;
+        let axes = case.dc_axes();
+        for (name, values) in case.grid().axes().iter().rev() {
+            if shared_axis != Some(name.as_str()) && !axes.contains(&Some(name)) {
+                break;
+            }
+            step /= values.len();
+        }
+        Ok((ordinal.unwrap_or_default(), step))
+    }
+
     fn validate_rows(self) -> Result<Self> {
         if let Some(rows) = self.rows {
             let grid = self.grid();
@@ -4869,6 +4888,7 @@ impl<'a> Template<'a> {
                 let mut out = Vec::new();
                 if !self.cards.device_edits.is_empty() {
                     data.device_edits = Some(&self.cards.device_edits);
+                    data.sources.apply_edits(&self.cards.device_edits);
                 }
                 if !self.cards.model_edits.is_empty() {
                     data.model_edits = Some(&self.cards.model_edits);
