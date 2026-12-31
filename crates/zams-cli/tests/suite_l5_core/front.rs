@@ -19977,6 +19977,7 @@ R9 a 0 10k
 }
 
 #[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
 fn issue_1455_uic_native_capacitor_reporting_its_current() {
     let deck = Deck::new(
         "native\nV1 a 0 1\nN1 a 0 mm\nR1 a b 1k\nC1 b 0 1p\n.model mm capvar\n.tran 1n 5n uic\n.meas tran sample find v(b) at=1n",
@@ -20004,6 +20005,7 @@ endmodule
 }
 
 #[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
 fn issue_1497_device_tables_count_osdi_copies_once() {
     let deck = Deck::new(
         "parallel copies
@@ -20055,6 +20057,7 @@ endmodule"#;
 }
 
 #[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
 fn issue_1498_bsim6_threshold_is_already_polarity_normalized() {
     let deck = Deck::new("");
     deck.write(
@@ -20101,6 +20104,7 @@ endmodule"#,
 }
 
 #[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
 fn issue_1707_memoryless_osdi_divider_samples_the_source_ramp() {
     let deck = Deck::new("");
     deck.write(
