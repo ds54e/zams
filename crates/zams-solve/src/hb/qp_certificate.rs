@@ -89,6 +89,49 @@ pub fn qp_zero_drive_iip3(pins_dbm: [f64; 2], intercepts_dbm: [f64; 2]) -> Resul
 }
 
 impl Circuit {
+    // At an unloaded input, KCL determines the source current by subtracting
+    // nearly equal G*V terms. Series voltage sources carry that roundoff
+    // through the whole chain. Ground must not join unrelated supplies.
+    fn qp_refinement_tolerances(&self, orbit: &QpHarmonicBalance) -> Vec<f64> {
+        let dim = orbit.harmonics[0].len();
+        let mut group = crate::circuit::circuit_components::Components::new(dim);
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            for pin in [p, n] {
+                let row = self.residual_row(pin);
+                if row != GROUND {
+                    group.join(law.row.0, row.0);
+                }
+            }
+        }
+        let mut peak = vec![0_f64; dim];
+        for h in &orbit.harmonics[1..] {
+            for (p, z) in peak.iter_mut().zip(h) {
+                *p = p.max(z.abs());
+            }
+        }
+        let mut currents = vec![0_f64; dim];
+        for i in 0..dim {
+            if !self.source_branch(i) {
+                let scale = &mut currents[group.root(i)];
+                for &(j, g) in self.core.g.row(i) {
+                    *scale = scale.max(g.abs() * peak[j]);
+                }
+            }
+        }
+        // The relative tolerance uses only this row's AC signal. Bias
+        // and cancellation in the local KCL contribute roundoff only.
+        let mut scales: Vec<_> = orbit.harmonics[0].iter().map(|z| z.abs()).collect();
+        for (law, _) in self.startup_voltage_sources() {
+            let i = law.row.0;
+            scales[i] = scales[i].max(currents[group.root(i)]);
+        }
+        for (scale, ac) in scales.iter_mut().zip(peak) {
+            *scale = 1e-6 * ac + 128. * f64::EPSILON * *scale;
+        }
+        scales
+    }
+
     /// Certify an orbit for conversion noise, including the zero-second-tone
     /// limit where there can be no IM3 claim.
     pub fn certify_qp(&self, f1: f64, f2: f64, lattice: QpLattice) -> Result<CertifiedQp> {
@@ -187,6 +230,7 @@ impl Circuit {
             super::super::stability::driven_qp(self, &orbit)?;
         }
         let im3 = probe.map(|p| products(&orbit, p)).transpose()?;
+        let tolerances = std::cell::LazyCell::new(|| self.qp_refinement_tolerances(&orbit));
         for other in solves {
             let (other, residual) = other?;
             residual_inf = worst_residual(residual_inf, residual);
@@ -202,17 +246,10 @@ impl Circuit {
                     }
                 }
             } else {
-                // Check the retained spectrum row by row. Bias is excluded
-                // from the AC scale to protect small driven signals.
-                for j in 0..orbit.harmonics[0].len() {
-                    let scale = orbit.harmonics[1..]
-                        .iter()
-                        .map(|h| h[j].abs())
-                        .fold(0., f64::max);
-                    let bias = orbit.harmonics[0][j].abs();
+                for (j, &tolerance) in tolerances.iter().enumerate() {
                     for (&(a, b), block) in orbit.indices.iter().zip(&orbit.harmonics) {
                         let error = (block[j] - other.coefficient(a, b, Node(j)).unwrap()).abs();
-                        if error > 1e-6 * scale + 128. * f64::EPSILON * bias {
+                        if error > tolerance {
                             return Err(Diagnostic::InvalidCertificate
                                 .error(format!("QP orbit unresolved at ({a},{b}) row {j}")));
                         }

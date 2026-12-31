@@ -519,3 +519,35 @@ C1 out 0 100p
     }
     rejected(read("B1 out 0 I=-1m*v(out)*v(vdd)", &["--pxf", "1k"]));
 }
+
+#[test]
+fn issue_1518_unloaded_two_tone_input_retains_resistor_noise() {
+    let deck = "square-law amplifier
+V1 s1 0 SIN(0 20m 10meg)
+V2 s2 s1 SIN(0 20m 13meg)
+R1 s2 a 10
+B1 0 b I=1m*(v(a)+0.1*v(a)^2)
+R2 b 0 1k
+.tran 0.25n 3u
+.end";
+    let csv = success(run(
+        deck,
+        &[
+            "hb",
+            "--tones",
+            "10meg,13meg",
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(b)",
+            "--pnoise",
+            "130k",
+        ],
+    ));
+    // 4 kT (Rout + Rin <(1 + 0.2 Vin)^2>) at 27 C.
+    let expected = 4. * 1.380649e-23 * 300.15 * (1000. + 10. * (1. + 0.004_f64.powi(2)));
+    assert!(
+        (value(&csv, 0, "output_psd") / expected - 1.).abs() < 1e-8,
+        "{csv}"
+    );
+}
