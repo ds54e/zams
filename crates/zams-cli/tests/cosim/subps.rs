@@ -227,6 +227,84 @@ fn margins(report: &str) -> [f64; 4] {
 }
 
 #[test]
+fn setup_hold_replayed_clock_cannot_follow_its_toggle_output() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps
+module dut(input ck, output reg q);
+  initial q=0;
+  always @(posedge ck) q<=~q;
+endmodule",
+    );
+    b.put(
+        "dut.sp",
+        "RC clock
+.param td=1n
+Vc ck 0 PULSE(0 1 {td} 100p 100p 900p 2n)
+R1 ck a 1k
+C1 a 0 100f
+Rq q 0 10k
+.tran 20p 10n
+.end",
+    );
+    let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":1.0},"ports":{
+        "a2d":[{"port":"ck","node":"a"}],"d2a":[{"port":"q","node":"q"}]}},
+        "checks":{"setup_hold":[{"name":"io","data":"q","clock":"ck","setup_ps":100,"hold_ps":0}]}}"#;
+    b.put("map.json", map);
+    for (td, tick) in [
+        ("td=1.00005n", "1ps"),
+        ("td=1.0005n", "100fs"),
+        ("td=1.0005n", "10fs"),
+    ] {
+        let report = super::expect_code(
+            b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--tick",
+                    tick,
+                    "--set",
+                    td,
+                ],
+            ),
+            0,
+        );
+        let [setup, hold, wire_setup, wire_hold] = margins(&report);
+        assert!((setup - 1.9e-9).abs() <= 1e-12, "{report}");
+        assert!((wire_setup - 1.9e-9).abs() <= 1e-12, "{report}");
+        assert_eq!((hold, wire_hold), (0., 0.));
+    }
+    // Both thresholds of a 10 fs ramp precede the replayed root. Its
+    // near threshold still violates a 5 fs hold requirement.
+    b.put(
+        "map.json",
+        &map.replace(r#""vdd":1.0"#, r#""vdd":1.0,"tr_ps":0.01"#)
+            .replace(r#""hold_ps":0"#, r#""hold_ps":0.005"#),
+    );
+    let report = super::expect_code(
+        b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+                "--set",
+                "td=1.00005n",
+            ],
+        ),
+        1,
+    );
+    let [setup, hold, ..] = margins(&report);
+    assert!((setup - 1.9e-9).abs() < 1e-12, "{report}");
+    assert!((hold + 1.7e-15).abs() < 1e-18, "{report}");
+}
+
+#[test]
 fn timing_checks_do_not_pass_with_dropped_delays_2104_2117() {
     let b = Bench::new();
     b.put(
