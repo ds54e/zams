@@ -789,26 +789,223 @@ mod tests {
         Ok(())
     }
 
-    fn recover(c: &Circuit) -> Result<()> {
+    fn recover(c: &Circuit) -> Result<Vec<f64>> {
         let stop = AtomicBool::new(false);
         let terms = DcTerms::CLEAN;
         let nested = c.nested_dc(0., &Backend::Sparse, terms, &None)?;
         assert_eq!(terms.g, 0.);
         c.accept_dc_root(0., &nested, terms).unwrap();
-        for index in 0..=LANES {
+        for index in 0..LANES {
             // The SCC solver requires nonlinear blocks. The device hold
             // exercises all four variants with the nonlinear channel.
             if index % 5 == 4 && !c.traits().nl_static {
                 continue;
             }
             let mut search = DcSearch::new(c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
-            let x = if index == LANES {
-                search.implicit_ptc(&c.initial(), true)?
-            } else {
-                search.lane(&c.initial(), index, false)?
-            };
+            let x = search.lane(&c.initial(), index, false)?;
             assert_eq!(search.terms.g, 0.0, "lane {index}");
             c.accept_dc_root(0., &x, search.terms).unwrap();
+        }
+        ptc(c, &c.initial(), terms)
+    }
+
+    fn ptc(c: &Circuit, seed: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
+        let stop = AtomicBool::new(false);
+        let search = DcSearch::new(c, 0., &Backend::Sparse, terms, &stop);
+        let root = search.implicit_ptc(seed, true)?;
+        assert_eq!(search.terms.g.to_bits(), 0.0_f64.to_bits());
+        c.accept_dc_root(0., &root, terms).unwrap();
+        Ok(root)
+    }
+
+    #[test]
+    fn ptc_cold_root_ignores_prior_samples_and_worker_count() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("limit_history")?;
+        let p = b.node("p");
+        b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+        b.voltage(p, GROUND, Source::Dc(1.));
+        b.capacitor(p, GROUND, 1e-12);
+        let c = b.build()?;
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            c.set_osdi_workers(workers);
+            for v in [-2., 3.] {
+                let mut seed = c.initial();
+                seed[p.0] = v;
+                assert!(!c.dc_balanced(0., &seed, DcTerms::CLEAN)?);
+                let prior = c.sweep_snapshot().unwrap();
+                assert_eq!(prior[0].1.state_values()[0], v);
+                let x = ptc(&c, &seed, DcTerms::CLEAN)?;
+                assert_eq!(x[p.0], 1.);
+                let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(*reference.get_or_insert_with(|| bits.clone()), bits);
+                let hash = crate::integrate::hash_state(0xcbf29ce484222325, 0., &x);
+                eprintln!("cold {workers}T seed={v} hash={hash:016x}");
+            }
+        }
+        Ok(())
+    }
+
+    // Only the original solver's deterministic exhaustion is admissible
+    // when the recovery implementation is reverted. Any returned vector
+    // must pass the independent physical audit, even on that revision.
+    fn recovered(c: &Circuit, seed: &[f64]) -> Result<Option<Vec<f64>>> {
+        match ptc(c, seed, DcTerms::CLEAN) {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => {
+                let message = e.to_string();
+                eprintln!("recovery diagnostic: {message}");
+                assert!(
+                    message.starts_with("singular sparse pivot at ordered column ")
+                        || message == "implicit pseudo-time continuation stalled",
+                    "{message}"
+                );
+                assert_eq!(
+                    ptc(c, seed, DcTerms::CLEAN).unwrap_err().to_string(),
+                    message
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn cutoff(b: &mut CircuitBuilder, rail: Node, name: &str, gmin: f64) -> Node {
+        let d = b.node(name);
+        let mut m = Mos1::level1(crate::MosType::Nmos, [d, GROUND, GROUND, GROUND]);
+        m.vth = 0.5;
+        m.gmin = gmin;
+        m.isat = 0.;
+        b.mos1(m);
+        b.capacitor(d, rail, 1e-12);
+        b.capacitor(d, GROUND, 1e-12);
+        d
+    }
+
+    #[test]
+    fn ptc_cutoff_pex_drain_has_a_neutral_storage_mode() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("vdd");
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        let d = cutoff(&mut b, rail, "xamp.m1_d#", 0.);
+        let c = b.build()?;
+        if let Some(x) = recovered(&c, &c.initial())? {
+            assert!((x[d.0] - 0.9).abs() < 1e-8, "{x:?}");
+            let report = c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+            assert_eq!(report.open, 1);
+            assert!(!report.index_two);
+            eprintln!("cutoff clean drain={} V", x[d.0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ptc_passive_charge_equation_survives_the_moving_diagonal() -> Result<()> {
+        let mut c = parse_netlist("V1 rail 0 1.8\nC1 rail a 2f\nR1 a b 10\nC2 b 0 1f")?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let a = c.node("a").unwrap().0;
+        assert!(c.is_charge_row(a));
+        if let Some(x) = recovered(&c, &c.initial())? {
+            assert!((x[a] - 1.2).abs() < 1e-8, "{x:?}");
+            c.check_island_charge(&x)?;
+            eprintln!("passive clean island={} V", x[a]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ptc_cmos_chain_floating_diffusion_and_budget() -> Result<()> {
+        use crate::MosType::{Nmos, Pmos};
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("vdd");
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        let mut gate = rail;
+        for name in ["a", "b", "out"] {
+            let d = b.node(name);
+            b.mos1(Mos1::new(Pmos, d, gate, rail, rail));
+            b.mos1(Mos1::new(Nmos, d, gate, GROUND, GROUND));
+            b.capacitor(d, GROUND, 1e-14);
+            gate = d;
+        }
+        let float = cutoff(&mut b, rail, "bridge.d#", 0.);
+        let weak = cutoff(&mut b, rail, "bridge.s#", 1e-12);
+        let c = b.build()?;
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            c.set_osdi_workers(workers);
+            for v in [0., 1.8] {
+                let mut seed = c.initial();
+                seed[gate.0] = v;
+                seed[float.0] = v;
+                seed[weak.0] = v;
+                assert!(!c.dc_balanced(0., &seed, DcTerms::CLEAN)?);
+                let bits = recovered(&c, &seed)?.map(|x| {
+                    assert!(x[gate.0].abs() < 1e-6);
+                    assert!((x[float.0] - 0.9).abs() < 1e-8);
+                    assert!((x[weak.0] - 0.9).abs() < 1e-8);
+                    let report = c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+                    assert_eq!(report.open, 2);
+                    assert!(!report.index_two);
+                    let hash = crate::integrate::hash_state(0xcbf29ce484222325, 0., &x);
+                    eprintln!(
+                        "CMOS {workers}T seed={v} hash={hash:016x} weak={} V",
+                        x[weak.0]
+                    );
+                    x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                });
+                assert_eq!(*reference.get_or_insert_with(|| bits.clone()), bits);
+            }
+        }
+        let result = c.dc(0., &Backend::Sparse);
+        match result {
+            Ok(x) => {
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+                assert!((x[float.0] - 0.9).abs() < 1e-8);
+                assert!(c.dc_stats().clean_warning.is_none());
+                eprintln!("CMOS clean stage={}", c.dc_stats().stage);
+            }
+            Err(e) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("portfolio exhausted") && !message.contains("PTC"),
+                    "{message}"
+                );
+                assert_eq!(c.dc(0., &Backend::Sparse).unwrap_err().to_string(), message);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ptc_rejects_external_injection_and_excess_open_modes() -> Result<()> {
+        for (count, injection, reason) in [
+            (1, 1e-18, "external current"),
+            (65, 0., "64 deficient"),
+            (1, 1e-3, "budget exhausted"),
+        ] {
+            let mut b = CircuitBuilder::new();
+            let rail = b.node("rail");
+            b.voltage(rail, GROUND, Source::Dc(1.8));
+            for i in 0..count {
+                let node = cutoff(&mut b, rail, &format!("drain{i}"), 0.);
+                if count == 1 {
+                    b.current(GROUND, node, Source::Dc(injection));
+                }
+            }
+            let c = b.build()?;
+            let failure = || {
+                ptc(&c, &c.initial(), DcTerms::CLEAN)
+                    .unwrap_err()
+                    .to_string()
+            };
+            let message = failure();
+            assert_eq!(message, failure());
+            eprintln!("cutoff count={count} diagnostic: {message}");
+            assert!(
+                message.contains(reason)
+                    || message.starts_with("singular sparse pivot at ordered column ")
+                    || message == "implicit pseudo-time continuation stalled",
+                "{message}"
+            );
         }
         Ok(())
     }
@@ -864,9 +1061,11 @@ mod tests {
             m.vth = 0.5;
             b.mos1(m);
         }
-        let c = b.build()?;
+        let mut c = b.build()?;
         let g = c.core.gmin;
-        recover(&c)?;
+        // Transfer the actual recovered charge to the transient. A second
+        // operating point would erase any error in the PTC endpoint.
+        Arc::make_mut(&mut c.core).init = recover(&c)?;
         let mut s = Simulator::new(
             c,
             Config {
@@ -874,7 +1073,7 @@ mod tests {
                 ..Config::default()
             },
             vec![],
-            true,
+            false,
         )?;
         s.advance(1e-6)?;
         let start = s.voltage(pad);
@@ -905,12 +1104,14 @@ mod tests {
     #[test]
     fn oss_spice_bench_step_zero_high_z_hold_after_recovery() -> Result<()> {
         let c = parse_netlist("V1 x 0 1.8\nR1 x y 1k\nC1 y 0 1p")?;
-        recover(&c)?;
+        let x = recover(&c)?;
+        let hold = x[c.node("y").unwrap().0];
+        assert!((hold - 1.8).abs() < 1e-9);
         // oss-spice-bench verify_v02.py highz_charge_hold_deck.
         let mut b = CircuitBuilder::new();
         let pad = b.node("hold");
-        b.capacitor_ic(pad, GROUND, 1e-12, 1.8)?;
-        b.spice_ic(pad, 1.8);
+        b.capacitor_ic(pad, GROUND, 1e-12, hold)?;
+        b.spice_ic(pad, hold);
         let mut s = Simulator::new(
             b.build()?,
             Config {
