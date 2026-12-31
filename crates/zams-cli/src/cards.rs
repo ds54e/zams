@@ -1852,6 +1852,18 @@ impl Cards {
                         .map_err(|e| crate::front::located(line, e))?;
                 }
             }
+        }
+        // Keep calls symbolic through optimization and parameter overrides.
+        // Definitions in selected includes and model tails are now visible.
+        if self
+            .lines
+            .iter()
+            .any(|line| split(&line.text).0.eq_ignore_ascii_case(".func"))
+        {
+            crate::front::expand_card_functions(&mut self.lines, None)?;
+            self.lines.retain(|line| !line.text.is_empty());
+        }
+        for line in &mut self.lines {
             crate::front::normalize_spice_units(line)?;
         }
         Ok(())

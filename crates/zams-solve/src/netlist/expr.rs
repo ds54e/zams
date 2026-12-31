@@ -141,7 +141,7 @@ impl Definitions {
         if self.spectre_call {
             return value(rhs, caller);
         }
-        evaluate(rhs, &mut false, |key, tainted| {
+        evaluate(rhs, &mut false, |key, tainted, default| {
             if !self.precedes(key, "m") {
                 if let Some(value) = caller.lookup(key, tainted) {
                     return Ok(value);
@@ -149,6 +149,7 @@ impl Definitions {
             }
             self.get(key)
                 .and_then(|_| child.lookup(key, tainted))
+                .or(default)
                 .ok_or_else(|| error(format!("undefined parameter {key}")))
         })
     }
@@ -249,8 +250,9 @@ impl ScopedValues {
         self.lookup(name, &mut false).is_some()
     }
 
-    fn require(&self, name: &str, tainted: &mut bool) -> Result<f64> {
+    fn require(&self, name: &str, tainted: &mut bool, default: Option<f64>) -> Result<f64> {
         self.lookup(name, tainted)
+            .or(default)
             .ok_or_else(|| error(format!("undefined parameter {name}")))
     }
 
@@ -344,7 +346,7 @@ struct Parser<'a, F> {
     active: bool,
 }
 
-impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
+impl<F: FnMut(&str, &mut bool, Option<f64>) -> Result<Operand>> Parser<'_, F> {
     fn parse(&mut self, min: u8, depth: usize) -> Result<Operand> {
         if depth > MAX_EXPRESSION_DEPTH {
             return Err(error(format!(
@@ -429,8 +431,9 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
                         _ => None,
                     }
                 } else if self.active {
-                    // Nominal GF180 wrappers validate all arguments without sampling.
-                    match (self.lookup)("sw_stat_mismatch", self.tainted)? {
+                    // Plain decks have no mismatch switch. Default only this
+                    // implicit read, after resolving any local or forward binding.
+                    match (self.lookup)("sw_stat_mismatch", self.tainted, Some(0.))? {
                         Some(0.) if b.is_some_and(|abs_var| abs_var < 0.) => {
                             return Err(error("agauss requires nonnegative abs_var"))
                         }
@@ -508,7 +511,7 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
             }
-            return (self.lookup)(key, self.tainted);
+            return (self.lookup)(key, self.tainted, None);
         }
         let n = core::numeric_token_len(s);
         if n == 0 {
@@ -526,7 +529,7 @@ fn parse_partial(
     s: &str,
     active: bool,
     tainted: &mut bool,
-    lookup: impl FnMut(&str, &mut bool) -> Result<Operand>,
+    lookup: impl FnMut(&str, &mut bool, Option<f64>) -> Result<Operand>,
 ) -> Result<Operand> {
     // Decimal overrides and model constants need no operator scan. Keep
     // signs, engineering units and diagnostics in the expression parser.
@@ -552,17 +555,19 @@ fn parse_partial(
 // An override discards the value just like an inactive conditional arm.
 // Consume the entire expression without resolving names or doing arithmetic.
 pub(super) fn check_syntax(s: &str) -> Result<()> {
-    parse_partial(s, false, &mut false, |_, _| Ok(None)).map(|_| ())
+    parse_partial(s, false, &mut false, |_, _, _| Ok(None)).map(|_| ())
 }
 
 fn evaluate(
     s: &str,
     tainted: &mut bool,
-    mut lookup: impl FnMut(&str, &mut bool) -> Result<f64>,
+    mut lookup: impl FnMut(&str, &mut bool, Option<f64>) -> Result<f64>,
 ) -> Result<f64> {
     // Only the dependency walk can return a deferred operand.
-    parse_partial(s, true, tainted, |name, flag| lookup(name, flag).map(Some))?
-        .ok_or_else(|| error("unresolved parameter expression"))
+    parse_partial(s, true, tainted, |name, flag, default| {
+        lookup(name, flag, default).map(Some)
+    })?
+    .ok_or_else(|| error("unresolved parameter expression"))
 }
 
 pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
@@ -570,7 +575,9 @@ pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
 }
 
 pub(super) fn model_value(s: &str, values: &ScopedValues, tainted: &mut bool) -> Result<f64> {
-    evaluate(s, tainted, |name, tainted| values.require(name, tainted))
+    evaluate(s, tainted, |name, tainted, default| {
+        values.require(name, tainted, default)
+    })
 }
 
 #[derive(Default)]
@@ -626,12 +633,12 @@ impl Resolver<'_> {
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
             let mut tainted = false;
-            let value = parse_partial(expr, true, &mut tainted, |key, tainted| {
+            let value = parse_partial(expr, true, &mut tainted, |key, tainted, default| {
                 self.reads.record(key);
                 // On an instance, W=W reads the caller even when the
                 // caller has no W. A body .param still shadows its parent.
                 if override_expr.is_some() && (self.overrides.spectre_call || key == name) {
-                    return self.caller.require(key, tainted).map(Some);
+                    return self.caller.require(key, tainted, default).map(Some);
                 }
                 if (override_expr.is_some() && !self.overrides.precedes(key, name))
                     || (key == name && self.defaults.positions.contains_key(name))
@@ -657,7 +664,7 @@ impl Resolver<'_> {
                     work.push(Work::Visit(key));
                     return Ok(None);
                 }
-                self.caller.require(key, tainted).map(Some)
+                self.caller.require(key, tainted, default).map(Some)
             })
             .map_err(|e| {
                 // Finish entries are the enclosing definitions. Rebuild the
@@ -723,10 +730,10 @@ pub(super) fn definition_value(
         tainted: BTreeSet::new(),
         origins: None,
     };
-    evaluate(s, tainted, |name, tainted| {
+    evaluate(s, tainted, |name, tainted, default| {
         resolver.reads.record(name);
         if !defaults.contains_key(name) {
-            if let Some(value) = empty.lookup(name, tainted) {
+            if let Some(value) = empty.lookup(name, tainted).or(default) {
                 return Ok(value);
             }
         }

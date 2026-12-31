@@ -2903,3 +2903,52 @@ R2 out 0 1k
         assert!((out - 0.75).abs() < 1e-12, "{cmd}: {out}");
     }
 }
+
+#[test]
+fn issue_1537_studies_expand_functions_and_keep_nominal_draws_symbolic() {
+    let deck = "divider
+.param top=1k
+V1 in 0 1
+R1 in out {top}
+R2 out 0 1k
+.tran 1n 8n
+.end";
+    let function = deck.replace(
+        "R2 out 0 1k",
+        "R2 out 0 {2*par(1k,1k)}\n.func par(x,y) {x*y/(x+y)}",
+    );
+    let draw = deck
+        .replace("top=1k", "top=1k r=agauss(top,10,1)")
+        .replace("{top}", "{r}");
+    for cmd in [
+        "opt case.sp --param top=100:10k --objective v(out)=0.6 --budget 40",
+        "delta case.sp case.sp",
+        "yield case.sp --vary top=50 --node out --lower 0.45 --samples 512 --target-sigma 1",
+    ] {
+        let run = |text| {
+            let args = format!("{cmd} --threads 1 --json");
+            Case::new(text).run(&args.split_whitespace().collect::<Vec<_>>(), 0)
+        };
+        let plain = run(deck);
+        assert_eq!(run(&function), plain, "{cmd}");
+        if cmd.starts_with("yield") {
+            Case::new(&draw).check_input_error(cmd, "specify all random variations");
+        } else {
+            assert_eq!(run(&draw), plain, "{cmd}");
+        }
+    }
+    // The implicit nominal switch must not hide an explicit read or
+    // override a later definition. The spread still needs validation.
+    let opt = "opt case.sp --param top=100:10k --objective v(out)=0.6 --budget 40";
+    for (binding, reason) in [
+        (
+            "other=sw_stat_mismatch",
+            "undefined parameter sw_stat_mismatch",
+        ),
+        ("sw_stat_mismatch=1", "disabled mismatch"),
+        ("other=agauss(2,1,0)", "positive nsigma"),
+    ] {
+        Case::new(&draw.replace("V1 in", &format!(".param {binding}\nV1 in")))
+            .check_input_error(opt, reason);
+    }
+}

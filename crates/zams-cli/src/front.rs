@@ -39,7 +39,8 @@ pub(crate) use initial::{has_inline_ic, passive_fields, startup_directive, Start
 mod functions;
 pub(crate) use functions::Functions;
 pub(super) use functions::{
-    arguments as function_arguments, mixed_functions, MixedCard, MixedConditions,
+    arguments as function_arguments, expand_card_functions, mixed_functions, MixedCard,
+    MixedConditions,
 };
 pub(crate) mod parameters;
 pub(crate) use parameters::visit_assignments;
