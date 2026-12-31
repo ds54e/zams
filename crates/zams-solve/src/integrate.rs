@@ -166,12 +166,15 @@ pub(crate) fn gear_coefficients(h: f64, previous_h: f64) -> (f64, f64) {
 
 // The retry consumes the first of two Gear intervals.
 const MX_DAMP_STEPS: usize = 2;
+// One Gear step still uses the pre-damping history. Keep two more
+// accepted intervals before letting Trap take over again.
+const CX_DAMP_STEPS: usize = 3;
 const MX_CHARGE_TRTOL_MULT: f64 = 1.;
 
 // Match Gear's DD3 defect to the Trap estimate. SPICE damping uses
 // h'(h'+h1)/9 against h²/12 with the same trtol. Strict Gear defaults
 // to trtol=1 and uses the full cubic derivative remainder.
-fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
+fn gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
     let err = err.max(1e-12);
     let target = if spice {
         0.85 * 3. / (4. * err)
@@ -180,7 +183,11 @@ fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
         0.85 / (12. * trtol_ratio * err)
     };
     // Rationalize the positive root to avoid cancellation.
-    (2. * target / (r + (r * r + 4. * target).sqrt())).clamp(0.25, 1.)
+    (2. * target / (r + (r * r + 4. * target).sqrt())).min(1.)
+}
+
+fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
+    gear_ratio(err, r, trtol, spice).max(0.25)
 }
 
 #[derive(Clone, Debug)]
@@ -872,7 +879,24 @@ impl SparseLinearCharge {
 enum Ringing {
     Quiet,
     Damp,
+    // Reject and subdivide without switching the whole circuit to Gear.
+    Refine,
     Retry,
+}
+
+// For a stiff real pole, Trap's amplification (2 - h/tau)/(2 + h/tau)
+// tends to -1. One full step flips the rate once, two equal half steps
+// flip it twice. A resolved extremum retains its direction on refinement.
+// Require the even samples to retain at least half the initial amplitude
+// and the two odd samples to agree more closely than the two phases.
+fn trap_sawtooth(start: f64, full: f64, mid: f64, refined: f64, floor: f64) -> bool {
+    opposed(start, mid)
+        && opposed(mid, refined)
+        && opposed(full, refined)
+        && start.abs().min(refined.abs()) > floor
+        && mid.abs().min(full.abs()) > floor
+        && (0.5 * start.abs()..=start.abs() + floor).contains(&refined.abs())
+        && (full - mid).abs() < 0.5 * (full - refined).abs()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4009,6 +4033,27 @@ impl Simulator {
         if tm <= self.time || tm >= end {
             return Ok(Ringing::Quiet);
         }
+        let cx = method == Method::SpiceTrap
+            && self.adaptive_analog()
+            && !self.config.reduced_step_control
+            && c.reduced_preset.is_none()
+            && self.config.errpreset == ErrPreset::Moderate
+            && self.config.min_step < self.config.max_step;
+        // The passive energy screen cannot account for the active
+        // devices sustaining an LC oscillator. Only RC may arm Damp.
+        let active_lc = cx
+            && c.has_inductors()
+            && c.has_nonlinear_devices_and_caps()
+            && !c.has_diodes()
+            && c.switches.is_empty()
+            && tm - self.time >= self.config.min_step;
+        let prev_h = self.time - old.time;
+        let cx_rc = cx && rc_budget.is_some()
+            && err <= 1.
+            && (0.8 * prev_h..=1.25 * prev_h).contains(&h)
+            // At a coarse absolute clock the rounded split can be uneven.
+            && (0.4 * h..=0.6 * h).contains(&(tm - self.time))
+            && !c.is_corner(end);
         c.native_restore(&self.accepted.native)?;
         if ringing_scope.is_some() {
             scratch.ringing_profile.probe_pairs += 1;
@@ -4064,8 +4109,41 @@ impl Simulator {
             correct_midpoint(history);
             let half = trap(end, k, &mid, history);
             c.recycle_solution(mid);
+            if cx_rc {
+                // Save the midpoint flow in the spent RHS buffer.
+                std::mem::swap(&mut scratch.history, &mut scratch.residual.r);
+            }
             let last = c.refined_flow(end, half?, &mut scratch.residual)?;
             let flow = &scratch.residual.r;
+            let voltage_tol = |i: usize| {
+                c.storage_state_atol(i, self.config.atol)
+                    + self.config.rtol * self.x[i].abs().max(x[i].abs())
+            };
+            // A resolved oscillator extremum gives a single smooth rate
+            // crossing on both grids. On a grounded, linear capacitor
+            // the current swing is the relevant scale near zero. Keep
+            // the stricter endpoint scale for clamps and moving plates.
+            let smooth_turn = |i: usize, start: f64, full: f64| {
+                let mid = -scratch.history[i];
+                let refined = -flow[i];
+                headroom
+                    && opposed(start, refined)
+                    && !opposed(self.x[i], x[i])
+                    && !opposed(x[i], last[i])
+                    && (mid - start.midpoint(refined)).abs() <= 0.05 * (start - refined).abs()
+                    && (x[i] - last[i]).abs() <= 2. * voltage_tol(i)
+                    && (full - refined).abs()
+                        <= self.config.trtol.unwrap_or(7.)
+                            * (c.flow_atol(i) + self.config.rtol * (full - start).abs())
+                    && HistoryTolerance::electrical(c, i)
+                    && !c.device_storage(i)
+                    && !c.integrator_storage(i)
+                    && !c.coupled_charge(i, &self.x, x)
+                    // A startup pulse can excite a stiff mode that persists
+                    // after the last breakpoint. Only relax the current
+                    // check with constant excitation throughout the run.
+                    && c.autonomous_after(0.)
+            };
             let confirmed = |i: usize| {
                 if let Some(tol) = diffusion_turn(i) {
                     let error = if c.diffusion_row(i) {
@@ -4088,19 +4166,37 @@ impl Simulator {
                     && (d1 + flow[i]).abs()
                         > self.config.trtol.unwrap_or(7.)
                             * (c.flow_atol(i) + self.config.rtol * d0.abs().max(d1.abs()));
-                unresolved
+                (unresolved && !(cx_rc && smooth_turn(i, d0, d1)))
                     || rate_reverses(i, d1, -flow[i])
                     || opposed(x[i] - self.x[i], last[i] - self.x[i])
             };
-            // On mx a rate ripple can be damped on subsequent intervals.
-            // Keep looking after the first such row: a zero crossing or a
-            // reversal of the refined displacement still requires a retry.
+            // Accept only a rate ripple. Check the actual voltage against
+            // refinement and the full-step charge balance independently.
+            let resolved_ripple = |i: usize| {
+                let (d0, d1) = (self.accepted.qdot[i], rate(i));
+                let floor = c.flow_atol(i) + 2. * charge_roundoff(i) / h;
+                let defect = 2. * (q[i] - self.accepted.q[i]) / h - (d0 + d1);
+                HistoryTolerance::electrical(c, i)
+                    && !c.integrator_storage(i)
+                    && (x[i] - last[i]).abs() <= voltage_tol(i)
+                    && defect.abs() <= floor + self.config.rtol * d0.abs().max(d1.abs())
+                    && trap_sawtooth(d0, d1, -scratch.history[i], -flow[i], floor)
+            };
+            // A crossing, reversed displacement or unresolved second
+            // row must win over every eligible ripple.
             let mut verdict = Ringing::Quiet;
             let mut retry = |i: usize| {
                 if !confirmed(i) {
                     return false;
                 }
-                if !mx
+                // A transistor's diffusion current can require refinement
+                // even when the tank voltage is resolved. Honour the cut
+                // without dissipating magnetic energy in a Gear interval.
+                if active_lc && c.diffusion_row(i) && (x[i] - last[i]).abs() <= voltage_tol(i) {
+                    verdict = Ringing::Refine;
+                    return false;
+                }
+                if !(mx || (cx_rc && resolved_ripple(i)))
                     || significant_crossing(i, self.x[i], x[i])
                     || significant_crossing(i, x[i], last[i])
                     || significant_crossing(i, x[i] - self.x[i], last[i] - self.x[i])
@@ -4122,7 +4218,7 @@ impl Simulator {
         // failed probe and a confirmed rejection roll back to the accepted
         // image in the retry loop or on exit from step_with_break.
         let verdict = refine()?;
-        if verdict != Ringing::Retry {
+        if matches!(verdict, Ringing::Quiet | Ringing::Damp) {
             c.native_restore(&scratch.endpoint.native)?;
         }
         Ok(verdict)
@@ -8418,10 +8514,10 @@ impl Simulator {
             } else {
                 Ringing::Quiet
             };
-            if decay || trap_ringing == Ringing::Retry {
+            if decay || matches!(trap_ringing, Ringing::Retry | Ringing::Refine) {
                 if decay {
                     force_restart = true;
-                } else if method == Method::SpiceTrap {
+                } else if method == Method::SpiceTrap && trap_ringing == Ringing::Retry {
                     method = Method::Gear2;
                     if mx {
                         damping = MX_DAMP_STEPS;
@@ -8492,7 +8588,8 @@ impl Simulator {
                         }
                     }
                 } else {
-                    // BDF2 itself can overshoot a fast pole on a coarse mesh.
+                    // Subdivide a magnetic transient on Trap, or a BDF2
+                    // overshoot that survived the initial switch to Gear.
                     let shorter = self.time + (0.5 * h).max(self.config.min_step);
                     if shorter >= end || shorter <= self.time {
                         // At the smallest representable/allowed step, discard
@@ -8868,7 +8965,7 @@ impl Simulator {
                 if setup.is_some() {
                     scratch.ringing_profile.damps += 1;
                 }
-                damping = if mx { 1 } else { 3 };
+                damping = if mx { 1 } else { CX_DAMP_STEPS };
             }
             // The two Trap controllers share checkpointed increment storage.
             // Only publish the new rate difference after all retries and cuts.
@@ -9037,7 +9134,18 @@ impl Simulator {
                 } else {
                     err.max(1e-12).sqrt().recip().min(2.)
                 };
-                let growth = if mx && s.method == Method::SpiceTrap {
+                let growth = if !mx
+                    && self.circuit.reduced_preset.is_none()
+                    && s.method == Method::SpiceTrap
+                    && trap_ringing == Ringing::Damp
+                    && !corner
+                    && !jumped
+                {
+                    // Match the strict Gear DD3 budget without mx's 4:1
+                    // cutback limit. Otherwise the first damped step can
+                    // immediately reject for LTE instead of ringing.
+                    growth.min(gear_ratio(ring_err, 1., self.config.trtol, false))
+                } else if mx && s.method == Method::SpiceTrap {
                     let cap = if trap_ringing == Ringing::Damp && !corner && !jumped {
                         // This accepted h is the next Gear stencil's previous h.
                         mx_gear_ratio(ring_err, 1., self.config.trtol, self.mx_spice_gear())
@@ -9268,6 +9376,59 @@ mod ringing_retry_tests;
 #[cfg(test)]
 mod ringing_tests {
     use super::*;
+
+    #[test]
+    fn cx_requires_two_resolved_rate_flips_under_refinement() {
+        for sign in [-1., 1.] {
+            let detect = |full, mid, refined| {
+                trap_sawtooth(sign, sign * full, sign * mid, sign * refined, 1e-6)
+            };
+            assert!(detect(-0.95, -0.9, 0.81));
+            // Physical extrema before and after the midpoint.
+            assert!(!detect(-0.9, -0.1, -0.9));
+            assert!(!detect(-0.9, 0.1, -0.9));
+            assert!(!detect(-0.9, -1e-8, 0.81));
+            assert!(!detect(-0.9, -0.1, 0.01));
+        }
+    }
+
+    #[test]
+    fn cx_holds_gear_across_checkpoint_and_returns_to_trap() -> Result<()> {
+        // A ramp plus a unit RC pole. A prescribed Euler interval leaves
+        // x = 1, x' = 100 uV/s. At h/tau = 1000 the voltage tracks the
+        // ramp to within 1 mV but the Trap current alternates.
+        let c = crate::parse_netlist(
+            "I1 0 x PWL(0 0.9801 10000 1.1801)\nC1 x 0 1\nR1 x 0 1\n.ic v(x)=0.9",
+        )?;
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 1000.,
+            max_step: 1000.,
+            min_step: 1000.,
+            atol: 1e-3,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], false)?;
+        assert_eq!(sim.step(1000.)?.0.method, Method::BackwardEuler);
+        sim.config.min_step = 1e-12;
+        let before = sim.snapshot()?;
+        // An abrupt change of mesh must retain the original retry.
+        assert_eq!(sim.step(1600.)?.0.method, Method::Gear2);
+        sim.restore(&before)?;
+        assert_eq!(sim.step(2000.)?.0.method, Method::SpiceTrap);
+        assert_eq!(sim.stats.rejection_reasons.ringing, 0);
+        let mut replay = sim.worker_clone(&sim.checkpoint(&[])?)?;
+        for run in [&mut sim, &mut replay] {
+            for remaining in (1..=3).rev() {
+                assert_eq!(run.controller.damping(), remaining);
+                assert_eq!(run.step(9000.)?.0.method, Method::Gear2);
+            }
+            assert_eq!(run.controller.damping(), 0);
+            assert_eq!(run.step(9000.)?.0.method, Method::SpiceTrap);
+        }
+        assert_eq!(sim.trajectory_digest(), replay.trajectory_digest());
+        Ok(())
+    }
 
     #[test]
     fn settled_clamp_checks_charge_storage_per_rail() -> Result<()> {

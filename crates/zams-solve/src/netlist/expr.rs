@@ -82,6 +82,29 @@ pub(super) fn micro_suffixes(text: &str, keep_units: bool) -> Result<Cow<'_, str
     Ok(Cow::Owned(out))
 }
 
+// Shared by syntax classification and dependency tracking. A draw can
+// appear behind several parameter aliases or in a nominal-only model.
+pub(super) fn instance_dependent(name: &str) -> bool {
+    matches!(
+        name,
+        "agauss"
+            | "gauss"
+            | "aunif"
+            | "unif"
+            | "limit"
+            | "rand"
+            | "random"
+            | "randn"
+            | "urand"
+            | "sgauss"
+            | "sunif"
+            | "white"
+            | "time"
+            | "temper"
+            | "hertz"
+    ) || name.starts_with("mc")
+}
+
 // Headers are collected from the assignment list in card order. Keep that
 // order separate from the sorted map used for deterministic dependency walks.
 // Body declarations and sweep bindings have no argument precedence.
@@ -199,10 +222,27 @@ impl ScopedValues {
         })))
     }
 
-    pub(super) fn has_tainted_locals(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|frame| !frame.tainted.is_empty())
+    pub(super) fn has_tainted_locals(&self, implicit_temp: bool) -> bool {
+        self.0.as_ref().is_some_and(|frame| {
+            // Scalar .temp installs temp=temper at the root. Keep the
+            // provenance on reads, but don't disqualify an unrelated cell
+            // just for inheriting this alias. A tainted temper, any other
+            // dependency or a shadowing frame still prevents reuse.
+            !frame.tainted.is_empty()
+                && !(implicit_temp
+                    && frame.parent.0.is_none()
+                    && frame.tainted.len() == 1
+                    && frame.tainted.contains("temp"))
+        })
+    }
+
+    pub(super) fn nominal_mismatch(&self) -> bool {
+        let mut tainted = false;
+        ["mc_mm_switch", "mc_pr_switch", "sw_stat_mismatch"]
+            .iter()
+            .all(|key| self.lookup(key, &mut tainted) == Some(0.))
+            && self.lookup("sw_stat_global", &mut tainted).unwrap_or(0.) == 0.
+            && !tainted
     }
 
     pub(super) fn contains_key(&self, name: &str) -> bool {
@@ -391,6 +431,12 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
                 } else if self.active {
                     // Nominal GF180 wrappers validate all arguments without sampling.
                     match (self.lookup)("sw_stat_mismatch", self.tainted)? {
+                        Some(0.) if b.is_some_and(|abs_var| abs_var < 0.) => {
+                            return Err(error("agauss requires nonnegative abs_var"))
+                        }
+                        Some(0.) if c.is_some_and(|nsigma| nsigma <= 0.) => {
+                            return Err(error("agauss requires positive nsigma"))
+                        }
                         Some(0.) => b.and(c).and(first),
                         None => None,
                         _ => {
@@ -452,10 +498,7 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
             }
             // Even nominal draws and deferred operands can coincide bitwise
             // with a constant. Mark the token before evaluating its arguments.
-            *self.tainted |= matches!(
-                key,
-                "agauss" | "gauss" | "aunif" | "unif" | "temper" | "hertz"
-            ) || key.starts_with("mc");
+            *self.tainted |= instance_dependent(key);
             if core::take(&mut self.rest, "(") {
                 return self.function(key, depth + 1);
             }
@@ -869,8 +912,13 @@ mod tests {
     fn nominal_mismatch_resolves_arguments_and_rejects_enabled_draws() -> Result<()> {
         let deck = "nominal\n.param sw_stat_mismatch=0 x=agauss(2,1/z,3) z=4";
         assert_eq!(crate::parse_spice_str(deck, None)?.parameters["x"], 2.);
+        let zero = deck.replace("1/z", "0");
+        assert_eq!(crate::parse_spice_str(&zero, None)?.parameters["x"], 2.);
         for (source, reason) in [
             (deck.replace("z=4", "z=0"), "division by zero"),
+            (deck.replace("z=4", "z=-4"), "nonnegative abs_var"),
+            (deck.replace(",3)", ",0)"), "positive nsigma"),
+            (deck.replace(",3)", ",-1)"), "positive nsigma"),
             (
                 deck.replace("mismatch=0", "mismatch=1"),
                 "disabled mismatch",

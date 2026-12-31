@@ -3449,6 +3449,266 @@ fn trbdf2_trtol_controls_rc_steps() {
     assert_ne!(loose.1, default.1);
 }
 
+#[cfg(test)]
+mod ringing {
+    use super::*;
+
+    fn simulate(f: &Fixture, preset: &[&str], threads: &str) -> (String, String) {
+        let result = f
+            .command(&["sim", "--netlist", "bench.sp", "--profile"])
+            .args(preset)
+            .args(["--threads", threads])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        assert_eq!(log_field(&log, "threads="), threads);
+        assert_eq!(log_field(&log, "method="), "SpiceTrap");
+        (String::from_utf8(result.stdout).unwrap(), log)
+    }
+
+    // The CSV round-trips binary64. Check every printed bit as well as
+    // the trajectory digest, which includes the internal adaptive grid.
+    fn replay(f: &Fixture, preset: &[&str]) -> (String, String) {
+        let (wave, log) = simulate(f, preset, "1");
+        for threads in ["4", "8"] {
+            let (other, trace) = simulate(f, preset, threads);
+            assert_eq!(
+                log_field(&trace, "trajectory_hash="),
+                log_field(&log, "trajectory_hash=")
+            );
+            assert!(wave == other, "{preset:?} {threads}T waveform differs");
+        }
+        (wave, log)
+    }
+
+    #[test]
+    fn default_and_cx_preserve_lossless_and_high_q_tanks() {
+        use std::f64::consts::TAU;
+
+        let f = Fixture::new();
+        for (loss, q) in [("", f64::INFINITY), ("R1 tank 0 1k", 1000.)] {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "Parallel tank
+L1 tank 0 1n
+C1 tank 0 1n
+{loss}
+.ic v(tank)=1
+.print tran v(tank) i(l1)
+.tran 10p 126n 0 10p UIC
+.end"
+                ),
+            )
+            .unwrap();
+            // In ns and ohms, omega_0 = 1 and sqrt(L/C) = 1. The two
+            // quadratures remove the physical exp(-alpha*t) envelope.
+            let alpha = 0.5 / q;
+            let omega = (1. - alpha * alpha).sqrt();
+            for preset in [&[][..], &["--preset", "cx"]] {
+                let (csv, log) = replay(&f, preset);
+                for key in ["ringing=", "damps=", "damping_steps="] {
+                    assert_eq!(log_field(&log, key), "0", "{log}");
+                }
+                let mut turns = 0;
+                let mut prev = 0.;
+                let mut end = (0., 0., 0.);
+                let limit = if q.is_infinite() { 6e-9 } else { 2e-6 };
+                for row in csv.lines().skip(1) {
+                    let mut values = row.split(',').map(|s| s.parse::<f64>().unwrap());
+                    let [t, v, i] = std::array::from_fn(|_| values.next().unwrap());
+                    let t = t * 1e9;
+                    let (c, s) = (v + alpha * i, omega * i);
+                    let amplitude = c.hypot(s);
+                    assert!(
+                        (amplitude * (alpha * t).exp() - 1.).abs() < limit,
+                        "{t} ns: {amplitude}"
+                    );
+                    if prev < 0. && s >= 0. {
+                        turns += 1;
+                    }
+                    prev = s;
+                    end = (t, amplitude, s.atan2(c));
+                }
+                assert_eq!(turns, 20);
+                let (t, amplitude, phase) = end;
+                let measured = (TAU * f64::from(turns) + phase) / t;
+                assert!((measured / omega - 1.).abs() < 1e-5);
+                if q.is_finite() {
+                    let decay = -amplitude.ln() / t;
+                    let measured_q = measured.hypot(decay) / (2. * decay);
+                    assert!((measured_q / q - 1.).abs() < 3e-5, "{measured_q}");
+                }
+            }
+        }
+    }
+
+    // A distributed wire in a two-inverter chain has poles far faster
+    // than the 30 ps input slew. On rc/v0.70.0 each falling edge causes
+    // one Trap rejection in both the default and explicit cx runs.
+    const PEX: &str = "Stiff CMOS inverters with distributed wire and supply parasitics
+.model n nmos(level=1 vto=0.45 kp=200u lambda=0.05)
+.model p pmos(level=1 vto=-0.45 kp=90u lambda=0.05)
+Vdd vdd 0 1.8
+Vin in 0 PULSE(0 1.8 100p 30p 30p 170p 400p)
+Rs vdd vi 0.5
+Cs vi 0 150f
+Mp0 d in vi vdd p w=10u l=0.18u
+Mn0 d in 0 0 n w=5u l=0.18u
+Rd d tap 3
+Cd d 0 10f
+Ct tap 0 5f
+Rw tap gate 4
+Cw gate 0 10f
+Mp1 q gate vi vdd p w=10u l=0.18u
+Mn1 q gate 0 0 n w=5u l=0.18u
+Cq q 0 10f
+Ro q out 2
+Co out 0 20f
+.print tran v(out)
+.tran 1p 4n 0 5p
+.end
+";
+
+    fn samples(wave: &str) -> Vec<(f64, f64)> {
+        wave.lines()
+            .skip(1)
+            .map(|line| {
+                let (time, voltage) = line.split_once(',').unwrap();
+                (time.parse().unwrap(), voltage.parse().unwrap())
+            })
+            .collect()
+    }
+
+    fn edges(wave: &[(f64, f64)], level: f64) -> Vec<f64> {
+        wave.windows(2)
+            .filter_map(|pair| {
+                let [(t, v), (u, w)] = [pair[0], pair[1]];
+                ((v < level) != (w < level)).then(|| t + (u - t) * (level - v) / (w - v))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_and_cx_refine_colpitts_diffusion_without_gear() {
+        // The BJT in the autonomous phase noise fixture needs current
+        // refinement even after the tank reaches steady oscillation.
+        let deck = "BJT Colpitts
+Vcc vcc 0 5
+L1 vcc tank 50n
+Rp vcc tank 3k
+C1 tank e 10p
+C2 e 0 40p
+Q1 tank b e qn
+Vb b 0 1.6
+Re e 0 1k
+Ik 0 tank PWL(0 0 1n 1m 3n 1m 4n 0)
+.model qn npn is=1e-16 bf=120 rb=30 re=1 rc=5 cje=0.2p cjc=0.1p tf=10p vaf=60
+.print tran v(tank)
+.tran 10p 80n 0 5p
+.end";
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        let steady = |csv: &str| {
+            let trace = samples(csv);
+            let tail = &trace[4000..];
+            let crossings = edges(tail, 5.);
+            let hi = tail.iter().map(|p| p.1).reduce(f64::max).unwrap();
+            let lo = tail.iter().map(|p| p.1).reduce(f64::min).unwrap();
+            assert_eq!(crossings.len(), 20);
+            (hi - lo, (crossings[18] - crossings[0]) / 9.)
+        };
+        fs::write(&path, deck.replace("0 5p\n.end", "0 0.5p\n.end")).unwrap();
+        let (swing, period) = steady(&f.success(&["sim", "bench.sp"]));
+        fs::write(path, deck).unwrap();
+        for preset in [&[][..], &["--preset", "cx"]] {
+            let (csv, log) = replay(&f, preset);
+            assert_ne!(log_field(&log, "ringing="), "0");
+            assert_eq!(log_field(&log, "damping_steps="), "0", "{log}");
+            let (v, p) = steady(&csv);
+            assert!((v / swing - 1.).abs() < 1e-5, "{v} vs {swing}");
+            assert!((p / period - 1.).abs() < 1e-5, "{p} vs {period}");
+        }
+    }
+
+    #[test]
+    fn default_and_cx_leave_resolved_ring_oscillator_turns_undamped() {
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        // Free-running inverter loop. Both grids see a single current
+        // reversal at a peak even when the endpoint currents differ.
+        let deck = "CMOS ring
+.model n nmos(level=1 vto=0.45 kp=200u lambda=0.05)
+.model p pmos(level=1 vto=-0.45 kp=90u lambda=0.05)
+Vdd vdd 0 1.8
+Mp0 x z vdd vdd p w=10u l=0.18u
+Mn0 x z 0 0 n w=5u l=0.18u
+Cx x 0 100f
+Mp1 y x vdd vdd p w=10u l=0.18u
+Mn1 y x 0 0 n w=5u l=0.18u
+Cy y 0 100f
+Mp2 z y vdd vdd p w=10u l=0.18u
+Mn2 z y 0 0 n w=5u l=0.18u
+Cz z 0 100f
+.ic v(x)=1.8 v(y)=0 v(z)=1.8
+.print tran v(z)
+.tran 1p 2n 0 1p UIC
+.end";
+        fs::write(&path, deck.replace("1p UIC", "50f UIC")).unwrap();
+        let expected = edges(&samples(&f.success(&["sim", "bench.sp"])), 0.9);
+        assert_eq!(expected.len(), 19);
+        fs::write(path, deck).unwrap();
+        for preset in [&[][..], &["--preset", "cx"]] {
+            let (csv, log) = replay(&f, preset);
+            assert_ne!(log_field(&log, "probe_pairs="), "0");
+            assert_eq!(log_field(&log, "damping_steps="), "0", "{log}");
+            let crossings = edges(&samples(&csv), 0.9);
+            assert_eq!(crossings.len(), expected.len());
+            for (t, u) in crossings.iter().zip(&expected) {
+                assert!((t - u).abs() < 0.2e-12, "{t} vs {u}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_and_cx_damp_stiff_wires_without_moving_edges() {
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        // Independent L-stable method, 100x smaller maximum step and
+        // 1000x tighter reltol. Compare both polarities and all samples.
+        fs::write(&path, PEX.replace("0 5p\n.end", "0 50f\n.end")).unwrap();
+        let reference =
+            samples(&f.success(&["sim", "bench.sp", "--method", "trbdf2", "--reltol", "1e-7"]));
+        let expected = edges(&reference, 0.9);
+        assert_eq!(expected.len(), 20);
+        fs::write(path, PEX).unwrap();
+        for preset in [&[][..], &["--preset", "cx"]] {
+            let (csv, log) = replay(&f, preset);
+            let count = |key| log_field(&log, key).parse::<u64>().unwrap();
+            assert!(5 * count("ringing=") <= 10, "{log}");
+            assert!(count("damps=") >= 8, "{log}");
+            // Do not simply exchange the 10 retries for LTE rejections.
+            assert!(count("rejected=") < 330, "{log}");
+            assert_eq!(
+                count("damping_steps="),
+                3 * (count("damps=") + count("ringing="))
+            );
+            let actual = samples(&csv);
+            assert_eq!(actual.len(), reference.len());
+            for (&(t, v), &(u, w)) in actual.iter().zip(&reference) {
+                assert_eq!(t, u);
+                assert!((v - w).abs() < 0.002, "{t}: {v} vs {w}");
+            }
+            let crossings = edges(&actual, 0.9);
+            assert_eq!(crossings.len(), expected.len());
+            for (t, u) in crossings.iter().zip(&expected) {
+                assert!((t - u).abs() < 0.02e-12, "{t} vs {u}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mx_ringing_retries_without_probes_and_replays_across_workers() {
     let f = Fixture::new();
