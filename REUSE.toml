@@ -27,17 +27,21 @@ SPDX-FileCopyrightText = "2023 IHP PDK Authors"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = [
-    "crates/zams-osdi/tests/osdi_mock/osdi_0_3.h",
-    "crates/zams-osdi/tests/osdi_mock/osdi_0_4.h",
-]
+path = "crates/zams-osdi/tests/osdi_mock/osdi_0_3.h"
 SPDX-FileCopyrightText = "SemiMod GmbH and OpenVAF contributors"
 SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = "crates/zams-osdi/tests/osdi_mock/osdi_0_4.h"
+SPDX-FileCopyrightText = "SemiMod GmbH and OpenVAF contributors"
+SPDX-License-Identifier = "MPL-2.0"
+SPDX-FileComment = "The BSIM4 builder stages the unmodified OpenVAF-Reloaded v24.0.2mob osdi_0_4.h as osdi.h."
 
 [[annotations]]
 path = "crates/zams-osdi/pdk/bsim4_ecl.sha256"
 SPDX-FileCopyrightText = "2025 University of California"
 SPDX-License-Identifier = "ECL-2.0"
+SPDX-FileComment = "The manifest records the Berkeley file notices. See THIRD_PARTY_NOTICES.md for the BSD-3-Clause modifications in the external ngspice-47 sources."
 
 [[annotations]]
 path = "crates/zams-solve/src/osdi/bsim4_soa.rs"
