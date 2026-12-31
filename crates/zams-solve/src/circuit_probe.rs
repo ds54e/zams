@@ -22,8 +22,9 @@ pub struct WaveformProbes<'a> {
 
 impl Circuit {
     /// Bind once per elaboration, then sample full transient or DC states.
-    /// MOS flows and native operating variables are frozen-bias quantities
-    /// and exclude displacement current. Register before modal reduction.
+    /// Use into_transient before stepping to include displacement current.
+    /// A stand-alone state has only frozen-bias flows and operating variables.
+    /// Register before modal reduction.
     pub fn waveform_probes(&self) -> WaveformProbes<'_> {
         WaveformProbes {
             circuit: self,
@@ -39,7 +40,65 @@ impl Circuit {
     }
 }
 
-impl WaveformProbes<'_> {
+/// A waveform plan with physical currents bound to accepted simulator history.
+pub struct TransientWaveformProbes<'a> {
+    bias: WaveformProbes<'a>,
+    currents: Vec<(usize, Terminal)>,
+}
+
+impl TransientWaveformProbes<'_> {
+    pub fn sample(&mut self, sim: &crate::Simulator, out: &mut [f64]) -> Result<()> {
+        if out.len() != self.bias.width {
+            return Err(error("waveform sample dimension mismatch"));
+        }
+        for &(col, terminal) in &self.currents {
+            out[col] = sim.terminal_current(terminal)?;
+        }
+        self.bias.sample(&sim.x, out)
+    }
+}
+
+impl<'a> WaveformProbes<'a> {
+    /// Bind MOS1 currents and native terminal aliases to a simulator built
+    /// from this elaboration. Other columns retain their bias definitions.
+    pub fn into_transient(
+        mut self,
+        sim: &mut crate::Simulator,
+    ) -> Result<TransientWaveformProbes<'a>> {
+        let c = self.circuit;
+        let mut currents = Vec::new();
+        for (&index, fields) in &mut self.mos {
+            let channel = c.core.mos1_group[index].0;
+            let device = c.core.sens_devices.non_passives().iter()
+                .position(|(_, d)| matches!(d, sens::Device::Mos1(_, _, parts) if parts.channel == channel))
+                .map(TerminalDevice::Mos1)
+                .ok_or_else(|| error("unknown MOS1 instance"))?;
+            fields.retain(|&(col, pin)| {
+                if let Some(pin) = pin {
+                    currents.push((col, Terminal { device, pin }));
+                }
+                pin.is_none()
+            });
+        }
+        self.mos.retain(|_, fields| !fields.is_empty());
+        self.native.retain(|&index, fields| {
+            fields.retain(|(name, columns)| {
+                let Some(pin) = c.osdi_current_pin(index, name) else {
+                    return true;
+                };
+                let device = TerminalDevice::Osdi(index);
+                currents.extend(columns.iter().map(|&col| (col, Terminal { device, pin })));
+                false
+            });
+            !fields.is_empty()
+        });
+        sim.track_terminal_currents(&currents.iter().map(|&(_, pin)| pin).collect::<Vec<_>>())?;
+        Ok(TransientWaveformProbes {
+            bias: self,
+            currents,
+        })
+    }
+
     /// Required number of output values, including repeated columns.
     pub fn width(&self) -> usize {
         self.width

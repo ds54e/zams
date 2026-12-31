@@ -16,6 +16,80 @@ else:
     import prepare_bsim4_ecl as builder
 
 
+@unittest.skipIf(os.name == "nt", "cc -M requires GCC or Clang")
+class ProvenanceTests(unittest.TestCase):
+    def test_check_takes_no_output_and_preserves_build_arguments(self):
+        with mock.patch.dict(os.environ, ZAMS_OSDI_DIR="inputs"):
+            args = builder.parse_args(["--provenance-check"])
+            self.assertEqual((args.bundle, args.output), (Path("inputs"), None))
+            args = builder.parse_args(["--provenance-check", "other"])
+            self.assertEqual((args.bundle, args.output), (Path("other"), None))
+            args = builder.parse_args(["out.osdi"])
+            self.assertEqual((args.bundle, args.output), (Path("inputs"), Path("out.osdi")))
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                builder.parse_args(["--provenance-check", "inputs", "out.osdi"])
+
+    def test_adapter_and_abi_pins(self):
+        names = builder.ADAPTER | builder.AX_ADAPTER
+        abi = builder.HERE.parent / "tests/osdi_mock/osdi_0_4.h"
+        builder.checked(abi.read_bytes(), builder.ABI)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            for name in names:
+                (tmp / name).write_bytes((builder.HERE / name).read_bytes())
+            builder.check_inventory(tmp, names, builder.ADAPTER_SHA256)
+            (tmp / "bsim4_ecl_shim.h").write_text("/* changed */")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                builder.check_inventory(tmp, names, builder.ADAPTER_SHA256)
+
+    def test_sources_checks_archive_before_opening_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tarballs").mkdir()
+            (root / "tarballs/ngspice-47.tar.gz").write_bytes(b"changed")
+            with mock.patch.object(builder.tarfile, "open") as unpack:
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch, expected " + builder.ARCHIVE):
+                    builder.sources(root)
+                unpack.assert_not_called()
+
+    def test_system_header_probe_ignores_compiler_path_overrides(self):
+        overrides = dict.fromkeys(("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH",
+                                   "GCC_EXEC_PREFIX", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"),
+                                  "/untrusted")
+        with mock.patch.dict(os.environ, overrides), \
+                mock.patch.object(subprocess, "check_output", return_value="model:\n") as probe:
+            builder.system_headers(["cc"], Path.cwd())
+            self.assertGreaterEqual(probe.call_count, 3)  # cc -M and both -print-file-name lookups
+            for call in probe.call_args_list:
+                self.assertTrue(overrides.keys().isdisjoint(call.kwargs["env"]), call.args)
+
+    def test_cc_dependencies_reject_shadow_and_forced_headers(self):
+        with tempfile.TemporaryDirectory(prefix="cc #1 ") as directory:
+            root = Path(directory).resolve()
+            tmp = root / "generated"
+            tmp.mkdir()
+            source = root / "bsim4_ecl_osdi.c"
+            source.write_text('#include "osdi.h"\n#include <math.h>\n')
+            abi = tmp / "osdi.h"
+            abi.write_text("#include <stdint.h>\n")
+            expected = {source, abi}
+            cc = builder.cc_command([])
+            with mock.patch.object(builder, "HERE", root):
+                self.assertGreater(builder.check_dependencies(cc, tmp, expected), 0)
+                (root / "osdi.h").write_text("/* unexpected local shadow */")
+                with self.assertRaisesRegex(ValueError, "unexpected .*osdi.h"):
+                    builder.check_dependencies(cc, tmp, expected)
+                (root / "osdi.h").unlink()
+                canary = root / "canary.h"
+                canary.touch()
+                with self.assertRaisesRegex(ValueError, "unexpected .*canary.h"):
+                    builder.check_dependencies([*cc, "-include", canary], tmp, expected)
+                (root / "math.h").write_text("#include_next <math.h>\n")
+                with mock.patch.dict(os.environ, CPATH=str(root)), \
+                        self.assertRaisesRegex(ValueError, "unexpected .*math.h"):
+                    builder.check_dependencies(cc, tmp, expected)
+
+
 @unittest.skipIf(os.name == "nt", "C11 compiler flags")
 class DeterministicMathTests(unittest.TestCase):
     def test_exp_log_accuracy_and_packed_bits(self):

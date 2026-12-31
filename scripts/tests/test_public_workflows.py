@@ -11,10 +11,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
 from unittest import mock
+import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 WORKFLOWS = SCRIPTS.parent / ".github/workflows"
@@ -261,7 +263,7 @@ class PublicWorkflows(unittest.TestCase):
 
         build = jobs["build"]
         package = jobs["package-cosim-runners"]
-        self.assertIn("needs: [preflight, build]", package)
+        self.assertIn("needs: [preflight, build, promote-fetch]", package)
         for job, axes in ((build, ["package", "platform", "include"]), (package, ["platform"])):
             self.assertIn("runs-on: ${{ matrix.platform.runner }}", job)
             matrix = job.split("      matrix:\n")[1].split("    runs-on:")[0]
@@ -356,23 +358,33 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("- *download-archives\n      - *verify-archives", jobs["publish"])
 
     def test_release_dispatch_can_only_verify(self):
+        """A dispatch without a source run stays a cold dry run, even on a tag."""
         release = (WORKFLOWS / "release.yml").read_text()
-        self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n\n", release)
-        self.assertNotIn("inputs:", release)
-        self.assertNotIn("dry_run", release)
+        self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n    inputs:\n", release)
+        for field in ("promote_dry_run_id", "promote_tag"):
+            self.assertRegex(release, rf"      {field}:\n +description: .*\n +type: string\n"
+                                      r" +required: false\n +default: ''")
         jobs = workflow_jobs(release)
         self.assertEqual(release.count("contents: write"), 1)
         publish = jobs["publish"]
-        self.assertEqual(publish.splitlines()[0], "    if: github.event_name == 'push' && github.ref_type == 'tag'")
+        self.assertIn("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''", jobs["build"])
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''",
+                      jobs["promote-fetch"])
+        self.assertIn("!cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&",
+                      publish)
+        self.assertIn("((github.event_name == 'push' && github.ref_type == 'tag') ||\n"
+                      "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' "
+                      "&& inputs.promote_tag != ''))", publish)
         self.assertIn("needs: [preflight, verify]", publish)
         self.assertIn("permissions:\n      contents: write", publish)
         self.assertIn("gh release create", publish)
         self.assertNotIn("gh release", release.split("\n  publish:\n")[0])
         self.assertNotIn("secrets.", release.split("\n  publish:\n")[0])
-        self.assertIn("needs: [preflight, build, package-cosim-runners, linux-smoke]", jobs["verify"])
-        self.assertNotIn("if:", jobs["verify"])
+        self.assertIn("needs: [preflight, package-cosim-runners, linux-smoke]", jobs["verify"])
+        self.assertIn("needs.package-cosim-runners.result == 'success' && needs.linux-smoke.result == 'success'",
+                      jobs["verify"])
         self.assertIn("release_tag: ${{ steps.tag.outputs.release_tag }}", jobs["preflight"])
-        for job in ("build", "package-cosim-runners", "linux-smoke", "verify", "publish"):
+        for job in ("build", "promote-fetch", "package-cosim-runners", "linux-smoke", "verify", "publish"):
             with self.subTest(job=job):
                 self.assertIn("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}", jobs[job])
                 self.assertNotIn("GITHUB_REF_NAME", jobs[job])
@@ -382,6 +394,43 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("sha256sum --check --strict SHA256SUMS", jobs["verify"])
         self.assertIn("- *verify-archives", publish)
 
+    def test_release_permissions_and_promotion_dependencies(self):
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertNotIn("actions/cache", release.lower())
+        self.assertIn("\npermissions:\n  contents: read\n\n", release)
+        jobs = workflow_jobs(release)
+        for job, body in jobs.items():
+            with self.subTest(job=job):
+                expected = "      contents: " + ("write" if job == "publish" else "read") + "\n"
+                if job in ("preflight", "promote-fetch"):
+                    expected += "      actions: read\n"
+                self.assertEqual(re.findall(r"^    permissions:\n((?:      .*\n)+)", body, re.M), [expected])
+        fetch = jobs["promote-fetch"]
+        self.assertIn("needs: preflight", fetch)
+        self.assertIn("persist-credentials: false", fetch)
+        self.assertIn("PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}", fetch)
+        self.assertIn("WORKFLOW_SHA: ${{ github.workflow_sha }}", fetch)
+        self.assertLess(fetch.index("python3 scripts/verify_release_promotion.py"), fetch.index("upload-artifact"))
+        self.assertNotIn("download-artifact", fetch)
+        package = jobs["package-cosim-runners"]
+        for job in (package, jobs["linux-smoke"]):
+            self.assertIn("needs: [preflight, build, promote-fetch]", job)
+        self.assertIn("if: &inputs-ready >-\n      !cancelled() && needs.preflight.result == 'success' &&", package)
+        self.assertIn("needs.build.result == 'success' && needs.promote-fetch.result == 'skipped' && "
+                      "inputs.promote_dry_run_id == ''", package)
+        self.assertIn("needs.build.result == 'skipped' && needs.promote-fetch.result == 'success' && "
+                      "inputs.promote_dry_run_id != ''", package)
+        self.assertIn("if: *inputs-ready", jobs["linux-smoke"])
+        publish = jobs["publish"]
+        self.assertIn("    concurrency:\n"
+                      "      group: release-publish-${{ needs.preflight.outputs.release_tag }}\n"
+                      "      cancel-in-progress: false\n", publish)
+        self.assertLess(publish.index("*verify-archives"), publish.index("sign_osdi_manifest.sh"))
+        self.assertIn("verify_release_promotion.py --check-refs", publish)
+        for operation in ("create", "edit"):
+            self.assertIn(f"check_promotion_refs\n          gh release {operation}", publish)
+        self.assertIn("--draft --verify-tag", publish)
+
     @unittest.skipUnless(shutil.which("bash"), "tag check requires Bash")
     def test_release_tag_uses_workspace_for_dispatch_and_validates_pushes(self):
         preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
@@ -390,17 +439,24 @@ class PublicWorkflows(unittest.TestCase):
             root = Path(tmp)
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
             output = root / "output"
-            for event, ref, expected in (
-                ("workflow_dispatch", "main", "v1.2.3-rc.0"),
-                ("workflow_dispatch", "v9.9.9", "v1.2.3-rc.0"),
-                ("push", "v1.2.3", "v1.2.3"),
-                ("push", "v1.2.3-rc.2", "v1.2.3-rc.2"),
-                ("push", "v1.2.4-rc.0", None),
-                ("push", "v1.2.3-beta", None),
+            for event, ref, run_id, tag, expected in (
+                ("workflow_dispatch", "main", "", "", "v1.2.3-rc.0"),
+                ("workflow_dispatch", "v9.9.9", "", "", "v1.2.3-rc.0"),
+                ("workflow_dispatch", "main", "", "v1.2.3", "v1.2.3-rc.0"),
+                ("workflow_dispatch", "main", "42", "v1.2.3", "v1.2.3"),
+                ("workflow_dispatch", "main", "42", "", None),
+                ("workflow_dispatch", "main", "42", "v1.2.3-rc.0", None),
+                ("workflow_dispatch", "main", "42", "v1.2.4", None),
+                ("workflow_dispatch", "main", "42", "v1.2.3\nx=1", None),
+                ("push", "v1.2.3", "", "", "v1.2.3"),
+                ("push", "v1.2.3-rc.2", "", "", "v1.2.3-rc.2"),
+                ("push", "v1.2.4-rc.0", "", "", None),
+                ("push", "v1.2.3-beta", "", "", None),
             ):
-                with self.subTest(event=event, ref=ref):
+                with self.subTest(event=event, ref=ref, run_id=run_id, tag=tag):
                     output.write_text("")
-                    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref, GITHUB_OUTPUT=str(output))
+                    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref, GITHUB_OUTPUT=str(output),
+                               PROMOTE_DRY_RUN_ID=run_id, PROMOTE_TAG=tag)
                     result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
                     self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
                     self.assertEqual(output.read_text(), f"release_tag={expected}\n" if expected else "")
@@ -410,26 +466,69 @@ class PublicWorkflows(unittest.TestCase):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
         script = textwrap.dedent(verify.split("        run: |\n")[1])
         tag = "v1.2.3-rc.0"
-        env = dict(os.environ, RELEASE_TAG=tag)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # Archive verification must ignore modules on the caller's Python path.
+            (Path(tmp) / "tarfile.py").write_text("raise RuntimeError('shadow tarfile')\n")
+            env = dict(os.environ, RELEASE_TAG=tag, PYTHONPATH=tmp)
+            root = Path(tmp) / "dist"
+            root.mkdir()
+            common = ["LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt"]
+            common += ["LICENSES/" + p.name for p in (SCRIPTS.parent / "LICENSES").glob("*.txt")]
+
+            def pack(asset, extra=()):
+                # Recompute the sidecar even for canaries so only the member check can catch them.
+                names = common + list(extra)
+                ext = ".exe" if asset.suffix == ".zip" else ""
+                if asset.name.startswith("zams-cosim-runners-"):
+                    names.extend(["zams-veryl-cosim" + ext, "zams-celox-cosim" + ext])
+                    if not ext:
+                        names.extend(["zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"])
+                else:
+                    names.append("zams" + ext)
+                if ext:
+                    with zipfile.ZipFile(asset, "w") as archive:
+                        for name in names:
+                            archive.writestr(name, b"fixture")
+                else:
+                    with tarfile.open(asset, "w:gz") as archive:
+                        licenses = tarfile.TarInfo("LICENSES")
+                        licenses.type = tarfile.DIRTYPE
+                        archive.addfile(licenses)
+                        for name in names:
+                            archive.addfile(tarfile.TarInfo(name))
+                digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+                (root / f"{asset.name}.sha256").write_text(f"{digest}  {asset.name}\n")
+
             shared = ("linux-x86_64.tar.gz", "linux-aarch64.tar.gz", "windows-x86_64.zip")
             for package, platforms in (("zams", (*shared, "macos-aarch64.tar.gz")), ("zams-cosim-runners", shared)):
                 for platform in platforms:
-                    asset = root / f"{package}-{tag}-{platform}"
-                    asset.write_bytes(asset.name.encode())
-                    digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-                    (root / f"{asset.name}.sha256").write_text(f"{digest}  {asset.name}\n")
+                    pack(root / f"{package}-{tag}-{platform}")
 
-            def check(success):
+            def check(success, rejected=None):
                 sums = root / "SHA256SUMS"
                 sums.unlink(missing_ok=True)
                 result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 if success:
                     self.assertEqual(len(sums.read_text().splitlines()), 7)
+                    self.assertEqual(result.stdout.count(b"archive members OK"), 7)
+                if rejected:
+                    self.assertIn(rejected.encode(), result.stderr)
 
             check(True)
+            for asset in sorted(root.glob("zams-*")):
+                if asset.suffix == ".sha256":
+                    continue
+                with self.subTest(asset=asset.name):
+                    pack(asset, ["LICENSES/canary.osdi"])
+                    check(False, "forbidden model or shared library 'LICENSES/canary.osdi'")
+                    pack(asset)
+            cli = root / f"zams-{tag}-linux-x86_64.tar.gz"
+            for member in ("model.so", "model.dylib", "model.DLL", "model.so.1", "model.bin", "zams"):
+                with self.subTest(member=member):
+                    pack(cli, [member])
+                    check(False, repr(member))
+            pack(cli)
             extra = root / "unexpected.zip"
             extra.touch()
             check(False)
@@ -762,6 +861,406 @@ class PublicWorkflows(unittest.TestCase):
         cli = (SCRIPTS.parent / "crates/zams-cli/src/sim/summary.rs").read_text()
         schema = re.search(r"zams\.result/\d+", cli)[0]
         self.assertEqual(re.findall(r"zams\.result/\d+", smoke), [schema])
+
+
+class ReleasePromotion(unittest.TestCase):
+    """Run the promotion CLI with real Git refs and archives. Only the REST transport is stubbed."""
+
+    tag = "v0.75.0"
+    workflow = ".github/workflows/release.yml"
+    shared = ("linux-x86_64", "linux-aarch64", "windows-x86_64")
+    legal = ("LICENSE", "crates/zams-detmath/LICENSE-libm.txt", "THIRD_PARTY_NOTICES.md",
+             *sorted("LICENSES/" + p.name for p in (SCRIPTS.parent / "LICENSES").glob("*.txt")))
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, env=self.env,
+                                       text=True, stderr=subprocess.PIPE).strip()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "checkout"
+        self.root.mkdir()
+        self.remote = str(Path(tmp.name) / "origin.git")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.git("init", "-q")
+        self.git("config", "user.name", "ds54e")
+        self.git("config", "user.email", "17592097+ds54e@users.noreply.github.com")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("commit", "--allow-empty", "-qm", "Previous version")
+        self.old = self.git("rev-parse", "HEAD")
+        for path in self.legal + ("tools/zams-cosim-veryl/Cargo.lock", "tools/zams-cosim-celox/Cargo.lock"):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_bytes(b"fixture")
+        (self.root / self.workflow).parent.mkdir(parents=True)
+        shutil.copy(WORKFLOWS / "release.yml", self.root / self.workflow)
+        (self.root / "VERSION").write_bytes(b"0.75.0")
+        (self.root / "scripts").mkdir()
+        for script in ("verify_release_promotion.py", "cosim_release.py", "sign_osdi_manifest.sh"):
+            shutil.copy(SCRIPTS / script, self.root / "scripts")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Release candidate")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        self.git("tag", "-a", self.tag, "-m", "Release")
+        self.git("clone", "--bare", ".", self.remote)
+        self.git("remote", "add", "origin", self.remote)
+        self.git("tag", "-d", self.tag)  # Only the remote has the annotated tag.
+        self.env.update(GITHUB_REPOSITORY="ds54e/zams", GITHUB_SHA=self.sha, WORKFLOW_SHA=self.sha,
+                        RELEASE_TAG=self.tag, PROMOTE_DRY_RUN_ID="42", GH_TOKEN="fixture",
+                        GITHUB_EVENT_NAME="workflow_dispatch", TMPDIR=tmp.name)
+        self.run_info = dict(id=42, run_attempt=2, path=self.workflow, head_sha=self.sha,
+                             head_repository={"full_name": "ds54e/zams"}, event="workflow_dispatch",
+                             status="completed", conclusion="success")
+        self.blob = {"sha": self.git("rev-parse", "HEAD:" + self.workflow)}
+        self.artifacts = []
+        self.jobs = []
+        self.cli_bytes = {}
+        self.add_job("verify")
+        self.add_job("promote-fetch", "skipped")
+        self.add_job("publish", "skipped")
+        for target in (*self.shared, "macos-aarch64"):
+            self.build(target)
+
+    def add_job(self, name, conclusion="success"):
+        self.jobs.append(dict(name=name, status="completed", conclusion=conclusion, run_attempt=2,
+                              started_at="2026-01-02T10:00:00Z", completed_at="2026-01-02T10:10:00Z"))
+
+    @staticmethod
+    def archive(files, zip_format):
+        out = io.BytesIO()
+        if zip_format:
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for name, data in files.items():
+                    z.writestr(name, data)
+        else:
+            with tarfile.open(fileobj=out, mode="w:gz") as tar:
+                for name, data in files.items():
+                    member = tarfile.TarInfo(name)
+                    member.mode = 0o644 if name == "xezim-LICENSE" else 0o755
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+        return out.getvalue()
+
+    def upload(self, name, files):
+        number = len(self.artifacts) + 1
+        data = self.archive(files, True)
+        (self.root / f"{number}.zip").write_bytes(data)
+        self.artifacts.append(dict(id=number, name=name, digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                                   expired=False, created_at="2026-01-02T10:05:00Z",
+                                   workflow_run={"id": 42, "head_sha": self.sha}))
+
+    def bundle(self, name, asset, files, **metadata):
+        data = self.archive(files, asset.endswith(".zip"))
+        digest = hashlib.sha256(data).hexdigest()
+        outer = {asset: data, asset + ".sha256": f"{digest}  {asset}\n".encode()}
+        if metadata:
+            metadata.update({"github.sha": self.sha, "source_tree": self.tree, "archive_sha256": digest,
+                             "cargo_lock_sha256": hashlib.sha256(b"fixture").hexdigest()})
+            outer["provenance.json"] = json.dumps(metadata).encode()
+        self.upload(name, outer)
+        return data
+
+    def build(self, target):
+        linux = target.startswith("linux-")
+        exe = ".exe" if target.startswith("windows-") else ""
+        suffix = target + (".zip" if exe else ".tar.gz")
+        legal = dict.fromkeys(self.legal, b"fixture")
+        cli = b'#!/bin/sh\ncase "$1" in --version) echo zams 0.75.0;; demo) exit 0;; pdk) echo resistor_2;; esac\n'
+        self.add_job(f"build (cli, {target})")
+        self.cli_bytes[f"zams-{self.tag}-{suffix}"] = self.bundle(
+            f"release-cli-{target}", f"zams-{self.tag}-rc.0-{suffix}", {**legal, "zams" + exe: cli})
+        if linux:
+            self.upload("smoke-osdi-" + target.split("-")[1], {"resistor.osdi": b"resistor"})
+        if target not in self.shared:
+            return
+
+        host = target.split("-")[1] + ("-unknown-linux-gnu" if linux else "-pc-windows-msvc")
+        runners = legal.copy()
+        for backend, version in (("veryl", "1.100.0"), ("celox", "1.100.1")):
+            package = "cosim-" + backend
+            self.add_job(f"build ({package}, {target})")
+            binary = backend + "-cosim" + exe
+            runner = b'''#!/bin/sh
+case "$1" in
+  --protocol) echo ZAMS_COSIM_RUNNER_V4 ;;
+  -s) echo "ZAMS_COSIM_RUNNER_V4 07 1000 0 clk:I:L:1:0000000000000000 rst:I:L:1:0000000000000000 count:O:L:16:0000000000000000"
+      cat ;;
+  --standalone|--engine) cat ;;
+esac
+'''
+            inputs = {binary: runner}
+            runners["zams-" + binary] = inputs[binary]
+            if linux and backend == "veryl":
+                inputs.update({"zams-xezim": b"#!/bin/sh\necho xezim version 0.11.8\n", "xezim-LICENSE": b"L"})
+                runners.update({"zams-xezim": inputs["zams-xezim"], "LICENSES/xezim/LICENSE": b"L",
+                                "xezim-cache-key": b"key"})
+            self.bundle(f"intermediate-{package}-{target}", f"{package}-{target}.tar.gz", inputs,
+                        package=package, target=target, rustc=f"host: {host}\nrelease: {version}\n")
+        self.add_job(f"package-cosim-runners ({target})")
+        self.bundle(f"release-cosim-runners-{target}", f"zams-cosim-runners-{self.tag}-rc.0-{suffix}", runners)
+
+    def promote(self, error=None, **env):
+        responses = {
+            "actions/runs/42": self.run_info,
+            f"contents/{self.workflow}?ref={self.sha}": self.blob,
+            "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": len(self.jobs), "jobs": self.jobs},
+            "actions/runs/42/artifacts?per_page=100": {"total_count": len(self.artifacts), "artifacts": self.artifacts},
+        }
+        (self.root / "api.json").write_text(json.dumps(responses))
+        transport = """
+import io, json, re, runpy, urllib.request
+from pathlib import Path
+responses = json.loads(Path("api.json").read_text())
+def offline(request, timeout):
+    assert request.unredirected_hdrs["Authorization"] == "Bearer fixture"
+    endpoint = request.full_url.split("https://api.github.com/repos/ds54e/zams/")[1]
+    download = re.fullmatch("actions/artifacts/([0-9]+)/zip", endpoint)
+    if download:
+        return open(download[1] + ".zip", "rb")
+    return io.BytesIO(json.dumps(responses[endpoint]).encode())
+urllib.request.urlopen = offline
+runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-c", transport], cwd=self.root, env={**self.env, **env},
+                                capture_output=True, text=True)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return self.root / "promoted"
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn(error, result.stderr)
+        self.assertFalse((self.root / "promoted").exists())
+
+    def test_promotes_only_build_outputs_and_preserves_cli_bytes(self):
+        outputs = self.promote()
+        jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
+        mirrored = re.findall(r"with: {name: ([\w-]+), path: promoted/\1/, if-no-files-found: error}",
+                              jobs["promote-fetch"])
+        self.assertEqual(len(mirrored), 12)
+        self.assertCountEqual([p.name for p in outputs.iterdir()], mirrored)
+        for asset, data in self.cli_bytes.items():
+            path, = outputs.glob(f"release-cli-*/{asset}")
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.with_name(asset + ".sha256").read_text(),
+                             f"{hashlib.sha256(data).hexdigest()}  {asset}\n")
+        self.assertFalse(list(outputs.rglob("*-rc.0-*")))
+
+    def workflow_step(self, job, name, cwd, stub="", error=None, **env):
+        body = workflow_jobs((WORKFLOWS / "release.yml").read_text())[job]
+        step, = [s for s in body.split("\n      - ") if name in s]
+        script = textwrap.dedent(step.split("run: |\n")[1])
+        result = subprocess.run(["bash", "-ec", stub + "\n" + script], cwd=cwd,
+                                env={**self.env, **env}, capture_output=True, text=True)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "requires Bash and sha256sum")
+    def test_promote_through_smoke_package_verify_and_draft(self):
+        for ref in ("refs/heads/release/", "refs/tags/"):
+            self.git("--git-dir", self.remote, "update-ref", ref + self.tag, self.sha)
+        outputs = self.promote()
+        dist = self.root / "dist"
+        dist.mkdir()
+        for path in outputs.glob("release-cli-*/*"):
+            shutil.copy(path, dist)
+
+        # Execute the workflow's shell with fixture binaries and a local stand-in for Docker.
+        for arch in ("x86_64", "aarch64"):
+            smoke = outputs / f"release-cli-linux-{arch}"
+            shutil.copy(outputs / f"smoke-osdi-{arch}/resistor.osdi", smoke)
+            self.workflow_step("linux-smoke", "Test the archived CLI", smoke, ARCH=arch, IMAGE="offline",
+                               stub='docker() { test -s resistor.osdi && bash -ec "${!#}"; }')
+
+        # Use the actual runner provenance checks, packaging and sidecar generation.
+        for target in self.shared:
+            work = self.root / target
+            work.mkdir()
+            for backend in ("veryl", "celox"):
+                package = "cosim-" + backend
+                shutil.copytree(outputs / f"intermediate-{package}-{target}", work / "intermediate" / package)
+            for path in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                shutil.copy(self.root / path, work)
+            for path in ("scripts", "tools", "LICENSES", "crates"):
+                shutil.copytree(self.root / path, work / path)
+            key = work / "tools/zams-cosim-xezim/cache.sh"
+            key.parent.mkdir()
+            key.write_text("#!/bin/sh\necho key\n")
+            key.chmod(0o755)
+            system, arch = target.split("-")
+            env = dict(TARGET_OS=system, ARCH=arch, PYTHON=sys.executable, SOURCE_SHA=self.sha)
+            self.workflow_step("package-cosim-runners", "Verify both checksums", work, **env)
+            # On POSIX, the Windows ZIP extractor needs to restore executable bits for the stubs.
+            shim = r'''
+            python() {
+              python3 "$@"
+              if [[ "$3" == -e ]]; then chmod +x unpacked/*.exe; fi
+            }
+            '''
+            self.workflow_step("package-cosim-runners", "Package and test the archived companion", work,
+                               stub=shim, **env)
+            checksum = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
+            script = textwrap.dedent(checksum.split("run: &checksum-archive |\n")[1].split("\n      - ")[0])
+            subprocess.run(["bash", "-ec", script], cwd=work, env={**self.env, **env}, check=True)
+            for path in (work / "dist").iterdir():
+                shutil.copy(path, dist)
+
+        self.workflow_step("verify", "Verify the seven archives", dist)
+        self.assertEqual(len((dist / "SHA256SUMS").read_text().splitlines()), 7)
+        self.draft(8)
+        if shutil.which("gpg") and shutil.which("gpgv"):
+            home = self.root / "keys"
+            home.mkdir(mode=0o700)
+
+            def gpg(*args):
+                return subprocess.check_output(["gpg", "--homedir", home, "--batch", *args],
+                                               stderr=subprocess.PIPE, text=True)
+
+            gpg("--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key",
+                "Release test <release@example.invalid>", "ed25519", "sign", "1d")
+            pin = next(line.split(":")[9] for line in gpg("--with-colons", "--list-keys").splitlines()
+                       if line.startswith("fpr:"))
+            (home / "zams-release.asc").write_text(gpg("--armor", "--export", pin))
+            self.workflow_step("publish", "Sign checksums", dist, RELEASE_SIGNED="true",
+                               RELEASE_GPG_FINGERPRINT=pin, RELEASE_GPG_PRIVATE_KEY=gpg("--armor", "--export-secret-keys"),
+                               RELEASE_GPG_PASSPHRASE="", OSDI_GPG_PRIVATE_KEY="", OSDI_GPG_PASSPHRASE="")
+            gpg("--verify", dist / "SHA256SUMS.asc", dist / "SHA256SUMS")
+            self.draft(9)
+        self.draft(None)  # Simulate the release branch moving during the upload.
+
+    def draft(self, count):
+        stub = r'''
+        gh() {
+          [[ "$1" == release && "$3" == v0.75.0 ]]
+          case "$2" in
+            create) mkdir draft; for a in "${@:4}"; do
+                      if [[ "$a" == dist/* ]]; then cp "$a" draft/; fi
+                    done ;;
+            download)
+              cp draft/* "$5/"
+              if [[ -n "$MOVE_TO" ]]; then
+                git --git-dir ../origin.git update-ref "refs/heads/release/$3" "$MOVE_TO"
+              fi ;;
+            edit) test "$4" = --draft=false && mv draft published ;;
+            *) return 1 ;;
+          esac
+        }
+        '''
+        published = self.root / "published"
+        if count is None:
+            self.workflow_step("publish", "Verify uploaded draft", self.root, stub=stub,
+                               MOVE_TO=self.old, error="and tag differ")
+            self.assertFalse(published.exists())
+            return
+        self.workflow_step("publish", "Verify uploaded draft", self.root, stub=stub, MOVE_TO="")
+        self.assertEqual(len(list(published.iterdir())), count)
+        self.assertEqual((published / "SHA256SUMS.asc").exists(), count == 9)
+        shutil.rmtree(published)
+
+    def test_strict_tag_version_and_remote_ref_parity(self):
+        for tag in ("", "v0.74.0", "v0.75.0-rc.0", "v0.75.0\n", "v0.75.0^{commit}"):
+            with self.subTest(tag=tag):
+                self.promote("VERSION", RELEASE_TAG=tag)
+        for version in (b"0.75.0\n", b"1.2.3", b"10.75.0"):
+            with self.subTest(version=version):
+                (self.root / "VERSION").write_bytes(version)
+                self.promote("VERSION", RELEASE_TAG="v" + version.decode().strip())
+        (self.root / "VERSION").write_bytes(b"0.75.0")
+        self.promote("dispatched commit", GITHUB_SHA=self.old)
+        self.promote("numeric dry-run ID", PROMOTE_DRY_RUN_ID="42/../17")
+        remote = ("--git-dir", self.remote, "update-ref")
+        branch = "refs/heads/release/" + self.tag
+        tag = "refs/tags/" + self.tag
+        self.git(*remote, branch, self.old)
+        self.promote("and tag differ")
+        self.git(*remote, "-d", branch)
+        self.git(*remote, "-d", tag)
+        self.promote("missing remote tag")  # An existing local tag is insufficient.
+        self.git("tag", "-d", self.tag)
+        self.git(*remote, tag, self.old)
+        self.promote("dispatched commit")
+
+    def test_rejects_untrusted_runs_and_modified_workflow_blob(self):
+        for key, value in (("id", 99), ("head_sha", self.old), ("path", ".github/workflows/public-ci.yml"),
+                           ("event", "push"), ("status", "in_progress"), ("conclusion", "failure"),
+                           ("conclusion", "cancelled"), ("head_repository", {"full_name": "fork/zams"}),
+                           ("run_attempt", 0)):
+            with self.subTest(key=key, value=value), mock.patch.dict(self.run_info, {key: value}):
+                self.promote("successful completed release dry run")
+        with mock.patch.dict(self.blob, sha="0" * 40):
+            self.promote("workflow blob mismatch")
+        (self.root / self.workflow).write_text("changed")
+        self.promote("workflow blob mismatch")
+
+    def test_requires_the_cold_build_matrix_in_one_attempt(self):
+        with mock.patch.dict(self.jobs[-1], run_attempt=1):
+            self.promote("dry-run attempt 2")
+        for job in self.jobs:
+            name = job["name"]
+            result = "success" if job["conclusion"] == "skipped" else "skipped"
+            with self.subTest(job=name), mock.patch.dict(job, conclusion=result):
+                self.promote(f"expected {name}")
+        with mock.patch.dict(self.artifacts[0], created_at="2026-01-01T10:05:00Z"):
+            self.promote("untrusted artifact")
+
+    def test_rejects_expired_missing_unexpected_and_ambiguous_artifacts(self):
+        first = self.artifacts[0]
+        for field, value in (("expired", True), ("expired", None), ("id", 2),
+                             ("workflow_run", {"id": 43, "head_sha": self.sha})):
+            with self.subTest(field=field), mock.patch.dict(first, {field: value}):
+                self.promote("untrusted artifact")
+        self.artifacts.append(first.copy())
+        self.promote("duplicate artifacts")
+        self.artifacts.pop()
+        self.upload("extra", {"unexpected": b"!"})
+        self.promote("unexpected or missing artifacts")
+        self.artifacts.pop()
+        for item in self.artifacts.copy():
+            with self.subTest(missing=item["name"]):
+                self.artifacts.remove(item)
+                self.promote("unexpected or missing artifacts")
+                self.artifacts.append(item)
+
+    def test_all_api_digests_must_match_before_opening_any_zip(self):
+        first = self.artifacts[0]
+        for digest in (None, "", first["digest"][7:], "sha256:" + "0" * 64):
+            with self.subTest(digest=digest), mock.patch.dict(first, digest=digest):
+                self.promote("artifact digest mismatch")
+        last = self.artifacts[-1]
+        with (self.root / f"{last['id']}.zip").open("ab") as stream:
+            stream.write(b"tampered")
+        self.promote("artifact digest mismatch: " + last["name"])
+        # A corrupt initial ZIP with a matching digest must not mask a later digest failure.
+        (self.root / "1.zip").write_bytes(b"bad zip")
+        first["digest"] = "sha256:" + hashlib.sha256(b"bad zip").hexdigest()
+        self.promote("artifact digest mismatch: " + last["name"])
+
+    def test_rejects_unexpected_members_even_with_valid_api_digests(self):
+        first = self.artifacts[0]
+        path = self.root / "1.zip"
+        with zipfile.ZipFile(path) as outer:
+            files = {name: outer.read(name) for name in outer.namelist()}
+        asset, checksum = files
+
+        def reject(entries, error="unexpected archive member"):
+            outer = self.archive(entries, True)
+            path.write_bytes(outer)
+            first["digest"] = "sha256:" + hashlib.sha256(outer).hexdigest()
+            self.promote(error)
+
+        for extra in ("../escape", ".hidden", "dist/extra", "unwanted.exe"):
+            with self.subTest(extra=extra):
+                reject({**files, extra: b"bad"})
+        link = zipfile.ZipInfo(asset)
+        link.external_attr = 0o120777 << 16
+        reject({link: b"../escape", checksum: files[checksum]})
+        reject({asset: files[asset]}, "missing archive members")
+        reject({**files, checksum: b"forged"}, "checksum mismatch")
+        data = self.archive(dict.fromkeys((*self.legal, "zams", "extra"), b"bad"), False)
+        sidecar = hashlib.sha256(data).hexdigest() + "  " + asset + "\n"
+        reject({asset: data, checksum: sidecar.encode()})
 
 
 class CosimRelease(unittest.TestCase):

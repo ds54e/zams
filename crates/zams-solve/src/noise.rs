@@ -85,13 +85,122 @@ pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
 // resolvable frequency even at the ten-million-cell horizon).
 pub(crate) const POLES: usize = 19;
 pub(crate) const LOG_STEP: f64 = std::f64::consts::LN_10 / 2.;
-static POLE: std::sync::LazyLock<[(f64, f64); POLES]> = std::sync::LazyLock::new(|| {
+type Poles = [(f64, f64); POLES];
+static POLE: std::sync::LazyLock<Poles> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|j| {
         let r = (-LOG_STEP * j as f64).exp();
         let dt = std::f64::consts::PI * r; // 2 pi fc / (2 fmax)
         ((-dt).exp(), (-(-2. * dt).exp_m1()).sqrt())
     })
 });
+
+// Shared by all sources on one clock. Only an explicit floor replaces the
+// legacy poles. Keep both band endpoints, even for a fractional decade.
+#[derive(Debug)]
+pub(crate) struct FlickerBand {
+    low: f64,
+    high: f64,
+    step: f64,
+    poles: Poles,
+}
+
+impl FlickerBand {
+    pub fn new(low: f64, high: f64) -> Self {
+        let span = ((high - low) / low).ln_1p();
+        let step = span / (POLES - 1) as f64;
+        let poles = std::array::from_fn(|j| {
+            let ratio = if j == POLES - 1 {
+                low / high
+            } else {
+                (-step * j as f64).exp()
+            };
+            let dt = std::f64::consts::PI * ratio;
+            ((-dt).exp(), (-(-2. * dt).exp_m1()).sqrt())
+        });
+        Self {
+            low,
+            high,
+            step,
+            poles,
+        }
+    }
+
+    // In u = ln(fmax/f), the variance per unit u is proportional to
+    // exp((exponent - 1) * u). Keep the absolute scale out of the fit.
+    fn weights(&self, exp: f64) -> [f64; POLES] {
+        let slope = exp - 1.;
+        let width = |j| {
+            if j == 0 || j == POLES - 1 {
+                0.5 * self.step
+            } else {
+                self.step
+            }
+        };
+        if slope == 0. {
+            return std::array::from_fn(|j| width(j).sqrt());
+        }
+        let mut variance = std::array::from_fn(|j| {
+            let start = (j as f64 - 0.5).max(0.) * self.step;
+            (slope * start).exp() * (slope * width(j)).exp_m1() / slope
+        });
+        let span = self.step * (POLES - 1) as f64;
+        self.fit_power_law(exp, span, &mut variance);
+        // Remove accumulated roundoff in the conserved sum. exp_m1 also
+        // keeps the integral accurate near exp = 1 and for narrow bands.
+        let total = (slope * span).exp_m1() / slope;
+        let gain = self.high.powf(-0.5 * slope) * (total / variance.iter().sum::<f64>()).sqrt();
+        variance.map(|v| gain * v.sqrt())
+    }
+
+    // Infinite-band OU quadrature needs sin(pi*exp/2). On a finite clock,
+    // fit the exact sampled spectra instead, including aliases. As in
+    // Bank::fit, minimize relative PSD error, but transfer variance between
+    // pairs of poles so each update preserves the analytic band power.
+    fn fit_power_law(&self, exp: f64, span: f64, variance: &mut [f64; POLES]) {
+        const SAMPLES: usize = 2 * POLES - 1;
+        // Log grid from 10*fmin to fmax/4, away from the corner roll-offs.
+        // On narrow bands retain at least the central half of the log span.
+        let start = (0.25 * span).min(std::f64::consts::LN_10) - span;
+        let end = -(0.25 * span).min(4_f64.ln());
+        let mut residual = [1.; SAMPLES];
+        let mut directions = [[0.; SAMPLES]; POLES];
+        let mut norms = [0.; POLES];
+        for (i, r) in residual.iter_mut().enumerate() {
+            let f = (start + (end - start) * i as f64 / (SAMPLES - 1) as f64).exp();
+            let s = (std::f64::consts::FRAC_PI_2 * f).sin();
+            let scale = f.powf(exp);
+            let row = self
+                .poles
+                .map(|(a, sigma)| scale * sigma * sigma / ((1. - a).powi(2) + 4. * a * s * s));
+            for j in 0..POLES {
+                *r -= variance[j] * row[j];
+                let d = row[j] - row[(j + 1) % POLES];
+                directions[j][i] = d;
+                norms[j] += d * d;
+            }
+        }
+        // Cyclic coordinate descent on adjacent pairs, including the two
+        // endpoints. Bound the work even when the poles nearly coincide.
+        for _ in 0..128 {
+            if residual.iter().all(|r| r.abs() < 1e-3) {
+                break;
+            }
+            for (j, direction) in directions.iter().enumerate() {
+                if norms[j] == 0. {
+                    continue;
+                }
+                let k = (j + 1) % POLES;
+                let dot: f64 = residual.iter().zip(direction).map(|(r, d)| r * d).sum();
+                let delta = (dot / norms[j]).clamp(-variance[j], variance[k]);
+                variance[j] += delta;
+                variance[k] -= delta;
+                for (r, d) in residual.iter_mut().zip(direction) {
+                    *r -= delta * d;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Bank {
@@ -102,13 +211,14 @@ pub(crate) struct Bank {
 
 impl Bank {
     pub(crate) fn new(exp: f64, fmax: f64) -> crate::Result<Self> {
+        Self::for_band(exp, fmax, None)
+    }
+
+    fn for_band(exp: f64, fmax: f64, band: Option<&FlickerBand>) -> crate::Result<Self> {
         NoiseCell::width(fmax)?;
         if !(0.0..2.0).contains(&exp) {
             return Err(crate::error("transient flicker requires 0 <= exponent < 2"));
         }
-        // A unit OU at corner c has one-sided density 2c / (pi (c²+f²)).
-        // Integrating with variance sin(pi e/2) c^(1-e) d ln c gives f^-e.
-        // Sum the omitted slow tail geometrically into the slowest pole.
         let mut bank = Self {
             state: [0.; POLES],
             weights: [0.; POLES],
@@ -118,6 +228,13 @@ impl Bank {
             bank.weights[0] = fmax.sqrt();
             return Ok(bank);
         }
+        if let Some(band) = band {
+            bank.weights = band.weights(exp);
+            return Ok(bank);
+        }
+        // A unit OU at corner c has one-sided density 2c / (pi (c²+f²)).
+        // Integrating with variance sin(pi e/2) c^(1-e) d ln c gives f^-e.
+        // Sum the omitted slow tail geometrically into the slowest pole.
         let gain = fmax.powf(0.5 * (1. - exp));
         let variance = LOG_STEP * (std::f64::consts::FRAC_PI_2 * exp.min(2. - exp)).sin();
         let ratio = (LOG_STEP * (exp - 1.)).exp();
@@ -142,13 +259,13 @@ impl Bank {
         Ok(bank)
     }
 
-    fn sample(&mut self, stream: u64, index: u64, previous: Option<u64>) -> f64 {
+    fn sample(&mut self, stream: u64, index: u64, previous: Option<u64>, poles: &Poles) -> f64 {
         // Stationary initial conditions. A normal freeze advances once,
         // a same-cell jump never does. Rebuild from counters only if the
         // public configuration was changed partway through a transient.
         for k in previous.map_or(0, |i| i + 1)..=index {
             let key = mix(stream ^ mix(k));
-            for (j, (x, &(a, sigma))) in self.state.iter_mut().zip(POLE.iter()).enumerate() {
+            for (j, (x, &(a, sigma))) in self.state.iter_mut().zip(poles).enumerate() {
                 let z = normal(mix(key ^ mix(j as u64)));
                 *x = if k == 0 { z } else { a * *x + sigma * z };
             }
@@ -174,6 +291,7 @@ impl Bank {
     pub fn decode(
         r: &mut crate::disk_io::Decoder<'_>,
         fmax: f64,
+        band: Option<&FlickerBand>,
     ) -> crate::Result<std::sync::Arc<[Self]>> {
         let count = r.count(8 * (1 + POLES))?;
         if count == 0 {
@@ -181,7 +299,7 @@ impl Bank {
         }
         (0..count)
             .map(|_| {
-                let mut bank = Self::new(r.finite()?, fmax)?;
+                let mut bank = Self::for_band(r.finite()?, fmax, band)?;
                 for x in &mut bank.state {
                     *x = r.finite()?;
                 }
@@ -217,6 +335,7 @@ impl Bank {
         high: f64,
         psd: &mut [f64],
         rows: &mut Vec<[f64; POLES]>,
+        poles: &Poles,
     ) -> crate::Result<Self> {
         if !(low > 0. && low <= high && high.is_finite()) || psd.is_empty() {
             return Err(unresolved("invalid transient noise band"));
@@ -236,7 +355,6 @@ impl Bank {
         // in frequency order once, then reuse the consumed PSD as scratch.
         let mut norms = [0.; POLES];
         let mut f = low;
-        let poles = &*POLE;
         rows.clear();
         rows.extend(psd.iter().map(|&p| {
             let sin = (std::f64::consts::FRAC_PI_2 * f / high).sin();
@@ -282,6 +400,7 @@ pub(crate) struct NoiseCell {
     pub seed: u64,
     pub draw_seed: u64,
     pub fmax: f64,
+    pub band: Option<std::sync::Arc<FlickerBand>>,
     pub scale: f64,
     pub current: std::sync::Arc<[f64]>,
     pub max_c2: f64,
@@ -290,6 +409,10 @@ pub(crate) struct NoiseCell {
 }
 
 impl NoiseCell {
+    pub fn fmin(&self) -> Option<f64> {
+        self.band.as_ref().map(|b| b.low)
+    }
+
     pub(crate) fn width(fmax: f64) -> crate::Result<f64> {
         if fmax.is_finite() && fmax > 0. {
             let width = 0.5 / fmax;
@@ -360,6 +483,17 @@ impl NoiseCell {
             return Err(crate::error("invalid transient noise cell time"));
         }
         let index = Self::index_at(time, width);
+        let held = held.filter(|cell| {
+            cell.seed == seed
+                && cell.fmax == fmax
+                && cell.fmin() == config.noise_fmin
+                && cell.scale != 0.
+        });
+        let band = config.noise_fmin.map(|low| {
+            held.and_then(|cell| cell.band.clone())
+                .unwrap_or_else(|| std::sync::Arc::new(FlickerBand::new(low, fmax)))
+        });
+        let poles = band.as_deref().map_or_else(|| &*POLE, |b| &b.poles);
         // Keep the ordinary cell projection and integration history for a
         // quiet reference without evaluating device PSDs or drawing noise.
         if scale == 0. {
@@ -368,6 +502,7 @@ impl NoiseCell {
                 seed,
                 draw_seed: seed,
                 fmax,
+                band,
                 scale,
                 current: vec![0.; x.len()].into(),
                 banks: Default::default(),
@@ -375,9 +510,6 @@ impl NoiseCell {
                 max_c2: 0.,
             });
         }
-        // A quiet clock did not evaluate any descriptors. Reconstruct the
-        // bank from its counters when noise is enabled again.
-        let held = held.filter(|cell| cell.seed == seed && cell.fmax == fmax && cell.scale != 0.);
         let draw_seed = held
             .filter(|cell| cell.index == index)
             .map_or(seed, |cell| cell.draw_seed);
@@ -392,7 +524,9 @@ impl NoiseCell {
         let mut current = vec![0.; x.len()];
         // One-sided PSD S gives Var[i] = S/(2*delta) = S*fmax.
         let amplitude = fmax.sqrt();
-        let low = stop.map_or(0., f64::recip).max(fmax * 1e-9).min(fmax);
+        let low = config
+            .noise_fmin
+            .unwrap_or_else(|| stop.map_or(0., f64::recip).max(fmax * 1e-9).min(fmax));
         let mut clock = ClockSources {
             band: (low, fmax),
             flicker: config.noise_flicker,
@@ -448,7 +582,7 @@ impl NoiseCell {
             add(pair.gate, g);
             add(pair.source, -d - g);
         }
-        if !clock.tables.is_empty() && stop.is_none() {
+        if !clock.tables.is_empty() && stop.is_none() && band.is_none() {
             return Err(crate::error(
                 "fitting a 1/f or tabulated noise source requires noise_stop",
             ));
@@ -456,12 +590,12 @@ impl NoiseCell {
         let mut fitted = Vec::with_capacity(clock.tables.len());
         let mut rows = Vec::new();
         for (i, (p, n, mut psd)) in clock.tables.into_iter().enumerate() {
-            let mut bank = Bank::fit(low, fmax, &mut psd, &mut rows)?;
+            let mut bank = Bank::fit(low, fmax, &mut psd, &mut rows, poles)?;
             if let Some(cell) = held {
                 bank.state = cell.fitted[i].state;
             }
             let stream = mix(mix(draw_seed ^ 0x5441_424c_455f_4f55) ^ mix(i as u64));
-            let value = bank.sample(stream, index, held.map(|c| c.index)) * scale;
+            let value = bank.sample(stream, index, held.map(|c| c.index), poles) * scale;
             fitted.push(bank);
             if p != n {
                 add(p, value);
@@ -479,16 +613,17 @@ impl NoiseCell {
                 Some(b) if b.exp == law.exp => b.clone(),
                 Some(b) => Bank {
                     state: b.state,
-                    ..Bank::new(law.exp, fmax)?
+                    ..Bank::for_band(law.exp, fmax, band.as_deref())?
                 },
-                None => Bank::new(law.exp, fmax)?,
+                None => Bank::for_band(law.exp, fmax, band.as_deref())?,
             };
             // Separate namespace from white draws. Keep zero-power and
             // shorted descriptors in the stream order across bias changes.
             let source = resistor_streams.next().unwrap_or(i as u64);
             let stream = mix(mix(draw_seed ^ 0x464c_4943_4b45_5231) ^ mix(source));
-            let value =
-                bank.sample(stream, index, held.map(|cell| cell.index)) * law.pwr.sqrt() * scale;
+            let value = bank.sample(stream, index, held.map(|cell| cell.index), poles)
+                * law.pwr.sqrt()
+                * scale;
             banks.push(bank);
             let (p, n) = (circuit.residual_row(p), circuit.residual_row(n));
             if p != n {
@@ -508,6 +643,7 @@ impl NoiseCell {
             seed,
             draw_seed,
             fmax,
+            band,
             scale,
             current: current.into(),
             banks: banks.into(),
@@ -575,7 +711,7 @@ impl PairGain {
 #[test]
 fn noise_fit_reuses_scratch_without_carrying_a_previous_spectrum() {
     let mut rows = Vec::new();
-    let mut fit = |low, psd: &mut [f64]| Bank::fit(low, 16., psd, &mut rows);
+    let mut fit = |low, psd: &mut [f64]| Bank::fit(low, 16., psd, &mut rows, &POLE);
     let (a, s) = POLE[0];
     let input = [1., 10f64.sqrt(), 4.].map(|f| {
         let sin = (std::f64::consts::FRAC_PI_2 * f / 16.).sin();

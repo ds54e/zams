@@ -124,6 +124,19 @@ pub struct PointFingerprint {
 }
 
 impl PointFingerprint {
+    /// Merging completed shards never opens the original deck or native models.
+    pub(crate) fn from_snapshot(hex: &str) -> Result<Self> {
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CampaignError::Manifest("invalid point SHA-256".into()));
+        }
+        let digest =
+            std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+        Ok(Self {
+            digest,
+            inputs: Vec::new(),
+        })
+    }
+
     /// Supply the complete dependency list in load order, separately for
     /// deck inputs and libraries. Paths and file timestamps are not hashed.
     pub fn compute(

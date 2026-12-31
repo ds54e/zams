@@ -1847,12 +1847,9 @@ impl Reading<'_> {
             return Ok(());
         }
         for (time, state) in accepted_samples(step, sim) {
-            let mut values = self.state_values(&sim.circuit, time, state)?;
-            if modulation_jump
-                && time == step.end
-                && std::ptr::eq(state, &*step.last)
-                && self.accumulator.spec.is_derivative()
-            {
+            let incoming = time == step.end && std::ptr::eq(state, &*step.last);
+            let mut values = self.state_values_at(&sim.circuit, time, state, incoming)?;
+            if modulation_jump && incoming && self.accumulator.spec.is_derivative() {
                 if let Some(start) = self.accumulator.prev {
                     let settled = (time, self.state_values(&sim.circuit, time, &sim.x)?);
                     snap_derivative_limit(start, &mut values, settled);
@@ -1901,6 +1898,10 @@ impl Reading<'_> {
     }
 
     pub(crate) fn state_values(&self, c: &Circuit, t: f64, x: &[f64]) -> Result<[f64; 2]> {
+        self.state_values_at(c, t, x, false)
+    }
+
+    fn state_values_at(&self, c: &Circuit, t: f64, x: &[f64], incoming: bool) -> Result<[f64; 2]> {
         let spec = self.accumulator.spec;
         let mut inputs = self.operands(t, |n| zams_solve::voltage(x, n));
         if let Some(opvars) = &self.opvars {
@@ -1908,7 +1909,7 @@ impl Reading<'_> {
             let time = if spec.analysis == "tran" { t } else { 0. };
             opvars
                 .signals
-                .sample_at(c, x, time, &mut values[..opvars.slots.len()])
+                .sample_transient(c, x, time, incoming, &mut values[..opvars.slots.len()])
                 .map_err(|e| crate::front::located_at(spec.origin.as_ref(), e))?;
             for (&slot, value) in opvars.slots.iter().zip(values) {
                 inputs[slot] = Operand { value, scale: 0. };
@@ -2582,6 +2583,15 @@ pub fn start<'a>(specs: &'a [Measure], analysis: &str, c: &Circuit) -> Result<Ve
     start_readings(specs, analysis, |spec| spec.start(c))
 }
 
+pub(crate) fn terminal_probes<'a>(
+    readings: &'a [Reading<'_>],
+) -> impl Iterator<Item = zams_solve::Terminal> + 'a {
+    readings
+        .iter()
+        .filter_map(|r| r.opvars.as_ref())
+        .flat_map(|v| v.signals.terminals())
+}
+
 pub(crate) fn start_deck<'a>(
     deck: &'a LoadedDeck,
     analysis: &str,
@@ -2795,6 +2805,7 @@ R1 x 0 1k
             circuit,
             config,
             &mut readings,
+            vec![],
             |_| Ok(()),
             |time, _, read| {
                 if time == 2e-9 || time == 4e-9 {

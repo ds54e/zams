@@ -6,6 +6,7 @@ use crate::disk_io::{invalid, Decoder, Encoder};
 use std::io::{ErrorKind, Read, Write};
 
 // Indices are bounded by 1e7. Leave white-only images byte compatible.
+const HAS_FMIN: u64 = 1u64 << 60;
 const HAS_FITTED: u64 = 1 << 61;
 const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
@@ -23,6 +24,109 @@ const MX_LANCZOS_DISABLED: &[u8; 8] = b"MXLZOFF1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
+
+// The tag occupies the old context-length slot. Its little-endian value
+// exceeds the maximum image size, so a legacy reader rejects the length
+// before copying any context. The stencil's previous time is already in
+// the controller. No method is inferred from the configured preference.
+const PROBE_QDT: &[u8; 8] = b"PROBQDT1";
+
+impl crate::Terminal {
+    fn encode(self, w: &mut Encoder) {
+        use crate::TerminalDevice::*;
+        let (kind, index) = match self.device {
+            Mos1(i) => (0, i),
+            Bjt(i) => (1, i),
+            Jfet(i) => (2, i),
+            Diode(i) => (3, i),
+            Bsim4(i) => (4, i),
+            Osdi(i) => (5, i),
+        };
+        w.word(kind);
+        w.word(index as u64);
+        w.word(self.pin as u64);
+    }
+}
+
+impl TerminalHistory {
+    // Bind waveform prefixes to the current law and sorted physical pins.
+    // The evolving charges and rates belong only in the checkpoint.
+    pub(crate) fn encode_prefix_pins(&self, w: &mut Encoder) {
+        w.blob(PROBE_QDT);
+        w.word(self.pins.len() as u64);
+        for p in &self.pins {
+            p.terminal.encode(w);
+        }
+    }
+
+    fn encode(&self, w: &mut Encoder) {
+        w.0.extend_from_slice(PROBE_QDT);
+        w.word((24 + self.pins.len() * 80) as u64);
+        w.float(self.start);
+        w.float(self.middle);
+        w.word(self.pins.len() as u64);
+        for p in &self.pins {
+            p.terminal.encode(w);
+            for v in [p.previous_q, p.q, p.rate]
+                .into_iter()
+                .chain(p.current)
+                .chain([p.settled])
+            {
+                w.float(v);
+            }
+        }
+    }
+
+    fn decode(c: &Circuit, end: f64, mut r: Decoder<'_>) -> Result<Self> {
+        use crate::TerminalDevice::*;
+        let start = r.nonnegative()?;
+        let middle = r.finite()?;
+        let count = r.count(80)?;
+        if count == 0
+            || count * 80 != r.0.len()
+            || start > end
+            || (middle != 0.5 && middle != GAMMA)
+        {
+            return Err(invalid());
+        }
+        let mut pins: Vec<terminal::PinState> = Vec::new();
+        pins.try_reserve_exact(count).map_err(|_| invalid())?;
+        for _ in 0..count {
+            let kind = r.word()?;
+            let i = r.size()?;
+            let device = match kind {
+                0 => Mos1(i),
+                1 => Bjt(i),
+                2 => Jfet(i),
+                3 => Diode(i),
+                4 => Bsim4(i),
+                5 => Osdi(i),
+                _ => return Err(invalid()),
+            };
+            let pin = r.size()?;
+            let terminal = crate::Terminal { device, pin };
+            if pin >= c.pin_count(device).ok_or_else(invalid)?
+                || pins.last().is_some_and(|p| p.terminal >= terminal)
+            {
+                return Err(invalid());
+            }
+            pins.push(terminal::PinState {
+                terminal,
+                previous_q: r.finite()?,
+                q: r.finite()?,
+                rate: r.finite()?,
+                current: [r.finite()?, r.finite()?, r.finite()?],
+                settled: r.finite()?,
+            });
+        }
+        Ok(Self {
+            start,
+            middle,
+            end,
+            pins,
+        })
+    }
+}
 
 enum Restore {
     Fresh,
@@ -274,7 +378,15 @@ impl Simulator {
                 if cell.draw_seed != cell.seed {
                     tag |= HAS_PARENT_DRAW;
                 }
-                w.word(tag);
+                if cell.fmin() != self.config.noise_fmin {
+                    return Err(error("noise_fmin changed since the last accepted cell"));
+                }
+                if let Some(low) = self.config.noise_fmin {
+                    w.word(tag | HAS_FMIN);
+                    w.float(low);
+                } else {
+                    w.word(tag);
+                }
                 if tag & HAS_PARENT_DRAW != 0 {
                     w.word(cell.draw_seed);
                 }
@@ -292,6 +404,10 @@ impl Simulator {
                         bank.encode(&mut w);
                     }
                 }
+            } else if let Some(low) = self.config.noise_fmin {
+                // Initial or muted clock with no held current yet.
+                w.word(HAS_FMIN);
+                w.float(low);
             }
         }
         w.float(c.next_h);
@@ -403,6 +519,9 @@ impl Simulator {
         if cp.time == 0. {
             w.0.extend_from_slice(UIC_START);
             w.flag(cp.uic_start);
+        }
+        if let Some(history) = &cp.terminal_history {
+            history.encode(&mut w);
         }
         w.finish_image(boundary, context, limit, prefix)
     }
@@ -680,17 +799,24 @@ impl Simulator {
         c.freeze_next_cell = false;
         if let Some(fmax) = self.config.noise_fmax {
             self.config.check_noise_horizon(cp.time)?;
-            if r.flag()? {
-                let tagged = r.word()?;
-                let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW | HAS_FITTED);
+            let present = r.flag()?;
+            let tagged = if present || self.config.noise_fmin.is_some() {
+                r.word()?
+            } else {
+                0
+            };
+            let low = (tagged & HAS_FMIN != 0).then(|| r.positive()).transpose()?;
+            if low != self.config.noise_fmin || (!present && tagged & !HAS_FMIN != 0) {
+                return Err(invalid());
+            }
+            if present {
+                let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW | HAS_FITTED | HAS_FMIN);
                 let seed = self.config.noise_seed().ok_or_else(invalid)?;
                 let draw_seed = if tagged & HAS_PARENT_DRAW != 0 {
                     r.word()?
                 } else {
                     seed
                 };
-                let max_c2 = r.fraction()?;
-                let current = r.finite_floats(n)?;
                 let width = 0.5 / fmax;
                 let active = NoiseCell::index_at(cp.time, width);
                 // The saved index distinguishes outgoing and already-settled
@@ -700,21 +826,26 @@ impl Simulator {
                 if index != active && !c.freeze_next_cell {
                     return Err(invalid());
                 }
+                // Reject unknown index bits before reading any variable-length cell data.
+                let max_c2 = r.fraction()?;
+                let current = r.finite_floats(n)?;
+                let band = low.map(|hz| Arc::new(crate::noise::FlickerBand::new(hz, fmax)));
                 c.noise_cell = Some(NoiseCell {
                     index,
                     seed,
                     draw_seed,
                     banks: if tagged & HAS_BANKS != 0 {
-                        crate::noise::Bank::decode(&mut r, fmax)?
+                        crate::noise::Bank::decode(&mut r, fmax, band.as_deref())?
                     } else {
                         Arc::default()
                     },
                     fmax,
                     fitted: if tagged & HAS_FITTED != 0 {
-                        crate::noise::Bank::decode(&mut r, fmax)?
+                        crate::noise::Bank::decode(&mut r, fmax, band.as_deref())?
                     } else {
                         Arc::default()
                     },
+                    band,
                     scale: self.config.noise_scale,
                     current,
                     max_c2,
@@ -933,6 +1064,25 @@ impl Simulator {
                 return Err(error("analog checkpoint startup mismatch (UIC)"));
             }
         }
+        cp.terminal_history = if let Some(rest) = r.0.strip_prefix(PROBE_QDT) {
+            r.0 = rest;
+            Some(Arc::new(TerminalHistory::decode(
+                &circuit,
+                cp.time,
+                Decoder(r.blob()?),
+            )?))
+        } else {
+            None
+        };
+        // A cached waveform already contains rows for the requested pins.
+        // Reject a mismatched image before installing any of its state.
+        if matches!(restore, Restore::VerifiedPrefix) {
+            match (&circuit.terminal_history, &cp.terminal_history) {
+                (None, None) => {}
+                (Some(requested), Some(saved)) if requested.same_pins(saved) => {}
+                _ => return Err(error("prefix checkpoint terminal current pins mismatch")),
+            }
+        }
         let context_len = r.size()?;
         if r.0.len() != context_len {
             return Err(invalid());
@@ -1005,6 +1155,91 @@ mod tests {
         let mut bytes = Vec::new();
         sim.save_analog(&mut bytes)?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn noise_fmin_checkpoint_continues_every_step_across_workers() -> Result<()> {
+        let build = |workers, low| {
+            let circuit = crate::parse_netlist(
+                "* flicker\nI1 0 out 10u\nR1 out 0 1meg\nD1 out 0 dm\n.model dm d(is=1e-14 kf=1e-12 af=1 cjo=10p)",
+            )?;
+            let config = Config {
+                white_noise_seed: Some(123),
+                noise_fmax: Some(1e6),
+                noise_fmin: low,
+                noise_flicker: true,
+                osdi_workers: workers,
+                initial_step: 2e-8,
+                max_step: 1e-7,
+                ..Default::default()
+            };
+            Simulator::new(circuit, config, vec![], true)
+        };
+        let low = 1e3_f64;
+        for value in [0., -1., f64::NAN, f64::INFINITY, 1e-13, 1e6, 2e6] {
+            assert!(build(1, Some(value)).is_err());
+        }
+        let mut expected = None;
+        for workers in [1, 4, 8] {
+            let mut live = build(workers, Some(low))?;
+            let mut restored = build(workers, Some(low))?;
+            let initial = save(&live)?;
+            restored.restart_analog(&initial[..])?;
+            let stop = 5e-6;
+            while live.time < 1.2e-6 {
+                live.step(stop)?;
+            }
+            let image = save(&live)?;
+            let index = live.controller.noise_cell.as_ref().unwrap().index;
+            let tag = HAS_BANKS | (1u64 << 60) | index;
+            let offset = image
+                .windows(8)
+                .position(|w| w == tag.to_le_bytes())
+                .unwrap();
+            assert_eq!(&image[offset + 8..offset + 16], &low.to_le_bytes());
+            for wrong in [None, Some(1e4)] {
+                assert!(build(workers, wrong)?.restart_analog(&image[..]).is_err());
+            }
+            // Recompute the checksum so malformed payloads reach the tag and
+            // frequency checks, including the reserved high index bits.
+            for (at, word) in [
+                (offset, tag | (1 << 59)),
+                (offset, tag ^ HAS_FMIN),
+                (offset + 8, f64::NAN.to_bits()),
+                (offset + 8, 1e4_f64.to_bits()),
+            ] {
+                let mut bad = image.clone();
+                bad[at..at + 8].copy_from_slice(&word.to_le_bytes());
+                let end = bad.len() - 8;
+                let hash = image_hash(FNV_OFFSET, &bad[..end]);
+                bad[end..].copy_from_slice(&hash.to_le_bytes());
+                assert!(restored.restart_analog(&bad[..]).is_err());
+            }
+            restored.restart_analog(&image[..])?;
+            assert_eq!(save(&restored)?, image);
+            let mut trajectory = Vec::new();
+            while live.time < stop {
+                let (a, _) = live.step(stop)?;
+                let (b, _) = restored.step(stop)?;
+                let bits = |s: &DenseStep| {
+                    [s.start, s.middle, s.end]
+                        .into_iter()
+                        .chain(s.first.iter().chain(&s.stage).chain(s.last.iter()).copied())
+                        .map(f64::to_bits)
+                        .collect::<Vec<_>>()
+                };
+                let point = bits(&a);
+                assert_eq!(point, bits(&b));
+                assert_eq!(live.trajectory_hash, restored.trajectory_hash);
+                trajectory.push((point, live.trajectory_hash));
+            }
+            assert_eq!(save(&restored)?, save(&live)?);
+            assert_eq!(
+                expected.get_or_insert_with(|| trajectory.clone()),
+                &trajectory
+            );
+        }
+        Ok(())
     }
 
     struct StaticR([Node; 2]);

@@ -121,8 +121,14 @@ def lock(rev, label, report):
     packages = tomllib.loads(data.decode())["package"]
     pins = sorted((p["name"], p["version"], p["source"], p["checksum"])
                   for p in packages if "source" in p)
-    if lines != 65 or not data.endswith(b"\n") or len(pins) != 3:
-        raise ValueError("Cargo.lock must have 65 lines and 3 external pins")
+    # G1 adds the zams-pattern package and one dependency in zams-solve.
+    # Check each endpoint independently so pre-G1 snapshots stay auditable.
+    internal = sorted(p["name"] for p in packages if "source" not in p)
+    legacy = ["zams-api", "zams-cli", "zams-detmath", "zams-osdi", "zams-solve", "zams-vams"]
+    rosters = {65: legacy, 70: sorted([*legacy, "zams-pattern"])}
+    if internal != rosters.get(lines) or not data.endswith(b"\n") or len(pins) != 3:
+        raise ValueError(f"{label} Cargo.lock must match the pre-G1 (65 lines) or G1 (70 lines) "
+                         "workspace and have 3 external pins")
     report.append(f"{label} Cargo.lock lines={lines} external-3={json.dumps(pins)}")
     return pins
 

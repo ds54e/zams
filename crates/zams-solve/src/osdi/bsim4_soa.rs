@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0 AND ECL-2.0
+// SPDX-License-Identifier: Apache-2.0 AND ECL-2.0 AND BSD-3-Clause
 // SPDX-FileCopyrightText: 2025 University of California
+// SPDX-FileCopyrightText: 1985 - 2018, Regents of the University of California and others
 // SPDX-FileCopyrightText: zams contributors
 // UC Berkeley BSIM Research Group, BSIM4 4.8.3
-// Modification notice (ECL-2.0 §4): Zams contributors adapted the b4temp.c
-// and b4ld.c equations for batched Rust evaluation and bias derivatives.
-// See THIRD_PARTY_NOTICES.md and LICENSES/ECL-2.0.txt.
+// Zams contributors adapted the equations from ngspice-47's b4temp.c and
+// b4ld.c for batched Rust evaluation and bias derivatives (ECL-2.0 §4).
+// See THIRD_PARTY_NOTICES.md, LICENSES/ECL-2.0.txt and LICENSES/BSD-3-Clause.txt.
 //! Quasi-static BSIM4.8.3 for the native batch evaluator.
 //!
 //! Transpose qualified cards once with [`Tile::new`]. [`Tile::eval_batch`]

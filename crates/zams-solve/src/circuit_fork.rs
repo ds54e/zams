@@ -138,6 +138,7 @@ impl Workspace {
             dc_stats: Default::default(),
             dc_scratch: None,
             floating_groups: Vec::new(),
+            jump_rates: None,
             sparse: Default::default(),
             uic_stats: Default::default(),
             lu_calls: (0, 0),
@@ -275,6 +276,7 @@ impl Circuit {
             }
         }
         let mut worker = self.clone();
+        worker.forensics = None;
         if cold {
             worker.restore_inputs()?;
             // A simulator already supplied its time-zero controls. Only

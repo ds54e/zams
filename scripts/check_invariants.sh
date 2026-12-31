@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare the staged and working trees against the branch point.
 set -euo pipefail
+script_dir=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
 head=$(git rev-parse HEAD)
 if (( $# )); then
@@ -20,13 +21,13 @@ elif ! base=$(git merge-base HEAD a476169866eb3de00c323802cc8909db8021823c 2>/de
 fi
 printf 'invariants base: %s\n' "$base" >&2
 git diff --exit-code "$base" -- 'docs/status.*' docs/timings.json 'docs/subsystems.*'
-test "$(wc -l <Cargo.lock)" -eq 65
-test "$(grep -c '^source = ' Cargo.lock)" -eq 3
-python3 - "$base" <<'PY'
+python3 - "$base" "$script_dir" <<'PY'
 from collections import Counter
 import pathlib, re, subprocess, sys
 
 base = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+from check_workspace_dag import check_lock, workspace
 
 def git(*args):
     return subprocess.check_output(['git', *args]).decode(errors='surrogateescape')
@@ -53,12 +54,25 @@ closing = re.search(r'(?i)\b(?:fix(?:e[ds])?|close[ds]?|resolve[ds]?):?\s+'
 if closing:
     sys.exit(f'commit message would auto-close an issue: {closing[0]}')
 
-# The hybrid release changes only the six workspace package versions.
+# Enforce the exact workspace and external pins even when the base is HEAD.
+try:
+    check_lock()
+    workspace()
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(str(error))
+
+# Permit only the G1 package and solve edge when crossing the split.
+# Once the base includes the leaf, only workspace versions may change.
 old_version = git('show', base+':VERSION').strip()
 version = pathlib.Path('VERSION').read_text().strip()
 expected = git('show', base+':Cargo.lock').replace(f'version = "{old_version}"', f'version = "{version}"')
-if pathlib.Path('Cargo.lock').read_text() != expected:
-    sys.exit('Cargo.lock changed beyond the workspace version bump')
+if 'name = "zams-pattern"' not in expected:
+    pattern = f'[[package]]\nname = "zams-pattern"\nversion = "{version}"\n\n'
+    solve = (f'[[package]]\nname = "zams-solve"\nversion = "{version}"\n'
+             'dependencies = [\n "zams-api",\n "zams-osdi",\n')
+    expected = expected.replace(solve + ']', pattern + solve + ' "zams-pattern",\n]', 1)
+if pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
+    sys.exit('Cargo.lock changed beyond the G1 split or workspace version bump')
 
 # Count raw identifiers and test templates such as fn $name() as well.
 tests = re.compile(r'#\s*\[\s*test\s*\]\s*(?:#\[[^\n]*?\]\s*)*'

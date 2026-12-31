@@ -1,6 +1,7 @@
 """Test workspace boundaries and test accounting with real Git snapshots."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import unittest
 
 from scripts import cargo_toml
 from scripts.check_test_migration_ledger import extract_tests
-from scripts.check_workspace_dag import ALLOWED, TARGET
+from scripts.check_workspace_dag import ALLOWED, TARGET, census, verify_head, workspace_graph
 from scripts.tests.test_charter_gates import GateTest, ROOT, SCRIPTS
 
 
@@ -74,10 +75,10 @@ class GovernanceWorkflow(GateTest):
 class WorkspaceGraph(GateTest):
     def setUp(self):
         super().setUp()
-        self.copy("Cargo.lock")
+        self.copy_workspace()
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
-        self.package("zams-api", source="")
-        self.package("zams-solve", '[dependencies]\nzams-api = { path = "../zams-api" }', "")
+        for manifest in self.repo.glob("crates/*/Cargo.toml"):
+            self.write(manifest.parent / "src/lib.rs", SAFE)
         self.base = self.commit()
 
     def package(self, name, extra="", source=SAFE):
@@ -87,12 +88,44 @@ class WorkspaceGraph(GateTest):
     def dag(self, *args, error=None):
         self.check(sys.executable, DAG, *args, error=error)
 
+    def future_workspace(self, base=None):
+        # Exercise the broader TARGET boundaries independently of G1 admission.
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            members, _, _ = workspace_graph()
+            totals = census(members, base or self.base)
+            if base is None:
+                verify_head(totals)
+        finally:
+            os.chdir(original)
+
+    def test_solve_requires_pattern_and_pattern_is_a_leaf(self):
+        self.dag()
+        self.package("zams-pattern", '[dependencies]\nzams-api = { path = "../zams-api" }')
+        self.dag(error="forbidden dependency zams-pattern -> zams-api")
+        self.package("zams-pattern", '[dependencies]\nzams-solve = { path = "../zams-solve" }')
+        self.dag(error="dependency cycle")
+        self.package("zams-pattern")
+        manifest = self.repo / "crates/zams-solve/Cargo.toml"
+        self.write(manifest, manifest.read_text().replace('zams-pattern = { path = "../zams-pattern" }', ''))
+        self.dag(error="expected the G1 workspace graph")
+
+    def test_exact_internal_packages_and_edges(self):
+        lock = (self.repo / "Cargo.lock").read_text()
+        for name in ("zams-api", "zams-lin"):
+            self.write("Cargo.lock", lock.replace('name = "zams-pattern"', f'name = "{name}"'))
+            self.dag(error="expected exactly")
+        self.write("Cargo.lock", lock.replace(' "zams-pattern",', ' "zams-api",'))
+        self.dag(error="expected zams-solve dependencies")
+
     def test_all_target_and_legacy_edges_can_coexist(self):
         self.assertEqual(len(TARGET), 15)
         for name, edges in ALLOWED.items():
             lines = [f'{dep} = {{ path = "../{dep}" }}' for dep in sorted(edges)]
             self.package(name, "\n".join(["[dependencies]", *lines]))
-        self.dag()
+        self.future_workspace()
+        self.dag(error="expected the G1 workspace graph")
 
     def test_cycles_include_target_and_aliased_dependencies(self):
         self.package("zams-api", """[target.'cfg(target_os = "linux")'.build-dependencies]
@@ -116,7 +149,7 @@ class WorkspaceGraph(GateTest):
         """)
         self.package("zams-pattern")
         self.package("zams-lin", "[dependencies]\nalias.workspace = true")
-        self.dag()
+        self.future_workspace()
         self.package("zams-device-ir", "[dependencies.alias]\nworkspace = true")
         self.dag(error="zams-device-ir -> zams-pattern")
 
@@ -148,9 +181,9 @@ class WorkspaceGraph(GateTest):
     def test_safe_crate_requires_real_crate_attribute(self):
         for source in ("", "// " + SAFE, f'const S: &str = "{SAFE}";',
                        f"mod nested {{ {SAFE} }}", "#![deny(unsafe_code)]"):
-            self.package("zams-lin", source=source)
+            self.package("zams-pattern", source=source)
             self.dag(error="requires #![forbid(unsafe_code)]")
-        self.package("zams-lin", source="//! crate\n#![allow(dead_code)]\n#![ forbid ( unsafe_code ) ]")
+        self.package("zams-pattern", source="//! crate\n#![allow(dead_code)]\n#![ forbid ( unsafe_code ) ]")
         self.dag()
 
     def test_unauthorized_or_changed_external_lock_pins(self):
@@ -169,13 +202,13 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text", lock[:-1] + "\r"):
             self.write("Cargo.lock", change)
-            self.dag(error="65 lines ending with a newline")
+            self.dag(error="70 lines ending with a newline")
 
     def test_external_edges_are_package_specific_in_lock_and_manifest(self):
         dep = '[dependencies]\nloader = { package = "libloading", version = "0.8.9" }'
         for name in ("zams-osdi", "zams-osdi-legacy"):
             self.package(name, dep)
-        self.dag()
+        self.future_workspace()
         for name in ("zams-lin", "zams-api", "zams-detmath"):
             self.package(name, dep)
             self.dag(error=f"{name}: unapproved external dependency libloading")
@@ -247,9 +280,10 @@ class WorkspaceGraph(GateTest):
         self.dag("--base", base, error="target_feature")
         self.write(API, code)
         self.package("zams-osdi-legacy", source='unsafe extern "C" fn api() {}')
-        self.dag("--base", base)
+        self.future_workspace(base)
         self.package("zams-osdi-legacy", source="debug_assert!(false);")
-        self.dag("--base", base, error="debug_assert")
+        with self.assertRaisesRegex(ValueError, "debug_assert"):
+            self.future_workspace(base)
 
 
 class MigrationLedger(GateTest):

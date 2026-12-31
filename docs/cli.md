@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.74.0
+  tag=v0.75.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.74.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.74.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.75.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.75.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.74.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.74.0`.
+- Build from source with `git clone --branch v0.75.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.75.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.74.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.75.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -334,6 +334,32 @@ The document includes structured diagnostics on failure. Read the ordered
 columns and rows under `runs[].table`. Repeat `-o` on a deck for complete
 files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 [OpenSTA path checks](sta-paths.md) report timing separately from agreement.
+
+### Inspect a failed solve
+
+Use `--forensics-out failure.json` with `sim`, `op` or `dc` to record the first
+failed solve in deck order. The CLI writes a separate `zams.forensics/1`
+document and preserves the simulation error. Successful solves leave the file
+alone. The `threads` field points to `solver_threads=N` on stderr so the same
+failure has identical JSON bytes across worker counts. With `--json`, the
+command's worker budget also appears in `provenance.threads` on stdout.
+
+The report gives the phase, exit reason, failing stage time `t`, last accepted
+time `t_accepted` and attempted interval `dt` in seconds. A stage can fall
+inside the interval. It includes the step counts, Newton iterations in the
+last attempt, integration method, DC stage, limiting, clamps and breakpoint.
+The five largest signed equation residuals are ordered by decreasing magnitude,
+then increasing zero-based equation index. Each row includes the node or
+branch name, Newton correction `dx` and magnitude divided by the row's absolute
+tolerance. Unavailable corrections and nonfinite numbers appear as `null`.
+
+For a single transient, add `--checkpoint-on-failure last.ckp`. Zams keeps
+one accepted snapshot with its measurement history. Resume with
+`--restore last.ckp` on the same deck and settings. The first new step starts
+at the saved endpoint. A DC or first-step failure leaves the checkpoint path
+untouched and reports the reason on stderr and in the JSON. Use separate paths
+for the report, input deck, restart image and any other outputs. Omit clock
+windows, incremental mode and AC or stability snapshots with these flags.
 
 ## Checks and diagnostics
 

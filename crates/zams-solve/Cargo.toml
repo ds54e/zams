@@ -3,7 +3,7 @@ repository.workspace = true
 name = "zams-solve"
 version.workspace = true
 edition = "2021"
-license = "Apache-2.0 AND ECL-2.0"
+license = "Apache-2.0 AND ECL-2.0 AND BSD-3-Clause"
 
 [features]
 # Include standalone research solvers and their regression tests.
@@ -16,6 +16,7 @@ verify-driver-breaks = []
 [dependencies]
 zams-api = { path = "../zams-api" }
 zams-osdi = { path = "../zams-osdi" }
+zams-pattern = { path = "../zams-pattern" }
 
 
 [[bench]]

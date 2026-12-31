@@ -29,6 +29,8 @@ pub(crate) use solve_plan::Reach;
 use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
+use zams_pattern::inverse;
+pub use zams_pattern::{scatter_csr_values, StructuralSingularity};
 
 impl HelixLu {
     pub(crate) fn newton_plan_with_ordering(
@@ -81,25 +83,44 @@ pub struct PatternMap {
     pub csr_to_csc: Vec<usize>,
 }
 
-fn check_offsets(n: usize, ptr: &[usize], slots: usize) -> Result<()> {
-    if n.checked_add(1) != Some(ptr.len())
-        || ptr.first() != Some(&0)
-        || ptr.last() != Some(&slots)
-        || ptr.windows(2).any(|p| p[0] > p[1])
-    {
-        return Err(error("invalid sparse matrix offsets"));
+impl From<zams_pattern::PatternMap> for PatternMap {
+    fn from(map: zams_pattern::PatternMap) -> Self {
+        let zams_pattern::CscPattern {
+            n,
+            col_ptr,
+            row_idx,
+        } = map.pattern;
+        Self {
+            pattern: CscPattern {
+                n,
+                col_ptr,
+                row_idx,
+            },
+            csr_to_csc: map.csr_to_csc,
+        }
     }
-    Ok(())
+}
+
+fn check_offsets(n: usize, ptr: &[usize], slots: usize) -> Result<()> {
+    zams_pattern::check_offsets(n, ptr, slots).map_err(error)
 }
 
 impl CscPattern {
+    fn as_view(&self) -> zams_pattern::CscView<'_> {
+        zams_pattern::CscView {
+            n: self.n,
+            col_ptr: &self.col_ptr,
+            row_idx: &self.row_idx,
+        }
+    }
+
     /// Strongly connected components under a simultaneous row/column permutation.
     pub fn diagonal_blocks(&self) -> Vec<Vec<usize>> {
         ordering::btf(self, &(0..self.n).collect::<Vec<_>>())
     }
 
     fn column(&self, j: usize) -> Range<usize> {
-        self.col_ptr[j]..self.col_ptr[j + 1]
+        self.as_view().column(j)
     }
 
     // For a reciprocal island the columns are also its KCL rows.
@@ -119,10 +140,9 @@ impl CscPattern {
 
     /// CSR columns may be unsorted. Each coordinate must have one declared slot.
     pub fn from_csr(n: usize, row_ptr: &[usize], col_idx: &[usize]) -> Result<PatternMap> {
-        check_offsets(n, row_ptr, col_idx.len())?;
-        Self::from_rows(n, col_idx.len(), |i| {
-            col_idx[row_ptr[i]..row_ptr[i + 1]].iter().copied()
-        })
+        zams_pattern::CscPattern::from_csr(n, row_ptr, col_idx)
+            .map(Into::into)
+            .map_err(error)
     }
 
     pub fn from_matrix(matrix: &Matrix) -> Result<PatternMap> {
@@ -131,56 +151,14 @@ impl CscPattern {
         })
     }
 
-    // Walk the original rows twice so a frozen matrix never needs a second
-    // copy of its CSR offsets and columns just to bind the scatter slots.
     fn from_rows<I: Iterator<Item = usize>>(
         n: usize,
         nnz: usize,
         columns: impl Fn(usize) -> I,
     ) -> Result<PatternMap> {
-        let mut col_ptr = vec![0; n + 1];
-        let mut seen = vec![NONE; n];
-        for i in 0..n {
-            for j in columns(i) {
-                if j >= n || seen[j] == i {
-                    return Err(error("out-of-range or duplicate CSR column"));
-                }
-                seen[j] = i;
-                col_ptr[j + 1] += 1;
-            }
-        }
-        for j in 0..n {
-            col_ptr[j + 1] += col_ptr[j];
-        }
-        let mut next = seen;
-        next.copy_from_slice(&col_ptr[..n]);
-        let mut row_idx = vec![0; nnz];
-        let mut csr_to_csc = Vec::with_capacity(nnz);
-        for i in 0..n {
-            for j in columns(i) {
-                let dst = &mut next[j];
-                row_idx[*dst] = i;
-                csr_to_csc.push(*dst);
-                *dst += 1;
-            }
-        }
-        Ok(PatternMap {
-            pattern: Self {
-                n,
-                col_ptr,
-                row_idx,
-            },
-            csr_to_csc,
-        })
-    }
-}
-
-/// Scatter into the slots returned by `CscPattern::from_csr`.
-pub fn scatter_csr_values<T: Copy>(csr_values: &[T], csr_to_csc: &[usize], csc_values: &mut [T]) {
-    assert_eq!(csr_values.len(), csr_to_csc.len());
-    assert_eq!(csr_values.len(), csc_values.len());
-    for (&value, &dst) in csr_values.iter().zip(csr_to_csc) {
-        csc_values[dst] = value;
+        zams_pattern::CscPattern::from_rows(n, nnz, columns)
+            .map(Into::into)
+            .map_err(error)
     }
 }
 
@@ -273,96 +251,14 @@ pub trait SparseLuBackend<T = f64>: Sized + Send {
     }
 }
 
-/// Hall witness from an exhausted alternating-path search on the MNA pattern.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StructuralSingularity {
-    /// Column for which matching failed.
-    pub unmatched: usize,
-    /// Columns competing for the rows below, in original matrix order.
-    pub columns: Vec<usize>,
-    /// All structural neighbors of those columns. Fewer rows than columns
-    /// proves the matrix has no perfect matching, for any numerical values.
-    pub rows: Vec<usize>,
-}
-
-impl std::fmt::Display for StructuralSingularity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "structurally singular matrix at column {}: columns {:?} share only rows {:?}",
-            self.unmatched, self.columns, self.rows
-        )
-    }
-}
-
 fn matching(a: &CscPattern) -> Result<Vec<usize>> {
     match_columns(a).map_err(|witness| error(witness.to_string()))
 }
 
-// Start with natural diagonal matches, then greedily match free endpoints.
-// Augment along shortest paths so a missing diagonal doesn't displace
-// an entire chain of good matches. Sorted CSC rows break ties.
 pub(crate) fn match_columns(
     a: &CscPattern,
 ) -> std::result::Result<Vec<usize>, StructuralSingularity> {
-    let mut matched = vec![NONE; a.n];
-    let mut owner = vec![NONE; a.n];
-    for j in 0..a.n {
-        if a.row_idx[a.column(j)].binary_search(&j).is_ok() {
-            matched[j] = j;
-            owner[j] = j;
-        }
-    }
-    for (j, row) in matched.iter_mut().enumerate() {
-        if *row == NONE {
-            if let Some(&i) = a.row_idx[a.column(j)].iter().find(|&&i| owner[i] == NONE) {
-                *row = i;
-                owner[i] = j;
-            }
-        }
-    }
-    let mut seen = vec![NONE; a.n];
-    let mut parent = vec![NONE; a.n];
-    let mut queue = std::collections::VecDeque::new();
-    'roots: for root in 0..a.n {
-        if matched[root] != NONE {
-            continue;
-        }
-        queue.clear();
-        queue.push_back(root);
-        while let Some(j) = queue.pop_front() {
-            for &i in &a.row_idx[a.column(j)] {
-                if seen[i] == root {
-                    continue;
-                }
-                seen[i] = root;
-                parent[i] = j;
-                if owner[i] != NONE {
-                    queue.push_back(owner[i]);
-                    continue;
-                }
-                let mut row = i;
-                while row != NONE {
-                    let col = parent[row];
-                    owner[row] = col;
-                    row = std::mem::replace(&mut matched[col], row);
-                }
-                continue 'roots;
-            }
-        }
-        // The exhausted alternating search is a Hall witness: these
-        // columns can reach fewer distinct rows than they require.
-        let rows: Vec<_> = (0..a.n).filter(|&i| seen[i] == root).collect();
-        let mut columns: Vec<_> = rows.iter().map(|&i| owner[i]).collect();
-        columns.push(root);
-        columns.sort_unstable();
-        return Err(StructuralSingularity {
-            unmatched: root,
-            columns,
-            rows,
-        });
-    }
-    Ok(matched)
+    zams_pattern::match_columns(&a.as_view())
 }
 
 /// Find a perfect matching using as many of the optional diagonals as possible.
@@ -1013,14 +909,6 @@ fn shunted_conductance_block(
     // Every proper subset has a branch leaving it. Resolve even the
     // weakest branch so a strong shunt cannot mask a weakly tied wire.
     shunt.is_finite() && shunt.min(weakest) > 64. * uncertainty
-}
-
-fn inverse(order: &[usize]) -> Vec<usize> {
-    let mut inv = vec![0; order.len()];
-    for (k, &j) in order.iter().enumerate() {
-        inv[j] = k;
-    }
-    inv
 }
 
 // Bound fill for *any* numeric row pivot sequence. In the bipartite graph

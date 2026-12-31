@@ -217,10 +217,12 @@ impl LoadedDeck {
             Some(hz) if v.eq_ignore_ascii_case("auto") => Ok(hz),
             _ => scalar(v),
         })?;
+        let fmin = setting(flags, options, "fmin", scalar)?;
         let seed = setting(flags, options, "seed", |v| Ok(crate::integer::<u64>(v)?))?;
         let scale = setting(flags, options, "scale", scalar)?;
         let Some(fmax) = fmax else {
-            if seed.is_some()
+            if fmin.is_some()
+                || seed.is_some()
                 || scale.is_some()
                 || flags.contains_key("--noise-flicker")
                 || options.contains_key("trannoise_flicker")
@@ -242,6 +244,18 @@ impl LoadedDeck {
         config.white_noise_seed = Some(seed.unwrap_or(0));
         config.noise_fmax = Some(fmax);
         config.noise_flicker = self.flicker_enabled(flags)?;
+        if let Some(low) = fmin {
+            if !low.is_finite() || low <= 0. || low >= fmax {
+                return Err("--noise-fmin must be finite, positive and below noise fmax".into());
+            }
+            if fmax / low > Config::MAX_NOISE_BAND_RATIO {
+                return Err("--noise-fmin is too low: fmax/fmin must not exceed 1e18".into());
+            }
+            if !config.noise_flicker {
+                return Err("--noise-fmin requires --noise-flicker or a flicker noise card".into());
+            }
+            config.noise_fmin = Some(low);
+        }
         config.noise_stop = Some(stop);
         config.noise_names = self
             .elements()
@@ -282,6 +296,91 @@ mod tests {
         args.extend(options.split_whitespace().map(str::to_owned));
         run_with_output(args, || Ok(Box::new(io::sink())))?;
         Ok((fs::read(wave)?, fs::read_to_string(json)?))
+    }
+
+    const PINK: &str = "diode flicker\nI1 0 out 10u\nR1 out 0 1meg\nD1 out 0 dm\n.model dm d(is=1e-14 kf=1e-12 af=1 cjo=10p)\n.tran 50n 2u\n";
+    const NOISE: &str = "--noise-fmax 1meg --noise-flicker --noise-seed 123";
+
+    #[test]
+    fn noise_fmin_requires_a_valid_flicker_band() {
+        for low in ["0", "-1", "NaN", "inf", "1meg", "2meg", "invalid"] {
+            let err = simulate(RC, &format!("{NOISE} --noise-fmin {low}")).unwrap_err();
+            assert!(err.to_string().contains("--noise-fmin"), "{low}: {err}");
+        }
+        for options in [
+            "--noise-fmin 1k",
+            "--noise-flicker --noise-fmin 1k",
+            "--noise-fmax 1meg --noise-fmin 1k",
+        ] {
+            assert!(simulate(RC, options).is_err(), "{options}");
+        }
+        let err = simulate(RC, &format!("{NOISE} --noise-fmin 1e-13")).unwrap_err();
+        assert!(err.to_string().contains("fmax/fmin must not exceed 1e18"));
+        assert!(simulate(RC, &format!("{NOISE} --noise-fmin 1e-12")).is_ok());
+    }
+
+    #[test]
+    fn noise_fmin_accepted_waveform_is_bit_exact_across_workers() -> Result<()> {
+        let options = format!("{NOISE} --noise-fmin 1k");
+        let (reference, report) = simulate(PINK, &format!("{options} --threads 1"))?;
+        assert_eq!(object(object(&report)?["trannoise"])?["fmin_hz"], "1000");
+        for threads in [4, 8] {
+            let (wave, _) = simulate(PINK, &format!("{options} --threads {threads}"))?;
+            assert_eq!(wave, reference);
+        }
+        assert_ne!(simulate(PINK, NOISE)?.0, reference);
+        assert_ne!(
+            simulate(PINK, &format!("{NOISE} --noise-fmin 10k"))?.0,
+            reference
+        );
+        let card = format!("{PINK}.trannoise fmax=1meg seed=123 flicker=yes");
+        assert_eq!(simulate(&card, "--noise-fmin 1k")?.0, reference);
+        Ok(())
+    }
+
+    // Captured from rc/v0.70.0 on x86-64 Linux. The normal generator uses
+    // platform libm, so only pin the golden bytes on this platform.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn omitted_noise_fmin_preserves_baseline_csv_waveform_and_checkpoint() -> Result<()> {
+        use zams_solve::{fnv1a, FNV_OFFSET};
+        let dir = Scratch::new()?;
+        let path = |name| dir.0.join(name);
+        let deck = path("noise.sp");
+        let csv = path("out.csv");
+        let wave = path("run.zwf");
+        let checkpoint = path("run.ckp");
+        fs::write(&deck, PINK)?;
+        let mut args = vec![
+            "--netlist".into(),
+            deck.display().to_string(),
+            "--probe".into(),
+            "v(out)".into(),
+        ];
+        args.extend(NOISE.split_whitespace().map(str::to_owned));
+        run_with_output(args.clone(), || Ok(Box::new(fs::File::create(&csv)?)))?;
+        args.extend([
+            "--wave-grid".into(),
+            "accepted".into(),
+            "--wave-out".into(),
+            wave.display().to_string(),
+            "--save-state".into(),
+            checkpoint.display().to_string(),
+        ]);
+        run_with_output(args, || Ok(Box::new(io::sink())))?;
+        for (file, len, hash) in [
+            (csv, 1854, 0x3fec7aece3c77ff0),
+            (wave, 1090, 0xa8878e39ac06ec21),
+            (checkpoint, 528, 0x37bd8ac742a33315),
+        ] {
+            let bytes = fs::read(&file)?;
+            assert_eq!(
+                (bytes.len(), fnv1a(FNV_OFFSET, &bytes)),
+                (len, hash),
+                "{file:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

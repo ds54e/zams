@@ -50,8 +50,8 @@ impl Plan {
                         "--threads" | "--top" | "--mode" | "--tick" | "--sync"
                         | "--digital-backend" | "--sv-backend" | "--digital-engine"
                         | "--max-step" | "--errpreset" | "--wave-grid" | "--noise-seed"
-                        | "--noise-fmax" | "--noise-flicker" | "--noise-scale" | "--probe"
-                        | "--min-pulse-ps" | "--define" | "-D" | "--set" | "--temp"
+                        | "--noise-fmax" | "--noise-fmin" | "--noise-flicker" | "--noise-scale"
+                        | "--probe" | "--min-pulse-ps" | "--define" | "-D" | "--set" | "--temp"
                         | "--variation" | "--param-seed" | "--runner-a2d" | "--runner-d2a" => value,
                         _ => return Err(format!("unsupported branch option {key}").into()),
                     };

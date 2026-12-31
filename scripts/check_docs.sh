@@ -27,6 +27,8 @@ from urllib.parse import unquote, urlsplit
 
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
+from scripts.check_workspace_dag import CURRENT, check_lock
+
 try:
     from tomllib import loads as parse_toml
 except ModuleNotFoundError:
@@ -103,13 +105,14 @@ def external_pins(packages):
     return Counter((p["name"], p["version"], p["source"], p.get("checksum"))
                    for p in packages if "source" in p)
 
-# Keep the root dependency budget independent of the optional runner workspaces.
-root_pins = external_pins(check_lock_versions("Cargo.lock"))
+# Share the DAG gate's exact package roster, versions, edges and external pins.
+if Counter(workspace["members"]) != Counter(f"crates/{name}" for name in CURRENT):
+    fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+try:
+    root_pins = external_pins(check_lock())
+except (OSError, ValueError, KeyError, TypeError) as error:
+    fail(str(error))
 external = sorted(pin[:2] for pin in root_pins.elements())
-lock = read("Cargo.lock")
-if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
-        or [n for n, _ in external] != ["cfg-if", "libloading", "windows-link"]):
-    fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
 for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
              "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
@@ -261,7 +264,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
+0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
@@ -291,15 +294,16 @@ for rel in ("docs/cli-help.txt", "docs/benchmarks.json", notes):
         fail(f"missing tracked public reference: {rel}")
 if {f for f in tracked if posixpath.basename(f) == "cli-help.txt"} != {"docs/cli-help.txt"}:
     fail("docs/cli-help.txt must be the only CLI help transcript")
-docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md")}
-if not docs[notes].startswith(f"# Zams v{ver}\n"):
-    fail(f"{notes}: expected heading for Zams v{ver}")
+docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
+for rel in (notes, "docs/index.md", "llms.txt"):
+    if not docs.get(rel, "").startswith(f"# Zams v{ver}\n"):
+        fail(f"{rel}: expected heading for Zams v{ver}")
 provenance = "docs/provenance.md"
 reports = {"docs/status.md", "docs/subsystems.md"}
 sealed = reports | {provenance}
 history_page = "docs/benchmarks-history.md"
-roots = {"README.md", "docs/README.md", "AGENTS.md"}
-pages = {f for f in docs if f.startswith("docs/")} - sealed - {"docs/CHANGELOG.md", "docs/README.md"}
+roots = {"README.md", "docs/README.md", "docs/index.md", "llms.txt", "AGENTS.md"}
+pages = {f for f in docs if f.startswith("docs/")} - sealed - roots - {"docs/CHANGELOG.md"}
 active = roots | pages
 examples = "crates/zams-cli/examples/"
 checked_docs = set(docs) - reports

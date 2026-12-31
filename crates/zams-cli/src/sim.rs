@@ -3,6 +3,7 @@ mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod dwr;
 mod fixed_clock;
+pub(crate) mod forensics;
 pub(crate) mod noise;
 #[cfg(test)]
 mod sparse_lu_tests;
@@ -76,11 +77,19 @@ With .option savecurrents, named branch currents supplement default or requested
   --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
                        Use --profile to retain the trajectory hash for a profiled restart.
+  --forensics-out FILE Write zams.forensics/1 JSON on DC initialization or transient failure.
+                       Reports the five largest residuals. Worker count goes to stderr.
+  --checkpoint-on-failure FILE
+                       Save the last accepted transient endpoint for --restore on failure.
+                       No checkpoint before the first accepted step. Use a single transient.
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
   --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
                        auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
+  --noise-fmin HZ      Set the lowest flicker corner independently of stop time.
+                       Requires flicker noise, 0 < fmin < fmax and fmax/fmin <= 1e18.
+                       White noise is unchanged.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
@@ -296,12 +305,15 @@ fn parse_sim_flags(
             "--wave-format",
             "--wave-grid",
             "--save-state",
+            "--forensics-out",
+            "--checkpoint-on-failure",
             "--save-at",
             "--restart",
             "--restore",
             "--checkpoint-in",
             "--checkpoint-out",
             "--noise-fmax",
+            "--noise-fmin",
             "--noise-seed",
             "--noise-flicker",
             "--noise-scale",
@@ -495,8 +507,10 @@ fn apply_preset(
         for key in [
             "--restart",
             "--save-state",
+            "--checkpoint-on-failure",
             "--incremental",
             "--noise-fmax",
+            "--noise-fmin",
             "--noise-seed",
             "--noise-flicker",
             "--noise-scale",
@@ -965,7 +979,7 @@ fn case_insensitive_key(path: &Path) -> PathBuf {
 
 const FOLD_OUTPUT_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
-fn output_collision_key(path: &Path) -> PathBuf {
+pub(crate) fn output_collision_key(path: &Path) -> PathBuf {
     if FOLD_OUTPUT_CASE {
         case_insensitive_key(path)
     } else {
@@ -975,7 +989,10 @@ fn output_collision_key(path: &Path) -> PathBuf {
 
 // Canonical paths resolve symlinks, but two distinct names can still refer
 // to one inode. Only scan the reserved paths for an existing hard link.
-fn check_destination(path: &Path, reserved: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
+pub(crate) fn check_destination(
+    path: &Path,
+    reserved: &std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
     let collision = reserved.contains(&output_collision_key(path));
     #[cfg(unix)]
     let collision = collision || {
@@ -1211,6 +1228,7 @@ fn solve_rung(
     let mut sim = start_transient(deck, circuit, config, &resistances)?;
     let max_step = sim.config.max_step;
     let mut readings = crate::measure::start_deck(deck, "tran", &sim.circuit)?;
+    sim.track_terminal_currents(&crate::measure::terminal_probes(&readings).collect::<Vec<_>>())?;
     crate::measure::sample_at(&mut readings, &sim.circuit, 0., &sim.x)?;
     let jumps = prepare_transient(&mut sim, deck, &resistances)?;
     let projection = if accepted_grid {
@@ -1607,6 +1625,14 @@ fn run_with_output(
         }
     }
     let mut options = crate::solver_options::SolverOptions::take(&mut flags)?;
+    let failure_checkpoint = flags.contains_key("--checkpoint-on-failure");
+    if failure_checkpoint || flags.contains_key("--forensics-out") {
+        for flag in ["--actimes", "--stbtimes", "--incremental"] {
+            if flags.contains_key(flag) {
+                return Err(format!("failure outputs cannot be combined with {flag}").into());
+            }
+        }
+    }
     let (solver_env, _) = solver_environment(options.explicit_batch())?;
     if flags.get("--preset").is_some_and(|p| p == "vx") {
         if clock_period.is_some()
@@ -1766,6 +1792,7 @@ fn run_with_output(
         && !flags.contains_key("--temp")
         && !flags.contains_key("--typed-vams")
         && !flags.contains_key("--noise-fmax")
+        && !flags.contains_key("--noise-fmin")
         && !cards.rc_runs.is_empty()
         && !cards.control.present
         && cards.sets.is_empty()
@@ -1804,7 +1831,8 @@ fn run_with_output(
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
-        && (flags.contains_key("--save-state")
+        && (failure_checkpoint
+            || flags.contains_key("--save-state")
             || flags.contains_key("--restart")
             || cache_dir.is_some())
     {
@@ -1825,7 +1853,9 @@ fn run_with_output(
             return Err(format!("unsupported --wave-format {format}, use zwf").into());
         }
     }
-    if (flags.contains_key("--save-state") || flags.contains_key("--restart")) && !axes.is_empty() {
+    if (failure_checkpoint || flags.contains_key("--save-state") || flags.contains_key("--restart"))
+        && !axes.is_empty()
+    {
         return Err("analog disk restart requires a single sweep point".into());
     }
     let control::Outputs {
@@ -1929,6 +1959,14 @@ fn run_with_output(
     let save_state = flags
         .get("--save-state")
         .map(|s| dest(publish::regular_output_path(Path::new(s))?))
+        .transpose()?;
+    let forensics_path = flags
+        .get("--forensics-out")
+        .map(|s| dest(forensics::destination(s)?))
+        .transpose()?;
+    let failure_path = flags
+        .get("--checkpoint-on-failure")
+        .map(|s| dest(forensics::destination(s)?))
         .transpose()?;
     let mut raw = requests
         .iter()
@@ -2185,14 +2223,31 @@ fn run_with_output(
                 return Err("inconsistent sweep output columns".into());
             }
             probes = signals;
+            let live_pins = probes.iter().any(|probe| {
+                matches!(probe, Probe::Device(label)
+                if crate::analysis::op::transient_terminal(&deck, &circuit, label).is_some())
+            });
+            let mut devices = crate::analysis::op::Signals::default();
+            let mut device_columns = Vec::new();
             let mut transforms = Vec::with_capacity(probes.len());
             let nodes = probes
                 .iter()
                 .map(|probe| {
                     let label = probe.to_string();
+                    if live_pins
+                        && matches!(probe, Probe::Device(_))
+                        && raw::bind_static(&deck, &circuit, &label).is_err()
+                    {
+                        devices
+                            .bind_label(&deck, &circuit, &label)
+                            .map_err(|e| card_outputs.error(&label, e))?;
+                        device_columns.push(transforms.len());
+                        transforms.push(None);
+                        return Ok((zams_solve::GROUND, zams_solve::GROUND));
+                    }
                     let raw::BoundSignal(p, n, law) = raw::bind_signal(&deck, &circuit, &label)
                         .map_err(|e| card_outputs.error(&label, e))?;
-                    transforms.push(law);
+                    transforms.push(Some(law));
                     Ok((p, n))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2266,9 +2321,13 @@ fn run_with_output(
             let flicker = config.noise_flicker;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
                 let kind = if flicker { "white + flicker" } else { "white" };
+                let floor = config
+                    .noise_fmin
+                    .map(|hz| format!(" fmin={hz:e}"))
+                    .unwrap_or_default();
                 writeln!(
                     io::stderr(),
-                    "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
+                    "transient {kind} noise seed={seed} fmax={fmax:e}{floor} delta={:e} scale={:e}",
                     0.5 / fmax,
                     config.noise_scale
                 )?;
@@ -2422,6 +2481,11 @@ fn run_with_output(
                 }
             }
             crate::outcome::phase(crate::Exit::Exec);
+            let mut failure = forensics::Outputs::new(
+                forensics_path.clone(),
+                failure_path.clone(),
+                solver_workers,
+            );
             let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
                 // The solver opens the trace inside initialization and reports
                 // creation failures as protocol errors, including on restart.
@@ -2444,10 +2508,21 @@ fn run_with_output(
                         sim.config.osdi_workers = solver_workers;
                         sim.circuit.set_osdi_workers(solver_workers);
                     }
+                    if let Some(output) = &failure {
+                        output.observe(&mut sim.circuit);
+                    }
                     Ok((sim, Some(context)))
                 } else {
+                    if let Some(output) = &failure {
+                        output.observe(&mut circuit);
+                    }
+                    let method = deck.uic.then_some(config.method);
                     let sim = start_transient(&deck, circuit, config, &resistances)
-                        .map_err(init_error)?;
+                        .map_err(init_error)
+                        .map_err(|e| match &failure {
+                            Some(output) => output.failure(e, None, method),
+                            None => e,
+                        })?;
                     Ok((sim, None))
                 }
             })?;
@@ -2516,6 +2591,12 @@ fn run_with_output(
             };
             let mut measurements = crate::measure::start_deck(&deck, "tran", &sim.circuit)
                 .map_err(crate::outcome::input_source)?;
+            let terminals = devices
+                .terminals()
+                .chain(crate::measure::terminal_probes(&measurements))
+                .collect::<Vec<_>>();
+            sim.track_terminal_currents(&terminals)
+                .map_err(crate::outcome::input)?;
             let width = 1 + 8 * (1 + probes.len());
             let mut rows = Vec::new();
             if let Some(cache) = &mut cache {
@@ -2546,6 +2627,9 @@ fn run_with_output(
             )
             .map_err(crate::outcome::input)?;
             pending.save(&sim, &measurements)?;
+            if let Some(output) = &mut failure {
+                output.accept(&sim, &deck, &measurements);
+            }
             if let Some((stage, path)) = staged_trace {
                 publish::replace_regular(&stage.0.join("trace"), path)
                     .map_err(crate::outcome::output)?;
@@ -2705,7 +2789,28 @@ fn run_with_output(
                     }
                     Ok(())
                 };
-                let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
+                let device_row = |row: &mut [f64],
+                                  c: &zams_solve::Circuit,
+                                  time,
+                                  x: &[f64],
+                                  incoming|
+                 -> Result<bool> {
+                    let mut values = vec![0.; device_columns.len()];
+                    devices.sample_transient(c, x, time, incoming, &mut values)?;
+                    let mut changed = false;
+                    for (&column, value) in device_columns.iter().zip(values) {
+                        let slot = &mut row[coords.len() + 1 + column];
+                        changed |= *slot != value;
+                        *slot = value;
+                    }
+                    Ok(changed)
+                };
+                let endpoint = |row: &mut [f64],
+                                time: f64,
+                                state: &[f64],
+                                circuit: Option<&zams_solve::Circuit>,
+                                incoming|
+                 -> Result<bool> {
                     let mut changed = row[coords.len()] != time;
                     row[coords.len()] = time;
                     for ((value, &(p, n)), law) in row[coords.len() + 1..]
@@ -2713,11 +2818,21 @@ fn run_with_output(
                         .zip(&nodes)
                         .zip(&transforms)
                     {
+                        let Some(law) = law else { continue };
                         let next = law.value(voltage_difference(state, (p, n)));
                         changed |= *value != next;
                         *value = next;
                     }
-                    changed
+                    if live_pins {
+                        changed |= device_row(
+                            row,
+                            circuit.ok_or("missing live circuit")?,
+                            time,
+                            state,
+                            incoming,
+                        )?;
+                    }
+                    Ok(changed)
                 };
                 let grid = PrintGrid::new(deck.tran_start, dt, stop);
                 let cursor = || {
@@ -2784,7 +2899,7 @@ fn run_with_output(
                 // keep their requested print times, as used by zams check.
                 let include_initial = (accepted_grid || recording_wave) && deck.tran_start == 0.;
                 if accepted_grid || include_initial {
-                    endpoint(&mut actual.row, sim.time, &sim.x);
+                    endpoint(&mut actual.row, sim.time, &sim.x, Some(&sim.circuit), false)?;
                     if include_initial && actual.last_sample.is_none() {
                         emit(&mut rows, &actual.row, SampleKind::OffGrid)?;
                     }
@@ -2796,6 +2911,7 @@ fn run_with_output(
                 let emit_endpoint = |row: &mut [f64],
                                      time: f64,
                                      state: &[f64],
+                                     source: Option<(&zams_solve::Circuit, bool)>,
                                      kind: SampleKind,
                                      emit: &mut dyn FnMut(&[f64], SampleKind) -> Result<()>|
                  -> Result<()> {
@@ -2803,7 +2919,13 @@ fn run_with_output(
                     let previous = row[coords.len()];
                     let cut =
                         (accepted_grid && previous < start && start < time).then(|| row.to_vec());
-                    let changed = endpoint(row, time, state);
+                    let changed = endpoint(
+                        row,
+                        time,
+                        state,
+                        source.map(|(c, _)| c),
+                        source.is_some_and(|(_, incoming)| incoming),
+                    )?;
                     if let Some(mut cut) = cut {
                         cut[coords.len()] = start;
                         let first = coords.len() + 1;
@@ -2819,12 +2941,18 @@ fn run_with_output(
                     }
                     Ok(())
                 };
-                let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
+                let jumps =
+                    prepare_transient(&mut sim, &deck, &resistances).map_err(
+                        |e| match &failure {
+                            Some(output) => output.failure(e, Some(&sim), Some(sim.config.method)),
+                            None => e,
+                        },
+                    )?;
                 let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
                 let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
                 let print_stop = grid.end(&sim.config);
                 if !accepted_grid && sim.time == print_stop && print_stop < stop {
-                    endpoint(&mut actual.row, stop, &sim.x);
+                    endpoint(&mut actual.row, stop, &sim.x, Some(&sim.circuit), false)?;
                     emit(&mut rows, &actual.row, SampleKind::Grid)?;
                     actual.last_sample = Some(stop);
                 }
@@ -2862,15 +2990,20 @@ fn run_with_output(
                             if restart_time == Some(time) && time >= deck.tran_start {
                                 continue;
                             }
-                            let kind = if landing == Landing::ModulationJump
-                                && time == step.end
-                                && std::ptr::eq(state, &*step.last)
-                            {
+                            let incoming = time == step.end && std::ptr::eq(state, &*step.last);
+                            let kind = if landing == Landing::ModulationJump && incoming {
                                 SampleKind::Incoming
                             } else {
                                 SampleKind::Grid
                             };
-                            emit_endpoint(row, time, state, kind, emit)?;
+                            emit_endpoint(
+                                row,
+                                time,
+                                state,
+                                Some((&sim.circuit, incoming)),
+                                kind,
+                                emit,
+                            )?;
                         }
                         *last_sample = Some(step.end);
                         return Ok(());
@@ -2890,9 +3023,9 @@ fn run_with_output(
                     while *last_sample != Some(stop) {
                         let (time, label) = grid.sample(*index, &sim.config, &jumps);
                         if record_jump && time >= step.end {
-                            endpoint(row, step.end, &step.last);
+                            endpoint(row, step.end, &step.last, Some(&sim.circuit), true)?;
                             emit(row, SampleKind::Incoming)?;
-                            endpoint(row, step.end, &sim.x);
+                            endpoint(row, step.end, &sim.x, Some(&sim.circuit), false)?;
                             *last_sample = Some(step.end);
                             // The right limit replaces a coincident print sample.
                             if time == step.end {
@@ -2926,7 +3059,19 @@ fn run_with_output(
                             .zip(&nodes)
                             .zip(&transforms)
                         {
-                            *value = law.value(read(p) - read(n));
+                            if let Some(law) = law {
+                                *value = law.value(read(p) - read(n));
+                            }
+                        }
+                        if live_pins {
+                            let state = if devices.terminals().count() == device_columns.len() {
+                                Vec::new()
+                            } else {
+                                (0..sim.x.len())
+                                    .map(|i| read(zams_solve::Node(i)))
+                                    .collect()
+                            };
+                            device_row(row, &sim.circuit, time, &state, false)?;
                         }
                         emit(row, SampleKind::Grid)?;
                         *last_sample = Some(label);
@@ -2963,6 +3108,7 @@ fn run_with_output(
                             accepted: accepted_grid,
                             probes: !nodes.is_empty(),
                             live: profile
+                                || live_pins
                                 || measurements
                                     .iter()
                                     .any(crate::measure::Reading::needs_circuit)
@@ -2980,6 +3126,7 @@ fn run_with_output(
                                 &mut actual.row,
                                 time,
                                 state,
+                                None,
                                 SampleKind::Grid,
                                 &mut |row, kind| emit(&mut rows, row, kind),
                             )?;
@@ -3023,6 +3170,9 @@ fn run_with_output(
                             )?;
                             if landing != Landing::Replay {
                                 pending.save(sim, measurements)?;
+                                if let Some(output) = &mut failure {
+                                    output.accept(sim, &deck, measurements);
+                                }
                             }
                             if let Some(cache) = cache.as_mut().filter(|_| !verify_cold) {
                                 cache.observe(sim, landing, measurements, &four, &rows)?;
@@ -3032,7 +3182,12 @@ fn run_with_output(
                     )
                 };
                 let ((), transient) =
-                    timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+                    timed(profile, "transient", || sim.with_mx_defect_governor(solve)).map_err(
+                        |e| match &failure {
+                            Some(output) => output.failure(e, Some(&sim), Some(sim.config.method)),
+                            None => e,
+                        },
+                    )?;
                 let SampleCursor {
                     mut row,
                     last_sample,
@@ -3041,6 +3196,7 @@ fn run_with_output(
                 if let Some((circuit, config)) = cold_worker {
                     let mut cold = start_transient(&deck, circuit, config, &resistances)?;
                     let mut readings = crate::measure::start_deck(&deck, "tran", &cold.circuit)?;
+                    cold.track_terminal_currents(&terminals)?;
                     crate::measure::sample_at(&mut readings, &cold.circuit, 0., &cold.x)?;
                     // Publish only from this independent run when verifying. A bad
                     // restored sample or solver state must never seed later entries.
@@ -3058,7 +3214,13 @@ fn run_with_output(
                         };
                     let mut expected = cursor();
                     if include_initial {
-                        endpoint(&mut expected.row, cold.time, &cold.x);
+                        endpoint(
+                            &mut expected.row,
+                            cold.time,
+                            &cold.x,
+                            Some(&cold.circuit),
+                            false,
+                        )?;
                         compare_row(&mut compared, &expected.row, SampleKind::OffGrid)?;
                     }
                     let cold_jumps = prepare_transient(&mut cold, &deck, &resistances)?;
@@ -3318,9 +3480,14 @@ fn run_with_output(
                         } else {
                             "explicit"
                         };
+                        let floor = sim
+                            .config
+                            .noise_fmin
+                            .map(|hz| format!(r#","fmin_hz":{hz}"#))
+                            .unwrap_or_default();
                         write!(
                             metadata,
-                            r#","trannoise":{{"flicker":{flicker},"fmax_hz":{fmax},"seed":{},"scale":{}}},"noise_fmax_source":"{source}","cell_limited_steps":{}"#,
+                            r#","trannoise":{{"flicker":{flicker},"fmax_hz":{fmax}{floor},"seed":{},"scale":{}}},"noise_fmax_source":"{source}","cell_limited_steps":{}"#,
                             sim.config.white_noise_seed.unwrap(),
                             sim.config.noise_scale,
                             sim.stats.cell_limited_steps

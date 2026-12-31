@@ -41,7 +41,7 @@ impl DcRaw {
         last: bool,
     ) -> Result<()> {
         super::check_control_destinations(&deck, flags)?;
-        let mut c = super::dc_circuit(&deck, workers)?;
+        let mut c = table.dc_circuit(&deck, workers)?;
         let analysis = raw::Analysis::Dc(axis, None);
         let (mut probes, requests) = table.waveform_requests(&deck, &c, flags, analysis)?;
         // Device saves project the solved state into RAW. The stdout table
@@ -301,10 +301,22 @@ impl Output {
             }
         }
         err.write_all(before)?;
+        // Only the first failing point in deck order owns the report. Keep
+        // the solved prefix even if publication changes the exit to Output.
+        let fail = |out: &mut Self, error: &PointError| {
+            out.incomplete = error.keep_previous || table.keep_partial_rows;
+            let cause = error.code.error(&error.message);
+            if let Some(output) = &table.forensics {
+                if error.code == crate::Exit::Exec {
+                    out.incomplete = true;
+                    return Err(output.failure(cause, None, None));
+                }
+            }
+            Err(cause)
+        };
         if let Some(error) = point.error.as_ref().filter(|_| !partial) {
             err.write_all(after)?;
-            self.incomplete = error.keep_previous;
-            return Err(error.code.error(&error.message));
+            return fail(self, error);
         }
         self.stable_orbit |= table.stable_orbit;
         for (key, value) in table.summaries {
@@ -412,9 +424,8 @@ impl Output {
             // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
-        if let Some(error) = point.error {
-            self.incomplete = table.keep_partial_rows;
-            return Err(error.code.error(error.message));
+        if let Some(error) = &point.error {
+            return fail(self, error);
         }
         Ok(())
     }
@@ -703,7 +714,19 @@ pub(super) fn run(
         && points.is_none()
         && !flags.contains_key("--probe")
         && requests.iter().any(raw::Request::all);
+    let forensics = flags
+        .get("--forensics-out")
+        .map(|s| crate::sim::forensics::destination(s))
+        .transpose()?;
     let check_paths = |deck: &super::LoadedDeck| -> Result<()> {
+        if let Some(path) = &forensics {
+            let reserved = deck
+                .inputs
+                .iter()
+                .map(|p| crate::sim::output_collision_key(p))
+                .collect();
+            crate::sim::check_destination(path, &reserved)?;
+        }
         for path in &paths {
             if deck.inputs.contains(path) {
                 return Err(format!("output would overwrite input {}", path.display()).into());
@@ -714,6 +737,7 @@ pub(super) fn run(
     let point = |i, cache: &ModelCache, history: &mut Option<Box<super::DcContinuation>>| {
         let mut table = Table {
             run: i,
+            forensics: crate::sim::forensics::Outputs::new(forensics.clone(), None, inner),
             requests: requests.clone(),
             op_requests: op_requests.clone(),
             waveform_rows: default_waveform.then(Vec::new),
@@ -1001,6 +1025,38 @@ fn run_parallel(
     for result in batches.into_iter().flatten() {
         output.commit(result)?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn forensics_write_error_keeps_solver_diagnostic_and_partial_rows() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("report");
+    let mut table = Table {
+        forensics: crate::sim::forensics::Outputs::new(Some(path.clone()), None, 1),
+        ..Default::default()
+    };
+    table.numeric(["v(out)".into()], &[[1.]])?;
+    // The destination became a directory after preflight.
+    std::fs::create_dir(path)?;
+    let error = PointError {
+        code: crate::Exit::Exec,
+        message: "singular matrix".into(),
+        keep_previous: false,
+    };
+    let mut output = Output::default();
+    let err = output
+        .commit(Point {
+            table,
+            error: Some(error),
+        })
+        .unwrap_err();
+    assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Output);
+    assert!(err
+        .to_string()
+        .contains("singular matrix\nfailure output: expected a regular file"));
+    assert!(output.incomplete && output.rows.len() == 1);
     Ok(())
 }
 

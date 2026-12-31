@@ -442,12 +442,15 @@ pub(crate) fn transient(
     circuit: zams_solve::Circuit,
     config: zams_solve::Config,
     readings: &mut [crate::measure::Reading],
+    mut terminals: Vec<zams_solve::Terminal>,
     mut observe: impl FnMut(Observation<'_>) -> Result<()>,
     mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
     let (dt, stop) = deck.tran.ok_or("missing .tran")?;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
+    terminals.extend(crate::measure::terminal_probes(readings));
+    sim.track_terminal_currents(&terminals)?;
     crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
     // Capture the initial bias before releasing any startup clamps.
     if deck.tran_start == 0. {

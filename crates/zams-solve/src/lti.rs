@@ -4315,6 +4315,189 @@ mod tests {
     use super::*;
     use crate::{api::AmsError, parse_netlist, AcScale, AcSweep, CircuitBuilder, Source};
 
+    const TEMPERATURES: [f64; 3] = [-40., 27., 125.];
+
+    // Compare the actual frequency sweep stamp, including missing CSC slots,
+    // with independent, unlimited terminal samples. Use all pins (no ground).
+    fn native_jacobians(
+        name: &str,
+        temp: f64,
+        circuit: &Circuit,
+        bias: &[f64],
+        meyer_rates: Option<&Circuit>,
+    ) -> Result<()> {
+        let hz = 1.37e6;
+        let omega = std::f64::consts::TAU * hz;
+        let ac = FrozenMatrix::new(circuit, bias)?;
+        let mut y = vec![Z::default(); ac.conductance.len()];
+        ac.stamp_at(hz, &mut y, &mut Vec::new())?;
+
+        // Legacy Meyer AC has no global terminal Q(V). Its local charge
+        // increments follow from eliminating the three gate rate equations
+        // r + dQ_aux/dt = 0 at zero rate. Difference both factors in
+        // C_terminal = Q_V - I_r * Q_aux,V using the native rate model.
+        let reference = meyer_rates.unwrap_or(circuit);
+        let mut x = reference.initial();
+        let n = bias.len();
+        x[..n].copy_from_slice(bias);
+        let h = 1e-6;
+        let difference = |col: usize| -> Result<_> {
+            let sample = |delta| -> Result<_> {
+                let mut v = x.clone();
+                v[col] += delta;
+                Ok((reference.dc_residual(0., &v)?, reference.charges(&v)?))
+            };
+            let (ip, qp) = sample(h)?;
+            let (im, qm) = sample(-h)?;
+            let derivative = |plus: Vec<f64>, minus: Vec<f64>| {
+                plus.into_iter()
+                    .zip(minus)
+                    .map(|(p, m)| (p - m) / (2. * h))
+                    .collect::<Vec<_>>()
+            };
+            Ok((derivative(ip, im), derivative(qp, qm)))
+        };
+        let rates = (n..x.len()).map(difference).collect::<Result<Vec<_>>>()?;
+        assert_eq!(rates.len(), if meyer_rates.is_some() { 3 } else { 0 });
+        for col in 0..n {
+            let (di, dq) = difference(col)?;
+            let slots = ac.pattern.col_ptr[col]..ac.pattern.col_ptr[col + 1];
+            for row in 0..n {
+                let entry = slots
+                    .clone()
+                    .find(|&k| ac.pattern.row_idx[k] == row)
+                    .map(|k| y[k])
+                    .unwrap_or_default();
+                let mut cap = dq[row];
+                for (k, (dr, _)) in rates.iter().enumerate() {
+                    cap -= dr[row] * dq[n + k];
+                }
+                // O(h²) truncation plus cancellation in the small entries
+                // of a row containing milliamp currents or picocoulomb charges.
+                for (law, actual, fd, atol) in [
+                    ("G", entry.re, di[row], 2e-12),
+                    ("C", entry.im / omega, cap, 2e-21),
+                ] {
+                    assert!(
+                        (actual - fd).abs() <= 2e-8 * fd.abs() + atol,
+                        "{name} at {temp} C, {bias:?}: {law}[{row},{col}] AC={actual:e}, FD={fd:e}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_jfet_diode_bjt_ac_dc_charge_across_temperature() -> Result<()> {
+        for temp in TEMPERATURES {
+            for (device, model, pins) in [
+                (
+                    "J1 d g s nj",
+                    "nj njf(vto=-1.5 beta=1m lambda=0.03 cgs=3p cgd=1p bex=-1)",
+                    &[("d", 0.6), ("g", -0.3), ("s", 0.1)][..],
+                ),
+                (
+                    "D1 a k dm",
+                    "dm d(is=1e-14 cjo=2p tt=3n)",
+                    &[("a", 0.56), ("k", 0.1)],
+                ),
+                (
+                    "Q1 c b e sub np",
+                    "np npn(is=1e-16 vaf=80 cje=2p cjc=1p cjs=1p tf=1n)",
+                    &[("c", 1.1), ("b", 0.62), ("e", 0.05), ("sub", -0.2)],
+                ),
+            ] {
+                let c =
+                    parse_netlist(&format!("* native\n.temp {temp}\n{device}\n.model {model}"))?;
+                let mut x = c.initial();
+                for &(pin, value) in pins {
+                    x[c.node(pin).unwrap().0] = value;
+                }
+                native_jacobians(device, temp, &c, &x, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_switch_and_tables_ac_dc_charge_across_temperature() -> Result<()> {
+        use crate::device::{SmoothSwitch, TabulatedPassive};
+        for temp in TEMPERATURES {
+            let kelvin = temp + 273.15;
+            let mut b = CircuitBuilder::new();
+            let nodes = ["p", "n", "cp", "cn"].map(|s| b.node(s)).to_vec();
+            b.device(Box::new(SmoothSwitch {
+                nodes,
+                threshold: 0.5,
+                width: 0.2,
+                delta_g: 0.01,
+                kelvin,
+            }));
+            native_jacobians("switch", temp, &b.build()?, &[0.4, 0.1, 0.65, 0.1], None)?;
+
+            let mut b = CircuitBuilder::new();
+            let pins = [b.node("p"), b.node("n")];
+            let volts = [-1., 0., 1.];
+            let temps = [230., 400.];
+            b.device(Box::new(TabulatedPassive::resistor(
+                pins,
+                kelvin,
+                &volts,
+                &temps,
+                &[800., 900., 1300., 1100., 1200., 1800.],
+            )?));
+            b.device(Box::new(TabulatedPassive::capacitor(
+                pins,
+                kelvin,
+                &volts,
+                &temps,
+                &[-1e-12, 0., 3e-12, -2e-12, 0., 5e-12],
+            )?));
+            native_jacobians("tables", temp, &b.build()?, &[0.5, 0.1], None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_mos1_ward_dutton_and_meyer_ac_dc_charge_across_temperature() -> Result<()> {
+        use crate::device::{Mos1, MosType};
+        for temp in TEMPERATURES {
+            let build = |xqc, rates| -> Result<_> {
+                let mut b = CircuitBuilder::new();
+                b.temp_c = Some(temp);
+                let [d, g, s, bulk] = ["d", "g", "s", "b"].map(|pin| b.node(pin));
+                let mut m = Mos1::new(MosType::Nmos, d, g, s, bulk);
+                m.gamma = 0.35;
+                m.xqc = xqc;
+                if rates {
+                    m.stamp_meyer(&mut b, temp, Default::default())?;
+                }
+                b.mos1(m);
+                b.build()
+            };
+            let ward = build(0.4, false)?;
+            let meyer = build(1., false)?;
+            let rates = build(1., true)?;
+            for x in [
+                [0.35, 1.5, 0.1, -0.1],
+                [1.6, 1.2, 0.1, 0.],
+                [0.1, 1.4, 0.4, 0.],
+            ] {
+                native_jacobians("Ward-Dutton", temp, &ward, &x, None)?;
+                native_jacobians(
+                    "Meyer rates",
+                    temp,
+                    &rates,
+                    &[x[0], x[1], x[2], x[3], 0., 0., 0.],
+                    None,
+                )?;
+                native_jacobians("Meyer AC", temp, &meyer, &x, Some(&rates))?;
+            }
+        }
+        Ok(())
+    }
+
     // Uneven chunk lengths, repeats, and a grid that crosses several decades in both directions.
     fn test_grid() -> Vec<f64> {
         (0..47)
@@ -6242,7 +6425,10 @@ mod tests {
             assert!(frozen.points[1].return_ratio.im < 0.);
             assert!(frozen.gain_margin_db.is_none(), "{gain} {load}: {frozen:?}");
             let nominal = c.stb_values(&grid, "vpr", &Backend::Auto)?;
-            assert!(nominal.gain_margin_db.is_none(), "{gain} {load}: {nominal:?}");
+            assert!(
+                nominal.gain_margin_db.is_none(),
+                "{gain} {load}: {nominal:?}"
+            );
         }
         Ok(())
     }

@@ -210,7 +210,6 @@ fn bind_waveform(
     match bind_static(deck, c, label) {
         Err(_) if label.contains('@') => {
             if !matches!(analysis, Analysis::Ac) {
-                crate::analysis::op::check_mos_current(deck, c, &Observable::parse(label)?)?;
                 return Err(format!(
                     "cannot sample {label} on this transient output path without the full solution. \
                      Use zams sim --netlist FILE --raw-out FILE.raw without --wave-out for time-varying device outputs."
@@ -1659,6 +1658,14 @@ impl<W: Write + Seek> Plots<W> {
         if let Some(mode) = deck.transient_probes.as_ref().filter(|_| {
             matches!(analysis, Analysis::Tran(_)) && layout.probes.iter().any(needs_state)
         }) {
+            // The live simulator owns the charge history. Keep its columns
+            // in the shared stream instead of projecting a frozen bias.
+            if layout.probes.iter().any(|p| {
+                matches!(p, Probe::Device(s)
+                if crate::analysis::op::transient_terminal(deck, circuit, s).is_some())
+            }) {
+                return Ok((plots, layout.probes));
+            }
             let names = layout
                 .probes
                 .iter()

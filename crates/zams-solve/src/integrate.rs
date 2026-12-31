@@ -3,6 +3,7 @@ pub(crate) use charge_ledger::SourceChargeWindow;
 pub use charge_ledger::{SourceCharge, SourceChargeLedger};
 #[path = "checkpoint.rs"]
 mod checkpoint;
+mod terminal;
 use crate::circuit::{
     JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
 };
@@ -18,6 +19,7 @@ use crate::{
 pub use checkpoint::PortableCheckpoint;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::{ops::Range, sync::Arc};
+pub(crate) use terminal::TerminalHistory;
 
 /// Scales the normalized LTE budget at transient step acceptance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +234,10 @@ pub struct Config {
     /// The clock supports white noise and power laws with 0 <= exponent < 2.
     /// None selects the white-only SpiceTrap Wiener increments.
     pub noise_fmax: Option<f64>,
+    /// Optional lowest flicker corner in Hz. Requires a seeded flicker clock
+    /// with 0 < noise_fmin < noise_fmax and a span of at most 18 decades.
+    /// Does not limit white sources.
+    pub noise_fmin: Option<f64>,
     /// Include power-law sources on the noise clock. Direct solver calls
     /// retain the full spectrum by default. The CLI opts in explicitly.
     pub noise_flicker: bool,
@@ -283,6 +289,7 @@ impl Default for Config {
             observe_trajectory_hash: true,
             white_noise_seed: None,
             noise_fmax: None,
+            noise_fmin: None,
             noise_flicker: true,
             noise_stop: None,
             noise_names: Arc::default(),
@@ -304,6 +311,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// At most one decade per interval between adjacent flicker poles.
+    pub const MAX_NOISE_BAND_RATIO: f64 = 1e18;
+
     pub(crate) fn sqrt2_ladder(&self) -> bool {
         self.step_ladder && self.step_ladder_policy == StepLadder::Sqrt2
     }
@@ -392,6 +402,24 @@ impl Config {
     fn check_noise_horizon(&self, stop: f64) -> Result<()> {
         if !self.noise_scale.is_finite() || self.noise_scale < 0. {
             return Err(error("noise_scale must be finite and nonnegative"));
+        }
+        if let Some(low) = self.noise_fmin {
+            let Some(high) = self
+                .noise_fmax
+                .filter(|_| self.noise_flicker && self.white_noise_seed.is_some())
+            else {
+                return Err(error(
+                    "noise_fmin requires a seeded flicker clock with noise_fmax",
+                ));
+            };
+            if !low.is_finite() || low <= 0. || low >= high {
+                return Err(error(
+                    "noise_fmin must be finite, positive and below noise_fmax",
+                ));
+            }
+            if high / low > Self::MAX_NOISE_BAND_RATIO {
+                return Err(error("noise_fmax/noise_fmin must not exceed 1e18"));
+            }
         }
         if let Some(fmax) = self.noise_fmax {
             NoiseCell::width(fmax)?;
@@ -1740,6 +1768,7 @@ pub struct SimSnapshot {
     ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
     floating_jump: Option<f64>,
+    terminal_history: Option<Arc<TerminalHistory>>,
     bypass_bank: Option<Arc<BypassSnapshot>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,
@@ -1800,6 +1829,7 @@ impl SimSnapshot {
         circuit.native_restore(&native)?;
         circuit.evolution.clone_from(&self.evolution);
         circuit.floating_jump = self.floating_jump;
+        circuit.terminal_history.clone_from(&self.terminal_history);
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.line_history = self.line_history.clone();
         circuit.channels = self.channels.clone();
@@ -2129,6 +2159,7 @@ impl Drop for TrialFallbacks<'_> {
 }
 
 struct Trial {
+    probe_rates: Option<Box<[f64]>>,
     hashed: Option<(Arc<[f64]>, std::sync::mpsc::Receiver<u64>)>,
     floating_group: bool,
     smooth_mx: bool,
@@ -2402,6 +2433,7 @@ fn settle_events(
                 if jump.floating_group {
                     circuit.record_floating_jump(t);
                 }
+                circuit.project_terminal_history(t, &jump.x, jump.rates.as_deref())?;
                 x = jump.x.into();
             }
             cell = Some(frozen);
@@ -2487,6 +2519,7 @@ impl Simulator {
             source_charge: self.source_charge.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
+            terminal_history: self.circuit.terminal_history.clone(),
             bypass_bank: self.circuit.snapshot_bypass(),
             dense_promoted: self.circuit.dense_promoted(),
             reduced_fallbacks: self.circuit.reduced_fallbacks(),
@@ -2584,6 +2617,21 @@ impl Simulator {
             ),
             s.native.clone(),
         )
+    }
+
+    /// Serialize an accepted mark on private storage, even if a later
+    /// failed attempt changed the live controller, counters or native state.
+    pub fn save_analog_snapshot(
+        &self,
+        mark: &SimSnapshot,
+        out: impl std::io::Write,
+        context: &[u8],
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.lineage, &mark.lineage) {
+            return Err(error("checkpoint belongs to another simulator"));
+        }
+        self.disk_replay(mark)?
+            .save_analog_with_context(out, context)
     }
 
     /// Independent numerical storage for disk capture and transactional restore.
@@ -2744,6 +2792,9 @@ impl Simulator {
         circuit.reset_channels(dc, prepare_band)?;
         config.max_step = config.max_step.min(circuit.max_source_step());
         if config.min_step > config.max_step {
+            if let Some(capture) = &circuit.forensics {
+                capture.trial(0., 0., config.method, None);
+            }
             return Err(error(
                 "periodic source requires a step below the configured minimum",
             ));
@@ -3378,6 +3429,7 @@ impl Simulator {
         self.controller.noise_cell.as_ref().is_some_and(|cell| {
             Some(cell.seed) != self.config.noise_seed()
                 || Some(cell.fmax) != self.config.noise_fmax
+                || cell.fmin() != self.config.noise_fmin
                 || cell.scale != self.config.noise_scale
         }) || ((matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
             || self.bdf_predictor()
@@ -5747,6 +5799,7 @@ impl Simulator {
         // on the unconstrained manifold, even on a fixed mesh.
         let release_ic = self.releasing_ic();
         let mut floating_group = false;
+        let mut probe_rates = None;
         let (mut first, qdot) = if startup.is_none() && cell.is_none() && (release_ic || corner) {
             // The projected right limit seeds both this dense step and the
             // previous sample used by the next Trap/Gear midpoint.
@@ -5785,6 +5838,8 @@ impl Simulator {
                 }
             };
             floating_group = jump.floating_group;
+            self.circuit.check_terminal_rates(jump.rates.as_deref())?;
+            probe_rates = jump.rates;
             let right = jump.x;
             let rate = negative(c.flow(t, &right)?);
             c.native_restore(&sample.native)?;
@@ -6221,6 +6276,11 @@ impl Simulator {
                                         .all(|(a, b)| (a - b).abs() <= 0.01)
                                 })
                             });
+                        }
+                        if restart {
+                            if let Some(capture) = &c.forensics {
+                                capture.method(Method::BackwardEuler);
+                            }
                         }
                         stage(
                             Endpoint,
@@ -7359,6 +7419,7 @@ impl Simulator {
             self.circuit.recycle_endpoint(x);
         }
         Ok(Trial {
+            probe_rates,
             hashed: pending,
             floating_group,
             smooth_mx,
@@ -7560,6 +7621,11 @@ impl Simulator {
             self.circuit.retry_rail_rows(Some(&self.x));
         }
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
+        if result.is_err() {
+            if let Some(capture) = &self.circuit.forensics {
+                capture.label(&self.circuit);
+            }
+        }
         let storage_failure = scratch.storage_failure.take();
         self.scratch = scratch;
         self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
@@ -7914,6 +7980,7 @@ impl Simulator {
             && cap == limit
             && next_break.is_some_and(|t| self.circuit.adjacent_pwl_corner(limit, t));
         let breakpoint_cap = next_break == Some(cap) || adjacent_stop;
+        let breakpoint = next_break;
         let original_cap = cap;
         if cap < limit && cap < cell_end {
             let span = next_h.min(cap - self.time);
@@ -8067,6 +8134,9 @@ impl Simulator {
             }
             end = self.circuit.limit_rate_crossings(self.time, end);
             let h = end - self.time;
+            if let Some(capture) = &self.circuit.forensics {
+                capture.trial(end, h, method, breakpoint);
+            }
             let escaping = uic.take_if(|start| start.escaped).is_some();
             if h <= 0. {
                 return Err(error("time step below floating point resolution"));
@@ -8211,6 +8281,7 @@ impl Simulator {
                 sync_tral |= numerical_rejects >= 2;
             };
             let Trial {
+                probe_rates,
                 hashed,
                 floating_group,
                 smooth_mx,
@@ -8995,6 +9066,19 @@ impl Simulator {
             let _commit = Integrate::Commit.enter();
             // Every retry, cut and event projection is now resolved. Use the
             // right limit for a jump and publish the post-accept snapshot.
+            let terminal_history = self
+                .circuit
+                .terminal_history
+                .as_ref()
+                .map(|history| {
+                    history.advance(
+                        self,
+                        &s,
+                        probe_rates.as_deref(),
+                        post.as_ref().map(|(p, _)| p),
+                    )
+                })
+                .transpose()?;
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
             endpoint.circuit.check_island_charge(&endpoint.x)?;
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
@@ -9188,6 +9272,13 @@ impl Simulator {
                 self.circuit = accepted.circuit.clone();
                 self.x = accepted.x.clone();
                 self.accepted = accepted;
+            }
+            if let Some(history) = terminal_history {
+                self.circuit.terminal_history = Some(Arc::new(history));
+                self.accepted
+                    .circuit
+                    .terminal_history
+                    .clone_from(&self.circuit.terminal_history);
             }
             // Publish only the accepted trial's projection. A rejected
             // attempt must not invalidate an independent tape or replay.

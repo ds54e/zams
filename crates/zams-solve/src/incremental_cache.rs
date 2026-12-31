@@ -188,6 +188,9 @@ impl PrefixCacheKey {
         w.float(inputs.temperature);
         w.float(inputs.tnom);
         w.blob(inputs.extra);
+        if let Some(history) = &sim.circuit.terminal_history {
+            history.encode_prefix_pins(&mut w);
+        }
         w.blob(b"solver");
         match sim.circuit.reduced_preset {
             None => w.blob(b"cx"),
@@ -296,6 +299,10 @@ fn encode_config(c: &Config, w: &mut Encoder) {
         if let Some(value) = option {
             w.word(value);
         }
+    }
+    if let Some(low) = c.noise_fmin {
+        w.word(u64::from_le_bytes(*b"NOISEMIN"));
+        w.float(low);
     }
     w.word(c.noise_names.len() as u64);
     for name in c.noise_names.iter() {

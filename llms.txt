@@ -1,0 +1,11 @@
+# Zams v0.75.0
+
+> Zams simulates electronic circuits and mixed-signal systems. Run `zams --version` to check for `zams 0.75.0`.
+
+## Using Zams
+
+- [Release overview](docs/index.md) covers installation, examples and changes.
+- [Guide index](docs/README.md) lists analyses, model support and integrations.
+- [CLI help](docs/cli-help.txt) reproduces the output of `zams <cmd> --help` and mode help.
+- [CLI and data contract](docs/contract.md) describes JSON output, waveforms and exit codes.
+- [Limits](docs/limits.md) lists unsupported cases and numerical constraints.

@@ -121,6 +121,7 @@ const COMMON_HELP: &str =
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
+  --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
   --threads auto|N      Worker budget, 1 through 256 (default 20).
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
@@ -142,6 +143,7 @@ const TF_HELP: &str = "Solve .tf V(out[,ref]) input or .tf I(Vsource) input at t
 Report signed gain and input and output resistances in ohms. Infinite resistance is inf in CSV
 and null in JSON.";
 const OP_HELP: &str = "Solve the DC bias. Accepts zams op FILE or --netlist FILE.
+  --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
 Show named node voltages and signed branch currents for ordinary circuits.
 Native OSDI decks default to device variables. .option savecurrents adds branch currents to saved signals.
   --probe EXPR          Select signals for --raw-out.
@@ -273,7 +275,7 @@ and the committed trajectory and event log hashes.
 Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
 Named islands have independent local draws and share Spectre process variation.
 Binding cosim map checks can mark a row failed or unresolved independently of yield.
-Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
+Transient and cosim MC accept --noise-fmax, --noise-fmin, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
 In tran and cosim, the draw replaces the selected waveform for the entire trial.
@@ -432,6 +434,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         "op" => (
             OP_HELP,
             &[
+                "--forensics-out",
                 "--devices",
                 "--instance",
                 "--op-info",
@@ -474,6 +477,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "dc" => (
             DC_HELP,
             &[
+                "--forensics-out",
                 "--all-op",
                 "--seeds",
                 "--max-ops",
@@ -494,6 +498,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--probe",
                 "--harmonics",
                 "--noise-fmax",
+                "--noise-fmin",
                 "--noise-seed",
                 "--noise-flicker",
                 "--noise-scale",
@@ -640,6 +645,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--levels",
                 "--pilot",
                 "--noise-fmax",
+                "--noise-fmin",
                 "--noise-seed",
                 "--noise-flicker",
                 "--noise-scale",
@@ -939,6 +945,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     }
     if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--op-info") {
         return Err("dc cannot combine --probe and --op-info".into());
+    }
+    if flags.contains_key("--all-op") && flags.contains_key("--forensics-out") {
+        return Err("--forensics-out cannot be combined with --all-op".into());
     }
     if !flags.contains_key("--all-op")
         && (flags.contains_key("--seeds") || flags.contains_key("--max-ops"))
@@ -1248,6 +1257,33 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         Vec::new()
     };
+    if let Some(path) = flags.get("--forensics-out") {
+        let path = crate::sim::forensics::destination(path)?;
+        let mut reserved = cards
+            .inputs
+            .iter()
+            .map(|p| crate::sim::output_collision_key(p))
+            .collect::<std::collections::BTreeSet<_>>();
+        for other in requests
+            .iter()
+            .map(|r| r.file.as_path())
+            .chain(flags.get("--raw-out").map(Path::new))
+            .chain(flags.get("--typed-vams").map(Path::new))
+            .chain(flags.get("--vams").map(Path::new))
+            .chain(options.profile_path())
+        {
+            reserved.insert(crate::sim::output_collision_key(
+                &crate::output_path(other).map_err(crate::outcome::output)?,
+            ));
+        }
+        if crate::outcome::active() {
+            let report = crate::outcome::report();
+            for p in report.json_files.iter().chain(&report.csv_files) {
+                reserved.insert(crate::sim::output_collision_key(p));
+            }
+        }
+        crate::sim::check_destination(&path, &reserved)?;
+    }
     if let Some(profile) = options.profile_path() {
         // A single OP writes its RAW file directly. Other plots can also
         // come from the deck's .control block.
@@ -1473,7 +1509,7 @@ fn run_point(
         if let Some(sweep) = &sweep {
             sweep.set_start(&mut deck)?;
         }
-        let circuit = dc_circuit(&deck, frequency_workers)?;
+        let circuit = table.dc_circuit(&deck, frequency_workers)?;
         return op::table(
             &deck,
             command,
@@ -1723,6 +1759,7 @@ fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<(
 // Some analyses retain complete rows within a failed point.
 #[derive(Default)]
 pub struct Table {
+    forensics: Option<Box<crate::sim::forensics::Outputs>>,
     groups: Option<String>,
     pub(crate) stable_orbit: bool,
     summaries: Vec<(&'static str, String)>,
@@ -2525,13 +2562,17 @@ impl crate::front::ParameterCurve<'_> {
         mut emit: impl FnMut(f64, &[f64], Circuit, &LoadedDeck) -> Result<()>,
     ) -> Result<()> {
         let (root, circuit) = bound;
+        let capture = circuit.failure_capture().cloned();
         let mut bound_circuit = Some(circuit);
         let mut build = |index| -> Result<_> {
             if index == self.bound {
                 return Ok((None, bound_circuit.take().ok_or("duplicate DC point")?));
             }
             let deck = load(index)?;
-            let circuit = dc_circuit(&deck, workers)?;
+            let mut circuit = dc_circuit(&deck, workers)?;
+            if let Some(capture) = &capture {
+                circuit.set_failure_capture(capture);
+            }
             Ok((Some(deck), circuit))
         };
         let mut points = self.points.clone();
@@ -2587,7 +2628,7 @@ impl crate::front::ParameterCurve<'_> {
     ) -> Result<()> {
         check_control_destinations(&deck, flags)?;
         self.bind(&mut deck)?;
-        let c = dc_circuit(&deck, workers)?;
+        let c = table.dc_circuit(&deck, workers)?;
         let mut readings = crate::measure::start_deck(&deck, "dc", &c)?;
         let waveform = flags.contains_key("--probe") || !table.requests.is_empty();
         let mut labels = Vec::new();
@@ -2745,6 +2786,16 @@ pub(crate) fn rebuild_dc(
     Ok(())
 }
 
+impl Table {
+    fn dc_circuit(&self, deck: &LoadedDeck, workers: usize) -> Result<Circuit> {
+        let mut c = dc_circuit(deck, workers)?;
+        if let Some(output) = &self.forensics {
+            output.observe(&mut c);
+        }
+        Ok(c)
+    }
+}
+
 fn dc_circuit(deck: &LoadedDeck, workers: usize) -> Result<Circuit> {
     let c = deck.circuit()?;
     c.set_osdi_workers(workers);
@@ -2791,7 +2842,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
             requests: table.op_requests.clone(),
             ..Default::default()
         };
-        let mut c = dc_circuit(&deck, workers)?;
+        let mut c = table.dc_circuit(&deck, workers)?;
         let (_, nodes) = op.waveform_probes(&deck, &c, flags, raw::Analysis::Op)?;
         let x = dc_bias(&deck, &mut c, &mut table.counters)?;
         let row: Vec<_> = nodes.iter().map(|n| n.voltage(&x)).collect();
@@ -2805,7 +2856,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
     if let Some(sweep) = &sweep {
         sweep.set_start(&mut deck)?;
     }
-    let c = dc_circuit(&deck, workers)?;
+    let c = table.dc_circuit(&deck, workers)?;
     let (axes, analysis): (&[&str], _) = match &sweep {
         None => (&[], raw::Analysis::Op),
         Some(SourceSweep::Single { label, source, .. }) => {

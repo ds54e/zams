@@ -172,7 +172,11 @@ impl FactorCaches {
     }
 
     pub(super) fn has_linear_stamp(&self) -> bool {
-        self.linear.current().stamp.is_some()
+        self.linear_matrix().is_some()
+    }
+
+    pub(super) fn linear_matrix(&self) -> Option<&Matrix> {
+        self.linear.current().stamp.as_ref().map(|s| &s.matrix)
     }
 
     pub(super) fn take_linear_refresh(&mut self) -> bool {

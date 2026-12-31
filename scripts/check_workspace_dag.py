@@ -29,7 +29,7 @@ else:
 LEGACY = {
     "zams-api": set(),
     "zams-osdi": set(),
-    "zams-solve": {"zams-api", "zams-osdi"},
+    "zams-solve": {"zams-api", "zams-osdi", "zams-pattern"},
     "zams-vams": {"zams-api"},
 }
 TARGET = {
@@ -52,6 +52,13 @@ TARGET = {
                  "zams-analyses", "zams-result", "zams-detmath"},
 }
 ALLOWED = {**LEGACY, **TARGET}
+# TARGET describes future boundaries. Only this graph may ship in G1.
+CURRENT = {
+    **LEGACY,
+    "zams-pattern": set(),
+    "zams-detmath": set(),
+    "zams-cli": {"zams-api", "zams-osdi", "zams-solve", "zams-vams"},
+}
 ENTRY_POINTS = {"zams-cli", "zams-detmath-preload"}
 FFI = {"zams-detmath", "zams-detmath-preload", "zams-osdi", "zams-osdi-legacy"}
 SAFE = set(TARGET) - FFI - {"zams-cli", "zams-dev"}
@@ -75,22 +82,33 @@ EXTERNAL = {
 def check_lock():
     path = Path("Cargo.lock")
     text = path.read_bytes().decode("utf-8")
-    if text.count("\n") != 65 or not text.endswith("\n"):
-        raise ValueError("Cargo.lock: expected 65 lines ending with a newline")
+    if text.count("\n") != 70 or not text.endswith("\n"):
+        raise ValueError("Cargo.lock: expected 70 lines ending with a newline")
+    version = Path("VERSION").read_text(encoding="utf-8").strip()
+    internal = Counter()
     external = Counter()
-    for package in read_toml(path, text)["package"]:
+    packages = read_toml(path, text)["package"]
+    for package in packages:
         name = package["name"]
         if "source" in package or name not in ALLOWED:
             pin = tuple(package.get(field) for field in ("version", "source", "checksum"))
             external[name, pin] += 1
-        for dep in package.get("dependencies", []):
-            child = dep.split()[0]
-            if child not in EXTERNAL.get(name, set()) and child not in ALLOWED.get(name, set()):
+        else:
+            internal[name, package["version"]] += 1
+        edges = CURRENT.get(name, set()) | EXTERNAL.get(name, set())
+        actual = package.get("dependencies", [])
+        for child in actual:
+            if child not in edges:
                 raise ValueError(f"Cargo.lock: forbidden dependency {name} -> {child}")
+        if Counter(actual) != Counter(edges):
+            raise ValueError(f"Cargo.lock: expected {name} dependencies {sorted(edges)}")
     expected = Counter(PINS.items())
     if external != expected:
         changed = (external - expected) + (expected - external)
         raise ValueError(f"Cargo.lock: unexpected external pins for {sorted({n for n, _ in changed})}")
+    if internal != Counter((name, version) for name in CURRENT):
+        raise ValueError(f"Cargo.lock: expected exactly {sorted(CURRENT)} at version {version}")
+    return packages
 
 
 def dependencies(manifest, directory, shared):
@@ -128,7 +146,8 @@ def check_graph(graph):
                 raise ValueError(f"forbidden dependency {name} -> {dep}")
 
 
-def workspace():
+def workspace_graph():
+    """Validate all declared edges against the transitional and target boundaries."""
     root = read_toml(Path("Cargo.toml"))
     if any(key in root for key in ("package", "patch", "replace")):
         raise ValueError("expected a virtual workspace without dependency overrides")
@@ -162,6 +181,7 @@ def workspace():
                 raise ValueError(f"{path}: forbidden dependency on {dep}")
 
     graph = {name: set() for name in members}
+    external = set()
     for name, (directory, manifest) in members.items():
         for dep, path, spec in dependencies(manifest, directory, shared):
             if dep in tools or (path and path.is_relative_to(Path("tools").resolve())):
@@ -176,7 +196,16 @@ def workspace():
                   or {"git", "registry", "registry-index"} & spec.keys()
                   or spec.get("version", "").lstrip("=^~") != PINS[dep][0]):
                 raise ValueError(f"{name}: unapproved external dependency {dep}")
+            else:
+                external.add((name, dep))
     check_graph(graph)
+    return members, graph, external
+
+
+def workspace():
+    members, graph, external = workspace_graph()
+    if graph != CURRENT or external != {("zams-osdi", "libloading")}:
+        raise ValueError(f"expected the G1 workspace graph, got {graph} and {external}")
     return members
 
 
@@ -307,8 +336,8 @@ def main():
     mode.add_argument("--verify-head", action="store_true", help="verify the current census (default)")
     args = parser.parse_args()
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
-    members = workspace()
     check_lock()
+    members = workspace()
     base = resolve(args.base if args.base is not None else "HEAD")
     totals = census(members, base)
     if args.base is None:
