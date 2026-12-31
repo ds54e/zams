@@ -371,6 +371,7 @@ impl Data {
     fn scale_name(plot: &Plot, deck: &LoadedDeck, kind: &str) -> String {
         match kind {
             "ac" | "noise" | "sp" => "frequency",
+            "sens" if plot.analysis == RawAnalysis::Sens(true) => "frequency",
             "tran" => "time",
             "dc" if crate::analysis::temperature_axis(deck) => "temp-sweep",
             "dc" if matches!(plot.analysis, RawAnalysis::Dc(raw::Sweep::Parameter, _)) => {

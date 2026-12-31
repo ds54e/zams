@@ -1415,6 +1415,33 @@ end
 }
 
 #[test]
+fn issue_1621_ac_sensitivity_uses_frequency_for_expressions_and_wrdata() {
+    let b = Bench::new();
+    let out = b.run(
+        "AC sensitivity
+V1 in 0 dc 1 ac 1
+R1 in out 1k
+C1 out 0 1n
+R2 out 0 3k
+.control
+sens v(out) ac lin 2 10k 20k
+let khz = frequency/1k
+print khz
+set wr_vecnames
+wrdata sens.txt r1
+.endc
+.end",
+    );
+    assert_eq!(printed(&out, "khz"), [10., 20.]);
+    let data = b.read("sens.txt");
+    let header = data.lines().next().unwrap();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        ["frequency", "r1", "r1"]
+    );
+}
+
+#[test]
 fn continuous_phase_unwraps_and_echo_treats_parens_as_text() {
     let b = Bench::new();
     b.run(
