@@ -3290,6 +3290,34 @@ R3 n b 500
     }
 
     #[test]
+    fn spice_behavioral_resistance_binds_model_and_instance_temperature() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("resistor.scs");
+        for (model, instance) in [("rsh=1", "tc1=5m"), ("tc1=5m", ""), ("tc1=2m", "tc1=5m")] {
+            std::fs::write(
+                &path,
+                format!(
+                    "simulator lang=spectre
+V1 (a 0) vsource dc=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+R1 a out rm R='1k*(1+0.1*v(a))' {instance}
+.model rm r({model})
+.temp 90"
+                ),
+            )?;
+            let mut c = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+            let x = c.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+            let expected = 1. / (1. + 1.1 * (1. + 0.005 * 63.));
+            assert!(
+                (x[c.node("out").unwrap().0] - expected).abs() < 1e-9,
+                "{x:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn device_alters_preserve_alias_order_through_lowering() -> Result<()> {
         let src = include_str!("../../../tests/fixtures/issues/1218/alias.scs");
         let mut cards = crate::cards::Cards {

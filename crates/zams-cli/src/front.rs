@@ -5451,6 +5451,10 @@ pub(super) fn spice_storage(cmd: &str, args: &str) -> bool {
         })
 }
 
+pub(super) fn resistor_model(args: &str) -> bool {
+    passive::model_kind(model_parts(args).0) == Some("R")
+}
+
 pub(super) fn spice_resistance(args: &str) -> bool {
     let value = split(split(args).1).1;
     // Keep ordinary scalar R= assignments on the native stamp for

@@ -1315,9 +1315,12 @@ impl Hierarchy {
             } else if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
-                } else if (selected.is_none()
-                    && (scoped_spice_card(&line.text)
-                        || crate::cards::commercial::hierarchy_option(cmd, args)))
+                } else if (selected.is_some()
+                    && cmd.eq_ignore_ascii_case(".model")
+                    && front::resistor_model(args))
+                    || (selected.is_none()
+                        && (scoped_spice_card(&line.text)
+                            || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
                         ".subckt", ".ends", ".param", ".func", ".if", ".elseif", ".else", ".endif",
                     ]
