@@ -2227,6 +2227,50 @@ impl CircuitBuilder {
         promote
     }
 
+    // A floating AC supply may have leads on both sides, with meters,
+    // winding resistance and line inductance in any order. Follow only
+    // unbranched R/L/V paths between junctions, leaving grounded supplies
+    // and resistor meshes on their usual stamping path.
+    fn floating_diode_leads(&self, junctions: &BTreeSet<Node>) -> BTreeSet<Node> {
+        let sources = self.voltage_terminals.as_chunks::<2>().0;
+        if junctions.is_empty() || sources.iter().all(|pins| pins.contains(&GROUND)) {
+            return BTreeSet::new();
+        }
+        let supplies: BTreeSet<_> = sources
+            .iter()
+            .filter(|pins| !pins.contains(&GROUND))
+            .flatten()
+            .copied()
+            .collect();
+        let edges: Vec<_> = self
+            .resistors
+            .iter()
+            .map(|&(p, n, _)| (p, n))
+            .chain(self.inductors.iter().map(|&(p, n, ..)| (p, n)))
+            .chain(sources.iter().map(|&[p, n]| (p, n)))
+            .collect();
+        let mut degree = vec![0usize; self.init.len()];
+        for &(p, n) in &edges {
+            for pin in [p, n] {
+                if let Some(count) = degree.get_mut(pin.0) {
+                    *count += 1;
+                }
+            }
+        }
+        let mut leads = BTreeSet::new();
+        for group in floating_caps(self.init.len(), &edges) {
+            let mut ends = group.iter().copied().filter(|&i| degree[i] == 1);
+            if group.iter().all(|&i| degree[i] <= 2)
+                && group.iter().any(|&i| supplies.contains(&Node(i)))
+                && ends.clone().count() == 2
+                && ends.all(|i| junctions.contains(&Node(i)))
+            {
+                leads.extend(group.into_iter().map(Node));
+            }
+        }
+        leads
+    }
+
     fn stamp_stiff_links(&mut self) {
         if self.stiff_links.is_empty() {
             return;
@@ -2363,6 +2407,9 @@ impl CircuitBuilder {
                 if d.charge_device.is_none() || d.diffusion_only {
                     blocking.extend([d.p, d.n]);
                 }
+            }
+            if self.series_branch_mode == SeriesBranchMode::Standard {
+                floating.extend(self.floating_diode_leads(&blocking));
             }
             // In a bridge the source can float when both legs turn off.
             // A link on the opposite source terminal sees the same weak

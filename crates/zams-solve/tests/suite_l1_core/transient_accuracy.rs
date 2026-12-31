@@ -1830,6 +1830,39 @@ R5 x 0 1",
 }
 
 #[test]
+fn issue_1141_isolated_bridge_with_split_source_resistance() -> Result<()> {
+    // Same output as a single 0.22 ohm lead, including after turn-off.
+    for (line, reference) in [
+        ("Rs s x 0.11\nLs x a 100u\nRt t n 0.11", 13.19272),
+        ("Rs s x 0.11\nLs x a 1m\nRt t n 0.11", 14.90074),
+        ("Rs s x 0.11\nRt x a 0.11\nVsense t n 0", 13.13847),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Isolated bridge
+Vac s t sin(0 17 50)
+{line}
+D1 a p dm
+D2 n p dm
+D3 0 a dm
+D4 0 n dm
+C1 p 0 470u
+R1 p 0 50
+.model dm d(is=1e-9)
+.tran 20u 60m"
+            ),
+            |sim| {
+                advance_rectifier(sim, 59.9e-3)?;
+                let v = sim.voltage(sim.circuit.node("p").unwrap());
+                check_output(sim, v, reference, 0.002, 0.03);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn power_diode_isolated_bridge_crosses_zero_current() -> Result<()> {
     // The inductive references are from ngspice-47. For the resistive
     // bridge, a 2 us maximum step gives 13.15421 V.
