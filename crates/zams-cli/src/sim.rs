@@ -4156,6 +4156,9 @@ fn ng_waveform(
                 | ".four"
                 | ".meas"
                 | ".measure"
+                | ".assert"
+                | ".soa"
+                | ".biaschk"
                 | "pre_osdi"
         ) {
             continue;

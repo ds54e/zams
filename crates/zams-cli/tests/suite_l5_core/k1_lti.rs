@@ -177,6 +177,33 @@ fn differential_headers_match_csv_files() {
 }
 
 #[test]
+fn verify_ngspice_omits_only_the_zams_check_cards() {
+    if !ngspice().is_file() && oracle::ngspice().is_none() {
+        return;
+    }
+    let bench = Bench::new("verify-checks");
+    let run = |checks| {
+        let deck = format!(
+            "RC
+V1 a 0 PULSE(0 1 10n 1n 1n 50n 100n)
+R1 a b 1k
+C1 b 0 1p
+{checks}
+.tran 1n 100n 0 0.05n
+.end"
+        );
+        bench.output(&deck, "sim", &["--probe", "v(b)", "--verify-ngspice"])
+    };
+    let expected = success(run(""));
+    for card in [".ASSERT v(b) max=1.5", ".soa v(b) 2", ".biaschk v(b) 1.5"] {
+        assert_eq!(success(run(card)), expected, "{card}");
+    }
+    let violated = run(".assert v(b) max=0.1");
+    assert_eq!(violated.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&violated.stderr).contains(".assert violated"));
+}
+
+#[test]
 fn verify_ngspice_samples_saved_resistor_current() {
     if !ngspice().is_file() && oracle::ngspice().is_none() {
         return;
