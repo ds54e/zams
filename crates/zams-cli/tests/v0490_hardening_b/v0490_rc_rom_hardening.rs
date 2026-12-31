@@ -111,6 +111,24 @@ fn malformed_spef_cannot_publish_a_valid_prefix() {
 }
 
 #[test]
+fn issue_1607_rounded_numeric_net_total_preserves_complete_cap_lines() {
+    let b = Bench::new();
+    let deck = "V1 1 0 AC 1\nR1 1 2 1k\nR2 2 0 1k\nR3 3 0 1k\n.ac lin 1 100meg 100meg";
+    let ac = ["ac", "case.sp", "--probe", "v(2)"];
+    b.deck(&format!("{deck}\nC1 2 0 0.5p\nC2 2 3 0.7301p"));
+    let expected = b.ok(&ac);
+    b.deck(deck);
+    for total in ["1.23", "1.231"] {
+        let spef = format!("*C_UNIT 1 PF\n*D_NET 2 {total}\n*CAP\n1 2 0.5\n2 2 3 0.7301\n*END");
+        fs::write(b.0.join("caps.spef"), spef).unwrap();
+        assert_eq!(
+            b.ok(&[&ac[..], &["--parasitics", "caps.spef"]].concat()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn wrapped_cap_value_is_distinct_from_a_dangling_index() {
     let b = Bench::new();
     let cards = |suffix: &str| SPEF.replace("1 *4 10 2 *9 *2 2", suffix);

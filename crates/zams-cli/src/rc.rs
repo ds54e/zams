@@ -2176,6 +2176,10 @@ impl SpefRecord {
                 (self.consecutive, self.breaks, self.width)
             }
         }
+        let complete_line = |start: usize, end: usize| {
+            fields[start].1 == fields[end - 1].1
+                && (end == self.len || fields[end - 1].1 != fields[end].1)
+        };
         let mut best = vec![None; self.len + 1];
         best[self.len] = Some(Suffix::default());
         for i in (0..self.len).rev() {
@@ -2199,10 +2203,6 @@ impl SpefRecord {
                 }
                 // A pair of complete physical records takes precedence over
                 // index guesses. Inspect at most four fields on each line.
-                let complete_line = |start: usize, end: usize| {
-                    fields[start].1 == fields[end - 1].1
-                        && (end == self.len || fields[end - 1].1 != fields[end].1)
-                };
                 let physical = at_start
                     && complete_line(i, j)
                     && [3, 4].into_iter().any(|n| {
@@ -2262,12 +2262,11 @@ impl SpefRecord {
                 pending.push((i + width, prefix, widths.len(), width));
             }
         }
-        // Exhaustive search found no matching total. If the budget stopped
-        // the search, check the ranked split in file order as a last resort.
-        if pending.is_empty() {
-            return Vec::new();
-        }
+        // A rounded total need not match even a complete set of physical
+        // records. Keep requiring an exact match for packed or wrapped data,
+        // including a possible dangling index on a line of its own.
         widths.clear();
+        let mut complete_lines = self.previous_cap_line != Some(fields[0].1);
         let mut sum = spef.cap_sum;
         let mut i = 0;
         while i < self.len {
@@ -2275,10 +2274,11 @@ impl SpefRecord {
                 return Vec::new();
             };
             widths.push(layout.width);
+            complete_lines &= complete_line(i, i + layout.width);
             i += layout.width;
             sum += value(i - 1).unwrap();
         }
-        if (sum - spef.cap_total).abs() > tolerance {
+        if !sum.is_finite() || (!complete_lines && (sum - spef.cap_total).abs() > tolerance) {
             return Vec::new();
         }
         widths
