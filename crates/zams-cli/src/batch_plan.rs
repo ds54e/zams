@@ -1929,7 +1929,15 @@ impl BatchPlan {
                 };
                 let run_index = report.runs.len();
                 let mut evaluate = |deck, waves: &mut Vec<Plot>| {
-                    run_point(trial, deck, run_index, waves, &mut self.failure)
+                    // The VM appends a private capture after the named plots.
+                    // An early return can bypass state.store(), leaving that
+                    // capture with samples but no publication destination.
+                    let outputs = waves.len() + step.writes.len();
+                    let result = run_point(trial, deck, run_index, waves, &mut self.failure);
+                    if result.is_err() {
+                        waves.truncate(outputs);
+                    }
+                    result
                 };
                 let run = if let Some(search) = &self.search {
                     let bracket = search.bind(&deck)?;

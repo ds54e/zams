@@ -686,6 +686,58 @@ wrdata results scaled v(x)
 }
 
 #[test]
+fn control_failed_sweeps_publish_named_outputs_and_prior_wrdata() {
+    for (law, sweep) in [
+        ("ln(1-time*1e6)", "tran 0.1u 2u"),
+        ("ln(1-v(in))", "dc V1 0 2 0.25"),
+    ] {
+        let b = Bench::new();
+        let deck = format!(
+            "interrupted sweep
+V1 in 0 0
+R1 in out 1k
+C1 out 0 1n
+B1 x 0 V={law}
+R2 x 0 1k
+.control
+op
+wrdata op.dat v(out)
+{sweep}
+.endc
+.end"
+        );
+        fs::write(b.0.join("x.json"), r#"{"status":"COMPLETED"}"#).unwrap();
+        let out = b
+            .command(&deck)
+            .args(["bench.sp", "-o", "x.json", "-o", "x.csv", "-r", "x.raw"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("missing output filename"),
+            "{out:?}"
+        );
+        let report = json::parse(&b.read("x.json"));
+        assert_eq!(report["status"].string(), "ERROR");
+        assert_eq!(report["exit_code"].number(), 4.);
+        assert_eq!(report["runs"].array().len(), 1);
+        assert_eq!(report["runs"].array()[0]["analysis"].string(), "op");
+        assert_eq!(report["artifacts"].array().len(), 3);
+        assert!(report["artifacts"]
+            .array()
+            .iter()
+            .all(|a| matches!(a["complete"], json::Json::False)));
+        assert!(b.read("x.csv").lines().count() > 2);
+        let raw = fs::read(b.0.join("x.raw")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&raw).matches("Plotname:").count(),
+            2
+        );
+        assert_eq!(b.numbers("op.dat").last(), Some(&0.));
+    }
+}
+
+#[test]
 fn control_errors_do_not_publish_partial_results() {
     for cmd in [
         "if 0\nop",
