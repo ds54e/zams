@@ -3,6 +3,17 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      promote_dry_run_id:
+        description: Successful cold release dry-run ID (leave empty for a new dry run)
+        type: string
+        required: false
+        default: ''
+      promote_tag:
+        description: Existing final tag to publish when promoting a dry run
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -24,12 +35,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Derive the archive tag and check the workspace version
+        env:
+          PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
         id: tag
         run: |
           set -euo pipefail
           workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            RELEASE_TAG="v${workspace}-rc.0"
+            if [[ -n "${PROMOTE_DRY_RUN_ID:-}" ]]; then
+              RELEASE_TAG=${PROMOTE_TAG:?promote_tag is required for promotion}
+              [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            else
+              RELEASE_TAG="v${workspace}-rc.0"
+            fi
           else
             RELEASE_TAG="$GITHUB_REF_NAME"
           fi
@@ -92,7 +111,11 @@ jobs:
             "test-windows (solve-int-c)" "test-windows (workspace)"
 
   build:
+    name: build (${{ matrix.package }}, ${{ matrix.platform.os }}-${{ matrix.platform.arch }})
     needs: preflight
+    if: github.event_name == 'push' || inputs.promote_dry_run_id == ''
+    permissions:
+      contents: read
     strategy:
       matrix:
         package: [cli, cosim-veryl, cosim-celox]
@@ -286,8 +309,61 @@ jobs:
           path: intermediate/
           if-no-files-found: error
 
+  promote-fetch:
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the remote refs, cold build attempt and every artifact digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: python3 scripts/verify_release_promotion.py
+      # Mirror only build outputs into this run. The native jobs rebuild the three runner bundles.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: smoke-osdi-x86_64, path: promoted/smoke-osdi-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: smoke-osdi-aarch64, path: promoted/smoke-osdi-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cli-linux-x86_64, path: promoted/release-cli-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cli-linux-aarch64, path: promoted/release-cli-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cli-windows-x86_64, path: promoted/release-cli-windows-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cli-macos-aarch64, path: promoted/release-cli-macos-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-veryl-linux-x86_64, path: promoted/intermediate-cosim-veryl-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-celox-linux-x86_64, path: promoted/intermediate-cosim-celox-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-veryl-linux-aarch64, path: promoted/intermediate-cosim-veryl-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-celox-linux-aarch64, path: promoted/intermediate-cosim-celox-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-veryl-windows-x86_64, path: promoted/intermediate-cosim-veryl-windows-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-celox-windows-x86_64, path: promoted/intermediate-cosim-celox-windows-x86_64/, if-no-files-found: error}
+
   package-cosim-runners:
-    needs: [preflight, build]
+    name: package-cosim-runners (${{ matrix.platform.os }}-${{ matrix.platform.arch }})
+    needs: [preflight, build, promote-fetch]
+    # One producer must be skipped. Require the selected producer to have succeeded.
+    if: &inputs-ready >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      ((needs.build.result == 'success' && needs.promote-fetch.result == 'skipped' && inputs.promote_dry_run_id == '') ||
+       (needs.build.result == 'skipped' && needs.promote-fetch.result == 'success' && inputs.promote_dry_run_id != ''))
+    permissions:
+      contents: read
     strategy:
       matrix:
         platform:
@@ -385,7 +461,11 @@ jobs:
           if-no-files-found: error
 
   linux-smoke:
-    needs: [preflight, build]
+    name: linux-smoke (${{ matrix.platform.arch }}, ${{ matrix.image }})
+    needs: [preflight, build, promote-fetch]
+    if: *inputs-ready
+    permissions:
+      contents: read
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     strategy:
@@ -425,7 +505,12 @@ jobs:
             '
 
   verify:
-    needs: [preflight, build, package-cosim-runners, linux-smoke]
+    needs: [preflight, package-cosim-runners, linux-smoke]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.package-cosim-runners.result == 'success' && needs.linux-smoke.result == 'success'
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
@@ -503,8 +588,14 @@ jobs:
           PY
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''))
     needs: [preflight, verify]
+    concurrency:
+      group: release-publish-${{ needs.preflight.outputs.release_tag }}
+      cancel-in-progress: false
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     runs-on: ubuntu-24.04
@@ -544,6 +635,12 @@ jobs:
             assets+=(dist/SHA256SUMS.asc)
             expected=9
           fi
+          check_promotion_refs() {
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              python3 scripts/verify_release_promotion.py --check-refs
+            fi
+          }
+          check_promotion_refs
           gh release create "$RELEASE_TAG" --title "Zams $RELEASE_TAG" \
             --draft --verify-tag --notes-file .github/release-notes/v${VER}.md "${flags[@]}" "${assets[@]}"
           downloaded=$(mktemp -d)
@@ -554,4 +651,5 @@ jobs:
             cmp dist/SHA256SUMS.asc "$downloaded/SHA256SUMS.asc"
           fi
           (cd "$downloaded" && sha256sum --check --strict SHA256SUMS)
+          check_promotion_refs
           gh release edit "$RELEASE_TAG" --draft=false
