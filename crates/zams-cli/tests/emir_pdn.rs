@@ -436,3 +436,72 @@ fn emir_pdn_rejects_bad_options_and_unsupported_stamps() {
         }
     }
 }
+
+#[test]
+fn issue_1566_amg_certifies_milliohm_vias_on_a_resistive_tree() {
+    let mut deck = String::from("supply\nV1 vdd 0 1\n");
+    let mut grid = String::from("*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n");
+    let mut seed = 1u32;
+    let mut draw = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as usize
+    };
+    for i in 1usize..1000 {
+        let parent = i.saturating_sub(1 + draw() % 10);
+        let from = if parent == 0 {
+            "vdd".to_owned()
+        } else {
+            format!("vdd:{parent}")
+        };
+        let r = if draw() % 5 < 2 {
+            (10 + draw() % 41) as f64 / 1000.
+        } else {
+            (1 + draw() % 30) as f64
+        };
+        writeln!(grid, "{i} {from} vdd:{i} {r} W=1u layer=M1").unwrap();
+        if i % 25 == 1 {
+            writeln!(deck, "I{i} vdd:{i} 0 10u").unwrap();
+        }
+    }
+    let f = Fixture::new(&(deck + ".tran 1n 10n\n.end\n"));
+    fs::write(f.0.join("grid.spef"), grid + "*END\n").unwrap();
+    fs::write(
+        f.0.join("metal.toml"),
+        "[M1]\navg=\"1 A/um\"\nrms=\"1 A/um\"\npeak=\"1 A/um\"\n",
+    )
+    .unwrap();
+    let run = |mode, threads| {
+        f.run(
+            &[
+                "emir",
+                "test.sp",
+                "--spef",
+                "grid.spef",
+                "--pad",
+                "vdd",
+                "--limits",
+                "metal.toml",
+                "--pdn-solver",
+                mode,
+                "--threads",
+                threads,
+                "--json",
+            ],
+            0,
+        )
+    };
+    let amg = run("amg", "1");
+    for threads in ["4", "8"] {
+        assert_eq!(amg, run("amg", threads));
+    }
+    let actual = &parse(&amg)["summary"];
+    certificate(actual, "amg");
+    let reference = parse(&run("ldlt", "1"));
+    let wires = actual["segments"].array();
+    assert_eq!(wires.len(), 999);
+    for (a, b) in wires.iter().zip(reference["summary"]["segments"].array()) {
+        for key in ["i_avg_a", "v_drop_v"] {
+            assert!((a[key].number() - b[key].number()).abs() < 1e-9);
+        }
+    }
+}
