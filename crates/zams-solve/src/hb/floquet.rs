@@ -43,6 +43,16 @@ impl StepScratch {
         }
     }
 
+    // Only the charge map is dense. The pivoted LU plan counts the
+    // actual fill at this shift, including structural zeros.
+    pub(super) fn shift_work(&self, dense: u128) -> u128 {
+        let Some(plan) = self.pencil.last().and_then(|lu| lu.plan_metadata()) else {
+            return dense;
+        };
+        let n = self.charge.len() as u128;
+        dense.min(plan.cost.refactor_flops as u128 + n * plan.cost.solve_flops as u128 + n.pow(3))
+    }
+
     pub(super) fn autonomous(
         &mut self,
         (g, c): &Jacobian,

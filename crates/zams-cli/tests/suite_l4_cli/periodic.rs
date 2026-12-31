@@ -291,6 +291,45 @@ CL d 0 50f
 }
 
 #[test]
+fn hb_and_pss_certify_a_rectifier_with_segmented_resistance() {
+    use std::fmt::Write;
+    let dir = crate::test_dir::create("segmented-rectifier");
+    for (analysis, n, options) in [
+        ("hb", 300, &["--fund", "1meg", "--harmonics", "31"][..]),
+        ("pss", 520, &["--period", "1u"][..]),
+    ] {
+        let mut deck = String::from("* 100 ohm feed\nV1 n0 0 SIN(0.3 0.8 1meg)\n");
+        for i in 1..=n {
+            writeln!(deck, "R{i} n{} n{i} {}", i - 1, 100. / f64::from(n)).unwrap();
+        }
+        writeln!(deck, "D1 n{n} out dd\nC1 out 0 1n\nRl out 0 1k\n.model dd d is=1e-14 cjo=2p tt=1n\n.tran 5n 1u\n.end").unwrap();
+        std::fs::write(dir.join("test.sp"), deck).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([analysis, "test.sp", "--probe", "v(out)", "--threads", "1"])
+            .args(options)
+            .output()
+            .unwrap();
+        // Compare with the unsplit 100 ohm circuit at the same resolution.
+        if analysis == "hb" {
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let csv = String::from_utf8(run.stdout).unwrap();
+            let fundamental = csv.lines().find(|r| r.contains(",1,1000000,")).unwrap();
+            let amplitude: f64 = fundamental.split(',').nth(4).unwrap().parse().unwrap();
+            assert!((amplitude - 0.072829081).abs() < 1e-8);
+        } else {
+            let (_, data) = rows(run);
+            assert!((data.last().unwrap()[1] - 0.178553915).abs() < 1e-8);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn forced_pss_rounded_tran_steps_preserve_the_diode_orbit() {
     let run = |step: &str| {
         let deck = format!(
