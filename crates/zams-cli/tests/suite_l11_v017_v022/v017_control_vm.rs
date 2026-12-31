@@ -1438,6 +1438,35 @@ fn control_sample_limit_precedes_large_transient_allocation() {
 }
 
 #[test]
+fn issue_1624_destroy_selects_the_newest_remaining_plot() {
+    both_modes(
+        "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+alter r2=3k
+op
+setplot new
+destroy
+print v(out)
+destroy op2
+print v(out)
+wrdata prior.txt v(out)
+destroy
+echo $curplot
+.endc
+.end",
+        |b, out| {
+            assert_eq!(printed(out, "v(out)"), [0.75, 0.5]);
+            assert_eq!(b.numbers("prior.txt").last(), Some(&0.5));
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+        },
+    );
+}
+
+#[test]
 fn destroy_releases_live_vectors_but_preserves_batch_outputs() {
     let b = Bench::new();
     let out = b.run(

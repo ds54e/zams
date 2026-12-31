@@ -309,6 +309,9 @@ pub(super) struct State {
     assertions: BTreeMap<usize, bool>,
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
+    // Preserve creation order across analysis kinds,
+    // including user plots and the two plots produced by a noise sweep.
+    plot_order: Vec<String>,
     current: String,
     plot_suffix: usize,
     sweep_suffix: usize,
@@ -632,6 +635,7 @@ impl State {
                     ..Default::default()
                 },
             )]),
+            plot_order: vec!["const".into()],
             current: "const".into(),
             plot_suffix: 1,
             sweep_suffix: 1,
@@ -1032,10 +1036,12 @@ impl State {
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
             let totals = data.integrated_noise();
+            self.plot_order.push(name.clone());
             self.plots.insert(name, data);
             name = self.plot_name(kind);
             data = totals;
         }
+        self.plot_order.push(name.clone());
         self.plots.insert(name.clone(), data);
         // Fourier readouts accompany the transient. Keep them addressable
         // by plot name without changing the default for subsequent commands.
@@ -1302,6 +1308,7 @@ impl State {
                         self.budget.reserve(1, 0, 0)?;
                         self.sweeps.clear();
                         name = self.plot_name("unknown");
+                        self.plot_order.push(name.clone());
                         self.plots.insert(
                             name.clone(),
                             Data {
@@ -1795,6 +1802,7 @@ impl State {
                 if args.eq_ignore_ascii_case("all") {
                     self.plot_suffix = 1;
                     self.sweeps.clear();
+                    self.plot_order.truncate(1);
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;
@@ -1815,9 +1823,10 @@ impl State {
                             .ok_or_else(|| format!("unknown plot {target}"))?;
                         self.budget.samples -= plot.samples;
                     }
+                    self.plot_order.retain(|name| self.plots.contains_key(name));
                 }
                 if !self.plots.contains_key(&self.current) {
-                    self.current = "const".into()
+                    self.current.clone_from(self.plot_order.last().unwrap());
                 }
             }
             "meas" | "measure" => {
@@ -2069,6 +2078,7 @@ impl Session<'_> {
                 self.plots.push(plot);
             }
             let key = vm.plot_name("four");
+            vm.plot_order.push(key.clone());
             vm.plots.insert(key.clone(), data);
             vm.sweeps.last_mut().unwrap().push((point, key));
             self.report.runs.push(run);
