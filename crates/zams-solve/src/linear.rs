@@ -2347,7 +2347,6 @@ fn pivot(v: f64) -> Result<()> {
     }
 }
 
-/// Compressed sparse column storage; row indices in each column are sorted.
 /// Precision of a reusable sparse factor. Existing LU entry points always use FP64.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrecisionPolicy {

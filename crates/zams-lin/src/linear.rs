@@ -303,6 +303,7 @@ where
     false
 }
 
+/// Compressed sparse column storage; row indices in each column are sorted.
 #[derive(Clone, Debug)]
 pub struct Csc {
     pub offsets: Vec<usize>,
