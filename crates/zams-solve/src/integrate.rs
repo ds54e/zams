@@ -379,6 +379,8 @@ impl Config {
 
     fn check_noise_sources(&self, c: &Circuit) -> Result<()> {
         if self.noise_scale != 0. && self.white_noise_seed.is_some() {
+            // A caller can enable noise after deterministic initialization.
+            c.reject_bjt_ptf("transient noise")?;
             c.check_channels("trannoise")?;
             if self.noise_fmax.is_none() && c.has_diode_flicker() {
                 return Err(error(
@@ -391,6 +393,8 @@ impl Config {
 
     fn check_noise_declarations(&self, c: &Circuit) -> Result<()> {
         if self.noise_scale != 0. && self.white_noise_seed.is_some() {
+            // Bjt::noise_bias samples the instantaneous collector current.
+            c.reject_bjt_ptf("transient noise")?;
             if self.noise_fmax.is_some() {
                 return c.require_clocked_declarations();
             }
@@ -2760,6 +2764,7 @@ impl Simulator {
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
         if config.noise_seed().is_some() && config.noise_fmax.is_none() {
+            circuit.reject_bjt_ptf("transient noise")?;
             // Qualify native models before their initial operating point. The
             // legacy Wiener API initializes Rust devices deterministically and
             // reports their noise errors on the first stochastic operation.

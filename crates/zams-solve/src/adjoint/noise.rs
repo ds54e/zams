@@ -143,6 +143,7 @@ impl AdjointTape {
         nominal: f64,
         opts: NoiseOptions,
     ) -> Result<TransientNoise> {
+        self.circuit.reject_bjt_ptf("transient noise")?;
         let mut lambda = vec![Vec::new(); rhs.len()];
         self.reverse_with_jumps(rhs, |k, _, v| lambda[k] = v.to_vec(), jumps)?;
         let fmax = opts

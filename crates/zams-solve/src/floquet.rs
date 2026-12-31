@@ -208,6 +208,7 @@ impl PeriodicOrbit {
         clocks: &[f64],
         mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
     ) -> Result<Self> {
+        sim.circuit.reject_bjt_ptf("Floquet analysis")?;
         let WarmStart {
             period,
             max_periods,

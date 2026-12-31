@@ -203,6 +203,8 @@ impl HbPacPlan<'_> {
         system.pac_band(self.circuit, (self.k as i32 + l) as usize, rhs)
     }
     fn check_drive(&self, l: i32, rhs: &[Z]) -> Result<()> {
+        // PXF and incremental HB verification also prepare this plan.
+        self.circuit.reject_bjt_ptf("HB PAC")?;
         if l.unsigned_abs() as usize > self.k
             || rhs.len() != self.prepared.pattern.n
             || rhs.iter().any(|z| !z.is_finite())
@@ -248,6 +250,7 @@ impl Circuit {
     /// unresolved Jacobian error if independent sampling grids disagree on a
     /// retained conductance or charge coefficient beyond tolerance.
     pub fn hb_pac(&self, orbit: &HarmonicBalance, f_in: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        self.reject_bjt_ptf("HB PAC")?;
         let dim = self.core.init.len();
         if rhs.len() != dim || rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("invalid HB PAC drive"));
@@ -445,6 +448,9 @@ impl Circuit {
         orbit: &HarmonicBalance,
         analysis: SidebandAnalysis,
     ) -> Result<PreparedConversion> {
+        if matches!(analysis, SidebandAnalysis::Noise) {
+            self.reject_bjt_ptf("HB PNoise")?;
+        }
         let dim = self.core.init.len();
         let k = orbit.harmonics.len().saturating_sub(1);
         let f0 = orbit.frequency_hz;

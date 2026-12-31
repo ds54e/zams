@@ -266,6 +266,7 @@ impl Circuit {
         probes: [(Node, Node); 2],
         flicker: bool,
     ) -> Result<Vec<HbCrossNoisePoint>> {
+        self.reject_bjt_ptf("HB QPNoise")?;
         let orbit = cert.orbit();
         cert.validate(self, orbit)?;
         if probes.contains(&(GROUND, GROUND))

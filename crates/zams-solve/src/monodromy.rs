@@ -784,6 +784,7 @@ impl ForcedOrbit {
 
     /// Channel history is represented by K positive Fourier coefficients.
     pub fn shoot_with_harmonics(sim: &Simulator, config: Shooting, k: usize) -> Result<Self> {
+        sim.circuit.reject_bjt_ptf("PSS")?;
         sim.circuit.reject_osdi_delay()?;
         let end = sim.time + config.period;
         if !end.is_finite()
@@ -2006,6 +2007,7 @@ impl AutonomousOrbit {
         crossings: usize,
         diffusion_rtol: Option<f64>,
     ) -> Result<Self> {
+        sim.circuit.reject_bjt_ptf("autonomous PSS")?;
         sim.circuit.reject_osdi_delay()?;
         let tol = cfg.shooting;
         if crossings == 0

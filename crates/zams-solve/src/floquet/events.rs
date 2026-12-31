@@ -76,6 +76,7 @@ impl PeriodicOrbit {
         section: Section,
         strobe: bool,
     ) -> Result<(EventOrbit, Option<[CellTape; 2]>)> {
+        sim.circuit.reject_bjt_ptf("event shooting")?;
         if 0.5 * sim.config.max_step < sim.config.min_step
             || !cfg.period.is_finite()
             || cfg.period <= 0.

@@ -1136,6 +1136,7 @@ impl Circuit {
     }
 
     pub(crate) fn autonomous_operating_point(&self) -> Result<(f64, Vec<f64>)> {
+        self.reject_bjt_ptf("autonomous HB")?;
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!("autonomous HB does not support {control}")));
         }

@@ -189,6 +189,7 @@ Voltages use the intrinsic junctions and the device polarity. `ITF` scales with 
 Zero `VTF` or `ITF` makes the corresponding factor one. Reverse bias uses nominal
 `TF`. The charge Jacobian includes both voltage derivatives, including the
 effect of collector voltage on base-emitter charge.
+Both `XTF` and `PTF` must be finite and nonnegative.
 
 `PTF` specifies degrees at `1 / (2 * pi * TF)` Hz. The delay
 `td = TF * PTF * pi / 180` uses nominal `TF`. It leaves DC, depletion
@@ -216,8 +217,11 @@ pulse with 20 ps edges and a 0.25 ps maximum step, the accepted transient
 samples followed the variable-step recurrence above to within 10 fA
 using the initial operating point to infer the reference thermal voltage.
 
-AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`)
-and `mismatch stb` reject nonzero BJT `PTF`.
+PSS, PAC, PNoise (including HB noise), autonomous HB and transient noise
+reject nonzero BJT `PTF`, even when `TF=0`. The transient noise model
+uses the instantaneous collector current for shot noise. AC and noise
+sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb`
+also reject nonzero BJT `PTF`.
 
 ## RF
 

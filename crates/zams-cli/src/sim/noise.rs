@@ -384,6 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn bjt_excess_phase_refuses_trannoise_only_when_requested() -> Result<()> {
+        let deck = format!("{RC}\nQ1 out 0 0 qmod\n.model qmod npn(tf=100p ptf=20)");
+        simulate(&deck, "")?;
+        simulate(&deck.replace("ptf=20", "ptf=0"), "--noise-fmax 1g")?;
+        for (card, flags) in [(".trannoise fmax=1g", ""), ("", "--noise-fmax 1g")] {
+            let err = simulate(&format!("{deck}\n{card}"), flags)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("BJT_PTF_UNSUPPORTED") && err.contains("analysis=trannoise"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn auto_fmax_replays_numeric_noise_at_every_accepted_step() -> Result<()> {
         let deck = format!("{RC} 0 37p");
         let hz = 0.25_f64 / 37e-12;

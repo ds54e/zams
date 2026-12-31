@@ -4587,6 +4587,9 @@ impl CircuitBuilder {
             source_bias: self.source_bias,
             diodes: self.diodes,
             diode_instances: self.diode_instances,
+            // PTF still selects an unsupported model when TF is zero and
+            // there are no phase rows. Cache the test for noisy time steps.
+            has_bjt_ptf: self.bjts.iter().any(|b| b.has_excess_phase()),
             bjts: self.bjts,
             bjt_phase: self.bjt_phase,
             jfets: self.jfets,
@@ -5339,6 +5342,7 @@ struct DeviceLaws {
     source_bias: Vec<Option<f64>>,
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
+    has_bjt_ptf: bool,
     bjts: Vec<Arc<Bjt>>,
     bjt_phase: Vec<(usize, [Node; 2])>,
     jfets: Vec<Arc<crate::device::jfet::Jfet>>,
@@ -15353,6 +15357,13 @@ impl Circuit {
         let mut stage = self.clone();
         stage.phase_scale = k * h;
         Some(stage)
+    }
+
+    pub(crate) fn reject_bjt_ptf(&self, analysis: &str) -> Result<()> {
+        if self.core.has_bjt_ptf {
+            return Err(error(format!("{analysis} does not support nonzero BJT PTF")));
+        }
+        Ok(())
     }
 
     pub(crate) fn reject_bjt_delay(&self) -> Result<()> {

@@ -167,8 +167,17 @@ impl Default for BjtModel {
 }
 
 impl BjtModel {
-    // Check cross-parameter constraints after all card assignments.
-    fn check_base_resistance(&self) -> Result<()> {
+    fn check_nonnegative(name: &str, value: f64) -> Result<()> {
+        if !value.is_finite() || value < 0. {
+            return Err(error(format!("BJT {name} must be finite and nonnegative")));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        // Also cover models built directly without going through set().
+        Self::check_nonnegative("ptf", self.ptf)?;
+        Self::check_nonnegative("xtf", self.xtf)?;
         if self.rbm.is_some_and(|minimum| minimum > self.rb) {
             return Err(error("BJT rbm must not exceed rb"));
         }
@@ -318,8 +327,10 @@ impl BjtModel {
             "tr" => &mut self.tr,
             _ => return Err(error(format!("unsupported BJT model parameter {name}"))),
         };
-        if !value.is_finite() || (value < 0. && !signed) {
-            return Err(error(format!("BJT {name} must be finite and nonnegative")));
+        if !signed {
+            Self::check_nonnegative(&name, value)?;
+        } else if !value.is_finite() {
+            return Err(error(format!("BJT {name} must be finite")));
         }
         *slot = match name.as_str() {
             "vaf" | "var" | "ikf" | "ikr" if value == 0. => f64::INFINITY,
@@ -438,7 +449,7 @@ impl Bjt {
         area: f64,
         mut allocate: impl FnMut() -> Node,
     ) -> Result<Self> {
-        model.check_base_resistance()?;
+        model.validate()?;
         let nominal = Nominal {
             isat: model.isat,
             bf: model.bf,
@@ -933,6 +944,10 @@ impl Bjt {
         )
     }
 
+    pub(crate) fn has_excess_phase(&self) -> bool {
+        self.model.ptf != 0.
+    }
+
     pub(crate) fn excess_delay(&self) -> f64 {
         self.model.tf * self.model.ptf.to_radians()
     }
@@ -1333,7 +1348,7 @@ impl DeviceEval for Bjt {
     fn check_ac_sensitivity(&self) -> Result<()> {
         // The bias gradient omits the excess-phase stamp, and the STB
         // frequency derivative omits its delay.
-        if self.model.ptf != 0. {
+        if self.has_excess_phase() {
             return Err(error(
                 "AC, noise and STB sensitivity and mismatch do not support nonzero BJT PTF",
             ));
@@ -1667,6 +1682,98 @@ Qrev c b out 0 m 1.5 m=1.3
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_ptf_and_xtf_must_be_nonnegative_even_without_tf() -> Result<()> {
+        let zero = BjtModel::default();
+        for (name, model) in [
+            ("ptf", BjtModel { ptf: -1., ..zero }),
+            ("xtf", BjtModel { xtf: -1., ..zero }),
+        ] {
+            let deck = format!("Q1 c b 0 qmod\n.model qmod npn({name}=-1)");
+            let expected = format!("BJT {name} must be finite and nonnegative");
+            let parse = crate::parse_netlist(&deck).expect_err("invalid model");
+            let build = Bjt::new(BjtType::Npn, [Node(0); 4], model, 300.).unwrap_err();
+            for err in [parse, build] {
+                assert!(err.to_string().contains(&expected), "{err}");
+            }
+        }
+        crate::parse_netlist("Q1 c b 0 qmod\n.model qmod npn(ptf=0 xtf=0)")?;
+        Ok(())
+    }
+
+    #[track_caller]
+    fn assert_ptf_refused<T, E: std::fmt::Display>(result: std::result::Result<T, E>) {
+        let err = result.err().expect("expected nonzero PTF refusal");
+        assert!(err.to_string().contains("BJT PTF"), "{err}");
+    }
+
+    #[test]
+    fn bjt_ptf_refuses_shooting_and_hb_readouts() -> Result<()> {
+        use crate::floquet::{
+            AutonomousOrbit, AutonomousShooting, ForcedOrbit, PeriodicOrbit, Shooting,
+        };
+        use crate::{parse_netlist, Complex64, Simulator, GROUND};
+        let shooting = Shooting {
+            period: 1e-9,
+            max_newton: 4,
+            atol: 1e-9,
+            rtol: 1e-6,
+        };
+        for tf in ["100p", "0"] {
+            let c = parse_netlist(&format!("Vc v 0 2\nRc v c 100\nVb b 0 sin(0.7 5m 1g)\nQ1 c b 0 qmod\n.model qmod npn(tf={tf} ptf=20)"))?;
+            let out = c.node("c").unwrap();
+            let probe = (out, GROUND);
+            let hb = c.harmonic_balance(1e9, 5)?;
+            let mut rhs = vec![Complex64::default(); c.initial().len()];
+            rhs[out.0] = Complex64::new(1., 0.);
+            assert_ptf_refused(c.hb_pac(&hb, 1e6, &rhs));
+            let plan = c.hb_pac_plan(&hb)?;
+            assert_ptf_refused(plan.pac(1e6, &rhs));
+            assert_ptf_refused(plan.sweep(&[1e6], &rhs));
+            assert_ptf_refused(c.hb_pnoise(&hb, 1e6, probe, |_, _| panic!("sampled noise")));
+            assert_ptf_refused(c.hb_pnoise_devices(&hb, 1e6, [probe; 2]));
+            assert_ptf_refused(c.hb_pnoise_sweep(&hb, &[1e6], [probe; 2]));
+            assert_ptf_refused(c.hb_auto_pnoise(&hb));
+
+            // Shooting PAC and PNoise both require a successfully constructed orbit.
+            let sim = Simulator::new(c, Default::default(), vec![], true)?;
+            assert_ptf_refused(ForcedOrbit::shoot(&sim, shooting));
+            assert_ptf_refused(PeriodicOrbit::shoot_events(&sim, shooting, None));
+            let auto = AutonomousShooting {
+                shooting,
+                probe: out,
+                v_cross: 1.,
+                min_swing: 0.1,
+                intervals: 32,
+                mesh_rtol: 0.01,
+            };
+            assert_ptf_refused(AutonomousOrbit::shoot(&sim, auto));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_ptf_refuses_transient_noise_at_start_and_after_reconfiguration() -> Result<()> {
+        use crate::{parse_netlist, Config, Method, Simulator};
+        let c = parse_netlist(
+            "Vc c 0 1.2\nVb b 0 0.7\nQ1 c b 0 qmod\n.model qmod npn(tf=100p ptf=20)",
+        )?;
+        for noise_fmax in [Some(1e9), None] {
+            let config = Config {
+                method: Method::SpiceTrap,
+                white_noise_seed: Some(1),
+                noise_fmax,
+                ..Default::default()
+            };
+            assert_ptf_refused(Simulator::new(c.clone(), config.clone(), vec![], true));
+            let mut sim = Simulator::new(c.clone(), Config::default(), vec![], true)?;
+            sim.config = config;
+            assert_ptf_refused(sim.advance(1e-12));
+            assert_eq!(sim.time, 0.);
         }
         Ok(())
     }
