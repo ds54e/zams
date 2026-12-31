@@ -26,6 +26,7 @@ enum Verdict {
 struct Evidence {
     boundary: bool,
     active: bool,
+    fd_scale: [[f64; STEPS.len()]; 2],
     multiple_roots: bool,
 }
 
@@ -57,7 +58,15 @@ fn classify(errors: &[f64], evidence: &Evidence) -> Verdict {
         min > 1e-5 && w.iter().all(|&e| e <= 1.1 * min)
     }) {
         Verdict::Fail
-    } else if errors.iter().any(|&e| e <= FLOOR) || quadratic(errors) {
+    } else if evidence
+        .fd_scale
+        .iter()
+        .any(|group| group.contains(&0.) && group.iter().any(|&scale| scale > 0.))
+    {
+        // A disappearing finite difference can hide an omitted stamp at
+        // small h, even when a different unit group remains well resolved.
+        Verdict::Unknown
+    } else if errors.windows(2).any(|w| w.iter().all(|&e| e <= FLOOR)) || quadratic(errors) {
         Verdict::Pass
     } else {
         Verdict::Unknown
@@ -326,6 +335,8 @@ impl Probe {
                 return;
             }
             let group = unit(row);
+            let scale = &mut self.evidence.fd_scale[group][i];
+            *scale = scale.max(fd.abs());
             norm[group] = norm[group].max(analytic.abs()).max(fd.abs());
             defect[group] = defect[group].max((analytic - fd).abs());
         }
@@ -404,6 +415,13 @@ fn six_verdict_gates() {
     };
     let floor = [FLOOR; 6];
     assert_eq!(classify(&floor, &evidence), Verdict::Pass);
+    for (errors, expected) in [
+        ([1e-6, 0., 1e-6, 1e-6, 1e-6, 1e-6], Verdict::Unknown),
+        ([1e-6, 0., 1e-6, FLOOR, 1e-6, 1e-6], Verdict::Unknown),
+        ([1e-6, 0., FLOOR, 1e-6, 1e-6, 1e-6], Verdict::Pass),
+    ] {
+        assert_eq!(classify(&errors, &evidence), expected);
+    }
     assert_eq!(
         classify(&[1e-2, 1e-4, 1e-6, 2e-6, 3e-6, 7e-6], &evidence),
         Verdict::Pass
@@ -423,6 +441,37 @@ fn six_verdict_gates() {
     assert_eq!(classify(&floor, &evidence), Verdict::Unknown);
     evidence.multiple_roots = true;
     assert_eq!(classify(&floor, &evidence), Verdict::Multistable);
+}
+
+#[test]
+fn omitted_stamp_rounding_to_zero_with_and_without_exact_kvl() -> Result<()> {
+    let state = State::dc(fixture("Omitted stamp\nV1 a 0 0\n.end")?)?;
+    let (mut j, _) = state.jacobians()?;
+    let node = state.circuit.node("a").unwrap().0;
+    let branch = state.circuit.branch("v1").unwrap().0;
+    j.add(node, branch, -j.get(node, branch));
+    for kvl in [0., 1.] {
+        for (slope, third, expected) in [(1e-12, 0., Verdict::Unknown), (1e-11, 1., Verdict::Fail)]
+        {
+            let v = state.direction(&[("a", kvl), ("v1", slope)]);
+            let mut probe = Probe::new(&j, &v);
+            // The analytic KCL stamp is missing. Rounding against a unit
+            // offset leaves two or three measurable differences.
+            let sample = |s: f64| {
+                let mut values = vec![0.; v.len()];
+                values[node] = 1. + slope * s;
+                values[branch] = kvl * s;
+                values
+            };
+            for (i, h) in STEPS.into_iter().enumerate() {
+                probe.record(&state.circuit, i, &sample(-h), &sample(0.), &sample(h));
+            }
+            let report = probe.finish();
+            assert_eq!(report.errors, [1., 1., third, 0., 0., 0.]);
+            assert_eq!(report.verdict, expected, "KVL={kvl} {report:?}");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -540,7 +589,9 @@ fn mirror_ota_transient_replay() -> Result<()> {
     let trace = trajectory(fixture(OTA)?, config, 2e-9)?;
     assert!(trace.iter().any(|s| s.origin == Origin::Rejected));
     for state in trace {
-        let v = state.direction(&[("out", 1.), ("mirror", -0.5)]);
+        // Keep the first three truncation errors above cancellation noise
+        // in the mirror currents. The coarsest displacement is 8 mV.
+        let v = state.direction(&[("out", 8.), ("mirror", -4.)]);
         for report in state.probe(&v) {
             assert_eq!(
                 report.verdict,

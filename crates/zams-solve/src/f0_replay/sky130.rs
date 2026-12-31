@@ -80,6 +80,21 @@ fn chain_replays_device_history_on_both_sides_of_each_probe() -> Result<()> {
             passed[k] += usize::from(report.verdict == Verdict::Pass);
         }
     }
+    // At mid-slew perturb the strongest device response to Vin. Exclude
+    // the ideal voltage constraint, whose unit coefficient dominates Jv.
+    let col = last.circuit.node("in").unwrap().0;
+    let v = last.direction(&[("in", 1.)]);
+    let (mut j, q) = last.jacobians()?;
+    let row = (0..v.len())
+        .filter(|&r| !last.circuit.source_branch(r) && !last.circuit.is_osdi_flow_unknown(r))
+        .max_by(|&a, &b| j.get(a, col).abs().total_cmp(&j.get(b, col).abs()))
+        .unwrap();
+    let entry = j.get(row, col);
+    assert_ne!(entry, 0.);
+    j.add(row, col, 0.01 * entry);
+    let [bad, _] = last.compare(&v, [&j, &q])?;
+    assert_eq!(bad.verdict, Verdict::Fail, "{bad:?}");
+    eprintln!("SKY130 mid-slew J +1% {bad:?}");
     eprintln!(
         "SKY130 {} points J pass={} Q pass={}",
         trace.len(),
