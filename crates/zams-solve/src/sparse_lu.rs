@@ -1366,6 +1366,23 @@ pub(crate) fn inverse_norm_1(probe: &mut [f64], mut solve: impl FnMut(&mut [f64]
 }
 
 impl GpLu {
+    // Measure growth within each original column. A voltage column and
+    // an MNA current column need not have comparable input magnitudes.
+    pub(crate) fn ptc_growth(&self) -> bool {
+        const LIMIT: f64 = crate::linear::BACKWARD_LIMIT / f64::EPSILON;
+        self.u_diag.iter().enumerate().any(|(k, pivot)| {
+            let input = self.values[self.symbolic.ordered.column(k)]
+                .iter()
+                .fold(0_f64, |m, v| m.max(v.abs()));
+            let bound = LIMIT * input;
+            pivot.abs() > bound || self.u.column(k).iter().any(|&(_, v)| v.abs() > bound)
+        })
+    }
+
+    pub(crate) fn ptc_repivot(&mut self) -> Result<()> {
+        self.factor_with_pivots::<true>()
+    }
+
     // Eliminating a series contact can add a resolved shunt to a much
     // larger C/h and round it away. On the last pivot of a reciprocal
     // component, U * 1 has just the diagonal left in this row. Evaluate
