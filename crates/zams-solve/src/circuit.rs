@@ -11336,10 +11336,29 @@ impl Circuit {
     fn inductive_cuts(&self) -> InductiveCuts {
         use circuit_components::Stamp;
         let mut cuts = InductiveCuts::default();
-        if !self.has_inductors() || !self.core.shorts.is_empty() || self.traits().osdi {
+        if !self.has_inductors() || self.traits().osdi {
             return cuts;
         }
         let n = self.core.init.len();
+        // A winding's KVL contains voltages but no voltage rates. Keep the
+        // original plate graph and its pivot reference even after a contact
+        // closes. The impulse graph below also includes device controls.
+        if self.core.passive_rlc && self.has_only_linear_stamps() && !self.core.caps.is_empty() {
+            let mut edges = self.core.caps.clone();
+            for &(p, _, a, b, _) in &self.core.linear_branches {
+                if p == GROUND || !self.source_branch(p.0) || !self.differential(p.0) {
+                    edges.push((a, b));
+                }
+            }
+            for group in floating_caps(n, &edges) {
+                if let Some(i) = group.into_iter().find(|&i| self.differential(i)) {
+                    cuts.plate_rates.push(i);
+                }
+            }
+        }
+        if !self.core.shorts.is_empty() {
+            return cuts;
+        }
         let mut edges = self.core.caps.clone();
         self.visit_connections(|stamp, pins| match stamp {
             Stamp::Linear(i) => {
@@ -11357,12 +11376,7 @@ impl Circuit {
         });
         let mut reference = vec![None; n];
         for group in floating_caps(n, &edges) {
-            if let Some(&i) = group.iter().find(|&&i| self.differential(i)) {
-                // Keep the refined solve's rate reference for floating plates.
-                if self.core.passive_rlc && self.is_purely_linear_for_lu_reuse() {
-                    cuts.plate_rates.push(i);
-                }
-            } else {
+            if !group.iter().any(|&i| self.differential(i)) {
                 for &i in &group {
                     reference[i] = Some(group[0]);
                 }
@@ -16924,6 +16938,10 @@ impl Circuit {
     /// (including PWL) change only the RHS. R/L/C/K and linear controlled
     /// sources are already bound into G and C.
     pub fn is_purely_linear_for_lu_reuse(&self) -> bool {
+        self.core.shorts.is_empty() && self.has_only_linear_stamps()
+    }
+
+    fn has_only_linear_stamps(&self) -> bool {
         let c = &self.core;
         // Never infer constancy from a DeviceEval's nonlinear flags. Even
         // a memoryless model can change its derivatives with time or bias.
@@ -16938,7 +16956,6 @@ impl Circuit {
             && c.layouts.is_empty()
             && c.recipes.is_empty()
             && c.smooth.is_empty()
-            && c.shorts.is_empty()
             && c.tlines.is_empty()
             && c.delay_taps.is_empty()
             && c.norton_ports.is_empty()
@@ -25714,6 +25731,38 @@ mod reduced_stage_tests {
         };
         assert_eq!(run(1)?, run(4)?);
         assert!(!c.projects_floating_kcl());
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1192_closed_contact_keeps_the_floating_plate_rate() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, n, tap, mid] = ["p", "n", "tap", "mid"].map(|name| b.node(name));
+        b.capacitor(p, n, 1.);
+        b.resistor(p, tap, 3.);
+        b.inductor(p, mid, 0.5);
+        b.inductor(mid, GROUND, 0.5);
+        b.inductor(n, GROUND, 2.);
+        let mut c = b.build()?;
+        let mut x = c.initial();
+        x[p.0] = 3.;
+        let y = c.close_contact_at_jump(0., n, tap, &x, &Backend::Auto)?;
+        // Base b8951c405: the 3 V difference splits across 1 H and 2 H.
+        let bits = y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits, [1., -2., -2., 0.5, -0., 0., -0.].map(f64::to_bits));
+
+        let charge = c.charges(&y)?;
+        let target = JumpCharge {
+            mode: JumpSolve::Refined,
+            ..JumpCharge::fixed(&charge)
+        };
+        let mut w = c.workspace.lock().unwrap();
+        w.stamp(&c, 0., &y, Equation::Differentiated(&[]));
+        let trial = c.differentiated_trial(0., &y, target, &mut w, true)?;
+        assert_eq!([p, n].map(|i| trial[y.len() + i.0]), [0., 1.]);
+        let cuts = w.projection.cuts.get().unwrap();
+        assert_eq!(cuts.plate_rates, [p.0]);
+        assert!(cuts.references.is_empty() && cuts.windings.is_empty());
         Ok(())
     }
 

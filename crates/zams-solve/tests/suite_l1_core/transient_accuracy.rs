@@ -1626,6 +1626,31 @@ R1 a 0 10
 }
 
 #[test]
+fn issue_1192_series_flux_with_a_conducting_diode() -> Result<()> {
+    // KCL equates the winding currents. Only the initial total flux
+    // fixes their common value, since the load voltage is free to move.
+    let deck = parse_spice_str(
+        "Series flux with a nonlinear return
+L1 a m 1u ic=3m
+Vsense m u 0
+L2 u 0 2u ic=0.75m
+R1 a 0 1k
+D1 0 a dm
+.model dm d(is=1e-14)
+.tran 1n 60n uic",
+        None,
+    )?;
+    let sim = simulator(&deck, 1)?;
+    let [i1, i2] = ["l1", "l2"].map(|name| sim.voltage(sim.circuit.branch(name).unwrap()));
+    let flux = 1e-6 * 3e-3 + 2e-6 * 0.75e-3;
+    assert!((i1 - 1.5e-3).abs() < 1e-14 && (i2 - 1.5e-3).abs() < 1e-14);
+    assert!((1e-6 * i1 + 2e-6 * i2 - flux).abs() < 1e-20);
+    let v = sim.voltage(sim.circuit.node("a").unwrap());
+    assert!(i1 + v / 1e3 > 0.8e-3); // Forward diode current by KCL.
+    Ok(())
+}
+
+#[test]
 fn issue_1192_only_a_cut_permits_a_flux_jump() -> Result<()> {
     // A diode at the load does not touch the cut. A return at the
     // injection node does, so the winding must keep its initial current.
