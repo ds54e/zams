@@ -8211,6 +8211,7 @@ impl Simulator {
         let mut numerical_rejects = 0;
         let mut failed_storage = Vec::new();
         let mut lte_rejected = false;
+        let mut junction_start = false;
         let mut force_restart = false;
         let mut prev_alg_err = None;
         let mx = self.mx_adaptive_trap();
@@ -8637,10 +8638,35 @@ impl Simulator {
                 }
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (escaping || impulse) && euler;
+            let waive_lte = (escaping || impulse || junction_start) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 self.stats.failures.record(end, h, Failure::Lte(top));
+                // A forward-biased junction can discharge its initial
+                // overdrive inside the smallest interval. Only after LTE
+                // exhausts the mesh, transfer that charge in one converged
+                // Euler step and restart without the singular left slope.
+                // Bound the step by the first target (including events).
+                if self.time == 0.
+                    && h <= floor
+                    && floor <= 1e-18
+                    && lte_rejected
+                    && !algebraic_only
+                    && self.adaptive_analog()
+                    && (self.config.uic || !c.dc_clamps().is_empty())
+                    && !c.traits().osdi
+                    && c.has_pn_junctions()
+                {
+                    junction_start = true;
+                    method = Method::BackwardEuler;
+                    // Leave room for the following embedded midpoint to
+                    // resolve the decaying current above the step floor.
+                    end = first_end.min(floor / self.config.rtol).min(1e-17);
+                    self.stats.rejected += 1;
+                    self.stats.lte_rejected += 1;
+                    scratch.recycle_trial(c, &self.config, stage, last);
+                    continue;
+                }
                 // A persistent algebraic error can be independent of h.
                 // Retry this same interval with Euler and recheck all LTEs.
                 let algebraic_trap = step_method == Method::SpiceTrap && algebraic_only;

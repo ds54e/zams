@@ -2046,6 +2046,32 @@ fn diode_roundoff_reaches_across_rs_but_not_ground_or_unrelated_loads() -> Resul
 }
 
 #[test]
+fn issue_1590_forward_junction_starts_at_zero_charge() -> Result<()> {
+    for uic in [true, false] {
+        let c = crate::parse_netlist(&format!(
+            "V1 i 0 2\nD1 i a dm\nC1 a 0 100p\n.model dm D\n.options temp=27\n{}",
+            if uic { "" } else { ".ic v(a)=0" }
+        ))?;
+        let a = c.node("a").unwrap();
+        let config = Config {
+            method: Method::SpiceTrap,
+            uic,
+            max_step: 5e-10,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], !uic)?;
+        assert_eq!(sim.voltage(a), 0.);
+        let first = sim.step(390e-9)?.0;
+        assert_eq!(first.method, Method::BackwardEuler);
+        assert!(first.end <= 1e-17);
+        sim.advance(390e-9)?;
+        // V + Vt ln(Is t / (C Vt)) after the initial boundary layer.
+        assert!((sim.voltage(a) - 1.4746).abs() < 2e-4);
+    }
+    Ok(())
+}
+
+#[test]
 fn spice_trap_diode_startup_resolves_device_charge_with_tiny_shunts() -> Result<()> {
     for (tt, shunt) in [("1n", ""), ("0", "C1 a 0 1e-21")] {
         let c = crate::parse_netlist(&format!(
