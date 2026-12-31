@@ -162,8 +162,10 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
-                           vx uses mx time and RC settings with solver-managed
-                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           vx honors an explicit .tran TMAX. Otherwise it uses
+                           mx step scaling. It keeps mx tolerances and RC settings
+                           with solver-managed OSDI dormancy.
+                           Requires --reduced-newton on and --tral off.
                            Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
@@ -452,6 +454,7 @@ impl Preset {
     fn configure_steps(
         self,
         config: &mut zams_solve::Config,
+        tmax: Option<f64>,
         env: &zams_api::env::ZamsEnv,
     ) -> Option<zams_solve::ReducedPreset> {
         use zams_solve::ReducedPreset;
@@ -466,10 +469,14 @@ impl Preset {
             return None;
         }
         // Apply before measurement, Fourier and source sampling limits.
-        // Preserve the original fourfold ceiling for edge resolution.
-        const REFERENCE: f64 = 4.;
-        let reference_max_step = config.max_step * REFERENCE;
-        config.max_step *= env.max_step;
+        // VX shares MX's TSTEP fallback, but an explicit TMAX bounds
+        // both the adaptive proposal and the edge-resolution reference.
+        let ceiling = match (self, tmax) {
+            (Self::Vx, Some(limit)) => limit,
+            _ => f64::INFINITY,
+        };
+        let reference_max_step = (config.max_step * 4.).min(ceiling);
+        config.max_step = (config.max_step * env.max_step).min(ceiling);
         Some(ReducedPreset::Mx { reference_max_step })
     }
 }
@@ -2248,7 +2255,11 @@ fn run_with_output(
                 Preset::Vx => zams_api::AdapterMode::Vx,
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
-            circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
+            circuit.set_reduced_preset(preset.configure_steps(
+                &mut config,
+                deck.tran_max_step(),
+                solver_env,
+            ));
             config.sparse_lu_mode = sparse_lu_mode;
             config.ordering_policy = ordering_policy;
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
@@ -4787,7 +4798,7 @@ Rbad out out R='{law}'
             preset.configure_deck(&mut deck, &flags)?;
             let mut config = deck.transient_config()?;
             config.reduced_newton = newton_and_step_ladder(&flags)?.0;
-            preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
+            preset.configure_steps(&mut config, deck.tran_max_step(), &Default::default());
             Ok((
                 config.method,
                 config.errpreset,
@@ -4847,7 +4858,7 @@ Rbad out out R='{law}'
                 preset.configure_deck(&mut point, &flags)?;
                 let mut config = point.transient_config()?;
                 config.reduced_newton = newton_and_step_ladder(&flags)?.0;
-                preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
+                preset.configure_steps(&mut config, point.tran_max_step(), &Default::default());
                 assert_eq!(
                     config.reduced_step_control,
                     config.reduced_newton
@@ -4871,6 +4882,148 @@ Rbad out out R='{law}'
     }
 
     #[test]
+    fn vx_only_relaxes_the_tstep_fallback() -> Result<()> {
+        for tran in ["1p 4n", "10p 4n 0 1p", "1p 4n 0 10p"] {
+            let deck = zams_solve::parse_spice_str(
+                &format!("step policy\nR1 a 0 1k\n.tran {tran}\n.end\n"),
+                None,
+            )?;
+            let base = deck.transient_config()?;
+            for multiplier in [0.5, 6., 8.] {
+                let env = zams_api::env::ZamsEnv {
+                    max_step: multiplier,
+                    ..Default::default()
+                };
+                let mut config = base.clone();
+                config.reduced_newton = true;
+                let policy = Preset::Vx.configure_steps(&mut config, deck.tran_max_step(), &env);
+                let Some(zams_solve::ReducedPreset::Mx { reference_max_step }) = policy else {
+                    panic!("missing VX reduced step policy");
+                };
+                assert!(config.reduced_step_control);
+                assert_eq!(config.initial_step, base.initial_step);
+                let cap = deck.tran_max_step().unwrap_or(f64::INFINITY);
+                assert_eq!(config.max_step, (base.max_step * multiplier).min(cap));
+                assert_eq!(reference_max_step, (base.max_step * 4.).min(cap));
+            }
+        }
+        Ok(())
+    }
+
+    fn accepted_waveform(deck: &str, probes: &str, options: &str) -> Result<Vec<u8>> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("switch.sp");
+        let wave = dir.0.join("switch.zwf");
+        fs::write(&path, deck)?;
+        let mut args = vec![
+            "--netlist".into(),
+            path.display().to_string(),
+            "--probe".into(),
+            probes.into(),
+            "--wave-grid".into(),
+            "accepted".into(),
+            "--wave-out".into(),
+            wave.display().to_string(),
+        ];
+        args.extend(options.split_whitespace().map(str::to_owned));
+        run_with_output(args, || Ok(Box::new(io::sink())))?;
+        Ok(fs::read(wave)?)
+    }
+
+    #[test]
+    fn vx_honors_tmax_and_tracks_tight_reference_edges() -> Result<()> {
+        use crate::probe_core::crossing_coordinate;
+        use zams_cli::xwf2::Reader;
+
+        // A 20 ps print grid would hide the accepted steps and bias the edges.
+        let edges = |options: &str, cap: f64| -> Result<_> {
+            let deck = format!(
+                "Clock driving an RC load
+Vin in 0 PULSE(0 1 50p 8p 8p 180p 400p)
+R1 in out 1k
+C1 out 0 30f
+.tran 20p 800p 0 {cap:e}
+.end"
+            );
+            let bytes = accepted_waveform(&deck, "v(out)", options)?;
+            let mut wave = Reader::open(io::Cursor::new(bytes))?;
+            let times = wave.samples(0, 0..wave.rows())?;
+            let volts = wave.samples(1, 0..wave.rows())?;
+            assert_eq!(times.first(), Some(&0.));
+            assert_eq!(times.last(), Some(&800e-12));
+            let mut crossings = Vec::new();
+            for (t, v) in times.windows(2).zip(volts.windows(2)) {
+                let h = t[1] - t[0];
+                assert!(h > 0. && h <= cap, "{options}: {h:e} vs {cap:e}");
+                if (v[0] >= 0.5) != (v[1] >= 0.5) {
+                    crossings.push(crossing_coordinate(t[0], t[1], v[0], v[1], 0.5));
+                }
+            }
+            assert_eq!(crossings.len(), 4);
+            Ok(crossings)
+        };
+        let reference = edges(
+            "--preset cx --reltol 1e-7 --errpreset conservative",
+            0.125e-12,
+        )?;
+        for (actual, expected) in edges("--preset vx", 2e-12)?.into_iter().zip(reference) {
+            assert!(
+                (actual - expected).abs() < 0.05e-12,
+                "{actual:e} vs {expected:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_capped_steps_preserve_charge_on_a_weakly_grounded_plate() -> Result<()> {
+        // Isolate the passive row of the clocked BSIM4 array. The bleed
+        // transfers less than 1e-32 C over the entire transient.
+        let deck = "Clocked capacitor plates
+Va a 0 PULSE(0 1.2 200p 200p 200p 450p 1400p)
+Vb b 0 PULSE(1.2 0 650p 200p 200p 300p 1500p)
+C0 b top 80f
+C1 a top 40f
+Cpar top 0 120f
+Roff top 0 1e24
+.tran 5p 2.8n 0 0.5p
+.end";
+        let bytes = accepted_waveform(deck, "v(b),v(a),v(top)", "--preset vx")?;
+        let mut wave = zams_cli::xwf2::Reader::open(io::Cursor::new(bytes))?;
+        let n = wave.rows();
+        assert!(n > 5600);
+        let b = wave.samples(1, 0..n)?;
+        let a = wave.samples(2, 0..n)?;
+        let top = wave.samples(3, 0..n)?;
+        let charge = |i: usize| (240. * top[i] - 80. * b[i] - 40. * a[i]) * 1e-15;
+        let initial = charge(0);
+        assert!(initial.abs() > 90e-15);
+        for i in 1..n as usize {
+            assert!((charge(i) - initial).abs() <= 128. * f64::EPSILON * initial.abs());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_tmax_mos_mesh_accepted_states_are_zero_ulp_across_workers() -> Result<()> {
+        let (deck, probes) = mos_pex_mesh()?;
+        let run = |threads| {
+            accepted_waveform(&deck, &probes, &format!("--preset vx --threads {threads}"))
+        };
+        // The lossless recording includes time and every mesh voltage, including signed zeros.
+        let serial = run(1)?;
+        let mut wave = zams_cli::xwf2::Reader::open(io::Cursor::new(&serial))?;
+        assert_eq!(wave.labels().len(), probes.split(',').count() + 1);
+        let times = wave.samples(0, 0..wave.rows())?;
+        assert_eq!(times.last(), Some(&2.4e-9));
+        assert!(times.windows(2).all(|t| t[1] - t[0] <= 20e-12));
+        for threads in [4, 8] {
+            assert!(serial == run(threads)?, "VX differs at {threads}T");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mx_fourfold_ceiling_keeps_at_least_1024_intervals() {
         use zams_solve::Config;
         let base = Config {
@@ -4882,8 +5035,7 @@ Rbad out out R='{law}'
             for preset in [Preset::Cx, Preset::Ax, Preset::Mx] {
                 let mut config = base.clone();
                 config.rtol = rtol;
-                let policy =
-                    preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
+                let policy = preset.configure_steps(&mut config, None, &Default::default());
                 assert_eq!(config.max_step, if preset == Preset::Mx { 6. } else { 1. });
                 if preset == Preset::Mx {
                     // Edge resolution still uses the fourfold reference,
@@ -4914,7 +5066,7 @@ Rbad out out R='{law}'
                 ..base
             },
         ] {
-            Preset::Mx.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
+            Preset::Mx.configure_steps(&mut config, None, &Default::default());
             assert_eq!(config.max_step, 1.);
         }
     }
