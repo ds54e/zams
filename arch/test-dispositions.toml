@@ -29,5 +29,6 @@ schema = 1
 # Cite one or more distinct, runnable replacement tests as path::function.
 # The authorization must already be in the Git base. Its file must contain
 # this exact line, substituting the record values and either Founder or Charter
-# as the approving authority.
-# Founder approves removal of <feature> and <from>::<name>
+# as the approving authority. List every oracle in ledger order as a JSON
+# array with a space after each comma.
+# Founder approves removal of <feature> and <from>::<name> with oracles ["<path>::<test>"]

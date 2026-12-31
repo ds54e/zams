@@ -343,11 +343,13 @@ def verify_removal(row, source, after, old, new, production):
             or not re.fullmatch(r"(?:r#)?\w+", symbol)):
         raise ValueError(f"{feature}: expected a base production function")
     approval = Path(row["authorization"])
-    grant = f" approves removal of {feature} and {source.path}::{source.name}"
+    oracles = json.dumps(row["oracles"], ensure_ascii=False)
+    grant = f" approves removal of {feature} and {source.path}::{source.name} with oracles {oracles}"
     if (approval not in old or not approval.is_relative_to("arch")
             or {authority + grant for authority in ("Founder", "Charter")}.isdisjoint(
                 read_source(approval, old[approval]).splitlines())):
-        raise ValueError(f"{source.label()}: missing base Founder or Charter authorization")
+        raise ValueError(f"{source.label()}: missing base Founder or Charter authorization "
+                         f"for removal with oracles {oracles}")
 
     # Require positive evidence for the implementation and the call site.
     # An unrelated deleted file or a commented example cannot pay for a test.

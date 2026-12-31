@@ -309,15 +309,16 @@ class TestDispositions(GateTest):
         self.write(LIB, "pub mod legacy;")
         self.write(self.feature, self.implementation)
         self.write(self.source, self.case)
+        self.refs = f'["{self.dest}::independent"]'
         self.grant = (f"Founder approves removal of {self.feature}::legacy_response "
-                      f"and {self.source}::response")
+                      f"and {self.source}::response with oracles {self.refs}")
         self.write(self.approval, self.grant)
         self.base = self.commit()
         self.digest = next(extract_tests(self.source, self.case)).body
         common = f'from = "{self.source}"\nname = "response"\nbody_sha256 = "{self.digest}"\n'
         self.move = f'[[move]]\n{common}to = "{self.dest}"\n'
         self.removal = (f'[[feature_removal]]\n{common}feature = "{self.feature}::legacy_response"\n'
-                        f'authorization = "{self.approval}"\noracles = ["{self.dest}::independent"]\n')
+                        f'authorization = "{self.approval}"\noracles = {self.refs}\n')
 
     def record(self, rows):
         self.write(self.ledger, "schema = 1\n" + rows)
@@ -461,20 +462,37 @@ class TestDispositions(GateTest):
         self.record(self.removal.replace(f'authorization = "{self.approval}"', ""))
         self.verify("feature_removal requires")
 
-    def test_charter_grant_and_multiple_oracles(self):
-        self.write(self.approval, self.grant.replace("Founder", "Charter"))
+    def test_grant_without_oracle_names_is_insufficient(self):
+        self.write(self.approval, self.grant.split(" with oracles")[0])
         self.base = self.commit()
         self.retire()
+        self.verify("missing base Founder or Charter authorization")
+
+    def test_unapproved_oracle_cannot_replace_or_supplement_the_approved_one(self):
+        self.retire()
+        self.write(self.dest, self.oracle + "#[test] fn vacuous() { assert!(true); }")
+        self.write(self.approval, self.grant.replace("::independent", "::vacuous"))
+        for refs in (f'["{self.dest}::vacuous"]', f'["{self.dest}::independent", "{self.dest}::vacuous"]'):
+            self.record(self.removal.replace(self.refs, refs))
+            self.verify("missing base Founder or Charter authorization")
+
+    def test_charter_grant_and_multiple_oracles(self):
+        refs = f'["{self.dest}::independent", "{self.dest}::second"]'
+        self.write(self.approval, self.grant.replace("Founder", "Charter").replace(self.refs, refs))
+        self.base = self.commit()
+        self.retire()
+        self.verify("missing base Founder or Charter authorization")
+        self.record(self.removal.replace(self.refs, refs))
+        self.verify("expected one reachable direct test")
         self.write(self.dest, self.oracle + "#[test] fn second() { assert_eq!(40 + 2, 42); }")
-        self.record(self.removal.replace('::independent"]', f'::independent", "{self.dest}::second"]'))
         self.verify()
 
     def test_all_oracles_must_be_reachable_independent_and_runnable(self):
         self.retire()
         ref = f'"{self.dest}::independent"'
-        for refs in ("", ref + ", " + ref, ref + ', "missing.rs::new"'):
+        for refs in ("", ref + ", " + ref):
             self.record(self.removal.replace(ref, refs))
-            self.verify("expected one reachable" if "missing" in refs else "distinct replacement oracles")
+            self.verify("distinct replacement oracles")
         self.record(self.removal.split("oracles")[0])
         self.verify("feature_removal requires")
         self.record(self.removal)
