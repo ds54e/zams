@@ -230,6 +230,38 @@ fn milliohm_mesh_ac_and_noise_preserve_corner_response() {
 }
 
 #[test]
+fn issue_1555_parallel_wires_preserve_ac_gain_and_noise() {
+    for (load, wire, expected) in [
+        ("R1 in a 1meg\nR2 b 0 1meg", "0.1u", 0.5),
+        (
+            "R1 in a 1k\nR2 b 0 3k\nD1 b 0 dm\n.model dm d is=1e-14",
+            "0.5u",
+            0.117978,
+        ),
+    ] {
+        // Exercise both sides of the small-signal stiff-link cutoff.
+        for peer in ["1m", "2m"] {
+            let c = Case::new(&format!(
+                "* parallel wires
+V1 in 0 DC 1 AC 1
+{load}
+Rw1 a b {wire}
+Rw2 b a {peer}
+.ac lin 1 1 1
+.noise v(b) V1 lin 1 1 1
+.end"
+            ));
+            let ac = numeric_rows(&c.success(&["ac", "dut.sp", "--probe", "v(b)"]));
+            close(ac[0][3], expected, 1e-6);
+            let noise = numeric_rows(&c.success(&["noise", "dut.sp"]));
+            assert!(noise[0][1] > 0.);
+            // The input-referred PSD uses the squared transfer gain.
+            close((noise[0][1] / noise[0][2]).sqrt(), expected, 1e-6);
+        }
+    }
+}
+
+#[test]
 fn weak_return_agrees_across_small_signal_analyses() {
     // A standalone 1 GΩ shunt solves to 1 / 1 nS, one ULP below 1e9.
     for (load, ohms) in [("1t", 1e12), ("1g", 1e-9_f64.recip()), ("10meg", 1e7)] {

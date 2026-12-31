@@ -2136,6 +2136,31 @@ impl CircuitBuilder {
         // diagonal. Recheck both ends to protect a series chain all the way
         // back to a strong return. Comparable mesh neighbours stop the walk.
         let mut promote = vec![false; self.linear_branches.len()];
+        // A parallel resistor contributes to both diagonals but cannot
+        // anchor the pair's common mode. Keep the usual explicit current
+        // for sub-microohm wires in such pairs, even when the other card
+        // is outside the stiff-link range. Ordinary meshes stay nodal.
+        if self.series_branch_mode == SeriesBranchMode::SmallSignal {
+            let pair = |p: Node, n: Node| (p.min(n), p.max(n));
+            let mut counts = BTreeMap::new();
+            for &(index, ..) in &self.stiff_links {
+                let (p, n, r) = self.resistors[index];
+                if r <= 1e-6 {
+                    counts.insert(pair(p, n), 0_usize);
+                }
+            }
+            if !counts.is_empty() {
+                for &(p, n, _) in &self.resistors {
+                    if let Some(count) = counts.get_mut(&pair(p, n)) {
+                        *count += 1;
+                    }
+                }
+                for &(index, term, _) in &self.stiff_links {
+                    let (p, n, r) = self.resistors[index];
+                    promote[term] = r <= 1e-6 && counts[&pair(p, n)] > 1;
+                }
+            }
+        }
         // Only a physical shunt to ground starts a DC return walk. A
         // device's GMIN, a feedback transconductance or synthetic RSHUNT
         // must not change the dimension of a nodal Newton block.
