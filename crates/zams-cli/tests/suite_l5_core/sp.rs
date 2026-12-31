@@ -4146,9 +4146,9 @@ pn (c 0) pnoise start=10k stop=20k lin=1";
             &[&["--period", "1u", "--top-k", "1"][..], args].concat(),
         )
     };
-    for (file, src, name) in [("w.sp", deck.as_str(), "w1"), ("mt.scs", spectre, "n__w1")] {
+    for (file, src) in [("w.sp", deck.as_str()), ("mt.scs", spectre)] {
         let hb = success(run(file, src, &["--engine", "hb", "--threads", "1"]));
-        assert!(hb.contains(&format!("\"{name}\",0,")), "{hb}");
+        assert!(hb.contains("\"w1\",0,") && !hb.contains("n__w1"), "{hb}");
         assert_eq!(hb.lines().count(), 3);
         for threads in ["1", "20"] {
             let args = ["--readout", "average", "--threads", threads];

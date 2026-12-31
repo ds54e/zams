@@ -2752,8 +2752,11 @@ impl Template {
                         )
                         .map_err(|e| located(origin.as_ref(), e))?,
                     Device::Mtline => {
+                        let name = self
+                            .original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone());
                         rf.lines.push(
-                            mtline::bind(element, model_card()?, origin.clone())
+                            mtline::bind(name, element, model_card()?, origin.clone())
                                 .map_err(|e| located(origin.as_ref(), e))?,
                         );
                         continue;

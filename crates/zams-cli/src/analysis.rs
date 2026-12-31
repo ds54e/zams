@@ -1850,11 +1850,11 @@ impl Table {
         parameters
             .iter()
             .map(|(name, nominal)| {
-                let name = deck.display_name(name);
+                let name = sens::parameter_label(deck, name);
                 if !nominal.is_finite() || !seen.insert(name.to_ascii_lowercase()) {
                     return Err(format!("invalid or ambiguous RF parameter {name}").into());
                 }
-                Ok(format!("{},{nominal}", hb::quoted(name, self.json)))
+                Ok(format!("{},{nominal}", hb::quoted(&name, self.json)))
             })
             .collect()
     }

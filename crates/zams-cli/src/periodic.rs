@@ -1016,7 +1016,7 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         }
         table.columns(["instance", "flow_j", "charge_j", "total_j", "avg_w"].map(String::from))?;
         for row in a.rows {
-            let mut name = row.instance;
+            let mut name = deck.display_name(&row.instance).to_owned();
             if table.json {
                 name = crate::quoted(&name);
             } else if name.contains([',', '"']) {
