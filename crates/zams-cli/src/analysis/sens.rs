@@ -627,6 +627,7 @@ fn transient(
             result.gradients,
             request.schedule.map_or(0, |_| result.peak_checkpoints),
             Some(emit::Axes::Primitive {
+                circuit: &sim.circuit,
                 forward_steps: result.forward_steps,
                 reverse_stages: result.reverse_stages,
             }),

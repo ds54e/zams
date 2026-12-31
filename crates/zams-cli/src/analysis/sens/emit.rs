@@ -3,7 +3,7 @@
 use super::{Contribution, Flags, LoadedDeck, Probe, Result};
 use crate::{expr::scalar, outcome, quoted, Scratch};
 use std::{fmt::Write as _, fs, ops::Range, path::Path};
-use zams_solve::SpiceElement;
+use zams_solve::{Circuit, MosType, SpiceElement};
 
 const FILES: [&str; 5] = [
     "01_nominal.sp",
@@ -69,10 +69,18 @@ fn identifier(name: &str) -> Result<()> {
 
 // Record spans while writing the nominal deck. A perturbation replaces exactly
 // one numeric token, including when two instances share a model or a .param.
+struct Stamp {
+    span: Range<usize>,
+    value: f64,
+    // Change in the exported token per unit change along the adjoint axis.
+    slope: f64,
+}
+
 struct Spice<'a> {
     text: String,
     parameters: &'a [Contribution],
-    spans: [Option<(Range<usize>, f64)>; 2],
+    circuit: Option<&'a Circuit>,
+    spans: [Option<Stamp>; 2],
 }
 
 impl Spice<'_> {
@@ -85,15 +93,37 @@ impl Spice<'_> {
             write!(self.text, "{value:e}")?;
             return Ok(());
         };
-        // The manifest and finite difference denominator use card units.
-        // The flattened ngspice deck needs the effective value on every run.
+        // MOS axes use the operating-temperature model. ngspice applies
+        // temperature itself, so keep the TNOM token and transform only the
+        // increment: VTO shifts additively and KP scales proportionally.
         let nominal = self.parameters[i].nominal * scale;
-        if self.spans[i].is_some() || (nominal - value).abs() > 8. * f64::EPSILON * value.abs() {
+        let (expected, slope) = match name.rsplit_once('.') {
+            Some((device, axis @ ("vto" | "kp"))) => {
+                let mos = self
+                    .circuit
+                    .and_then(|c| c.mos1_instance(device))
+                    .ok_or_else(|| format!("missing MOS1 stamp for {name}"))?;
+                if axis == "kp" {
+                    (mos.kp, value / mos.kp)
+                } else {
+                    let sign = if mos.kind == MosType::Pmos { -1. } else { 1. };
+                    (sign * mos.vth, 1.)
+                }
+            }
+            _ => (value, scale),
+        };
+        if self.spans[i].is_some()
+            || (nominal - expected).abs() > 8. * f64::EPSILON * expected.abs()
+        {
             return Err(format!("ambiguous or scaled parameter {name}").into());
         }
         let start = self.text.len();
-        write!(self.text, "{nominal:e}")?;
-        self.spans[i] = Some((start..self.text.len(), scale));
+        write!(self.text, "{value:e}")?;
+        self.spans[i] = Some(Stamp {
+            span: start..self.text.len(),
+            value,
+            slope,
+        });
         Ok(())
     }
 
@@ -328,6 +358,7 @@ fn renderer_rejects_dc_clamps_and_uic_independently_of_the_solver() -> Result<()
         Spice {
             text: String::new(),
             parameters: &[],
+            circuit: None,
             spans: [None, None],
         }
         .render(deck, "out")
@@ -345,6 +376,7 @@ type Rebind<'a> = dyn Fn(&str, f64) -> Result<LoadedDeck> + 'a;
 
 pub(super) enum Axes<'a> {
     Primitive {
+        circuit: &'a Circuit,
         forward_steps: usize,
         reverse_stages: usize,
     },
@@ -362,6 +394,7 @@ impl Axes<'_> {
             Self::Primitive {
                 forward_steps,
                 reverse_stages,
+                ..
             } => {
                 if forward_steps == 0 || !reverse_stages.is_multiple_of(forward_steps) {
                     return Err("--emit-ngspice requires a complete reverse sweep".into());
@@ -379,8 +412,10 @@ impl Axes<'_> {
 
 #[test]
 fn export_requires_exactly_one_complete_reverse_sweep() {
+    let circuit = zams_solve::parse_netlist("R1 a 0 1k").unwrap();
     let primitive = |forward_steps, reverse_stages| {
         Axes::Primitive {
+            circuit: &circuit,
             forward_steps,
             reverse_stages,
         }
@@ -410,23 +445,26 @@ pub(super) fn write(
     let [first, second, ..] = rows else {
         return Err("--emit-ngspice requires at least two transient parameters".into());
     };
-    let (kind, rebind, counters) = match axes {
+    let (kind, circuit, rebind, counters) = match axes {
         Axes::Primitive {
+            circuit,
             forward_steps,
             reverse_stages,
         } => (
             "primitive",
+            Some(circuit),
             None,
             format!(
                 "\n  \"forward_steps\": {forward_steps},\n  \"reverse_stages\": {reverse_stages},"
             ),
         ),
-        Axes::Design { rebind, .. } => ("design", Some(rebind), String::new()),
+        Axes::Design { rebind, .. } => ("design", None, Some(rebind), String::new()),
     };
     let render = |deck: &LoadedDeck| -> Result<_> {
         let mut spice = Spice {
             text: String::new(),
             parameters: if rebind.is_some() { &[] } else { &rows[..2] },
+            circuit,
             spans: [None, None],
         };
         spice
@@ -468,17 +506,17 @@ pub(super) fn write(
             render(&rebind(&rows[i].name, value)?)?.text
         } else {
             let mut text = spice.text.clone();
-            let (span, scale) = spice.spans[i].clone().ok_or_else(|| {
+            let stamp = spice.spans[i].as_ref().ok_or_else(|| {
                 format!(
                     "--emit-ngspice cannot perturb {} independently",
                     rows[i].name
                 )
             })?;
-            let value = value * scale;
+            let value = stamp.value + h * stamp.slope;
             if !value.is_finite() {
                 return Err(format!("nonfinite perturbed stamp for {}", rows[i].name).into());
             }
-            text.replace_range(span, &format!("{value:e}"));
+            text.replace_range(stamp.span.clone(), &format!("{value:e}"));
             text
         };
         save(file, &text)?;
