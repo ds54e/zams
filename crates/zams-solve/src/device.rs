@@ -554,6 +554,10 @@ pub trait DeviceEval: Send + Sync {
     fn dc_block_entry(&self, row: usize, col: usize) -> bool {
         self.resist_entry(row, col)
     }
+    /// A control of a private ddt argument whose rate depends on a source slope.
+    fn derivative_input(&self, _col: usize) -> bool {
+        false
+    }
     /// Structural support over all biases. Override for sparse terminal charge laws.
     fn charge_entry(&self, _row: usize, _col: usize) -> bool {
         self.has_nonlinear_charge()

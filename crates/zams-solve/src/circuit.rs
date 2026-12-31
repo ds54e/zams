@@ -18592,7 +18592,22 @@ impl Circuit {
     // A constant ideal voltage drop transmits a slope to the other terminal.
     // Ground ends a path. Joining through it would couple unrelated supplies.
     fn capacitive_drives(&self) -> Vec<usize> {
-        self.capacitive_drives_for((0..self.core.init.len()).filter(|&i| self.differential(i)))
+        let rows = (0..self.core.init.len()).filter(|&i| self.differential(i));
+        if self.core.q.derivatives.is_empty() {
+            return self.capacitive_drives_for(rows);
+        }
+        // In z = arg, y = dz/dt, the storage row belongs to y. Trace
+        // arg's actual controls so the outgoing projection also supplies
+        // the right-limit voltage of a resistive load driven by y.
+        let controls = self.core.devices.iter().flat_map(|dev| {
+            dev.0
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter(|&(col, &pin)| pin != GROUND && dev.0.derivative_input(col))
+                .map(|(_, &pin)| self.residual_row(pin).0)
+        });
+        self.capacitive_drives_for(rows.chain(controls))
     }
 
     fn capacitive_drives_for(&self, rows: impl Iterator<Item = usize>) -> Vec<usize> {

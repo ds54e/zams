@@ -2557,6 +2557,9 @@ impl DeviceEval for Behavior {
     fn has_nonlinear_charge(&self) -> bool {
         self.dynamic || !self.derivatives.is_empty()
     }
+    fn derivative_input(&self, col: usize) -> bool {
+        self.derivatives.iter().any(|(_, arg)| arg.reads_input(col))
+    }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
         (self.dynamic && row < 2)
             || self

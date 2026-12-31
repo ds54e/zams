@@ -2627,3 +2627,69 @@ R1 o 0 1k
         }
     }
 }
+
+#[test]
+fn issue_1584_auxiliary_charge_controls_lte_on_an_imposed_sine() {
+    let deck = Deck::new(
+        "voltage dependent capacitor
+V1 s 0 SIN(0.5 1 1meg)
+E1 a 0 s 0 1
+C1 a 0 C='1n*(1+0.3*v(a))'
+.tran 10n 2u
+.meas tran iend FIND i(e1) AT=1.9u
+.end",
+    );
+    for method in ["be", "trbdf2"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        // i(E1) = -C(v) dv/dt at phase -pi/5.
+        close(measurement(&log, "iend"), -4.949e-3, 5e-5);
+    }
+    for load in [
+        "C1 vdd 0 C='1n*(1+0.1*v(vdd))'",
+        "B1 0 b I={ddt(1n*v(vdd))}\nRb b 0 100",
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "mismatch with a differentiated supply
+.param r1=agauss(1k,30,3)
+V1 vdd 0 SIN(1.8 0.05 1meg)
+{load}
+R1 vdd d {{r1}}
+R2 d 0 1k
+.tran 5n 1.2u
+.end"
+            ),
+        );
+        let csv = output(deck.run("tranmatch", &["--probe", "v(d)"]));
+        close(last_value(&csv, 3), 4.6189e-3, 1e-7);
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1584_native_voltage_output_drives_linear_capacitance() {
+    let deck = Deck::new(
+        "ideal buffer
+.model mm buf1
+Vi i 0 SIN(0 1 1meg)
+N1 i a mm
+C1 a 0 10p
+.tran 10n 3u
+.meas tran peak FIND v(a) AT=0.25u
+.end",
+    );
+    deck.write(
+        "buf.va",
+        r#"`include "disciplines.vams"
+module buf1(i,o); inout i,o; electrical i,o;
+analog V(o) <+ V(i);
+endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("buf.va"));
+    for method in ["be", "trbdf2"] {
+        let (_, log) =
+            deterministic_transient(&deck, &["--osdi", "model.osdi", "--method", method]);
+        close(measurement(&log, "peak"), 1., 1e-4);
+    }
+}
