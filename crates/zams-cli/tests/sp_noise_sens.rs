@@ -125,6 +125,45 @@ fn check_noise_slopes(deck: &str, kelvin: f64, axes: &[(&str, &str, f64)]) {
 }
 
 #[test]
+fn noise_sens_zero_ohm_jumper_uses_the_right_hand_thermal_slope() {
+    let deck = "jumper
+V1 a 0 AC 1
+R1 a b 1k
+RJ b o 0
+R2 o 0 3k
+.noise v(o) V1 lin 1 1k 1k";
+    // At a short the other two generators' transfer derivatives cancel.
+    // The jumper's own series voltage noise sees a gain of 3/4.
+    for (card, slope) in [
+        ("0", 4. * 1.380649e-23 * 300.15),
+        ("0 temp=77 m=2", 4. * 1.380649e-23 * 350.15 / 2.),
+    ] {
+        let f = Fixture::new(&deck.replace("RJ b o 0", &format!("RJ b o {card}")));
+        let table = sweep(&f, "noise", &["--sens"]);
+        let row = table["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[4].string() == "rj")
+            .unwrap();
+        assert_eq!(row.at(5), 0.);
+        assert!((row.at(6) - slope * 9. / 16.).abs() < 1e-33);
+        assert!(row.at(7).is_finite());
+    }
+    let cap = deck.replace("RJ b o 0", "Cd b o 1n rser={1-1} rpar=5k");
+    let table = sweep(&Fixture::new(&cap), "noise", &["--sens"]);
+    let literal = sweep(
+        &Fixture::new(&cap.replace("{1-1}", "0")),
+        "noise",
+        &["--sens"],
+    );
+    near(
+        table["rows"].array()[0].at(1),
+        literal["rows"].array()[0].at(1),
+        1e-12,
+    );
+}
+
+#[test]
 fn diode_noise_covers_depletion_and_diffusion_on_both_sides_of_the_knee() {
     let deck = "junction bandwidth
 .param cj=1p pot=1 grading=0.5 transit=1n
