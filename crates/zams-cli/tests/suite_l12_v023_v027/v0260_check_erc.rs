@@ -1381,6 +1381,23 @@ fn parasitic_resistors_join_gate_and_current_paths() {
 }
 
 #[test]
+fn slew_closes_a_touch_or_hold_at_either_entry_threshold() {
+    for (rail, threshold) in [(1, "0.9"), (0, "0.1")] {
+        for (leave, exit) in [(11, 5), (12, 5), (22, 1)] {
+            let f = Fixture::new(&format!(
+                "threshold return\nVdd vdd 0 1\nV1 a 0 PWL(0 {rail} 10n {rail} 11n {threshold} \
+                 {leave}n {threshold} {}n {rail} 60n {rail})\nR1 a 0 1k\n.tran 0.1n 60n\n.end\n",
+                leave + 1
+            ));
+            let report = f.deterministic(&["check", "--erc", "test.sp", "--rules", "slew"], exit);
+            if exit == 1 {
+                assert!((report["checks"].array()[1]["value"].number() - 11e-9).abs() < 1e-15);
+            }
+        }
+    }
+}
+
+#[test]
 fn slew_keeps_slow_excursions_that_return_through_the_entry_threshold() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1340/ramp.sp");
     let pass = include_str!("../../../../tests/fixtures/issues/1340/pass.sp");

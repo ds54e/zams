@@ -1780,6 +1780,14 @@ impl Monitor {
                 }
                 let rising = right > left;
                 let (entry, exit) = if rising { (low, high) } else { (high, low) };
+                // A touch or plateau can reverse exactly at the entry
+                // threshold. The return leaves the band at the left endpoint.
+                if left == exit {
+                    if let Some(edge) = band.transition.take() {
+                        out.slew_interval(parts, name, edge.start, step.time_at(u), l.slew, false);
+                    }
+                    continue;
+                }
                 // Start on any motion, even when each step is below vntol.
                 // Keep a witnessed entry until the signal leaves the band.
                 if left == entry || (low < left && left < high) {
