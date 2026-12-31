@@ -1655,51 +1655,6 @@ impl State {
         Ok(())
     }
 
-    fn write_plot(
-        &mut self,
-        args: &str,
-        plan: &mut BatchPlan,
-        plots: &mut Vec<Plot>,
-        destinations: &mut BTreeSet<PathBuf>,
-    ) -> Result<()> {
-        let Some((_, file)) = plan
-            .options
-            .output
-            .iter()
-            .find(|(kind, _)| *kind == FileKind::Raw)
-        else {
-            return self.output("write", args, plan, plots, destinations);
-        };
-        let p = self.plots.get_mut(&self.current).unwrap();
-        let Some(src) = p.source.as_ref() else {
-            return self.output("write", args, plan, plots, destinations);
-        };
-        if p.solved() {
-            // The run's first output can be a CSV or another non-RAW file.
-            p.output = plots
-                .iter()
-                .enumerate()
-                .skip(p.output)
-                .find(|(_, plot)| plot.kind == FileKind::Raw && plot.file == *file)
-                .map(|(i, _)| i)
-                .ok_or("missing RAW output for analysis")?;
-        } else {
-            // A user plot has no implicit output. Reserve a fresh slot for
-            // write_raw to fill without replacing a previous analysis.
-            p.output = plots.len();
-            plots.push(Plot {
-                file: file.clone(),
-                append: p.output > 0,
-                ..Plot::empty_raw(src.analysis)
-            });
-        }
-        let index = p.output;
-        let append = plots[index].append;
-        self.output("write", args, plan, plots, destinations)?;
-        plots[index].append = append;
-        Ok(())
-    }
-
     fn check_output_expressions(&self, body: &str) -> Result<()> {
         if body.is_empty() || body.eq_ignore_ascii_case("all") {
             return Ok(());
@@ -1838,7 +1793,7 @@ impl State {
                     if cmd.eq_ignore_ascii_case("write") {
                         // RAW vectors are resolved against the completed plot.
                         // Keep syntax and destination errors in their own phases.
-                        self.write_plot(&args, plan, plots, &mut destinations)
+                        self.output("write", &args, plan, plots, &mut destinations)
                             .inspect_err(|err| {
                                 if err.is::<expr::UnknownVector>() {
                                     plan.failure = Exit::Exec;

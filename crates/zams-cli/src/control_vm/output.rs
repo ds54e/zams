@@ -109,6 +109,15 @@ enum RawName<'a> {
     Expression(Cow<'a, str>),
 }
 
+impl RawName<'_> {
+    fn vector(&self, vm: &State) -> Result<(&str, Vector)> {
+        match self {
+            Self::Stored(key) => Ok((key, vm.saved_output(key)?)),
+            Self::Expression(expr) => Ok((expr, vm.eval(expr)?)),
+        }
+    }
+}
+
 impl State {
     // A saved name may contain operators or resemble a qualified reference.
     // Only fall back to evaluation for saves spelled as derived probes.
@@ -288,7 +297,33 @@ impl State {
         if cmd == "write" {
             let path = Self::destination(file, true, plan)?;
             let append = append(&path);
-            self.write_raw(args, path, append, plan, plots)?;
+            let (mut plot, source) = self.raw_plot(rest, path, plan.options.ascii)?;
+            plot.control_case = plan.cards.alter_case;
+            plot.append = append;
+            if let Some((_, redirect)) = plan
+                .options
+                .output
+                .iter()
+                .find(|(k, _)| *k == FileKind::Raw)
+            {
+                plot.file = redirect.clone();
+                if source.solved() {
+                    // Redirect the originating analysis, even when the first
+                    // destination for that run is a CSV or another format.
+                    let slot = plots
+                        .iter_mut()
+                        .skip(source.output)
+                        .find(|p| p.kind == FileKind::Raw && p.file == *redirect)
+                        .ok_or("missing RAW output for analysis")?;
+                    plot.append = slot.append;
+                    *slot = plot;
+                } else {
+                    plot.append = !plots.is_empty();
+                    plots.push(plot);
+                }
+            } else if plan.options.output.is_empty() {
+                plots.push(plot);
+            }
         } else {
             let mut bytes = vec![];
             self.wrdata(rest, &mut bytes)?;
@@ -304,26 +339,37 @@ impl State {
         Ok(())
     }
 
-    fn write_raw(
-        &mut self,
-        args: &str,
-        path: PathBuf,
-        append: bool,
-        plan: &BatchPlan,
-        plots: &mut Vec<Plot>,
-    ) -> Result<()> {
-        let (_, rest) = cards::file_arg(args)?;
-        let p = &self.plots[&self.current];
+    fn raw_plot(&mut self, rest: &str, path: PathBuf, ascii: bool) -> Result<(Plot, &Data)> {
+        let current = &self.plots[&self.current];
+        let names = Self::raw_names(rest, current)?;
+        // Like wrdata, take the first scaled vector as the reference. Identity
+        // distinguishes two live plots even when their grids happen to match.
+        let mut owner = &self.current;
+        for name in &names {
+            if let Some(scale) = name.vector(self)?.1.scale {
+                if !Rc::ptr_eq(&scale, &current.scale) {
+                    if let Some((key, _)) = self
+                        .plots
+                        .iter()
+                        .find(|(_, p)| Rc::ptr_eq(&scale, &p.scale))
+                    {
+                        owner = key;
+                    }
+                }
+                break;
+            }
+        }
+        let p = &self.plots[owner];
         let src = p.source.as_ref().ok_or("write requires an analysis")?;
         let mut plot = Plot {
             file: path,
             kind: FileKind::Raw,
-            append,
-            control_case: plan.cards.alter_case,
+            append: self.append,
+            control_case: None,
             title: src.title.clone(),
             analysis: src.analysis,
             dc_label: None,
-            encoding: if self.ascii || plan.options.ascii {
+            encoding: if self.ascii || ascii {
                 Encoding::Ascii
             } else {
                 Encoding::Binary
@@ -337,7 +383,6 @@ impl State {
             data: None,
             custom: None,
         };
-        let names = Self::raw_names(rest, p, src)?;
         // Exported copies and retained VM vectors are independently
         // bounded. A single write can contain the entire live plot.
         self.raw_budget.reserve(
@@ -345,7 +390,7 @@ impl State {
             p.scale.axis.len().saturating_mul(src.axes + names.len()),
             0,
         )?;
-        let fields = self.raw_fields(&mut plot, p, src, names)?;
+        let fields = self.raw_fields(&mut plot, owner, p, src, names)?;
         for (i, &x) in p.scale.axis.iter().enumerate() {
             if src.axes != 0 {
                 plot.samples.push(Sample::Real(x))
@@ -362,24 +407,10 @@ impl State {
                 });
             }
         }
-        if let Some((kind, redirect)) = plan
-            .options
-            .output
-            .iter()
-            .find(|(k, _)| *k == FileKind::Raw)
-        {
-            if *kind == FileKind::Raw {
-                plot.file = redirect.clone();
-                plot.append = p.output > 0;
-                plots[p.output] = plot;
-            }
-        } else if plan.options.output.is_empty() {
-            plots.push(plot)
-        }
-        Ok(())
+        Ok((plot, p))
     }
 
-    fn raw_names<'a>(rest: &'a str, p: &'a Data, src: &Metadata) -> Result<Vec<RawName<'a>>> {
+    fn raw_names<'a>(rest: &'a str, p: &'a Data) -> Result<Vec<RawName<'a>>> {
         let mut names = Vec::new();
         let fields = crate::front::comma_fields(if rest.is_empty() { "all" } else { rest })?;
         // A separate operator connects its operands. Keep a signed vector
@@ -404,7 +435,10 @@ impl State {
                 );
                 // SP starts with the port matrices. Include derived
                 // spectra such as Cseries and Rseries on the same grid.
-                if matches!(src.analysis, RawAnalysis::Sp(_)) {
+                if p.source
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.analysis, RawAnalysis::Sp(_)))
+                {
                     names.extend(p.vars.iter().filter_map(|(key, v)| {
                         (key != &p.scale.name
                             && !p.saved.contains(key)
@@ -414,7 +448,9 @@ impl State {
                         .then_some(RawName::Stored(key.as_str()))
                     }));
                 }
-            } else if src.axes == 0 || !name.eq_ignore_ascii_case(&p.scale.name) {
+            } else if p.source.as_ref().is_none_or(|s| s.axes == 0)
+                || !name.eq_ignore_ascii_case(&p.scale.name)
+            {
                 names.push(RawName::Expression(name));
             }
         }
@@ -427,6 +463,7 @@ impl State {
     fn raw_fields(
         &self,
         plot: &mut Plot,
+        owner: &str,
         p: &Data,
         src: &Metadata,
         names: Vec<RawName<'_>>,
@@ -456,11 +493,13 @@ impl State {
         let mut custom = p.plot_name.is_some()
             || (matches!(src.analysis, RawAnalysis::Noise { .. }) && src.axes == 0);
         for field in &names {
-            let (name, v) = match field {
-                RawName::Stored(key) => (*key, self.saved_output(key)?),
-                RawName::Expression(expr) => (expr.as_ref(), self.eval(expr)?),
-            };
+            let (name, v) = field.vector(self)?;
             check_finite(&v)?;
+            v.check_scale(&p.scale)?;
+            let name = name
+                .split_once('.')
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(owner))
+                .map_or(name, |(_, key)| key);
             let (label, kind) = Self::raw_label(name, p, src, &mut custom);
             let label = if let Some(t) = p.types.get(&label) {
                 custom = true;
@@ -482,7 +521,6 @@ impl State {
             {
                 return Err(format!("ambiguous RAW variable name {label}").into());
             }
-            v.check_scale(&p.scale)?;
             if v.data.len() != 1 && v.data.len() != p.scale.axis.len() {
                 return Err("incompatible write vector length".into());
             }

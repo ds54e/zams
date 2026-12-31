@@ -4804,3 +4804,32 @@ R2 b 0 1k
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
+
+#[test]
+fn issue_1637_write_uses_the_qualified_plot_without_switching_plots() {
+    let b = Bench::new();
+    let prefix = "RC
+V1 in 0 dc 1 ac 1
+R1 in out 1k
+C1 out 0 1n
+.control
+set filetype=ascii
+op
+ac dec 1 1k 10k";
+    b.run(&format!(
+        "{prefix}
+write op.raw op1.v(out)
+echo $curplot > current
+setplot op1
+write reference.raw v(out)
+.endc
+.end"
+    ));
+    assert_eq!(b.read("op.raw"), b.read("reference.raw"));
+    assert_eq!(b.read("current").trim(), "ac1");
+    let err = b.fail(&format!(
+        "{prefix}\nwrite bad.raw op1.v(out) v(in)\n.endc\n.end"
+    ));
+    assert!(err.contains("incompatible vector scales"), "{err}");
+    assert!(!b.0.join("bad.raw").exists());
+}
