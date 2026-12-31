@@ -540,6 +540,11 @@ pub trait DeviceEval: Send + Sync {
     fn hb_voltage_regions(&self, _knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         None
     }
+    /// True only for a control pin which never stamps flow or charge,
+    /// including constant terms invisible to the Jacobian.
+    fn read_only_terminal(&self, _row: usize) -> bool {
+        false
+    }
     /// Structural support of the DC current Jacobian over all biases.
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true

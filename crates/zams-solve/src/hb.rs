@@ -483,7 +483,7 @@ impl HbDevices {
                 // voltages, even on a structurally empty Jacobian row.
                 let external = circuit.core.external_devices.binary_search(&index).is_ok();
                 for (i, &node) in d.nodes().iter().enumerate() {
-                    mark_terminal(node, external || stamps_terminal(d, i));
+                    mark_terminal(node, external && !d.read_only_terminal(i) || stamps_terminal(d, i));
                 }
             }
         }

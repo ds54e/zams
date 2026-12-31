@@ -944,22 +944,42 @@ impl Oscillator {
                     }
                     self.check_kurokawa(&x, blocks, workspace)?;
                     let result = self.verify_orbit(&x, stage);
-                    if result.as_ref().is_err_and(truncated)
-                        && self.probe.n != GROUND
-                        && !self.system.workers[0].core.mos1_group.is_empty()
-                    {
-                        // Resolve the nonsmooth MOS cutoff tail on a larger
-                        // internal basis before projecting the requested bins.
-                        let original = self.system.n;
+                    let mos = self.probe.n != GROUND
+                        && !self.system.workers[0].core.mos1_group.is_empty();
+                    // A power-of-two grid may have room for more Fourier
+                    // unknowns at the same oversampling ratio. Resolve a
+                    // small omitted current tail before projecting to K.
+                    let original = self.system.n;
+                    let order = if mos {
+                        REFINED_HARMONICS
+                    } else {
+                        (original / 4).min(MAX_HARMONICS)
+                    };
+                    if order > k && result.as_ref().is_err_and(truncated) {
                         let refined = (|| {
-                            let order = REFINED_HARMONICS;
-                            // Resolve the current on the adjoint mesh too.
-                            // Cutoff aliasing otherwise shifts the phase pole.
-                            self.system.n = 2 * pac::conversion_grid(order);
+                            if mos {
+                                // Resolve nonsmooth cutoff on the adjoint
+                                // mesh too, or aliasing shifts the phase pole.
+                                self.system.n = 2 * pac::conversion_grid(order);
+                            }
                             self.system.waves.resize_with(order + 1, Vec::new);
                             blocks.extend(order)?;
                             x.resize(order + 1, vec![Z::default(); x[0].len()]);
                             let y = self.newton(x, stage, blocks, workspace)?;
+                            if !mos {
+                                // Bound the worst-case omitted probe voltage
+                                // by the sum of its Fourier amplitudes.
+                                let tail: f64 = y[k + 1..]
+                                    .iter()
+                                    .map(|z| {
+                                        (z[p] - z.get(self.probe.n.0).copied().unwrap_or_default())
+                                            .abs()
+                                    })
+                                    .sum();
+                                if tail > VERIFY_RTOL * self.half(&y, stage) {
+                                    return Err(error("unresolved probe voltage tail"));
+                                }
+                            }
                             self.check_kurokawa(&y, blocks, workspace)?;
                             self.verify_orbit(&y, stage)
                         })();

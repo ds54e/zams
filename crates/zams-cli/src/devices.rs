@@ -2307,6 +2307,15 @@ impl DeviceEval for Behavior {
             })
     }
 
+    fn read_only_terminal(&self, row: usize) -> bool {
+        row >= 2
+            && self.derivatives.is_empty()
+            && self
+                .resistor
+                .as_ref()
+                .is_none_or(|r| r.resistance_row != Some(row))
+    }
+
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         // Only the two output equations receive current. Controls are
         // read-only. An output terminal is also a control only if the
