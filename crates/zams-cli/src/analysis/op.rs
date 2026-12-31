@@ -329,8 +329,15 @@ pub(crate) fn model_polarity(deck: &LoadedDeck, e: &zams_solve::SpiceElement) ->
         .numeric
         .iter()
         .rev()
-        .find(|(key, _)| key == "type")
-        .map_or(default, |(_, value)| *value)
+        .find_map(|(key, value)| match key.as_str() {
+            "type" => Some(*value),
+            // Level 72 is lowered to the selector exposed by the CMG library.
+            "devtype" if matches!(model.model_type.as_str(), "bsimcmg" | "bsimcmg_va") => {
+                Some(if *value == 0. { -1. } else { *value })
+            }
+            _ => None,
+        })
+        .unwrap_or(default)
 }
 
 pub(super) struct Margins {

@@ -548,13 +548,27 @@ impl Corner {
         // Try every width before allowing a 1 pS resolution floor for
         // non-gate terms. Agreement with both secants still uses their
         // actual roundoff, independent of the stamp.
-        let Some(&[a, b]) = pair(0.).or_else(|| {
+        let resolved = pair(0.).or_else(|| {
             if GATE_TERMS.contains(&term) {
                 None
             } else {
                 pair(JAC_ATOL)
             }
-        }) else {
+        });
+        // In saturation even a correct gds can move Id by less than one
+        // floating-point step. Require all widths to agree with the widest
+        // secant and both drain stamps within their own subtraction errors.
+        let widest = estimates[STEPS - 1];
+        let bounded_gds = matches!(term, "gds" | "direct gds")
+            && resolved.is_none_or(|pair| pair.iter().any(|s| s.slope == 0.))
+            && estimates
+                .iter()
+                .all(|s| s.roundoff <= JAC_ATOL && s.agrees(widest));
+        let (a, checks) = if bounded_gds {
+            (widest, estimates.as_slice())
+        } else if let Some(pair) = resolved {
+            (pair[0], pair.as_slice())
+        } else {
             self.failures.push(format!("{term} central FD unverified"));
             return None;
         };
@@ -576,9 +590,9 @@ impl Corner {
             slope: analytic,
             roundoff: 0.,
         };
-        if [a, b]
+        if checks
             .iter()
-            .any(|s| !s.agrees(stamp) || (s.slope == 0. && analytic != 0.))
+            .any(|s| !s.agrees(stamp) || (!bounded_gds && s.slope == 0. && analytic != 0.))
         {
             self.failures
                 .push(format!("{term} differs from central FD"));
@@ -858,6 +872,24 @@ mod tests {
     }
 
     #[test]
+    fn osdi_audit_bounds_saturated_gds_by_drain_current_roundoff() {
+        // At fixed Vgs the cold CMG cutoff slope vanishes in Id subtraction.
+        let steps = fd_steps(0.8);
+        for (id, slope) in [(5.3e-13, 1.34e-28), (1.76e-4, 4.91e-13)] {
+            let estimates =
+                steps.map(|h| Difference::central(0.8, h, id - h * slope, id + h * slope));
+            for term in ["gds", "direct gds"] {
+                let mut good = Corner::default();
+                good.compare(term, slope, estimates);
+                assert!(good.failures.is_empty(), "{term} {id}");
+                let mut bad = Corner::default();
+                bad.compare(term, slope + 4. * estimates[2].roundoff, estimates);
+                assert!(!bad.failures.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn osdi_audit_prefers_resolved_secants_before_cutoff_fallback() {
         // The narrow pair could mask a stamp error that the widest
         // secant resolves. Select the same pair for both stamps.
@@ -915,6 +947,39 @@ mod tests {
         assert!(bad.fd[0].is_none());
         assert!(!bad.certified());
         assert_eq!(bad.failures, ["gm central FD unverified"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osdi_audit_uses_cmg_devtype_for_routed_and_native_cards() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_family.c");
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-DDEVTYPE"])
+            .arg(source)
+            .args(["-lm", "-o"])
+            .arg(dir.0.join("cmg.osdi"))
+            .status()?
+            .success());
+        let path = dir.0.join("device.sp");
+        for (element, card, sign) in [
+            ("M", "pmos level=72", -1.),
+            ("N", "bsimcmg_va devtype=0", -1.),
+            ("M", "nmos level=72", 1.),
+            ("N", "bsimcmg_va devtype=1", 1.),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "CMG\npre_osdi cmg.osdi\n.model fin {card}\n{element}1 d g 0 0 fin l=30n\n.end"
+                ),
+            )?;
+            let deck = deck::load_deck(&path, &Default::default())?;
+            let (_, device) = isolate(&deck, None)?;
+            assert_eq!(device.polarity, sign, "{card}");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
