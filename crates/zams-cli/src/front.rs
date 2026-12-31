@@ -5598,9 +5598,12 @@ fn plain_voltage_control(args: &str) -> bool {
 
 // Keep ngspice's own precedence for ambiguous laws. Scale just the
 // current probes, treating a complete V(...) or I(...) as one token.
-fn reference_probe_copies(original: &str, mut assignment: &str, copies: f64) -> String {
-    let original = original.trim_end();
-    let mut text = original[..original.len() - assignment.len()].to_owned();
+fn reference_probe_copies(original: &str, mut assignment: &str, copies: f64) -> Result<String> {
+    let mut text = original
+        .trim_end()
+        .strip_suffix(assignment)
+        .ok_or("expected the source assignment at the end of the card")?
+        .to_owned();
     while let Some(c) = assignment.chars().next() {
         let n = if c.is_ascii_alphabetic() || c == '_' {
             crate::expr::identifier_or_probe_len(assignment)
@@ -5615,7 +5618,7 @@ fn reference_probe_copies(original: &str, mut assignment: &str, copies: f64) -> 
         }
         assignment = rest;
     }
-    text
+    Ok(text)
 }
 
 fn reference_source(
@@ -5669,7 +5672,7 @@ fn reference_source(
                 if scope.multiplier == 1. {
                     return Ok(original.to_owned());
                 }
-                let mut text = reference_probe_copies(original, assignment, scope.multiplier);
+                let mut text = reference_probe_copies(original, assignment, scope.multiplier)?;
                 if matches!(kind, BehaviorKind::Current) {
                     instance::ngspice_copies(&mut text, scope, key)?;
                 }
@@ -10916,7 +10919,7 @@ impl<'a> Expansion<'a> {
         }
         let kind = &cmd[..1];
         let mut charge_or_flux = false;
-        let mut cap_modifiers = false;
+        let mut storage_modifiers = false;
         let from_model = modeled_law.is_some();
         let (nominal, factor, m, tc1, tc2) = if let Some((law, factor)) = modeled_law {
             (law, factor, 1., 0., 0.)
@@ -10941,7 +10944,7 @@ impl<'a> Expansion<'a> {
                 _ => return Err(format!("expected one {kind} value on {cmd}").into()),
             };
             // Even an explicit m=1 breaks a live C law in ngspice.
-            cap_modifiers = kind == "c" && (!params.is_empty() || dtemp.is_some());
+            storage_modifiers = !params.is_empty() || dtemp.is_some();
             let number = |expr: &str, key: &str| scope.value(expr, seed.named(key));
             let mut coefficient = |key| params.remove(key).map_or(Ok(0.), |s| number(&s, key));
             let tc1 = coefficient("tc1")?;
@@ -11007,8 +11010,11 @@ impl<'a> Expansion<'a> {
             // and inverts its temperature factor. Keep the probes live and
             // apply the local correction once in the reference expression.
             let (label, scale) = match kind {
-                "c" if self.ngspice && (cap_modifiers || scope.multiplier != 1.) => {
+                "c" if self.ngspice && (storage_modifiers || scope.multiplier != 1.) => {
                     ("C", factor * m * scope.multiplier)
+                }
+                "l" if self.ngspice && (storage_modifiers || scope.multiplier != 1.) => {
+                    ("L", factor / m / scope.multiplier)
                 }
                 "r" if self.ngspice
                     && (from_model || tc1 != 0. || tc2 != 0. || scope.multiplier != 1.) =>
@@ -11020,6 +11026,10 @@ impl<'a> Expansion<'a> {
             let mut expr = scope.expressions.passive(nominal, seed.named(kind))?;
             expr.bind(&mut |e| match e {
                 Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
+                // Only the winding's own current is split by its local m.
+                Expr::Current(id) if kind == "l" && id == cmd.as_ref() => {
+                    Ok(Expr::per_copy_current(id.clone(), m * scope.multiplier))
+                }
                 Expr::Current(id) => Ok(Expr::per_copy_current(id.clone(), scope.multiplier)),
                 _ => Ok(e.clone()),
             })?;
@@ -13919,7 +13929,11 @@ impl<'a> Expansion<'a> {
                         },
                     )
                     .map_err(|e| located(l, e))?;
-                    if (!self.reference || self.ngspice) && scope.multiplier != 1. {
+                    if let Extra::Mutual(name, ..) = &extra {
+                        // Resolve K only after both winding multiplicities are known.
+                        self.coupling_multipliers
+                            .insert(name.clone(), scope.multiplier);
+                    } else if (!self.reference || self.ngspice) && scope.multiplier != 1. {
                         // Branch currents in the reference are totals too. F
                         // cancels the two factors, H divides the control, and
                         // behavioral laws read each current per copy.
@@ -13972,10 +13986,6 @@ impl<'a> Expansion<'a> {
                         } else {
                             out.push(l.clone());
                         }
-                    }
-                    if let Extra::Mutual(name, ..) = &extra {
-                        self.coupling_multipliers
-                            .insert(name.clone(), scope.multiplier);
                     }
                     self.extra.push((extra, l.source.clone()));
                 }
