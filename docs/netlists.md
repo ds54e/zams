@@ -285,7 +285,7 @@ Spectre evaluates every subcircuit argument in the caller's scope, including the
 
 `PULSE(V1 V2 TD TR TF PW PER)` requires only V1 and V2. Defaults are zero delay, print step for edges and stop time for width and period. Negative delay advances phase. Omit period for a one-shot or specify it to restart even an unfinished pulse.
 
-Use `PAT(high low delay rise fall period bBITS)` for a binary sequence. All six numeric fields accept parameters, as in `PAT({vdd} 0 0 0.1n 0.1n {tb} b10)`.
+Use `PAT(high low delay rise fall period bBITS)` for a binary sequence. Edges center on bit boundaries `delay + N * period`, starting half a rise or fall time earlier. All six numeric fields accept parameters, as in `PAT({vdd} 0 0 0.1n 0.1n {tb} b10)`.
 
 Inline `PWL`, SPICE `PWL FILE=` and Spectre `type=pwl file=` linearly interpolate finite pairs at nondecreasing nonnegative times and hold the endpoint levels. Repeated times step to the last level. For a repeating `PWL` with `R=`, a print point exactly at a vertical step uses the incoming level. The next interval starts at the outgoing level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
 

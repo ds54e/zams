@@ -761,7 +761,8 @@ impl SignalArc {
         component: Component,
         direction: Option<Direction>,
         delay: f64,
-        to: f64,
+        (from, to): (f64, f64),
+        dc_scale: f64,
     ) -> Option<(f64, f64)> {
         if !self.defined() {
             return None;
@@ -773,14 +774,13 @@ impl SignalArc {
         }
         let (chord, threshold) = self.crossing_chord(level, component);
         let (mut hit, mut residual) = chord.crossing(threshold);
-        // A decimal limit and an interpolated crossing can round apart on
-        // the scale of the coordinate, especially on an offset sweep. Keep
-        // the one-ulp guard and cap the allowance relative to the chord so
-        // sub-ulp crossings on very short steps remain distinguishable.
-        let roundoff = |limit: f64| {
-            let span = (self.t - self.t0).abs();
-            (f64::EPSILON * limit.abs().max(span)).min(f64::EPSILON.sqrt() * span)
-        };
+        // Cap roundoff relative to the chord so sub-ulp crossings on very
+        // short steps remain distinguishable. TD keeps its one-ulp guard.
+        let span = (self.t - self.t0).abs();
+        let cap = f64::EPSILON.sqrt() * span;
+        let roundoff = |limit: f64| (f64::EPSILON * limit.abs().max(span)).min(cap);
+        let dc = matches!(self.kind, ArcKind::Dc);
+        let delay = if dc { delay } else { delay.max(from) };
         if hit < delay || (hit == delay && residual < 0.) {
             if self.y == level
                 || hit.next_up() < delay
@@ -791,6 +791,21 @@ impl SignalArc {
             }
             hit = delay;
             residual = 0.;
+        }
+        if dc {
+            // Cancellation in start + i * step can leave a grid arrival
+            // several ulps outside either inclusive bound. An endpoint can
+            // fall just short of the bound on its incoming chord.
+            let (limit, miss) = if hit < from || (hit == from && residual < 0.) {
+                (from, (from - hit) - residual)
+            } else if hit > to || (hit == to && residual > 0.) {
+                (to, (hit - to) + residual)
+            } else {
+                return Some((hit, residual));
+            };
+            let tolerance = (4. * f64::EPSILON * dc_scale).min(cap);
+            return (miss <= tolerance && (self.y == level || self.contains(limit)))
+                .then_some((limit, 0.));
         }
         if hit > to || (hit == to && residual > 0.) {
             if self.y == level

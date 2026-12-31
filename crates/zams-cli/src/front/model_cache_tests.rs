@@ -552,7 +552,7 @@ Xexact p 0 ppolyf_u_1k r_temp=1 r0=1024 tc=0 m=2",
     let mut laws = BTreeMap::new();
     for (device, _) in extra {
         match device {
-            Extra::Resistor(name, pins, r) => {
+            Extra::Resistor(name, pins, Resistance::Folded(r)) => {
                 linear.insert(name, (pins, r));
             }
             Extra::Behavior {
@@ -663,20 +663,16 @@ fn resistance_zero_folding_preserves_unknown_branch_errors() -> Result<()> {
 #[test]
 fn resistance_zero_folding_keeps_dtemp_noise_temperature() -> Result<()> {
     let input = cards(".temp 35\nR1 a 0 R={64 + 0*abs(v(a))} dtemp=7");
-    let (_, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
-    let [(
-        Extra::Behavior {
-            kind: crate::devices::BehaviorKind::Resistance { kelvin, .. },
-            expr,
-            ..
-        },
-        _,
-    )] = extra.as_slice()
-    else {
-        panic!("expected device-specific thermal noise")
+    let (_, extra, _, _, _, _, rf, ..) =
+        Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    let [(Extra::Resistor(name, _, Resistance::Folded(r)), _)] = extra.as_slice() else {
+        panic!("expected a folded resistor")
     };
-    assert_eq!(kelvin.to_bits(), (42_f64 + 273.15).to_bits());
-    assert_eq!(expr.constant_value()?, 64.);
+    assert_eq!(*r, 64.);
+    assert_eq!(
+        rf.resistor_kelvin[name].to_bits(),
+        (42_f64 + 273.15).to_bits()
+    );
     Ok(())
 }
 
@@ -684,7 +680,8 @@ fn resistance_zero_folding_keeps_dtemp_noise_temperature() -> Result<()> {
 fn resistance_zero_folding_requires_exact_scaled_reciprocal() -> Result<()> {
     let input = cards("R1 a 0 R={20 + 0*abs(v(a))} m=2\nR2 b 0 R={20 + 0*abs(v(b))} m=5");
     let (_, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
-    let [(Extra::Behavior { expr, .. }, _), (Extra::Resistor(_, _, exact), _)] = extra.as_slice()
+    let [(Extra::Behavior { expr, .. }, _), (Extra::Resistor(_, _, Resistance::Folded(exact)), _)] =
+        extra.as_slice()
     else {
         panic!("expected only the exact reciprocal to lower")
     };

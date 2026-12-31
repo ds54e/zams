@@ -97,9 +97,9 @@ R3 a 0 R={64 + 0*abs(v(a))}
     let (deck, extra, _, _, _, _, rf, ..) =
         Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new())?;
     assert_eq!(deck.parameters["temper"], 50.);
-    assert!(extra
-        .iter()
-        .any(|(device, _)| { matches!(device, Extra::Resistor(name, _, 64.) if name == "r3") }));
+    assert!(extra.iter().any(|(device, _)| {
+        matches!(device, Extra::Resistor(name, _, Resistance::Folded(64.)) if name == "r3")
+    }));
     assert_eq!(
         rf.resistor_kelvin,
         BTreeMap::from([("r2".into(), 50. + 273.15)])

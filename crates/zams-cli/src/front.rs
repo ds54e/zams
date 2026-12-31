@@ -6,7 +6,7 @@ use crate::{
         IncludeSite, IncludeTarget, SourceMode,
     },
     deck::{DcList, LibraryRequest},
-    devices::Extra,
+    devices::{Extra, Resistance},
     expr::Expr,
     measure::Measure,
     Result,
@@ -10361,9 +10361,25 @@ impl<'a> Expansion<'a> {
             spectre_hierarchy: Some(Replay::new(hierarchy)),
             seed: self.seed,
             globals: global_nodes(&hierarchy.lines),
+            // The native deck owns the resolved options, which are absent
+            // from the subset of cards replayed for these devices.
+            scale: deck
+                .options
+                .get("scale")
+                .map(|s| crate::expr::scalar(s))
+                .transpose()?,
             ..Default::default()
         };
         devices.render(&root, &[], scope, &mut Vec::new())?;
+        // Mixed cards bypass finish_bins. Attach behavioral noise before
+        // moving the remaining per-card overrides to the linear stamps.
+        devices.finish_passive_metadata()?;
+        self.rf
+            .resistor_noise
+            .append(&mut devices.rf.resistor_noise);
+        self.rf
+            .resistor_nominals
+            .append(&mut devices.rf.resistor_nominals);
         self.initial = devices.initial;
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
@@ -10503,17 +10519,7 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
-        // Selection and statistics validation are complete. Avoid retaining
-        // their tables through bin selection and native hierarchy expansion.
-        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
-            *cache.get_mut() = IncludeCache::default();
-        }
-        self.globals.clear();
-        self.bound_devices.clear();
-        self.bound_statistics.clear();
-        self.passives
-            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+    fn finish_passive_metadata(&mut self) -> Result<()> {
         self.rf
             .resistor_nominals
             .append(&mut self.passives.resistor_nominals);
@@ -10538,6 +10544,21 @@ impl<'a> Expansion<'a> {
                 *noise = self.rf.resistor_noise.remove(name);
             }
         }
+        Ok(())
+    }
+
+    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
+        // Selection and statistics validation are complete. Avoid retaining
+        // their tables through bin selection and native hierarchy expansion.
+        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
+            *cache.get_mut() = IncludeCache::default();
+        }
+        self.globals.clear();
+        self.bound_devices.clear();
+        self.bound_statistics.clear();
+        self.passives
+            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+        self.finish_passive_metadata()?;
         // Geometry binding supplies the resistance only after scale is final.
         if !self.model_resistor_offsets.is_empty() {
             let syntax = self.resistor_syntax();
@@ -10861,15 +10882,13 @@ impl<'a> Expansion<'a> {
                 fold_resistance_zeros(&mut resistance);
             }
             let factor = factor / m / scope.multiplier;
-            // A linear extra uses ambient temperature for thermal noise.
-            if temp == circuit_temp
-                && resistance.independent(false)
-                && !self.passives.noise.contains_key(&scope.name(&cmd))
+            // The linear stamp reads any local temperature from resistor_kelvin.
+            if resistance.independent(false) && !self.passives.noise.contains_key(&scope.name(&cmd))
             {
                 let r = resistance.value(&[], 0.) * factor;
                 if exact_linear_resistance(r) {
                     self.extra.push((
-                        Extra::Resistor(scope.name(&cmd), [p, n], r),
+                        Extra::Resistor(scope.name(&cmd), [p, n], Resistance::Folded(r)),
                         line.source.clone(),
                     ));
                     return Ok(None);
@@ -10943,7 +10962,11 @@ impl<'a> Expansion<'a> {
             // Mixed-language R= cards are absent from the native deck. Keep
             // parameter-only expressions on the solver's linear resistor stamp.
             self.extra.push((
-                Extra::Resistor(scope.name(&cmd), terminals()?, x / scope.multiplier),
+                Extra::Resistor(
+                    scope.name(&cmd),
+                    terminals()?,
+                    Resistance::Card(x / scope.multiplier),
+                ),
                 line.source.clone(),
             ));
             return Ok(None);

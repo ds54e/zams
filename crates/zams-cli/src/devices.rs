@@ -171,6 +171,21 @@ pub enum BehaviorKind {
     },
 }
 
+// A constant-folded behavioral law has no scalar card parameter to vary.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Resistance {
+    Card(f64),
+    Folded(f64),
+}
+
+impl Resistance {
+    pub fn ohms(self) -> f64 {
+        match self {
+            Self::Card(r) | Self::Folded(r) => r,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub enum Extra {
     FileSource {
@@ -198,7 +213,7 @@ pub enum Extra {
         on: bool,
     },
     Mos1([String; 4], Box<SpectreMos1>, String, String),
-    Resistor(String, [String; 2], f64),
+    Resistor(String, [String; 2], Resistance),
     Nodeset(String, f64),
     Linear {
         name: String,
@@ -1343,10 +1358,15 @@ pub fn stamp(
                 if let Some(Observer::ResistorNoise(owners)) = &mut observer {
                     owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
                 }
-                if let Some(&kelvin) = resistor_kelvin.get(name) {
-                    b.spice_resistor_at(p, n, *resistance, kelvin)?;
-                } else {
-                    b.spice_resistor(p, n, *resistance);
+                match (*resistance, resistor_kelvin.get(name).copied()) {
+                    (Resistance::Card(r), kelvin) => {
+                        b.named_spice_resistor(name, p, n, r, kelvin)?
+                    }
+                    // A folded law has a noise temperature but no scalar .sens parameter.
+                    (Resistance::Folded(r), Some(kelvin)) => {
+                        b.spice_resistor_at(p, n, r, kelvin)?
+                    }
+                    (Resistance::Folded(r), None) => b.spice_resistor(p, n, r),
                 }
             }
             Extra::Mos1(pins, instance, name, _) => {

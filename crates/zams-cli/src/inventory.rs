@@ -214,7 +214,7 @@ pub fn parts<'a>(
                 None,
                 None,
             ),
-            Extra::Resistor(name, [p, n], r) => (name, 'r', vec![p, n], None, Some(*r)),
+            Extra::Resistor(name, [p, n], r) => (name, 'r', vec![p, n], None, Some(r.ohms())),
             Extra::CurrentSwitch {
                 name, pins: [p, n], ..
             } => (name, 's', vec![p, n], None, None),
