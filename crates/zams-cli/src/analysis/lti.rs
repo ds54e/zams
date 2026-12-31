@@ -605,6 +605,7 @@ pub(super) fn run(
         }
         "noise" => {
             let output_file = raw_output(deck, flags)?;
+            let collect_samples = output_file.is_some() || !table.requests.is_empty();
             let card = deck.noise.as_ref();
             let (p, n) = if let Some(probe) = flags.get("--probe") {
                 crate::rf::voltage_nodes(probe)?.into()
@@ -710,7 +711,9 @@ pub(super) fn run(
                 let mut samples = Vec::new();
                 for row in ranked {
                     let p = row.point;
-                    samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
+                    if collect_samples {
+                        samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
+                    }
                     grouped.add(
                         p.frequency_hz,
                         format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd),
@@ -768,7 +771,7 @@ pub(super) fn run(
                         rank_noise(&names, &mut point.contributors, k);
                     }
                     let p = point.point;
-                    if output_file.is_some() || !table.requests.is_empty() {
+                    if collect_samples {
                         samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
                     }
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);

@@ -12,7 +12,7 @@ use crate::{
     Result,
 };
 pub(crate) use control::{
-    ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits,
+    ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits, WritePlot,
 };
 pub(crate) use spiceinit::{configure_startup, startup_args};
 use std::io::Write as _;

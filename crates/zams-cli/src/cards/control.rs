@@ -38,8 +38,16 @@ enum Step {
     },
     Reset(SourceLine),
     Run(String, SourceLine),
+    NoisePlot(&'static str),
     Write(SourceLine),
     Measure(String, SourceLine),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WritePlot<'a> {
+    Default,
+    Analysis(&'a str, &'a SourceLine),
+    Noise(&'static str),
 }
 
 fn sweep_kind(analysis: Option<&str>) -> &str {
@@ -313,6 +321,21 @@ impl ControlState {
             .any(|s| matches!(s, Step::Run(k, _) if k == kind))
     }
 
+    // Follow the expanded program, including blocks which change the
+    // active plot without writing a file themselves.
+    pub(crate) fn write_plots(&self) -> impl Iterator<Item = WritePlot<'_>> {
+        let mut active = WritePlot::Default;
+        self.steps.iter().filter_map(move |step| {
+            match step {
+                Step::Run(kind, site) => active = WritePlot::Analysis(kind, site),
+                Step::NoisePlot(name) => active = WritePlot::Noise(name),
+                Step::Write(_) => return Some(active),
+                _ => {}
+            }
+            None
+        })
+    }
+
     // The mixed reader consumes the run markers while compiling each plot.
     // Retain their original order for routing write and wrdata in both readers.
     pub(crate) fn transient_sites(&self, deck: bool) -> impl Iterator<Item = (usize, &SourceLine)> {
@@ -427,6 +450,7 @@ impl ControlState {
             match step {
                 Step::Option { .. } => options = true,
                 Step::Reset(_) => options = false,
+                Step::NoisePlot(_) => {}
                 Step::Run(cmd, origin) => {
                     active = Some((options, cmd.as_str()));
                     if (cmd == kind || (deck && cmd == "run"))
@@ -938,6 +962,15 @@ impl ControlBlock {
         if !invocation.sequential && (cmd == "run" || analysis(&cmd)) {
             let kind = if cmd == "lstb" { "stb" } else { &cmd };
             self.steps.push(Step::Run(kind.to_string(), origin.clone()));
+        }
+        if cmd == "setplot" {
+            if let Some(name) = ["noise1", "noise2"]
+                .into_iter()
+                .find(|name| args.eq_ignore_ascii_case(name))
+            {
+                self.steps.push(Step::NoisePlot(name));
+                return Ok(());
+            }
         }
         let card = match cmd.as_ref() {
             "run" if args.is_empty() => {

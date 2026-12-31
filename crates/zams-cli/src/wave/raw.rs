@@ -1380,6 +1380,7 @@ pub(crate) enum Format {
 pub(crate) enum Target {
     Analysis,
     Op,
+    Noise(&'static str),
     Transient(usize),
 }
 

@@ -255,10 +255,22 @@ impl FrequencyData<'_> {
             analysis: kind.name(),
             ..Default::default()
         };
-        vm.store(plot, deck, &report, (run, 0, SweepPoint::default()), vec![], std::iter::empty());
+        vm.store(
+            plot,
+            deck,
+            &report,
+            (run, 0, SweepPoint::default()),
+            vec![],
+            std::iter::empty(),
+        );
+        let default_plot = vm.current.clone();
         requests
             .iter()
             .map(|req| {
+                vm.set_plot(match req.target {
+                    Target::Noise(name) => name,
+                    _ => &default_plot,
+                })?;
                 let body = req.vectors.join(" ");
                 let mut out = Cursor::default();
                 match req.format {

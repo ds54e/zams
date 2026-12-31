@@ -4863,6 +4863,90 @@ wrdata result {expr}
 }
 
 #[test]
+fn issue_1638_noise_setplot_matches_direct_write_and_wrdata() {
+    let b = Bench::new();
+    let deck = "noise exports
+V1 in 0 ac 1
+R1 in out 1k
+C1 out 0 1n
+.control
+set filetype=ascii
+noise v(out) v1 lin 4 1k 4k
+setplot noise1
+write spectrum.raw
+write selected.raw onoise_spectrum
+wrdata spectrum.txt onoise_spectrum
+setplot noise2
+write total.raw
+wrdata total.txt onoise_total
+.endc
+.end";
+    success(b.command(deck).arg("bench.sp").output().unwrap());
+    let files = [
+        "spectrum.raw",
+        "selected.raw",
+        "spectrum.txt",
+        "total.raw",
+        "total.txt",
+    ];
+    let direct = files.map(|name| b.read(name));
+    assert!(direct[0].contains("onoise_spectrum"));
+    assert!(direct[1].contains("onoise_spectrum"));
+    assert!(direct[3].contains("onoise_total"));
+    for args in [
+        vec!["noise", "bench.sp"],
+        vec!["noise", "bench.sp", "--group-by", "instance"],
+    ] {
+        for name in files {
+            fs::remove_file(b.0.join(name)).unwrap();
+        }
+        success(b.command(deck).args(&args).output().unwrap());
+        for (name, expected) in files.into_iter().zip(&direct) {
+            assert_eq!(&b.read(name), expected, "{args:?} {name}");
+        }
+        assert!(b.read("spectrum.raw").contains("No. Points: 4"));
+        let data = b.numbers("spectrum.txt");
+        assert_eq!(data.len(), 8);
+        for (&[frequency, spectrum], hz) in data.as_chunks::<2>().0.iter().zip([1e3, 2e3, 3e3, 4e3])
+        {
+            assert_eq!(frequency, hz);
+            assert!(spectrum > 0.);
+        }
+    }
+}
+
+#[test]
+fn issue_1638_op_keeps_stdout_and_writes_only_its_own_plot() {
+    for dc in ["", ".dc V1 0 2 0.5"] {
+        for tran in ["tran 1n 3n", ".endc\n.control\ntran 1n 3n\n.endc\n.control"] {
+            let b = Bench::new();
+            let circuit = format!("mixed exports\nV1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n{dc}");
+            let run =
+                |deck: &str| success(b.command(deck).args(["op", "bench.sp"]).output().unwrap());
+            let plain = run(&format!("{circuit}\n.end"));
+            let deck = format!(
+                "{circuit}
+.control
+set filetype=ascii
+op
+write op.raw v(out)
+wrdata op.txt v(out)
+{tran}
+write tran.raw v(out)
+wrdata tran.txt v(out)
+.endc
+.end"
+            );
+            assert_eq!(run(&deck), plain, "{deck}");
+            assert!(b.read("op.raw").contains("Operating Point"));
+            assert_eq!(b.numbers("op.txt"), [1., 0.5]);
+            assert!(!b.0.join("tran.raw").exists());
+            assert!(!b.0.join("tran.txt").exists());
+        }
+    }
+}
+
+#[test]
 fn issue_1638_op_noise_and_sp_publish_control_files() {
     let b = Bench::new();
     for (cmd, circuit, analysis, signal, plot) in [

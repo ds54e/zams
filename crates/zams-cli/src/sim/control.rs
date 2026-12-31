@@ -1,5 +1,5 @@
 //! Bind the front end's ordered .control requests to waveform destinations.
-use crate::cards::{self, Cards, ControlBlock, ControlOutput, ControlState};
+use crate::cards::{self, Cards, ControlBlock, ControlOutput, ControlState, WritePlot};
 use crate::wave::raw::{Format, Request, Target, Wrdata};
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -282,6 +282,7 @@ fn collect(
         return Ok(outputs);
     }
     let commands = commands(cards)?;
+    let mut plots = cards.control.write_plots();
     let mut ascii = false;
     let mut append = false;
     let mut data = Wrdata::default();
@@ -351,6 +352,9 @@ fn collect(
                 }
             }
             ControlOutput::Write { file, vectors } | ControlOutput::Wrdata { file, vectors } => {
+                // Consume one plot per write, including redirected outputs.
+                // Sequential batch commands use their own analysis sites.
+                let plot = plots.next();
                 let cmd = cards::split(text).0;
                 if overridden {
                     outputs.declared.push(
@@ -381,27 +385,38 @@ fn collect(
                     continue;
                 }
                 let mut target = Target::Analysis;
-                if let Some((kind, site)) = active {
-                    let analysis = cards.analysis.as_deref();
-                    if kind == "op" && analysis == Some("dc") {
-                        target = Target::Op;
-                    } else if (kind == "run" && !deck_tran)
-                        || (kind != "run" && analysis != Some(kind))
-                    {
-                        continue;
+                match plot.ok_or("missing .control write site")? {
+                    WritePlot::Default => {}
+                    WritePlot::Noise(name) => {
+                        if cards.analysis.as_deref() != Some("noise") {
+                            continue;
+                        }
+                        target = Target::Noise(name);
                     }
-                    if ambiguous_runs {
-                        return Err(format!(
-                            "{origin}: cannot route multiple .control transient runs with .alter"
-                        )
-                        .into());
-                    }
-                    if multiple_runs {
-                        let &(plot, _) = runs
-                            .iter()
-                            .find(|(_, run)| run.file == site.0 && run.line == site.1)
-                            .ok_or_else(|| format!("{origin}: missing .control transient run"))?;
-                        target = Target::Transient(plot);
+                    WritePlot::Analysis(kind, site) => {
+                        let analysis = cards.analysis.as_deref();
+                        if kind == "op" && analysis == Some("dc") {
+                            target = Target::Op;
+                        } else if (kind == "run" && !deck_tran)
+                            || (kind != "run" && analysis != Some(kind))
+                        {
+                            continue;
+                        }
+                        if ambiguous_runs {
+                            return Err(format!(
+                                "{origin}: cannot route multiple .control transient runs with .alter"
+                            )
+                            .into());
+                        }
+                        if multiple_runs {
+                            let &(plot, _) = runs
+                                .iter()
+                                .find(|(_, run)| run.file == site.file && run.line == site.line)
+                                .ok_or_else(|| {
+                                    format!("{origin}: missing .control transient run")
+                                })?;
+                            target = Target::Transient(plot);
+                        }
                     }
                 }
                 outputs.requests.push(Request {

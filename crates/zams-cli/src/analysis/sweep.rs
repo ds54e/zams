@@ -189,6 +189,7 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
 // analysis commits only whole points preceding a failed analysis.
 #[derive(Default)]
 struct Output {
+    frequency_output: bool,
     stable_orbit: bool,
     incomplete: bool,
     layout: crate::outcome::TableLayout,
@@ -402,10 +403,14 @@ impl Output {
                 self.dc_raw = Some(curve);
             }
         } else if !self.raw.is_empty() {
-            let mut plots = match table.raw {
-                Some(streams) => streams.finish()?,
-                None => table.frequency_files,
+            let mut plots = if self.frequency_output {
+                table.frequency_files
+            } else {
+                table.raw.ok_or("missing RAW plot")?.finish()?
             };
+            if plots.len() != table.requests.len() {
+                return Err("missing RAW plot".into());
+            }
             if let Some(op) = table.op_raw {
                 plots.extend(op.finish()?);
             }
@@ -713,7 +718,10 @@ pub(super) fn run(
     let requests: std::sync::Arc<[_]> = requests.into();
     let op_requests: std::sync::Arc<[_]> = op_requests.into();
     let mut paths = BTreeSet::new();
-    let mut output = Output::default();
+    let mut output = Output {
+        frequency_output: matches!(command, "noise" | "sp"),
+        ..Default::default()
+    };
     for request in requests.iter().chain(op_requests.iter()) {
         let path = crate::output_path(request.file.as_ref()).map_err(crate::outcome::output)?;
         if !paths.insert(path.clone()) {
@@ -1092,6 +1100,36 @@ fn forensics_write_error_keeps_solver_diagnostic_and_partial_rows() -> Result<()
         .to_string()
         .contains("singular matrix\nfailure output: expected a regular file"));
     assert!(output.incomplete && output.rows.len() == 1);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn op_cannot_use_frequency_files_and_noise_requires_one_file_per_request() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let file = dir.0.join("plot.raw");
+    for (frequency_output, requests) in [(false, 1), (true, 2)] {
+        // One buffer matches the destination count in both cases.
+        let mut output = Output {
+            frequency_output,
+            raw: vec![raw::Destination::with_append(file.clone(), false)?],
+            ..Default::default()
+        };
+        let request = raw::Request {
+            file: file.clone(),
+            append: false,
+            format: raw::Format::Raw(false),
+            vectors: Vec::new(),
+            target: raw::Target::Analysis,
+        };
+        let table = Table {
+            requests: vec![request; requests].into(),
+            frequency_files: vec![io::Cursor::default()],
+            ..Default::default()
+        };
+        let error = output.commit(Point { table, error: None }).unwrap_err();
+        assert_eq!(error.to_string(), "missing RAW plot");
+    }
     Ok(())
 }
 

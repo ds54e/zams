@@ -1946,7 +1946,11 @@ impl Session<'_> {
             };
             let output = self.plots.len();
             let empty = || {
-                Plot::empty_raw(RawAnalysis::Four, meta.title.clone(), meta.coordinates.clone())
+                Plot::empty_raw(
+                    RawAnalysis::Four,
+                    meta.title.clone(),
+                    meta.coordinates.clone(),
+                )
             };
             let mut plot = empty();
             source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
