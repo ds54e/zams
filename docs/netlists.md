@@ -242,7 +242,7 @@ Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 p�
 
 Numeric [`.model` fields](pdk.md#bind-cards-and-engines) accept `dw=-bias/2`, `dw={-bias/2}`, `dw='-bias/2'`, `dw="-bias/2"` and `dw={"-bias/2"}`. Prefer braces for portability. ngspice-47 can ignore expressions in bare double quotes.
 
-Sheet resistors use `rsh * (l - 2*dlr) / (w - 2*dw)` by default. The last spelling in each pair (`dw` or `narrow`, `dlr` or `short`) wins. Both effective dimensions must be positive. Zams warns and uses `dl` only when neither `dlr` nor `short` is present. ngspice-47 ignores `dl`. For legacy decks, `.options res2dw=0` subtracts `dw`, `dlr` and `dl` once. The spellings `narrow` and `short` always apply at both edges.
+Sheet resistors use `rsh * (l - 2*dlr) / (w - 2*dw)` by default. The last spelling in each pair (`dw` or `narrow`, `dlr` or `short`) wins. Both effective dimensions must be positive. Zams warns and uses `dl` only when neither `dlr` nor `short` is present. ngspice-47 ignores `dl`. For legacy decks, `.options res2dw=0` subtracts `dw`, `dlr` and `dl` once. The spellings `narrow` and `short` always apply at both edges. With `w=6u` and `dw=1u`, the effective width is 4 µm by default and 5 µm with `res2dw=0`.
 
 Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` on the model or `noisy=0` on a resistor to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
 
