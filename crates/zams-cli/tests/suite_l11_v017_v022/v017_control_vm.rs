@@ -2490,6 +2490,29 @@ fn issue_956_alter_preserves_passive_models_and_temperature_coefficients() {
 }
 
 #[test]
+fn issue_1625_branch_substitutions_include_the_suffix_and_index() {
+    both_modes(
+        r#"divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+echo "i = $&v1#branch A"
+if $&v1#branch < 0
+let p = $&op1.v1#branch[0]*2
+print p
+end
+.endc
+.end"#,
+        |_, out| {
+            assert!(out.contains("i = -0.0005 A"), "{out}");
+            assert_eq!(printed(out, "p"), [-1e-3]);
+        },
+    );
+}
+
+#[test]
 fn echo_and_conditions_expand_complete_voltage_and_current_probes() {
     let deck = include_str!("../../../../tests/fixtures/issues/0955/echo.sp");
     let deck = deck.replace(

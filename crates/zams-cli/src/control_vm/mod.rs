@@ -1203,7 +1203,9 @@ impl State {
             let name = tail.strip_prefix('&').unwrap_or(tail);
             let mut end = name
                 .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || (vector && *c == b'.'))
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#'))
+                })
                 .count();
             let base = &name[..end];
             // Keep the whole probe and any following sample index. Stop at
