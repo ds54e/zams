@@ -8,6 +8,8 @@ pub mod manifest;
 #[cfg(test)]
 pub mod mock;
 pub mod noise;
+pub mod solvpol2;
+pub use solvpol2::{decode_solvpol2, encode_solvpol2, ResolvedSolverPolicy};
 mod spectre_comments;
 #[doc(hidden)]
 pub use spectre_comments::spectre_line;
