@@ -14,7 +14,8 @@ use std::io::{Read, Write};
 // v20 retains cards following .end in included files.
 // v21 preserves $G_ node names on .global declarations.
 // v22 separates sequential and compatibility parsing from ordinary analyses.
-const SCHEMA: &[u8] = b"zams-spice-cards-v22";
+// v23 excludes numeric templates compiled before type-directed model binding.
+const SCHEMA: &[u8] = b"zams-spice-cards-v23";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

@@ -2,6 +2,19 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.73.0] - 2026-12-31
+
+See the [release notes](.github/release-notes/v0.73.0.md) for resistor geometry and startup changes.
+
+- **SPICE and HSPICE (Wave A).** Bind bare and quoted numeric `.model` expressions, including the `res_generic_po` example on line 134 of SKY130’s `sky130_fd_pr__model__r+c.model.spice`. Apply sheet-resistor offsets at both edges by default.
+- **Floating nodes (Wave B, Arch-D).** Initialize eligible unobserved RC islands by conserving charge in transients and positive-frequency AC. Use `--strict-dc-float` to require a conductive reference.
+- **BSIM3v3.2 (Wave C).** Preserve patch selection, bind bin parameters in the declaring scope and handle unique sub-nanometre bin gaps at SKY130 device boundaries.
+- **Clean DC (D0 and F1).** Project active voltage constraints when checking DC roots. Select winding chords from the remaining voltage laws when a current hold breaks a three-inductor loop.
+- **Transient steps (`vx_tmax`).** Honor an explicit `.tran` TMAX as a hard ceiling in the `vx` preset.
+- **DC recovery (D1-PTC).** Use pseudo-transient continuation with zero artificial shunt conductance. Retain physical leakage and enforce charge closure on passive floating components.
+- **OSDI (M1).** Intern identical ordered instance inputs and isolate edits on write.
+- **UIC (U1).** Use a two-stage affine projection to initialize charge and recover branch currents under voltage constraints.
+
 ## [0.72.0] - 2026-12-31
 
 The 13 Group B waves improve sweep execution, co-simulation and measurements. See the [release notes](.github/release-notes/v0.72.0.md) for migration examples.

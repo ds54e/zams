@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.72.0
+  tag=v0.73.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.72.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.72.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.73.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.73.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.72.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.72.0`.
+- Build from source with `git clone --branch v0.73.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.73.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.72.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.73.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -88,6 +88,33 @@ Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote pr
 See the [current CLI and JSON reference](contract.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+
+## Floating passive nodes
+
+By default, `sim` and positive-frequency `ac` can start an unobserved, linear
+R/C island with no conductive reference. The same choice applies separately
+to each `.tran` and `.ac` card in a batch deck. Use `--strict-dc-float` on
+either command or the deck invocation to require a conductive reference.
+An AC grid containing zero, DC operating points and sweeps, pole-zero,
+harmonic balance and periodic steady state retain the conductive check.
+
+At startup each resistively connected component has a common potential.
+After solving the driven network, Zams sets those potentials so each
+component has zero net charge (`Q_0 = 0`). Every floating component needs
+a capacitive path to a referenced node. Signed capacitance must give a
+positive definite projected matrix. The solver adds no shunt conductance.
+Transient steps retain the individual resistor drops and capacitor charges.
+
+An active device, a source or its control pins, an initial condition, a
+nodeset or an explicit probe on the island disqualifies it. This includes
+either terminal of a differential probe and explicit `.save` signals.
+Wildcard and implicit save-all output keep every RAW column. The startup
+diagnostic names a floating node and reports the charge assumption.
+
+Use `zams why --netlist FILE` to see the structural DC witness together
+with the startup explanation. The automatic live audit, `--analysis dc` and
+`--analysis jump` check conductive startup. Use `--analysis tran --live`
+to exercise transient closure, or add `--strict-dc-float` to disable it.
 
 ## Certify transient repeatability
 
@@ -247,14 +274,14 @@ has `pruned: true` and a null value.
 
 ## Presets and accuracy
 
-For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share time-step and tolerance defaults. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
+For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share tolerance defaults. When `.tran` omits TMAX, both use TSTEP to compute the scaled step ceiling. An explicit TMAX sets a hard ceiling in `vx`. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
 | `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
 | `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
 | `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
-| `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
+| `--preset vx` | Honor explicit TMAX and use the `mx` tolerances and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
 With `rshunt`, positive `cshunt` or positive `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero value for `cshunt` or `--cmin` has no effect.

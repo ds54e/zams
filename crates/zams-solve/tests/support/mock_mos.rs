@@ -28,6 +28,10 @@ pub fn compile_mock(model: &str) -> PathBuf {
             flags.extend(["-DFAMILY=3", "-DHV6"]);
             root.join("../zams-osdi/tests/osdi_mock/mock_family.c")
         }
+        "bsim_cutoff" => {
+            flags.push("-DCUTOFF_GMIN=1e-12");
+            root.join("../zams-osdi/tests/osdi_mock/mock_bsim.c")
+        }
         "tnom" => root.join("tests/support/mock_tnom.c"),
         "quadratic" | "offmos" => root.join(format!("tests/support/mock_{model}.c")),
         "limiter" => root.join("tests/support/mock_limiter.c"),

@@ -294,6 +294,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--erc"
                     | "--values"
                     | "--raw-ascii"
+                    | "--strict-dc-float"
                     | "--thermal-audit"
                     | "--json"
                     | "--spef"

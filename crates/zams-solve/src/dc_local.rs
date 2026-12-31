@@ -485,9 +485,7 @@ impl Mesh {
             .into_iter()
             .map(|(slot, (i, j), base)| (slot, reduced.slot(i, j), base))
             .collect();
-        let shunts = core
-            .gmin_nodes
-            .iter()
+        let shunts = c.dc_shunts(DcTerms::CLEAN)
             .filter_map(|&Node(i)| {
                 let k = index[i];
                 (k < m).then(|| (i, reduced.slot(k, k)))

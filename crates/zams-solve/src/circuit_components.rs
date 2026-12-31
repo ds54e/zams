@@ -62,9 +62,10 @@ pub struct IslandReport {
 }
 
 #[derive(Clone, Copy)]
-enum Stamp {
+pub(super) enum Stamp {
     Linear(usize),
     Source(usize),
+    Capacitor,
     Other,
 }
 
@@ -74,7 +75,7 @@ impl Stamp {
         match self {
             Self::Linear(i) => i == k.voltage_term - 1 || i == k.voltage_term,
             Self::Source(i) => k.source == Some(i),
-            Self::Other => false,
+            Self::Capacitor | Self::Other => false,
         }
     }
 }
@@ -524,7 +525,7 @@ impl Circuit {
 
     // Include controls, history and private rows even where an instantaneous
     // Jacobian has a zero entry (an open switch or the far end of a line).
-    fn visit_connections(&self, mut visit: impl FnMut(Stamp, &[Node])) {
+    pub(super) fn visit_connections(&self, mut visit: impl FnMut(Stamp, &[Node])) {
         let c = &self.core;
         for (i, &(p, n, a, b, _)) in c.linear_branches.iter().enumerate() {
             visit(Stamp::Linear(i), &[p, n, a, b]);
@@ -532,10 +533,10 @@ impl Circuit {
         for (i, &(p, n, _)) in c.sources.iter().enumerate() {
             visit(Stamp::Source(i), &[p, n]);
         }
-        let mut element = |pins: &[Node]| visit(Stamp::Other, pins);
         for &(p, n, _) in &c.capacitors {
-            element(&[p, n]);
+            visit(Stamp::Capacitor, &[p, n]);
         }
+        let mut element = |pins: &[Node]| visit(Stamp::Other, pins);
         for d in &c.diodes {
             element(&[d.p, d.n]);
         }

@@ -946,7 +946,7 @@ fn rejected_inputs_are_located_and_never_run() {
         ),
         (
             "sp",
-            "* unused passive\nV1 x 0 1\n.model film R(res=1k ibad=5)",
+            "* duplicate field on an unused passive\nV1 x 0 1\n.model film R(res=1k ibad=5 IBAD=3)",
             "input.sp",
             3,
             "ibad",
@@ -1019,6 +1019,38 @@ fn rejected_inputs_are_located_and_never_run() {
                 && String::from_utf8_lossy(&sim.stderr).contains(reason),
             "{sim:?}"
         );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unused_passive_preserves_unknown_operands_without_evaluation() {
+    let dir = test_dir::create("unused-passive");
+    let path = dir.join("input.sp");
+    for operand in ["5", "{unbound}"] {
+        fs::write(
+            &path,
+            format!("* unused passive\nV1 x 0 1\n.model film R(res=1k ibad={operand})"),
+        )
+        .unwrap();
+        for (command, args) in [
+            ("compat", &["--json"][..]),
+            ("dc", &["--probe", "v(x)"][..]),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .arg(command)
+                .arg(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            let warnings = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                warnings.matches("unknown r model parameter ibad").count(),
+                1
+            );
+            assert!(warnings.contains("input.sp:3:"), "{warnings}");
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

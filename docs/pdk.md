@@ -223,8 +223,10 @@ To run a trusted external builder explicitly, use
 `zams pdk build bsim3 --builder /path/to/build.sh -- ARGS`.
 Replace `ARGS` with the builder's own arguments or omit `-- ARGS`.
 Without `--builder`, run from a trusted checkout containing
-`tools/osdi-bsim3/build.sh`. Cargo and kit installation never invoke it.
-Supply the results as prebuilt engines with checksum sidecars.
+`tools/osdi-bsim3/build.sh`. Set `WORK` to a private directory outside the
+checkout for this [pinned Linux x86-64 recipe](../tools/osdi-bsim3/README.md).
+The builder writes the libraries, checksum sidecars and Berkeley notices
+under `$WORK/osdi`. Cargo and kit installation never invoke it.
 
 ### Local layout profiles
 
@@ -236,7 +238,11 @@ installed model tree. Installing another profile replaces that selection.
 For open_pdks, include the whole variant so relative paths between
 `libs.tech` and `libs.ref` work. For SKY130 cards that use BSIM3 3.2,
 supply `bsim3v32.osdi` through a host archive or `--osdi`. Installing
-SKY130 from a directory skips this optional engine.
+SKY130 from a directory skips this optional engine. The
+[SKY130 special-cell check](../tools/osdi-bsim3/README.md#sky130-special-cells)
+covers level 49 with `version=3.2`. When normal bin selection finds a gap,
+Zams accepts a unique BSIM3 bin less than 1 nm away on each out-of-range
+axis, matching ngspice-47 at the outer edges of these cells.
 
 `gf180mcuD`, `GF180MCU-D` and `WaferSpace` select `gf180mcu`. A WaferSpace
 request prefers `WaferSpace/gf180mcuD` over a sibling `gf180mcuD`.
@@ -259,6 +265,13 @@ root against the registry and accepts trees without one.
 
 ## Bind cards and engines
 
+On a SPICE `.model` card, `level` and the literal `version` select the model
+before Zams binds other fields. Strings and version numbers retain their
+spelling, including trailing zeros. Zams warns about unknown passive
+parameters and keeps them as opaque text. It resolves OSDI inputs against
+the loaded descriptor in the declaration scope. Strict native device
+models reject unsupported keys.
+
 | Kit | Deck selection | Engine and scope |
 | --- | --- | --- |
 | [ASAP7](../crates/zams-cli/pdk/ASAP7.md) | `.lib asap7 tt` | BSIM-CMG, predictive, not silicon-correlated |
@@ -271,8 +284,7 @@ root against the registry and accepts trees without one.
 
 For the GF180MCU typical corner, set `.param fnoicor=0` before the
 `.lib` line unless your design settings already provide that noise selector.
-For SKY130 sheet resistors that specify a width correction on each side,
-use `.options res2dw=1`.
+SKY130 sheet resistors apply the width correction at both edges by default.
 
 The SKY130 `res_high_po_0p35` model has a known small-signal difference.
 At 27 °C in TT with `l=2` and 1 V bias, Zams gives 363.32 µS at 1 kHz,

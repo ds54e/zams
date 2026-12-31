@@ -1,7 +1,7 @@
-# Zams v0.72.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.73.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.72.0
+zams 0.73.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -168,6 +168,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
+  --strict-dc-float    Require a conductive DC reference at startup.
   --cmin F             Add F farads to ground per named node (transient only).
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
@@ -216,8 +217,10 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
-                           vx uses mx time and RC settings with solver-managed
-                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           vx honors an explicit .tran TMAX. Otherwise it uses
+                           mx step scaling. It keeps mx tolerances and RC settings
+                           with solver-managed OSDI dormancy.
+                           Requires --reduced-newton on and --tral off.
                            Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
@@ -393,6 +396,7 @@ Usage: zams ac --netlist FILE [OPTIONS]
 Linearize at the deck's DC operating point and solve its AC phasors.
   --probe EXPR          Select v(node) or i(branch) (required unless using --raw-out)
   --source NAME         Apply a unit AC phasor (1 V or 1 A, zero phase)
+  --strict-dc-float     Require a conductive DC reference at every frequency.
   --recycle             Reuse LU factors and Krylov vectors across positive frequencies.
                         Requires a fixed G + jωC model without delays or scattering.
                         JSON reports LU counts, hits and row errors in summary.ac_recycling.
@@ -1701,6 +1705,7 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
               analyses, defaulting to DC if none are present.
+  --strict-dc-float  Require a conductive DC reference for transient and AC solves.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
               Select one deck point. Multiple .step or .temp points are refused.
@@ -2932,6 +2937,7 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
               analyses, defaulting to DC if none are present.
+  --strict-dc-float  Require a conductive DC reference for transient and AC solves.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
               Select one deck point. Multiple .step or .temp points are refused.

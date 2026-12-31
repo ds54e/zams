@@ -761,10 +761,7 @@ fn foundry_levels_preserve_polarity_and_native_models() {
 
 #[test]
 fn literal_versions_stay_numeric_outside_bsim3() -> Result<()> {
-    for (level, version, expected, descriptor) in [
-        (54, "4.50", 4.5, "bsim4_ecl"),
-        (72, "107", 107., "bsimcmg_va"),
-    ] {
+    for (level, version, descriptor) in [(54, "4.50", "bsim4_ecl"), (72, "107", "bsimcmg_va")] {
         for fields in [
             format!("level={level} version={version}"),
             format!("version={version} level={{{level}}}"),
@@ -781,11 +778,12 @@ fn literal_versions_stay_numeric_outside_bsim3() -> Result<()> {
             )?;
             let native = zams_solve::parse_spice_str(&format!("title\n{rendered}"), None)?;
             for model in [&deck.models["n"], &native.models["n"]] {
-                assert!(
-                    model.numeric.contains(&("version".into(), expected)),
+                assert!(model.numeric.iter().all(|(k, _)| k != "version"), "{card}");
+                assert_eq!(
+                    model.strings,
+                    [("version".into(), version.into())],
                     "{card}"
                 );
-                assert!(model.strings.is_empty(), "{card}");
             }
         }
     }
@@ -1327,8 +1325,8 @@ fn swept_bin_edge_reselects_models_and_rebinds_their_parameters() -> Result<()> 
     let input = cards(
         ".param edge=1
 .step param edge list 2 3 1 2
-.model core.1 mos4 lmin=0 lmax=2 wmin=0 wmax={edge} marker={10+edge}
-.model core.2 mos4 lmin=0 lmax=2 wmin={edge} wmax=4 marker={20+edge}
+.model core.1 mos4 lmin=0 lmax=2 wmin=0 wmax={edge} vth0={10+edge} marker={unbound}
+.model core.2 mos4 lmin=0 lmax=2 wmin={edge} wmax=4 vth0={20+edge} marker={unbound}
 M1 d g 0 0 core l=1 w=2",
     );
     let template = Template::new(&input, 0)?;
@@ -1339,9 +1337,11 @@ M1 d g 0 0 core l=1 w=2",
         let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
         let name = &deck.elements()[0].args[0];
         assert_eq!(name, &format!("core%2e{bin}"));
+        assert!(deck.models[name].numeric.contains(&("vth0".into(), marker)));
         assert!(deck.models[name]
-            .numeric
-            .contains(&("marker".into(), marker)));
+            .strings
+            .iter()
+            .any(|(key, _)| key == "marker"));
     }
     Ok(())
 }
@@ -1398,6 +1398,25 @@ Mexact a a 0 0 family.0
         ),
     ] {
         assert!(elaborate(&bad).err().unwrap().to_string().contains(message));
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3_bin_binds_oxide_and_sidewall_expressions_in_the_instance_scope() -> Result<()> {
+    let deck = elaborate(
+        ".subckt cell d factor=1
+.model nf.0 nmos version=3.2 lmin=0 lmax=1 wmin=0 wmax=1 tox={factor*2e-9+0*agauss(0,1,1)} cjswg={factor*1e-10} level=49
+M1 d d 0 0 nf l=1u w=1u
+.ends
+X1 a cell factor=2
+X2 b cell factor=3",
+    )?;
+    for (name, factor) in [("x1.nf%2e0", 2.), ("x2.nf%2e0", 3.)] {
+        let model = &deck.models[name];
+        assert!(model.numeric.contains(&("tox".into(), factor * 2e-9)));
+        assert!(model.numeric.contains(&("cjswg".into(), factor * 1e-10)));
+        assert_eq!(model.strings, [("version".into(), "3.2".into())]);
     }
     Ok(())
 }
@@ -2892,7 +2911,7 @@ R1 a 0 film L={sheet} W=2
         .elaborate(0, &mut BTreeSet::new())?
         .0;
     assert_eq!(deck.elements().len(), 2);
-    for (r, expected) in deck.elements().iter().zip([200., 400.]) {
+    for (r, expected) in deck.elements().iter().zip([200., 500.]) {
         assert_eq!(r.args.len(), 1);
         assert!((crate::expr::scalar(&r.args[0])? - expected).abs() < 1e-9);
     }
@@ -2902,7 +2921,7 @@ R1 a 0 film L={sheet} W=2
 #[test]
 fn sheet_resistor_per_side_offsets_follow_final_deck_options() -> Result<()> {
     for (option, expected) in [
-        ("", 200.),
+        ("", 225.),
         (".option res2dw=0", 200.),
         (".options RES2DW=1", 225.),
         (".options res2dw=1\n.option res2dw=0", 200.),
@@ -3033,6 +3052,11 @@ R4 d 0 r={base + 1}",
 
 #[test]
 fn passive_model_resistor_rejects_invalid_geometry_and_values() {
+    let deck = elaborate(".model film R(res=1 invalid=1)\nR1 a 0 film").unwrap();
+    assert_eq!(
+        deck.models["film"].strings,
+        [("invalid".into(), "1".into())]
+    );
     for (model, args, diagnostic) in [
         ("rsh=1 dw=2", "l=3 w=2", "effective width"),
         ("rsh=1 dl=4", "l=3 w=2", "effective length"),
@@ -3040,11 +3064,7 @@ fn passive_model_resistor_rejects_invalid_geometry_and_values() {
         ("res=-1", "", "model resistance"),
         ("res=10", "m=0", "m must"),
         ("res=1 tc1r=-1 tref=26", "", "temperature factor"),
-        (
-            "res=1 invalid=1",
-            "",
-            "unsupported resistor model parameter",
-        ),
+        ("res=1 invalid=1 INVALID=2", "", "duplicate model parameter"),
     ] {
         let src = format!(".model film R({model})\nR1 a 0 film {args}");
         let err = elaborate(&src).err().unwrap().to_string();
@@ -3339,6 +3359,17 @@ C1 w 0 c=1p",
             lines.iter().any(|line| line.text == source.text),
             "{lines:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn model_unit_normalization_leaves_revision_and_opaque_values_intact() -> Result<()> {
+    for version in ["3.3v", "'3.3v'", "\"3.3v\"", "{\"3.3v\"}"] {
+        let input = format!(".model f nmos VERSION={version} vth0=2V label=7V LEVEL=54");
+        let mut line = cards(&input).lines.remove(0);
+        normalize_spice_units(&mut line)?;
+        assert_eq!(line.text, input.replace("vth0=2V", "vth0=2"));
     }
     Ok(())
 }

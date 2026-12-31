@@ -780,6 +780,9 @@ impl Params {
 
     pub(super) fn model_value(key: &str, value: String) -> Result<String> {
         match (key, value.as_str()) {
+            // Spectre's numeric normalizer would turn 107 into 1.07e2
+            // before the receiving .model reader can select the revision.
+            ("version", _) => Ok(value),
             (_, v) if v.starts_with(['"', '\'']) => Ok(value),
             ("type", "n") => Ok("1".into()),
             ("type", "p") => Ok("-1".into()),
@@ -2785,7 +2788,7 @@ Rload (3 0) resistor r=1",
         ] {
             let src = format!(
                 "simulator lang=spectre
-model dut {kind} vsat=0.08M phig=4.5-(-0.3**2)
+model dut {kind} vsat=0.08M version=107.00 phig=4.5-(-0.3**2)
 V1 (in 0) vsource dc=1"
             );
             let mut cards = crate::cards::Cards::default();
@@ -2798,6 +2801,7 @@ V1 (in 0) vsource dc=1"
             )?;
             let model = &deck.models["dut"];
             assert_eq!(model.model_type, descriptor, "{kind}");
+            assert_eq!(model.strings, [("version".into(), "107.00".into())]);
             assert_eq!(
                 model.numeric,
                 [
