@@ -153,51 +153,9 @@ impl Lower {
 
 fn merge(yes: &Expression, no: &Expression, ct: &Comptime) -> Expression {
     let width = ct.expr_context.width;
-    if let (Expression::Term(a), Expression::Term(b)) = (yes, no) {
-        match (a.as_ref(), b.as_ref()) {
-            (Factor::Variable(i, ai, sa, _), Factor::Variable(j, bi, sb, _))
-                if i == j
-                    && ai.dimension() == 0
-                    && bi.dimension() == 0
-                    && sa.is_empty()
-                    && sb.is_empty() =>
-            {
-                return yes.clone()
-            }
-            // Merge literal planes directly. In particular two Z bits stay
-            // Z, whereas bitwise arithmetic treats them as X.
-            (Factor::Value(a), Factor::Value(b)) => {
-                if let (Ok(a), Ok(b)) = (a.get_value(), b.get_value()) {
-                    let signed = ct.expr_context.signed;
-                    let a = a.expand(width, signed);
-                    let b = b.expand(width, signed);
-                    let (ap, am) = (a.payload(), a.mask_xz());
-                    let (bp, bm) = (b.payload(), b.mask_xz());
-                    let mask = (&*am | &*bm) | (&*ap ^ &*bp);
-                    let common = &*ap & &*bp;
-                    let payload = &common ^ (&common & (&*am ^ &*bm));
-                    // Value reads complete little-endian u32 limbs.
-                    let plane = |mut bytes: Vec<u8>| {
-                        bytes.resize(width.div_ceil(32) * 4, 0);
-                        bytes
-                    };
-                    let value = Value::from_le_bytes(
-                        &plane(payload.to_bytes_le()),
-                        &plane(mask.to_bytes_le()),
-                        width,
-                        signed,
-                    );
-                    let mut literal = Expression::create_value(value, ct.token);
-                    literal.comptime_mut().expr_context = ct.expr_context;
-                    return literal;
-                }
-            }
-            _ => {}
-        }
-    }
-    // Consensus per bit. Equal zeros and equal ones survive, and
-    // every differing bit is X. Use the conditional's result context
-    // so extension precedes the merge, even inside a wider assignment.
+    // Use the same bitwise merge for every arm form. Only equal known
+    // bits survive, so even Z/Z becomes X. Extend to the result width
+    // before comparing bits, including inside a wider assignment.
     let binary = |a, op, b| Expression::Binary(Box::new(a), op, Box::new(b), Box::new(ct.clone()));
     let both = binary(yes.clone(), Op::BitAnd, no.clone());
     let either = binary(yes.clone(), Op::BitOr, no.clone());

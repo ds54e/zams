@@ -512,7 +512,10 @@ fn logic(width: u32, a: u64, b: u64) -> PortValue {
 
 fn check_steps(args: &str, steps: &[(Vec<PortValue>, PortValue)]) {
     use zams_cosim_runner_core::FrameV4;
-    for engine in ["interp", "auto"] {
+    for engine in ["interp", "auto"]
+        .into_iter()
+        .chain(JIT_SUPPORTED.then_some("jit"))
+    {
         let args = format!("--engine {engine} {args}");
         let (request, reply) = deliveries::handshake(&args);
         let mut input = request.into_bytes();
@@ -595,8 +598,8 @@ fn unknown_condition_merges_only_disagreeing_bits() {
             step(0, 1, 0b1110, 0b1100), // Z
         ],
     );
-    // Equal high-impedance literals survive alongside differing X/Z.
-    check_steps("-s MergeZ words.veryl", &[step(1, 1, 0b1010, 0b1110)]);
+    // A Z/Z pair and a Z/X pair both become X.
+    check_steps("-s MergeZ words.veryl", &[step(1, 1, 0b1110, 0b1110)]);
 }
 
 #[test]
@@ -619,6 +622,53 @@ fn nested_conditional_merges_computed_arms_only_when_ambiguous() {
             step(1, 1, 0, 9, 0),
             step(1, 0, 1, 10, 0),
             step(0, 0, 1, 6, 0),
+        ],
+    );
+}
+
+#[test]
+fn ff_mux_samples_computed_arms_on_the_current_edge() {
+    let step = |clk, c, q| {
+        (
+            vec![logic(1, clk, 0), logic(1, c, 0), logic(4, 5, 0)],
+            logic(4, q, 0),
+        )
+    };
+    check_steps(
+        "-s FfMux mux.veryl",
+        &[
+            step(1, 0, 6),
+            step(0, 1, 6),
+            step(1, 1, 7),
+            step(0, 1, 7),
+            step(1, 1, 8),
+        ],
+    );
+}
+
+#[test]
+fn chained_instance_mux_inputs_settle_in_dependency_order() {
+    let step = |c, q| (vec![logic(1, c, 0), logic(4, 3, 0)], logic(4, q, 0));
+    check_steps("-s Chain mux.veryl", &[step(1, 7), step(0, 3)]);
+}
+
+#[test]
+fn ambiguous_mux_merges_equal_z_bits_as_x_for_every_arm_form() {
+    // Each pair is 1Z for a known selector and 1X for an ambiguous one.
+    let z = logic(2, 0b10, 0b01);
+    let step = |a, b, q| {
+        (
+            vec![logic(1, a, b), z.clone(), z.clone()],
+            logic(8, q, 0x55),
+        )
+    };
+    check_steps(
+        "-s MergeForms mux.veryl",
+        &[
+            step(0, 0, 0xaa),
+            step(1, 1, 0xff),
+            step(1, 0, 0xaa),
+            step(0, 1, 0xff),
         ],
     );
 }

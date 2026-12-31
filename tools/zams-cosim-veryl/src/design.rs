@@ -1,4 +1,6 @@
 mod lower;
+#[cfg(test)]
+mod mux_tests;
 
 use super::{Input, Trigger, VerylBackend};
 use std::collections::{BTreeSet, HashSet};
@@ -266,11 +268,13 @@ fn instance_arrays(top: &Module) -> HashSet<String> {
     paths
 }
 
+const JIT_SUPPORTED: bool = cfg!(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+));
+
 pub fn load(design: &Design) -> Result<VerylBackend> {
-    let use_jit = design.engine.use_jit(cfg!(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    )))?;
+    let use_jit = design.engine.use_jit(JIT_SUPPORTED)?;
     if design.lang != Language::Veryl {
         return Err("zams-cosim-veryl requires --lang veryl".into());
     }

@@ -31,7 +31,7 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
         }
     }
     if lower.mux {
-        identity.push_str("\nmerge-v1");
+        identity.push_str("\nmerge-v2");
     }
     if lower.packed {
         identity.push_str("\nconcat-fields-v1");
@@ -69,8 +69,13 @@ impl Lower {
                 Declaration::Inst(inst) => {
                     for input in &mut inst.inputs {
                         self.expr(&mut input.expr);
+                        // A later input may depend on this instance's output.
+                        // Let the scheduler order each input independently.
+                        let pending = std::mem::take(&mut self.temps.pending);
+                        if !pending.is_empty() {
+                            connections.push(Declaration::new_comb(pending));
+                        }
                     }
-                    connections.append(&mut self.temps.pending);
                     let key = Arc::as_ptr(&inst.component);
                     if let Some(child) = self.children.get(&key) {
                         inst.component = child.clone();
@@ -96,9 +101,7 @@ impl Lower {
                 _ => {}
             }
         }
-        if !connections.is_empty() {
-            module.declarations.push(Declaration::new_comb(connections));
-        }
+        module.declarations.extend(connections);
         std::mem::replace(&mut self.temps, parent).install(module);
     }
 
