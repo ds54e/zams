@@ -4115,6 +4115,10 @@ impl Simulator {
                     && !c.device_storage(i)
                     && !c.integrator_storage(i)
                     && !c.coupled_charge(i, &self.x, x)
+                    // A startup pulse can excite a stiff mode that persists
+                    // after the last breakpoint. Only relax the current
+                    // check with constant excitation throughout the run.
+                    && c.autonomous_after(0.)
             };
             let confirmed = |i: usize| {
                 if let Some(tol) = diffusion_turn(i) {
