@@ -305,7 +305,7 @@ Slo (sw 0 b 0) relay vt1=2 vt2=3 ropen=1M rclosed={lo}
 L1 (sw o) inductor l=2u
 C1 (o 0) capacitor c=1u
 Rload (o 0) resistor r=2
-tr tran start=16u stop=20u step=2n maxstep=2n"
+tr tran outputstart=16u stop=20u step=2n maxstep=2n"
         )
     };
     let case = Case::new(&buck(0.2, 0.2));

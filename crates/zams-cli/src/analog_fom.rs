@@ -206,7 +206,24 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         {
             return Err("fom analog requires a self-contained SPICE deck".into());
         }
-        analog(cards, &opt)?
+        // The solver text API skips control options. Use the standalone
+        // reader's ordering and reset rules before both bias and AC solves.
+        if cards.lines().any(|line| {
+            crate::cards::split(line.trim())
+                .0
+                .eq_ignore_ascii_case(".control")
+        }) {
+            let mut input =
+                crate::cards::Cards::load_for_analysis(path, false, Some("op"), false, None)?;
+            input.prepare_spice_study("fom analog")?;
+            let mut netlist = String::new();
+            for line in input.lines {
+                writeln!(netlist, "{}", line.text)?;
+            }
+            analog(&netlist, &opt)?
+        } else {
+            analog(cards, &opt)?
+        }
     } else {
         let mut deck = load_deck(path, &BTreeMap::new()).map_err(outcome::input_source)?;
         if let Some((name, ..)) = deck.first_duplicate_element() {

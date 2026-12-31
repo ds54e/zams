@@ -306,22 +306,24 @@ impl PrintGrid {
     // restart need no separate measurement cursor.
     pub(super) fn interior(
         &self,
-        step: &zams_solve::DenseStep,
+        [start, end]: [f64; 2],
         config: &zams_solve::Config,
         jumps: &[f64],
         mut sample: impl FnMut(f64) -> Result<()>,
     ) -> Result<()> {
-        let mut index = (((step.start - self.start) / self.dt) as u64).max(self.first_index());
+        // A cosim seal can round just past the final print time.
+        let end = end.min(self.end(config));
+        let mut index = (((start - self.start) / self.dt) as u64).max(self.first_index());
         let mut previous = None;
         loop {
             let (time, _) = self.sample(index, config, jumps);
-            if time >= step.end {
+            if time >= end {
                 return Ok(());
             }
             if previous.is_some_and(|last| time <= last) {
                 return Err("unrepresentable sample interval".into());
             }
-            if time > step.start {
+            if time > start {
                 sample(time)?;
             }
             previous = Some(time);

@@ -224,6 +224,7 @@ pub struct Cards {
     pub(crate) control: ControlState,
     pub(crate) batch_schedule: crate::batch_plan::Schedule,
     pub(crate) device_edits: BTreeMap<String, crate::batch_plan::DeviceEdits>,
+    pub(crate) model_edits: BTreeMap<String, crate::batch_plan::DeviceEdits>,
     pub(crate) control_blocks: Vec<(usize, SourceLine)>,
     pub(crate) defer_controls: bool,
     pub(crate) control_sites: BTreeSet<IncludeSite>,

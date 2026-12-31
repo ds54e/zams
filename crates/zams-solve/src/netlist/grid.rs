@@ -25,6 +25,7 @@ pub struct SweepGrid {
     scalar_temperature: Option<String>,
     // A user-defined Spectre parameter named temper has no temperature units.
     independent_temper: bool,
+    parameter_temp: bool,
 }
 impl Default for SweepGrid {
     fn default() -> Self {
@@ -35,6 +36,7 @@ impl Default for SweepGrid {
             points: 1,
             scalar_temperature: None,
             independent_temper: false,
+            parameter_temp: false,
         }
     }
 }
@@ -47,8 +49,16 @@ impl SweepGrid {
         }
     }
 
+    /// An explicit SPICE PARAM step can select a user-defined temp.
+    pub fn with_parameter_temp() -> Self {
+        Self {
+            parameter_temp: true,
+            ..Self::default()
+        }
+    }
+
     pub fn is_temperature(&self, name: &str) -> bool {
-        name == "temp" || (name == "temper" && !self.independent_temper)
+        (name == "temp" && !self.parameter_temp) || (name == "temper" && !self.independent_temper)
     }
 
     /// Match a normalized parameter name against the physical sweep axes.
@@ -80,13 +90,14 @@ impl SweepGrid {
         args: &str,
         mut number: impl FnMut(&str) -> Result<f64>,
     ) -> Result<bool> {
-        self.take_card_with_taint(cmd, args, |s, _| number(s))
+        self.take_card_with_taint(cmd, args, false, |s, _| number(s))
     }
 
     pub(super) fn take_card_with_taint(
         &mut self,
         cmd: &str,
         args: &str,
+        declared_temp: bool,
         mut number: impl FnMut(&str, &mut bool) -> Result<f64>,
     ) -> Result<bool> {
         let temp = cmd.eq_ignore_ascii_case(".temp");
@@ -187,6 +198,9 @@ impl SweepGrid {
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
         if !element && !identifier {
             return Err(error(format!("invalid sweep parameter {name}")));
+        }
+        if declared_temp && !temp && !bare && name == "temp" {
+            self.parameter_temp = true;
         }
         if self.sweeps(name) {
             return Err(error(format!("duplicate sweep axis {name}")));

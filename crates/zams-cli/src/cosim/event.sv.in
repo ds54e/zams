@@ -39,6 +39,9 @@ module zams_cosim_harness;
 
     `ifdef ZAMS_VPI
     reg vpi_kick = 0;
+    `ifdef AMS_XEZIM
+    reg reply_nba = 0;
+    `endif
     always @(@WATCH@) begin
         remember_drives;
         $zams_watch_dirty;
@@ -76,6 +79,12 @@ module zams_cosim_harness;
             @REAL_DELIVER@@REAL_SETTLE@
             senses = reply;
             @POST_CAPTURE@
+            `ifdef AMS_XEZIM
+            // Give processes awakened by the reply an NBA pass to arm
+            // their delays before Xezim advances to the VPI deadline.
+            reply_nba <= ~reply_nba;
+            @(reply_nba);
+            `endif
             if (tick == stop_tick) begin
                 #1; // Let the read-only callback complete the final ACK.
                 $finish(0);

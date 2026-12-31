@@ -48,7 +48,7 @@ impl Vector {
         }
         Ok(())
     }
-    fn binary(self, op: &str, rhs: Self) -> Result<Self> {
+    fn binary(self, op: &str, rhs: Self, units: Units) -> Result<Self> {
         // Single operating points carry their own export scale, but act
         // as scalars in arithmetic (e.g. op2.i(v1) / op1.i(v1)).
         let scale = match (&self.scale, &rhs.scale) {
@@ -77,6 +77,7 @@ impl Vector {
             data.push(match op {
                 "==" if self.complex || rhs.complex => real(f64::from(a == b)),
                 "!=" if self.complex || rhs.complex => real(f64::from(a != b)),
+                "atan2" if units == Units::Degrees => real(scalar(a.re, b.re).to_degrees()),
                 _ if !complex => real(scalar(a.re, b.re)),
                 "+" => a + b,
                 "-" => a - b,
@@ -303,8 +304,20 @@ impl std::error::Error for UnknownVector {}
 // The VM and compat must resolve aliases against the same saved names.
 // Prefer literal matches, including names with a device-type prefix.
 pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
-    get(key)
-        .or_else(|| get(&format!("v({key})")))
+    saved_vector_or_variable(key, get, None)
+}
+
+pub(super) fn direct_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    get(key).or_else(|| get(&format!("v({key})")))
+}
+
+fn saved_vector_or_variable<T>(
+    key: &str,
+    get: impl Fn(&str) -> Option<T>,
+    variable: Option<T>,
+) -> Option<T> {
+    direct_vector(key, &get)
+        .or(variable)
         .or_else(|| {
             get(&format!(
                 "i({})",
@@ -338,8 +351,12 @@ impl State {
             .filter(|(p, _)| self.plots.contains_key(*p))
             .unwrap_or((&self.current, name));
         let p = &self.plots[plot];
+        // A node keeps its bare spelling, but an implicit branch alias
+        // must not hide a supply variable. op1.vin still selects the plot.
+        let constant = self.plots["const"].vars.get(key);
+        let variable = constant.filter(|_| name == key);
         if let Some(v) =
-            saved_vector(key, |name| p.vars.get(name)).or_else(|| self.plots["const"].vars.get(key))
+            saved_vector_or_variable(key, |name| p.vars.get(name), variable).or(constant)
         {
             return Ok(v.clone());
         }
@@ -361,8 +378,46 @@ impl State {
             _ => Err(UnknownVector(format!("unknown vector {name} in {plot}")).into()),
         }
     }
+    pub(super) fn eval_accepted(&self, s: &str) -> Result<Vector> {
+        Context::Accepted(self).eval(s)
+    }
+
+    fn accepted_vector(&self, name: &str) -> Result<Vector> {
+        let (plot, key) = name
+            .split_once('.')
+            .filter(|(p, _)| self.plots.contains_key(*p))
+            .unwrap_or((&self.current, name));
+        let p = &self.plots[plot];
+        if p.let_names.contains(key) || self.plots["const"].vars.contains_key(key) {
+            // A one-element variable broadcasts like a literal, even if it
+            // was constructed with an index scale (e.g. unitvec(1)).
+            let mut v = self.lookup(name)?;
+            if v.data.len() == 1 {
+                v.scale = None;
+                return Ok(v);
+            }
+        } else if plot == self.current {
+            if p.restricted_saves {
+                self.lookup(name)?;
+            }
+            if let Some((_, values)) = p.accepted.columns.get(key) {
+                let mut v = Vector::real(values.iter().map(|v| v.value).collect());
+                v.scale = Some(p.accepted.scale.clone());
+                return Ok(v);
+            }
+        }
+        Err(UnknownVector(format!("{name} requires plot samples")).into())
+    }
     pub(super) fn eval(&self, s: &str) -> Result<Vector> {
         Context::Plot(self).eval(s)
+    }
+    pub(super) fn eval_ac_operand(&self, s: &str) -> Result<Vector> {
+        match Context::AcOperand(self).eval(s) {
+            // An invalid intermediate must not be hidden by a reduction.
+            // Mark this measurement unresolved and continue with the next.
+            Err(e) if e.is::<super::NonFinite>() => Ok(Vector::scalar(f64::NAN)),
+            result => result,
+        }
     }
     pub(super) fn measurement_scalar(&self, s: &str) -> Result<f64> {
         // Preserve scalar expressions such as mean(vdd) and vdd[1].
@@ -407,6 +462,7 @@ impl State {
                 s: &lower,
                 depth: 0,
                 before_colon: false,
+                masked: false,
             };
             let result = parser.expr(0, true);
             let n = rest.len() - parser.s.len();
@@ -450,6 +506,7 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
         s,
         depth: 0,
         before_colon: false,
+        masked: false,
     };
     while !parser.s.is_empty() {
         parser.expr(0, false)?;
@@ -460,6 +517,8 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
 
 enum Context<'a> {
     Plot(&'a State),
+    AcOperand(&'a State),
+    Accepted(&'a State),
     Limit(&'a State),
     Check(&'a dyn Fn(&str) -> Result<()>),
 }
@@ -476,6 +535,7 @@ impl Context<'_> {
             s: &s,
             depth: 0,
             before_colon: false,
+            masked: false,
         };
         let v = parser.expr(0, active)?;
         if !parser.s.trim().is_empty() {
@@ -506,11 +566,15 @@ struct Parser<'a> {
     s: &'a str,
     depth: u32,
     before_colon: bool,
+    masked: bool,
 }
 impl Parser<'_> {
     fn units(&self) -> Units {
         match self.context {
-            Context::Plot(state) | Context::Limit(state) => state.units,
+            Context::Plot(state)
+            | Context::AcOperand(state)
+            | Context::Accepted(state)
+            | Context::Limit(state) => state.units,
             Context::Check(_) => Units::Native,
         }
     }
@@ -526,12 +590,25 @@ impl Parser<'_> {
         if self.depth > 64 {
             return Err("control expression too deep".into());
         }
-        let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
+        let mut a = if let Some((op, prec)) = crate::expr::live_prefix(&mut self.s, min) {
             self.expr(prec, active)?.unary(op, self.units())?
         } else {
             self.atom(active)?
         };
         loop {
+            // Only the finished real AC operand goes straight to the
+            // accumulator. It accepts -inf for zero magnitude in dB alone.
+            if matches!(self.context, Context::AcOperand(_))
+                && self.depth == 1
+                && self.s.trim().is_empty()
+                && !a.complex
+            {
+                break;
+            }
+            // Check before indexing, comparing or reducing can hide a bad sample.
+            if active && !self.masked {
+                super::check_finite(&a)?;
+            }
             if core::take(&mut self.s, "[") {
                 let index = self.expr(0, active)?;
                 self.expect("]")?;
@@ -549,8 +626,14 @@ impl Parser<'_> {
             let Some((op, rhs_min)) = core::infix(&mut self.s, min, true) else {
                 break;
             };
+            // A decisive scalar masks the RHS values (0 && 1/0), but the
+            // RHS still supplies the length and scale for broadcasting.
+            let outer = self.masked;
+            self.masked |= matches!(a.data.as_slice(), [z] if
+                (op == "&&" && z.re == 0.) || (op == "||" && z.re != 0.));
             let b = self.expr(rhs_min, active)?;
-            a = a.binary(op, b)?;
+            self.masked = outer;
+            a = a.binary(op, b, self.units())?;
         }
         if min == 0 && core::take(&mut self.s, "?") {
             a = self.branches(a, ":", active)?;
@@ -577,13 +660,25 @@ impl Parser<'_> {
         let lookup = |name: &str| {
             match self.context {
                 Context::Limit(state) if active => return state.lookup_limit(name),
-                Context::Plot(state) if active => return state.lookup(name),
+                Context::Plot(state) | Context::AcOperand(state) if active => {
+                    return state.lookup(name)
+                }
+                Context::Accepted(state) if active => return state.accepted_vector(name),
                 Context::Check(check) => check(name)?,
-                Context::Plot(_) | Context::Limit(_) => (),
+                Context::Plot(_)
+                | Context::AcOperand(_)
+                | Context::Accepted(_)
+                | Context::Limit(_) => (),
             }
             Ok(Vector::scalar(0.))
         };
-        for axis in ["v-sweep", "i-sweep", "res-sweep", "temp-sweep"] {
+        for axis in [
+            "v-sweep",
+            "i-sweep",
+            "res-sweep",
+            "temp-sweep",
+            "param-sweep",
+        ] {
             if core::take(&mut self.s, axis) {
                 return lookup(axis);
             }
@@ -640,7 +735,7 @@ impl Parser<'_> {
                 // individual node voltages need not be present in the plot.
                 let (a, b) = (probe_argument(a), probe_argument(b));
                 lookup(&format!("{prefix}{}({a},{b})", &func[..1]))
-                    .or_else(|_| probe(a)?.binary("-", probe(b)?))?
+                    .or_else(|_| probe(a)?.binary("-", probe(b)?, self.units()))?
             } else {
                 probe(probe_argument(args))?
             };
@@ -679,15 +774,36 @@ impl Parser<'_> {
             let hi = self.expr(0, active)?.number()?;
             Vector::scalar(core::limit(first.number()?, lo, hi).ok_or("invalid limit bounds")?)
         } else {
-            let mut v = first.binary(name, self.expr(0, active)?)?;
+            let mut v = first.binary(name, self.expr(0, active)?, self.units())?;
             while matches!(name, "min" | "max") && core::take(&mut self.s, ",") {
-                v = v.binary(name, self.expr(0, active)?)?;
+                v = v.binary(name, self.expr(0, active)?, self.units())?;
             }
             v
         };
         self.expect(")")?;
         Ok(result)
     }
+}
+
+#[test]
+fn issue_1414_reject_non_finite_intermediate_results() -> Result<()> {
+    let state = State::new(false, &[]);
+    for text in [
+        "max(ln(-0.5),-10)",
+        "ln(-0.5)>-1",
+        "min(1/0,3)",
+        "1/(1/0)",
+        "max(ln(vector(3)))",
+        "if(1/0>0,1,2)",
+    ] {
+        check_expression(text, |_| Ok(()))?;
+        let error = state.eval(text).err().expect(text);
+        assert_eq!(error.to_string(), "non-finite control expression", "{text}");
+    }
+    assert_eq!(state.scalar("if(0,1/0,3)")?, 3.);
+    assert_eq!(state.scalar("length(0&&vector(4))")?, 4.);
+    assert_eq!(state.scalar("length(1||vector(4))")?, 4.);
+    Ok(())
 }
 
 #[test]
@@ -729,6 +845,8 @@ fn shared_scalar_expression_parity() -> Result<()> {
     assert_eq!(control.scalar("log10(10)")?, 1.);
     let ln_e = format!("ln({})", std::f64::consts::E);
     assert_eq!(control.scalar(&ln_e)?, 1.);
+    assert_eq!(control.scalar("2^-3^2")?, 1. / 512.);
+    assert_eq!(Expr::parse("2^-3^2")?.constant_value()?, 1. / 64.);
     let cases = "
         nint(2.5) nint(-2.5) nint(3.5) nint(-0.5) round(2.5) round(-2.5)
         abs(-0) sgn(-0) sign(-2) int(-1.9) floor(-1.2) ceil(-1.2) sqrt(2)
@@ -736,7 +854,7 @@ fn shared_scalar_expression_parity() -> Result<()> {
         acos(.7) atan(.7) sinh(.7) cosh(.7) tanh(.7) atan2(0,0) atan2(-3,4)
         hypot(3,4) pow(-2,3) pwr(-2,3) pwrs(-4,.5) limit(4,-2,3)
         min(4,-1,0) max(-1,4,0) min(-0,0) max(0,-0) not(0) !1 !0
-        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^-3^2 2^(3^2) +1+3*4-5/2
+        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^(3^2) +1+3*4-5/2
         -7%3 8%3*2 1<2 2<=2 1>2 2>=2 1==2 2!=2 1==2<3 1||0&&0
         0?1:1?2:3 if(0,1/0,3) 1?2:limit(0,2,1) 0&&1/0 1||1/0
         1e-325T 1g 1MeGOhm 1k 1M 3mil 1e-319mil 1.5uF 3n 3000pS 1F
@@ -750,6 +868,24 @@ fn shared_scalar_expression_parity() -> Result<()> {
         let cli = Expr::parse(text)?.constant_value()?;
         assert_eq!(cli.to_bits(), bits, "CLI {text}");
         assert_eq!(control.scalar(text)?.to_bits(), bits, "control {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_1415_atan2_obeys_angle_units() -> Result<()> {
+    let mut state = State::new(false, &[]);
+    for units in [Units::Degrees, Units::Radians, Units::Native] {
+        state.units = units;
+        assert_eq!(state.scalar("atan2(1,1)")?, state.scalar("atan(1)")?);
+        assert!((state.scalar("tan(atan2(1,1))")? - 1.).abs() < 1e-14);
+        let angles = state.eval("atan2(vector(2),-1)")?;
+        let expected = if units == Units::Degrees {
+            135.
+        } else {
+            3. * std::f64::consts::FRAC_PI_4
+        };
+        assert_eq!(angles.data[1].re, expected);
     }
     Ok(())
 }

@@ -53,11 +53,11 @@ DC operating point unchanged. Sensitivity and level 2 are unsupported.
 
 ## Input grammar
 
-Start a SPICE file with a title. The first line is title text even when it begins with a dot. An explicit `.title`, `.include`, `.inc`, `.lib` or simulator language header can occupy that line. Protection markers are rejected even on the first line. Included files start directly with cards.
+The first SPICE line is a title, even with a leading dot. It can instead hold `.title`, `.include`, `.inc`, `.lib` or a simulator language header. Zams rejects protection markers even here. Included files start with cards.
 
-If an existing root deck starts with `.param`, `.options`, `.ic` or `.temp`, insert a title above it so the card takes effect.
+Add a title before an initial `.param`, `.options`, `.ic` or `.temp` in a root deck so it takes effect.
 
-Use `0` for ground, `*` for a comment line, `+` for continuation and `.end` to finish. Write element name, ordered nodes, then value or model and parameters. Commas may separate pins, as in `R1 out,0 1k m=2`. A source current is positive from its first node to its second. Use `X` for a subcircuit instance and keep its terminal order identical to `.subckt`.
+Use `0` for ground, `*` for comments, `+` for continuation and `.end` to finish. Give the element name, ordered nodes, then value or model and parameters. Commas may separate pins (`R1 out,0 1k m=2`). Positive source current flows from the first node to the second. Match `X` instance terminals to `.subckt` order.
 
 ```spice
 Parameterized divider
@@ -86,11 +86,9 @@ Zams reports the canonical path and SHA-256 on stderr before loading a
 private copy. Linux seals the copy in memory. Only use trusted models and
 dependencies that can be found independently of the original model directory.
 
-Specify each parameter once per SPICE `.model` or Spectre `model` declaration.
-Names are case-insensitive across continuation lines. For example, `version`
-and `VERSION` on the same card conflict even if one value is quoted.
+Specify each SPICE `.model` or Spectre `model` parameter once. Names ignore case across continuation lines. Even with a quoted value, `version` and `VERSION` conflict on one card.
 
-Direct and `-b` runs schedule analyses in the selected SPICE branch, including analyses from files it includes. The space before a condition is optional in `.if(corner==1)` and `.elseif(corner==2)`.
+Direct and `-b` runs schedule analyses in the selected SPICE branch and its includes. Spaces before conditions are optional in `.if(corner==1)` and `.elseif(corner==2)`.
 
 Spectre starts with `simulator lang=spectre`. Put nodes in parentheses, use named device types and arguments, and give analyses instance names. For example, save as `bias.scs` and run `zams dc --netlist bias.scs --probe 'v(out)'` for 0.5 V.
 
@@ -106,7 +104,7 @@ Spectre net, port and instance names accept `\<`, `\>`, `\[`, `\]`, `\+`, `\-` a
 
 Append `d1 dc dev=bias values=[0 1 0.5]` to visit those source voltages in order. The divider produces 0, 0.5 and 0.25 V at `out`. Repeated values and reversals keep the previous operating point for DC continuation.
 
-After `simulator lang=spice`, use `.lib "models.lib" tt` to select a SPICE library section. The [element and temperature sweeps](sweeps.md#element-and-temperature-sweeps) also work in that section of a mixed deck. In SPICE parameter and resistor expressions, `temper` reads the operating temperature in °C. Monte Carlo runs draw fresh `agauss` and `gauss` values for each trial.
+After `simulator lang=spice`, select a SPICE section with `.lib "models.lib" tt`. [Element and temperature sweeps](sweeps.md#element-and-temperature-sweeps) work here too. In SPICE parameter and resistor expressions, `temper` reads operating temperature in °C. Each Monte Carlo trial draws fresh `agauss` and `gauss` values.
 
 Spectre source parameters `mag` and `pacmag` default to zero. A phase alone supplies no excitation. In Spectre expressions, `2**3**2` evaluates to 512, `-2**2` to 4 and `2==1<1` to 0. SPICE keeps left-associative powers.
 
@@ -127,8 +125,11 @@ Checks cover inactive device and model names, probes per circuit and static `.co
 
 * **Spectre** supports design-parameter DC scans, scalar `ic` and `nodeset`,
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
-  and inline subcircuits. A passive model reads parameters from its declaring
-  scope. An instance override reads parameters from the instance scope.
+  and inline subcircuits. Passive models read parameters in their declaring
+  scope, overrides in the instance scope. On modeled capacitors, instance
+  `scale` overrides global `scale` for drawn `w` and `l`. Explicit `c` ignores
+  geometry. Use `m` for parallel copies. Zams rejects capacitor instance
+  parameters `area` and `perim`.
   In `simulator lang=spice` sections, use SPICE syntax for coupled inductors,
   charge and flux laws, parasitics, polynomial sources and parameterized `.if` guards.
   `zams op` honors explicit `sweep ... { dc }` blocks
@@ -279,7 +280,7 @@ Node shunts can change the solved bias and the current drawn from a supply.
 MOS1 saves and `dc --gm-id` tables use that bias and exclude the shunts
 from the transistor's pin currents, conductances and capacitances.
 
-`x1.b` reaches node `b` inside local instance `x1`. Nested calls inherit caller parameters. Local parameters and arguments override them. In a formal default `r={r*2}` the right-hand `r` reads the caller. SPICE expressions use the mathematical constant `pi` unless a parameter of that name is in scope.
+`x1.b` names node `b` in instance `x1`. Local nets can contain dots or colons (`x1.vp.n1`, `x1.m:1`). Write `x1.vp%2en1` for a literal dot. Nested calls inherit caller parameters unless local parameters or arguments override them. In the formal default `r={r*2}`, the right-hand `r` reads the caller's value. In SPICE, `pi` means π unless a parameter shadows it.
 
 Spectre evaluates every subcircuit argument in the caller's scope, including the multiplier `m`. With `wn=1` in the caller, `x1 (n p) stage wn=wn*4 wp=wn*8` passes 4 and 8 in either argument order. On a SPICE `X` card, an earlier argument can supply a value to a later expression.
 
@@ -293,7 +294,7 @@ B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, 
 
 Precedence falls from powers (`^`, `**`) through unary signs and `!`, products/division/remainder (`%`), sums/differences, comparisons, `&&`, `||`, then `?:`. Powers associate left to right, as do all comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`). With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` compares equality first and gives 0. `v(cmd)==(v(sense)>0.5)` gives 1. `nint` rounds ties to even.
 
-In behavioral sources a sign after `^` or `**` applies to the following power chain. For example, `2^-3^2` means `2^(-(3^2))` and gives 1/512. In `.param` the same expression means `(2^-3)^2` and gives 1/64. Use explicit parentheses when sharing a formula between the two contexts.
+In behavioral sources, live R, C and L laws, `.meas par()` and `.control`, a sign after `^` or `**` applies to the following power chain. `2^-3^2` gives `2^(-(3^2))` (1/512). In `.param` it gives `(2^-3)^2` (1/64). Use parentheses in shared formulas.
 
 E/G take a node pair (`a 0`, `(a 0)` or `(a,0)`) and gain. F/H take a controlling branch and gain. F, H and W accept both `x1.vs` and `v.x1.vs` for the controlling voltage source `Vs` in instance `X1`. For `POLY(n)`, supply n pairs or branches, then coefficients in ascending total degree. `m=` scales output currents for F, B with `I=`, and linear, TABLE or VALUE G.
 

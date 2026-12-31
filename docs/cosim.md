@@ -82,10 +82,10 @@ See [fields](cosim-checks.md#map-migration) and [AC and stability](cosim-checks.
 | `checks.setup_hold`, `checks.pulse`, `checks.non_overlap` | See [binding limits and report-only checks](cosim-checks.md) |
 | Measurement inputs | `jitter` with `node` and `period_ps`, `structure.captures.adc` with `code` and `strobe`, `report.adc_spectrum` with `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
 
-In an `amsd` configuration, `ie` cards inherit `vlo` and `vhi` in volts.
-For example, a child with `vsup=1.8` still uses a parent's `vhi=0.8` at
-0.8 V. Use `low_ratio` or `high_ratio` for a threshold that scales with
-the supply.
+In an `amsd` configuration, `ie` cards that use `vlo` or `vhi` must specify
+or inherit a fixed `vsup`. Thresholds are inherited in volts. A child with
+`vsup=1.8` still uses a parent's `vhi=0.8` at 0.8 V. Use `low_ratio` or
+`high_ratio` for a threshold that scales with a live supply.
 
 Map at least one port or measurement. Here is a manual map.
 
@@ -521,6 +521,12 @@ At time zero, `.meas tran` starts driven components at their settled
 values. In independent components it also sees the initial bias before
 a source step or the release of an `.ic` clamp. A crossing at zero
 therefore counts toward `CROSS`, `RISE` or `FALL`.
+
+For memoryless analog circuits with nonlinear sources, `FIND AT` evaluates
+the circuit at the requested time. `MIN`, `MAX` and `PP` also sample the
+`.tran` print grid between solver steps. These extra samples are used only
+for measurements. A peak narrower than the print interval can still fall
+between samples.
 
 Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to the map's `observe.probes`. Each deck selects nodes on its own island. Recordings require explicit voltage probes. Wildcards, branch currents and device vectors are unsupported. For a deck shared with `sim`, disable automatic current recording with `.option savecurrents=off` before running `cosim`.
 

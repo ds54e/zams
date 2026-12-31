@@ -248,7 +248,7 @@ impl Network {
                 hierarchy_path(raw, divider)
             } else {
                 // Keep literal taps distinct from nested instance paths in both passes.
-                if kind == Mapping::Bound && zams_solve::spice_terminal_instance(flat).is_some() {
+                if kind == Mapping::Bound && flat.contains('.') {
                     self.flat_ports.push(flat.to_owned());
                 }
                 escape_spice_name(flat)
@@ -293,18 +293,31 @@ impl Network {
         // Avoid elaborating the host again unless a literal spelling occurs
         // in the deck. It can be a global used only inside a subcircuit.
         let divider = self.divider.unwrap_or('/');
-        let mut fields = cards
+        let fields = cards
             .lines
             .iter()
             .flat_map(|line| cards.stream_line(line))
             .map(|(text, _)| split(text).1)
-            .filter(|args| args.contains([divider, '/']))
+            .filter(|args| args.contains([divider, '/', '.']))
             .filter_map(|args| crate::front::comma_fields(args).ok())
             .flatten()
             .flat_map(crate::front::terminal_fields);
-        if candidates.is_empty()
-            || !fields.any(|token| candidates.contains_key(crate::cards::lowercase(token).as_ref()))
-        {
+        let mut found = false;
+        for token in fields {
+            let name = crate::cards::lowercase(token);
+            found |= candidates.contains_key(name.as_ref());
+            // A coupling endpoint without its own *D_NET or *P can name
+            // a dotted host net. SPEF has already decoded the backslash.
+            if name.contains('.') {
+                if let Some(&id) = self.names.get(&name) {
+                    if !self.circuit_aliases.contains_key(&id) {
+                        candidates.insert(self.names.name(id), id);
+                        found = true;
+                    }
+                }
+            }
+        }
+        if !found {
             return Ok(());
         }
         // Only actual terminals count. A model or cell can share the name.
@@ -314,7 +327,9 @@ impl Network {
         let nodes = host.terminal_names()?;
         for (raw, id) in candidates {
             let flat = escape_spice_name(raw);
-            if !nodes.contains_key(&self.circuit_aliases[&id]) && nodes.contains_key(&flat) {
+            if !nodes.contains_key(self.circuit_aliases.get(&id).map_or(raw, String::as_str))
+                && nodes.contains_key(&flat)
+            {
                 self.circuit_aliases.insert(id, flat.into_owned());
             }
         }

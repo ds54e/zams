@@ -80,6 +80,40 @@ impl Request {
         Ok((signal, nodes))
     }
 
+    fn check_harmonics(&self, harmonics: usize) -> Result<()> {
+        if !(1..=1024).contains(&harmonics) {
+            return Err("--harmonics requires an integer from 1 through 1024".into());
+        }
+        if !(self.hz * harmonics as f64).is_finite() {
+            return Err(crate::front::located_at(
+                self.origin.as_ref(),
+                "non-finite harmonic frequency",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn resolution(
+        &self,
+        harmonics: usize,
+        source_hz: f64,
+        stop: f64,
+        min_step: f64,
+    ) -> Result<f64> {
+        // At 256 intervals per cycle even linear interpolation has
+        // less than 0.01% sinc-squared amplitude droop.
+        let step = (self.period / harmonics as f64).min(source_hz.recip()) / 256.;
+        if step < min_step || stop - step == stop {
+            return Err(crate::front::located_at(
+                self.origin.as_ref(),
+                "unrepresentable .four time resolution",
+            )
+            .into());
+        }
+        Ok(step)
+    }
+
     fn window_start(&self, available: f64, stop: f64) -> Result<f64> {
         if !covers_period(available, stop, self.period) {
             return Err(format!(
@@ -127,6 +161,94 @@ enum Projection {
     Fft { samples: Vec<Z>, length: usize },
 }
 
+// A frequency computed after the solve can select any final period. Keep
+// just the requested signal's dense polynomial on each committed interval.
+pub(super) struct Trace {
+    label: String,
+    nodes: (Node, Node),
+    segments: Vec<([f64; 3], [f64; 3])>,
+}
+
+impl Trace {
+    pub const SAMPLES_PER_STEP: usize = 6;
+
+    pub fn bind(probe: &str, deck: &crate::deck::LoadedDeck, circuit: &Circuit) -> Result<Self> {
+        let mut signal = Signal::parse(
+            probe,
+            "tran",
+            &str::to_ascii_lowercase,
+            &str::to_ascii_lowercase,
+        )?;
+        signal.bind_names(deck)?;
+        Ok(Self {
+            label: signal.display_label(deck),
+            nodes: signal.nodes(circuit)?,
+            segments: Vec::new(),
+        })
+    }
+
+    pub fn observe(&mut self, step: &DenseStep) {
+        self.segments.push((
+            [step.start, step.middle, step.end],
+            [0., step.middle, 1.].map(|u| dense_difference(step, self.nodes, u)),
+        ));
+    }
+
+    pub fn reading(
+        &self,
+        request: &Request,
+        start: f64,
+        stop: f64,
+        min_step: f64,
+    ) -> Result<Reading> {
+        request.check_harmonics(DEFAULT_HARMONICS)?;
+        let start = request.window_start(start, stop)?;
+        let dt = request.resolution(DEFAULT_HARMONICS, 0., stop, min_step)?;
+        let mut reading = Reading::new(
+            request,
+            DEFAULT_HARMONICS,
+            (start, self.label.clone(), self.nodes),
+            stop,
+            Projection::Hermite(vec![Z::default(); DEFAULT_HARMONICS + 1]),
+        );
+        let first = self
+            .segments
+            .partition_point(|(times, _)| times[2] <= start);
+        for &(times, [a, b, c]) in &self.segments[first..] {
+            let [t0, middle, t1] = times;
+            let signal = |u| {
+                if u == 0. {
+                    a
+                } else if u == middle {
+                    b
+                } else if u == 1. {
+                    c
+                } else {
+                    Quadratic::through(a, b, c, middle).at(u)
+                }
+            };
+            // The solver could not anticipate this frequency. Subdivide
+            // only the quadrature over the clipped period, never the solve.
+            let begin = t0.max(start);
+            let count = ((t1 - begin) / dt).ceil() as usize;
+            let mut left = begin;
+            let mut lo = (begin - t0) / (t1 - t0);
+            for i in 1..=count {
+                let right = if i == count {
+                    t1
+                } else {
+                    (t1 - begin).mul_add(i as f64 / count as f64, begin)
+                };
+                let hi = (right - t0) / (t1 - t0);
+                reading.integrate(times, [left, right], [lo, hi], signal);
+                left = right;
+                lo = hi;
+            }
+        }
+        Ok(reading)
+    }
+}
+
 pub(super) struct Reading {
     label: String,
     hz: f64,
@@ -153,29 +275,14 @@ impl Reading {
         circuit: &Circuit,
         config: &mut Config,
     ) -> Result<Self> {
-        if !(1..=1024).contains(&harmonics) {
-            return Err("--harmonics requires an integer from 1 through 1024".into());
-        }
-        if !(request.hz * harmonics as f64).is_finite() {
-            return Err(crate::front::located_at(
-                request.origin.as_ref(),
-                "non-finite harmonic frequency",
-            )
-            .into());
-        }
-        let (start, label, nodes) = request.bind(deck, circuit, stop)?;
-        let period = request.period;
-        // Some integration methods supply linear dense interpolation. At 256
-        // intervals per cycle even its sinc-squared amplitude droop is < 0.01%.
-        let source_hz = circuit.max_source_frequency();
-        let max_step = (period / harmonics as f64).min(source_hz.recip()) / 256.;
-        if max_step < config.min_step || stop - max_step == stop {
-            return Err(crate::front::located_at(
-                request.origin.as_ref(),
-                "unrepresentable .four time resolution",
-            )
-            .into());
-        }
+        request.check_harmonics(harmonics)?;
+        let binding = request.bind(deck, circuit, stop)?;
+        let max_step = request.resolution(
+            harmonics,
+            circuit.max_source_frequency(),
+            stop,
+            config.min_step,
+        )?;
         config.max_step = config.max_step.min(max_step);
         // Exclude the duplicate right endpoint. Oversampling resolves waveform
         // shape between solver endpoints and keeps reported bins below Nyquist.
@@ -184,7 +291,7 @@ impl Reading {
                 circuit,
                 harmonics,
                 request.hz,
-                period,
+                request.period,
                 stop,
                 config.noise_fmax,
             )?;
@@ -199,11 +306,21 @@ impl Reading {
         } else {
             Projection::Hermite(vec![Z::default(); harmonics + 1])
         };
-        Ok(Self {
+        Ok(Self::new(request, harmonics, binding, stop, projection))
+    }
+
+    fn new(
+        request: &Request,
+        harmonics: usize,
+        (start, label, nodes): (f64, String, (Node, Node)),
+        stop: f64,
+        projection: Projection,
+    ) -> Self {
+        Self {
             label,
             hz: request.hz,
             start,
-            period,
+            period: request.period,
             span: stop - start,
             harmonics,
             nodes,
@@ -212,7 +329,7 @@ impl Reading {
             maximum: 0.,
             dense: Compensated::default(),
             projection,
-        })
+        }
     }
 
     pub fn probe_pair(&self) -> [Node; 2] {
@@ -237,27 +354,34 @@ impl Reading {
 
     // A coupled solver can commit only part of a speculative step. Integrate
     // exactly that interval, keeping the original dense polynomial's coordinates.
-    pub fn observe_interval(
+    pub fn observe_interval(&mut self, step: &DenseStep, interval: [f64; 2], bounds: [f64; 2]) {
+        let nodes = self.nodes;
+        self.integrate([step.start, step.middle, step.end], interval, bounds, |u| {
+            dense_difference(step, nodes, u)
+        });
+    }
+
+    fn integrate(
         &mut self,
-        step: &DenseStep,
+        [origin, middle, stop]: [f64; 3],
         [start, end]: [f64; 2],
         [lo, hi]: [f64; 2],
+        signal: impl Fn(f64) -> f64,
     ) {
         let left = start.max(self.start);
         if left >= end {
             return;
         }
-        let h = step.end - step.start;
+        let h = stop - origin;
         let u = if left == start {
             lo
         } else {
-            ((left - step.start) / h).clamp(lo, hi)
+            ((left - origin) / h).clamp(lo, hi)
         };
-        let signal = |x| dense_difference(step, self.nodes, x);
         // A constant has zero projection at every nonzero integral harmonic.
         // Center first so a large DC bias cannot leak through the quadrature.
         let offset = *self.offset.get_or_insert_with(|| signal(u));
-        for u in [u, step.middle.clamp(u, hi), hi] {
+        for u in [u, middle.clamp(u, hi), hi] {
             let centered = signal(u) - offset;
             self.minimum = self.minimum.min(centered);
             self.maximum = self.maximum.max(centered);
@@ -266,9 +390,9 @@ impl Reading {
         // grid aliases out-of-band energy into the fundamental.
         let poly = Quadratic::through(
             signal(0.) - offset,
-            signal(step.middle) - offset,
+            signal(middle) - offset,
             signal(1.) - offset,
-            step.middle,
+            middle,
         );
         let (y0, y1) = (signal(u) - offset, signal(hi) - offset);
         let width = (end - left) / self.span;
@@ -311,7 +435,7 @@ impl Reading {
                     if t >= end {
                         break;
                     }
-                    samples.push(Z::new(signal((t - step.start) / h) - offset, 0.));
+                    samples.push(Z::new(signal((t - origin) / h) - offset, 0.));
                 }
             }
         }

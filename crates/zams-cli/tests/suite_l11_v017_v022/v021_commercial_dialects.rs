@@ -1461,3 +1461,111 @@ fn touchstone_passivity_allows_six_digit_rounding_only() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn issue_1479_spectre_capacitor_scale_overrides_geometry_only() {
+    // At 1 V and 1 Mrad/s, |I| = 1e6 C. Only drawn dimensions are scaled.
+    run(
+        "spectre",
+        "scs",
+        &[
+            (
+                "drawn capacitor",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+model cm capacitor cj=1e-3
+c1 (a 0) cm w=10 l=10 scale=1u
+a1 ac freq=159154.943091895",
+                &[1e-7],
+            ),
+            (
+                "override option scale before area and sidewall terms",
+                "ac",
+                "i(v1)",
+                "parameters grid=1u
+o options scale=2u
+v1 (a 0) vsource mag=1
+model cm capacitor cj=1e-3 cjsw=1n
+c1 (a 0) cm w=10 l=10 scale=grid m=2
+a1 ac freq=159154.943091895",
+                &[2.8e-7],
+            ),
+            (
+                "nominal capacitance",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+model cm capacitor c=1p
+c1 (a 0) cm scale=2
+a1 ac freq=159154.943091895",
+                &[1e-6],
+            ),
+            (
+                "instance capacitance overrides geometry",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+model cm capacitor cj=1e-3 cjsw=1n
+c1 (a 0) cm c=2p w=10 l=10 scale=3 m=2
+a1 ac freq=159154.943091895",
+                &[4e-6],
+            ),
+            (
+                "explicit capacitance without a model",
+                "ac",
+                "i(v1)",
+                "parameters grid=3
+v1 (a 0) vsource mag=1
+c1 (a 0) capacitor c=2p scale=grid m=2
+a1 ac freq=159154.943091895",
+                &[4e-6],
+            ),
+            (
+                "initial voltage with explicit capacitance",
+                "sim",
+                "v(a)",
+                "c1 (a 0) capacitor c=1n ic=1 scale=3
+r1 (a 0) resistor r=1k
+t1 tran stop=1u maxstep=5n skipdc=yes",
+                &[0.36787944117],
+            ),
+            (
+                "SPICE capacitance multiplier in mixed deck",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+a1 ac freq=159154.943091895
+simulator lang=spice
+.model cm C cj=1e-3
+C1 a 0 cm w=10 l=10 scale=1u",
+                &[0.1],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn issue_1479_capacitor_scale_checks_unsupported_dimensions_and_invalid_factors() {
+    let dir = test_dir::create("cap-geometry");
+    for (instance, reason) in [
+        ("cm area=20p scale=2", "unsupported Spectre parameter area"),
+        (
+            "cm perim=10u scale=2",
+            "unsupported Spectre parameter perim",
+        ),
+        ("cm c=1p scale=0", "scale"),
+        ("capacitor c=1p scale=-1", "scale"),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+model cm capacitor cj=1e-3
+v1 (a 0) vsource mag=1
+c1 (a 0) {instance}
+a1 ac freq=1k"
+        );
+        let report = compat_report(&dir.join("cap.scs"), &deck, 3);
+        assert!(report.contains(reason), "{report}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

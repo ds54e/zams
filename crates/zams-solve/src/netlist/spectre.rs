@@ -12,6 +12,18 @@ use std::{
 };
 
 impl SpiceTemplate {
+    /// Spectre pulse and PRBS sources copy a single specified transition
+    /// time to the other edge. Preserve explicit zeros and symbolic times.
+    pub fn spectre_edges<T: Clone>(
+        rise: Option<T>,
+        fall: Option<T>,
+        default: impl FnOnce() -> T,
+    ) -> [T; 2] {
+        let rise = rise.or_else(|| fall.clone()).unwrap_or_else(default);
+        let fall = fall.unwrap_or_else(|| rise.clone());
+        [rise, fall]
+    }
+
     /// Circuit names after decoding Spectre escapes.
     pub fn spectre_circuit_name(s: &str) -> bool {
         !matches!(s, "" | "+" | "-")
@@ -592,12 +604,17 @@ fn source(p: &mut Params) -> Result<String> {
             format!("pwl ({})", points.join(" "))
         }
         "pulse" => {
+            let [rise, fall] =
+                SpiceTemplate::spectre_edges(p.0.remove("rise"), p.0.remove("fall"), || {
+                    p.0.get("period")
+                        .map_or("0".into(), |t| format!("({t})*0.01").into())
+                });
             let mut args = vec![
                 p.take("val0")?,
                 p.take("val1")?,
                 p.optional("delay", "0")?,
-                p.optional("rise", "0")?,
-                p.optional("fall", "0")?,
+                expression(&rise)?,
+                expression(&fall)?,
             ];
             if p.0.contains_key("width") || p.0.contains_key("period") {
                 args.push(p.take("width")?);
@@ -762,8 +779,15 @@ fn lower<'a>(
             let step = raw_step
                 .filter(|s| super::number(s).is_ok_and(|v| step.parse::<f64>() == Ok(v)))
                 .unwrap_or_else(|| format!("{{{step}}}").into());
-            let start = p.optional("start", "0")?;
-            let mut args = format!("{step} {{{stop}}} {{{start}}}");
+            // SPICE TSTART gates output. Spectre start moves the initial
+            // condition, which requires a solver time origin other than zero.
+            if p.0.contains_key("start") && super::number(&p.take("start")?).ok() != Some(0.) {
+                return Err(error(
+                    "Spectre tran start must be literal zero or omitted. Use outputstart to delay output while integrating from zero",
+                ));
+            }
+            let output = p.optional("outputstart", "0")?;
+            let mut args = format!("{step} {{{stop}}} {{{output}}}");
             if let Some(max) = max {
                 args.push_str(&format!(" {{{max}}}"));
             }
@@ -988,6 +1012,9 @@ fn lower<'a>(
                 return Err(error(format!("{master} requires two terminals")));
             }
             let mut args = args;
+            if kind == b'c' && p.0.contains_key("scale") {
+                write!(args, " scale={{{}}}", p.take("scale")?).unwrap();
+            }
             if kind == b'c' && p.0.contains_key("ic") {
                 write!(args, " ic={{{}}}", p.take("ic")?).unwrap();
             }
