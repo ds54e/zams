@@ -9236,6 +9236,7 @@ fn foundry_kind(args: &str) -> Option<(&'static str, &str)> {
 struct FoundryModel {
     descriptor: &'static str,
     params: OrderedParams,
+    direct_vbic_level: Option<f64>,
 }
 
 impl FoundryModel {
@@ -9264,6 +9265,13 @@ impl FoundryModel {
         // Unlike NPN/PNP, the descriptor name does not specify polarity.
         if vbic_module(kind).is_some() {
             // Only routed NPN/PNP cards carry LEVEL as a fallback marker.
+            // Defer a direct card's LEVEL until after descriptor selection.
+            let direct_vbic_level = params
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "level")
+                .map(|(_, expr)| eval(zams_solve::ModelToken::lex(expr).text()))
+                .transpose()?;
             params.retain(|(key, _)| key != "level");
             for (key, _) in &mut params {
                 if key == "selft" {
@@ -9273,6 +9281,7 @@ impl FoundryModel {
             return Ok(Some(Self {
                 descriptor: kind,
                 params,
+                direct_vbic_level,
             }));
         }
         let Some((_, level)) = params.iter().rev().find(|(key, _)| key == "level") else {
@@ -9312,7 +9321,11 @@ impl FoundryModel {
                 _ => (),
             }
         }
-        Ok(Some(Self { descriptor, params }))
+        Ok(Some(Self {
+            descriptor,
+            params,
+            direct_vbic_level: None,
+        }))
     }
 }
 
@@ -9374,6 +9387,7 @@ struct ModelSpecializationKey<'a> {
     local_tnom: bool,
     scale: u64,
     bounds: Vec<(&'a str, u64)>,
+    direct_vbic_level: Option<u64>,
     requires_descriptor: Option<bool>,
 }
 
@@ -9606,6 +9620,7 @@ impl ModelCache {
                 local_tnom: inputs.local_tnom,
                 scale: scale.to_bits(),
                 bounds: routed.map_or_else(Vec::new, |r| numeric_bits(r.bounds.iter())),
+                direct_vbic_level: routed.and_then(|r| r.direct_vbic_level).map(f64::to_bits),
                 requires_descriptor: routed.map(|r| r.requires_descriptor),
             };
             groups
@@ -9758,6 +9773,7 @@ fn model_operand<'a>(
 struct RoutedCard {
     source: Option<SourceLine>,
     bounds: Env,
+    direct_vbic_level: Option<f64>,
     requires_descriptor: bool,
 }
 
@@ -9821,6 +9837,7 @@ impl ModelRouter {
             RoutedCard {
                 source: line.source.clone(),
                 bounds,
+                direct_vbic_level: model.direct_vbic_level,
                 requires_descriptor: true,
             },
         );
@@ -9914,11 +9931,16 @@ impl ModelRouter {
         // Spectre can enter through the native template without SPICE expansion.
         for (name, model) in &deck.models {
             let bounds = deck.model_bin_bounds.get(name);
-            // Direct N cards also need their typed parameters before analyses
-            // enumerate numeric model inputs (e.g. compact sensitivities).
+            // Bind direct N cards before analyses enumerate numeric inputs.
+            // LEVEL and VERSION can be the only assignments. The descriptor
+            // decides whether they are parameters or just SPICE selectors.
             if model.model_type == "bsimcmg_va"
                 || bounds.is_some() && !model.is_mos1()
-                || model.strings.iter().any(|(key, _)| key != "version")
+                || (!model.strings.is_empty()
+                    || model
+                        .numeric
+                        .iter()
+                        .any(|(key, _)| matches!(key.as_str(), "level" | "version")))
                     && libraries.iter().any(|lib| {
                         lib.model_names()
                             .any(|n| n.eq_ignore_ascii_case(&model.model_type))
@@ -9926,6 +9948,7 @@ impl ModelRouter {
             {
                 cards.entry(name.clone()).or_insert_with(|| RoutedCard {
                     source: deck.model_origins.get(name).cloned(),
+                    direct_vbic_level: None,
                     bounds: bounds.map_or_else(Env::new, |values| {
                         BIN_BOUNDS
                             .map(String::from)
@@ -10048,6 +10071,9 @@ impl ModelRouter {
                     };
                     let _ = writeln!(std::io::stderr(), "warning: {origin}model {name} BSIM-CMG card version={version}, {status}, equation version unverified");
                 }
+            }
+            if let Some(level) = routed.direct_vbic_level {
+                card.numeric.push(("level".into(), level));
             }
             for (key, val) in routed.bounds {
                 if !card.numeric.iter().any(|(k, _)| k == &key) {

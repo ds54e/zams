@@ -128,6 +128,53 @@ impl Fixture {
         assert!(run.status.success(), "{run:?}");
         true
     }
+
+    fn osdi_dc(&self, deck: &str, probe: &str) -> Vec<f64> {
+        fs::write(self.0.join("bench.sp"), deck).unwrap();
+        let csv = self.success(&["dc", "bench.sp", "--probe", probe, "--osdi", "dut.osdi"]);
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn osdi_direct_model_selectors_respect_declared_parameters() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module plain(p,n); inout p,n; electrical p,n;
+  parameter real r=1k;
+  analog I(p,n) <+ V(p,n)/r;
+endmodule
+module declared(p,n); inout p,n; electrical p,n;
+  parameter integer level=1;
+  parameter real version=1;
+  analog I(p,n) <+ level*version*V(p,n)/1k;
+endmodule
+module vbic13_4t(p,n,e,s); inout p,n,e,s; electrical p,n,e,s;
+  parameter integer level=1;
+  analog I(p,n) <+ level*V(p,n)/1k;
+endmodule"#,
+    ) {
+        return;
+    }
+    for (card, expected) in [
+        ("plain level=9", -1e-3),
+        ("plain version=1.3", -1e-3),
+        ("plain level=9 version=1.3 r=2k", -5e-4),
+        ("declared level=2 version=1.5", -3e-3),
+    ] {
+        let deck = format!("selectors\n.model mm {card}\nN1 a 0 mm\nV1 a 0 1\n.op\n.end");
+        let i = f.osdi_dc(&deck, "i(v1)")[0];
+        assert!((i - expected).abs() < 1e-15, "{card} {i}");
+    }
+    let deck = "explicit VBIC\n.model mm vbic13_4t level=9\nN1 a 0 0 0 mm\nV1 a 0 1\n.op\n.end";
+    assert!((f.osdi_dc(deck, "i(v1)")[0] + 9e-3).abs() < 1e-15);
 }
 
 #[test]

@@ -2124,6 +2124,15 @@ impl CircuitBuilder {
                 let polarity: f64 = if kind == "pmos" { -1. } else { 1. };
                 numeric.push(("type".into(), polarity.to_bits()));
             }
+        } else {
+            // Direct cards can bypass the SPICE router. Keep selectors that
+            // are real parameters (including aliases) of this descriptor.
+            let supported = |key: &str| {
+                !(key.eq_ignore_ascii_case("level") || key.eq_ignore_ascii_case("version"))
+                    || lib.parameter_scope(model, key).is_some()
+            };
+            numeric.retain(|(key, _)| supported(key));
+            strings.retain(|(key, _)| supported(key));
         }
         let bsim = family
             .map(|f| lib.mos_terminal_order(model).map(|order| (f, order)))
@@ -12770,6 +12779,25 @@ mod tests {
     use super::mock_fixture::mock_mos;
     use super::*;
     use crate::{api::*, AnalogSolverBridge, Config, Simulator};
+
+    #[test]
+    fn direct_osdi_card_ignores_only_undeclared_selectors() -> Result<()> {
+        let add = |key: &str| {
+            let mut b = CircuitBuilder::with_mock_resistor()?;
+            let pin = b.node("p");
+            b.add_osdi_instance(
+                "resistor",
+                &[(key.into(), 9.)],
+                &[("version".into(), "1.3".into())],
+                &[],
+                &[pin, GROUND],
+                27.,
+            )
+        };
+        add("LEVEL")?;
+        assert!(add("levle").unwrap_err().to_string().contains("levle"));
+        Ok(())
+    }
 
     #[test]
     fn nominal_warning_only_for_omitted_bipolar_card_temperature() {

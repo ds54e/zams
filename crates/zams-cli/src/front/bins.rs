@@ -291,6 +291,10 @@ struct Compiled {
 impl Compiled {
     fn new(args: &str) -> Option<Self> {
         let model = FoundryModel::parse_with(args, |s| Expr::parse(s)?.constant_value()).ok()??;
+        if model.direct_vbic_level.is_some() {
+            // The keyed renderer retains this field until the provider is known.
+            return None;
+        }
         let mut card = zams_solve::ModelCard {
             model_type: model.descriptor.to_ascii_lowercase(),
             numeric: Vec::with_capacity(model.params.len()),
@@ -1434,6 +1438,7 @@ impl Bins {
                         RoutedCard {
                             source: line.source.clone(),
                             bounds: fields,
+                            direct_vbic_level: None,
                             requires_descriptor: true,
                         },
                     );
@@ -1462,6 +1467,7 @@ impl Bins {
                             RoutedCard {
                                 source: line.source.clone(),
                                 bounds,
+                                direct_vbic_level: None,
                                 requires_descriptor: false,
                             },
                         );
