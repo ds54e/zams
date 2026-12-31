@@ -368,6 +368,55 @@ endmodule"#,
 }
 
 #[test]
+fn osdi_jump_pnjlim_diode_has_the_same_resistive_right_limit() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dlim",
+        r#"`include "constants.vams"
+`include "disciplines.vams"
+module dlim(p,n); inout p,n; electrical p,n;
+real vd;
+analog begin
+  vd = $limit(V(p,n), "pnjlim", $vt, 0.6);
+  I(p,n) <+ 1e-14*(limexp(vd/$vt)-1) + V(p,n)*1e-12;
+end
+endmodule"#,
+    ) {
+        return;
+    }
+    for (drive, expected) in [
+        ("V1 in 0 PWL(0 0 0.5u 0 0.5u 1)\nR1 in a 1k", 0.1267901832),
+        (
+            "V1 in 0 5
+R1 in a 10k
+Vc c 0 PULSE(0 1 0.5u 1n 1n 10u 20u)
+S1 in a c 0 sm
+.model sm sw ron=100 roff=1g vt=0.5",
+            3.5841947633,
+        ),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "resistive diode
+{drive}
+R2 b 0 500
+N1 a b mo
+.model mo dlim
+.tran 10n 1u
+.end"
+            ),
+        )
+        .unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--osdi", "dlim.osdi", "--probe", "v(b)"]);
+        // First print after the edge, with no settling time or added charge.
+        let row = csv.lines().nth(51).unwrap();
+        let value: f64 = row.split(',').nth(1).unwrap().parse().unwrap();
+        assert!((value - expected).abs() < 1e-8, "{row}");
+    }
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"

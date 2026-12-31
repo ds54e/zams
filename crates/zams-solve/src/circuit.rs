@@ -22154,6 +22154,7 @@ impl Circuit {
             let transient = matches!(eq, Equation::Transient(..));
             let mut prev_norm = None;
             let mut refined_dc = false;
+            let mut jump_anchor = Vec::new();
             let mut last_delta = None;
             let mut iteration = |iter,
                                  x: &[f64],
@@ -22370,6 +22371,26 @@ impl Circuit {
                         || !w.residual_norm().is_some_and(|r| r < before)
                     {
                         return Err(error("chord failed to contract").into());
+                    }
+                }
+                // At a resistive jump a clamped junction tangent can send
+                // Newton farther into forward bias until its conductance
+                // overwhelms the surrounding KCL. Bisect the trial back
+                // toward the last unclamped bias before factoring it. Only
+                // the iterate moves: time and the charge target stay fixed.
+                if matches!(eq, Equation::Jump(..)) && !self.traits().nl_charge {
+                    if let Some(native) = &w.native {
+                        if !native.limited {
+                            jump_anchor.clear();
+                            jump_anchor.extend_from_slice(x);
+                        } else if native.has_limit_correction() && !jump_anchor.is_empty() {
+                            let trial = x
+                                .iter()
+                                .zip(&jump_anchor)
+                                .map(|(&v, &old)| v.midpoint(old))
+                                .collect();
+                            return Ok(Continue(trial));
+                        }
                     }
                 }
                 // A nonlinear delta stamp already contains -F(x). Only a
