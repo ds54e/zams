@@ -1337,6 +1337,101 @@ fn control_native_tran_readings_and_raw_match_deck_run() {
 }
 
 #[test]
+fn issue_1469_alter_respects_grouped_source_terminals() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("AC 1 SIN(0 1 1meg)", "= 3", [1.5, 0.5]),
+        ("1", "= 3", [1.5, 0.]),
+        ("1 AC 1", "= 3", [1.5, 0.5]),
+        ("AC 1", "ac = 3", [0., 1.5]),
+    ] {
+        b.run(&format!(
+            "* grouped terminals
+V1 (in 0) {spec}
+Vref ref 0 AC 1
+R1 in out 1k
+R2 out 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let bias=op1.v(out)
+let mag=vm(out)
+echo $&bias $&mag[0] > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
+fn issue_1462_alter_preserves_bare_ac_neighbors_and_pat() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("dc 0 ac sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("AC SIN (0.2 1 1meg)", "ac = 3", [0.2, 3., 2.]),
+        ("ac dc 1", "ac = 3", [1., 3., 0.]),
+        ("dc 1 ac", "ac = 3", [1., 3., 0.]),
+        ("dc 0 ac 1 sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("PAT(1 0 0 1n 1n 0.1u b1010)", "= 0.3", [0.3, 0., 1.]),
+    ] {
+        b.run(&format!(
+            "* source clauses
+V1 x 0 {spec}
+Vref ref 0 AC 1
+R1 x 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let mag=vm(x)
+tran 10n 4u
+let bias=op1.v(x)
+let swing=maximum(v(x))-minimum(v(x))
+echo $&bias $&ac1.mag[0] $&swing > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
+fn issue_1462_alter_finds_clauses_after_source_options() {
+    let b = Bench::new();
+    fs::write(b.0.join("w.txt"), "0 0\n1n 1\n2n 0\n").unwrap();
+    for (spec, edit, expected) in [
+        ("PWL file=w.txt AC 1", "ac = 3", [0., 3., 1.]),
+        ("PWL(0 0 1n 1) r=0 AC 1", "ac = 3", [0., 3., 1.]),
+        ("SIN(0 1 250meg) Rser=1 DC 0.2", "= 3", [3., 0., 2.]),
+        ("PWL file=w.txt", "= 3", [3., 0., 1.]),
+        ("PWL file=w.txt", "ac = 3", [0., 3., 1.]),
+    ] {
+        // Defer FILE binding until the selected card has been edited.
+        b.run(&format!(
+            "* edit mixed source clauses
+.if 1
+V1 x 0 {spec}
+.endif
+Vref ref 0 AC 1
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let mag=vm(x)
+tran 0.1n 4n
+let bias=op1.v(x)
+let swing=maximum(v(x))-minimum(v(x))
+echo $&bias $&ac1.mag[0] $&swing > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
 fn alter_preserves_source_clauses() {
     let b = Bench::new();
     for spec in ["dc=1", "ac 1 dc 5", "PULSE (0 1 1n 1n 1n 10n 20n)"] {

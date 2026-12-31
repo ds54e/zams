@@ -1716,6 +1716,15 @@ impl Cards {
         cache: &mut CardCache,
         replay: &mut IncludeReplay,
     ) -> Result<Self> {
+        Self::included_with_ports(include, cache, replay, Default::default())
+    }
+
+    pub(crate) fn included_with_ports(
+        include: &Include<'_>,
+        cache: &mut CardCache,
+        replay: &mut IncludeReplay,
+        ports: commercial::GroundPorts,
+    ) -> Result<Self> {
         let origin = include.origin;
         let mut cards = Self {
             invocation: cache.invocation,
@@ -1724,7 +1733,7 @@ impl Cards {
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache, Some(replay))?;
-        commercial::lower(&mut cards)?;
+        commercial::lower(&mut cards, cache.dialect, ports)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
@@ -2107,10 +2116,11 @@ impl Cards {
                 }
             }
         }
-        commercial::lower(cards)?;
+        commercial::lower(cards, cache.dialect, Default::default())?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             let mut trimmed = CardCache {
+                dialect: cache.dialect,
                 bins: cache.bins,
                 psp: cache.psp,
                 literals: cache.literals,
@@ -2281,13 +2291,12 @@ impl Cards {
                 crate::embedded::check_source(src, true)?;
             }
             let mut parsed = ParsedCards::default();
-            let selection = include.section.map(|name| (name, origin));
             if let Err(error) = parsed.parse(
                 self.invocation,
                 path,
                 src,
                 src.lines().enumerate(),
-                selection,
+                Some(include),
             ) {
                 // An earlier include can fail before this file's syntax error.
                 self.append(&parsed, stack, cache, expansion)?;
@@ -2383,7 +2392,14 @@ impl Cards {
                                     line: first.line + i,
                                 }),
                             });
-                    if self.stream_rc && end - start >= 256 {
+                    // Keep each card visible when a terminal needs dialect lowering.
+                    if self.stream_rc
+                        && end - start >= 256
+                        && !(cache.dialect == "hspice"
+                            && src[*start..*end]
+                                .split_whitespace()
+                                .any(commercial::hspice_ground))
+                    {
                         self.rc_runs.insert(
                             (first.file.clone(), first.line),
                             (src.clone(), *start..*end),
@@ -2774,11 +2790,14 @@ impl Cards {
         if first == "simulator" && header.is_none() {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
+        cache.dialect = crate::compat::dialect(path, src);
         // Only the root deck has a title. Keep file directives visible
         // so an encrypted block is diagnosed at its opening marker.
         if header.is_some() || !is_root_directive(&first) {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
+        // Only source bytes are shared with includes. A root stops at .end
+        // and must bypass both the in-memory and on-disk include trees.
         let mut parsed = ParsedCards::default();
         let result = parsed.parse(self.invocation, path, src, lines, None);
         if parsed.actions.is_empty() && self.lines.is_empty() && cache.bins.is_empty() {
@@ -2941,6 +2960,7 @@ impl CampaignSources {
 pub(crate) struct CardCache {
     pub(crate) campaign: Option<Arc<CampaignSources>>,
     pub(crate) sourcepath: SourcePath,
+    dialect: &'static str,
     // Deferred includes must lower control sweeps and measurements in
     // the same mode as eager includes, including during batch planning.
     invocation: Invocation,
@@ -2957,10 +2977,15 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
+    pub(crate) fn hspice(&self) -> bool {
+        self.dialect == "hspice"
+    }
+
     // Grid selection can read an include before point elaboration. Match
     // its command language and skip analyses already scheduled by batch.
     pub(crate) fn inherit_context(&mut self, root: &Self) {
         self.invocation = root.invocation;
+        self.dialect = root.dialect;
         self.batch_scheduled = root.batch_scheduled;
         if !root.sourcepath.is_empty() && self.sourcepath.is_empty() {
             self.sourcepath = root.sourcepath.clone();
@@ -3123,11 +3148,11 @@ impl ParsedCards {
         path: &Path,
         src: &Arc<String>,
         lines: impl Iterator<Item = (usize, &'a str)>,
-        selection: Option<(&str, &SourceLine)>,
+        include: Option<&Include<'_>>,
     ) -> Result<()> {
         let mut lines = lines.peekable();
         let file: Arc<Path> = path.into();
-        let section = selection.map(|(name, _)| name);
+        let section = include.and_then(|edge| edge.section);
         let mut active = None;
         let mut first_definition = None;
         let mut spectre_fallback = None;
@@ -3393,6 +3418,9 @@ impl ParsedCards {
                         pre_osdi(dir, args).map_err(|e| format!("{}: {e}", source()))?;
                     self.lines.extend(libraries.into_iter().map(card));
                 }
+                // Concatenated vendor files may each end with .end.
+                // Only the root deck owns the end of the input.
+                ".end" if include.is_some() => {}
                 // Xschem wraps user code in a larger netlist. A user .end
                 // inside that block can precede generated libraries and globals.
                 ".end"
@@ -3451,7 +3479,8 @@ impl ParsedCards {
         if let Some((name, opening)) = active {
             return Err(format!("{opening}: unclosed .lib section {name}").into());
         }
-        if let (Some((name, origin)), None) = (selection, first_definition) {
+        if let (Some(name), Some(edge), None) = (section, include, first_definition) {
+            let origin = edge.origin;
             if let Some(header) = spectre_fallback {
                 return Err(SpectreSwitch(header).into());
             }
@@ -3468,6 +3497,21 @@ impl ParsedCards {
 #[cfg(test)]
 mod tests {
     use super::take_scalar_option;
+
+    #[test]
+    fn trimmed_cache_retains_dialect_for_inherited_context() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("deck.sp");
+        for (option, dialect) in [("post", "hspice"), ("plotwinsize=0", "ltspice")] {
+            std::fs::write(&path, format!("* test\n.option {option}\nR1 x 0 1k\n.end"))?;
+            let cards = super::Cards::load(&path)?;
+            assert!(cards.preloaded.sources.is_empty());
+            let mut inherited = super::CardCache::default();
+            inherited.inherit_context(&cards.preloaded);
+            assert_eq!(inherited.dialect, dialect);
+        }
+        Ok(())
+    }
 
     #[test]
     fn inactive_control_does_not_select_scripted_mode() -> crate::Result<()> {

@@ -7,6 +7,7 @@ use crate::{
     source_text::SourceText,
     Result,
 };
+pub(crate) use inventory::check_dialect;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +52,7 @@ fn source_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
     src.lines().enumerate().skip(usize::from(title))
 }
 
-fn dialect(path: &Path, src: &str) -> &'static str {
+pub(crate) fn dialect(path: &Path, src: &str) -> &'static str {
     let ext = path
         .extension()
         .unwrap_or_default()

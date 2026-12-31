@@ -4416,6 +4416,28 @@ Mp2 qb q  d d p w=5u l=1u
 }
 
 #[test]
+fn issue_1464_end_only_terminates_the_root_deck() {
+    let deck = Deck::new(
+        "concatenated libraries
+V1 a 0 1
+R1 a b 1k
+.include all.inc
+.tran 1n 5n
+.end
+Rignored b 0 1k",
+    );
+    deck.write(
+        "all.inc",
+        "* vendor A\n.param rload=1k\n.END\n* vendor B\nC9 b 0 1p\nR3 b 0 {rload}\n.end",
+    );
+    let rows = deterministic_rows(&deck, "sim", "v(b)");
+    assert!(!rows.is_empty());
+    for row in rows {
+        close(row[1], 0.5, 1e-12);
+    }
+}
+
+#[test]
 fn alter_step_uses_only_selected_includes_and_locates_nested_directives() {
     let deck = Deck::new(
         "selected step

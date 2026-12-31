@@ -134,29 +134,12 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   `zams op` honors explicit `sweep ... { dc }` blocks
   and skips inline `dc param=` scans. BSIM3v3 needs a matching OSDI provider.
   See [built-in BSIM4](pdk.md#built-in-bsim4) for supported level 54 and 14 SPICE cards.
-* **HSPICE** accepts single-quoted expressions, `temper`, E-source `vol=`,
-  G-source `cur=`, POLY and `.alter`. Use `zams compat DECK` to validate
-  `.data` tables, `sweep monte=N` and `sweep optimize=opt1` before a direct run.
-  The `accurate` preset supplies
-  `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output
-  controls `post`, `probe` and `ingold` retain the selected Zams output format.
-  A `.data` table applies only to the analysis that references it. For
-  example, `.dc data=cases` supplies rows to `zams dc`, `zams sens` in DC
-  mode and `zams mismatch dc`. It leaves the nominal parameters and temperature
-  in place for `zams op`, HB, RF and pole-zero analyses. If a parameter
-  exists only in the DC table, `zams op` exits with code 3 when the circuit
-  needs it. Define a nominal value with `.param` or use `zams dc` to run
-  the rows. `zams sens --analysis noise` uses the table on the `.noise` card.
-  Supply plaintext without `.protect` or `.unprotect` markers.
-* **LTspice** supports parameter list steps, measurements, coupled coils,
-  `Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.
-  On C, L and V, `Rser` adds a series resistor. `Rpar` and `Cpar` shunt the
-  external terminals. `plotwinsize=0` requests uncompressed samples.
-  For decks detected as LTspice, `compat` checks B-sources, `.func` bodies
-  and `R=`, `Q=` and `flux=` laws. It flags `^` because LTspice uses Boolean
-  XOR and Zams uses exponentiation. It also flags ambiguous `if(x,a,b)`
-  conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
-  threshold when running with Zams, which tests for a nonzero condition.
+* **HSPICE** recognizes `GND!` and `GROUND` as ground unless a matching
+  formal pin shadows the alias. See [HSPICE checks](checks.md#hspice)
+  for source syntax, analysis-specific `.data` tables, transient intervals
+  and expression rules.
+* **LTspice** treats `$G_` nodes as global and requires absolute PWL times.
+  See [LTspice checks](checks.md#ltspice) for device options and expressions.
 * **Touchstone** reads and causally fits 1 through 64 ports.
   Each file is limited to 256 MiB and 16,000,000 complex entries across all
   frequencies. Triangular matrices count as full. List one terminal pair per port

@@ -1324,6 +1324,304 @@ fn issue_1915_compat_keeps_shared_power_syntax_in_plain_spice() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn check_divider(path: &std::path::Path, src: &str, expected: f64) {
+    compat_report(path, src, 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sim")
+        .arg(path)
+        .args(["--probe", "v(out)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let csv = String::from_utf8(out.stdout).unwrap();
+    let v = csv
+        .lines()
+        .last()
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .1
+        .parse::<f64>()
+        .unwrap();
+    assert!((v - expected).abs() < 1e-10, "{src}\n{csv}");
+}
+
+#[test]
+fn issue_1466_hspice_ground_aliases_bind_inside_cells() {
+    let dir = test_dir::create("hspice-ground");
+    let path = dir.join("load.sp");
+    for (option, name, declaration, expected) in [
+        (".option post", "gnd!", ".global GND!", 0.5),
+        (".option post", "GrOuNd", ".global ground", 0.5),
+        (".option post", "GROUND", "", 0.5),
+        (".option post", "gnd", "", 0.5),
+        ("", "ground", ".global ground", 1.),
+        ("", "gnd!", "", 1.),
+    ] {
+        let src = format!(
+            "* divider
+{option}
+{declaration}
+.param ground=1k
+V1 in 0 1
+R1 in out {{ground}}
+X1 out load
+.subckt load a
+R2 a {name} 1k
+.ends
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1466_hspice_control_pairs_bind_ground_aliases() {
+    let dir = test_dir::create("hspice-controls");
+    let path = dir.join("controls.sp");
+    for (card, expected) in [
+        ("E1 out 0 POLY(2) a gnd! b ground 0 1 2", 5.),
+        ("G1 0 out POLY(2) (a,GROUND) (b,GND!) 0 1m 2m", 5.),
+        ("E1 out 0 VCVS a ground 2", 2.),
+        ("G1 0 out VCCS b gnd! 2m", 4.),
+        ("E1 out 0 vcvs GND! 2", 6.),
+    ] {
+        let src = format!(
+            "* controlled sources
+.option post
+Va a 0 1
+Vb b 0 2
+Vc vcvs 0 3
+{card}
+R1 out 0 1k
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1466_hspice_formal_ground_port_uses_callers_node() {
+    let dir = test_dir::create("hspice-ports");
+    let path = dir.join("ports.sp");
+    for (formal, other) in [("gnd!", "ground"), ("GROUND", "GND!")] {
+        let src = format!(
+            "* the other alias still denotes zero, including after .ends
+.option post
+V1 in 0 3
+X1 out in cell
+.subckt cell a {formal}
+R1 a {formal} 1k
+R2 a {other} 1k
+.ends
+R3 out {formal} 1k
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, 1.);
+    }
+    // The same deferred file is lowered once per distinct port binding.
+    fs::write(dir.join("leg.inc"), "R1 a gnd! 1k\n").unwrap();
+    check_divider(
+        &path,
+        "* shared include
+.option post
+V1 in 0 2
+X1 out in upper
+X2 out lower
+.subckt upper a GND!
+.include leg.inc
+.ends
+.subckt lower a
+.include leg.inc
+.ends
+.tran 1n 10n
+.end",
+        1.,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1466_hspice_voltage_probes_resolve_ground_aliases() {
+    let dir = test_dir::create("hspice-probes");
+    let path = dir.join("probes.sp");
+    fs::write(&path, "* probes\n.option post\nV1 x 0 2\n.tran 1n 2n\n.end").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sim")
+        .arg(&path)
+        .args(["--probe", "v(gnd!),v(x,GROUND)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let csv = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    for row in csv.lines().skip(1) {
+        let values: Vec<_> = row
+            .split(',')
+            .skip(1)
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(values, [0., 2.]);
+    }
+    fs::write(
+        &path,
+        "* AC references
+.option post
+V1 out 0 AC 2
+.ac lin 2 1k 2k
+.meas ac db find vdb(out,gnd!) at=1k
+.meas ac mag find vm(out,ground) at=2k
+.end",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("ac")
+        .arg(&path)
+        .args(["--probe", "v(out,gnd!)"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && log.contains("db = 6.0205999") && log.contains("mag = 2."),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1467_ltspice_dollar_g_nodes_are_global_by_name() {
+    let dir = test_dir::create("ltspice-global");
+    let path = dir.join("rail.sp");
+    for (option, declaration, expected) in [
+        (".options plotwinsize=0", "", 0.5),
+        (".options plotwinsize=0", ".global $G_VCC $comment", 0.5),
+        (".options plotwinsize=0", ".global vss\n+ $g_vcc", 0.5),
+        ("", ".global $G_VCC", 0.5),
+        ("", "", 0.),
+    ] {
+        let src = format!(
+            "* shared supply
+{option}
+{declaration}
+V1 $G_VCC 0 1
+X1 out sub
+R3 out 0 1k
+.subckt sub o
+R1 $g_vcc o 1k
+.ends
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1465_symbolic_pow_in_unused_library_warns_without_stopping_simulation() {
+    let dir = test_dir::create("hspice-library");
+    fs::write(
+        dir.join("unused.inc"),
+        ".subckt unused a b x=3 n=2\n.param y='pow(x,n)'\nR1 a b {y}\n.ends\n",
+    )
+    .unwrap();
+    let path = dir.join("input.sp");
+    let src =
+        "* library\n.option post\n.include unused.inc\n.param k='pow(2,3)'\nV1 a 0 {k}\n.op\n.end";
+    assert!(compat_report(&path, src, 3).contains("HSPICE pow"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        log.contains("unused.inc:2") && log.contains("HSPICE pow"),
+        "{log}"
+    );
+    assert!(!log.contains("input.sp:4"), "{log}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1465_symbolic_tran_intervals_warn() {
+    let dir = test_dir::create("hspice-intervals");
+    let path = dir.join("intervals.sp");
+    let src = "* HSPICE\n.param dt1=1n t1=10n dt2=2n t2=20n\nV1 a 0 1\n.tran dt1 t1 dt2 t2\n.end";
+    assert!(compat_report(&path, src, 3).contains("multiple intervals"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("multiple intervals"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1465_ambiguous_dialect_cards_are_reported_before_simulation() {
+    let dir = test_dir::create("dialect-ambiguities");
+    fs::write(dir.join("relative.txt"), "0 0\n+1n 1\n+1n 1\n+2n 3\n").unwrap();
+    let path = dir.join("input.sp");
+    for (dialect, card, reason) in [
+        ("LTspice", "V2 x 0 PWL(0 0 +1n 1 +1n 1 +2n 3)", "relative"),
+        ("LTspice", "V2 x 0 PWL file=relative.txt", "relative"),
+        ("LTspice", "B1 b 0 V=PWR(V(a),2)", "pwr"),
+        ("LTspice", "B1 b 0 V=!V(a)", "0.5"),
+        ("HSPICE", ".param p='pow(2,2.7)'", "pow"),
+        ("HSPICE", ".param q='pwr(-2,3)'", "pwr"),
+        ("HSPICE", ".tran 1n 100n 10n 1u", "interval"),
+    ] {
+        let analysis = if card.starts_with(".tran") {
+            ""
+        } else {
+            ".tran 1n 10n"
+        };
+        let src = format!("* {dialect}\nV1 a 0 0.3\n{card}\nR1 a 0 1k\n{analysis}\n.end");
+        let report = compat_report(&path, &src, 3);
+        assert!(
+            report.contains(reason) && report.contains(dialect),
+            "{report}"
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{src}\n{log}");
+        assert!(log.contains(reason) && log.contains(dialect), "{log}");
+    }
+    for (dialect, card) in [
+        ("LTspice", "V2 x 0 PWL(0 0 1n +1 2n 1 4n 3)"),
+        ("LTspice", "B1 b 0 V=!(V(a)>0.5)"),
+        ("LTspice", "B1 b 0 V=V(a)!=0"),
+        ("HSPICE", ".tran 1n 100n 0 1n"),
+        ("spice", "B1 b 0 V=!V(a)+pwr(V(a),2)"),
+        ("spice", "V2 x 0 PWL file=relative.txt"),
+    ] {
+        let src = format!("* {dialect}\nV1 a 0 0.3\n{card}\nR1 a 0 1k\n.end");
+        compat_report(&path, &src, 0);
+    }
+    let symbolic = "* HSPICE\n.param x=-2 y=pwr(x,3)\nV1 a 0 {y}\n.op\n.end";
+    assert!(compat_report(&path, symbolic, 3).contains("pwr"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("HSPICE pwr"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn ltspice_behavioral_differences_are_explicit_and_dialect_specific() {
     let dir = test_dir::create("compat-laws");

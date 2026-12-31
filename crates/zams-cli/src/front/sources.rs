@@ -160,7 +160,7 @@ fn check_discarded_waveform(
 
 // SIN and EXP also name unary functions. Check the source fields before
 // trying a scalar parse, which would read SIN(0 -1) as subtraction.
-fn positional_waveform(fields: &[&str], i: usize) -> bool {
+pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
     let word = fields[i];
     let (name, call) = match word.find('(') {
         Some(start) => (&word[..start], Some(&word[start..])),
@@ -188,9 +188,10 @@ fn positional_waveform(fields: &[&str], i: usize) -> bool {
             _ => return true,
         },
     };
-    if fields
-        .get(end)
-        .is_some_and(|s| !s.eq_ignore_ascii_case("ac") && !s.eq_ignore_ascii_case("dc"))
+    if fields.get(end + 1) != Some(&"=")
+        && fields
+            .get(end)
+            .is_some_and(|s| !s.eq_ignore_ascii_case("ac") && !s.eq_ignore_ascii_case("dc"))
     {
         return false;
     }
@@ -534,7 +535,7 @@ fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<
     scope.value(&dc_operand(name, fields)?, key)
 }
 
-fn voltage_port_option(word: &str) -> bool {
+pub(crate) fn voltage_port_option(word: &str) -> bool {
     [
         "portnum",
         "z0",
