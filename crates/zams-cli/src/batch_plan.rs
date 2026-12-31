@@ -1994,7 +1994,9 @@ fn batch_dc_grid(cards: &mut Cards, control: bool) -> Result<Option<String>> {
             && fields[4].eq_ignore_ascii_case("temp");
         if outer_temp
             || crate::front::dc_resistor_pair(&fields)
-            || (control && crate::front::mixed_dc_axes(&fields))
+            // Keep a hierarchical outer source on the DC path. A separate
+            // batch .step would look for the unexpanded name at top level.
+            || (crate::front::mixed_dc_axes(&fields) && (control || fields[4].contains('.')))
             || dc.clone().next().is_some()
         {
             // As for a shared .dc temp, the explicit temperature sweep

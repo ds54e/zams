@@ -1325,6 +1325,33 @@ fn mixed_spice_library_selects_only_the_requested_relative_section() {
 }
 
 #[test]
+fn mixed_dc_sweeps_hierarchical_sources_in_either_axis_order() {
+    for (device, source, full) in [
+        ("V1 q 0 0.3\nR2 p q 1k", "x1.v1", "V.X1.V1"),
+        ("I1 0 p 0.3m\nR2 p 0 1k", "X1.I1", "I.X1.I1"),
+    ] {
+        let stop = if device.starts_with('V') { "1" } else { "1m" };
+        for (axes, expected) in [
+            (
+                format!("{source} 0 {stop} {stop} R1 1k 2k 1k"),
+                [0.5, 1., 1. / 3., 1.],
+            ),
+            (
+                format!("R1 1k 2k 1k {source} 0 {stop} {stop}"),
+                [0.5, 1. / 3., 1., 1.],
+            ),
+        ] {
+            let text = format!("nested DC\nV1 a 0 1\nR1 a b 1k\nX1 b s\n.subckt s p\n{device}\n.ends\n.dc {axes}\n.print dc v(b)\n.end\n");
+            for spelling in [&text, &text.replace(source, full)] {
+                let deck = Deck::new(spelling);
+                check(&deck.run(&["dc", "--probe", "v(b)"]), "v(b)", &expected);
+                check(&deck.csv(), "v(b)", &expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_dc_rebuilds_temperature_and_resistor_axes_for_cli_and_batch() {
     for (axis, expected) in [
         ("temp 27 127 50", vec![0.5, 0.6, 2. / 3.]),

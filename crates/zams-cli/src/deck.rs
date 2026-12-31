@@ -2800,6 +2800,13 @@ impl<'a> DeckPlan<'a> {
             loaded.check_spice_names()?;
         }
         // Resolve after expansion, independently for every corner and .alter.
+        if let Some(name) = self.template.dc_outer_path(index)? {
+            let bias = *loaded
+                .coordinates
+                .get(name)
+                .ok_or("missing outer DC coordinate")?;
+            loaded.set_dc_source(name, bias)?;
+        }
         let mut inner = loaded.base.dc.take();
         let mut outer = loaded.base.dc2.take();
         let mut tf = loaded.base.tf.take();

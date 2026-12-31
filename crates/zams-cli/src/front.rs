@@ -250,7 +250,7 @@ pub(super) fn dc_list_args<'a>(cmd: &str, args: &'a str) -> Option<(&'a str, &'a
 // A mixed DC sweep needs a fresh deck at each resistance. SPICE
 // lists the fast axis first, with the outer axis in fields 4..8.
 pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
-    let source = |name: &str| name.starts_with(['v', 'V', 'i', 'I']);
+    let source = SweepGrid::source_candidate;
     let resistor = |name: &str| name.starts_with(['r', 'R']);
     fields.len() == 8
         && !fields[1].eq_ignore_ascii_case("list")
@@ -4265,6 +4265,15 @@ impl<'a> Template<'a> {
             Body::Spectre(template) => [template.dc_outer.as_ref(), template.dc_inner.as_ref()],
             _ => [None, None],
         }
+    }
+
+    // A generated .step can replace a top-level device during expansion.
+    // Bind dotted source paths on the finished deck, after alias resolution.
+    pub(super) fn dc_outer_path(&self, point: usize) -> Result<Option<&str>> {
+        let (case, _, _) = self.case(point)?;
+        Ok(case.dc_axes()[0]
+            .map(String::as_str)
+            .filter(|name| name.contains('.') && SweepGrid::source_candidate(name)))
     }
 
     pub(crate) fn rebuilt_dc_point(
