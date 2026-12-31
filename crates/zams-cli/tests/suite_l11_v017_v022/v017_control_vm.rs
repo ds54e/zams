@@ -2916,6 +2916,38 @@ meas tran sample find v(out) when v(in)=v(ref)+gap rise=1
 }
 
 #[test]
+fn issue_1616_alter_preserves_bus_indices_in_device_and_instance_names() {
+    let deck = "indexed dividers
+V1 in 0 1
+R1 in ref 1k
+R1[3] in a 1k
+.subckt cell p n
+R1 p n 1k
+.ends
+X1[3] in b cell
+R2 ref 0 1k
+R3 a 0 1k
+R4 b 0 1k
+.control
+alter r1[3] = 3k
+alter r.x1[3].r1 = 3k
+op
+print v(ref) v(a) v(b)
+alter r1[3] r = 1k
+alter @r.x1[3].r1[r] = 1k
+op
+print v(ref) v(a) v(b)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(ref)"), [0.5, 0.5]);
+        for label in ["v(a)", "v(b)"] {
+            assert_eq!(printed(out, label), [0.25, 0.5]);
+        }
+    });
+}
+
+#[test]
 fn alter_l_selects_geometry_except_on_an_inductor() {
     let b = Bench::new();
     let out = b.run(

@@ -547,11 +547,17 @@ pub(super) fn split_alter(args: &str) -> (&str, &str) {
 pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
     let (lhs, rhs) = split_alter(args);
     let (target, param) = cards::split(lhs.trim());
-    let (target, param) = target
-        .trim_start_matches('@')
-        .trim_end_matches(']')
-        .split_once('[')
-        .unwrap_or((target, param));
+    // Only @device[param] reserves the last bracket pair. Earlier pairs
+    // can index either the leaf device or a parent instance.
+    let (target, param) = if let Some(device) = target.strip_prefix('@') {
+        device
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .filter(|(_, key)| !key.is_empty() && param.is_empty())
+            .ok_or("invalid alter target")?
+    } else {
+        (target, param)
+    };
     if target.is_empty()
         || target.starts_with('.')
         || !param
