@@ -1186,3 +1186,21 @@ save X\.1.q\.bit X\.1.q.bit
     close(column(&csv, "v(x%2e1.q%2ebit)")[0], 0.25, 1e-12);
     close(column(&csv, "v(x%2e1.q.bit)")[0], 0.5, 1e-12);
 }
+
+#[test]
+fn spectre_leading_escaped_sign_starts_an_instance_before_a_real_continuation() {
+    let divider = |name| {
+        Deck::new(&format!(
+            "simulator lang=spectre
+V1 (top 0) vsource dc=1
+{name} (top out) resistor
++ r=1k
+R2 (out 0) resistor r=1k
+op1 dc"
+        ))
+    };
+    for name in [r"\+26", r"\-26", r"R\+26"] {
+        assert_eq!(column(&divider(name).run(&["op"]), "v(out)"), [0.5]);
+    }
+    assert_eq!(divider("-26").output(&["op"]).status.code(), Some(3));
+}

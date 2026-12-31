@@ -850,7 +850,8 @@ fn lower<'a>(
             directive(".options", opts.join(" "))
         }
         [name, group, master, rest @ ..] if group.starts_with('(') && group.ends_with(')') => {
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '+' | '-'))
+            {
                 return Err(error(format!("unsupported Spectre instance name {name}")));
             }
             identifier(name)?;

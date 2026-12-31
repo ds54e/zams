@@ -14,6 +14,21 @@ pub(super) struct Line {
 }
 
 impl super::SpiceTemplate {
+    /// Decode a complete statement after folding real '+' continuations.
+    /// Check the leading sign while the original spelling is still available.
+    pub fn decode_spectre_statement(line: &mut String, origin: &SourceLine) -> Result<bool> {
+        if line.starts_with('-') {
+            if let Some((name, rest)) = line.split_once(char::is_whitespace) {
+                if rest.trim_start().starts_with('(') {
+                    return Err(error(format!(
+                        "{origin}: unsupported Spectre instance name {name}"
+                    )));
+                }
+            }
+        }
+        Ok(Self::unescape_spectre_names(line))
+    }
+
     /// Decode name escapes and numeric micro scales on a joined Spectre card.
     /// Preserve literal dots in terminal names until the hierarchy distinguishes
     /// ports from local paths.
@@ -619,7 +634,7 @@ pub(super) fn read(
         if line.spice {
             fold_pwl_fragments(&mut line.text);
         } else {
-            super::SpiceTemplate::unescape_spectre_names(&mut line.text);
+            super::SpiceTemplate::decode_spectre_statement(&mut line.text, &line.origin)?;
         }
     }
     Ok(reader.lines)

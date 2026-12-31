@@ -2498,6 +2498,11 @@ impl Template {
             if let Some(device) = declarations.device.take() {
                 bindings.insert(origins.len() + 1, device);
             }
+            // The input reader already folded continuations and decoded
+            // escapes. Protect a leading name character on the second read.
+            if !spice && card.text.starts_with(['+', '-']) {
+                text.push('\\');
+            }
             text.push_str(&card.text);
             text.push('\n');
             origins.push(Some(line.origin.clone()));

@@ -1494,7 +1494,8 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
     let mut subckts = crate::cards::Subckts::default();
     for line in &mut reader.flat.lines {
         if !line.spice {
-            reader.flat.translated |= SpiceTemplate::unescape_spectre_names(&mut line.text);
+            reader.flat.translated |=
+                SpiceTemplate::decode_spectre_statement(&mut line.text, &line.origin)?;
         }
         let top = depth.top_level(line);
         let (cmd, args) = super::split(&line.text);
