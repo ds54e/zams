@@ -1378,6 +1378,61 @@ Rload out 0 2k
     }
 
     #[test]
+    fn pss_poincare_pac_and_periodic_stb_accept_short_ramp_landings() {
+        let b = Bench::new();
+        // S2 lands on a distinct, simultaneous guard. The ramp crosses
+        // 1.32 ns after a mesh point, just 6.73 uV above the prior sample.
+        b.write(
+            "ramp.sp",
+            "Sense ramp
+Vin in 0 dc 5 ac 1
+Vramp r 0 pulse(0 50m 0 9.8u 0.1u 0.05u 10u)
+Vcopy copy 0 pulse(0 50m 0 9.8u 0.1u 0.05u 10u)
+Vp in x 0
+S1 x out r 0 SW
+S2 copy 0 copy 0 SW
+R1 out 0 100
+C1 out 0 1u
+.model SW SW(vt=23.17m vh=0 ron=1 roff=1meg)
+.stb Vp dec 5 1k 100k
+.tran 10n 10u
+.end",
+        );
+        let run = |args: &[&str]| {
+            b.one_and_four(
+                &[args, &["--netlist", "ramp.sp", "--period", "10u"]].concat(),
+                0,
+            )
+        };
+        let shot = run(&["pss", "--poincare", "--probe", "v(out)"]);
+        let log = String::from_utf8(shot.stderr).unwrap();
+        let lambda = log
+            .split_once("STABLE lambda=")
+            .unwrap()
+            .1
+            .split_once('+')
+            .unwrap()
+            .0;
+        // Exact RC decay, with the switch closed from 4.54132 to 9.90366 us.
+        let expected = (-5.36234_f64 * 1.01 - 4.63766 * 0.010001).exp();
+        close(lambda.parse().unwrap(), expected, 2e-7);
+        let pac = run(&[
+            "pss",
+            "--pac",
+            "--source",
+            "Vin",
+            "--probe",
+            "v(out)",
+            "--frequency",
+            "1k",
+        ]);
+        let csv = String::from_utf8(pac.stdout).unwrap();
+        close(numbers(csv.lines().nth(1).unwrap())[3], 0.974864, 1e-5);
+        let stb = run(&["stb", "--periodic"]);
+        assert!(String::from_utf8_lossy(&stb.stdout).contains("tian_sideband_0"));
+    }
+
+    #[test]
     fn pss_tank_ripple_is_independent_of_dc_inductor_current() {
         let run = |bias: f64| {
             let b = Bench::new();
