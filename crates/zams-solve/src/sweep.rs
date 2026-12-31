@@ -1252,7 +1252,7 @@ impl Circuit {
         }
         for layout in self.core.layouts.iter() {
             for &row in layout.rows() {
-                sets.join(row, ground);
+                sets.join(row.min(ground), ground);
             }
         }
         let mut component = |node: Node| sets.root(node.0.min(ground));
@@ -1557,6 +1557,27 @@ mod shared_sweep_tests {
         let expected = bits(&ladder(250.).build()?)?;
         assert_ne!(expected, bits(&root)?);
         assert_eq!(expected, bits(&point)?);
+        Ok(())
+    }
+
+    #[test]
+    fn insulated_gate_dc_transfer_matches_gain_and_infinite_rin() -> Result<()> {
+        let c = crate::parse_netlist(
+            ".model nch nmos level=1 vto=0.5 kp=200u lambda=0.02\n\
+             .model pch pmos level=1 vto=-0.5 kp=100u lambda=0.02\n\
+             Vdd vdd 0 1.8\n\
+             Vin in 0 0.9\n\
+             Mn out in 0 0 nch w=10u l=1u\n\
+             Mp out in vdd vdd pch w=20u l=1u",
+        )?;
+        let tf = c.dc_transfer_function(
+            &SensOutput::Voltage("out".into(), "0".into()),
+            "vin",
+            &Backend::Sparse,
+        )?;
+        assert!((tf.gain - (-254.49992046877486)).abs() < 1e-9, "{tf:?}");
+        assert_eq!(tf.r_in, f64::INFINITY, "{tf:?}");
+        assert!((tf.r_out - 156249.95117189025).abs() < 1e-6, "{tf:?}");
         Ok(())
     }
 }

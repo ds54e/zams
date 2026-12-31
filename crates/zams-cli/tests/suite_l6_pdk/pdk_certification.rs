@@ -1383,12 +1383,19 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
             ))
         };
         let (serial, parallel) = thread_pair(run);
-        assert_eq!(serial, parallel);
+        assert_eq!(
+            serial
+                .replace(r#""thread_count":1"#, r#""thread_count":20"#)
+                .replace(r#""threads":1"#, r#""threads":20"#),
+            parallel
+        );
         let report = json::parse(&serial);
+        assert_eq!(report["schema"].string(), "zams.result/3");
+        let table = &report["runs"].array()[0]["table"];
         let wave = b.data("wave.dat", 2);
         assert_eq!(wave.len(), 3001);
-        assert_eq!(report["columns"].array()[4].string(), "amplitude");
-        let rows = report["rows"].array();
+        assert_eq!(table["columns"].array()[4]["name"].string(), "amplitude");
+        let rows = table["rows"].array();
         assert_eq!(rows.len(), 10);
         for (h, row) in rows.iter().take(4).enumerate() {
             let (mut re, mut im) = (0., 0.);
