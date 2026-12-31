@@ -97,10 +97,10 @@ impl Declarations {
                 }
                 (true, ".ends") | (false, "ends") => scope = scopes[scope].parent,
                 (true, ".model") | (false, "model") => scopes[scope].collect_model(args),
-                (true, cmd) if scope != 0 && cards::is_include(cmd) => {
-                    // Subcircuit includes are deferred until instance selection.
-                    // Only their outer declarations belong to the caller. Leave
-                    // file errors to elaboration if the include is selected.
+                (true, cmd) if (scope != 0 || depth != 0) && cards::is_include(cmd) => {
+                    // Both guards and subcircuits defer includes. As for inline
+                    // models, collect possible declarations here. Elaboration
+                    // checks visibility and file errors in the selected arm.
                     let Some(origin) = origin else { continue };
                     let cache = cache.get_or_insert_with(|| preloaded.clone());
                     let Ok(included) = cards::Include::search(text, &origin, &cache.sourcepath)

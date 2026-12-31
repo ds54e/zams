@@ -692,6 +692,24 @@ R4 b 0 1k
 }
 
 #[test]
+fn issue_1593_compat_follows_guarded_model_includes_at_top_level() {
+    let b = Bench::new();
+    b.write("models.inc", ".model qq npn(is=1e-15)");
+    b.write("models.lib", ".lib tt\n.include models.inc\n.endl tt");
+    for include in [".include models.inc", ".lib models.lib tt"] {
+        let deck = format!(
+            "corner\n.param f=1\nV1 a 0 1\nR1 a b 1k\n.if (f==1)\n{include}\n.endif\nQ1 b a 0 qq\n.op\n.end"
+        );
+        b.write("test.sp", &deck);
+        b.ok(&["compat", "test.sp"]);
+        b.write("test.sp", &deck.replace("f=1", "f=0"));
+        let (code, out, _) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{out}");
+        assert!(out.contains("unknown model qq"), "{out}");
+    }
+}
+
+#[test]
 fn m44_parhier_follows_selected_options_and_includes_in_both_readers() {
     let b = Bench::new();
     b.write("active.inc", ".options parhier = GLOBAL\n");
