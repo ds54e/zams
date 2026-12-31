@@ -165,6 +165,22 @@ impl ConnectModuleBridge {
         Ok(())
     }
 
+    /// Only known scalar outputs can supply an open-loop operating point.
+    pub fn initialize_logic_dc(
+        &mut self,
+        changes: &[BoundaryChange],
+        mut open_loop: bool,
+    ) -> Result<Vec<u32>, AmsError> {
+        let mut controls = Vec::new();
+        for change in changes {
+            if self.slots.contains(&change.slot) {
+                open_loop &= Logic::from_value(&change.value)? != Logic::X;
+                controls.push(Self::controls(change)?);
+            }
+        }
+        self.solver_mut().initialize_logic_dc(&controls, open_loop)
+    }
+
     fn controls(change: &BoundaryChange) -> Result<BoundaryChange, AmsError> {
         let invalid = || {
             AmsError::ProtocolViolation(format!(

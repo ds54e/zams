@@ -60,6 +60,25 @@ to record waveforms and the event log.
 
 Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declared), abs(actual))`. Larger errors give `COSIM-DC-MISMATCH`. Omit DC fields to start released.
 
+Logic outputs start released for the first analog sample. For an
+output-only DUT with known, instantaneous drives, Zams can recompute DC
+with those drives before starting the transient. For example, a high
+PMOS gate then leaves a resistively discharged load capacitor empty.
+A direct pull to either rail or an explicit `.ic` in the same component
+takes precedence over this automatic bias.
+
+With feedback, unknown drives, finite slew or stateful models, the first
+exchange preserves the charge and flux from the released operating point.
+`COSIM-DC-RELEASED` lists pins whose active drives disagree with that bias
+and share a component with storage. Use `pull_up_ohm`, `pull_down_ohm` or
+`.ic` to specify the intended startup state.
+
+A purely resistive pad on fixed supplies leaves independent analog storage
+under adaptive control. A pad with a capacitive load or a switch controlling
+a capacitor keeps the group's shared replay mesh. Independent components
+still receive local backward Euler ramp and trapezoidal current corrections.
+For separate adaptive meshes, put the circuits in separate analog islands.
+
 ## Pin map
 
 `zams cosim --connect pins.json` reads one JSON object. See `zams cosim --help map` and the [parser](../crates/zams-cli/src/cosim/map.rs). Map version, runner protocol and [check manifest](checks.md#check-manifest-v2) are independent.
@@ -115,6 +134,10 @@ zams cosim load.sp dut.sv --top dut --connect pins.json --ie-report
 
 Expect `auto_connected=1 explicit=2`. Matching ignores case and accepts
 `data[0]` or `data_0` for a bus bit. Map ambiguous names explicitly.
+**Breaking change** — Auto-connect now matches `vss` and `gnd` by name.
+Previously skipped ports now produce an `unmatched` error if the deck has
+only node `0` for the return. Bind the input explicitly,
+for example with `{"port":"vss","node":"0"}` in `a2d`.
 Auto-connect needs literal bounds even on explicit pins.
 For a manual map, remove `auto_connect` and add
 `{"port":"q","node":"q"}` to `d2a`.

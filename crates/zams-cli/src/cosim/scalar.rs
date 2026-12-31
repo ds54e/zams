@@ -94,6 +94,7 @@ pub(super) struct ScalarSink<'a> {
     pub jitter: Option<jitter::Meter>,
     pub adc: Option<adc::Aperture>,
     pub groups: Vec<Vec<crate::measure::Reading<'a>>>,
+    pub modulation_jumps: Vec<Vec<f64>>,
     pub four: Vec<Vec<crate::four::Reading>>,
     pub probes: Vec<(String, Probe)>,
 }
@@ -175,13 +176,18 @@ impl ScalarSink<'_> {
             );
         }
         let window = self.adc.as_ref().and_then(adc::Aperture::window);
+        let step = segment.step;
+        let modulation_jump = step.start == step.end.next_down()
+            && self.modulation_jumps[group]
+                .binary_search_by(|td| td.total_cmp(&step.end))
+                .is_ok();
         for measure in &mut self.groups[group] {
             if let (Some(energy), Some(window)) = (&mut self.aperture_energy, window) {
                 if let Some(de) = measure.aperture_energy(segment, quantum, window) {
                     energy.add(de);
                 }
             }
-            measure.sample_committed(segment, quantum);
+            measure.sample_committed(segment, quantum, modulation_jump);
         }
     }
 

@@ -194,6 +194,11 @@ impl InputDrive {
             s1: hi.clamp(0, 7) as u8,
         }
     }
+    fn from_change(change: &BoundaryChange, bit: u32, index: usize) -> Result<Self> {
+        let logic = Logic::from_bit(&change.value, bit)?;
+        let strength = change.strength.get(bit as usize).copied().unwrap_or((6, 6));
+        Ok(Self::decode(index, logic, strength))
+    }
     fn apply(self, sim: &mut Simulator) {
         sim.circuit
             .runtime_driver_mut(self.index)
@@ -1597,6 +1602,85 @@ impl AnalogSolverBridge {
         self.groups.get(i).map(|g| &g.sim)
     }
 
+    /// Recompute the initial operating point of an open-loop logic group
+    /// before its first settlement. Return only slots where a released bias
+    /// may still determine stored charge or flux. Each incoming slot may
+    /// control several physical legs, including the inactive return leg.
+    pub fn initialize_logic_dc(
+        &mut self,
+        changes: &[BoundaryChange],
+        open_loop: bool,
+    ) -> Result<Vec<u32>> {
+        self.check_setup_edit()?;
+        if self.phi != PhysTime(0) || self.generation != 0 {
+            return Err(error("logic DC initialization after start"));
+        }
+        let mut warnings = Vec::new();
+        for group in &mut self.groups {
+            let sim = &group.sim;
+            let c = &sim.circuit;
+            let can_bias = open_loop
+                && group.through == group.origin
+                && group.bindings.is_empty()
+                && sim.guards.is_empty()
+                && !sim.config.uic
+                && !c.traits().osdi
+                && !c.stateful();
+            let mut bias = Vec::new();
+            let mut rebias = false;
+            for change in changes {
+                let Some(inputs) = group.inputs.get(&change.slot) else {
+                    continue;
+                };
+                let mut mismatch = false;
+                let mut active = false;
+                let mut instant = true;
+                for &(bit, index) in inputs {
+                    let drive = InputDrive::from_change(change, bit, index)?;
+                    let d = c.driver(index);
+                    let rail = match drive.logic {
+                        Logic::High if drive.s1 != 0 => d.vdd,
+                        Logic::Low if drive.s0 != 0 => d.vss,
+                        _ => continue,
+                    };
+                    if !c.released_storage_pad(d.pad) {
+                        continue;
+                    }
+                    active = true;
+                    let [rtol, _, vntol] = c.newton_tolerances();
+                    let (v, target) = (sim.voltage(d.pad), sim.voltage(rail));
+                    mismatch |= (v - target).abs() > vntol + rtol * v.abs().max(target.abs());
+                    instant &= d.trise.unwrap_or(d.transition) == 0.
+                        && d.tfall.unwrap_or(d.transition) == 0.;
+                }
+                if active && can_bias && instant {
+                    // Include matching drives in the same solve. Another
+                    // driver on the pad can move it off its released level.
+                    rebias |= mismatch;
+                    for &(bit, index) in inputs {
+                        bias.push(InputDrive::from_change(change, bit, index)?);
+                    }
+                } else if mismatch {
+                    warnings.push(change.slot);
+                }
+            }
+            if rebias {
+                // A fresh start initializes charge, flux, switch state and
+                // controller history together. Never patch a voltage sample.
+                let mut circuit = c.clone();
+                for drive in bias {
+                    circuit
+                        .driver_mut(drive.index)
+                        .drive(0., drive.logic, drive.s0, drive.s1);
+                }
+                let start = Simulator::new(circuit, sim.config.clone(), Vec::new(), true)?;
+                group.anchor.state = start.snapshot()?;
+                group.sim = start;
+            }
+        }
+        Ok(warnings)
+    }
+
     /// Incoming measurement sample just before the first seal. An input
     /// projection at zero can also release IC clamps and cross source jumps.
     /// Start driven components at their settled values, but keep the initial
@@ -2538,9 +2622,7 @@ impl AmsBridge for AnalogSolverBridge {
                 if let Some(bindings) = group.inputs.get(&change.slot) {
                     bound = true;
                     for &(bit, index) in bindings {
-                        let logic = Logic::from_bit(&change.value, bit)?;
-                        let strength = change.strength.get(bit as usize).copied().unwrap_or((6, 6));
-                        let drive = InputDrive::decode(index, logic, strength);
+                        let drive = InputDrive::from_change(change, bit, index)?;
                         if group.drive_scratch[index].replace(drive).is_none() {
                             group.changed_drivers.push(index);
                         }

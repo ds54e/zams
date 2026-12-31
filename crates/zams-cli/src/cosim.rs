@@ -925,6 +925,7 @@ impl<'a> Circuit<'a> {
             adc: map.adc.as_ref().map(adc::Aperture::new),
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
+            modulation_jumps: Vec::new(),
             four: Vec::new(),
         };
         let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
@@ -962,11 +963,10 @@ impl<'a> Circuit<'a> {
                 group.builder.current(
                     zams_solve::GROUND,
                     zams_solve::GROUND,
-                    zams_solve::Source::Pwl(
-                        jumps.into_iter().map(|td| (td.next_down(), 0.)).collect(),
-                    ),
+                    zams_solve::Source::Pwl(jumps.iter().map(|td| (td.next_down(), 0.)).collect()),
                 );
             }
+            scalars.modulation_jumps.push(jumps);
             if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
                 let cell = 0.5 / fmax;
                 if cell < stop.0 as f64 * quantum.seconds() {
@@ -1334,6 +1334,7 @@ impl<'a> Circuit<'a> {
             bits
         };
         let effective = self.power.drive(bits, &self.senses, &self.host.bits)?;
+        let first = tick.0 == 0 && !self.drives.is_empty() && self.drives[0].is_none();
         let mut changes = drive_changes(&mut self.drives, &effective)?;
         for change in &mut changes {
             let slot = change.slot as usize;
@@ -1377,6 +1378,15 @@ impl<'a> Circuit<'a> {
         if fields.next().is_some() {
             return Err("unexpected fields in cosim drive frame".into());
         }
+        let released = if first {
+            // OPEN has already exposed the released senses. Re-bias only
+            // when the DUT cannot have used them to compute its first word.
+            let open_loop =
+                self.senses.is_empty() && self.rnm.meters.is_empty() && !self.power.active();
+            self.bridge.initialize_logic_dc(&changes, open_loop)?
+        } else {
+            Vec::new()
+        };
         self.generation = self
             .generation
             .checked_add(u64::from(!changes.is_empty()))
@@ -1408,6 +1418,18 @@ impl<'a> Circuit<'a> {
         self.sample_wires(tick)?;
         let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
+        if !released.is_empty() {
+            let active: Vec<_> = released
+                .iter()
+                .map(|&i| self.labels[i as usize].as_str())
+                .collect();
+            eprintln!(
+                "warning: COSIM-DC-RELEASED: logic pins {} were released during DC. \
+                 Time-zero drives preserve the resulting charge and flux. \
+                 Use a matching pull-up, pull-down or .ic to set the initial state.",
+                active.join(", ")
+            );
+        }
         Ok(Settlement {
             deliver_next,
             feedback,

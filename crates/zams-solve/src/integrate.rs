@@ -4480,7 +4480,7 @@ impl Simulator {
     fn adaptive_analog(&self) -> bool {
         self.config.adaptive
             && self.config.noise_seed().is_none()
-            && self.circuit.drivers.is_empty()
+            && !self.circuit.needs_bridge_replay()
     }
 
     fn reduced_step_control(&self) -> bool {
@@ -5629,7 +5629,7 @@ impl Simulator {
         let wiener = cell.is_none() && self.config.noise_seed().is_some();
         // Driven bridges replay the accepted waveform bit for bit. Preserve
         // their in-tolerance roundoff, including on the digital supply.
-        let replay = !c.drivers.is_empty() && !c.traits().osdi;
+        let replay = c.needs_bridge_replay() && !c.traits().osdi;
         // Fill the whole flat RHS in one pass. Only non-storage rows can
         // need the KCL correction, even when a storage charge is exactly zero.
         // A floating KCL sum can include an algebraic source terminal.
@@ -5652,7 +5652,9 @@ impl Simulator {
         let trap_row = |i: usize, k: f64| {
             let (v, d) = (q[i], qdot[i]);
             if (algebraic[i] & (v == 0.) & (d != 0.))
-                && !(replay && d.abs() <= c.flow_atol(i).min(1e-12))
+                && !(replay
+                    && !c.independent_storage_row(i)
+                    && d.abs() <= c.flow_atol(i).min(1e-12))
             {
                 0.
             } else {
@@ -6121,7 +6123,11 @@ impl Simulator {
                     None
                 };
                 let hist = c.fill_active(&mut scratch.history, |i| q[i] / h);
-                let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
+                // Eligibility is local to both current-source terminals. A
+                // pad loading another capacitor still owns the replay mesh.
+                let corrected = self.config.adaptive
+                    && self.config.noise_seed().is_none()
+                    && c.euler_ramp_history(t, end, hist);
                 let (last, report) =
                     stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
@@ -6980,7 +6986,9 @@ impl Simulator {
                     // The ramp correction can cancel the embedded defect.
                     // Two half steps halve BE's leading local error, so double
                     // their discrepancy to estimate the full step's error.
-                    if let Some(fine) = refined_charge {
+                    if let Some(fine) =
+                        refined_charge.filter(|_| !replay || c.independent_storage_row(i))
+                    {
                         let doubled = 2. * (qe[i] - fine[i]).abs();
                         if doubled > defect {
                             return doubled;
@@ -8484,6 +8492,19 @@ impl Simulator {
                 method: step_method,
             };
             self.circuit.recycle_endpoint(last);
+            // Trap and Gear history can ring even on the first flat step
+            // after a jump. Replace only curves that escape the solved
+            // levels, before guards, replay and measurements share them.
+            // Only grounded discrete laws and their resistive taps qualify.
+            // A gated sine or a floating source can have a smooth peak.
+            for &pin in self.circuit.stepped_voltage_pins() {
+                let q = s.polynomial(pin);
+                let u = -0.5 * q.b / q.a;
+                if (0. ..1.).contains(&u) && s.node_at(pin, u) != s.bounded_node_at(pin, u) {
+                    let i = pin.0;
+                    s.stage[i] = s.first[i] + middle * (s.last[i] - s.first[i]);
+                }
+            }
             if voltage_step && self.circuit.has_storage() {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite
