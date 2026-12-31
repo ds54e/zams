@@ -1,3 +1,6 @@
+mod charge_ledger;
+pub(crate) use charge_ledger::SourceChargeWindow;
+pub use charge_ledger::{SourceCharge, SourceChargeLedger};
 #[path = "checkpoint.rs"]
 mod checkpoint;
 use crate::circuit::{
@@ -751,6 +754,7 @@ struct TrialScratch {
     ledger: Option<SnapshotData<ChargeLedger>>,
     // Physical RHS, then signed residual, for the TR stage and endpoint.
     charge_defects: Vec<[f64; 2]>,
+    source: charge_ledger::SourceScratch,
     mid_charge: Vec<f64>,
     hash_worker: Option<std::sync::mpsc::SyncSender<HashJob>>,
     tral_components: Option<TralComponents>,
@@ -1452,6 +1456,7 @@ pub struct Simulator {
     tangent_scope: TangentScope,
     lineage: Arc<()>,
     scratch: TrialScratch,
+    source_charge: SourceChargeLedger,
     pub(crate) norton: SnapshotData<Vec<NortonObservation>>,
     pub conservation_stats: crate::Conservation,
     accepted: Accepted,
@@ -1694,6 +1699,7 @@ pub(crate) struct BypassSnapshot {
 
 /// Accepted numerical state and pending events for replay on the originating simulator.
 pub struct SimSnapshot {
+    source_charge: SourceChargeLedger,
     evolution: Option<Arc<crate::circuit::ModalLayout>>,
     ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
@@ -2442,6 +2448,7 @@ impl Simulator {
         Arc::new(SimSnapshot {
             evolution: self.circuit.evolution.clone(),
             ledger: self.scratch.ledger.clone(),
+            source_charge: self.source_charge.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
             bypass_bank: self.circuit.snapshot_bypass(),
@@ -2521,6 +2528,7 @@ impl Simulator {
         self.current_probes.clone_from(&s.probes);
         self.stats.clone_from(&s.stats);
         self.scratch.ledger.clone_from(&s.ledger);
+        self.source_charge.clone_from(&s.source_charge);
         self.controller.clone_from(&s.controller);
         self.scratch.accepted_dd3.clear();
         self.trajectory_hash = s.trajectory_hash;
@@ -2610,6 +2618,7 @@ impl Simulator {
         }
         Ok(Self {
             tangent_scope: TangentScope::for_circuit(&circuit),
+            source_charge: s.source_charge.clone(),
             scratch: TrialScratch {
                 ledger: s.ledger.clone(),
                 ..Default::default()
@@ -2886,6 +2895,7 @@ impl Simulator {
         Ok(Self {
             tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),
+            source_charge: SourceChargeLedger::new(&circuit, &accepted.q),
             lineage: Arc::new(()),
             uic_warnings,
             controller: Controller {
@@ -5746,6 +5756,7 @@ impl Simulator {
         let mut sampled_midpoint = false;
         let mut dense_rate = None;
         let mut observed_stage = None;
+        let mut corrected_ramp = false;
         let (m, mut mid, mut last, report) = match method {
             Method::TrBdf2 => {
                 let k = 2. / (GAMMA * h);
@@ -6100,6 +6111,7 @@ impl Simulator {
                 };
                 let hist = c.fill_active(&mut scratch.history, |i| q[i] / h);
                 let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
+                corrected_ramp = corrected;
                 let (last, report) =
                     stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
@@ -6219,6 +6231,20 @@ impl Simulator {
                 if defect > tolerance {
                     return Err(TrialFailure::newton(end, false, reason.clone().into()));
                 }
+            }
+        }
+        // Normally the accepted DenseStep has all samples. Preserve the
+        // actual one-sided forcing and raw branch currents only when dense
+        // output or the ordinary waveform would no longer reproduce them.
+        scratch.source.currents.clear();
+        if trap_currents || corrected_ramp || incoming.is_some() || outgoing.is_some() {
+            let views = [outgoing.as_ref().unwrap_or(c), c];
+            for src in self.source_charge.sources.iter() {
+                let mut currents = src.currents(views, t..end, method, [&first, &mid, &last]);
+                if corrected_ramp {
+                    currents[2] += src.ramp_correction(c, t, end);
+                }
+                scratch.source.currents.push(currents);
             }
         }
         if trap_currents {
@@ -7258,7 +7284,10 @@ impl Simulator {
                 .circuit
                 .activate_evolution(&mut self.x, &self.guards, &self.current_probes)?
         {
-            self.scratch = TrialScratch::default();
+            self.scratch = TrialScratch {
+                source: std::mem::take(&mut self.scratch.source),
+                ..TrialScratch::default()
+            };
             self.accepted = Accepted::sample(&self.circuit, 0., self.x.clone())?;
             self.accepted.initial_dc = true;
         }
@@ -8723,12 +8752,27 @@ impl Simulator {
                 scratch.last_gear = step_method == Method::Gear2;
             }
             self.stats.accepted += 1;
+            let previous_h = self
+                .controller
+                .previous
+                .as_ref()
+                .map_or(0., |prev| s.start - prev.time);
+            let stored = self
+                .circuit
+                .net_electrical_charge(post.as_ref().map_or(&sample.q, |(a, _)| &a.q));
+            let jump = post
+                .as_ref()
+                .filter(|_| voltage_jump)
+                .map(|(a, _)| (sample.q.as_ref(), a.q.as_ref()));
+            self.source_charge.commit(
+                &s,
+                previous_h,
+                &self.circuit,
+                &mut scratch.source,
+                stored,
+                jump,
+            );
             if let Some(ledger) = &mut scratch.ledger {
-                let previous_h = self
-                    .controller
-                    .previous
-                    .as_ref()
-                    .map_or(0., |prev| s.start - prev.time);
                 ledger.commit(s.method, h, previous_h, &scratch.charge_defects);
             }
             self.stats.min_accepted = self.stats.min_accepted.min(h);

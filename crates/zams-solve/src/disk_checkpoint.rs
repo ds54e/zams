@@ -14,6 +14,7 @@ const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
 // Preserve the V1 wire spelling for every supported adapter preset.
 const ADAPTER_BYPASS: &[u8; 8] = b"MXBYPAS1";
 const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
+const SOURCE_CHARGE: &[u8; 8] = b"SRCCHG01";
 const UIC_START: &[u8; 8] = b"UICSTART";
 const FLOATING_JUMP: &[u8; 8] = b"FLTJUMP1";
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
@@ -153,10 +154,17 @@ impl Simulator {
     }
 
     pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
+        self.encode_bridge_group(None)
+    }
+
+    pub(crate) fn encode_bridge_group(
+        &self,
+        separate_charge: Option<&mut Vec<SourceChargeLedger>>,
+    ) -> Result<Vec<u8>> {
         let (cp, tral) = self.capture_checkpoint(&[])?;
         let mut context = Encoder(Vec::new());
         cp.encode_boundary(&mut context, self.circuit.norton_ports())?;
-        self.encode_disk(None, &context.0, &cp, tral.as_ref())
+        self.encode_disk(None, &context.0, &cp, tral.as_ref(), separate_charge)
     }
 
     fn write_disk(
@@ -171,7 +179,13 @@ impl Simulator {
         if events {
             cp.encode_boundary(&mut boundary, &[])?;
         }
-        let image = self.encode_disk(events.then_some(boundary.0.as_slice()), context, cp, tral)?;
+        let image = self.encode_disk(
+            events.then_some(boundary.0.as_slice()),
+            context,
+            cp,
+            tral,
+            None,
+        )?;
         out.write_all(&image)
             .and_then(|_| out.flush())
             .map_err(|e| error(format!("writing analog checkpoint: {e}")))
@@ -183,6 +197,7 @@ impl Simulator {
         context: &[u8],
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
+        separate_charge: Option<&mut Vec<SourceChargeLedger>>,
     ) -> Result<Vec<u8>> {
         let limit = self.disk_image_limit(cp);
         // The live stencil is a good estimate even when only partly populated.
@@ -301,6 +316,20 @@ impl Simulator {
         let counts = s.rejection_reasons;
         for count in [counts.newton, counts.bound_step, counts.ringing] {
             w.word(count);
+        }
+        // Keep the existing device sections adjacent to their context.
+        if let Some(ledgers) = separate_charge {
+            ledgers.push(cp.source_charge.clone());
+        } else if !cp.source_charge.sources.is_empty()
+            && cp.source_charge.steps != 0
+            && cp
+                .source_charge
+                .uniform_be(&self.circuit, &self.config, &cp.stats, cp.time)
+                .as_ref()
+                != Some(&cp.source_charge)
+        {
+            w.0.extend_from_slice(SOURCE_CHARGE);
+            cp.source_charge.encode(&mut w);
         }
         if !self.circuit.line_history.is_empty() {
             w.word(LINE_HISTORY);
@@ -785,6 +814,24 @@ impl Simulator {
             .into_iter()
             .try_fold(cp.stats.rejected, u64::checked_sub)
             .ok_or_else(invalid)?;
+        // A legacy image without reconstructible history starts a new
+        // diagnostic at the restored charge, independent of the live template.
+        let launch_charge = cp.source_charge.initial_charge;
+        cp.source_charge = SourceChargeLedger::new(&circuit, &cp.q);
+        if let Some(rest) = r.0.strip_prefix(SOURCE_CHARGE) {
+            r.0 = rest;
+            cp.source_charge.decode(&mut r)?;
+        } else if cp.source_charge.sources.is_empty() {
+            // A passive discharge has no per-source history. The compatible
+            // simulator supplies the launch charge, the image supplies Q(t).
+            cp.source_charge.initial_charge = launch_charge;
+            cp.source_charge.steps = cp.stats.accepted;
+        } else if let Some(replayed) =
+            cp.source_charge
+                .uniform_be(&circuit, &self.config, &cp.stats, cp.time)
+        {
+            cp.source_charge = replayed;
+        }
         if !circuit.line_history.is_empty() {
             if r.word()? != LINE_HISTORY {
                 return Err(invalid());
