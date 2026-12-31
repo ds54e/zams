@@ -1457,6 +1457,52 @@ fn control_sample_limit_precedes_large_transient_allocation() {
 }
 
 #[test]
+fn issue_1624_bare_destroy_after_destroy_all_preserves_const() {
+    both_modes(
+        "constant plot
+V1 in 0 1
+.control
+let kept=42
+op
+destroy all
+destroy
+echo $curplot
+print kept
+.endc
+.end",
+        |_, out| {
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+            assert_eq!(printed(out, "kept"), [42.]);
+        },
+    );
+}
+
+#[test]
+fn issue_1624_destroy_const_preserves_op_and_the_fallback_plot() {
+    both_modes(
+        "constant plot
+V1 in 0 1
+.control
+let kept=42
+op
+destroy const
+echo $curplot
+print v(in)
+destroy all
+echo $curplot
+print kept
+.endc
+.end",
+        |_, out| {
+            assert!(out.lines().any(|line| line == "op1"), "{out}");
+            assert_eq!(printed(out, "v(in)"), [1.]);
+            assert!(out.lines().any(|line| line == "const"), "{out}");
+            assert_eq!(printed(out, "kept"), [42.]);
+        },
+    );
+}
+
+#[test]
 fn issue_1624_destroy_selects_the_newest_remaining_plot() {
     both_modes(
         "divider

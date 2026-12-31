@@ -309,8 +309,8 @@ pub(super) struct State {
     assertions: BTreeMap<usize, bool>,
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
-    // Preserve creation order across analysis kinds,
-    // including user plots and the two plots produced by a noise sweep.
+    // Live plots in creation order across analysis kinds. The permanent
+    // const plot is always first, even after destroy all.
     plot_order: Vec<String>,
     current: String,
     plot_suffix: usize,
@@ -992,6 +992,13 @@ impl State {
         }
     }
 
+    fn insert_plot(&mut self, kind: &str, data: Data) -> String {
+        let name = self.plot_name(kind);
+        self.plots.insert(name.clone(), data);
+        self.plot_order.push(name.clone());
+        name
+    }
+
     pub(super) fn store<'a>(
         &mut self,
         mut plot: Plot,
@@ -1002,7 +1009,6 @@ impl State {
         pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
         let kind = run.analysis;
-        let mut name = self.plot_name(kind);
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             point,
@@ -1036,15 +1042,12 @@ impl State {
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
             let totals = data.integrated_noise();
-            self.plot_order.push(name.clone());
-            self.plots.insert(name, data);
-            name = self.plot_name(kind);
+            self.insert_plot(kind, data);
             data = totals;
         }
-        self.plot_order.push(name.clone());
-        self.plots.insert(name.clone(), data);
-        // Fourier readouts accompany the transient. Keep them addressable
-        // by plot name without changing the default for subsequent commands.
+        let name = self.insert_plot(kind, data);
+        // Fourier readouts participate in destroy order, but creating one
+        // keeps the transient selected for subsequent commands.
         if kind != "four" {
             self.current.clone_from(&name);
         }
@@ -1309,10 +1312,8 @@ impl State {
                     if name == "new" {
                         self.budget.reserve(1, 0, 0)?;
                         self.sweeps.clear();
-                        name = self.plot_name("unknown");
-                        self.plot_order.push(name.clone());
-                        self.plots.insert(
-                            name.clone(),
+                        name = self.insert_plot(
+                            "unknown",
                             Data {
                                 scale: self.plots["const"].scale.clone(),
                                 ..Default::default()
@@ -1801,7 +1802,16 @@ impl State {
                 }
             }
             "destroy" => {
-                if args.eq_ignore_ascii_case("all") {
+                let target = if args.is_empty() {
+                    self.current.clone()
+                } else {
+                    args.to_ascii_lowercase()
+                };
+                // A bare destroy can also target the permanent plot.
+                if target == "const" {
+                    return Ok(());
+                }
+                if target == "all" {
                     self.plot_suffix = 1;
                     self.sweeps.clear();
                     self.plot_order.truncate(1);
@@ -1814,11 +1824,11 @@ impl State {
                     });
                 } else {
                     let targets = if args.is_empty() {
-                        self.sweep_plots(&self.current)
+                        self.sweep_plots(&target)
                     } else {
-                        vec![args.to_ascii_lowercase()]
+                        vec![target]
                     };
-                    for target in targets.into_iter().filter(|name| name != "const") {
+                    for target in targets {
                         let plot = self
                             .plots
                             .remove(&target)
@@ -1828,7 +1838,8 @@ impl State {
                     self.plot_order.retain(|name| self.plots.contains_key(name));
                 }
                 if !self.plots.contains_key(&self.current) {
-                    self.current.clone_from(self.plot_order.last().unwrap());
+                    let next = self.plot_order.last().map_or("const", String::as_str);
+                    next.clone_into(&mut self.current);
                 }
             }
             "meas" | "measure" => {
@@ -2079,9 +2090,7 @@ impl Session<'_> {
                 };
                 self.plots.push(plot);
             }
-            let key = vm.plot_name("four");
-            vm.plot_order.push(key.clone());
-            vm.plots.insert(key.clone(), data);
+            let key = vm.insert_plot("four", data);
             vm.sweeps.last_mut().unwrap().push((point, key));
             self.report.runs.push(run);
         }
