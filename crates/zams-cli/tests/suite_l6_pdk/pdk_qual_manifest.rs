@@ -100,14 +100,17 @@ fn tier_a_filter_ac_and_noise_match_the_rc_response() {
             "tests/pdk_qual/decks/noise_filter.sp",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ])
     };
     let ac = sweep("ac");
     let noise = sweep("noise");
-    assert_eq!(ac["columns"].array()[3].string(), "magnitude");
-    assert_eq!(noise["columns"].array()[1].string(), "output_psd");
+    let (ac, noise) = (
+        &ac["runs"].array()[0]["table"],
+        &noise["runs"].array()[0]["table"],
+    );
+    assert_eq!(ac["columns"].array()[3]["name"].string(), "magnitude");
+    assert_eq!(noise["columns"].array()[1]["name"].string(), "output_psd");
     let gains = ac["rows"].array();
     let spectra = noise["rows"].array();
     assert_eq!(gains.len(), 5);

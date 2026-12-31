@@ -114,9 +114,9 @@ R1 in x 1
 C1 x 0 {cap}
 R2 x out 10
 C2 out 0 1p";
-    let log = simulate_deck(body, &["--rc-fmax", "10G", "--verbose"]);
+    let log = simulate_deck(body, &["--preset", "mx", "--verbose"]);
     let (first, second) = log.split_once("sim tstop=").unwrap();
-    assert!(first.contains("--rc-fmax eliminated 0 nodes"), "{log}");
+    assert!(first.contains("reduction_count=0"), "{log}");
     assert!(!first.contains("TICER fmax"), "{log}");
     assert!(second.contains("reduction_count=1"), "{log}");
     assert_eq!(second.matches("TICER fmax").count(), 1, "{log}");

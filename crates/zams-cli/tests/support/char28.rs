@@ -16,8 +16,7 @@ impl Case {
             "spec.toml",
             "--out",
             "cell.lib",
-            "--format",
-            "json",
+            "--json",
             "--audit",
         ]);
         cmd

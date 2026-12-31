@@ -699,9 +699,15 @@ fn diff_extreme_opposite_values_can_have_finite_rms() {
 
 impl Fixture {
     fn diff_json(&self, args: &[&str], code: i32) -> json::Json {
-        let out = self.run(&[&["diff"][..], args, &["--format", "json"]].concat());
+        let out = self.run(&[&["diff"][..], args, &["--json"]].concat());
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
-        json::parse(std::str::from_utf8(&out.stdout).unwrap())
+        let json::Json::Object(mut report) = json::parse(std::str::from_utf8(&out.stdout).unwrap())
+        else {
+            panic!("missing diff report")
+        };
+        assert_eq!(report["schema"].string(), "zams.result/3");
+        assert_eq!(report["exit_code"].number(), f64::from(code));
+        report.remove("summary").unwrap()
     }
 
     fn trace(&self, name: &str, samples: &[[f64; 2]]) {

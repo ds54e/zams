@@ -137,11 +137,7 @@ Rq q 0 100k
                 .unwrap();
             assert_eq!(out.status.code(), Some(5), "{out:?}");
             // Compare every byte except the thread count in provenance.
-            String::from_utf8(out.stdout).unwrap().replacen(
-                &format!("\"threads\":{threads}"),
-                "\"threads\":1",
-                1,
-            )
+            crate::result::serial_provenance(std::str::from_utf8(&out.stdout).unwrap())
         };
         let single = verify("1");
         assert_eq!(single, verify("4"));

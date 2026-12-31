@@ -54,8 +54,7 @@ impl Bench {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{deck}\n{out:?}");
-            self.read("full.json")
-                .replacen(&format!("\"threads\":{workers}"), "\"threads\":1", 1)
+            crate::result::serial_provenance(&self.read("full.json"))
         });
         assert_eq!(one, four, "{deck}");
         json::parse(&one)

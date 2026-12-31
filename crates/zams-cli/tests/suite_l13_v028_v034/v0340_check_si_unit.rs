@@ -265,7 +265,8 @@ fn result_v2(out: &std::process::Output, code: i32, status: &str) -> String {
     json.skip_value(16).unwrap();
     assert!(json.rest().is_empty(), "{text}");
     for field in [
-        r#""schema":"zams.result/3","command":"check""#.to_owned(),
+        r#""schema":"zams.result/3""#.to_owned(),
+        r#""command":"check""#.to_owned(),
         format!(r#""status":"{status}","exit_code":{code},"#),
     ] {
         assert!(text.contains(&field), "missing {field} in {text}");

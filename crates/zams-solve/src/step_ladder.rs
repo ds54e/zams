@@ -765,8 +765,10 @@ fn checkpoint_tags_are_distinct_and_ordered() -> Result<()> {
     let default = sim.checkpoint(&[])?;
     sim.config.step_ladder = true;
     let grid = sim.checkpoint(&[])?;
+    let base = simulator(Config::default())?.test_params_with_policy(Some(&sim))?;
+    assert_ne!(base, default.static_params_hash());
     let tagged = |tag, value| {
-        let mut hash = crate::fingerprint::Digest(default.static_params_hash());
+        let mut hash = crate::fingerprint::Digest(base);
         hash.words(&[u64::from_le_bytes(tag), value]);
         hash.0
     };

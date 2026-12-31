@@ -65,10 +65,7 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
             "--config",
             "views.json",
         ];
-        let report = success(b.cosim(
-            "dut.sp",
-            &[&opts[..], &["--ie-report", "--format", "json"]].concat(),
-        ));
+        let report = success(b.cosim("dut.sp", &[&opts[..], &["--ie-report", "--json"]].concat()));
         assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
         let kinds: Vec<_> = report
             .split("\"kind\":\"")
@@ -214,11 +211,13 @@ fn acmi_rejects_bad_shapes_before_printing_a_partial_report() {
             "dut.sv",
             "--top",
             "sar",
-            "--format",
-            "json",
+            "--json",
         ]);
         assert!(
-            !out.status.success() && out.stdout.is_empty(),
+            !out.status.success()
+                && super::json::parse(std::str::from_utf8(&out.stdout).unwrap())["runs"]
+                    .array()
+                    .is_empty(),
             "{decl} {out:?}"
         );
     }
@@ -242,14 +241,15 @@ fn acmi_report_is_independent_of_object_order_and_keeps_pad_and_real_settings() 
                     fields.join(",")
                 ),
             );
-            success(b.run(&[
-                "cosim",
-                "--ie-report",
-                "--connect",
-                "map.json",
-                "--format",
-                format,
-            ]))
+            success(
+                b.run(
+                    &[
+                        &["cosim", "--ie-report", "--connect", "map.json"][..],
+                        super::ie_report::report_flags(format),
+                    ]
+                    .concat(),
+                ),
+            )
         };
         let first = report(&fields);
         fields.reverse();
@@ -314,7 +314,7 @@ endmodule"#,
             "xezim",
             &["--xezim-bin", bin.to_str().unwrap()],
         );
-        for ext in ["xwf2", "events"] {
+        for ext in ["zwf", "events"] {
             assert!(
                 b.bytes(&format!("icarus.{ext}")) == b.bytes(&format!("xezim.{ext}")),
                 "{ext}"

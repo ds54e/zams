@@ -56,7 +56,7 @@ fn split_real(mode: &str) {
                 &format!("{writer}-vpi"),
             ];
             b.recording("mixed.sp", "sar", reader, &[&options[..], &flags].concat());
-            for ext in ["xwf2", "events"] {
+            for ext in ["zwf", "events"] {
                 let expected = b.bytes(&format!("icarus-sv.{ext}"));
                 for suffix in ["", "-sv", "-vpi"] {
                     assert!(

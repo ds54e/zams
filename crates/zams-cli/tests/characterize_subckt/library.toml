@@ -1,4 +1,4 @@
-# Run from this directory with zams char --liberty library.toml --out std.lib --format json
+# Run from this directory with zams char --liberty library.toml --out std.lib --json
 netlist = "cells.sp"
 subckts = ["AND2", "AND3", "AOI21", "AOI22", "BUF", "INVX4", "MAJ3", "MUX2", "NAND3", "NAND4", "NOR3", "NOR4", "OAI21", "OAI22", "OR2", "OR3", "XNOR2", "XOR2"]
 slews_ps = [10, 40]

@@ -5,6 +5,8 @@ mod json;
 #[allow(dead_code)]
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/char28.rs"]
 mod support;
 
@@ -450,9 +452,9 @@ fn clocked_cmos_path_matches_opensta_timing_and_power() {
     let dir = Case::new();
     let (lib, report) = &*FOUR;
     let report = json::parse(report);
-    assert_eq!(report["schema"].string(), "zams.char/1");
-    assert_eq!(report["status"].string(), "PASS");
-    check_library(lib, &report["payload"]);
+    assert_eq!(report["schema"].string(), "zams.result/3");
+    assert_eq!(report["status"].string(), "COMPLETED");
+    check_library(lib, &report["summary"]);
 
     let sim = simulate(&dir, PATH_SPICE, "gear");
     let measures = &sim["runs"].array()[0]["measurements"];
@@ -493,7 +495,7 @@ fn clocked_cmos_path_matches_opensta_timing_and_power() {
         assert!(value > 0. && value < 0.5e-9, "SPICE {key}: {value:e}");
     }
 
-    let validator = report["payload"]["external_check"].string();
+    let validator = report["summary"]["external_check"].string();
     let Some(sta) = oracle::sta() else {
         assert_eq!(validator, "NOT_CHECKED");
         return;
@@ -520,21 +522,29 @@ fn liberty_and_audit_bytes_match_across_worker_counts() {
     assert!(one == *four, "Liberty differs between one and four workers");
     let sha = hex(&sha256_bytes(one.as_bytes()));
     assert_eq!(
-        json::parse(&serial)["payload"]["liberty_sha256"].string(),
+        json::parse(&serial)["summary"]["liberty_sha256"].string(),
         sha
     );
 
-    // zams.envelope/1 records the requested worker count. Assert its exact
-    // location and value, then compare every byte on either side, including
-    // the complete serialized audit payload, without reformatting the JSON.
-    let (header1, payload1) = serial
-        .split_once(r#","threads":1,"deterministic":true},"payload":"#)
-        .unwrap();
-    let (header4, payload4) = parallel
-        .split_once(r#","threads":4,"deterministic":true},"payload":"#)
-        .unwrap();
-    assert_eq!(header1, header4);
-    assert!(payload1 == payload4, "audit payload differs across workers");
+    let audit = |text: &str, threads| {
+        let doc = json::parse(text);
+        assert_eq!(doc["provenance"]["threads"].number(), threads);
+        assert_eq!(doc["determinism"]["thread_count"].number(), threads);
+        let [artifact] = doc["artifacts"].array() else {
+            panic!("expected exactly one Liberty artifact");
+        };
+        assert_eq!(artifact["sha256"].string(), sha);
+        assert_eq!(artifact["bytes"].number(), one.len() as f64);
+        let path = artifact["path"].string();
+        assert_eq!(std::path::Path::new(path).file_name().unwrap(), "cell.lib");
+        // Each run owns a different temporary output directory.
+        result::serial_provenance(text).replace(&path.replace('\\', "\\\\"), "cell.lib")
+    };
+    assert!(
+        audit(&serial, 1.) == audit(parallel, 4.),
+        "audit differs across workers"
+    );
+    let payload1 = serial.split_once(r#""summary":"#).unwrap().1;
     println!(
         "1T/4T Liberty SHA-256 {sha}, {} identical audit bytes",
         payload1.len()
@@ -604,7 +614,7 @@ cl y 0 12f
         let report = json::parse(&String::from_utf8(out.stdout).unwrap());
         assert_eq!(report["status"].string(), "ERROR");
         assert!(
-            report["payload"]["error"].string().contains(expected),
+            report["summary"]["error"].string().contains(expected),
             "{err}"
         );
         assert!(

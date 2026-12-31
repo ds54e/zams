@@ -94,13 +94,23 @@ Y1 a 0 nport file="A.s1p"
         let run = |path, code| {
             f.run(
                 &[
-                    "study", "sim", "--corner", "A=a.sp", "--corner", corner, "--jobs", jobs,
-                    "--probe", "v(in)", "-o", path,
+                    "study",
+                    "sim",
+                    "--corner",
+                    "A=a.sp",
+                    "--corner",
+                    corner,
+                    "--jobs",
+                    jobs,
+                    "--probe",
+                    "v(in)",
+                    "--raw-out",
+                    path,
                 ],
                 code,
             )
         };
-        run("-", 0);
+        run("{corner}.raw", 0);
         let (out, err) = run("{corner}.s1p", 2);
         assert!(out.is_empty() && err.contains("overwrite input"), "{err}");
         assert_eq!(fs::read(f.0.join("A.s1p")).unwrap(), original.as_bytes());
@@ -200,7 +210,8 @@ R1 a 0 1000 tc1=.01
             0,
         );
         let report = json::parse(&out);
-        let runs = report["corners"].array()[0]["runs"].array();
+        let runs = report["runs"].array();
+        assert!(runs.iter().all(|run| run["corner"].string() == "A"));
         assert_eq!(runs.len(), temp.split(',').count());
         for (run, r) in runs.iter().zip([1230., 1330.]) {
             close(run["measurements"]["i"].number(), -1. / r, 1e-14);
@@ -503,16 +514,22 @@ fn pvt_missing_nport_is_local_to_its_corner() {
             "--probe",
             "v(a)",
             "-o",
-            "{corner}.json",
+            "study.json",
+            "--raw-out",
+            "{corner}.raw",
         ],
         3,
     );
     assert!(err.contains("[B]") && err.contains("missing.s1p"), "{err}");
-    assert!(f.0.join("A.json").is_file());
-    for (name, code) in [("A", 0.), ("B", 3.)] {
-        let doc = json::parse(&fs::read_to_string(f.0.join(format!("{name}.json"))).unwrap());
-        assert_eq!(doc["exit_code"].number(), code);
-    }
+    assert!(f.0.join("A.raw").is_file());
+    assert!(!f.0.join("B.raw").exists());
+    let doc = json::parse(&fs::read_to_string(f.0.join("study.json")).unwrap());
+    assert_eq!(doc["exit_code"].number(), 3.);
+    assert_eq!(doc["runs"].array().len(), 1);
+    let point = &doc["runs"].array()[0];
+    assert_eq!(point["corner"].string(), "A");
+    assert_eq!(point["t_last"].number(), 2e-9);
+    assert_eq!(doc["diagnostics"].array()[0]["corner"].string(), "B");
 }
 
 #[test]

@@ -186,6 +186,7 @@ fn transient(
     } else {
         1
     };
+    config.policy_inputs = sim::deck_policy_inputs(deck)?;
     config.observe_trajectory_hash = false;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
@@ -272,6 +273,16 @@ fn transient(
     measures.report(&mut log)?;
     if !json {
         return Ok(Row { body, log });
+    }
+    if crate::outcome::json() {
+        sim::append_run_policy(
+            &mut metadata,
+            &sim,
+            crate::solver_options::Preset::Cx,
+            false,
+            0,
+        )?;
+        sim::append_ordering(&mut metadata, &sim);
     }
     let stats = sim.tral_stats();
     let body = format!(

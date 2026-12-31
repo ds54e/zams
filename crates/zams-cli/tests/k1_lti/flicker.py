@@ -6,6 +6,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
+
 zams, case, bundle = sys.argv[1:]
 tests = Path(__file__).resolve().parents[1]
 
@@ -14,7 +17,7 @@ def run(deck, *args, error=None):
     if args[0] == "pnoise":
         args = ("pss", "--pnoise", *args[1:])
     Path("bench.sp").write_text(deck)
-    p = subprocess.run([zams, *args, "--netlist", "bench.sp"], capture_output=True, text=True)
+    p = (subprocess.run if args[0] == "sim" else run_report)([zams, *args, "--netlist", "bench.sp"], capture_output=True, text=True)
     if error:
         assert p.returncode and not p.stdout and error in p.stderr, p
     else:
@@ -29,7 +32,7 @@ def replay(deck, *args):
 
 
 def spectrum(deck, *args):
-    data = json.loads(replay(deck, *args, "--format", "json"))
+    data = json.loads(replay(deck, *args, "--json"))
     rows = list(csv.DictReader(run(deck, *args).splitlines()))
     assert len(data["rows"]) == len(rows) > 0
     for row, values in zip(rows, data["rows"]):
@@ -77,7 +80,7 @@ pn (out 0) pnoise start=0.1 stop=0.2 lin=1 flicker=yes"""
             f = row["frequency_hz"]
             expected = white + 1e-8 * (1/f + (1/(1-f) + 1/(1+f))/16)
             assert math.isclose(row["output_psd"], expected, rel_tol=1e-10)
-        run(spice, *args, "--frequency", "0.1,1", "--format", "json", error="singular")
+        run(spice, *args, "--frequency", "0.1,1", "--json", error="singular")
         run(spice, *args, "--top-k", "2", error="totals")
         run(spice.replace("yes", "no"), *args, "--flicker", error="conflicts")
     pnoise = spice.replace(".hbnoise v(out) lin 2 0.1 0.2 flicker=yes", "")
@@ -120,12 +123,12 @@ analog I(out) <+ flicker_noise(1e-14,1); endmodule""")
 R1 (out 0) resistor r=1k
 t tran step=1u stop=16.384m noisefmax=500k noiseseed=31 noiseflicker=yes"""
     args = ["sim", "--typed-vams", "noise.va", "--probe", "v(out)"]
-    trace = replay(spice, *args, "--save-state", "state", "--save-at", "8e-3")
+    trace = replay(spice, *args, "--save-state", "state", "--save-at", "8ms")
     assert trace == run(spectre, *args)
     assert trace == run(base, *args, "--noise-fmax", "500k", "--noise-seed", "31", "--noise-flicker")
     tail = run(spice, *args, "--threads", "20", "--restart", "state").splitlines()[1:]
     assert tail and tail == trace.splitlines()[-len(tail):]
-    report = json.loads(run(spice, *args, "--json-out", "-"))
+    report = json.loads(run(spice, *args, "--json"))
     assert report["runs"][0]["trannoise"] == dict(seed=31, scale=1, fmax_hz=500000, flicker=True)
     x = [float(row["v(out)"]) for row in csv.DictReader(trace.splitlines())]
 

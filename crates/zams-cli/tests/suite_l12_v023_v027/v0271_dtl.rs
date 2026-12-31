@@ -33,7 +33,7 @@ fn parity(b: &Bench, extra: &[&str]) {
     assert!(saved.contains("branch.t_actual=20"), "{saved}");
     let cold = run("cold", &["--branch-stim", "steps"]);
     let branch = run("branch", &["--restart", "image", "--branch-stim", "steps"]);
-    for ext in ["events", "fst", "xwf2"] {
+    for ext in ["events", "fst", "zwf"] {
         assert!(
             b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")),
             "{ext}"
@@ -89,7 +89,7 @@ fn invalid_edges_and_plain_restore() {
     }
     b.put("steps", "#zams.dtl/1 tick_fs=1000\n");
     b.ok("empty", &strict);
-    for ext in ["events", "fst", "xwf2"] {
+    for ext in ["events", "fst", "zwf"] {
         assert!(b.bytes(&format!("empty.{ext}")) == b.bytes(&format!("saved.{ext}")));
     }
     let src = String::from_utf8(b.bytes("dut.sv")).unwrap();
@@ -254,7 +254,7 @@ fn sampled_and_crossing_ticks() {
                 "steps",
             ],
         );
-        for ext in ["events", "fst", "xwf2"] {
+        for ext in ["events", "fst", "zwf"] {
             assert!(b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")));
         }
     }
@@ -333,7 +333,7 @@ fn three_islands_follow_one_host_bus() {
                 "steps",
             ],
         );
-        for ext in ["events", "fst", "xwf2"] {
+        for ext in ["events", "fst", "zwf"] {
             assert!(
                 b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")),
                 "{n} {ext}"

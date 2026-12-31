@@ -402,7 +402,7 @@ fn repeating_pwl_exact_fourier() {
         "deck.sp",
         "triangle\nI1 0 out PWL(0 0 250n 1 500n 0) R=0\nR1 out 0 1\n.hb 1meg 7\n.end\n",
     );
-    let pure = b.ok("hb --probe v(out) --format json");
+    let pure = b.ok("hb --probe v(out) --json");
     assert!(pure.contains("null") && !pure.contains("NaN"), "{pure}");
     let a = 4. / std::f64::consts::PI.powi(2);
     for (h, expected) in [0.5, 1., a, 0., 0., 0., a / 9., 0.].into_iter().enumerate() {

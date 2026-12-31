@@ -218,7 +218,7 @@ fn threads_zero_ulp_json() {
                 .len(),
             10000
         );
-        let comparable = out.replace(&format!("\"threads\":{n}"), "");
+        let comparable = crate::result::serial_provenance(&out);
         assert_eq!(&comparable, baseline.get_or_insert(comparable.clone()));
     }
 }
@@ -246,11 +246,17 @@ fn retired_names_refuse_grouped_forms_work() {
         "four",
         "fft",
         "wave slice",
+        "tran",
     ] {
-        let j = b.doc(&cmd.split_whitespace().collect::<Vec<_>>(), 2);
-        assert!(j["diagnostics"].array()[0]["message"]
-            .string()
-            .contains("Use zams"));
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args(cmd.split_whitespace())
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("{cmd} replaced_by ")));
     }
     for cmd in [
         "study",
@@ -261,7 +267,7 @@ fn retired_names_refuse_grouped_forms_work() {
         "mismatch dc",
         "hb",
         "sp",
-        "tran",
+        "sim",
     ] {
         assert!(b
             .run(
@@ -683,7 +689,7 @@ impl Case {
             } else {
                 String::new()
             };
-            let normalize = |text: String| text.replacen(r#""threads":4"#, r#""threads":1"#, 1);
+            let normalize = |text: String| crate::result::serial_provenance(&text);
             (plain, file, normalize(preview), normalize(full))
         };
         let one = run("1");
@@ -901,7 +907,8 @@ R2 x 0 1k
     );
     let sim = ["sim", "sweep.sp", "--probe", "v(out)"];
     let stdout = b.doc(&[&sim[..], &["-o", "out.json"]].concat(), 4);
-    let csv = b.run(&[&sim[..], &["-o", "alias.json"]].concat(), 4);
+    b.run(&[&sim[..], &["--out", "alias.json"]].concat(), 4);
+    let csv = b.run(&sim, 4);
     assert!(csv.starts_with("lim,time_s,v(out)"));
     for doc in [
         stdout,
@@ -2099,7 +2106,9 @@ fn issue_1026_four_deck_preserves_the_harmonic_table_in_the_envelope() {
     ];
     let j = b.doc(&args, 0);
     let table = &j["runs"].array()[0]["table"];
-    let bare = parse(&b.run(&[&args[..], &["--format", "json"]].concat(), 0));
+    b.run(&[&args[..], &["-o", "four.json"]].concat(), 0);
+    let full = parse(&b.read("four.json"));
+    let bare = &full["runs"].array()[0]["table"];
     assert_eq!(
         table["columns"].array()[1]["name"].string(),
         "fundamental_hz"

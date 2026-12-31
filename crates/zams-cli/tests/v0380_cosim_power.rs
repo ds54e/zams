@@ -8,6 +8,7 @@ mod executable;
 #[allow(dead_code)]
 #[path = "../src/cosim/layout.rs"]
 mod layout;
+use wave_a::result;
 #[path = "cosim/verilator.rs"]
 mod verilator;
 #[path = "support/wave_a.rs"]
@@ -121,7 +122,7 @@ fn deterministic(b: &Bench, backend: &str, flags: &[&str], code: i32) -> Json {
     // Compare the full JSON, including all physical times and both hashes.
     assert!(cold.contains("\"threads\":1"));
     assert!(parallel.contains("\"threads\":4"));
-    assert_eq!(cold, parallel.replacen("\"threads\":4", "\"threads\":1", 1));
+    assert_eq!(cold, result::serial_provenance(&parallel));
     json::parse(&cold)
 }
 

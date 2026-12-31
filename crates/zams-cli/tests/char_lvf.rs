@@ -62,8 +62,7 @@ fn audited(
         "cell.toml",
         "--out",
         "cell.lib",
-        "--format",
-        "json",
+        "--json",
         "--lvf",
         "--lvf-mc",
         "1000",
@@ -80,7 +79,7 @@ fn audited(
     }
     let report = b.ok(&args);
     let lib = b.text("cell.lib");
-    let payload = fields(fields(&report)["payload"]);
+    let payload = fields(fields(&report)["summary"]);
     if let Some(program) = sta {
         // The CLI's strict validator runs read_liberty on these bytes, checks
         // the loaded library and cell count, and rejects warnings and errors.
@@ -305,12 +304,12 @@ fn lvf_rejects_bad_covariance_and_never_publishes_a_failed_draw() {
     }
     // A very large threshold offset prevents switching on the first real
     // transient. Keep the unmodified destination and all attempt counts.
-    let bad = ["--lvf-avt", "4", "--lvf-mc", "1000", "--format", "json"];
+    let bad = ["--lvf-avt", "4", "--lvf-mc", "1000", "--json"];
     let result = b.run(&[&args[..], &bad].concat(), false);
     let text = String::from_utf8(result.stdout).unwrap();
     let doc = fields(&text);
     assert_eq!(doc["status"], r#""FAIL""#);
-    let payload = fields(doc["payload"]);
+    let payload = fields(doc["summary"]);
     assert!(payload["error"].contains("sample 0"), "{text}");
     let lvf = fields(payload["lvf"]);
     assert_eq!(lvf["attempted_samples"], "1");
@@ -349,10 +348,9 @@ temp_c = 10
         "--power",
         "--power-unit",
         "1uW",
-        "--format",
-        "json",
+        "--json",
     ]);
-    let payload = fields(fields(&text)["payload"]);
+    let payload = fields(fields(&text)["summary"]);
     let corners = Json::new(payload["corners"], "corner reports")
         .array(|j| {
             let start = j.rest();

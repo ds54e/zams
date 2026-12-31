@@ -4580,7 +4580,12 @@ fn mx_configured_gear_policy() -> Result<()> {
         }
         assert_eq!(sim.trajectory_hash, trajectory, "{method:?} {preset:?}");
         if sim.circuit.solver_policy()? == zams_api::SolverPolicy::default() {
-            assert_eq!(sim.checkpoint(&[])?.static_params_hash(), params);
+            // Preserve the frozen pre-cutover hash and independently check
+            // that the live key includes the complete policy record.
+            assert_eq!(sim.test_params_with_policy(None)?, params);
+            let current = sim.test_params_with_policy(Some(&sim))?;
+            assert_ne!(current, params);
+            assert_eq!(sim.checkpoint(&[])?.static_params_hash(), current);
         }
     }
 

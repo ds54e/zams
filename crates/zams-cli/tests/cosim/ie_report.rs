@@ -118,17 +118,29 @@ amsd {
     }
 }
 
+pub(super) fn report_flags(format: &str) -> &'static [&'static str] {
+    match format {
+        "json" => &["--json"],
+        "table" => &["--format", "table"],
+        _ => panic!("unexpected format {format}"),
+    }
+}
+
 fn mapped_report(b: &Bench, format: &str, config: &str) -> std::process::Output {
-    b.run(&[
-        "cosim",
-        "--connect",
-        "map.json",
-        "--config",
-        config,
-        "--ie-report",
-        "--format",
-        format,
-    ])
+    b.run(
+        &[
+            &[
+                "cosim",
+                "--connect",
+                "map.json",
+                "--config",
+                config,
+                "--ie-report",
+            ][..],
+            report_flags(format),
+        ]
+        .concat(),
+    )
 }
 
 #[test]
@@ -145,7 +157,11 @@ fn matching_ie_card_does_not_hide_an_unmatched_card() {
         let out = mapped_report(&b, "json", "views.cfg");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{err}");
-        assert!(out.stdout.is_empty());
+        assert!(
+            json::parse(std::str::from_utf8(&out.stdout).unwrap())["runs"]
+                .array()
+                .is_empty()
+        );
         assert!(
             err.contains(r#"IE card "top.core.pad" matches no boundary pins"#),
             "{err}"
@@ -168,7 +184,7 @@ fn a2d_pin_inherits_its_instance_ie_card() {
     );
     let report = success(mapped_report(&b, "json", "views.json"));
     let doc = json::parse(&report);
-    let pin = &doc["boundaries"].array()[0];
+    let pin = &doc["summary"]["boundaries"].array()[0];
     assert_eq!(pin["kind"].string(), "E2L");
     assert_eq!(pin["low_ratio"].number(), 0.2);
     assert_eq!(pin["tx_s"].number(), 3e-12);
@@ -187,7 +203,8 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
     }}}"#,
     );
     let report = |format: &str, config: &str| {
-        let standalone = success(b.run(&["cosim", "--ie-report", config, "--format", format]));
+        let standalone =
+            success(b.run(&[&["cosim", "--ie-report", config][..], report_flags(format)].concat()));
         let mapped = success(mapped_report(&b, format, config));
         (standalone, mapped)
     };
@@ -204,9 +221,9 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
     let config = json::parse(&docs.0);
     let map = json::parse(&docs.1);
     for doc in [&config, &map] {
-        assert_eq!(doc["schema_version"].number(), 1.);
+        assert_eq!(doc["schema"].string(), "zams.result/3");
     }
-    let instances = config["instances"].array();
+    let instances = config["summary"]["instances"].array();
     let views: Vec<_> = instances
         .iter()
         .map(|r| (r["instance"].string(), r["view"].string()))
@@ -221,7 +238,7 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
             ("top.io", "veryl"),
         ]
     );
-    let pins = map["boundaries"].array();
+    let pins = map["summary"]["boundaries"].array();
     assert_eq!(pins.len(), 3);
     for (pin, (kind, port, node, scope)) in pins.iter().zip([
         ("L2E", "drive[0]", "a", 3),
@@ -273,14 +290,7 @@ fn issue_1003_receiver_delay_is_invalid_on_outputs_but_can_be_inherited() {
         "rules":{"shared":{"tx_x_ps":3}},
         "ports":{"d2a":[{"port":"q","node":"q","rule":"shared"}],
                  "a2d":[{"port":"d","node":"vdd","rule":"shared"}]}}}"#;
-    let report = [
-        "cosim",
-        "--ie-report",
-        "--connect",
-        "map.json",
-        "--format",
-        "json",
-    ];
+    let report = ["cosim", "--ie-report", "--connect", "map.json", "--json"];
     for field in ["tx_ps", "tx_x_ps"] {
         for value in [0, 300] {
             b.put(
@@ -300,7 +310,7 @@ fn issue_1003_receiver_delay_is_invalid_on_outputs_but_can_be_inherited() {
     }
     b.put("map.json", map);
     let doc = json::parse(&success(b.run(&report)));
-    let pins = doc["boundaries"].array();
+    let pins = doc["summary"]["boundaries"].array();
     assert_eq!(pins[0]["kind"].string(), "L2E");
     assert_eq!(pins[0]["tx_s"].number(), 0.);
     assert_eq!(pins[0]["tx_x_s"].number(), 0.);
@@ -395,9 +405,16 @@ fn v060_ie_report_rejects_invalid_inherited_thresholds_before_output() {
         &CONFIG.replace(r#""rlo":50"#, r#""low_ratio":0.9"#),
     );
     for format in ["table", "json"] {
-        let out = b.run(&["cosim", "--ie-report", "bad.json", "--format", format]);
+        let out = b.run(
+            &[
+                &["cosim", "--ie-report", "bad.json"][..],
+                report_flags(format),
+            ]
+            .concat(),
+        );
         let error = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(out.stdout.is_empty(), format == "table");
         assert!(
             error.contains("top.core.pad") && error.contains("low_ratio < high_ratio"),
             "{error}"

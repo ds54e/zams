@@ -967,10 +967,9 @@ Vprobe ret fb 0
         assert!((measured["unity_gain_hz"].number() - hz).abs() < 2e3);
 
         let varied = Case::new(&net.replace("ret 3", "ret {agauss(3,0.03,3)}"));
-        let mismatch = wave_b::json::parse(
-            &varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0),
-        );
-        let rows = mismatch["rows"].array();
+        let mismatch =
+            wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--json"], 0));
+        let rows = mismatch.table()["rows"].array();
         assert!((rows[0].at(1) - hz).abs() < 2e3);
         assert!((rows[1].at(1) - lowest).abs() < 0.2);
     }
@@ -1015,9 +1014,8 @@ fn ac_coupled_mismatch_keeps_frequency_and_phase_derivatives_together() {
         (manual, false),
     ] {
         let case = Case::new(&deck);
-        let report =
-            wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
-        let rows = report["rows"].array();
+        let report = wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--json"], 0));
+        let rows = report.table()["rows"].array();
         assert!((rows[0].at(1) - 9761.295).abs() < 0.02);
         assert!((rows[1].at(1) + 53.32).abs() < 0.001);
         assert!((rows[2].at(1) + 22.95).abs() < 0.01);
@@ -1047,9 +1045,8 @@ fn lowest_gain_margin_keeps_its_own_phase_crossing() {
         .replace("0 fb 1000", "0 q {agauss(1000,10,1)}\nVp fb q 0")
         .replace(".ac dec 100 1 10meg", ".stb Vp dec 100 1 1t");
     let case = Case::new(&manual);
-    let report =
-        wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
-    let rows = report["rows"].array();
+    let report = wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--json"], 0));
+    let rows = report.table()["rows"].array();
     assert!((rows[1].at(1) + 467.4).abs() < 0.01);
     assert!((rows[2].at(1) + 28.27).abs() < 0.01);
     assert!((rows[2].at(5) + 0.2 / std::f64::consts::LN_10).abs() < 1e-8);
@@ -1310,9 +1307,8 @@ Vprobe out fb 0
     assert!((l["unity_gain_hz"].number() - 2.059e6).abs() < 1e3);
 
     let varied = Case::new(&deck.replace("33.333", "{agauss(33.333,1,3)}"));
-    let report =
-        wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
-    assert!((report["rows"].array()[1].at(1) - 32.62).abs() < 0.02);
+    let report = wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--json"], 0));
+    assert!((report.table()["rows"].array()[1].at(1) - 32.62).abs() < 0.02);
     let mc = varied.cli(
         &[
             "mc",

@@ -3,6 +3,8 @@
 
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/result.rs"]
+mod result;
 
 #[path = "suite_l13_v028_v034/flight_record.rs"]
 mod flight_record;

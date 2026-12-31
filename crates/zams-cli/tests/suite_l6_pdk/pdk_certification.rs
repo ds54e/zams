@@ -1379,7 +1379,7 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                 "hb",
                 &library("psp103"),
                 "v(out)",
-                &["--threads", workers, "--format", "json"],
+                &["--threads", workers, "--json"],
             ))
         };
         let (serial, parallel) = thread_pair(run);

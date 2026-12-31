@@ -57,7 +57,11 @@ fn simulate(dir: &Path, case: &Json, mode: &str, osdi: Option<&str>) -> Rows {
         // A DC solve without a source sweep returns the node operating point.
         cmd.current_dir(dir)
             .args([
-                if mode == "op" { "dc" } else { mode },
+                match mode {
+                    "op" => "dc",
+                    "tran" => "sim",
+                    _ => mode,
+                },
                 "--netlist",
                 "circuit.sp",
             ])

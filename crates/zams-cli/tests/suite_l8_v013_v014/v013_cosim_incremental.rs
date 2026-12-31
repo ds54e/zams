@@ -456,7 +456,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
     let warm = run("warm", &["--restart", "cut"])?;
     assert!(cold.status.success(), "{cold:?}");
     assert!(warm.status.success(), "{warm:?}");
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         let bytes = |name| fs::read(dir.0.join(format!("{name}.{ext}")));
         assert_ne!(bytes("saved")?, bytes("cold")?);
         assert_eq!(bytes("warm")?, bytes("cold")?);

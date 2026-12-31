@@ -483,13 +483,12 @@ fn stb_and_mc_interpolate_crossings_from_dc() {
     assert!((end[5] - unity).abs() < 0.005);
     assert!((end[7] - phase).abs() < 0.005);
 
-    let json =
-        |threads| success(bench.output(&deck, "stb", &["--format", "json", "--threads", threads]));
+    let json = |threads| success(bench.output(&deck, "stb", &["--json", "--threads", threads]));
     let serial = json("1");
-    assert_eq!(serial, json("20"));
+    assert_eq!(serial, crate::result::serial_provenance(&json("20")));
     assert!(!serial.contains("NaN"));
     let grid = [
-        "--start", "0", "--stop", "1000", "--points", "2", "--scale", "lin", "--format", "json",
+        "--start", "0", "--stop", "1000", "--points", "2", "--scale", "lin", "--json",
     ];
     assert_eq!(serial, success(bench.output(THREE_POLES, "stb", &grid)));
     for (probe, expected) in [("unity_gain_hz", end[5]), ("phase_crossing_hz", end[7])] {

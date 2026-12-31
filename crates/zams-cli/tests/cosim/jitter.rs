@@ -126,7 +126,7 @@ fn jitter_checkpoint_requires_the_same_measurement() {
     assert!(String::from_utf8_lossy(&added.stderr).contains("jitter"));
     let resumed = success(run("resumed", &restore));
     assert_eq!(values(&cold), values(&resumed));
-    for suffix in ["events", "xwf2"] {
+    for suffix in ["events", "zwf"] {
         assert!(b.bytes(&format!("cold.{suffix}")) == b.bytes(&format!("resumed.{suffix}")));
     }
 }

@@ -164,7 +164,8 @@ fn default_switch_preserves_checkpoint_and_trajectory_fingerprints() {
     let mut sim = zams_solve::Simulator::new(c, Default::default(), vec![], true).unwrap();
     sim.advance(1e-10).unwrap();
     let cp = sim.checkpoint(&[]).unwrap();
-    // Captured on the pre-branch-switch solver for this same transient.
+    // Retain the pre-branch-switch layout and exact trajectory. The static
+    // key now binds the complete SOLVPOL2 policy.
     assert_eq!(
         (
             cp.layout_hash(),
@@ -173,7 +174,7 @@ fn default_switch_preserves_checkpoint_and_trajectory_fingerprints() {
         ),
         (
             11164681563204278729,
-            17440758828465511261,
+            4331802182986037090,
             6152257647488493441
         )
     );

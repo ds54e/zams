@@ -9,7 +9,7 @@ fn exit_priority_and_atomic_publication() {
     let deck = dir.0.join("rail.sp");
     fs::write(&deck, "* rail\nr1 vdd 0 100k\n.end\n").unwrap();
     let (_, json) = dir.run(&format!("max_leakage_w=1.0001e-5\n{SPEC}"), &[]);
-    assert!(json.contains("\"status\":\"PASS\""));
+    assert!(json.contains("\"status\":\"COMPLETED\""));
     let dest = dir.0.join("cell.lib");
     fs::write(&dest, "prior").unwrap();
     for (prefix, flags, code) in [

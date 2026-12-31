@@ -558,10 +558,14 @@ fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
             }
         }
         let csv = success(mc(&b, "24", "1", &flags));
-        let json_flags = [&flags[..], &["--format", "json"]].concat();
-        let json = success(mc(&b, "24", "1", &json_flags));
+        let json_flags = [&flags[..], &["-o", "trials.json"]].concat();
+        let full = |workers| {
+            success(mc(&b, "24", workers, &json_flags));
+            String::from_utf8(b.bytes("trials.json")).unwrap()
+        };
+        let json = full("1");
         assert_eq!(csv, success(mc(&b, "24", "20", &flags)));
-        assert_eq!(json, success(mc(&b, "24", "20", &json_flags)));
+        assert_eq!(json, full("20"));
         let rows = csv
             .lines()
             .skip(1)
@@ -680,7 +684,7 @@ fn fatal_dies_keep_their_row_and_schema_errors_leave_stdout_empty() {
     );
     let flags = [
         "--source", "Vdie", "--mean", "0.5", "--sigma", "0.5", "--seed", "123", "--probe",
-        "v(die)", "--format", "json",
+        "v(die)", "--json",
     ];
     let mut baseline = None;
     for (backend, bin) in backends() {
@@ -1212,14 +1216,15 @@ fn final_voltage_probes_preserve_case_and_differential_columns() {
 #[test]
 fn phase_counters_preserve_cosim_rows_across_worker_counts() {
     let b = bench();
-    let flags = &["--probe", PROBES, "--format", "json"][..];
+    let flags = &["--probe", PROBES, "--json"][..];
     let plain = success(mc(&b, "3", "1", flags));
     let counted = [flags, &["--phase-counters"]].concat();
     let serial = success(mc(&b, "3", "1", &counted));
     assert_eq!(serial, success(mc(&b, "3", "3", &counted)));
     let (rows, counters) = serial.split_once(r#","phase_counters":"#).unwrap();
-    assert_eq!(rows, plain.strip_suffix("}\n").unwrap());
-    let log = format!("phase_counters={}", counters.strip_suffix("}\n").unwrap());
+    let (counters, suffix) = counters.split_once(r#"}],"total_rows":"#).unwrap();
+    assert_eq!(format!(r#"{rows}}}],"total_rows":{suffix}"#), plain);
+    let log = format!("phase_counters={counters}");
     zams_cli::phase_counters::PhaseCounters::from_stderr(&log).unwrap();
 }
 

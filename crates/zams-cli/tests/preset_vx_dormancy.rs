@@ -43,15 +43,6 @@ fn run(dir: &Path, preset: &str, threads: usize, extra: &[&str]) -> Output {
     command(dir, preset, threads, extra).output().unwrap()
 }
 
-// Compare dormancy against MX on the same integration mesh. MX still
-// scales explicit TMAX by six unless the multiplier is set to one.
-fn mx_at_deck_limit(dir: &Path, extra: &[&str]) -> Output {
-    command(dir, "mx", 1, extra)
-        .env("ZAMS_MX_MAX_STEP", "1")
-        .output()
-        .unwrap()
-}
-
 fn field<'a>(log: &'a str, key: &str) -> &'a str {
     log.split_whitespace()
         .find_map(|s| s.strip_prefix(key))
@@ -215,43 +206,54 @@ fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     // Hash all accepted states, including the unobserved passive voltage.
     for (preset, options, hash) in [
         ("cx", &[][..], "4028ed29d042981a"),
-        ("cx", &["--reduced-newton", "on"], "29c3c0abeda4ced2"),
+        ("cx", &["--reduced-newton", "on"], "4028ed29d042981a"),
         ("mx", &[], "d110023d4a9ca89a"),
         ("vx", &[], "694a6e266f90406a"),
-        ("ax", &["--reduced-newton", "auto"], "4028ed29d042981a"),
-        ("ax", &["--reduced-newton", "off"], "4028ed29d042981a"),
+        ("ax", &["--reduced-newton", "on"], "3fcfb1ba2184f609"),
+        ("ax", &["--reduced-newton", "off"], "b582ba93ada9dbf1"),
         ("ax", &["--tral", "on"], "b582ba93ada9dbf1"),
     ] {
         let (_, log) = success(run(&dir, preset, 1, options));
-        assert_eq!(field(&log, "reduced_newton_active="), "false", "{log}");
+        let active = preset == "ax" && options == ["--reduced-newton", "on"];
+        assert_eq!(
+            field(&log, "reduced_newton_active="),
+            active.to_string(),
+            "{log}"
+        );
         assert_eq!(
             field(&log, "trajectory_hash="),
             hash,
             "{preset} {options:?}"
         );
     }
-    let (sens, _) = success(
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&dir)
-            .args([
-                "sens",
-                "--netlist",
-                "dut.sp",
-                "--preset",
-                "ax",
-                "--analysis",
-                "tran",
-                "--probe",
-                "v(out)",
-            ])
-            .output()
-            .unwrap(),
-    );
-    assert!(
-        sens.contains("\"rdrive\",300,-0.00001656810413997186\n"),
-        "{sens}"
-    );
-
+    // AX now retains its step policy independently of reduced Newton.
+    // Pin both the AX and unpruned CX sensitivities on their own grids.
+    for (preset, expected) in [
+        ("ax", "-0.000016568104129294107"),
+        ("cx", "-0.000016568104140846687"),
+    ] {
+        let (sens, _) = success(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args([
+                    "sens",
+                    "--netlist",
+                    "dut.sp",
+                    "--preset",
+                    preset,
+                    "--analysis",
+                    "tran",
+                    "--probe",
+                    "v(out)",
+                ])
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            sens.contains(&format!("\"rdrive\",300,{expected}\n")),
+            "{sens}"
+        );
+    }
     let diode = controlled_load("Dclamp out 0 junction\n.model junction D(is=1e-14 n=1)");
     fs::write(dir.join("dut.sp"), diode).unwrap();
     let (_, log) = success(run(&dir, "ax", 1, &[]));
@@ -336,7 +338,15 @@ fn legacy_trajectories_match_base0_and_vx_is_explicit() {
     let (a, log) = success(run(&dir, "vx", 1, &[]));
     assert_eq!(field(&log, "dormant_evals="), "0");
     assert_eq!(field(&log, "trajectory_hash="), "c6e2c266f92ac3f2");
-    assert_eq!(a, success(mx_at_deck_limit(&dir, &[])).0);
+    assert_eq!(a, success(run(&dir, "ax", 1, &[])).0);
+    // Without an explicit TMAX, VX and MX share both the scaled step
+    // ceiling and the edge-resolution reference.
+    fs::write(dir.join("dut.sp"), CAPACITORS.replace(" 0 50p", "")).unwrap();
+    assert_eq!(
+        success(run(&dir, "vx", 1, &[])).0,
+        success(run(&dir, "mx", 1, &[])).0
+    );
+    fs::write(dir.join("dut.sp"), CAPACITORS).unwrap();
     let alias = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
         .args(["dut.sp", "--preset", "vx", "-o", "out.csv"])
@@ -350,9 +360,16 @@ fn legacy_trajectories_match_base0_and_vx_is_explicit() {
 fn vx_rejects_incompatible_flags_and_deck_noise() {
     let dir = fixture::build_dir();
     fs::write(dir.join("dut.sp"), CAPACITORS).unwrap();
+    let (_, log) = success(run(&dir, "vx", 1, &["--reduced-newton", "off"]));
+    assert_eq!(field(&log, "reduced_newton_active="), "false");
+    assert_eq!(field(&log, "trajectory_hash="), "9ca9be41f0b5a885");
+    let retired = run(&dir, "vx", 1, &["--reduced-newton", "auto"]);
+    assert_eq!(retired.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&retired.stderr).contains("--reduced-newton requires off or on")
+    );
     for args in [
         ["--tral", "on"],
-        ["--reduced-newton", "off"],
         ["--noise-fmax", "1G"],
         ["--save-state", "state.bin"],
         ["--restart", "missing"],
@@ -532,7 +549,11 @@ fn check_mos_plate(lib: &Path, mock: bool) {
             );
         }
     }
-    let mx = success(mx_at_deck_limit(&dir, &["--osdi", lib.to_str().unwrap()])).0;
+    // MX scales TMAX by six. Give it the same 0.5 ps ceiling as VX.
+    let matched = floating_plates(1, "2.5n").replace("0.5p uic", "{0.5p/6} uic");
+    fs::write(dir.join("dut.sp"), matched).unwrap();
+    let mx = simulate("mx", 1).0;
+    fs::write(dir.join("dut.sp"), floating_plates(1, "2.5n")).unwrap();
     compare_wave(&wave, &mx, 1e-6);
     compare_wave(&wave, &simulate("cx", 1).0, 5e-5);
     // Retain the original comparison at the former 3 ps effective ceiling too.

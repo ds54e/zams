@@ -2253,7 +2253,7 @@ R3 n3 0 10k
                 &[&["--digital-backend", "icarus"][..], args].concat(),
             )
         };
-        let report = success(run(&["--ie-report", "--format", "json"]));
+        let report = success(run(&["--ie-report", "--json"]));
         assert!(report.contains(r#""port":"en","node":"en""#), "{report}");
         let out = success(run(&["--no-wave", "--probe", "v(en)"]));
         assert!((scalar(&out, "v(en)") - 1000. / 1050.).abs() < 1e-14);
@@ -3021,9 +3021,8 @@ fn default_icarus_honors_env_only_override_even_for_veryl_named_sv_sources() {
                 "--event-log",
                 &format!("{source}.events"),
             ])
-            .env("ZAMS_SV_BIN", b.0.join("compiler"))
+            .env("ZAMS_DIGITAL_BIN", b.0.join("compiler"))
             .env("XEZIM_BIN", "wrong-xezim")
-            .env("ZAMS_VERYL_RUNNER", "wrong-runner")
             .output()
             .unwrap();
         assert!(success(output).contains("DUT startup"));
@@ -3156,7 +3155,7 @@ endmodule",
         assert_eq!(bytes[73] as i8, -15);
         assert_eq!(bytes, b.bytes(&offline));
     }
-    for ext in ["xwf2", "events", "fst"] {
+    for ext in ["zwf", "events", "fst"] {
         assert_eq!(
             b.bytes(&format!("first.{ext}")),
             b.bytes(&format!("second.{ext}"))
@@ -3314,7 +3313,7 @@ fn chained_checkpoints_preserve_fst_pulse_between_xwf2_rows() {
         "checkpoint differs at falling edge"
     );
     assert_eq!(column(&mut b.wave("restored.zwf"), "time_s"), [0., 4e-12]);
-    for ext in ["xwf2", "events", "fst"] {
+    for ext in ["zwf", "events", "fst"] {
         let cold = b.bytes(&format!("cold.{ext}"));
         for name in ["rise", "direct", "chained", "restored"] {
             assert!(
@@ -4178,7 +4177,7 @@ endmodule",
             );
             let q = column(&mut b.wave(&format!("{id}.zwf")), "d(q)");
             assert_eq!(&q[9..=10], &[0., 1.], "{id}");
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus-sampled.{ext}")),
                     "{id} {ext}"
@@ -4463,7 +4462,7 @@ fn mode_selects_the_recording_grid() {
             }
             success(b.cosim("inverter.cir", &flags));
         }
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{mode}-default.{ext}")),
                 b.bytes(&format!("{mode}-{expected}.{ext}"))
@@ -4832,9 +4831,9 @@ fn ie_report_resolves_manifest_and_library_relative_to_config() {
 
     let manifest = success(b.run(&["cosim", "--ie-report", "sub/Veryl.toml"]));
     assert!(manifest.contains("instance=*"), "{manifest}");
-    let report = success(b.run(&["cosim", "--ie-report", "--format", "json", "sub/views.cfg"]));
+    let report = success(b.run(&["cosim", "--ie-report", "--json", "sub/views.cfg"]));
     let doc = json::parse(&report);
-    let instance = &doc["instances"].array()[1];
+    let instance = &doc["summary"]["instances"].array()[1];
     assert_eq!(instance["instance"].string(), "U");
     assert_eq!(instance["view"].string(), "veryl");
     assert_eq!(instance["rhi"].number(), 73.);
@@ -4861,7 +4860,7 @@ fn solver_overrides_match_deck_settings_and_preserve_default_tran() {
     );
     b.put("dut.sv", "module sar(input sense); endmodule");
     let run = |name: &str, tran: &str, preset: &str, flags: &[&str]| {
-        b.put("rc.sp", &format!("RC ramp\nVdd vdd 0 1\nVr in 0 PWL(0 0 10n 1 30n 0)\nR1 in out 100\nC1 out 0 100p\n.option method=trbdf2 errpreset={preset}\n.tran {tran}\n.end"));
+        b.put("rc.sp", &format!("RC ramp\nVdd vdd 0 1\nVr in 0 PWL(0 0 10n 1 30n 0)\nR1 in out 100\nC1 out 0 100p\n.option method=trbdf2 errpreset={preset} reltol=1e-4\n.tran {tran}\n.end"));
         let wave = format!("{name}.zwf");
         let events = format!("{name}.events");
         let mut args = vec!["--wave-out", &wave, "--event-log", &events];
@@ -5813,7 +5812,7 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
             let mut run = |kind: &str, extra: &[&str]| {
                 let name = format!("{id}-{kind}");
                 b.recording(deck, "sar", &name, &[&common[..], extra].concat());
-                let files = ["events", "xwf2"].map(|ext| b.bytes(&format!("{name}.{ext}")));
+                let files = ["events", "zwf"].map(|ext| b.bytes(&format!("{name}.{ext}")));
                 if let Some(expected) = &baseline {
                     assert!(&files == expected, "{name} differs from Icarus 1T");
                 } else {
@@ -6460,7 +6459,7 @@ fn real_runner_sar_parity_and_cross_backend_restore() {
             configure_real_runner(&mut cmd, name, "dut");
             success(cmd.output().unwrap());
             check_startup_wave(&b, name);
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("{name}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
                     "{mode} {name} {ext}"
@@ -6587,7 +6586,7 @@ fn check_sar_peers(
         }
         let out = success(output);
         // XWF2 bytes cover every adaptive-mesh time, voltage and pin at 0 ULP.
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert!(
                 b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
                 "{mode} {id} {ext}"
@@ -6663,14 +6662,13 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                     ])
                     .arg(&mock);
                 } else {
-                    // Infer the project from the deck and use the legacy environment override.
-                    cmd.env("ZAMS_VERYL_RUNNER", &mock);
+                    // Infer the project from the deck and use the common runner override.
+                    cmd.env("ZAMS_DIGITAL_BIN", &mock);
                 }
             }
             "celox" => {
                 cmd.env("PATH", &empty)
                     .env("MOCK_LANGUAGE", "sv")
-                    .env("ZAMS_VERYL_RUNNER", "wrong-runner")
                     .args(["--sv", "sar.sv", "--digital-backend", name, "--digital-bin"])
                     .arg(&mock);
             }
@@ -6838,7 +6836,6 @@ fn external_runner_precedence_and_missing_diagnostic() {
             .env_remove("ZAMS_DIGITAL_BIN")
             .env_remove("ZAMS_VERYL_RUNNER")
             .env("PATH", &b.0)
-            .env("ZAMS_SV_BIN", "bad-sv")
             .env("XEZIM_BIN", "bad-xezim");
         cmd
     };
@@ -6848,19 +6845,17 @@ fn external_runner_precedence_and_missing_diagnostic() {
                 .arg(flag)
                 .arg(mock)
                 .env("ZAMS_DIGITAL_BIN", "bad-bin")
-                .env("ZAMS_VERYL_RUNNER", "bad-legacy")
                 .output()
                 .unwrap(),
         );
     }
-    success(
-        report()
-            .env("ZAMS_DIGITAL_BIN", mock)
-            .env("ZAMS_VERYL_RUNNER", "bad-legacy")
-            .output()
-            .unwrap(),
-    );
-    success(report().env("ZAMS_VERYL_RUNNER", mock).output().unwrap());
+    success(report().env("ZAMS_DIGITAL_BIN", mock).output().unwrap());
+    for key in ["ZAMS_VERYL_RUNNER", "ZAMS_SV_BIN"] {
+        let retired = report().env(key, mock).output().unwrap();
+        assert_eq!(retired.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&retired.stderr)
+            .contains(&format!("unsupported environment variable \"{key}\"")));
+    }
     success(
         report()
             .args(["--sv-backend", "cmd", "--sv-bin"])
@@ -6869,16 +6864,11 @@ fn external_runner_precedence_and_missing_diagnostic() {
             .output()
             .unwrap(),
     );
-    let missing = report()
-        .args(["--sv-backend", "cmd"])
-        .env("ZAMS_VERYL_RUNNER", mock)
-        .output()
-        .unwrap();
+    let missing = report().args(["--sv-backend", "cmd"]).output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cmd backend requires --sv-bin"));
     let missing = report()
         .args(["--digital-backend", "celox"])
-        .env("ZAMS_VERYL_RUNNER", mock)
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&missing.stderr);
@@ -7250,7 +7240,7 @@ endmodule",
             file,
         ];
         b.recording("a.sp", "dut", name, &[&flags[..], restore].concat());
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{name}.{ext}")),
                 b.bytes(&format!("a.{ext}"))

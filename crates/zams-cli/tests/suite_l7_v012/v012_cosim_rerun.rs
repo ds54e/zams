@@ -128,7 +128,7 @@ fn no_clobber_protects_results_and_sweep_tables_before_recording() {
             assert!(out.status.success(), "{out:?}");
             let result = String::from_utf8(b.read(file)).unwrap();
             assert!(result.contains("committed_trajectory_hash"));
-            result.replacen(r#""threads":4}"#, r#""threads":1}"#, 1)
+            crate::result::serial_provenance(&result)
         };
         assert_eq!(fresh("1"), fresh("4"));
     }
@@ -238,7 +238,7 @@ fn positional_and_explicit_inputs_share_semantics() {
         b.reject(&[first, role, second], role);
     }
     b.reject(&["unknown.txt"], "extension");
-    let report = ["--ie-report", "--format", "json"];
+    let report = ["--ie-report", "--json"];
     assert_eq!(
         b.success(&[INPUTS, &report].concat()),
         b.success(

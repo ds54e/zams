@@ -281,8 +281,7 @@ B1 y 0 V=1/(v(x)-1)
                 "2",
                 "--probe",
                 "v(y)",
-                "--format",
-                "json",
+                "--json",
                 "--report",
                 report,
             ],
@@ -291,6 +290,7 @@ B1 y 0 V=1/(v(x)-1)
         let rows = json::parse(std::str::from_utf8(&out.stdout).unwrap());
         assert!(String::from_utf8_lossy(&out.stderr).contains("MC solver failures: 2"));
         if report == "full" {
+            let rows = &rows["runs"].array()[0]["table"];
             assert_eq!(rows["rows"].array().len(), 2);
             for row in rows["rows"].array() {
                 assert_eq!(row.array()[1].string(), "failed");
@@ -317,15 +317,7 @@ R1 x 0 1k
     );
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(err.matches("at50").count(), 1, "{err}");
-    let report = json::parse(&c.ok(&[
-        "dc",
-        "--netlist",
-        "dut.sp",
-        "--probe",
-        "v(x)",
-        "--format",
-        "json",
-    ]));
+    let report = json::parse(&c.ok(&["dc", "--netlist", "dut.sp", "--probe", "v(x)", "--json"]));
     assert_eq!(
         report["runs"].array()[0]["measurements"]["at50"].number(),
         50.
@@ -707,14 +699,14 @@ R2 b 0 1k
     bytes[mid] ^= 255;
     fs::write(file, bytes).unwrap();
     for args in [
-        &["query", "trace.zwf", "--probe", "v(b)", "--format", "json"][..],
+        &["query", "trace.zwf", "--probe", "v(b)", "--json"][..],
         &["query", "trace.zwf", "--probe", "v(b)", "--format", "csv"],
         &["query", "trace.zwf", "--probe", "v(b)"],
         &["export", "trace.zwf", "--format", "csv"],
     ] {
         let out = c.run(&[&["wave"], args].concat(), 3);
         assert!(String::from_utf8_lossy(&out.stderr).contains("invalid XWF2"));
-        if args.contains(&"json") {
+        if args.contains(&"--json") {
             let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
             assert_eq!(doc["exit_code"].number(), 3.);
             assert!(doc["runs"].array().is_empty());

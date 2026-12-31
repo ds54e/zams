@@ -2045,6 +2045,7 @@ fn issue_1652_terminal_step_current_matches_central_differences() {
 B1 a 0 v='time>0.5u ? 1 : 0'
 R1 a 0 1k
 C1 a 0 500p
+.option method=be
 .tran 1n 1u 0 1n";
     let probe = ["--probe", "i(b1)"];
     let terminal = |r, c| {

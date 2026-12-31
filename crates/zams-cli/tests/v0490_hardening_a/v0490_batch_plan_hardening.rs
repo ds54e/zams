@@ -85,7 +85,7 @@ impl Drop for Case {
 fn same_report(one: &str, four: &str) {
     assert_eq!(json::parse(one)["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(four)["provenance"]["threads"].number(), 4.);
-    assert_eq!(one, four.replacen(r#""threads":4"#, r#""threads":1"#, 1));
+    assert_eq!(one, crate::wave_a::result::serial_provenance(four));
 }
 
 #[test]

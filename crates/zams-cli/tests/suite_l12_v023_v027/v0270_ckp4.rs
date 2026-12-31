@@ -43,7 +43,7 @@ fn files_and_accounting_match_across_worker_counts() {
             assert!(b.bytes(&path).starts_with(b"ZAMSCOSIMCKP4"));
             let resumed = b.ok("resumed", &["--threads", workers, "--restart", &path]);
             for (name, report) in [("saved", saved), ("resumed", resumed)] {
-                for ext in ["events", "fst", "xwf2"] {
+                for ext in ["events", "fst", "zwf"] {
                     assert!(
                         b.bytes(&format!("{name}.{ext}")) == b.bytes(&format!("cold.{ext}")),
                         "{multi} {workers} {name} {ext}"

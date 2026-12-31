@@ -4,8 +4,10 @@
 
 #[path = "../support/cace_limits.rs"]
 mod cace_limits;
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "../support/json.rs"]
 mod json;
+#[path = "../support/result.rs"]
+mod result;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 
@@ -85,14 +87,16 @@ fn pvt_cartesian_sweep_is_ordered_and_bit_exact() {
         .0
     };
     let serial = run("1");
-    assert_eq!(serial, run("4"), "1T and 4T must agree at 0 ULP");
+    assert_eq!(
+        serial,
+        result::serial_provenance(&run("4")),
+        "1T and 4T must agree at 0 ULP"
+    );
     let report = json::parse(&serial);
-    let corners = report["corners"].array();
-    assert_eq!(corners.len(), 2);
-    for (corner, (name, process)) in corners.iter().zip([("TT", 0.), ("SS", 3.)]) {
-        assert_eq!(corner["name"].string(), name);
-        let runs = corner["runs"].array();
-        assert_eq!(runs.len(), 6);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 12);
+    for (runs, (name, process)) in runs.as_chunks::<6>().0.iter().zip([("TT", 0.), ("SS", 3.)]) {
+        assert!(runs.iter().all(|run| run["corner"].string() == name));
         for (i, row) in runs.iter().enumerate() {
             let temp = [-40., 27., 125.][i / 2];
             let supply = [1., 2.][i % 2];
@@ -430,8 +434,7 @@ fn yield_gate_uses_each_corners_joint_yield_and_publishes_failures() {
                 "v(out) < 31",
                 "--min-yield",
                 pct,
-                "--format",
-                "json",
+                "--json",
                 "--threads",
                 threads,
             ],
@@ -442,7 +445,7 @@ fn yield_gate_uses_each_corners_joint_yield_and_publishes_failures() {
     let (report, err) = run("99.5", "1", 1);
     assert!(err.contains("--min-yield"), "{err}");
     assert_eq!(report, run("99.5", "4", 1).0);
-    let table = json::parse(&report);
+    let table = json::sweep_table(&report);
     assert_eq!(table["rows"].array().len(), 2);
     for i in 0..2 {
         assert_eq!(field(&table, i, "min_yield_pct"), 99.5);
@@ -496,12 +499,11 @@ fn exact_joint_threshold_passes_but_a_fraction_more_fails() {
                 "v(out) < 1",
                 "--min-yield",
                 pct,
-                "--format",
-                "json",
+                "--json",
             ],
             code,
         );
-        let table = json::parse(&report);
+        let table = json::sweep_table(&report);
         assert_eq!(field(&table, 0, "spec_1_passed"), 19.);
         assert_eq!(field(&table, 0, "spec_2_passed"), 17.);
         assert_eq!(field(&table, 0, "passed"), 16.);
@@ -637,12 +639,11 @@ fn teeth_check_and_mc_reject_both_directions_of_each_mutation() {
                 "level <= 0.637",
                 "--min-yield",
                 "100",
-                "--format",
-                "json",
+                "--json",
             ],
             code,
         );
-        let table = json::parse(&report);
+        let table = json::sweep_table(&report);
         assert_eq!(field(&table, 0, "converged"), 4.);
         assert_eq!(field(&table, 0, "unresolved"), 0.);
         assert_eq!(field(&table, 0, "yield"), if code == 0 { 1. } else { 0. });

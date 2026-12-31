@@ -218,14 +218,7 @@ fn unresolved_measurements_publish_every_result_before_failure() {
                 .contains("v(out)"));
             vec!["sim", "case.ckt", "--json", "--raw-out", "sim.raw"]
         } else {
-            vec![
-                analysis,
-                "case.ckt",
-                "--format",
-                "json",
-                "--raw-out",
-                "sim.raw",
-            ]
+            vec![analysis, "case.ckt", "--json", "--raw-out", "sim.raw"]
         };
         let (out, err) = b.run(&args, false);
         assert!(

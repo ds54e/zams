@@ -521,12 +521,12 @@ mod contract {
         }
         let doctor = json::parse(&run(
             d,
-            &["pdk", "doctor", "--format", "json", "--dest", "missing"],
+            &["pdk", "doctor", "--json", "--dest", "missing"],
             3,
         ));
-        assert_eq!(doctor["schema"].string(), "zams.pdk_doctor/1");
-        assert_eq!(doctor["schema_version"].number(), 1.);
-        assert_eq!(doctor["status"].string(), "fail");
+        assert_eq!(doctor["schema"].string(), "zams.result/3");
+        assert_eq!(doctor["exit_code"].number(), 3.);
+        assert_eq!(doctor["status"].string(), "ERROR");
 
         run(
             d,
@@ -561,7 +561,7 @@ mod contract {
         fs::write(d.join("deck.sp"), DIVIDER).unwrap();
         let table = json::parse(&run(
             d,
-            &["dc", "deck.sp", "--probe", "v(out)", "--format", "json"],
+            &["dc", "deck.sp", "--probe", "v(out)", "--json"],
             0,
         ));
         assert_eq!(table["schema"].string(), "zams.result/3");

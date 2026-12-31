@@ -11,8 +11,10 @@ const H: f64 = 1. / (1u64 << 36) as f64;
 
 #[test]
 fn fast_solve_checkpoint_policy() -> Result<()> {
-    use std::env;
-
+    use zams_solve::SparseLuMode;
+    // The retired process-wide fast-solve override no longer selects a
+    // policy. Exchange images between two explicit sparse LU policies.
+    let full = std::env::var_os(CHECKPOINT_PARENT).is_some();
     let mut b = CircuitBuilder::new();
     let input = b.node("in");
     b.current(GROUND, input, Source::Pwl(vec![(0., 0.), (4. * H, 1e-4)]));
@@ -26,6 +28,11 @@ fn fast_solve_checkpoint_policy() -> Result<()> {
     }
     let config = Config {
         backend: Backend::Sparse,
+        sparse_lu_mode: if full {
+            SparseLuMode::FullFactorPerStage
+        } else {
+            SparseLuMode::CrossStageRefactor
+        },
         adaptive: false,
         initial_step: H,
         max_step: H,
@@ -34,14 +41,12 @@ fn fast_solve_checkpoint_policy() -> Result<()> {
     let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
     sim.advance(H)?;
     let cp = sim.checkpoint(&[])?;
-    let fast = env::var("ZAMS_FAST_SOLVE").as_deref() == Ok("1");
-    // Captured on the checked solver before fast solve was fingerprinted.
-    const CHECKED_HASH: u64 = 0xdb01_c69c_c1ea_e0a6;
-    if fast {
-        assert_ne!(cp.static_params_hash(), CHECKED_HASH);
+    let expected = if full {
+        0x8150_b588_419d_cde1
     } else {
-        assert_eq!(cp.static_params_hash(), CHECKED_HASH);
-    }
+        0xb917_0b49_1c5c_4f3f
+    };
+    assert_eq!(cp.static_params_hash(), expected);
 
     let mut image = Vec::new();
     sim.save_analog(&mut image)?;
@@ -59,7 +64,7 @@ fn fast_solve_checkpoint_policy() -> Result<()> {
         .map(|v| v.to_bits())
         .eq(worker.x.iter().map(|v| v.to_bits())));
 
-    let other = exchange_checkpoint(&image, fast);
+    let other = exchange_checkpoint(&image);
     let err = sim.restart_analog(&other[..]).unwrap_err();
     assert!(
         err.to_string()
@@ -72,15 +77,18 @@ fn fast_solve_checkpoint_policy() -> Result<()> {
     Ok(())
 }
 
+const CHECKPOINT_PARENT: &str = "CHECKPOINT_TEST_PARENT_PID";
+
 // Run this test under the opposite policy without mutating the test runner's
 // environment. Each process must reject the other's disk image.
-fn exchange_checkpoint(image: &[u8], fast: bool) -> Vec<u8> {
-    use std::{env, fs, path::Path, process::Command};
+fn exchange_checkpoint(image: &[u8]) -> Vec<u8> {
+    use std::{env, fs, process::Command};
 
-    const PARENT: &str = "ZAMS_TEST_FAST_SOLVE_PARENT";
-    let parent = env::var(PARENT).ok().map(|id| id.parse::<u32>().unwrap());
+    let parent = env::var(CHECKPOINT_PARENT)
+        .ok()
+        .map(|id| id.parse::<u32>().unwrap());
     let id = parent.unwrap_or_else(std::process::id);
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fast-solve-{id}.ckp"));
+    let path = env::temp_dir().join(format!("fast-solve-{id}.ckp"));
     if parent.is_some() {
         let other = fs::read(&path).unwrap();
         fs::write(path, image).unwrap();
@@ -89,12 +97,7 @@ fn exchange_checkpoint(image: &[u8], fast: bool) -> Vec<u8> {
         fs::write(&path, image).unwrap();
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args(["--exact", std::thread::current().name().unwrap()])
-            .env(PARENT, id.to_string());
-        if fast {
-            cmd.env_remove("ZAMS_FAST_SOLVE");
-        } else {
-            cmd.env("ZAMS_FAST_SOLVE", "1");
-        }
+            .env(CHECKPOINT_PARENT, id.to_string());
         let output = cmd.output().unwrap();
         let other = fs::read(&path).unwrap();
         fs::remove_file(path).unwrap();

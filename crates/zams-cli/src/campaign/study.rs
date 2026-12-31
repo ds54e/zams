@@ -648,8 +648,17 @@ fn execute(
         let points = snapshot.verify()?;
         let existing = resume && path.join("campaign.json").exists();
         let run = |path: &Path, resume: bool| -> Result<()> {
-            let mut campaign = Campaign::open(path, &fp, &points, resume)
-                .map_err(|e| campaign_error(e, resume))?;
+            let mut campaign = Campaign::open(path, &fp, &points, resume).map_err(|e| {
+                // Study can stage a fresh campaign for a changed capture or
+                // recipe. Keep the typed error until the replacement decision
+                // below. Plain MC resumes still reject stale inputs.
+                match e {
+                    CampaignError::FingerprintChanged(_) => {
+                        Box::new(e) as Box<dyn std::error::Error>
+                    }
+                    _ => campaign_error(e, resume),
+                }
+            })?;
             solve(
                 &mut campaign,
                 &jobs,

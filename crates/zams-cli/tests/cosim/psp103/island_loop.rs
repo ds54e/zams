@@ -54,7 +54,7 @@ fn parity(b: &Bench, tag: &str, report: &str, baseline: &str, cold: &str) {
     ] {
         assert_eq!(metric(report, key), metric(baseline, key), "{tag} {key}");
     }
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{tag}.{ext}")) == b.bytes(&format!("{cold}.{ext}")),
             "{tag}.{ext}"

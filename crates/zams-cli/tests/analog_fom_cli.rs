@@ -657,7 +657,7 @@ fn rejects_bad_options_decks_and_experiments() {
         &["--junk"][..],
         &["--freq", "NaN"],
         &["--threads", "0"],
-        &["--threads", "21"],
+        &["--threads", "257"],
         &["--freq", "1", "--freq", "2"],
         &["--param", "M1.w,m1.W"],
         &["--param", "rghost"],

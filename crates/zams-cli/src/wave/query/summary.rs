@@ -147,8 +147,16 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
             omitted != 0
         );
         // Include the line terminator. An explicit limit opts out of the byte cap.
-        let overhead = if crate::outcome::json() { 240 } else { 0 };
-        if limit.is_some() || report.len() + overhead + 1 < 1200 || items.is_empty() {
+        if limit.is_some() || items.is_empty() {
+            return Ok(Some(report));
+        }
+        // Measure the actual result envelope, including build and solver provenance.
+        let bytes = if crate::outcome::json() {
+            crate::machine::render("wave", &report, &crate::outcome::report(), true)?.len()
+        } else {
+            report.len()
+        };
+        if bytes + 1 < 1200 {
             return Ok(Some(report));
         }
         items.pop();

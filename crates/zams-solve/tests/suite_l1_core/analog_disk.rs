@@ -10,21 +10,28 @@ fn non_line_xamsckp2_wire_image() -> Result<()> {
     assert_eq!(original.len(), 380);
     let context = b"TLINHST1";
     let mut image = Vec::new();
-    simulator()?.save_analog_with_context(&mut image, context)?;
-    // At time zero rc2 inserts the explicit startup mode before the
-    // length-prefixed context. All other bytes except the checksum are fixed.
+    let sim = simulator()?;
+    sim.save_analog_with_context(&mut image, context)?;
+    // SOLVPOL2 changes only the parameter key, the length-prefixed policy
+    // before UICSTART and the final checksum in this historical fixture.
     let mut expected = original[..original.len() - 8].to_vec();
+    expected[16..24].copy_from_slice(&0xc939_dcc6_35e3_aca7_u64.to_le_bytes());
     let pos = expected.len() - context.len() - 8;
-    expected.splice(pos..pos, *b"UICSTART\0");
+    let policy = sim.circuit.resolved_policy(&sim.config)?;
+    let record = zams_api::encode_solvpol2(&policy).unwrap();
+    let mut extension = (record.len() as u64).to_le_bytes().to_vec();
+    extension.extend_from_slice(&record);
+    extension.extend_from_slice(b"UICSTART\0");
+    expected.splice(pos..pos, extension);
     let checksum = zams_solve::fnv1a(zams_solve::FNV_OFFSET, &expected);
+    assert_eq!(checksum.to_le_bytes(), [72, 151, 179, 42, 36, 246, 102, 96]);
     expected.extend_from_slice(&checksum.to_le_bytes());
+    assert_eq!(image.len(), 550);
     assert_eq!(image, expected);
-    for bytes in [&original, &image] {
-        assert_eq!(
-            simulator()?.restart_analog_with_context(&bytes[..])?,
-            context
-        );
-    }
+    // The pre-policy image must fail closed, without poisoning a valid restart.
+    let mut resumed = simulator()?;
+    assert!(resumed.restart_analog_with_context(&original[..]).is_err());
+    assert_eq!(resumed.restart_analog_with_context(&image[..])?, context);
     Ok(())
 }
 

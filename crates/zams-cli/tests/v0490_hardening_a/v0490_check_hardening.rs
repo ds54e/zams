@@ -31,7 +31,7 @@ fn erc(b: &Bench, rules: &str, extra: &[&str], exit: i32) -> Json {
             threads.parse::<f64>().unwrap()
         );
         // Only the worker count in provenance may differ (see docs/contract.md).
-        text.replacen(&format!(r#""threads":{threads}"#), r#""threads":1"#, 1)
+        crate::wave_a::result::serial_provenance(&text)
     };
     let one = run("1");
     assert_eq!(one, run("4"));

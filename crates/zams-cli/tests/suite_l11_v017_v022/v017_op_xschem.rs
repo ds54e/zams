@@ -790,7 +790,7 @@ Xq1 c b cell
     assert_eq!(output.lines().count(), 1);
     assert!(output.trim().ends_with(Engine::Psp103.filename()));
     fs::remove_file(b.0.join(Engine::Vbic.filename())).unwrap();
-    let report = b.run(&["pdk", "doctor", "--format", "json"]);
+    let report = b.run(&["pdk", "doctor", "--json"]);
     assert!(
         report.contains(r#""descriptor":"vbic13_4t","installed":true"#),
         "{report}"
@@ -804,10 +804,7 @@ fn doctor_lists_missing_berkeley_outputs_and_rebuild_command() {
     let b = Bench::new(".op");
     b.mock(Engine::Bsim4);
     b.run(&["pdk", "install", "bsim4-ecl", "--from", "."]);
-    for flags in [
-        &["pdk", "doctor"][..],
-        &["pdk", "doctor", "--format", "json"],
-    ] {
+    for flags in [&["pdk", "doctor"][..], &["pdk", "doctor", "--json"]] {
         let text = b.run(flags);
         for word in [
             "stale bsim4_ecl",
@@ -843,8 +840,8 @@ fn launcher_and_opt_in_shim_accept_stock_argument_lists() {
         for args in [
             &["-b", "-r", "chosen file.raw", "my deck.sp"][..],
             &["--batch", "my deck.sp"],
-            &["-i", "my deck.sp", "-a"],
-            &["my deck.sp", "-a"],
+            &["-b", "my deck.sp"],
+            &["my deck.sp"],
         ] {
             let out = Command::new(&program)
                 .env("ZAMS_BIN", ZAMS)
@@ -855,7 +852,13 @@ fn launcher_and_opt_in_shim_accept_stock_argument_lists() {
             assert!(out.status.success(), "{out:?}");
             assert!(out.stderr.is_empty());
             if !args.contains(&"-r") {
-                assert!(!b.0.join("my deck.raw").exists());
+                let file = b.0.join("my deck.raw");
+                if args.len() == 1 {
+                    assert!(!file.exists());
+                } else {
+                    assert!(fs::read(&file).unwrap().starts_with(b"Title: "));
+                    fs::remove_file(file).unwrap();
+                }
                 assert!(String::from_utf8_lossy(&out.stdout).contains("op"));
                 continue;
             }
@@ -1193,7 +1196,7 @@ fn sg13g2_keeps_psp_when_optional_vbic_is_unverified_or_invalid() {
         assert_eq!(out.lines().count(), 1);
         assert!(out.trim().ends_with(Engine::Psp103.filename()));
         fs::remove_file(b.0.join(Engine::Psp103.filename())).unwrap();
-        let report = b.run(&["pdk", "doctor", "--format", "json"]);
+        let report = b.run(&["pdk", "doctor", "--json"]);
         assert!(report.contains(r#""sg13g2":{"descriptor":"PSP103VA","installed":true"#)
             || report.contains(r#""sg13g2":{"descriptor":"PSP103VA","installed":false,"status":"engine installed, model cards missing"#), "{report}");
         assert!(

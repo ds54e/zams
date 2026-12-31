@@ -118,8 +118,7 @@ fn accepted_clock_rows_and_artifacts_match_serial_at_one_and_four_threads() {
     let four = String::from_utf8(run(&["--threads", "4"]).stdout).unwrap();
     assert_eq!(json::parse(&four)["provenance"]["threads"].number(), 4.);
     assert_eq!(
-        four.replacen(r#""threads":4"#, r#""threads":1"#, 1)
-            .as_bytes(),
+        crate::wave_a::result::serial_provenance(&four).as_bytes(),
         serial
     );
     assert!(files() == reference);
@@ -276,10 +275,16 @@ fn checkpoint_paths_cannot_alias_inputs_or_other_outputs() {
     }
     report(&b, &["--save-state", "./d.sp"], 6);
     assert_eq!(b.read("d.sp"), PULSE.as_bytes());
-    report(
+    let collision = report(
         &b,
         &["--restart", "missing.json", "-o", "./missing.json"],
-        6,
+        2,
+    );
+    let diagnostic = &collision["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert_eq!(
+        diagnostic["message"].string(),
+        "output would overwrite input"
     );
     assert!(!b.0.join("missing.json").exists());
     report(&b, &["--save-state", "new", "--flight-record", "./new"], 6);
@@ -646,10 +651,7 @@ fn sim_one_and_four(b: &Bench, args: &[&str], exit: i32) -> json::Json {
         String::from_utf8(o.stdout).unwrap()
     };
     let one = run("1");
-    assert_eq!(
-        one,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(one, crate::wave_a::result::serial_provenance(&run("4")));
     json::parse(&one)
 }
 

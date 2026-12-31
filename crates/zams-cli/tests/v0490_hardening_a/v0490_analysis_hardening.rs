@@ -284,8 +284,8 @@ fn missing_readouts_and_degenerate_transfers() {
         "zero transfer",
     );
     let flat = deck(DIVIDER, ".pz v(out) Vin");
-    let doc = parse(&flat.run(&["ac", "--pz", "test.sp", "--format", "json"], 0));
-    let rows = doc["rows"].array();
+    let doc = parse(&flat.run(&["ac", "--pz", "test.sp", "--json"], 0));
+    let rows = doc.table()["rows"].array();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].array()[0].string(), "summary");
     assert_eq!(rows[0].at(4), 0.5);
@@ -394,9 +394,9 @@ fn overflow_is_an_error_but_undefined_port_metrics_keep_their_slots() {
         "P1 a 0 port=1\nP2 b 0 port=2\nRa a 0 50\nRb b 0 50",
         ".sp lin 1 1 1",
     );
-    let json = parse(&isolated.run(&["sp", "test.sp", "--format", "json"], 0));
-    let row = json["rows"].array()[0].array();
-    assert_eq!(row.len(), json["columns"].array().len());
+    let json = parse(&isolated.run(&["sp", "test.sp", "--json"], 0));
+    let row = json.table()["rows"].array()[0].array();
+    assert_eq!(row.len(), json.table()["columns"].array().len());
     assert!(row[..9].iter().all(|n| n.number().is_finite()));
     assert!(row[9..14].iter().all(|v| matches!(v, Json::Null)));
     // The SP CLI explicitly documents CSV NaN for undefined noise parameters.
@@ -425,8 +425,8 @@ fn compare_report(f: &Fixture, args: &[&str]) -> Json {
     assert_eq!(doc["provenance"]["threads"].number(), 1.);
     assert_eq!(parse(&four)["provenance"]["threads"].number(), 4.);
     assert_eq!(
-        one.replacen(r#""threads":1"#, r#""threads":4"#, 1),
-        four,
+        one,
+        crate::wave_a::result::serial_provenance(&four),
         "{args:?}"
     );
     doc
@@ -434,21 +434,15 @@ fn compare_report(f: &Fixture, args: &[&str]) -> Json {
 
 fn compare_threads(f: &Fixture, args: &[&str], rows: usize) {
     let run = |threads, format| {
-        f.run(
-            &[
-                args,
-                &[
-                    "--netlist",
-                    "test.sp",
-                    "--threads",
-                    threads,
-                    "--format",
-                    format,
-                ],
-            ]
-            .concat(),
-            0,
-        )
+        let args = [args, &["--netlist", "test.sp", "--threads", threads]].concat();
+        if format == "json" {
+            f.run(&[&args[..], &["-o", "analysis.json"]].concat(), 0);
+            crate::wave_a::result::serial_provenance(
+                std::str::from_utf8(&f.bytes("analysis.json")).unwrap(),
+            )
+        } else {
+            f.run(&[&args[..], &["--format", format]].concat(), 0)
+        }
     };
     let csv = run("1", "csv");
     assert_eq!(csv, run("4", "csv"), "{args:?}");
@@ -468,16 +462,10 @@ fn compare_threads(f: &Fixture, args: &[&str], rows: usize) {
     assert_eq!(table["total_rows"].number(), rows as f64);
     assert_eq!(matches!(table["truncated"], Json::True), rows > 20);
     assert_eq!(table["rows"].array().len(), rows.min(20));
-    // OP and DC alias --format json to the full report.
-    let native;
-    let table = if matches!(args[0], "dc" | "op") {
-        table
-    } else {
-        let one = run("1", "json");
-        assert_eq!(one, run("4", "json"), "{args:?}");
-        native = parse(&one);
-        &native
-    };
+    let one = run("1", "json");
+    assert_eq!(one, run("4", "json"), "{args:?}");
+    let full = parse(&one);
+    let table = full.table();
     assert_eq!(table["columns"].array().len(), width);
     assert_eq!(table["rows"].array().len(), rows);
     for row in table["rows"].array() {
@@ -842,12 +830,11 @@ fn short_steps_preserve_ramp_crossing_and_mismatch() {
                 "v(o)",
                 "--threshold",
                 "0.5",
-                "--format",
-                "json",
+                "--json",
             ],
             0,
         ));
-        let row = &doc["rows"].array()[0];
+        let row = &doc.table()["rows"].array()[0];
         // At 51 time constants the ramp lags by RC. The draw moves
         // the crossing by C * sigma_R = 10 nF * 50 ohm.
         assert!((row.at(1) / 510e-6 - 1.).abs() < 1e-8, "{row:?}");
@@ -861,8 +848,7 @@ fn zero_drop_resistor_ac_sensitivity_and_mismatch() {
     let control = "0.02*abs(v(out,z))";
     // -Z/(R0+Z)^2 with Z = 2300 + 1/(j omega C).
     let expected = [-1.994643209098649e-4, -6.026931996769678e-5];
-    let sens =
-        |net: &str| parse(&Fixture::new(net).run(&["sens", "test.sp", "--format", "json"], 0));
+    let sens = |net: &str| parse(&Fixture::new(net).run(&["sens", "test.sp", "--json"], 0));
     for law in [
         control,
         "1u*abs(v(out,z))",
@@ -870,7 +856,7 @@ fn zero_drop_resistor_ac_sensitivity_and_mismatch() {
         "-0.02*abs(v(out,z))",
     ] {
         let doc = sens(&rc.replace(control, law));
-        let row = doc["rows"]
+        let row = doc.table()["rows"]
             .array()
             .iter()
             .find(|r| r.array()[1].string() == "r0")
@@ -883,12 +869,10 @@ fn zero_drop_resistor_ac_sensitivity_and_mismatch() {
         .replace("out 1k", "out {agauss(1000,10,1)}")
         .replace(".sens v(out) ac", ".ac");
     let doc = parse(&Fixture::new(&draws).run(
-        &[
-            "mismatch", "ac", "test.sp", "--probe", "v(out)", "--format", "json",
-        ],
+        &["mismatch", "ac", "test.sp", "--probe", "v(out)", "--json"],
         0,
     ));
-    let row = &doc["rows"].array()[0];
+    let row = &doc.table()["rows"].array()[0];
     for (i, d) in expected.iter().enumerate() {
         assert!((row.at(4 + i) / (10. * d) - 1.).abs() < 1e-9, "{row:?}");
     }
@@ -898,7 +882,7 @@ fn zero_drop_resistor_ac_sensitivity_and_mismatch() {
             .replace("Cc z", "Vctrl ctrl 0 0\nCc z"),
     );
     let axis = |key| {
-        doc["rows"]
+        doc.table()["rows"]
             .array()
             .iter()
             .find(|r| r.array()[1].string() == key)
@@ -1001,7 +985,9 @@ fn forced_winding_mismatch_starts_at_outgoing_voltage() {
         ("100u", 0.),
         ("L='100u*(1+0.5*i(L1))'", 0.5e-3),
     ] {
-        let net = source.replace(coefficient, law);
+        let net = source
+            .replace(coefficient, law)
+            .replace(".tran ", ".option method=trbdf2\n.tran ");
         for step in ["1n", "5n"] {
             let f = Fixture::new(&net.replace("1n 2u", &format!("{step} 2u")));
             for edge in ["rising", "falling"] {
@@ -1025,17 +1011,11 @@ fn forced_winding_mismatch_starts_at_outgoing_voltage() {
         }
         let sensitivity = -0.01 * theta.sin() / (w * slope(theta));
         let f = Fixture::new(&net.replace("50,3,3", "1k,30,3"));
-        let doc = parse(
-            &f.run(
-                &[
-                    &args[..],
-                    &["0.8", "--direction", "rising", "--format", "json"],
-                ]
-                .concat(),
-                0,
-            ),
-        );
-        let row = &doc["rows"].array()[0];
+        let doc = parse(&f.run(
+            &[&args[..], &["0.8", "--direction", "rising", "--json"]].concat(),
+            0,
+        ));
+        let row = &doc.table()["rows"].array()[0];
         assert!(
             (row.at(1) / (theta / w) - 1.).abs() < 1e-5,
             "{law}: {row:?}"

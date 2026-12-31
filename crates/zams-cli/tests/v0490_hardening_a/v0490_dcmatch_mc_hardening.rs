@@ -36,7 +36,7 @@ fn run_parallel(
     };
     fs::write(dir.join(name), deck).unwrap();
     let invoke = |threads| {
-        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        let mut output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
             .args(command)
             .args(["--netlist", name, "--threads", threads])
@@ -48,6 +48,13 @@ fn run_parallel(
             Some(code),
             "{command:?} {args:?}: {output:?}"
         );
+        if args.ends_with(&["-o", "full.json"]) {
+            output.stdout = fs::read(dir.join("full.json")).unwrap();
+        }
+        if args.contains(&"--json") || args.ends_with(&["-o", "full.json"]) {
+            let text = String::from_utf8(output.stdout).unwrap();
+            output.stdout = crate::wave_a::result::serial_provenance(&text).into_bytes();
+        }
         output
     };
     let serial = invoke("1");
@@ -72,8 +79,8 @@ fn reject(deck: &str, command: &[&str], args: &[&str], code: i32, reason: &str) 
 
 fn tables(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, Json) {
     let csv = run(deck, command, args, code).0;
-    let json = run(deck, command, &[args, &["--format", "json"]].concat(), code).0;
-    let table = json::parse(&json);
+    let json = run(deck, command, &[args, &["-o", "full.json"]].concat(), code).0;
+    let table = json::sweep_table(&json);
     let width = table["columns"].array().len();
     let rows = table["rows"].array();
     assert_eq!(rows.len() + 1, csv.lines().count());
@@ -1103,6 +1110,7 @@ L1 p 0 1u
 L2 o 0 1u
 K1 L1 L2 0.9
 RL o 0 50
+.option method=trbdf2
 .tran 5p 5n
 .end";
     let sigma = |deck: &str| {
@@ -1137,6 +1145,7 @@ R2 o 0 {r}
 L1 p 0 2n
 L2 o 0 2n
 K1 L1 L2 0.5
+.option method=trbdf2
 .tran 1n 2n
 .end";
     let tee = deck.replace(
@@ -1162,11 +1171,11 @@ K1 L1 L2 0.5
             "v(a)",
             "--trigger-direction",
             "rising",
-            "--format",
-            "json",
+            "-o",
+            "full.json",
         ];
         let (output, _) = run_parallel(net, &["mismatch", "tran"], &args, 0, &["4", "8"]);
-        let t = json::parse(&output);
+        let t = json::sweep_table(&output);
         let time = field(&t, "nominal").number();
         let spread = field(&t, "sigma").number();
         relative(time, delay, 1e-4);

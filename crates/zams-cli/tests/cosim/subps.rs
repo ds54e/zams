@@ -187,7 +187,7 @@ fn fine_tick_preserves_physical_grid_and_checkpoint_units() {
         }
         assert_eq!(times[177], 17620. * 1e-14);
         success(run("restored", "10fs", &["--restart", "image"]));
-        for ext in ["xwf2", "events"] {
+        for ext in ["zwf", "events"] {
             assert!(b.bytes(&format!("saved.{ext}")) == b.bytes(&format!("restored.{ext}")));
         }
         let image = b.bytes("image");

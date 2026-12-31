@@ -310,11 +310,7 @@ R9 b 0 1k
                 .output()
                 .unwrap();
             assert_eq!(out.status.code(), Some(exit), "{out:?}");
-            String::from_utf8(out.stdout).unwrap().replacen(
-                &format!(r#""threads":{workers}"#),
-                r#""threads":1"#,
-                1,
-            )
+            crate::result::serial_provenance(std::str::from_utf8(&out.stdout).unwrap())
         });
         assert_eq!(one, four);
         let report = wave_b::json::parse(&one);

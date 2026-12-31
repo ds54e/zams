@@ -63,7 +63,7 @@ fn install_doctor_op_and_repair_without_overrides() {
         }
         b.ok(&install);
         assert_eq!(fs::read_to_string(&pointer).unwrap().trim(), digest);
-        let report = b.ok(&["pdk", "doctor", "--format", "json"]);
+        let report = b.ok(&["pdk", "doctor", "--json"]);
         // Doctor reports the BSIM4 and PSP103 kits. BSIM3 has no kit entry.
         assert!(
             report.contains(r#""bsim4-ecl":{"descriptor":"bsim4_ecl","installed":true"#),

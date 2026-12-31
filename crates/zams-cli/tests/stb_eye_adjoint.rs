@@ -48,7 +48,7 @@ const RC_EYE: &[&str] = &[
 
 fn across_threads(deck: &str, args: &[&str]) -> String {
     let f = Fixture::new(deck);
-    let run = |n| f.run(&[args, &["--format", "json", "--threads", n]].concat(), 0);
+    let run = |n| f.full_report(&[args, &["--threads", n]].concat());
     let one = run("1");
     for n in ["4", "8"] {
         assert_eq!(one, run(n));
@@ -66,7 +66,7 @@ fn eye_uses_lte_independently_of_the_print_grid() {
         let fine = coarse.replace("400p", "1p");
         let values = across_threads(&coarse, RC_EYE);
         assert_eq!(values, across_threads(&fine, RC_EYE));
-        let actual = json::parse(&values)["rows"].array()[0].at(0);
+        let actual = json::parse(&values).table()["rows"].array()[0].at(0);
         assert!((actual - height).abs() < 1e-6, "{actual} vs {height}");
         let args = [RC_EYE, &["--sens", "R1,C1"]].concat();
         assert_eq!(across_threads(&coarse, &args), across_threads(&fine, &args));
@@ -137,16 +137,15 @@ fn eye_streams_ringing_ladders_beyond_the_adjoint_tape() {
             bits,
             "--threshold",
             ".25",
-            "--format",
-            "json",
+            "--json",
         ];
         let deck = ladder(bits, sections, lossy);
         let fixture = Fixture::new(&deck);
-        let run = |threads| fixture.run(&[&args[..], &["--threads", threads]].concat(), 0);
+        let run = |threads| fixture.full_report(&[&args[..], &["--threads", threads]].concat());
         let one = run("1");
         assert_eq!(one, run("4"));
         let data = json::parse(&one);
-        let row = &data["rows"].array()[0];
+        let row = &data.table()["rows"].array()[0];
         assert!((row.at(0) - height).abs() < tol, "{one}");
         assert!((row.at(1) + row.at(2) - 1e-9).abs() < 1e-24, "{one}");
         if bits.len() == 26 {
@@ -181,11 +180,11 @@ fn eye_stream_and_tape_agree_on_all_four_metrics() {
         &[&args[..], &["--sens", "R1"]].concat(),
     ));
     for (i, name) in EYE_METRICS.iter().enumerate() {
-        let row = &adjoint["rows"].array()[i];
+        let row = &adjoint.table()["rows"].array()[i];
         assert_eq!(row.array()[0].string(), *name);
         assert_eq!(
             row.at(1).to_bits(),
-            values["rows"].array()[0].at(i).to_bits()
+            values.table()["rows"].array()[0].at(i).to_bits()
         );
     }
 }
@@ -206,9 +205,9 @@ fn check_copies(args: &[&str], deck: &str, card: &str) {
     };
     let single = run(&format!("{card} m=4"), name);
     let copies = run(&parallel, &list);
-    assert_eq!(single["rows"].array().len(), 4);
-    for row in single["rows"].array() {
-        let group = copies["rows"]
+    assert_eq!(single.table()["rows"].array().len(), 4);
+    for row in single.table()["rows"].array() {
+        let group = copies.table()["rows"]
             .array()
             .iter()
             .filter(|r| r.array()[0].string() == row.array()[0].string())
@@ -261,16 +260,11 @@ fn verify(
 ) {
     let list = params.map(|(name, _, _)| name).join(",");
     let request = [args, &["--sens", &list]].concat();
-    let run = |n| {
-        fixture.run(
-            &[&request[..], &["--format", "json", "--threads", n]].concat(),
-            0,
-        )
-    };
+    let run = |n| fixture.full_report(&[&request[..], &["--threads", n]].concat());
     let one = run("1");
     assert_eq!(one, run("4"));
     let data = json::parse(&one);
-    let rows = data["rows"].array();
+    let rows = data.table()["rows"].array();
     assert_eq!(rows.len(), metrics.len() * params.len());
     let csv = fixture.run(&request, 0);
     assert!(csv.starts_with("metric,value,rank,parameter,nominal,sensitivity,normalized"));
@@ -357,7 +351,7 @@ Cfb fb 0 1p
         &["stb", "test.sp", "--tian", "--sens", "Cd"],
     );
     let data = json::parse(&csv);
-    let rows = data["rows"].array();
+    let rows = data.table()["rows"].array();
     let metric = |name| rows.iter().find(|r| r.array()[0].string() == name).unwrap();
     let unity = metric("unity_gain_hz");
     assert!((unity.at(1) - 451030.).abs() < 5.);
@@ -367,7 +361,7 @@ Cfb fb 0 1p
 
 #[test]
 fn stb_explicit_probe_and_log_band_work_without_a_card() {
-    let args = &["stb", "test.sp", "--sens", "C1,C3", "--format", "json"][..];
+    let args = &["stb", "test.sp", "--sens", "C1,C3", "--json"][..];
     let expected = Fixture::new(AMP).run(args, 0);
     let manual = Fixture::new(&AMP.replace(".stb Vloop dec 40 100 10meg", ""));
     let band = &[
@@ -433,29 +427,24 @@ Rcopy data out 1
 .end
 ",
     );
-    let report = f.run(
-        &[
-            "eye",
-            "test.sp",
-            "--probe",
-            "out",
-            "--ui",
-            "1",
-            "--bits",
-            "1010",
-            "--threshold",
-            ".375",
-            "--sample-phase",
-            ".625",
-            "--sens",
-            "G2,G1",
-            "--format",
-            "json",
-        ],
-        0,
-    );
+    let report = f.full_report(&[
+        "eye",
+        "test.sp",
+        "--probe",
+        "out",
+        "--ui",
+        "1",
+        "--bits",
+        "1010",
+        "--threshold",
+        ".375",
+        "--sample-phase",
+        ".625",
+        "--sens",
+        "G2,G1",
+    ]);
     let data = json::parse(&report);
-    let heights: Vec<_> = data["rows"]
+    let heights: Vec<_> = data.table()["rows"]
         .array()
         .iter()
         .map(|row| row.array())

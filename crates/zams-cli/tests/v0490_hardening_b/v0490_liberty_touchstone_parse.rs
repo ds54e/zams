@@ -278,8 +278,7 @@ fn characterize(b: &Bench, spec: &str, threads: &str, code: i32) -> json::Json {
             "cell.toml",
             "--out",
             "cell.lib",
-            "--format",
-            "json",
+            "--json",
             "--audit",
             "--threads",
             threads,
@@ -293,7 +292,7 @@ fn characterize(b: &Bench, spec: &str, threads: &str, code: i32) -> json::Json {
     let report = json::parse(&String::from_utf8(result.stdout).unwrap());
     assert_eq!(
         report["status"].string(),
-        if code == 0 { "PASS" } else { "ERROR" }
+        if code == 0 { "COMPLETED" } else { "ERROR" }
     );
     if code != 0 {
         assert_eq!(b.text("cell.lib"), "previous");
@@ -332,7 +331,7 @@ fn distinct_f64_points_that_collapse_in_liberty_are_rejected() {
         "loads_ff=[1e-35]",
     ] {
         let report = characterize(&b, spec, "1", 4);
-        assert!(report["payload"]["error"].string().contains("Liberty axis"));
+        assert!(report["summary"]["error"].string().contains("Liberty axis"));
     }
 }
 
@@ -350,7 +349,7 @@ fn failed_measurements_and_overflow_in_published_units_are_rejected() {
     ] {
         b.deck(&format!("{inv}\n{device}"));
         let report = characterize(&b, spec, "4", 4);
-        let error = report["payload"]["error"].string();
+        let error = report["summary"]["error"].string();
         assert!(error.contains(reason), "{error}");
     }
     // The same pulse overflows the macro energy table after conversion to pJ.
@@ -365,7 +364,7 @@ states=["0","1"]
 arcs=["a:y:0"]"#
     );
     let report = characterize(&b, &macro_spec, "1", 4);
-    assert!(report["payload"]["error"].string().contains("energy"));
+    assert!(report["summary"]["error"].string().contains("energy"));
 }
 
 #[test]
@@ -374,7 +373,7 @@ fn cancelling_rail_powers_cannot_hide_overflow_or_confuse_identifiers() {
     let spec = "netlist=\"case.sp\"\n[macro]\nname=\"NaN\"\nsupplies=[\"vdd:1\",\"inf:1\"]";
     b.deck("I1 vdd inf 1e300");
     let report = characterize(&b, spec, "1", 4);
-    assert!(report["payload"]["error"].string().contains("leakage"));
+    assert!(report["summary"]["error"].string().contains("leakage"));
     b.deck("I1 vdd inf 1e-8");
     characterize(&b, spec, "1", 0);
     assert!(b.text("cell.lib").contains("cell (NaN)"));
@@ -393,7 +392,7 @@ fn liberty_tables_round_trip_the_audit_in_sorted_grid_order() {
     assert!(lib.contains("index_1 (\"2.00000000000000e-2, 4.00000000000000e-2\");"));
     assert!(lib.contains("index_2 (\"5.00000000000000e-3, 1.50000000000000e-2\");"));
     assert!(lib.contains("pin (y) { direction : output; function : \"!a\";"));
-    let samples = report["payload"]["measurements"].array();
+    let samples = report["summary"]["measurements"].array();
     assert_eq!(samples.len(), 8);
     for (i, edge) in ["rise", "fall"].iter().enumerate() {
         for (name, col, unit) in [

@@ -526,11 +526,10 @@ Rck ck 0 1k
                 ),
             );
             let [one, four] = ["1", "4"].map(|workers| {
-                b.run(
+                crate::result::serial_provenance(&b.run(
                     &["study", "pmic", "plan.json", "--threads", workers, "--json"],
                     exit,
-                )
-                .replacen(&format!(r#""threads":{workers}"#), r#""threads":1"#, 1)
+                ))
             });
             assert_eq!(one, four);
             one
@@ -634,8 +633,9 @@ fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
 {"name":"fault","kind":"short_circuit","netlist":"fault.sp","probe":"v(out)","current":"i(Vin)","target":1,"band":0.01,"start":"1u","release":"3u"},
 {"name":"stress","kind":"soa","netlist":"power.sp","devices":[{"name":"Q1","voltage":"v(ref,x)","current":"i(Vtap)","max_v":1.1,"max_i":1.1,"max_w":0.2},{"name":"Q2","voltage":"v(x)","max_v":1.5}]}]}"#);
     let run = |n| {
-        b.run(&["study", "pmic", "pmic.json", "--threads", n, "--json"], 1)
-            .replace(&format!("\"threads\":{n}"), "\"threads\":1")
+        crate::result::serial_provenance(
+            &b.run(&["study", "pmic", "pmic.json", "--threads", n, "--json"], 1),
+        )
     };
     let report = run("1");
     for n in ["2", "4", "8", "12", "20"] {
@@ -675,7 +675,8 @@ fn power_fsm_replays_rails_writes_timeline_and_checks_final_states() {
         "#zams.ptl/1 tick_fs=1\n0 core OFF\n0 io ON\n6 core RAMP\n12 core ON\n20 io BROWNOUT\n"
     );
     let report = b.run(&["study", "power-fsm", "fsm.json", "--json"], 0);
-    assert!(report.starts_with(r#"{"schema":"zams.result/3","command":"study","status":"PASS""#));
+    assert!(report.starts_with(r#"{"schema":"zams.result/3""#));
+    assert!(report.contains(r#""command":"study","status":"PASS""#));
     let digest = text.lines().last().unwrap().split(' ').nth(1).unwrap();
     assert!(
         report.contains(&format!(r#""power_sha256":"{digest}""#)),

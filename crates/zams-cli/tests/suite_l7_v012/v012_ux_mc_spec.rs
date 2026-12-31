@@ -27,13 +27,14 @@ fn report(output: Output, success: bool) -> String {
 }
 
 fn field(table: &json::Json, name: &str) -> f64 {
+    let table = &table["runs"].array()[0]["table"];
     let columns = table["columns"].array();
     let rows = table["rows"].array();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].array().len(), columns.len());
     let index = columns
         .iter()
-        .position(|s| s.string() == name)
+        .position(|s| s["name"].string() == name)
         .unwrap_or_else(|| panic!("missing {name}: {columns:?}"));
     rows[0].at(index)
 }
@@ -44,7 +45,7 @@ R1 in 0 1k
 .tran 10p 400p
 .meas tran delay trig at=0 targ at=200p
 .end";
-const TRAN: &[&str] = &["--analysis", "tran", "--runs", "103", "--format", "json"];
+const TRAN: &[&str] = &["--analysis", "tran", "--runs", "103", "--json"];
 
 #[test]
 fn finite_delay_can_have_zero_yield() {
@@ -70,18 +71,9 @@ fn finite_delay_can_have_zero_yield() {
 
 #[test]
 fn no_spec_reports_only_finite_fractions() {
-    for format in ["csv", "json"] {
-        let args = [
-            "--analysis",
-            "tran",
-            "--runs",
-            "7",
-            "--format",
-            format,
-            "--report",
-            "summary",
-        ];
-        let text = report(mc(DELAY, &args), true);
+    for flags in [&["--format", "csv"][..], &["--json"]] {
+        let args = ["--analysis", "tran", "--runs", "7", "--report", "summary"];
+        let text = report(mc(DELAY, &[&args[..], flags].concat()), true);
         assert!(text.contains("delay_finite_fraction"), "{text}");
         assert!(!text.contains("yield"), "{text}");
     }
@@ -135,8 +127,7 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
                 "selected < 600n",
                 "--report",
                 "summary",
-                "--format",
-                "json",
+                "--json",
                 "--jobs",
                 jobs,
             ],
@@ -199,8 +190,7 @@ V2 ref 0 1.5u
     let [above, below, both] = counts.map(f64::from);
     assert!(both > 0. && both < above && both < below);
     let specs = [
-        "--format",
-        "json",
+        "--json",
         "--spec",
         "V(IN) > 100p",
         "--spec",
@@ -242,7 +232,10 @@ fn rejects_invalid_specs_and_worker_counts_before_output() {
     ] {
         let output = mc(DELAY, &[TRAN, &extra].concat());
         assert!(
-            !output.status.success() && output.stdout.is_empty(),
+            !output.status.success()
+                && json::parse(std::str::from_utf8(&output.stdout).unwrap())["runs"]
+                    .array()
+                    .is_empty(),
             "{output:?}"
         );
         assert!(
@@ -274,8 +267,7 @@ V1 in 0 {z}
         "selected >= 0",
         "--spec",
         "other < 1Meg",
-        "--format",
-        "json",
+        "--json",
     ];
     let text = unresolved(mc(deck, &args));
     assert_eq!(
@@ -308,8 +300,7 @@ const EXCLUSIVE_ARGS: &[&str] = &[
     "positive > 0",
     "--spec",
     "nonpositive <= 0",
-    "--format",
-    "json",
+    "--json",
 ];
 
 #[test]
@@ -337,7 +328,16 @@ fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
             &["--jobs", jobs, flag, path.to_str().unwrap()],
         ]
         .concat();
-        assert_eq!(unresolved(mc(EXCLUSIVE, &args)), summary);
+        let exported = unresolved(mc(EXCLUSIVE, &args));
+        let doc = json::parse(&exported);
+        assert_eq!(
+            doc["artifacts"].array()[0]["path"].string(),
+            path.to_str().unwrap()
+        );
+        assert_eq!(
+            exported.split_once(r#""artifacts":"#).unwrap().0,
+            summary.split_once(r#""artifacts":"#).unwrap().0
+        );
         fs::read(path).unwrap()
     };
     let bytes = export("1", "--raw-out");

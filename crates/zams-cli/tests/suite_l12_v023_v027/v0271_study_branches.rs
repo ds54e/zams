@@ -91,7 +91,7 @@ fn isolated_fanout_is_order_and_thread_independent() {
             tail = tail.split_once(&format!("\"name\":\"b{n}\"")).unwrap().1;
             let dir = format!("{threads}/b{n}");
             assert!(b.bytes(&format!("{dir}/trace.vcd")).len() > 100);
-            for ext in ["events", "xwf2", "fst"] {
+            for ext in ["events", "zwf", "fst"] {
                 let file = format!("b{n}/cosim.{ext}");
                 assert!(
                     b.bytes(&format!("{threads}/{file}")) == b.bytes(&format!("1/{file}")),
@@ -182,7 +182,7 @@ endmodule"#,
         }
         let log = b.bytes(&format!("{threads}/b1/stderr.log"));
         assert!(String::from_utf8_lossy(&log).contains("code 10 above 5"));
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{threads}/b0/cosim.{ext}")),
                 b.bytes(&format!("saved.{ext}"))

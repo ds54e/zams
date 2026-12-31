@@ -177,7 +177,7 @@ fn unsupported_measurements_and_unowned_draws_have_reasons_without_fake_devices(
         ("acmatch", PAIR, "v(out,out)", "nominal null"),
     ] {
         let probe = format!("rank(spec,tt,1,1000,{output})");
-        let report = run(command, deck, &probe, &["--format", "json"]);
+        let report = run(command, deck, &probe, &["--json"]);
         assert!(
             report.contains("\"spec\",\"tt\",null,null,null,null,\"unranked\""),
             "{report}"

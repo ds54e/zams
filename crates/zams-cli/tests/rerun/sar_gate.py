@@ -59,12 +59,8 @@ edits = [
     ("tail_dac", "trial = code | (1 << i);", f"trial = (code | (1 << i)) ^ (({tail}) ? 4 : 0);"),
     ("tail_delta", "clk = 0;\n                exchange;", f"clk = 0;\n                if ({tail}) begin trial = 0; exchange; trial = code; end\n                exchange;"),
 ]
-# Mirror the CLI selection for SVA edits. The child resolves its own environment.
-backend = os.environ.get("ZAMS_SV_BACKEND")
-if not backend:
-    generic_bin = os.environ.get("ZAMS_SV_BIN")
-    backend = "xezim" if os.environ.get("XEZIM_BIN") and not generic_bin else "icarus"
-if args.xezim_bin or backend == "xezim":
+# Explicit backend selection determines whether SVA edits are supported.
+if args.xezim_bin or os.environ.get("XEZIM_BIN"):
     for index, predicate in enumerate(["!sample", "trial != 0", "!$isunknown(trial)"], start=2):
         edits[index] = (f"property_{index}", "    initial begin",
                         f"    assert property (@(posedge clk) {predicate}) else $fatal;\n    initial begin")

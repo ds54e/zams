@@ -25,8 +25,7 @@ impl Suite {
                 "--sv-backend",
                 "icarus",
                 "--ie-report",
-                "--format",
-                "json",
+                "--json",
             ],
         ));
         let parsed = json::parse(&report);
@@ -173,7 +172,7 @@ impl Suite {
                 }
             }
             // The parity helper uses the same cold reference names per view.
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 fs::rename(
                     b.0.join(format!("cold.{ext}")),
                     b.0.join(format!("cold-{view}.{ext}")),

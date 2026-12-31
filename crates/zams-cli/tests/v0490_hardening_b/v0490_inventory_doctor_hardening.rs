@@ -49,10 +49,7 @@ fn convergence(b: &Bench, args: &[&str], exit: i32) -> Json {
     let one = run("1");
     let four = run("4");
     // The result contract records the worker count. Compare all other bytes.
-    assert_eq!(
-        one.split_once(r#""threads":1"#).unwrap(),
-        four.split_once(r#""threads":4"#).unwrap()
-    );
+    assert_eq!(one, crate::wave_a::result::serial_provenance(&four));
     let doc = json::parse(&one);
     assert!(matches!(
         (&doc["summary"]["converged"], exit),

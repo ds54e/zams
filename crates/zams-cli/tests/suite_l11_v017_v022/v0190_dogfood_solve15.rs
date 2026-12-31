@@ -38,7 +38,17 @@ impl Bench {
         )
     }
     fn json(&self, args: &[&str]) -> json::Json {
-        json::parse(&self.run(args, 0).0)
+        if args.first() == Some(&"stb") && args.contains(&"--json") {
+            self.run(&[args, &["-o", "stb.json"]].concat(), 0);
+            let full = json::parse(&fs::read_to_string(self.0.join("stb.json")).unwrap());
+            assert!(matches!(
+                full["runs"].array()[0]["table"]["truncated"],
+                json::Json::False
+            ));
+            full
+        } else {
+            json::parse(&self.run(args, 0).0)
+        }
     }
     fn record(deck: &str) -> Self {
         let b = Self::new();
@@ -77,10 +87,9 @@ impl Bench {
             "cell.toml",
             "--out",
             "cell.lib",
-            "--format",
-            "json",
+            "--json",
         ]);
-        assert_eq!(r["status"].string(), "PASS");
+        assert_eq!(r["status"].string(), "COMPLETED");
         self.read("cell.lib")
     }
 }
@@ -235,9 +244,7 @@ Ren en 0 100k
 "#,
     );
     let (_, err) = b.run(
-        &[
-            "char", "--ibis", "buf.toml", "--out", "buf.ibs", "--format", "json",
-        ],
+        &["char", "--ibis", "buf.toml", "--out", "buf.ibs", "--json"],
         3,
     );
     assert!(
@@ -711,10 +718,9 @@ Vprobe ret fb 0
             "hp_loop.sp",
             "--set",
             &format!("gain={gain}"),
-            "--format",
-            "json",
+            "--json",
         ]);
-        let margin = r["rows"]
+        let margin = r["runs"].array()[0]["table"]["rows"]
             .array()
             .iter()
             .find_map(|row| match row.array()[6] {
@@ -818,18 +824,17 @@ Vp2 retn inp 0
 .end
 "#,
     );
-    let single = b.json(&["stb", "--netlist", "stb_zero.sp", "--format", "json"]);
+    let single = b.json(&["stb", "--netlist", "stb_zero.sp", "--json"]);
     let diff = b.json(&[
         "stb",
         "--netlist",
         "diff_zero.sp",
         "--diff-probes",
         "Vp1,Vp2",
-        "--format",
-        "json",
+        "--json",
     ]);
     for (r, count) in [(&single, 81), (&diff, 61)] {
-        let rows = r["rows"].array();
+        let rows = r["runs"].array()[0]["table"]["rows"].array();
         assert_eq!(rows.len(), count);
         assert!(rows
             .iter()
@@ -901,11 +906,11 @@ R2 out 0 1k
             model,
             "--set",
             bias,
-            "--format",
-            "json",
+            "--json",
         ]);
         assert!(
-            (r["rows"].array()[0].at(1) / 2.0788035947e-17 - 1.).abs() < 1e-8,
+            (r["runs"].array()[0]["table"]["rows"].array()[0].at(1) / 2.0788035947e-17 - 1.).abs()
+                < 1e-8,
             "{r:?}"
         );
     }
@@ -923,10 +928,9 @@ R2 out 0 1k
         "--frequency",
         "1e4,1e5",
         "--flicker",
-        "--format",
-        "json",
+        "--json",
     ]);
-    let rows = r["rows"].array();
+    let rows = r["runs"].array()[0]["table"]["rows"].array();
     assert!(rows[0].at(1) > rows[1].at(1) && rows[1].at(1) > 0.);
     let (out, _) = b.run(
         &[
@@ -968,9 +972,9 @@ Vprobe ret fb 0
 .stb Vprobe dec 20 1e3 1e7
 .end",
     );
-    let trap = b.json(&["stb", "--netlist", "trap.sp", "--format", "json"]);
+    let trap = b.json(&["stb", "--netlist", "trap.sp", "--json"]);
     // Two crossings surround the notch, then the pole rolls off.
-    let margins = trap["rows"]
+    let margins = trap["runs"].array()[0]["table"]["rows"]
         .array()
         .iter()
         .filter(|row| matches!(row.array()[6], json::Json::Number(_)))

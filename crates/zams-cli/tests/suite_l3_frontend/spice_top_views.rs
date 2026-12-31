@@ -398,7 +398,7 @@ ends",
             "resumed.events",
         ];
         success(project.run(&restore));
-        for ext in ["xwf2", "events"] {
+        for ext in ["zwf", "events"] {
             let saved = fs::read(project.0.join(format!("saved.{ext}"))).unwrap();
             let resumed = fs::read(project.0.join(format!("resumed.{ext}"))).unwrap();
             assert!(

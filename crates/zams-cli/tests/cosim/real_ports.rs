@@ -263,7 +263,7 @@ fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
                         "restored",
                         &[&common[..], &xe, &restore].concat(),
                     );
-                    for ext in ["events", "xwf2"] {
+                    for ext in ["events", "zwf"] {
                         let reference = b.bytes(&format!("reference.{ext}"));
                         for stem in ["cosim", "restored"] {
                             assert_eq!(

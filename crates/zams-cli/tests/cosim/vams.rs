@@ -88,7 +88,7 @@ fn one_pole_crossings_rollback_and_restore() {
                     > 0
             );
             oracle(&b, &wave, &log);
-            for (name, ext) in [(wave, "xwf2"), (log, "events")] {
+            for (name, ext) in [(wave, "zwf"), (log, "events")] {
                 assert!(
                     b.bytes(&name) == b.bytes(&format!("icarus-cold.{ext}")),
                     "{name}"

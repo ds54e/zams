@@ -61,7 +61,7 @@ module sar(input [63:0] pad, output [63:0] pad__g, pad__j);
 endmodule"#,
     );
     b.recording("dut.sp", "sar", "packed", &args[..2]);
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         let oracle = b.bytes(&format!("packed.{ext}"));
         for name in ["cold", "saved", "resume"] {
             assert!(b.bytes(&format!("{name}.{ext}")) == oracle, "{name}.{ext}");
@@ -259,7 +259,7 @@ endmodule"#
     // With a 4 ohm load, check both branches and the return to the first.
     let v = column(&mut b.wave("ternary.zwf"), "r(pad)");
     assert_eq!([v[1], v[5], v[11]], [0.5, low_voltage, 0.5]);
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("ternary.{ext}")) == b.bytes(&format!("enabled.{ext}")),
             "{ternary}: {ext} differs"
@@ -635,7 +635,7 @@ fn dual_ldo(cmos: bool) {
             );
         }
         if id != "cold" {
-            for ext in ["xwf2", "events"] {
+            for ext in ["zwf", "events"] {
                 assert!(
                     b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("cold.{ext}")),
                     "{name} {id}.{ext} differs"

@@ -2,6 +2,8 @@
 //! Run the timing case separately in release mode with --ignored --nocapture.
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod native;
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -50,19 +52,21 @@ impl Fixture {
 
     fn study(&self, args: &[&str], jobs: usize, cold: bool) -> (String, String) {
         let mut cmd = self.zams();
-        cmd.args(["study", "sim", "--probe", "v(out)", "--json"])
+        cmd.args(["study", "sim", "--probe", "v(out)", "-o", "points.json"])
             .args(args)
             .arg("--jobs")
             .arg(jobs.to_string());
-        // Explicit TRAL selects the original child process path. These
-        // SPICE decks already use TRAL by default on the CX preset.
+        // Explicit cx selects the independent child process path. It must
+        // reproduce the omitted preset on the shared in-process tape.
         if cold {
-            cmd.args(["--tral", "on"]);
+            cmd.args(["--preset", "cx"]);
         }
         let output = cmd.output().unwrap();
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{log}");
-        (String::from_utf8(output.stdout).unwrap(), log)
+        let text = fs::read_to_string(self.0.join("points.json")).unwrap();
+        assert!(!text.contains(r#""truncated":true"#));
+        (result::serial_provenance(&text), log)
     }
 }
 
@@ -138,7 +142,7 @@ fn print_grid_csv_and_untruncated_machine_report_match_child_processes() {
                 cmd.args(["--json", "-o", "full.json"]);
             }
             if cold {
-                cmd.args(["--tral", "on"]);
+                cmd.args(["--preset", "cx"]);
             }
             let output = cmd.output().unwrap();
             assert!(
@@ -235,12 +239,14 @@ fn native_series_resistance_can_collapse_and_reopen_a_private_node() {
     let source =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
     native::compile(&source, &dir.0.join("mos4.osdi"), &[]);
+    // mock_mos4 stamps 2 mF and 3 mF gate capacitors. Millisecond
+    // pulses resolve the drain response for both layouts on the cx mesh.
     let mut deck = String::from(
         "CMOS mismatch
 .param series=40
 .model nch mos4
 Vdd dd 0 1.2
-Vin in 0 pulse(0 1.2 2p 5p 5p 20p 60p)
+Vin in 0 pulse(0 1.2 2m 5m 5m 20m 60m)
 Rl dd out 1k
 N1 out in 0 0 nch rd={series} w=1u l=500n
 C1 out 0 10f
@@ -255,7 +261,7 @@ C1 out 0 10f
         )
         .unwrap();
     }
-    deck.push_str(".tran 1p 50p\n.meas tran vfinal find v(out) at=50p\n.end\n");
+    deck.push_str(".tran 1m 50m\n.meas tran vfinal find v(out) at=50m\n.end\n");
     fs::write(dir.0.join("native.sp"), deck).unwrap();
     // rd=0 collapses the internal drain. The identity and number of
     // external terminals stay fixed throughout this sequence.
@@ -271,7 +277,13 @@ C1 out 0 10f
     ];
     let reference = dir.study(&args, 1, true);
     assert_eq!(reference.1.matches("vfinal = ").count(), 16);
-    assert!(!reference.0.contains("\"active_evals\":0"));
+    assert_eq!(reference.0.matches(r#""tral_enabled":false"#).count(), 16);
+    assert_eq!(reference.0.matches(r#""active_evals":"#).count(), 16);
+    assert!(!reference.0.contains(r#""active_evals":0"#));
+    let active = dir.study(&[&args[..], &["--tral", "on"]].concat(), 1, true);
+    assert_eq!(active.0.matches(r#""tral_enabled":true"#).count(), 16);
+    assert_eq!(active.0.matches(r#""active_evals":"#).count(), 16);
+    assert!(!active.0.contains(r#""active_evals":0"#));
     for workers in WORKERS {
         assert_eq!(dir.study(&args, workers, false), reference);
         let threads = workers.to_string();

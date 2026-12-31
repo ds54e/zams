@@ -97,7 +97,7 @@ fn check_help_lists_both_modes_and_gates() {
         "schema_version 2",
         "COMPLETED",
         "INCONCLUSIVE",
-        "--preset cx|ax|mx",
+        "--preset cx|ax",
         "golden_csv",
         "--incremental",
         "--cache-dir DIR",
@@ -450,7 +450,7 @@ run tran step=1n stop=2n
         "cases/list.json",
         r#"{"schema_version":2,"cases":[
         {"name":"z","netlist":"../divider.sp","golden_csv":"tt.csv","max_abs_v":0.002},
-        {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"mx"}
+        {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"ax"}
     ]}"#,
     );
     let args = ["--manifest", "cases/list.json", "--threads", "2", "--json"];
@@ -553,7 +553,7 @@ fn invalid_flags_do_not_run_a_partial_check() {
         ["--thread-set", "1"],
         ["--thread-set", "1,1"],
         ["--thread-set", "1,0"],
-        ["--thread-set", "1,21"],
+        ["--thread-set", "1,257"],
         ["--thread-set", "2,3"],
         ["--thread-set", "1,"],
         ["--json", "--json"],
@@ -687,10 +687,10 @@ fn incremental_mx_rejects_negative_reltol() {
         "--probe",
         "v(out)",
         "--preset",
-        "mx",
+        "ax",
     ];
     let output = dir.invoke(&[&args[..], INCREMENTAL].concat(), 5);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Newton tolerance"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reltol must be finite and positive"));
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""status":"INCONCLUSIVE""#));
 }
 
@@ -767,7 +767,7 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
     dir.write(
         "list.json",
         r#"{"schema_version":2,"prefix_time":5e-10,"cases":[
-            {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"mx"}
+            {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"ax"}
         ]}"#,
     );
     let base = [
@@ -776,7 +776,7 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
         "--probe",
         "v(out),i(vin)",
         "--preset",
-        "mx",
+        "ax",
     ];
     let csv = dir.invoke(&[&["sim"][..], &base].concat(), 0).stdout;
     let reference = dir.0.join("sim.csv");
@@ -1285,10 +1285,7 @@ M1 d g 0 0 bin rd=0
         String::from_utf8(out.stdout).unwrap()
     };
     let report = run("1");
-    assert_eq!(
-        report,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(report, crate::result::serial_provenance(&run("4")));
     let doc = json::parse(&report);
     let summary = &doc["summary"];
     assert!(matches!(summary["bit_exact"], Json::True));
@@ -1545,10 +1542,7 @@ fn osdi_audit_uses_bound_temperature_and_private_nodes_at_both_worker_counts() {
         )
     };
     let first = run("1");
-    assert_eq!(
-        first,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(first, crate::result::serial_provenance(&run("4")));
     let doc = json::parse(&first);
     assert_eq!(doc["status"].string(), "PASS");
     let summary = &doc["summary"];

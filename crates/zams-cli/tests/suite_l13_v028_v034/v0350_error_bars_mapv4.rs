@@ -1045,7 +1045,7 @@ fn sim_error_bars_reject_invalid_requests() {
         (&["--error-bars", "nope <= 1"], "no .meas tran named"),
         (&["--error-bars", ok, "--preset", "mx"], "--preset cx"),
         (&["--error-bars", ok, "--tral", "on"], "--tral off"),
-        (&["--error-bars", ok, "--rc-fmax", "1g"], "--rc-fmax"),
+        (&["--error-bars", ok, "--preset", "ax"], "--preset cx"),
         (&["--error-bars", ok, "--restart", "x"], "--restart"),
         (
             &["--error-bars", ok, "--noise-fmax", "1g"],

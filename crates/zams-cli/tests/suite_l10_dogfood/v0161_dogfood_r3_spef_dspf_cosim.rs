@@ -75,7 +75,7 @@ fn dotted_nodes_round_trip_in_op_and_raw_and_match_spef() {
     let op = c.success(&["op", "--netlist", "dut.sp"]);
     close(column(&op, "v(a.b)"), 1.);
     for args in [
-        &["op", "--netlist", "dut.sp", "--format", "json"][..],
+        &["op", "--netlist", "dut.sp", "--json"][..],
         &[
             "op",
             "--netlist",
@@ -349,7 +349,6 @@ fn pdk_inspect_limits_structured_errors_to_json_mode() {
     for (options, json) in [
         (&[][..], false),
         (&["--format", "csv"], false),
-        (&["--format", "json"], true),
         (&["--json"], true),
     ] {
         let mut args = vec!["pdk", "inspect", "--osdi", "empty.osdi"];

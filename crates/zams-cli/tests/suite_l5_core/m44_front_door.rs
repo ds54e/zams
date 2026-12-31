@@ -84,7 +84,7 @@ fn issue_1559_reports_and_cert_protect_deck_inputs() {
     b.write(
         "test.sp",
         "external inputs
-.include models.inc
+.include models.json
 V1 a 0 dc 1 ac 1 pwl file=stim.csv
 R1 a b {rx}
 C1 b 0 1n
@@ -93,7 +93,7 @@ C1 b 0 1n
 .noise v(b) V1 dec 1 1k 1k
 .end",
     );
-    b.write("models.inc", ".param rx=1k\n");
+    b.write("models.json", ".param rx=1k\n");
     b.write("stim.csv", "0,0\n1u,1\n10u,1\n");
     let reject = |args: &[&str], file: &str| {
         let path = b.0.join(file);
@@ -117,8 +117,8 @@ C1 b 0 1n
     }
     for cmd in ["op", "sim"] {
         reject(
-            &[cmd, "--netlist", "test.sp", "-o", "models.inc"],
-            "models.inc",
+            &[cmd, "--netlist", "test.sp", "-o", "models.json"],
+            "models.json",
         );
     }
     b.write(
@@ -139,26 +139,29 @@ R2 c 0 50
         &["cert", "port.sp", "--probe", "c", "--out", "p.s2p"],
         "p.s2p",
     );
-    // Failed commands also publish JSON diagnostics by default.
+    // A JSON diagnostics destination must be protected even on load failure.
     for (deck, file) in [("test.sp", "stim.csv"), ("port.sp", "p.s2p")] {
-        b.write(file, "bad data");
-        reject(&["op", deck, "-o", file], file);
+        let path = format!("{file}.json");
+        let text = fs::read_to_string(b.0.join(deck)).unwrap();
+        b.write(deck, &text.replace(file, &path));
+        b.write(&path, "bad data");
+        reject(&["op", deck, "-o", &path], &path);
     }
     for args in [
-        ["op", "test.sp", "--bogus", "-o", "models.inc"],
-        ["op", "--bogus", "test.sp", "-o", "models.inc"],
+        ["op", "test.sp", "--bogus", "-o", "models.json"],
+        ["op", "--bogus", "test.sp", "-o", "models.json"],
     ] {
         assert_eq!(b.run(&args).0, 2);
         assert_eq!(
-            fs::read_to_string(b.0.join("models.inc")).unwrap(),
+            fs::read_to_string(b.0.join("models.json")).unwrap(),
             ".param rx=1k\n"
         );
     }
     b.write(
         "broken.sp",
-        "partial load\n.include missing.inc\n.include models.inc\n.end",
+        "partial load\n.include missing.inc\n.include models.json\n.end",
     );
-    reject(&["op", "broken.sp", "-o", "models.inc"], "models.inc");
+    reject(&["op", "broken.sp", "-o", "models.json"], "models.json");
 }
 
 #[test]
@@ -347,11 +350,19 @@ transfer (out 0) xf start=1k stop=2k lin=2
         for (index, (name, args)) in commands.iter().enumerate() {
             let run = runs[index];
             assert_eq!(run.split('"').next().unwrap(), *name);
-            let standalone = b.ok(&[
+            b.ok(&[
                 *args,
-                &["--netlist", "tb.scs", "--format", "json", "--threads", n],
+                &[
+                    "--netlist",
+                    "tb.scs",
+                    "-o",
+                    "standalone.json",
+                    "--threads",
+                    n,
+                ],
             ]
             .concat());
+            let standalone = fs::read_to_string(b.0.join("standalone.json")).unwrap();
             let actual = bits(rows(run));
             assert!(!actual.is_empty());
             assert_eq!(actual, bits(rows(&standalone)), "{name} threads={n}");
@@ -462,8 +473,7 @@ fn m44_shared_state_never_crosses_alter_data_monte() {
                 "3",
                 "--probe",
                 "v(out)",
-                "--format",
-                "json",
+                "--json",
             ]);
             let expected = bits(rows(&mc));
             for i in 0..3 {
@@ -661,7 +671,7 @@ px (out 0) hbxf start=1k stop=2k lin=2";
         .collect::<Vec<_>>();
     assert_eq!(readings.len(), 2);
     assert_eq!(readings[0], readings[1]);
-    for n in ["0", "21"] {
+    for n in ["0", "257"] {
         assert_ne!(b.run(&["test.scs", "--threads", n]).0, 0);
     }
     b.ok(&["test.scs", "-o", "out.json"]);
@@ -1321,8 +1331,7 @@ bias dc dev=drive param=dc start=0 stop=2 step=0.1",
             "dc",
             "--netlist",
             "diodes.scs",
-            "--format",
-            "json",
+            "--json",
             "--threads",
             workers,
         ];

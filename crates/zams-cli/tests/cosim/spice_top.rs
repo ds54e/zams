@@ -123,7 +123,7 @@ fn v060_recheckpoint_before_settled_cut_publishes_no_recordings() {
         !out.status.success() && err.contains("--save-at precedes the restored boundary"),
         "{err}"
     );
-    for ext in ["ckpt", "xwf2", "events", "fst"] {
+    for ext in ["ckpt", "zwf", "events", "fst"] {
         assert!(
             !b.0.join(format!("rejected.{ext}")).exists(),
             "published {ext}"
@@ -151,12 +151,11 @@ fn v060_three_configs_ie_report_and_zero_ulp_thread_parity() {
                 "--sv-backend",
                 "icarus",
                 "--ie-report",
-                "--format",
-                "json",
+                "--json",
             ],
         ));
         let parsed = json::parse(&report);
-        let boundaries = parsed["boundaries"].array();
+        let boundaries = parsed["summary"]["boundaries"].array();
         let ports: Vec<_> = boundaries
             .iter()
             .map(|row| {

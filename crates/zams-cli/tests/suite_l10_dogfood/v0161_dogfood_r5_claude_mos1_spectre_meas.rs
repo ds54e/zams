@@ -456,7 +456,7 @@ M1 d g 0 0 nm w=100u l=2u
                     column(&data, "imag(v(d))")[0],
                 ]
             } else {
-                let data = deck.run(&["tran", "--probe", "v(d)"]);
+                let data = deck.run(&["sim", "--probe", "v(d)"]);
                 vec![*column(&data, "v(d)").last().unwrap()]
             }
         };

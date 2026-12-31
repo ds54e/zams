@@ -1,5 +1,4 @@
-#[allow(dead_code)]
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "json.rs"]
 pub mod json;
 #[path = "test_dir.rs"]
 mod test_dir;
@@ -34,8 +33,7 @@ impl Case {
         let [one, four, twelve] = ["1", "4", "12"].map(|workers| {
             let mut cmd = args.to_vec();
             cmd.extend(["--netlist", "test.sp", "--json", "--threads", workers]);
-            self.cli(&cmd, exit)
-                .replacen(&format!(r#""threads":{workers}"#), r#""threads":1"#, 1)
+            crate::result::serial_provenance(&self.cli(&cmd, exit))
         });
         assert_eq!(one, four);
         assert_eq!(one, twelve);

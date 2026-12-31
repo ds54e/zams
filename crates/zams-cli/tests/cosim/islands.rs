@@ -39,7 +39,7 @@ fn simulate(b: &Bench, tag: &str, mode: &str, grid: &str, islands: &[&str]) {
         ),
     );
     let file = |ext| format!("{tag}.{ext}");
-    let (wave, events, vcd) = (file("xwf2"), file("events"), file("vcd"));
+    let (wave, events, vcd) = (file("zwf"), file("events"), file("vcd"));
     let mut args = vec![
         "cosim",
         "--mode",
@@ -477,7 +477,7 @@ fn named_run(b: &Bench, tag: &str, extra: &[&str]) -> Output {
 }
 
 fn same_recordings(b: &Bench, left: &str, right: &str) {
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{left}.{ext}")) == b.bytes(&format!("{right}.{ext}")),
             "{left} differs from {right} in {ext}"

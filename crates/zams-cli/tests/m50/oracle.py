@@ -129,7 +129,7 @@ for tick, fs in (("1ps", 1000), ("100fs", 100), ("10fs", 10)):
                "--wave-grid", "uniform"]
         proc = subprocess.run(cmd, text=True, capture_output=True)
         assert not proc.returncode, proc.stdout + proc.stderr
-        trace = tuple(Path("cosim."+suffix).read_bytes() for suffix in ("xwf2", "events"))
+        trace = tuple(Path("cosim."+suffix).read_bytes() for suffix in ("zwf", "events"))
         if threads == "1":
             saved = trace
         else:
@@ -178,7 +178,7 @@ for tick, fs in (("1ps", 1000), ("100fs", 100), ("10fs", 10)):
         assert [int(s.split()[-1], 2) for s in proc.stdout.splitlines()
                 if s.startswith("SAR code ")] == codes == [5, 6]
         Path("wave.csv").unlink(missing_ok=True)
-        subprocess.run([zams, "wave", "export", "cosim.xwf2", "--format", "csv", "--out", "wave.csv"], check=True)
+        subprocess.run([zams, "wave", "export", "cosim.zwf", "--format", "csv", "--out", "wave.csv"], check=True)
         with open("wave.csv") as f:
             actual = rail_metrics([(float(r["time_s"]), float(r["v(rail.out)"]))
                                    for r in csv.DictReader(f)])

@@ -36,13 +36,13 @@ def vpi_parity(command, xezim, work, expected):
             checkpoint = work / f"{backend}-{threads}.ckp"
             for restore in [False, True]:
                 reader, exe = peers[1-i] if restore else (backend, binary)
-                cut = (["--restore", checkpoint] if restore else
-                       ["--save-at", "22400", checkpoint])
+                cut = (["--restart", checkpoint] if restore else
+                       ["--save-state", checkpoint, "--save-at", "22400ps"])
                 stem = work / f"{backend}-{threads}-{reader}"
-                wave, events = stem.with_suffix(".xwf2"), stem.with_suffix(".events")
+                wave, events = stem.with_suffix(".zwf"), stem.with_suffix(".events")
                 report = run([*command, "--sync", "vpi", "--threads", str(threads),
                               "--sv-backend", reader, "--sv-bin", exe, *cut,
-                              "--wave", wave, "--event-log", events], ".")
+                              "--wave-out", wave, "--event-log", events], ".")
                 assert checkpoint.read_bytes().startswith(b"ZAMSCOSIMCKP4sync=vpi\n")
                 assert signature(report, wave, events) == expected, stem
 
@@ -75,7 +75,7 @@ def check(zams, bundle, xezim):
         for threads in [1, 20]:
             flags = ["--threads", str(threads), "--sv-backend", backend, "--sv-bin", binary]
             table = run([*mc, *flags], ".")
-            assert not Path("cosim.events").exists() and not Path("cosim.xwf2").exists()
+            assert not Path("cosim.events").exists() and not Path("cosim.zwf").exists()
             if baseline is None:
                 baseline = table
             assert table == baseline, (backend, threads, table)
@@ -95,7 +95,7 @@ def check(zams, bundle, xezim):
                                                             "Voffset offset 0 " + row["source_value"]))
                     events = work / "draw.events"
                     report = run([zams, "cosim", "--netlist", cold, *args, *flags,
-                                  "--wave-grid", "uniform", "--wave", work / "draw.xwf2",
+                                  "--wave-grid", "uniform", "--wave-out", work / "draw.zwf",
                                   "--event-log", events], ".")
                     scalars = dict(line.split(" = ") for line in report.splitlines() if " = " in line)
                     for key in ("adc_enob", "adc_sinad_db", "adc_sfdr_dbc", "adc_thd_dbc"):
@@ -106,7 +106,7 @@ def check(zams, bundle, xezim):
                         if row is rows[0]:
                             vpi_parity([zams, "cosim", "--netlist", cold, *args,
                                         "--mode", "event", "--wave-grid", "uniform"],
-                                       xezim, work, signature(report, work / "draw.xwf2", events))
+                                       xezim, work, signature(report, work / "draw.zwf", events))
                         edges, _ = replay(bundle, cold, Path("map.json"), events, work)
                         codes = [decode(edges, 1400*i + 500, 3) for i in range(N)]
                         assert set(codes) == set(range(8)), codes

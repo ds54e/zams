@@ -30,7 +30,7 @@ pub(super) fn parity(b: &Bench, name: &str, stdout: &str, expected: &str) {
             "{name}: {metric} vs {stdout}"
         );
     }
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{name}.{ext}")) == b.bytes(&format!("cold.{ext}")),
             "{name}: {ext} differs from cold"
@@ -234,7 +234,7 @@ fn divergences_fail_closed_and_suffix_can_branch() {
             String::from_utf8_lossy(&out.stderr).contains("COSIM-RESTORE-DIVERGED"),
             "{out:?}"
         );
-        for ext in ["xwf2", "events"] {
+        for ext in ["zwf", "events"] {
             assert!(!b.0.join(format!("rejected.{ext}")).exists());
         }
     };
@@ -673,7 +673,7 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
         success(execute("restore", &["--restart", &image]));
         success(execute("old-restore", &["--restart", &old]));
         for tag in ["save", "restore", "old-restore"] {
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("{grid}-legacy.{ext}"))
                         == b.bytes(&format!("{grid}-{tag}.{ext}")),

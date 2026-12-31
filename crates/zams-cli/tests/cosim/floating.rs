@@ -119,7 +119,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
         {
             assert!(resumed.lines().any(|l| l == metric), "missing {metric}");
         }
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{backend}.{ext}")),
                 b.bytes(&format!("cold.{ext}"))

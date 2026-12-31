@@ -10,6 +10,8 @@ mod json;
 #[allow(dead_code)]
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod native;
+#[path = "support/result.rs"]
+mod result;
 
 use cold_cli::Bench;
 use std::{fs, path::Path, process::Command};
@@ -478,13 +480,10 @@ fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
         // sim CSV starts at the first print time. Query both formats from
         // the recording to compare the full trajectory, including the bias.
         let samples = (analysis == "sim").then(|| {
-            let query = |format, path| {
+            let query = |path| {
                 let out = isolated(
                     b,
-                    &[
-                        "wave", "query", "wave.zwf", "--probe", "v(out)", "--format", format,
-                        "--out", path,
-                    ],
+                    &["wave", "query", "wave.zwf", "--probe", "v(out)", "-o", path],
                 )
                 .output()
                 .unwrap();
@@ -493,7 +492,7 @@ fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
                 fs::remove_file(b.0.join(path)).unwrap();
                 data
             };
-            let samples = (query("json", "samples.json"), query("csv", "samples.csv"));
+            let samples = (query("samples.json"), query("samples.csv"));
             fs::remove_file(b.0.join("wave.zwf")).unwrap();
             samples
         });
@@ -508,10 +507,12 @@ fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
     let report = json::parse(&one);
     assert_eq!(report["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(&four)["provenance"]["threads"].number(), 4.);
+    assert_eq!(report["determinism"]["thread_count"].number(), 1.);
     assert_eq!(
-        one.split_once(r#""threads":1"#).unwrap(),
-        four.split_once(r#""threads":4"#).unwrap()
+        json::parse(&four)["determinism"]["thread_count"].number(),
+        4.
     );
+    assert_eq!(one, result::serial_provenance(&four));
     let run = &report["runs"].array()[0];
     let parse_csv = |csv: &str| {
         csv.lines()

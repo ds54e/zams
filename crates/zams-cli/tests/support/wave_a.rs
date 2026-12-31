@@ -1,8 +1,8 @@
 #![allow(dead_code)]
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "json.rs"]
 pub mod json;
 #[path = "result.rs"]
-mod result;
+pub mod result;
 #[path = "test_dir.rs"]
 mod test_dir;
 use std::{
@@ -86,7 +86,7 @@ impl Fixture {
     }
     pub fn run(&self, args: &[&str], exit: i32) -> String {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
-        if let [.., "--threads", n, "--json"] = args {
+        if let Some([_, n]) = args.windows(2).find(|pair| pair[0] == "--threads") {
             command.env("RAYON_NUM_THREADS", n);
         }
         let r = command.args(args).current_dir(&self.0).output().unwrap();
@@ -159,4 +159,29 @@ pub fn native(body: &str) -> Fixture {
         .unwrap()
         .success());
     f
+}
+
+/// Hash the original IE rows in their versioned framing. Build identity
+/// and result/3 metadata are outside the frozen IE byte contract.
+pub fn ie_bytes(output: &[u8]) -> Vec<u8> {
+    if !output.starts_with(b"{") {
+        return output.to_vec();
+    }
+    let text = std::str::from_utf8(output).unwrap();
+    assert_eq!(json::parse(text)["schema"].string(), "zams.result/3");
+    let summary = text
+        .split_once(r#""summary":{"#)
+        .unwrap()
+        .1
+        .split_once(r#"},"runs":"#)
+        .unwrap()
+        .0;
+    // Machine output sorts summary keys. The original framing put
+    // connect_summary before boundaries and retained each row verbatim.
+    let summary = if let Some((rows, counts)) = summary.split_once(r#","connect_summary":"#) {
+        format!(r#""connect_summary":{counts},{rows}"#)
+    } else {
+        summary.to_owned()
+    };
+    format!("{{\"schema_version\":1,{summary}}}\n").into_bytes()
 }

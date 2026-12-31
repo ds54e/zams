@@ -3,23 +3,23 @@
   "errors": [
     {"argv": ["dc", "--netlist", "sweep.sp", "--format", "xml"],
      "error": "--format requires csv or json"},
-    {"argv": ["dc", "--netlist", "sweep.sp", "--format", "json", "--format", "csv"],
+    {"argv": ["dc", "--netlist", "sweep.sp", "--format", "csv", "--format", "csv"],
      "error": "repeated option --format"},
-    {"argv": ["ac", "--netlist", "../analysis/rc.sp", "--source", "Vin", "--start", "1", "--format", "json"],
+    {"argv": ["ac", "--netlist", "../analysis/rc.sp", "--source", "Vin", "--start", "1", "--json"],
      "error": "missing --probe"},
     {"argv": ["sim", "--netlist", "tone.sp", "--format", "bad"],
      "error": "unknown option --format"},
     {"argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
-              "--fund", "1", "--harmonics", "0", "--format", "json"],
+              "--fund", "1", "--harmonics", "0", "--json"],
      "error": "HB requires a positive --fund and 1 through 31 harmonics"},
     {"argv": ["pnoise", "--netlist", "oscillator.sp", "--autonomous", "--engine", "hb",
-              "--frequency", "-1", "--format", "json"],
+              "--frequency", "-1", "--json"],
      "error": "phase noise offsets must be nonnegative and finite"},
-    {"argv": ["cosim", "--format", "json"],
+    {"argv": ["cosim", "--format", "bad"],
      "error": "unknown option --format"},
-    {"argv": ["dcmatch", "--netlist", "../analysis/rc.sp", "--probe", "v(out)", "--format", "json"],
+    {"argv": ["dcmatch", "--netlist", "../analysis/rc.sp", "--probe", "v(out)", "--json"],
      "error": "mismatch analysis found no statistical draw sites"},
-    {"argv": ["mc", "--netlist", "late.sp", "--analysis", "tran", "--runs", "2", "--probe", "v(out)", "--format", "json"],
+    {"argv": ["mc", "--netlist", "late.sp", "--analysis", "tran", "--runs", "2", "--probe", "v(out)", "--json"],
      "error": "inconsistent sweep output columns"}
   ],
   "dc": [
@@ -133,7 +133,7 @@
       "argv": ["sim", "--netlist", "tone.sp", "--probe", "v(out)"],
       "json": {
         "schema_version": 1,
-        "tstop": 1, "t_last": 1, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+        "tstop": 1, "t_last": 1, "tral_enabled": false, "latent_hits": 0, "active_evals": 0,
         "measurements": {"half": 2},
         "four": [{
           "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 1.745811730546951e-10,
@@ -161,9 +161,9 @@
       "json": {
         "schema_version": 1,
         "runs": [
-          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": false, "latent_hits": 0, "active_evals": 0,
            "step": 0, "parameters": {"load": 100}, "measurements": {"vmax": 0.5}},
-          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": false, "latent_hits": 0, "active_evals": 0,
            "step": 1, "parameters": {"load": 300}, "measurements": {"vmax": 0.75}}
         ]
       },
@@ -305,7 +305,7 @@
       }
     },
     {
-      "argv": ["tranmatch", "--netlist", "divider.sp", "--probe", "v(out)", "--threshold", "0.125", "--direction", "falling"],
+      "argv": ["tranmatch", "--netlist", "tranmatch.sp", "--probe", "v(out)", "--threshold", "0.125", "--direction", "falling"],
       "json": {
         "schema_version": 1,
         "columns": ["draw", "nominal", "variance", "sigma", "sensitivity", "contribution"],

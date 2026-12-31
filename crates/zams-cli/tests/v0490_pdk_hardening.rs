@@ -22,7 +22,7 @@ use zams_cli::{
 
 const CACHE: &str = "cache/zams/osdi/pdk";
 const STORE: &str = "PDK 回路";
-const DOCTOR: &[&str] = &["pdk", "doctor", "--format", "json"];
+const DOCTOR: &[&str] = &["pdk", "doctor", "--json"];
 const FLAT: &[&str] = &["pdk", "install", "bsim4-ecl", "--from", "flat"];
 
 fn flat(b: &Bench) -> String {
@@ -102,7 +102,18 @@ fn keys_in(report: &str, field: &str) -> Vec<String> {
     let mut reader = Json::new(report, "report");
     reader
         .object(|key, j| {
-            if key == field {
+            if key == "summary" && field != key {
+                j.object(|key, j| {
+                    if key == field {
+                        j.object(|key, j| {
+                            keys.push(key.to_owned());
+                            j.skip_value(8)
+                        })
+                    } else {
+                        j.skip_value(16)
+                    }
+                })
+            } else if key == field {
                 j.object(|key, j| {
                     keys.push(key.to_owned());
                     j.skip_value(8)
@@ -423,7 +434,7 @@ fn doctor_lists_unexpected_members_in_sorted_order_and_repair_keeps_them() {
     let doctor = [DOCTOR, &["--dest", STORE]].concat();
     let good = b.ok(&doctor);
     assert_eq!(good, b.ok(&doctor));
-    assert_eq!(json::parse(&good)["status"].string(), "pass");
+    assert_eq!(json::parse(&good)["status"].string(), "COMPLETED");
     assert_eq!(keys_in(&good, "pdks"), Kit::ALL.map(Kit::name));
     assert_eq!(
         keys_in(&good, "models"),
@@ -438,7 +449,7 @@ fn doctor_lists_unexpected_members_in_sorted_order_and_repair_keeps_them() {
         assert_eq!(out.status.code(), Some(3));
         let report = String::from_utf8(out.stdout).unwrap();
         let parsed = json::parse(&report);
-        let error = parsed["error"].string();
+        let error = parsed["summary"]["error"].string();
         assert!(error.find("a.extra").unwrap() < error.find("z.extra").unwrap());
         reports.push(report);
         assert!(b.error(&args).contains("unexpected file"));
@@ -464,8 +475,14 @@ fn cold_home_discovery_is_read_only_and_explicit_roots_work_without_home() {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(out.stdout, run(DOCTOR).stdout);
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["error"].string(), "no OSDI engines installed");
-        assert_eq!(Path::new(report["cache_dir"].string()), b.0.join(CACHE));
+        assert_eq!(
+            report["summary"]["error"].string(),
+            "no OSDI engines installed"
+        );
+        assert_eq!(
+            Path::new(report["summary"]["cache_dir"].string()),
+            b.0.join(CACHE)
+        );
         for cmd in [
             &["pdk", "rollback"][..],
             &["pdk", "install", "sky130", "--offline"],
@@ -493,7 +510,7 @@ fn cold_home_discovery_is_read_only_and_explicit_roots_work_without_home() {
     for home in [Path::new("relative"), &blocked] {
         isolated(&archive_args(&digest), home);
         let report = isolated(&[DOCTOR, &["--dest", STORE]].concat(), home);
-        assert_eq!(json::parse(&report)["status"].string(), "pass");
+        assert_eq!(json::parse(&report)["status"].string(), "COMPLETED");
     }
     assert!(!b.0.join("relative").exists());
     assert_eq!(b.text("blocked"), "untouched");
@@ -512,19 +529,19 @@ fn malformed_cache_records_fail_before_loading_and_reinstall_repairs_regular_fil
     ] {
         fs::write(&receipt, bad).unwrap();
         let report = json::parse(&b.ok(DOCTOR));
-        assert!(report["error"].string().contains("bsim4-ecl"));
+        assert!(report["summary"]["error"].string().contains("bsim4-ecl"));
         assert_eq!(b.ok(FLAT), installed);
         assert_eq!(fs::read_to_string(&receipt).unwrap(), format!("{hash} -\n"));
     }
     for excess in ["\r", "\ntrailer"] {
         fs::write(&sidecar, format!("{hash}{excess}")).unwrap();
-        assert!(json::parse(&b.ok(DOCTOR))["error"]
+        assert!(json::parse(&b.ok(DOCTOR))["summary"]["error"]
             .string()
             .contains("SHA-256"));
         assert_eq!(b.ok(FLAT), installed);
     }
     fs::remove_file(sidecar).unwrap();
-    assert!(json::parse(&b.ok(DOCTOR))["error"]
+    assert!(json::parse(&b.ok(DOCTOR))["summary"]["error"]
         .string()
         .contains("SHA-256"));
 }
@@ -585,7 +602,7 @@ fn links_in_sources_cache_records_locks_and_hits_are_never_followed() {
         assert!(path.is_symlink());
         if path == receipt {
             let doctor = json::parse(&b.ok(DOCTOR));
-            assert!(doctor["error"].string().contains("symlink"));
+            assert!(doctor["summary"]["error"].string().contains("symlink"));
         }
         fs::remove_file(&path).unwrap();
         fs::rename(&backup, path).unwrap();
@@ -624,7 +641,10 @@ fn linked_user_roots_allow_installs_and_reject_interior_links() {
     let report = run(DOCTOR);
     assert!(report.status.success(), "{report:?}");
     let report = json::parse(std::str::from_utf8(&report.stdout).unwrap());
-    assert_eq!(report["pdks"]["sky130"]["status"].string(), "installed");
+    assert_eq!(
+        report["summary"]["pdks"]["sky130"]["status"].string(),
+        "installed"
+    );
 
     for path in [models, b.0.join("cache/zams/osdi")] {
         let backup = b.0.join("real");
@@ -657,7 +677,7 @@ fn linked_user_roots_allow_installs_and_reject_interior_links() {
     ];
     b.ok(&offline);
     let report = b.ok(&[DOCTOR, &["--dest", STORE]].concat());
-    assert_eq!(json::parse(&report)["status"].string(), "pass");
+    assert_eq!(json::parse(&report)["status"].string(), "COMPLETED");
     let archives = b.0.join("cache/zams/osdi/archives");
     let backup = b.0.join("real");
     fs::rename(&archives, &backup).unwrap();
@@ -730,7 +750,9 @@ fn rc_certificate_has_sorted_summary_and_identical_bytes_at_one_and_four_threads
             "--json",
         ]);
         assert!(keys_in(&report, "summary").is_sorted());
-        assert_eq!(json::parse(&report)["status"].string(), "PASS");
+        let certificate = json::parse(&report);
+        assert_eq!(certificate["schema"].string(), "zams.result/3");
+        assert_eq!(certificate["status"].string(), "PASS");
         let result = (report, b.text(subckt), b.text(s2p));
         fs::remove_file(b.0.join(subckt)).unwrap();
         fs::remove_file(b.0.join(s2p)).unwrap();
@@ -818,7 +840,7 @@ fn sg13cmos5l_rejects_bad_pins_without_using_sg13g2_cards() {
     assert_eq!(b.ok(&dc).lines().last(), Some("3,1"));
 
     let report = json::parse(&b.ok(DOCTOR));
-    let kit = &report["pdks"]["sg13cmos5l"];
+    let kit = &report["summary"]["pdks"]["sg13cmos5l"];
     assert!(matches!(kit["engine_ready"], json::Json::True));
     assert!(matches!(kit["cards_ready"], json::Json::False));
     assert!(matches!(kit["installed"], json::Json::False));
@@ -863,7 +885,7 @@ fn sg13cmos5l_and_sg13g2_install_separately_from_one_ihp_checkout() {
     }
     let report = json::parse(&b.ok(DOCTOR));
     let installed = |name: &str| {
-        let kit = &report["pdks"][name];
+        let kit = &report["summary"]["pdks"][name];
         assert!(matches!(kit["installed"], json::Json::True));
         assert_eq!(kit["provenance"].string(), "shuttle-unverified");
         Path::new(kit["library"].string()).parent().unwrap()
@@ -903,11 +925,11 @@ fn sg13cmos5l_and_sg13g2_install_separately_from_one_ihp_checkout() {
     assert!(b.error(&["dc", "case.sp"]).contains("SHA-256 mismatch"));
     let report = json::parse(&b.ok(DOCTOR));
     assert!(matches!(
-        report["pdks"]["sg13cmos5l"]["installed"],
+        report["summary"]["pdks"]["sg13cmos5l"]["installed"],
         json::Json::False
     ));
     assert!(matches!(
-        report["pdks"]["sg13g2"]["installed"],
+        report["summary"]["pdks"]["sg13g2"]["installed"],
         json::Json::True
     ));
 }

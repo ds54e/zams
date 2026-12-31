@@ -1,5 +1,5 @@
 use super::*;
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "../support/json.rs"]
 mod json;
 
 const HEADER: &str = "kind,index,real_rad_s,imag_rad_s,gain,max_relative_error";
@@ -8,14 +8,14 @@ const DRIVE: &[&str] = &["--source", "VIN", "--probe", "V(out)"];
 fn replay(bench: &Bench, deck: &str, flags: &[&str]) -> String {
     let run = |n| success(bench.output(deck, "pz", &[flags, &["--threads", n]].concat()));
     let serial = run("1");
-    assert_eq!(serial, run("4"));
-    assert_eq!(serial, run("20"));
+    assert_eq!(serial, crate::result::serial_provenance(&run("4")));
+    assert_eq!(serial, crate::result::serial_provenance(&run("20")));
     serial
 }
 
 fn check(bench: &Bench, deck: &str, flags: &[&str], poles: &[Z], zeros: &[Z], gain: f64) {
-    let text = replay(bench, deck, &[flags, &["--format", "json"]].concat());
-    let data = json::parse(&text);
+    let text = replay(bench, deck, &[flags, &["--json"]].concat());
+    let data = json::sweep_table(&text);
     let columns: Vec<_> = data["columns"].array().iter().map(|v| v.string()).collect();
     assert_eq!(columns.join(","), HEADER);
     let rows = data["rows"].array();
@@ -247,7 +247,7 @@ fn poles_only_multiplicity_and_constant_gain() {
     let text = replay(
         &bench,
         &format!("{body}\n.pz V(out) Vin"),
-        &["--format", "json", "--poles-only"],
+        &["--json", "--poles-only"],
     );
     assert_eq!(text.matches(",null,null]").count(), 2);
     let constant = "divider\nVin in 0 0\nR1 in out 1k\nR2 out 0 1k";
@@ -269,8 +269,8 @@ E1 a 0 POLY(1) in 0 0 0 1
 R1 a out 1k
 C1 out 0 1u
 .pz in 0 out 0 vol pz";
-    let text = replay(&bench, deck, &["--format", "json"]);
-    let data = json::parse(&text);
+    let text = replay(&bench, deck, &["--json"]);
+    let data = json::sweep_table(&text);
     assert_eq!(data["columns"].array()[0].string(), "drive");
     assert_eq!(data["rows"].array().len(), 3);
     for (row, bias) in data["rows"].array().iter().zip([1., 2., 3.]) {

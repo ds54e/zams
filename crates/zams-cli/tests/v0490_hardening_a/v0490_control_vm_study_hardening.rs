@@ -72,7 +72,7 @@ fn check(output: Output, code: i32, envelope: bool) -> String {
 fn check_threads(one: &str, four: &str) {
     assert_eq!(json::parse(one)["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(four)["provenance"]["threads"].number(), 4.);
-    assert_eq!(one.replacen(r#""threads":1"#, r#""threads":4"#, 1), four);
+    assert_eq!(one, crate::wave_a::result::serial_provenance(four));
 }
 
 fn direct_report(case: &Case, deck: &str, batch: bool, code: i32) -> Json {
@@ -843,7 +843,7 @@ R1 q 0 10k
     assert_eq!(files.len(), 6);
     let out = zams_api::clean_canonicalize(&out).unwrap();
     for name in ["pulse", "idle"] {
-        for ext in ["events", "xwf2", "fst"] {
+        for ext in ["events", "zwf", "fst"] {
             let path = out.join(name).join(format!("cosim.{ext}"));
             let file = files
                 .iter()

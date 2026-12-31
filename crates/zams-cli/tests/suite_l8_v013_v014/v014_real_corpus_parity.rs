@@ -70,7 +70,11 @@ fn native(dir: &Path, case: &Json, mode: &str) -> Trace {
     let id = case["id"].string();
     let probes = case["probes"].string();
     let run = |threads| {
-        let command = if mode == "op" { "dc" } else { mode };
+        let command = match mode {
+            "op" => "dc",
+            "tran" => "sim",
+            _ => mode,
+        };
         let mut args = vec![command, "--threads", threads, "--probe", probes];
         if mode == "dc" {
             args.extend(["--raw-out", "sweep.raw"]);
@@ -515,7 +519,7 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
             card,
         );
         let command = if case["analysis"].string() == "tran" {
-            "tran"
+            "sim"
         } else {
             "dc"
         };

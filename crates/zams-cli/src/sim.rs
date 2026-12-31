@@ -1190,6 +1190,91 @@ mod rc_startup {
     }
 }
 
+pub(crate) fn deck_policy_inputs(deck: &LoadedDeck) -> Result<zams_solve::PolicyInputs> {
+    let option = |key: &str| {
+        deck.options
+            .get(key)
+            .map(|v| crate::expr::scalar(v))
+            .transpose()
+    };
+    Ok(zams_solve::PolicyInputs {
+        v_bypass: option("v_bypass")?.unwrap_or(0.),
+        shunt_policy: zams_api::solvpol2::ShuntPolicy {
+            rshunt: option("rshunt")?,
+            cshunt: option("cshunt")?,
+        },
+        ..Default::default()
+    })
+}
+
+// Shared study points must expose the same policy fields as standalone
+// transients. Build the per-run metadata without touching process output.
+pub(crate) fn append_run_policy(
+    metadata: &mut String,
+    sim: &Simulator,
+    preset: Preset,
+    customized: bool,
+    stats_pruned: usize,
+) -> Result<zams_api::result_v3::ResolvedPolicy> {
+    let policy = sim.circuit.resolved_policy(&sim.config)?;
+    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let digest = hex(policy.digest()?);
+    let c = &sim.config;
+    let rc_fmax = policy
+        .rc_fmax
+        .map_or_else(|| "null".to_owned(), |hz| format!("{hz:e}"));
+    write!(
+        metadata,
+        r#","abstol":{:e},"fold":{},"prune_stubs":{},"rc_fmax":{rc_fmax},"step_ladder":{},"chord_depth":{}"#,
+        policy.abstol, policy.fold, policy.prune_stubs, c.step_ladder, c.chord_depth
+    )?;
+    // GMRES emits its mode with its diagnostic counters.
+    metadata.push_str(match c.sparse_lu_mode {
+        SparseLuMode::FullFactorPerStage => r#","sparse_lu_mode":"full""#,
+        SparseLuMode::CrossStageRefactor => r#","sparse_lu_mode":"cross-stage""#,
+        SparseLuMode::StaleLuGmres => "",
+    });
+    write!(
+        metadata,
+        r#","solvpol2_sha256":"{digest}","customized":{},"pruned_floating_stubs":{},"reltol":{:e},"vntol":{:e},"chgtol":{},"trtol":{},"method":"{:?}","errpreset":"{:?}","reduced_newton":{},"mx_step_policy":{},"tral_certify":{}"#,
+        customized,
+        stats_pruned,
+        c.rtol,
+        c.atol,
+        c.chgtol
+            .map_or_else(|| "null".to_owned(), |v| format!("{v:e}")),
+        c.trtol
+            .map_or_else(|| "null".to_owned(), |v| format!("{v:e}")),
+        c.method,
+        c.errpreset,
+        c.reduced_newton,
+        c.mx_step_policy.unwrap_or(false),
+        c.tral.is_some_and(|t| t.certify)
+    )?;
+    Ok(zams_api::result_v3::ResolvedPolicy {
+        preset: format!("{preset:?}").to_lowercase(),
+        customized,
+        solvpol2_sha256: Some(digest),
+        topology_digest: Some(hex(policy.topology_digest)),
+        artifact_digest: Some(hex(policy.artifact_digest)),
+        pruned_floating_stubs: stats_pruned as u64,
+        permanent_shunt_siemens: policy
+            .shunt_policy
+            .rshunt
+            .filter(|r| *r > 0.)
+            .map_or(0., f64::recip),
+    })
+}
+
+pub(crate) fn append_ordering(metadata: &mut String, sim: &Simulator) {
+    metadata.push_str(match sim.config.ordering_policy {
+        OrderingPolicy::AmdDefault if crate::outcome::json() => r#","ordering_policy":"amd""#,
+        OrderingPolicy::AmdDefault => "",
+        OrderingPolicy::AutoPex => r#","ordering_policy":"auto-pex""#,
+        OrderingPolicy::NestedDissection => r#","ordering_policy":"nd""#,
+    });
+}
+
 pub fn run(mut args: Vec<String>) -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--dwr-audit") {
         args.remove(i);
@@ -1849,12 +1934,6 @@ fn run_with_stats(
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
             solver.configure_policy(&mut config);
-            let option = |key: &str| {
-                deck.options
-                    .get(key)
-                    .map(|v| crate::expr::scalar(v))
-                    .transpose()
-            };
             config.policy_inputs = zams_solve::PolicyInputs {
                 preset: config.policy_inputs.preset,
                 cmin: flags
@@ -1862,7 +1941,6 @@ fn run_with_stats(
                     .map(|v| number("--cmin", v))
                     .transpose()?
                     .unwrap_or(0.),
-                v_bypass: option("v_bypass")?.unwrap_or(0.),
                 tighten_initial_dc: preset.mx_defaults(),
                 mx_lumping: stats.lumped_caps > 0,
                 fold,
@@ -1870,10 +1948,7 @@ fn run_with_stats(
                 rc_fmax: fmax,
                 ngspice_compat: flags.contains_key("--ngspice-compat"),
                 strict_dc_float: flags.contains_key("--strict-dc-float"),
-                shunt_policy: zams_api::solvpol2::ShuntPolicy {
-                    rshunt: option("rshunt")?,
-                    cshunt: option("cshunt")?,
-                },
+                ..deck_policy_inputs(&deck)?
             };
             circuit.set_reduced_preset(preset.configure_steps(
                 &mut config,
@@ -3003,73 +3078,18 @@ fn run_with_stats(
                         format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
                     };
                     if crate::outcome::json() {
-                        let policy = sim.circuit.resolved_policy(&sim.config)?;
-                        let hex = |bytes: [u8; 32]| {
-                            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                        };
-                        let digest = hex(policy.digest()?);
-                        let mut report = crate::outcome::report();
-                        report.trajectory = sim.trajectory_digest();
-                        report.policy = Some(zams_api::result_v3::ResolvedPolicy {
-                            preset: format!("{preset:?}").to_lowercase(),
-                            customized: solver.customized,
-                            solvpol2_sha256: Some(digest.clone()),
-                            topology_digest: Some(hex(policy.topology_digest)),
-                            artifact_digest: Some(hex(policy.artifact_digest)),
-                            pruned_floating_stubs: stats_pruned as u64,
-                            permanent_shunt_siemens: policy
-                                .shunt_policy
-                                .rshunt
-                                .filter(|r| *r > 0.)
-                                .map_or(0., f64::recip),
-                        });
-                        let c = &sim.config;
-                        let rc_fmax = policy
-                            .rc_fmax
-                            .map_or_else(|| "null".to_owned(), |hz| format!("{hz:e}"));
-                        write!(
-                            metadata,
-                            r#","abstol":{:e},"fold":{},"prune_stubs":{},"rc_fmax":{rc_fmax},"step_ladder":{},"chord_depth":{}"#,
-                            policy.abstol,
-                            policy.fold,
-                            policy.prune_stubs,
-                            c.step_ladder,
-                            c.chord_depth
-                        )?;
-                        // GMRES emits its mode with its diagnostic counters.
-                        metadata.push_str(match c.sparse_lu_mode {
-                            SparseLuMode::FullFactorPerStage => r#","sparse_lu_mode":"full""#,
-                            SparseLuMode::CrossStageRefactor => {
-                                r#","sparse_lu_mode":"cross-stage""#
-                            }
-                            SparseLuMode::StaleLuGmres => "",
-                        });
-                        write!(
-                            metadata,
-                            r#","solvpol2_sha256":"{digest}","customized":{},"pruned_floating_stubs":{},"reltol":{:e},"vntol":{:e},"chgtol":{},"trtol":{},"method":"{:?}","errpreset":"{:?}","reduced_newton":{},"mx_step_policy":{},"tral_certify":{}"#,
+                        let policy = append_run_policy(
+                            &mut metadata,
+                            &sim,
+                            preset,
                             solver.customized,
                             stats_pruned,
-                            c.rtol,
-                            c.atol,
-                            c.chgtol
-                                .map_or_else(|| "null".to_owned(), |v| format!("{v:e}")),
-                            c.trtol
-                                .map_or_else(|| "null".to_owned(), |v| format!("{v:e}")),
-                            c.method,
-                            c.errpreset,
-                            c.reduced_newton,
-                            c.mx_step_policy.unwrap_or(false),
-                            c.tral.is_some_and(|t| t.certify)
                         )?;
+                        let mut report = crate::outcome::report();
+                        report.trajectory = sim.trajectory_digest();
+                        report.policy = Some(policy);
                     }
-                    metadata.push_str(match sim.config.ordering_policy {
-                        OrderingPolicy::AmdDefault if crate::outcome::json() => {
-                            r#","ordering_policy":"amd""#
-                        }
-                        OrderingPolicy::AmdDefault => "",
-                        OrderingPolicy::AutoPex => r#","ordering_policy":"auto-pex""#,
-                        OrderingPolicy::NestedDissection => r#","ordering_policy":"nd""#,
-                    });
+                    append_ordering(&mut metadata, &sim);
                     if let Some((resolved, soa)) = &assertion {
                         write!(
                             metadata,

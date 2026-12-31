@@ -53,7 +53,7 @@ fn buck_ldo_pulse_skipping_regulates_through_a_load_step() {
         assert!(waste <= 9_600, "{stdout}");
         println!("{backend}\n{stdout}");
         if backend == "xezim" {
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("icarus.{ext}")) == b.bytes(&format!("xezim.{ext}")),
                     "{ext} differs between PMIC backends"

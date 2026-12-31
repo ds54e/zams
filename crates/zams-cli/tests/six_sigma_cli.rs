@@ -1,4 +1,4 @@
-//! Exercise the real SPICE solver through the public result/2 CLI.
+//! Exercise the real SPICE solver through the public result/3 CLI.
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 #[path = "support/test_dir.rs"]

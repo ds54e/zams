@@ -860,14 +860,7 @@ fn drop_in_gf180mcu_install_doctor_bind_and_reject_corrupt_update() {
             .output()
             .unwrap()
     };
-    let doctor = || {
-        success(
-            d.cli()
-                .args(["pdk", "doctor", "--format", "json"])
-                .output()
-                .unwrap(),
-        )
-    };
+    let doctor = || success(d.cli().args(["pdk", "doctor", "--json"]).output().unwrap());
     let path = success(install());
     assert!(PathBuf::from(path.trim()).is_file());
     assert!(doctor().contains(r#""gf180mcu":{"descriptor":"bsim4_ecl","installed":true"#));
@@ -1693,10 +1686,7 @@ fn spectre_report(deck: &str) -> String {
         )
     };
     let serial = run("1");
-    assert_eq!(
-        serial,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(serial, crate::result::serial_provenance(&run("4")));
     serial
 }
 

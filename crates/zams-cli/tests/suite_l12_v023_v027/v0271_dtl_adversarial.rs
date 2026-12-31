@@ -327,7 +327,7 @@ fn empty_dtl_branch_matches_plain_restore_0_ulp() {
         return; // feature not landed on this base
     }
     assert!(plain.status.success());
-    for ext in ["events", "fst", "xwf2"] {
+    for ext in ["events", "fst", "zwf"] {
         assert_eq!(
             b.bytes(&format!("plain.{ext}")),
             b.bytes(&format!("branch.{ext}")),

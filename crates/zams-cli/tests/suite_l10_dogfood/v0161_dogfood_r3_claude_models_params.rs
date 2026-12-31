@@ -345,7 +345,7 @@ R1 a b 1k
                 4. * 1.380649e-23 * 300.15 / 0.501005,
             );
             let tran = run(
-                &["tran", "--probe", "v(b)", "--netlist"],
+                &["sim", "--probe", "v(b)", "--netlist"],
                 &format!("{}\n.tran 1n 10n", deck("PWL(0 0 10n 2)")),
             );
             let values = column(&tran, "v(b)");

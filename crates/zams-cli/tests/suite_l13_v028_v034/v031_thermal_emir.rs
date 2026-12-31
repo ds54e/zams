@@ -469,10 +469,7 @@ op1 dc").unwrap();
             )
         };
         let text = solve("1");
-        assert_eq!(
-            text,
-            solve("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-        );
+        assert_eq!(text, crate::result::serial_provenance(&solve("4")));
         let report = json::parse(&text);
         assert_eq!(report["exit_code"].number(), f64::from(code));
         report

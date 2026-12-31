@@ -571,7 +571,8 @@ R1 y 0 1k
 .end
 ";
     let c = Case::new(deck);
-    let csv = c.success(&[
+    let csv = c.success(&["sim", "--netlist", "dut.sp", "--probe", "v(y)"]);
+    c.success(&[
         "sim",
         "--netlist",
         "dut.sp",

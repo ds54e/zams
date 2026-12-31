@@ -168,7 +168,7 @@ fn regular_pointers_switch_repair_and_roll_back_without_links() {
             assert_eq!(fs::read_to_string(path).unwrap(), value);
         }
         assert_eq!(current_bundle_dir(&root).unwrap(), root.join(current));
-        let report = b.ok(&["pdk", "doctor", "--dest", STORE, "--format", "json"]);
+        let report = b.ok(&["pdk", "doctor", "--dest", STORE, "--json"]);
         assert!(
             report.contains(current) && report.contains("bsim4_ecl.osdi"),
             "{report}"

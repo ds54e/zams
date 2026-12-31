@@ -3,6 +3,8 @@
 
 // Compare the complete CSV, diagnostic inventory or binary payload. Wave
 // and compat have no CLI worker flag, but use the same Rayon budgets.
+#[path = "support/result.rs"]
+mod result;
 fn deterministic_cli(dir: &std::path::Path, args: &[&str], exit: i32) -> Vec<u8> {
     let run = |threads: &str| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zams"));

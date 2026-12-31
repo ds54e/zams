@@ -14,19 +14,12 @@ const T: f64 = 300.15; // 27 degrees Celsius
 const FACTORS: [f64; 3] = [1., 0.95, 1.05];
 
 fn value(b: &Bench, args: &[&str], column: &str) -> f64 {
-    let report = json::parse(&b.ok(&[args, &["--format", "json"]].concat()));
-    let table = if matches!(args[0], "op" | "dc") {
-        &report["runs"].array()[0]["table"]
-    } else {
-        &report
-    };
+    let report = json::parse(&b.ok(&[args, &["--json"]].concat()));
+    let table = &report["runs"].array()[0]["table"];
     let index = table["columns"]
         .array()
         .iter()
-        .position(|c| match c {
-            json::Json::String(s) => s == column,
-            _ => c["name"].string() == column,
-        })
+        .position(|c| c["name"].string() == column)
         .unwrap_or_else(|| panic!("missing {column} in {report:?}"));
     let rows = table["rows"].array();
     assert_eq!(rows.len(), 1, "{report:?}");

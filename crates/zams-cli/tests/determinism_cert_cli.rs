@@ -91,7 +91,17 @@ fn check_four_worker_sim(b: &Bench, summary: &Json, saved: &Json) {
 fn nonlinear_transient_certifies_real_print_samples_and_replays() {
     let b = Bench::new();
     b.deck(SWITCH);
-    for preset in ["cx", "ax", "mx"] {
+    for preset in ["mx", "vx"] {
+        let doc = report(
+            &b,
+            &["cert", "case.sp", "--probe", "out", "--preset", preset],
+            2,
+        );
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains("--preset requires cx or ax"));
+    }
+    for preset in ["cx", "ax"] {
         let doc = report(
             &b,
             &[

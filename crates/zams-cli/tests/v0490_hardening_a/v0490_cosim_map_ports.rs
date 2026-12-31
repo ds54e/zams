@@ -3,14 +3,7 @@
 use crate::wave_a::{installed, json, Bench};
 use zams_cli::pdk_install::{hex, sha256_bytes};
 
-const REPORT: &[&str] = &[
-    "cosim",
-    "--ie-report",
-    "--connect",
-    "map.json",
-    "--format",
-    "json",
-];
+const REPORT: &[&str] = &["cosim", "--ie-report", "--connect", "map.json", "--json"];
 const SV: &[&str] = &[
     "--sv",
     "dut.sv",
@@ -30,7 +23,12 @@ fn reject(b: &Bench, map: &str, extra: &[&str], reason: &str) {
     let out = b.run(&[REPORT, extra].concat(), 3);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains(reason), "{map}: expected {reason}, got {err}");
-    assert!(out.stdout.is_empty(), "partial report for {map}");
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(doc["exit_code"].number(), 3.);
+    assert!(
+        matches!(&doc["summary"],json::Json::Object(o) if o.is_empty()),
+        "partial report for {map}"
+    );
     assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
 }
 
@@ -389,7 +387,7 @@ fn v3_and_v4_preserve_the_release_report_and_shared_node_order() {
     let bytes = report(3);
     assert_eq!(bytes, report(4));
     assert_eq!(
-        hex(&sha256_bytes(&bytes)),
+        hex(&sha256_bytes(&crate::wave_a::ie_bytes(&bytes))),
         "6be81ce96a7bbe6bf1f28924a34e769a0834d0093fa4ca6c11ac6eee103038db"
     );
     // Reorder the DUT formals and add v4 measurements. Neither changes
@@ -407,7 +405,7 @@ fn v3_and_v4_preserve_the_release_report_and_shared_node_order() {
     );
     assert_eq!(bytes, b.run(&[REPORT, SV].concat(), 0).stdout);
     let doc = json::parse(std::str::from_utf8(&bytes).unwrap());
-    let rows = doc["boundaries"].array();
+    let rows = doc["summary"]["boundaries"].array();
     let bindings: Vec<_> = rows
         .iter()
         .map(|r| (r["port"].string(), r["node"].string()))
@@ -427,7 +425,7 @@ fn v3_and_v4_preserve_the_release_report_and_shared_node_order() {
     // zero-based IE report emitted by the 405dff43 release.
     let map_only = b.run(&[REPORT, &["--top", "dut"]].concat(), 0);
     assert_eq!(
-        hex(&sha256_bytes(&map_only.stdout)),
+        hex(&sha256_bytes(&crate::wave_a::ie_bytes(&map_only.stdout))),
         "d92271c61f242aa8b43ea78e36e031593570dd8af6a5b232770f7819d643042f"
     );
 }
@@ -450,9 +448,12 @@ fn deckless_ie_report_without_listed_ports_2111() {
     let report = || String::from_utf8(b.run(&[REPORT, SV].concat(), 0).stdout).unwrap();
     let text = report();
     let doc = json::parse(&text);
-    assert_eq!(doc["connect_summary"]["explicit"].number(), 0.);
-    assert_eq!(doc["connect_summary"]["auto_connected"].number(), 2.);
-    let rows = doc["boundaries"].array();
+    assert_eq!(doc["summary"]["connect_summary"]["explicit"].number(), 0.);
+    assert_eq!(
+        doc["summary"]["connect_summary"]["auto_connected"].number(),
+        2.
+    );
+    let rows = doc["summary"]["boundaries"].array();
     assert_eq!(rows.len(), 2);
     for (row, port) in rows.iter().zip(["q", "a"]) {
         assert_eq!(row["port"].string(), port);
@@ -469,7 +470,9 @@ fn deckless_ie_report_without_listed_ports_2111() {
         "map.json",
         r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"code","strobe":"ready"}}}}"#,
     );
-    assert!(json::parse(&report())["boundaries"].array().is_empty());
+    assert!(json::parse(&report())["summary"]["boundaries"]
+        .array()
+        .is_empty());
 }
 
 #[test]

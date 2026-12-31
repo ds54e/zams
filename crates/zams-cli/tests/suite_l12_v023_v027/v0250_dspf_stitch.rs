@@ -1465,7 +1465,16 @@ fn spef_coupling_and_resistor_scales_survive_ticer_and_short_collapse() {
     let terminal = |extra: &[&str]| {
         coupled(&c, "sim", extra, 0)["runs"].array()[0]["measurements"]["vt"].number()
     };
-    assert!((terminal(&[]) - terminal(&["--rc-fmax", "200g"])).abs() < 1e-14);
+    // cx and mx own different adaptive meshes. Compare each to the exact
+    // series equivalent using its own mesh and the same coupling.
+    let reference = spef.replace("1 x1/n n:tap 500\n2 n:tap 0 500", "1 x1/n 0 1000");
+    for preset in ["cx", "mx"] {
+        let args = ["--preset", preset];
+        c.write("x.spef", spef);
+        let full = terminal(&args);
+        c.write("x.spef", &reference);
+        assert!((full - terminal(&args)).abs() < 1e-14, "{preset}");
+    }
 
     c.write(
         "x.spef",

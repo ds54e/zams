@@ -205,7 +205,7 @@ D1 0 sw 1e-10 0.026
 Rload out 0 3
 Cfilt out 0 10u
 .ic v(out)=2
-.option switch=branch reltol=1e-12 vntol=1e-13 abstol=1e-14
+.option method=trbdf2 switch=branch reltol=1e-12 vntol=1e-13 abstol=1e-14
 .tran 40n 18.45u
 .end
 "

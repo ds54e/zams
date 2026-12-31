@@ -243,9 +243,7 @@ fn nonfinite_raw_signal_bits_survive_and_json_uses_null() {
     let output = b.run(&["wave", "export", "test.zwf", "--format", "raw"], 0);
     assert_eq!(output.stdout, raw);
     let out = b.run(
-        &[
-            "wave", "query", "test.zwf", "--probe", "v(out)", "--format", "json",
-        ],
+        &["wave", "query", "test.zwf", "--probe", "v(out)", "--json"],
         0,
     );
     let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());

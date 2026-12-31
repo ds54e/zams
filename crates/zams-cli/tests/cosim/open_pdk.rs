@@ -147,7 +147,7 @@ impl Design {
                 self.input_v, self.output_v
             ),
         );
-        let config = success(b.run(&["cosim", "--ie-report", "views.json", "--format", "json"]));
+        let config = success(b.run(&["cosim", "--ie-report", "views.json", "--json"]));
         let config = json::parse(&config);
         let bindings: Vec<_> = config["instances"]
             .array()
@@ -199,8 +199,7 @@ impl Design {
                 "--sv-backend",
                 "icarus",
                 "--ie-report",
-                "--format",
-                "json",
+                "--json",
             ],
         ));
         let doc = json::parse(&report);
@@ -506,7 +505,7 @@ fn matrix(design: Design, checkpoint: bool) {
         }
         // The shared parity helper expects cold.* and cosim refuses to
         // overwrite a recording. Retain each reference under its view.
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             std::fs::rename(
                 b.0.join(format!("cold.{ext}")),
                 b.0.join(format!("{view}-cold.{ext}")),

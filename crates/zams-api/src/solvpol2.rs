@@ -171,7 +171,7 @@ impl ResolvedSolverPolicy {
                 .all(nonnegative)
             || self
                 .tral
-                .is_some_and(|t| !positive(t.rho_v) || t.max_latent_steps == 0)
+                .is_some_and(|t| !nonnegative(t.rho_v) || t.max_latent_steps == 0)
             || matches!(self.mx_step_policy, MxStepPolicy::Mx {reference_max_step} if !positive(reference_max_step))
             || !(1..=4).contains(&self.chord_depth)
         {

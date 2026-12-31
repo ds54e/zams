@@ -316,7 +316,7 @@ endmodule\n",
         r#"{"schema_version":3,"structure":{"auto_connect":false,"ports":{"acmi":[{"port":"ain","node":"ain"},{"port":"aout","node":"aout"}]}}}"#,
     ] {
         case.write("pins.json", map);
-        let report = case.success(&[&args[..], &["--ie-report", "--format", "json"]].concat());
+        let report = case.success(&[&args[..], &["--ie-report", "--json"]].concat());
         assert!(report.contains("E2R") && report.contains("R2E"), "{report}");
         let out = case.success(&[&args[..], &["--probe", "v(aout)", "--no-wave"]].concat());
         voltage(&out, "aout", 0.8 / 1.05);

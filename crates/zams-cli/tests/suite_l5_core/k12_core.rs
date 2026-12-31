@@ -231,8 +231,8 @@ Np d g rail rail sg13g2_lv_pmos_psp w=2u l=0.13u nf=1
         ),
     )
     .unwrap();
-    let sweep = json::parse(&run("dc", &deck, &["--gm-id", "--format", "json"]));
-    let op = json::parse(&run("op", &deck, &["--format", "json", "--instance", "NP"]));
+    let sweep = json::parse(&run("dc", &deck, &["--gm-id", "--json"]));
+    let op = json::parse(&run("op", &deck, &["--json", "--instance", "NP"]));
     for report in [&op, &sweep] {
         assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(report["runs"].array().len(), 1);

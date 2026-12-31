@@ -727,8 +727,12 @@ fn instantaneous_norton_checkpoint_retains_legacy_bytes() -> Result<()> {
     b.open(SvTick(64))?;
     b.seal(SvTick(64), cut)?;
     let image = b.checkpoint()?;
-    // This interior cut still has a time-zero anchor. Undo only the explicit
-    // non-UIC field and its framing changes to check the original golden bytes.
+    // Pin the complete SOLVPOL2 image. This interior cut still has a
+    // time-zero anchor, so also check the variant without UICSTART.
+    assert_eq!(
+        (image.as_bytes().len(), fnv1a(FNV_OFFSET, image.as_bytes())),
+        (932, 0xc3b0_5e5e_7162_ebbc)
+    );
     let mut bytes = image.as_bytes().to_vec();
     let disk = bytes.windows(8).position(|w| w == b"ZAMSCKP\0").unwrap();
     let tag = bytes.windows(9).position(|w| w == b"UICSTART\0").unwrap();
@@ -742,7 +746,7 @@ fn instantaneous_norton_checkpoint_retains_legacy_bytes() -> Result<()> {
     }
     assert_eq!(
         (bytes.len(), fnv1a(FNV_OFFSET, &bytes)),
-        (762, 16_205_380_517_295_319_897)
+        (923, 0x74a7_e9b9_dfa1_4dd5)
     );
     // Both restores replay the dense successor and count that replay.
     b.restore_checkpoint(&image)?;
@@ -995,9 +999,8 @@ fn legacy_deadband_words_and_checkpoint() -> Result<()> {
             "bf30624dd2f1a9fc"
         ]
     );
-    // The realized step cap changes the checkpoint and event times while
-    // preserving the original published words above.
-    assert_eq!(checkpoint, 0xd74a98fb51912bf2);
+    // SOLVPOL2 changes the image, preserving every event and published word.
+    assert_eq!(checkpoint, 0xa5e6_df50_71e9_5659);
     assert_eq!(event_log_hash(&batch), 0x716472487cc1cf2c);
     Ok(())
 }

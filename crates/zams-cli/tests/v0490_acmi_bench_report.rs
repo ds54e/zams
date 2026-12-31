@@ -25,25 +25,41 @@ fn map(pins: &str) -> String {
 
 fn inspect(b: &Bench, src: &str, format: &str, code: i32) -> Vec<u8> {
     b.put("pins.json", src);
+    let format_args: &[&str] = match format {
+        "json" => &["--json"],
+        "table" => &["--format", "table"],
+        _ => panic!("unexpected format {format}"),
+    };
     let out = b.run(
         &[
-            "cosim",
-            "--ie-report",
-            "--sv",
-            "dut.sv",
-            "--top",
-            "dut",
-            "--connect",
-            "pins.json",
-            "--digital-backend",
-            "icarus",
-            "--format",
-            format,
-        ],
+            &[
+                "cosim",
+                "--ie-report",
+                "--sv",
+                "dut.sv",
+                "--top",
+                "dut",
+                "--connect",
+                "pins.json",
+                "--digital-backend",
+                "icarus",
+            ][..],
+            format_args,
+        ]
+        .concat(),
         code,
     );
     if code != 0 {
-        assert!(out.stdout.is_empty(), "partial report for {src}");
+        if format == "json" {
+            let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert!(
+                matches!(&doc["summary"],json::Json::Object(o) if o.is_empty()),
+                "partial report for {src}"
+            );
+            assert!(doc["runs"].array().is_empty());
+        } else {
+            assert!(out.stdout.is_empty(), "partial report for {src}");
+        }
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.is_empty() && !err.contains("panicked"), "{src}: {err}");
         return out.stderr;
@@ -137,7 +153,9 @@ fn norton_rails_cannot_mask_logic_fields_in_either_key_order() {
     let rails = r#""vdd":"dd","vss":"0""#;
     let valid = inspect(&b, &pin(rails), "json", 0);
     assert_eq!(
-        json::parse(std::str::from_utf8(&valid).unwrap())["boundaries"].array()[0]["kind"].string(),
+        json::parse(std::str::from_utf8(&valid).unwrap())["summary"]["boundaries"].array()[0]
+            ["kind"]
+            .string(),
         "N2E"
     );
     for extra in [
@@ -173,7 +191,7 @@ fn acmi_preserves_release_bytes_and_direction_order() {
         ),
     ] {
         let expected = inspect(&b, &map(PINS), format, 0);
-        assert_eq!(hex(&sha256_bytes(&expected)), digest);
+        assert_eq!(hex(&sha256_bytes(&wave_a::ie_bytes(&expected))), digest);
         assert_eq!(inspect(&b, &map(reordered), format, 0), expected);
     }
 }

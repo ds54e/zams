@@ -788,7 +788,7 @@ tr tran step=1n stop=4n";
     assert_eq!(run(&args), expected);
     let tab = json::parse(&fs::read_to_string(case.0.join("i.json")).unwrap());
     assert_eq!(tab["rows"].array().len(), 4);
-    for extra in [["--preset", "mx"], ["--rc-fmax", "1G"]] {
+    for extra in [["--preset", "mx"], ["--preset", "vx"]] {
         let out = case.run(&[args.as_slice(), &extra].concat());
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("captab cannot use"));
@@ -844,7 +844,7 @@ fn captab_pex_delta_reconstructs_total_and_rejects_reduced_cc() {
         let b = circuit.node(p["j"].string()).unwrap().0;
         assert!((q.get(a, b) + p["total"].number()).abs() <= 1e-12 * sum);
     }
-    for extra in [["--preset", "mx"], ["--rc-fmax", "1G"]] {
+    for extra in [["--preset", "mx"], ["--preset", "vx"]] {
         case.reject(&[args.as_slice(), &extra].concat());
     }
     case.write("w.spef", "*R_UNIT 1 OHM *D_NET a 0 *RES 1 a b 5 *END");

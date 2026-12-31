@@ -10,31 +10,35 @@ const MATCHING: &str = include_str!("sp_noise_sens/matching.sp");
 const AMPLIFIER: &str = include_str!("sp_noise_sens/amplifier.sp");
 
 fn sweep(f: &Fixture, command: &str, flags: &[&str]) -> Json {
-    parse(&f.run(
-        &[&[command, "test.sp", "--format", "json"][..], flags].concat(),
-        0,
-    ))
+    parse(&f.full_report(&[&[command, "test.sp"][..], flags].concat()))
 }
 
 fn adjoint(f: &Fixture, command: &str, options: &[&str]) -> Json {
-    let run = |threads, format: &[&str]| {
+    let run = |threads| {
         let base = [command, "--sens", "test.sp", "--threads", threads];
-        f.run(&[base.as_slice(), options, format].concat(), 0)
+        f.full_report(&[base.as_slice(), options].concat())
     };
-    let full = run("1", &["--format", "json"]);
-    // The result/2 preview, including its provenance, must also agree.
-    let report = run("1", &["--json"]);
+    let full = run("1");
     for workers in ["4", "8"] {
-        assert_eq!(full, run(workers, &["--format", "json"]));
-        assert_eq!(report, run(workers, &["--json"]));
+        assert_eq!(full, run(workers));
     }
-    let doc = parse(&report);
-    let table = &doc["runs"].array()[0]["table"];
+    let preview = |threads| {
+        let base = [command, "--sens", "test.sp", "--threads", threads, "--json"];
+        f.run(&[base.as_slice(), options].concat(), 0)
+    };
+    let report = preview("1");
+    for workers in ["4", "8"] {
+        assert_eq!(report, preview(workers));
+    }
+    let report = parse(&report);
     let result = parse(&full);
-    assert_eq!(
-        table["total_rows"].number() as usize,
-        result["rows"].array().len()
-    );
+    assert_eq!(report["runs"].array().len(), result["runs"].array().len());
+    for (preview, point) in report["runs"].array().iter().zip(result["runs"].array()) {
+        assert_eq!(
+            preview["table"]["total_rows"].number() as usize,
+            point["table"]["rows"].array().len()
+        );
+    }
     result
 }
 
@@ -67,19 +71,7 @@ fn check_ranking(rows: &[Json], rank: usize, derivative: usize) {
 // round-tripped float (or a change in tie order) fails the test.
 fn threaded_sweep(f: &Fixture, cmd: &str, flags: &[&str]) -> Json {
     let run = |threads: &str| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&f.0)
-            .env("RAYON_NUM_THREADS", threads)
-            .args([cmd, "test.sp", "--format", "json", "--threads", threads])
-            .args(flags)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
+        f.full_report(&[&[cmd, "test.sp", "--threads", threads][..], flags].concat())
     };
     let one = run("1");
     assert_eq!(one, run("4"));
@@ -96,17 +88,17 @@ fn check_noise_slopes(deck: &str, kelvin: f64, axes: &[(&str, &str, f64)]) {
     let source_psd = 4. * 1.380649e-23 * kelvin * 50.;
     let factor = |point: &Json| 1. + point.at(2) / source_psd;
     let nominal = sweep(&f, "noise", &[]);
-    let grid = nominal["rows"].array();
+    let grid = nominal.table()["rows"].array();
     assert_eq!(grid.len(), 5);
     for &(label, key, value) in axes {
         let (plus, minus, h) = perturbed(&f, "noise", key, value);
-        let (plus, minus) = (plus["rows"].array(), minus["rows"].array());
+        let (plus, minus) = (plus.table()["rows"].array(), minus.table()["rows"].array());
         assert_eq!(plus.len(), grid.len());
         assert_eq!(minus.len(), plus.len());
         for ((a, b), point) in plus.iter().zip(minus).zip(grid) {
             assert_eq!(a.at(0), b.at(0));
             assert_eq!(a.at(0), point.at(0));
-            let row = table["rows"]
+            let row = table.table()["rows"]
                 .array()
                 .iter()
                 .find(|r| r.at(0) == a.at(0) && r.array()[4].string() == label)
@@ -140,7 +132,7 @@ R2 o 0 3k
     ] {
         let f = Fixture::new(&deck.replace("RJ b o 0", &format!("RJ b o {card}")));
         let table = sweep(&f, "noise", &["--sens"]);
-        let row = table["rows"]
+        let row = table.table()["rows"]
             .array()
             .iter()
             .find(|r| r.array()[4].string() == "rj")
@@ -157,8 +149,8 @@ R2 o 0 3k
         &["--sens"],
     );
     near(
-        table["rows"].array()[0].at(1),
-        literal["rows"].array()[0].at(1),
+        table.table()["rows"].array()[0].at(1),
+        literal.table()["rows"].array()[0].at(1),
         1e-12,
     );
 }
@@ -234,7 +226,7 @@ M1 d a dd b p w=20u l=1u m=2
         check_noise_slopes(model, 358.15, &[("m1.gamma", "gam", 0.4)]);
         let f = Fixture::new(model);
         let zero = threaded_sweep(&f, "noise", &["--sens", "--set", "gam=0"]);
-        let rows = zero["rows"].array();
+        let rows = zero.table()["rows"].array();
         assert!(!rows.is_empty());
         for row in rows {
             assert_ne!(row.array()[4].string(), "m1.gamma");
@@ -255,7 +247,7 @@ R1 a 0 50
 .sp lin 5 100meg 200meg",
     );
     let table = threaded_sweep(&f, "sp", &["--sens"]);
-    let rows = table["rows"].array();
+    let rows = table.table()["rows"].array();
     assert_eq!(rows.len(), 5 * 4 * 3);
     for group in rows.as_chunks::<3>().0 {
         let mut names = group
@@ -292,7 +284,7 @@ M1 out ctl 0 0 nm w=20u l=1u
     for rd in [true, false] {
         let f = Fixture::new(&deck.replace("rd=50", if rd { "rd=50" } else { "" }));
         let table = threaded_sweep(&f, "sp", &["--sens"]);
-        let rows = table["rows"].array();
+        let rows = table.table()["rows"].array();
         assert!(rows.iter().all(|r| !r.array()[6].string().contains('[')));
         for (name, value) in [("m1.rs", 30.), ("m1.rd", 50.), ("vc.dc", 0.7), ("e1", 1.)] {
             let matches = rows
@@ -303,7 +295,7 @@ M1 out ctl 0 0 nm w=20u l=1u
     }
     let f = Fixture::new(deck);
     let top = sweep(&f, "sp", &["--sens", "--top-k", "6"]);
-    assert!(top["rows"]
+    assert!(top.table()["rows"]
         .array()
         .iter()
         .any(|r| r.array()[1].string() == "s21"
@@ -330,7 +322,7 @@ Ld q 0 3n rser=4
         ));
         for (mode, expected) in [("subckt", "load"), ("instance", path)] {
             let table = threaded_sweep(&f, "noise", &["--group-by", mode]);
-            let rows = table["rows"].array();
+            let rows = table.table()["rows"].array();
             assert_eq!(rows.len(), 5, "{mode} {path}: {rows:?}");
             for row in rows {
                 assert_eq!(row.array()[4].string(), expected);
@@ -363,7 +355,7 @@ X2 out load
         (["--group-by", "subckt"], &["load"]),
     ] {
         let table = threaded_sweep(&f, "noise", &flags);
-        let rows = table["rows"].array();
+        let rows = table.table()["rows"].array();
         assert_eq!(rows.len(), 5 * labels.len());
         for group in rows.chunks_exact(labels.len()) {
             let mut names = group
@@ -416,7 +408,7 @@ X1 o load
                 4,
             ),
         ] {
-            let rows = table["rows"].array();
+            let rows = table.table()["rows"].array();
             let matches = |name: &str| {
                 rows.iter()
                     .filter(|r| r.array()[column].string() == name)
@@ -481,7 +473,7 @@ Rb out R2:1 300",
         std::fs::write(f.0.join(file), network).unwrap();
         for [option, arg] in [["--top-k", "5"], ["--group-by", "instance"]] {
             let table = threaded_sweep(&f, "noise", &["--parasitics", file, option, arg]);
-            let rows = table["rows"].array();
+            let rows = table.table()["rows"].array();
             assert_eq!(rows.len(), 20);
             for group in rows.as_chunks::<4>().0 {
                 assert_eq!(group[2].array()[4].string(), "parasitic.R1(out/r2:1)");
@@ -498,8 +490,8 @@ fn s11_and_s21_match_complex_and_magnitude_differences() {
     let f = Fixture::new(MATCHING);
     let report = adjoint(&f, "sp", &[]);
     let nominal = sweep(&f, "sp", &[]);
-    let rows = report["rows"].array();
-    let grid = nominal["rows"].array();
+    let rows = report.table()["rows"].array();
+    let grid = nominal.table()["rows"].array();
     assert_eq!(grid.len(), 5);
     let n = rows.len() / (grid.len() * 4);
     assert!(n >= 15);
@@ -525,10 +517,10 @@ fn s11_and_s21_match_complex_and_magnitude_differences() {
         ("m1.l", "len", 0.25e-6),
     ] {
         let (plus, minus, h) = perturbed(&f, "sp", key, value);
-        for (i, (a, b)) in plus["rows"]
+        for (i, (a, b)) in plus.table()["rows"]
             .array()
             .iter()
-            .zip(minus["rows"].array())
+            .zip(minus.table()["rows"].array())
             .enumerate()
         {
             for entry in [0, 2] {
@@ -553,8 +545,8 @@ fn noise_figure_and_output_psd_match_rebiased_amplifier() {
     let f = Fixture::new(AMPLIFIER);
     let report = adjoint(&f, "noise", &["--rs", "Rs"]);
     let nominal = sweep(&f, "noise", &[]);
-    let rows = report["rows"].array();
-    let grid = nominal["rows"].array();
+    let rows = report.table()["rows"].array();
+    let grid = nominal.table()["rows"].array();
     assert_eq!(grid.len(), 5);
     let n = rows.len() / grid.len();
     assert!(n >= 12);
@@ -579,10 +571,10 @@ fn noise_figure_and_output_psd_match_rebiased_amplifier() {
     ] {
         let (plus, minus, h) = perturbed(&f, "noise", key, value);
         let dr = if label == "rs" { h } else { 0. };
-        for ((a, b), chunk) in plus["rows"]
+        for ((a, b), chunk) in plus.table()["rows"]
             .array()
             .iter()
-            .zip(minus["rows"].array())
+            .zip(minus.table()["rows"].array())
             .zip(rows.chunks_exact(n))
         {
             let row = chunk
@@ -613,16 +605,8 @@ R2 out 0 1meg
         );
         let f = Fixture::new(&deck);
         let run = |threads, options: &[&str]| {
-            let base = [
-                "noise",
-                "test.sp",
-                "--sens",
-                "--threads",
-                threads,
-                "--format",
-                "json",
-            ];
-            f.run(&[base.as_slice(), options].concat(), 0)
+            let base = ["noise", "test.sp", "--sens", "--threads", threads];
+            f.full_report(&[base.as_slice(), options].concat())
         };
         let serial = run("1", &[]);
         assert_eq!(serial, run("4", &[]));
@@ -632,7 +616,7 @@ R2 out 0 1meg
         let nf = 10. * (1_f64 + rin / 50.).log10();
         let slope = (10. / std::f64::consts::LN_10) * (1. + 2. * r / 1e6) / (50. + rin);
         let result = parse(&serial);
-        for row in result["rows"].array() {
+        for row in result.table()["rows"].array() {
             near(
                 row.at(1),
                 4. * 1.380649e-23 * 290. * r / (1. + r / 1e6),
@@ -648,7 +632,7 @@ R2 out 0 1meg
         let expected = 10. * ((total + total * total / 1e6) / 50.).log10();
         for flags in [&["--sens"][..], &["--sens", "--rs", "Rfeed"]] {
             near(
-                sweep(&explicit, "noise", flags)["rows"].array()[0].at(2),
+                sweep(&explicit, "noise", flags).table()["rows"].array()[0].at(2),
                 expected,
                 1e-12,
             );
@@ -669,7 +653,7 @@ fn noise_adjoint_counts_balanced_and_shunt_loaded_source_resistance_once() {
         let result = adjoint(&f, "noise", &[]);
         let reference = &result["summary"]["noise_reference"].array()[0];
         assert_eq!(reference["source_noise"].string(), "in_deck");
-        let rows = result["rows"].array();
+        let rows = result.table()["rows"].array();
         assert!(!rows.is_empty());
         for row in rows {
             near(row.at(1), 4. * 1.380649e-23 * 300.15 * 50., 1e-12);
@@ -693,7 +677,7 @@ Rs in out 50 noisy=0
         let result = adjoint(&f, "noise", flags);
         let reference = &result["summary"]["noise_reference"].array()[0];
         assert_eq!(reference["source_noise"].string(), "added");
-        for row in result["rows"].array() {
+        for row in result.table()["rows"].array() {
             assert_eq!([row.at(1), row.at(2), row.at(6), row.at(7)], [0.; 4]);
         }
     }
@@ -733,7 +717,7 @@ fn ordinary_source_with_rf_load_counts_the_source_resistor_once() {
             (&["--sens", "--rs", "Rs"], 0.),
         ] {
             let result = sweep(&f, "noise", flags);
-            let rows = result["rows"].array();
+            let rows = result.table()["rows"].array();
             assert!(rows.iter().any(|r| r.array()[4].string() == "rs"));
             for row in rows {
                 let expected = if row.array()[4].string() == "rs" {
@@ -762,7 +746,7 @@ P2 b 0 z0=50 noisetemp_k=350
 .sp lin 1 1meg 1meg 1",
     );
     let result = sweep(&f, "noise", &["--sens"]);
-    let row = result["rows"]
+    let row = result.table()["rows"]
         .array()
         .iter()
         .find(|row| row.array()[4].string() == "p1.z0")
@@ -770,14 +754,14 @@ P2 b 0 z0=50 noisetemp_k=350
     let (a, b, step) = perturbed(&f, "noise", "z", 75.);
     near(
         row.at(6),
-        (a["rows"].array()[0].at(1) - b["rows"].array()[0].at(1)) / (2. * step),
+        (a.table()["rows"].array()[0].at(1) - b.table()["rows"].array()[0].at(1)) / (2. * step),
         1e-7,
     );
     let excess = (273.15 + 80.) * 45. / (290. * 75.);
     near(row.at(2), 10. * (1_f64 + excess).log10(), 1e-13);
     near(
         row.at(2),
-        sweep(&f, "sp", &[])["rows"].array()[0].at(9),
+        sweep(&f, "sp", &[]).table()["rows"].array()[0].at(9),
         1e-13,
     );
     near(
@@ -787,12 +771,12 @@ P2 b 0 z0=50 noisetemp_k=350
     );
     for reference in ["75", "P1"] {
         let result = sweep(&f, "noise", &["--sens", "--rs", reference]);
-        near(result["rows"].array()[0].at(2), row.at(2), 1e-13);
+        near(result.table()["rows"].array()[0].at(2), row.at(2), 1e-13);
     }
 
     let lossless =
         Fixture::new("through\nP1 x 0 noise=off\nP2 x 0 noise=off\n.noise v(x) P1 lin 3 1k 3k");
-    for row in sweep(&lossless, "noise", &["--sens"])["rows"].array() {
+    for row in sweep(&lossless, "noise", &["--sens"]).table()["rows"].array() {
         assert_eq!([row.at(1), row.at(2), row.at(6), row.at(7)], [0.; 4]);
     }
 }
@@ -808,7 +792,7 @@ P2 out 0 z0=50
 .noise v(0,out) Iin lin 1 1meg 1meg",
     );
     let result = sweep(&f, "noise", &["--sens", "--rs", "P1"]);
-    for row in result["rows"].array() {
+    for row in result.table()["rows"].array() {
         near(row.at(2), 10. * 2_f64.log10(), 1e-13);
     }
 }
@@ -821,13 +805,13 @@ fn norton_drive_distinguishes_fixed_and_tracking_noise_reference() {
     let fixed = sweep(&f, "noise", &["--sens"]);
     let tracked = sweep(&f, "noise", &["--sens", "--rs", "Rs"]);
     let resistor = |doc: &Json| {
-        doc["rows"]
+        doc.table()["rows"]
             .array()
             .iter()
             .position(|r| r.array()[4].string() == "rs")
             .unwrap()
     };
-    let row = &fixed["rows"].array()[resistor(&fixed)];
+    let row = &fixed.table()["rows"].array()[resistor(&fixed)];
     // The 75-ohm shunt is DUT noise relative to the fixed 50-ohm input.
     near(row.at(2), 10. * (1. + 50_f64 / 75.).log10(), 1e-12);
     near(row.at(6), 4. * 1.380649e-23 * 300.15, 1e-12);
@@ -836,7 +820,7 @@ fn norton_drive_distinguishes_fixed_and_tracking_noise_reference() {
         -10. * 50. / (std::f64::consts::LN_10 * 75. * 125.),
         1e-12,
     );
-    let row = &tracked["rows"].array()[resistor(&tracked)];
+    let row = &tracked.table()["rows"].array()[resistor(&tracked)];
     assert!(row.at(2).abs() < 1e-12 && row.at(7).abs() < 1e-12);
 }
 
@@ -848,7 +832,7 @@ fn exact_match_keeps_complex_derivative_and_marks_undefined_magnitude() {
         "frequency_hz,s11_re,s11_im\n1000000000,0,0\n"
     );
     let report = sweep(&f, "sp", &["--sens"]);
-    let row = &report["rows"].array()[0];
+    let row = &report.table()["rows"].array()[0];
     assert_eq!(row.at(4), 0.);
     assert_eq!(row.at(8), 0.5);
     assert_eq!(row.at(9), 0.);
@@ -886,7 +870,11 @@ fn csv_ranks_and_frequency_overrides_apply_per_entry_and_deck_point() {
             cmd,
             &["--top-k", "1", "--start", "2g", "--set", "rch=120,150"],
         );
-        let rows = stepped["rows"].array();
+        let rows: Vec<_> = stepped["runs"]
+            .array()
+            .iter()
+            .flat_map(|r| r["table"]["rows"].array())
+            .collect();
         assert_eq!(rows.len(), 2 * entries);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row.at(0), if i < entries { 120. } else { 150. });
@@ -979,11 +967,11 @@ Cload c 0 1p
     );
     let report = adjoint(&f, "sp", &[]);
     let nominal = sweep(&f, "sp", &[]);
-    let rows = report["rows"].array();
+    let rows = report.table()["rows"].array();
     assert_eq!(rows.len(), 23 * 9 * 4);
     for (group, chunk) in rows.as_chunks::<4>().0.iter().enumerate() {
         let entry = group % 9;
-        let ordinary = &nominal["rows"].array()[group / 9];
+        let ordinary = &nominal.table()["rows"].array()[group / 9];
         let name = format!("s{}{}", entry / 3 + 1, entry % 3 + 1);
         assert_eq!(chunk[0].array()[1].string(), name);
         assert!((chunk[0].at(2) - ordinary.at(1 + 2 * entry)).abs() < 1e-12);
@@ -1018,7 +1006,7 @@ fn issue_1366_noise_adjoint_refuses_unaccounted_passive_noise() {
             include_str!("../../../tests/fixtures/issues/933/pad.s2p"),
         )
         .unwrap();
-        let psd = sweep(&f, "noise", &[])["rows"].array()[0].at(1);
+        let psd = sweep(&f, "noise", &[]).table()["rows"].array()[0].at(1);
         assert!((2.05e-19..2.08e-19).contains(&psd), "{psd}");
         let report = f.run(&["noise", "test.sp", "--sens", "--rs", "R1", "--json"], 3);
         assert!(report.contains(code) && report.contains("analysis=noise-sens"), "{report}");

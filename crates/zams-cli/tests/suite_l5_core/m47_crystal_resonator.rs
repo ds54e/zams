@@ -562,7 +562,7 @@ fn resonator_thread_counts_and_aliases_agree() {
             assert!(refusal(analysis(command, &deck, flag)).contains("--engine hb"));
         }
     }
-    let json = success(run(&deck, &[ARM[0], ARM[1], "--format", "json"]));
+    let json = success(run(&deck, &[ARM[0], ARM[1], "--json"]));
     assert!(json.contains("\"envelope\"") && json.contains("\"quasistatic\""));
 }
 

@@ -1,4 +1,6 @@
 //! Central differences use the ordinary EM/IR report, with no adjoint flags.
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/variation.rs"]
 mod support;
 use std::fs;
@@ -140,11 +142,7 @@ fn milliohm_via_peak_central_fd_and_source_jump() {
             ).unwrap();
             let one = result(&f, &[], "1", 0);
             for n in ["4", "8"] {
-                let other = result(&f, &[], n, 0).replacen(
-                    &format!(r#""threads":{n}"#),
-                    r#""threads":1"#,
-                    1,
-                );
+                let other = result::serial_provenance(&result(&f, &[], n, 0));
                 assert_eq!(one, other);
             }
             parse(&one)["summary"]["segments"].array()[1]["i_peak_a"].number()

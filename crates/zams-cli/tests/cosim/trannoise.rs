@@ -32,7 +32,7 @@ fn equal_run(b: &Bench, tag: &str, args: &[&str], cold: &str) -> String {
     for name in ["committed_trajectory_hash=", "event_log_hash="] {
         assert_eq!(metric(&output, name), metric(cold, name), "{tag} {name}");
     }
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{tag}.{ext}")) == b.bytes(&format!("cold.{ext}")),
             "{tag}.{ext}"
@@ -194,7 +194,7 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         .unwrap();
     assert!((1500..1600).contains(&cut));
     let wakes = success(capture);
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("wakes.{ext}")));
     }
     equal_run(
@@ -516,7 +516,7 @@ quit
                 metric(&wakes, "committed_trajectory_hash="),
                 metric(&stdout, "committed_trajectory_hash=")
             );
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 let expected = b.bytes(&format!("{tag}.{ext}"));
                 for name in ["clock-wakes", "clock-restore"] {
                     assert!(

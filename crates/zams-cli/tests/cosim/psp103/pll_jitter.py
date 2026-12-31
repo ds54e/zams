@@ -113,7 +113,7 @@ def check(cli, bundle, xezim):
         pump.write_text(source.replace("seed=83", f"seed=83 scale={gain}"))
         proc = subprocess.run(
             [cli, "cosim", "--sv", "pll.sv", "--top", "pll", "--connect", "map.json",
-             "--osdi", lib, "--threads", threads, "--wave", tag+".xwf2",
+             "--osdi", lib, "--threads", threads, "--wave-out", tag+".zwf",
              "--event-log", tag+".events", *opts], capture_output=True, text=True)
         # The quiet run defines the floor. With pump noise only the excess
         # TIE variance remains below that floor. Both runs must report exit 5.

@@ -14,7 +14,10 @@ fn periodic_report(bench: &Bench, deck: &str, flags: &[&str]) -> String {
     let args = [&["--periodic"][..], flags, &["--threads", "20"]].concat();
     let parallel = bench.output(deck, "stb", &args);
     assert_eq!(serial.stderr, parallel.stderr);
-    assert_eq!(serial.stdout, parallel.stdout);
+    assert_eq!(
+        serial.stdout,
+        crate::result::serial_provenance(std::str::from_utf8(&parallel.stdout).unwrap()).as_bytes()
+    );
     success(parallel)
 }
 
@@ -145,11 +148,7 @@ fn bilateral_tian_and_unobserved_growing_mode_without_crossings() {
     let modes: Vec<_> = records(&csv, MODE).collect();
     assert_eq!(modes.len(), 4);
     assert!((modes[0][3] - 0.1_f64.exp()).abs() < 1e-7);
-    let json = periodic_report(
-        &bench,
-        &deck,
-        &[flags.as_slice(), &["--format", "json"]].concat(),
-    );
+    let json = periodic_report(&bench, &deck, &[flags.as_slice(), &["--json"]].concat());
     assert_eq!(
         json.matches("[\"floquet_multiplier\",null,").count(),
         modes.len()

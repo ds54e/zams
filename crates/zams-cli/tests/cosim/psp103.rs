@@ -282,7 +282,7 @@ fn psp103_level_shifter_and_ldo_droop() {
     };
     assert_eq!(scalars(&report), scalars(&threaded));
     b.put("power.txt", &scalars(&report));
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("cosim.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&[
@@ -313,7 +313,7 @@ fn psp103_rnm_pll_ngspice47() {
     for threads in ["1", "20"] {
         fixture.run(threads, "event", "uniform", threads);
     }
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("1.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&[

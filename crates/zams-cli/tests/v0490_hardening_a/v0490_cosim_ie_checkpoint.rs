@@ -39,14 +39,23 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
     ] {
         let report = |source: &[&str]| {
             b.run(
-                &[&["cosim", "--ie-report"][..], source, &["--format", format]].concat(),
+                &[
+                    &["cosim", "--ie-report"][..],
+                    source,
+                    if format == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "table"]
+                    },
+                ]
+                .concat(),
                 0,
             )
             .stdout
         };
         b.put("views.json", cards);
         let config = report(&["views.json"]);
-        assert_eq!(digest(&config), config_hash);
+        assert_eq!(digest(&crate::wave_a::ie_bytes(&config)), config_hash);
         b.put(
             "views.json",
             &cards.replace(
@@ -57,13 +66,13 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
         assert_eq!(report(&["views.json"]), config);
         b.put("pins.json", &pins(&groups.join(",")));
         let map = report(&["--connect", "pins.json"]);
-        assert_eq!(digest(&map), map_hash);
+        assert_eq!(digest(&crate::wave_a::ie_bytes(&map)), map_hash);
         groups.reverse();
         b.put("pins.json", &pins(&groups.join(",")));
         assert_eq!(report(&["--connect", "pins.json"]), map);
         if format == "json" {
             let config = json::parse(std::str::from_utf8(&config).unwrap());
-            let rows = config["instances"].array();
+            let rows = config["summary"]["instances"].array();
             assert_eq!(
                 rows.iter()
                     .map(|r| r["instance"].string())
@@ -72,7 +81,7 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
             );
             assert_eq!(rows[2]["rz"].string(), "inf");
             let map = json::parse(std::str::from_utf8(&map).unwrap());
-            let rows = map["boundaries"].array();
+            let rows = map["summary"]["boundaries"].array();
             assert_eq!(
                 rows.iter().map(|r| r["port"].string()).collect::<Vec<_>>(),
                 ["q[0]", "q[1]", "dac", "adc"]
@@ -87,10 +96,19 @@ fn invalid_cards_and_crossings_fail_before_writing_a_header() {
     let reject = |args: &[&str]| {
         for format in ["table", "json"] {
             let out = b.run(
-                &[&["cosim", "--ie-report"][..], args, &["--format", format]].concat(),
+                &[
+                    &["cosim", "--ie-report"][..],
+                    args,
+                    if format == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "table"]
+                    },
+                ]
+                .concat(),
                 3,
             );
-            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(out.stdout.is_empty(), format == "table", "{out:?}");
         }
     };
     for bad in [

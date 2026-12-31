@@ -246,6 +246,18 @@ fn rejects_invalid_policy_before_encoding() {
         assert!(encode_solvpol2(&policy).is_err());
         assert!(policy.digest().is_err());
     }
+    // A stationary device is eligible at either signed zero radius.
+    // The encoder must preserve its sign, as the solver's restart keys do.
+    let radius = |value| {
+        let mut policy = populated();
+        policy.tral.as_mut().unwrap().rho_v = value;
+        policy
+    };
+    assert_ne!(radius(0.).digest().unwrap(), radius(-0.).digest().unwrap());
+    for value in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(encode_solvpol2(&radius(value)).is_err());
+        assert!(radius(value).digest().is_err());
+    }
     for chord_depth in [0, 5] {
         assert!(encode_solvpol2(&ResolvedSolverPolicy {
             chord_depth,

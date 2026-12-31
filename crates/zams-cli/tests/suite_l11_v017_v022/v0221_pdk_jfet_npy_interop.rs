@@ -194,7 +194,7 @@ fn fallback_and_portable_cards_are_separate_generations() {
     assert!(tree.join(index).is_file());
     assert_eq!(b.text("custom/current").trim(), engine);
     assert!(!b.0.join("cache/zams/osdi/pdk/sky130").exists());
-    let report = run(&["pdk", "doctor", "--dest", "custom", "--format", "json"]);
+    let report = run(&["pdk", "doctor", "--dest", "custom", "--json"]);
     assert!(
         report.contains(r#""gf180mcu":{"descriptor":"bsim4_ecl","installed":true"#),
         "{report}"
@@ -241,7 +241,7 @@ fn fallback_and_portable_cards_are_separate_generations() {
     fs::write(record, manifest).unwrap();
     fs::remove_file(b.0.join("kit.tar.gz")).unwrap();
     run(&["pdk", "install", "sky130", "--offline", "--sha256", &digest]);
-    let report = run(&["pdk", "doctor", "--format", "json"]);
+    let report = run(&["pdk", "doctor", "--json"]);
     assert!(
         report.contains("\"osdi_minor\":3")
             && report.contains("\"sky130\":{\"descriptor\":\"bsim4_ecl\",\"installed\":true"),
@@ -501,47 +501,78 @@ fn executable_name_selects_batch_log_and_raw() {
             .output()
             .unwrap()
     };
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let silent = launch(&["-b", "-o", null, "case.sp"]);
+    // A renamed executable has the ordinary batch grammar. Redirect logs
+    // through the process streams and reserve -o for typed artifacts.
+    let silent = Command::new(&link)
+        .current_dir(&b.0)
+        .args(["-b", "case.sp"])
+        .stdout(std::process::Stdio::null())
+        .output()
+        .unwrap();
     assert!(
         silent.status.success() && silent.stdout.is_empty() && silent.stderr.is_empty(),
         "{silent:?}"
     );
-    let result = launch(&["-b", "-r", "wave.dat", "-o", "log.raw", "case.sp"]);
+    let default = fs::read(b.0.join("case.raw")).unwrap();
+    fs::remove_file(b.0.join("case.raw")).unwrap();
+    let result = launch(&["-b", "-r", "wave.raw", "case.sp"]);
     assert!(
-        result.status.success() && result.stderr.is_empty() && result.stdout.is_empty(),
+        result.status.success() && result.stderr.is_empty(),
         "{result:?}"
     );
-    assert!(b.text("log.raw").contains("op"));
-    assert!(String::from_utf8_lossy(&fs::read(b.0.join("wave.dat")).unwrap()).contains("Binary:"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("op"));
+    let raw = fs::read(b.0.join("wave.raw")).unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("Binary:"));
+    assert_eq!(default, raw);
     let old = b.text("case.sp");
-    for path in ["case.sp", "wave.dat"] {
-        assert!(!launch(&["-b", "-r", "wave.dat", "-o", path, "case.sp"])
-            .status
-            .success());
+    for path in ["case.sp", "wave.raw"] {
+        assert_eq!(
+            launch(&["-b", "-r", "wave.raw", "-o", path, "case.sp"])
+                .status
+                .code(),
+            Some(2)
+        );
     }
     #[cfg(unix)]
     {
-        fs::hard_link(b.0.join("case.sp"), b.0.join("alias.log")).unwrap();
-        assert!(!launch(&["-bo", "alias.log", "case.sp"]).status.success());
+        fs::hard_link(b.0.join("case.sp"), b.0.join("alias.raw")).unwrap();
+        assert_eq!(
+            launch(&["-bo", "alias.raw", "case.sp"]).status.code(),
+            Some(2)
+        );
+        assert_eq!(b.text("alias.raw"), old);
+        // Publishing the selected file atomically replaces just this link.
+        assert!(launch(&["-b", "-r", "alias.raw", "case.sp"])
+            .status
+            .success());
+        assert_eq!(fs::read(b.0.join("alias.raw")).unwrap(), raw);
     }
     assert_eq!(b.text("case.sp"), old);
+    assert_eq!(fs::read(b.0.join("wave.raw")).unwrap(), raw);
     assert_eq!(
-        launch(&["-bo", "missing/log", "case.sp"]).status.code(),
+        launch(&["-b", "-o", "missing/log.json", "case.sp"])
+            .status
+            .code(),
         Some(6)
     );
-    assert_eq!(launch(&["-bo", "log", "missing.sp"]).status.code(), Some(3));
-    assert!(b.text("log").contains("missing.sp"));
-    assert!(launch(&["--batch", "--output=log", "case.sp"])
+    let missing = launch(&["-b", "-o", "log.json", "missing.sp"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing.sp"));
+    assert!(launch(&["--batch", "--out", "log.json", "case.sp"])
         .status
         .success());
+    assert!(b.text("log.json").contains("zams.result/3"));
     assert!(!b.0.join("case.raw").exists());
     assert_eq!(launch(&["-s", "case.sp"]).status.code(), Some(2));
     b.ok(&["case.sp", "-o", "case.raw"]);
-    assert!(b.0.join("case.raw").exists());
+    assert_eq!(fs::read(b.0.join("case.raw")).unwrap(), raw);
     b.deck("V1 out 0 1\nR1 out 0 1k\n.op\n.control\nrun\nwrite deck.raw\n.endc");
-    assert!(!launch(&["-bo", "deck.raw", "case.sp"]).status.success());
-    assert!(b.text("deck.raw").contains("log conflicts"));
+    fs::write(b.0.join("deck.raw"), "keep").unwrap();
+    assert_eq!(
+        launch(&["-bo", "deck.raw", "case.sp"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(b.text("deck.raw"), "keep");
 }
 
 fn ngspice_link(b: &Bench) -> std::path::PathBuf {
@@ -584,18 +615,33 @@ fn ngspice_stdin_and_null_log_preserve_results_and_exit_status() {
         &["-bo", "run.log", "-r", "wave.raw"],
     ] {
         let out = launch(args, deck);
-        assert!(out.status.success(), "{args:?} {out:?}");
-        if args.contains(&null) {
-            assert!(out.stdout.is_empty() && out.stderr.is_empty());
-        }
-        let raw = fs::read(b.0.join("wave.raw")).unwrap();
-        assert!(String::from_utf8_lossy(&raw).contains("v(out)"));
-        fs::remove_file(b.0.join("wave.raw")).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+        assert!(!b.0.join("wave.raw").exists());
     }
-    assert!(b.text("run.log").contains("op"));
-    let bad = launch(&["-b", "-o", null], "bad\n.include missing.inc\n.end\n");
+    fs::write(b.0.join("case.sp"), deck).unwrap();
+    let run = |stdout: Stdio| {
+        Command::new(&link)
+            .current_dir(&b.0)
+            .args(["-b", "-r", "wave.raw", "case.sp"])
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let first = run(fs::File::create(b.0.join("run.log")).unwrap().into());
+    assert!(first.status.success() && b.text("run.log").contains("op"));
+    let raw = fs::read(b.0.join("wave.raw")).unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("v(out)"));
+    fs::remove_file(b.0.join("wave.raw")).unwrap();
+    let silent = run(Stdio::null());
+    assert!(silent.status.success() && silent.stdout.is_empty() && silent.stderr.is_empty());
+    assert_eq!(raw, fs::read(b.0.join("wave.raw")).unwrap());
+    fs::write(b.0.join("case.sp"), "bad\n.include missing.inc\n.end\n").unwrap();
+    let bad = run(Stdio::null());
     assert_eq!(bad.status.code(), Some(3), "{bad:?}");
     assert!(bad.stdout.is_empty() && bad.stderr.is_empty());
+    assert_eq!(raw, fs::read(b.0.join("wave.raw")).unwrap());
     assert!(!fs::read_dir(&b.0).unwrap().any(|e| e
         .unwrap()
         .file_name()

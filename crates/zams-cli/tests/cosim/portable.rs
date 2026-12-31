@@ -126,7 +126,7 @@ endmodule"#;
         .replace("assign pad =", "assign pad__oe = en; assign pad__out ="),
     );
     b.recording("dut.sp", "sar", "split", &["--wave-grid", "uniform"]);
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         for key in ["io", "inout", "acmi"] {
             assert!(
                 b.bytes(&format!("{key}.{ext}")) == b.bytes(&format!("split.{ext}")),
@@ -208,7 +208,7 @@ endmodule"#,
         "resume",
         &["--wave-grid", "uniform", "--restart", "pads.ckpt"],
     );
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(
             b.bytes(&format!("event.{ext}")) == b.bytes(&format!("resume.{ext}")),
             "{ext}"
@@ -357,7 +357,7 @@ module sar(input [63:0] pad, output [63:0] pad__g, pad__j);
 endmodule"#,
     );
     b.recording("dut.sp", "sar", "packed", &["--wave-grid", "uniform"]);
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert_eq!(
             b.bytes(&format!("portable.{ext}")),
             b.bytes(&format!("packed.{ext}")),

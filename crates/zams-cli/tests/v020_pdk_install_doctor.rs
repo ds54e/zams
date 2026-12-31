@@ -19,7 +19,7 @@ use std::{
 use zams_cli::pdk_install::{sha256_file, Engine};
 
 const ARCHIVE: &str = "models.tar.gz";
-const DOCTOR: &[&str] = &["pdk", "doctor", "--format", "json"];
+const DOCTOR: &[&str] = &["pdk", "doctor", "--json"];
 const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 fn corrupt(path: &Path) {
@@ -121,7 +121,8 @@ fn check_report(out: std::process::Output, pass: bool) -> String {
             r#"
 import json, sys
 r = json.loads(sys.argv[1])
-assert r["schema_version"] == 1
+assert r["schema"] == "zams.result/3"
+r = r["summary"]
 assert r["ok"] is (sys.argv[2] == "true")
 if r["ok"]:
     for name in ("bsim4_ecl", "psp103", "bsim3v3"):
@@ -378,7 +379,7 @@ fn concurrent_installs_serialize_pointer_updates_in_an_explicit_destination() {
     assert_eq!(pointer("current"), previous);
     assert!(b
         .cli
-        .ok(&["pdk", "doctor", "--dest", dest, "--format", "json"])
+        .ok(&["pdk", "doctor", "--dest", dest, "--json"])
         .contains(&previous));
     assert!(!b.dest.exists());
 }
@@ -645,9 +646,8 @@ fn explicit_doctor_destination_cannot_pass_from_an_unrelated_kit() {
     .unwrap();
     b.cli.ok(&["pdk", "install", "sg13g2", "--from", "src"]);
     assert!(b.cli.ok(DOCTOR).contains(r#""ok":true"#));
-    let out = b.cli.run(
-        &["pdk", "doctor", "--dest", "typo", "--format", "json"],
-        false,
-    );
+    let out = b
+        .cli
+        .run(&["pdk", "doctor", "--dest", "typo", "--json"], false);
     assert!(check_report(out, false).contains("typo"));
 }

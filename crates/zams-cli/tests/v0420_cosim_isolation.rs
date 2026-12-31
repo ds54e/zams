@@ -731,10 +731,7 @@ fn separate_islands_share_a_clock_without_sharing_rail_history() {
     let serial = trial("1");
     assert!(serial.contains(r#""threads":1"#));
     let bytes = recordings(&b);
-    assert_eq!(
-        serial,
-        trial("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(serial, wave_a::result::serial_provenance(&trial("4")));
     assert_eq!(bytes, recordings(&b));
     let doc = json::parse(&serial);
     assert_eq!(check(&doc, "isolation", "q")["status"].string(), "PASS");

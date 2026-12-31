@@ -9,15 +9,12 @@ use std::fs::File;
 use zams_cli::xwf2::Writer;
 
 fn check_parity(serial: &str, parallel: &str) -> Json {
-    // Both result/2 envelopes record the actual worker count. Compare
+    // Both result/3 envelopes record the actual worker count. Compare
     // every other byte, including the complete measurement payload.
     let report = json::parse(serial);
     assert_eq!(report["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(parallel)["provenance"]["threads"].number(), 4.);
-    assert_eq!(
-        serial.replacen(r#""threads":1}"#, r#""threads":4}"#, 1),
-        parallel
-    );
+    assert_eq!(serial, crate::wave_a::result::serial_provenance(parallel));
     report
 }
 
