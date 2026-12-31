@@ -222,10 +222,27 @@ impl ScopedValues {
         })))
     }
 
-    pub(super) fn has_tainted_locals(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|frame| !frame.tainted.is_empty())
+    pub(super) fn has_tainted_locals(&self, implicit_temp: bool) -> bool {
+        self.0.as_ref().is_some_and(|frame| {
+            // Scalar .temp installs temp=temper at the root. Keep the
+            // provenance on reads, but don't disqualify an unrelated cell
+            // just for inheriting this alias. A tainted temper, any other
+            // dependency or a shadowing frame still prevents reuse.
+            !frame.tainted.is_empty()
+                && !(implicit_temp
+                    && frame.parent.0.is_none()
+                    && frame.tainted.len() == 1
+                    && frame.tainted.contains("temp"))
+        })
+    }
+
+    pub(super) fn nominal_mismatch(&self) -> bool {
+        let mut tainted = false;
+        ["mc_mm_switch", "mc_pr_switch", "sw_stat_mismatch"]
+            .iter()
+            .all(|key| self.lookup(key, &mut tainted) == Some(0.))
+            && self.lookup("sw_stat_global", &mut tainted).unwrap_or(0.) == 0.
+            && !tainted
     }
 
     pub(super) fn contains_key(&self, name: &str) -> bool {

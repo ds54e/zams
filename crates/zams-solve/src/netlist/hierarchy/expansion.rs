@@ -1185,6 +1185,86 @@ mod tests {
     }
 
     #[test]
+    fn gated_mismatch_checks_each_scope_and_preserves_flat_model_bits() -> Result<()> {
+        let src = ".param sw_stat_mismatch=0 mc_mm_switch=0 mc_pr_switch=0
+             .temp 27
+             .subckt fet p w=1
+             .model n.0 nmos level=49 version=3.20 lmin=0 lmax=2 wmin=0 wmax=2 vth0={0.45+MC_MM_SWITCH * aGaUsS(0,1.0,1)/sqrt(w)} nch=001.20
+             M1 p p 0 0 n l=1 w={w}
+             .ends
+             .subckt bit p
+             X1 p fet
+             .ends
+             Xa a bit
+             Xb b bit";
+        let t = located_template(src)?;
+        let nominal = t.point(0)?;
+        let flat = t.point_flat(0)?;
+        let shared = |deck: &SpiceDeck| {
+            std::ptr::eq(&deck.models["xa.x1.n%2e0"], &deck.models["xb.x1.n%2e0"])
+        };
+        assert!(shared(&nominal));
+        assert_eq!(prototype_ids(&nominal), [0, 0]);
+        assert_same_elements(&nominal, &flat);
+        assert!(nominal.same_non_element_state(&flat));
+        assert_eq!(nominal.model_scopes.len(), 2);
+        for (name, card) in &nominal.models {
+            let bits = |c: &crate::ModelCard| {
+                c.numeric
+                    .iter()
+                    .map(|(_, v)| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(card), bits(&flat.models[name]));
+            assert_eq!(
+                card.strings,
+                [
+                    ("version".into(), "3.20".into()),
+                    ("nch".into(), "001.20".into())
+                ]
+            );
+        }
+        for switch in ["mc_mm_switch", "mc_pr_switch"] {
+            let active = t.point_with_parameters(0, &[(switch, 1.)])?;
+            assert_eq!(prototype_ids(&active), [0, 1]);
+            assert!(!shared(&active));
+        }
+        assert!(shared(&t.point(0)?));
+        for private in [
+            src.replace("fet p w=1", "fet p w=1 mc_mm_switch=1"),
+            src.replace("mc_mm_switch=0", "mc_mm_switch={agauss(0,1,1)}"),
+            src.replace(" mc_pr_switch=0", ""),
+            src.replace("MC_MM_SWITCH *", "2^MC_MM_SWITCH *"),
+            src.replace("sqrt(w)", "sqrt(w)+agauss(0,1,1)"),
+            src.replace("sqrt(w)", "sqrt(w)+temp"),
+            src.replace(".temp 27", ".temp {agauss(27,1,1)}"),
+            src.replace(".temp 27", ".temp 27\n.param temp={agauss(27,1,1)}"),
+        ] {
+            let deck = located_template(&private)?.point(0)?;
+            assert!(!shared(&deck), "{private}");
+            assert_eq!(prototype_ids(&deck), [0, 1], "{private}");
+        }
+        for invalid in [
+            src.replace("sw_stat_mismatch=0", "sw_stat_mismatch=1"),
+            src.replace("0,1.0,1", "0,1/0,1"),
+        ] {
+            let t = located_template(&invalid)?;
+            assert_eq!(
+                t.point(0).unwrap_err().to_string(),
+                t.point_flat(0).unwrap_err().to_string()
+            );
+        }
+        let nested = src
+            .replace("fet p w=1", "fet p w=1 mc_mm_switch=1")
+            .replace("X1 p fet", "R1 p 0 1k\nX1 p fet");
+        assert_eq!(
+            prototype_ids(&located_template(&nested)?.point(0)?),
+            [0, 1, 2, 3]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stochastic_calls_never_reuse_even_equal_nominal_values() -> Result<()> {
         // The nominal reader checks agauss arguments with mismatch disabled.
         // The MC front end supplies the actual sample on each invocation.

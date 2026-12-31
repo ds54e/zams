@@ -1422,6 +1422,70 @@ X2 b cell factor=3",
 }
 
 #[test]
+fn bitcell_switches_preserve_all_sixteen_draw_sites_and_seeded_samples() -> Result<()> {
+    let array: String = (0..16).map(|i| format!("X{i} d{i} bit\n")).collect();
+    let trial = |switch: u8, run: u64| -> Result<_> {
+        let input = cards(&format!(
+            ".param mc_mm_switch={switch} mc_pr_switch=0 sw_stat_mismatch=0
+.subckt bit d
+.model n.0 nmos level=49 version=3.2 lmin=0 lmax=1 wmin=0 wmax=1 vth0={{.45+mc_mm_switch*agauss(0,.01,1)}} voff={{gauss(.1,.01,1)}}
+M1 d d 0 0 n l=1u w=1u
+.ends
+{array}"
+        ));
+        let template = Template::new(&input, 93)?;
+        let ledger = DrawLedger::default();
+        template.elaborate_sample(
+            0,
+            template.draw_key(run).frozen(&ledger),
+            &mut BTreeSet::new(),
+            None,
+            None,
+        )?;
+        let sites = ledger.sites().labels;
+        assert_eq!(sites.len(), 32);
+        let (deck, _, _, _, _, router, ..) =
+            template.elaborate_run(0, run, &mut BTreeSet::new())?;
+        assert_eq!(router.wrapper_hits, 0);
+        let mut values = Vec::new();
+        for mos in deck.elements() {
+            let card = &deck.models[&mos.args[0]];
+            values.push(["vth0", "voff"].map(|name| {
+                card.numeric
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .unwrap()
+                    .1
+                    .to_bits()
+            }));
+        }
+        assert_eq!(values.len(), 16);
+        Ok((values, sites))
+    };
+    let (active, sites) = trial(1, 7)?;
+    let (off, off_sites) = trial(0, 7)?;
+    assert_eq!(sites, off_sites);
+    assert_eq!(active, trial(1, 7)?.0);
+    let next = trial(1, 8)?.0;
+    for i in 0..16 {
+        assert_eq!(off[i][0], 0.45f64.to_bits());
+        assert_eq!(off[i][1], active[i][1]);
+        assert_ne!(active[i][0], next[i][0]);
+    }
+    for field in [0, 1] {
+        assert_eq!(
+            active
+                .iter()
+                .map(|row| row[field])
+                .collect::<BTreeSet<_>>()
+                .len(),
+            16
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn statistical_model_fields_replay_in_reference_and_use_distinct_counters() -> Result<()> {
     let src = ".model m.1 nmos level=54 lmin=0 lmax=1 wmin=0 wmax=1 vth0={agauss(0,1,1)-agauss(0,1,1)} k1={agauss(0,1,1)}
 M1 d g s b m l=.5 w=.5";

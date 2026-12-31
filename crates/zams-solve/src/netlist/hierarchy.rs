@@ -39,6 +39,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 struct Block {
     instances: BTreeSet<Arc<str>>,
     reusable: bool,
+    nominal_only: bool,
     globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
@@ -63,12 +64,16 @@ impl Block {
     fn exclude_private_callees(&mut self) {
         let mut callers = HashMap::<_, Vec<_>>::new();
         let mut private = Vec::new();
+        let mut nominal = Vec::new();
         let mut pending = vec![vec![&*self]];
         while let Some(lexical) = pending.pop() {
             for body in lexical.last().unwrap().children.values() {
                 let id = std::ptr::from_ref(body);
                 let mut path = lexical.clone();
                 path.push(body);
+                if body.nominal_only {
+                    nominal.push(id);
+                }
                 if !body.reusable {
                     private.push(id);
                 } else if !body.instances.is_empty() {
@@ -98,17 +103,24 @@ impl Block {
                 }
             }
         }
-        let mut excluded = BTreeSet::new();
-        while let Some(id) = private.pop() {
-            if excluded.insert(id) {
-                if let Some(parents) = callers.remove(&id) {
-                    private.extend(parents);
+        let propagate = |mut pending: Vec<_>| {
+            let mut seen = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if seen.insert(id) {
+                    if let Some(parents) = callers.get(&id) {
+                        pending.extend(parents);
+                    }
                 }
             }
-        }
+            seen
+        };
+        let excluded = propagate(private);
+        let conditional = propagate(nominal);
         let mut blocks = vec![self];
         while let Some(body) = blocks.pop() {
-            if excluded.contains(&std::ptr::from_ref(body)) {
+            let id = std::ptr::from_ref(body);
+            body.nominal_only = conditional.contains(&id);
+            if excluded.contains(&id) {
                 body.reusable = false;
             }
             blocks.extend(body.children.values_mut());
@@ -697,12 +709,14 @@ fn instance_dependent(text: &str) -> bool {
             } else {
                 token
             };
-            super::expr::instance_dependent(name) || matches!(name, "ic" | "dtemp" | "initial_step")
+            super::expr::instance_dependent(name)
+                || matches!(name, "ic" | "temp" | "dtemp" | "initial_step")
         })
 }
 
 fn block(
     cards: &mut impl Iterator<Item = Card>,
+    syntax: &mut model_pool::SyntaxPool,
     name: Option<&str>,
     scoped_globals: &mut bool,
     depth: usize,
@@ -742,7 +756,14 @@ fn block(
                     }
                     ports.insert(port, i);
                 }
-                let mut inner = block(cards, Some(&child), scoped_globals, depth + 1, spectre)?;
+                let mut inner = block(
+                    cards,
+                    syntax,
+                    Some(&child),
+                    scoped_globals,
+                    depth + 1,
+                    spectre,
+                )?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -765,11 +786,18 @@ fn block(
                 // Only wrappers made entirely of MOS cards can relocate model names.
                 // Everything else with local declarations or directives must
                 // retain the instance's lexical state.
-                inner.reusable = !inner.params.values().any(|rhs| instance_dependent(rhs))
-                    && !inner
-                        .models
-                        .iter()
-                        .any(model_pool::Declaration::instance_dependent)
+                inner.reusable = !inner.params.iter().any(|(key, rhs)| {
+                    // A nested definition may enable mismatch even when
+                    // the caller sees zero. Keep that call tree private.
+                    instance_dependent(rhs)
+                        || (matches!(
+                            key.as_str(),
+                            "mc_mm_switch" | "mc_pr_switch" | "sw_stat_mismatch" | "sw_stat_global"
+                        ) && rhs.parse::<f64>() != Ok(0.))
+                }) && !inner
+                    .models
+                    .iter()
+                    .any(|model| model.instance_dependent(&mut inner.nominal_only))
                     && inner.cards.iter().all(|card| {
                         let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
                         (inner.models.is_empty() || matches!(kind, b'm' | b'n'))
@@ -799,7 +827,9 @@ fn block(
             }
             // Validate each declaration once, including in unused cells.
             // Bind expressions only when entering the declaring scope.
-            ".model" => body.models.push(model_pool::Declaration::parse(card)?),
+            ".model" => body
+                .models
+                .push(model_pool::Declaration::parse(card, syntax)?),
             ".global" => {
                 let names = fields_with_pins(args, 0..usize::MAX)
                     .map_err(|e| super::located(card.source.as_ref(), e))?;
@@ -1411,6 +1441,7 @@ impl SpiceTemplate {
         let mut scoped_globals = false;
         let mut root = block(
             &mut cards.into_iter(),
+            &mut model_pool::SyntaxPool::default(),
             None,
             &mut scoped_globals,
             0,
@@ -1672,6 +1703,10 @@ impl SpiceTemplate {
         };
         let mut expansion = Elaborator {
             compact,
+            implicit_temp: !self.spectre
+                && self.root.scalar_temperature
+                && !self.declared_temp
+                && !overrides.contains_key("temp"),
             globals: &self.globals,
             compiler: Compiler::default(),
             scopes: HashMap::new(),
@@ -1712,6 +1747,7 @@ impl SpiceTemplate {
 
 struct Elaborator<'a> {
     compact: bool,
+    implicit_temp: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
     // Block addresses are stable for one point. ScopedValues hashes the
@@ -2011,7 +2047,7 @@ impl<'a> Elaborator<'a> {
                 let reusable = self.compact
                     && inner.reusable
                     && (scope.prefix == 0 || scope.prototype.is_some())
-                    && !scope.values.has_tainted_locals()
+                    && !scope.values.has_tainted_locals(self.implicit_temp)
                     && !scope.lexical[1..=frame]
                         .iter()
                         .any(|f| !f.models.is_empty())
@@ -2023,7 +2059,7 @@ impl<'a> Elaborator<'a> {
                         if reusable
                             && std::ptr::eq(*block, inner)
                             && *args == params
-                            && !values.has_tainted_locals() =>
+                            && !values.has_tainted_locals(self.implicit_temp) =>
                     {
                         values.clone()
                     }
@@ -2072,6 +2108,10 @@ impl<'a> Elaborator<'a> {
                         }));
                     }
                 }
+                // Check the resolved child frame, including overrides and
+                // shadowed switches. Never publish a private resolution to
+                // the adjacent-call cache or any of the prototype tables.
+                let reusable = reusable && (!inner.nominal_only || values.nominal_mismatch());
                 current.previous = reusable.then(|| (inner, params, values.clone()));
                 deck.instance_cells
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
@@ -2085,7 +2125,7 @@ impl<'a> Elaborator<'a> {
                         ..Default::default()
                     })
                 };
-                let shared = if reusable && !values.has_tainted_locals() {
+                let shared = if reusable && !values.has_tainted_locals(self.implicit_temp) {
                     let id = self.scopes.len() as u32;
                     let key = (
                         std::ptr::from_ref(inner),

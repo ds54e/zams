@@ -137,11 +137,35 @@ fn folded_literals_and_model_expressions_match_scope_bits() -> Result<()> {
         );
         let mut tainted = false;
         let actual = match Input::parse("vth0", text.into()) {
-            Input::Literal(n) => n,
+            Input::Literal(bits) => f64::from_bits(bits),
             Input::Expression(expr) => model_value(&expr, &scope.values, &mut tainted)?,
         };
         assert_eq!(actual.to_bits(), expected, "{text}");
         assert!(!tainted);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_model_syntax_retains_lexical_readers_bounds_and_origins() -> Result<()> {
+    let text = ".subckt a d k=1
+        .model n.0 nmos level=49 version=3.20 lmin=0 lmax=1 wmin=0 wmax=1 vth0={k} nch=0001.20
+        .ends
+        .subckt b d k=2
+        .model n.0 nmos level=49 version=3.20 lmin=0 lmax=2 wmin=0 wmax=1 vth0={k} nch=0001.20
+        .ends
+        Xa d a
+        Xb d b";
+    let template = SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+    let params = |name: &str| &template.root.children[name].models[0].params;
+    assert!(Arc::ptr_eq(params("a"), params("b")));
+    let deck = template.point(0)?;
+    for (name, value, line) in [("xa.n%2e0", 1., 3), ("xb.n%2e0", 2., 6)] {
+        assert_eq!(deck.models[name].value("vth0"), Some(value));
+        assert_eq!(deck.models[name].strings[1].1, "0001.20");
+        assert_eq!(deck.model_origins[name].line, line);
+        assert_eq!(deck.model_bin_bounds[name][1], value);
+        assert_eq!(super::super::value("k", &deck.model_scopes[name])?, value);
     }
     Ok(())
 }
