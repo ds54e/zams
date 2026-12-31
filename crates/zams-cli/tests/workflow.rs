@@ -2670,6 +2670,41 @@ X1 in out pair
 }
 
 #[test]
+fn verify_ngspice_behavioral_capacitor_scales_the_live_law() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    // ngspice at 3 us with the same 6.25 ns step cap and explicit
+    // capacitance prefactors of 2, 4, 2.5 and 5.01 nF.
+    for (options, expected) in [
+        ("m=1", 0.433065),
+        ("m=2", 0.278281),
+        ("tc1=5m", 0.381238),
+        ("m=2 tc1=5m tc2=1u", 0.234916),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "voltage-dependent capacitor
+V1 in 0 PULSE(0 1 1u 1u 1u 10u 40u)
+R1 in b 1k
+C1 b 0 C='2n*(1+0.2*v(b))' {options}
+RL b 0 2k
+.temp 77
+.tran 0.1u 3u 0 6.25n
+.end"
+            ),
+        )
+        .unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--probe", "v(b)", "--verify-ngspice"]);
+        let row = csv.lines().last().unwrap();
+        let v = row.split_once(',').unwrap().1.parse::<f64>().unwrap();
+        assert!((v - expected).abs() < 1e-5, "{options}: {v}");
+    }
+}
+
+#[test]
 fn ngspice_behavioral_resistor_uses_subcircuit_tnom() {
     if !ngspice_available() {
         return;

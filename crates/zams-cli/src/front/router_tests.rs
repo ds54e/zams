@@ -2678,6 +2678,32 @@ X1 out in amp av=-2",
 }
 
 #[test]
+fn verify_ngspice_capacitor_binds_local_tnom_and_keeps_the_probe_live() -> Result<()> {
+    for (options, scale) in [("m=1", 1.), ("m=2 tc1=5m tc2=1u dtemp=10", 2.505)] {
+        let input = cards(&format!(
+            ".temp 77
+.subckt cell p base=1n
+.option tnom=37
+C1 p 0 C='base*(1+v(p))' {options}
+.ends
+X1 out cell base=2n"
+        ));
+        let template = Template::new(&input, 0)?;
+        let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        let cap = lines.iter().find(|l| l.text.starts_with("c1 ")).unwrap();
+        let mut law = Expr::parse(cap.text.strip_prefix("c1 p 0 C=").unwrap())?;
+        law.bind(&mut |e| match e {
+            Expr::Voltage(p, n) if p == "p" && n == "0" => Ok(Expr::Input(0)),
+            _ => Err(format!("unexpected operand {e:?}").into()),
+        })?;
+        let (value, slope) = law.eval(&[0.5], 0., 0);
+        assert!((value - 3e-9 * scale).abs() < 1e-22);
+        assert!((slope - 2e-9 * scale).abs() < 1e-22);
+    }
+    Ok(())
+}
+
+#[test]
 fn ngspice_nested_resistor_keeps_nominal_value_and_coefficients() -> Result<()> {
     let input = cards(
         ".options temp=127 tnom=27

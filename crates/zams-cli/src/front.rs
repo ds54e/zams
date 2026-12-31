@@ -10859,6 +10859,7 @@ impl<'a> Expansion<'a> {
         }
         let kind = &cmd[..1];
         let mut charge_or_flux = false;
+        let mut cap_modifiers = false;
         let from_model = modeled_law.is_some();
         let (nominal, factor, m, tc1, tc2) = if let Some((law, factor)) = modeled_law {
             (law, factor, 1., 0., 0.)
@@ -10882,6 +10883,8 @@ impl<'a> Expansion<'a> {
                 (None, [_, ..]) => pos.join(" "),
                 _ => return Err(format!("expected one {kind} value on {cmd}").into()),
             };
+            // Even an explicit m=1 breaks a live C law in ngspice.
+            cap_modifiers = kind == "c" && (!params.is_empty() || dtemp.is_some());
             let number = |expr: &str, key: &str| scope.value(expr, seed.named(key));
             let mut coefficient = |key| params.remove(key).map_or(Ok(0.), |s| number(&s, key));
             let tc1 = coefficient("tc1")?;
@@ -10938,13 +10941,31 @@ impl<'a> Expansion<'a> {
                 .map_err(|_| format!("expected two terminals on {cmd}").into())
         };
         let nominal = passive::stepped_value(&nominal, stepped)?;
-        if charge_or_flux || (kind != "r" && behavioral_resistance(nominal)) {
-            if self.reference {
-                if charge_or_flux {
-                    return Err("Q/flux laws require the native solver".into());
-                }
-                return Ok(Some(line.text.clone()));
+        let behavioral = behavioral_resistance(nominal);
+        if self.reference && (charge_or_flux || behavioral) {
+            if charge_or_flux {
+                return Err("Q/flux laws require the native solver".into());
             }
+            // ngspice ignores scoped TNOM on behavioral R, drops C with M
+            // and inverts its temperature factor. Keep the probes live and
+            // apply the local correction once in the reference expression.
+            let (label, scale) = match kind {
+                "c" if self.ngspice && cap_modifiers => ("C", factor * m),
+                "r" if self.ngspice && (from_model || tc1 != 0. || tc2 != 0.) => ("R", factor / m),
+                _ => return Ok(Some(line.text.clone())),
+            };
+            let mut expr = scope.expressions.passive(nominal, seed.named(kind))?;
+            expr.bind(&mut |e| match e {
+                Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
+                _ => Ok(e.clone()),
+            })?;
+            let law = reference_law(&expr)?;
+            return Ok(Some(format!(
+                "{cmd} {} {label}={{{law}*{scale:e}}}",
+                pins.join(" ")
+            )));
+        }
+        if charge_or_flux || (kind != "r" && behavioral) {
             if ic.is_some() {
                 return Err(format!("unsupported ic on behavioral {cmd}").into());
             }
@@ -10965,25 +10986,8 @@ impl<'a> Expansion<'a> {
             self.extra.push((extra, line.source.clone()));
             return Ok(None);
         }
-        if kind == "r" && behavioral_resistance(nominal) {
+        if kind == "r" && behavioral {
             let mut resistance = scope.expressions.passive(nominal, seed.named(kind))?;
-            if self.reference {
-                // ngspice's behavioral R ignores the subcircuit TNOM. Apply
-                // the scoped correction once, keeping the live resistance law.
-                if !self.ngspice || (!from_model && tc1 == 0. && tc2 == 0.) {
-                    return Ok(Some(line.text.clone()));
-                }
-                resistance.bind(&mut |e| match e {
-                    Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
-                    _ => Ok(e.clone()),
-                })?;
-                let law = reference_law(&resistance)?;
-                return Ok(Some(format!(
-                    "{cmd} {} R={{{law}*{:e}}}",
-                    pins.join(" "),
-                    factor / m
-                )));
-            }
             let [p, n] = terminals()?;
             let mut has_current = false;
             resistance.bind(&mut |e| match e {
