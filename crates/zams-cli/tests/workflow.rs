@@ -4681,6 +4681,62 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
 }
 
 #[test]
+fn latin1_dspf_and_vec_comments_preserve_dc_values() {
+    let f = Fixture::new();
+    let top = include_str!("../../../tests/fixtures/issues/1323/top.sp");
+    let cell = include_bytes!("../../../tests/fixtures/issues/1323/clean.dspf");
+    fs::write(
+        f.0.join("amp.dspf"),
+        [b"* 25 \xb0C\n".as_slice(), cell].concat(),
+    )
+    .unwrap();
+    fs::write(f.0.join("top.sp"), top).unwrap();
+    let dc = ["dc", "top.sp", "--probe", "v(out)"];
+    let result = f.success(&[&dc[..], &["--dspf", "amp.dspf"]].concat());
+    assert!((result.lines().nth(1).unwrap().parse::<f64>().unwrap() - 0.19096289).abs() < 1e-8);
+    fs::write(
+        f.0.join("top.sp"),
+        top.replace(".op", ".dspf_include \"amp.dspf\" cell=amp\n.op"),
+    )
+    .unwrap();
+    assert_eq!(f.success(&dc), result);
+
+    fs::write(
+        f.0.join("in.vec"),
+        b"; 25 \xb0C\nradix 1\nio i\nvname a\n0 1\n10 0\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("vec.sp"),
+        "vector\n.vec \"in.vec\"\nR1 a 0 1k\n.op\n.end",
+    )
+    .unwrap();
+    assert_eq!(
+        f.success(&["dc", "vec.sp", "--probe", "v(a)"]).trim(),
+        "v(a)\n1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_accepts_latin1_verilog_comments() {
+    let f = Fixture::new();
+    executable::write(
+        &f.0.join("compiler"),
+        "#!/bin/sh\nprintf abc > model.osdi\n",
+    )
+    .unwrap();
+    let args = ["compile", "load.vams", "--openvaf-bin", "compiler"];
+    let plain = f.success(&args);
+    fs::write(
+        f.0.join("load.vams"),
+        [b"// 25 \xb0C\n".as_slice(), MODEL.as_bytes()].concat(),
+    )
+    .unwrap();
+    assert_eq!(f.success(&args), plain);
+}
+
+#[test]
 fn compile_rejects_unsupported_directives_before_compiler_lookup() {
     let f = Fixture::new();
     for directive in [

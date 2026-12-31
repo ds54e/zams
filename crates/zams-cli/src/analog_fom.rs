@@ -188,7 +188,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     outcome::phase(Exit::Input);
     let path = Path::new(path);
     let report = if mode == "analog" {
-        let text = zams_cli::source_text::read_regular_string(path)
+        let text = crate::source_text::SourceKind::Deck
+            .read(path)
             .map_err(|e| outcome::input(format!("{}: {e}", path.display())))?;
         // The amplifier API takes an untitled string and has no base directory.
         let (_, cards) = text

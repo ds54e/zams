@@ -119,7 +119,7 @@ Cload out 0 1p
 .end
 ";
 
-fn invoke(mode: &str, deck: &str, args: &[&str]) -> Output {
+fn invoke(mode: &str, deck: impl AsRef<[u8]>, args: &[&str]) -> Output {
     let dir = test_dir::create("analog-fom");
     let path = dir.join("cell.sp");
     fs::write(&path, deck).unwrap();
@@ -210,6 +210,18 @@ fn certify(
         );
     }
     doc
+}
+
+#[test]
+fn analog_fom_ignores_latin1_comment_bytes() {
+    let annotated = [
+        AMP.trim_end_matches(".end\n").as_bytes(),
+        b"* 25 \xb0C\n.end\n",
+    ]
+    .concat();
+    let result = invoke("analog", annotated, &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, invoke("analog", AMP, &[]).stdout);
 }
 
 #[test]

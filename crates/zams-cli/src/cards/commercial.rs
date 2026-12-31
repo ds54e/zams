@@ -434,7 +434,7 @@ pub(crate) fn pattern(
 fn vector(path: &std::path::Path) -> Result<Vec<zams_solve::SpiceLine>> {
     use crate::expr::scalar;
     use std::fmt::Write;
-    let text = crate::source_text::read_input_text(path, crate::source_text::MAX_DATA_BYTES)?;
+    let text = crate::source_text::SourceKind::Vector.read_input(path)?;
     let mut names = vec![];
     let mut io = vec![];
     let mut radix = vec![];
