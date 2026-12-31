@@ -400,3 +400,115 @@ fn edge_results_are_bit_identical_on_one_and_twenty_threads() {
         }
     });
 }
+
+#[test]
+fn osdi_extended_imports_cover_signs_domains_and_range_edges() {
+    use super::kernels::atanh;
+    use super::{asinh, cosh, fmax, fmin, lround, sinh, tanh};
+    assert_eq!(atanh(1.), f64::INFINITY);
+    assert_eq!(atanh(-1.), f64::NEG_INFINITY);
+    assert!(atanh(1.01).is_nan());
+    for x in [0.125_f64, -0.75, 1.0_f64.next_down()] {
+        assert!(atanh(x).to_bits().abs_diff(x.atanh().to_bits()) <= 2);
+    }
+    for x in [0., -0., f64::from_bits(1), -f64::MIN_POSITIVE] {
+        for y in [asinh(x), sinh(x), tanh(x), atanh(x)] {
+            assert_eq!(y.to_bits(), x.to_bits());
+        }
+        assert_eq!(cosh(x), 1.);
+    }
+    for (a, b) in [(0., -0.), (-0., 0.)] {
+        assert_eq!(fmax(a, b).to_bits(), 0);
+        assert_eq!(fmin(a, b).to_bits(), (-0.0_f64).to_bits());
+    }
+    for (a, b) in [(f64::NAN, 4.), (4., f64::NAN)] {
+        assert_eq!(fmax(a, b), 4.);
+        assert_eq!(fmin(a, b), 4.);
+    }
+    for (x, n) in [(0.5_f64.next_down(), 0), (0.5, 1), (2.5, 3), (3.4, 3)] {
+        assert_eq!(lround(x), n);
+        assert_eq!(lround(-x), -n);
+    }
+    for x in [
+        f64::NEG_INFINITY,
+        -711.,
+        -710.,
+        709.78,
+        710.475,
+        711.,
+        f64::INFINITY,
+    ] {
+        assert!(cosh(x).to_bits().abs_diff(x.cosh().to_bits()) <= 2);
+        assert!(sinh(x).to_bits().abs_diff(x.sinh().to_bits()) <= 2);
+        assert_eq!(tanh(x), x.signum());
+    }
+    for i in -8192..=8192 {
+        let x = f64::from(i) / 1024.;
+        for (got, reference) in [
+            (asinh(x), x.asinh()),
+            (sinh(x), x.sinh()),
+            (cosh(x), x.cosh()),
+            (tanh(x), x.tanh()),
+        ] {
+            assert!(
+                got.to_bits().abs_diff(reference.to_bits()) <= 3,
+                "at {x}: {got} vs {reference}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_kernels_cover_full_binary64_exponent_range() {
+    use super::kernels::scalar::*;
+    // A seeded flicker-noise draw in the v0.77 checkpoint. The cosine of
+    // this binary64 input is -0.8919176417882662145523081945851421443...
+    assert_eq!(cos(2.6723646338983196).to_bits(), 0xbfec_8a96_ddc6_97ef);
+    let mut state = 0x7ab5_fc93_0264_1bde_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        f64::from_bits(state)
+    };
+    for _ in 0..65536 {
+        let (x, y, z) = (next(), next(), next());
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            continue;
+        }
+        assert_eq!(
+            mul_add(x, y, z).to_bits(),
+            x.mul_add(y, z).to_bits(),
+            "{x} {y} {z}"
+        );
+        let a = x.abs();
+        for (got, reference) in [
+            (sin(x), x.sin()),
+            (cos(x), x.cos()),
+            (tan(x), x.tan()),
+            (atan2(x, y), x.atan2(y)),
+            (cbrt(x), x.cbrt()),
+            (hypot(x, y), x.hypot(y)),
+            (log10(a), a.log10()),
+        ] {
+            assert!(
+                got.to_bits().abs_diff(reference.to_bits()) <= 3,
+                "at {x}: {got} vs {reference}"
+            );
+        }
+        if a <= 1. {
+            assert!(asin(x).to_bits().abs_diff(x.asin().to_bits()) <= 2);
+            assert!(acos(x).to_bits().abs_diff(x.acos().to_bits()) <= 2);
+        }
+    }
+    for (x, y, z) in [
+        (f64::MAX, 2., -f64::MAX),
+        (1.0_f64.next_up(), 1.0_f64.next_down(), -1.),
+        (-f64::from_bits(1), 0.5, 0.),
+        (f64::from_bits(1), 0.5, f64::from_bits(1)),
+        (1., 1., -1.),
+    ] {
+        assert_eq!(mul_add(x, y, z).to_bits(), x.mul_add(y, z).to_bits());
+    }
+    assert_eq!(powi(2., -1074).to_bits(), 1);
+    assert_eq!(powi(-1., i32::MIN), 1.);
+    assert_eq!(powi(-0., -3), f64::NEG_INFINITY);
+}

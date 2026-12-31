@@ -436,8 +436,8 @@ impl Tangent {
         self.chain(r, -r * r)
     }
 
-    fn sqrt(self) -> Self {
-        let root = self.v.sqrt();
+    fn sqrt_tangent(self) -> Self {
+        let root = detmath::sqrt(self.v);
         self.chain(root, 0.5 / root)
     }
 
@@ -493,7 +493,7 @@ fn evaluate(p: &Parameters, bias: [f64; 3], [mob, rds, igc, cap]: [u8; 4]) -> Re
         return Err(error("nonfinite compact MOS bias"));
     }
     let [vg, vd, vb] = bias.map(|v| p.sign * v);
-    let radius = (vd * vd + p.nvt_squared).sqrt();
+    let radius = detmath::sqrt(vd * vd + p.nvt_squared);
     let span = Tangent {
         v: vd * vd / (radius + p.nvt),
         g: 0.,
@@ -518,7 +518,7 @@ fn evaluate(p: &Parameters, bias: [f64; 3], [mob, rds, igc, cap]: [u8; 4]) -> Re
     // Limit the velocity at the injecting end, a smooth maximum of the two
     // endpoint sheets. Using the mean sheet here would lower the saturation
     // current as the receiving end pinches off.
-    let injection = mean + (diff * diff).shift(p.nvt_squared).sqrt().scale(0.5);
+    let injection = mean + (diff * diff).shift(p.nvt_squared).sqrt_tangent().scale(0.5);
     let drive = mean * diff;
     let field = drive.scale(p.inv_sat) * injection.recip();
     let field2 = field * field;
@@ -533,7 +533,7 @@ fn evaluate(p: &Parameters, bias: [f64; 3], [mob, rds, igc, cap]: [u8; 4]) -> Re
             field2 + a * a
         }
     };
-    let mut loss = loss2.sqrt();
+    let mut loss = loss2.sqrt_tangent();
     if rds == 1 {
         loss = loss + mean.scale(p.series);
     }

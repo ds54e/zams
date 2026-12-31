@@ -2,6 +2,7 @@
 use super::reduced::rom_export::RcRom;
 use super::{terminal_bias, AcPoint, Analysis, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
+use crate::detmath;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
 use crate::linear::noise_stream::{NoiseStreamPlan, SWEEP_CHUNKS as NS_SWEEP_CHUNKS};
 use crate::linear::{parallel, two_sum, Backend, Csc, Matrix};
@@ -198,7 +199,7 @@ struct DelayStamp {
 
 impl DelayStamp {
     fn apply(&self, hz: f64, values: &mut [Z]) {
-        let (sin, cos) = (-(hz * self.delay) * std::f64::consts::TAU).sin_cos();
+        let (sin, cos) = detmath::sin_cos(-(hz * self.delay) * std::f64::consts::TAU);
         let phase = Z::new(
             if self.in_static_jacobian {
                 cos - 1.
@@ -2033,7 +2034,7 @@ impl PortLift {
             for _ in 0..order {
                 let mut q = rhs.clone();
                 plan.apply_into(&ws, &mut q).map_err(fail)?;
-                let beta = dot(&q, &rhs).sqrt();
+                let beta = detmath::sqrt(dot(&q, &rhs));
                 if beta == 0. {
                     break;
                 }
@@ -2080,7 +2081,7 @@ impl PortLift {
 const MODAL_RELATIVE: f64 = 9e-7;
 
 fn phasor_norm(values: impl Iterator<Item = Z>) -> f64 {
-    values.fold(0., |s, z| s.hypot(z.abs()))
+    values.fold(0., |s, z| detmath::hypot(s, z.abs()))
 }
 
 fn phasor_dot(a: &[Z], b: &[Z]) -> Z {
@@ -2156,7 +2157,7 @@ impl ModalNetwork {
             for (j, col) in a.chunks_exact(n).enumerate() {
                 let r = phasor_dot(row, col) - Z::new(f64::from(i == j), 0.);
                 let scale: f64 = row.iter().zip(col).map(|(x, y)| x.abs() * y.abs()).sum();
-                residual = residual.hypot(r.abs() + 16. * f64::EPSILON * scale);
+                residual = detmath::hypot(residual, r.abs() + 16. * f64::EPSILON * scale);
             }
         }
         let read = |v: Node, j| {
@@ -2249,20 +2250,21 @@ impl ModalResponse {
             let psd = src.density(self.hz)?;
             let transfer = |row: &[Z]| value(row, src.p) - value(row, src.n);
             power += transfer(&self.h).power().weighted(psd).value();
-            trace += psd * phasor_norm(self.inverse.iter().map(|row| transfer(row))).powi(2);
+            trace +=
+                psd * detmath::powi(phasor_norm(self.inverse.iter().map(|row| transfer(row))), 2);
         }
         // First change the adjoint, then the passive covariance. Bound
         // the input referral using the same gain uncertainty as AC.
-        let dh = self.delta * trace.sqrt();
+        let dh = self.delta * detmath::sqrt(trace);
         let hp = phasor_norm(port.iter().copied()) + self.delta * self.port_norm;
-        let dp = (dh * (2. * power.sqrt() + dh) + thermal * self.y_error * hp * hp) / power;
+        let dp = (dh * (2. * detmath::sqrt(power) + dh) + thermal * self.y_error * hp * hp) / power;
         let input_psd = crate::complex::ScaledPower::from(power).ratio(self.gain.power());
         if !(power.is_normal()
             && power > 0.
             && input_psd.is_normal()
             && input_psd > 0.
             && (0. ..MODAL_RELATIVE).contains(&dp)
-            && (1. + self.gain_error).powi(2) < (1. + MODAL_RELATIVE) * (1. - dp))
+            && detmath::powi(1. + self.gain_error, 2) < (1. + MODAL_RELATIVE) * (1. - dp))
         {
             return Err(error("unresolved modal noise"));
         }
@@ -3576,7 +3578,7 @@ impl Circuit {
             let flicker = if !model_flicker || d.kf == 0. {
                 0.
             } else {
-                d.kf * current.abs().powf(d.af)
+                d.kf * detmath::pow(current.abs(), d.af)
             };
             push(
                 d.p,
@@ -4026,7 +4028,7 @@ impl StabilityPoint {
         let return_ratio = if matches!(kind, Injection::Directed) {
             let numerator = vp - ib;
             let mut ratio = numerator / (ib - vn);
-            if ratio.abs() * f64::EPSILON.sqrt() > 1. {
+            if ratio.abs() * detmath::sqrt(f64::EPSILON) > 1. {
                 let [vp, vn, _] = solve(branch, true)?;
                 let [_, _, ib] = solve(p, true)?;
                 ratio = (vp - ib) / (ib - vn);
@@ -4049,7 +4051,7 @@ impl StabilityPoint {
             // complementary branch response -(Y11+Y12)/S directly.
             let [_, vs, ineg] = solve(n, false)?;
             let (mut ratio, diagonal) = Self::tian_parts([vp, vn, iv], [ib, ineg, vs]);
-            if matches!(kind, Injection::Tian) && ratio.abs() * f64::EPSILON.sqrt() > 1. {
+            if matches!(kind, Injection::Tian) && ratio.abs() * detmath::sqrt(f64::EPSILON) > 1. {
                 let first = solve(branch, true)?;
                 let [_, _, ib] = solve(p, true)?;
                 let [_, vs, ineg] = solve(n, true)?;
@@ -4063,8 +4065,8 @@ impl StabilityPoint {
                 if !scale.is_finite()
                     || !diagonal.is_finite()
                     || diagonal.abs() <= 64. * f64::EPSILON * scale
-                    || (vp - vn - ONE).abs() > f64::EPSILON.sqrt()
-                    || (ib - ineg - ONE).abs() > f64::EPSILON.sqrt()
+                    || (vp - vn - ONE).abs() > detmath::sqrt(f64::EPSILON)
+                    || (ib - ineg - ONE).abs() > detmath::sqrt(f64::EPSILON)
                 {
                     return Err(error(format!("singular STB probe injection at {hz} Hz")));
                 }
@@ -4186,11 +4188,7 @@ impl PlannedSweep<'_> {
 
 impl StabilityPoint {
     fn phase_near(self, last: f64) -> f64 {
-        let phase = self
-            .return_ratio
-            .im
-            .atan2(self.return_ratio.re)
-            .to_degrees();
+        let phase = detmath::atan2(self.return_ratio.im, self.return_ratio.re).to_degrees();
         phase - phase_turn(phase - last)
     }
 
@@ -4213,7 +4211,7 @@ impl StabilityPoint {
     // collapse relative to the original bracket, not an absolute gain
     // cutoff that would erase genuine high gain margins.
     pub(super) fn brackets_zero(original: (Z, Z), relative_span: f64, a: Z, b: Z) -> bool {
-        let tol = f64::EPSILON.sqrt();
+        let tol = detmath::sqrt(f64::EPSILON);
         // One endpoint may already be the closest float to the zero.
         // Cap the reference at unity so a unity bracket can never qualify.
         let scale = original.0.abs().max(original.1.abs()).min(1.);
@@ -4270,7 +4268,7 @@ impl StabilityPoint {
                 if zero(self.return_ratio, right.return_ratio) {
                     return Ok(None);
                 }
-                if magnitude(best) <= f64::EPSILON.sqrt() {
+                if magnitude(best) <= detmath::sqrt(f64::EPSILON) {
                     return Ok(Some(best));
                 }
                 break;
@@ -4322,7 +4320,7 @@ impl FrozenStability {
             let hi = point.frequency_hz;
             let lo = previous.map_or(0., |p| p.frequency_hz);
             let span = if lo > 0. {
-                hi.log10() - lo.log10()
+                detmath::log10(hi) - detmath::log10(lo)
             } else if hi > 0. {
                 12.
             } else {
@@ -4333,7 +4331,7 @@ impl FrozenStability {
                 let b = if k == 0 {
                     point
                 } else {
-                    let hz = hi * 10_f64.powf(-span * (k as f64 / steps as f64));
+                    let hz = hi * detmath::pow(10., -span * (k as f64 / steps as f64));
                     if hz <= lo || hz >= hi || hz.is_subnormal() {
                         continue;
                     }
@@ -4357,8 +4355,8 @@ impl FrozenStability {
                     let entry = if before == 0. {
                         phase
                     } else {
-                        let left = before.ln();
-                        last - left / (mag.ln() - left) * (phase - last)
+                        let left = detmath::log(before);
+                        last - left / (detmath::log(mag) - left) * (phase - last)
                     };
                     phase_origin = phase_turn(entry);
                 }
@@ -4395,7 +4393,7 @@ impl FrozenStability {
                 {
                     if let Some(p) = a.crossing(b, StabilityPoint::phase_residual, &mut sample)? {
                         if p.return_ratio.re < 0. {
-                            let gm = -20. * p.return_ratio.abs().log10();
+                            let gm = -20. * detmath::log10(p.return_ratio.abs());
                             phase_crossing.get_or_insert((p.frequency_hz, gm));
                         }
                     }

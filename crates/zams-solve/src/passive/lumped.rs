@@ -1,6 +1,7 @@
 //! Real state equations for undelayed power-wave networks. No dissipative
 //! element is synthesized. The original model supplies the Bosma covariance.
 use super::*;
+use crate::detmath;
 use crate::{Circuit, CircuitBuilder, Node, GROUND};
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ impl CircuitBuilder {
         let waves: Vec<_> = ports
             .iter()
             .map(|&(p, n, r)| {
-                let g = r.sqrt().recip();
+                let g = detmath::sqrt(r).recip();
                 self.scattering_port(p, n, r, 2. * g, g)
             })
             .collect();

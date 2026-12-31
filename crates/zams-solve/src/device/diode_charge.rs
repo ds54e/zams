@@ -1,4 +1,5 @@
 use super::{depletion, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::detmath;
 
 /// Built-in junction model. Voltages are in volts, currents in amperes and
 /// series resistance in ohms. BV and IBV refer to the intrinsic junction.
@@ -80,7 +81,7 @@ impl Breakdown {
             ));
         }
         let u = -bv / vt;
-        let normalization = -u.exp_m1();
+        let normalization = -detmath::expm1(u);
         // Below the resolvable test current, use BV itself as the
         // onset and IS as the scale, as for the foundry junction.
         let unshifted = ibv == 0. || (isat > 0. && ibv <= isat * bv / vt && bv > 3. * vt);
@@ -98,7 +99,7 @@ impl Breakdown {
             ibv,
             unshifted,
             amplitude,
-            zero_exp: u.exp(),
+            zero_exp: detmath::exp(u),
             normalization,
             onset_partials: [0.; 2],
         })
@@ -162,9 +163,9 @@ impl Breakdown {
         if z.is_nan() {
             return (z, z);
         }
-        let e = z.min(AVALANCHE_LIMIT).exp();
+        let e = detmath::exp(z.min(AVALANCHE_LIMIT));
         let current = if v.abs() < vt {
-            -self.zero_exp * (-v / vt).exp_m1()
+            -self.zero_exp * detmath::expm1(-v / vt)
         } else {
             self.zero_exp - e * (1. + (z - AVALANCHE_LIMIT).max(0.))
         };
@@ -275,7 +276,9 @@ impl DiodeCapacitance {
         process: &FoundryDiodeModel,
     ) -> DepletionScale {
         let shift = |t: f64| {
-            process.bandgap(t) - t / REF_TEMP * 1.1150877 - 3. * K_OVER_Q * t * (t / REF_TEMP).ln()
+            process.bandgap(t)
+                - t / REF_TEMP * 1.1150877
+                - 3. * K_OVER_Q * t * detmath::log(t / REF_TEMP)
         };
         let p0 = (self.vj - shift(nominal)) * REF_TEMP / nominal;
         let potential = shift(kelvin) + kelvin / REF_TEMP * p0;
@@ -399,7 +402,7 @@ impl DiodeCapacitance {
         let log_derivative = if z.abs() < 1e-3 {
             0.5 + z * (1. / 12. - z * z / 720.)
         } else {
-            -1. / (-z).exp_m1() - 1. / z
+            -1. / detmath::expm1(-z) - 1. / z
         };
         let mut dq_dm = -q_base * log * log_derivative;
         let mut dc_dm = -c * log;
@@ -417,7 +420,7 @@ impl DiodeCapacitance {
         } else if (v / vj).abs() * m.max(1.) < 1e-4 {
             // Q and v*C round to the same leading term at weak bias.
             // For x = min(v/VJ, FC), integrate -x*dC/dx from zero.
-            let x = -log.exp_m1(); // log = ln_1p(-x)
+            let x = -detmath::expm1(log); // log = ln_1p(-x)
             let series =
                 0.5 + (m + 1.) * x * (1. / 3. + (m + 2.) * x * (1. / 8. + (m + 3.) * x / 30.));
             let base = -(cjo * x) * (m * x) * series;
@@ -428,7 +431,7 @@ impl DiodeCapacitance {
                 base
             }
         } else {
-            (-v).mul_add(c, q) / vj
+            detmath::mul_add(-v, c, q) / vj
         };
         let dc_dvj = if m == 0. {
             0.
@@ -450,16 +453,26 @@ impl DiodeCapacitance {
     }
 }
 
+// Largest binary64 argument for which the Shockley exponential is finite.
+pub(super) const LOG_F64_MAX: f64 = 709.782712893384;
+
+#[test]
+fn shockley_overflow_threshold_matches_shared_log() {
+    assert_eq!(LOG_F64_MAX.to_bits(), detmath::log(f64::MAX).to_bits());
+    assert!(detmath::exp(LOG_F64_MAX).is_finite());
+    assert!(detmath::exp(LOG_F64_MAX.next_up()).is_infinite());
+}
+
 // Keep expm1 and exp independent: recovering one from the other changes
 // rounding. Deep in reverse bias expm1 rounds to -1, then exp underflows.
 #[inline]
 pub(super) fn shockley_factors(z: f64) -> (f64, f64) {
     if z < -40. {
-        (-1., if z < -750. { 0. } else { z.exp() })
+        (-1., if z < -750. { 0. } else { detmath::exp(z) })
     } else if z == 0. {
         (z, 1.)
     } else {
-        (z.exp_m1(), z.exp())
+        (detmath::expm1(z), detmath::exp(z))
     }
 }
 
@@ -467,34 +480,20 @@ pub(super) fn shockley_factors(z: f64) -> (f64, f64) {
 /// voltages separately. Form the scaled exponential in log space only when
 /// exp(z) itself would overflow, retaining expm1 accuracy near equilibrium.
 pub(crate) fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
-    diode_tangent_math::<false>(v, isat, vt)
-}
-
-pub(super) fn diode_tangent_math<const MOS: bool>(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
     if isat == 0. {
         return (v, 0., 0.);
     }
     let z = v / vt;
-    if z > f64::MAX.ln() {
-        let e = if MOS {
-            crate::detmath::exp(crate::detmath::log(isat) + z)
-        } else {
-            (isat.ln() + z).exp()
-        };
+    if z > LOG_F64_MAX {
+        let e = detmath::exp(detmath::log(isat) + z);
         (v, e - isat, e / vt)
-    } else if MOS {
-        (
-            v,
-            isat * crate::detmath::expm1(z),
-            isat / vt * crate::detmath::exp(z),
-        )
     } else {
         let (em1, e) = shockley_factors(z);
         let g0 = isat / vt;
         // A tiny positive VT can overflow IS/VT even when the reverse
         // conductance is representable. Avoid infinity times zero.
         let g = if g0.is_infinite() && z < 0. {
-            (isat.ln() - vt.ln() + z).exp()
+            detmath::exp(detmath::log(isat) - detmath::log(vt) + z)
         } else {
             g0 * e
         };
@@ -573,7 +572,7 @@ pub(crate) fn junction_curvature(
 }
 
 fn reverse_leakage(v: f64, isat: f64, vt: f64) -> (f64, f64) {
-    let r = (3. * vt / (std::f64::consts::E * v)).powi(3);
+    let r = detmath::powi(3. * vt / (std::f64::consts::E * v), 3);
     (-isat * (1. + r), 3. * isat * r / v)
 }
 
@@ -814,7 +813,7 @@ impl FoundryDiodeModel {
     }
 
     pub(crate) fn log_saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
-        (self.activation(temp, nominal) + self.xti * (temp / nominal).ln()) / emission
+        (self.activation(temp, nominal) + self.xti * detmath::log(temp / nominal)) / emission
     }
 
     fn tunneling_currents(&self, temp: f64, nominal: f64, rs: f64) -> crate::Result<(f64, f64)> {
@@ -841,9 +840,10 @@ impl FoundryDiodeModel {
                 "unsupported diode jtun/jtunsw with separate RSW series path",
             ));
         }
-        let scale = (self.keg * (self.activation(temp, nominal) / self.ntun)
-            + self.xtitun / self.ntun * (temp / nominal).ln())
-        .exp();
+        let scale = detmath::exp(
+            self.keg * (self.activation(temp, nominal) / self.ntun)
+                + self.xtitun / self.ntun * detmath::log(temp / nominal),
+        );
         let (bottom, side) = (bottom * scale, side * scale);
         super::positive_parameter(
             "diode jtun/jtunsw",
@@ -929,7 +929,7 @@ impl FoundryDiodeModel {
             if density == 0. || size == 0. {
                 0.
             } else {
-                density * size * self.log_saturation_scale(temp, nominal, emission).exp()
+                density * size * detmath::exp(self.log_saturation_scale(temp, nominal, emission))
             }
         };
         let isat = scale(model.isat, area, n);
@@ -1101,7 +1101,7 @@ fn avalanche_onset(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> (f64, [f6
         let mut di = 0.;
         for _ in 0..25 {
             di = ratio / (1. + excess) + di / (1. + y);
-            y = excess.ln_1p() + y.ln_1p();
+            y = detmath::log1p(excess) + detmath::log1p(y);
         }
         return (bv - vtb * y, [vtb * di, -vtb * y]);
     }
@@ -1112,7 +1112,7 @@ fn avalanche_onset(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> (f64, [f6
     let mut dv = 0.;
     for _ in 0..25 {
         let r = ratio - onset / vt;
-        let next = bv - vtb * r.ln_1p();
+        let next = bv - vtb * detmath::log1p(r);
         let gain = vtb / (1. + r);
         di = gain * (ratio + di / vt);
         dv = next - bv + gain * (dv / vt);
@@ -1126,7 +1126,7 @@ fn avalanche_onset(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> (f64, [f6
 
 fn avalanche_tangent(v: f64, onset: f64, isat: f64, vt: f64) -> (f64, f64) {
     let z = -(v + onset) / vt;
-    let e = isat * z.min(AVALANCHE_LIMIT).exp();
+    let e = isat * detmath::exp(z.min(AVALANCHE_LIMIT));
     (-e * (1. + (z - AVALANCHE_LIMIT).max(0.)), e / vt)
 }
 
@@ -1233,7 +1233,7 @@ impl JunctionLaw {
             let (_, ir, gr) = diode_tangent(u, self.isr, self.vtr);
             let x = 1. - u / self.cap.vj;
             let denom = x * x + 0.005;
-            let generation = denom.powf(0.5 * self.cap.m);
+            let generation = detmath::pow(denom, 0.5 * self.cap.m);
             i += ir * generation;
             if v >= reverse {
                 g += generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom));
@@ -1250,15 +1250,15 @@ impl JunctionLaw {
         // respect to signed junction current.
         let knee = if i < 0. { self.reverse_knee } else { self.knee };
         if knee > 0. && i.abs() > 1e-18 {
-            let s = (i.abs() / knee).sqrt();
+            let s = detmath::sqrt(i.abs() / knee);
             if s.is_infinite() && i.is_finite() {
                 // Here 1 + s rounds to s and even s can exceed f64::MAX.
                 // Evaluate I/s and G/(2s) without forming the ratio.
-                let (a, b) = (i.abs().sqrt(), knee.sqrt());
+                let (a, b) = (detmath::sqrt(i.abs()), detmath::sqrt(knee));
                 return ((a * b).copysign(i), g * b / (2. * a));
             }
             i /= 1. + s;
-            g *= (1. + 0.5 * s) / (1. + s).powi(2);
+            g *= (1. + 0.5 * s) / detmath::powi(1. + s, 2);
         }
         (i, g)
     }
@@ -1358,7 +1358,7 @@ impl DeviceEval for FoundryJunction {
             p,
             n,
             super::PowerLaw {
-                pwr: self.law.multiplier * (self.kf * current.abs().powf(self.af)),
+                pwr: self.law.multiplier * (self.kf * detmath::pow(current.abs(), self.af)),
                 exp: 1.,
             },
         )])

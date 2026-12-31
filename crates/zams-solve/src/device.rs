@@ -1,4 +1,5 @@
 //! Terminal-local device laws. Currents and charges are positive into each terminal.
+use crate::detmath;
 use crate::{pnjlim, Node};
 pub use zams_api::noise::NoiseCapability;
 mod bjt;
@@ -222,7 +223,7 @@ pub struct EvalFlags {
 /// SPICE critical voltage for Newton trial steps and the cold DC seed.
 /// Taking logs separately also covers subnormal saturation currents.
 pub(crate) fn junction_critical(isat: f64, vt: f64) -> f64 {
-    vt * ((vt / 2f64.sqrt()).ln() - isat.ln())
+    vt * (detmath::log(vt / detmath::sqrt(2f64)) - detmath::log(isat))
 }
 
 pub(crate) fn shot_noise(current: f64) -> f64 {
@@ -235,7 +236,7 @@ pub(crate) fn thermal_noise(temperature: f64, resistance: f64) -> f64 {
     4. * BOLTZMANN * temperature / resistance
 }
 
-/// One-sided stationary current noise density `pwr / frequency_hz.powf(exp)`.
+/// One-sided stationary current noise density `pwr / frequency_hz^exp`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PowerLaw {
     /// Density in A²/Hz at 1 Hz, finite and nonnegative.
@@ -301,7 +302,7 @@ impl ResistorNoise {
         let pwr = if current == 0. {
             0.
         } else {
-            self.copies * self.kf * (current.abs() / self.copies).powf(self.af)
+            self.copies * self.kf * detmath::pow(current.abs() / self.copies, self.af)
         };
         PowerLaw { pwr, exp: self.ef }
     }
@@ -328,12 +329,19 @@ impl NoiseDensity for crate::complex::ScaledPower {
         if self.is_zero() {
             return Ok(0.);
         }
-        let scale = hz.powf(exp);
+        let scale = detmath::pow(hz, exp);
         let density = if scale.is_normal() {
             self.ratio(scale.into())
         } else {
-            // The ratio can be representable even if its denominator is not.
-            (self.ln() - exp * hz.ln()).exp()
+            // Keep the denominator scaled too. A squared binary64 phasor
+            // has exponents in [-2148, 2048], so four factors cover every
+            // denominator that can yield a finite, nonzero density.
+            let root = detmath::pow(hz, exp * 0.25);
+            let scale = crate::complex::ScaledPower::from(root)
+                .weighted(root)
+                .weighted(root)
+                .weighted(root);
+            self.ratio(scale)
         };
         if !density.is_finite() {
             return Err(crate::error(format!(
@@ -668,32 +676,7 @@ struct DepletionCurve {
 }
 
 fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve {
-    depletion_curve_math::<false>(v, c0, m, pb, fc)
-}
-
-fn depletion_curve_math<const MOS: bool>(
-    v: f64,
-    c0: f64,
-    m: f64,
-    pb: f64,
-    fc: f64,
-) -> DepletionCurve {
-    let log1p = |x: f64| {
-        if MOS {
-            crate::detmath::log1p(x)
-        } else {
-            x.ln_1p()
-        }
-    };
-    let expm1 = |x: f64| {
-        if MOS {
-            crate::detmath::expm1(x)
-        } else {
-            x.exp_m1()
-        }
-    };
-    let logarithm = |x: f64| if MOS { crate::detmath::log(x) } else { x.ln() };
-    let exp = |x: f64| if MOS { crate::detmath::exp(x) } else { x.exp() };
+    use crate::detmath::{exp, expm1, log as logarithm, log1p};
     let knee = fc * pb;
     let u = v.min(knee);
     let ratio = -u / pb;

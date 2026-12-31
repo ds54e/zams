@@ -216,7 +216,7 @@ impl SoaDeviceBank {
             m.lambda.push(p.lambda);
             m.gamma.push(p.gamma);
             m.phi.push(p.phi);
-            m.root.push(p.phi.sqrt());
+            m.root.push(detmath::sqrt(p.phi));
             m.cgs.push(cgs);
             m.cgd.push(cgd);
             m.cgb.push(cgb);
@@ -377,7 +377,7 @@ impl Channel {
         let vbs = self.sign * (b - source);
         // Continue the MOS1 square root along its tangent under forward bias.
         let body = if vbs <= 0. {
-            (self.phi - vbs).sqrt()
+            detmath::sqrt(self.phi - vbs)
         } else {
             (self.root - 0.5 * vbs / self.root).max(0.)
         };

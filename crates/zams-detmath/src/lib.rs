@@ -1,17 +1,19 @@
-//! Preload this cdylib before libm to supply the seven C math imports used by
-//! OpenVAF-compiled PSP103 and BSIM4 OSDI models (exp, exp2, floor, log, pow,
-//! plus atan and log1p for BSIM4). All kernels assume binary64 round-to-nearest,
-//! ties-to-even and gradual underflow.
+//! Binary64 math for first-party devices and OpenVAF OSDI imports.
+//! Only this cdylib defines C symbols. The solver shares the safe kernels.
+//! Assume round-to-nearest, ties-to-even and gradual underflow.
 
+// Some kernels are only used by the solver.
+#[allow(dead_code, unused_imports)]
 mod kernels;
 
 #[cfg(feature = "call-counts")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "call-counts")]
-static CALLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static CALLS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
-/// Returns calls since load in exp, exp2, floor, log, pow, atan, log1p order
+/// Returns calls since load in exp, exp2, floor, log, pow, atan, log1p,
+/// asinh, cosh, sinh, tanh, fmax, fmin, lround order
 /// (zero for other indices).
 #[cfg(feature = "call-counts")]
 #[unsafe(no_mangle)]
@@ -23,20 +25,26 @@ pub extern "C" fn zams_detmath_calls(index: u32) -> u64 {
 
 macro_rules! export {
     ($index:literal, $name:ident($($arg:ident),+)) => {
+        export!($index, $name($($arg),+) -> f64, canonical);
+    };
+    ($index:literal, $name:ident($($arg:ident),+) -> $ret:ty, $finish:expr) => {
         // Keep Rust symbol names in unit tests so LLVM cannot substitute a
         // platform libm builtin for a direct call to the kernel wrapper.
         #[cfg_attr(not(test), unsafe(no_mangle))]
-        pub extern "C" fn $name($($arg: f64),+) -> f64 {
+        pub extern "C" fn $name($($arg: f64),+) -> $ret {
             #[cfg(feature = "call-counts")]
             CALLS[$index].fetch_add(1, Ordering::Relaxed);
-            let value = kernels::$name($($arg),+);
-            if value.is_nan() {
-                f64::from_bits(0x7ff8_0000_0000_0000)
-            } else {
-                value
-            }
+            $finish(kernels::$name($($arg),+))
         }
     };
+}
+
+fn canonical(value: f64) -> f64 {
+    if value.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        value
+    }
 }
 
 export!(0, exp(x));
@@ -46,6 +54,13 @@ export!(3, log(x));
 export!(4, pow(x, y));
 export!(5, atan(x));
 export!(6, log1p(x));
+export!(7, asinh(x));
+export!(8, cosh(x));
+export!(9, sinh(x));
+export!(10, tanh(x));
+export!(11, fmax(x, y));
+export!(12, fmin(x, y));
+export!(13, lround(x) -> std::ffi::c_long, std::convert::identity);
 
 #[cfg(test)]
 mod tests {

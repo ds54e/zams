@@ -11,6 +11,8 @@ use zams_solve::{fnv1a, parse_spice_str, FNV_OFFSET};
 // recipe adapter and Schur helper.
 #[path = "../src/osdi/bsim4_soa.rs"]
 mod bsim4_soa;
+// BSIM4 only needs detmath::sqrt, the correctly rounded IEEE primitive.
+use std::primitive::f64 as detmath;
 #[allow(dead_code)]
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod native;

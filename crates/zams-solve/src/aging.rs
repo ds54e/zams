@@ -1,4 +1,5 @@
 //! Transient stress accumulation with optional duty-cycle BTI recovery.
+use crate::detmath;
 use crate::{error, DenseStep, Node, Result};
 
 /// Absolute temperatures in K, supplied at strictly increasing times in s,
@@ -110,9 +111,9 @@ impl StressLaw {
             if i == 0. {
                 return Ok(0.);
             }
-            log_rate += i.ln();
+            log_rate += detmath::log(i);
         }
-        let d = (log_rate / self.n).exp();
+        let d = detmath::exp(log_rate / self.n);
         if !d.is_finite() {
             return Err(error(
                 "aging A, gamma, Ea or n causes rate overflow or underflow",
@@ -184,7 +185,7 @@ impl BtiRecovery {
         Ok(if alpha == 0. {
             0.
         } else {
-            1. - self.recovery_fraction * (1. - alpha).powf(self.recovery_beta)
+            1. - self.recovery_fraction * detmath::pow(1. - alpha, self.recovery_beta)
         })
     }
 }
@@ -228,7 +229,7 @@ impl HciLuckyElectron {
 
     pub fn rate(&self, vds: f64, id: f64, k: f64) -> Result<f64> {
         self.validate()?;
-        self.density(self.a.ln(), vds.abs(), id.abs(), k)
+        self.density(detmath::log(self.a), vds.abs(), id.abs(), k)
     }
 
     fn density(&self, log_a: f64, v: f64, i: f64, k: f64) -> Result<f64> {
@@ -238,10 +239,11 @@ impl HciLuckyElectron {
         if v <= self.vdsat_v || i == 0. {
             return Ok(0.);
         }
-        let rate = (log_a + self.m_current * i.ln()
-            - self.b_field_v / (v - self.vdsat_v)
-            - self.ea_ev / (KB_EV * k))
-            .exp();
+        let rate = detmath::exp(
+            log_a + self.m_current * detmath::log(i)
+                - self.b_field_v / (v - self.vdsat_v)
+                - self.ea_ev / (KB_EV * k),
+        );
         if !rate.is_finite() {
             return Err(error("aging HCI rate overflow"));
         }
@@ -375,7 +377,7 @@ impl Damage {
             return Err(error("aging current_A probe mismatch"));
         }
         law.validate()?;
-        let log_a = law.a.ln();
+        let log_a = detmath::log(law.a);
         self.integrate(
             step,
             history,
@@ -399,7 +401,7 @@ impl Damage {
         if law.current_a.is_some() {
             return Err(error("BTI does not use a current probe"));
         }
-        let log_a = law.a.ln();
+        let log_a = detmath::log(law.a);
         self.integrate(
             step,
             history,
@@ -426,7 +428,7 @@ impl Damage {
         current: (Node, Node),
     ) -> Result<()> {
         law.validate()?;
-        let log_a = law.a.ln();
+        let log_a = detmath::log(law.a);
         self.integrate(
             step,
             history,
@@ -620,7 +622,7 @@ impl Damage {
             return Err(error("invalid aging lifetime_s or n"));
         }
         let d = self.integral * (seconds / self.elapsed);
-        let shift = d.powf(n);
+        let shift = detmath::pow(d, n);
         if !d.is_finite() || !shift.is_finite() {
             return Err(error("invalid aging lifetime_s or n"));
         }

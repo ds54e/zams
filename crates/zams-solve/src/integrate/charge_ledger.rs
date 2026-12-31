@@ -969,8 +969,9 @@ Rload out 0 100k",
 
     #[test]
     fn active_observer_keeps_release_candidate_waveform_bits_across_workers() -> Result<()> {
-        // Canonical row order on the rc/v0.73.0 case. Include every
-        // dense stage, time, method, solution and charge across jumps.
+        // Canonical row order and deterministic step control on the
+        // rc/v0.73.0 case. Include every dense stage, time, method,
+        // solution and charge across jumps.
         let waveform = |sim: &mut Simulator| -> Result<u64> {
             assert_eq!(sim.x.len(), 6);
             let mut hash = FNV_OFFSET;
@@ -998,7 +999,7 @@ Rload out 0 100k",
         };
         for (method, baseline) in [
             (BackwardEuler, 0x6c52c5afe96b9502),
-            (Trapezoidal, 0x85a1a5b24f02832f),
+            (Trapezoidal, 0xa4d552a406af917a),
             (SpiceTrap, 0x27e029791bf3209d),
             (TrBdf2, 0x6c79c3e052ca7a64),
             (Gear2, gear),

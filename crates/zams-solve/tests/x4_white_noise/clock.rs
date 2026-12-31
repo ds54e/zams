@@ -548,14 +548,14 @@ fn disabled_clock_matches_pre_clock_trajectories_bit_for_bit() -> Result<()> {
             0xbe5cc467810b3961,
             0x3eef525251494e77,
         ),
-        // Replaying the pre-clock solver with the exact i128 dyadic Wiener
-        // bridge (2^-96 √s, 8995d5cf) intentionally shifts the float Wiener
-        // endpoint (0xbee4c18cee20715e) by 4 ULP. Require 0 ULP against that replay.
+        // REBASELINE-2 with the same dyadic Wiener bridge. Deterministic
+        // Box-Muller with compensated cosine moves the v0.77 glibc endpoint
+        // (0xbee4c18cee207162) by one ULP.
         (
             Method::SpiceTrap,
             Some(173),
-            0xe93f102d803c3dc1,
-            0xbee4c18cee207162,
+            0x5913fd42fdbe0405,
+            0xbee4c18cee207163,
         ),
     ];
     for (method, seed, hash, voltage) in cases {
@@ -575,20 +575,11 @@ fn disabled_clock_matches_pre_clock_trajectories_bit_for_bit() -> Result<()> {
         };
         let mut sim = Simulator::new(b.build()?, cfg.clone(), vec![], false)?;
         sim.advance(19.25 * H)?;
-        if cfg!(target_os = "linux") || seed.is_none() {
-            assert_eq!(
-                (sim.trajectory_hash, sim.voltage(v).to_bits()),
-                (hash, voltage)
-            );
-        } else {
-            // Host libm (e.g. Windows MSVC ln/cos in Box-Muller) can differ by
-            // 1 ULP on seeded Gaussian draws while remaining 0-ULP repeatable.
-            assert!(
-                sim.voltage(v).to_bits().abs_diff(voltage) <= 2,
-                "seeded endpoint drifted beyond libm 2-ULP bound: got {:#x}, ref {:#x}",
-                sim.voltage(v).to_bits(),
-                voltage
-            );
+        assert_eq!(
+            (sim.trajectory_hash, sim.voltage(v).to_bits()),
+            (hash, voltage)
+        );
+        if seed.is_some() {
             let mut b2 = CircuitBuilder::new();
             let v2 = b2.node("v");
             b2.resistor(v2, GROUND, R);

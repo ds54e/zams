@@ -72,6 +72,15 @@ static void *sweep(void *output) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--plant")) {
+        // Delay the unrelated unresolved imports until first use.
+        void *model = dlopen(argv[2], RTLD_LAZY | RTLD_LOCAL);
+        assert(model);
+        double (*probe)(double) = symbol(model, "planted_input");
+        printf("%.0f\n", probe(0.));
+        assert(dlclose(model) == 0);
+        return 0;
+    }
     assert(argc == 4);
     void *det = open_library(argv[1], RTLD_GLOBAL);
     void *system = open_library("libm.so.6", RTLD_GLOBAL);

@@ -1,3 +1,4 @@
+use crate::detmath;
 use crate::postmortem::{NewtonEvidence, StageFailure, TopFive};
 use crate::NortonRamp;
 use std::io::Write as _;
@@ -349,18 +350,18 @@ impl RepeatingPwl {
             (&self.points[..], 0.)
         } else {
             let mut k = ((t - end) / period).floor();
-            if k > 0. && k.mul_add(period, end) > t {
+            if k > 0. && detmath::mul_add(k, period, end) > t {
                 k -= 1.;
-            } else if (k + 1.).mul_add(period, end) <= t {
+            } else if detmath::mul_add(k + 1., period, end) <= t {
                 k += 1.;
             }
             (&self.points[self.repeat..], k + 1.)
         };
         let shift = |(time, value): (f64, f64)| {
             let time = if cycle > 0. && time == points[0].0 {
-                (cycle - 1.).mul_add(period, end)
+                detmath::mul_add(cycle - 1., period, end)
             } else {
-                cycle.mul_add(period, time)
+                detmath::mul_add(cycle, period, time)
             };
             (time, value)
         };
@@ -517,7 +518,7 @@ impl PulseWaveform {
     }
 
     fn points(&self, t: f64) -> [(f64, f64); 5] {
-        let cycle_start = |cycle: f64| cycle.mul_add(self.period, self.delay);
+        let cycle_start = |cycle: f64| detmath::mul_add(cycle, self.period, self.delay);
         let mut k = if t < self.delay + self.period {
             0.
         } else {
@@ -1281,7 +1282,7 @@ impl SmoothCurrent {
         // As for time-dependent devices, use a right stencil when the
         // expression supplies its first derivative but no curvature.
         let slope = slope.unwrap_or_else(|| {
-            let h = (t + t.abs().max(1e-12) * f64::EPSILON.cbrt()) - t;
+            let h = (t + t.abs().max(1e-12) * detmath::cbrt(f64::EPSILON)) - t;
             let near = (self.2)(t + h, limit).0;
             let far = (self.2)(t + 2. * h, limit).0;
             (4. * (near - value) - (far - value)) / (2. * h)
@@ -1427,7 +1428,7 @@ fn check_port_temperature(kelvin: f64) -> Result<()> {
 
 impl RfPort {
     fn inv_root(self) -> f64 {
-        self.z0.sqrt().recip()
+        detmath::sqrt(self.z0).recip()
     }
 }
 
@@ -2882,7 +2883,7 @@ impl CircuitBuilder {
         k: f64,
     ) {
         self.record_sens_mutual(name, branches, inductances, k);
-        let m = k * inductances.0.sqrt() * inductances.1.sqrt();
+        let m = k * detmath::sqrt(inductances.0) * detmath::sqrt(inductances.1);
         self.windings.push((branches.0, branches.1, m));
         if k.abs() == 1. {
             // Orient each ideal group towards earlier branches. Its lowest
@@ -2894,7 +2895,7 @@ impl CircuitBuilder {
             };
             self.ideal_turns
                 .entry(s)
-                .or_insert((p, k * ls.sqrt() / lp.sqrt()));
+                .or_insert((p, k * detmath::sqrt(ls) / detmath::sqrt(lp)));
         }
     }
 
@@ -3143,7 +3144,7 @@ impl CircuitBuilder {
         let waves = ports
             .iter()
             .map(|&(p, n, z0)| {
-                let inv_root = z0.sqrt().recip();
+                let inv_root = detmath::sqrt(z0).recip();
                 self.scattering_port(p, n, z0, 2. * inv_root, inv_root)
             })
             .collect();
@@ -3417,7 +3418,7 @@ impl CircuitBuilder {
     ) -> Result<()> {
         let unit_area = model.foundry.map_or(1., |p| p.area);
         let area = crate::device::diode_area(unit_area, copies)?;
-        let unit_isat = model.isat * unit_area * log_is_scale.exp();
+        let unit_isat = model.isat * unit_area * detmath::exp(log_is_scale);
         let isat = unit_isat * copies;
         let vt = model.vt * (kelvin / nominal);
         let (cap, cap_scale) = model.capacitance.at_temperature(kelvin, nominal)?;
@@ -3441,7 +3442,7 @@ impl CircuitBuilder {
         let kf = if model.kf == 0. {
             0.
         } else {
-            model.kf * copies.powf(1. - model.af)
+            model.kf * detmath::pow(copies, 1. - model.af)
         };
         if !kf.is_finite() || model.kf < 0. || !model.af.is_finite() {
             return Err(error(
@@ -11753,7 +11754,11 @@ impl Projection {
                 } = device
                 {
                     if k.abs() == 1. {
-                        perfect_couplings.push((primary.0, secondary.0, k * ls.sqrt() / lp.sqrt()));
+                        perfect_couplings.push((
+                            primary.0,
+                            secondary.0,
+                            k * detmath::sqrt(ls) / detmath::sqrt(lp),
+                        ));
                     }
                 }
             }
@@ -14622,7 +14627,7 @@ impl Workspace {
         if a.dim() != rhs.len() {
             return None;
         }
-        let lift = 2_f64.powi(512);
+        let lift = detmath::powi(2_f64, 512);
         let lifted: Vec<_> = rhs.iter().map(|b| b * lift).collect();
         let mut lu = Factorization::with_workers(a, plan, self.workers).ok()?;
         let (mut y, mut metrics) = lu.solve(a, &lifted).ok()?;
@@ -17257,7 +17262,7 @@ impl Circuit {
                     let row = self.core.q.lin.row(i);
                     let diagonal = self.core.q.lin.get(i, i);
                     row.iter()
-                        .any(|&(_, v)| v < 0. && -v < f64::EPSILON.sqrt() * diagonal)
+                        .any(|&(_, v)| v < 0. && -v < detmath::sqrt(f64::EPSILON) * diagonal)
                 })
         }) {
             return false;
@@ -19117,7 +19122,7 @@ impl Circuit {
             // sensitivity. A strong channel needs much finer voltage steps
             // than a small-signal transistor at the same overdrive.
             let beta = m.kp * m.w / m.l;
-            let floor = (1.5e-10 / beta).sqrt().clamp(2e-7, 0.01);
+            let floor = detmath::sqrt(1.5e-10 / beta).clamp(2e-7, 0.01);
             let fraction = if distance < 500. * floor { 0.01 } else { 0.15 };
             (x - y).abs() > floor + fraction * distance
         }) || self
@@ -19904,7 +19909,7 @@ impl Circuit {
         {
             return None;
         }
-        let k = c.q.lin.get(a, b).abs() / (lp.sqrt() * ls.sqrt());
+        let k = c.q.lin.get(a, b).abs() / (detmath::sqrt(lp) * detmath::sqrt(ls));
         let tau = (1. - k) * (lp / series).min(ls / load);
         Some(([x, y], tau))
     }
@@ -20077,7 +20082,7 @@ impl Circuit {
             // The signal error there is quadratic in phase. Within sqrt(eps)
             // of a source-limited step (at most 1/20 cycle), the endpoint
             // already samples the peak to roundoff in the amplitude.
-            let margin = (f64::EPSILON.sqrt() * w.max_step()).min(0.25 * (end - start));
+            let margin = (detmath::sqrt(f64::EPSILON) * w.max_step()).min(0.25 * (end - start));
             (peak - start > margin && end - peak > margin).then_some(peak)
         })
     }
@@ -20203,7 +20208,7 @@ impl Circuit {
             let bound = if age <= 4. {
                 tau / 20.
             } else if age < 38. {
-                tau / 20. * (0.5 * (age - 4.)).exp()
+                tau / 20. * detmath::exp(0.5 * (age - 4.))
             } else {
                 // The sampled 1 - exp(-age) has rounded to unity.
                 continue;
@@ -24207,7 +24212,7 @@ impl Circuit {
                 continue;
             }
             for &(j, _) in self.core.q.pat.row(i) {
-                let h = f64::EPSILON.cbrt() * x[j].abs().max(1.);
+                let h = detmath::cbrt(f64::EPSILON) * x[j].abs().max(1.);
                 v[j] = x[j] + h;
                 self.builtin_charge_into(t, &v, w.workers, &mut scratch.charge, &mut scratch.flow)
                     .ok()?;
@@ -24599,7 +24604,7 @@ impl Circuit {
             // time explicitly. Take a second-order right derivative at fixed x
             // so a breakpoint never samples the preceding segment.
             if !dev.0.is_time_invariant() {
-                let h = (t + t.abs().max(1e-12) * f64::EPSILON.cbrt()) - t;
+                let h = (t + t.abs().max(1e-12) * detmath::cbrt(f64::EPSILON)) - t;
                 evaluate(&*dev.0, t + h, x, EvalMode::SAMPLE, local, &mut near);
                 evaluate(&*dev.0, t + 2. * h, x, EvalMode::SAMPLE, local, &mut far);
                 for (i, &row) in dev.0.nodes().iter().enumerate() {
@@ -25161,9 +25166,9 @@ impl Circuit {
                     increment,
                 );
                 for (u, w) in [
-                    (0.5 - (0.15f64).sqrt(), 5. / 18.),
+                    (0.5 - detmath::sqrt(0.15f64), 5. / 18.),
                     (0.5, 4. / 9.),
-                    (0.5 + (0.15f64).sqrt(), 5. / 18.),
+                    (0.5 + detmath::sqrt(0.15f64), 5. / 18.),
                 ] {
                     let vd = v.at(u);
                     let vs = curves[1].at(u);
@@ -25483,12 +25488,12 @@ pub fn pnjlim(new: f64, old: f64, vt: f64, critical: f64) -> f64 {
         if old > 0. {
             let arg = 1. + (new - old) / vt;
             if arg > 0. {
-                old + vt * arg.ln()
+                old + vt * detmath::log(arg)
             } else {
                 critical
             }
         } else if new > 0. {
-            vt * (new / vt).ln()
+            vt * detmath::log(new / vt)
         } else {
             new
         }
@@ -25601,13 +25606,13 @@ impl Circuit {
         let delta =
             |p, n| (voltage(right, p) - voltage(right, n)) - (voltage(left, p) - voltage(left, n));
         for &(p, n, c) in &self.core.capacitors {
-            let stored = 0.5 * c * delta(p, n).powi(2);
+            let stored = 0.5 * c * detmath::powi(delta(p, n), 2);
             for node in [p, n].into_iter().filter(|&v| v != GROUND) {
                 energy[node.0].electric += stored;
             }
         }
         for &(p, n, branch, l) in &self.core.inductors {
-            let stored = 0.5 * l * delta(branch, GROUND).powi(2);
+            let stored = 0.5 * l * detmath::powi(delta(branch, GROUND), 2);
             for node in [p, n].into_iter().filter(|&v| v != GROUND) {
                 energy[node.0].magnetic += stored;
             }
@@ -25623,12 +25628,12 @@ impl Circuit {
                     .iter()
                     .map(|port| (port.p, port.n, port.z0)),
             )
-            .map(|(p, n, r)| (p, n, h * delta(p, n).powi(2) / r));
+            .map(|(p, n, r)| (p, n, h * detmath::powi(delta(p, n), 2) / r));
         let switch_losses = self.switches.iter().enumerate().map(|(i, s)| {
             let loss = if let Some(&row) = self.core.switch_branches.get(&i).filter(|_| s.on) {
-                h * delta(row, GROUND).powi(2) * s.branch_ron()
+                h * detmath::powi(delta(row, GROUND), 2) * s.branch_ron()
             } else {
-                h * delta(s.p, s.n).powi(2) / s.resistance()
+                h * detmath::powi(delta(s.p, s.n), 2) / s.resistance()
             };
             (s.p, s.n, loss)
         });

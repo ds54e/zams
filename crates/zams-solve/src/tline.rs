@@ -7,6 +7,7 @@ mod sensitivity;
 #[path = "tline/window.rs"]
 mod window;
 use super::*;
+use crate::detmath;
 use window::Window;
 
 #[derive(Clone, Copy, Debug)]
@@ -291,7 +292,7 @@ impl Line {
     ) -> [crate::Complex64; 2] {
         use crate::Complex64 as Z;
         use std::f64::consts::TAU;
-        let (sin, cos) = (-(hz * self.spec.td) * TAU).sin_cos();
+        let (sin, cos) = detmath::sin_cos(-(hz * self.spec.td) * TAU);
         let phase = Z::new(cos, sin);
         let mut dz = Z::default();
         let mut dt = Z::default();

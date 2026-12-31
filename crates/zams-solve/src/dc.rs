@@ -1,6 +1,7 @@
 //! Globalization of the static MNA solve. Continuation parameters and pseudo-time
 //! affect the search only. Every exit goes through the original DC equations.
 use super::*;
+use crate::detmath;
 #[path = "dc_local.rs"]
 mod dc_local;
 mod dc_ptc;
@@ -353,7 +354,7 @@ fn solve_access_kcl(
         // The reciprocal conductance accounts for at least half the
         // significant bits of one diagonal. The far end can be shared.
         let d = a.get(i, i);
-        let threshold = f64::EPSILON.sqrt() * d;
+        let threshold = detmath::sqrt(f64::EPSILON) * d;
         let ij = a.get(i, j);
         let ji = a.get(j, i);
         let dominant = (d + ij).abs() <= threshold && (d + ji).abs() <= threshold;
@@ -594,13 +595,13 @@ impl Matrix {
                 return false;
             }
             let d = self.get(j, j);
-            let anchored = |g: f64| g + v > f64::EPSILON.sqrt() * g;
+            let anchored = |g: f64| g + v > detmath::sqrt(f64::EPSILON) * g;
             if !d.is_finite() || (k == 1 && !anchored(pivot)) || (k + 1 == n && !anchored(d)) {
                 return false;
             }
             // Round the multiplier up and d - v²/pivot down to retain a
             // lower bound even when the subtraction cancels.
-            pivot = (-v / pivot).next_up().mul_add(v, d).next_down();
+            pivot = detmath::mul_add((-v / pivot).next_up(), v, d).next_down();
             if pivot <= 0. || !pivot.is_finite() {
                 return false;
             }
@@ -775,7 +776,7 @@ fn corrected(value: f64, delta: f64) -> f64 {
 }
 
 fn norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0, |s, a| a.hypot(s))
+    v.iter().fold(0.0, |s, &a| detmath::hypot(a, s))
 }
 
 fn dc_rank_failure(message: &str) -> bool {
@@ -1388,7 +1389,7 @@ impl Circuit {
                         let predicted = r
                             .iter()
                             .zip(w.matrix.product_rows(step))
-                            .fold(0.0_f64, |s, (a, b)| s.hypot(a + alpha * b));
+                            .fold(0.0_f64, |s, (a, b)| detmath::hypot(s, a + alpha * b));
                         let ratio = (initial - actual) / (initial - predicted);
                         let radius = if ratio < 0.25 {
                             (0.5 * radius).max(1e-6)
@@ -1993,7 +1994,7 @@ impl Circuit {
         // Each private junction must be weakly referenced. At a shared
         // anode all its RS contacts contribute to the same diagonal.
         let weak = |row, g: f64, edges: &[(usize, usize)]| {
-            let tol = f64::EPSILON.sqrt() * g;
+            let tol = detmath::sqrt(f64::EPSILON) * g;
             g.is_finite()
                 && g > 0.
                 && (a.get(row, row) - g).abs() <= tol
@@ -3875,7 +3876,7 @@ impl<'a> DcSearch<'a> {
     fn reduce_gmin(&mut self, mut x: Vec<f64>, mut g: f64, terms: DcTerms) -> Result<Vec<f64>> {
         self.reached = Some(g);
         // Count the initial probe if the anchor is already in the probe range.
-        let probe_decade = |g: f64| (g <= 1e-6).then(|| (-g.log10()).floor());
+        let probe_decade = |g: f64| (g <= 1e-6).then(|| (-detmath::log10(g)).floor());
         let mut last_probe_decade = probe_decade(g);
         if g > GMIN_RELEASE {
             if let Some(root) = self.try_endpoint(&x, terms)? {
@@ -3925,11 +3926,11 @@ impl<'a> DcSearch<'a> {
                 }
                 floor = GMIN_FLOOR;
             }
-            let next = (g * 10f64.powf(-ramp.step)).max(floor);
+            let next = (g * detmath::pow(10f64, -ramp.step)).max(floor);
             // Bisect the actual interval after clipping. At a nearly
             // coincident floor the remaining step can already be minimal.
             let attempted = if next == floor {
-                (g / next).log10().min(ramp.step)
+                detmath::log10(g / next).min(ramp.step)
             } else {
                 ramp.step
             };
@@ -4109,7 +4110,9 @@ impl<'a> DcSearch<'a> {
                         .iter()
                         .zip(&r)
                         .zip(j.product_rows(&d))
-                        .fold(0_f64, |e, ((b, a), j)| e.hypot((b - a) - alpha * j));
+                        .fold(0_f64, |e, ((b, a), j)| {
+                            detmath::hypot(e, (b - a) - alpha * j)
+                        });
                     let rising = after > before && after <= 1.25 * before && defect < 0.1 * before;
                     if after < before || rising {
                         let growth = if rising {
@@ -4415,8 +4418,9 @@ impl<'a> DcSearch<'a> {
                         Err(e) if is_storage_error(&e) => storage_failure = Some(e),
                         Err(e) => return Err(e),
                         Ok(()) => {
-                            let residual =
-                                block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
+                            let residual = block
+                                .iter()
+                                .fold(0.0_f64, |s, &(i, _)| detmath::hypot(s, flow.r[i]));
                             if residual < initial {
                                 std::mem::swap(x, trial);
                                 break;

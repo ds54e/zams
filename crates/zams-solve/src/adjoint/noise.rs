@@ -1,5 +1,6 @@
 //! Small-signal variance from a deterministic initial state on the recorded mesh.
 use super::*;
+use crate::detmath;
 use crate::{
     api::AmsError,
     floquet::NoiseSpectrum,
@@ -194,9 +195,9 @@ impl AdjointTape {
                         // Each accumulator holds the exponentially decayed sum of all earlier
                         // signed projections. Count off-diagonal covariance twice.
                         for (j, h) in history[index].iter_mut().enumerate() {
-                            let corner = fmax * (-LOG_STEP * j as f64).exp();
-                            *h *= (-std::f64::consts::TAU * corner * dt).exp();
-                            let a = g * law.pwr.sqrt() * bank.weights[j];
+                            let corner = fmax * detmath::exp(-LOG_STEP * j as f64);
+                            *h *= detmath::exp(-std::f64::consts::TAU * corner * dt);
+                            let a = g * detmath::sqrt(law.pwr) * bank.weights[j];
                             colored += a * (a + 2. * *h);
                             *h += a;
                         }
@@ -210,7 +211,7 @@ impl AdjointTape {
                 ));
             }
         }
-        let sigma = (white + colored).sqrt();
+        let sigma = detmath::sqrt(white + colored);
         if !sigma.is_finite() || !nominal.is_finite() {
             return Err(AmsError::NoiseUnresolved("invalid noise integral".into()));
         }

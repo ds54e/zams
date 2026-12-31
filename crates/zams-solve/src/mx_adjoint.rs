@@ -923,22 +923,26 @@ Dclamp out 0 dlim
 
     #[test]
     fn v44_forward_hash_and_worker_determinism() -> Result<()> {
-        // V44 case rebaselined on glibc with canonical row numbering.
-        // Other math libraries may round device laws differently.
+        // REBASELINE-2 for V44 with canonical MNA ordering and shared device kernels.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        const V44: u64 = 0x3b18d869ef211fc1;
+        const REBASELINE_2: u64 = 0x1620_efc3_223d_09ca;
         let (one, reference) = solve(1, Storage::Direct)?;
         let expected = one.trajectory_digest();
         assert!(expected.is_some());
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        assert_eq!(expected, Some(V44));
+        assert_eq!(expected, Some(REBASELINE_2));
         assert_eq!(one.config.method, Method::SpiceTrap);
         assert_eq!(one.config.errpreset, ErrPreset::Liberal);
         assert_eq!(one.circuit.newton_tolerances()[0], 2.5e-4);
         assert!(one.config.tral.unwrap().certify);
         assert!(one.stats.lte_rejected > 0);
         assert_eq!(reference.grid.len(), 94);
-        for workers in [1, 4] {
+        let mut events = reference.grid.iter().flat_map(|step| &step.events);
+        let crossing = events.next().unwrap();
+        assert_eq!(crossing.value, crate::Logic::Low);
+        assert!((crossing.time * 1e12 - 583.0482596694843).abs() <= 0.05);
+        assert!(events.next().is_none());
+        for workers in [1, 4, 8] {
             let mut plain = chain(NOMINAL, workers)?;
             plain.with_mx_defect_governor(|sim| -> crate::Result<()> {
                 while sim.time < STOP {
@@ -964,7 +968,7 @@ Dclamp out 0 dlim
                 }
             }
         }
-        println!("V44 mx 1T and 4T waveform {:#018x}", expected.unwrap());
+        println!("V44 mx 1T, 4T and 8T waveform {:#018x}", expected.unwrap());
         Ok(())
     }
 

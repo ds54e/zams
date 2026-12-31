@@ -1,3 +1,4 @@
+use crate::detmath;
 use crate::{error, Complex64 as C, Result};
 
 /// Columns of a square root of the one-sided Bosma covariance. Work in
@@ -36,8 +37,8 @@ pub(super) fn bosma_modes(s: &[C], n: usize, amplitude: f64) -> Result<Vec<Vec<C
                 }
                 rotated = true;
                 let d = 0.5 * (loss[q][q].re - loss[p][p].re);
-                let t = b.copysign(d) / (d.abs() + d.hypot(b));
-                let c = 1. / t.hypot(1.);
+                let t = b.copysign(d) / (d.abs() + detmath::hypot(d, b));
+                let c = 1. / detmath::hypot(t, 1.);
                 let phase = C::new(z.re / b, z.im / b) * (t * c);
                 let rotate = |x: C, y: C| (x * c - y * phase.conj(), x * phase + y * c);
                 loss[p][p].re -= t * b;
@@ -69,7 +70,7 @@ pub(super) fn bosma_modes(s: &[C], n: usize, amplitude: f64) -> Result<Vec<Vec<C
                 )));
             }
             for (i, mode) in modes.iter_mut().enumerate() {
-                let gain = amplitude * loss[i][i].re.max(0.).sqrt();
+                let gain = amplitude * detmath::sqrt(loss[i][i].re.max(0.));
                 for entry in mode {
                     *entry = *entry * gain;
                 }

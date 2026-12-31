@@ -1788,7 +1788,9 @@ fn switching_diode_transient_bits() -> Result<()> {
         hysteresis: 0.05,
         on: false,
     });
-    check_switching_trace(b.build()?, out, 0x5137_883c_2b52_3970)
+    // REBASELINE-2. The 20 output voltages and step endpoints are
+    // unchanged from v0.76.0. The digest includes internal charge history.
+    check_switching_trace(b.build()?, out, 0x0476_509b_90c1_da3b)
 }
 
 #[test]

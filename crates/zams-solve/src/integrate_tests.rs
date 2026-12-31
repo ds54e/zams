@@ -6826,3 +6826,92 @@ fn switch_settlement_reaches_the_end_of_a_deep_chain() -> Result<()> {
     assert!((bias[out.0] - on).abs() < 1e-12);
     Ok(())
 }
+
+// Measured on base/v0.76.0 (c48c0d3), Linux x86_64. Eight independent
+// diode clamp transients exercise the sine source, junction current and
+// nonlinear charge. Each lane owns a corner even on the first batch.
+#[test]
+fn diode_clamp_rebaseline_and_worker_identity() -> Result<()> {
+    fn sweep(workers: usize) -> Result<Vec<(Vec<f64>, u64)>> {
+        crate::BranchPool::map_sweep(
+            8,
+            workers,
+            || Ok(()),
+            |_, corner| {
+                let r = 600 + 100 * corner;
+                let circuit = crate::parse_netlist(&format!(
+                    "Vin in 0 SIN(0.35 0.45 1G)\n\
+                     R1 in out {r}\nC1 out 0 30f\nD1 out 0 clamp\n\
+                     .model clamp D(IS=2e-14 CJO=8f M=0.37 TT=2p)"
+                ))?;
+                let out = circuit.node("out").unwrap().0;
+                let config = Config {
+                    initial_step: 1e-12,
+                    max_step: 5e-12,
+                    osdi_workers: workers,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(circuit, config, vec![], true)?;
+                let mut volts = vec![sim.x[out]];
+                for i in 1..=64 {
+                    sim.advance(i as f64 * 1.5625e-11)?;
+                    volts.push(sim.x[out]);
+                }
+                Ok((volts, sim.trajectory_hash))
+            },
+        )
+    }
+
+    // One comparator bit every 15.625 ps. Interpolate both 0.45 V crossings
+    // on that same grid so an adaptive mesh change cannot hide an edge.
+    const BASE: [(u64, [f64; 2]); 8] = [
+        (0x000000007ffffff8, [57.589638959001114, 485.0663023784617]),
+        (0x000000007ffffff8, [60.61025765613075, 487.62867124819917]),
+        (0x000000007ffffff0, [63.49318961039642, 490.0494559913508]),
+        (0x000000007ffffff0, [66.17291949973443, 492.36063403122677]),
+        (0x000000007ffffff0, [68.74077230474012, 494.58454105831004]),
+        (0x000000007ffffff0, [71.2233052303987, 496.736912927889]),
+        (0x000000007ffffff0, [73.63944722945676, 498.828899956838]),
+        (0x00000000fffffff0, [76.00333120046187, 500.7659198320354]),
+    ];
+    let reference = sweep(1)?;
+    for workers in [4, 8] {
+        for ((samples, digest), (other, other_digest)) in reference.iter().zip(sweep(workers)?) {
+            assert_eq!(
+                *digest, other_digest,
+                "{workers} workers: accepted trajectory"
+            );
+            assert!(samples
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(other.iter().map(|x| x.to_bits())));
+        }
+    }
+    let mut code_diffs = 0;
+    let mut max_shift_ps = 0.0_f64;
+    for ((samples, _), (expected, base_edges)) in reference.iter().zip(BASE) {
+        let high = |v: f64| v >= 0.45;
+        let codes = samples[1..]
+            .iter()
+            .enumerate()
+            .fold(0_u64, |word, (i, &v)| word | (u64::from(high(v)) << i));
+        code_diffs += (codes ^ expected).count_ones();
+        let mut edges = samples
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| high(pair[0]) != high(pair[1]))
+            .map(|(i, pair)| (i as f64 + (0.45 - pair[0]) / (pair[1] - pair[0])) * 15.625);
+        for baseline in base_edges {
+            let shift = (edges.next().expect("missing edge") - baseline).abs();
+            assert!(shift.is_finite());
+            max_shift_ps = max_shift_ps.max(shift);
+        }
+        assert!(edges.next().is_none(), "extra edge");
+    }
+    eprintln!(
+        "1T/4T/8T 0 ULP, base/v0.76.0 code diffs {code_diffs}, max edge shift {max_shift_ps:e} ps"
+    );
+    assert_eq!(code_diffs, 0);
+    assert!(max_shift_ps <= 0.05);
+    Ok(())
+}

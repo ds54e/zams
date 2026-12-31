@@ -8,6 +8,7 @@
 //! failed surface solve rejects the whole pack or bank. No bias clipping.
 
 use super::MosType;
+use crate::detmath;
 use crate::Complex64 as Z;
 use crate::{error, Result};
 use std::array::from_fn;
@@ -185,13 +186,13 @@ const INV_FACT: [f64; 15] = {
 
 impl<const N: usize> Pack<N> {
     const ZERO: Self = Self([0.; N]);
-    fn sqrt(self) -> Self {
-        Self(self.0.map(f64::sqrt))
+    fn lane_sqrt(self) -> Self {
+        Self(self.0.map(detmath::sqrt))
     }
     // Binary range reduction. Exact high-part product for |k| <= 1022.
     const HI: f64 = 0.693_147_180_369_123_8;
     const LO: f64 = 1.908_214_929_270_587_7e-10;
-    fn exp(self) -> Self {
+    fn lane_exp(self) -> Self {
         // Round to the nearest integer in the low bits of a biased mantissa.
         const BIAS: f64 = 6_755_399_441_055_744.;
         let rounded = self * std::f64::consts::LOG2_E + BIAS;
@@ -209,7 +210,7 @@ impl<const N: usize> Pack<N> {
         }
         y * scale
     }
-    fn ln(self) -> Self {
+    fn lane_ln(self) -> Self {
         // For positive normals reduce the mantissa to [1/√2, √2).
         const SHIFT: u64 = 1.0_f64.to_bits() - std::f64::consts::FRAC_1_SQRT_2.to_bits();
         const BIAS: f64 = (1_u64 << 52) as f64;
@@ -232,7 +233,7 @@ impl<const N: usize> Pack<N> {
     }
     fn log1p(self) -> Self {
         let u = self + 1.;
-        u.ln() + (self - (u - 1.)) / u
+        u.lane_ln() + (self - (u - 1.)) / u
     }
     fn inv(self) -> Self {
         Self(self.0.map(f64::recip))
@@ -285,8 +286,8 @@ impl<const N: usize> Jet<N> {
             g3: self.g3 * a + g * (self.g2 * b * 3. + g * g * c),
         }
     }
-    fn sqrt(self) -> Self {
-        let v = self.v.sqrt();
+    fn lane_sqrt(self) -> Self {
+        let v = self.v.lane_sqrt();
         let a = v.inv() * 0.5;
         let b = a * a * a * (-2.);
         self.chain(v, a, b, b * a * a * (-6.))
@@ -295,8 +296,8 @@ impl<const N: usize> Jet<N> {
         let v = self.v.inv();
         self.chain(v, v * v * (-1.), v * v * v * 2., v * v * v * v * (-6.))
     }
-    fn exp(self) -> Self {
-        let v = self.v.exp();
+    fn lane_exp(self) -> Self {
+        let v = self.v.lane_exp();
         self.chain(v, v, v, v)
     }
     fn gradient(self) -> [Pack<N>; 4] {
@@ -343,11 +344,11 @@ fn fin<const N: usize>(gate: Jet<N>, ch: Jet<N>, t: f64, n: f64, vth: f64) -> En
     // z - ln(z) in strong inversion. Halley works on the logarithmic law.
     let nt = n * t;
     let z = (gate.shift(-vth) - ch.scale(n)).scale(1. / nt);
-    let s = z.v.exp().log1p();
-    let mut w = s - (s + 1.).ln() * s / (s + 2.);
+    let s = z.v.lane_exp().log1p();
+    let mut w = s - (s + 1.).lane_ln() * s / (s + 2.);
     for _ in 0..2 {
         let r = (w + 1.).inv();
-        let delta = (w + w.ln() - z.v) * r;
+        let delta = (w + w.lane_ln() - z.v) * r;
         w = w - w * delta / (delta * r * 0.5 + 1.);
     }
     let r = (w + 1.).inv();
@@ -368,7 +369,7 @@ fn field<const N: usize>(x: Pack<N>, b: Pack<N>, c: Pack<N>) -> [Pack<N>; 5] {
             std::hint::select_unpredictable(x.0[i].abs() < 0.25, series.0[i], direct.0[i])
         }))
     };
-    let e = x.exp();
+    let e = x.lane_exp();
     let f = e.inv();
     let ix = near(Pack([1.; N]), x).inv();
     let ix2 = ix * ix;
@@ -388,7 +389,7 @@ fn field<const N: usize>(x: Pack<N>, b: Pack<N>, c: Pack<N>) -> [Pack<N>; 5] {
         p = p * x + term * coeff;
         plus = plus * x + coeff;
     }
-    let a = near(p, h).sqrt();
+    let a = near(p, h).lane_sqrt();
     let half = a.inv() * 0.5;
     let a1 = near(q, d) * half;
     let a2 = (near(r, dd) - a1 * a1 * 2.) * half;
@@ -407,20 +408,20 @@ fn bulk<const N: usize>(gate: Jet<N>, ch: Jet<N>, t: f64, p: &PspRfParams) -> (E
     let u = over.v / t;
     let body = p.gamma * p.gamma / t;
     let b = Pack([body; N]);
-    let c = b * ((ch.v + 2. * p.phi_f) / (-t)).exp();
+    let c = b * ((ch.v + 2. * p.phi_f) / (-t)).lane_exp();
     // Smooth depletion predictor. Estimate the exponential correction in
     // log space, then take the tangent intercept for the Halley seed.
-    let v = (u * u + 1.).sqrt();
+    let v = (u * u + 1.).lane_sqrt();
     let k = b + c;
-    let low = v * v / (v + (k + (k * (k + v * 4.)).sqrt()) * 0.5);
-    let slope = ((k / (low + 1. + (low + 1.).inv())).sqrt() + 1.).inv();
+    let low = v * v / (v + (k + (k * (k + v * 4.)).lane_sqrt()) * 0.5);
+    let slope = ((k / (low + 1. + (low + 1.).inv())).lane_sqrt() + 1.).inv();
     let dep = u * slope;
     let m = (v - v * slope) * 2. + k;
-    let e = dep.exp();
+    let e = dep.lane_exp();
     let f = e.inv();
     let excess = (b * f + c * e) * ((e + f).inv() * (-2.) + 1.);
-    let w = (excess / (m + v) + 1.).ln();
-    let seed = dep - (e - 1.) / (e + 1.) * (excess / ((m + w) * (w + 1.)) + 1.).ln();
+    let w = (excess / (m + v) + 1.).lane_ln();
+    let seed = dep - (e - 1.) / (e + 1.) * (excess / ((m + w) * (w + 1.)) + 1.).lane_ln();
     let [y, dy, ..] = field(seed, b, c);
     let mut x = seed - (y - u) / dy;
     for _ in 0..2 {
@@ -445,13 +446,16 @@ fn bulk<const N: usize>(gate: Jet<N>, ch: Jet<N>, t: f64, p: &PspRfParams) -> (E
     // Free-carrier sheet as a rationalized difference of fields, retaining
     // the thermal background in the majority-carrier term at flat band.
     let z = psi.scale(1. / t);
-    let holes = (z + z.scale(-1.).exp()).scale(body);
+    let holes = (z + z.scale(-1.).lane_exp()).scale(body);
     let electrons = (psi - ch)
         .shift(-2. * p.phi_f)
         .scale(1. / t)
-        .exp()
+        .lane_exp()
         .scale(body);
-    let mobile = electrons * ((holes + electrons).sqrt() + holes.sqrt()).inv().scale(t);
+    let mobile = electrons
+        * ((holes + electrons).lane_sqrt() + holes.lane_sqrt())
+            .inv()
+            .scale(t);
     ((mobile, over - psi - mobile, psi.v), converged)
 }
 
@@ -698,7 +702,7 @@ impl Model<'_> {
         let [d, g, s] = from_fn(|j| Jet::variable((v[j] - v[3]) * sign, j));
         let ds = d - s;
         let t = self.t;
-        let span = (ds * ds).shift(t * t).sqrt().shift(-t);
+        let span = (ds * ds).shift(t * t).lane_sqrt().shift(-t);
         let gate = g + span.scale(self.dibl);
         let end = |ch| match self.channel {
             Channel::Fin(vth) => (fin(gate, ch, t, self.n, vth), true),
@@ -714,11 +718,12 @@ impl Model<'_> {
         let nt = self.n * t;
         let drive = diff * sum.scale(0.5 / self.n).shift(t);
         let square = diff * diff;
-        let injection = (sum + square * square.shift(nt * nt).sqrt().inv())
+        let injection = (sum + square * square.shift(nt * nt).lane_sqrt().inv())
             .scale(0.5)
             .shift(nt);
         let field = drive * injection.inv().scale(self.inv_sat);
-        let loss = (field * field).shift(1.).sqrt() + sum.scale(0.5 * self.resistance * self.beta);
+        let loss =
+            (field * field).shift(1.).lane_sqrt() + sum.scale(0.5 * self.resistance * self.beta);
         let id = (drive * span.scale(self.clm).shift(1.) * loss.inv()).scale(self.beta);
 
         // Ward–Dutton moment ∫₀¹ z m(z) dz, with (m+n*t)² linear in z.
@@ -807,8 +812,8 @@ impl Model<'_> {
 fn packed_elementary_functions_track_binary64() {
     for j in -2048..2048 {
         let v = Pack::<8>(from_fn(|i| (8 * j + i as i32) as f64 * (708. / 16384.)));
-        let exp = v.exp();
-        let log = exp.ln();
+        let exp = v.lane_exp();
+        let log = exp.lane_ln();
         let log1p = exp.log1p();
         for i in 0..8 {
             let y = exp.0[i];

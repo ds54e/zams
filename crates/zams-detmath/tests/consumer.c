@@ -10,3 +10,9 @@ void evaluate(double x, double base, double y, double out[7]) {
     out[5] = atan(x);
     out[6] = log1p(base);
 }
+
+// Plant an unmistakable competing definition in this DSO. A call through
+// its PLT must see this value only in the control run without preloading.
+double asinh(double x) { return x + 1234.; }
+
+double planted_input(double x) { return asinh(x); }

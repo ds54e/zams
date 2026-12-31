@@ -1,5 +1,6 @@
 //! Independent Pelgrom draws for scalar real OSDI instance parameters.
 use super::{native_error, Backend, Circuit, ParamScope};
+use crate::detmath;
 use crate::{error, noise, Result};
 use std::collections::BTreeSet;
 use zams_osdi::OsdiError;
@@ -75,9 +76,9 @@ impl<'a> PelgromMismatch<'a> {
             };
             let mult = factor("mult")?;
             let nf = factor("nf")?;
-            let mut sqrt_area = w.sqrt() * l.sqrt() * mult.sqrt();
+            let mut sqrt_area = detmath::sqrt(w) * detmath::sqrt(l) * detmath::sqrt(mult);
             if per_finger {
-                sqrt_area *= nf.sqrt();
+                sqrt_area *= detmath::sqrt(nf);
             }
             if !sqrt_area.is_finite() || sqrt_area <= 0. || !nf.is_finite() || nf <= 0. {
                 return Err(error(format!(
@@ -127,7 +128,7 @@ impl<'a> PelgromMismatch<'a> {
         self.coordinates.iter().map(move |c| {
             let device_key = noise::mix(trial_key ^ c.spec.instance as u64);
             let z = noise::normal(noise::mix(device_key ^ u64::from(c.id)));
-            let value = c.sigma.mul_add(z, c.mean);
+            let value = detmath::mul_add(c.sigma, z, c.mean);
             if !value.is_finite() {
                 return Err(error(format!("non-finite mismatch draw at trial {trial}")));
             }

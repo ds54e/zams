@@ -1,5 +1,6 @@
 //! Continuous conductance in parallel with the switch's off-state stamp.
 use super::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::detmath;
 
 pub(crate) struct SmoothSwitch {
     pub nodes: Vec<Node>,
@@ -26,7 +27,7 @@ impl SmoothSwitch {
         } else {
             let z = delta / width;
             let a = 1. - z * z;
-            let t = (z / a).tanh();
+            let t = detmath::tanh(z / a);
             let f = 0.5 * (1. + t);
             if t.abs() == 1. {
                 return (f, 0.);

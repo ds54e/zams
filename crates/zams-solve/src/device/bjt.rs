@@ -1,7 +1,8 @@
 //! Level-1 Gummel-Poon model. Local rows 0..4 are C', B', E' and substrate.
 //! A nonzero series resistance adds its external terminal after these rows.
-use super::diode_charge::{shockley_factors, DepletionKnee};
+use super::diode_charge::{shockley_factors, DepletionKnee, LOG_F64_MAX};
 use super::{diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::detmath;
 use crate::{error, pnjlim, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,8 +480,8 @@ impl Bjt {
         // SPICE scales transport IS with the bandgap and temperature exponent.
         // Leakage junctions also include the inverse beta temperature factor.
         let ratio = kelvin / model.nominal_kelvin;
-        let log_scale = model.eg * (ratio - 1.) / vt + model.xti * ratio.ln();
-        let beta_scale = ratio.powf(model.xtb);
+        let log_scale = model.eg * (ratio - 1.) / vt + model.xti * detmath::log(ratio);
+        let beta_scale = detmath::pow(ratio, model.xtb);
         let dt = kelvin - model.nominal_kelvin;
         let beta = |tc: Option<[f64; 2]>| tc.map_or(beta_scale, |[a, b]| 1. + dt * (a + dt * b));
         model.bf *= beta(model.tbf);
@@ -498,7 +499,7 @@ impl Bjt {
             (&mut model.isc, model.nc, area / beta_scale),
         ] {
             if *current != 0. {
-                *current *= (log_scale / emission).exp() * scale;
+                *current *= detmath::exp(log_scale / emission) * scale;
                 if !current.is_finite() || *current <= 0. {
                     return Err(error(
                         "invalid BJT saturation current after temperature and area scaling",
@@ -690,10 +691,10 @@ impl Bjt {
         // Generalized high-current roll-off. Keep the default square-root
         // arithmetic bit-identical, including its derivative denominator.
         let (root, denominator) = if m.nkf == 0.5 {
-            let root = arg.sqrt();
+            let root = detmath::sqrt(arg);
             (root, root)
         } else {
-            let root = arg.powf(m.nkf);
+            let root = detmath::pow(arg, m.nkf);
             (root, arg / (2. * m.nkf * root))
         };
         let rolloff = 0.5 * (1. + root);
@@ -725,14 +726,14 @@ impl Bjt {
             // TF*XTF product, leaving room for its derivatives. Even exp(720)
             // times a small TF can be valid. A clipped factor has zero slope.
             let exponent = vbc * slope;
-            let product = m.tf * m.xtf * exponent.min(700.).exp();
+            let product = m.tf * m.xtf * detmath::exp(exponent.min(700.));
             let (extra, slope) = if exponent < 700. && (product * slope.max(1.)).is_finite() {
                 (product, slope)
             } else {
-                let log_extra = m.tf.ln() + m.xtf.ln() + exponent;
-                let limit = 700. - slope.max(1.).ln();
+                let log_extra = detmath::log(m.tf) + detmath::log(m.xtf) + exponent;
+                let limit = 700. - detmath::log(slope.max(1.));
                 (
-                    log_extra.min(limit).exp(),
+                    detmath::exp(log_extra.min(limit)),
                     if log_extra > limit { 0. } else { slope },
                 )
             };
@@ -1044,7 +1045,7 @@ fn scale_depletion(
     let shift = |t: f64| {
         let ratio = t / REF;
         let eg = 1.16 - 7.02e-4 * t * t / (t + 1108.);
-        eg - ratio * 1.1150877 - 3. * K_OVER_Q * t * ratio.ln()
+        eg - ratio * 1.1150877 - 3. * K_OVER_Q * t * detmath::log(ratio)
     };
     let p0 = (*potential - shift(nominal)) * REF / nominal;
     let scaled = (kelvin / REF) * p0 + shift(kelvin);
@@ -1087,7 +1088,7 @@ impl BaseJunction {
     #[inline]
     fn at(&self, v: f64) -> (f64, f64, f64, f64) {
         let z = v / self.vt;
-        if z > f64::MAX.ln() || !self.g0.is_finite() {
+        if z > LOG_F64_MAX || !self.g0.is_finite() {
             let (i, g) = junction(v, self.isat, self.vt);
             let (il, gl) = junction(v, self.leakage, self.leak_vt);
             return (i, g, il, gl);
@@ -1117,8 +1118,8 @@ fn crowding(ratio: f64) -> (f64, f64) {
     // Use the limiting angle exactly: rounding it upward would drive Rb
     // negative at high Ib/IRB for RBM=0. Rationalize both z and pi/2-z.
     let half_pi = std::f64::consts::FRAC_PI_2;
-    let t = 14.59025_f64.sqrt() * x.sqrt();
-    let root = t.hypot(1.);
+    let t = detmath::sqrt(14.59025_f64) * detmath::sqrt(x);
+    let root = detmath::hypot(t, 1.);
     let complement = half_pi * (1. + (root + t).recip()) / (1. + root);
     let z = if t <= 1. {
         half_pi * t / (1. + root)
@@ -1134,9 +1135,9 @@ fn crowding(ratio: f64) -> (f64, f64) {
         )
     } else {
         let cot = if t <= 1. {
-            1. / z.tan()
+            1. / detmath::tan(z)
         } else {
-            complement.tan()
+            detmath::tan(complement)
         };
         let u = 1. / z;
         (
@@ -1372,9 +1373,7 @@ impl DeviceEval for Bjt {
         }
         let (_, [_, ib, _]) = self.noise_bias(bias);
         let ib = ib.abs().max(1e-38);
-        let pwr = self.multiplier
-            * self.model.kf
-            * crate::detmath::exp(self.model.af * crate::detmath::log(ib));
+        let pwr = self.multiplier * self.model.kf * detmath::exp(self.model.af * detmath::log(ib));
         Ok(vec![(
             self.nodes[1],
             self.nodes[2],

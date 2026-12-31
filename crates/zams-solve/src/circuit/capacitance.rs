@@ -3,6 +3,7 @@ use super::{
     assemble_linear, circuit_components::Components, sens, Circuit, CircuitBuilder, Matrix, Node,
     GROUND,
 };
+use crate::detmath;
 use crate::{error, linear::two_sum, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,9 +119,9 @@ impl Circuit {
             if v > 0. {
                 let negative = negative_edges[&(i.min(j), i.max(j))];
                 let positive = negative - v;
-                REL_TOL.mul_add(negative + positive, -v).min(0.)
+                detmath::mul_add(REL_TOL, negative + positive, -v).min(0.)
             } else {
-                REL_TOL.mul_add(-v, -v)
+                detmath::mul_add(REL_TOL, -v, -v)
             }
         };
         let mut slot = vec![usize::MAX; dim];
@@ -307,7 +308,7 @@ fn check_inertia(
     for &i in nodes {
         let shunt = shunts[i];
         let mut row = Row {
-            shunt: REL_TOL.mul_add(shunt.magnitude, shunt.signed.value()),
+            shunt: detmath::mul_add(REL_TOL, shunt.magnitude, shunt.signed.value()),
             component: 0,
             edges: if nodes.len() <= 512 && q.row(i).len() > nodes.len() / 8 {
                 Edges::Dense(vec![0.; nodes.len()].into_boxed_slice(), 0)
@@ -374,11 +375,11 @@ fn check_inertia(
         for (index, &(i, a)) in edges.iter().enumerate() {
             let t = a / d;
             total.add(-rows[i].shunt);
-            rows[i].shunt = t.mul_add(shunt, rows[i].shunt);
+            rows[i].shunt = detmath::mul_add(t, shunt, rows[i].shunt);
             total.add(rows[i].shunt);
             for &(j, b) in &edges[..index] {
                 let old = rows[i].edges.get(j);
-                let value = t.mul_add(b, old);
+                let value = detmath::mul_add(t, b, old);
                 split |= value == 0.;
                 rows[i].edges.set(j, value);
                 rows[j].edges.set(i, value);

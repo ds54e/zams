@@ -1,6 +1,7 @@
 //! Power-dual modal bases. For u = B^T v and I = B i, series matrices
 //! transform as B^T Z B and shunt matrices as B^-1 Y B^-T.
 use super::{DjordjevicSarkar, RlgcLine, RlgcModel};
+use crate::detmath;
 use crate::{error, CircuitBuilder, Node, Result, GROUND};
 
 type Matrix = [[f64; 4]; 4];
@@ -22,7 +23,7 @@ fn congruence(a: &Matrix, b: &Matrix, m: usize) -> Matrix {
 // C is proportional to K K^T. Whitening the shunt capacitance leaves an
 // ordinary symmetric eigenproblem for K^T L K.
 fn bases(c: &[f64], m: usize) -> Result<(Matrix, Matrix)> {
-    let scale = (0..m).map(|i| c[i * m + i]).fold(0., f64::max).sqrt();
+    let scale = detmath::sqrt((0..m).map(|i| c[i * m + i]).fold(0., f64::max));
     let mut k = Matrix::default();
     let mut dual = identity();
     for i in 0..m {
@@ -30,7 +31,7 @@ fn bases(c: &[f64], m: usize) -> Result<(Matrix, Matrix)> {
             let entry =
                 c[i * m + j] / scale / scale - (0..j).map(|h| k[i][h] * k[j][h]).sum::<f64>();
             k[i][j] = if i == j {
-                entry.sqrt()
+                detmath::sqrt(entry)
             } else {
                 entry / k[j][j]
             };
@@ -58,12 +59,14 @@ fn jacobi(a: &mut Matrix, q: &mut Matrix, group: &[usize]) -> Result<()> {
         for (k, &p) in group.iter().enumerate() {
             for &r in &group[k + 1..] {
                 let x = a[p][r];
-                if x.abs() <= f64::EPSILON * a[p][p].abs().sqrt() * a[r][r].abs().sqrt() {
+                if x.abs()
+                    <= f64::EPSILON * detmath::sqrt(a[p][p].abs()) * detmath::sqrt(a[r][r].abs())
+                {
                     continue;
                 }
                 let h = 0.5 * a[r][r] - 0.5 * a[p][p];
-                let t = x / (h + h.hypot(x).copysign(h));
-                let cos = 1. / t.hypot(1.);
+                let t = x / (h + detmath::hypot(h, x).copysign(h));
+                let cos = 1. / detmath::hypot(t, 1.);
                 let sin = t * cos;
                 a[p][p] -= t * x;
                 a[r][r] += t * x;
@@ -130,16 +133,17 @@ impl Coefficient {
             }
             // Split the exponent so the intermediate power of two does not
             // underflow before multiplication by the significand.
-            let value = (v * 2_f64.powi(e.max(-1022))) * 2_f64.powi((e + 1022).min(0));
+            let value =
+                (v * detmath::powi(2_f64, e.max(-1022))) * detmath::powi(2_f64, (e + 1022).min(0));
             if !(value > 0. && value.is_finite()) {
                 return Err(unresolved());
             }
             // A rounded rotation can leak O(eps) amplitude into a loss axis.
             // Bound that amplitude locally, retaining isolated tiny losses.
             let uncertainty: f64 = (0..m)
-                .map(|j| TOL * column[j].abs() * self.physical[j][j].sqrt())
+                .map(|j| TOL * column[j].abs() * detmath::sqrt(self.physical[j][j]))
                 .sum();
-            if value.sqrt() > uncertainty {
+            if detmath::sqrt(value) > uncertainty {
                 *d = value;
             } else {
                 // Every physical row must annihilate a proposed null vector
@@ -258,7 +262,7 @@ fn decompose(c: &[f64], coeffs: &[Coefficient; 7], m: usize) -> Result<(Matrix, 
     let mut b = product(&k, &q, m);
     let mut dual = product(&dual_k, &q, m);
     for i in 0..m {
-        let norm = b.iter().fold(0_f64, |s, row| s.hypot(row[i]));
+        let norm = b.iter().fold(0_f64, |s, row| detmath::hypot(s, row[i]));
         for j in 0..m {
             b[j][i] /= norm;
             dual[j][i] *= norm;

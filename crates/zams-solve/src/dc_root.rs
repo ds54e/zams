@@ -1,6 +1,7 @@
 //! Unlimited DC endpoint verification. All matrices here are sparse and
 //! private to the audit. No continuation stamp or cached LU is reused.
 use super::*;
+use crate::detmath;
 use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
 use circuit_components::Components;
 use voltage_forest::VoltageForest;
@@ -336,7 +337,7 @@ fn cuts(
         }
     };
     for &(a, b, r) in &c.core.resistors {
-        if r >= 0. && r.recip() >= f64::EPSILON.sqrt() * peak(a).max(peak(b)) {
+        if r >= 0. && r.recip() >= detmath::sqrt(f64::EPSILON) * peak(a).max(peak(b)) {
             sets.join(a.0.min(n), b.0.min(n));
         }
     }
@@ -558,7 +559,7 @@ fn cuts(
                 && row
                     .tangent
                     .values()
-                    .all(|v| v.abs() <= f64::EPSILON.sqrt() * scale))
+                    .all(|v| v.abs() <= detmath::sqrt(f64::EPSILON) * scale))
     });
     groups
 }

@@ -269,7 +269,7 @@ impl Jfet {
         } else if v == 0. && isat > 0. {
             (isat * v, isat / self.vt)
         } else {
-            let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, isat, self.vt);
+            let (_, i, g) = super::diode_tangent(v, isat, self.vt);
             (i, g)
         }
     }
@@ -303,7 +303,7 @@ impl Jfet {
                 return (self.m * self.sign * q, self.m * cap);
             }
         }
-        let (q, cap) = super::depletion_curve_math::<true>(v, c, 0.5, self.pb, self.fc).at_bias;
+        let (q, cap) = super::depletion_curve(v, c, 0.5, self.pb, self.fc).at_bias;
         (self.m * self.sign * q, self.m * cap)
     }
 }

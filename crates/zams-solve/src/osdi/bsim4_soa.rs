@@ -25,6 +25,7 @@
     reason = "reference kernel for the separately dispatched native batch path"
 )]
 
+use crate::detmath;
 use std::array::from_fn;
 use std::cell::Cell;
 use std::ops::{Add, BitAnd, BitOr, Div, Mul, Neg, Not, Sub};
@@ -46,7 +47,7 @@ pub(crate) trait SimdF64:
     const WIDTH: usize;
     fn pack(f: impl FnMut(usize) -> f64) -> Self;
     fn lane(self, i: usize) -> f64;
-    fn sqrt(self) -> Self;
+    fn lane_sqrt(self) -> Self;
     fn lt(self, rhs: Self) -> Self::Mask;
     fn eq(self, rhs: Self) -> Self::Mask;
     fn any(m: Self::Mask) -> bool {
@@ -114,10 +115,10 @@ pub(crate) trait SimdF64:
             valid & (self.lane(i).to_bits().wrapping_sub(start) < f64::INFINITY.to_bits() - start)
         })
     }
-    fn exp(self) -> Self {
+    fn lane_exp(self) -> Self {
         det_exp(self)
     }
-    fn log(self) -> Self {
+    fn lane_log(self) -> Self {
         det_log(self)
     }
 }
@@ -199,8 +200,8 @@ macro_rules! portable {
                 $get(self.0, i)
             }
             #[inline]
-            fn sqrt(self) -> Self {
-                Self::pack(|i| self.lane(i).sqrt())
+            fn lane_sqrt(self) -> Self {
+                Self::pack(|i| detmath::sqrt(self.lane(i)))
             }
             #[inline]
             fn lt(self, rhs: Self) -> Self::Mask {
@@ -357,10 +358,10 @@ const VT0: f64 = 300.15 * 1.380649e-23 / 1.602176634e-19;
 const BSIM_PI: f64 = 3.141592654;
 
 fn exp64(x: f64) -> f64 {
-    Lane1(x).exp().0
+    Lane1(x).lane_exp().0
 }
 fn log64(x: f64) -> f64 {
-    Lane1(x).log().0
+    Lane1(x).lane_log().0
 }
 fn pow(x: f64, p: f64) -> f64 {
     if p == 0. {
@@ -368,7 +369,7 @@ fn pow(x: f64, p: f64) -> f64 {
     } else if p == 1. {
         x
     } else if p == 0.5 {
-        x.sqrt()
+        detmath::sqrt(x)
     } else {
         exp64(p * log64(x))
     }
@@ -819,12 +820,12 @@ impl Card {
         let epsrox = g("epsrox", 3.9);
         let coxe = epsrox * EPS0 / toxe;
         let coxp = epsrox * EPS0 / toxp;
-        let factor = (EPS_SI / (epsrox * EPS0) * toxe).sqrt();
+        let factor = detmath::sqrt(EPS_SI / (epsrox * EPS0) * toxe);
         let xj = b("xj", 0.15e-6);
-        let litl = (3. * 3.9 / epsrox * xj * toxe).sqrt();
+        let litl = detmath::sqrt(3. * 3.9 / epsrox * xj * toxe);
         let ni = 1.45e10
             * (self.tnom / 300.15)
-            * (self.tnom / 300.15).sqrt()
+            * detmath::sqrt(self.tnom / 300.15)
             * exp64(21.5565981 - band_gap(self.tnom) / (2. * vt0));
         let ndep = if !self.has("ndep") && self.has("gamma1") {
             let t = p("gamma1") * coxe;
@@ -834,9 +835,9 @@ impl Card {
         };
         let nsub = b("nsub", 6e16);
         let phi = vt0 * log64(ndep / ni) + p("phin") + 0.4;
-        let sqrt_phi = phi.sqrt();
-        let xdep0 = (2. * EPS_SI / (Q_E * ndep * 1e6)).sqrt() * sqrt_phi;
-        let cdep0 = (Q_E * EPS_SI * ndep * 1e6 / 2. / phi).sqrt();
+        let sqrt_phi = detmath::sqrt(phi);
+        let xdep0 = detmath::sqrt(2. * EPS_SI / (Q_E * ndep * 1e6)) * sqrt_phi;
+        let cdep0 = detmath::sqrt(Q_E * EPS_SI * ndep * 1e6 / 2. / phi);
         let vbi = vt0 * log64(b("nsd", 1e20) * ndep / (ni * ni));
         let ngate = p("ngate");
         let poly = if ngate > 1e18 && ngate < 1e25 {
@@ -865,16 +866,16 @@ impl Card {
             let gamma1 = if self.has("gamma1") {
                 p("gamma1")
             } else {
-                5.753e-12 * ndep.sqrt() / coxe
+                5.753e-12 * detmath::sqrt(ndep) / coxe
             };
             let gamma2 = if self.has("gamma2") {
                 p("gamma2")
             } else {
-                5.753e-12 * nsub.sqrt() / coxe
+                5.753e-12 * detmath::sqrt(nsub) / coxe
             };
-            let k2 = (gamma1 - gamma2) * ((phi - vbx).sqrt() - sqrt_phi)
-                / (2. * ((phi * (phi - vbm)).sqrt() - phi) + vbm);
-            (gamma2 - 2. * k2 * (phi - vbm).sqrt(), k2)
+            let k2 = (gamma1 - gamma2) * (detmath::sqrt(phi - vbx) - sqrt_phi)
+                / (2. * (detmath::sqrt(phi * (phi - vbm)) - phi) + vbm);
+            (gamma2 - 2. * k2 * detmath::sqrt(phi - vbm), k2)
         };
         let k1ox = k1 * toxe / toxm;
         let mut vth0 = p("vth0");
@@ -948,9 +949,9 @@ impl Card {
         }
         let dvt1 = dvt1 * l;
         let dvt1w = dvt1w * w * l;
-        let lt = factor * xdep0.sqrt();
+        let lt = factor * detmath::sqrt(xdep0);
         let narrow = toxe * phi / (w + b("w0", 2.5e-6));
-        let rolloff = k1ox * ((1. + lpe0 / l).sqrt() - 1.) * sqrt_phi;
+        let rolloff = k1ox * (detmath::sqrt(1. + lpe0 / l) - 1.) * sqrt_phi;
         let kt = b("kt1", -0.11) + p("kt1l") / l;
         let k3 = b("k3", 80.);
         let shift = if mode < 2. {
@@ -963,7 +964,7 @@ impl Card {
             + (rolloff + shift)
             - phi
             - k1 * sqrt_phi;
-        let lt = (EPS_SI / (epsrox * EPS0) * toxe * xdep0).sqrt();
+        let lt = detmath::sqrt(EPS_SI / (epsrox * EPS0) * toxe * xdep0);
         let theta0 = theta(dsub * l / lt);
         let theta_out = b("pdiblc1", 0.39) * theta(drout * l / lt) + b("pdiblc2", 0.0086);
 
@@ -1090,7 +1091,7 @@ impl Card {
             k1,
             k1ox,
             k2ox: k2 * toxe / toxm,
-            lpe: (1. + lpeb / l).sqrt(),
+            lpe: detmath::sqrt(1. + lpeb / l),
             narrow,
             k3,
             k3b: p("k3b"),
@@ -1180,7 +1181,7 @@ impl Card {
             noff: b("noff", 1.),
             vfbzb: flat + sign * vth0,
             acde: b("acde", 1.) * pow(ndep / 2e16, -0.25),
-            ldeb: (EPS_SI * vt0 / (Q_E * ndep * 1e6)).sqrt() / 3.,
+            ldeb: detmath::sqrt(EPS_SI * vt0 / (Q_E * ndep * 1e6)) / 3.,
             moin: b("moin", 15.),
             abulkcv: 1. + pow(clc / lc, b("cle", 0.6)),
             xpart: z("xpart"),
@@ -1205,7 +1206,7 @@ impl Card {
             };
             let ku = factor("ku0", "ku0") * (1. + z("tku0") * tr) + 1e-9;
             let kv = factor("kvth0", "vth");
-            let kv = (kv * kv + 1e-9).sqrt();
+            let kv = detmath::sqrt(kv * kv + 1e-9);
             let reference =
                 1. / (self.get("saref", 1e-6) + 0.5 * l) + 1. / (self.get("sbref", 1e-6) + 0.5 * l);
             let avg = |edge: f64| {
@@ -1424,7 +1425,7 @@ impl Card {
             let nvt = vt0 * (ideal("njts", 20.) * (1. + ideal("tnjts", 0.) * (ratio - 1.)));
             let t = dexp(coeff("xts", 0.02) * (eg0 / (KB_Q * self.temp) * (ratio - 1.)));
             let width = if i == 2 {
-                (self.z("jtweff").max(0.) / s.wj).sqrt() + 1.
+                detmath::sqrt(self.z("jtweff").max(0.) / s.wj) + 1.
             } else {
                 1.
             };
@@ -1559,26 +1560,26 @@ impl<V: SimdF64, const P: usize> D<V, P> {
         let q = self.grad();
         Self::new(x, q.g * slope, q.d * slope, q.b * slope)
     }
-    fn sqrt(self) -> Self {
-        let x = self.x.sqrt();
+    fn lane_sqrt(self) -> Self {
+        let x = self.x.lane_sqrt();
         self.chain(x, V::splat(0.5) / x)
     }
     fn sq(self) -> Self {
         self * self
     }
-    fn exp(self) -> Self {
-        let x = self.x.exp();
+    fn lane_exp(self) -> Self {
+        let x = self.x.lane_exp();
         self.chain(x, x)
     }
-    fn log(self) -> Self {
-        self.chain(self.x.log(), V::one() / self.x)
+    fn lane_log(self) -> Self {
+        self.chain(self.x.lane_log(), V::one() / self.x)
     }
     fn dexp(self) -> Self {
-        let e = Self::select(self.gt(34.), (1. + self - 34.) * MAX_EXP, self.exp());
+        let e = Self::select(self.gt(34.), (1. + self - 34.) * MAX_EXP, self.lane_exp());
         Self::select(self.lt(-34.), Self::num(MIN_EXP), e)
     }
     fn clipped_exp(self) -> Self {
-        let e = Self::select(self.gt(34.), Self::num(MAX_EXP), self.exp());
+        let e = Self::select(self.gt(34.), Self::num(MAX_EXP), self.lane_exp());
         Self::select(self.lt(-34.), Self::num(MIN_EXP), e)
     }
     fn smooth(self) -> Self {
@@ -1596,7 +1597,7 @@ impl<V: SimdF64, const P: usize> D<V, P> {
     }
     fn theta(self) -> Self {
         Self::optional(self.lt(34.), Self::num(1. / (MAX_EXP - 2.)), || {
-            let e = self.exp();
+            let e = self.lane_exp();
             e / ((e - 1.).sq() + 2. * e * MIN_EXP)
         })
     }
@@ -1730,10 +1731,10 @@ fn poly_gate<V: SimdF64, const P: usize>(p: &Params<V>, gate: D<V, P>) -> D<V, P
         return gate;
     }
     let poly = V::select(active, p.poly, V::one());
-    let t = (V::one() + c(2.) * delta.max(V::zero()) / poly).sqrt();
+    let t = (V::one() + c(2.) * delta.max(V::zero()) / poly).lane_sqrt();
     let v = c(2.) * delta / (t + V::one());
     let a = c(1.12) - c(0.5) * v * v / poly - c(0.05);
-    let root = (a * a + c(0.224)).sqrt();
+    let root = (a * a + c(0.224)).lane_sqrt();
     let drop = c(1.12) - c(0.5) * (a + root);
     let slope = V::one() - (c(0.5) - c(0.5) / t) * (V::one() + a / root);
     D::select(active, gate.chain(gate.x - drop, slope), gate)
@@ -1750,8 +1751,8 @@ fn effective_gate<V: SimdF64, const P: usize>(
     let nv = n * p.vtm;
     let top = overdrive * m;
     let arg = top / nv;
-    let e = D::select(arg.lt(-34.), D::num(MIN_EXP), arg.exp());
-    let top = D::select(arg.gt(34.), top, n * ((1. + e).log() * p.vtm));
+    let e = D::select(arg.lt(-34.), D::num(MIN_EXP), arg.lane_exp());
+    let top = D::select(arg.gt(34.), top, n * ((1. + e).lane_log() * p.vtm));
     let bottom = (D::c(offset) - D::c(V::one() - m) * overdrive) / nv;
     top / (n * (bottom.clipped_exp() * (p.coxe / p.cdep0)) + m)
 }
@@ -1763,7 +1764,7 @@ fn bias<V: SimdF64, const P: usize>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bi
     let ds = D::drain(vds);
     let gs = poly_gate(p, D::gate(vgs));
     let t = vbs - p.vbsc - V::splat(0.001);
-    let r = (t * t - p.vbsc * V::splat(0.004)).sqrt();
+    let r = (t * t - p.vbsc * V::splat(0.004)).lane_sqrt();
     let lower = V::splat(-0.002) / (r - t);
     let half = V::splat(0.5);
     let slope = V::select(
@@ -1778,14 +1779,14 @@ fn bias<V: SimdF64, const P: usize>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bi
     );
     let limit = p.phi * V::splat(0.95);
     let t = limit - bs - V::splat(0.001);
-    let root = (t * t + limit * V::splat(0.004)).sqrt();
+    let root = (t * t + limit * V::splat(0.004)).lane_sqrt();
     let body_slope = slope * (half * (V::one() + t / root));
     // Carry the partial with respect to effective body bias until
     // the final chain rule, including the nearly cancelling C-V terms.
     let bs = D::bulk(limit - half * (t + root));
-    let sqrt_phis = (c(p.phi) - bs).sqrt();
+    let sqrt_phis = (c(p.phi) - bs).lane_sqrt();
     let xdep = sqrt_phis.chain(sqrt_phis.x * p.xdep0 / p.sqrt_phi, p.xdep0 / p.sqrt_phi);
-    let length = xdep.sqrt() * p.factor;
+    let length = xdep.lane_sqrt() * p.factor;
     let theta = (c(p.dvt1) / (length * (bs * p.dvt2).smooth())).theta();
     let theta_w = (c(p.dvt1w) / (length * (bs * p.dvt2w).smooth())).theta();
     let eta = bs * p.etab + p.eta0;
@@ -1809,8 +1810,8 @@ fn bias<V: SimdF64, const P: usize>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bi
     let n = (n / p.coxe).smooth();
     let threshold = D::optional(V::zero().lt(p.dvtp0), threshold, || {
         let arg = -ds * p.dvtp1;
-        let tail = pick(arg.lt(-34.), D::num(MIN_EXP), arg.exp());
-        let pocket = (c(p.leff) / ((1. + tail) * p.dvtp0 + p.leff)).log() * p.pocket_vt;
+        let tail = pick(arg.lt(-34.), D::num(MIN_EXP), arg.lane_exp());
+        let pocket = (c(p.leff) / ((1. + tail) * p.dvtp0 + p.leff)).lane_log() * p.pocket_vt;
         threshold - n * pocket
     });
     let threshold = D::optional(!p.dvtp2.eq(V::zero()), threshold, || {
@@ -1821,7 +1822,7 @@ fn bias<V: SimdF64, const P: usize>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bi
     let vg = effective_gate(p, n, overdrive, p.mstar, p.voff);
 
     let coeff = 0.5 * c(p.k1ox) * p.lpe / sqrt_phis + p.k2ox - p.k3b * p.narrow;
-    let ratio = c(p.leff) / (2. * (xdep * p.xj).sqrt() + p.leff);
+    let ratio = c(p.leff) / (2. * (xdep * p.xj).lane_sqrt() + p.leff);
     let base = 1. + coeff * (ratio * p.a0 + p.b0 / (p.weff + p.b1));
     let slope = -coeff * (ratio * ratio.sq() * (p.ags * p.a0));
     // As in Berkeley, differentiate the channel at fixed effective gate
@@ -1848,7 +1849,7 @@ fn bias<V: SimdF64, const P: usize>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bi
 #[inline(never)]
 fn smooth_vds<V: SimdF64, const P: usize>(sat: D<V, P>, drain: D<V, P>, delta: V) -> D<V, P> {
     let t = sat - drain - delta;
-    let root = (t.x * t.x + V::splat(4.) * delta * sat.x).sqrt();
+    let root = (t.x * t.x + V::splat(4.) * delta * sat.x).lane_sqrt();
     let root = D {
         x: root,
         ..t * (t.x / root) + sat * ((delta + delta) / root)
@@ -1866,7 +1867,8 @@ fn smooth_vds<V: SimdF64, const P: usize>(sat: D<V, P>, drain: D<V, P>, delta: V
 }
 
 fn centroid<V: SimdF64, const P: usize>(p: &Params<V>, field: D<V, P>) -> D<V, P> {
-    D::c(p.ados * V::splat(1.9e-9)) / (1. + (field.log() * (p.bdos * V::splat(0.7))).exp())
+    D::c(p.ados * V::splat(1.9e-9))
+        / (1. + (field.lane_log() * (p.bdos * V::splat(0.7))).lane_exp())
 }
 
 // Keep the saturation quadratic in its own vectorization unit. Inlining
@@ -1889,10 +1891,10 @@ fn saturation<V: SimdF64, const P: usize>(
         let neg = vg * p.a1 + p.a2 - 0.0001;
         pick(
             V::zero().lt(p.a1),
-            c(p.a2) + t - 0.5 * (pos + (pos.sq() + 0.0004 * t).sqrt()),
+            c(p.a2) + t - 0.5 * (pos + (pos.sq() + 0.0004 * t).lane_sqrt()),
             pick(
                 p.a1.lt(V::zero()),
-                0.5 * (neg + (neg.sq() + 0.0004 * c(p.a2)).sqrt()),
+                0.5 * (neg + (neg.sq() + 0.0004 * c(p.a2)).lane_sqrt()),
                 c(p.a2),
             ),
         )
@@ -1905,7 +1907,7 @@ fn saturation<V: SimdF64, const P: usize>(
     let qb = v * (2. / lambda - 1.) + a * esatl + 3. * (v * t);
     let qc = v * (esatl + 2. * (v * wvr));
     let simple = rds.x.eq(V::zero()) & lambda.x.eq(V::one());
-    let root = (qb.sq() - 2. * qa * qc).sqrt();
+    let root = (qb.sq() - 2. * qa * qc).lane_sqrt();
     let mut quadratic = (qb - root) / qa;
     // At low Vds the gate derivative of Vdseff nearly cancels. Preserve
     // the adapter's rounding of the quadratic and its gate partials.
@@ -1960,7 +1962,7 @@ fn channel<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> Chan
     for grad in &mut t.partials {
         grad.g = -p.prwg / weight / weight;
     }
-    let sum = t.x + (t.x * t.x + V::splat(0.01)).sqrt();
+    let sum = t.x + (t.x * t.x + V::splat(0.01)).lane_sqrt();
     let rds = t.chain(sum, V::one() + t.x / (sum - t.x)) * (p.rds0 * V::splat(0.5)) + p.rdsmin;
     let field = (vg + vt + vt) / p.toxe;
     let base = bs * p.uc + p.ua;
@@ -1969,7 +1971,7 @@ fn channel<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> Chan
         grad.g = (base.x + V::splat(2.) * p.ub * field.x) / p.toxe;
     }
     let scatter = D::optional(!p.ud.eq(V::zero()), scatter, || {
-        let inv = 1. / (vg + 2. * (vt.sq() + 0.0001).sqrt());
+        let inv = 1. / (vg + 2. * (vt.sq() + 0.0001).lane_sqrt());
         let t = inv * p.toxe;
         let mut offset = t * p.ud * t * vt * vt;
         for grad in &mut offset.partials {
@@ -2055,7 +2057,7 @@ fn current<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V
     let excess = ds - eff;
     // Output resistance contributions (pocket, CLM, DIBL, DITS and SCBE).
     let fp = D::optional(V::zero().lt(p.fprout), one, || {
-        1. / (1. + c(p.fprout * p.leff.sqrt()) / v)
+        1. / (1. + c(p.fprout * p.leff.lane_sqrt()) / v)
     });
     let pvag = D::optional(!p.pvag.eq(V::zero()), one, || {
         let t = c(p.pvag) / esatl * vg;
@@ -2076,7 +2078,7 @@ fn current<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V
     );
     let dits = D::optional(V::splat(MIN_EXP).lt(p.pdits), huge, || {
         let t = ds * p.pditsd;
-        (1. + (1. + c(p.pditsl * p.leff)) * pick(t.gt(34.), huge, t.exp())) / p.pdits * fp
+        (1. + (1. + c(p.pditsl * p.leff)) * pick(t.gt(34.), huge, t.lane_exp())) / p.pdits * fp
     });
     let onset = c(p.pscbe1 * p.litl);
     let scbe = D::optional(
@@ -2084,11 +2086,14 @@ fn current<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V
         huge,
         || {
             let active = (onset.x / V::splat(34.)).lt(excess.x);
-            let factor = D::optional(active, huge, || (onset / pick(active, excess, one)).exp());
+            let factor = D::optional(active, huge, || {
+                (onset / pick(active, excess, one)).lane_exp()
+            });
             factor * p.leff / p.pscbe2
         },
     );
-    let idsa = idl * (1. + excess / dibl) * (1. + excess / dits) * (1. + (va / vasat).log() / cclm);
+    let idsa =
+        idl * (1. + excess / dibl) * (1. + excess / dits) * (1. + (va / vasat).lane_log() / cclm);
     let alpha = p.alpha0 + p.alpha1 * p.leff;
     let sub = D::optional(V::zero().lt(alpha) & V::zero().lt(p.beta0), zero, || {
         // Form the impact-ionization slope from the rounded current prefactor.
@@ -2098,7 +2103,7 @@ fn current<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V
         let scale = coeff * V::splat(MIN_EXP);
         let drop = V::select(above, excess.x, V::one());
         let exponent = -p.beta0 / drop;
-        let x = coeff * drop * exponent.exp();
+        let x = coeff * drop * exponent.lane_exp();
         let impact = excess.chain(
             V::select(above, x, scale * excess.x),
             V::select(above, x / drop * (V::one() - exponent), scale),
@@ -2122,7 +2127,8 @@ fn current<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V
     let id = D::optional(V::zero().lt(p.vtl), id, || {
         let vtl = V::select(V::zero().lt(p.vtl), p.vtl, V::one());
         let speed = id * (c(V::one() / p.leff / cwl) / vg) / vtl;
-        let reduction = 1. / (((1. + (6. * speed.log()).exp()).log()) / 6.).exp();
+        let reduction =
+            1. / (((1. + (6. * speed.lane_log()).lane_exp()).lane_log()) / 6.).lane_exp();
         pick(speed.gt(0.), id * reduction, id)
     });
     [id * p.nf, sub * p.nf]
@@ -2149,17 +2155,17 @@ fn cv_partition<V: SimdF64, const P: usize>(
     );
     let phi = V::select(positive, p.k1ox * p.sqrt_phi, half * p.sqrt_phi);
     let sum = c(2.) * phi + vg.x;
-    let delta = p.vtm * (one + sum * vg.x / denominator).log();
+    let delta = p.vtm * (one + sum * vg.x / denominator).lane_log();
     let t = vg.x - delta - c(0.001);
     let dt = one - c(2.) * p.vtm * (sum - phi) / (denominator + sum * vg.x);
-    let root = (t * t + vg.x * c(0.004)).sqrt();
+    let root = (t * t + vg.x * c(0.004)).lane_sqrt();
     let drive = half * (t + root);
     let slope = half * (dt + (t * dt + c(0.002)) / root);
 
     let tox = c(2e8) * p.toxp;
     let field = (vg.x + p.vtfbphi2) / tox;
     let exponent = p.bdos * c(0.7);
-    let power = (exponent * field.log()).exp();
+    let power = (exponent * field.lane_log()).lane_exp();
     let centroid = p.ados * c(1.9e-9) / (one + power);
     let dt = -centroid * (exponent * power / (field * tox)) / (one + power);
     let cc = c(EPS_SI) / centroid;
@@ -2173,7 +2179,7 @@ fn cv_partition<V: SimdF64, const P: usize>(
     let sat = drive / a.x;
     let delta = c(0.02);
     let t = sat - ds - delta;
-    let root = (t * t + c(0.08) * sat).sqrt();
+    let root = (t * t + c(0.08) * sat).lane_sqrt();
     let dg = slope / a.x;
     let db = -sat * a.grad().b / a.x;
     let fac = (t + delta + delta) / root;
@@ -2286,8 +2292,8 @@ fn charge<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V,
     let thermal = noff.x * p.vtm;
     let arg = offset.x / thermal;
     let low = arg.lt(V::splat(-34.));
-    let e = V::select(low, V::splat(MIN_EXP), arg.exp());
-    let x = thermal * (V::one() + e).log();
+    let e = V::select(low, V::splat(MIN_EXP), arg.lane_exp());
+    let x = thermal * (V::one() + e).lane_log();
     let slope = V::select(low, V::zero(), e / (V::one() + e));
     let grad = |v: V, dn: V| slope * (v - offset.x / noff.x * dn) + x / noff.x * dn;
     let normal = pick(
@@ -2304,7 +2310,7 @@ fn charge<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V,
         effective_gate(p, n, overdrive, p.mstarcv, p.voffcbncv)
     });
     let t = c(p.vfbzb) - gs + bs - 0.02;
-    let root = (t.x * t.x + V::splat(0.08) * p.vfbzb.abs()).sqrt();
+    let root = (t.x * t.x + V::splat(0.08) * p.vfbzb.abs()).lane_sqrt();
     let flat_slope = V::splat(0.5) * (V::one() + t.x / root);
     let flat = D::new(
         p.vfbzb - V::splat(0.5) * (t.x + root),
@@ -2317,12 +2323,12 @@ fn charge<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V,
     let raw = V::select(
         !field.gt(-34.),
         V::splat(MIN_EXP),
-        V::select(!field.lt(34.), V::splat(MAX_EXP), field.x.exp()),
+        V::select(!field.lt(34.), V::splat(MAX_EXP), field.x.lane_exp()),
     ) * p.ldeb;
     let slope_raw = V::select(field.gt(-34.) & field.lt(34.), p.acde * raw, V::zero());
     let link = p.toxp * V::splat(1e-3);
     let t = p.ldeb - raw - link;
-    let root = (t * t + V::splat(4.) * link * p.ldeb).sqrt();
+    let root = (t * t + V::splat(4.) * link * p.ldeb).lane_sqrt();
     let half = V::splat(0.5);
     let acc = p.ldeb - half * (t + root);
     let slope = half * (V::one() + t / root);
@@ -2345,7 +2351,11 @@ fn charge<V: SimdF64, const P: usize>(p: &Params<V>, bias: &Bias<V, P>) -> [D<V,
     let root = V::select(
         p.k1ox.eq(V::zero()),
         V::zero(),
-        V::select(drop.lt(0.), k + drop.x / p.k1ox, (k * k + drop.x).sqrt()),
+        V::select(
+            drop.lt(0.),
+            k + drop.x / p.k1ox,
+            (k * k + drop.x).lane_sqrt(),
+        ),
     );
     let slope = V::select(
         p.k1ox.eq(V::zero()),
@@ -2443,8 +2453,8 @@ fn reverse_depletion<V: SimdF64>(p: &Junction<V>, mode: Depletion, v: V) -> (V, 
             // Expose the three independent reductions before consuming their
             // results. None of these lanes uses the square-root or MJ=1 law.
             let args = p.component.each_ref().map(arg);
-            let logs = args.map(SimdF64::log);
-            let powers = from_fn(|i| (-p.component[i].grading * logs[i]).exp());
+            let logs = args.map(SimdF64::lane_log);
+            let powers = from_fn(|i| (-p.component[i].grading * logs[i]).lane_exp());
             (args, powers)
         }
         Depletion::SharedSidewall => {
@@ -2453,17 +2463,17 @@ fn reverse_depletion<V: SimdF64>(p: &Junction<V>, mode: Depletion, v: V) -> (V, 
             let [bottom, side, _] = &p.component;
             let x = arg(bottom);
             let y = arg(side);
-            let t = (-side.grading * y.log()).exp();
-            ([x, y, y], [one / x.sqrt(), t, t])
+            let t = (-side.grading * y.lane_log()).lane_exp();
+            ([x, y, y], [one / x.lane_sqrt(), t, t])
         }
         Depletion::Mixed => {
             for a in &p.component {
                 let arg = arg(a);
-                let log_arg = arg.log();
+                let log_arg = arg.lane_log();
                 let s = V::select(
                     a.grading.eq(V::splat(0.5)),
-                    one / arg.sqrt(),
-                    (-a.grading * log_arg).exp(),
+                    one / arg.lane_sqrt(),
+                    (-a.grading * log_arg).lane_exp(),
                 );
                 // Unchecked MJ=1 uses the logarithmic limit. Keep even the
                 // unselected division defined.
@@ -2497,7 +2507,7 @@ fn junction<V: SimdF64, const P: usize>(
     let one = V::one();
     let zero = V::zero();
     let x = v / p.nvt;
-    let e = x.exp();
+    let e = x.lane_exp();
     let low = x.lt(c(-34.));
     let forward = p.vf.lt(v);
     let slope = p.ivf / p.nvt;
@@ -2529,7 +2539,7 @@ fn junction<V: SimdF64, const P: usize>(
             );
             let low = t.lt(c(-34.));
             let high = c(34.).lt(t);
-            let ex = t.exp();
+            let ex = t.lane_exp();
             let val = pick(
                 low,
                 c(MIN_EXP),
@@ -2543,9 +2553,9 @@ fn junction<V: SimdF64, const P: usize>(
     let (q, cap) = reverse_depletion(p, plan.depletion, v);
     let cv = v * p.grad;
     let t = vg + c(0.02);
-    let root = (t * t + c(0.08)).sqrt();
+    let root = (t * t + c(0.08)).lane_sqrt();
     let d = c(0.5) * (t - root);
-    let k = (one - c(4.) * d / p.kappa).sqrt();
+    let k = (one - c(4.) * d / p.kappa).lane_sqrt();
     let co = p.overlap + p.fringe - p.fringe * (one - one / k) * (c(0.5) - c(0.5) * t / root);
     let qo = (p.overlap + p.fringe) * vg - p.fringe * (d + c(0.5) * p.kappa * (k - one));
     Pair {
@@ -2596,7 +2606,7 @@ fn edge_leakage<V: SimdF64, const P: usize>(
     let t = j.b / field.x;
     let regular = t.lt(V::splat(100.));
     let prefactor = j.a * p.weff_cj;
-    let i = prefactor * field.x * V::select(regular & valid, -t, V::zero()).exp();
+    let i = prefactor * field.x * V::select(regular & valid, -t, V::zero()).lane_exp();
     let floor = prefactor * V::splat(3.720075976e-44);
     let slope = V::select(
         new,
@@ -2615,7 +2625,7 @@ fn edge_leakage<V: SimdF64, const P: usize>(
         let drop = (v.x - j.f).min(p.gidlclamp);
         let t = j.k / drop;
         let active = t.lt(V::splat(100.)) & !drop.eq(V::zero());
-        let e = t.exp();
+        let e = t.lane_exp();
         let factor = V::select(active, e, V::splat(2.688117142e43));
         D::new(
             factor,
@@ -2680,11 +2690,11 @@ fn pnjlim<V: SimdF64>(v: V, old: V, crit: V, init: V::Mask) -> V {
         crit.lt(v) & (vt + vt).lt((v - old).abs()) & (V::zero().lt(old) | V::zero().lt(v));
     let normal = if V::any(compress) {
         let delta = (v - old) / vt;
-        let step = vt * (c(2.) + (V::one() + (delta.abs() - c(2.))).log());
+        let step = vt * (c(2.) + (V::one() + (delta.abs() - c(2.))).lane_log());
         let trial = pick(
             V::zero().lt(old),
             old + pick(delta.lt(V::zero()), -step, step),
-            vt * (V::one() + v / vt).log(),
+            vt * (V::one() + v / vt).lane_log(),
         );
         let forward = pick(
             trial.abs().lt(c(f64::INFINITY)),
@@ -4051,13 +4061,17 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     fn exp_log_accuracy_and_identical_rounding() {
         fn check(x: [f64; 8], logarithm: bool, peak: &mut f64) {
             let wide = if logarithm {
-                Lane8(x).log()
+                Lane8(x).lane_log()
             } else {
-                Lane8(x).exp()
+                Lane8(x).lane_exp()
             };
             for start in [0, 4] {
                 let v = Lane4::pack(|i| x[start + i]);
-                let narrow = if logarithm { v.log() } else { v.exp() };
+                let narrow = if logarithm {
+                    v.lane_log()
+                } else {
+                    v.lane_exp()
+                };
                 for j in 0..4 {
                     let t = x[start + j];
                     let (scalar, reference) = if logarithm {

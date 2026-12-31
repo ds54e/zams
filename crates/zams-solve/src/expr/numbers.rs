@@ -1,5 +1,6 @@
 //! Decimal literals and SPICE scale factors.
 
+use crate::detmath;
 pub const UNITS: &[&str] = &[
     "s", "sec", "secs", "second", "seconds", "v", "volt", "volts", "a", "amp", "amps", "ampere",
     "amperes", "hz", "ohm", "ohms", "w", "h", "db", "deg",
@@ -206,7 +207,7 @@ pub(crate) fn number(s: &str) -> crate::Result<f64> {
 // expressions and analysis coordinates use decimal scaling throughout.
 pub(crate) fn stamp_number(s: &str) -> crate::Result<f64> {
     parse_number(s, |n, power| {
-        let value = n.parse::<f64>()? * 10_f64.powi(power);
+        let value = n.parse::<f64>()? * detmath::powi(10_f64, power);
         if value.is_normal() {
             Ok(value)
         } else {

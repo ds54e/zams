@@ -19,6 +19,7 @@ use super::{
     sens::{difference, diode_capacitance_partials, Device},
     voltage, Circuit, Node, XfSource, GROUND,
 };
+use crate::detmath;
 use crate::{
     device::{shot_noise, thermal_noise, MeyerGate},
     error,
@@ -854,7 +855,7 @@ impl<'a> Model<'a> {
             let flicker = if d.kf == 0. {
                 0.
             } else {
-                d.kf * d.af * d.current.abs().powf(d.af - 1.) / hz
+                d.kf * d.af * detmath::pow(d.current.abs(), d.af - 1.) / hz
             };
             let slope = weight * d.current.signum() * (shot_noise(1.) + flicker);
             inject(&mut grad.bias, d.pins, slope * d.g);
@@ -997,11 +998,11 @@ impl<'a> Model<'a> {
         let (nf_db, norm) = if reference.external {
             let reference_psd = gain.power().weighted(reference.density).value();
             (
-                (10. / std::f64::consts::LN_10) * ratio.ln_1p(),
+                (10. / std::f64::consts::LN_10) * detmath::log1p(ratio),
                 dut + reference_psd,
             )
         } else {
-            (10. * ratio.log10(), dut)
+            (10. * detmath::log10(ratio), dut)
         };
         excite(&mut u, drive, Z::new(2., 0.) / gain);
 
@@ -1064,19 +1065,19 @@ impl NoiseQuadrature {
         match self {
             Self::Trapezoid => ((g - f) * a.midpoint(b), (g - f) * 0.5, (g - f) * 0.5),
             Self::LogTrapezoid => {
-                let half = 0.5 * (g / f).ln();
+                let half = 0.5 * detmath::log(g / f);
                 (half * (f * a + g * b), half * f, half * g)
             }
             Self::PowerLaw => {
-                let span = (g / f).ln();
-                let exponent = 1. + (b / a).ln() / span;
+                let span = detmath::log(g / f);
+                let exponent = 1. + detmath::log(b / a) / span;
                 let t = exponent * span;
                 let area = if a == b {
                     a * (g - f)
                 } else if exponent.abs() < 1e-10 {
                     a * f * span
                 } else {
-                    a * f * t.exp_m1() / exponent
+                    a * f * detmath::expm1(t) / exponent
                 };
                 // In log frequency the integrand is exponential. Its
                 // normalized first moment is d ln(expm1(t)/t) / dt.
@@ -1084,7 +1085,7 @@ impl NoiseQuadrature {
                 let moment = if t.abs() < 1e-3 {
                     0.5 + t * (1. / 12. - t * t / 720.)
                 } else {
-                    -1. / (-t).exp_m1() - 1. / t
+                    -1. / detmath::expm1(-t) - 1. / t
                 };
                 (area, area * (1. - moment) / a, area * moment / b)
             }
@@ -1114,7 +1115,7 @@ fn integrate(points: &[NoiseAdjointPoint], rule: NoiseQuadrature) -> Result<(f64
             *sum += left * da + right * db;
         }
     }
-    let rms = variance.sqrt();
+    let rms = detmath::sqrt(variance);
     if points.len() > 1 {
         for d in &mut derivatives {
             *d /= 2. * rms;

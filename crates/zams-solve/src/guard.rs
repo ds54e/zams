@@ -1,3 +1,4 @@
+use crate::detmath;
 use crate::{api::AmsDriverHandle, error, voltage, DenseStep, Logic, Node, Result, SnapshotData};
 
 // Match sort_by(total_cmp) followed by Vec::dedup. Equal sort keys have
@@ -98,9 +99,9 @@ impl Quadratic {
                 len = 1;
             }
         } else {
-            let d = b.mul_add(b, -4. * a * c);
+            let d = detmath::mul_add(b, b, -4. * a * c);
             if d >= 0. {
-                let q = -0.5 * (b + d.sqrt().copysign(b));
+                let q = -0.5 * (b + detmath::sqrt(d).copysign(b));
                 if q == 0. {
                     r[0] = -b / (2. * a);
                     len = 1;

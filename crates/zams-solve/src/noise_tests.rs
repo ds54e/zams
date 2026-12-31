@@ -165,6 +165,17 @@ fn flicker_density_checks_frequency_before_zero_power() -> Result<()> {
 }
 
 #[test]
+fn flicker_density_handles_scaled_phasors_outside_binary64_range() -> Result<()> {
+    use crate::device::NoiseDensity;
+    // Neither squared magnitude nor frequency squared fits in a binary64.
+    for hz in [f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX] {
+        let power = Z::new(hz, hz).power();
+        assert!((power.density(hz, 2.)? - 2.).abs() <= 4. * f64::EPSILON);
+    }
+    Ok(())
+}
+
+#[test]
 fn flicker_clock_requires_a_representable_cell_width() -> Result<()> {
     let mut b = crate::CircuitBuilder::new();
     let v = b.node("v");

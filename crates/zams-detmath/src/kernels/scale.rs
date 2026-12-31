@@ -1,13 +1,30 @@
-// All three exponential kernels pass a reduced significand near one and
-// an exponent in [-1075, 1024]. Keep the first multiplication normal so a
-// subnormal result rounds only once, in the final multiplication.
-pub(super) fn scalbn(mut x: f64, mut n: i32) -> f64 {
-    if n > 1023 {
-        x *= 2.0;
-        n -= 1;
-    } else if n < -1022 {
-        x *= f64::from_bits((1023 - 54) << 52);
-        n += 54;
-    }
-    x * f64::from_bits(((n + 1023) as u64) << 52)
+//! Native solver entry point. Share the binary64 implementations with the
+//! preload library, but omit the C exports and the OSDI-only exp2 table.
+// The fdlibm kernels retain upstream polynomial coefficients and evaluation order.
+#![allow(
+    clippy::approx_constant,
+    clippy::excessive_precision,
+    clippy::needless_late_init
+)]
+
+mod atan;
+mod bits;
+mod exp;
+mod hyperbolic;
+mod log;
+mod log1p;
+mod pow;
+
+pub(crate) use bits::{floor, sqrt};
+use bits::{get_high_word, scalbn, with_set_high_word, with_set_low_word};
+pub(crate) use exp::{exp, expm1};
+pub(crate) use hyperbolic::{atanh, cosh, sinh, tanh};
+pub(crate) use {atan::atan, log::log, log1p::log1p, pow::pow};
+
+// The C wrappers retain their published exponential evaluation order.
+// Device models use compensated range reduction.
+pub(crate) fn compensated_exp(x: f64) -> f64 {
+    exp::kernel::<true, false>(x)
 }
+
+pub(crate) mod scalar;
