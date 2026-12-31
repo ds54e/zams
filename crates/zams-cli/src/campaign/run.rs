@@ -576,10 +576,12 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     if variation != "all" {
         flags.insert("--variation".into(), variation.clone());
     }
-    flags.insert("--threads".into(), "1".into());
+    // The outer trial pool owns the worker budget. Each individual solve
+    // stays serial, independent of how the campaign was partitioned.
     if crate::outcome::json() {
-        crate::outcome::report().threads = Some(super::threads(&flags)?);
+        crate::outcome::report().threads = Some(threads);
     }
+    flags.insert("--threads".into(), "1".into());
     flags.insert("--param-seed".into(), seed.to_string());
     let path = Path::new(super::required(&flags, "--netlist")?);
     let sources = parse_corners(&flags, corners)?;
