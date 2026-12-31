@@ -11,10 +11,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
 from unittest import mock
+import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 WORKFLOWS = SCRIPTS.parent / ".github/workflows"
@@ -410,26 +412,69 @@ class PublicWorkflows(unittest.TestCase):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
         script = textwrap.dedent(verify.split("        run: |\n")[1])
         tag = "v1.2.3-rc.0"
-        env = dict(os.environ, RELEASE_TAG=tag)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # Archive verification must ignore modules on the caller's Python path.
+            (Path(tmp) / "tarfile.py").write_text("raise RuntimeError('shadow tarfile')\n")
+            env = dict(os.environ, RELEASE_TAG=tag, PYTHONPATH=tmp)
+            root = Path(tmp) / "dist"
+            root.mkdir()
+            common = ["LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt"]
+            common += ["LICENSES/" + p.name for p in (SCRIPTS.parent / "LICENSES").glob("*.txt")]
+
+            def pack(asset, extra=()):
+                # Recompute the sidecar even for canaries so only the member check can catch them.
+                names = common + list(extra)
+                ext = ".exe" if asset.suffix == ".zip" else ""
+                if asset.name.startswith("zams-cosim-runners-"):
+                    names.extend(["zams-veryl-cosim" + ext, "zams-celox-cosim" + ext])
+                    if not ext:
+                        names.extend(["zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"])
+                else:
+                    names.append("zams" + ext)
+                if ext:
+                    with zipfile.ZipFile(asset, "w") as archive:
+                        for name in names:
+                            archive.writestr(name, b"fixture")
+                else:
+                    with tarfile.open(asset, "w:gz") as archive:
+                        licenses = tarfile.TarInfo("LICENSES")
+                        licenses.type = tarfile.DIRTYPE
+                        archive.addfile(licenses)
+                        for name in names:
+                            archive.addfile(tarfile.TarInfo(name))
+                digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+                (root / f"{asset.name}.sha256").write_text(f"{digest}  {asset.name}\n")
+
             shared = ("linux-x86_64.tar.gz", "linux-aarch64.tar.gz", "windows-x86_64.zip")
             for package, platforms in (("zams", (*shared, "macos-aarch64.tar.gz")), ("zams-cosim-runners", shared)):
                 for platform in platforms:
-                    asset = root / f"{package}-{tag}-{platform}"
-                    asset.write_bytes(asset.name.encode())
-                    digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-                    (root / f"{asset.name}.sha256").write_text(f"{digest}  {asset.name}\n")
+                    pack(root / f"{package}-{tag}-{platform}")
 
-            def check(success):
+            def check(success, rejected=None):
                 sums = root / "SHA256SUMS"
                 sums.unlink(missing_ok=True)
                 result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 if success:
                     self.assertEqual(len(sums.read_text().splitlines()), 7)
+                    self.assertEqual(result.stdout.count(b"archive members OK"), 7)
+                if rejected:
+                    self.assertIn(rejected.encode(), result.stderr)
 
             check(True)
+            for asset in sorted(root.glob("zams-*")):
+                if asset.suffix == ".sha256":
+                    continue
+                with self.subTest(asset=asset.name):
+                    pack(asset, ["LICENSES/canary.osdi"])
+                    check(False, "forbidden model or shared library 'LICENSES/canary.osdi'")
+                    pack(asset)
+            cli = root / f"zams-{tag}-linux-x86_64.tar.gz"
+            for member in ("model.so", "model.dylib", "model.DLL", "model.so.1", "model.bin", "zams"):
+                with self.subTest(member=member):
+                    pack(cli, [member])
+                    check(False, repr(member))
+            pack(cli)
             extra = root / "unexpected.zip"
             extra.touch()
             check(False)

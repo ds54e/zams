@@ -460,6 +460,47 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+          # Inspect every member before signing, including files under LICENSES.
+          python3 -I - "${assets[@]}" <<'PY'
+          import stat, sys, tarfile, zipfile
+          from pathlib import PurePosixPath
+
+          def members(asset):
+              if asset.endswith(".zip"):
+                  with zipfile.ZipFile(asset) as archive:
+                      for entry in archive.infolist():
+                          kind = stat.S_IFMT(entry.external_attr >> 16)
+                          expected = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+                          yield entry.orig_filename, entry.is_dir(), kind in (0, expected)
+              else:
+                  with tarfile.open(asset, "r:gz") as archive:
+                      for entry in archive:
+                          yield entry.name, entry.isdir(), entry.isdir() or entry.isfile()
+
+          for asset in sys.argv[1:]:
+              files = {"LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt",
+                       "LICENSES/Apache-2.0.txt", "LICENSES/BSD-3-Clause.txt", "LICENSES/ECL-2.0.txt",
+                       "LICENSES/MIT.txt", "LICENSES/MPL-2.0.txt"}
+              ext = ".exe" if asset.endswith(".zip") else ""
+              if asset.startswith("zams-cosim-runners-"):
+                  files.update({"zams-veryl-cosim" + ext, "zams-celox-cosim" + ext})
+                  if not ext:
+                      files.update({"zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"})
+              else:
+                  files.add("zams" + ext)
+              dirs = {str(d) for f in files for d in PurePosixPath(f).parents if str(d) != "."}
+              for name, directory, valid in members(asset):
+                  if name.lower().endswith((".osdi", ".so", ".dylib", ".dll")):
+                      sys.exit(f"{asset}: forbidden model or shared library {name!r}")
+                  allowed = dirs if directory else files
+                  path = name.removesuffix("/") if directory else name
+                  if not valid or path not in allowed:
+                      sys.exit(f"{asset}: unexpected or duplicate archive member {name!r}")
+                  allowed.remove(path)
+              if files:
+                  sys.exit(f"{asset}: missing archive members {sorted(files)}")
+              print(f"{asset}: archive members OK")
+          PY
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

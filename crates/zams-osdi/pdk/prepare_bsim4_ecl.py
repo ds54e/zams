@@ -3,6 +3,7 @@
 """Build the UC Berkeley BSIM Research Group's BSIM4 4.8.3 offline.
 
     python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py "$ZAMS_OSDI_DIR" target/bsim4_ecl.osdi
+    python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py --provenance-check "$ZAMS_OSDI_DIR"
 
 Requires the pinned osdi.h and tarballs/ngspice-47.tar.gz, Python 3.9+
 and either a C11 compiler with an ELF linker or an x64 MSVC developer prompt.
@@ -22,6 +23,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -1649,7 +1651,7 @@ def compiler_flags(march, *, simd=None):
     return flags
 
 
-def build(root, output, tmp, *, march=None, simd=None, rust_taylor_path=None):
+def prepare_sources(root, tmp, rust_taylor_path=None):
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1701,28 +1703,48 @@ def build(root, output, tmp, *, march=None, simd=None, rust_taylor_path=None):
         # load, specialized loads and the Berkeley DEXP macro alike.
         text = re.sub(r"\b(exp|log)\s*\(", r"zams_det_\1_f64(", text)
         (tmp / name).write_text(text)
+    return set(src)
+
+
+def build(root, output, tmp, *, march=None, simd=None, rust_taylor_path=None):
+    prepare_sources(root, tmp, rust_taylor_path)
     build_images(tmp, output, march, simd)
+
+
+def image_variants(march, simd):
+    if march is None and default_march() == "x86-64-v3":
+        return [("x86-64-v3", simd), ("x86-64-v2", False)]
+    return [(march or default_march(), simd)]
 
 
 def build_images(tmp, output, march, simd):
     model = tmp / "model.osdi"
-    if march is None and default_march() == "x86-64-v3":
+    variants = image_variants(march, simd)
+    if len(variants) == 2:
         # Generate both images from exactly the same headers. Audit both
         # before publishing either. An ELF trailer binds the optional
         # companion to this build without changing the portable ABI.
         fast = tmp / "model.x86-64-v3.osdi"
-        link_model(tmp, fast, "x86-64-v3", simd)
-        link_model(tmp, model, "x86-64-v2", False)
+        link_model(tmp, fast, *variants[0])
+        link_model(tmp, model, *variants[1])
         with model.open("ab") as file:
             file.write(b"\0bsim4-ecl-x86-64-v3:" + hashlib.sha256(fast.read_bytes()).hexdigest().encode())
         fast.replace(output.with_suffix(".x86-64-v3.osdi"))
     else:
-        link_model(tmp, model, march or default_march(), simd)
+        link_model(tmp, model, *variants[0])
     model.replace(output)
 
 
+def cc_command(flags):
+    return [os.getenv("CC", "cc"), "-std=c11", "-pthread", *flags, "-fPIC"]
+
+
+def model_sources(tmp):
+    # The shim includes the transformed Berkeley .c files in this single TU.
+    return ["-I", tmp, HERE / "bsim4_ecl_osdi.c"]
+
+
 def link_model(tmp, target, march, simd):
-    source = HERE / "bsim4_ecl_osdi.c"
     flags = compiler_flags(march, simd=simd)
     if os.name == "nt":
         # Export the ABI globals as data, keeping all Berkeley internals private.
@@ -1736,7 +1758,7 @@ def link_model(tmp, target, march, simd):
         (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols) +
                                        "  ZAMS_OSDI_EVAL_BATCH_V1\n")
         command = [os.getenv("CC", "cl.exe"), "/nologo", "/std:c11", "/MT", "/O2",
-                   *flags, "/LD", "/I", tmp, source, "/link", "/Brepro", "/DEF:model.def",
+                   *flags, "/LD", "/I", tmp, HERE / "bsim4_ecl_osdi.c", "/link", "/Brepro", "/DEF:model.def",
                    "/OUT:model.osdi"]
     else:
         (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_BYPASS_WORDS_V2; ZAMS_OSDI_BYPASS_OFFSET_V2; ZAMS_OSDI_BSIM4_OVERWRITE_V1; ZAMS_OSDI_MX_HOT_V1; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; ZAMS_OSDI_EVAL_BATCH_V1; ZAMS_OSDI_SHARED_SIZE_V1; local: *; };")
@@ -1746,8 +1768,7 @@ def link_model(tmp, target, march, simd):
             (tmp / "symbols").write_text("".join(f"_{s.strip()}\n" for s in names.split(";") if s.strip()))
             linker = ["-dynamiclib", "-Wl,-no_uuid,-install_name,@rpath/bsim4_ecl.osdi",
                       "-Wl,-exported_symbols_list,symbols"]
-        command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *flags,
-                   *linker, "-fPIC", "-I", tmp, source, "-lm", "-o", target]
+        command = [*cc_command(flags), *linker, *model_sources(tmp), "-lm", "-o", target]
     subprocess.run(command, cwd=tmp, check=True)
     if platform.system() == "Linux":
         if march == "x86-64":
@@ -1761,29 +1782,141 @@ def link_model(tmp, target, march, simd):
         subprocess.run([sys.executable, "-I", HERE / "check_osdi_isa.py", *mode, target], check=True)
 
 
+# Hash the sorted "sha256sum" records (names and contents) separately for
+# the Apache-2.0 OR MIT adapter and the fresh build tree. The latter covers
+# the transformed ECL-2.0 sources with ngspice-47 BSD-3-Clause changes, all
+# generated headers and the byte-identical MPL-2.0 osdi_0_4.h as osdi.h.
+ADAPTER = {"bsim4_ecl_osdi.c", "bsim4_ecl_shim.h", "bsim4_ecl_math.h", "bsim4_ecl_batch.h"}
+AX_ADAPTER = {"bsim4_ecl_ax.h", "bsim4_ecl_soa.h"}
+ADAPTER_SHA256 = "58bb2bf6d349728b6681e2139dfcd0405b9fe91523984a2097f0b187aa65141a"
+GENERATED = {"bind.h", "jac.h", "params.h", "thermal.h", "bsim4_math_tables.h",
+             "sky130_caps.h", "sky130_overwrite.h", "sky130_current.h", "sky130_taylor.h"}
+AX_GENERATED = {f"sky130_ax_{name}.h" for name in
+                ("bias", "count", "exact", "iv", "iv_scalar", "jac", "junction", "params", "rhs")}
+PREPARED_SHA256 = "e4ca10ab38eca165b22b0f00fe2b030a9a0b7ddb948d2fd7f9a519d73ad46e5a"
+
+
+def check_inventory(directory, names, expected):
+    records = []
+    for name in sorted(names):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"expected regular file: {path}")
+        records.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}\n")
+    digest = hashlib.sha256("".join(records).encode()).hexdigest()
+    if digest != expected:
+        raise ValueError(f"{directory}: inventory SHA-256 mismatch: {digest}, expected {expected}")
+
+
+def dependencies(command, tmp, *, stdin=None, env=None):
+    output = subprocess.check_output([*command, "-M", "-MT", "model", "-MF", "-"],
+                                     cwd=tmp, input=stdin, env=env, text=True)
+    rule = output.replace("\\\n", " ").strip()
+    if not rule.startswith("model:") or "\n" in rule:
+        raise ValueError(f"unexpected cc -M output: {rule!r}")
+    # GCC and Clang quote spaces and '#' with backslashes and double '$' for make.
+    return {(tmp / name.replace("$$", "$")).resolve(strict=True)
+            for name in shlex.split(rule[len("model:"):])}
+
+
+def system_headers(cc, tmp):
+    # Probe just the standard, POSIX and intrinsic headers using the toolchain's
+    # own search path. Never grant a blanket exemption to an include directory.
+    headers = "stdlib stdatomic pthread stdbool stdint stdio string stddef math".split()
+    if "x86-64" in march_choices():
+        headers.extend(["emmintrin", "immintrin"])
+    probe = "".join(f"#include <{h}.h>\n" for h in headers)
+    env = os.environ.copy()
+    for key in ("CPATH", "C_INCLUDE_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
+                "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX"):
+        env.pop(key, None)
+    paths = dependencies([*cc, "-x", "c", "-"], tmp, stdin=probe, env=env)
+    # A compiler wrapper can force a local -include into both invocations.
+    # Only trust probe results inside the native C library or compiler SDK.
+    roots = {Path("/usr/include")}
+    if platform.system() == "Darwin":
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], env=env, text=True).strip()
+        roots.add(Path(sdk).resolve() / "usr/include")
+    for subdir in ("include", "include-fixed"):
+        path = Path(subprocess.check_output([cc[0], "-print-file-name=" + subdir],
+                                            env=env, text=True).strip())
+        if path.is_absolute():
+            roots.add(path.resolve())
+    return {path for path in paths if any(root in path.parents for root in roots)}
+
+
+def check_dependencies(cc, tmp, expected):
+    system = system_headers(cc, tmp)
+    actual = dependencies([*cc, *model_sources(tmp)], tmp)
+    unexpected = actual - expected - system
+    missing = expected - actual
+    if unexpected or missing:
+        raise ValueError(f"cc -M unexpected {sorted(map(str, unexpected))}, "
+                         f"missing {sorted(map(str, missing))}")
+    return len(actual & system)
+
+
+def provenance_check(root, tmp, march, simd):
+    upstream = prepare_sources(root, tmp)
+    check_inventory(HERE, ADAPTER | AX_ADAPTER, ADAPTER_SHA256)
+    check_inventory(tmp, upstream | GENERATED | AX_GENERATED | {"osdi.h"}, PREPARED_SHA256)
+    # b4.c supplies the parameter table and b4acld.c contributes to field
+    # selection. Neither is included directly in the model translation unit.
+    included = upstream - {"b4.c", "b4acld.c"}
+    for target, packed in image_variants(march, simd):
+        flags = compiler_flags(target, simd=packed)
+        expected = {HERE / name for name in ADAPTER}
+        expected.update(tmp / name for name in included | GENERATED | {"osdi.h"})
+        if "-DBSIM4_ENABLE_SIMD" in flags or "-DBSIM4_AX_AVX2_ONLY" in flags:
+            expected.update(HERE / name for name in AX_ADAPTER)
+            expected.update(tmp / name for name in AX_GENERATED)
+        count = check_dependencies(cc_command(flags), tmp, expected)
+        print(f"{target}: bsim4_ecl_osdi.c cc -M OK: {len(expected)} pinned inputs, "
+              f"{count} system headers")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--march", choices=march_choices(),
                         help="single target (x86-64 includes runtime-dispatched AVX2 and AVX-512F+VL)")
     parser.add_argument("--simd", action=argparse.BooleanOptionalAction,
                         help="enable packed AX kernels where supported (--no-simd for the scalar oracle)")
-    parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
-    parser.add_argument("output", type=Path)
+    parser.add_argument("--provenance-check", action="store_true",
+                        help="audit all model dependencies with cc -M without linking or writing output")
+    parser.add_argument("bundle", nargs="?", type=Path, help="defaults to ZAMS_OSDI_DIR")
+    parser.add_argument("output", nargs="?", type=Path, help="required for builds")
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")
     args = parser.parse_args(argv)
     if args.simd and "x86-64" not in march_choices():
         parser.error("--simd requires an x86-64 GCC or Clang build")
     if args.simd and args.march == "x86-64-v2":
         parser.error("--simd exceeds the x86-64-v2 baseline")
+    if args.provenance_check:
+        if os.name == "nt":
+            parser.error("--provenance-check requires GCC or Clang with -M")
+        if args.output or args.rust_taylor:
+            parser.error("--provenance-check takes no output or --rust-taylor")
+    else:
+        if args.output is None:
+            args.output, args.bundle = args.bundle, None
+        if not args.output or args.output.suffix != ".osdi":
+            parser.error("expected a .osdi destination")
+    if not args.bundle and os.getenv("ZAMS_OSDI_DIR"):
+        args.bundle = Path(os.environ["ZAMS_OSDI_DIR"])
     if not args.bundle:
         parser.error("supply bundle or set ZAMS_OSDI_DIR")
-    if args.output.suffix != ".osdi":
-        parser.error("expected a .osdi destination")
     return args
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.provenance_check:
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                provenance_check(args.bundle, Path(directory).resolve(), args.march, args.simd)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"BSIM4 provenance check failed: {error}")
+        sys.exit(0)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as directory:
         build(args.bundle, args.output, Path(directory), march=args.march,
