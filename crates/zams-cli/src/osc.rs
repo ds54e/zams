@@ -162,6 +162,7 @@ fn differentiate(
     config.initial_step = config.max_step;
     outcome::phase(Exit::Exec);
     crate::soa::check_assertions(deck, crate::soa::Scope::Point(0))?;
+    let stop = deck.tran.ok_or("missing .tran")?.1;
     let (mut orbit, probe) = options.shoot(deck)?;
     let swing = periodic::autonomous::swing(&orbit, probe);
     let checks = deck.resistances(&circuit)?;
@@ -171,6 +172,7 @@ fn differentiate(
         // Rebind the memoryless replay at the verified seam after startup.
         // The adjoint verifies closure on both meshes and each fine endpoint.
         let (time, state) = orbit.samples().next().ok_or("empty oscillator orbit")?;
+        sim.circuit.settle_startup_pulses(time, stop);
         sim.time = time;
         sim.x = state.into();
         let cross = state[probe.0];

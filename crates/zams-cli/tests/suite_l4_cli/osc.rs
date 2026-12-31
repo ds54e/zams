@@ -269,6 +269,40 @@ Ikick 0 x PWL(0 0 10p 0 20p 30m 100p 30m 110p 0)
 }
 
 #[test]
+fn issue_1550_autonomous_startup_accepts_only_settled_pulses() {
+    let tank = "* LC oscillator
+L1 t 0 10n
+C1 t 0 10p
+R1 t 0 200
+B1 t 0 I=-(10m*v(t)-3m*v(t)*v(t)*v(t))
+.tran 5p 60n";
+    for (pulse, pwl) in [
+        (
+            "Ik 0 t PULSE(0 1m 0 10p 10p 90p)",
+            "Ik 0 t PWL(0 0 10p 1m 100p 1m 110p 0)",
+        ),
+        (
+            "Vdd s 0 PULSE(0 1 0 100p 100p 1)\nRb s t 100k",
+            "Vdd s 0 PWL(0 0 100p 1)\nRb s t 100k",
+        ),
+    ] {
+        let deck = Deck::new(&format!("{tank}\n{pwl}\n.end"));
+        let reference = deck.frequency("v(t)");
+        deck.write(&format!("{tank}\n{pulse}\n.end"));
+        assert!((deck.frequency("v(t)") / reference - 1.).abs() < 1e-6);
+    }
+    // A flat segment at the shooting seam can hide a repeat or a later kick.
+    for drive in [
+        "Ik 0 t PULSE(0 1m 0 10p 10p 90p 2n)",
+        "Ik 0 t PULSE(0 1m 0 10p 10p 90p)\nI2 0 t PULSE(0 1m 59.9n 10p 10p 50p)",
+    ] {
+        let deck = Deck::new(&format!("{tank}\n{drive}\n.end"));
+        let out = deck.run(&["osc", "osc.sp", "--probe", "v(t)"], false);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires unforced"));
+    }
+}
+
+#[test]
 fn osc_preserves_autonomous_waveform_and_offers_human_ranking() {
     let deck = Deck::new(TANK);
     let pss = deck.pss("v(tank)");

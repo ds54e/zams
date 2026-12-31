@@ -18245,6 +18245,28 @@ impl Circuit {
         }
     }
 
+    /// Hold a completed startup pulse at its bias for autonomous replay.
+    /// An omitted period defaults to at least TSTOP. Shooting may extend
+    /// past that boundary, where the transient waveform would restart.
+    pub fn settle_startup_pulses(&mut self, start: f64, stop: f64) {
+        if !self.core.has_periodic_source || start > stop {
+            return;
+        }
+        for (_, _, src) in self.edit_sources() {
+            let Source::Pulse(p) = src else { continue };
+            let [_, (rise, _), (high, _), (fall, _), (next, _)] = p.points(p.delay);
+            // Reject any repetition in the startup run, even if the
+            // section happens to fall on a plateau of a later cycle.
+            if next >= stop && p.fall_end() <= p.period {
+                if fall <= start {
+                    *src = Source::Dc(p.lo);
+                } else if rise <= start && high >= stop {
+                    *src = Source::Dc(p.hi);
+                }
+            }
+        }
+    }
+
     pub(crate) fn autonomous_after(&self, start: f64) -> bool {
         !self.traits().smooth_src
             && self.core.sources.iter().all(|(_, _, src)| match src {
