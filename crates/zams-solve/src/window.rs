@@ -277,6 +277,7 @@ fn verify(
 }
 
 struct Candidate {
+    charge: crate::SourceChargeWindow,
     nominal: PortableCheckpoint,
     end: PortableCheckpoint,
     window: ClockWindow,
@@ -435,8 +436,11 @@ impl Plan<'_> {
         };
         sim.trajectory_hash = 0;
         let nominal = sim.window_checkpoint().map_err(failed)?;
-        let window = active(sim, self.edges[i + 1], Seam::Certified).map_err(failed)?;
+        let (window, charge) = sim
+            .record_source_window(|sim| active(sim, self.edges[i + 1], Seam::Certified))
+            .map_err(failed)?;
         let candidate = Candidate {
+            charge,
             nominal,
             end: sim.window_checkpoint().map_err(failed)?,
             window,
@@ -591,8 +595,11 @@ impl Candidate {
     ) -> Trial<(ClockWindow, PortableCheckpoint)> {
         let prior = sim.stats.clone();
         let hash = sim.trajectory_hash;
+        let mut charge = sim.source_charge_ledger().clone();
         sim.install_window(&self.end)
             .map_err(|_| Rejection::Speculation)?;
+        self.charge.append(&mut charge);
+        sim.install_source_prefix(charge);
         *restart = sim.needs_window_replay().then_some(prefix);
         merge_stats(&mut sim.stats, &prior, self.window.samples.len());
         if sim.config.observe_trajectory_hash {
@@ -1165,6 +1172,7 @@ struct CoarsePlan<'a> {
 }
 
 struct FineWindow {
+    charge: crate::SourceChargeWindow,
     window: ClockWindow,
     end: Arc<Boundary>,
     stats: Stats,
@@ -1289,10 +1297,12 @@ impl<'a> CoarsePlan<'a> {
         } else {
             Seam::Certified
         };
-        let window = active(&mut sim, self.edges[i + 1], seam)?;
+        let (window, charge) =
+            sim.record_source_window(|sim| active(sim, self.edges[i + 1], seam))?;
         sim.config.osdi_workers = self.template.config.osdi_workers;
         let end = Arc::new(Boundary::capture(&sim)?);
         Ok(FineWindow {
+            charge,
             window,
             end,
             stats: sim.stats,
@@ -1447,7 +1457,9 @@ pub fn run_coarse_parareal_windows(
         .and_then(|windows| {
             let mut stats = sim.stats.clone();
             let mut hash = sim.trajectory_hash;
+            let mut charge = sim.source_charge_ledger().clone();
             for fine in &windows {
+                fine.charge.append(&mut charge);
                 let mut next = fine.stats.clone();
                 merge_stats(&mut next, &stats, fine.window.samples.len());
                 stats = next;
@@ -1466,6 +1478,7 @@ pub fn run_coarse_parareal_windows(
                 .install(sim)
                 .map_err(|_| Rejection::Speculation)?;
             sim.stats = stats;
+            sim.install_source_prefix(charge);
             sim.trajectory_hash = hash;
             report
                 .run
@@ -1663,6 +1676,21 @@ mod tests {
             reference.accepted_charge()
         ));
         assert!(same_stamp(sim.accepted_qdot(), reference.accepted_qdot()));
+        Ok(())
+    }
+
+    #[test]
+    fn charge_windows_exclude_warmup_and_replay_gear_from_the_live_prefix() -> Result<()> {
+        for method in [Method::TrBdf2, Method::Gear2] {
+            let mut sim = inverter(256)?;
+            sim.config.method = method;
+            let windows = run_clock_windows(&mut sim, plan(5, 4))?;
+            assert!(windows[1..].iter().all(|w| w.seam == Seam::Certified));
+            let mut reference = inverter(256)?;
+            reference.config.method = method;
+            reference.advance(5. * PERIOD)?;
+            assert_eq!(sim.source_charge_ledger(), reference.source_charge_ledger());
+        }
         Ok(())
     }
 
