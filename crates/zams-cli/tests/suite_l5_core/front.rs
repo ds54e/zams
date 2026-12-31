@@ -19765,6 +19765,47 @@ fn issue_1166_schmitt_timing_resolves_regeneration_even_on_a_coarse_print_grid()
 }
 
 #[test]
+fn mixed_bsim4_mismatch_matches_spice_model_and_instance_draws() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let deck = Deck::new("");
+    for (width, threshold) in [("5u", "{0.45+dv}"), ("{5u+dv*1u}", "0.45")] {
+        let mos = format!(
+            ".param dv=agauss(0,0.01,1)
+M1 out g 0 0 nm w={width} l=0.5u
+.model nm nmos level=54 version=4.8 toxe=4n vth0={threshold} u0=0.04 k1=0.5 k2=0"
+        );
+        deck.write(
+            "test.sp",
+            &format!("amp\nVdd vdd 0 1.8\nVg g 0 dc 0.7 ac 1\nR1 vdd out 2k\n{mos}\n.end"),
+        );
+        deck.write(
+            "amp.scs",
+            &format!(
+                "simulator lang=spectre
+Vdd (vdd 0) vsource dc=1.8
+Vg (g 0) vsource dc=0.7 mag=1
+R1 (vdd out) resistor r=2k
+simulator lang=spice
+{mos}"
+            ),
+        );
+        for mode in ["dcmatch", "acmatch"] {
+            let mut args = vec!["--osdi", lib.to_str().unwrap(), "--probe", "v(out)"];
+            if mode == "acmatch" {
+                args.extend(["--start", "1k"]);
+            }
+            let reference = output(deck.run(mode, &args));
+            let slope = reference.lines().nth(1).unwrap().split(',').nth(4).unwrap();
+            assert!(slope.parse::<f64>().unwrap().abs() > 1e-5);
+            assert_eq!(output(deck.run_netlist("amp.scs", mode, &args)), reference);
+        }
+    }
+}
+
+#[test]
 fn issue_1188_off_bsim4_switch_preserves_ac_sensitivity_and_mismatch() {
     let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
     if !lib.is_file() {

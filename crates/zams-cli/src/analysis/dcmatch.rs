@@ -69,7 +69,8 @@ impl Axis {
         };
         // A later assignment (including a descriptor alias) wins. Label the
         // slot on an unconfigured builder; no device setup or OP is needed.
-        let mut marker = crate::native::instance(&deck.osdi_libraries, &card.model_type)?;
+        let descriptor = deck.osdi_descriptor(card);
+        let mut marker = crate::native::instance(&deck.osdi_libraries, descriptor)?;
         marker.set_real_param(scope, name, 0.)?;
         if *model {
             for (key, _) in &card.numeric[position + 1..] {
@@ -77,8 +78,7 @@ impl Axis {
             }
         } else {
             for [key, value] in &args[position + 1..] {
-                if !value.starts_with('"')
-                    && !crate::native::instance_temperature(&card.model_type, key)
+                if !value.starts_with('"') && !crate::native::instance_temperature(descriptor, key)
                 {
                     marker.set_param_numeric(scope, key, 1.)?;
                 }
@@ -297,14 +297,13 @@ fn changes(
                     .collect::<Vec<_>>();
                 let nominal = layouts[instance]
                     .get_or_init(|| {
-                        crate::native::configured_arena(center, e, &center.osdi_libraries, &pins)
+                        crate::native::configured_arena(center, e, &pins)
                             .map(|arena| Layout::of(&arena))
                             .map_err(|e| e.to_string())
                     })
                     .as_ref()
                     .map_err(Clone::clone)?;
-                let shifted =
-                    crate::native::configured_arena(side, f, &side.osdi_libraries, &pins)?;
+                let shifted = crate::native::configured_arena(side, f, &pins)?;
                 if nominal.collapsed != shifted.collapsed_pairs()
                     || nominal.mapping != shifted.scatter().node_mapping
                     || nominal.external != shifted.scatter().local_to_external
@@ -336,7 +335,7 @@ fn changes(
                 if a[1] != b[1] {
                     // A temperature draw changes setup itself. There is no
                     // descriptor slot to perturb on the nominal instance.
-                    if crate::native::instance_temperature(&model.model_type, &a[0]) {
+                    if crate::native::instance_temperature(center.osdi_descriptor(model), &a[0]) {
                         if !supports_pairs {
                             return Err(
                                 format!("unsupported temperature draw for {command}").into()

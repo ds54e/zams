@@ -1236,15 +1236,30 @@ impl LoadedDeck {
                 .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(ty)))
     }
 
-    fn builtin_bsim4(&self, card: &zams_solve::ModelCard) -> bool {
+    // Mixed Spectre decks can retain the original NMOS/PMOS level card.
+    // Use the solver's descriptor preference for both slot counting and
+    // replaying an instance during mismatch analysis.
+    fn bsim4_descriptor(&self, card: &zams_solve::ModelCard) -> Option<&'static str> {
         use zams_cli::pdk_install::Engine;
-        // Mixed Spectre decks can retain the original NMOS/PMOS level card.
-        // Match the solver's descriptor preference before counting OSDI slots.
         let ty = card.model_type.as_str();
-        Engine::for_card_with_strings(ty, &card.numeric, &card.strings) == Some(Engine::Bsim4)
-            && (ty != "bsim4" || !self.known_model_type(ty))
-            && !self.known_model_type("bsim4_ecl")
-            && (ty == "bsim4_ecl" || !self.known_model_type("bsim4va"))
+        if Engine::for_card_with_strings(ty, &card.numeric, &card.strings) != Some(Engine::Bsim4) {
+            return None;
+        }
+        Some(match ty {
+            "bsim4" if self.known_model_type(ty) => "bsim4",
+            "bsim4_ecl" => "bsim4_ecl",
+            _ if self.known_model_type("bsim4_ecl") => "bsim4_ecl",
+            _ => "bsim4va",
+        })
+    }
+
+    fn builtin_bsim4(&self, card: &zams_solve::ModelCard) -> bool {
+        self.bsim4_descriptor(card)
+            .is_some_and(|ty| !self.known_model_type(ty))
+    }
+
+    pub(super) fn osdi_descriptor<'a>(&self, card: &'a zams_solve::ModelCard) -> &'a str {
+        self.bsim4_descriptor(card).unwrap_or(&card.model_type)
     }
 
     pub(super) fn builtin_bsim4_instance(&self, e: &zams_solve::SpiceElement) -> bool {

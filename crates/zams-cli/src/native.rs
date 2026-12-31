@@ -1,8 +1,8 @@
 //! Rebuild a private OSDI instance with the deck's configured values and native defaults.
-use crate::{expr::scalar, Result};
+use crate::{deck::LoadedDeck, expr::scalar, Result};
 use std::sync::Arc;
 use zams_osdi::{abi, InstanceBuilder, ModelInfo, OsdiArena, OsdiError, OsdiLibrary, ParamScope};
-use zams_solve::{SpiceDeck, SpiceElement};
+use zams_solve::SpiceElement;
 
 #[derive(Debug)]
 pub(super) struct LoadError {
@@ -132,9 +132,8 @@ pub(super) fn instance_temperature(descriptor: &str, key: &str) -> bool {
 }
 
 pub(super) fn configured_arena(
-    deck: &SpiceDeck,
+    deck: &LoadedDeck,
     e: &SpiceElement,
-    libs: &[Arc<OsdiLibrary>],
     pins: &[u32],
 ) -> Result<OsdiArena> {
     let option = |key: &str, default| deck.options.get(key).map_or(Ok(default), |s| scalar(s));
@@ -143,7 +142,8 @@ pub(super) fn configured_arena(
         .models
         .get(model)
         .ok_or_else(|| format!("missing model {model}"))?;
-    let mut builder = instance(libs, &card.model_type)?;
+    let descriptor = deck.osdi_descriptor(card);
+    let mut builder = instance(&deck.osdi_libraries, descriptor)?;
     let tnom = option("tnom", 27.)?;
     if !card
         .numeric
@@ -158,6 +158,11 @@ pub(super) fn configured_arena(
     for (k, v) in &card.numeric {
         builder.set_param_numeric(ParamScope::Model, k, *v)?;
     }
+    // The SPICE level card fixes polarity even when TYPE is absent or overridden.
+    if bsim(descriptor) && matches!(card.model_type.as_str(), "nmos" | "pmos") {
+        let polarity = if card.model_type == "pmos" { -1. } else { 1. };
+        builder.set_param_numeric(ParamScope::Model, "type", polarity)?;
+    }
     for (k, v) in &card.strings {
         builder.set_string_param(ParamScope::Model, k, v)?;
     }
@@ -170,10 +175,10 @@ pub(super) fn configured_arena(
         }
     }
     let mut temp = option("temp", 27.)?;
-    if bsim(&card.model_type) {
+    if bsim(descriptor) {
         temp = zams_osdi::mos::take_bsim_temperature(&mut inputs, temp);
     }
-    if card.model_type == "bsimcmg_va" {
+    if descriptor == "bsimcmg_va" {
         let default = card
             .numeric
             .iter()
