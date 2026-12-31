@@ -1135,6 +1135,21 @@ write s.raw
 }
 
 #[test]
+fn issue_1633_dc_only_voltage_port_saves_the_drive_current() {
+    both_modes(
+        "loaded DC port
+V1 in 0 dc 1 portnum 1 z0 50
+R1 in 0 50
+.control
+op
+print i(v1)
+.endc
+.end",
+        |_, out| assert_eq!(printed(out, "i(v1)"), [-0.01]),
+    );
+}
+
+#[test]
 fn issue_1633_voltage_ports_save_the_drive_current_by_default() {
     both_modes(
         "loaded port

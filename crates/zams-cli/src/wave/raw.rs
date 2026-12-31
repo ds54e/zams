@@ -91,6 +91,7 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
     for e in deck.elements() {
         pins.extend(&e.nodes);
     }
+    // DC-only voltage ports have a named drive with no polar AC parameters.
     let drives = deck.rf.ports.iter().filter(|p| p.source_ac.is_some());
     for port in drives.clone() {
         pins.extend(&port.pins);
