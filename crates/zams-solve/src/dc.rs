@@ -990,7 +990,18 @@ impl Circuit {
         }
         let entry = sample.sweep_snapshot();
         let bypass = sample.snapshot_bypass();
-        let verdict = dc_root::check(&sample, t, x, clean);
+        let replay = self
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .inner
+            .restore_dc_inputs(t, x, self.core.gmin);
+        let verdict = replay
+            .map_err(|_| "clean native replay")
+            .and_then(|()| dc_root::check(&sample, t, x, clean));
         let restored = sample.native_restore(&entry);
         sample.restore_bypass(bypass.as_deref());
         restored.map_err(|_| "clean native rollback")?;

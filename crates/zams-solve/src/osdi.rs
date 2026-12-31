@@ -11049,6 +11049,19 @@ impl Native {
             && same_state(&self.x, x)
     }
 
+    // A private callback can advance its history even on an unlimited
+    // residual. Re-evaluating the accepted endpoint needs the inputs to
+    // that callback. Never rewind across a different sample or arena write.
+    pub(super) fn restore_dc_inputs(&self, t: f64, x: &[f64], gmin: f64) -> Result<()> {
+        let mut arenas = self.pool.lock().unwrap();
+        if !arenas.history_dependent.is_empty()
+            && self.same_sample(t, x, Analysis::Dc, gmin, &arenas)
+        {
+            arenas.restore(&self.residual_history)?;
+        }
+        Ok(())
+    }
+
     // The unlimited balance check owns the flow, while q and local_charge
     // remain in this workspace. Validate and capture under one arena lock.
     pub(super) fn sample_endpoint(
@@ -11711,8 +11724,10 @@ impl Native {
                 || (matches!(form, StampForm::Standalone)
                     && tangent_source != TangentSource::FrozenEndpoint));
         arenas.invalidate()?;
-        // Replay these inputs for a Jacobian upgrade or endpoint recheck.
-        if !mode.limit && (!need_jacobian || bypass) {
+        // A DC recovery lane can also certify its root with a full
+        // Jacobian. Keep that sample's inputs for the independent audit.
+        let replay_dc = mode.analysis == Analysis::Dc && !arenas.history_dependent.is_empty();
+        if !mode.limit && (!need_jacobian || bypass || replay_dc) {
             arenas.save_history(&mut self.residual_history, self.workers)?;
         }
         // Use the same per-descriptor rounding in scalar and colored trials.
@@ -21953,6 +21968,24 @@ mod tests {
         assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
         c.sample_endpoint(0., &x, report, true)?;
         assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clean_dc_audit_replays_private_inputs_without_advancing_history() -> Result<()> {
+        let c = mixed_modes()?;
+        let branch = c.branch("vd").unwrap().0;
+        // Each call to the stateful MOS adds 10 uA to its next drain
+        // current. Start away from cold history and solve twice.
+        c.flow(0., &c.initial())?;
+        for _ in 0..2 {
+            let before = f64::from_bits(hidden(&c));
+            let root = c.dc(0., &Backend::Sparse)?;
+            // The undriven pad also returns 0.1 V through its 1 Tohm leg.
+            assert!((root[branch] + before + 0.1 / 1e12).abs() < 1e-15);
+            assert_eq!(c.dc_stats().clean_warning, None);
+            assert_eq!(f64::from_bits(hidden(&c)), before + 1e-5);
+        }
         Ok(())
     }
 
