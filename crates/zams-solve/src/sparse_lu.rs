@@ -781,6 +781,26 @@ fn check_blocks(
             matches!(referenced[i], Reference::Restored { .. })
                 && matches!(referenced[j], Reference::Restored { .. })
         });
+        // A long passive wire can have a small rcond solely because its
+        // resolved end conductances are spread over many nodes. Prove
+        // rank from the actual stamp, then still check island drift and
+        // the residual of this particular solution.
+        let weak_rank = rcond <= 2. * crate::linear::rank_threshold(n);
+        let resolved_shunt = |branch_threshold| {
+            rcond.is_finite()
+                && rcond > 0.
+                && shunted_conductance_block(
+                    a,
+                    pairs,
+                    pattern,
+                    &certificate.original,
+                    branch_threshold,
+                )
+        };
+        // Require strong internal branches on a forward solve. A weak
+        // tie between two islands can conceal an offset on just one of
+        // them even when their combined shunt is well resolved.
+        let wire = policy == RankPolicy::Strict && weak_rank && resolved_shunt(f64::EPSILON.sqrt());
         // A weakly tied island can follow an erroneous active voltage
         // exactly, leaving no residual on the island itself. Propagate the
         // signed residual of the whole block through the equilibrated LU.
@@ -788,7 +808,7 @@ fn check_blocks(
         // coupling without amplifying unrelated roundoff by the worst mode.
         let unresolved_cut = if !weak_tie {
             false
-        } else if rcond <= 2. * crate::linear::rank_threshold(n) {
+        } else if weak_rank && !wire {
             true
         } else {
             #[derive(Default)]
@@ -831,7 +851,7 @@ fn check_blocks(
         // Asymmetric device stamps cannot use reciprocal reference
         // restoration. A Newton correction can still be useful below
         // the rank threshold if the block is nonsingular and accurate.
-        let rank_loss = !grounded && rcond <= crate::linear::rank_threshold(n);
+        let rank_loss = !grounded && !wire && rcond <= crate::linear::rank_threshold(n);
         let reject_rank = match policy {
             RankPolicy::Strict | RankPolicy::Adjoint => rank_loss,
             RankPolicy::NonlinearNewton | RankPolicy::InteriorNewton => {
@@ -845,9 +865,7 @@ fn check_blocks(
         let suspect = unresolved_cut || reject_rank;
         let shunted = suspect
             && policy == RankPolicy::Adjoint
-            && rcond.is_finite()
-            && rcond > 0.
-            && shunted_conductance_block(a, pairs, pattern, &certificate.original);
+            && resolved_shunt(crate::linear::rank_threshold(1));
         if (suspect && !shunted)
             || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
         {
@@ -869,6 +887,7 @@ fn shunted_conductance_block(
     pairs: &[(usize, usize)],
     pattern: &CscPattern,
     original: &[f64],
+    branch_threshold: f64,
 ) -> bool {
     let mut shunt = 0.;
     let mut weakest = f64::INFINITY;
@@ -878,7 +897,7 @@ fn shunted_conductance_block(
         if i != j || d <= 0. {
             return false;
         }
-        let margin = crate::linear::rank_threshold(1) * d;
+        let margin = branch_threshold * d;
         // Allow half an ulp of the final diagonal per contribution.
         // Compensate the subtraction so reordering the branches does
         // not itself create a shunt or consume the assembly allowance.

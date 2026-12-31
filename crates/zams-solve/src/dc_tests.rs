@@ -5973,3 +5973,19 @@ fn rejected_bjt_feedback_restores_direct_device_history() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn long_wire_needs_a_resolved_dc_return() -> Result<()> {
+    let mut deck = String::new();
+    for i in 0..1000 {
+        deck.push_str(&format!("R{i} t{i} t{} 0.1\n", i + 1));
+    }
+    let floating = crate::parse_netlist(&deck)?;
+    assert!(floating.dc(0., &Backend::Sparse).is_err());
+    deck.push_str("V1 v 0 2\nRu v t0 10meg\nRd t1000 0 10meg");
+    let c = crate::parse_netlist(&deck)?;
+    let x = c.dc(0., &Backend::Sparse)?;
+    let far = x[c.node("t1000").unwrap().0];
+    assert!((far - 20e6 / (20e6 + 100.)).abs() < 1e-7, "{far}");
+    Ok(())
+}
