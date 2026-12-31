@@ -248,6 +248,44 @@ fn ideal_nrz_width_is_independent_of_transition_history() {
 }
 
 #[test]
+fn pam4_spacing_uses_settled_rails_despite_overshoot() {
+    let dir = test_dir::create("pam4-ringing");
+    let file = dir.join("out.zwf");
+    let mut w = Writer::new(
+        File::create(&file).unwrap(),
+        &["time_s".into(), "out".into()],
+    )
+    .unwrap();
+    let mut old = 0.5;
+    for i in 0..256 {
+        let level = [-1.5, 1.5, -1.5, 0.5, -0.5, 0.5][i % 6];
+        let peak = level + 0.2 * (level - old);
+        for (phase, value) in [(0., old), (0.2, peak), (0.35, level)] {
+            w.row(&[(i as f64 + phase) * UI, value]).unwrap();
+        }
+        old = level;
+    }
+    w.finish().unwrap();
+    for offset in [0., 0.1] {
+        let mut flags = vec!["--modulation", "pam4"];
+        if offset != 0. {
+            flags.extend(["--threshold", "0.1"]);
+        }
+        let result = report(&file, &flags);
+        let eyes = result["eyes"].array();
+        assert_eq!(eyes.len(), 3);
+        for (eye, mid) in eyes.iter().zip([-1., 0., 1.]) {
+            assert!(
+                (eye["threshold"].number() - (mid + offset)).abs() < 1e-12,
+                "{eye:?}"
+            );
+            assert!(eye["eye_width"].number() > 0.8 * UI, "{eye:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pam4_jitter() {
     let dir = test_dir::create("pam4");
     let file = dir.join("out.zwf");

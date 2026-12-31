@@ -1123,8 +1123,8 @@ mod tests {
         // both elaborators see the same repeated instance name.
         t.root.cards.last_mut().unwrap().cmd = "x1".into();
         // Inspect both raw expansions before the public reader rejects them.
-        let compact = t.elaborate(0, true, &[], None)?;
-        let flat = t.elaborate(0, false, &[], None)?;
+        let compact = t.elaborate(t.grid(), 0, true, &[], None)?;
+        let flat = t.elaborate(t.grid(), 0, false, &[], None)?;
         assert!(t.point(0).unwrap_err().to_string().contains(expected));
         let duplicate = compact.first_duplicate_element();
         assert_eq!(duplicate, flat.first_duplicate_element());
@@ -1244,8 +1244,8 @@ mod tests {
             ("C1 p 0 1p\nR1 p 0 10\nc1 p 0 2p", "capacitor", "c1"),
         ] {
             let t = located_array(cards)?;
-            let compact = t.elaborate(0, true, &[], None)?;
-            let flat = t.elaborate(0, false, &[], None)?;
+            let compact = t.elaborate(t.grid(), 0, true, &[], None)?;
+            let flat = t.elaborate(t.grid(), 0, false, &[], None)?;
             let duplicate = compact.first_duplicate_element();
             assert_eq!(duplicate, flat.first_duplicate_element());
             let (actual, first, second) = duplicate.unwrap();

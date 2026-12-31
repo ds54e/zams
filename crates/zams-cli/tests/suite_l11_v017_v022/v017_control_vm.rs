@@ -1173,6 +1173,48 @@ write z.raw {expr}
 }
 
 #[test]
+fn foreach_splits_top_level_commas_only() {
+    let b = Bench::new();
+    b.run(
+        "divider
+V1 a 0 1
+R1 a b 1k
+R2 b 0 3k
+.control
+op
+foreach n a,b
+print v($n) >> nodes
+end
+foreach p v(a,b),v(b)
+print $p >> probes
+end
+foreach r 1k, 3k
+alter r2 = $r
+op
+print v(b) >> values
+end
+.endc
+.end",
+    );
+    let readings = |file| {
+        b.read(file)
+            .lines()
+            .map(|line| {
+                line.split_once('=')
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(readings("nodes"), [1., 0.75]);
+    assert_eq!(readings("probes"), [0.25, 0.75]);
+    assert_eq!(readings("values"), [0.5, 0.75]);
+}
+
+#[test]
 fn plot_variables_unitvec_and_foreach_filenames() {
     let b = Bench::new();
     b.run(
