@@ -617,13 +617,23 @@ impl Circuit {
                 }
             }
         };
-        if event_trial {
-            // Reserve the outputs of controlled and behavioral voltage laws
-            // too. Their controls need not be known until the Newton solve.
-            for law in core.kvl.iter().filter(|law| law.is_voltage_source) {
-                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+        if matches!(mode, VoltageProjection::VoltageJump) {
+            // A transient event must never reapply startup IC holds.
+            for (_, [p, n]) in self.impulse_branches() {
                 connect(p, n, false);
             }
+        } else {
+            // An algebraic E, H or B output can transfer charge just like
+            // an independent supply. Newton determines its voltage. Do not
+            // connect its controls or release a branch carrying flux.
+            for law in &core.kvl {
+                if law.is_voltage_source && core.q.pat.row(law.row.0).is_empty() {
+                    let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                    connect(p, n, false);
+                }
+            }
+        }
+        if event_trial {
             let pair = |p: Node, n: Node| (p.min(n), p.max(n));
             let overrides: BTreeSet<_> = core
                 .capacitor_ic
@@ -639,17 +649,6 @@ impl Circuit {
                 if !self.differential(pin.0) {
                     connect(pin, GROUND, true);
                 }
-            }
-        } else if matches!(mode, VoltageProjection::VoltageJump) {
-            // A dependent output plate must be free to follow the imposed
-            // jump. A transient event must never reapply startup IC holds.
-            for (_, [p, n]) in self.impulse_branches() {
-                connect(p, n, false);
-            }
-        } else {
-            for source in self.uic_voltages() {
-                let (p, n, _) = source?;
-                connect(p, n, false);
             }
         }
         // Hold the private Meyer rates at zero while solving the initial

@@ -3184,3 +3184,26 @@ Vg g 0 PULSE(0 1 10n 1n 1n 20n 50n)
         }
     }
 }
+
+#[test]
+fn issue_1599_uic_releases_only_the_controlled_output_plate() {
+    for source in ["E1 a 0 v 0 2", "H1 a 0 V1 -2k", "B1 a 0 V=2*v(v)"] {
+        let deck = Deck::new(&format!(
+            "buffer driving a decap and an RC load
+V1 v 0 1
+R9 v 0 1k
+{source}
+C1 a 0 1p
+R1 a b 1k
+C2 b 0 1p
+.tran 10p 10n uic
+.meas tran driven find v(a) at=0
+.meas tran free find v(b) at=0
+.meas tran load find v(b) at=5n"
+        ));
+        let log = replay_transient(&deck, "v(a),v(b)", &[]);
+        close(measurement(&log, "driven"), 2., 1e-12);
+        close(measurement(&log, "free"), 0., 1e-12);
+        close(measurement(&log, "load"), 2. * (1. - (-5_f64).exp()), 2e-5);
+    }
+}
