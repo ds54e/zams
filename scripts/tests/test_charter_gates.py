@@ -649,8 +649,27 @@ class WorkspaceLock(GateTest):
             self.write(directory + "/src/lib.rs", "#![forbid(unsafe_code)]")
             lock += f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
         self.write("Cargo.toml", manifest)
-        self.gates(self.lock)  # Local lock entries may be a strict subset.
+        self.gates(self.lock, "missing workspace packages")
         self.gates(lock)
+
+    def test_explicit_members_cannot_overlap_exclusions(self):
+        self.write("tools/evil/Cargo.toml", '[package]\nname = "evil"\n')
+        for exclusion in ("tools/evil", "./tools/evil/", "tools"):
+            with self.subTest(exclusion=exclusion):
+                self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "tools/evil"]\n'
+                           f'exclude = ["{exclusion}"]\n')
+                self.gates(self.lock, "explicit workspace member tools/evil overlaps exclude")
+
+    def test_glob_members_use_literal_root_relative_exclusions(self):
+        self.write("tools/evil/Cargo.toml", '[package]\nname = "evil"\n')
+        workspace = '[workspace]\nmembers = ["crates/*", "tools/*"]\n'
+        for exclusion in ("evil", "ev*", "*/evil", "tools/e*"):
+            with self.subTest(exclusion=exclusion):
+                self.write("Cargo.toml", workspace + f'exclude = ["{exclusion}"]\n')
+                self.check(sys.executable, SCRIPTS / "check_workspace_dag.py",
+                           error="workspace member outside crates: tools/evil")
+        self.write("Cargo.toml", workspace + 'exclude = ["zams-api", "./tools/evil/"]\n')
+        self.gates(self.lock)
 
     def test_undeclared_local_and_incomplete_external(self):
         self.gates(self.lock + '\n[[package]]\nname = "zams-pattern"\nversion = "1"\n',

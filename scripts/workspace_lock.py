@@ -19,6 +19,19 @@ PINS = {
 }
 
 
+def excluded_member(workspace, directory):
+    """Cargo checks literal workspace-relative prefixes of the manifest path."""
+    manifest = directory / "Cargo.toml"
+    for root in workspace.get("exclude", []):
+        if manifest.is_relative_to(root):
+            # Cargo gives explicit members precedence. Reject conflicting
+            # declarations instead of hiding a package Cargo will build.
+            if directory in map(Path, workspace["members"]):
+                raise ValueError(f"explicit workspace member {directory} overlaps exclude {root}")
+            return True
+    return False
+
+
 def member_dirs(workspace):
     """Expand declared member paths, respecting explicit exclusions."""
     for pattern in workspace["members"]:
@@ -26,7 +39,7 @@ def member_dirs(workspace):
         if not paths:
             raise ValueError(f"missing workspace member {pattern}")
         for directory in paths:
-            if not any(directory.match(p) for p in workspace.get("exclude", [])):
+            if not excluded_member(workspace, directory):
                 yield directory
 
 
@@ -46,6 +59,7 @@ def check_lock(members=None):
     if actual != expected:
         changed = (actual - expected) + (expected - actual)
         raise ValueError(f"Cargo.lock: unexpected external pins for {sorted({p[0] for p in changed})}")
+    members = set(members)
     local = set()
     for package in packages:
         if "source" in package or "checksum" in package:
@@ -54,6 +68,8 @@ def check_lock(members=None):
         if name not in members or name in local:
             raise ValueError(f"Cargo.lock: undeclared or duplicate workspace package {name}")
         local.add(name)
+    if local != members:
+        raise ValueError(f"Cargo.lock: missing workspace packages {sorted(members - local)}")
     return packages
 
 

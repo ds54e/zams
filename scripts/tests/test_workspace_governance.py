@@ -85,6 +85,9 @@ class WorkspaceGraph(GateTest):
     def package(self, name, extra="", source=SAFE):
         self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n{extra}\n')
         self.write(f"crates/{name}/src/lib.rs", source)
+        lock = (self.repo / "Cargo.lock").read_text()
+        if f'name = "{name}"' not in lock:
+            self.write("Cargo.lock", lock + f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n')
 
     def dag(self, *args, error=None):
         self.check(sys.executable, DAG, *args, error=error)
@@ -228,7 +231,8 @@ class WorkspaceGraph(GateTest):
         self.dag(error="unapproved external dependency cfg-if")
         self.package("zams-osdi", dep)
         lock = (self.repo / "Cargo.lock").read_text()
-        self.write("Cargo.lock", lock.replace('name = "zams-osdi"', 'name = "zams-lin"'))
+        self.write("Cargo.lock", lock.replace('name = "zams-lin"',
+                                              'name = "zams-lin"\ndependencies = ["libloading"]'))
         self.dag(error="forbidden dependency zams-lin -> libloading")
 
     def test_manifest_cannot_add_external_crates_with_unchanged_lock(self):
@@ -320,6 +324,12 @@ class MigrationLedger(GateTest):
         for code in ("", CASE.replace("check", "renamed"), "// " + CASE):
             self.write(API, code)
             self.ledger(error="check: lost test")
+
+    def test_basename_exclusion_cannot_hide_a_crate_in_the_base(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["zams-api"]\n')
+        self.base = self.commit()
+        self.write(API, "")
+        self.ledger(error="check: lost test")
 
     def test_gating_module_loses_untouched_tests(self):
         self.write(API, "mod tests;")
