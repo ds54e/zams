@@ -78,8 +78,7 @@ fn pvt_cartesian_sweep_is_ordered_and_bit_exact() {
                 n,
                 "--threads",
                 n,
-                "--json-out",
-                "-",
+                "--json",
             ],
             0,
         )
@@ -120,10 +119,7 @@ fn scalar_overrides_replace_deck_axes_and_reject_bad_values() {
         "offset=10",
     ];
     let sim = f
-        .run(
-            &[&["sim", "dut.sp", "--json-out", "-"][..], &flags].concat(),
-            0,
-        )
+        .run(&[&["sim", "dut.sp", "--json"][..], &flags].concat(), 0)
         .0;
     assert_eq!(
         json::parse(&sim)["runs"].array()[0]["measurements"]["level"].number(),
@@ -150,7 +146,7 @@ fn scalar_overrides_replace_deck_axes_and_reject_bad_values() {
         ("--set", "x=Inf"),
         ("--set", "x=1\n.end"),
     ] {
-        let (out, err) = f.run(&["sim", "dut.sp", key, value, "--json-out", "-"], 3);
+        let (out, err) = f.run(&["sim", "dut.sp", key, value, "--json"], 3);
         assert!(
             json::parse(&out)["exit_code"].number() == 3. && err.contains(key),
             "{err}"

@@ -609,7 +609,7 @@ nested = {
     "study": "sim mc pss corner rfic equiv branches trim sram faults", "wave": "fft four zoom",
     "why": "pex",
 }
-expected = {"--version", "--help", "cosim --help map", *(cmd + " --help" for cmd in primary)}
+expected = {"--version", "--help", "help expert", "cosim --help map", *(cmd + " --help" for cmd in primary)}
 expected.update(f"{cmd} {mode} --help" for cmd, names in nested.items() for mode in names.split())
 if topics.keys() != expected or len(topics) != help_text.count("=== zams "):
     fail(f"unexpected or duplicate help topics: {sorted(topics.keys() ^ expected)}")
@@ -646,6 +646,9 @@ external_tool = re.compile(
     r"flight_diff\.py|pdk_diff\.py|setup_osdi_toolchain\.sh|check_char\.sh|stage\.py|prepare_bsim4_ecl\.py)(?=\s)"
 )
 peer_flags = {
+    # Historical timing records describe the options on the measured binaries.
+    "docs/benchmarks-history.md": {"--step-ladder","--accuracy"},
+    "docs/benchmarks.md": {"--step-ladder"},
     "docs/cosim.md": {"--split", "--standalone", "--lang", "--sv-source"},
     "docs/contract.md": {"--protocol", "--stdio", "--quantum-fs", "--multi-island"},
     examples + "characterization.md": {"--sky130", "--sg13g2"},
@@ -656,6 +659,8 @@ invocation_re = re.compile(r"(?:^|[|;&(])\s*(?:\$ )?(?:(?:time|env|\w+=\S+)\s+)*
 prose_invocation = re.compile(r"(?<!\S)zams[ \t]+([a-z][^|;&]*)")
 
 def check_invocation(rel, line, args):
+    if args == "help expert" and args in topics:
+        return
     if re.fullmatch(r"\d+\.\d+\.\d+", args):  # literal --version output
         return
     words = args.split()
@@ -695,7 +700,16 @@ def shell_blocks(rel):
     for block in shell_fences(rel):
         yield block[3].replace("\\\n", " ")
 
+# The packaged examples README is frozen. Verify both sides of its single
+# removed option instead of treating that option as a current sim flag.
+frozen_example = "zams sim --netlist divider.sp --json-out -"
+current_example = "zams sim --netlist divider.sp --json"
+
 def check_example(rel, line):
+    if rel == "crates/zams-cli/examples/README.md" and frozen_example in line:
+        if '("--json-out", "--json or -o FILE.json")' not in help_rs:
+            fail("missing migration for the packaged divider example")
+        line = line.replace(frozen_example, current_example)
     # Check shell commands even in pipelines with external tools. In prose,
     # avoid mistaking tool arguments (e.g. cargo --bin zams) for commands.
     code = line.partition(" #")[0]
@@ -1325,6 +1339,15 @@ def near(actual, target, tolerance, label):
 
 with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     work = Path(tmp)
+    old_example = subprocess.run([binary, *frozen_example.split()[1:]], cwd=work, text=True,
+                                 capture_output=True, timeout=60)
+    if (old_example.returncode != 2 or old_example.stdout or
+            old_example.stderr.splitlines() != ["zams: --json-out replaced_by --json or -o FILE.json"]):
+        fail("expected one replacement hint for packaged divider example")
+    divider = Path("crates/zams-cli/examples/divider.sp").resolve()
+    updated = current_example.replace("divider.sp", str(divider))
+    if json.loads(run(*updated.split()[1:]))["schema"] != "zams.result/3":
+        fail("expected result/3 from the updated divider example")
     transcript = help_header
     for topic, saved in topics.items():
         output = run(*topic.split())
@@ -1353,7 +1376,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if "--cross 0.5" not in rc or crossing["direction"] != "rise":
         fail("expected a rising 0.5 V crossing")
     for cmd in ("demo", "rc.sp"):
-        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/2":
+        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/3":
             fail(f"unexpected {cmd} schema")
 
     window = ["--probe", "v(out)", "--start", "10u", "--end", "11u"]
@@ -1442,7 +1465,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
         (work / "cases.json").write_text(json.dumps(manifest))
         output = run("check", "--manifest", "cases.json", "--json", code=code)
         report = json.loads(output)
-        if (report["schema"] != "zams.result/2" or report["exit_code"] != code
+        if (report["schema"] != "zams.result/3" or report["exit_code"] != code
                 or report["status"] != (status or "ERROR")
                 or (status and report["checks"][0]["status"] != status)):
             fail(f"expected {status}: {output}")
@@ -1463,7 +1486,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
         run("cosim", "--ie-report", "--connect", "pins.json", code=code)
 
     smoke = Path("tests/pdk_qual/tier_a_manifest.json").resolve()
-    results = json.loads(run("check", "--manifest", smoke, "--determinism-threads", "1,4", "--json"))
+    results = json.loads(run("check", "--manifest", smoke, "--thread-set", "1,4", "--json"))
     if results["summary"]["total"] != 18 or not all(c["status"] == "PASS" for c in results["checks"]):
         fail("offline smoke pack failed")
     launcher = work / "zams-ngspice"

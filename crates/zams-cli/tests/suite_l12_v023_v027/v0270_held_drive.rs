@@ -27,12 +27,19 @@ fn rc_holds_at_the_actual_exchange() {
     assert_eq!(b.run("bad", &["--held-drive"]).status.code(), Some(2));
     b.ok(
         "saved",
-        &["--save-at", "9", "image", "--wave-grid", "uniform"],
+        &[
+            "--save-at",
+            "9ps",
+            "--save-state",
+            "image",
+            "--wave-grid",
+            "uniform",
+        ],
     );
     let report = b.ok(
         "held",
         &[
-            "--restore",
+            "--restart",
             "image",
             "--held-drive",
             "--wave-grid",
@@ -50,7 +57,7 @@ fn rc_holds_at_the_actual_exchange() {
             .map(f64::to_bits)
             .collect::<Vec<_>>()
     };
-    assert_eq!(samples("saved.xwf2"), samples("held.xwf2"));
+    assert_eq!(samples("saved.zwf"), samples("held.zwf"));
     assert!(report.contains("branch.t_actual=10"), "{report}");
     let t = crossing(b.bytes("held.events"), "q", "1");
     eprintln!(
@@ -80,8 +87,8 @@ fn sar_logged_drives_replay_in_ngspice_47() {
             "\"port\": \"trial\", \"tr_ps\":0, \"rhi\":50, \"rlo\":50",
         ),
     );
-    b.ok("saved", &["--save-at", "19", "image"]);
-    b.ok("held", &["--restore", "image", "--held-drive"]);
+    b.ok("saved", &["--save-at", "19ps", "--save-state", "image"]);
+    b.ok("held", &["--restart", "image", "--held-drive"]);
     let events = String::from_utf8(b.bytes("held.events")).unwrap();
     let mut oracle = deck.split(".tran").next().unwrap().to_string();
     for bit in 0..3 {
@@ -145,12 +152,12 @@ fn real_drive_is_frozen_without_suffix_hdl() {
     );
     b.put("dut.sv","`timescale 1ps/1ps\nmodule sar(output reg [63:0] d);initial begin d=$realtobits(0.0);#10 d=$realtobits(1.0);#10 d=$realtobits(0.0);end endmodule");
     b.put("map.json",r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"port":"d","node":"out","r_ohm":1000}]}}}"#);
-    b.ok("parent", &["--save-at", "10", "image"]);
-    b.ok("held", &["--restore", "image", "--held-drive"]);
+    b.ok("parent", &["--save-at", "10ps", "--save-state", "image"]);
+    b.ok("held", &["--restart", "image", "--held-drive"]);
     let events = String::from_utf8(b.bytes("held.events")).unwrap();
     assert_eq!(events.lines().filter(|s| s.contains("d2a_real")).count(), 2);
     let mut wave =
-        zams_cli::xwf2::Reader::open(std::fs::File::open(b.0.join("held.xwf2")).unwrap()).unwrap();
+        zams_cli::xwf2::Reader::open(std::fs::File::open(b.0.join("held.zwf")).unwrap()).unwrap();
     let idx = wave.labels().iter().position(|s| s == "v(out)").unwrap();
     let v = wave.samples(idx, 0..wave.rows()).unwrap();
     assert!((v.last().unwrap() - 0.5).abs() < 0.001);

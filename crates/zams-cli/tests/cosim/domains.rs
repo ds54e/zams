@@ -16,7 +16,7 @@ fn live_rail_divider_uses_one_split_pad_load_and_pin_overrides() {
                "rhi":80,"pull_down_ohm":220}],
         "a2d":[{"port":"diff","node":"p","ref_node":"low","rule":"differential","vdiff_high":0.2}]}}}"#);
     success(b.cosim("dut.sp", &["--wave-grid", "uniform"]));
-    let mut w = b.wave("cosim.xwf2");
+    let mut w = b.wave("cosim.zwf");
     let r = 1. / (1. / 220. + 1e-12);
     let current = (1.8 - 0.2) / (20. + 80. + r);
     for (node, expected) in [("v(hi)", 1.8 - 20. * current), ("v(p)", 0.2 + r * current)] {
@@ -40,7 +40,7 @@ fn receiver_dwell_uvlo_and_differential_follow_independent_live_nodes() {
               {"port":"diff","node":"p","domain":"supply","ref_node":"n","vdiff_low":-0.1,"vdiff_high":0.1}]}}}"#);
     success(b.cosim("dut.sp", &["--wave-grid", "adaptive"]));
     let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
-    let mut mesh = b.wave("cosim.xwf2");
+    let mut mesh = b.wave("cosim.zwf");
     let times = column(&mut mesh, "time_s");
     let mut check = |port: &str, expected: &[(f64, &str)]| {
         let events: Vec<_> = log
@@ -202,7 +202,7 @@ fn behavioral_resistance_ignores_the_preempted_end_of_a_dense_step() {
     );
     let out = b.cosim(
         "dut.sp",
-        &["--wave", "low.xwf2", "--event-log", "low.events"],
+        &["--wave-out", "low.zwf", "--event-log", "low.events"],
     );
     assert!(
         !out.status.success()
@@ -253,7 +253,7 @@ Cq q 0 1f
     let reference = run("", "1p");
     for step in ["1p", "0.5p"] {
         assert_eq!(run("Va a 0 PULSE(1 0 33p 1p 1p 29p 77p)", step), reference);
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         let times = column(&mut wave, "time_s");
         let i = times.iter().position(|&t| t == 187e-12).unwrap();
         assert_eq!(column(&mut wave, "d(q)")[i..=i + 1], [1., 0.]);
@@ -281,7 +281,7 @@ fn adaptive_vcd_orders_fractional_threshold_and_whole_ps_exchange() {
         "dut.sp",
         &["--wave-grid", "adaptive", "--vcd-out", "mesh.vcd"],
     ));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     let times = column(&mut wave, "time_s");
     let corner = times
         .iter()
@@ -327,10 +327,11 @@ fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
         "--fst-out",
         "edge.fst",
         "--save-at",
-        "1000000",
+        "1000000ps",
+        "--save-state",
         "cut",
     ]);
-    let wave = "cosim.xwf2";
+    let wave = "cosim.zwf";
     let edge = |probe: &str| {
         let csv = success(b.run(&["wave", "find", wave, "--probe", probe, "--cross", "0.5"]));
         let rows: Vec<_> = csv.lines().skip(1).collect();
@@ -345,7 +346,7 @@ fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
     check_measurement(&b, &report, "t1", "when v(ck)=0.5 rise=1", 1e-6);
     check_measurement(&b, &report, "a", "avg v(ck)", 500. / 1001.);
     let saved = b.bytes(wave);
-    run(&["--restore", "cut"]);
+    run(&["--restart", "cut"]);
     assert_eq!(b.bytes(wave), saved);
 
     // The logic still steps when a capacitor holds the analog voltage.
@@ -362,14 +363,14 @@ fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
 #[test]
 fn vcd_checks_both_sides_of_an_edge_across_wave_blocks() {
     let b = Bench::new();
-    let file = std::fs::File::create(b.0.join("pair.xwf2")).unwrap();
+    let file = std::fs::File::create(b.0.join("pair.zwf")).unwrap();
     let mut writer = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "d(ck)".into()]).unwrap();
     for tick in 0..8192 {
         writer.row(&[f64::from(tick) * 1e-12, 0.]).unwrap();
     }
     writer.row(&[8191. * 1e-12, 1.]).unwrap();
     writer.finish().unwrap();
-    assert_eq!(b.wave("pair.xwf2").block_end(0), 8192);
+    assert_eq!(b.wave("pair.zwf").block_end(0), 8192);
     let export = |edge| {
         b.put(
             "pair.events",
@@ -378,7 +379,7 @@ fn vcd_checks_both_sides_of_an_edge_across_wave_blocks() {
         b.run(&[
             "wave",
             "export",
-            "pair.xwf2",
+            "pair.zwf",
             "--format",
             "vcd",
             "--events",
@@ -407,13 +408,13 @@ fn drive_rewind_records_the_clipped_rc_polynomial_and_preceding_latches() {
     let run = |name: &str, corner: &str, toggle: &str| {
         b.put("dut.sp", &format!("RC ramp\nVdd vdd 0 1\nRpad pad 0 1k\nVr in 0 PWL(0 0 {corner} 64p 1)\nR1 in out 100\nC1 out 0 200f\n.option method=be reltol=0.1 vntol=0.01\n.tran 100p 64p 0 8p\n.end"));
         b.put("dut.sv", &format!("`timescale 1ps/1fs\nmodule sar(output reg drive=0); initial #13 drive={toggle}; endmodule"));
-        let file = format!("{name}.xwf2");
+        let file = format!("{name}.zwf");
         success(b.cosim(
             "dut.sp",
             &[
                 "--wave-grid",
                 "uniform",
-                "--wave",
+                "--wave-out",
                 &file,
                 "--event-log",
                 &format!("{name}.events"),
@@ -479,7 +480,7 @@ Rbad vdd 0 r='{law}'
 
 fn check_measurement(b: &Bench, report: &str, name: &str, spec: &str, expected: f64) {
     let card = format!(".meas tran {name} {spec}");
-    let out = success(b.run(&["wave", "meas", "cosim.xwf2", "--meas", &card]));
+    let out = success(b.run(&["wave", "meas", "cosim.zwf", "--meas", &card]));
     let replay = super::json::parse(&out)["measurements"][name].number();
     let live = report
         .lines()
@@ -531,7 +532,7 @@ Rk k 0 1k
     check_measurement(&b, &report, "sw", "when v(o)=0.5 rise=1", 700e-9);
     check_measurement(&b, &report, "st", "when v(a)=0.5 rise=1", 500e-9);
     check_measurement(&b, &report, "av", "avg v(o)", (0.7 + 0.3 * 1000.) / 1001.);
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     let times = column(&mut wave, "time_s");
     for (signal, at) in [("v(a)", 500e-9), ("v(o)", 700e-9)] {
         let i = times.iter().position(|t| (t - at).abs() < 1e-18).unwrap();
@@ -570,7 +571,7 @@ R1 a 0 1k
         );
         let report = b.deterministic_recording(args);
         check_measurement(&b, &report, "trip", spec, temp.unwrap_or(27.) * 1e-8);
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         assert_eq!(wave.time_column().unwrap(), usize::from(temp.is_some()));
         if let Some(t) = temp {
             assert!(column(&mut wave, "temp").iter().all(|&x| x == t));
@@ -609,8 +610,15 @@ Ra a 0 1k
             &[&["--digital-backend", "icarus"][..], extra].concat(),
         ))
     };
-    run(&["--vcd-out", "islands.vcd", "--save-at", "10", "state"]);
-    let mut wave = b.wave("cosim.xwf2");
+    run(&[
+        "--vcd-out",
+        "islands.vcd",
+        "--save-at",
+        "10ps",
+        "--save-state",
+        "state",
+    ]);
+    let mut wave = b.wave("cosim.zwf");
     let times = column(&mut wave, "time_s");
     let pairs: Vec<_> = times
         .windows(2)
@@ -633,7 +641,7 @@ Ra a 0 1k
     let out = b.run(&[
         "wave",
         "meas",
-        "cosim.xwf2",
+        "cosim.zwf",
         "--meas",
         ".meas tran trip when v(left.a)={temper/100}",
     ]);
@@ -643,9 +651,9 @@ Ra a 0 1k
         "{out:?}"
     );
     drop(wave);
-    let saved = b.bytes("cosim.xwf2");
-    run(&["--restore", "state"]);
-    assert!(b.bytes("cosim.xwf2") == saved);
+    let saved = b.bytes("cosim.zwf");
+    run(&["--restart", "state"]);
+    assert!(b.bytes("cosim.zwf") == saved);
 }
 
 #[test]

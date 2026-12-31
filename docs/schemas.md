@@ -1,6 +1,6 @@
 # Agent CLI JSON contracts
 
-Use [zams.result/2](contract.md) with `--json`. Command-specific fields below
+Use [zams.result/3](contract.md) with `--json`. Command-specific fields below
 are under `summary`. Read the top-level status and exit code first.
 
 ## Deck compatibility
@@ -13,7 +13,7 @@ Use trusted decks. Checking sweep points can load native OSDI libraries.
 The `dialect` is `spectre`, `hspice`,
 `ltspice` or `spice`. A `status` of `supported` (exit 0) means validation
 succeeded without solving. An `unsupported` report exits 3. An unreadable
-root deck exits 3 with a `zams.result/2` error report containing an empty
+root deck exits 3 with a `zams.result/3` error report containing an empty
 `runs` array and a diagnostic naming the file.
 
 `supported_idioms` lists recognized features. `unsupported_count` counts
@@ -57,7 +57,7 @@ samples or overflow in the swing. The recording has no
 analog clipping thresholds. Nonfinite samples are excluded from aggregates
 and break adjacency. Unavailable or nonfinite numbers are JSON `null`.
 Signal values are rounded to six significant digits for compactness. Use
-`wave query --format json` for full transient sample precision.
+`wave query --json` for full transient sample precision.
 
 Without `--signals`, changing or flagged signals come first, then voltages
 within each group, then recording order. An explicit list preserves its
@@ -71,7 +71,7 @@ overrides both defaults. Token counts depend on the tokenizer and the data.
 
 ```sh
 zams why deck.sp --live --json
-zams why --netlist deck.sp --analysis tran --time 2u --live --format json
+zams why --netlist deck.sp --analysis tran --time 2u --live --json
 ```
 
 Use the common JSON result for live diagnostics.

@@ -429,7 +429,7 @@ fn cli_center_pass_matches_core_report_bit_for_bit() {
     let json = cli.run(&["study", "center", "plan.json", "--json"], 5);
     assert_eq!(json.lines().count(), 1, "{json}");
     for needle in [
-        r#"{"schema":"zams.result/2","#,
+        r#"{"schema":"zams.result/3","#,
         r#""status":"INCONCLUSIVE","exit_code":5"#,
         &format!(r#""center":{expected}"#),
         r#""name":"center.final_beta","kind":"center","status":"INCONCLUSIVE""#,
@@ -521,7 +521,7 @@ fn cli_center_budget_and_infeasible_outcomes() {
             .plan(overrides)
             .run(&["study", "center", "plan.json", "--json"], code);
         for needle in [
-            r#"{"schema":"zams.result/2","#.to_owned(),
+            r#"{"schema":"zams.result/3","#.to_owned(),
             format!(r#""status":"{status}","exit_code":{code}"#),
             format!(r#""reason":"{reason}""#),
         ] {

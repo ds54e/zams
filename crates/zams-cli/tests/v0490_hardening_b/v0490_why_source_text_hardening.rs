@@ -19,7 +19,7 @@ fn run(b: &Bench, args: &[&str], code: i32) -> (String, String) {
     );
     if args.contains(&"--json") {
         let doc = parse(&out);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         if code != 0 {
             assert_eq!(doc["status"].string(), "ERROR");

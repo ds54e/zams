@@ -54,7 +54,7 @@ impl Case {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(text.lines().count(), 1);
-        assert_eq!(field(&text, "schema"), r#""zams.result/2""#);
+        assert_eq!(field(&text, "schema"), r#""zams.result/3""#);
         assert_eq!(number(&text, "exit_code"), code as f64);
         text
     }

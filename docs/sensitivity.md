@@ -45,14 +45,14 @@ With `--parasitics`, `sens`, `noise --sens` and driven `hb --sens` include the e
 ## Compact device sensitivities
 
 For a DC amplifier or bandgap reference, run
-`zams sens amp.sp --compact bjt --probe 'v(out)' --param np.is,np.bf,q1.area --format json`.
+`zams sens amp.sp --compact bjt --probe 'v(out)' --param np.is,np.bf,q1.area --json`.
 The adjoint differentiates the operating point of level-one NPN and PNP
 devices with linear R/C/L elements and independent DC sources. Changing
 `np.bf` affects every transistor using model `np`. Changing `q1.area` affects
 only Q1. Omit `--param` for all supported axes, including source biases.
 
 For a smooth transient with a trusted native library, run
-`zams sens stage.sp --compact osdi --osdi bsim4_ecl.osdi --probe 'v(out)' --param m1.w,m1.l,nch.vth0 --checkpoints 4 --format json`.
+`zams sens stage.sp --compact osdi --osdi bsim4_ecl.osdi --probe 'v(out)' --param m1.w,m1.l,nch.vth0 --checkpoints 4 --json`.
 The objective is the final voltage at the stop time on the `.tran` card.
 The reverse sweep includes DC initialization and holds accepted times fixed.
 The solver estimates local device partials at two step sizes and contracts
@@ -66,7 +66,7 @@ Both modes accept `.sens V(out[,ref])` or a voltage probe override and require
 an unclamped DC start. Each row gives the flattened parameter name, its
 nominal value, the signed voltage derivative per parameter unit and the
 nominal `output_v`. For example, a width derivative is in V/m. Use
-`--format json` for a table that is byte-identical across worker counts.
+`--json` for a table that is byte-identical across worker counts.
 The `--json` result envelope also records the requested thread count.
 
 ## Design sensitivities
@@ -197,7 +197,7 @@ C2 out 0 0.6p
 ```
 
 ```sh
-zams sens --netlist ladder.sp --checkpoints 4 --format json
+zams sens --netlist ladder.sp --checkpoints 4 --json
 zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
 ```
 

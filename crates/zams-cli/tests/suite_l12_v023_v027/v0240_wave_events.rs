@@ -20,7 +20,7 @@ fn bounded_preview_uncapped_csv() {
     for n in [20, 21, 4096] {
         b.put("log", &events(n));
         let r = query(&b, &["-o", "out.csv"], 0);
-        assert_eq!(r["schema"].string(), "zams.result/2");
+        assert_eq!(r["schema"].string(), "zams.result/3");
         let run = &r["runs"].array()[0];
         assert_eq!(run["analysis"].string(), "events");
         let t = &run["table"];

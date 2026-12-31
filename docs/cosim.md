@@ -536,7 +536,7 @@ across Icarus Verilog and Verilator.
 
 ## Recordings and restore
 
-Default event-mode output is `cosim.xwf2` and `cosim.events`. Set `--wave-out FILE` and `--event-log FILE` to rename them. Successful runs atomically replace matching recordings unless `--no-clobber` is set. `--no-wave` suppresses recording and conflicts with recording options, `--min-pulse-ps` and `--save-at`. Keep the event log for [VCD or FST export](integrations.md#gtkwave-and-surfer).
+Default event-mode output is `cosim.zwf` and `cosim.events`. Set `--wave-out FILE` and `--event-log FILE` to rename them. Successful runs atomically replace matching recordings unless `--no-clobber` is set. `--no-wave` suppresses recording and conflicts with recording options, `--min-pulse-ps` and `--save-at`. Keep the event log for [VCD or FST export](integrations.md#gtkwave-and-surfer).
 
 At an instantaneous change on an exchange, the default adaptive grid records two rows at the same time. The first holds the values just before the change and the second holds the settled values. This preserves the crossing time in `wave find` and `wave meas` even when only a digital pin changes. The uniform grid samples the settled side at grid points.
 
@@ -556,13 +556,13 @@ Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to th
 
 Use `.four 2g v(c)` to measure the final 2 GHz period on the committed coupled trajectory. The harmonic table and THD appear on stderr and in `runs[].four` with `--json`, even with `--no-wave`. Scalar-only sweeps, checkpoints and incremental replay do not support `.four`.
 
-Explicit `--save-at T_PS FILE` checkpoints are create-only. Use `--restore FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. SV replay stops on a drive mismatch.
+Explicit `--save-state FILE --save-at TIME` checkpoints are create-only. Use `--restart FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. SV replay stops on a drive mismatch.
 
 ## Reuse a coupled boundary
 
 Run twice with `--incremental --incremental-dir ./cache --verify-cold`. The default directory is `.zams/cosim`. One checkpoint per key records the first sealed exchange at or after half the stop time or `--prefix-time SEC` on the tick grid inside the run. A quiet design can reach the end first.
 
-On a hit, the digital peer replays from zero while the analog side resumes at the cut. Even a late edit to the deck, controller, map or solver settings can invalidate reuse. A damaged image or divergent replay triggers a fresh run. Inspect `cache_hit`, `exchanges_replay` and `verify_cold_0_ulp` on stderr. Cold verification compares trajectories, recordings and scalars. Do not combine incremental mode with `--sweep`, `--save-at` or `--restore`.
+On a hit, the digital peer replays from zero while the analog side resumes at the cut. Even a late edit to the deck, controller, map or solver settings can invalidate reuse. A damaged image or divergent replay triggers a fresh run. Inspect `cache_hit`, `exchanges_replay` and `verify_cold_0_ulp` on stderr. Cold verification compares trajectories, recordings and scalars. Do not combine incremental mode with `--sweep`, `--save-at` or `--restart`.
 
 ## Verilog-AMS connectrules and cycle checks
 

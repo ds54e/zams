@@ -98,7 +98,7 @@ fn nonlinear_lc_ppv_matches_central_differences_and_tank_scaling() {
     let bytes = adjoint("1");
     assert_eq!(bytes, adjoint("4"));
     let doc = parse(std::str::from_utf8(&bytes).unwrap());
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["command"].string(), "osc");
     let summary = &doc["summary"];
     let hz = summary["f0_hz"].number();
@@ -471,14 +471,15 @@ Ikick y x PWL(0 0 10p 0 20p 20m 110p 20m 120p 0)
     let out = deck.run(
         &[
             "osc", "osc.sp", "--probe", "v(x)", "--sens", "--period", "6.28n", "--start", "100n",
-            "--format", "json",
+            "--json",
         ],
         true,
     );
     let result = parse(std::str::from_utf8(&out.stdout).unwrap());
+    let result = &result["summary"];
     // Each side of the differential tank contributes half the LC elasticity.
     for name in ["Lx", "Ly", "Cx", "Cy"] {
-        assert!((parameter(&result, name)["normalized"].number() + 0.25).abs() < 1e-4);
+        assert!((parameter(result, name)["normalized"].number() + 0.25).abs() < 1e-4);
     }
     for (name, nominal) in [
         ("Lx", 100e-9),
@@ -494,7 +495,7 @@ Ikick y x PWL(0 0 10p 0 20p 20m 110p 20m 120p 0)
         };
         let h = nominal * 1e-4;
         let fd = (solve(nominal + h) - solve(nominal - h)) / (2. * h);
-        let df = parameter(&result, name)["df0_dp"].number();
+        let df = parameter(result, name)["df0_dp"].number();
         assert!(
             (df / fd - 1.).abs() <= 1e-3,
             "{name} adjoint={df:e} fd={fd:e}"
@@ -548,12 +549,12 @@ Ikick 0 x PWL(0 0 10p 0 20p 300u 100p 300u 110p 0)
             "osc.sp",
             "--probe",
             "v(x)",
-            "--format",
-            "json",
+            "--json",
         ],
         true,
     );
     let result = parse(std::str::from_utf8(&output.stdout).unwrap());
+    let result = &result["summary"];
     assert!(result["certificate"]["ppv_samples"].number() > 256.);
     assert_eq!(result["sensitivities"].array().len(), 5);
     for (name, p) in [
@@ -563,7 +564,7 @@ Ikick 0 x PWL(0 0 10p 0 20p 300u 100p 300u 110p 0)
         ("Mp2.kp", 103e-6),
         ("Cload", 80e-15),
     ] {
-        let row = parameter(&result, name);
+        let row = parameter(result, name);
         assert!((row["nominal"].number() / p - 1.).abs() < 1e-10);
         assert!(row["normalized"].number().abs() > 0.001);
     }
@@ -573,7 +574,7 @@ Ikick 0 x PWL(0 0 10p 0 20p 300u 100p 300u 110p 0)
         deck.frequency("v(x)")
     };
     let fd = (solve(2.1e-6 + h) - solve(2.1e-6 - h)) / (2. * h);
-    let df = parameter(&result, "Mn1.w")["df0_dp"].number();
+    let df = parameter(result, "Mn1.w")["df0_dp"].number();
     eprintln!(
         "Mn1.w df0_dp={df:e} fd={fd:e} rel_fd={:e}",
         (df / fd - 1.).abs()
@@ -637,12 +638,13 @@ C1 y 0 5f
     let args = ["osc", "osc.sp", "--probe", "v(n1)", "--sens", "X0.C1"];
     let fixed = deck.run(&[&args[..], &["--intervals", "128"]].concat(), false);
     assert!(String::from_utf8_lossy(&fixed.stderr).contains("autonomous N/2N mesh disagreement"));
-    let out = deck.run(&[&args[..], &["--format", "json"]].concat(), true);
+    let out = deck.run(&[&args[..], &["--json"]].concat(), true);
     let result = parse(std::str::from_utf8(&out.stdout).unwrap());
+    let result = &result["summary"];
     assert!(result["certificate"]["ppv_samples"].number() > 256.);
     // Scaling every capacitor scales the period. Symmetry gives each
     // of the fifteen equal loads the same share of the frequency change.
-    let sensitivity = parameter(&result, "X0.C1")["normalized"].number();
+    let sensitivity = parameter(result, "X0.C1")["normalized"].number();
     assert!((15. * sensitivity + 1.).abs() < 1e-4, "{sensitivity}");
 }
 
@@ -718,15 +720,14 @@ Ik d 0 PWL(0 0 10p 1m 200p 1m 210p 0)
     ] {
         let deck = Deck::new(text);
         let out = deck.run(
-            &[
-                "osc", "osc.sp", "--probe", probe, "--sens", axis, "--format", "json",
-            ],
+            &["osc", "osc.sp", "--probe", probe, "--sens", axis, "--json"],
             true,
         );
         let report = parse(std::str::from_utf8(&out.stdout).unwrap());
+        let report = &report["summary"];
         assert!((report["f0_hz"].number() / deck.frequency(probe) - 1.).abs() < 1e-3);
         assert!((report["certificate"]["phase_multiplier"].number() - 1.).abs() <= 1e-6);
-        let df = parameter(&report, axis)["df0_dp"].number();
+        let df = parameter(report, axis)["df0_dp"].number();
         assert!((df / expected - 1.).abs() < 0.002, "{df} vs {expected}");
     }
 }

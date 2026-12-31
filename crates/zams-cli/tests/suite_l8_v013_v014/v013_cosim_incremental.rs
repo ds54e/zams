@@ -408,8 +408,8 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
                 "icarus",
                 "--sv-bin",
                 "iverilog",
-                "--wave",
-                &format!("{name}.xwf2"),
+                "--wave-out",
+                &format!("{name}.zwf"),
                 "--event-log",
                 &format!("{name}.events"),
             ])
@@ -420,7 +420,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
     fs::write(dir.0.join("sar.sv"), rtl)?;
     fs::write(dir.0.join("sar.cir"), include_str!("../cosim/sar.cir"))?;
     fs::write(dir.0.join("map.json"), include_str!("../cosim/map.json"))?;
-    let saved = run("saved", &["--save-at", "20", "cut"])?;
+    let saved = run("saved", &["--save-at", "20ps", "--save-state", "cut"])?;
     assert!(saved.status.success(), "{saved:?}");
     let image = fs::read(dir.0.join("cut"))?;
     let tag = image.windows(4).position(|w| w == b"\x80\0D3").unwrap();
@@ -436,7 +436,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
         fs::write(&path, &damaged)?;
         damaged.extend(zams_osdi::OsdiLibrary::file_sha256(&path)?.as_bytes());
         fs::write(path, damaged)?;
-        let bad = run("bad", &["--restore", "damaged"])?;
+        let bad = run("bad", &["--restart", "damaged"])?;
         assert!(!bad.status.success());
         assert!(
             String::from_utf8_lossy(&bad.stderr).contains("digital checkpoint"),
@@ -444,7 +444,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
         );
     }
     fs::write(dir.0.join("sar.sv"), rtl.replace("2'b10", "2'b11"))?;
-    let stale = run("stale", &["--restore", "cut"])?;
+    let stale = run("stale", &["--restart", "cut"])?;
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("COSIM-RESTORE-DIVERGED"));
 
@@ -453,7 +453,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
         rtl.replace("trial[0] = cmp", "trial[0] = !cmp"),
     )?;
     let cold = run("cold", &[])?;
-    let warm = run("warm", &["--restore", "cut"])?;
+    let warm = run("warm", &["--restart", "cut"])?;
     assert!(cold.status.success(), "{cold:?}");
     assert!(warm.status.success(), "{warm:?}");
     for ext in ["events", "xwf2"] {

@@ -6,6 +6,9 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 zams = sys.argv[1]
@@ -116,8 +119,8 @@ def zero_current_reference():
         assert row["pae_delivered"] == row["pae_available"] == "", row
 
         cmd = [zams, "rf", "--netlist", path, "--engine", "hb", "--load-pull", "0",
-               *args, "--format", "json"]
-        result = json.loads(subprocess.check_output(cmd))
+               *args, "--json"]
+        result = json.loads(run_report(cmd, check=True, stdout=subprocess.PIPE).stdout)
         values, = result["rows"]
         row = dict(zip(result["columns"], values, strict=True))
         assert row["pae_delivered"] is None and row["pae_available"] is None, row
@@ -135,8 +138,8 @@ P2 out 0 port=2
 .end
 """)
     cmd = [zams, "rf", "--netlist", path, "--engine", "hb", "--load-pull",
-           "--gamma", "0;0.4j;-0.1+2e-1j", "--format", "json"]
-    result = json.loads(subprocess.check_output(cmd))
+           "--gamma", "0;0.4j;-0.1+2e-1j", "--json"]
+    result = json.loads(run_report(cmd, check=True, stdout=subprocess.PIPE).stdout)
     assert len(result["rows"]) == 3
     for values in result["rows"]:
         row = dict(zip(result["columns"], values, strict=True))

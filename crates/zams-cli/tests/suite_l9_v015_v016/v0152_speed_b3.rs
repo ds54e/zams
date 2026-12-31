@@ -135,10 +135,7 @@ fn mx_requires_an_instantiated_bsim4_adapter_and_honors_tral_on() {
     let (wave, mixed) = run(&dir, &["--preset", "mx"]);
     assert_eq!(field(&mixed, "tral_enabled="), "false");
     assert_eq!(field(&mixed, "chord_depth="), "2");
-    let (legacy, explicit) = run(
-        &dir,
-        &["--preset", "mx", "--tral", "off", "--chord-depth", "2"],
-    );
+    let (legacy, explicit) = run(&dir, &["--preset", "mx", "--tral", "off"]);
     assert_eq!(wave, legacy);
     assert_eq!(
         field(&mixed, "trajectory_hash="),
@@ -228,7 +225,7 @@ fn moderate_mx_preserves_ungated_rc_trajectory() {
     // Both retain 300 accepted steps, 1T/4T/20T parity and max error 1.335428e-3.
     let mx = ["--preset", "mx", "--errpreset", "moderate"];
     check_stiff_chain(
-        &[&mx[..], &["--tral", "off", "--chord-depth", "2"]].concat(),
+        &[&mx[..], &["--tral", "off"]].concat(),
         "300",
         "1f7fe47dfa25fec0",
         0.0015,

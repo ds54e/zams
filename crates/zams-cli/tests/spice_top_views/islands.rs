@@ -289,14 +289,14 @@ fn indexed_multi_island_dual_ldo_sstl2_sar_adc_pll_view_matrix() {
         let saved = p.record(
             SOURCES,
             &format!("{mode}-save"),
-            &[&flags[..], &["--save-at", "4", &image]].concat(),
+            &[&flags[..], &["--save-at", "4ps", "--save-state", &image]].concat(),
         );
         saved.assert_matches(&cold, mode);
         let replay = p.record_with_backend(
             SOURCES,
             reader,
             &format!("{mode}-resume"),
-            &[&flags[..], &["--restore", &image]].concat(),
+            &[&flags[..], &["--restart", &image]].concat(),
         );
         replay.assert_matches(&cold, mode);
     }

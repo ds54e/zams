@@ -17,7 +17,7 @@ fn deterministic(f: &Fixture, options: &[&str]) -> Json {
     assert_eq!(one, four);
     assert_eq!(one, eight);
     let doc = json::parse(&one);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "COMPLETED");
     let rows = doc["summary"]["sensitivities"].array();
     assert!(!rows.is_empty());

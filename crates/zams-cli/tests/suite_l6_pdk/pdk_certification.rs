@@ -1669,10 +1669,10 @@ fn mc_tran_replay(
     let replays = b.parallel_cases(draws.len(), |bench, i| {
         let frozen = realized(draws[i].0);
         write(bench, &frozen);
-        success(bench.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
+        success(bench.cli_with("sim", lib, "v(draw)", &["-o", "sim.json"]));
         let report = fs::read_to_string(bench.0.join("sim.json")).unwrap();
         let result = json::parse(&report);
-        assert_eq!(result["schema"].string(), "zams.result/2");
+        assert_eq!(result["schema"].string(), "zams.result/3");
         let runs = result["runs"].array();
         assert_eq!(runs.len(), 1);
         let sim = runs[0]["measurements"]["sample"].number();
@@ -2150,7 +2150,7 @@ fn lossy_mtline_vs_ngspice47_cpl_mixed_mode_and_disk_restart() {
     let wave = sim(
         "line.sp",
         "1",
-        &["--save-state", "state", "--save-at", "4e-10"],
+        &["--save-state", "state", "--save-at", "4e-10s"],
     );
     let restart = sim("line.sp", "1", &["--restart", "state"]);
     assert!(fs::read(b.0.join("state"))

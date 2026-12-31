@@ -208,7 +208,7 @@ fn measurement_cache_ignores_source_locations_but_keeps_coordinates() {
             if mode == "check" {
                 command.args(["--prefix-time", "10n", "--json"]);
             } else {
-                command.args(["--json-out", "-"]);
+                command.args(["--json"]);
             }
             let out = command.output().unwrap();
             assert!(out.status.success(), "{mode}: {}", stderr(&out));
@@ -342,14 +342,7 @@ fn pulse_starting_exactly_at_a_cut_requires_a_strictly_earlier_checkpoint() {
 #[test]
 fn pulse_edit_replays_accepted_wave_and_skips_a_damaged_checkpoint() {
     let dir = Fixture::new();
-    let wave = [
-        "--wave-out",
-        "out.xwf",
-        "--wave-grid",
-        "accepted",
-        "--json-out",
-        "-",
-    ];
+    let wave = ["--wave-out", "out.xwf", "--wave-grid", "accepted", "--json"];
     dir.deck("PULSE(0 1 92n 1n 1n 3n 200n)");
     dir.run("1", &[CACHE, &wave].concat(), true);
     let mut cuts = dir.cuts();
@@ -386,7 +379,7 @@ fn verify_cold_rejects_a_one_ulp_prefix_error_with_a_valid_checksum() {
     );
     fs::write(path, bytes).unwrap();
 
-    let failure = dir.run("1", &[VERIFY, &["--json-out", "-"]].concat(), false);
+    let failure = dir.run("1", &[VERIFY, &["--json"]].concat(), false);
     assert!(
         stderr(&failure).contains("--verify-cold mismatch"),
         "{failure:?}"
@@ -417,7 +410,7 @@ fn invalid_incremental_arguments_fail_before_loading_the_deck() {
             "unknown option",
         ),
         (
-            vec!["--incremental", "--cache-dir", "cache", "--restore", "file"],
+            vec!["--incremental", "--cache-dir", "cache", "--restart", "file"],
             "cannot be combined",
         ),
     ] {

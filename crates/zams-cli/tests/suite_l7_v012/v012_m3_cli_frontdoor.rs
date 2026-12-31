@@ -67,7 +67,7 @@ fn success(output: Output) -> String {
 
 fn envelope(text: &str) -> json::Json {
     let report = json::parse(text);
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     assert_eq!(
         report["provenance"]["zams_version"].string(),
         zams_cli::json_envelope::PACKAGE_VERSION
@@ -275,8 +275,14 @@ fn compatibility_mode_supports_both_launcher_and_direct_batch_arguments() {
         assert_eq!(run(args).status.code(), Some(2));
     }
     assert!(!b.0.join("log.raw").exists());
-    success(run(&["sim", "--netlist", "case.sp"]));
-    success(run(&["-b", "-r", "gui.raw", "case.sp"]));
+    for args in [
+        &["sim", "--netlist", "case.sp"][..],
+        &["-b", "-r", "gui.raw", "case.sp"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2));
+    }
+    b.run(&["--ngspice-compat", "-b", "case.sp"]);
+    b.run(&["-b", "-r", "gui.raw", "case.sp"]);
     assert_eq!(
         fs::read(b.0.join("case.raw")).unwrap(),
         fs::read(b.0.join("gui.raw")).unwrap()
@@ -358,7 +364,7 @@ fn deck_extensions_and_structured_errors() {
         let out = b.command().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(code));
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert!(!report["diagnostics"].array().is_empty());
     }
     assert!(b.text("case.sp").contains(".op"));

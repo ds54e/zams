@@ -748,7 +748,7 @@ fn verify_report(text: &str, dialect: &str, src: &str) {
         _ => field.skip_value(64),
     })
     .unwrap();
-    assert_eq!(schema.as_deref(), Some("zams.result/2"));
+    assert_eq!(schema.as_deref(), Some("zams.result/3"));
     assert!(json.rest().is_empty() && saw_dialect && saw_ignores);
     for (line, statement) in src.lines().enumerate() {
         if !statement.starts_with('*') && statement != ".end" {

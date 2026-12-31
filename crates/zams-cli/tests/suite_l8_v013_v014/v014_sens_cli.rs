@@ -2,7 +2,11 @@ use std::{
     fs,
     process::{Command, Output},
 };
-use zams_cli::cosim_config::reader::Json;
+#[allow(dead_code)]
+#[path = "../../../zams-solve/tests/support/json.rs"]
+mod json;
+#[path = "../support/result.rs"]
+mod result;
 use zams_solve::{parse_netlist, Config, Method, Simulator};
 
 #[path = "../support/test_dir.rs"]
@@ -635,15 +639,14 @@ fn checkpointed_json_has_ordered_rows_and_actual_peak_usage() {
             &[
                 "--probe",
                 "tran(v(out),checkpoints=4)",
-                "--format",
-                "json",
+                "--json",
                 "--threads",
                 threads,
             ],
         )
     };
     let output = report("1");
-    assert_eq!(output, report("4"));
+    assert_eq!(output, result::serial_provenance(&report("4")));
     let csv = success(&src, &["--probe", "tran(v(out))"]);
     let rows = json_rows(
         &output,
@@ -658,7 +661,7 @@ fn checkpointed_json_has_ordered_rows_and_actual_peak_usage() {
     let short = success(
         &src.replace("2n 0.6m", "1n 0 2n 0.6m")
             .replace("62.5p 2n", "62.5p 1n 0 50n"),
-        &["--probe", "tran(v(out),checkpoints=64)", "--format", "json"],
+        &["--probe", "tran(v(out),checkpoints=64)", "--json"],
     );
     let rows = json_rows(
         &short,
@@ -669,33 +672,31 @@ fn checkpointed_json_has_ordered_rows_and_actual_peak_usage() {
 }
 
 fn json_rows(output: &str, columns: &[&str]) -> Vec<Vec<String>> {
-    let mut json = Json::new(output, "transient sensitivity");
-    let mut keys = Vec::new();
+    let doc = json::parse(output);
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     let mut rows = Vec::new();
-    json.object(|key, j| {
-        keys.push(key.to_owned());
-        match key {
-            "schema_version" => assert_eq!(j.number()?, "1"),
-            "columns" => assert_eq!(j.array(Json::string)?, columns),
-            "rows" => {
-                rows = j.array(|row| {
-                    row.array(|v| {
-                        if v.rest().starts_with('"') {
-                            Ok(format!("\"{}\"", v.string()?))
-                        } else {
-                            Ok(v.finite()?.to_string())
-                        }
+    for run in doc["runs"].array() {
+        let table = &run["table"];
+        assert!(matches!(table["truncated"], json::Json::False));
+        let labels: Vec<_> = table["columns"]
+            .array()
+            .iter()
+            .map(|c| c["name"].string())
+            .collect();
+        assert_eq!(labels, columns);
+        for row in table["rows"].array() {
+            assert_eq!(row.array().len(), columns.len());
+            rows.push(
+                row.array()
+                    .iter()
+                    .map(|value| match value {
+                        json::Json::String(text) => format!("\"{text}\""),
+                        _ => value.number().to_string(),
                     })
-                })?;
-            }
-            _ => panic!("unexpected key {key}"),
+                    .collect(),
+            );
         }
-        Ok(())
-    })
-    .unwrap();
-    assert!(json.rest().is_empty());
-    assert_eq!(keys, ["schema_version", "columns", "rows"]);
-    assert!(rows.iter().all(|r| r.len() == columns.len()));
+    }
     rows
 }
 
@@ -708,8 +709,8 @@ fn invalid_checkpoint_budgets_fail_before_loading_the_deck() {
             &[
                 "--probe",
                 &format!("tran(checkpoints={budget})"),
-                "--format",
-                "json",
+                "-o",
+                "failure.json",
             ],
         );
         let error = String::from_utf8(out.stderr).unwrap();
@@ -724,11 +725,8 @@ fn invalid_checkpoint_budgets_fail_before_loading_the_deck() {
 #[test]
 fn transient_is_opt_in_even_with_a_tran_card() {
     let src = deck();
-    let dc = success(&src, &["--format", "json"]);
-    assert_eq!(
-        dc,
-        success(&src.replace(".tran 62.5p 2n", ""), &["--format", "json"])
-    );
+    let dc = success(&src, &["--json"]);
+    assert_eq!(dc, success(&src.replace(".tran 62.5p 2n", ""), &["--json"]));
     assert!(!dc.contains("checkpoints_used"));
     let ac = run(&src, &["--start", "1k", "--probe", "tran(checkpoints=4)"]);
     assert!(!ac.status.success() && ac.stdout.is_empty());
@@ -745,14 +743,13 @@ fn swept_json_preserves_order_and_uses_peak_across_points() {
             ".step param h list 2n 1n\n.tran 62.5p {h} 0 50n",
         )
         .replace("R1 in mid", "E1 drive 0 in 0 2\nR1 drive mid");
-    let report = |workers, probe| {
-        success(
-            &src,
-            &["--threads", workers, "--probe", probe, "--format", "json"],
-        )
-    };
+    let report =
+        |workers, probe| success(&src, &["--threads", workers, "--probe", probe, "--json"]);
     let output = report("1", "tran(checkpoints=4)");
-    assert_eq!(output, report("4", "tran(checkpoints=4)"));
+    assert_eq!(
+        output,
+        result::serial_provenance(&report("4", "tran(checkpoints=4)"))
+    );
     let cols = ["h", "parameter", "value", "derivative", "checkpoints_used"];
     let rows = json_rows(&output, &cols);
     let full = json_rows(&report("1", "tran()"), &cols);
@@ -768,11 +765,23 @@ fn swept_json_preserves_order_and_uses_peak_across_points() {
 #[test]
 fn transient_requires_a_tran_card_and_a_ground_referenced_voltage() {
     let src = deck();
+    // A single branch current is a supported transient objective. A DC
+    // common-mode shift cannot change current through this linear ladder.
+    let branch = success(&src, &["--probe", "tran(i(vbias),checkpoints=4)"]);
+    assert_eq!(branch, success(&src, &["--probe", "tran(i(vbias))"]));
+    let bias = branch
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("\"vbias.dc\",0.75,")
+        .unwrap();
+    assert!(bias.parse::<f64>().unwrap().abs() < 1e-12);
     for (text, probe, message) in [
         (src.replace(".tran 62.5p 2n", ""), "v(out)", ".tran"),
         (src.clone(), "v(0)", "V(node)"),
         (src.clone(), "i(missing)", "unknown probe"),
-        (src.clone(), "v(out,mid)", "ground"),
+        (src.clone(), "i(vbias,mid)", "exactly one branch"),
+        (src, "v(out,mid)", "ground"),
     ] {
         let out = run(&text, &["--probe", &format!("tran({probe},checkpoints=4)")]);
         let error = String::from_utf8(out.stderr).unwrap();
@@ -912,7 +921,7 @@ fn unsupported_checkpoint_requests_fail_without_partial_rows() {
     assert_eq!(plain("1"), plain("4"));
     for (src, extra, expected) in [
         (switched, &[][..], "switch"),
-        (deck(), &["--preset", "mx"], "mx"),
+        (deck(), &["--preset", "mx"], "--preset requires cx or ax"),
         (deck(), &["--checkpoints", "2"], "checkpoints"),
         (
             deck(),
@@ -920,7 +929,7 @@ fn unsupported_checkpoint_requests_fail_without_partial_rows() {
             "repeated",
         ),
     ] {
-        let args = [&["--checkpoints", "4", "--format", "json"][..], extra].concat();
+        let args = [&["--checkpoints", "4", "-o", "failure.json"][..], extra].concat();
         let out = run(&src, &args);
         let diagnostic = String::from_utf8(out.stderr).unwrap();
         assert!(!out.status.success() && out.stdout.is_empty());

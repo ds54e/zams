@@ -4,7 +4,7 @@ use crate::xezim;
 use std::{fmt::Write, path::Path};
 
 fn run(b: &Bench, tag: &str, osdi: &Path, threads: &str, grid: &str, opts: &[&str]) -> String {
-    let wave = format!("{tag}.xwf2");
+    let wave = format!("{tag}.zwf");
     let events = format!("{tag}.events");
     let mut args = vec![
         "cosim",
@@ -20,7 +20,7 @@ fn run(b: &Bench, tag: &str, osdi: &Path, threads: &str, grid: &str, opts: &[&st
         threads,
         "--wave-grid",
         grid,
-        "--wave",
+        "--wave-out",
         &wave,
         "--event-log",
         &events,
@@ -126,7 +126,7 @@ fn isolated_replay(b: &Bench, osdi: &Path, baseline: &str) {
             .filter(|l| matches!(l.split('\t').nth(2), Some("load" | "good")))
             .collect::<Vec<_>>()
     );
-    let mut coupled = b.wave("uniform.xwf2");
+    let mut coupled = b.wave("uniform.zwf");
     let feedback = column(&mut coupled, "d(feedback)");
     let good = column(&mut coupled, "d(good)");
     let up = column(&mut coupled, "d(up)");
@@ -136,7 +136,7 @@ fn isolated_replay(b: &Bench, osdi: &Path, baseline: &str) {
         assert_eq!(up[i], feedback[i] * good[i]);
         assert_eq!(down[i], feedback[i] * (1. - good[i]));
     }
-    let mut solo = b.wave("isolated.xwf2");
+    let mut solo = b.wave("isolated.zwf");
     assert_eq!(solo.rows(), 1401);
     for label in solo.labels().to_vec() {
         let a = column(&mut coupled, &label);
@@ -180,8 +180,13 @@ fn psp103_ring_vco_pass_ldo_islands() {
 
         for workers in ["1", "20"] {
             let image = format!("{grid}-{workers}.ckpt");
-            let save = ["--save-at", target, &image];
-            let restore = ["--restore", &image];
+            let save = [
+                "--save-at",
+                &format!("{}ps", target),
+                "--save-state",
+                &image,
+            ];
+            let restore = ["--restart", &image];
             // Opposite directions exercise a fresh SV process across backends.
             let (writer, reader) = if workers == "1" {
                 (&[][..], &xezim[..])

@@ -128,7 +128,7 @@ fn pwl_checks_both_sets_of_knots_and_preserves_csv_digest() {
         {"name":"tight","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl","max_abs_v":0.001},
         {"name":"strict-positive","netlist":"divider.sp","golden_csv":"positive.csv"},
         {"name":"strict-peak","netlist":"divider.sp","golden_csv":"peak.csv"}
-    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL","INCONCLUSIVE","INCONCLUSIVE"], &["--determinism-threads","1,2"]);
+    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL","INCONCLUSIVE","INCONCLUSIVE"], &["--thread-set","1,2"]);
     let cases = result["cases"].array();
     assert!(cases[0]["max_abs_error"].number() < 1e-10);
     assert!((cases[1]["max_abs_error"].number() - 0.01).abs() < 1e-10);
@@ -217,7 +217,7 @@ fn empty_assertions_and_missing_files_cannot_pass_even_with_determinism() {
         {"name":"missing","netlist":"divider.sp","golden_csv":"none.csv"},
         {"name":"partial","netlist":"divider.sp","golden_csv":"none.csv","meas":[{"name":"sampled","min":0}]},
         {"name":"valid","netlist":"divider.sp","meas":[{"name":"sampled","min":0}]}
-    "#, &["PASS","PASS","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--determinism-threads","1,2"]);
+    "#, &["PASS","PASS","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--thread-set","1,2"]);
 }
 
 #[test]

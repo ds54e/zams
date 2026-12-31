@@ -324,7 +324,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     fs::write(dir.0.join("map.json"), mapping(backend, portable)).unwrap();
     fs::write(dir.0.join(source), design).unwrap();
     success(&mut cmd);
-    let wave = fs::read(dir.0.join("cosim.xwf2")).unwrap();
+    let wave = fs::read(dir.0.join("cosim.zwf")).unwrap();
     check_samples(backend, &wave);
     Recording {
         wave,

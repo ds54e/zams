@@ -675,7 +675,7 @@ fn power_fsm_replays_rails_writes_timeline_and_checks_final_states() {
         "#zams.ptl/1 tick_fs=1\n0 core OFF\n0 io ON\n6 core RAMP\n12 core ON\n20 io BROWNOUT\n"
     );
     let report = b.run(&["study", "power-fsm", "fsm.json", "--json"], 0);
-    assert!(report.starts_with(r#"{"schema":"zams.result/2","command":"study","status":"PASS""#));
+    assert!(report.starts_with(r#"{"schema":"zams.result/3","command":"study","status":"PASS""#));
     let digest = text.lines().last().unwrap().split(' ').nth(1).unwrap();
     assert!(
         report.contains(&format!(r#""power_sha256":"{digest}""#)),

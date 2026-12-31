@@ -62,7 +62,7 @@ impl Bench {
     }
 
     fn outputs(&self) -> [Vec<u8>; 2] {
-        ["cosim.xwf2", "cosim.events"].map(|p| fs::read(self.0.join(p)).unwrap())
+        ["cosim.zwf", "cosim.events"].map(|p| fs::read(self.0.join(p)).unwrap())
     }
 
     fn check_edit(&self) {
@@ -163,7 +163,7 @@ fn bad_image_is_rebuilt_and_scalar_only_replay_keeps_recordings_private() {
     let hit = b.run(&args);
     hit.check(true);
     first.same_results(&hit);
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
 }
 
@@ -207,8 +207,8 @@ fn incompatible_incremental_options_are_diagnosed() {
     for args in [
         &["--verify-cold"][..],
         &["--incremental-dir", "cache"],
-        &["--incremental", "--restore", "saved"],
-        &["--incremental", "--save-at", "1", "saved"],
+        &["--incremental", "--restart", "saved"],
+        &["--incremental", "--save-at", "1ps", "--save-state", "saved"],
         &["--incremental", "--sweep"],
     ] {
         let out = b.command().args(args).output().unwrap();

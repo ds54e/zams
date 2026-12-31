@@ -50,7 +50,7 @@ impl Fixture {
 
     fn study(&self, args: &[&str], jobs: usize, cold: bool) -> (String, String) {
         let mut cmd = self.zams();
-        cmd.args(["study", "sim", "--probe", "v(out)", "--json-out", "-"])
+        cmd.args(["study", "sim", "--probe", "v(out)", "--json"])
             .args(args)
             .arg("--jobs")
             .arg(jobs.to_string());

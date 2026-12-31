@@ -142,10 +142,20 @@ impl Suite {
                     }
                     let save = format!("save-{tag}");
                     let image = format!("{tag}.ckpt");
-                    let saved = run(&save, threads, writer, &["--save-at", self.cut, &image]);
+                    let saved = run(
+                        &save,
+                        threads,
+                        writer,
+                        &[
+                            "--save-at",
+                            &format!("{}ps", self.cut),
+                            "--save-state",
+                            &image,
+                        ],
+                    );
                     parity(&b, &save, &saved, &cold);
                     let restore = format!("restore-{tag}-on-{}", reader.0);
-                    let resumed = run(&restore, threads, reader, &["--restore", &image]);
+                    let resumed = run(&restore, threads, reader, &["--restart", &image]);
                     parity(&b, &restore, &resumed, &cold);
                     let count = |key| {
                         resumed
@@ -190,7 +200,7 @@ fn psp103_dual_ldo_three_configs() {
         ],
         cut: "250",
         check: |b| {
-            let mut wave = b.wave("cold.xwf2");
+            let mut wave = b.wave("cold.zwf");
             let main = column(&mut wave, "v(main)");
             let aux = column(&mut wave, "v(aux)");
             assert_eq!(main.len(), 1201);
@@ -227,7 +237,7 @@ fn psp103_charge_pump_pll_three_configs() {
         ],
         cut: "1800",
         check: |b| {
-            let mut wave = b.wave("cold.xwf2");
+            let mut wave = b.wave("cold.zwf");
             let ctrl = column(&mut wave, "v(ctrl)");
             assert_eq!(ctrl.len(), 5601);
             assert!(ctrl.iter().all(|v| (0.1..0.4).contains(v)));

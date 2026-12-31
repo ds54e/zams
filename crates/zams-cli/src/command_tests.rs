@@ -325,6 +325,7 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         ("4.5", true),
         ("4.500000e+0", true),
         ("4.50", true),
+        ("4.500000e+0", true),
         ("4.5.0", true),
         ("4.6", true),
         ("4.62", true),
@@ -346,8 +347,9 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         let expected = releases.iter().filter(|(_, warn)| *warn).map(|&(raw, _)| {
-            let release = if raw == "4.500000e+0" { "4.5" } else { raw };
-            format!("warning: BSIM4 version={release} evaluated with 4.8.3 equations")
+            // SKY130A scientific notation is normalized in the diagnostic only.
+            let version = if raw == "4.500000e+0" { "4.5" } else { raw };
+            format!("warning: BSIM4 version={version} evaluated with 4.8.3 equations")
         });
         assert_eq!(
             stderr.lines().collect::<Vec<_>>(),
@@ -393,7 +395,6 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         malformed.contains("expected model parameter and value near version"),
         "{malformed}"
     );
-    load("4.500000e+0")?; // SKY130A normalizes this spelling to 4.5.
     for raw in [
         "4.8.x",
         "4..5",

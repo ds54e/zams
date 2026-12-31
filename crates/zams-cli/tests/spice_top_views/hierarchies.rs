@@ -70,7 +70,7 @@ fn nested_views(
                 let checkpoint = format == "amsd" && threads == "20";
                 let image = format!("{tag}.ckpt");
                 if checkpoint {
-                    args.extend(["--save-at", "10", &image]);
+                    args.extend(["--save-at", "10ps", "--save-state", &image]);
                 }
                 let run = project.record(sources, &tag, &args);
                 if format == "amsd" {
@@ -94,7 +94,7 @@ fn nested_views(
                 }
                 if checkpoint {
                     let replay = format!("{tag}-replay");
-                    let args = [&common[..], &["--restore", &image]].concat();
+                    let args = [&common[..], &["--restart", &image]].concat();
                     project
                         .record(sources, &replay, &args)
                         .assert_matches(&run, &replay);

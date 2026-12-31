@@ -17,7 +17,7 @@ fn result(b: &Bench, args: &[&str], code: i32, status: &str) -> String {
     assert_eq!(text.matches('\n').count(), 1, "{text}");
     assert!(text.ends_with('\n'));
     let doc = parse(&text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["exit_code"].number(), f64::from(code));
     assert_eq!(doc["status"].string(), status);
     text
@@ -59,7 +59,7 @@ fn waveform_labels_round_trip_and_only_nonfinite_cells_become_null() {
             "測定.zwf",
             "--probe",
             &name,
-            "--json-out",
+            "-o",
             "結果.json",
         ],
         0,
@@ -236,7 +236,7 @@ fn dc_preserves_wire_format_and_changes_only_declared_worker_count() {
         let version = zams_cli::json_envelope::PACKAGE_VERSION;
         let expected = format!(
             concat!(
-                r#"{{"schema":"zams.result/2","command":"dc","status":"COMPLETED","exit_code":0,"#,
+                r#"{{"schema":"zams.result/3","command":"dc","status":"COMPLETED","exit_code":0,"#,
                 r#""provenance":{{"zams_version":"{}","threads":{}}},"summary":{{}},"#,
                 r#""runs":[{{"analysis":"dc","index":0,"coordinates":{{}},"metrics":[],"#,
                 r#""table":{{"columns":[{{"name":"source_value","unit":null}},{{"name":"v(out)","unit":"V"}}],"#,
@@ -275,23 +275,16 @@ fn new_outputs_must_be_distinct_from_each_other_and_missing_inputs() {
     let b = Bench::new();
     b.deck(DIVIDER);
     for args in [
-        &[
-            "dc",
-            "case.sp",
-            "--raw-out",
-            "data.raw",
-            "--json-out",
-            "./data.raw",
-        ][..],
-        &["dc", "--netlist", "absent.sp", "--json-out", "./absent.sp"],
-        &["op", "absent.sp", "--json-out", "./absent.sp"],
+        &["dc", "case.sp", "--raw-out", "data.raw", "-o", "./data.raw"][..],
+        &["dc", "--netlist", "absent.sp", "-o", "./absent.sp"],
+        &["op", "absent.sp", "-o", "./absent.sp"],
         &[
             "wave",
             "query",
             "absent.zwf",
             "--probe",
             "v(a)",
-            "--json-out",
+            "-o",
             "absent.zwf",
         ],
     ] {
@@ -303,7 +296,7 @@ fn new_outputs_must_be_distinct_from_each_other_and_missing_inputs() {
     for path in ["file.json/", "file.json/."] {
         result(
             &b,
-            &["dc", "case.sp", "--probe", "v(out)", "--json-out", path],
+            &["dc", "case.sp", "--probe", "v(out)", "-o", path],
             6,
             "ERROR",
         );
@@ -342,7 +335,7 @@ fn invalid_utf8_output_cannot_clobber_a_literal_replacement_character() {
     let name = "out\u{fffd}.json";
     fs::write(b.0.join(name), "previous").unwrap();
     let output = b
-        .command(&["op", "missing.sp", "--json", "--json-out"])
+        .command(&["op", "missing.sp", "--json", "-o"])
         .arg(OsStr::from_bytes(b"out\xff.json"))
         .output()
         .unwrap();
@@ -352,7 +345,7 @@ fn invalid_utf8_output_cannot_clobber_a_literal_replacement_character() {
         2.
     );
     assert_eq!(b.text(name), "previous");
-    let text = result(&b, &["op", "missing.sp", "--json-out", name], 3, "ERROR");
+    let text = result(&b, &["op", "missing.sp", "-o", name], 3, "ERROR");
     assert_eq!(b.text(name), text);
 }
 
@@ -370,7 +363,7 @@ fn linked_ancestors_work_and_linked_leaves_are_never_touched() {
             "case.sp",
             "--raw-out",
             "alias/same",
-            "--json-out",
+            "-o",
             "cache/same",
         ],
         2,
@@ -416,7 +409,7 @@ fn linked_ancestors_work_and_linked_leaves_are_never_touched() {
         for (command, flag, ext) in [
             ("dc", "--raw-out", "raw"),
             ("sim", "--raw-out", "raw"),
-            ("op", "--json-out", "json"),
+            ("op", "-o", "json"),
             ("dc", "-o", "csv"),
         ] {
             let file = format!("alias/{command}-{target}.{ext}");
@@ -440,13 +433,7 @@ fn backslash_deck_alias_is_protected_even_before_option_parsing() {
     let original = format!("deck\n{DIVIDER}\n.end\n");
     fs::write(b.0.join("data/input.sp"), &original).unwrap();
     for extra in [&[][..], &["--json"]] {
-        let args = [
-            "dc",
-            "--netlist",
-            r"data\input.sp",
-            "--json-out",
-            "data/input.sp",
-        ];
+        let args = ["dc", "--netlist", r"data\input.sp", "-o", "data/input.sp"];
         result(&b, &[&args[..], extra].concat(), 2, "ERROR");
         assert_eq!(b.text("data/input.sp"), original);
     }
@@ -465,7 +452,7 @@ fn diagnostic_words_in_paths_cannot_change_exits_or_claim_stability() {
         std::os::unix::fs::symlink("missing", b.0.join(name)).unwrap();
         for (args, code, diagnostic) in [
             (&["op", name][..], 3, "INPUT"),
-            (&["op", "case.sp", "--json-out", name], 6, "OUTPUT"),
+            (&["op", "case.sp", "-o", name], 6, "OUTPUT"),
             (&["sim", "case.sp", "--raw-out", name], 6, "OUTPUT"),
         ] {
             let doc = parse(&result(&b, args, code, "ERROR"));

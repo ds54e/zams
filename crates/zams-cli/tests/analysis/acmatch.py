@@ -10,6 +10,9 @@ import shutil
 import statistics
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 cli = Path(sys.argv[1]).resolve()
@@ -17,7 +20,7 @@ dut = Path("dut.scs")
 
 
 def run(*args):
-    p = subprocess.run(args, text=True, capture_output=True)
+    p = run_report(args, text=True, capture_output=True)
     assert p.returncode == 0, (args, p.stdout[-2000:], p.stderr[-2000:])
     return p.stdout
 
@@ -30,7 +33,7 @@ def both(cmd, *args, deck=dut):
 
 
 def report(*args, deck=dut):
-    data = json.loads(both("acmatch", "--format", "json", *args, deck=deck))
+    data = json.loads(both("acmatch", "--json", *args, deck=deck))
     return [dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
 
 

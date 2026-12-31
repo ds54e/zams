@@ -8,6 +8,10 @@
 # in scripts/check_test_migration_ledger.py for the canonical digest.
 schema = 1
 
+# Rev 3.1 retains each test under its existing name. Removed CLI spellings
+# are exercised as migration errors, and numerical checks use the new syntax.
+# No deletion or move records are needed for this cutover.
+
 # [[move]]
 # from = "crates/old/tests/regression.rs"
 # to = "crates/new/tests/regression.rs"

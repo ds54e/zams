@@ -723,28 +723,26 @@ fn resume_identifies_each_changed_solver_override() {
         "--probe",
         "v(out)",
     ]);
-    for (key, initial, _) in overrides {
-        cmd.env(key, initial);
-    }
     success(&mut cmd);
     let ledger = f.ledger("out");
     cmd.arg("--resume");
     for (key, initial, changed) in overrides {
-        let out = cmd.env(key, changed).output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success()
-                && err.contains(&format!("changed campaign fields: settings.{key}")),
-            "{out:?}"
-        );
-        cmd.env(key, initial);
+        for value in [initial, changed] {
+            let out = cmd.env(key, value).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert!(
+                err.contains(key) && err.lines().count() == 1 && out.stdout.is_empty(),
+                "{out:?}"
+            );
+        }
+        cmd.env_remove(key);
     }
     assert!(success(&mut cmd).contains("reused_chunks=1"));
     assert_eq!(f.ledger("out"), ledger);
     let invalid = cmd.env("ZAMS_FAST_SOLVE", "2").output().unwrap();
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr)
-        .contains("invalid solver environment override ZAMS_FAST_SOLVE"));
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("ZAMS_FAST_SOLVE"));
 }
 
 #[test]

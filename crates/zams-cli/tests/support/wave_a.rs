@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #[path = "../../../zams-solve/tests/support/json.rs"]
 pub mod json;
+#[path = "result.rs"]
+mod result;
 #[path = "test_dir.rs"]
 mod test_dir;
 use std::{
@@ -97,6 +99,19 @@ impl Fixture {
         );
         out
     }
+    pub fn full_report(&self, args: &[&str]) -> String {
+        let name = "full-report.json";
+        self.run(&[args, &["-o", name]].concat(), 0);
+        let text = fs::read_to_string(self.0.join(name)).unwrap();
+        let doc = json::parse(&text);
+        assert_eq!(doc["schema"].string(), "zams.result/3");
+        assert!(matches!(doc["truncated"], json::Json::False));
+        for point in doc["runs"].array() {
+            assert!(matches!(point["table"]["truncated"], json::Json::False));
+        }
+        result::serial_provenance(&text)
+    }
+
     pub fn deterministic(&self, args: &[&str], exit: i32) -> json::Json {
         let mut baseline = None;
         for n in ["1", "4", "12"] {
@@ -110,7 +125,11 @@ impl Fixture {
                 n.parse::<f64>().unwrap()
             );
             // Compare every byte except the worker count in provenance (see docs/contract.md).
-            let text = text.replacen(&format!("\"threads\":{n}"), "\"threads\":1", 1);
+            assert_eq!(
+                doc["determinism"]["thread_count"].number(),
+                n.parse::<f64>().unwrap()
+            );
+            let text = result::serial_provenance(&text);
             if let Some(first) = &baseline {
                 assert_eq!(first, &text, "{argv:?}");
             } else {

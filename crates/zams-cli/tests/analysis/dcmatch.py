@@ -11,6 +11,9 @@ import shutil
 import statistics
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 cli, bundle = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -19,7 +22,7 @@ h = 0.001
 
 
 def run(*args):
-    p = subprocess.run(args, capture_output=True, text=True)
+    p = run_report(args, capture_output=True, text=True)
     assert p.returncode == 0, (args, p.stdout, p.stderr)
     return p.stdout
 
@@ -31,11 +34,11 @@ def check(deck, probe, expected, reference, *options, nominal_rtol=1e-7):
         one = run(cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), *base, "--threads", "1", *args)
         assert one == run(cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), *base, "--threads", "20", *args)
         return one
-    data = json.loads(both("dcmatch", "--format", "json", "--h", str(h)))
+    data = json.loads(both("dcmatch", "--json", "--h", str(h)))
     rows = [dict(zip(data["columns"], row)) for row in data["rows"]]
     assert [r["draw"] for r in rows] == sorted(expected), rows
     assert rows == [dict(zip(data["columns"], r)) for r in json.loads(
-        run(cli, "mismatch", "dc", *base, "--param-seed", "779", "--format", "json"))["rows"]]
+        run(cli, "mismatch", "dc", *base, "--param-seed", "779", "--json"))["rows"]]
     sigma = rows[0]["sigma"]
     assert math.isclose(sigma ** 2, sum(r["contribution"] for r in rows), rel_tol=1e-12)
     max_error = 0.
@@ -133,7 +136,7 @@ corners sweep param=rho values=[-1 0 1] {
 """
     Path("named.scs").write_text(deck)
     def report(*options):
-        args = [cli, "mismatch", "dc", "--netlist", "named.scs", "--format", "json", *options]
+        args = [cli, "mismatch", "dc", "--netlist", "named.scs", "--json", *options]
         serial = run(*args, "--threads", "1")
         assert serial == run(*args, "--threads", "20")
         data = json.loads(serial)
@@ -258,7 +261,7 @@ Xn d g 0 0 sg13_lv_nmos w=2u l=0.34u mm_ok=1
     Path("models", wrapper).write_text(original.replace("ngcon=2", "ngcon=2 w=2u"))
     Path("dut.sp").write_text(body.replace(str(models / corner), f"models/{corner}") + ".end\n")
     data = json.loads(run(cli, "mismatch", "dc", "--netlist", "dut.sp", "--probe", "i(vd)",
-                          "--osdi", lib, "--format", "json"))
+                          "--osdi", lib, "--json"))
     slopes = {row[0]: row[data["columns"].index("sensitivity")] for row in data["rows"]}
     assert slopes["xn.nsg13_lv_nmos.w.[0]"] == 0 and slopes["xn.nsg13_lv_nmos.l.[0]"] != 0
 

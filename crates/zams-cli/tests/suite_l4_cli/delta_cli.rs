@@ -53,7 +53,7 @@ impl Case {
         assert_eq!(serial, solve("8"));
         assert_eq!(serial, solve("auto"));
         let doc = json::parse(&serial);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), "delta");
         assert_eq!(doc["exit_code"].number(), 0.);
         assert_eq!(doc["status"].string(), "COMPLETED");
@@ -619,7 +619,7 @@ fn invalid_arguments_use_the_json_usage_contract() {
     ] {
         let out = case.run(&[&["delta"], args, &["--json"]].concat(), 2);
         let doc = json::parse(&out);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), "delta");
         assert_eq!(doc["status"].string(), "ERROR");
         assert_eq!(doc["exit_code"].number(), 2.);

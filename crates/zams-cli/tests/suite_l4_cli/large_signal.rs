@@ -92,13 +92,12 @@ fn shooting_compression_converges_with_an_inductive_emitter_lead() {
                 "-60",
                 "--samples",
                 samples,
-                "--format",
-                "json",
+                "--json",
             ])
             .output()
             .unwrap();
         assert!(out.status.success(), "{samples} samples: {out:?}");
-        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
         let dbm = report["rows"].array()[0].at(3);
         // The 512-sample reference with explicit abstol=1e-13 is 18.57777 dBm.
         assert!((dbm - 18.57777).abs() < 0.001, "{samples} samples: {dbm}");
@@ -177,8 +176,7 @@ fn hb_compression_matches_the_cubic_gain_crossing_in_json() {
                 workers,
                 "--harmonics",
                 "5",
-                "--format",
-                "json",
+                "--json",
             ],
         )
     };
@@ -190,10 +188,19 @@ fn hb_compression_matches_the_cubic_gain_crossing_in_json() {
     );
     let parallel = invoke("20");
     assert!(parallel.status.success());
-    assert_eq!(serial.stdout, parallel.stdout);
-    let report = json::parse(std::str::from_utf8(&serial.stdout).unwrap());
-    assert_eq!(report["columns"].array()[2].string(), "input_p1db_dbm");
-    assert_eq!(report["columns"].array()[3].string(), "output_p1db_dbm");
+    assert_eq!(
+        std::str::from_utf8(&serial.stdout).unwrap(),
+        crate::result::serial_provenance(std::str::from_utf8(&parallel.stdout).unwrap())
+    );
+    let report = crate::table(std::str::from_utf8(&serial.stdout).unwrap());
+    assert_eq!(
+        report["columns"].array()[2]["name"].string(),
+        "input_p1db_dbm"
+    );
+    assert_eq!(
+        report["columns"].array()[3]["name"].string(),
+        "output_p1db_dbm"
+    );
     let data = &report["rows"].array()[0];
     let input = 10. * (1000. / 80. * 4. / 9. * (1. - 10_f64.powf(-0.05))).log10();
     assert!((data.at(2) - input).abs() < 0.02);
@@ -501,18 +508,17 @@ fn hot_s_cubic_amplifier_matches_closed_form_and_load_pull() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let hot = json::parse(&invoke(&[
+    let hot = crate::table(&invoke(&[
         "--hot-s",
         "--predict-gamma",
         "0.3,-0.2",
-        "--format",
-        "json",
+        "--json",
     ]));
     let read = |row: usize, column| {
         let i = hot["columns"]
             .array()
             .iter()
-            .position(|c| c.string() == column)
+            .position(|c| c["name"].string() == column)
             .unwrap();
         hot["rows"].array()[row].at(i)
     };
@@ -638,12 +644,8 @@ fn envelope_cli(command: &str, flags: &[&str]) -> Output {
         "2u",
         "--probe",
         "v(src,ref)",
-        "--format",
-        "json",
-    ])
-    .args(flags)
-    .output()
-    .unwrap()
+    ]);
+    crate::full_report(cmd.args(flags))
 }
 
 #[test]
@@ -662,8 +664,16 @@ fn envelope_aliases_preserve_carrier_reference_bias_and_signed_iq() {
         assert!(serial.status.success(), "{serial:?}");
         let parallel = envelope_cli("rf", &[args.as_slice(), &["--threads", "20"]].concat());
         assert!(parallel.status.success(), "{parallel:?}");
-        assert_eq!(serial.stdout, parallel.stdout);
-        let report = json::parse(std::str::from_utf8(&serial.stdout).unwrap());
+        assert_eq!(
+            std::str::from_utf8(&serial.stdout).unwrap(),
+            crate::result::serial_provenance(
+                &std::str::from_utf8(&parallel.stdout)
+                    .unwrap()
+                    .replace(r#""command":"rf""#, r#""command":"hb""#)
+                    .replace(r#""analysis":"rf""#, r#""analysis":"hb""#)
+            )
+        );
+        let report = crate::table(std::str::from_utf8(&serial.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.len(), 3 * iq.len());
         let (s, c) = 30_f64.to_radians().sin_cos();
@@ -716,7 +726,7 @@ fn adaptive_envelope_visits_pwl_corners_and_holds_endpoint_gains() {
     ];
     let out = envelope_cli("rf", &args);
     assert!(out.status.success(), "{out:?}");
-    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     let mut times = vec![];
     let (frames, remainder) = rows.as_chunks::<3>();
@@ -745,31 +755,29 @@ fn adaptive_envelope_defaults_resolve_rc_edges() {
             format!("RC low-pass\nV1 in 0 SIN(0 1 1meg)\nR1 in a {r}\nC1 a 0 100p\n.end\n"),
         )
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&dir)
-            .args([
-                "rf",
-                "--engine",
-                "envlp",
-                "--netlist",
-                "rc.sp",
-                "--fund",
-                "1meg",
-                "--harmonics",
-                "3",
-                "--probe",
-                "v(a)",
-                "--adaptive",
-                "--stop",
-                "60u",
-                "--format",
-                "json",
-                modulation,
-                gain,
-            ])
-            .args(extra)
-            .output()
-            .unwrap()
+        crate::full_report(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args([
+                    "rf",
+                    "--engine",
+                    "envlp",
+                    "--netlist",
+                    "rc.sp",
+                    "--fund",
+                    "1meg",
+                    "--harmonics",
+                    "3",
+                    "--probe",
+                    "v(a)",
+                    "--adaptive",
+                    "--stop",
+                    "60u",
+                    modulation,
+                    gain,
+                ])
+                .args(extra),
+        )
     };
     let pulse = "10u,1u,1u,20u,60u";
     for (r, modulation, gain, plateau, amplitude) in [
@@ -778,7 +786,7 @@ fn adaptive_envelope_defaults_resolve_rc_edges() {
     ] {
         let out = run_rc(r, modulation, gain, &[]);
         assert!(out.status.success(), "{out:?}");
-        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.last().unwrap().at(0), 60e-6);
         let point = rows
@@ -846,13 +854,12 @@ fn envelope_cubic_port_mixer_keeps_cross_quadrature_terms() {
             "3",
             "--dtau",
             "2u",
-            "--format",
-            "json",
+            "--json",
         ];
         args.extend(modulation);
         let out = run("cubic.sp", &args);
         assert!(out.status.success(), "{out:?}");
-        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.len(), 16);
         let input = 0.5 * (8. * 40. * 1e-3 * 10f64.powf(-0.5)).sqrt();
@@ -982,10 +989,10 @@ fn envelope_metrics_match_cubic_closed_form() {
         ("acpr_worst_dbc", acpr),
         ("obw_uncertainty_hz", 31250.),
     ];
-    let args = [&CHANNEL[..], &["--report", "summary", "--format", "json"]].concat();
+    let args = [&CHANNEL[..], &["--report", "summary", "--json"]].concat();
     let out = cubic_metrics(&iq_rows(&x), &args);
     assert!(out.status.success(), "{out:?}");
-    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     assert_eq!(rows.len(), 1);
     let csv = cubic_metrics(&iq_rows(&x), &args[..4]);
@@ -1042,7 +1049,7 @@ fn envelope_metric_limits_set_checks_and_exit_status() {
         let out = cubic_metrics(&iq, &[&limits[..], &["--json"]].concat());
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(
             report["status"].string(),
             if code == 0 { "PASS" } else { "FAIL" }
@@ -1176,12 +1183,11 @@ fn envelope_iq_scales_biased_sin_coefficients_before_adding_dc() {
             "0,0;0,1e15",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ],
     );
     assert!(out.status.success(), "{out:?}");
-    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     assert_eq!(rows.len(), 4);
     assert!((rows[2].at(6) - 2.).abs() < 1e-12);

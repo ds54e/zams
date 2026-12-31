@@ -35,7 +35,7 @@ fn verilator_primes_real_inputs_before_checking_pad_resolution() {
                 threads,
                 &["--digital-backend", "verilator", "--threads", threads],
             );
-            let mut wave = b.wave(&format!("{threads}.xwf2"));
+            let mut wave = b.wave(&format!("{threads}.zwf"));
             let v = column(&mut wave, "v(pad)");
             assert!((v.last().unwrap() - 0.8).abs() < 1e-12, "{net}: {v:?}");
             v.into_iter().map(f64::to_bits).collect::<Vec<_>>()
@@ -107,7 +107,7 @@ endmodule"#;
                 .contains("sense 1\nsense 0\nsense 1"),
             "{stdout}"
         );
-        let mut wave = b.wave(&format!("{key}.xwf2"));
+        let mut wave = b.wave(&format!("{key}.zwf"));
         let v = column(&mut wave, "v(pad)");
         assert!(v[2] > 0.99 && v[6] < 0.01 && v[10] > 0.99, "{v:?}");
         assert_eq!(b.bytes("dut.sv"), dut.as_bytes());
@@ -177,7 +177,7 @@ endmodule"#,
             &["--mode", mode, "--wave-grid", "uniform"],
         );
         assert!(stdout.contains("read 0.5 0.25 1e-12"), "{stdout}");
-        let mut wave = b.wave(&format!("{mode}.xwf2"));
+        let mut wave = b.wave(&format!("{mode}.zwf"));
         for (port, expected) in [
             ("pad[0]__g", 0.25),
             ("pad[0]__j", 0.25),
@@ -193,13 +193,20 @@ endmodule"#,
         "dut.sp",
         "sar",
         "save",
-        &["--wave-grid", "uniform", "--save-at", "4", "pads.ckpt"],
+        &[
+            "--wave-grid",
+            "uniform",
+            "--save-at",
+            "4ps",
+            "--save-state",
+            "pads.ckpt",
+        ],
     );
     b.recording(
         "dut.sp",
         "sar",
         "resume",
-        &["--wave-grid", "uniform", "--restore", "pads.ckpt"],
+        &["--wave-grid", "uniform", "--restart", "pads.ckpt"],
     );
     for ext in ["events", "xwf2"] {
         assert!(
@@ -234,7 +241,7 @@ fn portable_invalid_active_drivers_cannot_publish() {
             !out.status.success() && err.contains("COSIM-UDN-DRIVER: pad"),
             "{drive}: {err}"
         );
-        assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+        assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
     }
 }
 
@@ -272,7 +279,7 @@ endmodule"#,
             .filter_map(|line| line.strip_prefix("sense "))
             .collect();
         assert_eq!(reads, ["0", "1", "0", "1", "0", "1"], "{mode}: {stdout}");
-        let mut wave = b.wave(&format!("{mode}.xwf2"));
+        let mut wave = b.wave(&format!("{mode}.zwf"));
         let drive = column(&mut wave, "d(pad__out)");
         let enable = column(&mut wave, "d(pad__oe)");
         let sense = column(&mut wave, "d(pad)");
@@ -330,7 +337,7 @@ endmodule"#,
     for reading in ["both 1.25 0.25 0.375", "sink 0.5 0 -0.125", "off 1 0 0"] {
         assert!(stdout.lines().any(|line| line == reading), "{stdout}");
     }
-    let mut wave = b.wave("portable.xwf2");
+    let mut wave = b.wave("portable.zwf");
     let voltage = [1.25, 1.25, 1.25, 0.5, 0.5, 0.5, 1., 1., 1., 1.];
     assert_eq!(column(&mut wave, "v(p)"), voltage);
     assert_eq!(column(&mut wave, "r(pad)"), voltage);

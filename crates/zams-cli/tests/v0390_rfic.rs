@@ -64,7 +64,7 @@ fn run(path: &Path, args: &[&str], code: i32) -> Json {
     let text = std::str::from_utf8(&one.stdout).unwrap();
     assert_eq!(text, std::str::from_utf8(&four.stdout).unwrap());
     let doc = json::parse(text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["exit_code"].number(), f64::from(code));
     doc
 }

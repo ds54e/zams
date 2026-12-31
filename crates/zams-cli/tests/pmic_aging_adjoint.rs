@@ -43,7 +43,7 @@ impl Case {
         let doc = run("1");
         assert_eq!(doc, run("4"));
         let doc = json::parse(&doc);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), args[0]);
         assert_eq!(doc["status"].string(), "COMPLETED");
         let s = &doc["summary"];

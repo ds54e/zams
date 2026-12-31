@@ -197,13 +197,7 @@ C1 b 0 1p
         bench.output(
             &deck(checks),
             "sim",
-            &[
-                "--probe",
-                "v(b)",
-                "--verify-ngspice",
-                "--json-out",
-                "checks.json",
-            ],
+            &["--probe", "v(b)", "--verify-ngspice", "-o", "checks.json"],
         )
     };
     let expected = success(run(""));

@@ -257,7 +257,7 @@ fn zams(dir: &Case, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// Require one well-formed `zams.result/2` document that matches the exit code.
+/// Require one well-formed `zams.result/3` document that matches the exit code.
 fn result_v2(out: &std::process::Output, code: i32, status: &str) -> String {
     let text = String::from_utf8(out.stdout.clone()).unwrap();
     assert_eq!(out.status.code(), Some(code), "{text}");
@@ -265,7 +265,7 @@ fn result_v2(out: &std::process::Output, code: i32, status: &str) -> String {
     json.skip_value(16).unwrap();
     assert!(json.rest().is_empty(), "{text}");
     for field in [
-        r#""schema":"zams.result/2","command":"check""#.to_owned(),
+        r#""schema":"zams.result/3","command":"check""#.to_owned(),
         format!(r#""status":"{status}","exit_code":{code},"#),
     ] {
         assert!(text.contains(&field), "missing {field} in {text}");

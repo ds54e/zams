@@ -512,7 +512,7 @@ mod contract {
             (&["deck.sp", "--json", "-o", "absent/data.csv"], 6),
         ] {
             let j = json::parse(&run(d, args, code));
-            assert_eq!(j["schema"].string(), "zams.result/2");
+            assert_eq!(j["schema"].string(), "zams.result/3");
             assert_eq!(j["command"].string(), "batch");
             assert_eq!(j["diagnostics"].array().is_empty(), code == 0);
             if code == 0 {
@@ -564,7 +564,7 @@ mod contract {
             &["dc", "deck.sp", "--probe", "v(out)", "--format", "json"],
             0,
         ));
-        assert_eq!(table["schema"].string(), "zams.result/2");
+        assert_eq!(table["schema"].string(), "zams.result/3");
         let table = &table["runs"].array()[0]["table"];
         assert_eq!(table["columns"].array()[0]["name"].string(), "v(out)");
         assert_eq!(table["rows"].array()[0].array()[0].number(), 1.);
@@ -586,7 +586,7 @@ mod contract {
             let output = run(d, &["check", "--manifest", "check.json", "--json"], code);
             // The test reader lacks null, used by check for unevaluated gates.
             let report = json::parse(&output.replace(":null", r#":"null""#));
-            assert_eq!(report["schema"].string(), "zams.result/2");
+            assert_eq!(report["schema"].string(), "zams.result/3");
             assert_eq!(
                 report["summary"]["cases"].array()[0]["status"].string(),
                 status

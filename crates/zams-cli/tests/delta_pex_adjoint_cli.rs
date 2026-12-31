@@ -40,7 +40,7 @@ impl Case {
         assert_eq!(serial, run("4"));
         assert_eq!(serial, run("8"));
         let doc = json::parse(&serial);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), "delta");
         assert_eq!(doc["status"].string(), "COMPLETED");
         assert!(doc["diagnostics"].array().is_empty());

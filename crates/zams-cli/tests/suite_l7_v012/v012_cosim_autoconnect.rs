@@ -261,7 +261,7 @@ fn released_outputs_are_open_or_form_a_finite_divider() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let mut wave = Reader::open(fs::File::open(d.0.join("cosim.xwf2")).unwrap()).unwrap();
+    let mut wave = Reader::open(fs::File::open(d.0.join("cosim.zwf")).unwrap()).unwrap();
     for (node, expected) in [("v(p)", 1.2), ("v(q)", 0.6)] {
         let index = wave.labels().iter().position(|name| name == node).unwrap();
         let values = wave.samples(index, 0..wave.rows()).unwrap();

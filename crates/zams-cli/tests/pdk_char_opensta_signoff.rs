@@ -309,8 +309,7 @@ fn simulate(dir: &Case, body: &str, method: &str) -> Json {
             "direct.sp",
             "--method",
             method,
-            "--json-out",
-            "-",
+            "--json",
         ])
         .output()
         .unwrap();

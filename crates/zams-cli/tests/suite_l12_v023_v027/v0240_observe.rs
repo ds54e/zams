@@ -14,7 +14,7 @@ fn matrix(backend: &str, variable: &str, default: &str) {
     for n in ["1", "2", "4", "8", "12"] {
         let args = ["--threads", n, "--digital-bin", binary];
         let baseline = b.cosim(MAP, backend, &args, 0);
-        let original = (b.read("cosim.xwf2"), b.read("cosim.events"));
+        let original = (b.read("cosim.zwf"), b.read("cosim.events"));
         assert_eq!(&original, reference.get_or_insert_with(|| original.clone()));
         let observed = b.cosim(
             &map,
@@ -22,7 +22,7 @@ fn matrix(backend: &str, variable: &str, default: &str) {
             &[&args[..], &["--observe-out", "out.observe"]].concat(),
             0,
         );
-        assert_eq!(original, (b.read("cosim.xwf2"), b.read("cosim.events")));
+        assert_eq!(original, (b.read("cosim.zwf"), b.read("cosim.events")));
         for key in [
             "committed_trajectory_hash",
             "event_log_hash",
@@ -134,7 +134,7 @@ fn late_observer_and_overflow_publish() {
             .array()
             .iter()
             .any(|c| c["status"].string() == "INCONCLUSIVE"));
-        for file in ["out.observe", "cosim.xwf2", "cosim.events"] {
+        for file in ["out.observe", "cosim.zwf", "cosim.events"] {
             assert!(!b.read(file).is_empty());
         }
     }
@@ -149,13 +149,13 @@ fn one_fs_auto_cannot_fall_back_to_sv_for_observation() {
     let b = Bench::new();
     let args = ["--sync", "auto", "--tick", "1fs"];
     b.cosim(MAP, "icarus", &args, 0);
-    let wave = b.read("cosim.xwf2");
+    let wave = b.read("cosim.zwf");
     let events = b.read("cosim.events");
     let r = b.cosim(&extended(OBS), "icarus", &args, 3);
     assert!(r["diagnostics"].array()[0]["message"]
         .string()
         .contains("1fs"));
-    assert_eq!(b.read("cosim.xwf2"), wave);
+    assert_eq!(b.read("cosim.zwf"), wave);
     assert_eq!(b.read("cosim.events"), events);
 }
 
@@ -347,14 +347,14 @@ endmodule
         ]}"#,
         );
         b.cosim(MAP, backend, &["--digital-bin", &binary], 0);
-        let baseline = (b.read("cosim.xwf2"), b.read("cosim.events"));
+        let baseline = (b.read("cosim.zwf"), b.read("cosim.events"));
         b.cosim(
             &map,
             backend,
             &["--digital-bin", &binary, "--observe-out", "out.observe"],
             0,
         );
-        assert_eq!(baseline, (b.read("cosim.xwf2"), b.read("cosim.events")));
+        assert_eq!(baseline, (b.read("cosim.zwf"), b.read("cosim.events")));
         let flags = if backend == "verilator" {
             "0001"
         } else {

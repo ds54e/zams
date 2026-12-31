@@ -46,10 +46,7 @@ fn fastest_edge_across_sources_and_sweep_warns_once() {
 .step param tf list 2p 1p
 V1 in 0 pulse(0 1 0 10p {tf} 12p 50p)
 I1 out 0 pwl(0 0 3p 1u)";
-    let log = simulate(
-        sources,
-        &["--rc-fmax", "1G", "--condense", "on", "--verbose"],
-    );
+    let log = simulate(sources, &["--preset", "mx", "--verbose"]);
     assert_eq!(log.matches("TICER fmax").count(), 1, "{log}");
     let (first, _) = log.split_once("sim tstop=").unwrap();
     assert!(first.contains("TICER fmax"), "{log}");
@@ -58,7 +55,7 @@ I1 out 0 pwl(0 0 3p 1u)";
         "t_edge=2.000000e-12 s",
         "bandwidth 1.750000e11 Hz",
         "0.35 / t_edge",
-        "TICER fmax=1.000000e9 Hz",
+        "TICER fmax=1.000000e10 Hz",
     ] {
         assert!(log.contains(text), "{log}");
     }
@@ -78,7 +75,7 @@ fn mx_checks_falling_pwl_ramps_and_ignores_plateaus() {
 #[test]
 fn no_warning_without_ticer_or_when_band_covers_edges() {
     let source = "V1 in 0 pulse(0 1 0 10p 20p 1p 50p)";
-    for args in [["--condense", "on"], ["--rc-fmax", "35G"]] {
+    for args in [["--preset", "cx"], ["--preset", "ax"]] {
         let log = simulate(source, &args);
         assert!(!log.contains("TICER fmax"), "{log}");
     }

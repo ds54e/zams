@@ -115,7 +115,7 @@ fn transitions(b: &Bench, port: &str) -> Vec<(u64, char)> {
 }
 
 fn recordings(b: &Bench) -> (Vec<u8>, Vec<u8>) {
-    (b.read("cosim.events"), b.read("cosim.xwf2"))
+    (b.read("cosim.events"), b.read("cosim.zwf"))
 }
 
 #[test]
@@ -279,7 +279,16 @@ fn active_input_recovery_drains_replayed_crossings_before_the_next_open() {
             &b,
             peer,
             "event",
-            &["--tick", "10fs", "--sync", "sv", "--save-at", "4", "cut"],
+            &[
+                "--tick",
+                "10fs",
+                "--sync",
+                "sv",
+                "--save-at",
+                "4ps",
+                "--save-state",
+                "cut",
+            ],
             1,
         ));
         let bytes = recordings(&b);
@@ -290,7 +299,7 @@ fn active_input_recovery_drains_replayed_crossings_before_the_next_open() {
             &b,
             peer,
             "event",
-            &["--tick", "10fs", "--sync", "sv", "--restore", "cut"],
+            &["--tick", "10fs", "--sync", "sv", "--restart", "cut"],
             1,
         ));
         compare_result(&cold, &replay);
@@ -462,7 +471,7 @@ fn masked_and_opaque_peers_must_prove_the_requested_slots() {
     for backend in ["legacy", "cmd"] {
         let doc = run(&b, backend, "sampled", &[], 3);
         assert!(doc.contains("BACKEND_LACKS_4STATE_POWER"), "{doc}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
     if installed("iverilog") {
         for dut in [
@@ -559,13 +568,20 @@ fn ckp4_replays_partial_enable_clamped_latch_and_sticky_x_on_one_and_four_thread
                     let args = [&["--threads", threads, "--tick", "10fs"][..], extra].concat();
                     json::parse(&run(&b, "icarus", mode, &args, code))
                 };
-                let cold = trial(&["--save-at", "2", &first]);
+                let cold = trial(&["--save-at", "2ps", "--save-state", &first]);
                 let bytes = recordings(&b);
                 assert!(b.read(&first).starts_with(b"ZAMSCOSIMCKP4"));
-                let warm = trial(&["--restore", &first, "--save-at", "6", &last]);
+                let warm = trial(&[
+                    "--restart",
+                    &first,
+                    "--save-at",
+                    "6ps",
+                    "--save-state",
+                    &last,
+                ]);
                 compare_result(&warm, &cold);
                 assert_eq!(bytes, recordings(&b));
-                let replay = trial(&["--restore", &last]);
+                let replay = trial(&["--restart", &last]);
                 compare_result(&replay, &cold);
                 assert_eq!(bytes, recordings(&b));
                 if let Some((doc, trace)) = &reference {
@@ -593,20 +609,26 @@ fn checkpoint_binds_the_cell_and_rebuilds_an_unfinished_supply_dwell() {
             .replace("Vdd ", ".param cosim_power_vdd__dwell_fs=1000\nVdd ")
             .replace("0 0 1p 0 1.8p 1", "0 1 1p 0 1.8p 1"),
     );
-    let cold = json::parse(&run(&b, "icarus", "sampled", &["--save-at", "4", "cut"], 0));
+    let cold = json::parse(&run(
+        &b,
+        "icarus",
+        "sampled",
+        &["--save-at", "4ps", "--save-state", "cut"],
+        0,
+    ));
     let trace = recordings(&b);
     assert_eq!(check(&cold, "brownout", "vdd")["t_s"].number(), 5e-12);
-    let replay = json::parse(&run(&b, "icarus", "sampled", &["--restore", "cut"], 0));
+    let replay = json::parse(&run(&b, "icarus", "sampled", &["--restart", "cut"], 0));
     compare_result(&cold, &replay);
     assert_eq!(trace, recordings(&b));
     for args in [
-        &["--restore", "cut", "--held-drive"][..],
-        &["--restore", "cut", "--set", "cosim_power_vdd__dwell_fs=500"],
+        &["--restart", "cut", "--held-drive"][..],
+        &["--restart", "cut", "--set", "cosim_power_vdd__dwell_fs=500"],
     ] {
         run(&b, "icarus", "sampled", args, 3);
     }
     b.put("map.json", &map.replace(r#""clamp":0"#, r#""clamp":1"#));
-    let doc = run(&b, "icarus", "sampled", &["--restore", "cut"], 3);
+    let doc = run(&b, "icarus", "sampled", &["--restart", "cut"], 3);
     assert!(doc.contains("mismatch"), "{doc}");
 }
 

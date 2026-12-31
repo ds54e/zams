@@ -86,7 +86,7 @@ fn check_help_lists_both_modes_and_gates() {
         "zams check --manifest FILE",
         "zams check --netlist FILE",
         "--threads N",
-        "--determinism-threads 1,4",
+        "--thread-set 1,4",
         "0 ULP",
         "--json",
         "--probe EXPR",
@@ -144,13 +144,7 @@ fn default_probes_match_sim_without_writing_deck_outputs() {
     fs::write(&path, csv.stdout).unwrap();
     let expected = zams_osdi::OsdiLibrary::file_sha256(&path).unwrap();
     let text = dir.check(
-        &[
-            "--netlist",
-            "control.sp",
-            "--determinism-threads",
-            "1,2",
-            "--json",
-        ],
+        &["--netlist", "control.sp", "--thread-set", "1,2", "--json"],
         0,
     );
     assert!(
@@ -190,7 +184,7 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
                 "gold.csv",
                 "--max-abs-v",
                 "0",
-                "--determinism-threads",
+                "--thread-set",
                 "1,2",
                 "--json",
             ],
@@ -200,7 +194,7 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with(r#"{"schema":"zams.result/2","#));
+    assert!(text.starts_with(r#"{"schema":"zams.result/3","#));
     let report = &json::parse(&text)["summary"];
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), 1.);
@@ -306,10 +300,7 @@ fn issue_1898_golden_csv_checks_device_columns_in_their_own_units() {
             "--golden-csv",
             "gold.csv",
         ];
-        let text = dir.check(
-            &[&args[..], &["--determinism-threads", "1,4", "--json"]].concat(),
-            0,
-        );
+        let text = dir.check(&[&args[..], &["--thread-set", "1,4", "--json"]].concat(), 0);
         let report = json::parse(&text);
         let case = &report["summary"]["cases"].array()[0];
         assert_eq!(case["status"].string(), "PASS");
@@ -361,13 +352,7 @@ fn golden_columns_align_by_name_and_report_the_largest_error() {
     let text = dir.check(
         &[
             &args[..],
-            &[
-                "--max-abs-v",
-                "1e-4",
-                "--json",
-                "--determinism-threads",
-                "1,2",
-            ],
+            &["--max-abs-v", "1e-4", "--json", "--thread-set", "1,2"],
         ]
         .concat(),
         1,
@@ -407,7 +392,7 @@ fn golden_sweep_coordinates_are_independent_of_voltage_tolerance_and_determinism
         "sweep.sp",
         "--golden-csv",
         "sweep.csv",
-        "--determinism-threads",
+        "--thread-set",
         "1,2",
         "--json",
     ];
@@ -565,12 +550,12 @@ fn invalid_flags_do_not_run_a_partial_check() {
         ["--max-abs-v", "-1"],
         ["--threads", "0"],
         ["--threads", "257"],
-        ["--determinism-threads", "1"],
-        ["--determinism-threads", "1,1"],
-        ["--determinism-threads", "1,0"],
-        ["--determinism-threads", "1,21"],
-        ["--determinism-threads", "2,3"],
-        ["--determinism-threads", "1,"],
+        ["--thread-set", "1"],
+        ["--thread-set", "1,1"],
+        ["--thread-set", "1,0"],
+        ["--thread-set", "1,21"],
+        ["--thread-set", "2,3"],
+        ["--thread-set", "1,"],
         ["--json", "--json"],
     ] {
         dir.reject(&[&["--netlist", "divider.sp"][..], &pair].concat());
@@ -667,7 +652,7 @@ fn incremental_manifest_midpoint_and_explicit_cut_preserve_full_golden_csv() {
         &[
             "--manifest",
             "list.json",
-            "--determinism-threads",
+            "--thread-set",
             "1,2",
             "--verify-cold",
         ],
@@ -840,7 +825,7 @@ fn stat_scope_reports_shared_process_and_independent_mismatch() {
     let result = dir.check(&args, 0);
     assert_eq!(dir.check(&args, 0), result);
     let doc = json::parse(&result);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "PASS");
     let summary = &doc["summary"]["stat_scope"];
     assert_eq!(summary["process"].number(), 1.);

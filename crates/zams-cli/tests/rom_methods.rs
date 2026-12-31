@@ -1,4 +1,4 @@
-//! Exercise the public aliases and the original pdk rc entry point.
+//! Exercise model reduction through the pdk rc entry point.
 #[path = "support/cold_cli.rs"]
 mod cold_cli;
 #[path = "../../zams-solve/tests/support/json.rs"]
@@ -20,7 +20,7 @@ fn certified(b: &Bench, args: &[&str]) -> Json {
     assert_eq!(serial, run("4"));
     assert_eq!(serial, b.text("result.json"));
     let doc = json::parse(&serial);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "PASS");
     assert_eq!(doc["exit_code"].number(), 0.);
     assert!(doc["diagnostics"].array().is_empty());
@@ -87,7 +87,7 @@ fn prima_reloaded_multiport_rc_and_mutual_rlc_match_spice_ac() {
         let deck = ladder(inductive);
         b.deck(&deck);
         let args = [
-            "rom", "case.sp", "--method", "prima", "--order", order, "--ports", "a10,a0",
+            "pdk", "rc", "case.sp", "--method", "prima", "--order", order, "--ports", "a10,a0",
         ];
         let doc = certified(&b, &args);
         let summary = &doc["summary"];
@@ -182,7 +182,8 @@ fn pod_deim_replays_diode_and_mos1_transients_with_identical_worker_reports() {
     for (deck, order, dimension) in [(diodes(), "6", 20.), (inverter(), "5", 9.)] {
         b.deck(&deck);
         let args = [
-            "reduce",
+            "pdk",
+            "rc",
             "--netlist",
             "case.sp",
             "--method",
@@ -235,7 +236,8 @@ fn pod_deim_replays_diode_and_mos1_transients_with_identical_worker_reports() {
 fn full_rank_replay(b: &Bench) -> Json {
     let run = |workers| {
         b.ok(&[
-            "rom",
+            "pdk",
+            "rc",
             "case.sp",
             "--method",
             "pod-deim",
@@ -314,7 +316,8 @@ RL out 0 1k
 .tran 100u 40m"
         ));
         let doc = json::parse(&b.ok(&[
-            "rom",
+            "pdk",
+            "rc",
             "case.sp",
             "--method",
             "pod-deim",
@@ -369,7 +372,7 @@ C1 x 0 10p
 .tran 1n 1u"
         ));
         let args = [
-            "rom", "--method", "pod-deim", "--order", "1", "case.sp", "--json",
+            "pdk", "rc", "--method", "pod-deim", "--order", "1", "case.sp", "--json",
         ];
         let doc = json::parse(&b.ok(&args));
         let summary = &doc["summary"];
@@ -459,16 +462,18 @@ fn aliases_keep_default_rc_export_and_document_both_methods() {
         "--subckt-out",
         "model.subckt",
     ];
-    let original = b.ok(&[&["pdk", "rc"][..], &flags].concat());
+    b.ok(&[&["pdk", "rc"][..], &flags].concat());
     let model = b.text("model.subckt");
     let help = b.ok(&["pdk", "rc", "--help"]);
     for cmd in ["rom", "reduce"] {
-        assert_eq!(b.ok(&[cmd, "--help"]), help);
-        assert_eq!(b.ok(&[&[cmd][..], &flags].concat()), original);
+        assert!(b.error(&[cmd, "--help"]).contains("replaced_by pdk rc"));
+        assert!(b
+            .error(&[&[cmd][..], &flags].concat())
+            .contains("replaced_by pdk rc"));
         assert_eq!(model, b.text("model.subckt"));
     }
-    assert!(help.contains("--method prima") && help.contains("--method pod-deim"));
+    assert!(help.contains("--method prima|pod-deim"));
     assert!(b
-        .error(&["rom", "case.sp", "--method", "unknown", "--order", "1"])
+        .error(&["pdk", "rc", "case.sp", "--method", "unknown", "--order", "1"])
         .contains("--method"));
 }

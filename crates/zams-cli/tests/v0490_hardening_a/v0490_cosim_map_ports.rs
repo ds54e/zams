@@ -31,7 +31,7 @@ fn reject(b: &Bench, map: &str, extra: &[&str], reason: &str) {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains(reason), "{map}: expected {reason}, got {err}");
     assert!(out.stdout.is_empty(), "partial report for {map}");
-    assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
 }
 
 #[test]
@@ -539,7 +539,7 @@ fn recorded_vectors_and_stdout_are_byte_identical_at_one_and_four_threads() {
             out.stdout,
             out.stderr,
             b.read("cosim.events"),
-            b.read("cosim.xwf2"),
+            b.read("cosim.zwf"),
         )
     };
     let baseline = trial(3, "1");

@@ -169,7 +169,7 @@ fn certify(
         "worker-dependent {mode} JSON"
     );
     let doc = json::parse(&one);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["command"].string(), "fom");
     assert_eq!(doc["status"].string(), "COMPLETED");
     assert_eq!(doc["summary"]["mode"].string(), mode);

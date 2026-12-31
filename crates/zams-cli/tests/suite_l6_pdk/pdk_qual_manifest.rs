@@ -52,13 +52,13 @@ fn tier_a_matches_goldens_and_is_bit_identical_at_one_and_four_threads() {
         "check",
         "--manifest",
         MANIFEST,
-        "--determinism-threads",
+        "--thread-set",
         "1,4",
         "--json",
     ]);
 
     assert_eq!(manifest["schema_version"].number(), 2.);
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     let report = &report["summary"];
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), CASES.len() as f64);

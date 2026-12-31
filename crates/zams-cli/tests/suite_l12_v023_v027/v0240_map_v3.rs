@@ -91,14 +91,19 @@ fn recording_layout_is_checked_only_when_restoring_recordings() {
         return;
     }
     let b = Bench::new();
-    b.cosim(MAP, "icarus", &["--save-at", "8", "image"], 0);
+    b.cosim(
+        MAP,
+        "icarus",
+        &["--save-at", "8ps", "--save-state", "image"],
+        0,
+    );
     let changed = extended(r#""observe":{"probes":["a"]}"#);
-    b.cosim(&changed, "icarus", &["--restore", "image"], 3);
-    b.cosim(&changed, "icarus", &["--restore", "image", "--no-wave"], 0);
+    b.cosim(&changed, "icarus", &["--restart", "image"], 3);
+    b.cosim(&changed, "icarus", &["--restart", "image", "--no-wave"], 0);
     b.cosim(
         &extended(r#""report":{"worst":2}"#),
         "icarus",
-        &["--restore", "image"],
+        &["--restart", "image"],
         0,
     );
 }
@@ -115,13 +120,18 @@ fn adc_capture_is_structural_even_without_spectrum_report() {
         r#""captures":{"adc":{"strobe":"done","code":"code"}},"ports":"#,
     );
     let base = b.cosim(MAP, "icarus", &[], 0);
-    let run = b.cosim(&map, "icarus", &["--save-at", "8", "image"], 0);
+    let run = b.cosim(
+        &map,
+        "icarus",
+        &["--save-at", "8ps", "--save-state", "image"],
+        0,
+    );
     assert_ne!(
         base["summary"]["structure_sha256"].string(),
         run["summary"]["structure_sha256"].string()
     );
     assert!(run["summary"]["ipc_exchanges"].number() > base["summary"]["ipc_exchanges"].number());
-    let restored = b.cosim(&map, "icarus", &["--restore", "image"], 0);
+    let restored = b.cosim(&map, "icarus", &["--restart", "image"], 0);
     assert_eq!(
         restored["summary"]["event_log_hash"].string(),
         run["summary"]["event_log_hash"].string()

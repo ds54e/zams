@@ -25,7 +25,7 @@ fn simulate(dir: &Path, args: &[&str]) -> Output {
 #[cfg(unix)]
 #[test]
 fn json_and_wave_reject_fifos_and_symlinks() {
-    reject_special_outputs(&["--json-out", "--wave-out"]);
+    reject_special_outputs(&["-o", "--wave-out"]);
 }
 
 #[cfg(unix)]
@@ -81,8 +81,8 @@ fn reject_special_outputs(flags: &[&str]) {
 fn case_variants_cannot_overwrite_input_or_another_output() {
     let dir = test_dir::create("publish-case");
     for args in [
-        &["--json-out", "INPUT.SP"][..],
-        &["--json-out", "out.x", "--wave-out", "OUT.X"],
+        &["-o", "INPUT.SP"][..],
+        &["-o", "out.x", "--wave-out", "OUT.X"],
     ] {
         let run = simulate(&dir, args);
         let err = String::from_utf8_lossy(&run.stderr);
@@ -99,7 +99,7 @@ fn case_variants_cannot_overwrite_input_or_another_output() {
 #[test]
 fn json_and_wave_replace_regular_files_and_keep_json_stdout() {
     let dir = test_dir::create("publish-regular");
-    let args = ["--json-out", "run.json", "--wave-out", "run.zwf"];
+    let args = ["-o", "run.json", "--wave-out", "run.zwf"];
     for _ in 0..2 {
         let run = simulate(&dir, &args);
         assert!(
@@ -112,7 +112,7 @@ fn json_and_wave_replace_regular_files_and_keep_json_stdout() {
             .contains("\"tstop\""));
         assert!(dir.join("run.zwf").metadata().unwrap().len() > 0);
     }
-    let run = simulate(&dir, &["--json-out", "-"]);
+    let run = simulate(&dir, &["--json"]);
     assert!(
         run.status.success(),
         "{}",

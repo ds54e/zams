@@ -39,7 +39,7 @@ impl Bench {
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(
             report["exit_code"].number(),
             f64::from(out.status.code().unwrap())
@@ -366,7 +366,7 @@ C1 y 0 1u
         let mut c = b.command(input);
         match mode {
             "launcher" => {
-                c.env("ZAMS_NGSPICE_COMPAT", "1").args(["sim", "--netlist"]);
+                c.args(["--ngspice-compat", "-b"]);
             }
             "native" => {
                 c.args(["ac", "--probe", "v(y)", "--netlist"]);

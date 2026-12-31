@@ -441,7 +441,7 @@ fn snapshots_use_held_bits_and_count_each_instant_once() {
         r#"{"t":4.95e-12,"probes":["vdd","v(vdd,0)"]},{"t":6e-12,"probes":["vdd"]}"#,
     );
     b.put("map.json", &map);
-    let doc = sampled(&b, &["--save-at", "6", "prefix"], 1);
+    let doc = sampled(&b, &["--save-at", "6ps", "--save-state", "prefix"], 1);
     assert_eq!(
         check(&doc, "power_state")["reason"].string(),
         "expect ON, 7 samples"
@@ -450,7 +450,7 @@ fn snapshots_use_held_bits_and_count_each_instant_once() {
     let fault = check(&doc, "power_reset");
     assert_eq!(fault["t_s"].number(), 4.95e-12);
     assert_eq!(fault["reason"].string(), "rst_n=1 expected 0 at 4950 fs");
-    let replay = sampled(&b, &["--restore", "prefix", "--no-wave"], 1);
+    let replay = sampled(&b, &["--restart", "prefix", "--no-wave"], 1);
     assert_eq!(
         format!("{:?}", doc["checks"]),
         format!("{:?}", replay["checks"])
@@ -603,17 +603,28 @@ fn checkpoint_replays_dwell_and_prior_reset_faults() {
         "d.sp",
         &DECK.replace("Vdd ", ".param cosim_power_vdd__t_min_dwell_fs=3000\nVdd "),
     );
-    let first = sampled(&b, &["--save-at", "6", "prefix"], 1);
+    let first = sampled(&b, &["--save-at", "6ps", "--save-state", "prefix"], 1);
     let fault = check(&first, "power_reset");
     assert_eq!(fault["reason"].string(), "rst_n=1 expected 0 at 5000 fs");
     assert_eq!(check(&first, "power_state")["t_s"].number(), 8e-12);
-    let restored = sampled(&b, &["--restore", "prefix", "--no-wave"], 1);
+    let restored = sampled(&b, &["--restart", "prefix", "--no-wave"], 1);
     assert_eq!(
         format!("{:?}", first["checks"]),
         format!("{:?}", restored["checks"])
     );
-    sampled(&b, &["--restore", "prefix", "--save-at", "8", "later"], 1);
-    let chained = sampled(&b, &["--restore", "later", "--no-wave"], 1);
+    sampled(
+        &b,
+        &[
+            "--restart",
+            "prefix",
+            "--save-at",
+            "8ps",
+            "--save-state",
+            "later",
+        ],
+        1,
+    );
+    let chained = sampled(&b, &["--restart", "later", "--no-wave"], 1);
     assert_eq!(
         format!("{:?}", first["checks"]),
         format!("{:?}", chained["checks"])
@@ -621,7 +632,7 @@ fn checkpoint_replays_dwell_and_prior_reset_faults() {
     sampled(
         &b,
         &[
-            "--restore",
+            "--restart",
             "prefix",
             "--set",
             "cosim_power_vdd__max_brownouts=0",
@@ -660,11 +671,12 @@ fn power_checkpoint_preserves_a_dip_across_sv_peers() {
         let args = ["--mode", "sampled", "--threads", "1"];
         let save = [
             "--wave-out",
-            &format!("{writer}.xwf2"),
+            &format!("{writer}.zwf"),
             "--event-log",
             &format!("{writer}.events"),
             "--save-at",
-            "6",
+            "6ps",
+            "--save-state",
             &image,
         ];
         let cold = json::parse(&run(&b, writer, &[&args[..], &save].concat(), 1));
@@ -677,7 +689,7 @@ fn power_checkpoint_preserves_a_dip_across_sv_peers() {
             reference = Some(common);
         }
         let reader = peers[(i + 1) % peers.len()];
-        let restore = ["--restore", &image, "--no-wave"];
+        let restore = ["--restart", &image, "--no-wave"];
         let warm = json::parse(&run(&b, reader, &[&args[..], &restore].concat(), 1));
         assert_eq!(check(&warm, "brownout")["t_s"].number(), 5e-12);
         assert_eq!(check(&warm, "power_reset")["value"].number(), 2.);
@@ -697,9 +709,9 @@ fn held_drive_refreshes_reset_receivers_but_keeps_dut_outputs() {
         return;
     }
     let b = bench();
-    let restore = ["--restore", "before", "--held-drive", "--no-wave"];
+    let restore = ["--restart", "before", "--held-drive", "--no-wave"];
     b.put("d.sp", &DECK.replace("__por_rst_n", "__por_good"));
-    let live = sampled(&b, &["--save-at", "3", "before"], 0);
+    let live = sampled(&b, &["--save-at", "3ps", "--save-state", "before"], 0);
     let held = sampled(&b, &restore, 0);
     assert_eq!(
         format!("{:?}", live["checks"]),
@@ -707,7 +719,7 @@ fn held_drive_refreshes_reset_receivers_but_keeps_dut_outputs() {
     );
 
     let b = bench();
-    sampled(&b, &["--save-at", "3", "before"], 0);
+    sampled(&b, &["--save-at", "3ps", "--save-state", "before"], 0);
     let held = sampled(&b, &restore, 1);
     assert_eq!(
         check(&held, "power_reset")["reason"].string(),
@@ -752,7 +764,7 @@ fn invalid_or_undeclared_rail_settings_fail_before_publication() {
         b.put("d.sp", &DECK.replace(from, to));
         let out = run(&b, "icarus", &[], 3);
         assert!(out.contains(reason), "{out}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
     b.put("d.sp", DECK);
     b.put(
@@ -960,7 +972,7 @@ fn sky130_rejects_masked_canaries_and_shadow_supplies() {
         b.put("dut.sv", &design);
         let error = run(&b, "icarus", &["--mode", "sampled"], 3);
         assert!(error.contains("SKY130"), "{error}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
 
     b.put("dut.sv", GATES);
@@ -1021,7 +1033,7 @@ endmodule
         );
         let error = run(&b, "icarus", &[], 3);
         assert!(error.contains(reason), "{error}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
 }
 
@@ -1178,13 +1190,13 @@ fn sky130_power_good_primitive_requires_explicit_off_x_and_known_recovery() {
         "d.sp",
         &deck.replace("__sky130=1", "__sky130=1 cosim_power_vdd__sky130_off_x=1"),
     );
-    let good = sampled(&b, &["--save-at", "6", "prefix"], 0);
+    let good = sampled(&b, &["--save-at", "6ps", "--save-state", "prefix"], 0);
     assert_eq!(check(&good, "sky130_power_pins")["status"].string(), "PASS");
-    sampled(&b, &["--restore", "prefix"], 0);
+    sampled(&b, &["--restart", "prefix"], 0);
     let error = run(
         &b,
         "icarus",
-        &["--mode", "sampled", "--restore", "prefix", "--held-drive"],
+        &["--mode", "sampled", "--restart", "prefix", "--held-drive"],
         3,
     );
     assert!(error.contains("requires live exchanges"), "{error}");
@@ -1314,5 +1326,5 @@ fn sky130_rejects_opaque_legacy_sv_wrapper_before_launch() {
     );
     let doc = String::from_utf8(out.stdout).unwrap();
     assert!(doc.contains("SKY130 gate-level bindings unproven"), "{doc}");
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
 }

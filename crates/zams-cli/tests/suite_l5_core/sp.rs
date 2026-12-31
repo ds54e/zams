@@ -2410,7 +2410,7 @@ Rd d 0 50
             &[&["--probe", "v(b),v(d)", "--threads", threads][..], flags].concat(),
         ))
     };
-    let save = |workers| simulate(workers, &["--save-state", "state", "--save-at", "3.5e-10"]);
+    let save = |workers| simulate(workers, &["--save-state", "state", "--save-at", "3.5e-10s"]);
     let resume = |workers| simulate(workers, &["--restart", "state"]);
     let serial = save("1");
     let suffix = resume("1");
@@ -5215,7 +5215,7 @@ fn sp_step_touchstone_matches_closed_form_step_ramp_and_pulse() {
         ],
     ));
     let doc = json::parse(&out);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["command"].string(), "sp");
     assert_eq!(doc["summary"]["response"].string(), "ramp");
     assert_eq!(doc["summary"]["poles"].number(), 1.);
@@ -5343,7 +5343,7 @@ fn sp_step_usage_error_preserves_existing_json() {
         assert_eq!(fs::read(&path).unwrap(), original);
         if json {
             let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-            assert_eq!(doc["schema"].string(), "zams.result/2");
+            assert_eq!(doc["schema"].string(), "zams.result/3");
         } else {
             assert!(out.stdout.is_empty());
         }

@@ -20,7 +20,7 @@ Add `--strict-external-check` to require OpenSTA or ibischk5.
 
 ```sh
 zams char --liberty cell.toml --out cell.lib
-zams char --ibis pad.toml --out pad.ibs --format json
+zams char --ibis pad.toml --out pad.ibs --json
 ```
 
 ## Bias, sweep and transient
@@ -30,7 +30,7 @@ zams char --ibis pad.toml --out pad.ibs --format json
 | `op` | `--netlist FILE`. On native models select `--devices`, `--instance NAME` or `--op-info` | Named voltages and signed currents for ordinary decks, native operating variables for OSDI |
 | `dc` | `.dc` or `--source Vin --start 0 --stop 1 --step 0.1`. Without a sweep, solve one bias | `--probe 'v(out)'` or branch current. `--tf` selects transfer analysis |
 | `dc --gm-id` | Native device and bias sweep. Select a flattened `--instance` | Signed `gm_S`, `id_A` and gm divided by absolute Id. Near-zero current can give a null ratio |
-| `sim` | `.tran`, optional `--probe` list, `--wave-out run.zwf`, `--json-out stats.json` | Print grid through stop time, measurements and solver statistics |
+| `sim` | `.tran`, optional `--probe` list, `--wave-out run.zwf`, `-o stats.json` | Print grid through stop time, measurements and solver statistics |
 | `sim --soa` | Monitor pairs such as `--probe 'v(out)' --limit 1.2` | Stress during the solve. For saved samples use `wave soa` |
 
 Use `zams dc --all-op latch.sp --seeds 25 --json` at a single bias without a sweep. After the ordinary solve the search tries zero, supply, differential block seeds and a deterministic low-discrepancy sequence. It merges roots within ten Newton tolerances on every unknown. Check `summary.coverage` for failed seeds and roots seen once. The search is non-exhaustive. Add `--max-ops 1` to fail when the search finds multiple roots.
@@ -175,9 +175,9 @@ Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, di
 
 For directed `stb`, put the positive terminal of `Vprobe` on the return side and the negative terminal on the drive side. Positive DC loop gain denotes negative feedback. If the real part of the low-frequency gain is negative, check the probe orientation and feedback sign before using the reported margins.
 
-Run `zams stb crates/zams-cli/examples/stb_feedback.sp --sens C1,C3 --format json` on the [three-stage amplifier](../crates/zams-cli/examples/stb_feedback.sp). Add `--tian` for bidirectional gain. The adjoint refines the unity and −180° crossings and includes their motion and the change in DC bias. The log sweep must resolve one falling crossing of each kind. Unstable or marginal loops, ambiguous crossings and nonpositive margins fail the analysis.
+Run `zams stb crates/zams-cli/examples/stb_feedback.sp --sens C1,C3 --json` on the [three-stage amplifier](../crates/zams-cli/examples/stb_feedback.sp). Add `--tian` for bidirectional gain. The adjoint refines the unity and −180° crossings and includes their motion and the change in DC bias. The log sweep must resolve one falling crossing of each kind. Unstable or marginal loops, ambiguous crossings and nonpositive margins fail the analysis.
 
-Both `stb --sens` and `eye --sens` take flattened card parameters. Each row gives the metric's `value`, the parameter's `nominal` value, its signed derivative `sensitivity` and their product `normalized`. For example, increasing a capacitor by 1% changes the metric by approximately `0.01 * normalized`. Each metric ranks parameters by absolute impact, retaining input order for ties. Use `--format json` for the full table or omit it for CSV.
+Both `stb --sens` and `eye --sens` take flattened card parameters. Each row gives the metric's `value`, the parameter's `nominal` value, its signed derivative `sensitivity` and their product `normalized`. For example, increasing a capacitor by 1% changes the metric by approximately `0.01 * normalized`. Each metric ranks parameters by absolute impact, retaining input order for ties. Use `--json` for the full table or omit it for CSV.
 
 Point both `--diff-probes Vp,Vn` from return to drive. Each mode is measured with the other closed.
 
@@ -269,7 +269,7 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
   With `.trannoise`, `mc`, `study run` and `.tran ... sweep monte=N` use the deck's noise seed for trial zero and derive a new seed for each later trial. Captures in one trial replay the same noise.
 - Spectre `dist=gauss` has no implicit cutoff. Use `truncate tr=4` to restrict the distribution to four standard deviations. Summary moments and quantiles use finite observations only.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
-- `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `study pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
+- `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `study pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
 - For compatible `study sim` grids and seeded draws, workers share the execution tape and symbolic LU plan. Each point starts cold. Changes to circuit structure trigger a rebuild.
 - [`study center plan.json --json`](schemas.md#deck-driven-centering) adjusts bounded deck parameters and verifies each candidate against corner limits.
 
@@ -285,7 +285,7 @@ shows which points require cold solves and how to read the certified bound.
 For the [terminated link](../crates/zams-cli/examples/eye_link.sp), measure a six-bit word at a fixed clock with
 
 ```sh
-zams eye crates/zams-cli/examples/eye_link.sp --probe 'v(rx)' --ui 500p --bits 011010 --threshold 0.39 --sens Rdrv,Cload --format json
+zams eye crates/zams-cli/examples/eye_link.sp --probe 'v(rx)' --ui 500p --bits 011010 --threshold 0.39 --sens Rdrv,Cload --json
 ```
 
 Omit `--sens` to print just the four measurements. The word starts at zero and the DC-started TR-BDF2 transient must cover every UI. At `--sample-phase` (default half a UI), height is the lowest labeled one minus the highest labeled zero. The solver interpolates the strobe between accepted endpoints and finds crossings using the intermediate stage too. Crossing phases start at the strobe. Their range gives peak-to-peak jitter, width is one UI minus that range, and duty-cycle distortion is mean rising phase minus mean falling phase.

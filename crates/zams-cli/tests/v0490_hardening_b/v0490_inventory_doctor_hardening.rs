@@ -25,7 +25,7 @@ fn repeated(cmd: &mut Command, exit: i32) -> String {
     let text = run();
     assert_eq!(text, run(), "{cmd:?}");
     let doc = json::parse(&text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["exit_code"].number(), f64::from(exit));
     for d in doc["diagnostics"].array() {
         assert_ne!(d["code"].string(), "INTERNAL", "{text}");

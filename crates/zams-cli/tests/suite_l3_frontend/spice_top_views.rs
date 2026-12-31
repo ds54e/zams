@@ -86,9 +86,9 @@ endmodule",
         tag: &str,
         args: &[&str],
     ) -> Recording {
-        let wave = format!("{tag}.xwf2");
+        let wave = format!("{tag}.zwf");
         let events = format!("{tag}.events");
-        let flags = ["--wave", &wave, "--event-log", &events];
+        let flags = ["--wave-out", &wave, "--event-log", &events];
         let out = self.run_with_backend(sources, backend, &[args, &flags].concat());
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let stdout = success(out);
@@ -381,18 +381,19 @@ ends",
         // changing one project input at a time.
         success(project.run(&[
             "--save-at",
-            "5",
+            "5ps",
+            "--save-state",
             "image",
-            "--wave",
-            "saved.xwf2",
+            "--wave-out",
+            "saved.zwf",
             "--event-log",
             "saved.events",
         ]));
         let restore = [
-            "--restore",
+            "--restart",
             "image",
-            "--wave",
-            "resumed.xwf2",
+            "--wave-out",
+            "resumed.zwf",
             "--event-log",
             "resumed.events",
         ];
@@ -408,7 +409,7 @@ ends",
         for (file, original) in [("ip/ctrl.veryl", SOURCE), ("ip/Veryl.toml", MANIFEST)] {
             project.write(file, &format!("{original}\n"));
             fails(
-                project.run(&["--restore", "image"]),
+                project.run(&["--restart", "image"]),
                 &["checkpoint format or configuration mismatch"],
             );
             project.write(file, original);
@@ -628,8 +629,8 @@ Xinner p spare
             &[
                 "--probe",
                 "v(pad),v(a),v(b),v(c)",
-                "--wave",
-                &format!("{name}.xwf2"),
+                "--wave-out",
+                &format!("{name}.zwf"),
                 "--event-log",
                 &format!("{name}.events"),
             ],
@@ -711,7 +712,7 @@ run tran step=1p stop=30p",
     project.write("Veryl.toml", "[project]\nname='ip'\nversion='1.0.0'");
     let source = "pub module Leaf (P: input bit, GND: input bit, __zams_formal_gnd: input bit,) {}";
     project.write("leaf.veryl", source);
-    success(project.run(&["--wave", "good.xwf2", "--event-log", "good.events"]));
+    success(project.run(&["--wave-out", "good.zwf", "--event-log", "good.events"]));
     project.write("leaf.veryl", &source.replace("GND", "wrong"));
     fails(
         project.run(&[]),
@@ -826,7 +827,7 @@ ends"#,
     let run = || {
         project.run_with_sources(
             sources,
-            &["--wave", "invalid.xwf2", "--event-log", "invalid.events"],
+            &["--wave-out", "invalid.zwf", "--event-log", "invalid.events"],
         )
     };
     project.write(source, "pub module Leaf (Q: input bit) {}");
@@ -940,8 +941,8 @@ Vdd vdd 0 1
                 "v(pad)",
                 "--config",
                 config,
-                "--wave",
-                &format!("run{index}.xwf2"),
+                "--wave-out",
+                &format!("run{index}.zwf"),
                 "--event-log",
                 &format!("run{index}.events"),
             ])
@@ -1023,7 +1024,8 @@ fn amsd_drive_solves_the_loaded_pad_and_tracks_the_library_on_restore() {
             "--probe",
             "v(pad)",
             "--save-at",
-            "6",
+            "6ps",
+            "--save-state",
             "image",
         ],
     );
@@ -1042,7 +1044,7 @@ fn amsd_drive_solves_the_loaded_pad_and_tracks_the_library_on_restore() {
             "sampled",
             "--probe",
             "v(pad)",
-            "--restore",
+            "--restart",
             "image",
         ],
     );
@@ -1054,7 +1056,7 @@ fn amsd_drive_solves_the_loaded_pad_and_tracks_the_library_on_restore() {
             "sampled",
             "--probe",
             "v(pad)",
-            "--restore",
+            "--restart",
             "image",
         ]),
         &["checkpoint format or configuration mismatch"],

@@ -33,7 +33,7 @@ fn report(b: &Bench, args: &[&str], exit: i32) -> Json {
     let output = b.command(args).arg("--json").output().unwrap();
     assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
     let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["exit_code"].number(), f64::from(exit));
     let status = match exit {
         0 => "PASS",
@@ -101,7 +101,7 @@ fn nonlinear_transient_certifies_real_print_samples_and_replays() {
                 "out",
                 "--preset",
                 preset,
-                "--workers",
+                "--thread-set",
                 "1,4",
                 "--out",
                 "proof.json",
@@ -175,7 +175,7 @@ fn d1_parallel_mos1_mesh_is_bit_exact_and_replays() {
             "case.sp",
             "--probe",
             "x0",
-            "--workers",
+            "--thread-set",
             "1,4",
             "--out",
             "proof.json",
@@ -334,7 +334,7 @@ fn invalid_options_deck_and_certificate_do_not_publish() {
                 "case.sp",
                 "--probe",
                 "out",
-                "--workers",
+                "--thread-set",
                 set,
                 "--out",
                 "bad.json",

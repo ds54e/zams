@@ -75,8 +75,8 @@ if [ "$1" = -V ]; then echo 'Icarus Verilog version 12.0 (stable)'; exit 0; fi"#
                 "map.json",
                 "--top",
                 "sar",
-                "--wave",
-                "run.xwf2",
+                "--wave-out",
+                "run.zwf",
                 "--event-log",
                 "run.events",
             ])

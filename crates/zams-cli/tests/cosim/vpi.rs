@@ -26,7 +26,7 @@ fn split_real(mode: &str) {
             let backend = ["--sv-backend", writer, "--sv-bin", bin.to_str().unwrap()];
             for sync in ["sv", "vpi"] {
                 let id = format!("{writer}-{sync}");
-                let flags = ["--sync", sync, "--save-at", "6", &id];
+                let flags = ["--sync", sync, "--save-at", "6ps", "--save-state", &id];
                 b.recording(
                     "mixed.sp",
                     "sar",
@@ -37,7 +37,7 @@ fn split_real(mode: &str) {
                     assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
                 }
                 let other = if sync == "sv" { "vpi" } else { "sv" };
-                let reject = ["--sync", other, "--restore", &id];
+                let reject = ["--sync", other, "--restart", &id];
                 let out = b.cosim("mixed.sp", &[&options[..], &reject].concat());
                 assert!(!out.status.success());
                 assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-RESTORE-DIVERGED"));
@@ -52,7 +52,7 @@ fn split_real(mode: &str) {
                 reader,
                 "--sv-bin",
                 bin.to_str().unwrap(),
-                "--restore",
+                "--restart",
                 &format!("{writer}-vpi"),
             ];
             b.recording("mixed.sp", "sar", reader, &[&options[..], &flags].concat());
@@ -109,7 +109,7 @@ endmodule"
                     backend,
                     "--sv-bin",
                     bin.to_str().unwrap(),
-                    "--wave",
+                    "--wave-out",
                     &format!("w{count}"),
                     "--event-log",
                     &format!("e{count}"),
@@ -177,7 +177,7 @@ endmodule"#,
         ];
         b.recording("pad.sp", "sar", backend, &[&args[..], &flags].concat());
         assert_eq!(b.bytes(&format!("{backend}.events")), expected.as_bytes());
-        assert!(b.bytes(&format!("{backend}.xwf2")) == b.bytes("sv.xwf2"));
+        assert!(b.bytes(&format!("{backend}.zwf")) == b.bytes("sv.zwf"));
     }
 }
 
@@ -238,7 +238,7 @@ fn unsupported_sync_and_missing_or_broken_compiler_fail_closed() {
             && String::from_utf8_lossy(&out.stderr).contains("VPI startup failed"),
         "{out:?}"
     );
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
 }
 
 #[test]
@@ -291,7 +291,7 @@ endmodule"#,
         ] {
             assert!(log.contains(edge), "{log}");
         }
-        let trace = (log, b.bytes(&format!("{backend}.xwf2")));
+        let trace = (log, b.bytes(&format!("{backend}.zwf")));
         assert!(baseline.get_or_insert_with(|| trace.clone()) == &trace);
     }
 }
@@ -326,9 +326,9 @@ endmodule"#,
             assert_eq!(out.status.code(), Some(4));
             if path == "inverter.cir" {
                 // No committed interval before the peer oscillated.
-                assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+                assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
             } else {
-                assert!(b.0.join("cosim.events").exists() && b.wave("cosim.xwf2").rows() > 0);
+                assert!(b.0.join("cosim.events").exists() && b.wave("cosim.zwf").rows() > 0);
             }
         };
         check(
@@ -377,13 +377,13 @@ endmodule"#,
                 "--sv-bin",
                 bin.to_str().unwrap(),
             ];
-            let save = ["--sync", "vpi", "--save-at", "1", "image"];
+            let save = ["--sync", "vpi", "--save-at", "1ps", "--save-state", "image"];
             let cold = b.recording("inverter.cir", "sar", "cold", &[&args[..], &save].concat());
             assert!(
                 cold.contains("prefix") && cold.contains("cut-text") && cold.contains("suffix"),
                 "{cold}"
             );
-            let restore = ["--sync", "vpi", "--restore", "image"];
+            let restore = ["--sync", "vpi", "--restart", "image"];
             let hot = b.recording(
                 "inverter.cir",
                 "sar",
@@ -493,8 +493,8 @@ def reply():
             "./compiler",
             "--max-step",
             "1p",
-            "--wave",
-            &format!("{id}.xwf2"),
+            "--wave-out",
+            &format!("{id}.zwf"),
             "--event-log",
             &format!("{id}.events"),
         ],
@@ -546,7 +546,7 @@ check(reply() == 128)
         .unwrap()
         .contains("2.0000000000000000\td2a\td\t1"));
     assert_eq!(log, b.bytes("legacy.events"));
-    assert_eq!(b.bytes("renew.xwf2"), b.bytes("legacy.xwf2"));
+    assert_eq!(b.bytes("renew.zwf"), b.bytes("legacy.zwf"));
 }
 
 #[test]
@@ -589,12 +589,12 @@ send(b"ZAMS_COSIM 0 1")"#,
             "{out:?}"
         );
         assert_eq!(
-            b.0.join("bad.xwf2").exists(),
+            b.0.join("bad.zwf").exists(),
             b.0.join("bad.events").exists()
         );
-        if b.0.join("bad.xwf2").exists() {
-            assert!(b.wave("bad.xwf2").rows() > 0, "empty prefix after {why}");
-            for path in ["bad.xwf2", "bad.events"] {
+        if b.0.join("bad.zwf").exists() {
+            assert!(b.wave("bad.zwf").rows() > 0, "empty prefix after {why}");
+            for path in ["bad.zwf", "bad.events"] {
                 std::fs::remove_file(b.0.join(path)).unwrap();
             }
         }

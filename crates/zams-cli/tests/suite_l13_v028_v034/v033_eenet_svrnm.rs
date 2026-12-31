@@ -53,7 +53,7 @@ impl Bench {
             "{top}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
-        Wave(Reader::open(Cursor::new(fs::read(self.0.join("cosim.xwf2")).unwrap())).unwrap())
+        Wave(Reader::open(Cursor::new(fs::read(self.0.join("cosim.zwf")).unwrap())).unwrap())
     }
     fn pad(&self, body: &str) {
         self.put("model.sv",&format!("`timescale 1ps/1fs\nimport zams_norton_pkg::*;\nmodule dut(inout EEnet pad);\n{body}\nendmodule\n"));
@@ -853,8 +853,8 @@ fn electrical_replay_keeps_disabled_charge_and_driver_order() {
         bench.pad(&format!("reg en=1; initial #53 en=0;\n{first}\n{second}"));
         bench.put("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"io_udn":[{"port":"pad","node":"pad","tr_ps":100,"delta_abs":0.00001}]}},"observe":{"probes":["pad"]}}"#);
         for opts in [
-            ["--save-at", "53", "mid"].as_slice(),
-            ["--restore", "mid"].as_slice(),
+            ["--save-at", "53ps", "--save-state", "mid"].as_slice(),
+            ["--restart", "mid"].as_slice(),
         ] {
             let o = bench.sim("dut", &[ICARUS, &["--threads", threads], opts].concat());
             assert!(o.status.success(), "{o:?}");
@@ -871,11 +871,7 @@ fn electrical_replay_keeps_disabled_charge_and_driver_order() {
             let events = fs::read_to_string(bench.0.join("cosim.events")).unwrap();
             assert_eq!(events.matches("pad__c").count(), 1);
             assert!(events.contains(&format!("pad__c\t{:016x}", (1e-12_f64 + 2e-12).to_bits())));
-            let data = (
-                hashes,
-                events,
-                fs::read(bench.0.join("cosim.xwf2")).unwrap(),
-            );
+            let data = (hashes, events, fs::read(bench.0.join("cosim.zwf")).unwrap());
             assert!(reference.get_or_insert_with(|| data.clone()) == &data);
         }
     }
@@ -888,7 +884,7 @@ fn electrical_replay_keeps_disabled_charge_and_driver_order() {
     use zams_cli::pdk_install::{hex, sha256_bytes};
     image.extend(hex(&sha256_bytes(&image)).bytes());
     fs::write(bench.0.join("old"), image).unwrap();
-    let o = bench.sim("dut", &[ICARUS, &["--restore", "old"]].concat());
+    let o = bench.sim("dut", &[ICARUS, &["--restart", "old"]].concat());
     assert!(
         !o.status.success()
             && String::from_utf8_lossy(&o.stderr).contains("COSIM-RESTORE-DIVERGED"),

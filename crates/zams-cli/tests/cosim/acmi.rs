@@ -69,7 +69,7 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
             "dut.sp",
             &[&opts[..], &["--ie-report", "--format", "json"]].concat(),
         ));
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
         let kinds: Vec<_> = report
             .split("\"kind\":\"")
             .skip(1)
@@ -86,7 +86,7 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
                 &id,
                 &[&opts[..], &["--threads", workers, "--wave-grid", "uniform"]].concat(),
             );
-            let mut wave = b.wave(&format!("{id}.xwf2"));
+            let mut wave = b.wave(&format!("{id}.zwf"));
             assert_eq!(
                 column(&mut wave, "r(drive)")[2].to_bits(),
                 0x3ff0000000000001
@@ -103,7 +103,7 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
             let result = (
                 report.clone(),
                 b.bytes(&format!("{id}.events")),
-                b.bytes(&format!("{id}.xwf2")),
+                b.bytes(&format!("{id}.zwf")),
             );
             let expected = baseline.get_or_insert_with(|| result.clone());
             assert_eq!(expected.0, result.0, "{id}");
@@ -170,7 +170,7 @@ run tran stop=6p"
     );
     assert_eq!(report(), first);
     b.recording("root.scs", "sar", "bus", &["--config", "cfg.json"]);
-    let mut wave = b.wave("bus.xwf2");
+    let mut wave = b.wave("bus.zwf");
     assert_eq!(column(&mut wave, "d(rx[0])")[0], 0.);
     assert_eq!(column(&mut wave, "d(rx[1])")[0], 1.);
 }
@@ -304,7 +304,7 @@ module sar #(parameter N=2)(inout norton_net pad[0:N-1]);
 endmodule"#,
     );
     b.recording("a.scs", "sar", "icarus", &["--sv-backend", "icarus"]);
-    let mut wave = b.wave("icarus.xwf2");
+    let mut wave = b.wave("icarus.zwf");
     assert!((column(&mut wave, "v(aux.p)")[0] - 0.5).abs() < 1e-9);
     assert!((column(&mut wave, "v(p)")[0] - 1.).abs() < 1e-9);
     if let Some(bin) = xezim::binary() {

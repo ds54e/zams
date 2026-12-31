@@ -61,7 +61,7 @@ fn check(output: Output, code: i32, envelope: bool) -> String {
     );
     if envelope {
         let doc = json::parse(&text);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
     }
     text
@@ -772,7 +772,14 @@ R1 q 0 10k
           "host":[{"port":"en","width":1,"init":"0"}],"d2a":[{"port":"q","node":"q","tr_ps":2}]}},
           "checks":{"pulse":[{"name":"width","signal":"q","high_ps":10,"report_only":true}]}}"#,
         "icarus",
-        &["--threads", "1", "--save-at", "0", "parent.ckp"],
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "0ps",
+            "--save-state",
+            "parent.ckp",
+        ],
         5,
     );
     case.put("pulse.dtl", "#zams.dtl/1 tick_fs=1000\n5 en 1\n11 en 0\n");

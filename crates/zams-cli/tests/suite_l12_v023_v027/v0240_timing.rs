@@ -336,7 +336,7 @@ fn coincidence_only_hold_files_and_non_binding() {
             "PASS"
         );
     }
-    for f in ["cosim.events", "cosim.xwf2"] {
+    for f in ["cosim.events", "cosim.zwf"] {
         assert!(!b.read(f).is_empty());
     }
     b.cosim(
@@ -414,12 +414,17 @@ fn pulse_non_overlap_and_worst_five_survive_resume() {
     let m = map(
         r#""pulse":[{"name":"pulse","signal":"data","high_ps":1}],"non_overlap":[{"name":"gap","a":"data","b":"clk","non_overlap_ps":0}]"#,
     );
-    let r = b.cosim(&m, "icarus", &["--save-at", "25", "image"], 1);
+    let r = b.cosim(
+        &m,
+        "icarus",
+        &["--save-at", "25ps", "--save-state", "image"],
+        1,
+    );
     ps(&check(&r, "gap_physical_non_overlap_ab")["margin"], -1.2);
     ps(&check(&r, "pulse_physical_high")["margin"], 1.8);
     let rows = &r["summary"]["timing"].array()[0]["physical"]["worst"];
     assert_eq!(rows.array().len(), 5);
-    let resumed = b.cosim(&m, "icarus", &["--restore", "image"], 1);
+    let resumed = b.cosim(&m, "icarus", &["--restart", "image"], 1);
     assert_eq!(
         format!("{:?}", r["summary"]["timing"]),
         format!("{:?}", resumed["summary"]["timing"])
@@ -566,13 +571,19 @@ fn verification_refines_adaptive_steps_below_the_cap() {
     let r = b.cosim(
         &m,
         "icarus",
-        &["--verify-timing", "--save-at", "45", "image"],
+        &[
+            "--verify-timing",
+            "--save-at",
+            "45ps",
+            "--save-state",
+            "image",
+        ],
         5,
     );
     let c = check(&r, "test_physical_setup");
     assert_eq!(c["status"].string(), "INCONCLUSIVE");
     assert!(c["uncertainty_s"].number() > 1e-15);
-    let resumed = b.cosim(&m, "icarus", &["--verify-timing", "--restore", "image"], 5);
+    let resumed = b.cosim(&m, "icarus", &["--verify-timing", "--restart", "image"], 5);
     assert_eq!(
         check(&resumed, "test_physical_setup")["uncertainty_s"].number(),
         c["uncertainty_s"].number()
@@ -716,8 +727,13 @@ fn setup_hold_enable_returning_to_the_same_level_survives_resume() {
     }
     let b = Bench::new();
     let stimulus = "oe=0; #1495 oe=1'bz; #30 oe=0;";
-    let first = enable_capture(&b, stimulus, &["--save-at", "1502", "cut"], 1);
-    let resumed = enable_capture(&b, stimulus, &["--restore", "cut"], 1);
+    let first = enable_capture(
+        &b,
+        stimulus,
+        &["--save-at", "1502ps", "--save-state", "cut"],
+        1,
+    );
+    let resumed = enable_capture(&b, stimulus, &["--restart", "cut"], 1);
     for r in [&first, &resumed] {
         ps(&check(r, "test_wire_setup")["margin"], -73.);
     }

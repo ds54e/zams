@@ -82,7 +82,7 @@ impl Case {
         assert_eq!(one, run("4"));
         assert_eq!(serial, full());
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "PASS");
         assert_eq!(doc["checks"].array()[0]["name"].string(), "cold_max_ulp");
         assert_eq!(doc["checks"].array()[0]["value"].number(), 0.);

@@ -2309,7 +2309,7 @@ M1 d g 0 0 n w=2u l=1u
 #[test]
 fn interpolated_crossings_and_clipped_measurement_windows() {
     let d=Deck::new("ramp\nV1 a 0 PWL(0 0 10n 10)\nV2 b 0 1\n.tran 4n 10n\n.meas tran at5 find v(a,b) at=5n\n.meas tran average avg v(a) from=2n to=7n\n.meas tran delay trig v(a) val=1 rise=1 targ v(a) val=6 rise=1\n.meas tran hit when v(a)=3 rise=1\n.end\n");
-    let run = d.run("sim", &["--json-out", "-"]);
+    let run = d.run("sim", &["--json"]);
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     output(run);
     for (name, expected, tol) in [
@@ -3127,7 +3127,7 @@ fn zoom_reads_compressed_sweep_runs() {
         ],
     );
     assert!(!legacy.status.success() && legacy.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unsupported --wave-format xwf1"));
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("--wave-format replaced_by"));
     assert!(!d.0.join("legacy.zwf").exists());
     let csv = output(
         Command::new(env!("CARGO_BIN_EXE_zams"))
@@ -3169,9 +3169,9 @@ fn accepted_restart_emits_only_new_endpoints() {
             &flags[..],
             &[
                 "--wave-out",
-                "full.xwf2",
+                "full.zwf",
                 "--save-at",
-                "0.000123",
+                "0.000123s",
                 "--save-state",
                 "state",
             ],
@@ -3197,7 +3197,7 @@ fn accepted_restart_emits_only_new_endpoints() {
             "sim",
             &[
                 &flags[..],
-                &["--wave-out", "resumed.xwf2", "--restart", "state"],
+                &["--wave-out", "resumed.zwf", "--restart", "state"],
             ]
             .concat(),
         ),
@@ -3212,10 +3212,10 @@ fn accepted_restart_emits_only_new_endpoints() {
             .zip(reader.samples(1, rows).unwrap())
             .collect::<Vec<_>>()
     };
-    let full = read("full.xwf2");
+    let full = read("full.zwf");
     let boundary = full.iter().position(|(t, _)| *t == checkpoint).unwrap();
     assert!(!full[boundary + 1..].is_empty());
-    assert_eq!(read("resumed.xwf2"), full[boundary + 1..]);
+    assert_eq!(read("resumed.zwf"), full[boundary + 1..]);
 }
 
 #[test]
@@ -6134,7 +6134,7 @@ fn uic_starts_without_dc_and_diagnoses_conflicting_options_at_the_card() {
             "v(x)",
             "--verify-ngspice",
             "--wave-out",
-            "wave.xwf2",
+            "wave.zwf",
             "--wave-grid",
             "accepted",
         ],
@@ -6330,7 +6330,7 @@ C2 x 0 1n ic=-0
         "--save-state",
         "state",
         "--save-at",
-        "4e-9",
+        "4e-9s",
     ];
     let restart = ["--probe", "v(x)", "--restart", "state"];
     output(deck.run("sim", &save));
@@ -6380,7 +6380,7 @@ C5 y 0 TABLE (0 1 2) (300) (0 1n 5n) ic=1
 C6 x 0 empty l=1u w=1u ic=3
 .tran 1n 10n uic";
     let deck = Deck::new(source);
-    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9"]));
+    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9s"]));
     let restart = ["--probe", "v(x)", "--restart", "state"];
     assert!(output(deck.run("sim", &restart)).lines().count() > 1);
     for changed in [
@@ -6419,7 +6419,7 @@ C1 x 0 1n ic=2
 .meas tran initial find v(x) at=0
 .tran 1n 10n uic";
     let deck = Deck::new(source);
-    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9"]));
+    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9s"]));
     let path = deck.0.join("state");
     let saved = fs::read(&path).unwrap();
     let start = saved.windows(10).position(|w| w == b"ZAMSSTART2").unwrap();
@@ -7413,11 +7413,11 @@ fn accepted_grid_restart_at_tstop_writes_an_empty_run() {
             "--wave-grid",
             "accepted",
             "--wave-out",
-            "suffix.xwf2",
+            "suffix.zwf",
         ],
     ));
     let mut wave =
-        zams_cli::xwf2::Reader::open(fs::File::open(d.0.join("suffix.xwf2")).unwrap()).unwrap();
+        zams_cli::xwf2::Reader::open(fs::File::open(d.0.join("suffix.zwf")).unwrap()).unwrap();
     assert_eq!(wave.labels(), ["time_s", "v(out)"]);
     assert_eq!(wave.run_count(), 1);
     assert_eq!(wave.rows(), 0);
@@ -8948,7 +8948,7 @@ C1 out 0 1p
 .end";
     let dot = Deck::new(&format!("{body}\n.tran 0.1n 8n\n.end"));
     let schematic = Deck::new(&format!("{body}\n{control}"));
-    for extra in [&[][..], &["--json-out", "-"][..]] {
+    for extra in [&[][..], &["--json"][..]] {
         let run = |deck: &Deck, threads: &str| {
             output(deck.run(
                 "sim",
@@ -8982,7 +8982,7 @@ meas tran peak MAX v(x)
 .endc
 .end"
             ));
-            let run = deck.run("sim", &["--json-out", "-"]);
+            let run = deck.run("sim", &["--json"]);
             let err = String::from_utf8_lossy(&run.stderr);
             assert_input_error(&run);
             assert!(
@@ -9008,7 +9008,7 @@ fn control_rejects_edits_and_loops_before_reporting_measurements() {
             let deck = Deck::new(&format!(
                 "{header}\n.param bias=1\nV1 out 0 {{bias}}\n.control\n{edit}\ntran 1n 4n\nmeas tran peak max v(out)\n.endc\n.end"
             ));
-            let out = deck.run("sim", &["--json-out", "-"]);
+            let out = deck.run("sim", &["--json"]);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_input_error(&out);
             assert!(
@@ -11607,7 +11607,7 @@ fn delayed_carriers_integrate_with_both_limits_at_td() {
         .meas tran after_fm integ v(fm) from=.25 to=.3\n\
         .meas tran after_am integ v(am) from=.25 to=.3\n.end",
     );
-    let run = deck.run("sim", &["--json-out", "-"]);
+    let run = deck.run("sim", &["--json"]);
     let log = String::from_utf8_lossy(&run.stderr).into_owned();
     output(run);
     for name in ["fm", "am"] {
@@ -14872,7 +14872,7 @@ tran 100p 2n
 V1 x 0 2
 .end",
     );
-    let json = output(deck.run("sim", &["--probe", "v(x)", "--json-out", "-"]));
+    let json = output(deck.run("sim", &["--probe", "v(x)", "--json"]));
     let doc = json::parse(&json);
     let runs = doc["runs"].array();
     assert_eq!(runs.len(), 4, "{json}");
@@ -14904,7 +14904,7 @@ meas tran mean avg v(x)
 meas tran rms rms v(x)
 .endc
 .end"));
-            let run = |threads| d.run("sim", &["--threads", threads, "--json-out", "-"]);
+            let run = |threads| d.run("sim", &["--threads", threads, "--json"]);
             let a = run("1");
             let b = run("20");
             let log = String::from_utf8_lossy(&a.stderr).into_owned();
@@ -15296,7 +15296,7 @@ X.2 p cell gain={scale}
 .ends
 .endl typ",
     );
-    let run = |threads| output(deck.run("sim", &["--json-out", "-", "--threads", threads]));
+    let run = |threads| output(deck.run("sim", &["--json", "--threads", threads]));
     assert_eq!(run("1"), serial_provenance(&run("20")));
     let csv = output(deck.run("four", &["--harmonics", "1"]));
     for (alter, gain) in [(0, 1.), (1, 2.)] {
@@ -16485,8 +16485,8 @@ Rfb out fb 1k
     for (cmd, args, prefix) in [
         (
             "sim",
-            &["--probe", "v(d)", "--json-out", "-"][..],
-            r#"{"schema":"zams.result/2","#,
+            &["--probe", "v(d)", "--json"][..],
+            r#"{"schema":"zams.result/3","#,
         ),
         ("sim", &["--probe", "v(d)"], "time_s,v(d)\n"),
         ("dc", &["--probe", "v(d)"], "v(d)\n0.2\n"),

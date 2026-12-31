@@ -645,7 +645,7 @@ fn sim_error_bars_pass_brackets_the_analytic_value() {
         &["--error-bars", "0.6 <= VMID <= 0.7, vend >= 800m", "--json"],
     );
     assert_eq!(code, 0, "{doc} {err}");
-    assert!(doc.contains(r#""schema":"zams.result/2""#) && doc.contains(r#""status":"PASS""#));
+    assert!(doc.contains(r#""schema":"zams.result/3""#) && doc.contains(r#""status":"PASS""#));
     let bars = error_bars(&doc);
     assert_eq!(bars.matches(r#""status":"verified""#).count(), 2, "{bars}");
     assert_eq!(number(bars, "depth"), DEFAULT_DEPTH as f64);
@@ -1295,7 +1295,7 @@ fn actimes_frozen_state_ac_matches_dc_biased_ac_at_each_settled_state() {
     );
     assert_eq!(out.status.code(), Some(0));
     let doc = String::from_utf8(out.stdout).unwrap();
-    assert!(doc.contains(r#""schema":"zams.result/2""#), "{doc}");
+    assert!(doc.contains(r#""schema":"zams.result/3""#), "{doc}");
     assert!(doc.contains(r#""actimes":{"reason_code":"PASS""#), "{doc}");
     assert_eq!(doc.matches(r#""time_s":"#).count(), 2, "{doc}");
     assert!(doc.contains(r#""settlement":{"dv":"#), "{doc}");

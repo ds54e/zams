@@ -320,7 +320,7 @@ fn em_unknown_never_pass() {
             expected == "PASS",
         );
         let doc = json::parse(&report);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), expected, "{case} {report}");
         let limit = if expected == "ERROR" {
             "INCONCLUSIVE"

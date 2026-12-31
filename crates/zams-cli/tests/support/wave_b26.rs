@@ -26,7 +26,7 @@ impl Case {
         cmd.extend(["--netlist", "test.sp", "--json"]);
         let text = self.cli(&cmd, exit);
         let report = json::parse(&text);
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(report["exit_code"].number(), exit as f64);
         report
     }

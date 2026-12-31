@@ -28,15 +28,20 @@ impl Deck {
         args: &[&str],
         check: fn(std::process::Output) -> String,
     ) -> String {
-        check(
-            Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&self.0)
-                .args(matches!(command, "four" | "fft").then_some("wave"))
-                .args([command, "--netlist", "dut.sp"])
-                .args(args)
-                .output()
-                .unwrap(),
-        )
+        check(self.command(command, args).output().unwrap())
+    }
+
+    fn command(&self, command: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&self.0)
+            .args(matches!(command, "four" | "fft").then_some("wave"))
+            .args([command, "--netlist", "dut.sp"])
+            .args(args);
+        cmd
+    }
+
+    fn full(&self, command: &str, args: &[&str]) -> String {
+        success(crate::full_report(&mut self.command(command, args)))
     }
 
     fn mc(&self, analysis: &str, args: &[&str]) -> String {
@@ -220,23 +225,23 @@ fn probe_and_measurement_cannot_share_an_mc_column() {
     let d = Deck::new();
     d.write("collision\nV1 out 0 1\n.tran 1n 10n\n.meas tran v(out) avg v(out)\n.end");
     for format in ["csv", "json"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&d.0)
-            .args([
-                "mc",
-                "--netlist",
-                "dut.sp",
-                "--analysis",
-                "tran",
-                "--runs",
-                "1",
-                "--probe",
-                "V(OUT)",
-                "--format",
-                format,
-            ])
-            .output()
-            .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&d.0).args([
+            "mc",
+            "--netlist",
+            "dut.sp",
+            "--analysis",
+            "tran",
+            "--runs",
+            "1",
+            "--probe",
+            "V(OUT)",
+        ]);
+        let output = if format == "json" {
+            crate::full_report(&mut cmd)
+        } else {
+            cmd.output().unwrap()
+        };
         assert!(
             !output.status.success() && output.stdout.is_empty(),
             "{output:?}"
@@ -294,7 +299,7 @@ Vdraw draw 0 {{r}}
         let expected = r * c * std::f64::consts::LN_2;
         assert!((time / expected - 1.).abs() < 1e-4, "{row}");
         d.write(&body(f[3], f[0], ""));
-        let sim = json::parse(&d.run("sim", &["--json-out", "-"]));
+        let sim = json::parse(&d.run("sim", &["--json"]));
         assert_eq!(
             time.to_bits(),
             sim["runs"].array()[0]["measurements"]["half"]
@@ -394,7 +399,7 @@ Vtap tap 0 2
         assert_eq!(runs, failures, "{errors}");
         assert_eq!(success(output), expected);
     }
-    let json = d.mc("dc", &["--probe", "v(draw)", "--format", "json"]);
+    let json = d.mc("dc", &["--probe", "v(draw)", "--json"]);
     assert_eq!(
         json.matches("\"failed\",null,null]").count(),
         failures.len()
@@ -462,7 +467,7 @@ R1 in 0 1k
 .meas tran peak max v(in)
 .end",
     );
-    let json = d.mc_report("tran", &["--format", "json"], unresolved_report);
+    let json = d.mc_report("tran", &["--json"], unresolved_report);
     assert_eq!(json.matches("\"unresolved\",null,1]").count(), 8, "{json}");
 }
 
@@ -544,11 +549,7 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
     }
     assert_eq!(counts.iter().sum::<usize>(), 8);
     assert!(counts.iter().all(|v| *v > 0), "{csv}");
-    let json = d.mc_report(
-        "tran",
-        &[&args[..], &["--format", "json"]].concat(),
-        failed_report,
-    );
+    let json = d.mc_report("tran", &[&args[..], &["--json"]].concat(), failed_report);
     assert!(json.contains("\"failed\",null,null") && json.contains("\"unresolved\","));
 
     d.write("inconsistent ideal sources\nVa out 0 0\nVb out 0 1\n.tran 1n 10n\n.end");
@@ -882,7 +883,7 @@ fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
         let run = fields[0].parse::<u64>().unwrap();
         let state = base.wrapping_add(run.wrapping_mul(0x9e3779b97f4a7c15));
         d.write(&deck(fields[2], base ^ mix(base) ^ mix(state)));
-        let report = json::parse(&d.run("sim", &["--json-out", "-"]));
+        let report = json::parse(&d.run("sim", &["--json"]));
         let rms = report["runs"].array()[0]["measurements"]["power"].number();
         assert!(rms > 0.);
         assert_eq!(rms, fields[4].parse::<f64>().unwrap());
@@ -902,7 +903,7 @@ fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
                 ["amplitude"]
                 .number();
             for (cmd, tolerance) in [("four", 1e-14), ("fft", 1e-3)] {
-                let table = json::parse(&d.run(cmd, &["--format", "json"]));
+                let table = crate::table(&d.full(cmd, &[]));
                 let amplitude = table["rows"].array()[1].at(4);
                 assert!(
                     (amplitude / expected - 1.).abs() < tolerance,
@@ -930,7 +931,7 @@ fn clamped_current_find_rms_and_crossing_follow_held_cells() {
     assert_ne!(cells[0], cells[1]);
     let level = (cells[0] + cells[1]) / 2.;
     d.write(&format!("{base}\n.meas tran inside find i(vs) at=1.000000001n\n.meas tran boundary find i(vs) at=1n\n.meas tran rmsval rms i(vs)\n.meas tran hit when i(vs)={level:e} td=0.9n\n.end"));
-    let report = json::parse(&d.run("sim", &["--json-out", "-"]));
+    let report = json::parse(&d.run("sim", &["--json"]));
     let m = &report["runs"].array()[0]["measurements"];
     assert_eq!(m["inside"].number(), cells[1]);
     assert_eq!(m["boundary"].number(), cells[0]);
@@ -966,7 +967,7 @@ fn dc_axis_cannot_also_be_the_sampled_source() {
 fn streamed_json_rows_remain_ordered_across_worker_buffers() {
     let d = Deck::new();
     d.write("linear\nV1 out 0 2\nR1 out 0 1k\n.end");
-    let output = d.run(
+    let output = d.full(
         "mc",
         &[
             "--analysis",
@@ -977,11 +978,9 @@ fn streamed_json_rows_remain_ordered_across_worker_buffers() {
             "3000",
             "--threads",
             "2",
-            "--format",
-            "json",
         ],
     );
-    let json = json::parse(&output);
+    let json = crate::table(&output);
     let rows = json["rows"].array();
     assert_eq!(rows.len(), 3000);
     for (i, row) in rows.iter().enumerate() {
@@ -1431,34 +1430,34 @@ time tran stop=250u step=10u",
 fn trial_and_corner_reports_are_bit_exact_at_one_and_twenty_threads() {
     let deck = Deck::new();
     let run = |report, format, threads| {
-        deck.run(
-            "mc",
-            &[
-                "--analysis",
-                "dc",
-                "--source",
-                "Vsrc",
-                "--mean",
-                "1",
-                "--sigma",
-                ".2",
-                "--seed",
-                "18446744073709551615",
-                "--param-seed",
-                "73",
-                "--runs",
-                "43",
-                "--probe",
-                "v(die),v(out)",
-                "--threads",
-                threads,
-                "--format",
-                format,
-                "--report",
-                report,
-                "--phase-counters",
-            ],
-        )
+        let args = &[
+            "--analysis",
+            "dc",
+            "--source",
+            "Vsrc",
+            "--mean",
+            "1",
+            "--sigma",
+            ".2",
+            "--seed",
+            "18446744073709551615",
+            "--param-seed",
+            "73",
+            "--runs",
+            "43",
+            "--probe",
+            "v(die),v(out)",
+            "--threads",
+            threads,
+            "--phase-counters",
+            "--report",
+            report,
+        ];
+        if format == "json" {
+            deck.full("mc", args)
+        } else {
+            deck.run("mc", args)
+        }
     };
     // First parallelize uneven trial ranges, then 21 corners. The same
     // realization of both the source and the process must repeat at each point.
@@ -1483,8 +1482,8 @@ R2 out 0 1k
             assert_eq!(csv, run(report, "csv", "20"));
             let serial = run(report, "json", "1");
             let parallel = run(report, "json", "20");
-            assert_eq!(serial, parallel);
-            let table = json::parse(&parallel);
+            assert_eq!(serial, crate::result::serial_provenance(&parallel));
+            let table = crate::table(&parallel);
             let rows = table["rows"].array();
             let stride = if report == "full" { 43 } else { 1 };
             assert_eq!(rows.len(), points * stride);
@@ -1496,6 +1495,7 @@ R2 out 0 1k
                 }
                 if report == "full" {
                     assert_eq!(row.at(axes), (i % stride) as f64);
+                    assert_eq!(row.array()[axes + 2].string(), "ok");
                     for field in [axes + 1, axes + 3] {
                         assert_eq!(
                             row.at(field).to_bits(),

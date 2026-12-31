@@ -220,7 +220,7 @@ V2 ref 0 1.5u
         assert_eq!(full, run(&flags));
         assert_eq!(summary, run(&[&specs[..], &flags].concat()));
     }
-    assert_eq!(full, run(&["--threads", "4", "--workers", "32"]));
+    assert_eq!(full, run(&["--threads", "4", "--jobs", "32"]));
     let table = json::parse(&summary);
     for (i, n) in [above, below, 257., 257., 257., 257.].iter().enumerate() {
         assert_eq!(field(&table, &format!("spec_{}_passed", i + 1)), *n);
@@ -237,7 +237,7 @@ fn rejects_invalid_specs_and_worker_counts_before_output() {
         ["--spec", "delay > NaN"],
         ["--spec", "typo < 100p"],
         ["--jobs", "0"],
-        ["--workers", "257"],
+        ["--jobs", "257"],
         ["--threads", "257"],
     ] {
         let output = mc(DELAY, &[TRAN, &extra].concat());

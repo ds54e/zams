@@ -350,7 +350,7 @@ fn dco_scan_flags_single_nonmonotonic_major_carry() {
         "40meg,60meg",
     ];
     let report = b.ok(&[&args[..], &["--major-carry-only", "--json"]].concat());
-    assert!(report.contains(r#""schema":"zams.result/2""#));
+    assert!(report.contains(r#""schema":"zams.result/3""#));
     assert!(report.contains(r#""rows":[["tt",0,"#), "{report}");
     assert!(report.contains(",null,null,"));
     let full = b.replay(&args);
@@ -683,7 +683,7 @@ fn ppv_export_reports_artifact_and_output_errors() {
     let b = Bench::new(TUNED);
     let export = |path| b.run(&["hb", "--ppv-out", path, "--json"], "1");
     let report = success(export("ppv.csv"));
-    assert!(report.contains(r#""schema":"zams.result/2""#));
+    assert!(report.contains(r#""schema":"zams.result/3""#));
     assert!(report.contains(r#""artifacts":[{"path":"#));
     assert!(report.contains("ppv.csv"));
     let failed = export(".");

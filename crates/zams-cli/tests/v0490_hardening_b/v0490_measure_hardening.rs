@@ -763,15 +763,7 @@ R1 a 0 1k
 .meas tran checkval param='scaled-gap-gap'",
     );
     let run = |n| {
-        let args = [
-            "sim",
-            "--netlist",
-            "case.sp",
-            "--threads",
-            n,
-            "--json-out",
-            "-",
-        ];
+        let args = ["sim", "--netlist", "case.sp", "--threads", n, "--json"];
         b.run(&args, true)
     };
     let serial = run("1");

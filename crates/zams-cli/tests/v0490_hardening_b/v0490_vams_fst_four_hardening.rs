@@ -94,7 +94,7 @@ fn flat_and_missing_carriers_have_distinct_thd_contracts() {
     assert!(msg.contains("undefined THD") && msg.contains("zero fundamental"));
 
     b.deck("V1 a 0 SIN(2 1 2k)\n.tran 10u 1m\n.four 1k v(a)");
-    let out = b.run(&[&sim[..], &["--json-out", "-"]].concat(), true);
+    let out = b.run(&[&sim[..], &["--json"]].concat(), true);
     assert!(String::from_utf8_lossy(&out.stderr).contains("THD = NaN%"));
     let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
     let four = &doc["runs"].array()[0]["four"].array()[0];

@@ -140,7 +140,7 @@ fn run(backend: &str, bin: PathBuf, sync: &str) -> Vec<u8> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut wave = Reader::open(fs::File::open(dir.0.join("cosim.xwf2")).unwrap()).unwrap();
+    let mut wave = Reader::open(fs::File::open(dir.0.join("cosim.zwf")).unwrap()).unwrap();
     assert_eq!(wave.rows(), 5);
     let mut check = |name: &str, expected: [f64; 5]| {
         let i = wave.labels().iter().position(|s| s == name).unwrap();

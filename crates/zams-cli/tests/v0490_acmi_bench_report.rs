@@ -206,7 +206,7 @@ fn acmi_one_and_four_threads_are_byte_identical() {
             0,
         );
         let events = b.read("cosim.events");
-        let wave = b.read("cosim.xwf2");
+        let wave = b.read("cosim.zwf");
         assert!(!events.is_empty() && !wave.is_empty());
         (out.stdout, out.stderr, events, wave)
     };

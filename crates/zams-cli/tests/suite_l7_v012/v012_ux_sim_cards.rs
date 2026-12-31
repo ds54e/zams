@@ -73,31 +73,21 @@ fn quiet_default_help_and_opt_in_statistics() {
 fn environment_is_checked_once_before_simulation() {
     let deck = Deck::new(".save v(out)\n.param x=0\n.step param x list 1 2");
     let (baseline, _) = deck.run(&[]);
-    let (csv, log) = success(
-        deck.command()
-            .env("ZAMS_MX_MAX_STEP", "6")
-            .env("ZAMS_AX_FROZEN_GATE", "1")
-            .env("ZAMS_TRAL_LOCAL_WAKE", "0")
-            .env("ZAMS_OSDI_BATCH", "0")
-            .env("ZAMS_EXPERIMENTAL_ANCHOR", "0")
-            .env("ZAMS_FAST_SOLVE", "0")
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(csv, baseline);
-    assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.contains("warning")
-            && log.contains("ZAMS_AX_FROZEN_GATE")
-            && log.contains("ZAMS_MX_MAX_STEP")
-    );
+    assert_eq!(deck.run(&["--preset", "cx"]).0, baseline);
     for (key, value) in [
+        ("ZAMS_MX_MAX_STEP", "6"),
+        ("ZAMS_AX_FROZEN_GATE", "1"),
+        ("ZAMS_TRAL_LOCAL_WAKE", "0"),
+        ("ZAMS_OSDI_BATCH", "0"),
+        ("ZAMS_EXPERIMENTAL_ANCHOR", "0"),
+        ("ZAMS_FAST_SOLVE", "0"),
         ("ZAMS_MX_FAST_PI", "0"),
         ("ZAMS_MX_SOFT_CROSSING", "NaN"),
         ("ZAMS_FAST_SOLVE", "2"),
         ("ZAMS_MX_DAMP_STEPS", "0"),
     ] {
         let output = deck.command().env(key, value).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
         assert!(!output.status.success() && output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains(key));
     }

@@ -407,7 +407,7 @@ M1 d g s b nm w=10u l=1u
         for (threads, start, args) in [
             ("4", 0, &[][..]),
             ("8", 0, &[][..]),
-            ("1", offset, &["--restore", "edge.ckp"][..]),
+            ("1", offset, &["--restart", "edge.ckp"][..]),
         ] {
             let other = run(threads, "replay.zwf", args);
             for (reference, actual) in full.iter().zip(other) {

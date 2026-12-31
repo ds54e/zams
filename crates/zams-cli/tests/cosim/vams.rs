@@ -68,14 +68,14 @@ fn one_pole_crossings_rollback_and_restore() {
         .concat();
         let state = format!("{backend}.ckpt");
         let run = |suffix: &str, opts: &[&str]| {
-            let wave = format!("{backend}-{suffix}.xwf2");
+            let wave = format!("{backend}-{suffix}.zwf");
             let log = format!("{backend}-{suffix}.events");
             let stdout = success(
                 b.run(
                     &[
                         &["cosim"],
                         args.as_slice(),
-                        &["--wave", &wave, "--event-log", &log],
+                        &["--wave-out", &wave, "--event-log", &log],
                         opts,
                     ]
                     .concat(),
@@ -98,8 +98,8 @@ fn one_pole_crossings_rollback_and_restore() {
         };
         let cold = run("cold", &[]);
         for replay in [
-            run("save", &["--save-at", "105", &state]),
-            run("restore", &["--restore", &state]),
+            run("save", &["--save-at", "105ps", "--save-state", &state]),
+            run("restore", &["--restart", &state]),
         ] {
             for key in ["committed_trajectory_hash", "event_log_hash"] {
                 assert_eq!(result(&replay, key), result(&cold, key));
@@ -135,14 +135,14 @@ fn one_pole_crossings_rollback_and_restore() {
 fn checkpoint_rejects_edited_sources_and_unsupported_laws_before_sv_startup() {
     let b = bench();
     let run = |args: &[&str]| b.run(&[&["cosim"], FLAGS, args].concat());
-    success(run(&["--save-at", "105", "state"]));
+    success(run(&["--save-at", "105ps", "--save-state", "state"]));
     let fail = |args: &[&str], message: &str| {
         let out = run(&[
             &[
                 "--sv-bin",
                 "missing-simulator",
-                "--wave",
-                "failed.xwf2",
+                "--wave-out",
+                "failed.zwf",
                 "--event-log",
                 "failed.events",
             ][..],
@@ -153,12 +153,12 @@ fn checkpoint_rejects_edited_sources_and_unsupported_laws_before_sv_startup() {
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(message),
             "{out:?}"
         );
-        assert!(!b.0.join("failed.xwf2").exists() && !b.0.join("failed.events").exists());
+        assert!(!b.0.join("failed.zwf").exists() && !b.0.join("failed.events").exists());
     };
     for path in ["models/filter.va", "models/detect.vams"] {
         let contents = String::from_utf8(b.bytes(path)).unwrap();
         b.put(path, &format!("{contents}\n// updated\n"));
-        fail(&["--restore", "state"], "COSIM-RESTORE-DIVERGED");
+        fail(&["--restart", "state"], "COSIM-RESTORE-DIVERGED");
         b.put(path, &contents);
     }
     for body in [
@@ -170,7 +170,7 @@ fn checkpoint_rejects_edited_sources_and_unsupported_laws_before_sv_startup() {
             &format!("module lowpass(inout electrical pad,out); analog begin {body} end endmodule"),
         );
         fail(
-            &["--save-at", "105", "failed.ckpt"],
+            &["--save-at", "105ps", "--save-state", "failed.ckpt"],
             "typed device checkpoint support",
         );
         assert!(!b.0.join("failed.ckpt").exists());
@@ -256,7 +256,7 @@ fn local_guard_zero_on_a_later_island_preserves_sv_sense_zero() {
         "sampled",
     ];
     success(b.run(&args));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert!(column(&mut wave, "d(sense)").iter().all(|s| *s == 1.));
     let flag = column(&mut wave, "v(z.flag)");
     assert_eq!(flag[0], 0.);
@@ -282,8 +282,8 @@ endmodule",
     );
     let driver = String::from_utf8(b.bytes("models/detect.vams")).unwrap();
     b.put("models/detect.vams", &driver.replace("flag", "ctrl"));
-    success(b.run(&[&["cosim"], FLAGS, &["--wave", "shared.xwf2"]].concat()));
-    let mut wave = b.wave("shared.xwf2");
+    success(b.run(&[&["cosim"], FLAGS, &["--wave-out", "shared.zwf"]].concat()));
+    let mut wave = b.wave("shared.zwf");
     let out = column(&mut wave, "v(detector.out)");
     assert!(out[0].abs() < 1e-9 && (out.last().unwrap() - 1.).abs() < 1e-8);
 }

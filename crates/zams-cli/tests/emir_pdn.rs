@@ -309,7 +309,7 @@ fn emir_pdn_grid_direct_amg_ldlt_parity() {
     );
     for mode in ["amg", "ldlt"] {
         let doc = parse(&run(mode));
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "PASS");
         let s = &doc["summary"];
         certificate(s, mode);

@@ -29,9 +29,19 @@ fn files_and_accounting_match_across_worker_counts() {
         let cold = b.ok("cold", &["--threads", "1"]);
         for workers in ["1", "4", "12", "20"] {
             let path = format!("image{workers}");
-            let saved = b.ok("saved", &["--threads", workers, "--save-at", "19", &path]);
+            let saved = b.ok(
+                "saved",
+                &[
+                    "--threads",
+                    workers,
+                    "--save-at",
+                    "19ps",
+                    "--save-state",
+                    &path,
+                ],
+            );
             assert!(b.bytes(&path).starts_with(b"ZAMSCOSIMCKP4"));
-            let resumed = b.ok("resumed", &["--threads", workers, "--restore", &path]);
+            let resumed = b.ok("resumed", &["--threads", workers, "--restart", &path]);
             for (name, report) in [("saved", saved), ("resumed", resumed)] {
                 for ext in ["events", "fst", "xwf2"] {
                     assert!(
@@ -64,11 +74,11 @@ fn files_and_accounting_match_across_worker_counts() {
 #[test]
 fn damaged_images_are_input_errors() {
     let b = fixture(false);
-    b.ok("saved", &["--save-at", "0", "image"]);
+    b.ok("saved", &["--save-at", "0ps", "--save-state", "image"]);
     let mut image = b.bytes("image");
     let reject = |data: &[u8]| {
         b.put("bad", data);
-        let o = b.run("invalid", &["--restore", "bad"]);
+        let o = b.run("invalid", &["--restart", "bad"]);
         assert_eq!(
             o.status.code(),
             Some(3),
@@ -107,7 +117,10 @@ fn literal_rom_content_changes_the_peer_digest() {
     let mut keys = vec![];
     for (i, word) in ["00", "00", "01"].iter().enumerate() {
         b.put("data.hex", word);
-        let report = b.ok("save", &["--save-at", "19", &format!("image{i}")]);
+        let report = b.ok(
+            "save",
+            &["--save-at", "19ps", "--save-state", &format!("image{i}")],
+        );
         keys.push(
             report
                 .lines()
@@ -119,7 +132,7 @@ fn literal_rom_content_changes_the_peer_digest() {
     assert_eq!(keys[0], keys[1]);
     assert_ne!(keys[0], keys[2]);
     assert_eq!(
-        b.run("bad", &["--restore", "image0", "--threads", "4"])
+        b.run("bad", &["--restart", "image0", "--threads", "4"])
             .status
             .code(),
         Some(3)
@@ -132,7 +145,9 @@ fn literal_rom_content_changes_the_peer_digest() {
         ),
     );
     assert_eq!(
-        b.run("bad", &["--save-at", "19", "dynamic"]).status.code(),
+        b.run("bad", &["--save-at", "19ps", "--save-state", "dynamic"])
+            .status
+            .code(),
         Some(3)
     );
 }
@@ -144,8 +159,8 @@ fn unknown_drive_is_preserved_in_the_prefix() {
         "dut.sv",
         include_str!("../cosim/sar.sv").replace("trial = 0;", "trial = 3'bxxx;"),
     );
-    b.ok("saved", &["--save-at", "0", "image"]);
-    b.ok("resumed", &["--restore", "image"]);
+    b.ok("saved", &["--save-at", "0ps", "--save-state", "image"]);
+    b.ok("resumed", &["--restart", "image"]);
     assert!(String::from_utf8(b.bytes("resumed.events"))
         .unwrap()
         .contains("\td2a\ttrial[0]\tx"));
@@ -154,11 +169,15 @@ fn unknown_drive_is_preserved_in_the_prefix() {
         let backend = ["--sv-backend", "xezim", "--sv-bin", exe.to_str().unwrap()];
         b.ok(
             "xsave",
-            &[backend.as_slice(), &["--save-at", "0", "ximage"]].concat(),
+            &[
+                backend.as_slice(),
+                &["--save-at", "0ps", "--save-state", "ximage"],
+            ]
+            .concat(),
         );
         b.ok(
             "xresume",
-            &[backend.as_slice(), &["--restore", "ximage"]].concat(),
+            &[backend.as_slice(), &["--restart", "ximage"]].concat(),
         );
         assert_eq!(b.bytes("xsave.fst"), b.bytes("xresume.fst"));
         assert!(String::from_utf8(b.bytes("xresume.events"))

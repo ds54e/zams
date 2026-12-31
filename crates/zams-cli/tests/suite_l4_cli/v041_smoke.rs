@@ -92,21 +92,28 @@ fn sim_profiles_condensation_only_when_timed() {
         assert!(out.status.success(), "{log}");
         (out.stdout, log)
     };
-    let (plain, quiet) = run(&["--condense", "on"]);
-    let (_, disabled) = run(&["--profile", "--condense", "off"]);
-    let (profiled, log) = run(&["--profile", "--condense", "on"]);
+    let (plain, quiet) = run(&["--preset", "ax"]);
+    let (_, disabled) = run(&["--profile", "--preset", "cx"]);
+    let (profiled, log) = run(&["--profile", "--preset", "ax"]);
     assert_eq!(plain, profiled);
     assert!(!quiet.contains("profile condense "));
     assert!(!disabled.contains("profile condense "));
-    let mut lines = log
-        .lines()
-        .filter_map(|l| l.strip_prefix("profile condense condense_reduce_s="));
-    let line = lines.next().unwrap_or_else(|| panic!("{log}"));
-    assert!(lines.next().is_none());
-    let (reduce, expand) = line.split_once(" condense_expand_s=").unwrap();
-    let times = [reduce, expand].map(|s| s.parse::<f64>().unwrap());
-    assert!(times.iter().all(|&t| t.is_finite() && t >= 0.));
-    assert!(times.iter().any(|&t| t > 0.));
+    assert!(!log.contains("profile condense "));
+    for profile in [disabled, log] {
+        assert!(profile.contains("condense=false"), "{profile}");
+        let mut phases = 0;
+        for line in profile.lines().filter(|s| s.starts_with("profile phase=")) {
+            let wall = line
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix("wall_s="))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!(wall.is_finite() && wall >= 0.);
+            phases += 1;
+        }
+        assert!(phases > 0);
+    }
 }
 
 #[test]

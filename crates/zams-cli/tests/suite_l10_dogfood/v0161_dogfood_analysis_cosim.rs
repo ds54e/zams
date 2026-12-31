@@ -485,7 +485,7 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
             "dut",
             "--digital-backend",
             "verilator",
-            "--wave",
+            "--wave-out",
             "out.zwf",
         ]);
         let err = String::from_utf8_lossy(&out.stderr);

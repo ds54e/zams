@@ -204,7 +204,7 @@ fn icarus_display_bytes_and_executable_recording_replacement() {
         r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}}}"#,
     )
     .unwrap();
-    let wave = b.0.join("cosim.xwf2");
+    let wave = b.0.join("cosim.zwf");
     let simulate = |value| {
         fs::write(
             b.0.join("top.sv"),

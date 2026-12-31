@@ -47,7 +47,7 @@ impl Deck {
         // The result envelope records the requested thread count.
         assert_eq!(one, four.replacen(r#""threads":4}"#, r#""threads":1}"#, 1));
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         doc
     }

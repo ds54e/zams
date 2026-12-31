@@ -420,7 +420,7 @@ fn compare_report(f: &Fixture, args: &[&str]) -> Json {
     let one = run("1");
     let four = run("4");
     let doc = parse(&one);
-    // zams.result/2 must identify the actual worker count. Compare all
+    // zams.result/3 must identify the actual worker count. Compare all
     // remaining bytes, including check order, summaries and diagnostics.
     assert_eq!(doc["provenance"]["threads"].number(), 1.);
     assert_eq!(parse(&four)["provenance"]["threads"].number(), 4.);

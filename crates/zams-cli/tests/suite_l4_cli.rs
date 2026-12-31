@@ -20,6 +20,38 @@ mod test_dir;
 #[path = "support/result.rs"]
 mod result;
 
+// Numerical tests need all samples, including those outside the stdout preview.
+fn full_report(command: &mut std::process::Command) -> std::process::Output {
+    let dir = test_dir::create("full report");
+    let path = dir.join("results.json");
+    let mut output = command.arg("-o").arg(&path).output().unwrap();
+    if output.status.success() {
+        let body = std::fs::read_to_string(path).unwrap();
+        assert_eq!(json::parse(&body)["schema"].string(), "zams.result/3");
+        output.stdout = body.into_bytes();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    output
+}
+
+fn table(text: &str) -> json::Json {
+    let doc = json::parse(text);
+    assert_eq!(doc["schema"].string(), "zams.result/3");
+    let json::Json::Object(mut doc) = doc else {
+        panic!("expected a report")
+    };
+    let json::Json::Array(mut runs) = doc.remove("runs").unwrap() else {
+        panic!("expected runs")
+    };
+    assert_eq!(runs.len(), 1, "{text}");
+    let json::Json::Object(mut point) = runs.remove(0) else {
+        panic!("expected a point")
+    };
+    let table = point.remove("table").unwrap();
+    assert!(matches!(table["truncated"], json::Json::False));
+    table
+}
+
 #[path = "suite_l4_cli/analyses.rs"]
 mod analyses;
 #[path = "suite_l4_cli/autonomous_pnoise.rs"]
@@ -164,12 +196,12 @@ mod examples {
             "--probe",
             "v(rx),v(victim)",
             "--wave-out",
-            "link.xwf2",
+            "link.zwf",
         ]);
         let victim = json::parse(&e.run(&[
             "wave",
             "soa",
-            "link.xwf2",
+            "link.zwf",
             "--probe",
             "v(victim)",
             "--limit",
@@ -177,15 +209,7 @@ mod examples {
         ]));
         assert!((0.07..0.08).contains(&victim["peak_abs"].number()));
         let eye = json::parse(&e.run(&[
-            "wave",
-            "eye",
-            "link.xwf2",
-            "--probe",
-            "v(rx)",
-            "--ui",
-            "1e-9",
-            "--cdr",
-            "pll",
+            "wave", "eye", "link.zwf", "--probe", "v(rx)", "--ui", "1e-9", "--cdr", "pll",
         ]));
         assert_eq!(eye["cdr"].string(), "pll");
         assert!(eye["locked_transitions"].number() >= 64.);
@@ -259,9 +283,21 @@ mod rf_periodic {
             command
                 .current_dir(&self.0)
                 .args(args)
-                .args(["--threads", workers])
-                .output()
-                .unwrap()
+                .args(["--threads", workers]);
+            if args.contains(&"--json") {
+                let mut out = crate::full_report(&mut command);
+                let text = String::from_utf8(out.stdout).unwrap();
+                out.stdout = text
+                    .replace(
+                        &format!(r#""thread_count":{workers}"#),
+                        r#""thread_count":1"#,
+                    )
+                    .replace(&format!(r#""threads":{workers}"#), r#""threads":1"#)
+                    .into_bytes();
+                out
+            } else {
+                command.output().unwrap()
+            }
         }
 
         fn one_and_four(&self, args: &[&str], code: i32) -> Output {
@@ -1124,8 +1160,13 @@ Ik 0 x PWL(0 0 1n 10m 2n 0)
             let failed = bench.one_and_four(&[&args[..], &["--intervals", "128"]].concat(), 4);
             let err = String::from_utf8_lossy(&failed.stderr);
             assert!(err.contains("N/2N") && err.contains(quantity), "{err}");
-            let out = bench.one_and_four(&[&args[..], &["--format", "json"]].concat(), 0);
-            let result = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            let out = bench.one_and_four(&[&args[..], &["--json"]].concat(), 0);
+            let json::Json::Object(mut doc) =
+                json::parse(std::str::from_utf8(&out.stdout).unwrap())
+            else {
+                panic!("expected report")
+            };
+            let result = doc.remove("summary").unwrap();
             let cert = &result["certificate"];
             assert!(cert["ppv_samples"].number() > 256.);
             assert!(cert["mesh_relative_error"].number() <= 1e-3);
@@ -1330,7 +1371,7 @@ Rload out 0 2k
 .end",
         );
         let run = |iq: &str| {
-            let report = json::parse(&bench.report(&[
+            let report = crate::table(&bench.report(&[
                 "hb",
                 "--netlist",
                 "iq_rotation.sp",
@@ -1345,8 +1386,7 @@ Rload out 0 2k
                 iq,
                 "--probe",
                 "v(out)",
-                "--format",
-                "json",
+                "--json",
             ]));
             assert_eq!(report["rows"].array().len(), 3 * 32);
             report
@@ -1548,28 +1588,23 @@ C1 out 0 1n
 .end",
         );
         let run = |fmt| {
-            bench.report(&[
-                "pss",
-                "--pnoise",
-                "--netlist",
-                "rc.sp",
-                "--engine",
-                "hb",
-                "--format",
-                fmt,
-            ])
+            let args = ["pss", "--pnoise", "--netlist", "rc.sp", "--engine", "hb"];
+            if fmt == "json" {
+                bench.report(&[&args[..], &["--json"]].concat())
+            } else {
+                bench.report(&args)
+            }
         };
         let csv = run("csv");
         let mut lines = csv.lines();
-        let report = json::parse(&run("json"));
+        let report = crate::table(&run("json"));
         let columns = ["frequency_hz", "output_psd", "units", "half_band_psd"];
         assert_eq!(lines.next().unwrap(), columns.join(","));
-        assert_eq!(report["schema_version"].number(), 1.);
         assert_eq!(
             report["columns"]
                 .array()
                 .iter()
-                .map(json::Json::string)
+                .map(|column| column["name"].string())
                 .collect::<Vec<_>>(),
             columns
         );

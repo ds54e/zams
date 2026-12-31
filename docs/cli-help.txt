@@ -5,7 +5,7 @@ zams 0.76.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
-Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
+Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..256, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Usage: zams yield FILE.sp --node NODE --vary NAME=SD [--lower V] [--upper V] [--target-sigma N]
 Usage: zams fork campaign FILE.sp --at T --branch P=X[,Q=Y] ... [OPTIONS]
@@ -14,12 +14,11 @@ Usage: zams fork zoom FILE.sp --from T --to END --step DT --probe 'v(OUT[,REF])'
 Fork options include --probe, --threads N, --verify-cold and --json.
 For SAR zoom add --inputs POS,NEG --vin V ... [--bits N] [--vref V] [--zoom-window V] [--lsb-bits N].
 Zams circuit and mixed-signal simulator
-Run zams yield --help (alias zams six-sigma) for rare-event SPICE yield checks.
+Run zams yield --help for rare-event SPICE yield checks.
 Run zams fork --help for checkpoint sweeps, cold verification and clocked SAR windows.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
-  --preset cx|ax|mx|vx  Select transient settings (vx enables OSDI dormancy)
-  --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
-  --json         Emit one zams.result/2 document, except during an RPC session
+  --preset cx|ax|mx|vx  Select transient settings (default cx). See zams help expert.
+  --json         Emit one zams.result/3 document, except during an RPC session
   -h, --help     Show help
   -V, --version  Print the Zams version
 
@@ -69,7 +68,6 @@ Waveforms and models:
   pdk        Install, roll back or inspect models, run doctor, compile, check-bin or rc
 
 Run zams COMMAND --help for arguments.
-Use zams rom or zams reduce for pdk rc, including --method prima or pod-deim.
 Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.
 With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.
 In why pex ECO mode, residual = new_metric - replay_all_metric. Replay keeps the old pin bindings.
@@ -79,13 +77,19 @@ Unsupported .meas analyses, two-axis DC measurements and multi-point decks exit 
 Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.
 Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.
 
+=== zams help expert (exit=0) ===
+Expert transient options (set customized to true)
+  --sparse-lu-mode cross-stage|full|stale-lu-gmres
+  --ordering-policy amd|auto-pex|nd
+  --tral off|on             Always certified. vx requires off.
+  --reduced-newton off|on   Leaves the preset step policy unchanged.
+
 === zams demo --help (exit=0) ===
 Usage: zams demo [--json]
 Simulate a 2 V divider and a 1 μs RC transient in memory.
 
 === zams sim --help (exit=0) ===
 Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
-Alias: zams tran
 Run the deck's .tran and write samples at each print interval and tstop.
 .step [param] NAME list VALUES or START STOP INCREMENT and .temp VALUES select
 independent runs. Use .step LIN, DEC or OCT to select a grid.
@@ -94,7 +98,7 @@ Sweep axes precede time in waveform columns and label each JSON run.
 .meas FIND probe accepts AT=time or WHEN probe=value (first crossing by default).
 .meas DERIV uses the slope between accepted samples bracketing AT or WHEN.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
-A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
+A .meas tran or .four deck can run without --probe. Results also appear in --json.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
   --fixed-clock T      Follow a switching envelope for one --probe v(NODE). Use one
@@ -110,7 +114,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Align clock stops with source breakpoints. Dense output and unsupported
                        history use serial stepping. See --verbose for certification and fallback.
                        Incompatible with --actimes, --stbtimes, --incremental, --restart,
-                       --restore, --save-state and --flight-record.
+                       --restart, --save-state and --flight-record.
   --actimes T1,T2,...  Frozen-state AC: land the transient on each time (up to 64, strictly
                        increasing, within [0, tstop]) and run the deck's .ac sweep linearized
                        at x(T). Requires .ac and --probe; prints one AC table per time.
@@ -128,17 +132,15 @@ With .option savecurrents, named branch currents supplement default or requested
                        Recordings include the initial state when TSTART is zero.
                        Accepted-grid FIND and extrema use the recorded endpoints.
                        Both grids retain the two limits of delayed AM and SFFM jumps
-  --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
                        Use --profile to retain the trajectory hash for a profiled restart.
   --forensics-out FILE Write zams.forensics/1 JSON on DC initialization or transient failure.
                        Reports the five largest residuals. Worker count goes to stderr.
   --checkpoint-on-failure FILE
-                       Save the last accepted transient endpoint for --restore on failure.
+                       Save the last accepted transient endpoint for --restart on failure.
                        No checkpoint before the first accepted step. Use a single transient.
-  --save-at SEC        Save at the first accepted endpoint at or after SEC
+  --save-at TIME       Save at the first accepted endpoint at or after TIME (e.g. 2ns)
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
-  --restore FILE       Alias for --restart
   --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
                        auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
   --noise-fmin HZ      Set the lowest flicker corner independently of stop time.
@@ -171,22 +173,24 @@ With .option savecurrents, named branch currents supplement default or requested
   --openvaf-bin FILE   Select the compiler when compiling --vams
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
+  --vntol VALUE        Voltage tolerance in volts.
+  --abstol VALUE       Absolute current tolerance in amperes.
+  --chgtol VALUE       Minimum charge tolerance in coulombs.
+  --trtol VALUE        Local truncation error factor.
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
-  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax, ignored on mx/vx).
-                       Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
-                       Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --strict-dc-float    Require a conductive DC reference at startup.
   --cmin F             Add F farads to ground per named node (transient only).
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
-  --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
+  --profile[=FILE]     Report solver settings, work counts and trajectory hash on stderr.
+                       Write phase timings to a new FILE when supplied.
                        plus a startup_timings= JSON record in nanoseconds per run.
   --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
-                       --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
+                       --json. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
                        last-step fill-in (extra factor nonzeros) and LTE rejections.
   --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
-  --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
+  --json               Write run statistics as JSON. Use -o FILE.json for a full report.
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
@@ -205,21 +209,19 @@ With .option savecurrents, named branch currents supplement default or requested
                        They exclude model error. Do not use them for free-running oscillators.
                        A deck with an autonomous HB card is rejected with exit 3.
                        TRAL is off for these runs, including the reported waveform.
-                       Requires --preset cx without --rc-fmax, noise, restart or --incremental.
+                       Requires --preset cx without noise, restart or --incremental.
   --error-bars-depth N Solves per ladder, 2 through 7 (default 4)
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V, 1e-9 A or 1e-9 W)
   --rtol VALUE         Relative verification tolerance (default 1e-3)
 Native model paths in the deck and on the command line must point to trusted libraries.
 
-Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx|vx     Explicit presets prune unobserved
-                           zero-current floating capacitor stubs. ax, mx and vx also
+Transient solver options
+  --preset cx|ax|mx|vx     cx (default) retains the full deck and uses deck method or trap.
+                           ax, mx and vx prune unobserved zero-current capacitor stubs,
                            fold parallel devices and enable reduced Newton.
-                           Explicit cx and ax default to TRAL off.
-                           mx selects SpiceTrap, liberal LTE, reltol at least
-                           2.5e-4 and TICER at 10 GHz. It scales the deck max step
-                           by 6 for adaptive reduced Newton without noise.
+                           mx and vx default to liberal LTE, reltol 2.5e-4 and TICER
+                           at 10 GHz. They scale adaptive steps by 6 without noise.
                            Edge resolution retains the fourfold reference.
                            mx defaults to certified TRAL where supported, including
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
@@ -228,7 +230,7 @@ Transient solver options (omit on|off to enable a switch)
                            vx honors an explicit .tran TMAX. Otherwise it uses
                            mx step scaling. It keeps mx tolerances and RC settings
                            with solver-managed OSDI dormancy.
-                           Requires --reduced-newton on and --tral off.
+                           Requires --tral off.
                            Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
@@ -236,30 +238,18 @@ Transient solver options (omit on|off to enable a switch)
                            cross-stage reuses pivots (default). full factors each stage.
                            stale-lu-gmres uses the last LU to precondition GMRES.
                            Dense and reduced solves can bypass GMRES. In this mode
-                           JSON includes transient LU and GMRES counts and uses
-                           serial stepping with --clock-period.
+                           JSON includes transient LU and GMRES counts.
   --ordering-policy amd|auto-pex|nd
                            Select the sparse LU ordering (default amd).
                            nd requests nested dissection. On eligible patterns,
                            auto-pex uses it only if it reduces symbolic fill
                            by more than 10% compared with AMD. JSON reports
                            the requested policy for auto-pex and nd.
-  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx or vx)
-  --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
-  --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
-                           (default off, ax/mx/vx on). auto enables it for large passive networks.
-  --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
-                           on uses eight levels per octave, sqrt2 uses two with delayed growth.
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx/vx as above)
-  --tral [on|off]          Enable transient device latency (mx radius 250 uV).
-                           With no preset, TRAL defaults to on where supported.
-  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).
-                           On by default only when mx selects TRAL automatically.
+  --reduced-newton off|on   Reduce passive and private rows (default off for cx, on for ax/mx/vx).
+  --tral off|on             Certified device latency (default on for mx only, unavailable with vx).
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
 Use the same solver settings when restarting a checkpoint.
-  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
-  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
-                          Omit PATH for a profile_phase0= record on stderr.
+  --profile[=FILE]       Report phase timings on stderr or write JSON to a new file.
 
 SPICE3 raw output
   --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
@@ -329,17 +319,15 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
-  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
-                          Omit PATH for a profile_phase0= record on stderr.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --profile[=FILE]       Report phase timings on stderr or write JSON to a new file.
   --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)
   --top-k N            Limit ranked margins or net pairs
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
                        Use zams pdk inspect --osdi FILE to list declared outputs.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
@@ -349,11 +337,10 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
 Usage: zams dc --netlist FILE [OPTIONS]
 Solve the deck's .dc sweep, or a single operating point if absent.
   --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
-  --threads auto|N      Worker budget, 1 through 256 (default 20).
+  --threads auto|N      Worker budget, 1 through 256 (default 1).
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
   --max-ops N           Fail if more than N roots are found.
-  --parallel-dc [on|off] Use workers for independent deck points or within one solve
                        (default on). Off limits the entire analysis to one worker.
                        Source biases stay in order to preserve continuation and hysteresis.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
@@ -375,10 +362,8 @@ Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs 
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
-  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
-                          Omit PATH for a profile_phase0= record on stderr.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --profile[=FILE]       Report phase timings on stderr or write JSON to a new file.
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
                        Use zams pdk inspect --osdi FILE to list declared outputs.
@@ -424,11 +409,9 @@ With ngspice voltage ports and no .ac card, use the .sp grid.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
-  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
-                          Omit PATH for a profile_phase0= record on stderr.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --profile[=FILE]       Report phase timings on stderr or write JSON to a new file.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -471,7 +454,7 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
                        RF inputs default to their Z0 at 290 K. Noise figure
                        excludes the source port and the first other port across the
                        output nodes. Other terminations contribute to DUT noise.
-                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       Omit --group-by, --modal-cert and RAW output. Use --json
                        for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
@@ -490,8 +473,8 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
@@ -550,8 +533,8 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
@@ -582,8 +565,8 @@ Use zams wave eye for an existing recording.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 1).
 
 === zams sens --help (exit=0) ===
 Usage: zams sens --netlist FILE [OPTIONS]
@@ -616,7 +599,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
                        Use --param m1.w,m1.l,nch.vth0 for geometry and explicit real model fields.
   Both modes take --probe 'V(out[,ref])' or .sens V(out[,ref]). No AC sweep or noise.
   Omit --param for all BJT axes or OSDI W/L. Request other geometry and multipliers by name.
-  Read parameter, value, signed derivative and output_v with --format csv or --format json.
+  Read parameter, value, signed derivative and output_v with --format csv or --json.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
@@ -626,7 +609,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest |value * derivative| terms per transient point.
                        Break ties by ascending parameter name. DC and AC rank by derivative
                        magnitude. With --design, use one transient probe and only adjoint axes.
@@ -641,7 +624,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
                        A single .temp or --temp is supported. Omit resistor temperatures,
                        .control, external models, frequency sweeps and --preset ax.
                        Run ngspice -b on each deck to measure the terminal voltage at tstop.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -690,8 +673,8 @@ Usage: zams swcap FILE.sp [--mode saltation|swcap] [OPTIONS]
   --netlist FILE        Alternative to the positional SPICE deck. Supply one .tran point.
   --set NAME=VALUE      Override a deck parameter before elaboration.
   --param NAME[,NAME...]  Select independent axes (repeatable, case insensitive).
-  --threads N           Use 1..20 workers for reverse columns (default 1).
-  --json                Write zams.result/2 with metrics and sensitivities in summary.
+  --threads N           Use 1..256 workers for reverse columns (default 1).
+  --json                Write zams.result/3 with metrics and sensitivities in summary.
 Rank by |parameter times derivative| for the selected objective. All values use SI units.
 The final forward trajectory sets provenance. Column workers leave every byte unchanged.
 
@@ -741,7 +724,7 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --tick 10fs              SV crossing resolution for --verify-views (fixed at 10 fs)
   --views DIR              Save verified views in a new directory or check an existing set
   --threads N              Independent point workers (default 1)
-  --format text|json       Report status or a zams.char/1 envelope
+  --format text | --json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
   --lvf                    Add MOS1 early/late delay and transition sigma tables
   --lvf-mc N               Also audit each LVF point with N SPICE draws (N >= 1000)
@@ -769,7 +752,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --tc1 1/K        Correct wire resistance at tile temperature for --rth-wire
   --thermal-audit  Polish DC and check native device power balance
   --osdi FILE      Load a trusted model library
-  --threads N      Solver workers (default 20)
+  --threads N      Solver workers (default 1)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
   --pdn-solver direct|amg|ldlt  PDN wire solver (default direct). Choose separately from --solver.
                    AMG-PCG and LDLT require a grounded resistive grid with DC current sources
@@ -789,7 +772,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
-  --json           Emit zams.result/2 with located segment checks
+  --json           Emit zams.result/3 with located segment checks
 
 === zams rf --help (exit=0) ===
 Usage: zams rf --netlist FILE [OPTIONS]
@@ -873,7 +856,7 @@ and 2 F1. A .tran or .sp analysis card is optional.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
   --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
@@ -909,7 +892,7 @@ one fitted complex gain. Gain is in volts or amps per unit drive, with phase rel
 carrier. am_am_db and am_pm_deg are peak-to-peak gain and phase variation. ACPR and 99 percent
 occupied bandwidth treat the samples as one period, without a window or receive filter.
 With --json, the summary contains envelope_metrics and limits appear in checks.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -944,7 +927,7 @@ zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ.
 For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
 the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
-All three commands accept --format csv|json and --threads 1..256.
+All three commands accept --format csv | --json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
@@ -1018,7 +1001,7 @@ close on a nonzero rising-crossing orbit.
                      orbit or adjoint disagreement or an unresolved phase mode.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
-  --format json      Print the analysis object. --json wraps it in zams.result/2.
+  --json             Print the analysis as zams.result/3.
 With --sens, report frequency and period gradients, white timing diffusion,
 one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.
 
@@ -1169,7 +1152,7 @@ and negative probe grids. Total PNoise also supports DC and half harmonics.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
   --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
@@ -1205,7 +1188,7 @@ one fitted complex gain. Gain is in volts or amps per unit drive, with phase rel
 carrier. am_am_db and am_pm_deg are peak-to-peak gain and phase variation. ACPR and 99 percent
 occupied bandwidth treat the samples as one period, without a window or receive filter.
 With --json, the summary contains envelope_metrics and limits appear in checks.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
   --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
@@ -1226,7 +1209,7 @@ Sweep differential power-wave ports at the deck's DC bias.
   --top-k N            With --sens, limit each entry and frequency to N parameters
                        ranked by absolute d|Sij|/dp in SI units. At zero magnitude
                        this derivative is null (empty in CSV) and rank uses |dSij/dp|.
-                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       Omit mixed mode, Touchstone and RAW output. Use --json
                        for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
@@ -1241,7 +1224,7 @@ zams sp FILE.ts --passivity audit|project [--threads auto|N] [--json]
   --max-delta X        Bound the Frobenius change over the grid, X >= 0 (default unlimited).
 Touchstone nport inputs read and causally fit .s1p through .s64p.
 zams sp step FILE.sNp --stop S [OPTIONS] fits a regular Touchstone file (256 MiB max)
-and writes time_s plus one entry's response as CSV, or zams.result/2 with --json.
+and writes time_s plus one entry's response as CSV, or zams.result/3 with --json.
   --entry OUT,IN        Scattering entry (default 2,1, or 1,1 for .s1p)
   --response step|ramp|pulse   Unit step (default), ramp of --rise S or pulse of --width S
   --points N            Uniform samples from 0 through --stop (default 1001)
@@ -1263,8 +1246,8 @@ and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported a
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
@@ -1272,7 +1255,7 @@ and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported a
 
 === zams cosim --help (exit=0) ===
 Usage: zams cosim deck.sp dut.sv --top MODULE --connect MAP.json [OPTIONS]
-       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table|json]
+       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table | --json]
        zams cosim --help map    Show the connection-map schema and examples
 
 Inputs (mix positional files and flags, one per role)
@@ -1297,10 +1280,10 @@ Digital simulation
   --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V4)
 
 Recordings and results
-  --json                          Emit one zams.result/2 document on stdout
+  --json                          Emit one zams.result/3 document on stdout
                                   Send DUT text, island reports and profiles to stderr
-  -o FILE, --out FILE             Repeat for .zwf/.xwf2, .events, .fst, .vcd or .json
-  --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
+  -o FILE, --out FILE             Repeat for .zwf, .events, .fst, .vcd or .json
+  --wave-out FILE                 ZWF waveform (default cosim.zwf)
   --event-log FILE                Transitions (default cosim.events)
   --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
   --observe-out FILE.observe      Record passive RTL changes separately from boundary events
@@ -1313,10 +1296,11 @@ Recordings and results
                                   recording options, --min-pulse-ps and --save-at
   --probe LIST                    Final v(node[,ref]), d(port), r(port) and .meas tran
   --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
-  --save-at T_PS FILE             Save a new checkpoint at or after T_PS
-  --restore FILE                  Resume from a saved checkpoint
+  --save-state FILE               Save a new checkpoint (default at stop)
+  --save-at TIME                  Save at or after a time with units, e.g. 2ns
+  --restart FILE                  Resume from a saved checkpoint
   --branch-stim FILE              Replay #zams.dtl/1 host inputs after the actual cut (or zero)
-  --held-drive                    With --restore, hold digital drives through analog stop
+  --held-drive                    With --restart, hold digital drives through analog stop
   --incremental                   Reuse a verified coupled prefix (single run)
   --incremental-dir DIR           Cache directory (default .zams/cosim)
   --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
@@ -1344,7 +1328,7 @@ Serve stateful JSON-RPC 2.0 over stdin and stdout until EOF.
 Send one request or batch per line. Start with session.open, then
 session.load_deck and sim.run. Replies are flushed after each line.
   --threads auto|N  Session workers (1 through 256, default 1, auto up to 8).
-  --json            Report CLI errors as zams.result/2 before startup.
+  --json            Report CLI errors as zams.result/3 before startup.
                     An active stream contains only JSON-RPC replies.
 
 === zams mc --help (exit=0) ===
@@ -1425,8 +1409,8 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
                        Each yield and the joint yield divide passes by all requested trials.
   --min-yield PCT       Require joint yield >= PCT (0..100) at every corner. Requires --spec.
                        Reports min_yield_pct. Exit 1 below target, 2 for an invalid target.
-  --threads auto|N      Worker budget, 1 through 256 (default 20). Auto uses up to 8 CPUs.
-  --jobs auto|N         MC workers within the thread budget (alias --workers)
+  --threads auto|N      Worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
+  --jobs auto|N         MC workers within the thread budget
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
@@ -1436,7 +1420,7 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
                        Counts DC iterations, HB corrections, transient OSDI Newton iterations and
                        cached sparse LU factors/refactors. LTE rejections and peak fill are transient only.
@@ -1526,14 +1510,14 @@ Optimize one or more .param values using DC or terminal transient adjoints.
                         Pareto includes endpoint searches. Multifidelity counts
                         high-fidelity solves (default 100) and reports savings
                         versus verifying every low-fidelity evaluation.
-  --threads auto|N      Workers for independent tasks (1 through 256, default 20).
+  --threads auto|N      Workers for independent tasks (1 through 256, default 1).
   --json                Report parameters, responses, margins and convergence.
 
 === zams check --help (exit=0) ===
-Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
+Usage: zams check --manifest FILE [--threads N] [--thread-set 1,4] [--json] [--osdi PATH]
        zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
                   [--grid-mode strict|pwl] [--max-abs-v VOLTS] [--max-abs-a AMPS]
-                  [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
+                  [--thread-set 1,4] [--preset cx|ax] [--json] [--osdi PATH]
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
@@ -1632,7 +1616,7 @@ Example JSON manifest
   --max-abs-v VOLTS        Maximum voltage error (default 0.002 V, zero allowed).
   --max-abs-a AMPS         Additional absolute current error cap.
   --threads N              Solver workers per run (1..256, default 1).
-  --determinism-threads    Run at 1 and each distinct additional worker count,
+  --thread-set    Run at 1 and each distinct additional worker count,
                            including --threads if supplied.
                            Require identical waveform CSV SHA-256 (0 ULP).
   --incremental            Save or resume a checkpoint for each sweep point.
@@ -1666,7 +1650,7 @@ Transient goal error (standalone audit)
   discretization error only. An uncertified path or exhausted budget exits 5.
 
 === zams cert --help (exit=0) ===
-Usage: zams cert FILE.sp --probe NODE [--preset cx|ax|mx] [--workers 1,4] [--out FILE] [--json]
+Usage: zams cert FILE.sp --probe NODE [--preset cx|ax] [--thread-set 1,4] [--out FILE] [--json]
        zams cert FILE.sp --verify FILE [--json]
 Alias: zams check --cert FILE.sp [OPTIONS]
 Certify one transient voltage on the .tran print grid. D0 repeats the 1-worker
@@ -1674,14 +1658,13 @@ solve. D1 compares worker counts in the same binary. Both require zero ULP
 across times, voltages and the first midrange crossing time (first sample
 for a flat signal). Signed zeros differ. No cross-preset accuracy claim.
   --probe NODE          Select one node, e.g. out or 'v(out)'.
-  --preset cx|ax|mx     Use this sim preset for every solve (default cx).
-  --workers LIST        Distinct counts from 1 through 256 including 1 and
+  --preset cx|ax     Use this sim preset for every solve (default cx).
+  --thread-set LIST        Distinct counts from 1 through 256 including 1 and
                         at least one other count (default 1,4).
-  --thread-set LIST     Alias for --workers, e.g. 1,2,4.
   --out FILE            Save a passing JSON certificate with binary64 bits.
   --verify FILE         Repeat the saved settings and compare all bits and
                         SHA-256 digests. Explicit settings must match.
-  --json                Report checks and digests in zams.result/2.
+  --json                Report checks and digests in zams.result/3.
 Exit 1 on mismatch, 2 on usage errors and 3 on invalid input.
 
 === zams compat --help (exit=0) ===
@@ -1692,7 +1675,7 @@ Use trusted decks only. Native model libraries may be loaded.
 Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.
 
 === zams why --help (exit=0) ===
-Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--preset cx|ax|mx|vx] [--live [--json]]
        zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
@@ -1722,7 +1705,8 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
               Jump advances to --time and projects the state across the jump.
-  --json      Emit zams.why/1 for a live solve (alias --format json).
+  --json      Emit zams.why/1 for a live solve.
+  --preset    Show zero-current capacitor stubs removed at the first transient point.
   --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
                                      Static inspection uses its initial targets. Live tran executes its events.
   --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.
@@ -1733,7 +1717,7 @@ Static inspection exits successfully after reporting its findings. A failed live
 
 === zams wave --help (exit=0) ===
 Usage: zams wave COMMAND FILE.zwf [OPTIONS]
-Indexed recordings may use .zwf or .xwf2.
+Use .zwf for indexed recordings.
   summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]
                                                    Compact JSON statistics for one run (default 8 signals)
   zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
@@ -1742,9 +1726,9 @@ Indexed recordings may use .zwf or .xwf2.
          [--dir a2d|d2a|a2d_real|d2a_real|observe] [--edge rising|falling|any]
          [--start SEC] [--end SEC] [--json] [-o OUT.csv]
                                                    Preview 20 rows in JSON or stream all as CSV
-  query  FILE --probe A,B [--format csv|json] [--out FILE]
+  query  FILE --probe A,B [--format csv | --json] [--out FILE]
                                                    Read named signals, requiring samples
-  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
+  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv | --json] [--cross LEVEL]
          [--align] [--ttol SEC]                    Compare samples or align adaptive time grids
   zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
@@ -1812,11 +1796,11 @@ Usage: zams pdk install|build|rollback|compile|check-bin|rc|doctor|inspect [OPTI
        zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
        zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
        zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
-       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json | --json]
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
@@ -1833,8 +1817,8 @@ Use a titled SPICE deck with built-in models. Values accept SPICE scales.
   --param NAME,...   Select physical parameters by flattened name (repeatable).
                      Defaults to all supported axes. MOS1 fields are .w, .l,
                      .vto (signed), .kp and .lambda at operating temperature.
-  --threads N        1..20 workers for independent solves (default 1).
-  --json             Write summary.mode and summary.metrics in zams.result/2.
+  --threads N        1..256 workers for independent solves (default 1).
+  --json             Write summary.mode and summary.metrics in zams.result/3.
 Each metric ranks signed derivatives by descending |nominal * derivative|.
 Tied extrema retain every active branch. Provenance records the single
 reduction thread, independent of the worker budget.
@@ -2070,7 +2054,7 @@ See docs/cosim.md for electrical parameters and worked examples.
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
@@ -2096,10 +2080,10 @@ Usage: zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
 Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.sha256 and model.osdi.lifecycle.
 
 === zams pdk doctor --help (exit=0) ===
-Usage: zams pdk doctor [--format text|json] [--dest DIR]
+Usage: zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json | --json]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
@@ -2127,7 +2111,7 @@ Without --reduce, --subckt-out or --sprim-order, report node, resistor and capac
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
   --fmax HZ           Positive band edge (default 1e9 Hz)
   --rtol VALUE        Maximum row-relative port admittance error (>= 0, default 0.01)
-  --threads N         Reduction workers, 1 through 20 (default 20)
+  --threads N         Reduction workers, 1 through 256 (default 1)
 
 Use --rtol 0 for exact structural reduction (mode=exact_structural).
 This mode merges parallel branches and eliminates internal nodes only when
@@ -2154,7 +2138,7 @@ a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
                        as the maximum, including ports.
   --rtol VALUE         Relative spectral Y error limit, 0 < rtol < 1 (default 1e-4)
   --z0 OHMS            Common real S reference impedance (default 50)
-  --threads N          Independent column and frequency jobs, 1..20 (default 20)
+  --threads N          Independent column and frequency jobs, 1..256 (default 1)
   --touchstone-out     Write Touchstone 1.1 S RI at DC and 100 logarithmic
                        frequencies from fmax/1e9 through fmax. Match N to the pins.
   --json               Report the band bound, realized state count, DC-open status,
@@ -2180,14 +2164,11 @@ The relative Frobenius error of the terminated port impedance must be at most
 --rtol (default 1e-4) at each sample. This is a sampled check only.
 
 SPICE model order reduction
-  zams rom FILE.sp --method prima --order Q --ports A,B,... [--fmax HZ]
-  zams rom FILE.sp --method pod-deim --order Q
   zams pdk rc --netlist FILE.sp --method prima|pod-deim --order Q [OPTIONS]
 
-The rom and reduce aliases accept FILE.sp or --netlist FILE.sp. Omitting
---method selects the existing pdk rc modes above. For either method, start
+Omitting --method selects the existing pdk rc modes above. For either method, start
 the SPICE file with a title. Choose --order from 1 through the full dimension.
-Use --threads 1..20 (default 1) for independent jobs. Each solve uses one
+Use --threads 1..256 (default 1) for independent jobs. Each solve uses one
 worker. Save the certificate with --json -o FILE.json.
 
 PRIMA uses 1 to 64 distinct common-ground ports on a passive RC or RLC deck.
@@ -2249,7 +2230,7 @@ For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep.
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With sim --json-out -, the corners array contains a name and a runs array
+With sim --json, the corners array contains a name and a runs array
 for each corner in order. A failed corner has no runs. Single-corner --profile
 keeps the native sim report for timing comparisons.
 
@@ -2262,9 +2243,7 @@ Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
     [--shard K/M] [--json]
-       zams campaign [--shard K/M] [same options as study mc]
-       zams campaign --merge-shards PART... [--campaign DIR] [--threads N] [--json]
-Both commands accept --shard and --merge-shards.
+       zams study mc --merge-shards PART... [--campaign DIR] [--threads N] [--json]
 Use a distinct --campaign DIR for each shard. K and M are integers, 1 <= K <= M.
 Case i is the zero-based PVT point in campaign order, including all its MC trials.
 Shard K/M takes i = K-1, K-1+M, ... with the original seed and trial numbers.
@@ -2328,7 +2307,7 @@ For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep.
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With sim --json-out -, the corners array contains a name and a runs array
+With sim --json, the corners array contains a name and a runs array
 for each corner in order. A failed corner has no runs. Single-corner --profile
 keeps the native sim report for timing comparisons.
 
@@ -2393,11 +2372,11 @@ Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
                        Use zams pdk inspect --osdi FILE to list declared outputs.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
 
 === zams ac --xf --help (exit=0) ===
 Usage: zams ac --xf --netlist FILE [OPTIONS]
@@ -2416,8 +2395,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -2445,8 +2424,8 @@ A summary row preserves gain for a transfer with no finite roots.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 1).
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -2476,8 +2455,8 @@ and null in JSON.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -2512,7 +2491,7 @@ zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ.
 For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
 the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
-All three commands accept --format csv|json and --threads 1..256.
+All three commands accept --format csv | --json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
@@ -2601,7 +2580,7 @@ zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ.
 For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
 the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
-All three commands accept --format csv|json and --threads 1..256.
+All three commands accept --format csv | --json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
@@ -2687,7 +2666,7 @@ Both perturbations must preserve the selected bins, connectivity, and native nod
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -2724,7 +2703,7 @@ Paired rows add linear rejection_floor, iq_gain_db and iq_phase_error_deg (+90°
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -2757,7 +2736,7 @@ With --threshold, nominal, sigma and sensitivities are in seconds and variance i
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -2786,7 +2765,7 @@ Missing crossings give empty CSV fields or JSON null.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -2818,7 +2797,7 @@ or a null and unavailable distortion metrics are empty in CSV and null in JSON.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -2832,7 +2811,7 @@ Usage: zams pdk check-bin --netlist FILE --instance NAME --axis l|w --length M -
 Length, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.
 
 === zams pdk inspect --help (exit=0) ===
-Usage: zams pdk inspect --osdi FILE [--format csv|json | --json]
+Usage: zams pdk inspect --osdi FILE [--format csv | --json | --json]
 Repeat --osdi to list operating-point outputs from multiple trusted libraries.
 
 === zams study equiv --help (exit=0) ===
@@ -2911,7 +2890,7 @@ and phases use a cosine reference at the beginning of the window. THD is a perce
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
 
 === zams wave four --help (exit=0) ===
 Usage: zams wave four --netlist FILE [OPTIONS]
@@ -2934,13 +2913,13 @@ and phases use a cosine reference at the beginning of the window. THD is a perce
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.
 
 === zams wave zoom --help (exit=0) ===
 Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]
 
 === zams why pex --help (exit=0) ===
-Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--preset cx|ax|mx|vx] [--live [--json]]
        zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
@@ -2970,7 +2949,8 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
               Jump advances to --time and projects the state across the jump.
-  --json      Emit zams.why/1 for a live solve (alias --format json).
+  --json      Emit zams.why/1 for a live solve.
+  --preset    Show zero-current capacitor stubs removed at the first transient point.
   --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
                                      Static inspection uses its initial targets. Live tran executes its events.
   --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.

@@ -1028,7 +1028,7 @@ fn issue_1343_spectre_dc_parameter_keeps_switch_history() {
         fs::read_to_string(deck.0.with_file_name("curve.csv")).unwrap(),
         fs::read_to_string(guarded.0.with_file_name("curve.csv")).unwrap(),
         deck.run(&["dc", "--probe", "v(out)", "--threads", "4"]),
-        deck.run(&["dc", "--parallel-dc", "off"]),
+        deck.run(&["dc", "--threads", "1"]),
     ] {
         let values = column(&csv, "v(out)");
         assert_eq!(values.len(), 5);

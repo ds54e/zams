@@ -118,7 +118,7 @@ R2 out 0 1k
 #[test]
 fn delay_reports_only_the_missing_target_crossing() {
     let output = run(
-        "tran",
+        "sim",
         "Single ramp
 V1 out 0 PWL(0 0 10n 1)
 R1 out 0 1k
@@ -282,7 +282,7 @@ R1 out 0 1k
 #[test]
 fn chained_params_use_final_crossings_and_deck_parameters() {
     let output = run(
-        "tran",
+        "sim",
         "Piecewise linear ramp
 .param threshold=0.5 gain=2
 V1 out 0 PWL(0 0 1 1 3 0 7 1)
@@ -354,7 +354,7 @@ fn param_rejects_forward_references_and_does_not_set_a_runtime_threshold() {
         ),
     ] {
         let output = run(
-            "tran",
+            "sim",
             &format!("Ramp\nV1 out 0 PWL(0 0 1 1)\nR1 out 0 1k\n.tran .1 1\n{cards}\n.end"),
         );
         let log = String::from_utf8(output.stderr).unwrap();

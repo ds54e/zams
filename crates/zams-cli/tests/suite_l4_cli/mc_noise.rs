@@ -158,10 +158,10 @@ fn crlf_deck_and_native_checkpoint_path_replay_the_lf_trace() {
     fs::create_dir(bench.0.join(&directory)).unwrap();
     let state = directory.join("試行 1.bin");
     let path = state.to_str().unwrap();
-    let cold = sim(&["--save-at", "2.25e-9", "--save-state", path]);
+    let cold = sim(&["--save-at", "2.25ns", "--save-state", path]);
     assert_eq!(cold, reference);
     assert!(bench.0.join(&state).is_file());
-    let warm = sim(&["--restore", path]);
+    let warm = sim(&["--restart", path]);
     let expected = reference
         .lines()
         .skip(1)

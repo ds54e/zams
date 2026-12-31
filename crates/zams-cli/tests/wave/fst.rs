@@ -304,7 +304,7 @@ fn fst_section_boundary_preserves_held_state_and_anchor() {
 #[test]
 fn xwf2_to_fst_preserves_binary_control_bytes_and_wide_ticks() {
     let f = Fixture::new();
-    let input = "µ samples.xwf2";
+    let input = "µ samples.zwf";
     let output = "µ trace.fst";
     // CR, LF and DOS EOF are ordinary bytes in the binary sample.
     let payload = [0x0d, 0x0a, 0x1a, 0, 0, 0, 0xf0, 0x3f];

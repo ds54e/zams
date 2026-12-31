@@ -511,8 +511,8 @@ fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
                     INPUT,
                     &flags,
                     &[
-                        "--wave",
-                        &format!("{backend}.xwf2"),
+                        "--wave-out",
+                        &format!("{backend}.zwf"),
                         "--event-log",
                         &format!("{backend}.events"),
                     ],
@@ -586,7 +586,7 @@ fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
             assert_eq!(expected, (csv, json));
         }
     }
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
 }
 
 #[test]

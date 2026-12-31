@@ -18,7 +18,7 @@ C1 out 0 10p
 pub(super) fn reject(f: &Fixture, args: &[&str], code: i32, message: &str) {
     let text = f.run(&[args, &["--json"]].concat(), code);
     let doc = parse(&text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "ERROR");
     assert_eq!(doc["exit_code"].number(), f64::from(code));
     assert!(doc["runs"].array().is_empty(), "{text}");
@@ -446,7 +446,7 @@ fn invalid_or_over_budget_projection_never_replaces_files() {
     let project = [&sp[..], &["project", "--touchstone"]].concat();
     reject(
         &f,
-        &[&project[..], &["saved.ts", "--json-out", "./saved.ts"]].concat(),
+        &[&project[..], &["saved.ts", "-o", "./saved.ts"]].concat(),
         2,
         "--touchstone and --json-out",
     );
@@ -533,7 +533,7 @@ fn fixed_clock_buck_reports_only_resolved_cycles_and_matches_unskipped_voltages(
     };
     let full = cycles(&["--max-skip-cycles", "1", "--method", "trbdf2"]);
     assert_eq!(full.len(), 100);
-    let sampled = cycles(&["--json-out", "env.json"]);
+    let sampled = cycles(&["-o", "env.json"]);
     let file = parse(&fs::read_to_string(f.0.join("env.json")).unwrap());
     assert_eq!(
         file["runs"].array()[0]["table"]["rows"].array().len(),

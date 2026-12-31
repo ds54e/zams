@@ -97,7 +97,7 @@ fn single_subblock_svrnm_lockstep_and_checkpoint_parity() {
 #[test]
 fn v060_recheckpoint_before_settled_cut_publishes_no_recordings() {
     let b = SINGLE_SVRNM.bench();
-    let save = ["--save-at", "19", "first.ckpt"];
+    let save = ["--save-at", "19ps", "--save-state", "first.ckpt"];
     let out = run(&b, "saved", &[COMMON, &save].concat());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("saved cosim checkpoint at 21 ps"),
@@ -108,10 +108,11 @@ fn v060_recheckpoint_before_settled_cut_publishes_no_recordings() {
 
     // 20 ps follows the requested time, but precedes the actual exchange.
     let flags = [
-        "--restore",
+        "--restart",
         "first.ckpt",
         "--save-at",
-        "20",
+        "20ps",
+        "--save-state",
         "rejected.ckpt",
         "--fst-out",
         "rejected.fst",
@@ -181,7 +182,7 @@ fn v060_three_configs_ie_report_and_zero_ulp_thread_parity() {
         if last.0 == "R2E" {
             assert_eq!(boundaries[4]["r_ohm"].number(), 10.);
         }
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
 
         let cold = run_sv(&b, "cold", "1");
         check_conversion(&b, case.gain);
@@ -199,7 +200,7 @@ fn matrix(case: Case, cut: u64) {
     success(b.run(&[
         "wave",
         "export",
-        "cold.xwf2",
+        "cold.zwf",
         "--format",
         "fst",
         "--events",
@@ -244,8 +245,11 @@ fn matrix(case: Case, cut: u64) {
 
             // The first exchange after 19 ps captures the second trial.
             let image = format!("{tag}.ckpt");
-            let (saved, stderr) =
-                simulate(&format!("save-{tag}"), writer, &["--save-at", "19", &image]);
+            let (saved, stderr) = simulate(
+                &format!("save-{tag}"),
+                writer,
+                &["--save-at", "19ps", "--save-state", &image],
+            );
             // The analog phase starts at 20 ps and crosses the threshold just
             // afterward. The RTL transition lands directly on the 20 ps tick.
 
@@ -270,7 +274,7 @@ fn matrix(case: Case, cut: u64) {
             let (resumed, _) = simulate(
                 &format!("restore-{tag}-on-{}", reader.0),
                 reader,
-                &["--restore", &image],
+                &["--restart", &image],
             );
             let count = |key| {
                 resumed
@@ -291,7 +295,7 @@ fn matrix(case: Case, cut: u64) {
 }
 
 fn check_conversion(b: &Bench, gain: f64) {
-    let mut wave = b.wave("cold.xwf2");
+    let mut wave = b.wave("cold.zwf");
     assert_eq!(
         code(&mut wave, ["d(trial[0])", "d(trial[1])", "d(trial[2])"]),
         0b101

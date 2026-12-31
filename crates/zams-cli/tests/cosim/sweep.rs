@@ -119,8 +119,8 @@ fn step_times_paramset_matches_standalone_and_compiles_sv_once() {
                         &[
                             &single[..],
                             &[
-                                "--wave",
-                                &format!("{tag}.xwf2"),
+                                "--wave-out",
+                                &format!("{tag}.zwf"),
                                 "--event-log",
                                 &format!("{tag}.events"),
                             ],
@@ -157,7 +157,7 @@ fn step_times_paramset_matches_standalone_and_compiles_sv_once() {
                 }
             }
             assert_eq!(rows.next(), None);
-            assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+            assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
         }
     }
 }
@@ -166,10 +166,10 @@ fn step_times_paramset_matches_standalone_and_compiles_sv_once() {
 fn scalar_only_options_and_overflow_fail_before_compilation() {
     let b = bench();
     for flags in [
-        &["--wave", "file"][..],
+        &["--wave-out", "file"][..],
         &["--event-log", "file"],
-        &["--save-at", "2", "file"],
-        &["--restore", "file"],
+        &["--save-at", "2ps", "--save-state", "file"],
+        &["--restart", "file"],
         &["--vcd-out", "file"],
         &["--fst-out", "file"],
         &["--format", "bad"],
@@ -184,7 +184,7 @@ fn scalar_only_options_and_overflow_fail_before_compilation() {
     let ordinary = b.run(FLAGS);
     assert!(String::from_utf8_lossy(&ordinary.stderr).contains("--sweep"));
     let json = success(b.run(&[FLAGS, &["--sweep", "--json"]].concat()));
-    assert!(json.starts_with(r#"{"schema":"zams.result/2""#));
+    assert!(json.starts_with(r#"{"schema":"zams.result/3""#));
     assert!(json.contains(r#""columns":[{"name":"dac.load","unit":null},{"name":"pvt.corners""#));
     assert!(json.contains(r#"],"rows":[[100,0,0.5,80,"#));
     let islands = (0..usize::BITS)

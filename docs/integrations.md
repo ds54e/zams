@@ -233,7 +233,7 @@ zams pdk install bsim4-ecl --from target
 ```
 
 An explicit `--osdi` or installed archive can take precedence over this
-cache entry. Check the selected path with `zams pdk doctor --format json`.
+cache entry. Check the selected path with `zams pdk doctor --json`.
 
 ## CACE templates
 
@@ -246,7 +246,7 @@ The [SKY130 OTA](../integrations/cace/sky130_ota_cace.yaml) and [IHP bandgap](..
 Run `zams rc.sp -o out.fst` on the [standalone RC circuit](netlists.md#standalone-rc-example), then `gtkwave out.fst` or `surfer out.fst`. Use the direct CLI for `-o`. For a [co-simulation](cosim.md), keep both default recordings and merge transitions with voltages.
 
 ```sh
-zams wave export cosim.xwf2 --format fst --events cosim.events --out out.fst
+zams wave export cosim.zwf --format fst --events cosim.events --out out.fst
 ```
 
 The default scopes are `cosim.analog` and `cosim.digital`. Use `--trace-layout flat` for scalar labels. A multi-run analog recording requires a specific `--run N` for FST.

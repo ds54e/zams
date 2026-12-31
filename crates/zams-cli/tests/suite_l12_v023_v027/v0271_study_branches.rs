@@ -25,7 +25,17 @@ fn fixture() -> Bench {
             r#""ports": {"host":[{"port":"sel","width":1,"init":"0"}],"#,
         ),
     );
-    b.ok("saved", &["--threads", "1", "--save-at", "19", "image"]);
+    b.ok(
+        "saved",
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "19ps",
+            "--save-state",
+            "image",
+        ],
+    );
     for i in 0..16 {
         b.put(
             &format!("{i}.dtl"),
@@ -67,7 +77,7 @@ fn run(b: &Bench, names: &[usize], out: &str, threads: &str, code: i32) -> Strin
         "{text} {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(text.contains("\"schema\":\"zams.result/2\""));
+    assert!(text.contains("\"schema\":\"zams.result/3\""));
     text
 }
 #[test]
@@ -103,7 +113,7 @@ fn failed_peer_does_not_cancel_siblings() {
     let text = run(&b, &(0..16).collect::<Vec<_>>(), "out", "4", 4);
     assert_eq!(text.matches("\"exit_code\":0").count(), 15);
     for n in 1..16 {
-        assert!(!b.bytes(&format!("out/b{n}/cosim.xwf2")).is_empty());
+        assert!(!b.bytes(&format!("out/b{n}/cosim.zwf")).is_empty());
     }
 }
 #[test]
@@ -151,7 +161,17 @@ endmodule"#,
     b.put("data/stim.txt", "5\n");
     b.put("0.dtl", "#zams.dtl/1 tick_fs=1000\n");
     b.put("1.dtl", "#zams.dtl/1 tick_fs=1000\n5500 code 1010\n");
-    b.ok("saved", &["--threads", "1", "--save-at", "3000", "image"]);
+    b.ok(
+        "saved",
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "3000ps",
+            "--save-state",
+            "image",
+        ],
+    );
     // A write-only file need not exist before a branch starts.
     std::fs::remove_file(b.0.join("private.log")).unwrap();
     for threads in ["1", "4", "8"] {
@@ -186,7 +206,17 @@ fn relative_rom_is_verified_in_private_cwd() {
     b.put("dut.sv", src);
     b.put("data.hex", "00\n");
     std::fs::remove_file(b.0.join("image")).unwrap();
-    b.ok("saved", &["--threads", "1", "--save-at", "19", "image"]);
+    b.ok(
+        "saved",
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "19ps",
+            "--save-state",
+            "image",
+        ],
+    );
     run(&b, &[0, 1], "good", "4", 0);
     assert_eq!(b.bytes("good/b1/data.hex"), b"00\n");
     b.put("data.hex", "01\n");
@@ -212,7 +242,17 @@ fn study_propagates_check_verdicts_and_usage() {
         )
     };
     b.put("map.json", map("1.1"));
-    b.ok("saved", &["--threads", "1", "--save-at", "0", "image"]);
+    b.ok(
+        "saved",
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "0ps",
+            "--save-state",
+            "image",
+        ],
+    );
     for (limit, out, code) in [("0.99", "fail", 1), ("1", "uncertain", 5)] {
         b.put("map.json", map(limit));
         run(&b, &[0], out, "1", code);

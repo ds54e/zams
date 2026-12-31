@@ -36,7 +36,7 @@ fn cdr_tdc_discriminates_sub_ps_delays_with_bit_exact_backend_and_worker_parity(
         for (backend, bin) in &peers {
             for threads in ["1", "20"] {
                 let id = format!("{tick}-{backend}-{threads}");
-                let wave = format!("{id}.xwf2");
+                let wave = format!("{id}.zwf");
                 let log = format!("{id}.events");
                 let vcd = format!("{id}.vcd");
                 let stdout = success(b.cosim_top(
@@ -53,7 +53,7 @@ fn cdr_tdc_discriminates_sub_ps_delays_with_bit_exact_backend_and_worker_parity(
                         bin.to_str().unwrap(),
                         "--threads",
                         threads,
-                        "--wave",
+                        "--wave-out",
                         &wave,
                         "--event-log",
                         &log,
@@ -158,8 +158,8 @@ fn fine_tick_preserves_physical_grid_and_checkpoint_units() {
                         mode,
                         "--wave-grid",
                         "uniform",
-                        "--wave",
-                        &format!("{name}.xwf2"),
+                        "--wave-out",
+                        &format!("{name}.zwf"),
                         "--event-log",
                         &format!("{name}.events"),
                     ][..],
@@ -168,28 +168,32 @@ fn fine_tick_preserves_physical_grid_and_checkpoint_units() {
                 .concat(),
             )
         };
-        let saved = run("saved", "10fs", &["--save-at", "80", "image"]);
+        let saved = run(
+            "saved",
+            "10fs",
+            &["--save-at", "80ps", "--save-state", "image"],
+        );
         let cut = String::from_utf8_lossy(&saved.stderr);
         assert!(
             cut.contains(if mode == "event" { "80610 fs" } else { "80 ps" }),
             "{cut}"
         );
         success(saved);
-        let mut reader = b.wave("saved.xwf2");
+        let mut reader = b.wave("saved.zwf");
         let times = column(&mut reader, "time_s");
         assert_eq!(times.len(), 178);
         for (ps, t) in times[..177].iter().enumerate() {
             assert_eq!(*t, (ps * 100) as f64 * 1e-14);
         }
         assert_eq!(times[177], 17620. * 1e-14);
-        success(run("restored", "10fs", &["--restore", "image"]));
+        success(run("restored", "10fs", &["--restart", "image"]));
         for ext in ["xwf2", "events"] {
             assert!(b.bytes(&format!("saved.{ext}")) == b.bytes(&format!("restored.{ext}")));
         }
         let image = b.bytes("image");
         let header = b"ZAMSCOSIMCKP4".len() + 64 + 8;
         assert_eq!(&image[header + 1..header + 9], &10_u64.to_le_bytes());
-        let wrong = run("wrong", "100fs", &["--restore", "image"]);
+        let wrong = run("wrong", "100fs", &["--restart", "image"]);
         assert!(!wrong.status.success());
         assert!(String::from_utf8_lossy(&wrong.stderr).contains("COSIM-RESTORE-DIVERGED"));
     }
@@ -205,7 +209,7 @@ fn event_stop_outside_the_exact_tick_range_fails_before_recording() {
         !out.status.success() && err.contains("XWF2 timestamp precision loss"),
         "{err}"
     );
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
 }
 
 fn timing_map(data: &str, clock: &str) -> String {
@@ -459,8 +463,12 @@ fn timing_checks_cdr_dense_and_delivered_edges() {
     let mut baseline = None;
     for (id, threads, options) in [
         ("cold", "1", &[][..]),
-        ("save", "20", &["--save-at", "81", "cut"][..]),
-        ("resume", "20", &["--restore", "cut"][..]),
+        (
+            "save",
+            "20",
+            &["--save-at", "81ps", "--save-state", "cut"][..],
+        ),
+        ("resume", "20", &["--restart", "cut"][..]),
         (
             "noise",
             "1",
@@ -546,7 +554,14 @@ fn one_fs_enforces_exclusive_precision_limit_in_both_modes() {
             let out = b.cosim(
                 "long.sp",
                 &[
-                    "--mode", mode, "--tick", "1fs", "--sync", "auto", "--wave", mode,
+                    "--mode",
+                    mode,
+                    "--tick",
+                    "1fs",
+                    "--sync",
+                    "auto",
+                    "--wave-out",
+                    mode,
                 ],
             );
             if stop < limit {
@@ -624,7 +639,7 @@ endmodule",
             );
             assert!(vcd.lines().any(|s| s == format!("#{fs}")));
         }
-        let trace = (log, vcd, b.bytes(&format!("{backend}.xwf2")));
+        let trace = (log, vcd, b.bytes(&format!("{backend}.zwf")));
         assert!(first.get_or_insert_with(|| trace.clone()) == &trace);
     }
 }
@@ -679,11 +694,15 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
                 let image = format!("{}-{threads}.ckp", writer.0);
                 let mut prefix = String::new();
                 for (peer, sync, checkpoint) in [
-                    (writer, "auto", &["--save-at", "4294967ps", &image][..]),
-                    (reader, "vpi", &["--restore", &image][..]),
+                    (
+                        writer,
+                        "auto",
+                        &["--save-at", "4294967ps", "--save-state", &image][..],
+                    ),
+                    (reader, "vpi", &["--restart", &image][..]),
                 ] {
                     let id = format!("{image}-{sync}");
-                    let wave = format!("{id}.xwf2");
+                    let wave = format!("{id}.zwf");
                     let log = format!("{id}.events");
                     let vcd = format!("{id}.vcd");
                     let opts = [
@@ -697,7 +716,7 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
                         peer.0,
                         "--sv-bin",
                         peer.1.to_str().unwrap(),
-                        "--wave",
+                        "--wave-out",
                         &wave,
                         "--event-log",
                         &log,

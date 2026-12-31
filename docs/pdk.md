@@ -117,7 +117,7 @@ containing `cornerMOSlv.lib`. Compare the printed hashes with the lock file.
 | Trusted remote archive | `zams pdk install --url "$url" --sha256 "$digest"` | Python-free. Also needs curl. Supply the digest independently |
 | Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Rust staging of prebuilt models. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
 | Pinned checkout | `zams pdk install sg13cmos5l --from /path/to/IHP-Open-PDK` | Verify every card and the license. Install the engines separately. TR-1um also supports this workflow |
-| Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
+| Diagnose | `zams pdk doctor --json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
 Each run selects one generation under
 `$XDG_DATA_HOME/zams/osdi` (normally `~/.local/share/zams/osdi`).
@@ -141,7 +141,7 @@ without curl. Keep the signed files for recovery.
 
 ```sh
 zams pdk install --offline --sha256 "$digest"
-zams pdk doctor --format json
+zams pdk doctor --json
 zams pdk rollback
 ```
 
@@ -312,7 +312,7 @@ The v0.12.0 three-PDK comparison passed **720/720** with zero skips against pinn
 - The [18-deck offline smoke pack](../tests/pdk_qual/tier_a_manifest.json) uses built-in devices only. Run the command below from the repository root. Expect 18 PASS cases, a 1 µV voltage bound and identical CSV hashes for both worker counts. Inspect [check status](cli.md#output-schemas-and-exits) for missing evidence.
 
 ```sh
-zams check --manifest tests/pdk_qual/tier_a_manifest.json --determinism-threads 1,4 --json
+zams check --manifest tests/pdk_qual/tier_a_manifest.json --thread-set 1,4 --json
 ```
 
 ### HiSIM_HV and MVSG qualification limits

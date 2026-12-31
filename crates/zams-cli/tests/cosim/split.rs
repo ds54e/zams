@@ -20,7 +20,7 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
     for (backend, bin) in backends {
         for threads in ["1", "20"] {
             let id = format!("{backend}-{threads}");
-            let wave = format!("{id}.xwf2");
+            let wave = format!("{id}.zwf");
             let log = format!("{id}.events");
             let out = success(b.cosim(
                 "bus.sp",
@@ -33,7 +33,7 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
                     &bin,
                     "--threads",
                     threads,
-                    "--wave",
+                    "--wave-out",
                     &wave,
                     "--event-log",
                     &log,
@@ -95,7 +95,7 @@ fn unknown_enable_has_only_the_possible_legs() {
         pad(&b, &format!(r#","drive":"{mode}","oe_polarity":"low""#),
             "initial begin e=1'bx; o=0; #1 o=1; #1 e=1'bz; o=1'bx; #1 e=0; o=0; #1 o=1'bz; #1 e=1; end");
         success(b.cosim("pad.sp", &["--wave-grid", "uniform"]));
-        let values = column(&mut b.wave("cosim.xwf2"), "v(p)");
+        let values = column(&mut b.wave("cosim.zwf"), "v(p)");
         for (&v, want) in values.iter().zip(expected) {
             assert!((v - want).abs() < 1e-6, "{mode} {v} vs {want}");
         }
@@ -118,7 +118,7 @@ fn feedback_watchdog_counts_sealed_reversals_and_ignores_a_clock() {
             "{out:?}"
         );
         assert_eq!(out.status.code(), Some(4));
-        assert!(b.0.join("cosim.events").is_file() && b.wave("cosim.xwf2").rows() > 0);
+        assert!(b.0.join("cosim.events").is_file() && b.wave("cosim.zwf").rows() > 0);
         b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg o=1, output e,input i); assign e=1; always #1 o=~o; endmodule");
         success(b.cosim("pad.sp", &["--mode", mode]));
         b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg o=1, output e,input i); assign e=1; always #1 o<=~o; endmodule");
@@ -127,8 +127,8 @@ fn feedback_watchdog_counts_sealed_reversals_and_ignores_a_clock() {
             &[
                 "--mode",
                 mode,
-                "--wave",
-                "nba.xwf2",
+                "--wave-out",
+                "nba.zwf",
                 "--event-log",
                 "nba.events",
             ],
@@ -150,7 +150,7 @@ fn two_stage_nba_clock_completes_without_feedback_in_both_modes() {
             "clocked pad\nVdd vdd 0 1\nRpull vdd p 2k\n.tran 1p 100p\n.end",
         );
         success(b.cosim("pad.sp", &["--mode", mode, "--wave-grid", "uniform"]));
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         for label in ["d(o)", "d(i)"] {
             assert_eq!(
                 column(&mut wave, label),
@@ -315,7 +315,7 @@ fn unknown_enable_policy_and_push_pull_contention_on_legacy_probe() {
                   "a2d":[{"port":"probe","node":"p"}]}}}"#;
     b.put("map.json", map);
     success(b.cosim("pad.sp", &["--wave-grid", "uniform"]));
-    let mut w = b.wave("cosim.xwf2");
+    let mut w = b.wave("cosim.zwf");
     let v = column(&mut w, "v(p)");
     assert!((v[0] - 21. / 41.).abs() < 1e-8);
     assert!((v[1] - 0.001 / (0.021 + 1e-9)).abs() < 1e-8 && v[1] == v[2]);
@@ -327,10 +327,10 @@ fn unknown_enable_policy_and_push_pull_contention_on_legacy_probe() {
     b.put("map.json", &map.replace("\"release\"", "\"fatal\""));
     let out = b.cosim(
         "pad.sp",
-        &["--wave", "fatal.xwf2", "--event-log", "fatal.events"],
+        &["--wave-out", "fatal.zwf", "--event-log", "fatal.events"],
     );
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ea at 1 ps"));
-    assert!(!b.0.join("fatal.xwf2").exists() && !b.0.join("fatal.events").exists());
+    assert!(!b.0.join("fatal.zwf").exists() && !b.0.join("fatal.events").exists());
 }
 
 #[test]
@@ -342,7 +342,10 @@ fn sub_ps_feedback_watchdog_measures_elapsed_time_across_a_checkpoint() {
             "pad.sp",
             "pad\nVdd vdd 0 1\nRpull vdd p 2k\n.tran 1p 33p\n.end\n",
         );
-        for args in [vec!["--save-at", "19", "image"], vec!["--restore", "image"]] {
+        for args in [
+            vec!["--save-at", "19ps", "--save-state", "image"],
+            vec!["--restart", "image"],
+        ] {
             let out = b.cosim("pad.sp", &[&["--tick", tick][..], &args].concat());
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(
@@ -390,7 +393,7 @@ fn mapped_directions_are_checked_before_launch() {
                 )),
             "{module}: {err}"
         );
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
     };
     reject(
         "module sar(output o, input i,e); endmodule",
@@ -475,7 +478,7 @@ fn valid_ansi_and_non_ansi_drivers_raise_a_grounded_pad() {
         b.put("dut.sv", module);
         b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"enable","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}}}"#);
         success(b.cosim("pad.sp", &[]));
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         assert!(column(&mut wave, "v(p)").iter().all(|&v| v > 0.9));
         assert!(column(&mut wave, "d(sense)").iter().all(|&v| v == 1.));
     }
@@ -589,7 +592,7 @@ endmodule"#,
             );
             slack.to_bits()
         });
-        let file = format!("{threads}.xwf2");
+        let file = format!("{threads}.zwf");
         let events = b.bytes(&format!("{threads}.events"));
         let eye = success(b.run(&[
             "wave",
@@ -810,15 +813,12 @@ Rr ret 0 1k
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(diagnostic),
             "{node} {out:?}"
         );
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
     }
     for (node, declaration) in [("aux", meter), ("ret", rule)] {
         map(&format!("b.{node}"), declaration);
         b.recording("a.sp", "sar", node, &[]);
-        let v = column(
-            &mut b.wave(&format!("{node}.xwf2")),
-            &format!("v(b.{node})"),
-        );
+        let v = column(&mut b.wave(&format!("{node}.zwf")), &format!("v(b.{node})"));
         assert!(!v.is_empty() && v.iter().all(|&x| (x - 1000. / 1050.).abs() < 1e-8));
     }
 }
@@ -910,7 +910,7 @@ Rpull pin[2] vdd_in {rp}
                 "--parasitics", "route.pex", "--mode", "event", "--wave-grid", "uniform",
                 "--threads", threads, "--sv-backend", "icarus",
             ]);
-            let file = format!("{id}.xwf2");
+            let file = format!("{id}.zwf");
             let mut wave = b.wave(&file);
             let pad = column(&mut wave, "v(dq)");
             let sense = column(&mut wave, "d(dq_i)");
@@ -983,6 +983,6 @@ fn incomplete_or_ambiguous_split_declarations_fail_before_peer_launch() {
                 && !log.contains("starting missing-peer"),
             "{ports}: {log}"
         );
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
     }
 }

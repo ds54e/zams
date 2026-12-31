@@ -81,7 +81,7 @@ fn run(b: &Bench, analysis: &str, extra: &[&str], exit: i32) -> String {
     assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     let report = json::parse(&text);
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     assert_eq!(report["exit_code"].number(), f64::from(exit));
     text
 }

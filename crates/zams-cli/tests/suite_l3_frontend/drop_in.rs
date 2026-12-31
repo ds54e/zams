@@ -372,12 +372,7 @@ fn drop_in_control_matches_dot_cards_without_side_effects() {
             "dut.sp",
             &format!("{base}\n.tran 1n 3n\n.control\nrun\nmeas tran peak max v(out)\nquit\n.endc"),
         );
-        let measured = success(
-            d.analysis("sim")
-                .args(["--json-out", "-"])
-                .output()
-                .unwrap(),
-        );
+        let measured = success(d.analysis("sim").args(["--json"]).output().unwrap());
         assert!(measured.contains("peak"), "{measured}");
     }
 }

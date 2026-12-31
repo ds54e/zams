@@ -63,7 +63,7 @@ Greturn p 0 z 0 8m
             times.into(),
             "--threads".into(),
             workers.to_string(),
-            "--json-out".into(),
+            "-o".into(),
             "-".into(),
         ];
         if let Err(e) = sim::run(args) {

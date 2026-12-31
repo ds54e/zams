@@ -11,7 +11,7 @@ struct Bench(PathBuf);
 
 const INPUTS: &[&str] = &["deck.sp", "dut.sv", "--top", "sar", "--connect", "map.json"];
 const TRACES: &[&str] = &["--vcd", "out.vcd", "--fst", "out.fst"];
-const FILES: [&str; 4] = ["cosim.xwf2", "cosim.events", "out.vcd", "out.fst"];
+const FILES: [&str; 4] = ["cosim.zwf", "cosim.events", "out.vcd", "out.fst"];
 
 impl Bench {
     fn new() -> Self {
@@ -138,7 +138,7 @@ fn no_clobber_protects_results_and_sweep_tables_before_recording() {
         "--no-clobber",
     );
     assert_eq!(b.read("report.json"), b"GOLDEN");
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
     // Even usage errors can trigger publication of a JSON error report.
     b.reject(
@@ -166,7 +166,7 @@ fn no_wave_preserves_measurements_probes_peer_stdout_and_hashes() {
     assert_eq!(fs::read_dir(&b.0).unwrap().count(), 3);
     assert_eq!(b.success(&args), quiet);
     for flag in [
-        "--wave",
+        "--wave-out",
         "--wave-out",
         "--event-log",
         "--wave-grid",
@@ -178,7 +178,10 @@ fn no_wave_preserves_measurements_probes_peer_stdout_and_hashes() {
     ] {
         b.reject(&["--no-wave", flag, "value"], "--no-wave");
     }
-    b.reject(&["--no-wave", "--save-at", "1", "state"], "--no-wave");
+    b.reject(
+        &["--no-wave", "--save-at", "1ps", "--save-state", "state"],
+        "--no-wave",
+    );
 }
 
 #[test]
@@ -220,7 +223,7 @@ fn positional_and_explicit_inputs_share_semantics() {
         ],
     ] {
         assert_eq!(b.success(args), expected);
-        assert_eq!(b.read("cosim.xwf2"), original[0]);
+        assert_eq!(b.read("cosim.zwf"), original[0]);
         assert_eq!(b.read("cosim.events"), original[1]);
     }
     for (first, second, role) in [
@@ -279,10 +282,10 @@ fn measurement_only_reruns_distinguish_event_logs_from_empty_files() {
 fn malformed_recording_headers_fail_closed() {
     let b = Bench::new();
     for (flag, bytes) in [
-        ("--wave", &b"XEZIMWF1"[..]),
-        ("--wave", b"XEZIMWF2"),
-        ("--wave", b"XWF2"),
-        ("--wave", b"ZAMSWF2"),
+        ("--wave-out", &b"XEZIMWF1"[..]),
+        ("--wave-out", b"XEZIMWF2"),
+        ("--wave-out", b"XWF2"),
+        ("--wave-out", b"ZAMSWF2"),
         ("--event-log", b"oops\ta2d\tcmp\t0\n"),
         ("--event-log", b"0.0000000000000000\tdebug\tcmp\t0\n"),
         ("--vcd", b"$readmemh(\"rom.hex\", mem);"),
@@ -292,53 +295,64 @@ fn malformed_recording_headers_fail_closed() {
         b.reject(&[INPUTS, &[flag, "target"]].concat(), "conflicting");
         assert_eq!(b.read("target"), bytes);
     }
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
 }
 
 #[test]
 fn protects_non_recordings_inputs_and_checkpoint_images() {
     let b = Bench::new();
-    b.success(&[INPUTS, &["--save-at", "19", "image"]].concat());
-    let wave = b.read("cosim.xwf2");
+    b.success(&[INPUTS, &["--save-at", "19ps", "--save-state", "image"]].concat());
+    let wave = b.read("cosim.zwf");
     assert!(wave.starts_with(b"ZAMSWF2\0"));
     let events = b.read("cosim.events");
     b.put("rom.hex", &wave);
     b.put("inner.svh", b"$timescale 1fs $end\n");
     b.put("logic.inc", &events);
-    b.put("unrelated.xwf2", "ordinary data");
+    b.put("unrelated.zwf", "ordinary data");
     b.put("wrong-format", &wave);
     fs::create_dir(b.0.join("dir")).unwrap();
     for (flag, name) in [
-        ("--wave", "rom.hex"),
+        ("--wave-out", "rom.hex"),
         ("--vcd-out", "inner.svh"),
         ("--event-log", "logic.inc"),
-        ("--wave-out", "unrelated.xwf2"),
+        ("--wave-out", "unrelated.zwf"),
         ("--fst-out", "wrong-format"),
-        ("--wave", "image"),
-        ("--wave", "deck.sp"),
+        ("--wave-out", "image"),
+        ("--wave-out", "deck.sp"),
         ("--event-log", "dut.sv"),
     ] {
         let bytes = b.read(name);
         b.reject(&[INPUTS, &[flag, name]].concat(), "conflicting");
         assert_eq!(b.read(name), bytes);
     }
-    b.reject(&[INPUTS, &["--wave", "dir"]].concat(), "conflicting");
+    b.reject(&[INPUTS, &["--wave-out", "dir"]].concat(), "conflicting");
     b.reject(
-        &[INPUTS, &["--save-at", "19", "image"]].concat(),
+        &[INPUTS, &["--save-at", "19ps", "--save-state", "image"]].concat(),
         "conflicting",
     );
     b.reject(
-        &[INPUTS, &["--wave", "trace", "--fst", "./trace"]].concat(),
+        &[INPUTS, &["--wave-out", "trace", "--fst", "./trace"]].concat(),
         "conflicting",
     );
     b.reject(
-        &[INPUTS, &["--save-at", "1", "trace", "--vcd", "trace"]].concat(),
+        &[
+            INPUTS,
+            &[
+                "--save-at",
+                "1ps",
+                "--save-state",
+                "trace",
+                "--vcd",
+                "trace",
+            ],
+        ]
+        .concat(),
         "conflicting",
     );
-    let restored = b.success(&[INPUTS, &["--restore", "image", "--no-wave"]].concat());
+    let restored = b.success(&[INPUTS, &["--restart", "image", "--no-wave"]].concat());
     assert!(restored.contains("event_log_hash="));
-    assert_eq!(b.read("cosim.xwf2"), wave);
+    assert_eq!(b.read("cosim.zwf"), wave);
     assert_eq!(b.read("cosim.events"), events);
 }
 
@@ -350,11 +364,17 @@ fn active_inputs_are_protected_even_with_recording_signatures() {
         include_str!("../cosim/sar.cir").split_once('\n').unwrap().1
     );
     b.put("deck.sp", &deck);
-    b.reject(&[INPUTS, &["--wave", "deck.sp"]].concat(), "conflicting");
+    b.reject(
+        &[INPUTS, &["--wave-out", "deck.sp"]].concat(),
+        "conflicting",
+    );
     #[cfg(unix)]
     {
         fs::hard_link(b.0.join("deck.sp"), b.0.join("deck-alias")).unwrap();
-        b.reject(&[INPUTS, &["--wave", "deck-alias"]].concat(), "conflicting");
+        b.reject(
+            &[INPUTS, &["--wave-out", "deck-alias"]].concat(),
+            "conflicting",
+        );
     }
     assert_eq!(b.read("deck.sp"), deck.as_bytes());
     b.put("dut.sv", "`include \"outer.svh\"");
@@ -370,7 +390,7 @@ fn active_inputs_are_protected_even_with_recording_signatures() {
         &[INPUTS, &["--event-log", "memory.data"]].concat(),
         "conflicting",
     );
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
 }
 
 #[test]
@@ -388,7 +408,7 @@ fn sub_ps_headers_and_mixed_output_policies() {
         &[
             INPUTS,
             &[
-                "--wave",
+                "--wave-out",
                 "new",
                 "--event-log",
                 "other",
@@ -404,7 +424,7 @@ fn sub_ps_headers_and_mixed_output_policies() {
     b.success(
         &[
             INPUTS,
-            &["--wave", "new", "--event-log", "other", "--no-clobber"],
+            &["--wave-out", "new", "--event-log", "other", "--no-clobber"],
         ]
         .concat(),
     );
@@ -425,7 +445,7 @@ fn no_clobber_rejects_dangling_result_links_before_recording() {
         );
         assert_eq!(fs::read_link(link).unwrap(), PathBuf::from("missing"));
         assert!(!b.0.join("missing").exists());
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
         assert!(!b.0.join("cosim.events").exists());
     }
 }
@@ -435,10 +455,10 @@ fn no_clobber_rejects_dangling_result_links_before_recording() {
 fn rejects_symlinks_including_dangling_links() {
     let b = Bench::new();
     b.success(INPUTS);
-    for name in ["cosim.xwf2", "missing"] {
+    for name in ["cosim.zwf", "missing"] {
         let link = format!("{name}-link");
         std::os::unix::fs::symlink(name, b.0.join(&link)).unwrap();
-        b.reject(&[INPUTS, &["--wave", &link]].concat(), "conflicting");
+        b.reject(&[INPUTS, &["--wave-out", &link]].concat(), "conflicting");
         assert!(b.0.join(link).is_symlink());
     }
 }

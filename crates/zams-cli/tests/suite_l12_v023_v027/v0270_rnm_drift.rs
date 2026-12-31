@@ -48,8 +48,8 @@ fn ramp_and_interior_parabola_have_bounded_verdicts() {
 #[test]
 fn mid_tick_publication_preserves_both_maxima_on_restore() {
     let b = fixture(RAMP, 0.15, None);
-    let parent = b.ok("parent", &["--save-at", "4", "image"]);
-    let child = b.ok("child", &["--restore", "image"]);
+    let parent = b.ok("parent", &["--save-at", "4ps", "--save-state", "image"]);
+    let child = b.ok("child", &["--restart", "image"]);
     assert!(child.contains("rnm_drift[v].status=NOT_CHECKED"));
     for (name, expected) in [("internal_v", 0.15), ("dut_v", 0.2)] {
         assert!((metric(&parent, name) - expected).abs() < 1e-12, "{parent}");

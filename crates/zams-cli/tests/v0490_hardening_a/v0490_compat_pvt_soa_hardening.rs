@@ -20,7 +20,7 @@ fn run(b: &Bench, args: &[&str], code: i32) -> Output {
 fn report(b: &Bench, args: &[&str], code: i32) -> Json {
     let out = run(b, &[args, &["--json"]].concat(), code);
     let r = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(r["schema"].string(), "zams.result/2");
+    assert_eq!(r["schema"].string(), "zams.result/3");
     assert_eq!(r["exit_code"].number(), f64::from(code));
     r
 }
@@ -592,16 +592,7 @@ fn one_and_four_workers_produce_identical_corner_reports_recordings_and_equivale
             &b,
             &[
                 &study[..],
-                &[
-                    "--jobs",
-                    n,
-                    "--threads",
-                    n,
-                    "--wave-out",
-                    &path,
-                    "--json-out",
-                    "-",
-                ],
+                &["--jobs", n, "--threads", n, "--wave-out", &path, "--json"],
             ]
             .concat(),
             0,

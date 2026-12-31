@@ -51,7 +51,7 @@ impl Case {
     fn doc(&self, args: &[&str], exit: i32) -> Json {
         let out = self.run(&[args, &["--json"]].concat(), exit);
         let j = parse(&out);
-        assert_eq!(j["schema"].string(), "zams.result/2");
+        assert_eq!(j["schema"].string(), "zams.result/3");
         assert_eq!(j["exit_code"].number(), f64::from(exit));
         assert!(
             matches!(j["summary"], Json::Object(_)) && matches!(j["provenance"], Json::Object(_))
@@ -364,7 +364,7 @@ fn cosim_limits_bind() {
 fn presentation_flags_keep_cache_key() {
     let b = timing(false, r#","hold_ps":1"#);
     b.run(&[COSIM, &["--incremental"]].concat(), 1);
-    let j = b.doc(&[COSIM, &["--incremental", "-o", "hit.xwf2"]].concat(), 1);
+    let j = b.doc(&[COSIM, &["--incremental", "-o", "hit.zwf"]].concat(), 1);
     assert!(matches!(j["summary"]["cache_hit"], Json::True));
 }
 #[test]
@@ -377,7 +377,7 @@ fn short_pulse_keeps_all_waves() {
                 "--min-pulse-ps",
                 "40",
                 "-o",
-                "x.xwf2",
+                "x.zwf",
                 "-o",
                 "x.events",
                 "-o",
@@ -392,10 +392,10 @@ fn short_pulse_keeps_all_waves() {
     assert_eq!(j["summary"]["pulse_violations"].number(), 4.);
     assert!(b.read("x.events").contains("96.000"));
     assert!(b.read("x.vcd").contains("#120000"));
-    for path in ["x.fst", "x.xwf2"] {
+    for path in ["x.fst", "x.zwf"] {
         assert!(b.0.join(path).metadata().unwrap().len() > 100);
     }
-    b.doc(&["wave", "summary", "x.xwf2"], 0);
+    b.doc(&["wave", "summary", "x.zwf"], 0);
 }
 #[test]
 fn peer_death_flushes_prefix() {
@@ -405,11 +405,11 @@ fn peer_death_flushes_prefix() {
         &SV.replace("endmodule", "initial #55 $finish; endmodule"),
     );
     let j = b.doc(
-        &[COSIM, &["-o", "prefix.xwf2", "-o", "prefix.events"]].concat(),
+        &[COSIM, &["-o", "prefix.zwf", "-o", "prefix.events"]].concat(),
         4,
     );
     assert!(matches!(j["artifacts"].array()[0]["complete"], Json::False));
-    assert!(b.doc(&["wave", "summary", "prefix.xwf2"], 0)["summary"]["points"].number() > 1.);
+    assert!(b.doc(&["wave", "summary", "prefix.zwf"], 0)["summary"]["points"].number() > 1.);
     assert!(b.read("prefix.events").contains("37."));
 }
 
@@ -634,7 +634,7 @@ fn direct_failure_reports_replace_stale_files_and_keep_solved_points() {
                 code,
             );
             let j = parse(&b.read("failure.json"));
-            assert_eq!(j["schema"].string(), "zams.result/2");
+            assert_eq!(j["schema"].string(), "zams.result/3");
             assert_eq!(j["exit_code"].number(), f64::from(code));
             if code == 4 {
                 assert_eq!(j["runs"].array()[0]["table"]["rows"].array().len(), 1);
@@ -901,7 +901,7 @@ R2 x 0 1k
     );
     let sim = ["sim", "sweep.sp", "--probe", "v(out)"];
     let stdout = b.doc(&[&sim[..], &["-o", "out.json"]].concat(), 4);
-    let csv = b.run(&[&sim[..], &["--json-out", "alias.json"]].concat(), 4);
+    let csv = b.run(&[&sim[..], &["-o", "alias.json"]].concat(), 4);
     assert!(csv.starts_with("lim,time_s,v(out)"));
     for doc in [
         stdout,
@@ -1098,7 +1098,8 @@ fn issue_1280_branch_study_retains_cosim_metrics_checks_and_artifacts() {
                     "--threads",
                     "1",
                     "--save-at",
-                    "0",
+                    "0ps",
+                    "--save-state",
                     "parent.ckp",
                 ],
             ]
@@ -1156,10 +1157,10 @@ fn issue_1280_branch_study_retains_cosim_metrics_checks_and_artifacts() {
         b.artifacts(
             &doc,
             &[
-                "out/base/cosim.xwf2",
+                "out/base/cosim.zwf",
                 "out/base/cosim.events",
                 "out/base/cosim.fst",
-                "out/copy/cosim.xwf2",
+                "out/copy/cosim.zwf",
                 "out/copy/cosim.events",
                 "out/copy/cosim.fst",
             ],
@@ -1665,9 +1666,9 @@ fn json_aliases_and_run_previews_preserve_failures() {
         &["sim", "ok.sp", "--probe", "v(a)"],
         &["wave", "query", "out.zwf", "--probe", "v(a)"],
     ] {
-        for alias in [["--json-out", "-"], ["--format", "json"]] {
-            let j = parse(&b.run(&[args, &alias].concat(), 0));
-            assert_eq!(j["schema"].string(), "zams.result/2");
+        b.doc(args, 0);
+        for retired in [["--json-out", "-"], ["--format", "json"]] {
+            assert!(b.run(&[args, &retired].concat(), 2).is_empty());
         }
     }
     for (output, exit) in [(&[][..], 2), (&["--out", "export.csv"], 0)] {
@@ -1947,7 +1948,7 @@ fn deck_errors_overwrite_stale_json_even_before_planning() {
         b.write("fail.json", "stale");
         b.run(args, code);
         let doc = parse(&b.read("fail.json"));
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "ERROR");
         assert!(!doc["diagnostics"].array().is_empty());
         assert_eq!(doc["exit_code"].number(), f64::from(code));
@@ -2793,7 +2794,7 @@ fn issue_1775_swcap_and_pod_check_the_input_waveform() {
             "S1 out 0 in 0 sw\n.model sw sw vt=0.5 vh=0.1 ron=10k roff=1meg",
         ),
         (
-            &["rom", "rc.sp", "--method", "pod-deim", "--order", "2"][..],
+            &["pdk", "rc", "rc.sp", "--method", "pod-deim", "--order", "2"][..],
             "D1 out b dm\nR2 b 0 10k\nC2 b 0 100p\n.model dm d is=1e-14",
         ),
     ] {

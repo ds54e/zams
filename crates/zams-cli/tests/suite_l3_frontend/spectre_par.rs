@@ -292,7 +292,7 @@ simulator lang=spice
             "{csv}"
         );
     }
-    let output = run("sim", deck, &["--json-out", "-"]);
+    let output = run("sim", deck, &["--json"]);
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(
         log.contains(".four i(drive) at") && !log.contains("v__drive"),
@@ -1728,8 +1728,7 @@ tc sweep param=temp values=[85 -40] {
                 "v(out)",
                 "--threads",
                 threads,
-                "--parallel-dc",
-                "on",
+                "--phase-counters",
             ],
         );
         assert!(
@@ -3153,7 +3152,7 @@ simulator lang=spice
 .FOUR 2k v(out)";
     let inherited = deck.replace("second tran stop=1m maxstep=1u", "");
     for source in [deck, &inherited] {
-        let json = success(run("sim", source, &["--json-out", "-"]));
+        let json = success(run("sim", source, &["--json"]));
         let frequencies: Vec<_> = json
             .split(r#""fundamental_hz":"#)
             .skip(1)
@@ -5793,7 +5792,7 @@ tran 1n 4n
 MEAS tran high max V(out)
 measure tran sample find v(out) at=2n
 .endc";
-    let output = run("sim", deck, &["--json-out", "-"]);
+    let output = run("sim", deck, &["--json"]);
     let log = String::from_utf8_lossy(&output.stderr).into_owned();
     success(output);
     for name in ["high", "sample"] {

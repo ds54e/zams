@@ -422,7 +422,7 @@ fn nonlinear_diode_sizing_replays_in_dc() {
     let [start, _] = b.dc(&[]);
     let raw = b.optimize("1");
     let report = parse(&raw);
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     assert_eq!(report["status"].string(), "PASS");
     assert!(report["diagnostics"].array().is_empty());
     let s = &report["summary"];

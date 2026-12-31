@@ -6,6 +6,9 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 cli = sys.argv[1]
@@ -15,7 +18,7 @@ fixtures = root / "tests/schema_v1"
 
 def report(command, deck, *flags):
     def run(fmt, threads):
-        result = subprocess.run([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, *flags, "--format", fmt,
+        result = run_report([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, *flags, *(["--json"] if fmt == "json" else []),
                                  "--threads", str(threads)], capture_output=True)
         assert result.returncode == 0, (result.args, result.stderr)
         return result.stdout

@@ -117,7 +117,7 @@ C1 b 0 1n
     }
     for cmd in ["op", "sim"] {
         reject(
-            &[cmd, "--netlist", "test.sp", "--json-out", "models.inc"],
+            &[cmd, "--netlist", "test.sp", "-o", "models.inc"],
             "models.inc",
         );
     }
@@ -142,11 +142,11 @@ R2 c 0 50
     // Failed commands also publish JSON diagnostics by default.
     for (deck, file) in [("test.sp", "stim.csv"), ("port.sp", "p.s2p")] {
         b.write(file, "bad data");
-        reject(&["op", deck, "--json-out", file], file);
+        reject(&["op", deck, "-o", file], file);
     }
     for args in [
-        ["op", "test.sp", "--bogus", "--json-out", "models.inc"],
-        ["op", "--bogus", "test.sp", "--json-out", "models.inc"],
+        ["op", "test.sp", "--bogus", "-o", "models.inc"],
+        ["op", "--bogus", "test.sp", "-o", "models.inc"],
     ] {
         assert_eq!(b.run(&args).0, 2);
         assert_eq!(
@@ -158,10 +158,7 @@ R2 c 0 50
         "broken.sp",
         "partial load\n.include missing.inc\n.include models.inc\n.end",
     );
-    reject(
-        &["op", "broken.sp", "--json-out", "models.inc"],
-        "models.inc",
-    );
+    reject(&["op", "broken.sp", "-o", "models.inc"], "models.inc");
 }
 
 #[test]

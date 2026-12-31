@@ -243,12 +243,12 @@ for t,bits in enumerate([0x8000000000000000,1,0x7fefffffffffffff,0xbfd0123456789
         (
             b.read("wire"),
             b.read("cosim.events"),
-            fs::read(b.0.join("cosim.xwf2")).unwrap(),
+            fs::read(b.0.join("cosim.zwf")).unwrap(),
         )
     };
-    let first = run(&["--save-at", "1", "state"]);
+    let first = run(&["--save-at", "1ps", "--save-state", "state"]);
     assert_eq!(first, run(&[]));
-    assert_eq!(first, run(&["--restore", "state"]));
+    assert_eq!(first, run(&["--restart", "state"]));
     let bits: Vec<u64> = first
         .1
         .lines()

@@ -257,7 +257,7 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
         );
         assert_eq!(pin["x_policy"].string(), policy);
     }
-    assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
 }
 
 #[test]

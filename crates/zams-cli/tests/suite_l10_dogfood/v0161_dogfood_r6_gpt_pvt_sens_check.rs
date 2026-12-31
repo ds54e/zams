@@ -94,18 +94,8 @@ Y1 a 0 nport file="A.s1p"
         let run = |path, code| {
             f.run(
                 &[
-                    "study",
-                    "sim",
-                    "--corner",
-                    "A=a.sp",
-                    "--corner",
-                    corner,
-                    "--jobs",
-                    jobs,
-                    "--probe",
-                    "v(in)",
-                    "--json-out",
-                    path,
+                    "study", "sim", "--corner", "A=a.sp", "--corner", corner, "--jobs", jobs,
+                    "--probe", "v(in)", "-o", path,
                 ],
                 code,
             )
@@ -205,8 +195,7 @@ R1 a 0 1000 tc1=.01
                 "A=ttall.sp",
                 "--temp",
                 temp,
-                "--json-out",
-                "-",
+                "--json",
             ],
             0,
         );
@@ -513,7 +502,7 @@ fn pvt_missing_nport_is_local_to_its_corner() {
             "1",
             "--probe",
             "v(a)",
-            "--json-out",
+            "-o",
             "{corner}.json",
         ],
         3,

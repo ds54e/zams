@@ -15,9 +15,9 @@ fn network_and_report_collisions_precede_deck_loading_in_both_spellings() {
     for cmd in ["sp", "hb"] {
         for flags in [
             &["--touchstone=old.ts", "--json-out=./old.ts"][..],
-            &["--touchstone=./old.ts", "--json-out", "old.ts"],
+            &["--touchstone=./old.ts", "-o", "old.ts"],
             &["--json-out=old.ts", "--touchstone", "./old.ts"],
-            &["--touchstone", "old.ts", "--json-out", "./old.ts"],
+            &["--touchstone", "old.ts", "-o", "./old.ts"],
         ] {
             reject(
                 &f,

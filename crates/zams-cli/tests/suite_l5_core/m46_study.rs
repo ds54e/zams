@@ -2647,7 +2647,7 @@ fn trim_binary_matches_exhaustive_across_corners() {
     };
     let binary = run("binary");
     let full = run("exhaustive");
-    assert_eq!(binary["schema"].string(), "zams.result/2");
+    assert_eq!(binary["schema"].string(), "zams.result/3");
     assert_eq!(binary["status"].string(), "PASS");
     let summary = &binary["summary"]["trim_summary"];
     assert_eq!(summary["total_corners"].number(), 3.);
@@ -2832,7 +2832,7 @@ M6 qb wl br 0 n w=1.5u l=1u
     let output = c.check(&args, 0).stdout;
     assert_eq!(output, c.check(&args, 0).stdout);
     let doc = json::parse(std::str::from_utf8(&output).unwrap());
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["checks"].array().len(), 3);
     let s = &doc["summary"]["sram_yield"];
     assert_eq!(s["joint_yield"].number(), 1.);
@@ -3146,7 +3146,7 @@ fn faults_window_coverage_and_gate() {
         let out = c.check(&args, code);
         assert_eq!(out.stdout, c.check(&args, code).stdout);
         let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         let s = &doc["summary"]["fault_summary"];
         assert_eq!(s["total"].number(), 3.);
