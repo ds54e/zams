@@ -569,3 +569,16 @@ fn signed_difference_extends_from_its_own_width() {
         );
     }
 }
+
+#[test]
+fn signed_quotient_and_remainder_keep_their_own_fields() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s PackedDiv words.veryl"),
+                "step s=226\nstep s=30\n"
+            ),
+            format!("outputs q={}\noutputs q={}\n", 0x4f95fe, 0x407502)
+        );
+    }
+}

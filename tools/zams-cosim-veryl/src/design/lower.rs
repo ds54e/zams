@@ -16,6 +16,7 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
         children: HashMap::new(),
         sync_low: false,
         signed: false,
+        packed: false,
     };
     for component in &mut air.components {
         if let Component::Module(module) = component {
@@ -24,6 +25,9 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
                 break;
             }
         }
+    }
+    if lower.packed {
+        identity.push_str("\nconcat-fields-v1");
     }
     if lower.signed {
         identity.push_str("\nsigned-operand-v1");
@@ -38,6 +42,7 @@ struct Lower {
     children: HashMap<*const Component, Arc<Component>>,
     sync_low: bool,
     signed: bool,
+    packed: bool,
 }
 
 impl Lower {
@@ -145,12 +150,7 @@ impl Lower {
                 // The simulator stamps the sign on the operand, but its
                 // store only extends leaves. Materialize the operand at
                 // its self-determined width before applying the sign.
-                if matches!(
-                    arg.0,
-                    Expression::Binary(..) | Expression::Unary(..) | Expression::Ternary(..)
-                ) {
-                    self.signed |= materialize(&mut arg.0);
-                }
+                self.signed |= materialize(&mut arg.0);
             }
             Unsigned(arg) | IsUnknown(arg) | Onehot(arg) => self.expr(&mut arg.0),
             Assert { cond, .. } => self.expr(&mut cond.0),
@@ -180,6 +180,10 @@ impl Lower {
             Concatenation(items, _) => {
                 for (value, _) in items {
                     self.expr(value);
+                    // Cranelift ORs each element into the accumulator.
+                    // A negative quotient or remainder can have set bits
+                    // above the element. Bound it before packing or repeat.
+                    self.packed |= materialize(value);
                 }
             }
             StructConstructor(_, fields, _) => {
@@ -200,6 +204,12 @@ impl Lower {
 
 // A width cast lowers to a Resize in both engines, preserving both planes.
 fn materialize(expr: &mut Expression) -> bool {
+    use Expression::*;
+    if !matches!(expr, Binary(..) | Unary(..) | Ternary(..))
+        || matches!(expr, Binary(_, Op::As, ..))
+    {
+        return false;
+    }
     let ct = expr.comptime().clone();
     let Some(width) = ct.r#type.total_width().filter(|w| *w > 0) else {
         return false;
