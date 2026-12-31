@@ -15856,6 +15856,68 @@ R3 r 0 50
 }
 
 #[test]
+fn issue_1514_bsim4_sram_releases_clamped_storage_nodes() {
+    let deck = Deck::new("two 6T cells on one pair of bit lines, word line off
+.model nch nmos level=54 vth0=0.42 dsub=0.1 lpe0=0 xj=0.1u nsd=2e20 pclm=0.6 pscbe2=1e-7 pdits=0.08 pditsd=0.23
++ cgbo=2.56e-11 cgdl=2.6e-10 cgsl=2.6e-10 ckappas=0.03 voffcv=0.02 jswgs=1e-10 cjs=1m cjsws=1e-10
+.model pch pmos level=54 vth0=-0.42 dsub=0.1 lpe0=0 xj=0.1u nsd=2e20 pclm=0.6 pscbe2=1e-7 pdits=0.08 pditsd=0.23
++ cgbo=2.56e-11 cgdl=2.6e-10 cgsl=2.6e-10 ckappas=0.03 voffcv=0.02 jswgs=1e-10 cjs=1m cjsws=1e-10
+Vdd vdd 0 1.8
+Ml0 q0 b0 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mr0 b0 q0 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mu0 q0 b0 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mv0 b0 q0 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mx0 bl wl q0 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+My0 blb wl b0 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+Ml1 q1 b1 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mr1 b1 q1 0 0 nch w=0.78u l=0.18u as=0.4p pd=2.6u ps=2.6u
+Mu1 q1 b1 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mv1 b1 q1 vdd vdd pch w=0.38u l=0.18u as=0.15p pd=1.6u ps=1.6u
+Mx1 bl wl q1 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+My1 blb wl b1 0 nch w=0.43u l=0.18u as=0.2p pd=1.8u ps=1.8u
+.ic v(q1)=1.8 v(b1)=0
+Vwl wl 0 0
+Rbl bl vdd 10k
+Rblb blb vdd 10k
+.tran 10p 1n
+.end");
+    let csv = output(deck.run_exact("sim", &["--probe", "v(q1)"]));
+    let (end, high) = csv.lines().last().unwrap().split_once(',').unwrap();
+    close(end.parse().unwrap(), 1e-9, 1e-22);
+    close(high.parse().unwrap(), 1.8, 1e-4);
+}
+
+#[test]
+fn issue_1514_common_gate_switches_preserve_sampled_voltage() {
+    let deck = Deck::new(
+        "bottom-plate sampling switch pair
+.model nch nmos level=54 vth0=.5
+V1 p1 0 pulse(0 1.8 5n 1n 1n 48n 100n)
+Vin in 0 1.0
+Vcm cm 0 0.9
+Mw1 in p1 a 0 nch w=2u l=0.18u
+Mw2 b p1 cm 0 nch w=2u l=0.18u
+Cs a b 0.5p
+.tran 0.1n 100n 0 0.05n
+.meas tran va find v(a) at=54n
+.meas tran vb find v(b) at=54n
+.end",
+    );
+    for method in ["be", "trbdf2"] {
+        let out = deck.run_exact("sim", &["--method", method]);
+        let measures = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{method}: {measures}");
+        for (name, value) in [("va", 1.), ("vb", 0.9)] {
+            let v = measures
+                .lines()
+                .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+                .unwrap();
+            close(v.parse().unwrap(), value, 1e-6);
+        }
+    }
+}
+
+#[test]
 fn tranmatch_linear_terminal_voltage_uses_adaptive_steps() {
     let deck = Deck::new(
         "series RLC

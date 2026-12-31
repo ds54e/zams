@@ -23270,6 +23270,14 @@ impl Circuit {
                 1e-12
             };
             (a - b).abs() < self.state_atol(i, atol) + 1e-10 * b.abs()
+                // In the refined jump, a rail current includes differentiated
+                // device charge. It may jitter even at identical voltages.
+                // The unlimited restamp and differentiated KCL certify it.
+                || (mode == JumpSolve::Refined
+                    && self.source_branch(i)
+                    && self.drives_differentiated_charge(i)
+                    && self.voltage_source_pins(i).is_some()
+                    && b.is_finite())
         })
     }
 
