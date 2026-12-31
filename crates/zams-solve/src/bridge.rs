@@ -1068,12 +1068,16 @@ impl Timeline {
     fn input_checkpoint(
         &self,
         t: PhysTime,
+        keeps_history: bool,
         incoming: &mut Option<Arc<crate::DenseStep>>,
     ) -> Result<(Simulator, Mark, Vec<Queued>)> {
         let (original, right) = self.bracket(t)?;
-        let left = self
-            .input_origin(t, &original)?
-            .unwrap_or_else(|| original.clone());
+        let earlier = if keeps_history {
+            self.input_origin(t, &original)?
+        } else {
+            None
+        };
+        let left = earlier.as_ref().unwrap_or(&original);
         let mut sim = self.sim.replay(&left.state)?;
         let end = self.input_end(&sim, left.at, t, right.as_ref())?;
         // Publications already consumed by the digital side fix the guard
@@ -1091,7 +1095,7 @@ impl Timeline {
             // A crossing at a PWL corner can be established by the open
             // interval on its right. Its incoming mesh mark predates that
             // observation even though both have the same physical timestamp.
-            let dense = if let Some(dense) = self.cached_successor(&left).and_then(|m| m.dense) {
+            let dense = if let Some(dense) = self.cached_successor(left).and_then(|m| m.dense) {
                 dense
             } else {
                 let (dense, _) = sim.step(self.natural_step_limit(left.at))?;
@@ -1196,7 +1200,7 @@ impl Timeline {
             }
         }
         let queue = self.queue_events(norton_events, left.at, t, Vec::new())?;
-        Ok((sim, left, queue))
+        Ok((sim, earlier.unwrap_or(original), queue))
     }
 
     fn invalidate(&mut self, t: PhysTime) -> Result<()> {
@@ -2607,7 +2611,15 @@ impl AmsBridge for AnalogSolverBridge {
             }
             group.advance(phi)?;
             let mut incoming = None;
-            let (mut sim, left, replay) = group.input_checkpoint(phi, &mut incoming)?;
+            // A real drive change cuts the integration history at the edge.
+            // Keep its incoming mesh intact. Only a snapshot or other no-op
+            // reuses the short tail in the next Trap/Gear difference.
+            let keeps_history = drives.is_empty()
+                && group.norton_edits.values().all(|edit| {
+                    group.sim.circuit.norton_drives[edit.binding.port.0].target == (edit.g, edit.j)
+                });
+            let (mut sim, left, replay) =
+                group.input_checkpoint(phi, keeps_history, &mut incoming)?;
             let seed = sim.jump_seed()?;
             let norton_edits: Vec<_> = group.norton_edits.values().copied().collect();
             for edit in &norton_edits {
