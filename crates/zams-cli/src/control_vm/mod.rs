@@ -1327,6 +1327,12 @@ impl State {
                     self.current = name;
                 }
                 _ if !value.is_empty() => {
+                    // Quotes group a single field, even when its contents
+                    // are empty. Subsequent substitutions use the contents.
+                    let value = match value.chars().next() {
+                        Some(q @ ('\'' | '"')) => value[1..].strip_suffix(q).unwrap_or(value),
+                        _ => value,
+                    };
                     self.budget.reserve(0, 0, k.len() + value.len())?;
                     self.strings.insert(k.to_ascii_lowercase(), value.into());
                 }

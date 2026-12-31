@@ -1348,6 +1348,34 @@ end
 }
 
 #[test]
+fn issue_1622_set_removes_value_quotes_before_substitution() {
+    let b = Bench::new();
+    let out = b.run(
+        r#"saved plot
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+op
+set first = "$curplot" g = "$&v(out)"
+alter r2 = 3k
+op
+let delta = v(out) - {$first}.v(out)
+let twice = $g*2
+print delta twice
+setplot $first
+print v(out)
+wrdata {$first}_x.txt v(out)
+.endc
+.end"#,
+    );
+    assert_eq!(printed(&out, "delta"), [0.25]);
+    assert_eq!(printed(&out, "twice"), [1.]);
+    assert_eq!(printed(&out, "v(out)"), [0.5]);
+    assert_eq!(b.numbers("op1_x.txt").last(), Some(&0.5));
+}
+
+#[test]
 fn plot_variables_unitvec_and_foreach_filenames() {
     let b = Bench::new();
     b.run(
