@@ -290,7 +290,9 @@ fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageF
     let mut groups = Vec::<Cut>::new();
     let mut ids = vec![None; n + 1];
     let mut at = vec![None; n + 1];
-    for (i, slot) in at.iter_mut().take(n).enumerate() {
+    // Lumped rail currents follow the physical unknowns. Their defining
+    // equations are algebraic outputs, never floating KCL cuts.
+    for (i, slot) in at.iter_mut().take(c.physical_unknowns()).enumerate() {
         let root = sets.root(i);
         if root == ground
             || c.core.current_rows[i]
@@ -549,7 +551,7 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
 fn check_step(c: &Circuit, x: &[f64], f: &[f64]) -> Check<()> {
     let [reltol, abstol, vntol] = c.core.tolerances;
     for (i, &d) in f.iter().enumerate() {
-        let floor = if c.core.current_rows[i] {
+        let floor = if c.core.current_rows[i] || i >= c.physical_unknowns() {
             abstol
         } else {
             vntol
@@ -677,6 +679,31 @@ impl DiagonalSweep {
 mod tests {
     use super::*;
     use crate::{parse_netlist, Config, Simulator};
+
+    #[test]
+    fn lumped_rail_currents_keep_their_algebraic_rows() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        let ss = b.node("ss");
+        let pad = b.node("pad");
+        b.voltage(dd, GROUND, Source::Dc(1.));
+        b.voltage(ss, GROUND, Source::Dc(0.));
+        b.resistor(pad, GROUND, 50.);
+        let id = b.l2e(SsL2e::new(dd, pad, ss, 50., Coupling::Lumped));
+        let mut c = b.build()?;
+        for logic in [crate::Logic::High, crate::Logic::Low] {
+            c.driver_mut(id).drive(0., logic, 6, 6);
+            let mut x = c.dc(0., &Backend::Auto)?;
+            assert_eq!(c.dc_stats().clean_warning, None);
+            assert_eq!(c.dc_stats().clean_open_modes, 0);
+            x[c.physical_unknowns()] += 1e-3;
+            assert_eq!(
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap_err(),
+                "unbalanced clean KCL or KVL"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_gate_samples_in_the_owning_arena_and_restores_history() -> Result<()> {
