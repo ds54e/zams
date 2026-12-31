@@ -3084,6 +3084,14 @@ impl Circuit {
         for &(p, n, density) in device_sources {
             add_source(p, n, density);
         }
+        // Append one independent stream per termination. Reserve silent ports'
+        // slots so enabling one cannot change the realizations of the others.
+        for (p, n, density) in self.rf_port_noise() {
+            if !density.is_finite() {
+                return Err(error("non-finite RF port noise density"));
+            }
+            add_source(p, n, density);
+        }
         let mut max_c2 = 0_f64;
         if !self.core.layouts.is_empty() {
             let workspace = self.workspace.lock().unwrap();

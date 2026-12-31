@@ -263,6 +263,70 @@ n (x 0) noise iprobe=p1 freq=1k";
 }
 
 #[test]
+fn port_noise_matches_hb_and_is_independent_of_the_input_reference() {
+    let b = Bench::new();
+    let deck = "two 50 ohm ports
+V1 a 0 dc 0 ac 1 portnum 1 z0=50
+V7 o 0 dc 0 portnum 2 z0=50
+R9 a o 50
+Iref 0 a dc 0
+V3 lo 0 SIN(0 1m 1meg)
+R3 lo 0 1k
+.end";
+    // The open-circuit noise voltages of V1, V7 and R9 reach o with
+    // gains of magnitude 1/3, 2/3 and 1/3 respectively.
+    for (ports, temp) in [("", 290.), (" noise=off", 0.), (" noisetemp_k=150", 150.)] {
+        let src = deck.replace("z0=50", &format!("z0=50{ports}"));
+        let expected = 4. * 1.380649e-23 * 50. * (5. * temp + 300.15) / 9.;
+        let run = |cmd, args: &[&str]| success(b.analysis(cmd, "port.sp", &src, args));
+        for source in ["V1", "Iref"] {
+            let out = run(
+                "noise",
+                &["--probe", "v(o)", "--source", source, "--start", "1k"],
+            );
+            close(cell(&out, 0, "output_psd") / expected, 1.);
+        }
+        for extra in [&["--top-k", "3"][..], &["--flicker"][..]] {
+            let mut args = vec![
+                "--probe",
+                "v(o)",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--pnoise",
+                "1k",
+            ];
+            args.extend(extra);
+            let out = run("hb", &args);
+            close(cell(&out, 0, "output_psd") / expected, 1.);
+            if extra[0] == "--top-k" {
+                for name in ["\"v1\"", "\"v7\""] {
+                    assert_eq!(out.contains(name), temp > 0., "{out}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transient_port_noise_matches_a_single_thermal_resistor() {
+    let b = Bench::new();
+    let run = |card: &str| {
+        let deck = format!("thermal\n{card}\nC1 o 0 10p\n.tran 20p 2n 0 20p\n.end");
+        success(b.analysis(
+            "sim",
+            "port.sp",
+            &deck,
+            &["--probe", "v(o)", "--noise-fmax", "5g", "--noise-seed", "1"],
+        ))
+    };
+    let reference = run("R1 o 0 50 temp=16.85");
+    assert_ne!(reference, run("P1 o 0 z0=50 noise=off"));
+    assert_eq!(reference, run("P1 o 0 z0=50"));
+}
+
+#[test]
 fn port_noise_equivalent_to_series_resistor_at_290k() {
     let b = Bench::new();
     let open_circuit = |drive: &str| {
@@ -3819,6 +3883,18 @@ Xlink a y link
         "MTL(len=1 r11=10 l11=250n g11=0.004 c11=100p)",
     ] {
         let deck = fixture(model);
+        // The receiving termination contributes kT Z0 directly. The sending
+        // termination contributes the same power attenuated by the line.
+        let total = success(b.analysis(
+            "hb",
+            "lines.sp",
+            &deck,
+            &["--pnoise", "37123", "--probe", "v(y)", "--top-k", "3"],
+        ));
+        let ports = 1.380649e-23 * 290. * 50. * (1. + gain2);
+        close(cell(&total, 0, "output_psd") / (expected + ports), 1.);
+        // Isolate the line's own emission for the attribution checks.
+        let line_only = format!("{deck}\n.options portnoise=off");
         for (command, mode) in [
             ("hb", &["--pnoise", "37123"][..]),
             (
@@ -3827,7 +3903,7 @@ Xlink a y link
             ),
         ] {
             let args = [mode, &["--probe", "v(y)", "--top-k", "2"]].concat();
-            let result = success(b.analysis(command, "lines.sp", &deck, &args));
+            let result = success(b.analysis(command, "lines.sp", &line_only, &args));
             assert_eq!(result.lines().count(), 2);
             assert!(result.contains("\"xlink.o1\",0,"));
             for field in ["output_psd", "half_band_psd", "contributor_psd"] {
@@ -3892,6 +3968,7 @@ fn native_mtl_noise_matches_w_at_both_mixer_sidebands() {
     let run = |line| {
         let deck = format!(
             "coupled line and multiplier
+.options portnoise=off
 P1 a 0 port=1
 P2 b 0 port=2
 P3 c 0 port=3
@@ -3925,6 +4002,7 @@ fn forced_pnoise_uses_the_hb_noise_channel_for_w_lines() {
     let b = Bench::new();
     let deck = format!(
         "coupled lossy line\n{PAIR} Ro=3 1 4
+.options portnoise=off
 P1 a 0 port=1
 P2 b 0 port=2
 P3 c 0 port=3
@@ -3978,6 +4056,7 @@ fn hb_noise_accepts_thermal_roundoff_for_a_lossless_coupled_channel() {
     let b = Bench::new();
     let deck = format!(
         "lossless coupled line\n{PAIR}
+.options portnoise=off
 P1 a 0 port=1
 P2 c 0 port=2
 P3 b 0 port=3

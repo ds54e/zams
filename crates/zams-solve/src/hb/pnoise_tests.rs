@@ -585,6 +585,25 @@ fn malformed_orbits_fail_before_noise_sampling() -> Result<()> {
 }
 
 #[test]
+fn rf_port_noise_reaches_hb_and_shooting_once() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.rf_port_at(out, GROUND, 50., 0., 155.)?;
+    b.rf_port_at(out, GROUND, 50., 0., 0.)?;
+    b.current(GROUND, out, tone(0., 1e-3, 0.)?);
+    let c = b.build()?;
+    let hz = F0 / 4.;
+    let expected = KB * 155. * 50.; // The silent matched load halves the noise voltage.
+    let hb = c.harmonic_balance(F0, 3)?;
+    let point = c.hb_pnoise_devices(&hb, hz, [(out, GROUND); 2])?;
+    close(point.output_psd[0][0].re, expected, 1e-12);
+    let orbit = shoot_noise(c, 1, 64.)?;
+    let psd = orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)?;
+    close(psd, expected, 1e-12);
+    Ok(())
+}
+
+#[test]
 fn rc_thermal_noise() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let out = b.node("out");

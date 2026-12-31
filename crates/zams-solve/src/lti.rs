@@ -3357,7 +3357,7 @@ impl Circuit {
         NoiseStreamPlan::build(n_freqs, sources, std::mem::size_of::<f64>()).ok()
     }
 
-    // Keep external terminations out of the DUT covariance used by SP and HB.
+    // Keep external terminations separate from the DUT covariance used by SP.
     // The Norton and series forms inject current and voltage respectively.
     pub(super) fn port_noise(
         &self,
@@ -3384,12 +3384,27 @@ impl Circuit {
         norton.chain(series)
     }
 
+    /// One-sided thermal densities in stamp order, including silent RF ports.
+    /// Use the actual residual rows, including any private drive terminal.
+    pub fn rf_port_noise(&self) -> impl Iterator<Item = (Node, Node, f64)> + '_ {
+        self.port_noise().map(|(_, s)| (s.p, s.n, s.white))
+    }
+
     pub(super) fn stationary_noise(
         &self,
         bias: &[f64],
         mut labels: Option<&mut Vec<Arc<str>>>,
     ) -> Result<Vec<BiasNoise>> {
         let mut sources = self.noise_at_bias(bias, labels.as_deref_mut())?;
+        self.append_port_noise(&mut sources, labels)?;
+        Ok(sources)
+    }
+
+    pub(super) fn append_port_noise(
+        &self,
+        sources: &mut Vec<BiasNoise>,
+        mut labels: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<()> {
         for (i, (port, source)) in self.port_noise().enumerate() {
             if source.white == 0. {
                 continue;
@@ -3405,7 +3420,7 @@ impl Circuit {
             }
             sources.push(source);
         }
-        Ok(sources)
+        Ok(())
     }
 
     pub(super) fn noise_at_bias(
@@ -3568,7 +3583,9 @@ impl Circuit {
         let mut sources = Vec::new();
         // Assign identity before dropping phase-silent densities.
         let mut labels = Vec::new();
-        let local = self.bias_sources(bias, ids.is_some().then_some(&mut labels), model_flicker)?;
+        let mut local =
+            self.bias_sources(bias, ids.is_some().then_some(&mut labels), model_flicker)?;
+        self.append_port_noise(&mut local, ids.is_some().then_some(&mut labels))?;
         for (i, s) in local.into_iter().enumerate() {
             let white = if s.flicker.exp == 0. {
                 s.density(1.)?
@@ -3603,7 +3620,7 @@ impl Circuit {
             ));
         }
         let mut power = 0.;
-        for src in self.noise_at_bias(bias, None)? {
+        for src in self.stationary_noise(bias, None)? {
             if src.flicker.pwr > 0. {
                 return Err(error(
                     "phase diffusion does not support nonzero device flicker noise",

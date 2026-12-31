@@ -235,6 +235,34 @@ pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
     Ok(())
 }
 
+fn load_ports(deck: &LoadedDeck, c: &Circuit, devices: &mut Vec<Device>) -> Result<()> {
+    let mut stamped = c.rf_port_noise();
+    for (i, port) in deck.rf.ports.iter().enumerate() {
+        if deck.rf.external_load(i) {
+            continue;
+        }
+        let (p, n, density) = if i < deck.rf.analyzed_ports().len() {
+            // A named voltage drive has a private terminal behind its impedance.
+            stamped.next().ok_or("missing RF port noise stamp")?
+        } else {
+            // Unselected terminations are stamped as ordinary DUT resistors.
+            (
+                node(c, &port.pins[0])?,
+                node(c, &port.pins[1])?,
+                4. * 1.380649e-23 * deck.rf.noise_kelvin(port) / port.z0,
+            )
+        };
+        if density == 0. {
+            continue;
+        }
+        devices.push(Device {
+            name: port.name.clone(),
+            law: Law::Resistor(p, n, density),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn load(
     deck: &LoadedDeck,
     c: &mut Circuit,
@@ -283,16 +311,7 @@ pub(crate) fn load(
             });
         }
     }
-    for port in &deck.rf.ports[deck.rf.analyzed_ports().len()..] {
-        devices.push(Device {
-            name: port.name.clone(),
-            law: Law::Resistor(
-                node(c, &port.pins[0])?,
-                node(c, &port.pins[1])?,
-                4. * 1.380649e-23 * kelvin / port.z0,
-            ),
-        });
-    }
+    load_ports(deck, c, &mut devices)?;
     let mut instance = 0;
     let mut diode_index = 0;
     let mut transistors = c

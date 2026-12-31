@@ -10,13 +10,15 @@ fn zero_bias_diode_mixer_noise_figure() -> zams_solve::Result<()> {
     const KB: f64 = 1.380649e-23;
     let mut b = CircuitBuilder::new();
     let [rf, lo, n1, out] = ["rf", "lo", "n1", "out"].map(|name| b.node(name));
-    b.rf_port(rf, GROUND, 50., 0.)?;
+    // Measure DUT noise with silent terminations. The sideband sum below
+    // supplies the 290 K source reference, and NF excludes load noise.
+    b.rf_port_at(rf, GROUND, 50., 0., 0.)?;
     let drive = AnalyticWaveform::parse("sin", &[0., 0.05, 1e9], 2e-12, 5e-9)?;
     b.voltage(lo, GROUND, Source::Analytic(drive));
     b.resistor(lo, n1, 50.);
     b.resistor(rf, n1, 50.);
     b.diode(n1, out, 1e-14, KB * 300.15 / 1.602176634e-19);
-    b.rf_port(out, GROUND, 50., 0.)?;
+    b.rf_port_at(out, GROUND, 50., 0., 0.)?;
     let c = b.build()?;
     let run = |workers| -> zams_solve::Result<_> {
         c.set_osdi_workers(workers);

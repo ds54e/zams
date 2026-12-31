@@ -292,6 +292,14 @@ impl Deck {
         Ok(())
     }
 
+    pub fn external_load(&self, index: usize) -> bool {
+        self.load_pull && index == 1 || self.oscillator_load == Some(index)
+    }
+
+    pub fn noise_kelvin(&self, port: &Port) -> f64 {
+        port.noise_temperature(self.port_noise)
+    }
+
     pub fn stamp(
         &self,
         builder: &mut CircuitBuilder,
@@ -303,7 +311,7 @@ impl Deck {
             // --rs and --rl may have replaced the card impedance.
             port.check_reference()?;
             let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
-            if self.load_pull && i == 1 || self.oscillator_load == Some(i) {
+            if self.external_load(i) {
                 if port.dc != 0. {
                     return Err("load-pull output is DC-blocked; provide bias in the deck".into());
                 }
@@ -311,7 +319,7 @@ impl Deck {
             }
             let polar = port.source_ac.and_then(|drive| drive.polar);
             let ac = port.ac_phasor();
-            let kelvin = port.noise_temperature(self.port_noise);
+            let kelvin = self.noise_kelvin(port);
             if p == n {
                 return Err(format!("{}: RF port requires distinct terminals", port.name).into());
             }

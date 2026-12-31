@@ -2432,8 +2432,8 @@ impl CircuitBuilder {
 
     /// Register a differential power-wave port and return its zero-based sweep index.
     /// The open-circuit DC voltage is V(p) - V(n), and `z0` is real and in ohms.
-    /// Its Norton equivalent loads every analysis. Scalar noise sweeps include
-    /// the 290 K termination. Power-wave covariance includes only DUT noise.
+    /// Its Norton equivalent loads every analysis. Scalar, periodic and transient
+    /// noise include the 290 K termination. Power-wave covariance is DUT-only.
     pub fn rf_port(&mut self, p: Node, n: Node, z0: f64, dc: f64) -> Result<usize> {
         self.rf_port_at(p, n, z0, dc, RF_T0_K)
     }
