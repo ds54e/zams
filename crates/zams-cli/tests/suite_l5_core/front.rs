@@ -128,6 +128,47 @@ fn deterministic_rows(deck: &Deck, analysis: &str, probe: &str) -> Vec<Vec<f64>>
 }
 
 #[test]
+fn issue_1546_balanced_sensors_and_grounded_guard() {
+    let src = "balanced bridge
+V1 in 0 DC 1
+R1 in b 1k
+R2 b 0 500
+R3 in bn 1k
+R4 bn 0 500
+H1 b q1 V1x 392.63
+V1x q1 q 0
+H2 q q2 V2x 638.97
+V2x q2 bn 0
+.end";
+    let deck = Deck::new(src);
+    let dc = || deterministic_rows(&deck, "dc", "v(b),v(bn),i(v1x),i(v2x)");
+    let row = &dc()[0];
+    close(row[0], 1. / 3., 1e-15);
+    close(row[1], 1. / 3., 1e-15);
+    assert_eq!(&row[2..], &[0., 0.]);
+    deck.write("test.sp", &src.replace("R4 bn 0 500", "R4 bn 0 500.001"));
+    let current =
+        (1. / 3. - 500.001 / 1500.001) / (1000. / 3. + 392.63 + 638.97 + 500001. / 1500.001);
+    for &i in &dc()[0][2..] {
+        close(i, current, 1e-18);
+    }
+
+    let guard = Deck::new(
+        "grounded guard
+V1 s 0 PULSE(0.5 1 1n 1n 1n 5n 20n)
+Rs s a 50
+Rl b 0 50
+W1 N=2 a 0 0 b 0 0 RLGCMODEL=m L=0.1
+.model m W MODELTYPE=RLGC N=2 Lo=300n 40n 280n Co=120p -10p 130p Ro=5 0 5
+.tran 0.1n 10n
+.end",
+    );
+    let wave = deterministic_rows(&guard, "sim", "v(b)");
+    close(wave[0][1], 25. / 100.5, 1e-12);
+    assert!(wave.iter().any(|row| row[1] > 0.45));
+}
+
+#[test]
 fn issue_2002_meyer_gate_keeps_the_disabled_pad_dc_solution() {
     let src = "Disabled pad forced above VDD
 .model n nmos level=1 vto=0.4 kp=200u tox=4n

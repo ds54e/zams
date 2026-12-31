@@ -1795,6 +1795,70 @@ pub(crate) fn verify_dc_adjoint(
     Ok(())
 }
 
+// Series sensors can carry exactly zero current but round to different
+// tiny values. Start at failed homogeneous rows and follow their significant
+// terms through the whole chain, including rows that already balance.
+// Stop at a cancellation where the term is only roundoff on that row's
+// own scale. No absolute voltage or current cutoff applies.
+fn homogeneous_zeros(a: &Matrix, b: &[f64], x: &[f64], r: &[f64]) -> Option<Vec<f64>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while i != parent[i] {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+
+    // Two sentinels collect the suspect and driven components. Never
+    // project a chain carrying a significant term of a driven equation.
+    let zero = x.len();
+    let driven = zero + 1;
+    let mut parent: Vec<_> = (0..=driven).collect();
+    let mut failed = false;
+    for (i, row) in a.rows().enumerate() {
+        let scale = row
+            .iter()
+            .fold(b[i].abs(), |s, &(j, v)| s + (v * x[j]).abs());
+        if scale <= ETA_FLOOR || !scale.is_finite() {
+            continue;
+        }
+        let mut terms = row
+            .iter()
+            .filter_map(|&(j, v)| ((v * x[j]).abs() > 64. * f64::EPSILON * scale).then_some(j));
+        // A one-variable equation prescribes its unknown even at zero.
+        // Leave a lost constraint to the guarded pivot retry.
+        let first = if b[i] != 0. || row.len() == 1 {
+            driven
+        } else if r[i].abs() > BACKWARD_LIMIT * scale {
+            failed = true;
+            zero
+        } else if let Some(j) = terms.next() {
+            j
+        } else {
+            continue;
+        };
+        let component = root(&mut parent, first);
+        for j in terms {
+            let other = root(&mut parent, j);
+            parent[other] = component;
+        }
+    }
+    if !failed {
+        return None;
+    }
+    let suspect = root(&mut parent, zero);
+    if suspect == root(&mut parent, driven) {
+        return None;
+    }
+    let mut trial = x.to_vec();
+    for (j, value) in trial.iter_mut().enumerate() {
+        if root(&mut parent, j) == suspect {
+            *value = 0.;
+        }
+    }
+    Some(trial)
+}
+
 // A forced correction can fix the common voltage while losing the
 // backward-error tie break on an active row. Keep the original rounding
 // if it passes, and require the same live checks for every alternate.
@@ -1818,6 +1882,15 @@ pub(crate) fn verify_refined(
     if let Some(mut candidate) = alternate {
         if let Ok(eta) = verify_live_with_policy(live, b, &mut candidate, policy, workers) {
             x.copy_from_slice(&candidate);
+            return Ok(eta);
+        }
+    }
+
+    if let Some(mut trial) = homogeneous_zeros(live, b, x, r) {
+        // The projection is only a candidate. Recheck every original row,
+        // including the driven boundaries, and repeat the block rank tests.
+        if let Ok(eta) = verify_live_with_policy(live, b, &mut trial, policy, workers) {
+            x.copy_from_slice(&trial);
             return Ok(eta);
         }
     }
