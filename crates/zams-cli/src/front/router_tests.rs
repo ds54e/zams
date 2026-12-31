@@ -1403,6 +1403,25 @@ Mexact a a 0 0 family.0
 }
 
 #[test]
+fn bsim3_bin_binds_oxide_and_sidewall_expressions_in_the_instance_scope() -> Result<()> {
+    let deck = elaborate(
+        ".subckt cell d factor=1
+.model nf.0 nmos version=3.2 lmin=0 lmax=1 wmin=0 wmax=1 tox={factor*2e-9+0*agauss(0,1,1)} cjswg={factor*1e-10} level=49
+M1 d d 0 0 nf l=1u w=1u
+.ends
+X1 a cell factor=2
+X2 b cell factor=3",
+    )?;
+    for (name, factor) in [("x1.nf%2e0", 2.), ("x2.nf%2e0", 3.)] {
+        let model = &deck.models[name];
+        assert!(model.numeric.contains(&("tox".into(), factor * 2e-9)));
+        assert!(model.numeric.contains(&("cjswg".into(), factor * 1e-10)));
+        assert_eq!(model.strings, [("version".into(), "3.2".into())]);
+    }
+    Ok(())
+}
+
+#[test]
 fn statistical_model_fields_replay_in_reference_and_use_distinct_counters() -> Result<()> {
     let src = ".model m.1 nmos level=54 lmin=0 lmax=1 wmin=0 wmax=1 vth0={agauss(0,1,1)-agauss(0,1,1)} k1={agauss(0,1,1)}
 M1 d g s b m l=.5 w=.5";
