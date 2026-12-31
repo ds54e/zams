@@ -8543,9 +8543,16 @@ impl Simulator {
             // Delay taps store launch segments even in a circuit with
             // no charge storage. Bracket discrete levels there too: no
             // extrapolation of the previous slope can predict a jump.
-            let voltage_step = self.adaptive_analog()
-                && self.circuit.voltage_steps(&first, &last).next().is_some()
+            let check_steps = self.adaptive_analog()
                 && (self.circuit.has_storage() || self.circuit.tap_histories().next().is_some());
+            let native_steps = if check_steps && self.circuit.traits().osdi {
+                self.circuit.native_voltage_steps(end, &first, &last)?
+            } else {
+                Vec::new()
+            };
+            let voltage_step = check_steps
+                && (!native_steps.is_empty()
+                    || self.circuit.voltage_steps(&first, &last).next().is_some());
             // Both asserting and releasing an idt reset change the equation.
             // A clamped endpoint has zero rate. Confirm the change with the
             // model tangents so a smooth zero crossing keeps its LTE test.
@@ -8870,7 +8877,12 @@ impl Simulator {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite
                 // outgoing current by projecting the new charge below.
-                for row in self.circuit.voltage_steps(&self.x, &s.last) {
+                for row in self
+                    .circuit
+                    .voltage_steps(&self.x, &s.last)
+                    .chain(native_steps)
+                    .chain(self.circuit.stepped_charge_meters(&self.x, &s.last))
+                {
                     Arc::make_mut(&mut s.first)[row.0] = s.last[row.0];
                     s.stage[row.0] = s.last[row.0];
                 }

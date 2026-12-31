@@ -5097,6 +5097,7 @@ struct NumericalPlans {
     rail_feeds: std::sync::OnceLock<WireDrops>,
     shooting_wires: WireDrops,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
+    native_switches: std::sync::OnceLock<Vec<osdi::VoltageSwitch>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
     feedback_rows: std::sync::OnceLock<Box<[usize]>>,
@@ -17926,6 +17927,28 @@ impl Circuit {
                 let at = |x| voltage(x, p) - voltage(x, n);
                 ((at(last) - at(first)).abs() > self.core.tolerances[2]).then_some(row)
             })
+    }
+
+    // A zero-volt meter in series with a moving plate carries the same
+    // Euler impulse as its driver. Interpolating from the old current
+    // would report only half the transferred charge.
+    pub(crate) fn stepped_charge_meters<'a>(
+        &'a self,
+        first: &'a [f64],
+        last: &'a [f64],
+    ) -> impl Iterator<Item = Node> + 'a {
+        let meters = self.core.kvl.iter().filter_map(|law| {
+            let source = law.source?;
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            (law.is_voltage_source && matches!(self.core.sources[source].2, Source::Dc(0.)))
+                .then_some((law.row, p, n))
+        });
+        meters.chain(self.ideal_jumpers()).filter_map(move |(row, p, n)| {
+            (p != GROUND && n != GROUND
+                && (last[p.0] - first[p.0]).abs() > self.core.tolerances[2]
+                && self.drives_differentiated_charge(row.0))
+                .then_some(row)
+        })
     }
 
     // A memoryless comparator stamps two flat levels. Check the law itself

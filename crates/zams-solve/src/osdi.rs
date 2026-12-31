@@ -3456,11 +3456,93 @@ impl Circuit {
         })
     }
 }
+#[derive(Clone, Debug)]
+pub(super) struct VoltageSwitch {
+    instance: usize,
+    flow: usize,
+    pins: [Node; 2],
+}
+
+impl Circuit {
+    fn native_switches(&self) -> &[VoltageSwitch] {
+        self.core.plans.native_switches.get_or_init(|| {
+            let mut switches = Vec::new();
+            for (instance, device) in self.core.layouts.iter().enumerate() {
+                for &(flow, pins) in &device.layout.voltage_switches {
+                    switches.push(VoltageSwitch {
+                        instance,
+                        flow,
+                        pins: pins.map(|slot| {
+                            if slot == abi::GROUND {
+                                GROUND
+                            } else {
+                                Node(device.rows[slot as usize])
+                            }
+                        }),
+                    });
+                }
+            }
+            switches
+        })
+    }
+
+    pub(crate) fn native_voltage_steps(
+        &self,
+        end: f64,
+        first: &[f64],
+        last: &[f64],
+    ) -> Result<Vec<Node>> {
+        let mut steps = Vec::new();
+        let tol = self.core.tolerances[2];
+        for &VoltageSwitch {
+            instance,
+            flow,
+            pins: [p, n],
+        } in self.native_switches()
+        {
+            let drop = |x| voltage(x, p) - voltage(x, n);
+            let change = (drop(last) - drop(first)).abs();
+            if change <= tol {
+                continue;
+            }
+            // Compare the two control levels at one time, holding the
+            // old output voltage and zero branch current. Closing a relay
+            // imposes the full voltage change. Releasing it leaves I = 0.
+            // A private probe cannot advance the accepted native history.
+            let mut probe = self.osdi_probe_arena(instance)?;
+            if needs_snapshot(&probe) {
+                continue;
+            }
+            let rows = self.core.layouts[instance].rows();
+            let mut local: Vec<_> = rows.iter().map(|&i| first[i]).collect();
+            local[flow] = 0.;
+            let mut residual = |bias: &[f64]| -> Result<f64> {
+                let out = probe
+                    .eval_dae_with_gmin(bias, end, abi::ANALYSIS_TRAN, self.core.gmin, false)
+                    .map_err(native_error)?;
+                Ok(out.f[flow])
+            };
+            let before = residual(&local)?;
+            for (slot, &i) in rows.iter().enumerate() {
+                if slot != flow && i != p.0 && i != n.0 {
+                    local[slot] = last[i];
+                }
+            }
+            let imposed = (residual(&local)? - before).abs();
+            if imposed > tol && (imposed - change).abs() <= tol {
+                steps.push(Node(rows[flow]));
+            }
+        }
+        Ok(steps)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     node_mapping: Vec<u32>,
     internal: Vec<bool>,
     flow_slots: Vec<u32>,
+    voltage_switches: Vec<(usize, [u32; 2])>,
     non_electrical_slots: Vec<u32>,
     thermal_slots: Vec<u32>,
     absolute_storage: Vec<u32>,
@@ -7285,6 +7367,31 @@ impl Layout {
                     .then_some(row)
             })
             .collect();
+        // A comparator has a KVL row without continuous control derivatives.
+        // Its current enters one or two terminal KCL rows. A relay also
+        // has a diagonal entry for its open (zero current) equation.
+        let mut voltage_switches = Vec::new();
+        for (flow, &is_flow) in map.local_is_flow.iter().enumerate() {
+            if !is_flow {
+                continue;
+            }
+            let branch = flow as u32;
+            let mut outputs = map.jacobian.iter().filter_map(|&(r, c)| {
+                (c == branch && map.slot_class.get(r as usize) == Some(&SlotClass::Terminal))
+                    .then_some(r)
+            });
+            let Some(p) = outputs.next() else { continue };
+            let pins = [p, outputs.next().unwrap_or(abi::GROUND)];
+            if outputs.next().is_none()
+                && pins[0] != pins[1]
+                && map.jacobian.contains(&(branch, p))
+                && map.jacobian.iter().zip(arena.reactive_entries()).all(|(&(r, c), q)| {
+                    r != branch || (!q && (c == branch || pins.contains(&c)))
+                })
+            {
+                voltage_switches.push((flow, pins));
+            }
+        }
         let active_entries: Vec<_> = map.active_jacobian_indices().collect();
         let mut active_columns = vec![false; arena.active_nodes()];
         for &k in &active_entries {
@@ -7303,6 +7410,7 @@ impl Layout {
                 .iter()
                 .map(|&class| class == zams_osdi::SlotClass::Internal)
                 .collect(),
+            voltage_switches,
             flow_slots: map
                 .local_is_flow
                 .iter()
@@ -8626,10 +8734,11 @@ impl Instance {
             check_time: arena.stamp_may_depend_on_time(),
             same_as_previous: i > 0 && arena.same_pure_setup(&arenas[i - 1]),
             // An arbitrarily small control change can replace an implicit
-            // storage equation with its reset constraint. A nearby affine
-            // stamp from the other branch cannot certify this device.
+            // storage equation with its reset constraint or switch an
+            // ideal voltage law. An affine stamp cannot predict either.
             eligible: !l.has_implicit_storage()
                 && !arena.has_nonlinear_flow_input()
+                && l.layout.voltage_switches.is_empty()
                 && arena.purity_report().time_independent
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
@@ -8795,7 +8904,8 @@ impl BypassCache {
                     end,
                     jr,
                     jq,
-                    eligible: report.periodic_memoryless()
+                    eligible: layout.layout.voltage_switches.is_empty()
+                        && report.periodic_memoryless()
                         && report.limiter_replays
                         && report.charge_conserved
                         && !a.has_accept(),

@@ -2806,3 +2806,67 @@ Vin in 0 0.5
         5e-5,
     );
 }
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1583_native_voltage_steps_transfer_charge_and_release_a_relay() {
+    let deck = Deck::new("");
+    deck.write(
+        "switch.va",
+        r#"`include "disciplines.vams"
+module cmpv(i,o); inout i,o; electrical i,o;
+analog V(o) <+ (V(i)>0.6 ? 1.8 : 0); endmodule
+module relay(c,a,b); inout c,a,b; electrical c,a,b;
+analog begin if (V(c)>0.5) V(a,b)<+0; else I(a,b)<+0; end endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("switch.va"));
+    let run = |body: &str, step, options: &[&str]| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "ideal switch
+{body}
+.tran {step} 2u
+.meas tran x INTEG v(o) FROM=0 TO=1u
+.end"
+            ),
+        );
+        let args = [&["--osdi", "model.osdi"][..], options].concat();
+        deterministic_transient(&deck, &args).1
+    };
+    let cmp = "V1 i 0 SIN(0.5 0.5 1meg)\n.model mm cmpv";
+    let cap = format!("{cmp}\nN1 i o mm\nC1 o 0 1p");
+    let high = 0.5 - 0.2_f64.asin() / std::f64::consts::PI;
+    let integral = |log: &str| measurement(log, "x");
+    close(integral(&run(&cap, "5n", &[])), 1.8e-6 * high, 5e-14);
+    let meter = cap.replace(
+        "C1 o 0 1p",
+        "Vsense o c 0
+C1 c 0 1p
+.meas tran up INTEG i(Vsense) FROM=0 TO=0.25u
+.meas tran down INTEG i(Vsense) FROM=0.25u TO=0.75u",
+    );
+    let log = run(&meter, "5n", &[]);
+    close(measurement(&log, "up"), 1.8e-12, 1e-19);
+    close(measurement(&log, "down"), -1.8e-12, 1e-19);
+    let relay = "V1 i 0 1
+R1 i o 1k
+C1 o 0 10p
+Vc c 0 PULSE(0 1 0.13u 1n 1n 0.4u 1u)
+N1 c o 0 mm
+.model mm relay";
+    close(integral(&run(relay, "1n", &[])), 5.89e-7, 1e-10);
+    let mos = format!(
+        "{cmp}
+N1 i g mm
+M1 o g 0 0 nm w=10u l=1u
+Vd vd 0 1.8
+Rd vd o 10k
+.model nm nmos level=1 vto=0.4 kp=200u tox=10n"
+    );
+    close(
+        integral(&run(&mos, "5n", &["--preset", "ax"])),
+        1.8e-6 * (1. - high),
+        5e-8,
+    );
+}
