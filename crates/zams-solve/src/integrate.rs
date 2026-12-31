@@ -3328,6 +3328,28 @@ impl Simulator {
             && self.circuit.has_algebraic_constraints()
     }
 
+    /// Release the initial DC clamps after publishing the time-zero bias.
+    /// Meyer rows store voltage differences. Their first finite Euler
+    /// interval releases the clamps without imposing those differences
+    /// as conserved charges in a zero-time projection.
+    pub fn release_initial_clamps(&mut self) -> Result<()> {
+        if self.meyer_start_seed().is_none() {
+            self.jump()?;
+        }
+        Ok(())
+    }
+
+    // UIC uses the declared seed. A DC hold uses the solved clamped bias.
+    fn meyer_start_seed(&self) -> Option<&[f64]> {
+        if self.time != 0. {
+            return None;
+        }
+        self.circuit
+            .meyer_seed
+            .as_deref()
+            .or_else(|| (self.releasing_ic() && self.circuit.has_meyer_gates()).then_some(&self.x))
+    }
+
     // A dense crossing can round to either endpoint. During the charge
     // projection the control may also move by a few ulps, particularly
     // when subtracting two biased rails. Hold only the landed contacts
@@ -5668,11 +5690,7 @@ impl Simulator {
             .unwrap_or(&self.circuit);
         // Average the two endpoint partitions only in the startup solve.
         // The accepted endpoint and all later steps use the ordinary law.
-        let startup = c
-            .meyer_seed
-            .as_deref()
-            .filter(|_| t == 0.)
-            .map(|seed| c.meyer_start(seed));
+        let startup = self.meyer_start_seed().map(|seed| c.meyer_start(seed));
         let cell = self.controller.noise_cell.as_ref();
         let mut max_c_igid_squared = cell.map_or(0., |c| c.max_c2);
         // An auxiliary solve can end at the same time as the adopted step
@@ -7968,6 +7986,7 @@ impl Simulator {
         // constructing any stages. A clocked noise cell does this on freeze.
         if !freezing
             && self.releasing_ic()
+            && self.meyer_start_seed().is_none()
             && self.circuit.switches.iter().any(|s| s.control.is_some())
         {
             self.commit_left(None, &[], &mut initial_events)?;
@@ -8090,7 +8109,7 @@ impl Simulator {
         }
         // Source coalescing must never move a native event by even one ULP.
         cap = cap.min(native_break.unwrap_or(limit));
-        let meyer_start = self.time == 0. && self.circuit.meyer_seed.is_some();
+        let meyer_start = self.meyer_start_seed().is_some();
         if meyer_start {
             next_h = next_h.min((0.01 * self.config.max_step).max(floor));
         }

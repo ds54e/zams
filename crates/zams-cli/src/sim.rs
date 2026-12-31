@@ -3869,10 +3869,9 @@ pub fn prepare_transient(
     resistances: &crate::devices::resistance::Resistances,
 ) -> Result<Vec<f64>> {
     // The initial measurement and accepted-grid row retain the clamped DC
-    // bias. Release at fixed charge and flux before constructing the first
-    // dense step or taking the Fourier replay snapshot at t=0+.
+    // bias. Prepare the release before the first dense step or Fourier replay.
     if sim.time == 0. && !deck.uic && !deck.ic.is_empty() {
-        sim.jump()?;
+        sim.release_initial_clamps()?;
         resistances.check(sim.time, &sim.x)?;
     }
     crate::measure::modulation_jumps(deck)

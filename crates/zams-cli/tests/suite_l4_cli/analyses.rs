@@ -654,6 +654,48 @@ fn sim_report(deck: &str) -> json::Json {
 }
 
 #[test]
+fn issue_1547_meyer_histories_start_at_the_clamped_dc_bias() {
+    let stage = "* gate IC
+Vdd dd 0 3.3
+R1 dd b 100k
+R4 b 0 30k
+M3 out b s1 0 nn w=40u l=2u
+Rs s1 0 5.4k
+Rd dd out 20k
+.ic v(b)=0.9
+.tran 100n 300n 0 100n";
+    let ota = "* output IC
+Vdd dd 0 3.3
+Vp ip 0 1.6
+Vn in 0 1.6
+M1 x ip t 0 nn w=20u l=1u
+M2 out in t 0 nn w=20u l=1u
+M3 x x dd dd pp w=20u l=1u
+M4 out x dd dd pp w=20u l=1u
+M5 t bn 0 0 nn w=10u l=2u
+M6 bn bn 0 0 nn w=10u l=2u
+Ib dd bn 20u
+CL out 0 1p
+.model pp pmos(level=1 vto=-0.6 kp=40u lambda=0.05 tox=8n)
+.ic v(out)=1
+.tran 10n 300n 0 1n";
+    // ngspice-47 reference voltages at 20 ns and 200 ns.
+    for (stage, early, late) in [(stage, 2.82244, 2.82221), (ota, 1.08738, 1.32492)] {
+        let deck = format!(
+            "{stage}
+.model nn nmos(level=1 vto=0.5 kp=120u lambda=0.05 tox=8n)
+.meas tran v20 find v(out) at=20n
+.meas tran v200 find v(out) at=200n
+.end"
+        );
+        let report = deterministic_deck(&deck, &["sim", "--probe", "v(out)"], 0);
+        let m = &report["runs"].array()[0]["measurements"];
+        close(m["v20"].number(), early, 5e-4);
+        close(m["v200"].number(), late, 5e-4);
+    }
+}
+
+#[test]
 fn swept_rc_measurements_match_charge_decay_and_restart_each_corner() {
     let report = sim_report("k4_rc.sp");
     let runs = report["runs"].array();
