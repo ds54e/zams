@@ -108,7 +108,10 @@ impl Binding {
     pub fn in_band(self, sim: &Simulator, v: f64) -> bool {
         let port = &sim.circuit.norton_ports()[self.port.0];
         let previous = sim.norton[self.port.0].v_pub;
-        (v - previous).abs() <= port.delta_abs + port.delta_rel * previous.abs()
+        // Use the same rounded endpoints as the dense crossing search. Near
+        // zero, subtracting the center can hide an already crossed boundary.
+        let width = port.delta_abs + port.delta_rel * previous.abs();
+        previous - width <= v && v <= previous + width
     }
     fn publication(self, sim: &Simulator, time: f64, v: f64, terminal: f64) -> Result<Publication> {
         let id = self.port.0;
@@ -297,6 +300,44 @@ fn check_limit(events: &[Publication], limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::{api::*, *};
+
+    #[test]
+    fn issue_1534_settling_past_zero_starts_outside_the_deadband() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let pad = b.node("pad");
+        b.resistor(pad, GROUND, 1.);
+        let port = b.norton_port(pad, 1., 0.03, 0.)?;
+        let mut sim = Simulator::new(b.build()?, Config::default(), vec![], true)?;
+        let binding = super::Binding {
+            port,
+            part: 0,
+            slot: 0,
+            driver: AmsDriverHandle {
+                net: AmsSignalId(0),
+                ordinal: 0,
+            },
+            mode: NortonPublicationMode::DriveOnly,
+        };
+        for sign in [1., -1.] {
+            sim.norton[port.0].v_pub = sign * 0.03;
+            assert!(binding.in_band(&sim, 0.));
+            let step = DenseStep {
+                start: 0.,
+                end: 1.,
+                middle: 0.5,
+                first: [-sign * 1e-19].into(),
+                stage: vec![-sign * 3e-18],
+                last: [-sign * 6e-18].into(),
+                method: Method::Trapezoidal,
+            };
+            let mut events = vec![];
+            binding.observe(&mut sim, &step, &step.first, |_| Ok(true), &mut events, 1)?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].time, step.start);
+            assert_eq!(events[0].norton_sample.unwrap().0, step.first[0]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn norton_root_preserves_the_exact_left_endpoint() -> Result<()> {
