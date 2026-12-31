@@ -1776,7 +1776,7 @@ pub struct SimSnapshot {
     ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
     floating_jump: Option<f64>,
-    terminal_history: Option<Arc<TerminalHistory>>,
+    pub(crate) terminal_history: Option<Arc<TerminalHistory>>,
     bypass_bank: Option<Arc<BypassSnapshot>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,

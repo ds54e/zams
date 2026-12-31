@@ -1476,7 +1476,8 @@ impl<'a> Run<'a> {
             }
             writeln!(csv, "{line}")?;
         }
-        let mut measurements = measure::start(&deck.measures, "tran", &sim.circuit)?;
+        let mut measurements = measure::start_deck(deck, "tran", &sim.circuit)?;
+        measure::track_terminals(&mut sim, &measurements)?;
         for reading in &four {
             reading.check_restart(time)?;
         }
@@ -1508,7 +1509,7 @@ impl<'a> Run<'a> {
             }
         }
         if sim.time == 0. {
-            crate::measure::sample_state(&mut measurements, 0., &sim.x);
+            crate::measure::sample_at(&mut measurements, &sim.circuit, 0., &sim.x)?;
         }
         let jumps = sim::prepare_transient(&mut sim, deck, &resistances)?;
         let initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;

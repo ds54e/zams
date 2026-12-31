@@ -418,14 +418,15 @@ impl Metric {
             if !m.name.eq_ignore_ascii_case(&self.name) {
                 return Err("draw changed .meas tran".into());
             }
-            readings = crate::measure::start(&deck.measures, "tran", &c)?;
+            readings = crate::measure::start_deck(deck, "tran", &c)?;
             None
         } else {
             Some(deck.resolve_pair(&self.name, &c)?)
         };
         let resistances = deck.resistances(&c)?;
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
-        crate::measure::sample_state(&mut readings, sim.time, &sim.x);
+        crate::measure::track_terminals(&mut sim, &readings)?;
+        crate::measure::sample_at(&mut readings, &sim.circuit, sim.time, &sim.x)?;
         let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
         crate::sim::advance(
             &mut sim,

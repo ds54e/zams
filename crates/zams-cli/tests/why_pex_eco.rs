@@ -1345,3 +1345,21 @@ fn why_pex_eco_three_port_strap_can_change_representative_mid_replay() {
         }
     }
 }
+
+#[test]
+fn why_pex_eco_measures_device_current_on_each_extracted_network() {
+    let c = Case::new(
+        "divider
+Vin in 0 1
+Rfeed in out 1k
+Rload out 0 3k
+.tran 1n 10n
+.meas tran ir min i(Rfeed)
+.end",
+    );
+    divider_extractions(&c);
+    let report = c.run(&[ECO, &["--spec", "ir"]].concat(), 0);
+    let summary = &report["summary"];
+    assert!((summary["old_metric"].number() - 1. / 5000.).abs() < 1e-15);
+    assert!((summary["new_metric"].number() - 1. / 6000.).abs() < 1e-15);
+}

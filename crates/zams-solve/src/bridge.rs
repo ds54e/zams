@@ -98,6 +98,8 @@ pub struct CommittedSegment<'a> {
     pub start: PhysTime,
     pub end: PhysTime,
     pub step: &'a crate::DenseStep,
+    /// Group-local device bindings for evaluating observables on this step.
+    pub circuit: &'a crate::Circuit,
     /// Settled state at an accepted endpoint, including coincident jumps.
     /// An interior end has only the polynomial value.
     pub right_limit: Option<&'a [f64]>,
@@ -119,13 +121,14 @@ impl CommittedSegment<'_> {
     }
 }
 
-// Keep only the polynomial and settled voltages while preparing callbacks.
+// Keep the polynomial, settled voltages and any tracked terminal samples.
 // Full simulator snapshots can leave the rollback ring during a long seal.
 struct DenseSpan {
     mesh_start: PhysTime,
     mesh_end: PhysTime,
     step: Arc<crate::DenseStep>,
     right_limit: Option<Arc<[f64]>>,
+    terminal_history: Option<Arc<crate::integrate::TerminalHistory>>,
 }
 
 impl DenseSpan {
@@ -139,23 +142,46 @@ impl DenseSpan {
             .checked_add(self.step.stage.capacity())?
             .checked_add(self.step.last.len())?
             .checked_add(self.right_limit.as_ref().map_or(0, |x| x.len()))?;
-        samples.checked_mul(size_of::<f64>())?.checked_add(
-            size_of::<crate::DenseStep>()
-                + 4 * size_of::<[usize; 2]>()
-                + 4 * size_of::<(usize, DenseSpan)>(),
-        )
+        let terminals = match &self.terminal_history {
+            Some(history) => history.retained_bytes()?,
+            None => 0,
+        };
+        samples
+            .checked_mul(size_of::<f64>())?
+            .checked_add(terminals)?
+            .checked_add(
+                size_of::<crate::DenseStep>()
+                    + 4 * size_of::<[usize; 2]>()
+                    + 4 * size_of::<(usize, DenseSpan)>(),
+            )
     }
 
-    fn segment(&self, group: &Timeline, from: PhysTime, phi: PhysTime) -> CommittedSegment<'_> {
-        CommittedSegment {
+    fn visit(
+        &self,
+        group: &Timeline,
+        from: PhysTime,
+        phi: PhysTime,
+        visit: impl FnOnce(CommittedSegment<'_>),
+    ) {
+        // The speculative simulator may be several steps ahead of this
+        // span. Use the accepted step's own incoming and settled currents.
+        let mut local;
+        let mut circuit = &group.sim.circuit;
+        if self.terminal_history.is_some() {
+            local = circuit.clone();
+            local.terminal_history.clone_from(&self.terminal_history);
+            circuit = &local;
+        }
+        visit(CommittedSegment {
             start: self.mesh_start.max(from),
             end: self.mesh_end.min(phi),
             step: &self.step,
+            circuit,
             right_limit: self.right_limit.as_deref(),
             mesh_start: self.mesh_start,
             mesh_end: self.mesh_end,
             tick_sec: group.tick_sec,
-        }
+        });
     }
 }
 
@@ -728,6 +754,7 @@ impl Timeline {
                     mesh_start,
                     mesh_end: mark.at,
                     step: step.clone(),
+                    terminal_history: mark.state.terminal_history.clone(),
                     right_limit: (end == mark.at)
                         .then(|| self.endpoint_x(mark).cloned())
                         .transpose()?,
@@ -1859,7 +1886,7 @@ impl AnalogSolverBridge {
             let from = g.anchor.at;
             let bracket = g.bracket(input.at)?;
             g.visit_dense(from, g.committed, &bracket, |span| {
-                visit(i, span.segment(g, from, g.committed));
+                span.visit(g, from, g.committed, |s| visit(i, s));
                 Ok(())
             })?;
         }
@@ -1882,7 +1909,7 @@ impl AnalogSolverBridge {
         let brackets = self.seal_brackets(phi)?;
         let g = &self.groups[group];
         g.visit_dense(g.committed, phi, &brackets[group], |span| {
-            visit(span.segment(g, g.committed, phi));
+            span.visit(g, g.committed, phi, &mut visit);
             Ok(())
         })?;
         self.pin_groups(phi, brackets);
@@ -1943,7 +1970,7 @@ impl AnalogSolverBridge {
         spans.sort_unstable_by_key(|(i, span)| (span.mesh_end.min(phi), *i));
         for (i, span) in spans {
             let g = &self.groups[i];
-            visit(i, span.segment(g, g.committed, phi));
+            span.visit(g, g.committed, phi, |s| visit(i, s));
         }
         self.pin_groups(phi, brackets);
         Ok(())

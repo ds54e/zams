@@ -23,6 +23,15 @@ pub(super) struct PinState {
     pub(super) settled: f64,
 }
 
+impl TerminalHistory {
+    pub(crate) fn retained_bytes(&self) -> Option<usize> {
+        self.pins
+            .capacity()
+            .checked_mul(std::mem::size_of::<PinState>())?
+            .checked_add(std::mem::size_of::<Self>() + std::mem::size_of::<[usize; 2]>())
+    }
+}
+
 impl Circuit {
     // An ordinary step can reuse the accepted rate. A projection must
     // supply its own right limit, even when the state itself is continuous.

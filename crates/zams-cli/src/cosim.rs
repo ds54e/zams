@@ -983,7 +983,7 @@ impl<'a> Circuit<'a> {
                 .build()
                 .map_err(|e| TrialCircuitError(e.to_string()))?;
             scalars.groups.push(
-                crate::measure::start(&deck.measures, "tran", &circuit)
+                crate::measure::start_deck(deck, "tran", &circuit)
                     .map_err(|e| TrialCircuitError(e.to_string()))?,
             );
             scalars.four.push(crate::sim::configure_measurements(
@@ -1071,7 +1071,7 @@ impl<'a> Circuit<'a> {
         // Bind every island's measurements before a numerical failure on one
         // die can interrupt initialization of the remaining groups.
         for (i, (deck, circuit, config, guards, checks)) in prepared.into_iter().enumerate() {
-            let sim = checks.start(circuit, config, guards).map_err(|err| {
+            let mut sim = checks.start(circuit, config, guards).map_err(|err| {
                 let detail = err.to_string();
                 if detail.contains("singular") || detail.contains("operating point") {
                     let nodes: Vec<_> = map.d2a_real.iter().flat_map(|d|std::iter::repeat_n(d,if matches!(d.source,map::Source::Ee{..}){3}else{1})).zip(&real_ports[map.a2d_real.len()..])
@@ -1084,6 +1084,7 @@ impl<'a> Circuit<'a> {
                 }
                 TrialCircuitError(detail)
             })?;
+            crate::measure::track_terminals(&mut sim, &scalars.groups[i])?;
             scalars
                 .projections
                 .push(crate::measure::CommittedProjection::new(deck, &sim));
@@ -1629,7 +1630,12 @@ impl<'a> Circuit<'a> {
                     .flatten()
                     .collect();
                 if let Some(state) = self.bridge.solver().initial_measurement_state(i, &probes)? {
-                    crate::measure::sample_state(readings, 0., &state);
+                    let sim = self
+                        .bridge
+                        .solver()
+                        .group(i)
+                        .ok_or("unknown measurement group")?;
+                    crate::measure::sample_at(readings, &sim.circuit, 0., &state)?;
                 }
             }
         }

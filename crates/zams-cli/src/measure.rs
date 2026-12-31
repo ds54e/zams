@@ -1441,6 +1441,10 @@ impl CommittedProjection {
         let [u0, u1] = [segment.start, segment.end].map(|t| segment.fraction(t));
         let mut peaks = Vec::new();
         for reading in readings {
+            if reading.tracks_terminals() {
+                reading.sample_committed(segment, tick, jumps)?;
+                continue;
+            }
             let spec = reading.accumulator.spec;
             if let Kind::Find(_, at) = spec.kind {
                 // A true mesh endpoint keeps its incoming limit. A seal
@@ -1461,7 +1465,7 @@ impl CommittedProjection {
                 peaks.push((reading, turn));
                 continue;
             }
-            reading.sample_committed(segment, tick, jumps);
+            reading.sample_committed(segment, tick, jumps)?;
         }
         if !peaks.is_empty() {
             // Insert each probe's turn in time order, once, without adding
@@ -1630,7 +1634,7 @@ impl Reading<'_> {
         segment: &zams_solve::CommittedSegment,
         tick: crate::cosim::Tick,
         jumps: &[f64],
-    ) {
+    ) -> Result<()> {
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             // Clip and subtract on the bridge's 64.64 clock before rounding to
             // seconds. Adjacent fractional seals can share an f64 timestamp.
@@ -1648,9 +1652,44 @@ impl Reading<'_> {
                     [a, b].map(|t| segment.fraction(t)),
                 );
             }
-            return;
+            return Ok(());
         }
         let times = [segment.start, segment.end];
+        if self.needs_circuit() {
+            // As in sample_step, evaluate device outputs on the accepted
+            // states, including the settled side of a jump. A seal can
+            // clip either endpoint into the interior of a dense step.
+            let step = segment.step;
+            for at in times {
+                let u = segment.fraction(at);
+                let interior;
+                let state = if u == 0. {
+                    &*step.first
+                } else if u == 1. {
+                    &*step.last
+                } else {
+                    interior = (0..step.first.len())
+                        .map(|i| step.node_at(Node(i), u))
+                        .collect::<Vec<_>>();
+                    &interior
+                };
+                // The bridge clock can round a mesh endpoint. Look up
+                // terminal samples on the solver clock before recording.
+                let time = interpolate(step.start, step.end, u);
+                let values = self.state_values_at(segment.circuit, time, state, u == 1.)?;
+                self.record_state(segment.circuit, tick.measure_seconds(at), state, values);
+            }
+            if let Some(right) = segment.right_limit {
+                let values = self.state_values(segment.circuit, step.end, right)?;
+                self.record_state(
+                    segment.circuit,
+                    tick.measure_seconds(segment.end),
+                    right,
+                    values,
+                );
+            }
+            return Ok(());
+        }
         let bounds = times.map(|at| segment.fraction(at));
         let seconds = times.map(|at| tick.measure_seconds(at));
         let step = segment.step;
@@ -1677,6 +1716,7 @@ impl Reading<'_> {
                 zams_solve::voltage(right, n)
             });
         }
+        Ok(())
     }
 
     fn curves(&self, step: &DenseStep) -> [Quadratic; 2] {
@@ -1791,12 +1831,22 @@ impl Reading<'_> {
     ) -> Result<()> {
         // Projected windows already include the settled endpoint. Adding
         // the dense interpolant at an interior seal can invent an extremum.
-        if projected
-            && time > 0.
-            && self.accumulator.spec.needs_projection(true)
+        // Tracked currents were likewise sampled from the committed span,
+        // and the live simulator can already be on a later step.
+        if time > 0.
+            && (self.tracks_terminals()
+                || (projected && self.accumulator.spec.needs_projection(true)))
             && self.accumulator.prev.is_some_and(|(t, _)| t == time)
         {
             return Ok(());
+        }
+        if self.needs_circuit() {
+            let sim = bridge.group(group).ok_or("unknown measurement group")?;
+            // The simulator may have speculated beyond the committed seal.
+            let state = (0..sim.x.len())
+                .map(|i| bridge.group_voltage_at(group, at, Node(i)))
+                .collect::<zams_solve::Result<Vec<_>>>()?;
+            return self.sample_at(&sim.circuit, time, &state);
         }
         let values = self.try_operands(time, |node| bridge.group_voltage_at(group, at, node))?;
         let values = self.accumulator.spec.project_operands(time, values);
@@ -1876,6 +1926,12 @@ impl Reading<'_> {
         self.par_inputs = bound.par_inputs;
         self.opvars = bound.opvars;
         self.sample_at(c, t, x)
+    }
+
+    fn tracks_terminals(&self) -> bool {
+        self.opvars
+            .as_ref()
+            .is_some_and(|v| v.signals.terminals().next().is_some())
     }
 
     pub(crate) fn needs_circuit(&self) -> bool {
@@ -2590,6 +2646,11 @@ pub(crate) fn terminal_probes<'a>(
         .iter()
         .filter_map(|r| r.opvars.as_ref())
         .flat_map(|v| v.signals.terminals())
+}
+
+pub(crate) fn track_terminals(sim: &mut zams_solve::Simulator, readings: &[Reading]) -> Result<()> {
+    sim.track_terminal_currents(&terminal_probes(readings).collect::<Vec<_>>())?;
+    Ok(())
 }
 
 pub(crate) fn start_deck<'a>(
