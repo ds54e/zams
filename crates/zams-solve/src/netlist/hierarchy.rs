@@ -1076,8 +1076,10 @@ pub(super) fn single_point(
             "multiple deck points; use SpiceTemplate to elaborate each sweep point",
         ));
     }
-    template.checked_point(0, true, &[], label)
+    template.checked_point(template.grid(), 0, true, &[], label)
 }
+
+type SweepPoint = (BTreeMap<String, f64>, SpiceDeck);
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
@@ -1086,6 +1088,8 @@ pub struct SpiceTemplate {
     spectre: bool,
     globals: BTreeSet<String>,
     grid: super::SweepGrid,
+    // One original directive per materialized axis, in declaration order.
+    sweep_cards: Vec<Card>,
     // Element paths are independent of sweep coordinates. Check the first
     // active expansion once, including packed RC runs and escaped names.
     unique_elements: std::sync::OnceLock<()>,
@@ -1366,6 +1370,7 @@ impl SpiceTemplate {
         }
         let mut ordinary = Vec::with_capacity(root.cards.len());
         let mut temperatures = Vec::new();
+        let mut sweep_cards = Vec::new();
         // An explicit Spectre temp axis also overrides a parameter named
         // temp. A temper axis leaves that parameter alone.
         let mut reads_temp = None;
@@ -1384,9 +1389,10 @@ impl SpiceTemplate {
                         reads_temp.get_or_insert_with(|| card.source.clone());
                     }
                     if reads.temper {
-                        reads_temper.get_or_insert(card.source);
+                        reads_temper.get_or_insert_with(|| card.source.clone());
                     }
                 }
+                sweep_cards.push(card);
                 continue;
             }
             if !spectre && card.cmd == ".temp" {
@@ -1433,6 +1439,7 @@ impl SpiceTemplate {
             spectre,
             globals,
             grid,
+            sweep_cards,
             unique_elements: Default::default(),
             meyer_mos1: false,
             declared_temp,
@@ -1451,31 +1458,103 @@ impl SpiceTemplate {
         &self.grid
     }
 
+    fn edited_grid(&self, values: &[(&str, f64)]) -> Result<super::SweepGrid> {
+        let mut defs = self.root.params.clone();
+        let mut replaced = BTreeSet::new();
+        let aliases_temper = self.grid.is_temperature("temper");
+        for &(name, value) in values {
+            let name = name.to_ascii_lowercase();
+            if aliases_temper && self.grid.is_temperature(&name) {
+                replaced.extend(["temp".to_owned(), "temper".to_owned()]);
+                defs.insert("temper".into(), value.to_string());
+                if !self.declared_temp {
+                    defs.insert("temp".into(), value.to_string());
+                }
+            } else {
+                replaced.insert(name.clone());
+                defs.insert(name, value.to_string());
+            }
+        }
+        let mut grid = if aliases_temper {
+            super::SweepGrid::default()
+        } else {
+            super::SweepGrid::with_independent_temper()
+        };
+        for (card, (name, _)) in self.sweep_cards.iter().zip(self.grid.axes()) {
+            if replaced.contains(name) {
+                continue;
+            }
+            let mut reads = super::expr::TemperatureReads::default();
+            grid.take_card_with_taint(&card.cmd, &card.args, self.declared_temp, |s, tainted| {
+                super::expr::definition_value(s, &defs, tainted, &mut reads)
+            })
+            .map_err(|e| super::located(card.source.as_ref(), e))?;
+            // An edit can activate a previously unused conditional operand.
+            if card.cmd == ".step" && self.grid.sweeps("temp") && !replaced.contains("temp") {
+                for (key, read) in [
+                    ("temper", reads.temper && aliases_temper),
+                    ("temp", reads.temp && self.spectre),
+                ] {
+                    if read {
+                        return Err(super::located(
+                            card.source.as_ref(),
+                            error(format!(
+                                ".step operands cannot depend on {key} during a temperature sweep"
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    /// Apply scalar overrides before evaluating sweep expressions. Each item
+    /// pairs the remaining coordinates with the deck elaborated at that point.
+    pub fn sweep_with_parameters<'a>(
+        &'a self,
+        params: &'a BTreeMap<String, f64>,
+    ) -> Result<impl ExactSizeIterator<Item = Result<SweepPoint>> + 'a> {
+        let values: Vec<_> = params.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let edited = if values.is_empty() || self.sweep_cards.is_empty() {
+            None
+        } else {
+            Some(self.edited_grid(&values)?)
+        };
+        let count = edited.as_ref().unwrap_or(&self.grid).point_count();
+        Ok((0..count).map(move |index| {
+            let grid = edited.as_ref().unwrap_or(&self.grid);
+            let deck = self.checked_point(grid, index, true, &values, None)?;
+            Ok((grid.coordinates(index)?, deck))
+        }))
+    }
+
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(index, true, &[], None)
+        self.checked_point(&self.grid, index, true, &[], None)
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(index, false, &[], None)
+        self.checked_point(&self.grid, index, false, &[], None)
     }
 
     /// Override root parameters or temperature (degrees Celsius) before
     /// resolving dependent expressions, local models and device geometry.
     /// Each point starts at the template defaults and grid coordinates.
     pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        self.checked_point(index, true, values, None)
+        self.checked_point(&self.grid, index, true, values, None)
     }
 
     fn checked_point(
         &self,
+        grid: &super::SweepGrid,
         index: usize,
         compact: bool,
         values: &[(&str, f64)],
         label: Option<&str>,
     ) -> Result<SpiceDeck> {
-        let deck = self.elaborate(index, compact, values, Some(ModelPool::default()))?;
+        let deck = self.elaborate(grid, index, compact, values, Some(ModelPool::default()))?;
         if self.unique_elements.get().is_none() {
             if let Some((name, first, second)) = deck.first_duplicate_element() {
                 let conflict = super::duplicate_element(&name, first, second);
@@ -1493,25 +1572,23 @@ impl SpiceTemplate {
 
     fn elaborate(
         &self,
+        grid: &super::SweepGrid,
         index: usize,
         compact: bool,
         values: &[(&str, f64)],
         models: Option<ModelPool>,
     ) -> Result<SpiceDeck> {
-        let (mut coordinates, mut tainted) = self.grid.coordinates_with_taint(index)?;
+        let (mut coordinates, mut tainted) = grid.coordinates_with_taint(index)?;
         let aliases_temper = self.grid.is_temperature("temper");
         let ambient_temp = self.grid.is_temperature("temp");
-        let expose_temp = coordinates.contains_key("temp");
+        let expose_temp = self.grid.axes().iter().any(|(name, _)| name == "temp");
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
             let temperature = self.grid.is_temperature(&name);
             if !value.is_finite() || (temperature && value <= -273.15) {
                 return Err(error(format!("invalid value for {name}")));
             }
-            if !temperature
-                && !self.root.params.contains_key(&name)
-                && !coordinates.contains_key(&name)
-            {
+            if !temperature && !self.root.params.contains_key(&name) && !self.grid.sweeps(&name) {
                 return Err(error(format!("unknown sweep parameter {name}")));
             }
             // An explicit override replaces the entire axis, including its
@@ -1611,6 +1688,7 @@ impl SpiceTemplate {
                 let mut point = values.to_vec();
                 point.push(("temper", *temp));
                 return self.elaborate(
+                    grid,
                     index,
                     compact,
                     &point,
@@ -3526,7 +3604,7 @@ fn primitive(
                 copies.apply(scope.num(low)?)?,
                 copies.apply(scope.num(high)?)?,
             ];
-            let points = crate::Source::pattern_points(
+            let points = crate::Source::pat_points(
                 bits.trim_start_matches(['b', 'B']).as_bytes(),
                 levels,
                 scope.num(delay)?,

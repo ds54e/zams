@@ -57,6 +57,7 @@ impl Files {
     }
 
     fn read(&self, path: &Path, spectre: bool) -> Result<Points> {
+        crate::machine::protect_reports(|output| output == path)?;
         let key = (path.to_owned(), spectre);
         if let Some(points) = self.data.read().unwrap().get(&key) {
             return Ok(points.clone());
@@ -189,7 +190,8 @@ impl Files {
         };
         let loc = line.source.as_ref().ok_or("missing PWL origin")?;
         let key = (loc.file.clone(), loc.line);
-        let path = crate::source_text::canonicalize_input(&path).unwrap_or(path);
+        let path = crate::source_text::canonicalize_input(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let points = self.read(&path, false)?;
         inputs.insert(path);
         self.sources

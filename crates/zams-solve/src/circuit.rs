@@ -3087,6 +3087,24 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    /// Keep a front-end SPICE card addressable for noise and sensitivity.
+    pub fn named_spice_resistor(
+        &mut self,
+        name: &str,
+        p: Node,
+        n: Node,
+        r: f64,
+        kelvin: Option<f64>,
+    ) -> Result<()> {
+        if let Some(kelvin) = kelvin {
+            self.spice_resistor_at(p, n, r, kelvin)?;
+        } else {
+            self.spice_resistor(p, n, r);
+        }
+        self.record_sens_resistor(name, r, 1.);
+        Ok(())
+    }
+
     pub(crate) fn resistor_at(&mut self, p: Node, n: Node, r: f64, kelvin: f64) {
         if r.is_finite() && r < -1e-6 {
             // Keep the card index for sensitivity, even for an active one-port.

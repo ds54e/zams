@@ -1957,7 +1957,10 @@ impl Cards {
             check_ie_invariance,
             ..self
         };
-        Self::load_root(&mut cards, path, analysis, None)?;
+        let loaded = Self::load_root(&mut cards, path, analysis, None);
+        // Protect already-read inputs even if a later card was malformed.
+        crate::machine::protect_reports(|path| cards.inputs.contains(path))?;
+        loaded?;
         // The frequency override selects AC rows and Spectre epochs. Once
         // selected, keep the ordinary sensitivity elaboration and axes.
         if analysis == Some("ac-sens") {
@@ -2345,7 +2348,7 @@ impl Cards {
             }
         }
         if publish {
-            cache.publish(&include.target);
+            cache.publish(&include.target, self.invocation);
         }
         stack.pop();
         Ok(())
@@ -2371,7 +2374,7 @@ impl Cards {
                 .extend(parsed.bins.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let mut start = 0;
-        for (end, action) in &parsed.actions {
+        for (i, (end, action)) in parsed.actions.iter().enumerate() {
             self.lines.extend_from_slice(&parsed.lines[start..*end]);
             start = *end;
             match action {
@@ -2411,12 +2414,21 @@ impl Cards {
                 }
                 Action::Stitch(request) => self.stitches.push(request.clone()),
                 Action::Include(edge) => {
-                    self.read_include(
-                        &edge.resolve(&mut cache.sourcepath)?,
-                        stack,
-                        cache,
-                        expansion.as_deref_mut(),
-                    )?;
+                    let loaded = edge.resolve(&mut cache.sourcepath).and_then(|include| {
+                        self.read_include(&include, stack, cache, expansion.as_deref_mut())
+                    });
+                    if loaded.is_err() && crate::outcome::json() {
+                        // Failure reports still need the paths of later siblings.
+                        // Resolve only their names and keep the original error.
+                        for (_, action) in &parsed.actions[i + 1..] {
+                            if let Action::Include(edge) = action {
+                                if let Ok(include) = edge.resolve(&mut cache.sourcepath) {
+                                    self.inputs.insert(include.target.0);
+                                }
+                            }
+                        }
+                    }
+                    loaded?;
                 }
                 Action::Deferred(site) => {
                     #[cfg(feature = "embedded")]

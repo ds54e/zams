@@ -878,6 +878,25 @@ fn issue_976_controlled_sources_read_hierarchical_branches() {
 }
 
 #[test]
+fn issue_1483_pat_centres_asymmetric_edges_on_bit_boundaries() {
+    let deck = Deck::new(
+        "HSPICE pattern
+V1 a 0 PAT (2 0 40p 20p 80p 400p b1010110)
+R1 a 0 1k
+.tran 1p 1.2n
+.meas tran fall50 WHEN v(a)=1 FALL=1
+.meas tran rise50 WHEN v(a)=1 RISE=1
+.meas tran at440p FIND v(a) AT=440p
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["fall50"].number(), 440e-12, 1e-22);
+    close(m["rise50"].number(), 840e-12, 1e-22);
+    close(m["at440p"].number(), 1., 1e-12);
+}
+
+#[test]
 fn issue_978_pat_binds_each_numeric_field_in_the_instance() {
     let deck = Deck::new(
         "pattern source
@@ -985,6 +1004,126 @@ fn issue_1013_file_pwl_keeps_vertical_steps_in_both_dialects() {
         assert_eq!(run.status.code(), Some(3));
         assert!(String::from_utf8_lossy(&run.stderr).contains("step.txt:3:"));
     }
+}
+
+#[test]
+fn issue_1490_folded_resistance_keeps_noise_temperature() {
+    let noise = |card| {
+        let deck = Deck::new(&format!(
+            "resistor noise
+I1 0 a DC 0 AC 1
+R1 a 0 {card}
+.noise V(a) I1 lin 3 1k 3k
+.end"
+        ));
+        output(deck.run("noise", &[]))
+    };
+    let heated = noise("R=1024 dtemp=50");
+    assert_ne!(heated, noise("R=1024"));
+    assert_eq!(noise("R={1024 + 0*abs(v(a))} dtemp=50"), heated);
+}
+
+#[test]
+fn issue_1490_folded_behavioral_resistance_has_no_scalar_sensitivity() {
+    let deck = Deck::new(
+        "folded resistance
+V1 in 0 1
+R1 in out R={1024 + 0*abs(v(in))}
+R2 out 0 1k
+R3 out 0 R={1024 + 0*abs(v(out))} dtemp=50
+.sens v(out)
+.end",
+    );
+    let csv = output(deck.run("sens", &[]));
+    let names: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').next().unwrap())
+        .collect();
+    assert_eq!(names, [r#""v1.dc""#, r#""r2""#]);
+}
+
+#[test]
+fn issue_1490_mixed_scaled_resistor_matches_physical_dimensions() {
+    let deck = Deck::new("");
+    let scaled = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+.options scale=1u
+.model film R(rsh=100 kf=1e-25 af=1 noise=-1)
+R1 in out film l=4 w=2 m=2
+R3 in out R=2k noisy=0
+C1 out 0 1n m=2
+.sens v(out) ac lin 1 1k 1k
+.noise v(out) V1 lin 1 1k 1k";
+    let physical = scaled
+        .replace(".options scale=1u", "")
+        .replace("l=4 w=2", "l=4u w=2u");
+    deck.write("scaled.scs", scaled);
+    deck.write("physical.scs", &physical);
+    for cmd in ["noise", "sens"] {
+        let csv = output(deck.run_netlist("scaled.scs", cmd, &[]));
+        assert_eq!(csv, output(deck.run_netlist("physical.scs", cmd, &[])));
+        if cmd == "sens" {
+            assert!(
+                csv.contains(r#""r1",200,"#) && csv.contains(r#""c1",0.000000001,"#),
+                "{csv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1490_mixed_spice_resistors_keep_noise_and_sensitivity() {
+    let deck = Deck::new("");
+    let args = ["--probe", "v(out)"];
+    let mixed = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice";
+    for card in [
+        "R=1k noisy=0",
+        "R=1k dtemp=300",
+        "R='1k*(1+0.1*v(out))' noisy=0",
+    ] {
+        let body = format!("R1 in out {card}\n.noise v(out) V1 dec 1 1k 1k");
+        deck.write(
+            "test.sp",
+            &format!("reference\nV1 in 0 dc 1 ac 1\nR2 out 0 1k\n{body}"),
+        );
+        deck.write("test.scs", &format!("{mixed}\n{body}"));
+        assert_eq!(
+            output(deck.run_netlist("test.scs", "noise", &args)),
+            output(deck.run("noise", &args)),
+            "{card}"
+        );
+    }
+    for (card, slope) in [("R=2k", -1. / 9000.), ("R=2k noisy=0 m=2", -1. / 8000.)] {
+        deck.write("test.scs", &format!("{mixed}\nR1 in out {card}"));
+        let sens = output(deck.run_netlist("test.scs", "sens", &args));
+        let row = sensitivity_row(&sens, "r1");
+        assert_eq!(row[0], 2000.);
+        close(row[1], slope, 1e-18);
+    }
+    let driven = mixed.replace("vsource", "vsource type=sine ampl=1 freq=1M");
+    deck.write("test.scs", &format!("{driven}\nR1 in out R=1k noisy=0"));
+    let hb = output(deck.run_netlist(
+        "test.scs",
+        "hb",
+        &[
+            "--probe",
+            "v(out)",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "3",
+            "--pnoise",
+            "1k",
+        ],
+    ));
+    let psd = hb.lines().nth(1).unwrap().split(',').nth(1).unwrap();
+    close(psd.parse().unwrap(), 4.1440179735e-18, 1e-30);
 }
 
 #[test]
@@ -5055,6 +5194,140 @@ Vin out 0 2",
     d.write("test.sp","simulator lang=spectre\nmodel load osdi module=resistor\n+ resistance=1k label=\"Sample string\"\ncell (out 0) load\ndrive (out 0) vsource dc=1");
     let dc = output(d.run("dc", &["--probe", "i(drive)", "--osdi", "fixture.osdi"]));
     close(dc.lines().nth(1).unwrap().parse().unwrap(), -1e-3, 1e-12);
+}
+
+#[test]
+fn issue_1561_escaped_probe_delimiters_are_not_expression_syntax() {
+    let deck = Deck::new("");
+    for probe in [r"v(a\,b)", r"v(a\(b)", r"v(a\)b)", r"i(v\,1)"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+v1 (a 0) vsource dc=2
+v2 (b 0) vsource dc=1
+b1 (y 0) bsource v=\"{probe}\"
+op1 dc"
+            ),
+        );
+        let run = deck.run_netlist("test.scs", "dc", &["--probe", "v(y)"]);
+        assert_eq!(run.status.code(), Some(3), "{probe}: {run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("escaped probe delimiter"),
+            "{probe}: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_1561_direct_dc_rebinds_an_escaped_inline_source() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v\<1\> (out 0) driver dc=0
+load (out 0) resistor r=1k
+inline subckt driver (p n) dc=0
+  driver (p n) vsource dc=2*dc
+ends driver
+dc1 dc dev=v\<1\> param=dc values=[0 0.5 1]",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(out)"])),
+        "v_3c_1_3e__dc,v(out)\n0,0\n0.5,1\n1,2\n"
+    );
+}
+
+#[test]
+fn issue_1561_dotted_device_has_a_valid_sweep_column() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+v1 (in 0) vsource dc=1
+x1.r1 (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=x1.r1 param=r values=[1k 3k] {
+op1 dc
+}",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(d)"])),
+        "x1_2e_r1_r,v(d)\n1000,0.5\n3000,0.25\n"
+    );
+}
+
+#[test]
+fn issue_1561_escaped_sweep_devices_and_model_alters_bind_by_name() {
+    let deck = Deck::new("");
+    for (cmd, analysis) in [("dc", "op1 dc"), ("ac", "ac1 ac freq=1k")] {
+        let source = format!(
+            r"simulator lang=spectre
+v1 (in 0) vsource dc=1 mag=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=r\<1\> param=r values=[1k 3k] {{
+{analysis}
+}}"
+        );
+        deck.write("test.scs", &source);
+        deck.write("plain.scs", &source.replace(r"r\<1\>", "r1"));
+        let rows = |file| {
+            let csv = output(deck.run_netlist(file, cmd, &["--probe", "v(d)"]));
+            csv.split_once('\n').unwrap().1.to_owned()
+        };
+        assert_eq!(rows("test.scs"), rows("plain.scs"));
+    }
+    let model = r"simulator lang=spectre
+V1 (in 0) vsource dc=0.7
+model clamp\<1\> diode is=1p rs=1
+D1 (in 0) clamp\<1\>
+op1 dc
+a alter mod=clamp\<1\> param=rs value=100";
+    deck.write("test.scs", model);
+    deck.write("plain.scs", &model.replace(r"clamp\<1\>", "clamp"));
+    let current = |file| output(deck.run_netlist(file, "dc", &["--probe", "i(V1)"]));
+    assert_eq!(current("test.scs"), current("plain.scs"));
+}
+
+#[test]
+fn issue_1561_spectre_escaped_names_in_bsource_and_alter() {
+    let deck = Deck::new("");
+    for shunt in ["", "simulator lang=spice\n.options rshunt=1e12"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in d\<0\>) resistor r=1k
+r2 (d\<0\> 0) resistor r=1k
+b1 (y 0) bsource v=v(d\<0\>)*2
+save y d\<0\>
+op1 dc
+{shunt}"
+            ),
+        );
+        let csv = output(deck.run_netlist("test.scs", "dc", &[]));
+        let (header, row) = csv.split_once('\n').unwrap();
+        assert_eq!(header, "v(y),v(d<0>)");
+        let (y, d) = row.trim().split_once(',').unwrap();
+        close(y.parse().unwrap(), 1., 1e-9);
+        close(d.parse().unwrap(), 0.5, 1e-9);
+    }
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+save d
+a alter dev=r\<1\> param=r value=3k
+op1 dc",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &[])),
+        "alter,v(d)\n1,0.25\n"
+    );
 }
 
 #[test]
@@ -18800,6 +19073,65 @@ fn issue_0915_transient_export_perturbs_the_flattened_stamp_in_card_units() {
             .find_map(|s| s.strip_prefix("c1 c 0 "))
             .unwrap();
         close(c.parse::<f64>().unwrap() / value, 1., 1e-14);
+    }
+}
+
+#[test]
+fn issue_1563_dc_when_accepts_a_rounded_arrival_at_from() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -3 3 0.3
+.meas dc x WHEN v(o)=0.3 FROM=0.3
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.3);
+}
+
+#[test]
+fn issue_1563_dc_when_accepts_rounded_arrivals_on_an_offset_grid() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -1 1 0.1
+.meas dc x WHEN v(o)=0.7 FROM=-1 TO=0.7
+.meas dc small WHEN v(o)=0.1 FROM=-1 TO=0.1
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.7);
+    // Even with a fused multiply-add the eleventh step is four ulps high.
+    assert_eq!(m["small"].number(), 0.1);
+}
+
+#[test]
+fn issue_1563_dc_when_includes_crossings_at_decimal_window_limits() {
+    let deck = Deck::new(
+        "absolute value
+V1 o 0 0
+R1 o 0 1k
+B1 q 0 V=abs(v(o)-0.5)
+.dc V1 0 1 0.1
+.meas dc last WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.7
+.meas dc second WHEN v(q)=0.2 CROSS=2 FROM=0 TO=0.7
+.meas dc first WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.3
+.meas dc before WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.699
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    for (name, expected) in [
+        ("last", 0.7),
+        ("second", 0.7),
+        ("first", 0.3),
+        ("before", 0.3),
+    ] {
+        close(m[name].number(), expected, 1e-15);
     }
 }
 

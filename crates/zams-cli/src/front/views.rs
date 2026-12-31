@@ -1,4 +1,5 @@
-//! Instance bindings override cell bindings, which override the default liblist.
+//! Instance bindings override cell bindings, then the nearest enclosing liblist
+//! and finally the default liblist. A use rule applies only to its own call.
 //! A liblist searches sibling views in order. Explicit spice ends the search.
 //! IE fields cascade down case-sensitive instance paths.
 //! A decimal index in a path such as Xlane[0].Xbit[03] is part of the
@@ -47,6 +48,12 @@ struct VerylBinding {
     top: Option<String>,
 }
 
+#[derive(Clone)]
+struct CellBinding {
+    views: Vec<View>,
+    inherit: bool,
+}
+
 /// Keep the IEEE design name for hierarchy matching. Plain netlists have
 /// an anonymous root, conventionally qualified as `top`.
 #[derive(Clone, Default)]
@@ -58,7 +65,7 @@ pub(crate) struct Config {
     veryl: BTreeMap<String, VerylBinding>,
     default_project: Option<VerylBinding>,
     instance_lists: BTreeMap<String, Vec<View>>,
-    cells: BTreeMap<String, Vec<View>>,
+    cells: BTreeMap<String, CellBinding>,
     default_list: Vec<View>,
     pub(crate) fallback: BTreeSet<String>,
     pub default_ie: IeCard,
@@ -281,6 +288,7 @@ pub(crate) fn parse_at(src: &str, dir: &Path) -> Result<Config> {
                 let parse = |name: &str| {
                     parse_view(selector, name).map_err(|e| format!("{}: {e}", rule.span))
                 };
+                let inherit = matches!(rule.action, ConfigAction::Liblist(_));
                 let views = match rule.action {
                     ConfigAction::Use(target) => {
                         let view = parse(target.rsplit('.').next().unwrap())?;
@@ -313,7 +321,7 @@ pub(crate) fn parse_at(src: &str, dir: &Path) -> Result<Config> {
                         }
                         if config
                             .cells
-                            .insert(master.to_ascii_lowercase(), views)
+                            .insert(master.to_ascii_lowercase(), CellBinding { views, inherit })
                             .is_some()
                         {
                             return Err(format!("{}: duplicate cell {cell}", rule.span).into());
@@ -1026,6 +1034,9 @@ impl VerylProjects {
 #[derive(Default)]
 pub(super) struct Resolver {
     missing: BTreeMap<String, String>,
+    // Key by actual call path, since two calls of the same master may
+    // inherit different search orders, even after selecting an adapter.
+    lists: BTreeMap<String, Vec<View>>,
     // A shared config can match one island and miss a child in another.
     // Keep the enclosing call site for paths that require descent.
     parents: BTreeMap<String, Option<zams_solve::SourceLine>>,
@@ -1045,6 +1056,19 @@ pub(super) enum Selection<'a> {
     Spice,
     Adapter(&'a str),
     Unavailable,
+}
+
+fn enclosing_list<'a>(
+    lists: &'a BTreeMap<String, Vec<View>>,
+    mut prefix: &str,
+) -> Option<&'a [View]> {
+    while !lists.is_empty() && !prefix.is_empty() {
+        prefix = prefix.rsplit_once('.').map_or("", |(parent, _)| parent);
+        if let Some(list) = lists.get(prefix) {
+            return Some(list);
+        }
+    }
+    None
 }
 
 impl Resolver {
@@ -1079,6 +1103,12 @@ impl Resolver {
         }
         Ok(Self {
             missing,
+            lists: config
+                .instance_lists
+                .get(config.root())
+                .map(|list| (String::new(), list.clone()))
+                .into_iter()
+                .collect(),
             ..Default::default()
         })
     }
@@ -1098,7 +1128,10 @@ impl Resolver {
                 })
         {
             self.parents.insert(prefix.to_owned(), None);
-        } else if request.is_none() && !config.searches_cells() {
+        } else if request.is_none()
+            && !config.searches_cells()
+            && enclosing_list(&self.lists, prefix).is_none()
+        {
             return None;
         }
         let path = request.unwrap_or_else(|| format!("{}.{prefix}", config.root()));
@@ -1142,13 +1175,19 @@ impl Resolver {
         }
         let path = path.as_str();
         let child = &owner.children[master];
-        let choices = config
-            .views
-            .get(path)
-            .map(std::slice::from_ref)
-            .or_else(|| config.instance_lists.get(path).map(Vec::as_slice))
-            .or_else(|| config.cells.get(master).map(Vec::as_slice))
-            .unwrap_or(&config.default_list);
+        let choices = if let Some(view) = config.views.get(path) {
+            std::slice::from_ref(view)
+        } else if let Some(list) = config.instance_lists.get(path) {
+            self.lists.insert(prefix.to_owned(), list.clone());
+            list.as_slice()
+        } else if let Some(cell) = config.cells.get(master) {
+            if cell.inherit {
+                self.lists.insert(prefix.to_owned(), cell.views.clone());
+            }
+            cell.views.as_slice()
+        } else {
+            enclosing_list(&self.lists, prefix).unwrap_or(&config.default_list)
+        };
         for (i, &choice) in choices.iter().enumerate() {
             let Some(view) = suffix(choice) else { break };
             child
@@ -1323,7 +1362,11 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
                 let reason = super::subcircuits::cycle(names, &selected.name);
                 return Err(super::located(line, format!("{prefix}: {reason}")).into());
             }
-            if config.searches_cells() || resolver.parents.contains_key(&prefix) {
+            if config.searches_cells()
+                || resolver.parents.contains_key(&prefix)
+                || resolver.lists.contains_key(&prefix)
+                || enclosing_list(&resolver.lists, &prefix).is_some()
+            {
                 instances += 1;
                 if instances > super::MAX_INSTANCES {
                     return Err(super::located(
@@ -1386,6 +1429,62 @@ mod tests {
             assert!(
                 error.to_string().contains("expansion limit of 1048576"),
                 "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ieee_descendants_inherit_only_liblist_rules() -> Result<()> {
+        let mut cards = crate::cards::Cards {
+            lines: spice(
+                ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt leaf__osdi p
+R1 p 0 30
+.ends
+.subckt middle p
+Xu p leaf
+.ends
+.subckt stage p
+Xm p middle
+.ends
+Xa a stage
+Xb b stage",
+            ),
+            ..Default::default()
+        };
+        for (rules, a, b) in [
+            ("instance top.Xa liblist osdi spice;", 30., 10.),
+            (
+                "default liblist spice; cell stage liblist osdi spice;",
+                30.,
+                30.,
+            ),
+            (
+                "cell stage liblist osdi spice; instance top.Xa.Xm liblist spice;",
+                10.,
+                30.,
+            ),
+            (
+                "cell stage liblist osdi spice; cell middle use spice;",
+                30.,
+                30.,
+            ),
+            (
+                "cell stage liblist osdi spice; cell leaf use spice;",
+                10.,
+                10.,
+            ),
+        ] {
+            cards.cosim_config = Some(parse(&format!(
+                "config c; design work.top; {rules} endconfig"
+            ))?);
+            assert_eq!(
+                resistances(&cards)?,
+                BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+                "{rules}"
             );
         }
         Ok(())
@@ -2414,6 +2513,7 @@ restored dc
                     "config c; design work.chip;
                 instance chip.Xa.Xmid.Xinner use models.{view};
                 cell work.stage liblist osdi rtl;
+                cell wrapper liblist spice;
                 instance chip.Xc use spice;
                 default liblist spice veryl;
                 endconfig : c"

@@ -257,7 +257,7 @@ For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` p
 | `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
-With `rshunt`, positive `cshunt` or `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero `cshunt` has no effect.
+With `rshunt`, positive `cshunt` or positive `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero value for `cshunt` or `--cmin` has no effect.
 
 Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a deterministic transient. A qualified BSIM4 or PSP103 device can sleep when every terminal and private voltage moves by at most 250 µV between accepted steps. During Newton iteration the voltages must stay within 125 µV of the native linearization. The solver predicts current and charge separately and balances electrical currents and charge transfers on the bulk or implicit ground return. A private block can reuse its factors only for the same Jacobian, integration coefficient and passive stamp.
 

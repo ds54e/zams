@@ -147,15 +147,30 @@ fn cards(
     Ok(())
 }
 
-pub(crate) fn point(
+type SweepPoint = (BTreeMap<String, f64>, SpiceDeck);
+
+fn sweep<'a>(
+    template: &'a SpiceTemplate,
+    params: &'a BTreeMap<String, f64>,
+) -> Result<impl ExactSizeIterator<Item = Result<SweepPoint, Error>> + 'a, Error> {
+    let parse = |e: zams_api::AmsError| Error::Parse(e.to_string());
+    let points = template.sweep_with_parameters(params).map_err(parse)?;
+    if points.len() > 1_000_000 {
+        return Err(invalid("too many sweep points"));
+    }
+    Ok(points.map(move |p| p.map_err(parse)))
+}
+
+pub(crate) fn single_point(
     template: &SpiceTemplate,
-    index: usize,
     params: &BTreeMap<String, f64>,
+    message: &str,
 ) -> Result<SpiceDeck, Error> {
-    let values: Vec<_> = params.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-    template
-        .point_with_parameters(index, &values)
-        .map_err(|e| Error::Parse(e.to_string()))
+    let mut points = sweep(template, params)?;
+    if points.len() != 1 {
+        return Err(Error::Unsupported(message.into()));
+    }
+    Ok(points.next().unwrap()?.1)
 }
 
 fn parameter_name(name: &str, value: f64) -> Result<String, Error> {
@@ -450,8 +465,8 @@ impl Session {
                 {
                     return Err(Error::Missing(format!("unknown parameter {name}")));
                 }
-                for i in 0..template.grid().point_count() {
-                    Self::validate_point(&point(template, i, &candidate)?, saves)?;
+                for point in sweep(template, &candidate)? {
+                    Self::validate_point(&point?.1, saves)?;
                 }
             }
         }
@@ -491,12 +506,11 @@ impl Session {
                     .into(),
             ));
         };
-        if template.grid().point_count() != 1 {
-            return Err(Error::Unsupported(
-                "OP sensitivity requires a single deck point".into(),
-            ));
-        }
-        let bias = point(template, 0, &self.params)?;
+        let bias = single_point(
+            template,
+            &self.params,
+            "OP sensitivity requires a single deck point",
+        )?;
         sensitivity::op(&bias, &deck.source, self.workers, probe, names)
     }
 
@@ -511,13 +525,9 @@ impl Session {
                 template, saves, ..
             } => (template, saves),
         };
-        let grid = template.grid();
         let mut columns = vec![];
-        for i in 0..grid.point_count() {
-            let d = point(template, i, &self.params)?;
-            let axes = grid
-                .coordinates(i)
-                .map_err(|e| Error::Parse(e.to_string()))?;
+        for point in sweep(template, &self.params)? {
+            let (axes, d) = point?;
             plot::append(&mut columns, &d, saves, axes, kind, self.workers)?;
         }
         Ok(columns)
@@ -593,6 +603,65 @@ X2 a2 b2 cell tj=77
     }
 
     #[test]
+    fn session_edits_rebind_sweep_coordinates_and_values() -> Result<(), Error> {
+        let mut session = Session::new(1)?;
+        let op = AnalysisKind::Op;
+        let check = |s: &Session, axes: &[(&str, &[f64])], expected: &[f64]| -> Result<(), Error> {
+            let result = s.eval(op, true)?;
+            for workers in [4, 8] {
+                compare(op, &result, &s.clone_with_workers(workers)?.eval(op, true)?)?;
+            }
+            assert_eq!(result.len(), axes.len() + 1, "{result:?}");
+            for ((label, values), &(name, coords)) in result.iter().zip(axes) {
+                assert_eq!(label, name);
+                assert_eq!(values, coords);
+            }
+            let (label, values) = result.last().unwrap();
+            assert_eq!(label, "v(out)");
+            assert_eq!(values.len(), expected.len());
+            for (v, want) in values.iter().zip(expected) {
+                assert!((v - want).abs() < 1e-14, "{result:?}");
+            }
+            Ok(())
+        };
+        let deck = "divider
+.param q=1k r=1 t0=77
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {r}
+.save v(out)
+.step param r list {q} {2*q}
+.op
+.end";
+        session.source(deck, None)?;
+        check(&session, &[("r", &[1000., 2000.])], &[0.5, 2. / 3.])?;
+        session.patch_param("q", 2000.)?;
+        check(&session, &[("r", &[2000., 4000.])], &[2. / 3., 0.8])?;
+        session.set_param("r", 5000.)?;
+        check(&session, &[], &[5. / 6.])?;
+
+        let range = deck.replace("list {q} {2*q}", "1k {q} 1k\n.temp 27 77");
+        session.source(&range, None)?;
+        session.patch_params(&[("q", 3000.), ("temp", 27.)])?;
+        assert!(session.patch_param("q", 0.).is_err());
+        check(
+            &session,
+            &[("r", &[1000., 2000., 3000.])],
+            &[0.5, 2. / 3., 0.75],
+        )?;
+
+        let temp = deck
+            .replace("{r}", "1k tc1=0.01")
+            .replace(".step param r list {q} {2*q}", ".temp {t0} {t0+50}");
+        session.source(&temp, None)?;
+        session.set_param("t0", 27.)?;
+        check(&session, &[("temp", &[27., 77.])], &[0.5, 0.6])?;
+        session.set_temp(50.)?;
+        check(&session, &[], &[1.23 / 2.23])?;
+        Ok(())
+    }
+
+    #[test]
     fn successive_temperature_edits_replace_the_grid_and_each_other() -> Result<(), Error> {
         let mut session = Session::new(1)?;
         session.source(
@@ -604,11 +673,11 @@ X2 a2 b2 cell tj=77
         };
         assert_eq!(read(&session)?, [27., 77.]);
         session.set_param("temper", 125.)?;
-        assert_eq!(read(&session)?, [125., 125.]);
+        assert_eq!(read(&session)?, [125.]);
         session.set_temp(35.)?;
-        assert_eq!(read(&session)?, [35., 35.]);
+        assert_eq!(read(&session)?, [35.]);
         session.patch_param("temper", 60.)?;
-        assert_eq!(read(&session)?, [60., 60.]);
+        assert_eq!(read(&session)?, [60.]);
         for edits in [
             [("temp", 35.), ("temper", 60.)],
             [("TeMpEr", 60.), ("TEMP", 35.)],
@@ -617,7 +686,7 @@ X2 a2 b2 cell tj=77
                 session.patch_params(&edits),
                 Err(Error::Invalid(message)) if message.contains("duplicate parameter")
             ));
-            assert_eq!(read(&session)?, [60., 60.]);
+            assert_eq!(read(&session)?, [60.]);
         }
         Ok(())
     }

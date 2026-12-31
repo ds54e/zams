@@ -160,6 +160,30 @@ impl Source {
         rise: f64,
         fall: f64,
     ) -> Result<Vec<(f64, f64)>> {
+        Self::binary_points(bits, levels, delay, period, rise, fall, false)
+    }
+
+    /// HSPICE PAT centres each ramp on the boundary between unlike bits.
+    pub fn pat_points(
+        bits: &[u8],
+        levels: [f64; 2],
+        delay: f64,
+        period: f64,
+        rise: f64,
+        fall: f64,
+    ) -> Result<Vec<(f64, f64)>> {
+        Self::binary_points(bits, levels, delay, period, rise, fall, true)
+    }
+
+    fn binary_points(
+        bits: &[u8],
+        levels: [f64; 2],
+        delay: f64,
+        period: f64,
+        rise: f64,
+        fall: f64,
+        centered: bool,
+    ) -> Result<Vec<(f64, f64)>> {
         const MAX_POINTS: usize = 1_000_000;
         if bits.len().saturating_mul(2) > MAX_POINTS {
             return Err(error(format!(
@@ -185,8 +209,17 @@ impl Source {
             let next = levels[(bit - b'0') as usize];
             if value != next {
                 let t = delay + i as f64 * period;
-                let end = t + if bit == b'1' { rise } else { fall };
-                points.extend([(t, value), (end, next)]);
+                let width = if bit == b'1' { rise } else { fall };
+                let (start, end) = if centered {
+                    // Consecutive full-period ramps can round past one another.
+                    (
+                        (t - width / 2.).max(points.last().unwrap().0),
+                        t + width / 2.,
+                    )
+                } else {
+                    (t, t + width)
+                };
+                points.extend([(start, value), (end, next)]);
                 value = next;
             }
         }

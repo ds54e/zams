@@ -1132,9 +1132,12 @@ impl Timeline {
                 .map(|last| last.time)
         };
         let mut protected = Vec::new();
+        let mut protected_slopes = Vec::new();
         if let Some(right) = right {
             let dense = right.dense.unwrap();
             for binding in self.bindings.values() {
+                let id = binding.port.0;
+                let previous = sim.norton[id].slope_above;
                 // Use the original polynomial and physical-time rounding, including a
                 // crossing already consumed at precisely this input's timestamp.
                 binding.observe(
@@ -1145,6 +1148,16 @@ impl Timeline {
                     &mut norton_events,
                     norton::MAX_DENSE_PUBLICATIONS,
                 )?;
+                if sim.norton[id].slope_above.is_some()
+                    && previous != sim.norton[id].slope_above
+                    && protected_time((binding.part, binding.slot))
+                        .is_some_and(|time| time > dense.start)
+                {
+                    let port = &sim.circuit.norton_ports()[id];
+                    if let Some(tolerance) = port.replay_tolerance(&dense, sim.config.rtol) {
+                        protected_slopes.push((id, tolerance));
+                    }
+                }
             }
             for (index, g) in sim
                 .guards
@@ -1170,6 +1183,14 @@ impl Timeline {
         }
         while sim.time < end {
             let (dense, mut fresh) = sim.step_reporting(end, CrossingReport::Boundary)?;
+            if dense.end == end {
+                // Use the last *shortened* step, before applying the host
+                // drive. The original polynomial supplied the delivered side.
+                for &(id, tolerance) in &protected_slopes {
+                    let port = &sim.circuit.norton_ports()[id];
+                    sim.norton[id].replayed_slope = port.replay_slope(&dense, tolerance);
+                }
+            }
             // Filter a simultaneous batch once. Replay only the portion
             // after each consumed edge, in original guard order.
             if !protected.is_empty() {
@@ -2129,6 +2150,7 @@ impl AnalogSolverBridge {
         }
         group.sim.norton[port.0].band = band;
         group.sim.norton[port.0].slope_above = None;
+        group.sim.norton[port.0].replayed_slope = None;
         group.bindings.insert(slot, binding);
         group.anchor.state = group.sim.snapshot()?;
         self.add_producer(part);
@@ -2719,21 +2741,29 @@ impl AmsBridge for AnalogSolverBridge {
                 state.rounds = Some((phi, rounds));
             }
             let before = sim.guards.clone();
+            let rates: Vec<_> = group
+                .bindings
+                .values()
+                .filter(|b| sim.norton[b.port.0].replayed_slope.is_some())
+                .filter_map(|b| Some((*b, b.rc_slope(&sim)?)))
+                .collect();
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
-            // At a threshold the open interval determines the new level.
-            // Re-sampling the equality during an unrelated drive must not
-            // undo that delivery. The root can round just before phi while
-            // its original dense interval still covers the exchange.
-            // A real pad or rail jump still takes effect.
+            // A root can round just before phi, or move past it during
+            // replay on a shortened mesh. Preserve the delivered side through
+            // the original dense interval unless the pad or a rail jumps.
             for (index, guard) in before.iter().enumerate() {
                 if guard.can_enter_x()
-                    && group
-                        .delivered
-                        .get(&(guard.part, guard.slot))
-                        .is_some_and(|d| d.at <= phi && phi <= d.recorded)
+                    && (guard.replaying_delivery()
+                        || group
+                            .delivered
+                            .get(&(guard.part, guard.slot))
+                            .is_some_and(|d| {
+                                (d.at <= phi && phi <= d.recorded)
+                                    || (d.at >= left.at && d.recorded > phi)
+                            }))
                     && guard.same_sample(&seed.x_minus, &sim.x)
                 {
-                    sim.guards[index].restore(guard.memory());
+                    sim.guards[index].restore_delivery(guard.memory());
                     crossings.retain(|e| {
                         (e.part, e.slot, e.driver) != (guard.part, guard.slot, guard.driver)
                     });
@@ -2749,6 +2779,15 @@ impl AmsBridge for AnalogSolverBridge {
                     &mut events,
                     usize::MAX,
                 )?;
+            }
+            // A real feedback step can be smaller than the interpolation
+            // error. Check both one-sided RC rates at exactly the drive time.
+            for (binding, (incoming_rate, incoming_scale)) in rates {
+                if binding.rc_slope(&sim).is_some_and(|(rate, scale)| {
+                    (rate - incoming_rate).abs() > 64. * f64::EPSILON * scale.max(incoming_scale)
+                }) {
+                    sim.norton[binding.port.0].replayed_slope = None;
+                }
             }
             self.prepared.push(Prepared {
                 group: i,

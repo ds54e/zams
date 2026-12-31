@@ -13,7 +13,8 @@ use std::io::{Read, Write};
 // v19 selects the installed SG13CMOS5L typical corner for plain includes.
 // v20 retains cards following .end in included files.
 // v21 preserves $G_ node names on .global declarations.
-const SCHEMA: &[u8] = b"zams-spice-cards-v21";
+// v22 separates sequential and compatibility parsing from ordinary analyses.
+const SCHEMA: &[u8] = b"zams-spice-cards-v22";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -44,8 +45,10 @@ impl Disk {
         (meta.is_dir() && !meta.permissions().readonly()).then_some(dir)
     }
 
-    fn identity(&self, target: &IncludeTarget) -> Option<String> {
+    fn identity(&self, target: &IncludeTarget, invocation: Invocation) -> Option<String> {
         let mut key = Encoder(SCHEMA.to_vec());
+        key.number(usize::from(invocation.sequential));
+        key.number(usize::from(invocation.command == Some("compat")));
         key.string(target.0.to_str()?);
         key.string(target.1.as_deref().unwrap_or_default());
         key.string(self.hashes.get(&target.0)?);
@@ -159,7 +162,7 @@ impl BinStore {
 
 impl CardCache {
     pub(super) fn restore(&mut self, root: &IncludeTarget, invocation: Invocation) -> Option<()> {
-        let root_key = self.disk.identity(root)?;
+        let root_key = self.disk.identity(root, invocation)?;
         // The verified manifest checksum is also the tree key.
         let (manifest, key) = self.disk.read(&root_key, "deps")?;
         let mut edges = Decoder(&manifest[64..]);
@@ -179,7 +182,7 @@ impl CardCache {
                     return None;
                 }
                 source = self.source(&target.0).ok()?.clone();
-                if self.disk.identity(target)? != *expected.get(target)? {
+                if self.disk.identity(target, invocation)? != *expected.get(target)? {
                     return None;
                 }
                 parent_index = parent;
@@ -215,7 +218,7 @@ impl CardCache {
         let mut validated = validated.into_iter();
         let mut parsed = Vec::new();
         for (index, (target, cards)) in targets.into_iter().zip(decoded).enumerate() {
-            if index != 0 && self.disk.identity(&target)? != *expected.get(&target)? {
+            if index != 0 && self.disk.identity(&target, invocation)? != *expected.get(&target)? {
                 return None;
             }
             // Bind each action to exactly the edge checked above. Repeated
@@ -302,9 +305,9 @@ impl CardCache {
         })
     }
 
-    pub(super) fn publish(&self, root: &IncludeTarget) -> Option<()> {
+    pub(super) fn publish(&self, root: &IncludeTarget, invocation: Invocation) -> Option<()> {
         self.disk.directory()?;
-        let root_key = self.disk.identity(root)?;
+        let root_key = self.disk.identity(root, invocation)?;
         let mut manifest = Encoder(root_key.as_bytes().to_vec());
         let mut targets = vec![root.clone()];
         let mut seen = BTreeSet::from([root.clone()]);
@@ -319,7 +322,7 @@ impl CardCache {
                     manifest.number(index);
                     manifest.number(edge.origin.line);
                     manifest.string(&edge.raw);
-                    manifest.string(&self.disk.identity(child)?);
+                    manifest.string(&self.disk.identity(child, invocation)?);
                     if seen.insert(child.clone()) {
                         targets.push(child.clone());
                     }
@@ -1122,7 +1125,9 @@ M1 d g 0 0 nch l=1u w=1u
         let hash = digest(&fs::read(&path)?[..])?;
         let cards = fixture.read_cards()?;
         let disk = &cards.preloaded.disk;
-        let key = disk.identity(&(path.clone(), Some("tt".into()))).unwrap();
+        let key = disk
+            .identity(&(path.clone(), Some("tt".into())), cards.invocation)
+            .unwrap();
         for schema in [
             b"zams-spice-cards-v2",
             b"zams-spice-cards-v3",
@@ -1244,7 +1249,7 @@ M1 d g 0 0 nch l=1u w=1u
             zams_api::clean_canonicalize(&fixture.pdk.0.join("kit.lib"))?,
             Some("tt".into()),
         );
-        let key = disk.identity(&root).unwrap();
+        let key = disk.identity(&root, cards.invocation).unwrap();
         let (_, tree_key) = disk.read(&key, "deps").unwrap();
         let (mut tree, _) = disk.read(&tree_key, "tree").unwrap();
         let name = b"leaf.inc";

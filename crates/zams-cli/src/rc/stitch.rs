@@ -107,18 +107,8 @@ impl Network {
                     "wire provenance requires original resistors",
                 ));
             }
-            // Host terminals, including an independently driven return, may
-            // also appear as ordinary unannotated DSPF endpoints.
-            for line in &cards.lines {
-                for (text, _) in cards.stream_line(line) {
-                    for token in text.split_whitespace().skip(1) {
-                        if let Some(&node) = self.names.get(&token.to_ascii_lowercase()) {
-                            self.ports.insert(node);
-                        }
-                    }
-                }
-            }
-            self.collapse();
+            self.protect_probes(cards, flags, None);
+            self.collapse(cards, flags);
         }
         if flags.contains_key("--erc") {
             // Keep ties between distinct host ports visible to ERC. A SPICE
@@ -128,8 +118,78 @@ impl Network {
         }
         Ok(())
     }
-    fn collapse(&mut self) {
+
+    // Imported networks use deck names. A replacement cell owns local
+    // names, so a probe of x1.y:2 must keep y:2 in the shared master.
+    fn protect_probes(
+        &mut self,
+        cards: &Cards,
+        flags: &BTreeMap<String, String>,
+        mut stitched: Option<&mut BTreeSet<String>>,
+    ) {
+        let import = stitched.is_none();
+        let mut protect = |name: &str| {
+            let name = crate::cards::lowercase(name);
+            if let Some(&node) = self.names.get(name.as_ref()) {
+                self.ports.insert(node);
+            }
+            let Some(paths) = &mut stitched else { return };
+            let Some((_, tap)) = name.rsplit_once('.') else {
+                return;
+            };
+            if let Some(&node) = self.names.get(tap) {
+                self.ports.insert(node);
+                if tap.contains(':') {
+                    paths.insert(name.into_owned());
+                }
+            }
+        };
+        let mut scan = |args: &str, host: bool| {
+            if host {
+                args.split_whitespace().for_each(&mut protect);
+            }
+            // A voltage probe can occur inside a quoted expression.
+            // Keep both terminals, including indices such as bus(3).
+            for (i, _) in args.match_indices(['v', 'V']) {
+                let tail = &args[i..];
+                if tail[1..].trim_start().starts_with('(') {
+                    let len = crate::expr::identifier_or_probe_len(tail);
+                    crate::front::terminal_fields(tail[1..len].trim_start()).for_each(&mut protect);
+                }
+            }
+        };
+        for line in &cards.lines {
+            for (text, _) in cards.stream_line(line) {
+                let args = split(text).1;
+                // Imported networks may also share unannotated host terminals.
+                scan(args, import);
+            }
+        }
+        if let Some(probes) = flags.get("--probe") {
+            scan(probes, false);
+        }
+    }
+
+    fn collapse(&mut self, cards: &Cards, flags: &BTreeMap<String, String>) {
         const LIMIT: f64 = 1e-6;
+        // Shunts are stamped once per named node after elaboration. Keep the
+        // original taps if any point could enable one, including expressions
+        // whose values are not known until the sweep is bound.
+        if flags.contains_key("--cmin")
+            || cards.lines.iter().any(|line| {
+                let (cmd, args) = split(&line.text);
+                (cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options"))
+                    && ["rshunt", "cshunt"].iter().any(|key| {
+                        match crate::cards::scalar_option(args, key) {
+                            Ok(None) => false,
+                            Ok(Some((_, value, _))) => scalar(value).ok().is_none_or(|v| v > 0.),
+                            Err(_) => true,
+                        }
+                    })
+            })
+        {
+            return Self::report_collapse(0, 0.);
+        }
         // Charge even disjoint contractions to the original component. Otherwise
         // alternating links in a long chain could bypass the resistance budget.
         let mut component = self.resistor_roots(&self.boundary_shorts);
@@ -191,6 +251,10 @@ impl Network {
                 p != n
             },
         );
+        Self::report_collapse(count, max);
+    }
+
+    fn report_collapse(count: usize, max: f64) {
         outcome::field("collapsed_count", count.to_string());
         outcome::field("max_component_ohm", max.to_string());
         if !outcome::json() {
@@ -209,6 +273,7 @@ use zams_solve::{SourceLine, SpiceLine};
 
 #[derive(Default, Clone)]
 pub(crate) struct Origins {
+    pub probe_paths: BTreeSet<String>,
     pub masters: BTreeMap<String, String>,
     pub wires: BTreeMap<String, Vec<(usize, String)>>,
 }
@@ -467,7 +532,7 @@ fn finger(name: &str) -> &str {
         .filter(|(_, suffix)| suffix.parse::<usize>().is_ok())
         .map_or(name, |(base, _)| base)
 }
-fn geometry(d: &Device, path: &Path) -> Result<(f64, f64)> {
+fn geometry(d: &Device, path: &Path) -> Result<(f64, f64, [f64; 2])> {
     let bad = |k: &str| {
         error(
             path,
@@ -488,17 +553,18 @@ fn geometry(d: &Device, path: &Path) -> Result<(f64, f64)> {
     if nf.fract() != 0. {
         return Err(bad("nf"));
     }
-    let width = value("w", None)? * nf * value("m", Some(1.))?;
+    let m = value("m", Some(1.))?;
+    let width = value("w", None)? * nf * m;
     if !width.is_finite() || width <= 0. {
         return Err(bad("width"));
     }
-    Ok((width, value("l", None)?))
+    Ok((width, value("l", None)?, [nf, m]))
 }
 
 fn reconcile_mos(path: &Path, original: &Device, d: &Device, line: &mut SpiceLine) -> Result<f64> {
     let bad = |msg: &str| error(path, d.line, 5, &d.name, msg);
-    let (width, length) = geometry(d, path)?;
-    let (expected, original_length) = geometry(original, path)?;
+    let (width, length, factors) = geometry(d, path)?;
+    let (expected, original_length, original_factors) = geometry(original, path)?;
     if length != original_length {
         return Err(bad("conflicting device length"));
     }
@@ -516,7 +582,10 @@ fn reconcile_mos(path: &Path, original: &Device, d: &Device, line: &mut SpiceLin
     // every draw. Copying an inline random call to multiple fingers would
     // turn one sample into independent samples. Likewise we cannot infer
     // per-finger junction geometry or source/drain resistance from a total.
-    let split = d.name != original.name || (width - expected).abs() > 1e-10 * expected;
+    // Equal total widths can still represent different numbers of devices.
+    let split = d.name != original.name
+        || factors != original_factors
+        || (width - expected).abs() > 1e-10 * expected;
     for (key, value) in &original.params {
         if matches!(key.as_str(), "w" | "l" | "nf" | "m" | "sa" | "sb" | "sd") {
             continue;
@@ -953,8 +1022,11 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             .filter(|l| l.text.starts_with('.'))
             .cloned()
             .collect();
+        let mut paths = BTreeSet::new();
+        cell.rc.protect_probes(cards, flags, Some(&mut paths));
+        cards.stitched.probe_paths.extend(paths);
         if flags.contains_key("--collapse-shorts") {
-            cell.rc.collapse();
+            cell.rc.collapse(cards, flags);
         }
         let mut rc = Vec::new();
         cell.rc.write_spice(&mut rc)?;

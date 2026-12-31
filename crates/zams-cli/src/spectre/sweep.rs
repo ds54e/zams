@@ -29,12 +29,23 @@ impl ScopeDepth {
                 self.subckts = self.subckts.saturating_sub(1);
             }
         }
-        if !line.spice {
-            if line.text.starts_with('}') {
-                self.braces = self.braces.saturating_sub(1);
-            }
-            if line.text.ends_with('{') {
-                self.braces += 1;
+        if !line.spice && line.text.contains(['{', '}']) {
+            // A statistics card can open and close several scopes on one
+            // line. Quoted paths and strings do not contribute delimiters.
+            let mut chars = line.text.char_indices();
+            while let Some((_, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '{' => self.braces += 1,
+                    '}' => self.braces = self.braces.saturating_sub(1),
+                    '"' | '\'' => {
+                        // The input reader diagnoses unterminated strings.
+                        let _ = super::input::skip_string(&mut chars, c);
+                    }
+                    _ => {}
+                }
             }
         }
         top
@@ -742,9 +753,12 @@ impl Blocks {
             return Err(format!("{at}: nested sweep exceeds depth limit of {MAX_DEPTH}").into());
         }
         let name = split(&line.text).0;
-        let p = fields(args)
+        let mut p = fields(args)
             .and_then(|w| Params::read(&w))
             .map_err(|e| located(Some(at), e))?;
+        if let Some(dev) = p.0.get_mut("dev") {
+            zams_solve::SpiceTemplate::unescape_spectre_names(dev);
+        }
         if p.0.get("restart").is_some_and(|s| s != "no") {
             return Err(format!("{at}: Spectre sweep supports only restart=no").into());
         }
@@ -999,7 +1013,8 @@ fn direct_dc(line: &Line, instances: &BTreeSet<String>) -> Result<Option<Params>
     let mut p = fields(args)
         .and_then(|w| Params::read(&w))
         .map_err(|e| located(Some(&line.origin), e))?;
-    if let Some(name) = p.0.get("dev") {
+    if let Some(name) = p.0.get_mut("dev") {
+        zams_solve::SpiceTemplate::unescape_spectre_names(name);
         if !instances.contains(name) || p.0.get("param").is_some_and(|v| v != "dc") {
             return Ok(None);
         }
@@ -1049,7 +1064,20 @@ fn device_axis(
 ) -> Result<(RowAxis, Device)> {
     let name = p.raw("dev")?;
     let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
-    let key = format!("{name}_{param}").to_ascii_lowercase();
+    // The device lookup uses its decoded name, but the generated sweep
+    // coordinate must also be a valid scalar parameter identifier.
+    let mut key = String::new();
+    for ch in name.chars() {
+        if !line.spice && "<>[]+-.".contains(ch) {
+            use std::fmt::Write;
+            write!(key, "_{:02x}_", ch as u32)?;
+        } else {
+            key.push(ch);
+        }
+    }
+    key.push('_');
+    key.push_str(&param);
+    key.make_ascii_lowercase();
     if defs.contains_key(&key) {
         return Err(format!("duplicate sweep parameter {key}").into());
     }
@@ -1558,6 +1586,30 @@ fn bind_device(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn issue_1491_escaped_delimiters_do_not_change_scope() -> Result<()> {
+        let deck = r#"simulator lang=spectre
+save a\{ // }
+statistics {
+save b\}
+save c\" }
+op1 dc"#;
+        let flat = super::super::input::read(
+            deck,
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?;
+        let mut scope = ScopeDepth::default();
+        let top: Vec<_> = flat
+            .lines
+            .iter()
+            .map(|line| scope.top_level(line))
+            .collect();
+        assert_eq!(top, [true, true, false, false, true]);
+        Ok(())
+    }
 
     #[test]
     fn restart_no_requires_an_innermost_dc_sweep() -> Result<()> {

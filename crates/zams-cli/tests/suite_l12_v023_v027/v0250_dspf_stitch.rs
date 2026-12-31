@@ -522,6 +522,24 @@ fn mos_mismatch_survives_geometry_only_extraction() {
 }
 
 #[test]
+fn issue_1489_changed_multiplicity_requires_explicit_junctions_and_squares() {
+    let c = Case::new(DECK);
+    for (host, layout) in [("2u", "1u m=2"), ("1u m=2", "2u m=1"), ("2u", "1u nf=2")] {
+        for key in ["ad", "as", "pd", "ps", "nrd", "nrs"] {
+            c.write("d.sp", &DECK.replace("2u", &format!("{host} {key}=1p")));
+            c.write("x.dspf", &DSPF.replace("w=2u", &format!("w={layout}")));
+            let bad = c.run(DC, 3);
+            let d = &bad["diagnostics"].array()[0];
+            assert_eq!(d["code"].string(), "STITCH-005");
+            assert!(d["message"].string().contains(key));
+        }
+    }
+    c.write("d.sp", &DECK.replace("2u", "2u ad=2p"));
+    c.write("x.dspf", &DSPF.replace("w=2u", "w=1u m=2 ad=1p"));
+    c.run(DC, 0);
+}
+
+#[test]
 fn mos_electrical_parameters_are_inherited_and_conflicts_are_named() {
     let deck = DECK.replace("vto=0.4", "vto=0.4 rsh=100");
     let c = Case::new(&deck);
@@ -548,6 +566,78 @@ fn mos_electrical_parameters_are_inherited_and_conflicts_are_named() {
         &DSPF.replace("l=1u", "l=1u ad=2p as=2p pd=2u ps=2u"),
     );
     c.run(DC, 0);
+}
+
+const TAPPED_CELL: &str = "*|DSPF 1.3
+.subckt cell a y
+*|NET y 1f
+*|P (y X 0 0 0)
+*|I (R1:2 R1 2 X 0 0 0)
+Ra y y:1 1e-8
+Rb y:1 y:2 1e-8
+Rw y:2 R1:2 1e-8
+* Instance Section
+R1 a R1:2 5000
+.ends";
+
+#[test]
+fn issue_1585_collapsing_taps_keeps_each_numerical_shunt() {
+    let deck = "shunted divider
+V1 a 0 dc 1 pulse(0 1 0 1n 1n 50n 100n)
+X1 a y cell
+Rl y 0 5k
+.subckt cell a y
+R1 a y 5k
+.ends
+.tran 1n 40n
+.meas tran m avg v(y)
+.end";
+    let c = Case::new(deck);
+    c.write("x.dspf", TAPPED_CELL);
+    let args = ["sim", "d.sp", "--dspf", "x.dspf", "--collapse-shorts"];
+    let plain = c.run(&args, 0);
+    let measure = |j: &Json| j["runs"].array()[0]["measurements"]["m"].number();
+    for zero in ["0", "0p"] {
+        let out = c.run(&[&args[..], &["--cmin", zero]].concat(), 0);
+        assert_eq!(out["summary"]["collapsed_count"].number(), 2.);
+        assert_eq!(measure(&out).to_bits(), measure(&plain).to_bits());
+        assert!(out["diagnostics"].array().is_empty());
+    }
+    c.run(&[&args[..], &["--cmin", "-1p"]].concat(), 2);
+    for (opts, flags) in [
+        (".options rshunt=20k", &[][..]),
+        (".option cshunt = 1p", &[][..]),
+        ("", &["--cmin", "1p"][..]),
+        (".option cshunt=1p", &["--cmin", "0"][..]),
+    ] {
+        c.write("d.sp", &deck.replace(".tran", &format!("{opts}\n.tran")));
+        let args = [&["sim", "d.sp", "--dspf", "x.dspf"][..], flags].concat();
+        let reference = c.run(&args, 0);
+        let collapsed = c.run(&[&args[..], &["--collapse-shorts"]].concat(), 0);
+        assert_eq!(measure(&reference), measure(&collapsed), "{opts} {flags:?}");
+        assert_eq!(collapsed["summary"]["collapsed_count"].number(), 0.);
+    }
+    c.write(
+        "wire.dspf",
+        "*|NET y 0\nRa y y:1 1e-8\nRb y:1 y:2 1e-8\nRw y:2 0 1k",
+    );
+    for (opts, count) in [("RSHUNT=20k", 0.), ("cshunt=0", 2.)] {
+        c.write(
+            "d.sp",
+            &format!("tap shunts\nV1 y 0 1\n.options {opts}\n.end"),
+        );
+        let out = c.run(
+            &[
+                "op",
+                "d.sp",
+                "--parasitics",
+                "wire.dspf",
+                "--collapse-shorts",
+            ],
+            0,
+        );
+        assert_eq!(out["summary"]["collapsed_count"].number(), count);
+    }
 }
 
 #[test]
@@ -779,6 +869,100 @@ fn wrapped_dspf_branches_keep_geometry_and_first_line_across_importers() {
     ] {
         c.write("x.dspf", &format!("*|NET vdd 0\n{bad}"));
         c.run(&["pdk", "rc", "--netlist", "x.dspf"], 3);
+    }
+}
+
+#[test]
+fn issue_1407_short_contraction_keeps_voltage_expression_taps() {
+    let c = Case::new("");
+    c.write(
+        "wire.dspf",
+        "*|DSPF 1.3
+*|NET mid 0
+*|I (R1:2 R1 2 B 0 0 0)
+*|I (R2:1 R2 1 B 0 0 0)
+Rx1 R1:2 mid:1 10
+Rx2 mid:1 mid:2 1e-8
+Rx3 mid:2 mid:3 1e-8
+Rx4 mid:3 R2:1 10",
+    );
+    for source in [
+        "B1 e 0 V=v(mid:3)*2",
+        "B1 e 0 V=v(MID:2,0)*2",
+        "E1 e 0 vol='-2*v(0,mid:3)'",
+        "B1 e 0 V=v( mid:3 )*2",
+        "B1 e 0 V=v (mid:3)*2",
+    ] {
+        c.write(
+            "d.sp",
+            &format!("divider\nV1 in 0 1\nR1 in mid 1k\nR2 mid 0 1k\n{source}\nRe e 0 1k\n.end"),
+        );
+        let out = c.run(
+            &[
+                "dc",
+                "d.sp",
+                "--parasitics",
+                "wire.dspf",
+                "--collapse-shorts",
+                "--probe",
+                "v(e)",
+            ],
+            0,
+        );
+        assert!((rows(&out)[0].at(0) - 1.).abs() < 1e-8, "{source}");
+        assert_eq!(out["summary"]["collapsed_count"].number(), 2.);
+    }
+    c.write(
+        "d.sp",
+        "divider\nV1 in 0 1\nR1 in mid 1k\nR2 mid 0 1k\n.end",
+    );
+    let out = c.run(
+        &[
+            "dc",
+            "d.sp",
+            "--parasitics",
+            "wire.dspf",
+            "--collapse-shorts",
+            "--probe",
+            "v(mid:3)",
+        ],
+        0,
+    );
+    assert!((rows(&out)[0].at(0) - 0.5).abs() < 1e-8);
+    assert_eq!(out["summary"]["collapsed_count"].number(), 2.);
+}
+
+#[test]
+fn issue_1407_stitched_taps_survive_expression_and_cli_probes() {
+    let c = Case::new("");
+    c.write("x.dspf", TAPPED_CELL);
+    for (source, probe, expected, count) in [
+        ("", "v(y)", 0.5, 2.),
+        ("B1 e 0 V=v(x1.y:2)*2", "v(e)", 1., 1.),
+        ("", "v(x1.y:2)", 0.5, 1.),
+        ("", "v(a,x1.y:2)", 0.5, 1.),
+    ] {
+        c.write(
+            "d.sp",
+            &format!(
+                "stitched divider
+V1 a 0 1
+X1 a y cell
+Rl y 0 5k
+.subckt cell a y
+R1 a y 5k
+.ends
+{source}
+.end"
+            ),
+        );
+        let args = ["dc", "d.sp", "--dspf", "x.dspf", "--probe", probe];
+        let reference = c.run(&args, 0);
+        let out = c.run(&[&args[..], &["--collapse-shorts"]].concat(), 0);
+        let value = rows(&out)[0].at(0);
+        assert!((value - expected).abs() < 1e-8, "{source} {probe}");
+        assert!((value - rows(&reference)[0].at(0)).abs() < 1e-8);
+        assert_eq!(out["summary"]["collapsed_count"].number(), count);
     }
 }
 

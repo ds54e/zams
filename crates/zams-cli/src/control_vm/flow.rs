@@ -146,7 +146,7 @@ impl Flow {
                 let (name, list) = cards::split(args);
                 let name = name.to_ascii_lowercase();
                 let list = vm.shared_expansion("foreach list", list)?;
-                let mut values = crate::front::tokens(&list)?
+                let mut values = crate::front::comma_fields(&list)?
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
