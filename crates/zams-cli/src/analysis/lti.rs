@@ -464,7 +464,7 @@ pub(super) fn run(
         .transpose()?;
     let mut excitation = None;
     let mut owners = BTreeMap::new();
-    let (c, typed_noise) = if command == "noise" && flags.contains_key("--sens") {
+    let (mut c, typed_noise) = if command == "noise" && flags.contains_key("--sens") {
         (deck.sensitivity_circuit()?, None)
     } else if command == "noise"
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
@@ -482,6 +482,14 @@ pub(super) fn run(
     };
     if let Some(name) = source {
         c.xf_source(name)?;
+    }
+    if command == "ac" {
+        deck.plan_floats(
+            &mut c,
+            crate::cards::Analysis::Ac,
+            flags,
+            table.requests.iter(),
+        )?;
     }
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     match command {
