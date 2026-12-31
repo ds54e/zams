@@ -8976,7 +8976,10 @@ impl Scope {
         };
         match expr {
             Expr::Voltage(p, n) => Expr::Voltage(terminal(p), terminal(n)),
-            Expr::Current(name) => Expr::Current(self.path_to(&lowercase(name))),
+            Expr::Current(name) if name.contains('%') => {
+                Expr::Current(self.path_to(&lowercase(name)))
+            }
+            Expr::Current(name) => Expr::Current(self.control_branch(name)),
             _ => unreachable!(),
         }
     }

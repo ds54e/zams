@@ -111,6 +111,28 @@ fn special_node_names_survive_probes_measurements_and_raw_output() {
 }
 
 #[test]
+fn issue_1580_behavioral_currents_bind_dotted_sources_and_relative_paths() {
+    let b = Bench::new();
+    let supply = "V1.0 in 0 1\nR1 in 0 1k";
+    for device in [
+        "B1 y 0 V=1000*i(V1.0)",
+        "E1 y 0 VALUE={1000*i(V1.0)}",
+        "E1 y 0 vol='1000*i(V1.0)'",
+        "E1 y 0 vol='1000*i(v1%2e0)'",
+    ] {
+        b.deck(&format!("{supply}\n{device}\nR2 y 0 1k\n.op"));
+        assert_eq!(b.ok(&["dc", "case.sp", "--probe", "v(y)"]), "v(y)\n-1\n");
+    }
+    b.deck(&format!(
+        ".subckt cell p\n{supply}\nB1 p 0 V=1000*i(V1.0)\n.ends\nX1 y cell\nB2 z 0 V=1000*i(x1.v1%2e0)\n.op"
+    ));
+    assert_eq!(
+        b.ok(&["dc", "case.sp", "--probe", "v(y),v(z)"]),
+        "v(y),v(z)\n-1,-1\n"
+    );
+}
+
+#[test]
 fn behavioral_voltages_bind_literal_dots_and_relative_instance_paths() {
     let b = Bench::new();
     let divider = "V1 in 0 1\nR1 in x.y 1k\nR2 x.y 0 1k";
