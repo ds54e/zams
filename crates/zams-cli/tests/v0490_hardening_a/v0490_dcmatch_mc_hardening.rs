@@ -982,6 +982,32 @@ cl (o 0) capacitor c=1n"
 }
 
 #[test]
+fn issue_1591_embedded_spice_draws_match_standalone_device_values() {
+    let args = ["--analysis", "ac", "--runs", "3", "--probe", "v(out)"];
+    for device in [
+        "C1 out 0 {1n*(1+agauss(0,0.01,1))}",
+        "L1 out 0 {gauss(1m,0.01,1)}",
+        "V2 out 0 AC {agauss(1,0.01,1)}",
+        "I1 out 0 AC {agauss(1m,10u,1)}",
+        "F1 out 0 V1 {gauss(1,0.01,1)}",
+        "H1 out 0 V1 {agauss(500,5,1)}",
+        "M1 out in 0 0 nm W={gauss(10u,0.01,1)} L=1u\n.model nm nmos level=1 vto=0.5 kp=100u",
+    ] {
+        let body = format!(
+            "V1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n{device}\n.ac lin 1 159155 159155\n.end"
+        );
+        let spice = run(&format!("random device\n{body}"), MC, &args, 0);
+        for header in [
+            "simulator lang=spice",
+            "simulator lang=spectre\nr0 (nref 0) resistor r=2k\nsimulator lang=spice",
+        ] {
+            let embedded = run_parallel(&format!("{header}\n{body}"), MC, &args, 0, &["4", "8"]);
+            assert_eq!(embedded, spice, "{device}");
+        }
+    }
+}
+
+#[test]
 fn statistical_copy_counts_project_the_complete_draw() {
     let bias = "copy count
 .param q=agauss(2,0.02,1)

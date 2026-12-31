@@ -527,8 +527,11 @@ fn spice_device(cmd: &str, args: &str) -> bool {
             crate::front::spice_resistance(args) || crate::front::statistical_expression(args)
         }
         Some(b'c' | b'l') => crate::front::spice_storage(cmd, args),
-        Some(b'f' | b'h') => crate::front::source_prefix(args)
-            .is_ok_and(|(_, tail)| crate::devices::poly::arguments(tail).is_some()),
+        Some(b'f' | b'h') => {
+            crate::front::statistical_expression(args)
+                || crate::front::source_prefix(args)
+                    .is_ok_and(|(_, tail)| crate::devices::poly::arguments(tail).is_some())
+        }
         _ => false,
     }
 }
