@@ -20129,6 +20129,12 @@ impl Circuit {
         self.settle_bias(t, guess, backend, terms, prev_bias)
     }
 
+    // A feed-forward chain may change one switch per solve. The
+    // last configuration needs one more pass to prove it is stable.
+    pub(crate) fn switch_pass_limit(&self) -> usize {
+        32.max(self.switches.len() + 1)
+    }
+
     fn settle_bias(
         &mut self,
         t: f64,
@@ -20152,7 +20158,7 @@ impl Circuit {
             }
             let mut switches = SwitchSettlement::new(terms.cold_init);
             terms.cold_init = false;
-            for _ in 0..32 {
+            for _ in 0..c.switch_pass_limit() {
                 if !switches.update(c, &x) {
                     return Ok(x);
                 }
@@ -23943,7 +23949,7 @@ impl Circuit {
         constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
-        for _ in 0..32 {
+        for _ in 0..self.switch_pass_limit() {
             let JumpSolution {
                 x,
                 floating_group,

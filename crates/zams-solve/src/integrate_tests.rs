@@ -6691,3 +6691,23 @@ fn switch_jump_keeps_a_separate_loaded_diode_in_balance() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn switch_settlement_reaches_the_end_of_a_deep_chain() -> Result<()> {
+    let mut deck = String::from("V1 n0 0 1\nVd d 0 1\n.model sm sw vt=0.5 vh=0.1 ron=1 roff=1e9\n");
+    for i in 0..100 {
+        let j = i + 1;
+        deck.push_str(&format!("S{j} d n{j} n{i} 0 sm\nR{j} n{j} 0 1k\n"));
+    }
+    let mut c = crate::parse_netlist(&deck)?;
+    let out = c.node("n100").unwrap();
+    let on = 1000. / 1001.;
+    let sim = Simulator::new(c.clone(), Config::default(), vec![], true)?;
+    assert!((sim.voltage(out) - on).abs() < 1e-12);
+    let sweep = c.dc_sweep_values("v1", &[1., 0.], &Backend::Auto)?;
+    assert!((sweep[0].x[out.0] - on).abs() < 1e-12);
+    assert!((sweep[1].x[out.0] - 1000. / (1e9 + 1000.)).abs() < 1e-12);
+    let bias = c.operating_point(None, None, &Backend::Auto)?;
+    assert!((bias[out.0] - on).abs() < 1e-12);
+    Ok(())
+}

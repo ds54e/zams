@@ -2880,7 +2880,8 @@ impl Simulator {
         // The seed can contain unsolved branch currents. Keep the declared
         // hysteresis state until the first DC or charge-constrained solution.
         let mut switches = crate::circuit::SwitchSettlement::new(true);
-        for iter in 0..32 {
+        let pass_limit = circuit.switch_pass_limit();
+        for iter in 0..pass_limit {
             if dc {
                 x = circuit.initial_dc(&x, iter == 0, &config.backend)?;
             } else {
@@ -2933,7 +2934,7 @@ impl Simulator {
             {
                 break;
             }
-            if iter == 31 {
+            if iter + 1 == pass_limit {
                 return Err(error("switch or VAMS initialization did not settle"));
             }
         }

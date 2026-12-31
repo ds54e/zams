@@ -1056,7 +1056,7 @@ impl Circuit {
         }
         let mut switches = super::SwitchSettlement::new(terms.cold_init);
         terms.cold_init = false;
-        for _ in 0..32 {
+        for _ in 0..self.switch_pass_limit() {
             if !switches.update(self, &x) {
                 return Ok(x);
             }
