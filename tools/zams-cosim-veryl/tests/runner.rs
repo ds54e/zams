@@ -582,3 +582,43 @@ fn signed_quotient_and_remainder_keep_their_own_fields() {
         );
     }
 }
+
+#[test]
+fn unknown_condition_merges_only_disagreeing_bits() {
+    let step = |a, b, q, mask| (vec![logic(1, a, b)], logic(4, q, mask));
+    check_steps(
+        "-s Merge words.veryl",
+        &[
+            step(0, 0, 6, 0),
+            step(1, 1, 0b1110, 0b1100), // X
+            step(1, 0, 10, 0),
+            step(0, 1, 0b1110, 0b1100), // Z
+        ],
+    );
+    // Equal high-impedance literals survive alongside differing X/Z.
+    check_steps("-s MergeZ words.veryl", &[step(1, 1, 0b1010, 0b1110)]);
+}
+
+#[test]
+fn nested_conditional_merges_computed_arms_only_when_ambiguous() {
+    let step = |a, b, s, q, mask| {
+        (
+            vec![
+                logic(1, a, b),
+                logic(1, s, 0),
+                logic(4, 9, 0),
+                logic(4, 6, 0),
+            ],
+            logic(4, q, mask),
+        )
+    };
+    check_steps(
+        "-s NestedMerge words.veryl",
+        &[
+            step(1, 1, 1, 0b1110, 0b1100),
+            step(1, 1, 0, 9, 0),
+            step(1, 0, 1, 10, 0),
+            step(0, 0, 1, 6, 0),
+        ],
+    );
+}

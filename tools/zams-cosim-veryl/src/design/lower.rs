@@ -1,5 +1,7 @@
 //! Adapt elaborated RTL before veryl-simulator 0.23 builds either engine.
 //! Keep instance sharing, including distinct specializations of one module.
+mod mux;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use veryl_analyzer::ir::{
@@ -17,6 +19,8 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
         sync_low: false,
         signed: false,
         packed: false,
+        mux: false,
+        temps: mux::Temps::default(),
     };
     for component in &mut air.components {
         if let Component::Module(module) = component {
@@ -25,6 +29,9 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
                 break;
             }
         }
+    }
+    if lower.mux {
+        identity.push_str("\nmerge-v1");
     }
     if lower.packed {
         identity.push_str("\nconcat-fields-v1");
@@ -43,10 +50,14 @@ struct Lower {
     sync_low: bool,
     signed: bool,
     packed: bool,
+    mux: bool,
+    temps: mux::Temps,
 }
 
 impl Lower {
     fn module(&mut self, module: &mut Module) {
+        let parent = std::mem::replace(&mut self.temps, mux::Temps::new(module));
+        let mut connections = Vec::new();
         for function in module.functions.values_mut() {
             for body in &mut function.functions {
                 self.statements(&mut body.statements);
@@ -59,6 +70,7 @@ impl Lower {
                     for input in &mut inst.inputs {
                         self.expr(&mut input.expr);
                     }
+                    connections.append(&mut self.temps.pending);
                     let key = Arc::as_ptr(&inst.component);
                     if let Some(child) = self.children.get(&key) {
                         inst.component = child.clone();
@@ -84,11 +96,16 @@ impl Lower {
                 _ => {}
             }
         }
+        if !connections.is_empty() {
+            module.declarations.push(Declaration::new_comb(connections));
+        }
+        std::mem::replace(&mut self.temps, parent).install(module);
     }
 
-    fn statements(&mut self, body: &mut [Statement]) {
-        for statement in body {
-            match statement {
+    fn statements(&mut self, body: &mut Vec<Statement>) {
+        for mut statement in std::mem::take(body) {
+            let start = self.temps.pending.len();
+            match &mut statement {
                 Statement::Assign(assign) => {
                     self.expr(&mut assign.expr);
                     for dst in &mut assign.dst {
@@ -124,6 +141,8 @@ impl Lower {
                 Statement::SystemFunctionCall(call) => self.system(&mut call.kind),
                 _ => {}
             }
+            body.extend(self.temps.pending.drain(start..));
+            body.push(statement);
         }
     }
 
@@ -172,11 +191,7 @@ impl Lower {
                 self.expr(x);
                 self.expr(y);
             }
-            Ternary(cond, yes, no, _) => {
-                self.expr(cond);
-                self.expr(yes);
-                self.expr(no);
-            }
+            Ternary(cond, yes, no, ct) => self.conditional(cond, yes, no, ct),
             Concatenation(items, _) => {
                 for (value, _) in items {
                     self.expr(value);
