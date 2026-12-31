@@ -979,6 +979,37 @@ measure tran span trig v(g) val=half cross=2 td=4n targ v(g) val=half cross=3 td
 }
 
 #[test]
+fn issue_1634_compat_validates_repeated_control_analyses_individually() {
+    let b = Bench::new();
+    for (analysis, reason) in [
+        ("noise v(out) v1 dec 1 1k 10k", "multiple .noise"),
+        ("tf v(out) v1", "duplicate .tf"),
+        ("sens v(out)", "duplicate .sens"),
+        ("sp dec 1 1meg 10meg", "multiple SP"),
+    ] {
+        let circuit = if analysis.starts_with("sp ") {
+            "V1 in 0 portnum 1\nV2 out 0 portnum 2\nR1 in out 50"
+        } else {
+            "V1 in 0 dc 0 ac 1\nR1 in out 1k\nC1 out 0 1n"
+        };
+        let write = |body: &str| b.write("test.sp", &format!("repeat\n{circuit}\n{body}\n.end"));
+        write(&format!(
+            ".control\n{analysis}\nalter r1=2k\n{analysis}\n.endc"
+        ));
+        b.ok(&["compat", "test.sp"]);
+        b.ok(&["test.sp"]);
+        write(&format!(".{analysis}\n.control\nrun\n{analysis}\n.endc"));
+        b.ok(&["compat", "test.sp"]);
+        for suffix in ["", "\n.control\nrun\n.endc"] {
+            write(&format!(".{analysis}\n.{analysis}{suffix}"));
+            let (code, report, _) = b.run(&["compat", "test.sp"]);
+            assert_eq!(code, 3, "{analysis}: {report}");
+            assert!(report.contains(reason), "{report}");
+        }
+    }
+}
+
+#[test]
 fn m44_compat_dry_checks_control_flow_and_required_analyses() {
     let b = Bench::new();
     for bad in [

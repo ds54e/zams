@@ -772,8 +772,53 @@ fn evaluate(
                     ".assert" | ".biaschk"
                 ),
             });
-    if batch && cards.control.program.is_empty() && needs_plan {
-        return crate::batch_plan::validate(cards, path, Some(checks));
+    if batch && needs_plan {
+        // The flat reader has one slot per noise, TF, sensitivity and SP
+        // analysis. Check repeated commands in their own batch steps. Leave
+        // repeated declarations together for the reader's duplicate checks
+        // after guard and .alter selection.
+        let commands: BTreeSet<_> = cards
+            .control
+            .program
+            .iter()
+            .map(|(s, _)| (&s.file, s.line))
+            .collect();
+        let mut scheduled = Vec::new();
+        let mut declared = BTreeSet::new();
+        let mut separate = commands.is_empty();
+        let mut top = crate::cards::top_level();
+        for line in &cards.lines {
+            if !top(split(&line.text).0) {
+                continue;
+            }
+            let Directive::Execute(kind) = Directive::line(&line.text) else {
+                continue;
+            };
+            if matches!(
+                kind,
+                Analysis::Noise | Analysis::Tf | Analysis::Sens | Analysis::Sp
+            ) {
+                let command = line
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| commands.contains(&(&s.file, s.line)));
+                if !command && !declared.insert(kind.measurement_analysis()) {
+                    separate = false;
+                    break;
+                }
+                separate |= scheduled.contains(&kind);
+            }
+            if !scheduled.contains(&kind) {
+                scheduled.push(kind);
+            }
+        }
+        if separate {
+            checks.program = controls.map(|mut program| {
+                program.scheduled.extend(scheduled);
+                program
+            });
+            return crate::batch_plan::validate(cards, path, Some(checks));
+        }
     }
     if batch {
         // The batch reader starts in transient mode to retain all directives.
