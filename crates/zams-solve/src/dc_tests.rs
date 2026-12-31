@@ -800,6 +800,32 @@ fn dc_roundoff_never_relaxes_voltage_source_kvl() -> Result<()> {
 }
 
 #[test]
+fn dc_roundoff_on_high_voltage_series_resistors_keeps_net_kcl() -> Result<()> {
+    for (deck, rail, load, series) in [
+        (
+            "V1 a 0 400\nR1 a b 17u\nR2 b c 12u\nR3 c out 18.4u\nRL out 0 1.08meg",
+            400.,
+            1.08e6,
+            47.4e-6,
+        ),
+        ("V1 a 0 3300\nR1 a out 100u\nRL out 0 1g", 3300., 1e9, 100e-6),
+    ] {
+        let c = crate::parse_netlist(deck)?;
+        let mut x = c.dc(0., &Backend::Auto)?;
+        let out = c.node("out").unwrap().0;
+        let supply = c.branch("v1").unwrap().0;
+        let current = rail / (load + series);
+        assert!((x[supply] + current).abs() < 1e-12, "{x:?}");
+        assert!((x[out] - (rail - current * series)).abs() <= 1e-12);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // A real imbalance cannot be attributed to the internal series drops.
+        x[supply] += 1e-10;
+        assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn dc_roundoff_caps_large_jacobian_allowance() -> Result<()> {
     let c = one_port(|v| (1e15 * (v - 1.) + 1e-3, 1e15))?;
     let x = [1.];

@@ -1099,6 +1099,28 @@ impl Circuit {
             .then(|| (8. * f64::EPSILON * magnitude).min(core.tolerances[2].min(1e-6)))
     }
 
+    // A passive series resistor sees the difference of two rounded
+    // potentials. At high common mode even half an ulp on each end can
+    // exceed the usual current cap. Count only reciprocal stiff links
+    // whose opposite terminal participates in the island KCL check.
+    fn series_roundoff(&self, a: &Matrix, x: &[f64], row: usize) -> f64 {
+        if self.core.thermal[row] {
+            return 0.;
+        }
+        let ulp = |v: f64| v.abs().next_up() - v.abs();
+        a.row(row)
+            .iter()
+            .filter(|&&(j, g)| {
+                j != row
+                    && g <= -STIFF_CONDUCTANCE
+                    && !self.source_branch(j)
+                    && !self.core.thermal[j]
+                    && a.get(j, row) == g
+            })
+            .map(|&(j, g)| -0.5 * g * (ulp(x[row]) + ulp(x[j])))
+            .sum()
+    }
+
     pub(super) fn dc_converged(
         &self,
         t: f64,
@@ -1156,7 +1178,7 @@ impl Circuit {
                 }
                 // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
                 let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
-                if r.abs() > cap {
+                if r.abs() > cap && !self.core.passive_rlc {
                     return false;
                 }
                 // The physical residual uses both ends of each resistor.
@@ -1164,6 +1186,12 @@ impl Circuit {
                 if std::mem::replace(&mut w.dc_reduced, false) {
                     for leaf in w.dc_leaves.iter().chain(&w.dc_contacts) {
                         leaf.unreduce(w.matrix.entries_mut());
+                    }
+                }
+                if r.abs() > cap {
+                    let bound = self.series_roundoff(&w.matrix, x, i);
+                    if !bound.is_finite() || r.abs() > tol + bound {
+                        return false;
                     }
                 }
                 // A series drop may be only a few ulps of the two potentials.
