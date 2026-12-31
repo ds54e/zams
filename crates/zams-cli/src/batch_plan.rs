@@ -167,8 +167,9 @@ fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
         let (name, args) = cards::split(&line.text);
         if name.starts_with(['y', 'Y']) {
             if let (Some(origin), Ok(port)) = (&line.source, crate::touchstone::spice_args(args)) {
-                if let Ok(path) =
-                    cards::nport_path(port.file, origin).and_then(|p| Ok(p.canonicalize()?))
+                if let Some(path) = cards::nport_path(port.file, origin)
+                    .ok()
+                    .and_then(|p| crate::source_text::canonicalize_input(&p).ok())
                 {
                     cards.inputs.insert(path);
                 }
