@@ -354,7 +354,7 @@ impl Deck {
             };
             let stamp = if i < self.analyzed_ports().len() {
                 let index = builder
-                    .rf_port_at(p, negative, port.z0, dc, kelvin)
+                    .named_rf_port_at(&port.name, p, negative, port.z0, dc, kelvin)
                     .map_err(|e| format!("{}: {e}", port.name))?;
                 NoiseStamp::Port(index)
             } else {

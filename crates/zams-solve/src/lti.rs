@@ -3384,10 +3384,17 @@ impl Circuit {
         norton.chain(series)
     }
 
-    /// One-sided thermal densities in stamp order, including silent RF ports.
-    /// Use the actual residual rows, including any private drive terminal.
-    pub fn rf_port_noise(&self) -> impl Iterator<Item = (Node, Node, f64)> + '_ {
-        self.port_noise().map(|(_, s)| (s.p, s.n, s.white))
+    /// Port name, residual rows and one-sided thermal density, including silent ports.
+    /// Norton ports come first in sweep order, followed by series voltage ports.
+    /// Only anonymous Norton ports lack a name.
+    pub fn rf_port_noise(&self) -> impl Iterator<Item = (Option<&str>, (Node, Node, f64))> {
+        self.port_noise().enumerate().map(move |(i, (series, s))| {
+            let name = match series {
+                Some(port) => Some(port.name.as_str()),
+                None => self.core.rf_port_names.get(&i).map(String::as_str),
+            };
+            (name, (s.p, s.n, s.white))
+        })
     }
 
     pub(super) fn stationary_noise(

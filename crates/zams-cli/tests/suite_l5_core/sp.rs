@@ -310,6 +310,61 @@ R3 lo 0 1k
 }
 
 #[test]
+fn hb_pnoise_ranks_mixed_ports_by_name_in_both_orders() {
+    let b = Bench::new();
+    // The 50 ohm link gives the port at a a voltage gain of 1/3 and
+    // the port at o a gain of 2/3, independent of the port syntax.
+    let unit = 4. * 1.380649e-23 * 290. * 50. / 9.;
+    for (ports, input, output) in [
+        (
+            "V1 a 0 dc 0 ac 1 portnum 1 z0=50\nP2 o 0 port=2 z0=50",
+            "v1",
+            "p2",
+        ),
+        (
+            "P1 a 0 port=1 z0=50\nV2 o 0 dc 0 portnum 2 z0=50",
+            "p1",
+            "v2",
+        ),
+    ] {
+        let deck = format!(
+            "mixed 50 ohm ports
+{ports}
+R9 a o 50
+Iref 0 a dc 0
+V3 lo 0 SIN(0 1m 1meg)
+R3 lo 0 1k
+.end"
+        );
+        let ranked = success(b.analysis(
+            "hb",
+            "mixed.sp",
+            &deck,
+            &[
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--pnoise",
+                "1k",
+                "--probe",
+                "v(o)",
+                "--top-k",
+                "3",
+            ],
+        ));
+        for (name, expected) in [(input, unit), (output, 4. * unit)] {
+            let row = ranked
+                .lines()
+                .skip(1)
+                .position(|line| line.contains(&format!("\"{name}\",0,")))
+                .unwrap_or_else(|| panic!("missing {name} in {ranked}"));
+            close(cell(&ranked, row, "contributor_psd") / expected, 1.);
+        }
+    }
+}
+
+#[test]
 fn transient_port_noise_matches_a_single_thermal_resistor() {
     let b = Bench::new();
     let run = |card: &str| {

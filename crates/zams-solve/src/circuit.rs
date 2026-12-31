@@ -1454,6 +1454,7 @@ pub struct CircuitBuilder {
     pub(crate) transitions: Vec<crate::vams::Transition>,
     norton_ports: Vec<NortonPort>,
     rf_ports: Vec<RfPort>,
+    rf_port_names: BTreeMap<usize, String>,
     tolerances: Option<[f64; 3]>,
     sim_limits: Option<[f64; 2]>,
     pub(crate) gmin: Option<f64>,
@@ -2470,6 +2471,21 @@ impl CircuitBuilder {
         });
         self.stamp_vccs(p, n, p, n, z0.recip());
         self.current(n, p, Source::Dc(dc / z0));
+        Ok(index)
+    }
+
+    /// Register a Norton port with its deck name for periodic noise attribution.
+    pub fn named_rf_port_at(
+        &mut self,
+        name: &str,
+        p: Node,
+        n: Node,
+        z0: f64,
+        dc: f64,
+        noise_kelvin: f64,
+    ) -> Result<usize> {
+        let index = self.rf_port_at(p, n, z0, dc, noise_kelvin)?;
+        self.rf_port_names.insert(index, name.into());
         Ok(index)
     }
 
@@ -4489,6 +4505,7 @@ impl CircuitBuilder {
             passive_rlc: passive_network && self.drivers.is_empty(),
             passive_network,
             rf_ports: self.rf_ports,
+            rf_port_names: self.rf_port_names,
             itl1: self.itl1.unwrap_or(100),
             diode_gmin: self.gmin.unwrap_or_default(),
             gmin: self.gmin.unwrap_or(Self::DEFAULT_GMIN),
@@ -5260,6 +5277,7 @@ struct DeviceLaws {
     dc_prediction: bool,
     temperature: f64,
     rf_ports: Vec<RfPort>,
+    rf_port_names: BTreeMap<usize, String>,
     itl1: usize,
     tolerances: [f64; 3],
     flux_rate_atol: f64,
