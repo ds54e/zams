@@ -17766,6 +17766,16 @@ impl Circuit {
         changed
     }
 
+    // Explicit partial of F = Gx - b(t) for independent piecewise-linear
+    // forcing. A step starting at a knot uses the outgoing slope.
+    pub(crate) fn source_flow_slope(&self, t: f64, flow: &mut [f64]) {
+        for (p, n, source) in &self.core.sources {
+            let slope = source.slope(t);
+            inject(flow, self.core.representative(*p), -slope);
+            inject(flow, self.core.representative(*n), slope);
+        }
+    }
+
     pub(crate) fn autonomous_after(&self, start: f64) -> bool {
         !self.traits().smooth_src
             && self.core.sources.iter().all(|(_, _, src)| match src {
@@ -18227,6 +18237,10 @@ impl Circuit {
     // charge. Dually, a current constraint on inductor flux can jump the
     // algebraic voltage across the winding. Project both at fixed Q.
     pub(crate) fn capacitive_source_corner(&self, t: f64) -> bool {
+        self.storage_source_corner(t, true)
+    }
+
+    pub(crate) fn storage_source_corner(&self, t: f64, include_voltage: bool) -> bool {
         // Match the rounding allowance used when landing on a stop a
         // few ulps beyond an independent source breakpoint.
         let before = (t - 8. * f64::EPSILON * t).next_down();
@@ -18244,12 +18258,13 @@ impl Circuit {
             let incoming = if t == 0. { 0. } else { source.slope(before) };
             source.slope(t) != incoming
         };
-        self.core
-            .plans
-            .capacitive_drives
-            .get_or_init(|| self.capacitive_drives())
-            .iter()
-            .any(|&index| changed(&self.core.sources[index].2))
+        (include_voltage
+            && self.core
+                .plans
+                .capacitive_drives
+                .get_or_init(|| self.capacitive_drives())
+                .iter()
+                .any(|&index| changed(&self.core.sources[index].2)))
             // L(i) uses a derivative auxiliary instead of a scalar winding
             // stamp, but the same current slope fixes its outgoing voltage.
             || ((!self.core.inductors.is_empty() || self.core.has_winding_laws)

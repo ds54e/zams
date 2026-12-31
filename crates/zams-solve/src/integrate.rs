@@ -5561,9 +5561,11 @@ impl Simulator {
         let corner = outgoing.is_some()
             || exp_corner
             || (self.at_initial_dc() && c.initial_source_jump())
-            || self.config.adaptive
+            // A fixed TR stage also needs the outgoing L di/dt after a
+            // current corner, both in its history and in the dense step.
+            || (self.config.adaptive || (method == Method::TrBdf2 && c.has_inductors()))
                 && c.active_spans().is_none()
-                && c.capacitive_source_corner(t)
+                && c.storage_source_corner(t, self.config.adaptive)
                 && (matches!(method, Method::BackwardEuler | Method::TrBdf2)
                     || !c.nonlinear_nodal_charge());
         // A SPICE voltage clamp replaces KCL only during DC. Keep the

@@ -144,6 +144,15 @@ A missing threshold crossing or loop metric stops
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
 when `mismatch tran` cannot find a requested trigger or target crossing.
 
+For `mismatch tran`, a turning point within the absolute voltage tolerance
+of the threshold can add or remove a pair of edges. Zams reports that
+contact as inconclusive. At an inductive voltage jump, either limit within
+the tolerance also makes the crossing inconclusive. A strict jump crossing
+has zero first-order timing sensitivity because the source corner is fixed.
+The mismatch projection checks each limit separately and returns exit 5
+if one standard deviation of its voltage reaches the threshold. This check
+applies to both ends of a delay, even if their timing shifts cancel.
+
 The work record counts actual forward calls, reverse requests and card
 elaborations. FD is a subset of plain calls. Optional `--profile` adds
 elapsed nanoseconds for

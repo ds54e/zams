@@ -47,6 +47,9 @@ impl Deck {
         self.command(name, cmd, args).output().unwrap()
     }
     fn run_exact(&self, cmd: &str, args: &[&str]) -> Output {
+        self.run_exact_workers(cmd, args, &["4"])
+    }
+    fn run_exact_workers(&self, cmd: &str, args: &[&str], workers: &[&str]) -> Output {
         let run = |n| {
             self.command("test.sp", cmd, args)
                 .args(["--threads", n])
@@ -56,7 +59,9 @@ impl Deck {
         };
         // CSV uses round-trip precision. Compare every field and diagnostic.
         let serial = run("1");
-        assert_eq!(serial, run("4"));
+        for &n in workers {
+            assert_eq!(serial, run(n));
+        }
         serial
     }
 }
@@ -10827,6 +10832,31 @@ fn issue_1338_port_axes_cover_noise_transient_and_driven_hb() {
 }
 
 #[test]
+fn pwl_file_dc_sensitivity_uses_initial_level_unless_overridden() {
+    let deck = Deck::new(
+        "divider
+V1 a 0 PWL FILE=w.txt AC 1
+I1 0 b DC 1m PWL FILE=w.txt
+R1 a b 1k
+R2 b 0 1k
+.sens v(b)
+.end",
+    );
+    deck.write("w.txt", "0 2\n1u 2\n2u 3\n");
+    let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+    assert_eq!(sensitivity_row(&csv, "v1.dc"), [2., 0.5]);
+    assert_eq!(sensitivity_row(&csv, "i1.dc"), [0.001, 500.]);
+    let direct = output(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .arg("test.sp")
+            .output()
+            .unwrap(),
+    );
+    assert!(direct.contains("v1.dc = 5.00000000e-1"), "{direct}");
+}
+
+#[test]
 fn sensitivity_includes_file_phasors_and_current_controlled_switches() {
     for formulation in ["branch", "conductance"] {
         for (control, r, active) in [(1, 4., "w1.ron"), (0, 12., "w1.roff")] {
@@ -10847,7 +10877,7 @@ Ic 0 ctrl {control}
             let ac = output(deck.run("sens", &["--probe", "v(out)", "--start", "1000"]));
             let dc = output(deck.run("sens", &["--probe", "v(out)"]));
             assert!(!ac.contains("\"i2.") && !ac.contains("\"v1.dc\""));
-            assert!(!dc.contains(".ac") && !dc.contains("\"v1.dc\""));
+            assert!(!dc.contains(".ac"));
             let row = |csv: &str, label: &str| -> Vec<f64> {
                 let key = format!("\"{label}\",");
                 let values: Vec<_> = csv.lines().filter_map(|l| l.split_once(&key)).collect();
@@ -10855,6 +10885,8 @@ Ic 0 ctrl {control}
                 values[0].1.split(',').map(|v| v.parse().unwrap()).collect()
             };
             let gain = r / (4. + r);
+            close(row(&dc, "v1.dc")[1], gain, 1e-14);
+            close(row(&dc, "i2.dc")[1], 4. * gain, 1e-14);
             for (label, value, re, im) in [
                 ("v1.acmag", 2., 0., gain),
                 ("v1.acphase", 450., -2f64.to_radians() * gain, 0.),
@@ -18497,6 +18529,53 @@ setup options temp=75 tnom=25
             close(row.at(5) / merged.at(5), scale, 1e-12);
             close(row.at(6) / merged.at(6), 1., 1e-12);
         }
+    }
+}
+
+#[test]
+fn sheet_resistor_sensitivity_uses_nominal_ohms_per_copy() {
+    for (instance, model, factor) in [("m=2", "", 0.5), ("", "tc1=5m", 1.5)] {
+        let deck = Deck::new(&format!(
+            "sheet resistor divider
+V1 a 0 1
+R2 out 0 1k
+R1 a out rm l=10u w=1u {instance}
+.model rm r(rsh=100 {model})
+.temp 127
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+        let row = sensitivity_row(&csv, "r1");
+        close(row[0], 1000., 1e-12);
+        // d[R2 / (R2 + factor * R)] / dR, at R = R2 = 1 kOhm.
+        close(row[1], -factor / (1000. * (1_f64 + factor).powi(2)), 1e-15);
+    }
+}
+
+#[test]
+fn nested_resistor_sensitivity_retains_fixed_and_sheet_nominals_after_scaling() {
+    for (geometry, model) in [("", "res=1k"), ("l=11 w=2", "rsh=100 dl=1u dw=1u")] {
+        let deck = Deck::new(&format!(
+            "nested parallel resistors
+V1 a 0 1
+R2 out 0 1k
+.subckt film p n
+R1 p n rm {geometry} m=2
+.model rm r({model} tc1=5m)
+.ends
+X1 a out film m=3
+.temp 127
+.options scale=1u
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+        let row = sensitivity_row(&csv, "x1.r1");
+        // Temperature scales each 1 kOhm copy by 1.5. Six copies give
+        // 250 ohms in the stamp and a factor of 0.25 in the derivative.
+        close(row[0], 1000., 1e-12);
+        close(row[1], -0.00016, 1e-15);
     }
 }
 
