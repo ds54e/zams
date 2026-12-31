@@ -905,6 +905,41 @@ fn m44_assertions_require_tran_in_standalone_op_and_dc() {
 }
 
 #[test]
+fn issue_1635_compat_checks_results_against_the_analysis_and_circuit() {
+    let b = Bench::new();
+    let divider = "V1 in 0 1\nR1 in out 1k\nR2 out 0 1k";
+    let ports = "V1 in 0 portnum 1\nV2 out 0 portnum 2\nR1 in out 50";
+    for (circuit, analysis, result, missing) in [
+        (ports, "sp dec 1 1meg 10meg", "db(s_2_1)", "s_3_1"),
+        (divider, "tf v(out) v1", "gain+rin+rout", "gain2"),
+        (divider, "sens v(out)", "r1+r2", "r3"),
+        (divider, "dc r2 1k 3k 1k", "res-sweep", "gain"),
+        (divider, "dc v1 0 1 1", "v-sweep", "res-sweep"),
+        (ports, "op", "v(out)", "s_1_1"),
+        (divider, "op", "v(out)", "r1"),
+    ] {
+        let write = |expr: &str| {
+            b.write(
+                "test.sp",
+                &format!(
+                    "results\n{circuit}\n.control\n{analysis}\nlet g={expr}\nprint g\n.endc\n.end"
+                ),
+            );
+        };
+        write(result);
+        b.ok(&["compat", "test.sp"]);
+        b.ok(&["test.sp"]);
+        write(missing);
+        let (code, report, _) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{analysis}: {report}");
+        assert!(
+            report.contains(&format!("unknown vector {missing}")),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn compat_checks_control_functions_alter_values_and_measurements() {
     let b = Bench::new();
     let write = |program: &str| {

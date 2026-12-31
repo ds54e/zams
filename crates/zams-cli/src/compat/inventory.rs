@@ -775,6 +775,35 @@ fn unqualify(key: &str) -> &str {
     key
 }
 
+fn scattering_vector(key: &str, ports: usize) -> bool {
+    let Some((row, column)) = key.strip_prefix("s_").and_then(|s| s.split_once('_')) else {
+        return false;
+    };
+    [row, column].iter().all(|index| {
+        !index.starts_with(['0', '+']) && index.parse::<usize>().is_ok_and(|n| n <= ports)
+    })
+}
+
+// Scalar component values use the device label itself in a sensitivity
+// plot. A source contributes a named parameter such as v1.dc instead.
+fn sensitivity_vector(deck: &LoadedDeck, key: &str) -> bool {
+    use crate::devices::Extra;
+    if let Some(source) = key.strip_suffix(".dc") {
+        return deck
+            .independent_sources()
+            .any(|(name, _, _)| deck.display_name(name).eq_ignore_ascii_case(source));
+    }
+    deck.elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'r' | 'c' | 'l' | 'e' | 'g' | 'f' | 'h'))
+        .map(|e| &e.name)
+        .chain(deck.extra.iter().filter_map(|(e, _)| match e {
+            Extra::Linear { name, .. } | Extra::Mutual(name, ..) => Some(name),
+            _ => None,
+        }))
+        .any(|name| crate::analysis::sens::parameter_label(deck, name).eq_ignore_ascii_case(key))
+}
+
 fn check_vector(
     key: &str,
     bindings: &BTreeSet<String>,
@@ -804,11 +833,28 @@ fn check_vector(
         "v-sweep" | "i-sweep" | "temp-sweep" | "temp" => {
             deck.dc.is_some() || deck.dc_list.is_some() || scheduled(Analysis::Dc)
         }
+        "res-sweep" => {
+            use crate::wave::raw;
+            deck.dc_list
+                .as_ref()
+                .map(|dc| &dc.source)
+                .or_else(|| deck.dc.as_ref().map(|dc| &dc.source))
+                .map_or_else(
+                    || scheduled(Analysis::Dc),
+                    |source| matches!(raw::dc_axis(deck, source), Ok(raw::Sweep::Resistance)),
+                )
+        }
         "outer_value" => deck.dc2.is_some(),
+        "gain" | "rin" | "rout" => deck.tf.is_some() || scheduled(Analysis::Tf),
         "onoise_spectrum" | "inoise_spectrum" | "onoise_total" | "inoise_total" => {
             deck.noise.is_some() || scheduled(Analysis::Noise)
         }
-        _ => false,
+        _ => {
+            ((deck.rf.sweep.is_some() || scheduled(Analysis::Sp))
+                && scattering_vector(key, deck.rf.analyzed_ports().len()))
+                || ((deck.sens.is_some() || scheduled(Analysis::Sens))
+                    && sensitivity_vector(deck, key))
+        }
     };
     if builtin
         || bindings.contains(key)
