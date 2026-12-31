@@ -2,7 +2,6 @@
 //! and the original SPICE input are common to the two solvers.
 use super::*;
 use crate::{characterize::segment_crossing, deck, sim, Scratch};
-use std::process::Command;
 
 pub struct Probe {
     pub node: String,
@@ -178,7 +177,7 @@ impl Bench {
         if raw.exists() {
             fs::remove_file(&raw)?;
         }
-        let mut cmd = Command::new(&self.ng);
+        let mut cmd = crate::env_compat::child_command(&self.ng);
         if self.flags.contains_key("--osdi") {
             cmd.env("HOME", dir);
         } else {

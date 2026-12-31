@@ -101,6 +101,18 @@ pub fn bundled_ngspice(bundle: &Path) -> PathBuf {
     executable_path(bundle.join("local").join("bin").join("ngspice"))
 }
 
+/// Keep the host's Linux math interposer out of independent tools, even
+/// when it was preloaded under a different filename or through a symlink.
+/// Only change the child environment. Other simulation threads may be live.
+#[doc(hidden)]
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    if cfg!(target_os = "linux") {
+        command.env_remove("LD_PRELOAD");
+    }
+    command
+}
+
 /// Keep child scratch files in the run directory for both POSIX tools
 /// and native Windows programs using GetTempPath.
 pub fn set_child_temp_dir(command: &mut std::process::Command, dir: &Path) {
@@ -195,6 +207,46 @@ mod tests {
                 absolute("ZAMS_OSDI_DIR", value.into()).unwrap_err(),
                 "ZAMS_OSDI_DIR must be an absolute path"
             );
+        }
+    }
+
+    #[test]
+    fn child_preload_policy_is_linux_only_and_leaves_the_parent_unchanged() {
+        let parent = env::var_os("LD_PRELOAD");
+        let command = child_command("ngspice");
+        let mut changes = command.get_envs();
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                changes.next(),
+                Some((std::ffi::OsStr::new("LD_PRELOAD"), None))
+            );
+        }
+        assert_eq!(changes.next(), None);
+        assert_eq!(env::var_os("LD_PRELOAD"), parent);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn external_tools_do_not_inherit_the_math_interposer() {
+        let output = child_command("sh")
+            .args(["-c", r#"test -z "${LD_PRELOAD+x}""#])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        if let Some(bundle) = OSDI_DIR.get() {
+            let binary = bundled_ngspice(Path::new(&bundle));
+            if binary.is_file() {
+                let output = child_command(binary)
+                    .env("LD_DEBUG", "libs")
+                    .arg("-v")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let trace = String::from_utf8_lossy(&output.stderr);
+                assert!(trace.contains("calling init:"));
+                assert!(!trace.contains("libzams_detmath"));
+            }
         }
     }
 

@@ -22,7 +22,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 use zams_cli::error_bars::{self, LadderConfig};
 use zams_cli::phase_counters::PhaseCounters;
@@ -3999,7 +3998,7 @@ fn ng_waveform(
     )?;
     fs::write(scratch.0.join("verify.sp"), body)?;
     let binary = ngspice_binary(flags.get("--osdi-dir").map(Path::new))?;
-    let run = Command::new(&binary)
+    let run = crate::env_compat::child_command(&binary)
         .current_dir(&scratch.0)
         .args(["-b", "verify.sp"])
         .output()

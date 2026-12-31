@@ -5079,6 +5079,32 @@ fn latin1_dspf_and_vec_comments_preserve_dc_values() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn compile_isolates_the_compiler_from_ld_preload() {
+    let f = Fixture::new();
+    executable::write(
+        &f.0.join("compiler"),
+        r#"#!/bin/sh
+test -z "${LD_PRELOAD+x}" || exit 1
+printf '%s' "$COMPILER_MARKER" > model.osdi
+"#,
+    )
+    .unwrap();
+    // Start the CLI with a real, loadable library, without modifying the
+    // environment of this test process or relying on a particular filename.
+    let output = f
+        .command(&["compile", "load.vams", "--openvaf-bin", "compiler"])
+        .env("LD_PRELOAD", "libm.so.6")
+        .env("COMPILER_MARKER", "inherited")
+        .env("ZAMS_CACHE_DIR", f.0.join("cache"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let path = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(fs::read(path.trim()).unwrap(), b"inherited");
+}
+
 #[cfg(unix)]
 #[test]
 fn compile_accepts_latin1_verilog_comments() {

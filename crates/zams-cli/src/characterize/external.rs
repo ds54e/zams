@@ -4,8 +4,8 @@ use super::{
     Result, Spec,
 };
 use std::fmt::Write;
+use std::fs;
 use std::io::Write as _;
-use std::{fs, process::Command};
 
 const STA_VERSION: &str = "3.1.0";
 
@@ -20,7 +20,7 @@ fn unavailable(error: &std::io::Error) -> bool {
 }
 
 fn sta_version(stage: &crate::Scratch, program: &str) -> std::io::Result<bool> {
-    let v = Command::new(program)
+    let v = crate::env_compat::child_command(program)
         .current_dir(&stage.0)
         .env("HOME", &stage.0)
         .arg("-version")
@@ -69,7 +69,7 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
                 }
             }
         }
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::env_compat::child_command(program);
         cmd.current_dir(&stage.0);
         if ibis {
             cmd.arg(name);
@@ -132,7 +132,7 @@ pub(super) fn finite(token: &str) -> Result<f64> {
 pub(super) fn run(stage: &crate::Scratch, tool: &str, args: &[&str]) -> Result<String> {
     // Some launchers already supply -no_init. Isolate the startup directory
     // instead of passing the option twice (which prints usage on 3.1).
-    let output = Command::new(tool)
+    let output = crate::env_compat::child_command(tool)
         .current_dir(&stage.0)
         .env("HOME", &stage.0)
         .args(args)

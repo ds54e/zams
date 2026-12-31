@@ -1,7 +1,6 @@
 //! Icarus and Xezim can silently drop elaboration system tasks. Let the
 //! compiler select generate branches with the actual instance parameters.
 use super::{boundary, hierarchy, tokens, Backend, DigitalBackend, Map, Result, Validated};
-use std::process::Command;
 
 pub(super) fn check(
     backend: &Backend,
@@ -18,12 +17,12 @@ pub(super) fn check(
     }
     let mut compiler = match backend {
         Backend::Sv(DigitalBackend::Icarus(bin)) => {
-            let mut cmd = Command::new(bin);
+            let mut cmd = crate::env_compat::child_command(bin);
             cmd.args(["-g2012", "-t", "null"]);
             cmd
         }
         Backend::Sv(DigitalBackend::Xezim(bin)) => {
-            let mut cmd = Command::new(bin);
+            let mut cmd = crate::env_compat::child_command(bin);
             cmd.arg("--compile");
             cmd
         }

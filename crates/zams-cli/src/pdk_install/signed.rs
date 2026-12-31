@@ -1,5 +1,5 @@
 //! Authenticate immutable snapshots before downloading or invoking tar.
-use super::{check_digest, copy_archive, fs, run_tool, Command, Path, Result, Stage};
+use super::{check_digest, copy_archive, fs, run_tool, Path, Result, Stage};
 use std::collections::BTreeSet;
 
 const RING: &str = include_str!("../../../../scripts/osdi-release.gpg.hex");
@@ -60,16 +60,20 @@ impl SignedRelease {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         fs::write(&ring, bytes)?;
-        let status = run_tool(Command::new("gpgv").current_dir(&stage.0).args([
-            "--status-fd",
-            "1",
-            "--homedir",
-            ".",
-            "--keyring",
-            "./release.gpg",
-            "sig",
-            "sums",
-        ]))?;
+        let status = run_tool(
+            crate::env_compat::child_command("gpgv")
+                .current_dir(&stage.0)
+                .args([
+                    "--status-fd",
+                    "1",
+                    "--homedir",
+                    ".",
+                    "--keyring",
+                    "./release.gpg",
+                    "sig",
+                    "sums",
+                ]),
+        )?;
         let status = std::str::from_utf8(&status)?;
         let mut valid = status
             .lines()
@@ -109,7 +113,11 @@ impl SignedRelease {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn authenticated_historical_fixture_reaches_extraction() -> Result<()> {
-    if Command::new("gpgv").arg("--version").output().is_err() {
+    if crate::env_compat::child_command("gpgv")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return Ok(());
     }
     // The pinned fixture is immutable. Only the CLI's actual package version

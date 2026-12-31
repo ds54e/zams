@@ -15,7 +15,6 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::Command,
     rc::Rc,
     sync::OnceLock,
 };
@@ -336,7 +335,7 @@ impl Controller {
                 return Ok(source);
             }
         }
-        let mut command = Command::new(&self.program);
+        let mut command = crate::env_compat::child_command(&self.program);
         command
             .args(["--emit-ports", "--top", &self.top])
             .args(&self.source_args);
@@ -372,7 +371,7 @@ impl Controller {
             self.interface()?;
         }
         let out = pipe::capture(
-            Command::new(&self.program).arg("--protocol"),
+            crate::env_compat::child_command(&self.program).arg("--protocol"),
             256,
             pipe::CONTROL,
         )?;

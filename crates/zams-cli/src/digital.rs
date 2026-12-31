@@ -261,7 +261,10 @@ pub(crate) fn vvp_sibling(compiler: &Path) -> Option<PathBuf> {
 
 /// Both older and current Xezim releases support `-V`.
 fn xezim_version(bin: &Path) -> Option<(u32, u32, u32)> {
-    let output = Command::new(bin).arg("-V").output().ok()?;
+    let output = crate::env_compat::child_command(bin)
+        .arg("-V")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -299,7 +302,7 @@ pub(super) fn upgrade(path: &str) -> Box<dyn std::error::Error> {
     crate::outcome::input(format!("COSIM-RUNNER-UPGRADE: {path} speaks ZAMS_COSIM_RUNNER_V3 (Zams < 0.24), this host requires V4. Rebuild with cargo install --locked --path tools/zams-cosim-{runner}"))
 }
 pub(super) fn runner_probe(program: &Path) -> Result<()> {
-    let out = Command::new(program)
+    let out = crate::env_compat::child_command(program)
         .arg("--protocol")
         .output()
         .map_err(|e| start_error(program, e))?;
@@ -352,7 +355,7 @@ fn discover_xezim() -> Option<(DigitalBackend, String)> {
 fn discover_icarus() -> Option<(DigitalBackend, String)> {
     let compiler = sibling("iverilog").or_else(|| on_path("iverilog"))?;
     vvp_sibling(&compiler).or_else(|| on_path("vvp"))?;
-    let banner = Command::new(&compiler)
+    let banner = crate::env_compat::child_command(&compiler)
         .arg("-V")
         .output()
         .ok()
@@ -569,7 +572,7 @@ impl DigitalBackend {
         let program = match (self, harness_modules) {
             (Self::Icarus(compiler), _) => {
                 let image = crate::compile::tool_path(&dir.0.join("sim.vvp")).into_owned();
-                let build = Command::new(compiler)
+                let build = crate::env_compat::child_command(compiler)
                     .args(["-g2012", "-o"])
                     .arg(&image)
                     .args(&args)
@@ -594,7 +597,7 @@ impl DigitalBackend {
                 if let Some((lib, _)) = vpi {
                     libraries.extend([OsString::from("--vpi-lib"), lib.as_os_str().to_owned()]);
                 }
-                let build = Command::new(bin)
+                let build = crate::env_compat::child_command(bin)
                     .args(["--compile", "-o"])
                     .arg(&image)
                     .args(&libraries)
@@ -859,7 +862,7 @@ fn finish(mut child: Child, result: Result<()>) -> Result<()> {
         // Pipe peers own a private process group. Signal it while the leader
         // is unreaped, then always kill and reap the direct child ourselves.
         #[cfg(unix)]
-        let _ = Command::new("/bin/kill")
+        let _ = crate::env_compat::child_command("/bin/kill")
             .args(["-KILL", "--", &format!("-{}", child.id())])
             .stderr(Stdio::null())
             .status();
@@ -929,7 +932,7 @@ impl PreparedSv {
         } else {
             self.program.path.clone()
         };
-        let mut command = Command::new(program);
+        let mut command = crate::env_compat::child_command(program);
         env_compat::set_child_temp_dir(&mut command, &dir.0);
         if let Some(fs) = self.harness_stop_fs {
             if self.xezim {
