@@ -178,6 +178,11 @@ impl State {
     }
 
     pub(super) fn display(&mut self, echo: bool, args: &str, plan: &mut BatchPlan) -> Result<()> {
+        // Recognize only a literal leading flag, before expansion and unquoting.
+        let (no_newline, args) = match cards::split(args) {
+            ("-n", rest) if echo => (true, rest),
+            _ => (false, args),
+        };
         let current = self.current.clone();
         let mut plots = self.sweep_plots(&current);
         if plots.len() > 1 {
@@ -206,7 +211,10 @@ impl State {
             let (body, dest) = redirect(&expanded, echo)?;
             let mut bytes = vec![];
             if echo {
-                writeln!(bytes, "{body}")?;
+                bytes.extend_from_slice(body.as_bytes());
+                if !no_newline {
+                    bytes.push(b'\n');
+                }
             } else {
                 if crate::deck::probe::list(&body).any(str::is_empty) {
                     return Err("expected vector list".into());

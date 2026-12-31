@@ -3097,6 +3097,25 @@ fn alter_is_scoped_to_the_selected_instance_and_reports_the_edit_site() {
 }
 
 #[test]
+fn issue_1603_echo_no_newline_joins_console_and_redirected_fields() {
+    let deck = r#"table
+.control
+echo -n "head "
+echo "-n"
+foreach r 1k 3k
+  echo -n "$r " >> table
+  echo -n "value " >> table
+  echo " " >> table
+end
+.endc
+.end"#;
+    both_modes(deck, |b, out| {
+        assert_eq!(out, "head -n\n");
+        assert_eq!(b.read("table"), "1k value  \n3k value  \n");
+    });
+}
+
+#[test]
 fn echo_removes_paired_quotes_and_preserves_quoted_redirects() {
     let deck = include_str!("../../../../tests/fixtures/issues/0961/quotes.cir");
     let deck = deck.replace(
