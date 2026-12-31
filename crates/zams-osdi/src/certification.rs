@@ -112,7 +112,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x0d";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x0e";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -973,7 +973,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x0d");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x0e");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -1034,6 +1034,7 @@ mod tests {
             replace(schema, &[10]),            // consecutive clamped visits at A
             replace(schema, &[11]),            // single coarse secant for non-voltage potentials
             replace(schema, &[12]),            // no separate time-history verdict
+            replace(schema, &[13]),            // only clamped Berkeley visits replayed
             replace(abi - 1, &[valid[abi - 1] ^ 1]),
             replace(abi, &[5]),
             replace(abi + 1, &0_u64.to_le_bytes()),

@@ -285,13 +285,14 @@ impl PurityReport {
                     arena.restore(&start)?;
                     let clamped = sample(arena, a, time, flags, None)?;
                     sample(arena, a, time, flags, Some(&mut scratch))?;
-                    // A clamped Berkeley visit can advance its 12 limiter words.
-                    // Repeat A with only those inputs reset, leaving private
+                    // Even an unclamped Berkeley visit can change the next
+                    // gate limiter's inputs (von and the sign of Vds). If A
+                    // changes, test it with the same 12 inputs, leaving private
                     // history intact. Keep the unreset pair for the time test.
                     if berkeley_limiters
                         && unlimited_pure
                         && limit != 0
-                        && clamped
+                        && (clamped || scratch != sequence[0])
                         && !same_state(&state_a, start.state_values())
                     {
                         independent_of_bias_history = false;
