@@ -274,14 +274,14 @@ has `pruned: true` and a null value.
 
 ## Presets and accuracy
 
-For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share time-step and tolerance defaults. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
+For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share tolerance defaults. When `.tran` omits TMAX, both use TSTEP to compute the scaled step ceiling. An explicit TMAX sets a hard ceiling in `vx`. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
 | `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
 | `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
 | `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
-| `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
+| `--preset vx` | Honor explicit TMAX and use the `mx` tolerances and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
 With `rshunt`, positive `cshunt` or `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero `cshunt` has no effect.
