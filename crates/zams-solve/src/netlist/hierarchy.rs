@@ -81,12 +81,8 @@ impl Block {
                         if card.kind.unwrap_or(card.cmd.as_bytes()[0]) != b'x' {
                             continue;
                         }
-                        let target = fields_with_pins(&card.args, 0..usize::MAX)
-                            .and_then(|words| header(&words))
-                            .ok()
-                            .and_then(|(names, _)| {
-                                find_subcircuit(path.iter().copied(), names.last()?)
-                            });
+                        let target = reusable_callee(&card.args)
+                            .and_then(|sub| find_subcircuit(path.iter().copied(), &sub));
                         if let Some((_, child)) = target {
                             callers
                                 .entry(std::ptr::from_ref(child))
@@ -671,7 +667,9 @@ pub(super) fn parameter_card(args: &str) -> Result<Vec<(String, String)>> {
     Ok(params)
 }
 
-fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
+type Assignments = Vec<(String, String)>;
+
+fn header_assignments(w: &[&str]) -> Result<(Vec<String>, Assignments)> {
     let n = w
         .iter()
         .enumerate()
@@ -692,8 +690,44 @@ fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
     };
     Ok((
         names.iter().map(|s| s.to_ascii_lowercase()).collect(),
-        assignments(args)?.into_iter().collect(),
+        assignments(args)?,
     ))
+}
+
+fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
+    let (names, params) = header_assignments(w)?;
+    Ok((names, params.into_iter().collect()))
+}
+
+fn mismatch_switch(key: &str) -> bool {
+    matches!(
+        key,
+        "mc_mm_switch" | "mc_pr_switch" | "sw_stat_mismatch" | "sw_stat_global"
+    )
+}
+
+// A nested binding can enable mismatch even when its caller sees zero.
+fn private_binding(key: &str, rhs: &str) -> bool {
+    if mismatch_switch(key) {
+        !matches!(rhs, "0" | "0.0")
+    } else {
+        instance_dependent(rhs)
+    }
+}
+
+fn reusable_callee(args: &str) -> Option<String> {
+    let words = fields_with_pins(args, 0..usize::MAX).ok()?;
+    // Inspect every override before Definitions keeps only the last one.
+    // The general token scan treats even a literal-zero mc_* key as a draw.
+    let (mut names, params) = header_assignments(&words).ok()?;
+    if names.iter().any(|name| instance_dependent(name))
+        || params.iter().any(|(key, rhs)| {
+            private_binding(key, rhs) || (!mismatch_switch(key) && instance_dependent(key))
+        })
+    {
+        return None;
+    }
+    names.pop()
 }
 
 // Inspect the whole expression, including inactive branches and overridden
@@ -786,23 +820,21 @@ fn block(
                 // Only wrappers made entirely of MOS cards can relocate model names.
                 // Everything else with local declarations or directives must
                 // retain the instance's lexical state.
-                inner.reusable = !inner.params.iter().any(|(key, rhs)| {
-                    // A nested definition may enable mismatch even when
-                    // the caller sees zero. Keep that call tree private.
-                    instance_dependent(rhs)
-                        || (matches!(
-                            key.as_str(),
-                            "mc_mm_switch" | "mc_pr_switch" | "sw_stat_mismatch" | "sw_stat_global"
-                        ) && rhs.parse::<f64>() != Ok(0.))
-                }) && !inner
-                    .models
+                inner.reusable = !inner
+                    .params
                     .iter()
-                    .any(|model| model.instance_dependent(&mut inner.nominal_only))
+                    .any(|(key, rhs)| private_binding(key, rhs))
+                    && !inner
+                        .models
+                        .iter()
+                        .any(|model| model.instance_dependent(&mut inner.nominal_only))
                     && inner.cards.iter().all(|card| {
                         let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+                        // Check X arguments once when building the call graph.
                         (inner.models.is_empty() || matches!(kind, b'm' | b'n'))
-                            && (kind == b'x' || primitive_card(card) || card.rc.is_some())
-                            && !instance_dependent(&card.args)
+                            && (kind == b'x'
+                                || (primitive_card(card) || card.rc.is_some())
+                                    && !instance_dependent(&card.args))
                     });
                 body.children.insert(child, inner);
             }

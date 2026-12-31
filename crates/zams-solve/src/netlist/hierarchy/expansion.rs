@@ -1205,17 +1205,22 @@ mod tests {
         };
         assert!(shared(&nominal));
         assert_eq!(prototype_ids(&nominal), [0, 0]);
-        assert_same_elements(&nominal, &flat);
-        assert!(nominal.same_non_element_state(&flat));
+        let assert_matches_flat = |deck: &SpiceDeck, flat: &SpiceDeck| {
+            assert_same_elements(deck, flat);
+            assert!(deck.same_non_element_state(flat));
+            for (name, card) in &deck.models {
+                let bits = |c: &crate::ModelCard| {
+                    c.numeric
+                        .iter()
+                        .map(|(_, v)| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(card), bits(&flat.models[name]), "{name}");
+            }
+        };
+        assert_matches_flat(&nominal, &flat);
         assert_eq!(nominal.model_scopes.len(), 2);
-        for (name, card) in &nominal.models {
-            let bits = |c: &crate::ModelCard| {
-                c.numeric
-                    .iter()
-                    .map(|(_, v)| v.to_bits())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(bits(card), bits(&flat.models[name]));
+        for card in nominal.models.values() {
             assert_eq!(
                 card.strings,
                 [
@@ -1228,9 +1233,13 @@ mod tests {
             let active = t.point_with_parameters(0, &[(switch, 1.)])?;
             assert_eq!(prototype_ids(&active), [0, 1]);
             assert!(!shared(&active));
+            assert_matches_flat(&active, &t.checked_point(0, false, &[(switch, 1.)])?);
         }
         assert!(shared(&t.point(0)?));
         for private in [
+            src.replace("X1 p fet", "X1 p fet mc_mm_switch=1"),
+            src.replace("fet p w=1", "fet p w=1 mc_mm_switch=0")
+                .replace("X1 p fet", "X1 p fet mc_mm_switch=1"),
             src.replace("fet p w=1", "fet p w=1 mc_mm_switch=1"),
             src.replace("mc_mm_switch=0", "mc_mm_switch={agauss(0,1,1)}"),
             src.replace(" mc_pr_switch=0", ""),
@@ -1240,13 +1249,48 @@ mod tests {
             src.replace(".temp 27", ".temp {agauss(27,1,1)}"),
             src.replace(".temp 27", ".temp 27\n.param temp={agauss(27,1,1)}"),
         ] {
-            let deck = located_template(&private)?.point(0)?;
+            let t = located_template(&private)?;
+            let deck = t.point(0)?;
+            assert_matches_flat(&deck, &t.point_flat(0)?);
             assert!(!shared(&deck), "{private}");
             assert_eq!(prototype_ids(&deck), [0, 1], "{private}");
         }
+        // A private child alone would still allow the caller's resistor to share.
+        let caller = src
+            .replace(
+                "fet p w=1",
+                "fet p w=1 sw_stat_global=0 sw_stat_mismatch=0 mc_pr_switch=0",
+            )
+            .replace("X1 p fet", "R0 p 0 1k\nX1 p fet params: OVERRIDES");
+        for binding in [
+            "mc_mm_switch=1",
+            "mc_pr_switch=1",
+            "SW_STAT_GLOBAL = 1",
+            "sw_stat_global={0}",
+            "sw_stat_mismatch={0}",
+            "sw_stat_global=1 sw_stat_global=0",
+        ] {
+            let t = located_template(&caller.replace("OVERRIDES", binding))?;
+            let deck = t.point(0)?;
+            assert_eq!(prototype_ids(&deck), [0, 1, 2, 3], "{binding}");
+            assert!(!shared(&deck), "{binding}");
+            assert_matches_flat(&deck, &t.point_flat(0)?);
+        }
+        let zero = caller.replace(
+            "OVERRIDES",
+            "mc_mm_switch=0.0 mc_pr_switch=0 sw_stat_global=0",
+        );
+        let t = located_template(&zero)?;
+        let deck = t.point(0)?;
+        assert!(shared(&deck));
+        assert_eq!(prototype_ids(&deck), [0, 1, 0, 1]);
+        assert_matches_flat(&deck, &t.point_flat(0)?);
         for invalid in [
             src.replace("sw_stat_mismatch=0", "sw_stat_mismatch=1"),
             src.replace("0,1.0,1", "0,1/0,1"),
+            src.replace("0,1.0,1", "0,1,0"),
+            src.replace("0,1.0,1", "0,1,-1"),
+            src.replace("0,1.0,1", "0,-1,1"),
         ] {
             let t = located_template(&invalid)?;
             assert_eq!(

@@ -224,8 +224,9 @@ impl Declaration {
         } else {
             vec![]
         };
-        // A literal LEVEL fixes the numeric vocabulary even if it appears
-        // last. Keep dynamic levels and descriptor-specific text lossless.
+        // model_assignments rejects duplicate keys, including LEVEL.
+        // ModelSchema::parameter uses only kind, level and key. VERSION
+        // itself stays text, and a dynamic MOS level defers all folding.
         let level = params
             .iter()
             .find(|(k, _)| k == "level")

@@ -431,6 +431,12 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
                 } else if self.active {
                     // Nominal GF180 wrappers validate all arguments without sampling.
                     match (self.lookup)("sw_stat_mismatch", self.tainted)? {
+                        Some(0.) if b.is_some_and(|abs_var| abs_var < 0.) => {
+                            return Err(error("agauss requires nonnegative abs_var"))
+                        }
+                        Some(0.) if c.is_some_and(|nsigma| nsigma <= 0.) => {
+                            return Err(error("agauss requires positive nsigma"))
+                        }
                         Some(0.) => b.and(c).and(first),
                         None => None,
                         _ => {
@@ -906,8 +912,13 @@ mod tests {
     fn nominal_mismatch_resolves_arguments_and_rejects_enabled_draws() -> Result<()> {
         let deck = "nominal\n.param sw_stat_mismatch=0 x=agauss(2,1/z,3) z=4";
         assert_eq!(crate::parse_spice_str(deck, None)?.parameters["x"], 2.);
+        let zero = deck.replace("1/z", "0");
+        assert_eq!(crate::parse_spice_str(&zero, None)?.parameters["x"], 2.);
         for (source, reason) in [
             (deck.replace("z=4", "z=0"), "division by zero"),
+            (deck.replace("z=4", "z=-4"), "nonnegative abs_var"),
+            (deck.replace(",3)", ",0)"), "positive nsigma"),
+            (deck.replace(",3)", ",-1)"), "positive nsigma"),
             (
                 deck.replace("mismatch=0", "mismatch=1"),
                 "disabled mismatch",
