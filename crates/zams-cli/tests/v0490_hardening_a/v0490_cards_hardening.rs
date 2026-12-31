@@ -42,6 +42,27 @@ fn reject(cases: &[(&str, &str)], suffix: &str) {
 }
 
 #[test]
+fn issue_1581_scoped_saves_and_hb_readouts_rebind_globals() {
+    let b = Bench::new();
+    let cell = "V1 in 0 1\nV2 vg 0 0.7\nX1 in c\n.subckt c p\nR1 p m 1k\nR2 m vg 1k";
+    b.deck(&format!(
+        "{cell}\n.save v(vg) v(m)\n.ends\n.global vg\n.tran 10n 20n"
+    ));
+    b.ok(&["case.sp", "-o", "save.csv"]);
+    let csv = b.text("save.csv");
+    assert!(csv.contains("v(vg),v(x1.m)"), "{csv}");
+    assert_eq!(csv.lines().nth(1).unwrap().split(',').nth(1), Some("0.7"));
+
+    let tank = ".global vg\nV1 in 0 SIN(0 0.1 1meg)\nRg vg 0 1k\nX1 in c\n.subckt c p\nR1 p vg 1k\nC1 vg 0 100p\nD1 vg 0 dm";
+    let card = ".hbnoise v(vg) lin 1 1k 1k";
+    let tail = ".model dm d(is=1e-14)\n.hb 1meg 5";
+    b.deck(&format!("{tank}\n{card}\n.ends\n{tail}"));
+    let inside = b.ok(&["hb", "case.sp"]);
+    b.deck(&format!("{tank}\n.ends\n{card}\n{tail}"));
+    assert_eq!(inside, b.ok(&["hb", "case.sp"]));
+}
+
+#[test]
 fn spice_instance_parameters_use_caller_scope_and_only_flat_ends_can_warn() {
     let b = Bench::new();
     let body = ".param w=2u l=1u

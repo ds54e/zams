@@ -12016,6 +12016,9 @@ impl<'a> Expansion<'a> {
             .as_ref()
             .is_some_and(|pins| pins.needs_global_replay(&globals));
         let scoped = !self.extra.is_empty()
+            || !self.scoped_saves.is_empty()
+            || !self.rf.hb_readouts.is_empty()
+            || self.rf.osc_probe.is_some()
             || self.rf.xf.is_some()
             || self.rf.pz.is_some()
             || !self.rf.ports.is_empty()
