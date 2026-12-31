@@ -322,7 +322,7 @@ fn transfer(src: &str) -> Result<TransferFunction> {
     )
 }
 
-fn build_primitives(deck: &SpiceDeck) -> Result<Circuit> {
+pub(super) fn build_primitives(deck: &SpiceDeck) -> Result<Circuit> {
     // No native libraries can be loaded by these test decks.
     assert!(deck.libraries.is_empty());
     let c = unsafe { deck.build_circuit()? };

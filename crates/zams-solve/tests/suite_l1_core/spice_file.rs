@@ -26,6 +26,9 @@ fn issue_1090_one_terminal_n_card_keeps_the_model_and_parameters() {
     for invalid in ["N1 mload", "N1 o unknown", "M1 o mload"] {
         assert!(parse_spice_str(&format!("bad\n{invalid}\n.model mload gload"), None).is_err());
     }
+    let deck = parse_spice_str("bad\nN1 o mn\n.model mn nmos level=54", None).unwrap();
+    let err = super::dc_ac_sweeps::build_primitives(&deck).unwrap_err();
+    assert!(err.to_string().contains("requires D, G, S, B terminals"));
 }
 
 #[test]
