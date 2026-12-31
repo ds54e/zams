@@ -760,6 +760,36 @@ V2 b 0 DC 0 portnum 2 z0 50
 }
 
 #[test]
+fn sp_port_current_controls_match_series_ammeters() {
+    let bench = Bench::new();
+    for law in [
+        "F1 0 b v1 2",
+        "B1 0 b i=2*i(v1)",
+        "H1 h 0 v1 20\nR3 h b 100",
+    ] {
+        let deck = format!(
+            "port current
+V1 a 0 dc 0 ac 2 30 portnum 1 z0 50
+R1 a b 100
+R2 b 0 200
+{law}
+V2 b 0 dc 0 portnum 2 z0 50
+.sp lin 1 1meg 1meg
+.end"
+        );
+        let reference = deck
+            .replace("V1 a 0", "Vm a src 0\nP1 src 0")
+            .replace("dc 0 ac 2 30 portnum 1 z0 50", "port=1 z0=50")
+            .replace("v1", "vm");
+        let expected = success(bench.run("meter.sp", &reference, &[]));
+        let measured = success(bench.run("port.sp", &deck, &[]));
+        for column in ["s11_re", "s12_re", "s21_re", "s22_re"] {
+            close(cell(&measured, 0, column), cell(&expected, 0, column));
+        }
+    }
+}
+
+#[test]
 fn ngspice_voltage_ports_share_bias_grid_and_scattering_with_named_ports() {
     let bench = Bench::new();
     let deck = include_str!("../fixtures/issues/997/ports.sp");

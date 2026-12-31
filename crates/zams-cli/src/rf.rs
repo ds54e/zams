@@ -17,7 +17,7 @@ pub struct Port {
     pub noise: Option<bool>,
     pub noisetemp_k: f64,
     pub spectre: bool,
-    // Voltage-source ports retain their named drive outside SP sweeps.
+    // A voltage-source port owns a named current branch, even in SP sweeps.
     pub source_ac: Option<PortDrive>,
 }
 
@@ -272,9 +272,12 @@ impl Deck {
         }
         let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
         for p in &mut self.ports {
-            // Only analyzed ports are replaced by power-wave drives.
+            // Power waves replace the analyzed ports' AC phasors. Keep the
+            // series voltage branches for current controls and DC bias.
             if use_sp_ports && (selected.is_empty() || selected.contains_key(p.name.as_str())) {
-                p.source_ac = None;
+                if let Some(drive) = &mut p.source_ac {
+                    drive.polar = None;
+                }
             }
             if p.number.is_none() {
                 p.number = unused.next();
