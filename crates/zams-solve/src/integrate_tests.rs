@@ -6622,3 +6622,33 @@ fn memoryless_chain_propagates_through_a_single_edge() -> Result<()> {
     assert!((sim.voltage(out) - 1.8).abs() < 1e-6);
     Ok(())
 }
+
+#[test]
+fn battery_capacitor_roundoff_does_not_collapse_trap_steps() -> Result<()> {
+    for (drive, expected) in [
+        ("Va a 0 3.96\nVg g 0 9", 3.96),
+        (
+            "Va s 0 3.96\nR0 s a 90m\nVg g 0 5\nI1 b 0 pulse(0.1 2 1 1m 1m 0.5 2)",
+            3.77594,
+        ),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!("battery\n{drive}\nR2 a b 40m\nC2 a b 30000\nCg g b 1n\n.tran 20m 4"),
+            None,
+        )?;
+        let c = deck.builtin_builder()?.build()?;
+        let b = c.node("b").unwrap();
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        let mut min = sim.voltage(b);
+        for _ in 0..1000 {
+            if sim.time == 4. {
+                break;
+            }
+            sim.step(4.)?;
+            min = min.min(sim.voltage(b));
+        }
+        assert_eq!(sim.time, 4.);
+        assert!((min - expected).abs() < 1e-5, "{min}");
+    }
+    Ok(())
+}

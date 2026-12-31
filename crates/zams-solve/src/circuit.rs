@@ -5081,6 +5081,7 @@ struct NumericalPlans {
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     storage_controlled_currents: std::sync::OnceLock<Vec<bool>>,
+    stiff_rc: std::sync::OnceLock<bool>,
     weak_floating_return: std::sync::OnceLock<bool>,
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     rail_feeds: std::sync::OnceLock<WireDrops>,
@@ -16644,6 +16645,45 @@ impl Circuit {
             && self.is_purely_linear_for_lu_reuse()
     }
 
+    // A small coupling can disappear from the diagonal beside a
+    // large capacitor. In a linear RC step solve for dx = x_new - x:
+    // (G + k C) dx = b_new - G x + Qdot (omit Qdot on Euler restart).
+    // This avoids cancelling k C x against the history at full bias.
+    pub(crate) fn shift_rc_history(
+        &self,
+        x: &[f64],
+        rate: Option<&[f64]>,
+        history: &mut [f64],
+    ) -> bool {
+        if self.evolution.is_some() {
+            return false;
+        }
+        if !*self.core.plans.stiff_rc.get_or_init(|| {
+            self.linear_rc()
+                && !self.core.has_negative_capacitance
+                && self.core.groups.is_empty()
+                && (0..self.core.q.lin.dim()).any(|i| {
+                    let row = self.core.q.lin.row(i);
+                    let diagonal = self.core.q.lin.get(i, i);
+                    row.iter()
+                        .any(|&(_, v)| v < 0. && -v < f64::EPSILON.sqrt() * diagonal)
+                })
+        }) {
+            return false;
+        }
+        for (i, (rhs, gx)) in history
+            .iter_mut()
+            .zip(self.core.g.product_rows(x))
+            .enumerate()
+        {
+            let previous = rate
+                .filter(|_| self.has_charge_storage(i))
+                .map_or(0., |r| r[i]);
+            *rhs = previous - gx;
+        }
+        true
+    }
+
     fn emir_nodal_rc(&self) -> bool {
         self.linear_rc() && self.core.kvl.is_empty() && self.core.numerical_shunts.is_empty()
     }
@@ -17718,6 +17758,21 @@ impl Circuit {
             rows.dedup();
         }
         plates
+    }
+
+    // A coupled linear charge can vanish at a nonzero common voltage.
+    // Bound the rounding of the plate voltages before their contributions
+    // cancel. A grounded capacitor already has its full scale in Q.
+    pub(crate) fn linear_charge_roundoff(&self, i: usize, x: &[f64], y: &[f64]) -> f64 {
+        let q = self.transient_charge();
+        if q.kind.get(i) != Some(&StorageKind::Linear)
+            || q.lin.row(i).len() < 2
+            || self.source_branch(i)
+            || self.core.thermal[i]
+        {
+            return 0.;
+        }
+        self.charge_scale(None, i, x, y, 0., 64. * f64::EPSILON)
     }
 
     // At a junction, a rounded capacitive KCL balance on either terminal

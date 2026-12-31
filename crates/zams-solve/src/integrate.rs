@@ -3739,8 +3739,10 @@ impl Simulator {
         // A structurally reactive OSDI row can have constant charge at the
         // current model parameters. Rates inferred from KCL then fluctuate
         // around zero within the residual tolerance.
-        let charge_roundoff =
-            |i: usize| 64. * f64::EPSILON * q[i].abs().max(self.accepted.q[i].abs());
+        let charge_roundoff = |i: usize| {
+            let net = 64. * f64::EPSILON * q[i].abs().max(self.accepted.q[i].abs());
+            net.max(c.linear_charge_roundoff(i, &self.x, x))
+        };
         let rate_reverses = |i: usize, a: f64, b: f64| {
             opposed(a, b)
                 && ((q[i] - self.accepted.q[i]).abs() > charge_roundoff(i)
@@ -5678,6 +5680,7 @@ impl Simulator {
         }
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
+        let sample = self.current_sample()?;
         let mut stage = |role,
                          time,
                          base: &[f64],
@@ -5762,18 +5765,29 @@ impl Simulator {
                 None => (c, prediction.unwrap_or(base)),
             };
             let _newton = Integrate::Newton.enter();
-            let (x, mut report) = phase
-                .as_ref()
-                .unwrap_or(circuit)
+            let circuit = phase.as_ref().unwrap_or(circuit);
+            let shifted = method == Method::SpiceTrap
+                && matches!(role, Endpoint)
+                && self.config.noise_seed().is_none()
+                && circuit.shift_rc_history(
+                    &self.x,
+                    (weight == 2.).then_some(&sample.qdot),
+                    history,
+                );
+            let (mut state, mut report) = circuit
                 .factored_stage(time, guess, k, history, &self.config.backend, factors)
                 .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))?;
+            if shifted {
+                for (value, old) in state.iter_mut().zip(self.x.iter()) {
+                    *value += old;
+                }
+            }
             if phase.is_some() {
                 // Endpoint rates and diagnostics use the unscaled DAE.
                 report.discard_balance();
             }
-            Ok::<_, TrialFailure>((x, report))
+            Ok::<_, TrialFailure>((state, report))
         };
-        let sample = self.current_sample()?;
         // A synchronized retry can switch from an affine accepted endpoint
         // to the native charge law. The resulting fixed charge offset cannot
         // shrink with h. Re-evaluate the origin for this trial only, including
@@ -6900,10 +6914,11 @@ impl Simulator {
                     let h2 = previous.time - older.time;
                     let (q1, q2) = (&previous.q, &older.q);
                     let score = self.dd3_scorer(method, restart, [h, h1, h2]);
-                    // Only the assembled junction rows see the rounding of
-                    // the coupled KCL solve. Keep branch tolerances local.
                     let score_row = |i: usize, tol: &HistoryTolerance, d| {
-                        score(i, [qe[i], q[i]], tol, d, c.diode_charge_roundoff(i, &first))
+                        let roundoff = c
+                            .diode_charge_roundoff(i, &first)
+                            .max(c.linear_charge_roundoff(i, &first, &last));
+                        score(i, [qe[i], q[i]], tol, d, roundoff)
                     };
                     // KCL needs the sum of incident charges, but a large DC
                     // charge on one branch must not set the LTE tolerance of
@@ -6966,6 +6981,12 @@ impl Simulator {
                         (rows.iter(), branches)
                     };
                     let charge = |x: &[f64], p, n, cap: f64| cap * (voltage(x, p) - voltage(x, n));
+                    // Use each branch's own plates, including when both
+                    // voltages round together and their difference is zero.
+                    let plate_roundoff = |p, n, cap: f64| {
+                        let peak = |pin| voltage(&first, pin).abs().max(voltage(&last, pin).abs());
+                        64. * f64::EPSILON * cap.abs() * (peak(p) + peak(n))
+                    };
                     scratch.lte.history_mult = smooth_mx.then_some(MX_CHARGE_TRTOL_MULT);
                     // Select once per trial. Even a chunk straddling the split
                     // can stream both lag slices without per-slot indexing.
@@ -6991,7 +7012,7 @@ impl Simulator {
                                             pair,
                                             &packed.tolerance(reference, Some(cap.abs() * atol)),
                                             d,
-                                            0.,
+                                            plate_roundoff(p, n, cap),
                                         )
                                     },
                                 ))
@@ -7015,7 +7036,7 @@ impl Simulator {
                                 .chain(caps.zip(cap_lag).map(|((&(p, n, cap, row), tol), &d)| {
                                     let pair =
                                         [charge(&last, p, n, cap), charge(&first, p, n, cap)];
-                                    score(row, pair, tol, d, 0.)
+                                    score(row, pair, tol, d, plate_roundoff(p, n, cap))
                                 }))
                         };
                         measure_stencil::<true, _>(
@@ -7036,7 +7057,13 @@ impl Simulator {
                                     let at = |x: &[f64]| charge(x, p, n, cap);
                                     let start = at(&first);
                                     let d = lag(start, at(&previous.x), at(&older.x));
-                                    score(row, [at(&last), start], tol, d, 0.)
+                                    score(
+                                        row,
+                                        [at(&last), start],
+                                        tol,
+                                        d,
+                                        plate_roundoff(p, n, cap),
+                                    )
                                 }))
                         };
                         measure_stencil::<true, _>(
