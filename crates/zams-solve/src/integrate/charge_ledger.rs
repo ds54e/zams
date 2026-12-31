@@ -944,12 +944,13 @@ Rload out 0 100k",
 
     #[test]
     fn active_observer_keeps_release_candidate_waveform_bits_across_workers() -> Result<()> {
-        // rc/v0.70.0, c91780dc. Include every dense stage, time, method,
-        // accepted solution and charge, including the two sides of a jump.
+        // Observer-free rc/v0.73.0 (2568fadc). Only SpiceTrap changed
+        // since v0.70.0 (403 accepted steps instead of 388). Include every
+        // dense stage, time, method, solution and charge across jumps.
         for (method, baseline) in [
             (BackwardEuler, 0xef3bae81a00ba022),
             (Trapezoidal, 0x0281d3b0fbf00978),
-            (SpiceTrap, 0xfb92901afce9d394),
+            (SpiceTrap, 0x31ee7e00e89def75),
             (TrBdf2, 0xb612cdc4ae97636e),
             (Gear2, 0x15331a6f8744a3e1),
         ] {
