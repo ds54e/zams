@@ -661,6 +661,31 @@ mod tests {
     }
 
     #[test]
+    fn euler_retry_replaces_rejected_spice_trap_currents() -> Result<()> {
+        let c = parse_netlist("V1 v 0 PWL(0 1 1 2)\nR1 v 0 1")?;
+        let config = Config {
+            method: SpiceTrap,
+            initial_step: 0.125,
+            max_step: 0.125,
+            adaptive: true,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.step(0.125)?;
+        let before = sim.source_charge_ledger().clone();
+        let trap = sim
+            .trial(0.25, SpiceTrap, false, false, &[])
+            .map_err(|e| e.cause)?;
+        assert_eq!(trap.method, SpiceTrap);
+        assert_eq!(sim.scratch.source.currents[0][2], 1.25);
+        sim.trial(0.1875, BackwardEuler, false, false, &[])
+            .map_err(|e| e.cause)?;
+        assert_eq!(sim.scratch.source.currents, [[0., 0., 1.1875]]);
+        assert_eq!(sim.source_charge_ledger(), &before);
+        Ok(())
+    }
+
+    #[test]
     fn default_voltage_checkpoint_omits_observer_bytes() -> Result<()> {
         let mut sim = pump(Gear2, 1)?;
         sim.advance(2e-9)?;

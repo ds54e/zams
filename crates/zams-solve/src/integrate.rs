@@ -5618,7 +5618,7 @@ impl Simulator {
         device_noise: &[(Node, Node, f64)],
         scratch: &mut TrialScratch,
     ) -> std::result::Result<Trial, TrialFailure> {
-        // A rejected Trap trial can retry as BE without capturing any currents.
+        // A rejected trial can leave raw currents from a different method or end time.
         scratch.source.currents.clear();
         let predict = prediction != Prediction::Off;
         let rejected_edge = scratch.rejected_edge.take();
