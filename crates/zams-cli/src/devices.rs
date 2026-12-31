@@ -2374,15 +2374,24 @@ impl DeviceEval for Behavior {
     }
 
     fn resist_entry(&self, row: usize, col: usize) -> bool {
-        // Only the two output equations receive current. Controls are
-        // read-only. An output terminal is also a control only if the
-        // expression reads it, otherwise a feedforward mixer would appear
-        // to pump the pole of its load in the HB Floquet test.
         if let Some(r) = &self.resistor {
             // I = (Vp - Vn)/R also reads both terminals. A time-dependent
             // resistor has an extra equation for its instantaneous R.
             return row < 2 || r.resistance_row == Some(row);
         }
+        if !self.derivatives.is_empty() {
+            // Each ddt adds F[z] = z - arg and F[y] = y. The output
+            // reads the rate y, with the -z term confined to Q[y].
+            if row < 2 {
+                return !self.dynamic && self.expr.reads_input(col);
+            }
+            return self.derivatives.iter().any(|(z, arg)| {
+                (row == *z && (col == row || arg.reads_input(col))) || (row == z + 1 && col == row)
+            });
+        }
+        // An output terminal is also a control only if the expression
+        // reads it, otherwise a feedforward mixer would appear to pump
+        // the pole of its load in the HB Floquet test.
         row < 2 && (col >= 2 || self.expr.reads_input(col))
     }
 
