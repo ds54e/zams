@@ -1408,9 +1408,10 @@ fn linearize_step_with_pool(
         ));
     }
     let mut stages = Vec::with_capacity(biases.len() - 1);
-    let stationary = step.method == Method::TrBdf2 && points.windows(2).all(|p| p[0].x == p[1].x);
+    // A stationary orbit can have time-varying perturbations. Keep the
+    // original linearized map for cell products, including Floquet modes.
     for (k, bias) in biases.iter().enumerate().skip(1) {
-        let (alpha, history) = stage_history(step.method, h, k, None, stationary);
+        let (alpha, history) = stage_history(step.method, h, k, None, false);
         let mut time = [vec![], vec![], vec![]];
         for (end, column) in time[..2].iter_mut().enumerate() {
             if ![step.moving_start, step.moving_end][end] {
