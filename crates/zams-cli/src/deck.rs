@@ -2815,9 +2815,12 @@ impl<'a> DeckPlan<'a> {
         loaded.base.dc = inner;
         loaded.base.dc2 = outer;
         loaded.dc_list = dc_list;
+        let phase_units = spectre
+            .and_then(|t| t.phase_units.as_deref())
+            .or(self.phase_units);
         let mut measures = measures;
         for measure in &mut measures {
-            if let Some(units) = self.phase_units {
+            if let Some(units) = phase_units {
                 units.apply(measure);
             }
             measure

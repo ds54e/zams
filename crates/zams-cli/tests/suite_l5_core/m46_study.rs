@@ -1355,6 +1355,72 @@ fn differential_dc_scalar_matches_last_level_and_replays() {
 }
 
 #[test]
+fn mixed_ac_units_follow_the_selected_control_block() {
+    let c = Case::new();
+    let rc = "simulator lang=spectre
+parameters rr=1k
+simulator lang=spice
+V1 in 0 AC 1
+R1 in out {rr}
+C1 out 0 1n
+.meas ac top find vp(out) at=159.154943k";
+    let block = ".control
+set units=radians
+ac lin 1 159.154943k 159.154943k
+meas ac ph find vp(out) at=159.154943k
+.endc";
+    let degrees = block.replace("radians", "degrees");
+    let stepped =
+        format!(".step param sel list 0 1 2\n.if (sel == 1)\n{degrees}\n.else\n{block}\n.endif");
+    for (control, expected) in [(block, &[0.][..]), (stepped.as_str(), &[0., 1., 0.][..])] {
+        c.write("rc.scs", format!("{rc}\n{control}\n"));
+        let mc = c.check(
+            &[
+                "mc",
+                "rc.scs",
+                "--analysis",
+                "ac",
+                "--runs",
+                "1",
+                "--spec",
+                "ph <= -1",
+            ],
+            0,
+        );
+        let csv = std::str::from_utf8(&mc.stdout).unwrap();
+        let yields: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.rsplit(',').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(yields, expected);
+        for args in [
+            ["ac", "rc.scs", "--probe", "v(out)"],
+            ["check", "rc.scs", "--analysis", "ac"],
+        ] {
+            let out = c.check(&args, 0);
+            let log = std::str::from_utf8(&out.stderr).unwrap();
+            for name in ["top", "ph"] {
+                let values: Vec<f64> = log
+                    .lines()
+                    .filter_map(|s| s.strip_prefix(&format!("{name} = ")))
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                assert_eq!(values.len(), expected.len(), "{log}");
+                for (value, &pass) in values.iter().zip(expected) {
+                    let phase = if pass == 1. {
+                        -45.
+                    } else {
+                        -std::f64::consts::FRAC_PI_4
+                    };
+                    assert!((value - phase).abs() < 2e-8, "{log}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_2098_phase_units_follow_each_ac_measurement() {
     let c = Case::new();
     let deck = "phase in radians, later plots in degrees

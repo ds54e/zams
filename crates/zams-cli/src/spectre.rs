@@ -900,6 +900,8 @@ pub struct Template {
     // Inner axis values in plot point order, frozen at structural selection.
     structural_coordinates: Vec<f64>,
     variants: Vec<Template>,
+    // Guarded .control blocks can select different units at each sweep point.
+    pub(super) phase_units: Option<std::sync::Arc<crate::cards::PhaseUnits>>,
     pub(super) batch_saves: Option<Box<crate::cards::SaveSet>>,
     pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
@@ -2549,6 +2551,7 @@ impl Template {
             grid_points: vec![],
             structural_coordinates: vec![],
             variants: vec![],
+            phase_units: None,
             batch_saves: None,
             statistics: None,
             rows: None,
