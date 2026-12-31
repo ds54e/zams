@@ -1455,6 +1455,33 @@ fn large_osdi_turn_on_gives_gmin_the_full_thread_budget() -> Result<()> {
 }
 
 #[test]
+fn damped_gmin_anchor_releases_weak_nodes_and_rejects_a_missing_path() -> Result<()> {
+    for conductance in [1e-12, 1e-13, 0.] {
+        let mut b = CircuitBuilder::new();
+        let drain = b.node("drain");
+        let mut mos = Mos1::new(crate::MosType::Nmos, drain, GROUND, GROUND, GROUND);
+        mos.gmin = conductance;
+        mos.isat = 0.;
+        b.mos1(mos);
+        b.current(GROUND, drain, Source::Dc(1e-13));
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let trial = path.gmin_with_damped_anchor(&c.initial());
+        if conductance == 0. {
+            assert!(trial.is_err());
+            continue;
+        }
+        // Leaving even a pS in the equation would change either voltage.
+        let x = trial?;
+        assert!((x[drain.0] - 1e-13 / conductance).abs() < 1e-12);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        assert_eq!(c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap().open, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn cold_osdi_gmin_returns_the_factor_for_the_next_dc_solve() -> Result<()> {
     let c = cold_osdi_cutoff_circuit(false, 4096, 256)?;
     let fresh = c.worker_clone()?;

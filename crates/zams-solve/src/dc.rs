@@ -2638,6 +2638,41 @@ impl Circuit {
                     .any(|(r, _)| dc_root::native_mos(&r.model));
             let mut ptc_failure = String::new();
             if early_ptc {
+                // A failed backward-error check after factorization need
+                // not imply a missing DC equation. At a cold zero seed a
+                // stiff contact can also defeat the first limiter-only
+                // tangent. Establish the shunted bias with the merit search,
+                // then let the native limiters follow the release. Keep
+                // the usual order for other rank errors and explicit seeds.
+                if terms.clean()
+                    && terms.physical_ic_count.is_none()
+                    && guess.len() >= LARGE_DC_ROWS
+                    && self.core.nodeset.is_empty()
+                    && self.core.ic_nodes.is_empty()
+                    && guess.iter().all(|&x| x == 0.)
+                    && matches!(&cause, AmsError::ProtocolViolation(s)
+                        if s.starts_with("singular or inaccurate linear solve"))
+                {
+                    let mut path =
+                        DcSearch::with_history(self, t, backend, terms, stop, history.clone());
+                    let trial = self.record_stage("gmin", || path.gmin_with_damped_anchor(guess));
+                    search.resume()?;
+                    match trial {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok(root)
+                            if self.dc_balanced(t, &root, terms)?
+                                && self
+                                    .accept_dc_root(t, &root, terms)
+                                    .is_ok_and(|r| r.open == 0 && !r.index_two) =>
+                        {
+                            let mut w = self.workspace.lock().unwrap();
+                            w.dc_stats.steps = path.steps;
+                            w.dc_stats.stage = 1;
+                            return Ok(root);
+                        }
+                        _ => (),
+                    }
+                }
                 if let Some(root) = search.try_ptc(guess, true, &mut ptc_failure)? {
                     return Ok(root);
                 }
@@ -3720,6 +3755,16 @@ impl<'a> DcSearch<'a> {
             return Err(error("DC residual exceeds tolerance after Gmin warm start"));
         }
         Ok(root)
+    }
+
+    fn gmin_with_damped_anchor(&mut self, seed: &[f64]) -> Result<Vec<f64>> {
+        let g = 1e-3;
+        let x = self.newton(seed, DcTerms { g, ..self.terms })?;
+        let release = DcTerms {
+            watchdog: Watchdog::Disabled,
+            ..self.terms
+        };
+        self.reduce_gmin(x, g, release)
     }
 
     fn gmin(&mut self, seed: &[f64], g: f64) -> Result<Vec<f64>> {
