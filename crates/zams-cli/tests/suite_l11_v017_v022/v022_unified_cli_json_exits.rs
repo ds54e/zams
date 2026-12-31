@@ -255,8 +255,18 @@ fn retired_names_refuse_grouped_forms_work() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
-        assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("{cmd} replaced_by ")));
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let doc = parse(text);
+        assert_eq!(doc["schema"].string(), "zams.result/3");
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["verdict"].string(), "INCOMPLETE");
+        assert_eq!(doc["exit_code"].number(), 2.);
+        let hint = format!("{cmd} replaced_by ");
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(&hint));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&hint));
     }
     for cmd in [
         "study",

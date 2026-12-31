@@ -555,6 +555,14 @@ impl History {
     }
 }
 
+// The forward BDF stage forms alpha * (left + weight * (middle - left)).
+// Keep the two history weights complementary. Rounding both products
+// independently can give a constant charge a nonzero terminal derivative.
+pub(crate) fn tr_bdf2_history_weights(alpha: f64) -> (f64, f64) {
+    let middle = alpha * (1. / (GAMMA * (2. - GAMMA)));
+    (alpha - middle, middle)
+}
+
 // Gear indexes [older, left, end]. Other methods index [left, (TR stage), end].
 fn stage_history(
     method: Method,
@@ -577,18 +585,18 @@ fn stage_history(
         if stage == 1 {
             return single_parent(alpha, 1.);
         }
-        let weight = 1. / (GAMMA * (2. - GAMMA));
+        let (left, middle) = tr_bdf2_history_weights(alpha);
         (
             alpha,
             vec![
                 History {
                     parent: 0,
-                    charge: alpha * (1. - weight),
+                    charge: left,
                     flow: 0.,
                 },
                 History {
                     parent: 1,
-                    charge: alpha * weight,
+                    charge: middle,
                     flow: 0.,
                 },
             ],
@@ -1906,6 +1914,14 @@ mod tests {
     use super::*;
     use crate::sparse_lu::SparseLuBackend;
     use crate::{parse_netlist, Config};
+
+    #[test]
+    fn tr_bdf2_constant_charge_has_zero_stage_derivative() {
+        for h in [1., 2., 1e-9, 1e-12] {
+            let (alpha, history) = stage_history(Method::TrBdf2, h, 2, None);
+            assert_eq!(history[0].charge + history[1].charge, alpha);
+        }
+    }
 
     // Keep the original assembly and independent analysis as a test oracle.
     thread_local! {

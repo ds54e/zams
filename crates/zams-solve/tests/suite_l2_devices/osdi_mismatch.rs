@@ -125,9 +125,9 @@ fn batch_simulator(
         tral: None,
         ..Default::default()
     };
-    let worker = circuit.worker_clone()?;
-    worker.set_osdi_batch_policy(batch);
-    Simulator::new(worker, config, vec![], true)
+    let sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+    sim.circuit.set_osdi_batch_policy(batch);
+    Ok(sim)
 }
 
 #[test]
@@ -299,6 +299,7 @@ Vg g 0 PWL(0 0.2 2n 0.2005 4n 1.8 6n 1.798)
             assert!(timing.osdi_newton_evals > 0 && timing.osdi_residual_evals > 0);
             assert!(timing.chord_solves > 0);
             sim.restart_analog(fs::File::open(&checkpoint).unwrap())?;
+            sim.circuit.set_osdi_batch_policy(batch);
             assert!(
                 trace(&mut sim, 4)? == tail,
                 "restart batch={enabled} workers={osdi_workers} depth={chord_depth}"

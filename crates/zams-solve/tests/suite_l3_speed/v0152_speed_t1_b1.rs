@@ -441,12 +441,10 @@ fn chgtol_is_opt_in_and_mx_ignores_it() -> Result<()> {
         let normal = run("", preset)?;
         assert_eq!(normal.0, None);
         let explicit = run(".options chgtol=10f", preset)?;
-        if matches!(preset, Some(ReducedPreset::Mx { .. })) {
-            assert_eq!(normal, explicit);
-        } else {
-            assert_eq!(explicit.0, Some(1e-14));
-            assert_ne!(normal.1, explicit.1);
-        }
+        // Rev 3.1 retains an explicit charge tolerance for every preset,
+        // including MX. Keep the historical test name for migration tracking.
+        assert_eq!(explicit.0, Some(1e-14));
+        assert_ne!(normal.1, explicit.1);
     }
     assert!(run(".options chgtol=-1", None).is_err());
     Ok(())

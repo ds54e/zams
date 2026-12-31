@@ -864,9 +864,10 @@ mod osdi_bypass {
                 max_step: h,
                 ..config(workers)
             };
-            let circuit = b.build()?;
-            circuit.set_osdi_batch_policy(zams_osdi::BatchPolicy::Native);
-            let mut sim = Simulator::new(circuit, cfg, vec![], true)?;
+            let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+            // Transient startup allocates an independent native pool.
+            sim.circuit
+                .set_osdi_batch_policy(zams_osdi::BatchPolicy::Native);
             sim.step(2. * h)?;
             assert_eq!(sim.time, h);
             Ok((
