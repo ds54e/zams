@@ -120,13 +120,7 @@ impl AnalyticWaveform {
                 (Shape::sin(a, b, tone, arg(4, 0.)), delay, delay)
             }
             "exp" => {
-                // A specified rise time permits an explicit zero onset.
-                // With default rise parameters, keep the print-step delay.
-                let td = if arg(3, 0.) > 0. {
-                    arg(2, step)
-                } else {
-                    nonzero(2, step)
-                };
+                let td = nonzero(2, step);
                 let rise = nonzero(3, step);
                 let fall = nonzero(5, step);
                 if rise <= 0. || fall <= 0. {
@@ -1030,7 +1024,7 @@ mod tests {
         }
         let default = AnalyticWaveform::parse("sffm", &[0., 1.], 0.1, 2.)?;
         assert!((default.sample(t).0 - 0.15643446641832898).abs() < 1e-14);
-        for args in [&[0., 1.][..], &[0., 1., 0., 0., 0., 0.]] {
+        for args in [&[0., 1.][..], &[0., 1., 0., 0., 0., 0.], &[0., 1., 0., 0.1]] {
             assert_eq!(sample("exp", args, 0.05)?, 0.);
             assert!((sample("exp", args, 0.15)? - 0.3934693402873666).abs() < 1e-14);
             assert!((sample("exp", args, 0.25)? - 0.3834004995642036).abs() < 1e-14);

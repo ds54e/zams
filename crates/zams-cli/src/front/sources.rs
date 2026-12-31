@@ -142,10 +142,10 @@ fn check_discarded_waveform(
         }
     }
     if wave != "pwl" {
-        // With default TAU1, TD1=0 uses the unbound print step. An explicit
+        // TD1=0 defaults to the unbound print step. A positive explicit
         // TD2 can only constrain that step once a transient is selected.
         let step = match (wave.as_str(), values.as_slice()) {
-            ("exp", [_, _, 0., 0., end, ..]) if *end > 0. => *end,
+            ("exp", [_, _, 0., _, end, ..]) if *end > 0. => *end,
             _ => 1e-12,
         };
         check_values(&wave, &values, step, 1.).map_err(|e| {

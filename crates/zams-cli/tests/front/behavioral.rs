@@ -3347,18 +3347,22 @@ C1 a 0 1p
 
 #[test]
 fn issue_1599_uic_ddt_exponential_drive() {
+    // Match the initial EXP slope with a linear ramp. The capacitor
+    // voltage stays continuous and only the exponential has curvature.
     let deck = Deck::new(
         "EXP prescribed source
-V1 in 0 EXP(0 1 0 10n 1 1)
-B1 a 0 V=10n*ddt(v(in))
+V1 in 0 EXP(0 1 1n 10n 1 1)
+V2 ref 0 PULSE(0 2 1n 20n 20n 1 2)
+B1 a 0 V=10n*ddt(v(in,ref))
 C1 a 0 1p
 .tran 20p 20n uic
-.meas tran load find i(b1) at=0
-.meas tran tau find v(a) at=10n",
+.meas tran load find i(b1) at=1.001n
+.meas tran tau find v(a) at=11n",
     );
     let log = replay_transient(&deck, "v(a),i(b1)", &[]);
-    close(measurement(&log, "load"), 1e-4, 1e-12);
-    close(measurement(&log, "tau"), (-1_f64).exp(), 5e-7);
+    // The sample at the corner is the incoming limit. Check 1 ps later.
+    close(measurement(&log, "load"), 1e-4 * (-1e-4_f64).exp(), 1e-12);
+    close(measurement(&log, "tau"), (-1_f64).exp() - 1., 5e-7);
 }
 
 #[test]

@@ -2999,8 +2999,7 @@ impl CircuitBuilder {
             // voltage-wave unknown per port, including for an ideal through.
             waves.push(self.scattering_port(port, GROUND, z0, 2. / z0, 1.));
         }
-        let chord = model.is_dc_through()
-            && self.dc_link([(ports[0], GROUND), (ports[1], GROUND)]);
+        let chord = model.is_dc_through() && self.dc_link([(ports[0], GROUND), (ports[1], GROUND)]);
         let id = self.add_channel(waves, z0, model);
         self.channels[id.0].dc_chord = chord;
         Ok(id)
@@ -22037,7 +22036,10 @@ impl Circuit {
             && self.has_inductors()
             && !self.traits().osdi
             && !self.traits().nl_charge
-            && w.projection.differential.iter().all(|&i| self.source_branch(i));
+            && w.projection
+                .differential
+                .iter()
+                .all(|&i| self.source_branch(i));
         let (stamp, source_jump) = match eq {
             Equation::Jump(q, current)
                 if q.uic || q.sources.is_some() || w.projection.clamped_winding =>
@@ -24150,7 +24152,13 @@ impl Circuit {
         let weights = crate::linear::jump_nullspace(&transpose)?;
         let mut constraints = BTreeMap::new();
         for (i, &released) in sources.released.iter().enumerate() {
-            if !released || sources.holds.nodes.contains(&i) {
+            // An independent feedforward argument starts at its solved
+            // input. Its private copy of a meter reading has no pre-start
+            // charge to conserve. Keep every physical charge in the sum.
+            if !released
+                || sources.holds.nodes.contains(&i)
+                || sources.rates.iter().any(|d| d.rate.0 == i)
+            {
                 continue;
             }
             let (row, rhs, atol) = charge(&[i]);
@@ -24188,10 +24196,29 @@ impl Circuit {
                         && prescribed(p, GROUND)
                         && self.core.q.pat.row_is_empty(p.0)
                         && g.get(p.0, i) != 0.
-                        && g.row(p.0).iter().all(|&(j, v)| {
-                            v == self.core.g.get(p.0, j) && (j == i || !self.source_branch(j))
-                        })
+                        && g.row(p.0)
+                            .iter()
+                            .all(|&(j, _)| j == i || !self.source_branch(j))
                 })?;
+                // A curved current drive contributes to I'', as can a
+                // device whose Jacobian vanishes at the initial bias.
+                // Only eliminate a meter with structurally affine KCL.
+                use circuit_components::Stamp;
+                let mut affine = true;
+                self.visit_connections(|stamp, pins| {
+                    if pins.contains(&pin) {
+                        affine &= match stamp {
+                            Stamp::Linear(_) => true,
+                            Stamp::Source(k) => {
+                                !matches!(self.core.sources[k].2, Source::Analytic(_))
+                            }
+                            Stamp::Capacitor | Stamp::Other => false,
+                        };
+                    }
+                });
+                if !affine {
+                    return None;
+                }
                 let factor = minus_k / g.get(pin.0, i);
                 for &(j, v) in g.row(pin.0) {
                     if j != i && v != 0. && !prescribed(Node(j), GROUND) {
@@ -27022,6 +27049,66 @@ mod norton_conservation_tests;
 #[cfg(test)]
 mod uic_projection_tests {
     use super::*;
+
+    fn meter_reduces(load: impl FnOnce(&mut CircuitBuilder, Node, Node)) -> Result<bool> {
+        let mut b = CircuitBuilder::new();
+        let [src, m, input, z] = ["src", "m", "in", "z"].map(|s| b.node(s));
+        b.named_voltage("v1", src, GROUND, Source::Dc(1.), Default::default())?;
+        let meter = b.named_voltage("vs", src, m, Source::Dc(0.), Default::default())?;
+        b.resistor(m, input, 1e4);
+        b.capacitor(input, GROUND, 1e-12);
+        // The ddt argument is z = I(Vs).
+        b.resistor(z, GROUND, 1.);
+        b.vccs(z, GROUND, meter, GROUND, -1.);
+        load(&mut b, m, input);
+        let c = b.build()?;
+        let (g, _) = c.jacobians(0., &c.core.init)?;
+        assert_eq!(g.get(m.0, input.0), c.core.g.get(m.0, input.0));
+        let inputs = c.uic_rate_inputs(&g, z.0, &c.prescribed_stresses());
+        Ok(inputs.is_some())
+    }
+
+    #[test]
+    fn uic_meter_rejects_curved_load_current_sources() -> Result<()> {
+        assert!(meter_reduces(|_, _, _| {})?);
+        for (kind, args) in [
+            ("exp", [0., 1e-3, 1e-9, 1e-8, 1., 1.]),
+            ("sin", [0., 1e-3, 1e6, 0., 0., 90.]),
+        ] {
+            let wave = crate::AnalyticWaveform::parse(kind, &args, 1e-10, 1e-6)?;
+            assert!(
+                !meter_reduces(|b, m, _| b.current(m, GROUND, Source::Analytic(wave)))?,
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uic_meter_rejects_quadratic_load_at_zero_bias() -> Result<()> {
+        // B2 m 0 I=v(in)*v(in) has zero gain but nonzero curvature.
+        struct Square([Node; 2]);
+        impl DeviceEval for Square {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                s.f[0] = p.x[1] * p.x[1];
+                s.jf[1] = 2. * p.x[1];
+                crate::EvalFlags::default()
+            }
+        }
+        assert!(!meter_reduces(|b, m, input| {
+            b.device(Box::new(Square([m, input])));
+        })?);
+        Ok(())
+    }
 
     // Keep 2n above the ordered-elimination cutoff. A released decap also
     // forces differentiated KCL on the ordinary (non-startup) jump.
