@@ -17929,26 +17929,30 @@ impl Circuit {
             })
     }
 
-    // A zero-volt meter in series with a moving plate carries the same
-    // Euler impulse as its driver. Interpolating from the old current
-    // would report only half the transferred charge.
-    pub(crate) fn stepped_charge_meters<'a>(
-        &'a self,
-        first: &'a [f64],
-        last: &'a [f64],
-    ) -> impl Iterator<Item = Node> + 'a {
-        let meters = self.core.kvl.iter().filter_map(|law| {
-            let source = law.source?;
-            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-            (law.is_voltage_source && matches!(self.core.sources[source].2, Source::Dc(0.)))
-                .then_some((law.row, p, n))
-        });
-        meters.chain(self.ideal_jumpers()).filter_map(move |(row, p, n)| {
-            (p != GROUND && n != GROUND
-                && (last[p.0] - first[p.0]).abs() > self.core.tolerances[2]
-                && self.drives_differentiated_charge(row.0))
-                .then_some(row)
-        })
+    // Either plate can transfer charge at a fixed voltage. Follow the
+    // change in nodal charge through series voltage laws and jumpers.
+    // Ground ends a return path without joining unrelated supplies.
+    pub(crate) fn stepped_charge_meters(
+        &self,
+        before: &[f64],
+        after: &[f64],
+    ) -> impl Iterator<Item = Node> + '_ {
+        let charged = before.len();
+        let mut sets = circuit_components::Components::new(charged + 1);
+        for (row, pins) in self.impulse_branches() {
+            for pin in pins {
+                if pin == GROUND {
+                    continue;
+                }
+                sets.join(row.0, pin.0);
+                if before[pin.0] != after[pin.0] {
+                    sets.join(charged, row.0);
+                }
+            }
+        }
+        let root = sets.root(charged);
+        self.impulse_branches()
+            .filter_map(move |(row, _)| (sets.root(row.0) == root).then_some(row))
     }
 
     // A memoryless comparator stamps two flat levels. Check the law itself

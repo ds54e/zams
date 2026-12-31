@@ -8881,7 +8881,10 @@ impl Simulator {
                     .circuit
                     .voltage_steps(&self.x, &s.last)
                     .chain(native_steps)
-                    .chain(self.circuit.stepped_charge_meters(&self.x, &s.last))
+                    .chain(
+                        self.circuit
+                            .stepped_charge_meters(&self.accepted.q, &scratch.endpoint.charge),
+                    )
                 {
                     Arc::make_mut(&mut s.first)[row.0] = s.last[row.0];
                     s.stage[row.0] = s.last[row.0];

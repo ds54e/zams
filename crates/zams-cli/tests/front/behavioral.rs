@@ -2839,16 +2839,29 @@ analog begin if (V(c)>0.5) V(a,b)<+0; else I(a,b)<+0; end endmodule"#,
     let high = 0.5 - 0.2_f64.asin() / std::f64::consts::PI;
     let integral = |log: &str| measurement(log, "x");
     close(integral(&run(&cap, "5n", &[])), 1.8e-6 * high, 5e-14);
-    let meter = cap.replace(
-        "C1 o 0 1p",
-        "Vsense o c 0
-C1 c 0 1p
-.meas tran up INTEG i(Vsense) FROM=0 TO=0.25u
-.meas tran down INTEG i(Vsense) FROM=0.25u TO=0.75u",
-    );
-    let log = run(&meter, "5n", &[]);
-    close(measurement(&log, "up"), 1.8e-12, 1e-19);
-    close(measurement(&log, "down"), -1.8e-12, 1e-19);
+    // Both plates transfer C * ΔV. The fixed reference carries the same
+    // impulse as its series meter, even though neither terminal moves.
+    let fixed = "C1 o c 1p\nVsense c r 0\nVr r 0 0.9";
+    for (load, branch) in [
+        ("Vsense o c 0\nC1 c 0 1p", "Vsense"),
+        ("C1 o c 1p\nVsense c 0 0", "Vsense"),
+        ("C1 o vdd 1p\nVdd vdd 0 1.8", "Vdd"),
+        (fixed, "Vsense"),
+        (fixed, "Vr"),
+        // Two series 2 pF capacitors, with a DC path at their midpoint.
+        ("C1 o c 2p\nVsense c r 0\nC2 r 0 2p\nRdc r 0 1e13", "Vsense"),
+    ] {
+        let meter = format!(
+            "{cmp}
+N1 i o mm
+{load}
+.meas tran up INTEG i({branch}) FROM=0 TO=0.25u
+.meas tran down INTEG i({branch}) FROM=0.25u TO=0.75u"
+        );
+        let log = run(&meter, "5n", &[]);
+        close(measurement(&log, "up"), 1.8e-12, 1e-19);
+        close(measurement(&log, "down"), -1.8e-12, 1e-19);
+    }
     let relay = "V1 i 0 1
 R1 i o 1k
 C1 o 0 10p
