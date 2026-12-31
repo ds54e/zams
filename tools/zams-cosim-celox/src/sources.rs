@@ -170,27 +170,57 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
 // Celox 0.19 extends a reduction before applying the inversion. A
 // concatenation makes the entire unary expression self-determined so
 // the inversion operates on one bit even in a wider context.
-fn size_reductions(text: &mut String, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
-    if !["~|", "~&", "~^", "^~"].iter().any(|op| text.contains(op)) {
+fn size_operands(text: &mut String, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
+    if !["~|", "~&", "~^", "^~", "$itor"]
+        .iter()
+        .any(|op| text.contains(op))
+    {
         return Ok(());
     }
     let tree = Declarations::parse(text, path)?;
     let mut edits = Vec::new();
+    let mut runtime = None;
     for (_, expr) in tree.expression_nodes() {
-        if let ExprKind::Unary { operator, .. } = &expr.kind {
-            if matches!(operator.as_str(), "~|" | "~&" | "~^" | "^~") {
-                edits.push((tree.tokens[expr.tokens.start].origin.spelling.start, '{'));
-                edits.push((tree.tokens[expr.tokens.end - 1].origin.spelling.end, '}'));
+        let (range, open, close) = match &expr.kind {
+            ExprKind::Unary { operator, .. }
+                if matches!(operator.as_str(), "~|" | "~&" | "~^" | "^~") =>
+            {
+                (expr.tokens, "{", "}")
             }
-        }
+            // Celox's direct interpreter marks a narrow argument signed
+            // before extending it. Materialize the signed 32-bit formal
+            // first, using the argument's own sign for the extension.
+            ExprKind::Call {
+                expression,
+                arguments,
+            } if matches!(&tree.expression(*expression).kind, ExprKind::Name(n) if n.spelling == "$itor") =>
+            {
+                // Celox cannot fold integer casts in parameter initializers.
+                if !runtime.get_or_insert_with(|| real_mux::runtime_tokens(&tree))
+                    [expr.tokens.start]
+                {
+                    continue;
+                }
+                let [arg] = arguments.as_slice() else {
+                    continue;
+                };
+                let Some(value) = arg.value else { continue };
+                (tree.expression(value).tokens, "integer'(", ")")
+            }
+            _ => continue,
+        };
+        edits.push((tree.tokens[range.start].origin.spelling.start, open));
+        edits.push((tree.tokens[range.end - 1].origin.spelling.end, close));
     }
     if !edits.is_empty() {
-        edits.sort_unstable();
+        // Enclose an inverted reduction used as the entire argument
+        // inside the integer cast. Close the inner expression first.
+        edits.sort_by_key(|&(offset, text)| (offset, matches!(text, "{" | ")")));
         let mut sized = String::new();
         let mut from = 0;
-        for (offset, brace) in edits {
+        for (offset, insertion) in edits {
             sized.push_str(&text[from..offset]);
-            sized.push(brace);
+            sized.push_str(insertion);
             from = offset;
         }
         sized.push_str(&text[from..]);
@@ -257,7 +287,7 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
     }
     let mut sv_texts = sv_sources(design, sv_paths, &mut hash)?;
     for (text, path) in &mut sv_texts {
-        size_reductions(text, path, &mut hash)?;
+        size_operands(text, path, &mut hash)?;
     }
     real_mux::guard(&mut sv_texts, &mut hash)?;
     // Keep existing journals valid for unchanged designs, but never replay
