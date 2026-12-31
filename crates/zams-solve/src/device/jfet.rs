@@ -359,6 +359,10 @@ impl DeviceEval for Jfet {
     fn is_time_invariant(&self) -> bool {
         true
     }
+    fn check_paired_ac_mismatch(&self) -> Result<()> {
+        // Each sweep evaluates the full JFET stamp at its own bias.
+        Ok(())
+    }
     fn check_ac_sensitivity(&self) -> Result<()> {
         Err(error("JFET small-signal sensitivity is unsupported"))
     }

@@ -26,6 +26,10 @@ fn check_element(
     Ok(())
 }
 
+fn excess_phase(card: &zams_solve::ModelCard) -> bool {
+    card.numeric.iter().any(|(key, v)| key == "ptf" && *v != 0.)
+}
+
 fn ltra_lossy(deck: &SpiceDeck, line: &SpiceElement) -> Option<bool> {
     let card = deck.models.get(line.args.first()?)?;
     (card.model_type == "ltra").then(|| {
@@ -193,7 +197,7 @@ impl super::DeckPlan<'_> {
                         | ("trannoise", 'o')
                 ) || (kind == 'o' && forced && !hb && matches!(analysis, "pss" | "pac"))
             };
-            let ac_sens = matches!(analysis, "acmatch" | "noise-sens")
+            let ac_sens = analysis == "noise-sens"
                 || analysis == "sens"
                     && (deck.sens.as_ref().is_some_and(|s| s.sweep.is_some())
                         || flags.contains_key("--start"));
@@ -221,7 +225,7 @@ impl super::DeckPlan<'_> {
                 || shooting.is_some()
                 || check_switches
                 || deck.element_kinds().any(|k| {
-                    k == 'q'
+                    (k == 'q' && analysis != "acmatch")
                         || (k == 'm' && analysis == "pnoise")
                         || (k == 'j' && ac_sens)
                         || (k == 'd' && analysis == "sens")
@@ -229,14 +233,16 @@ impl super::DeckPlan<'_> {
                 })
             {
                 for e in deck.elements() {
-                    if matches!(e.kind, 'q' | 'm') {
+                    if e.kind == 'm' || (e.kind == 'q' && analysis != "acmatch") {
                         if let Some(card) = e.args.first().and_then(|model| deck.models.get(model))
                         {
                             if e.kind == 'q' {
-                                let ptf =
-                                    card.numeric.iter().any(|(key, v)| key == "ptf" && *v != 0.);
                                 check(
-                                    if ptf { Kind::BjtExcessPhase } else { Kind::Bjt },
+                                    if excess_phase(card) {
+                                        Kind::BjtExcessPhase
+                                    } else {
+                                        Kind::Bjt
+                                    },
                                     &e.name,
                                     e.location.as_ref(),
                                 )?;
@@ -372,6 +378,8 @@ impl super::DeckPlan<'_> {
         if !matches!(analysis, "acmatch" | "dcmatch" | "tranmatch") {
             return Ok(());
         }
+        // changes() rejects RF lines before pairing, even with coupled
+        // inductors. Native T and O cards can use the paired path below.
         if analysis == "tranmatch" {
             if let Some(line) = deck.rf.lines.first() {
                 return check_element(
@@ -382,21 +390,28 @@ impl super::DeckPlan<'_> {
                 );
             }
         }
-        let delay = deck.extra.iter().find_map(|(e, site)| {
-            transport_delay(e).map(|name| (Kind::TransportDelay, name, site.as_ref()))
-        });
-        let candidate = delay.or_else(|| {
-            if analysis != "tranmatch" {
-                return None;
-            }
-            let e = deck
-                .elements()
-                .iter()
-                .find(|e| matches!(e.kind, 't' | 'o'))?;
-            Some((Kind::TransmissionLine, e.name.as_str(), e.location.as_ref()))
-        });
-        if let Some((kind, name, site)) = candidate {
-            if self.mismatch_uses_adjoint(index, analysis)? {
+        let candidate = match analysis {
+            "dcmatch" => None,
+            _ => deck.elements().iter().find_map(|e| {
+                let kind = match (analysis, e.kind) {
+                    ("tranmatch", 't' | 'o') => Kind::TransmissionLine,
+                    ("acmatch", 'j') => Kind::Jfet,
+                    ("acmatch", 'q') if excess_phase(deck.models.get(e.args.first()?)?) => {
+                        Kind::BjtExcessPhase
+                    }
+                    _ => return None,
+                };
+                Some((kind, e.name.as_str(), e.location.as_ref()))
+            }),
+        };
+        let delay = || {
+            deck.extra.iter().find_map(|(e, site)| {
+                transport_delay(e).map(|name| (Kind::TransportDelay, name, site.as_ref()))
+            })
+        };
+        if let Some((kind, name, site)) = candidate.or_else(delay) {
+            let require_pair = matches!(kind, Kind::Jfet | Kind::BjtExcessPhase);
+            if self.mismatch_uses_adjoint(index, analysis, require_pair)? {
                 check_element(analysis, kind, name, site)?;
             }
         }

@@ -220,8 +220,10 @@ using the initial operating point to infer the reference thermal voltage.
 PSS, PAC, PNoise (including HB noise), autonomous HB and transient noise
 reject nonzero BJT `PTF`, even when `TF=0`. The transient noise model
 uses the instantaneous collector current for shot noise. AC and noise
-sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb`
-also reject nonzero BJT `PTF`.
+sensitivity and `mismatch stb` also reject nonzero BJT `PTF`.
+For `mismatch ac` (including `--cmrr` and `--psrr`), JFETs and nonzero
+BJT `PTF` require paired AC sweeps for all active draws. A built-in BSIM4
+device selects paired sweeps for the entire circuit.
 
 ## RF
 

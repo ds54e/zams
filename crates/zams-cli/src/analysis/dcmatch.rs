@@ -182,9 +182,14 @@ fn pair_transient(deck: &LoadedDeck) -> bool {
 }
 
 impl DeckPlan<'_> {
-    // A delay only precludes analytic projections. For a candidate refusal
-    // classify the same nominal perturbations as mismatch, without solving.
-    pub(crate) fn mismatch_uses_adjoint(&self, index: usize, command: &str) -> Result<bool> {
+    // For a candidate refusal, classify the same nominal perturbations as
+    // mismatch without solving. Paired sweeps need no analytic derivatives.
+    pub(crate) fn mismatch_uses_adjoint(
+        &self,
+        index: usize,
+        command: &str,
+        require_pair: bool,
+    ) -> Result<bool> {
         let ledger = DrawLedger::default();
         let center = self.frozen_point(index, &ledger, &self.models)?;
         if command == "acmatch" && pair_ac_sweep(&center)
@@ -208,6 +213,7 @@ impl DeckPlan<'_> {
             .as_ref()
             .filter(|_| command == "acmatch")
             .map(|ac| ac.start);
+        let mut paired = false;
         for key in ledger.sites().labels.keys() {
             let perturb = |delta| {
                 let side = DrawLedger::batch(std::iter::once(*key), delta);
@@ -216,11 +222,15 @@ impl DeckPlan<'_> {
             };
             let lo = perturb(-DEFAULT_HALF_STEP)?;
             let hi = perturb(DEFAULT_HALF_STEP)?;
-            if !lo.paired && !hi.paired && (lo.axes != hi.axes || lo.drives != hi.drives) {
+            if lo.paired || hi.paired {
+                paired = true;
+            } else if lo.axes != hi.axes || lo.drives != hi.drives {
                 return Ok(true);
             }
         }
-        Ok(false)
+        // A purely nominal sweep (e.g. a quadratic draw) still validates
+        // small-signal devices unless at least one pair was actually solved.
+        Ok(require_pair && !paired)
     }
 }
 
@@ -1335,10 +1345,12 @@ pub(super) fn run(
     if let Some(grid) = frequencies {
         deck.resistances(&c)?.check_implicit_dc(&c)?;
         // With no analytic axes the CLI uses ordinary sweeps directly.
-        if paired_ac {
-            c.check_paired_ac_mismatch_devices()?;
-        } else if draws.parameters.is_empty() {
-            c.check_ac_sensitivity_devices()?;
+        if draws.parameters.is_empty() {
+            if command == "acmatch" && !draws.paired.is_empty() {
+                c.check_paired_ac_mismatch_devices()?;
+            } else {
+                c.check_ac_sensitivity_devices()?;
+            }
         }
         c.set_osdi_workers(workers);
         if command == "stbmatch" {

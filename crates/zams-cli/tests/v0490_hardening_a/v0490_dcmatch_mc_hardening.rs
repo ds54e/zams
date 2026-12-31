@@ -672,7 +672,9 @@ M1 out g 0 0 mn w=2u l=1u
         assert!(field(&t, spread).number() > 0.);
     }
     let ptf = deck.replace(".end", ".model q npn(tf=1p ptf=30)\nQ1 dd 0 0 q\n.end");
-    reject(&ptf, &["mismatch", "ac"], &probe, 3, "BJT PTF");
+    let (_, paired) = tables(&ptf, &["mismatch", "ac"], &probe, 0);
+    assert_eq!(paired["rows"].array().len(), 2);
+    assert!(field(&paired, "rms").number() > 0.);
 }
 
 #[test]

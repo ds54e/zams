@@ -1345,6 +1345,10 @@ impl DeviceEval for Bjt {
         Some(h.0)
     }
 
+    fn check_paired_ac_mismatch(&self) -> Result<()> {
+        // Ordinary AC sweeps include the frequency-dependent PTF stamp.
+        Ok(())
+    }
     fn check_ac_sensitivity(&self) -> Result<()> {
         // The bias gradient omits the excess-phase stamp, and the STB
         // frequency derivative omits its delay.
