@@ -1455,6 +1455,42 @@ fn large_osdi_turn_on_gives_gmin_the_full_thread_budget() -> Result<()> {
 }
 
 #[test]
+fn damped_gmin_splits_independent_unstable_pairs_and_releases_the_seed() -> Result<()> {
+    use crate::MosType::{Nmos, Pmos};
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("rail");
+    b.voltage(dd, GROUND, Source::Dc(1.8));
+    let mut pairs = Vec::new();
+    for _ in 0..3 {
+        let q = b.private_node();
+        let qb = b.private_node();
+        for (d, g) in [(q, qb), (qb, q)] {
+            b.mos1(Mos1::new(Pmos, d, g, dd, dd));
+            b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+        }
+        pairs.push((q, qb));
+    }
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    let mut mid = c.initial();
+    mid[dd.0] = 1.8;
+    for &(q, qb) in &pairs {
+        mid[q.0] = 0.9;
+        mid[qb.0] = 0.9;
+    }
+    let j = path.tangent(&mid)?;
+    assert_eq!(path.unstable_pairs(&j).count(), pairs.len());
+    let root = path.gmin_with_damped_anchor(&c.initial())?;
+    for (q, qb) in pairs {
+        assert!((root[q.0] - root[qb.0]).abs() > 1.7);
+    }
+    assert!(path.stable_feedback(&path.tangent(&root)?));
+    assert!(c.accept_dc_root(0., &root, DcTerms::CLEAN).is_ok());
+    Ok(())
+}
+
+#[test]
 fn damped_gmin_anchor_releases_weak_nodes_and_rejects_a_missing_path() -> Result<()> {
     for conductance in [1e-12, 1e-13, 0.] {
         let mut b = CircuitBuilder::new();

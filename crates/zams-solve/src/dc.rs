@@ -3764,7 +3764,48 @@ impl<'a> DcSearch<'a> {
             watchdog: Watchdog::Disabled,
             ..self.terms
         };
-        self.reduce_gmin(x, g, release)
+        let root = self.reduce_gmin(x, g, release)?;
+        let j = self.tangent(&root)?;
+        if self.stable_feedback(&j) {
+            return Ok(root);
+        }
+
+        // A symmetric equilibrium can pass KCL even when the differential
+        // mode of every latch is unstable. Split independent pairs in row
+        // order in the seed only. Leave overlapping loops to cold PTC.
+        let c = self.circuit;
+        let mut fixed = vec![false; root.len()];
+        let (mut lo, mut hi) = (0_f64, 0_f64);
+        for (law, index) in c.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.core.linear_branches[law.voltage_term];
+            if let Some((rail, sign)) = circuit_components::grounded_rail(p, n) {
+                let v = sign * c.source_value(self.terms, index, self.t, false);
+                fixed[rail.0] = true;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        let mut split = root;
+        for (i, k) in self.unstable_pairs(&j) {
+            if lo == hi
+                || [i, k].iter().any(|&r| {
+                    fixed[r] || c.is_charge_row(r) || c.core.representative(Node(r)) != Node(r)
+                })
+            {
+                return Err(error("no independent differential DC seed"));
+            }
+            fixed[i] = true;
+            fixed[k] = true;
+            split[i] = lo;
+            split[k] = hi;
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        // Restart at the weakest regularization and require full release.
+        let x = self.gmin_steps(&split, GMIN_FLOOR, Watchdog::Disabled)?;
+        if !self.stable_feedback(&self.tangent(&x)?) {
+            return Err(error("unstable differential mode after Gmin release"));
+        }
+        Ok(x)
     }
 
     fn gmin(&mut self, seed: &[f64], g: f64) -> Result<Vec<f64>> {
@@ -4058,20 +4099,21 @@ impl<'a> DcSearch<'a> {
     // A small residual can also describe a metastable latch. Check
     // reciprocal inverting paths even outside the pair we seeded.
     fn stable_feedback(&self, j: &Matrix) -> bool {
+        self.unstable_pairs(j).next().is_none()
+    }
+
+    fn unstable_pairs<'b>(&'b self, j: &'b Matrix) -> impl Iterator<Item = (usize, usize)> + 'b {
         let rows = &self.circuit.core.dc_voltage_rows;
-        for &i in rows {
-            for &(k, g) in j.row(i) {
-                if k > i
+        rows.iter().flat_map(move |&i| {
+            j.row(i).iter().filter_map(move |&(k, g)| {
+                (k > i
                     && g > 0.
                     && j.get(k, i) > 0.
                     && rows.binary_search(&k).is_ok()
-                    && !stable_pair(j, i, k)
-                {
-                    return false;
-                }
-            }
-        }
-        true
+                    && !stable_pair(j, i, k))
+                .then_some((i, k))
+            })
+        })
     }
 
     fn continuing_transient(&self) -> bool {
