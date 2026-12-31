@@ -393,6 +393,27 @@ impl FileKind {
 }
 
 impl Analysis {
+    // A cell's test bench cannot replace a grid supplied by the caller.
+    // Otherwise an unscheduled analysis would silently disappear in batch
+    // mode (or trigger the implicit operating point).
+    pub(crate) fn check_cell_scope(
+        self,
+        at: Option<&zams_solve::SourceLine>,
+        mut scheduled: impl Iterator<Item = Self>,
+    ) -> Result<()> {
+        if matches!(self, Self::Ac | Self::Dc | Self::Tran) && scheduled.any(|kind| kind == self) {
+            return Ok(());
+        }
+        Err(crate::front::located_at(
+            at,
+            format!(
+                "move the {} analysis from the subcircuit to the top level",
+                self.name()
+            ),
+        )
+        .into())
+    }
+
     pub(crate) fn measurement_analysis(self) -> &'static str {
         measure::plot_analysis(self.name())
     }
@@ -791,15 +812,19 @@ impl BatchPlan {
             }
         }
         let scoped = !cards.control.alter_starts.is_empty() && !cards.control.program.is_empty();
+        let mut cell_analyses = Vec::new();
         let directives: Vec<_> = cards
             .lines
             .iter()
             .map(|line| {
+                let directive = Directive::line(&line.text);
                 if depth.at_root(cards::split(&line.text).0) {
-                    Directive::line(&line.text)
-                } else {
-                    Directive::Configure
+                    return directive;
                 }
+                if let Directive::Execute(kind) = directive {
+                    cell_analyses.push((kind, line.source.as_ref()));
+                }
+                Directive::Configure
             })
             .collect();
         // A shared program dispatches one command across all analysis groups.
@@ -842,6 +867,9 @@ impl BatchPlan {
                     declared.push((kind, i));
                 }
             }
+        }
+        for (kind, at) in cell_analyses {
+            kind.check_cell_scope(at, declared.iter().map(|&(kind, _)| kind))?;
         }
         // An explicit command in one section must not suppress the deck
         // schedule in another. Keep the implicit analyses in a common prefix.
