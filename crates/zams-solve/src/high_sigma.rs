@@ -269,17 +269,19 @@ impl Proposal {
     ) -> Result<(), Reason> {
         use Reason::*;
         let mut result = Ok(());
+        // A strict limit can fail on the plane. Its normal can come from
+        // paired differences about a nonzero bias. Balancing O(h^2) and
+        // O(epsilon/h) gives an O(epsilon^(2/3)) relative resolution, even
+        // before the projection. Apply it only to the geometric test.
+        let plane_tol = f64::EPSILON.cbrt().powi(2);
         let mut check = |z: &[f64]| {
             let Some(failure) = failed(z) else {
                 result = Err(SolverFailures);
                 return;
             };
-            // A strict limit can fail exactly on the plane. Allow roundoff
-            // in the projected center and the two dot products, without
-            // changing the event classification or the sampled probability.
             let modeled = |mu: &[f64]| {
                 let boundary = dot(mu, mu);
-                dot(mu, z) >= boundary - 8. * f64::EPSILON * boundary
+                dot(mu, z) >= boundary - plane_tol * boundary
             };
             if failure && result.is_ok() && !self.centers.iter().any(|mu| modeled(mu)) {
                 result = Err(UnmodeledRegion);
