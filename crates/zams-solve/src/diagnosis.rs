@@ -594,18 +594,21 @@ impl Circuit {
         if !c.q.derivatives.iter().any(|d| d.flux && d.gain != 0.) {
             return feedback;
         }
-        // KCL at a storage-free series junction equates the two currents
-        // up to sign. Include ammeters on either side of the voltage law.
-        let mut series = circuit_components::Components::new(c.init.len());
+        // A shunt adds voltage terms to KCL, but the meter current still
+        // depends on the law's current. Follow current columns only, stopping
+        // at storage rows where a change of charge can supply the current.
+        let mut currents = circuit_components::Components::new(c.init.len());
         for i in 0..c.init.len() {
-            let &[(a, x), (b, y)] = c.g.row(i) else { continue };
-            if x.abs() == 1.
-                && y.abs() == 1.
-                && self.source_branch(a)
-                && self.source_branch(b)
-                && c.q.pat.row(i).is_empty()
-            {
-                series.join(a, b);
+            if self.source_branch(i) || !c.q.pat.row_is_empty(i) {
+                continue;
+            }
+            let mut branches = c.g.row(i).iter().filter_map(|&(j, v)| {
+                (v != 0. && self.source_branch(j) && c.q.pat.row_is_empty(j)).then_some(j)
+            });
+            if let Some(first) = branches.next() {
+                for other in branches {
+                    currents.join(first, other);
+                }
             }
         }
         for device in &c.devices {
@@ -614,7 +617,7 @@ impl Circuit {
             let [GROUND, row, ..] = *pins else { continue };
             let Some(indices) = c.q.derivative_outputs.get(&row.0) else { continue };
             let Some(outputs) = self.voltage_source_pins(row.0) else { continue };
-            let current = series.root(row.0);
+            let current = currents.root(row.0);
             let start = rates.len();
             for &index in indices {
                 let d = c.q.derivatives[index];
@@ -625,7 +628,7 @@ impl Circuit {
                     pin != GROUND
                         && dev.resist_entry(z, col)
                         && (outputs.contains(&c.representative(pin))
-                            || series.root(pin.0) == current)
+                            || currents.root(pin.0) == current)
                 }) {
                     feedback.insert(row);
                     rates.truncate(start);

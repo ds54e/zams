@@ -16509,7 +16509,18 @@ impl Circuit {
         } else {
             None
         };
-        let project = |x: &[f64], retried| {
+        let project = |x: &mut [f64], retried| {
+            // A feedforward argument can include a nonzero reference rail.
+            // Seed only its private state at the imposed bias, preserving
+            // the declared initial charge on the physical capacitors.
+            if !sources.implicit_start && !sources.rates.is_empty() {
+                let mut bias = x.to_vec();
+                self.seed_uic_supplies(&mut bias, &mut vec![false; x.len()])?;
+                self.seed_uic_devices(&mut bias);
+                for d in &sources.rates {
+                    x[d.state.0] = bias[d.state.0];
+                }
+            }
             let q_uic = self.initial_charge(x)?;
             let jump = self.uic_jump(x, &q_uic, sources, backend)?;
             Ok((jump, q_uic, retried))
@@ -24477,17 +24488,27 @@ impl Circuit {
             }
         }
         // A released differentiator driving a capacitor needs the slope of
-        // its rate to determine the output current. For z = k*v and y = z',
-        // differentiate the input's linear storage term C*v' as C*y'/k.
-        // The remaining KCL terms use the ordinary outgoing derivatives.
-        if let Some(sources) = target.sources.filter(|_| target.uic) {
-            for d in &sources.rates {
-                let mut inputs = g.row(d.state.0).iter().filter(|&&(i, v)| i != d.state.0 && v != 0.);
-                let (Some(&(i, minus_k)), None) = (inputs.next(), inputs.next()) else { continue };
-                let Some((cap, _)) = self.startup_rc(i) else { continue };
-                let (mut row, rhs, atol) = derivative(&[i]);
-                *row.entry(n + d.rate.0).or_default() -= cap / minus_k;
-                equations.push((row, rhs, atol));
+        // its rate to determine the output current. For z = sum(k_i*v_i)
+        // and y = z', sum the differentiated RC rows with weights k_i/C_i
+        // to eliminate v_i''. Prescribed linear ramps have zero curvature.
+        if let Some(sources) = target.sources.filter(|s| target.uic && !s.rates.is_empty()) {
+            let prescribed = self.prescribed_stresses();
+            'rate: for d in &sources.rates {
+                let mut row = BTreeMap::from([(n + d.rate.0, 1.)]);
+                let mut rhs = 0.;
+                for &(i, minus_k) in g.row(d.state.0) {
+                    if i == d.state.0 || minus_k == 0. || prescribed(Node(i), GROUND) {
+                        continue;
+                    }
+                    let Some((cap, _)) = self.startup_rc(i) else { continue 'rate };
+                    let (input, drive, _) = derivative(&[i]);
+                    let weight = -minus_k / cap;
+                    for (j, v) in input {
+                        *row.entry(j).or_default() += weight * v;
+                    }
+                    rhs += weight * drive;
+                }
+                equations.push((row, rhs, floor));
             }
         }
         for &(primary, secondary, turns) in &workspace.projection.perfect_couplings {

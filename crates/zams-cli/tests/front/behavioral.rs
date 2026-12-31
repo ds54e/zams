@@ -3219,6 +3219,9 @@ fn issue_1599_uic_ddt_preserves_winding_current_through_a_meter() {
         "L1 a b 1u",
         "B1 a b V=1u*ddt(i(Vs))",
         "B1 a b V=1u*ddt(i(B1))",
+        // The shunt changes i(B1), but Vs still measures C*dv(c)/dt.
+        "B1 a b V=1u*ddt(i(Vs))\nRsh b 0 1k",
+        "B1 a b V=ddt(1u*i(Vs))\nRsh b 0 1k",
     ] {
         let deck = Deck::new(&format!(
             "LC step
@@ -3277,6 +3280,38 @@ C1 a 0 1p
         let log = replay_transient(&deck, "v(a)", &[]);
         close(measurement(&log, "initial"), 1., 1e-12);
         close(measurement(&log, "tau"), expected, 1e-5);
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_recovers_differential_load_current() {
+    for (reference, scale) in [("Vr ref 0 0.25", 0.), ("R2 src ref 20k\nC2 ref 0 1p", 0.5)] {
+        let deck = Deck::new(&format!(
+            "Differential RC slopes
+V1 src 0 1
+R1 src in 10k
+C0 in 0 1p
+{reference}
+B1 a 0 V=10n*ddt(v(in)-v(ref))
+C1 a 0 1p
+.tran 0.1n 50n uic
+.meas tran initial find v(a) at=0
+.meas tran load find i(b1) at=0
+.meas tran tau find v(a) at=10n"
+        ));
+        let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+        // v(a) = exp(-t/T) - scale*exp(-scale*t/T), T = 10 ns.
+        close(measurement(&log, "initial"), 1. - scale, 1e-12);
+        close(
+            measurement(&log, "load"),
+            1e-4 * (1. - scale * scale),
+            1e-12,
+        );
+        close(
+            measurement(&log, "tau"),
+            (-1_f64).exp() - scale * (-scale).exp(),
+            1e-5,
+        );
     }
 }
 
