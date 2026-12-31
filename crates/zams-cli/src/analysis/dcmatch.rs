@@ -390,6 +390,11 @@ fn changes(
                     continue;
                 }
                 let (field, scale) = match (e.kind, model.model_type.as_str(), key.as_str()) {
+                    // Flicker coefficients never enter the deterministic stamps.
+                    // Charge affects dynamic analyses only. Keep the draw itself
+                    // so other devices sharing it still contribute.
+                    ('d', "d", "kf" | "af") => continue,
+                    ('d', "d", "cjo" | "vj" | "m" | "tt" | "fc") if !dynamic => continue,
                     // Re-elaborate the entire draw, including all instances
                     // sharing this model and any co-varying primitive axes.
                     (
@@ -399,18 +404,13 @@ fn changes(
                         | "u0",
                     )
                     | ('q', "npn" | "pnp", "bf")
+                    | ('d', "d", "tt" | "fc")
                         if supports_pairs =>
                     {
                         changes.paired = true;
                         continue;
                     }
-                    ('d', "d", k @ ("is" | "rs")) => (k, 1.),
-                    ('d', "d", k @ ("cjo" | "vj" | "m")) => {
-                        if !dynamic {
-                            continue;
-                        }
-                        (k, 1.)
-                    }
+                    ('d', "d", k @ ("is" | "rs" | "cjo" | "vj" | "m")) => (k, 1.),
                     ('d', "d", "n") => {
                         // The solver differentiates nominal Vt. Its diode stamp then
                         // scales both Vt and Is to the operating temperature.

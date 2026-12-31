@@ -704,6 +704,38 @@ M1 out g 0 0 mn w=2u l=1u m=2
 }
 
 #[test]
+fn diode_mismatch_keeps_noise_and_charge_draws_separate_from_dc_spread() {
+    let deck = "biased diode
+.param rr=agauss(1k,10,1)
+.model d1 d is=1e-14 rs=1 cjo=1p kf='agauss(1e-15,1e-16,1)' af='agauss(1,.1,1)'
++ tt='agauss(1n,.1n,1)' fc='agauss(.5,.01,1)'
+V1 in 0 1 AC 1
+R1 in a {rr}
+D1 a 0 d1
+.ac lin 1 100meg 100meg
+.end";
+    let probe = ["--probe", "v(a)"];
+    let (_, dc) = tables(deck, DC, &probe, 0);
+    let rows = dc["rows"].array();
+    assert_eq!(rows.len(), 5);
+    for (row, key) in rows.iter().zip(["af", "fc", "kf", "tt"]) {
+        assert_eq!(row.array()[0].string(), format!("d1.{key}.[0]"));
+        assert_eq!((row.at(4), row.at(5)), (0., 0.));
+    }
+    assert!((rows[4].at(3) - 0.0002449901661).abs() < 1e-12);
+    assert_eq!(rows[4].at(3), rows[4].at(4).abs());
+
+    // At this forward bias both the depletion knee and transit time
+    // affect the AC phasor, while KF and AF still have zero slopes.
+    let (_, ac) = tables(deck, &["mismatch", "ac"], &probe, 0);
+    let rows = ac["rows"].array();
+    assert_eq!(rows.len(), 5);
+    for (row, active) in rows.iter().zip([false, true, false, true]) {
+        assert_eq!(row.at(4).hypot(row.at(5)) > 0., active);
+    }
+}
+
+#[test]
 fn resistor_mismatch_uses_effective_ohms_once() {
     let divider = include_str!("../../../../tests/fixtures/issues/0916/divider.sp");
     let probe = ["--probe", "v(out)"];
