@@ -503,8 +503,12 @@ fn replace(
     Ok(format!("{prefix} {}", fields.join(" ")))
 }
 
+pub(super) fn split_alter(args: &str) -> (&str, &str) {
+    args.split_once('=').unwrap_or_else(|| cards::split(args))
+}
+
 pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
-    let (lhs, rhs) = args.split_once('=').unwrap_or_else(|| cards::split(args));
+    let (lhs, rhs) = split_alter(args);
     let (target, param) = cards::split(lhs.trim());
     let (target, param) = target
         .trim_start_matches('@')

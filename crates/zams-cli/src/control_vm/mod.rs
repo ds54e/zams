@@ -594,21 +594,14 @@ impl State {
                     tran_commands.insert(args.to_owned());
                 }
             }
-            if !matches!(
-                cmd.as_str(),
-                "print"
-                    | "let"
-                    | "wrdata"
-                    | "write"
-                    | "meas"
-                    | "measure"
-                    | "if"
-                    | "while"
-                    | "dowhile"
-            ) {
-                continue;
-            }
-            for part in text.split('@').skip(1) {
+            let reads = match cmd.as_str() {
+                "print" | "let" | "wrdata" | "write" | "meas" | "measure" | "if" | "while"
+                | "dowhile" => args,
+                // An edit target such as @{$n}[w] is not a device read.
+                "alter" | "altermod" | "alterparam" => flow::split_alter(args).1,
+                _ => continue,
+            };
+            for part in reads.split('@').skip(1) {
                 if let Some((device, _)) = part.split_once(']') {
                     if device.contains('[') && !device.contains(char::is_whitespace) {
                         devices.insert(format!("@{}]", device.to_ascii_lowercase()));

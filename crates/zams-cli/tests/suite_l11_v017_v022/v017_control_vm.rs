@@ -525,6 +525,42 @@ print v(y)"
 }
 
 #[test]
+fn issue_1617_alter_captures_device_reads_only_on_the_right() {
+    let b = Bench::new();
+    for edit in [
+        "alter v2 = @m1[id]*1k",
+        "alterparam bias = @m1[id]*1k\nreset",
+        "altermod nm vto = @m1[id]*1k",
+    ] {
+        let out = b.run(&format!(
+            "device feedback
+.param bias=1
+V1 in 0 1
+Rd in y 10k
+M1 y in 0 0 nm w=10u l=1u
+V2 q 0 {{bias}}
+.model nm nmos vto=0.5 kp=100u
+R9 y 0 1k
+.control
+op
+{edit}
+foreach n m1
+alter @{{$n}}[w] = 10u
+end
+op
+print v(q) v(y)
+.endc
+.end"
+        ));
+        if edit.starts_with("altermod") {
+            assert!(printed(&out, "v(y)")[0] < 0.06, "{out}");
+        } else {
+            assert!((printed(&out, "v(q)")[0] - 0.029852).abs() < 1e-6, "{out}");
+        }
+    }
+}
+
+#[test]
 fn altermod_changes_model_then_reset_restores_it() {
     let b = Bench::new();
     b.run(
