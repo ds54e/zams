@@ -6898,6 +6898,9 @@ impl<'a> Block<'a> {
             )),
             // Limits accumulate, even when a case adds another bound on the same probe.
             ".soa" | ".assert" => None,
+            // After guard selection a local script replaces the whole base
+            // program, including any options preceding its first analysis.
+            ".control_block" => Some(cmd),
             ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
             | ".four" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".hbxf" | ".pnoise"
             | ".trannoise" => Some(cmd),

@@ -28,6 +28,10 @@ Spectre `d1 dc param=vin start=0 stop=2 step=1` also produces one DC curve per c
 
 Spectre waveform sources use `dc` for DC and AC bias. For `type=sine`, `sinedc` sets the transient and harmonic-balance offset, defaulting to `dc`. Direct execution sweeps only analyses inside the `sweep` braces. Others retain nominal values. Interleaved `alter` cards affect subsequent analyses.
 
+For Spectre `type=pulse` and `type=prbs`, specifying only `rise` or `fall` sets both transition times. If both are omitted, a periodic pulse uses 1% of its period and PRBS uses 10% of its bit duration.
+
+Zams translates `type=pulse` to SPICE `PULSE`. Each zero transition time uses the transient print interval (`TSTEP`), including both edges of a one-shot pulse with no transition times specified. Set positive times to keep pulse edges independent of the print interval. For `type=prbs`, zero transition times give ideal steps.
+
 For a Spectre independent source, `sweep dev=drive param=dc values=[1 0.5 0 0.5]` around a DC operating point follows the list in order. Both direct execution and `zams dc` continue from the preceding solution, so a hysteretic switch can have different states on the two visits to 0.5 V.
 
 In a mixed Spectre deck, a SPICE `.four` card uses the preceding transient and its sweep, or the first transient if the card comes first. Run `dcmatch`, `acmatch` and `hbmatch` separately with `zams mismatch dc`, `zams mismatch ac` and `zams mismatch hb` respectively. Direct execution and `zams compat` report these cards as unsupported in batch mode.
@@ -125,9 +129,11 @@ DC and transient measurements count an arrival at a plateau once. To absorb solv
 
 An inductor's `ic=` sets the current in each parallel copy. For example, `L1 out 0 1m ic=0.2m m=2` starts with 0.4 mA total and has an equivalent inductance of 0.5 mH. Parallel capacitors share the same initial voltage.
 
+Spectre `tran` integrates from time zero. Omit `start` or specify a literal zero. Use `outputstart=1u` to suppress output before 1 µs while retaining the circuit history from zero. SPICE `.tran` uses `TSTART` for the same output delay.
+
 ## Transient verification with ngspice
 
-Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
+With `TSTART` zero, `zams sim --probe` starts at the first positive print time. Recordings such as `zams deck.scs -o trace.csv` also include the initial state at zero. Both include the stop time. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
 
 With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](checks.md#check-manifest-v2).
 

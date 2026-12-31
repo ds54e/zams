@@ -2572,6 +2572,207 @@ d dc
 }
 
 #[test]
+fn issue_1471_spice_resistor_sweeps_in_scs_keep_the_model_and_require_a_value() {
+    for analysis in [".step R1 list 1k 2k\n.op", ".dc R1 1k 2k 1k"] {
+        let deck = format!(
+            "simulator lang=spice
+.options temp=77
+V1 in 0 1
+R1 in y 1k rm
+R9 y 0 1k
+.model RM r tc1=10m rsh=100
+{analysis}"
+        );
+        let dc = |s: &str| run_with_extension("dc", s, "scs", &["--probe", "v(y)"]);
+        let geometry = dc(&deck.replace("1k rm", "rm l=10u w=1u"));
+        assert_eq!(geometry.status.code(), Some(3), "{geometry:?}");
+        assert!(geometry.stdout.is_empty());
+        let err = String::from_utf8_lossy(&geometry.stderr);
+        assert!(
+            err.contains("cannot .step geometry-derived value of r1"),
+            "{err}"
+        );
+        let bare = deck
+            .replace("1k rm", "rm")
+            .replace(".model", ".param rm=1k\n.model");
+        assert_eq!(
+            success(dc(&bare)),
+            "r1,v(y)\n1000,0.5\n2000,0.3333333333333333\n"
+        );
+        for nominal in ["1k rm", "rm 1k", "rm r=1k"] {
+            let csv = success(dc(&deck.replace("1k rm", nominal)));
+            assert_eq!(csv, "r1,v(y)\n1000,0.4\n2000,0.25\n");
+        }
+    }
+}
+
+#[test]
+fn issue_1471_spectre_alter_keeps_the_spice_model_when_assigning_resistance() {
+    for instance in ["rm 1k", "rm r=1k", "rm l=10u w=1u"] {
+        let deck = format!(
+            "simulator lang=spice
+.options temp=77
+V1 in 0 1
+R1 in y {instance}
+R9 y 0 1k
+.model RM r tc1=10m rsh=100
+simulator lang=spectre
+d1 dc
+a1 alter dev=R1 param=r value=2k
+d2 dc"
+        );
+        let csv = success(run_with_extension("dc", &deck, "scs", &["--probe", "v(y)"]));
+        // Ten squares at 100 ohms give the same 1k nominal as the explicit
+        // cards. The model's 50% temperature increase applies to both runs.
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{csv}");
+        for (row, (case, expected)) in rows.iter().zip([("0", 0.4), ("1", 0.25)]) {
+            let (index, volts) = row.split_once(',').unwrap();
+            assert_eq!(index, case);
+            assert!(
+                (volts.parse::<f64>().unwrap() - expected).abs() < 1e-14,
+                "{csv}"
+            );
+        }
+        let sweep = deck.replace(
+            "d1 dc\na1 alter dev=R1 param=r value=2k\nd2 dc",
+            "sw sweep dev=R1 param=r values=[1k 2k] {\nd1 dc\n}",
+        );
+        let csv = success(run_with_extension(
+            "dc",
+            &sweep,
+            "scs",
+            &["--probe", "v(y)"],
+        ));
+        assert_eq!(csv, "r1_r,v(y)\n1000,0.4\n2000,0.25\n");
+    }
+}
+
+#[test]
+fn issue_1471_spectre_capacitor_override_retains_the_model_temperature_factor() {
+    let deck = "simulator lang=spice
+.options temp=77
+V1 in 0 dc 0 ac 1
+C1 in 0 cm
+.model cm c cap=1n tc1=10m
+simulator lang=spectre
+d1 ac freq=1k
+a1 alter dev=C1 param=c value=2n
+d2 ac freq=1k";
+    let stepped = |instance: &str| {
+        let (circuit, _) = deck.split_once("simulator lang=spectre").unwrap();
+        let circuit = circuit.replace("C1 in 0 cm", &format!("C1 in 0 {instance}"));
+        format!("{circuit}.step C1 list 1n 2n\n.ac lin 1 1k 1k")
+    };
+    for input in [
+        deck.to_owned(),
+        deck.replace(
+            ".model cm c cap=1n",
+            "simulator lang=spectre\nmodel cm capacitor c=1n",
+        ),
+        stepped("cm 1n"),
+        stepped("cm cap=1n"),
+    ] {
+        let csv = success(run_with_extension(
+            "ac",
+            &input,
+            "scs",
+            &["--probe", "i(v1)"],
+        ));
+        let currents: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split(',').nth(3).unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(currents.len(), 2, "{csv}");
+        for (current, cap) in currents.into_iter().zip([1e-9, 2e-9]) {
+            let expected = -std::f64::consts::TAU * 1e3 * cap * 1.5;
+            assert!((current - expected).abs() < 1e-16, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1473_spectre_tran_distinguishes_start_from_outputstart() {
+    let deck = "simulator lang=spectre
+R1 (a 0) resistor r=1k
+C1 (a 0) capacitor c=1n
+ic a=1
+t1 tran start=1u stop=2u step=0.5u";
+    let sim = |s: &str| run_with_extension("sim", s, "scs", &["--probe", "v(a)"]);
+    let symbolic = deck
+        .replace("ic a=1", "parameters tstart=0\nic a=1")
+        .replace("start=1u", "start=tstart");
+    for bad in [sim(deck), sim(&symbolic)] {
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+        assert!(bad.stdout.is_empty());
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            err.contains("tran start") && err.contains("outputstart"),
+            "{err}"
+        );
+    }
+    let zero = success(sim(&deck.replace("start=1u", "start=0")));
+    assert_eq!(zero, success(sim(&deck.replace("start=1u", ""))));
+    let delayed = success(sim(&deck.replace("start=", "outputstart=")));
+    // Standalone sim queries start at the first positive print time.
+    // A deck recording (-o) would also include the t=0 initial state.
+    let times = |csv: &str| {
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("time_s,v(a)"));
+        rows.map(|row| row.split_once(',').unwrap().0.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(&zero), [0.5e-6, 1e-6, 1.5e-6, 2e-6]);
+    assert_eq!(times(&delayed), [1e-6, 1.5e-6, 2e-6]);
+    // Delaying output must preserve every time and voltage byte from 1 us on.
+    assert!(
+        delayed.lines().skip(1).eq(zero.lines().skip(2)),
+        "{zero}\n{delayed}"
+    );
+}
+
+#[test]
+fn issue_1474_spectre_pulse_and_prbs_default_edges_follow_the_source_timing() {
+    let wave = |source: &str| {
+        let deck = format!(
+            "simulator lang=spectre
+parameters cycle=100n
+V1 (a 0) vsource {source}
+C1 (a sense) capacitor c=1p
+VM (sense 0) vsource dc=0
+t1 tran stop=100n step=0.25n maxstep=0.25n"
+        );
+        success(run_with_extension(
+            "sim",
+            &deck,
+            "scs",
+            &["--probe", "v(a),i(vm)"],
+        ))
+    };
+    let check = |source: &str, expected: &str| {
+        let actual = wave(source);
+        assert_eq!(actual.lines().count(), expected.lines().count(), "{source}");
+        for (row, reference) in actual.lines().zip(expected.lines()) {
+            assert_eq!(row, reference, "{source}");
+        }
+    };
+    for extra in ["", "dc=0"] {
+        let pulse = format!("type=pulse val0=0 val1=1 delay=10n width=20n period=cycle {extra}");
+        let explicit = wave(&format!("{pulse} rise=10n fall=10n"));
+        check(&format!("{pulse} rise=10n"), &explicit);
+        check(&format!("{pulse} fall=10n"), &explicit);
+        check(&pulse, &wave(&format!("{pulse} rise=1n fall=1n")));
+    }
+    let prbs = "type=prbs period=10n order=7 val0=0 val1=1";
+    check(prbs, &wave(&format!("{prbs} rise=1n fall=1n")));
+    check(
+        &format!("{prbs} fall=2n"),
+        &wave(&format!("{prbs} rise=2n fall=2n")),
+    );
+}
+
+#[test]
 fn issue_1918_spice_alter_and_sweep_preserve_the_positional_resistor_model() {
     let deck = "simulator lang=spice
 V1 in 0 1

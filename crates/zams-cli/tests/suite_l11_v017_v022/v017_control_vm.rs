@@ -1467,6 +1467,330 @@ fn issue_894_hyperbolic_functions_keep_both_ac_components() {
 }
 
 #[test]
+fn issue_1396_only_reached_options_apply_to_each_control_program() {
+    let divider = "divider\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k";
+    for (script, expected) in [
+        ("let q=0\nif q\noption rshunt=1k\nend", 0.5),
+        (
+            "let q=1\nif q<2\noption rshunt=100\nelse\noption rshunt=1k\nend",
+            1. / 12.,
+        ),
+        ("let n=0\nwhile n>5\noption rshunt=500\nlet n=n+1\nend", 0.5),
+    ] {
+        let deck = format!("{divider}\n.control\n{script}\nop\nprint v(b)\n.endc\n.end");
+        both_modes(&deck, |_, out| assert_eq!(printed(out, "v(b)"), [expected]));
+    }
+    let base = ".control\noption rshunt=100\nop\nprint v(b)\n.endc";
+    let empty = format!("{divider}\n.op\n{base}\n.alter\nR2 b 0 3k\n.control\n.endc\n.end");
+    both_modes(&empty, |_, out| {
+        assert_eq!(printed(out, "v(b)"), [1. / 12.]);
+        assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+    });
+    // An unreachable local block leaves both the base commands and their
+    // 100 ohm shunt in force for the changed 3k load.
+    let skipped = format!(
+        "{divider}\n{base}\n.alter\nR2 b 0 3k\n.if 0\n.control\noption rshunt=1k\nop\nprint v(b)\n.endc\n.endif\n.end"
+    );
+    both_modes(&skipped, |_, out| {
+        let values = printed(out, "v(b)");
+        assert_eq!(values.len(), 2, "{out}");
+        assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+        assert!((values[1] - 3. / 34.).abs() < 1e-14, "{out}");
+    });
+    for (options, expected) in [("", 0.75), ("option rshunt=1k", 3. / 7.)] {
+        let local = format!(".control\n{options}\nop\nprint v(b)\n.endc");
+        for block in [local.clone(), format!(".if 1\n{local}\n.endif")] {
+            let deck = format!("{divider}\n{base}\n.alter\nR2 b 0 3k\n{block}\n.end");
+            both_modes(&deck, |_, out| {
+                let values = printed(out, "v(b)");
+                assert_eq!(values.len(), 2, "{out}");
+                assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+                assert!((values[1] - expected).abs() < 1e-14, "{out}");
+            });
+        }
+    }
+}
+
+#[test]
+fn issue_1398_guarded_scripts_follow_step_and_alter_order() {
+    let deck = "guarded program
+.param debug=0
+V1 a 0 1
+R1 a b 1k
+R2 b 0 1k
+.if (debug==1)
+.control
+alter r2=3k
+op
+print v(b)
+.endc
+.endif
+.op";
+    for axis in [".alter\n.param debug=1", ".step param debug list 0 1"] {
+        both_modes(&format!("{deck}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.75]);
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+        });
+    }
+    // The implicit point must see the original R2, even when revisiting
+    // an earlier arm. Both visits must survive in the same output file.
+    for (points, expected) in [
+        ("1 0", vec![(1, 0.75), (0, 0.5)]),
+        ("0 1 0", vec![(0, 0.5), (1, 0.75), (0, 0.5)]),
+    ] {
+        let b = Bench::new();
+        success(
+            b.command(&format!("{deck}\n.step param debug list {points}\n.end"))
+                .args(["bench.sp", "-o", "points.csv"])
+                .output()
+                .unwrap(),
+        );
+        let csv = b.read("points.csv");
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("debug,v(a),v(b),i(v1)"));
+        let points = rows
+            .map(|row| {
+                let mut cells = row.split(',');
+                (
+                    cells.next().unwrap().parse::<i32>().unwrap(),
+                    cells.nth(1).unwrap().parse::<f64>().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(points, expected, "{csv}");
+    }
+    let arms = deck.replace(
+        ".endif\n.op",
+        ".else\n.control\nalter r2=9k\nop\nprint v(b)\n.endc\n.endif",
+    );
+    for axis in [
+        ".step param debug list 0 1 0",
+        ".alter\n.param debug=1\n.alter\n.param debug=0",
+    ] {
+        both_modes(&format!("{arms}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.9, 0.75, 0.9]);
+        });
+    }
+}
+
+#[test]
+fn issue_1398_unscripted_points_use_the_original_model_after_altermod() {
+    let deck = "guarded model edit
+.param debug=0
+V1 x 0 0.4
+D1 x 0 dm
+.model dm d(is=1e-12)
+.if (debug==1)
+.control
+altermod dm is=1e-11
+op
+.endc
+.endif
+.op
+.step param debug list 0 1 0
+.end";
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["bench.sp", "-o", "points.csv"])
+            .output()
+            .unwrap(),
+    );
+    let csv = b.read("points.csv");
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("debug,v(x),i(v1)"));
+    let currents: Vec<f64> = rows
+        .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(currents.len(), 3, "{csv}");
+    assert!((currents[1] / currents[0] - 10.).abs() < 1e-3, "{csv}");
+    assert_eq!(currents[2], currents[0], "{csv}");
+}
+
+#[test]
+fn issue_1399_guarded_analysis_cards_share_one_control_sweep() {
+    for (kind, first, second, expected) in [
+        ("dc", ".dc v1 0 1 0.5", ".dc v1 0 0.5 0.25", [0.75, 0.25]),
+        ("tran", ".tran 1n 2n", ".tran 2n 4n", [0.75, 0.5]),
+    ] {
+        let deck = format!(
+            "guarded {kind}
+.param k=1
+V1 a 0 1
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list 1 3
+.if (k>2)
+{second}
+.else
+{first}
+.endif
+.control
+run
+meas {kind} m max v(b)
+print m
+wrdata w.txt v(b)
+.endc
+.end"
+        );
+        both_modes(&deck, |b, out| {
+            assert_eq!(printed(out, "m"), expected);
+            assert_eq!(printed(out, ".meas m"), expected);
+            let rows = b.numbers("w.txt");
+            assert_eq!(rows.len(), 12);
+            assert_eq!([rows[5], rows[11]], expected);
+        });
+        // Revisit the first arm, with a second same-kind card in each
+        // selection. Only the last analysis of each point is current.
+        let repeated = deck
+            .replace("list 1 3", "list 1 3 1")
+            .replace(".if (k>2)", &format!("{first}\n.if (k>2)"));
+        both_modes(&repeated, |b, out| {
+            assert_eq!(printed(out, "m"), [expected[0], expected[1], expected[0]]);
+            assert_eq!(b.numbers("w.txt").len(), 18);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_ac_current_when_only_one_arm_has_tran() {
+    for (grid, expected) in [("1 3", [1.5, 1.5, 1., 1.]), ("3 1", [1., 1., 1.5, 1.5])] {
+        let deck = format!(
+            "unequal ac arms
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), [0.5]);
+            assert_eq!(printed(out, "real(v(b))"), expected);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_pairs_the_last_tran_in_unequal_arms() {
+    // The ramp reaches 0.5 V on the extra transient, 1.5 V and 2 V
+    // on the two final transients. Only the latter belong to the sweep.
+    for (grid, peaks, times) in [
+        ("1 3", [1.5, 2.], [0., 1e-9, 2e-9, 0., 2e-9, 4e-9]),
+        ("3 1", [2., 1.5], [0., 2e-9, 4e-9, 0., 1e-9, 2e-9]),
+    ] {
+        let deck = format!(
+            "unequal tran arms
+.param k=1
+V1 a 0 pwl(0 0 4n 4)
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 1n 1n
+.tran 2n 4n
+.else
+.tran 1n 2n
+.endif
+.control
+run
+meas tran peak max v(b)
+print time
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), peaks);
+            assert_eq!(printed(out, "time"), times);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_the_transient_current_after_four() {
+    let deck = "guarded Fourier analysis
+.param k=1
+V1 a 0 sin(0 1 1meg)
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 25n 2u
+.else
+.tran 10n 2u
+.endif
+.four 1meg v(b)
+.control
+run
+meas tran peak max v(b)
+print time[1]
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(b))"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "time[1]"), [10e-9, 25e-9, 10e-9]);
+    });
+}
+
+#[test]
+fn issue_1399_guarded_run_preserves_plot_and_raw_order_across_kinds() {
+    let deck = "guarded tran and ac
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.tran 1n 2n
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+setplot tran3
+print v(b)
+setplot ac2
+print frequency
+setplot tran2
+print time
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // run leaves the last AC sweep current, including after meas tran.
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "real(v(b))"), [1.5, 1.5, 1., 1., 1.5, 1.5]);
+        assert_eq!(printed(out, "v(b)"), [0.75; 3]);
+        assert_eq!(printed(out, "frequency"), [300., 400.]);
+        assert_eq!(printed(out, "time"), [0., 2e-9, 4e-9]);
+    });
+    let b = Bench::new();
+    b.run(deck);
+    let bytes = fs::read(b.0.join("bench.raw")).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    let kinds: Vec<_> = raw
+        .lines()
+        .filter_map(|line| line.strip_prefix("Plotname: "))
+        .collect();
+    assert_eq!(kinds, ["Transient Analysis", "AC Analysis"].repeat(3));
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");

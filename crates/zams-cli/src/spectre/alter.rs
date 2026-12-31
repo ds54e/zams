@@ -792,12 +792,13 @@ pub(super) fn control_devices(
     Ok(())
 }
 
-fn top_lines(state: &mut [Chunk]) -> impl Iterator<Item = &mut Line> {
+fn top_lines(state: &[Chunk]) -> impl Iterator<Item = ((usize, usize), &Line)> {
     let mut depth = ScopeDepth::default();
     state
-        .iter_mut()
-        .flat_map(|c| &mut c.lines)
-        .filter(move |l| depth.top_level(l))
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.lines.iter().enumerate().map(move |(j, l)| ((i, j), l)))
+        .filter(move |(_, l)| depth.top_level(l))
 }
 
 enum Target<'a> {
@@ -827,8 +828,8 @@ fn update(
     } else {
         BTreeSet::new()
     };
-    let mut selected: Option<&mut Line> = None;
-    for line in top_lines(state) {
+    let mut selected: Option<(usize, usize)> = None;
+    for (position, line) in top_lines(state) {
         let (first, rest) = split(&line.text);
         let candidate = match target {
             Target::Model(..) if line.spice => {
@@ -846,16 +847,16 @@ fn update(
         if !candidate {
             continue;
         }
-        if let Some(first) = selected {
+        if let Some((i, j)) = selected {
             return Err(format!(
                 "ambiguous top-level alter target {name} (at {} and {})",
-                first.origin, line.origin
+                state[i].lines[j].origin, line.origin
             )
             .into());
         }
-        selected = Some(line);
+        selected = Some(position);
     }
-    if let Some(line) = selected {
+    if let Some((i, j)) = selected {
         let mut record = |key: Option<&str>| -> Result<()> {
             let id = (name.to_owned(), key.map(str::to_owned));
             if let Some(first) = targets.insert(id, at.origin.clone()) {
@@ -867,6 +868,7 @@ fn update(
             }
             Ok(())
         };
+        let line = &state[i].lines[j];
         if line.spice && matches!(target, Target::Device(_, None)) {
             let mut fields = patch.0.iter();
             let (Some((param, value)), None) = (fields.next(), fields.next()) else {
@@ -875,14 +877,16 @@ fn update(
             record(Some(param))?;
             // The analysis is selected later. Preserve both the DC and
             // waveform clauses, including the original file's location.
-            line.text = sweep::spice_device_value(
+            state[i].lines[j].text = sweep::spice_device_value(
                 &line.text,
                 param,
                 &scalar(value)?,
                 crate::cards::SourceMode::Both,
+                state.iter().flat_map(|chunk| &chunk.lines),
             )?;
             return Ok(());
         }
+        let line = &mut state[i].lines[j];
         let words = fields(&line.text)?;
         let (mut prefix, args, osdi, mtline) = match &target {
             Target::Model(_, replacement) => {

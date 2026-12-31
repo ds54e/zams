@@ -2,6 +2,8 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+**Upcoming Spectre compatibility change.** Spectre `tran` now requires `start` to be omitted or a literal zero. Replace `start=tstart` with `start=0` even when `tstart` evaluates to zero. Use `outputstart` to delay samples while integrating from zero.
+
 ## [0.71.0] (2026-12-31)
 
 The seven Group A waves improve transient accuracy, device measurements and RF analyses. See the [release notes](.github/release-notes/v0.71.0.md) for changes to startup currents and noise results.

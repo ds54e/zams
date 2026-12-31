@@ -2482,12 +2482,20 @@ impl Declarations {
                         format!("PWL({})", v.join(" "))
                     }
                     "pulse" => {
+                        let [rise, fall] = zams_solve::SpiceTemplate::spectre_edges(
+                            p.0.remove("rise"),
+                            p.0.remove("fall"),
+                            || {
+                                p.0.get("period")
+                                    .map_or_else(|| "0".into(), |t| format!("({t})*0.01"))
+                            },
+                        );
                         let mut args = vec![
                             p.expr("val0")?,
                             p.expr("val1")?,
                             p.optional("delay", "0")?,
-                            p.optional("rise", "0")?,
-                            p.optional("fall", "0")?,
+                            format!("{{{}}}", expression(&rise)?),
+                            format!("{{{}}}", expression(&fall)?),
                         ];
                         if p.0.contains_key("width") || p.0.contains_key("period") {
                             args.push(p.expr("width")?);
@@ -2608,6 +2616,11 @@ fn prbs(p: &mut Params) -> Result<String> {
     } else {
         number(&p.raw("bitrate")?)?.recip()
     };
+    let [rise, fall] = zams_solve::SpiceTemplate::spectre_edges(
+        p.0.remove("rise").map(|s| number(&s)).transpose()?,
+        p.0.remove("fall").map(|s| number(&s)).transpose()?,
+        || period / 10.,
+    );
     let mut get = |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
     let levels = [get("val0", 0.)?, get("val1", 1.)?];
     let bits = (0..count)
@@ -2618,15 +2631,7 @@ fn prbs(p: &mut Params) -> Result<String> {
             b'0' + high as u8
         })
         .collect::<Vec<_>>();
-    crate::cards::commercial::pattern(
-        &bits,
-        levels,
-        get("delay", 0.)?,
-        period,
-        get("rise", 0.)?,
-        get("fall", 0.)?,
-        true,
-    )
+    crate::cards::commercial::pattern(&bits, levels, get("delay", 0.)?, period, rise, fall, true)
 }
 
 #[cfg(test)]

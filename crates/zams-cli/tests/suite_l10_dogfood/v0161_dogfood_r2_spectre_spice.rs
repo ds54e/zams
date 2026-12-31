@@ -457,14 +457,42 @@ R1 in 0 1k
             },
         );
     }
-    let deck = Deck::new(
-        "simulator lang=spectre
+    let text = "simulator lang=spectre
 V1 (in 0) vsource type=pulse val0=0 val1=1 delay=1u rise=1n width=1u
 R1 (in 0) resistor r=1k
 t1 tran step=1u stop=4u
-",
+";
+    // The omitted fall copies the 1 ns rise, even for a one-shot pulse.
+    check(&Deck::new(text).csv(), "v(in)", &[0., 0., 1., 0., 0.]);
+    // SPICE PULSE substitutes the print interval for each zero edge.
+    // The fall starts at 2.001 us, leaving 1 ns of ramp at 3 or 2.5 us.
+    let zero_fall = text.replace("rise=1n", "rise=1n fall=0");
+    check(
+        &Deck::new(&zero_fall).csv(),
+        "v(in)",
+        &[0., 0., 1., 0.001, 0.],
     );
-    check(&deck.csv(), "v(in)", &[0., 0., 1., 0.001, 0.]);
+    check(
+        &Deck::new(&zero_fall.replace("step=1u", "step=0.5u")).csv(),
+        "v(in)",
+        &[0., 0., 0., 1., 1., 0.002, 0., 0., 0.],
+    );
+    for edges in ["", "rise=0", "rise=0 fall=0"] {
+        let deck = Deck::new(&text.replace("rise=1n", edges));
+        check(&deck.csv(), "v(in)", &[0., 0., 1., 1., 0.]);
+    }
+}
+
+#[test]
+fn issue_1474_zero_prbs_transitions_remain_ideal() {
+    let text = "simulator lang=spectre
+V1 (in 0) vsource type=prbs val0=0 val1=1 period=10n order=7
+R1 (in 0) resistor r=1k
+t1 tran step=35.2n stop=72n";
+    // At 70.4 ns the first falling edge is 40% through the default 1 ns ramp.
+    check(&Deck::new(text).csv(), "v(in)", &[1., 1., 0.6, 0.]);
+    let ideal = text.replace("order=7", "order=7 rise=0 fall=0");
+    check(&Deck::new(&ideal).csv(), "v(in)", &[1., 1., 0., 0.]);
 }
 
 #[test]

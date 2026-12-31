@@ -586,6 +586,22 @@ pub(crate) struct Schedule {
     pub(crate) programs: Vec<Vec<(zams_solve::SourceLine, String)>>,
 }
 
+// Borrow the current span only for this execution. Neither a completed
+// program nor an early error can leave a selection on the shared schedule.
+struct StepRun<'a> {
+    index: usize,
+    active: Option<&'a std::ops::Range<usize>>,
+}
+
+impl StepRun<'_> {
+    fn full(index: usize) -> Self {
+        Self {
+            index,
+            active: None,
+        }
+    }
+}
+
 impl Schedule {
     pub(crate) fn record(&mut self, program: &[(zams_solve::SourceLine, String)]) {
         let index = self
@@ -601,6 +617,15 @@ impl Schedule {
 
     fn group(&self, index: usize) -> usize {
         self.ends.partition_point(|&end| end <= index)
+    }
+
+    fn select_span(&self, next: &mut usize) -> (usize, std::ops::Range<usize>) {
+        let start = *next;
+        let group = self.points[start];
+        while self.points.get(*next) == Some(&group) {
+            *next += 1;
+        }
+        (group, start..*next)
     }
 }
 
@@ -687,6 +712,16 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
 }
 
 impl BatchPlan {
+    // Mixed analyses are already lowered and have placeholder card indices.
+    // Their group boundaries refer to step positions instead of SPICE lines.
+    fn step_group(&self, i: usize) -> usize {
+        self.schedule.group(if self.schedule.mixed {
+            i
+        } else {
+            self.steps[i].index
+        })
+    }
+
     fn build(mut cards: Cards, opts: &Options) -> Result<Self> {
         let mut schedule = select_analyses(&mut cards)?;
         let search = bisection::Search::take(&mut cards)?;
@@ -1194,19 +1229,20 @@ impl BatchPlan {
             self.four.prepare(&self.steps, &lines)?;
         }
         for i in 0..self.steps.len() {
-            self.execute_step(i, &lines, report, plots, None)?;
+            self.execute_step(StepRun::full(i), &lines, report, plots, None)?;
         }
         Ok(())
     }
 
     fn execute_step(
         &mut self,
-        i: usize,
+        run: StepRun<'_>,
         lines: &[SpiceLine],
         report: &mut Report,
         plots: &mut Vec<Plot>,
         mut vm: Option<&mut control_vm::State>,
     ) -> Result<()> {
+        let i = run.index;
         self.failure = Exit::Input;
         if let Some(state) = &mut vm {
             state.begin_step();
@@ -1364,7 +1400,7 @@ impl BatchPlan {
         } else {
             None
         };
-        let result = self.execute_analysis(i, lines, report, plots, vm, monte);
+        let result = self.execute_analysis(run, lines, report, plots, vm, monte);
         self.cards.preloaded.bins = original_bins;
         if let Some(original) = original {
             self.cards.spectre = original;
@@ -1382,14 +1418,15 @@ impl BatchPlan {
 
     fn execute_analysis(
         &mut self,
-        i: usize,
+        run: StepRun<'_>,
         lines: &[SpiceLine],
         report: &mut Report,
         plots: &mut Vec<Plot>,
         mut vm: Option<&mut control_vm::State>,
         monte: Option<u64>,
     ) -> Result<()> {
-        let step = &self.steps[i];
+        let step = &self.steps[run.index];
+        let group = self.step_group(run.index);
         let kind = step.analysis;
         let analysis = step.measurement_analysis();
         if let Some(state) = &vm {
@@ -1450,11 +1487,11 @@ impl BatchPlan {
         }
         if kind == Analysis::Op
             && !plan.saves.requested()
-            && !self.steps.iter().any(|s| {
-                s.analysis == Analysis::Dc
-                    && s.index != step.index
-                    && self.schedule.group(s.index) == self.schedule.group(step.index)
-            })
+            && !self
+                .steps
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.analysis == Analysis::Dc && self.step_group(i) == group)
         {
             plan.saves = self.cards.saves_for("dc");
         }
@@ -1475,10 +1512,6 @@ impl BatchPlan {
         {
             return Err("VCD and FST require one transient trace, use ZWF for a sweep".into());
         }
-        let group = self
-            .schedule
-            .group(if self.schedule.mixed { i } else { step.index });
-        let mut choices = self.schedule.points.iter();
         let mut next_curve = 0;
         // A rebuilt outer DC axis still belongs to one plot per trial.
         // Stage each partial run until its last inner curve has been solved.
@@ -1486,10 +1519,22 @@ impl BatchPlan {
         // Key each settled state by its exact successor. If a guard
         // excludes that point the state is dropped, even across a gap.
         let mut histories = BTreeMap::new();
+        // Jump directly to this program's points unless DC lowering
+        // expanded a single choice into multiple inner samples.
+        let span = run
+            .active
+            .filter(|_| step.selection.is_none() && points == self.schedule.points.len());
+        let mut choices = self
+            .schedule
+            .points
+            .iter()
+            .enumerate()
+            .skip(span.map_or(0, |r| r.start));
         let range = step
             .selection
             .as_ref()
             .and_then(|s| plan.template.batch_range(s))
+            .or_else(|| span.cloned())
             .unwrap_or(0..points);
         let mut next = range.start;
         while next < range.end {
@@ -1509,7 +1554,9 @@ impl BatchPlan {
             // A rebuilt DC curve still belongs to one outer sweep point.
             if self.schedule.ends.len() > 1 && point >= next_curve {
                 next_curve = rebuild.as_ref().map_or(point + 1, |(_, range)| range.end);
-                if *choices.next().ok_or("conditional analysis grid mismatch")? != group {
+                let (index, &choice) =
+                    choices.next().ok_or("conditional analysis grid mismatch")?;
+                if choice != group || run.active.is_some_and(|r| !r.contains(&index)) {
                     next = next_curve;
                     continue;
                 }
@@ -3165,6 +3212,95 @@ mod tests {
     }
 
     #[test]
+    fn issue_1398_empty_conditional_schedule_is_an_error() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("conditional.sp");
+            fs::write(
+                path,
+                "conditional
+.param debug=0
+V1 a 0 1
+R1 a 0 1k
+.step param debug list 1 0
+.if debug
+.control
+op
+print v(a)
+.endc
+.endif
+.op
+.end",
+            )?;
+            let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+            assert_eq!(plan.cases.len(), 2);
+            plan.schedule.points.clear();
+            let err = plan
+                .execute(&mut Report::new("batch"), &mut vec![])
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("empty conditional control schedule"),
+                "{err}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn issue_1399_mixed_groups_use_lowered_step_positions() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("conditional.scs");
+            fs::write(
+                path,
+                "simulator lang=spectre
+parameters k=1
+V1 (a 0) vsource dc=1
+simulator lang=spice
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 1n 3n
+.control
+run
+print v(b)
+.endc
+.else
+.tran 1n 2n
+.control
+run
+print v(b)
+.endc
+.endif
+.end",
+            )?;
+            for shared in [false, true] {
+                let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+                assert!(plan.schedule.mixed);
+                assert_eq!(plan.schedule.ends, [1, 2]);
+                assert_eq!(plan.cases.len(), 2);
+                assert_eq!([plan.steps[0].index, plan.steps[1].index], [0, 0]);
+                if shared {
+                    // The mixed reader currently creates one program per path.
+                    // Route both lowered cards through the first identical run
+                    // command to also exercise shared dispatch with these indices.
+                    plan.cases.truncate(1);
+                    *plan.cases[0].dispatch.values_mut().next().unwrap() = 0..2;
+                }
+                let mut report = Report::new("batch");
+                plan.execute(&mut report, &mut vec![])?;
+                let runs: Vec<_> = report
+                    .runs
+                    .iter()
+                    .map(|r| (r.coordinates["k"], r.points))
+                    .collect();
+                assert_eq!(runs, [(1., 3), (3., 4), (1., 3)], "shared={shared}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn bisection_binds_expressions_at_each_point() -> Result<()> {
         let deck = ".param x=opt1('vmax/2',min(0,vt),{vmax})
 .param vt=0.8 vmax='2*vt'
@@ -3371,7 +3507,7 @@ tc sweep param=temp values=[27 85] {{
                 .templates
                 .swap_remove(plan.steps[0].spectre.take().unwrap());
             let mut mc = Report::new("mc");
-            plan.execute_analysis(0, &[], &mut mc, &mut vec![], None, Some(1))?;
+            plan.execute_analysis(StepRun::full(0), &[], &mut mc, &mut vec![], None, Some(1))?;
             assert!(mc.runs.iter().all(|run| run.coordinates["monte"] == 0.));
             let cold = [false, true, false, false, true, false];
             assert_eq!(states(mc), cold);

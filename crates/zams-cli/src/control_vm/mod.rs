@@ -1792,14 +1792,37 @@ pub(super) fn execute(
     let mut ticks = 0;
     let scoped = plan.cases.len() > 1 && !plan.cards.control.alter_starts.is_empty();
     let sets = plan.cards.sets.clone();
-    for ordinal in 0..plan.cases.len() {
-        if ordinal > 0 {
+    // Reuse compiled scripts, but run a returning .if arm at its position
+    // in the grid, after the intervening program or implicit deck analysis.
+    let grouped = !scoped && plan.cases.len() > 1;
+    if (grouped || plan.schedule.ends.len() > 1) && plan.schedule.points.is_empty() {
+        return Err("empty conditional control schedule".into());
+    }
+    let count = if grouped {
+        plan.schedule.points.len()
+    } else {
+        plan.cases.len()
+    };
+    let mut next = 0;
+    while next < count {
+        if next > 0 {
             plan.cards.sets.clone_from(&sets);
+            // An unscripted arm bypasses State::configure, so it cannot
+            // replace the previous program's device or model edits itself.
+            plan.cards.device_edits.clear();
+            plan.cards.model_edits.clear();
             plan.flags.clone_from(&plan.options.overrides);
         }
+        let (ordinal, active) = if grouped {
+            let (group, span) = plan.schedule.select_span(&mut next);
+            (group, Some(span))
+        } else {
+            next += 1;
+            (next - 1, None)
+        };
         plan.cards.alter_case = scoped.then_some(ordinal);
         // With no local block, inherit the base program or its deck analyses.
-        let index = if scoped && plan.cases[ordinal].program.is_empty() {
+        let index = if scoped && !plan.cards.control.local_blocks.contains(&ordinal) {
             0
         } else {
             ordinal
@@ -1810,6 +1833,7 @@ pub(super) fn execute(
         vm.raw_budget = raw_budget;
         let flow = flow::Flow::compile(script)?;
         let mut session = Session {
+            active: active.as_ref(),
             implicit_at: plan.cases[index]
                 .dispatch
                 .is_empty()
@@ -1835,6 +1859,7 @@ pub(super) fn execute(
 
 struct Session<'a> {
     implicit_at: Option<usize>,
+    active: Option<&'a std::ops::Range<usize>>,
     plan: &'a mut BatchPlan,
     lines: &'a [SpiceLine],
     report: &'a mut Report,
@@ -1938,31 +1963,106 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn step(&mut self, i: usize, vm: &mut State) -> Result<()> {
-        match self
-            .plan
-            .execute_step(i, self.lines, self.report, self.plots, Some(vm))
-        {
+    fn step(
+        &mut self,
+        index: usize,
+        vm: &mut State,
+        active: Option<&std::ops::Range<usize>>,
+    ) -> Result<()> {
+        match self.plan.execute_step(
+            StepRun { index, active },
+            self.lines,
+            self.report,
+            self.plots,
+            Some(vm),
+        ) {
             Err(e) if self.plan.failure == Exit::Input => Err(vm.edits.input_error(e).into()),
             result => result,
         }
     }
 
-    fn implicit(&mut self, vm: &mut State) -> Result<()> {
-        self.implicit_at = None;
-        for i in self.plan.cases[self.index].implicit.clone() {
-            // Unscripted points use their own deck outputs. Implicit .alter
-            // cases still share the VM's batch RAW file with scripted cases.
-            if self.plan.cards.alter_case.is_none()
-                && self.plan.cases[self.index].program.is_empty()
-            {
-                self.plan
-                    .execute_step(i, self.lines, self.report, self.plots, None)?;
-            } else {
-                self.step(i, vm)?;
+    fn dispatch(&mut self, range: std::ops::Range<usize>, vm: &mut State) -> Result<()> {
+        if self.plan.cases.len() != 1 || self.plan.schedule.ends.len() <= 1 {
+            for i in range {
+                self.step(i, vm, self.active)?;
+            }
+            return Ok(());
+        }
+        // A shared command can dispatch different cards at each point.
+        // Solve in grid order and collect the corresponding plots together.
+        // Number repeated cards from the end so the last of each kind
+        // matches across arms, even when one has more cards than another.
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        let mut counts = BTreeMap::new();
+        for i in range.rev() {
+            let group = self.plan.step_group(i);
+            let kind = self.plan.steps[i].analysis.name();
+            let count = counts.entry((group, kind)).or_insert(0usize);
+            groups.entry(group).or_default().push((i, (kind, *count)));
+            *count += 1;
+        }
+        let mut slots = BTreeMap::new();
+        // All arms of one shared run start at the command's suffix. A
+        // repeated analysis in one arm must not renumber other kinds
+        // in another arm. Carry the highest suffix into the next command.
+        let initial_suffix = vm.plot_suffix;
+        let mut suffixes = BTreeMap::new();
+        let mut next = 0;
+        while next < self.plan.schedule.points.len() {
+            let (group, span) = self.plan.schedule.select_span(&mut next);
+            let Some(steps) = groups.get(&group) else {
+                continue;
+            };
+            let start = vm.sweeps.len();
+            for &(i, (kind, _)) in steps.iter().rev() {
+                let suffix = suffixes.entry(kind).or_insert(initial_suffix);
+                vm.plot_suffix = *suffix;
+                self.step(i, vm, Some(&span))?;
+                *suffix = vm.plot_suffix;
+            }
+            if vm.sweeps.len().checked_sub(start) != Some(steps.len()) {
+                return Err("conditional analysis sweep count does not match step count".into());
+            }
+            // Walk both lists from the end of the arm, keeping the points
+            // within each sweep in grid order.
+            let sweeps = vm.sweeps.drain(start..).rev();
+            for (distance, (&(_, key), plots)) in steps.iter().zip(sweeps).enumerate() {
+                let (nearest, sweep) = slots.entry(key).or_insert_with(|| (distance, Vec::new()));
+                *nearest = (*nearest).min(distance);
+                sweep.extend(plots);
             }
         }
+        vm.plot_suffix = suffixes.into_values().max().unwrap_or(initial_suffix);
+        // Order by the minimum distance from an arm's end. The stable sort
+        // retains (kind, reverse occurrence) order from the map for ties.
+        let mut slots: Vec<_> = slots.into_values().collect();
+        slots.sort_by_key(|(distance, _)| std::cmp::Reverse(*distance));
+        vm.sweeps.extend(slots.into_iter().map(|(_, plots)| plots));
         Ok(())
+    }
+
+    fn implicit(&mut self, vm: &mut State) -> Result<()> {
+        self.implicit_at = None;
+        let case = &self.plan.cases[self.index];
+        let range = case.implicit.clone();
+        // Unscripted points use their own deck outputs. Implicit .alter
+        // cases still share the VM's batch RAW file with scripted cases.
+        if self.plan.cards.alter_case.is_none() && case.program.is_empty() {
+            for index in range {
+                self.plan.execute_step(
+                    StepRun {
+                        index,
+                        active: self.active,
+                    },
+                    self.lines,
+                    self.report,
+                    self.plots,
+                    None,
+                )?;
+            }
+            return Ok(());
+        }
+        self.dispatch(range, vm)
     }
 
     fn finish(&mut self, vm: &mut State) -> Result<()> {
@@ -1983,7 +2083,7 @@ impl Session<'_> {
                         .is_some_and(|s| self.plan.cases[self.index].dispatch.contains_key(&s))
                     && seen.insert(step.index)
                 {
-                    self.step(i, vm)?;
+                    self.step(i, vm, self.active)?;
                 }
             }
             if vm.needs_assertions() {
@@ -2013,7 +2113,7 @@ impl Session<'_> {
                 // changing the current plot for a subsequent measurement.
                 let mut selects_plot = false;
                 for i in range.clone() {
-                    self.step(i, vm)?;
+                    self.step(i, vm, self.active)?;
                     selects_plot |= self.plan.steps[i].analysis != Analysis::Four;
                 }
                 if selects_plot {
@@ -2117,10 +2217,7 @@ impl Session<'_> {
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();
-                    for i in range {
-                        self.step(i, vm)?;
-                    }
-                    return Ok(());
+                    return self.dispatch(range, vm);
                 }
                 vm.command(origin, cmd, args, self.plan, self.report, self.plots)
             };
@@ -2128,4 +2225,66 @@ impl Session<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn issue_1399_shared_run_orders_sweep_slots_independently_of_grid_order() -> Result<()> {
+    crate::command_tests::isolated(&[], || {
+        let path = Path::new("conditional.sp");
+        let ac = ".ac lin 2 100 200";
+        let tran = ".tran 1n 2n";
+        let tran_ac = ".tran 1n 1n\n.ac lin 2 300 400";
+        let twice = ".tran 1n 1n\n.tran 2n 4n";
+        // Plot names follow solve order. Inspect the slots directly because
+        // looking up a sweep by its last plot can mask a misplaced slot.
+        for (grid, short, long, first_slot, last_slot) in [
+            ("0 1", ac, tran_ac, "tran1", ["ac1", "ac2"]),
+            ("1 0", ac, tran_ac, "tran1", ["ac1", "ac2"]),
+            ("0 1", tran, twice, "tran2", ["tran1", "tran3"]),
+            ("1 0", tran, twice, "tran1", ["tran2", "tran3"]),
+            // Both kinds end an arm. Their minimum distances tie at zero.
+            ("0 1", tran, tran_ac, "ac1", ["tran1", "tran2"]),
+            ("1 0", tran, tran_ac, "ac1", ["tran1", "tran2"]),
+        ] {
+            fs::write(
+                path,
+                format!(
+                    "unequal arms
+V1 a 0 dc 1 ac 2
+R1 a 0 1k
+.param k=0
+.step param k list {grid}
+.if k
+{long}
+.else
+{short}
+.endif
+.control
+run
+.endc
+.end"
+                ),
+            )?;
+            let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+            let lines = std::mem::take(&mut plan.cards.lines);
+            let range = plan.cases[0].dispatch.values().next().unwrap().clone();
+            let mut vm = State::new(false, &plan.cards.control.program);
+            Session {
+                implicit_at: None,
+                active: None,
+                plan: &mut plan,
+                lines: &lines,
+                report: &mut Report::new("batch"),
+                plots: &mut vec![],
+                index: 0,
+            }
+            .dispatch(range, &mut vm)?;
+            assert_eq!(
+                vm.sweeps,
+                [vec![first_slot], last_slot.to_vec()],
+                "{grid} {short} {long}"
+            );
+        }
+        Ok(())
+    })
 }

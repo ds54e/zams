@@ -99,6 +99,8 @@ pub(crate) struct ControlState {
     pub program: Vec<(SourceLine, String)>,
     // Program offsets of .alter boundaries preceding sequential blocks.
     pub alter_starts: Vec<usize>,
+    // An explicitly empty local block also suppresses the base script.
+    pub local_blocks: BTreeSet<usize>,
     started: bool,
     tainted: BTreeSet<String>,
     standalone: Option<usize>,
@@ -155,6 +157,9 @@ impl ControlState {
             }
         }
         self.present = true;
+        if !self.alter_starts.is_empty() {
+            self.local_blocks.insert(self.alter_starts.len());
+        }
         self.program.extend_from_slice(&block.program);
         for (origin, command) in &block.vector_commands {
             self.check_vectors(origin, command)?;
