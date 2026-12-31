@@ -20807,6 +20807,36 @@ E1 y 0 x1.{reference} 0 2
 }
 
 #[test]
+fn batch_sp_json_includes_complex_port_matrices_with_or_without_control() {
+    for card in [".sp lin 2 1meg 2meg", ".control\nsp lin 2 1meg 2meg\n.endc"] {
+        let deck = Deck::new(&format!(
+            "matched pad
+V1 a 0 DC 0 AC 1 portnum 1 z0 50
+V2 b 0 DC 0 AC 1 portnum 2 z0 50
+R1 a c 16.6667
+R2 c b 16.6667
+R3 c 0 66.6667
+{card}
+.end"
+        ));
+        let report = batch_report(&deck, &[]);
+        let table = &report["runs"].array()[0]["table"];
+        let columns = table["columns"].array();
+        assert_eq!(columns.len(), 25);
+        assert_eq!(columns[5]["name"].string(), "real(s_2_1)");
+        assert_eq!(columns[13]["name"].string(), "real(y_2_1)");
+        assert_eq!(columns[22]["name"].string(), "imag(z_2_1)");
+        let rows = table["rows"].array();
+        assert_eq!(rows.len(), 2);
+        for (row, hz) in rows.iter().zip([1e6, 2e6]) {
+            assert_eq!(row.at(0), hz);
+            assert!((row.at(5) - 0.5).abs() < 1e-6);
+            assert_eq!(row.at(6), 0.);
+        }
+    }
+}
+
+#[test]
 fn issue_1433_dotted_instance_probes_and_fork_names() {
     let deck = Deck::new(
         "bias
@@ -20873,4 +20903,18 @@ fn issue_1433_spef_coupling_and_aging_use_dotted_names() {
     deck.write("test.sp", "aging\nV1 in 0 .7\nV2 dd 0 1.8\nR1 dd out 1k\nM.1 out in 0 0 n w=10u l=1u\n.model n nmos(level=1 vto=.3 kp=200u)\n.end");
     let aging = |device: &str| output(deck.run("aging", &["--sens", "--device", device]));
     assert_eq!(aging("M.1"), aging("m%2e1"));
+}
+
+#[test]
+fn batch_four_json_retains_harmonic_frequency_and_phase() {
+    let deck =
+        Deck::new("sine\nV1 in 0 sin(0 1 1k)\nR1 in 0 1k\n.tran 10u 2m\n.four 1k v(in)\n.end");
+    let report = batch_report(&deck, &[]);
+    let table = &report["runs"].array()[1]["table"];
+    assert_eq!(table["columns"].array()[2]["name"].string(), "phase_deg");
+    let rows = table["rows"].array();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[1].at(0), 1e3);
+    assert!((rows[1].at(1) - 1.).abs() < 1e-5);
+    assert!((rows[1].at(2) + 90.).abs() < 1e-4);
 }

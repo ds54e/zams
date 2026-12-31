@@ -2154,20 +2154,34 @@ struct SolveContext<'a> {
     vm: Option<&'a mut control_vm::State>,
 }
 
-fn record_spectra(spectra: &[crate::four::Spectrum], run: &mut Run, plots: &mut [Plot]) {
+fn record_spectra(
+    spectra: &[crate::four::Spectrum],
+    run: &mut Run,
+    plots: &mut [Plot],
+) -> Result<()> {
+    let labels = ["amplitude", "phase_deg", "thd_percent"];
+    run.table.columns(
+        std::iter::once("frequency_hz")
+            .chain(labels)
+            .map(String::from),
+    )?;
+    for plot in &mut *plots {
+        plot.labels = labels.map(String::from).into();
+    }
     for spectrum in spectra {
         run.results
             .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
         for (k, hz, amp, phase) in spectrum.harmonics() {
             run.points += 1;
             run.results.push((format!("h{k}({})", spectrum.label), amp));
+            let row = [hz, amp, phase, spectrum.thd];
+            run.table.sample(row);
             for plot in &mut *plots {
-                plot.labels = vec!["amplitude".into(), "phase_deg".into(), "thd_percent".into()];
-                plot.samples
-                    .extend([hz, amp, phase, spectrum.thd].map(Sample::Real));
+                plot.samples.extend(row.map(Sample::Real));
             }
         }
     }
+    Ok(())
 }
 
 fn solve<'a>(
@@ -2260,7 +2274,7 @@ fn solve<'a>(
             let spectra = four.spectra(index, point, || {
                 crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)
             })?;
-            record_spectra(&spectra, run, plots);
+            record_spectra(&spectra, run, plots)?;
         }
         Analysis::Tran => {
             // JSON uses the deck selection even when no waveform file is requested.
@@ -2505,31 +2519,44 @@ fn solve<'a>(
             // only when the conversion exists across the entire grid.
             let y = points.iter().all(|p| p.y.is_some());
             let z = points.iter().all(|p| p.z.is_some());
+            let n = deck.rf.analyzed_ports().len();
+            let mut labels = Vec::new();
             for (prefix, available) in [("s", true), ("y", y), ("z", z)] {
                 if available {
-                    let n = deck.rf.analyzed_ports().len();
                     for i in 1..=n {
                         for j in 1..=n {
-                            for plot in &mut *plots {
-                                plot.labels.push(format!("{prefix}_{i}_{j}"));
-                            }
+                            labels.push(format!("{prefix}_{i}_{j}"));
                         }
                     }
                 }
             }
-            for plot in plots {
-                plot.custom = Some(control_vm::RawSchema::ports(&plot.labels));
-                for point in &points {
+            if run.table.json {
+                run.table.columns(
+                    std::iter::once("frequency_hz".into()).chain(
+                        labels
+                            .iter()
+                            .flat_map(|label| [format!("real({label})"), format!("imag({label})")]),
+                    ),
+                )?;
+            }
+            for plot in &mut *plots {
+                plot.labels.clone_from(&labels);
+                plot.custom = Some(control_vm::RawSchema::ports(&labels));
+            }
+            for point in &points {
+                let values = std::iter::once(&point.s)
+                    .chain(point.y.as_ref().filter(|_| y))
+                    .chain(point.z.as_ref().filter(|_| z))
+                    .flatten()
+                    .flatten();
+                run.table.sample(
+                    std::iter::once(point.frequency_hz)
+                        .chain(values.clone().flat_map(|v| [v.re, v.im])),
+                );
+                for plot in &mut *plots {
                     plot.samples.push(Sample::Real(point.frequency_hz));
-                    let matrices = std::iter::once(&point.s)
-                        .chain(point.y.as_ref().filter(|_| y))
-                        .chain(point.z.as_ref().filter(|_| z));
-                    plot.samples.extend(
-                        matrices
-                            .flatten()
-                            .flatten()
-                            .map(|v| Sample::Complex(v.re, v.im)),
-                    );
+                    plot.samples
+                        .extend(values.clone().map(|v| Sample::Complex(v.re, v.im)));
                 }
             }
         }
