@@ -561,6 +561,7 @@ pub(crate) struct Model {
     pub load_noise03: Option<Noise03>,
     pub electrical: Vec<bool>,
     pub non_voltage_potentials: Vec<usize>,
+    pub reference_nodes: Vec<usize>,
     pub implicit_states: Vec<usize>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
@@ -1510,6 +1511,7 @@ impl Model {
             let mut nodes = Vec::new();
             let mut electrical = Vec::new();
             let mut non_voltage_potentials = Vec::new();
+            let mut reference_nodes = Vec::new();
             let mut only_non_electrical_terminals = d.num_terminals != 0;
             let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
@@ -1548,6 +1550,19 @@ impl Model {
                     && potential_units.is_some_and(|u| !u.is_empty() && u != b"V");
                 if non_voltage {
                     non_voltage_potentials.push(i);
+                }
+                // OpenVAF folds a declared ground into the equations but
+                // retains its V/A descriptor. Only a completely unused
+                // internal potential can share the reference slot.
+                if class == SlotClass::Internal
+                    && potential_units == Some(b"V")
+                    && residual_units == Some(b"A")
+                    && n.resist_residual_off == u32::MAX
+                    && n.react_residual_off == u32::MAX
+                    && n.resist_limit_rhs_off == u32::MAX
+                    && n.react_limit_rhs_off == u32::MAX
+                {
+                    reference_nodes.push(i);
                 }
                 if i < d.num_terminals as usize {
                     only_non_electrical_terminals &= class == SlotClass::Thermal || non_voltage;
@@ -1722,6 +1737,14 @@ impl Model {
                     }
                 }
             }
+            // A control may have a column but no row. Keep both endpoints
+            // of every declared connection, even an inactive collapse.
+            reference_nodes.retain(|&i| {
+                let touches = |p: &OsdiNodePair| p.node_1 as usize == i || p.node_2 as usize == i;
+                !jac.iter().any(|j| touches(&j.nodes))
+                    && !pairs.iter().any(touches)
+                    && !noise_sources.iter().any(|(_, p)| touches(p))
+            });
             // A correlated source can drive another residual-free internal
             // equation (for example ddt of the noise voltage). Follow column
             // to row in descriptor space, before any circuit nodes are tied.
@@ -1876,6 +1899,7 @@ impl Model {
                 load_noise03: None,
                 electrical,
                 non_voltage_potentials,
+                reference_nodes,
                 implicit_states,
                 charge_offsets,
                 typed_noise: false,

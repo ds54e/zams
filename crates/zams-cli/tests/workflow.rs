@@ -274,6 +274,38 @@ endmodule"#,
 }
 
 #[test]
+fn osdi_local_ground_has_no_unknown_but_a_floating_control_stays_singular() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module grounded(p,n); inout p,n; electrical p,n,refnet; ground refnet;
+  analog begin
+    I(p,n) <+ V(p,n)/1k;
+    I(p,refnet) <+ V(p,refnet)/1k;
+  end
+endmodule
+module floating(p,n); inout p,n; electrical p,n,g;
+  analog begin
+    I(p,n) <+ V(p,n)/1k;
+    I(p) <+ V(p,g)/1k;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let deck = "divider\nVin in 0 1\nR1 in o 1k\nN1 o x mm\nR2 x 0 1k\n\
+                .model mm grounded\n.op\n.end";
+    let v = f.osdi_dc(deck, "v(o),v(x)");
+    assert!((v[0] - 0.4).abs() < 1e-12 && (v[1] - 0.2).abs() < 1e-12);
+
+    fs::write(f.0.join("bench.sp"), deck.replace("grounded", "floating")).unwrap();
+    let run = f.run(&["dc", "bench.sp", "--probe", "v(o)", "--osdi", "dut.osdi"]);
+    assert_eq!(run.status.code(), Some(4), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("structurally singular"));
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"

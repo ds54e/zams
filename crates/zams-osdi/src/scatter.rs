@@ -94,6 +94,9 @@ impl ScatterMap {
         let mut parent: Vec<_> = (0..=n).collect();
         let mut external = vec![None; n + 1];
         external[n] = Some(GROUND);
+        for &i in &m.reference_nodes {
+            parent[i] = n;
+        }
         // Group sparse circuit IDs without indexing by them. The descriptor
         // index breaks ties so the first pin remains the representative.
         let mut pins: Vec<_> = (0..term.len()).collect();
