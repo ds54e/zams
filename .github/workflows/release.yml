@@ -457,7 +457,7 @@ jobs:
           cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           # Inspect every member before signing, including files under LICENSES.
-          python3 - "${assets[@]}" <<'PY'
+          python3 -I - "${assets[@]}" <<'PY'
           import stat, sys, tarfile, zipfile
           from pathlib import PurePosixPath
 

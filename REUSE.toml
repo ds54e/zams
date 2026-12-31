@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
 version = 1
 
 # Defaults for the public source distribution. Keep in-file SPDX expressions,
@@ -45,8 +47,12 @@ SPDX-FileComment = "The manifest records the Berkeley file notices. See THIRD_PA
 
 [[annotations]]
 path = "crates/zams-solve/src/osdi/bsim4_soa.rs"
-SPDX-FileCopyrightText = ["2025 University of California", "zams contributors"]
-SPDX-License-Identifier = "Apache-2.0 AND ECL-2.0"
+SPDX-FileCopyrightText = [
+    "2025 University of California",
+    "1985 - 2018, Regents of the University of California and others",
+    "zams contributors",
+]
+SPDX-License-Identifier = "Apache-2.0 AND ECL-2.0 AND BSD-3-Clause"
 
 # The individual kernels retain additional upstream notices in their headers.
 [[annotations]]

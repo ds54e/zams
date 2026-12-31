@@ -412,9 +412,12 @@ class PublicWorkflows(unittest.TestCase):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
         script = textwrap.dedent(verify.split("        run: |\n")[1])
         tag = "v1.2.3-rc.0"
-        env = dict(os.environ, RELEASE_TAG=tag)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # Archive verification must ignore modules on the caller's Python path.
+            (Path(tmp) / "tarfile.py").write_text("raise RuntimeError('shadow tarfile')\n")
+            env = dict(os.environ, RELEASE_TAG=tag, PYTHONPATH=tmp)
+            root = Path(tmp) / "dist"
+            root.mkdir()
             common = ["LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt"]
             common += ["LICENSES/" + p.name for p in (SCRIPTS.parent / "LICENSES").glob("*.txt")]
 

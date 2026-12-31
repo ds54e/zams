@@ -1827,14 +1827,15 @@ def system_headers(cc, tmp):
         headers.extend(["emmintrin", "immintrin"])
     probe = "".join(f"#include <{h}.h>\n" for h in headers)
     env = os.environ.copy()
-    for key in ("CPATH", "C_INCLUDE_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"):
+    for key in ("CPATH", "C_INCLUDE_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
+                "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX"):
         env.pop(key, None)
     paths = dependencies([*cc, "-x", "c", "-"], tmp, stdin=probe, env=env)
     # A compiler wrapper can force a local -include into both invocations.
     # Only trust probe results inside the native C library or compiler SDK.
     roots = {Path("/usr/include")}
     if platform.system() == "Darwin":
-        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], env=env, text=True).strip()
         roots.add(Path(sdk).resolve() / "usr/include")
     for subdir in ("include", "include-fixed"):
         path = Path(subprocess.check_output([cc[0], "-print-file-name=" + subdir],

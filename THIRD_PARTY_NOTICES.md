@@ -7,7 +7,7 @@
 - The deterministic math kernels are derived from rust-lang/libm. The original notices and applicable terms accompany the kernels in [LICENSE-libm.txt](crates/zams-detmath/LICENSE-libm.txt).
 - The mock OSDI fixtures use the OpenVAF 0.3 and 0.4 interface headers from SemiMod GmbH and OpenVAF contributors under [MPL-2.0](LICENSES/MPL-2.0.txt). The BSIM4 builder also uses the unmodified OpenVAF-Reloaded v24.0.2mob [`osdi_0_4.h`](crates/zams-osdi/tests/osdi_mock/osdi_0_4.h) as its ABI header, staged as `osdi.h` (SHA-256 `0f3eeb9ef3c9f0bea9b3c59f34c632555e2367f6e28722e219d8c3f1d655a16f`).
 - The [CLI PDK helpers](crates/zams-cli/pdk/) use Apache-2.0. The [Berkeley BSIM4 adapter and builder](crates/zams-osdi/pdk/) use Apache-2.0 OR MIT. The checksum list identifies the upstream ECL-2.0 files.
-- [`crates/zams-solve/src/osdi/bsim4_soa.rs`](crates/zams-solve/src/osdi/bsim4_soa.rs) adapts UC Berkeley BSIM4 4.8.3 (`b4temp.c` and `b4ld.c`) for batched evaluation and bias derivatives in Rust. Copyright 2025 University of California and Zams contributors. License `Apache-2.0 AND ECL-2.0`.
+- [`crates/zams-solve/src/osdi/bsim4_soa.rs`](crates/zams-solve/src/osdi/bsim4_soa.rs) adapts UC Berkeley BSIM4 4.8.3 from the pinned ngspice-47 copies of `b4temp.c` and `b4ld.c` for batched evaluation and bias derivatives in Rust. Copyright 2025 University of California, 1985 - 2018 Regents of the University of California and others, and Zams contributors. License `Apache-2.0 AND ECL-2.0 AND BSD-3-Clause`.
 
 ---
 
@@ -36,7 +36,7 @@
 
 ### UC Berkeley BSIM Research Group, Berkeley BSIM4 4.8.3
 
-Zams ships the native Rust BSIM4 kernel in source and binary distributions under `Apache-2.0 AND ECL-2.0`. Zams never ships prebuilt `.osdi` libraries in its CLI or companion runner release tarballs or ZIP archives.
+Zams ships the native Rust BSIM4 kernel in source and binary distributions under `Apache-2.0 AND ECL-2.0 AND BSD-3-Clause`. These terms cover the Rust adaptation, Berkeley model equations and ngspice modifications, respectively. Zams never ships prebuilt `.osdi` libraries in its CLI or companion runner release tarballs or ZIP archives.
 
 The optional [OSDI builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) reads an external `ngspice-47.tar.gz`. The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins 17 C files and two headers in `ngspice-47/src/spicelib/devices/bsim4/`. Each carries the UC Berkeley BSIM Research Group's BSIM4 4.8.3 **ECL-2.0** notice. The ngspice team's source modifications to integrate the model with ngspice are covered by **BSD-3-Clause** (Modified BSD, `ngspice-47/COPYING`). Copyright 1985 - 2018, Regents of the University of California and others. The [BSD notice, conditions and disclaimer](LICENSES/BSD-3-Clause.txt) accompany Zams.
 

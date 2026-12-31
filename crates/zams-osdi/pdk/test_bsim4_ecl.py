@@ -42,6 +42,27 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 builder.check_inventory(tmp, names, builder.ADAPTER_SHA256)
 
+    def test_sources_checks_archive_before_opening_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tarballs").mkdir()
+            (root / "tarballs/ngspice-47.tar.gz").write_bytes(b"changed")
+            with mock.patch.object(builder.tarfile, "open") as unpack:
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch, expected " + builder.ARCHIVE):
+                    builder.sources(root)
+                unpack.assert_not_called()
+
+    def test_system_header_probe_ignores_compiler_path_overrides(self):
+        overrides = dict.fromkeys(("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH",
+                                   "GCC_EXEC_PREFIX", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"),
+                                  "/untrusted")
+        with mock.patch.dict(os.environ, overrides), \
+                mock.patch.object(subprocess, "check_output", return_value="model:\n") as probe:
+            builder.system_headers(["cc"], Path.cwd())
+            self.assertGreaterEqual(probe.call_count, 3)  # cc -M and both -print-file-name lookups
+            for call in probe.call_args_list:
+                self.assertTrue(overrides.keys().isdisjoint(call.kwargs["env"]), call.args)
+
     def test_cc_dependencies_reject_shadow_and_forced_headers(self):
         with tempfile.TemporaryDirectory(prefix="cc #1 ") as directory:
             root = Path(directory).resolve()

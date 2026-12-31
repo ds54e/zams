@@ -91,7 +91,9 @@ def main():
         inputs.append(value)
 
     print(f"Zams {args.bits} x {args.bits} static CMOS array multiplier")
+    # REUSE-IgnoreStart
     print("* SPDX-License-Identifier: Apache-2.0")
+    # REUSE-IgnoreEnd
     print(".model nm nmos level=1 kp=200u vto=0.4 lambda=0.02")
     print(".model pm pmos level=1 kp=100u vto=-0.4 lambda=0.02")
     print("Vdd vdd 0 1.8")
