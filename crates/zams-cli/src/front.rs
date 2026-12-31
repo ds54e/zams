@@ -11072,7 +11072,7 @@ impl<'a> Expansion<'a> {
             }
         }
         let parse_par = |body: &str| -> Result<Expr> {
-            let mut expr = Expr::parse_live_with(body.trim(), None, number, false)?;
+            let mut expr = Expr::parse_par(body.trim(), number)?;
             expr.bind(&mut |term| match term {
                 Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
                 _ => Ok(scope.behavior_probe(term, &self.globals)),

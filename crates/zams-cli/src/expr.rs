@@ -355,6 +355,12 @@ impl Expr {
     ) -> Result<Self> {
         Self::parse_law(s, seed, number, Law::Measurement)
     }
+    // PAR uses live exponent grouping, but pwr(x,y) is abs(x)^y.
+    // Parse it directly so nested bases are counted once in the depth budget.
+    pub(super) fn parse_par(s: &str, number: NumberParser) -> Result<Self> {
+        let s = zams_solve::SpiceTemplate::normalize_micro_suffixes(s)?;
+        Self::parse_law(&s, None, number, Law::Live { allow_ddt: false })
+    }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
         Self::parse_live_with(s, None, scalar, allow_ddt)
