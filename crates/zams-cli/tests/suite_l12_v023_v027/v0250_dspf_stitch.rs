@@ -32,6 +32,43 @@ fn fails(c: &Case, args: &[&str], n: usize) {
     );
 }
 #[test]
+fn issue_1608_capacitive_dspf_pins_share_their_net_in_overlay_and_stitch() {
+    let c =
+        Case::new("divider\nV1 in 0 AC 1\nR1 in b 1k\nR2 b 0 1k\n.ac lin 1 100meg 100meg\n.end");
+    let pins = "*|NET b 5p\n*|I (R1:n R1 n B)\n*|I (R2:p R2 p B)\nC1 b 0 5p";
+    c.write("x.dspf", pins);
+    let ac = ["ac", "d.sp", "--probe", "v(b)", "--parasitics", "x.dspf"];
+    let result = c.run(&ac, 0);
+    assert!(result["diagnostics"].array().is_empty());
+    assert!((rows(&result)[0].at(3) - 0.268515).abs() < 1e-6);
+    c.write("x.dspf", &pins.replace("R1:n", "0"));
+    c.run(&ac, 3);
+
+    let cell = DSPF.replace("Rw y M1:D 100 $l=2u\n", "");
+    c.write(
+        "d.sp",
+        &DECK.replace("v1 a 0 1", "v1 a 0 1 AC 1\n.ac lin 1 1g 1g"),
+    );
+    let ac = ["ac", "d.sp", "--probe", "v(y)", "--dspf", "x.dspf"];
+    c.write(
+        "x.dspf",
+        &cell
+            .replace("*|I (M1:D M1 D B 0 0 0)\n", "")
+            .replace("M1:D", "y"),
+    );
+    let reference = c.run(&ac, 0);
+    for tap in ["M1:D", "y"] {
+        c.write("x.dspf", &cell.replace("M1 M1:D", &format!("M1 {tap}")));
+        let stitched = c.run(&ac, 0);
+        for i in [1, 2] {
+            assert_eq!(rows(&stitched)[0].at(i), rows(&reference)[0].at(i));
+        }
+    }
+    c.write("x.dspf", &cell.replace("M1 D B", "M1 S B"));
+    fails(&c, &ac, 6);
+}
+
+#[test]
 fn rejects_bad_owners_ports_devices_geometry_taps_and_dialect() {
     let c = Case::new(DECK);
     for (n, from, to) in [

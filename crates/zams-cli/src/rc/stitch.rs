@@ -84,8 +84,9 @@ impl Network {
             .is_some_and(|s| s.eq_ignore_ascii_case("spef"))
         {
             let pins: BTreeSet<_> = self.pins.iter().map(|p| p.node).collect();
+            let canonical = Self::canonical_node(&self.aliases);
             if self.names.iter().any(|(s, id)| {
-                !pins.contains(&id)
+                !pins.contains(&canonical(id))
                     && s.rsplit_once(self.delimiter()).is_some_and(|(dev, t)| {
                         dev.starts_with(['m', 'x', 'q', 'd', 'r', 'c'])
                             && matches!(t, "d" | "s" | "g" | "b" | "p" | "n" | "c" | "e")
@@ -515,6 +516,9 @@ fn parse_cell(path: &Path) -> Result<Cell> {
             "expected one complete .SUBCKT",
         ));
     }
+    state
+        .finish_net(&mut cell.rc)
+        .map_err(|e| error(path, cell.line, 6, &cell.name, e))?;
     Ok(cell)
 }
 
@@ -836,6 +840,7 @@ fn check_ownership(
         } else {
             &[&["p"], &["n"]]
         };
+        let mut lumped = Vec::new();
         for (i, (tap, net)) in d.nodes.iter().zip(&original.nodes).enumerate() {
             let number = (i + 1).to_string();
             let terminals = labels.get(i).copied().unwrap_or_default();
@@ -851,8 +856,22 @@ fn check_ownership(
                 .clone()
                 .find_map(|t| pins.get(&(d.name.as_str(), t)).copied());
             if let Some(pin) = pin {
-                if nodes[pin.node as usize] != tap || &pin.net != net {
+                let node = nodes[pin.node as usize];
+                if &pin.net != net {
                     return Err(fail(6, "*|I terminal or net conflict"));
+                }
+                if node != tap {
+                    // A C-only instance can spell the terminal as its tap
+                    // instead of the owner used by the folded capacitors.
+                    let alias = cell
+                        .rc
+                        .names
+                        .get(tap)
+                        .and_then(|id| cell.rc.aliases.get(id));
+                    if node != net || alias != Some(&pin.node) {
+                        return Err(fail(6, "*|I terminal or net conflict"));
+                    }
+                    lumped.push((i, node));
                 }
                 // SPICE binds global ground before X port substitution, so a
                 // non-ground tap here would leave its wire disconnected.
@@ -869,6 +888,20 @@ fn check_ownership(
                     .or_else(|| terminals.first().copied())
                     .unwrap_or(&number);
                 return Err(fail(6, &format!("missing *|I {}:{label}", d.name)));
+            }
+        }
+        if !lumped.is_empty() {
+            // Replace only terminal spans. Keep expressions and model fields
+            // verbatim even if they contain the same token.
+            let spans: Vec<_> = crate::front::comma_fields(split(&line.text).1)?
+                .into_iter()
+                .filter(|s| !s.eq_ignore_ascii_case("params:"))
+                .flat_map(crate::front::terminal_fields)
+                .take(d.nodes.len())
+                .map(|s| line.text.substr_range(s).unwrap())
+                .collect();
+            for (i, node) in lumped.into_iter().rev() {
+                line.text.replace_range(spans[i], node);
             }
         }
     }
