@@ -24476,6 +24476,20 @@ impl Circuit {
                 equations.push((BTreeMap::from([(n + i, 1.)]), 0., 0.));
             }
         }
+        // A released differentiator driving a capacitor needs the slope of
+        // its rate to determine the output current. For z = k*v and y = z',
+        // differentiate the input's linear storage term C*v' as C*y'/k.
+        // The remaining KCL terms use the ordinary outgoing derivatives.
+        if let Some(sources) = target.sources.filter(|_| target.uic) {
+            for d in &sources.rates {
+                let mut inputs = g.row(d.state.0).iter().filter(|&&(i, v)| i != d.state.0 && v != 0.);
+                let (Some(&(i, minus_k)), None) = (inputs.next(), inputs.next()) else { continue };
+                let Some((cap, _)) = self.startup_rc(i) else { continue };
+                let (mut row, rhs, atol) = derivative(&[i]);
+                *row.entry(n + d.rate.0).or_default() -= cap / minus_k;
+                equations.push((row, rhs, atol));
+            }
+        }
         for &(primary, secondary, turns) in &workspace.projection.perfect_couplings {
             if primary >= n || secondary >= n || !turns.is_finite() || turns == 0. {
                 return Err(error("invalid perfectly coupled windings"));
@@ -25048,6 +25062,8 @@ pub(crate) struct UicSources {
     holds: UicHolds,
     // Columns that can carry impulses in a coupled source network.
     impulse_columns: Vec<bool>,
+    // Affine feedforward derivatives whose outputs drive storage.
+    rates: Vec<Derivative>,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
     // Ungrounded components still conserve the sum of their nodal charges.

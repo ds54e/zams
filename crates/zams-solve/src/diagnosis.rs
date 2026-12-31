@@ -586,6 +586,62 @@ impl Circuit {
         })
     }
 
+    // A behavioral voltage law stores ddt's argument on a private row.
+    // Its KVL row can be empty in Q even when the output is a state.
+    fn uic_derivative_feedback(&self, rates: &mut Vec<Derivative>) -> BTreeSet<Node> {
+        let c = &self.core;
+        let mut feedback = BTreeSet::new();
+        if !c.q.derivatives.iter().any(|d| d.flux && d.gain != 0.) {
+            return feedback;
+        }
+        // KCL at a storage-free series junction equates the two currents
+        // up to sign. Include ammeters on either side of the voltage law.
+        let mut series = circuit_components::Components::new(c.init.len());
+        for i in 0..c.init.len() {
+            let &[(a, x), (b, y)] = c.g.row(i) else { continue };
+            if x.abs() == 1.
+                && y.abs() == 1.
+                && self.source_branch(a)
+                && self.source_branch(b)
+                && c.q.pat.row(i).is_empty()
+            {
+                series.join(a, b);
+            }
+        }
+        for device in &c.devices {
+            let dev = &device.0;
+            let pins = dev.nodes();
+            let [GROUND, row, ..] = *pins else { continue };
+            let Some(indices) = c.q.derivative_outputs.get(&row.0) else { continue };
+            let Some(outputs) = self.voltage_source_pins(row.0) else { continue };
+            let current = series.root(row.0);
+            let start = rates.len();
+            for &index in indices {
+                let d = c.q.derivatives[index];
+                let Some(z) = pins.iter().position(|&n| n == d.state) else { continue };
+                // Test only differentiated inputs. A feedforward ddt(v(in))
+                // can drive a capacitor even if the outer law reads v(out).
+                if pins.iter().enumerate().any(|(col, &pin)| {
+                    pin != GROUND
+                        && dev.resist_entry(z, col)
+                        && (outputs.contains(&c.representative(pin))
+                            || series.root(pin.0) == current)
+                }) {
+                    feedback.insert(row);
+                    rates.truncate(start);
+                    break;
+                }
+                if dev.has_constant_jacobian()
+                    && dev.is_time_invariant()
+                    && outputs.iter().any(|&p| p != GROUND && self.differential(p.0))
+                {
+                    rates.push(d);
+                }
+            }
+        }
+        feedback
+    }
+
     fn projection_sources(&self, mode: VoltageProjection) -> Result<UicSources> {
         let event_trial = matches!(mode, VoltageProjection::EventTrial);
         let core = &self.core;
@@ -596,6 +652,7 @@ impl Circuit {
         let mut sets = circuit_components::Components::new(ground + 1);
         let mut released = vec![false; ground];
         let mut holds = UicHolds::default();
+        let mut rates = Vec::new();
         let mut connect = |p, n, hold: bool| {
             let [p, n] = [p, n].map(|node| core.representative(node));
             let [a, b] = [p, n].map(|pin| pin.0.min(ground));
@@ -626,8 +683,12 @@ impl Circuit {
             // An algebraic E, H or B output can transfer charge just like
             // an independent supply. Newton determines its voltage. Do not
             // connect its controls or release a branch carrying flux.
+            let feedback = self.uic_derivative_feedback(&mut rates);
             for law in &core.kvl {
-                if law.is_voltage_source && core.q.pat.row(law.row.0).is_empty() {
+                if law.is_voltage_source
+                    && core.q.pat.row(law.row.0).is_empty()
+                    && !feedback.contains(&law.row)
+                {
                     let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
                     connect(p, n, false);
                 }
@@ -706,6 +767,7 @@ impl Circuit {
             return Ok(UicSources {
                 holds,
                 impulse_columns,
+                rates,
                 released,
                 ..Default::default()
             });
@@ -735,6 +797,7 @@ impl Circuit {
             implicit_start: event_trial,
             holds,
             impulse_columns: Vec::new(),
+            rates,
             released,
             supernodes: floating.into_values().collect(),
         })

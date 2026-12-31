@@ -3153,12 +3153,13 @@ Rd vd o 10k
 
 #[test]
 fn issue_1611_floating_charge_pair_survives_switch_edges() {
-    for (network, expected) in [
+    for (network, off, expected) in [
         (
             "R1 s a 1k\nR2 a b 2k\nR3 b 0 1k\nR4 b c 3k\nR5 c 0 1k
 .model sm sw(ron=10 roff=10meg vt=0.5)
 C1 a b Q='1p*v(a,b)'
 C2 b c 2p",
+            1.05257,
             1.0524,
         ),
         (
@@ -3166,6 +3167,7 @@ C2 b c 2p",
 .model sm sw(ron=20 roff=10meg vt=0.5)
 C2 a c 1p
 C1 a b Q='1p*(v(a,b)+0.05*v(a,b)^2)'",
+            0.79109,
             0.79109,
         ),
     ] {
@@ -3176,11 +3178,14 @@ S1 b 0 g 0 sm
 Vg g 0 PULSE(0 1 10n 1n 1n 20n 50n)
 {network}
 .tran 1n 100n
+.meas tran off find v(b) at=0
 .meas tran v99 find v(b) at=99.9n"
         ));
         for method in ["trap", "gear", "be", "trbdf2"] {
             let log = replay_transient(&deck, "v(b)", &["--method", method]);
-            close(measurement(&log, "v99"), expected, 2e-4);
+            // The first network is still settling back to its off bias at 99.9 ns.
+            close(measurement(&log, "off"), off, 5e-6);
+            close(measurement(&log, "v99"), expected, 1e-4);
         }
     }
 }
@@ -3205,6 +3210,73 @@ C2 b 0 1p
         close(measurement(&log, "driven"), 2., 1e-12);
         close(measurement(&log, "free"), 0., 1e-12);
         close(measurement(&log, "load"), 2. * (1. - (-5_f64).exp()), 2e-5);
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_preserves_winding_current_through_a_meter() {
+    for winding in [
+        "L1 a b 1u",
+        "B1 a b V=1u*ddt(i(Vs))",
+        "B1 a b V=1u*ddt(i(B1))",
+    ] {
+        let deck = Deck::new(&format!(
+            "LC step
+V1 a 0 1
+{winding}
+Vs b c 0
+C1 c 0 1n
+.tran 1n 400n uic
+.meas tran initial find v(c) at=0
+.meas tran rise find v(c) at=50n
+.meas tran peak find v(c) at=99n"
+        ));
+        let log = replay_transient(&deck, "v(c)", &[]);
+        close(measurement(&log, "initial"), 0., 1e-12);
+        for (name, t) in [("rise", 50e-9), ("peak", 99e-9)] {
+            close(
+                measurement(&log, name),
+                1. - (t / 1e-15_f64.sqrt()).cos(),
+                2e-4,
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1599_uic_ddt_preserves_the_lag_output() {
+    let deck = Deck::new(
+        "First-order lag
+V1 in 0 1
+B1 a 0 V=v(in)-10n*ddt(v(a))
+C1 a 0 1p
+.tran 0.1n 100n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a)", &[]);
+    close(measurement(&log, "initial"), 0., 1e-12);
+    close(measurement(&log, "tau"), 1. - (-1_f64).exp(), 1e-5);
+}
+
+#[test]
+fn issue_1599_uic_ddt_releases_a_feedforward_output() {
+    for (input, expected) in [
+        ("V1 in 0 PWL(0 0 100n 10)", 1.),
+        ("V1 src 0 1\nR1 src in 10k\nC0 in 0 1p", (-1_f64).exp()),
+    ] {
+        let deck = Deck::new(&format!(
+            "Differentiator driving a capacitor
+{input}
+B1 a 0 V=10n*ddt(v(in))
+C1 a 0 1p
+.tran 0.1n 50n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n"
+        ));
+        let log = replay_transient(&deck, "v(a)", &[]);
+        close(measurement(&log, "initial"), 1., 1e-12);
+        close(measurement(&log, "tau"), expected, 1e-5);
     }
 }
 
