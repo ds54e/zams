@@ -22269,7 +22269,9 @@ impl Circuit {
                         // this allowance, every unlimited row must balance
                         // without the Jacobian roundoff allowance.
                         if self.dc_voltage_jitter(eq, iter, i, a - b)
-                            && ((a - b).abs() <= 1e-9 || self.shared_supply_shift(x, &y, a - b))
+                            && ((a - b).abs() <= 1e-9
+                                || self.shared_supply_shift(x, &y, a - b)
+                                || (!w.direct_csc && self.weak_dc_plate(i, &w.matrix)))
                         {
                             dc_check = dc::ResidualCheck::Strict;
                             return true;
@@ -22951,6 +22953,16 @@ impl Circuit {
             && !self.source_branch(row)
             && self.core.is_dc_voltage_row(row)
     }
+    // At leakage conductances, a sub-attoamp residual can move a
+    // capacitor plate by more than 1 nV. Only schedule the strict
+    // restamp for a weak, nonzero tangent on a storage node. The
+    // clean-root audit still solves for the remaining voltage error.
+    fn weak_dc_plate(&self, row: usize, g: &Matrix) -> bool {
+        self.trap_storage(row)
+            && g.get(row, row) > 0.
+            && g.row(row).iter().all(|&(_, v)| v.abs() <= 1e-9)
+    }
+
     fn shared_supply_shift(&self, x: &[f64], y: &[f64], change: f64) -> bool {
         // Keep the 1 nV ceiling for individual weak nodes. A floating
         // supply island can move by more in common mode. Require both

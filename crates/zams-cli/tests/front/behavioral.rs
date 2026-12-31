@@ -2764,3 +2764,45 @@ C1 a 0 1p
     assert!(reference > 0.005);
     close(pp, reference, 2e-4);
 }
+
+#[test]
+#[ignore = "Tier 2: requires the PSP103 OSDI model"]
+fn issue_1574_off_switch_preserves_the_leakage_balance_on_a_hold_capacitor() {
+    let library = crate::osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    let deck = Deck::new("");
+    let run = |analysis| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "off sample switch
+N1 out 0 in 0 pp w=10u l=.13u
+.model pp psp103va type=1
+Cs out 0 1p
+Vin in 0 0.5
+{analysis}
+.end"
+            ),
+        );
+        output(deck.run(
+            "dc",
+            &["--osdi", library.to_str().unwrap(), "--probe", "v(out)"],
+        ))
+    };
+    // Sweep warm starts formerly exhausted the portfolio at 0.20 V.
+    let sweep = run(".dc Vin 0.05 1.2 0.05");
+    assert_eq!(sweep.lines().count(), 25);
+    for (index, expected) in [(10, 0.20220), (12, 0.20223)] {
+        close(
+            last_value(sweep.lines().nth(index).unwrap(), 1),
+            expected,
+            5e-5,
+        );
+    }
+    // ngspice-47 with the same model at both junction gmin values.
+    close(last_value(&run(".op"), 0), 0.20220, 5e-5);
+    close(
+        last_value(&run(".option gmin=1e-15\n.op"), 0),
+        0.36539,
+        5e-5,
+    );
+}
