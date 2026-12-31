@@ -493,8 +493,14 @@ impl Point<'_> {
             }
         };
         let dt = (self.s.end - self.s.start) * self.w;
-        let electrical =
-            |p: Node| p != GROUND && !core.current_rows[p.0] && !core.die.nodes.contains(&p);
+        // A behavioral derivative has private argument and rate equations.
+        // Only the terminal KCL stamps of C(v) * dV/dt do electrical work.
+        let electrical = |p: Node| {
+            p != GROUND
+                && !core.current_rows[p.0]
+                && !core.is_auxiliary_row(p.0)
+                && !core.die.nodes.contains(&p)
+        };
         let mut linear = Work::default();
         let mut winding_terminals = 0.;
         let products = core.g.product_rows(x).zip(core.q.lin.product_rows(x));
@@ -624,6 +630,10 @@ impl Point<'_> {
             )
         }
         for (i, SmoothCurrent(p, n, law)) in core.smooth.iter().enumerate() {
+            // A prescribed derivative can also drive a private rate row.
+            if !electrical(*p) && !electrical(*n) {
+                continue;
+            }
             add(
                 &format!("drive[{i}]"),
                 (v(*p) - v(*n)) * law(t, c.source_limit).0,

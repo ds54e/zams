@@ -106,6 +106,45 @@ G1 out 0 out 0 -1251m
 .end
 ";
 #[test]
+fn power_breakdown_counts_only_terminal_work_of_a_voltage_dependent_capacitor() {
+    // The unity buffer keeps the same C(v) while requiring a live ddt
+    // instead of the parser's single-voltage charge primitive.
+    let deck = "switched RC
+V1 a 0 SIN(5 2 1meg)
+R1 a b 1k
+Esense sense 0 b 0 1
+C5 b 0 c='100p+1p*v(sense)'
+Vck ck 0 pulse(0 1 13n 10n 10n 490n 1u)
+S1 c 0 ck 0 sm
+R2 a c 10k
+.model sm sw(ron=1k roff=1meg vt=0.5 vh=0)
+.tran 1n 20u
+.end";
+    let work = |src: &str| {
+        let csv = ok(run(
+            src,
+            "pss --poincare a.sp --period 1u --power-breakdown",
+        ));
+        let total = |name| {
+            csv.lines()
+                .find(|line| line.split(',').next() == Some(name))
+                .unwrap()
+                .split(',')
+                .nth(3)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert!(total("c5").abs() < 1e-13, "{csv}");
+        total("v1")
+    };
+    let charge = deck.replace("c='100p+1p*v(sense)'", "q='100p*v(b)+0.5p*v(b)^2'");
+    let reference = work(&charge);
+    assert!((reference + 2.415928e-9).abs() < 1e-14);
+    assert!((work(deck) - reference).abs() < 1e-14);
+}
+
+#[test]
 fn issue_847_fast_rhp_cannot_disappear_on_both_implicit_meshes() {
     for mode in ["--power-breakdown", "--probe v(out)"] {
         let out = run(
