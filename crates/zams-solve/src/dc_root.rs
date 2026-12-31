@@ -1411,6 +1411,9 @@ mod tests {
             assert_eq!(worker.enable_star_mesh(), 0);
             worker.set_osdi_workers(workers);
             let bias = worker.ac_bias(&Backend::Sparse)?;
+            assert_eq!(worker.dc_stats().stage, 7);
+            let report = worker.accept_dc_root(0., &bias, DcTerms::CLEAN).unwrap();
+            assert_eq!(report.open, count);
             let config = Config {
                 osdi_workers: workers,
                 backend: Backend::Sparse,

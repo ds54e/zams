@@ -111,9 +111,12 @@ Signed capacitance must give a positive definite projected matrix. The
 solver adds no shunt conductance. Transient steps retain the individual
 resistor drops and capacitor charges.
 
-Eligible gate terminals include MOS1 with charge-based storage, BSIM3
-and the Berkeley BSIM4 adapter with gate current and gate resistance
-disabled. Other active terminals, a source or its control pins, an
+MOS1 gates qualify with charge-based storage. BSIM3 requires `nqsmod=0`.
+The Berkeley BSIM4 adapter requires `trnqsmod=0` with gate current and
+gate resistance disabled. Non-quasi-static models carry part of the gate
+charge through a relaxation current.
+
+Other active terminals, a source or its control pins, an
 initial condition, a nodeset or an explicit probe on the island disqualify
 it. This includes either terminal of a differential probe and explicit
 `.save` signals.

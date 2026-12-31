@@ -3,7 +3,7 @@
 //! columns (or to an external potential) survive multiplication by P^T.
 use super::{
     circuit_components::{Components, Stamp},
-    compensated_sum, voltage, Backend, Circuit, DcTerms, Node, GROUND,
+    compensated_sum, voltage, Backend, Bsim, Circuit, DcTerms, Node, GROUND,
 };
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,6 +191,16 @@ impl Closure {
     }
 }
 
+// NQS relaxation carries part of the intrinsic gate charge as current.
+// The terminal Q(V) alone cannot close an island in that case.
+fn insulated_bsim_gate(family: Bsim, selector: impl Fn(&str) -> f64) -> bool {
+    let disabled: &[&str] = match family {
+        Bsim::Bsim3 => &["nqsmod"],
+        Bsim::Bsim4 => &["igcmod", "igbmod", "rgatemod", "trnqsmod"],
+    };
+    disabled.iter().all(|key| selector(key) == 0.)
+}
+
 impl Circuit {
     // Identify the owning stamp, never just its terminal numbers or a
     // locally vanishing derivative. Reject tied pins and gate-resistance
@@ -209,11 +219,14 @@ impl Circuit {
             }
             Stamp::Native(i) => {
                 let r = &self.core.recipes.get(i)?.0;
-                let bsim4 = r.uic_bsim4()
-                    && ["igcmod", "igbmod", "rgatemod"]
-                        .iter()
-                        .all(|key| r.selector(key, 0.) == 0.);
-                if !bsim4 && !zams_osdi::mos::is_bsim3(&r.model) {
+                let family = if r.uic_bsim4() {
+                    Bsim::Bsim4
+                } else if zams_osdi::mos::is_bsim3(&r.model) {
+                    Bsim::Bsim3
+                } else {
+                    return None;
+                };
+                if !insulated_bsim_gate(family, |key| r.selector(key, 0.)) {
                     return None;
                 }
                 self.osdi_mos_terminals(i)?
@@ -471,11 +484,15 @@ impl Circuit {
             return solve(self, terms);
         };
         if plan.coupled() {
-            // A gate can control the external operating point. Install no
-            // temporary holds and never re-project the coupled endpoint.
+            // With pending_charge_projection set, dc_op_with_scratch routes
+            // every coupled solve through ptc_stage(guess, true). Its
+            // continue_dc returns only after accept_dc_root_with_budget
+            // certifies the corrected x with the physical terms and charge
+            // plan. No temporary holds or re-projection change that root.
             let physical = terms;
             terms.pending_charge_projection = true;
             let x = solve(self, terms)?;
+            // Repeat the clean audit only to populate the caller's DC stats.
             self.audit_dc_root(0., &x, physical);
             return Ok(x);
         }
@@ -513,6 +530,22 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::{parse_netlist, CircuitBuilder, Config, Simulator};
+
+    #[test]
+    fn insulated_bsim_gate_requires_quasi_static_charge_and_no_gate_current() {
+        for (family, key) in [
+            (Bsim::Bsim3, "nqsmod"),
+            (Bsim::Bsim4, "trnqsmod"),
+            (Bsim::Bsim4, "igcmod"),
+            (Bsim::Bsim4, "igbmod"),
+            (Bsim::Bsim4, "rgatemod"),
+        ] {
+            let eligible =
+                |value| insulated_bsim_gate(family, |k| if k == key { value } else { 0. });
+            assert!(eligible(0.), "{key}");
+            assert!(!eligible(1.), "{key}");
+        }
+    }
 
     #[test]
     fn projected_bias_and_released_resistor_dynamics() -> Result<()> {
