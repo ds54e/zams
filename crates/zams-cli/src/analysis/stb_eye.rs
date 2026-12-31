@@ -138,13 +138,22 @@ fn band(deck: &LoadedDeck, flags: &Flags) -> Result<AcSweep> {
             points: ((grid.len() - 1) as f64 / decades).ceil() as usize,
         }
     } else {
-        if deck.grids.contains_key("stb") {
-            return Err("stb --sens requires a regular DEC or OCT grid".into());
-        }
-        deck.stb
+        let sweep = deck
+            .stb
             .as_ref()
             .ok_or("missing .stb sweep or --start")?
-            .sweep
+            .sweep;
+        // Spectre keeps grid metadata even when the native sweep captures
+        // the full range and density. Never discard supplemental frequencies.
+        if deck.grids.get("stb").is_some_and(|grid| {
+            !grid.range
+                || !grid.explicit.is_empty()
+                || !matches!(grid.spacing, crate::spectre::Spacing::Native)
+                || sweep.scale == AcScale::Lin
+        }) {
+            return Err("stb --sens requires a regular DEC or OCT grid".into());
+        }
+        sweep
     };
     crate::limits::frequency(sweep)?;
     Ok(sweep)

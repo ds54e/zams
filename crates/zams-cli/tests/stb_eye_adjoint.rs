@@ -485,6 +485,29 @@ fn rejected(fixture: &Fixture, args: &[&str], code: i32, reason: &str) {
 }
 
 #[test]
+fn stb_sens_uses_spectre_dec_and_oct_density_without_extra_points() {
+    let args = ["stb", "test.sp", "--sens", "R1"];
+    let spectre = |grid: &str| {
+        let circuit = AMP
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with(".stb"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Fixture::new(&format!(
+            "simulator lang=spice\n{circuit}\nsimulator lang=spectre\nss stb probe=Vloop start=100 stop=10M {grid}\n"
+        ))
+    };
+    for (grid, card) in [("dec=40", "dec 40"), ("oct=12", "oct 12")] {
+        let spice = Fixture::new(&AMP.replace("dec 40", card));
+        assert_eq!(spectre(grid).run(&args, 0), spice.run(&args, 0));
+    }
+    for grid in ["dec=40 values=[123]", "log=100", "lin=100"] {
+        rejected(&spectre(grid), &args, 3, "regular DEC or OCT");
+    }
+}
+
+#[test]
 fn stb_sens_rejects_incompatible_modes_and_unresolved_loops() {
     let f = Fixture::new(AMP);
     let request = &["stb", "test.sp", "--sens", "C1"][..];
