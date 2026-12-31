@@ -179,6 +179,10 @@ impl<'a> ModelSchema<'a> {
             {
                 Some(Real)
             }
+            // SKY130 BSIM3 bins use local parameters and statistical draws
+            // in these fields. Evaluate them in the declaring scope before
+            // the selected bin is passed to the descriptor.
+            _ if self.bsim3() && matches!(key, "tox" | "cjswg") => Some(Real),
             _ if self.bsim3()
                 || zams_osdi::mos::is_bsim4(self.kind)
                 || matches!(self.kind, "nmos" | "pmos")
