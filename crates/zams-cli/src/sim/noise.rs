@@ -248,6 +248,9 @@ impl LoadedDeck {
             if !low.is_finite() || low <= 0. || low >= fmax {
                 return Err("--noise-fmin must be finite, positive and below noise fmax".into());
             }
+            if fmax / low > Config::MAX_NOISE_BAND_RATIO {
+                return Err("--noise-fmin is too low: fmax/fmin must not exceed 1e18".into());
+            }
             if !config.noise_flicker {
                 return Err("--noise-fmin requires --noise-flicker or a flicker noise card".into());
             }
@@ -311,6 +314,9 @@ mod tests {
         ] {
             assert!(simulate(RC, options).is_err(), "{options}");
         }
+        let err = simulate(RC, &format!("{NOISE} --noise-fmin 1e-13")).unwrap_err();
+        assert!(err.to_string().contains("fmax/fmin must not exceed 1e18"));
+        assert!(simulate(RC, &format!("{NOISE} --noise-fmin 1e-12")).is_ok());
     }
 
     #[test]

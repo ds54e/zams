@@ -1006,7 +1006,7 @@ mod tests {
             Simulator::new(circuit, config, vec![], true)
         };
         let low = 1e3_f64;
-        for value in [0., -1., f64::NAN, f64::INFINITY, 1e6, 2e6] {
+        for value in [0., -1., f64::NAN, f64::INFINITY, 1e-13, 1e6, 2e6] {
             assert!(build(1, Some(value)).is_err());
         }
         let mut expected = None;

@@ -223,7 +223,8 @@ pub struct Config {
     /// None selects the white-only SpiceTrap Wiener increments.
     pub noise_fmax: Option<f64>,
     /// Optional lowest flicker corner in Hz. Requires a seeded flicker clock
-    /// with 0 < noise_fmin < noise_fmax. Does not limit white sources.
+    /// with 0 < noise_fmin < noise_fmax and a span of at most 18 decades.
+    /// Does not limit white sources.
     pub noise_fmin: Option<f64>,
     /// Include power-law sources on the noise clock. Direct solver calls
     /// retain the full spectrum by default. The CLI opts in explicitly.
@@ -298,6 +299,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// At most one decade per interval between adjacent flicker poles.
+    pub const MAX_NOISE_BAND_RATIO: f64 = 1e18;
+
     pub(crate) fn sqrt2_ladder(&self) -> bool {
         self.step_ladder && self.step_ladder_policy == StepLadder::Sqrt2
     }
@@ -388,15 +392,21 @@ impl Config {
             return Err(error("noise_scale must be finite and nonnegative"));
         }
         if let Some(low) = self.noise_fmin {
-            if !self.noise_flicker || self.white_noise_seed.is_none() || self.noise_fmax.is_none() {
+            let Some(high) = self
+                .noise_fmax
+                .filter(|_| self.noise_flicker && self.white_noise_seed.is_some())
+            else {
                 return Err(error(
                     "noise_fmin requires a seeded flicker clock with noise_fmax",
                 ));
-            }
-            if !low.is_finite() || low <= 0. || self.noise_fmax.is_some_and(|high| low >= high) {
+            };
+            if !low.is_finite() || low <= 0. || low >= high {
                 return Err(error(
                     "noise_fmin must be finite, positive and below noise_fmax",
                 ));
+            }
+            if high / low > Self::MAX_NOISE_BAND_RATIO {
+                return Err(error("noise_fmax/noise_fmin must not exceed 1e18"));
             }
         }
         if let Some(fmax) = self.noise_fmax {

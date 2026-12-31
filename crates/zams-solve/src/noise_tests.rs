@@ -460,6 +460,80 @@ fn retries_partition_the_original_draw() {
     }
 }
 
+fn sampled_psd(band: &FlickerBand, bank: &Bank, f: f64) -> f64 {
+    let s = (std::f64::consts::FRAC_PI_2 * f / band.high).sin();
+    bank.weights
+        .iter()
+        .zip(band.poles)
+        .map(|(w, (a, sigma))| {
+            (w * sigma).powi(2) / ((1. - a).powi(2) + 4. * a * s * s) / band.high
+        })
+        .sum()
+}
+
+#[test]
+fn noise_fmin_power_law_spectrum_and_variance() -> Result<()> {
+    let (low, high) = (1e3, 1e8);
+    let band = FlickerBand::new(low, high);
+    for exp in [0.6, 0.8, 1., 1.2, 1.7] {
+        let bank = Bank::for_band(exp, high, Some(&band))?;
+        let p = 1. - exp;
+        let expected = if exp == 1. {
+            (high / low).ln()
+        } else {
+            (high.powf(p) - low.powf(p)) / p
+        };
+        let variance = bank.weights.iter().map(|w| w * w).sum::<f64>();
+        assert!((variance / expected - 1.).abs() < 1e-14, "exp={exp}");
+
+        // Check the sampled spectrum between fit points. Stay farther
+        // from the roll-offs for the unchanged pink quadrature.
+        let (start, end, tolerance) = if exp == 1. {
+            (1e5, 4e6, 0.007)
+        } else {
+            (10. * low, high / 4., 0.0025)
+        };
+        let grid = (0..=256).map(|i| start * (end / start).powf(i as f64 / 256.));
+        for f in grid.chain([1e6, 2e6, 4e6]) {
+            let error = sampled_psd(&band, &bank, f) * f.powf(exp) - 1.;
+            assert!(error.abs() < tolerance, "exp={exp} f={f} error={error}");
+        }
+
+        // The continuous Lorentzians omit aliases from above Nyquist.
+        // At 1 MHz these contribute up to 3% for the shallowest slope.
+        let f = 1e6;
+        let continuous = bank
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(j, w)| {
+                let c = high * (-band.step * j as f64).exp();
+                w * w * 2. * c / (std::f64::consts::PI * (c * c + f * f))
+            })
+            .sum::<f64>();
+        let error = continuous * f.powf(exp) - 1.;
+        assert!(error.abs() < 0.03, "exp={exp} continuous error={error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn noise_fmin_preserves_white_power_law_samples() -> Result<()> {
+    let high = 1e8;
+    let band = FlickerBand::new(1e7, high);
+    let mut white = Bank::new(0., high)?;
+    let mut clocked = Bank::for_band(0., high, Some(&band))?;
+    assert_eq!(clocked.weights, white.weights);
+    for i in 0..64_u64 {
+        let prev = i.checked_sub(1);
+        assert_eq!(
+            clocked.sample(173, i, prev, &band.poles).to_bits(),
+            white.sample(173, i, prev, &POLE).to_bits()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn noise_fmin_pink_power_and_spectrum() -> crate::Result<()> {
     let high = 1e8;
@@ -468,20 +542,16 @@ fn noise_fmin_pink_power_and_spectrum() -> crate::Result<()> {
     for low in [1e3, 1e4] {
         let band = FlickerBand::new(low, high);
         let bank = Bank::for_band(1., high, Some(&band))?;
+        let mut pink = [band.step.sqrt(); POLES];
+        pink[0] = (0.5 * band.step).sqrt();
+        pink[POLES - 1] = pink[0];
+        assert_eq!(bank.weights, pink);
         let (a, _) = band.poles[POLES - 1];
         assert_eq!(a, (-std::f64::consts::PI * (low / high)).exp());
         // Exact sampled one-sided OU spectra. Test well inside the band,
         // away from corner roll-off and the Nyquist aliases.
         for f in [1e6, 2e6, 4e6] {
-            let s = (std::f64::consts::FRAC_PI_2 * f / high).sin();
-            let psd = bank
-                .weights
-                .iter()
-                .zip(band.poles)
-                .map(|(w, (a, sigma))| {
-                    kf * (w * sigma).powi(2) / ((1. - a).powi(2) + 4. * a * s * s) / high
-                })
-                .sum::<f64>();
+            let psd = kf * sampled_psd(&band, &bank, f);
             assert!((psd * f / kf - 1.).abs() < 0.01, "{low} {f} {psd:e}");
         }
         // Independent, unit-variance stationary states. Integrating their
@@ -491,7 +561,7 @@ fn noise_fmin_pink_power_and_spectrum() -> crate::Result<()> {
         let expected = kf * (high / low).ln();
         assert!((power.sqrt() / expected.sqrt() - 1.).abs() < 2e-15);
         variances.push(power);
-        for exp in [0., 0.6, 1.000000000001, 1.7] {
+        for exp in [0.6, 1.000000000001, 1.7] {
             let p = 1. - exp;
             let expected = kf * low.powf(p) * (p * (high / low).ln()).exp_m1() / p;
             let power = variance(&Bank::for_band(exp, high, Some(&band))?);

@@ -137,7 +137,8 @@ With .option savecurrents, named branch currents supplement default or requested
   --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
                        auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
   --noise-fmin HZ      Set the lowest flicker corner independently of stop time.
-                       Requires flicker noise and 0 < fmin < fmax. White noise is unchanged.
+                       Requires flicker noise, 0 < fmin < fmax and fmax/fmin <= 1e18.
+                       White noise is unchanged.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]

@@ -99,6 +99,7 @@ static POLE: std::sync::LazyLock<Poles> = std::sync::LazyLock::new(|| {
 #[derive(Debug)]
 pub(crate) struct FlickerBand {
     low: f64,
+    high: f64,
     step: f64,
     poles: Poles,
 }
@@ -106,11 +107,6 @@ pub(crate) struct FlickerBand {
 impl FlickerBand {
     pub fn new(low: f64, high: f64) -> Self {
         let span = ((high - low) / low).ln_1p();
-        let span = if span.is_finite() {
-            span
-        } else {
-            high.ln() - low.ln()
-        };
         let step = span / (POLES - 1) as f64;
         let poles = std::array::from_fn(|j| {
             let ratio = if j == POLES - 1 {
@@ -121,26 +117,88 @@ impl FlickerBand {
             let dt = std::f64::consts::PI * ratio;
             ((-dt).exp(), (-(-2. * dt).exp_m1()).sqrt())
         });
-        Self { low, step, poles }
+        Self {
+            low,
+            high,
+            step,
+            poles,
+        }
     }
 
-    // Each stationary OU has unit variance. Allocate the exact integral of
-    // f^-exp over its log-frequency bin, with half bins at the endpoints.
-    // exp_m1 avoids cancellation for nearly pink spectra and narrow bands.
+    // In u = ln(fmax/f), the variance per unit u is proportional to
+    // exp((exponent - 1) * u). Keep the absolute scale out of the fit.
     fn weights(&self, exp: f64) -> [f64; POLES] {
-        let power = 1. - exp;
-        std::array::from_fn(|j| {
-            let start = (j as f64 - 0.5).max(0.);
-            let end = (j as f64 + 0.5).min((POLES - 1) as f64);
-            let width = (end - start) * self.step;
-            if power == 0. {
-                return width.sqrt();
+        let slope = exp - 1.;
+        let width = |j| {
+            if j == 0 || j == POLES - 1 {
+                0.5 * self.step
+            } else {
+                self.step
             }
-            let log_lo = self.low.ln() + ((POLES - 1) as f64 - end) * self.step;
-            // Scale at the larger endpoint of the integrand in log space.
-            let scale = power * log_lo + (power * width).max(0.);
-            (0.5 * scale).exp() * (-(-power.abs() * width).exp_m1() / power.abs()).sqrt()
-        })
+        };
+        if slope == 0. {
+            return std::array::from_fn(|j| width(j).sqrt());
+        }
+        let mut variance = std::array::from_fn(|j| {
+            let start = (j as f64 - 0.5).max(0.) * self.step;
+            (slope * start).exp() * (slope * width(j)).exp_m1() / slope
+        });
+        let span = self.step * (POLES - 1) as f64;
+        self.fit_power_law(exp, span, &mut variance);
+        // Remove accumulated roundoff in the conserved sum. exp_m1 also
+        // keeps the integral accurate near exp = 1 and for narrow bands.
+        let total = (slope * span).exp_m1() / slope;
+        let gain = self.high.powf(-0.5 * slope) * (total / variance.iter().sum::<f64>()).sqrt();
+        variance.map(|v| gain * v.sqrt())
+    }
+
+    // Infinite-band OU quadrature needs sin(pi*exp/2). On a finite clock,
+    // fit the exact sampled spectra instead, including aliases. As in
+    // Bank::fit, minimize relative PSD error, but transfer variance between
+    // pairs of poles so each update preserves the analytic band power.
+    fn fit_power_law(&self, exp: f64, span: f64, variance: &mut [f64; POLES]) {
+        const SAMPLES: usize = 2 * POLES - 1;
+        // Log grid from 10*fmin to fmax/4, away from the corner roll-offs.
+        // On narrow bands retain at least the central half of the log span.
+        let start = (0.25 * span).min(std::f64::consts::LN_10) - span;
+        let end = -(0.25 * span).min(4_f64.ln());
+        let mut residual = [1.; SAMPLES];
+        let mut directions = [[0.; SAMPLES]; POLES];
+        let mut norms = [0.; POLES];
+        for (i, r) in residual.iter_mut().enumerate() {
+            let f = (start + (end - start) * i as f64 / (SAMPLES - 1) as f64).exp();
+            let s = (std::f64::consts::FRAC_PI_2 * f).sin();
+            let scale = f.powf(exp);
+            let row = self
+                .poles
+                .map(|(a, sigma)| scale * sigma * sigma / ((1. - a).powi(2) + 4. * a * s * s));
+            for j in 0..POLES {
+                *r -= variance[j] * row[j];
+                let d = row[j] - row[(j + 1) % POLES];
+                directions[j][i] = d;
+                norms[j] += d * d;
+            }
+        }
+        // Cyclic coordinate descent on adjacent pairs, including the two
+        // endpoints. Bound the work even when the poles nearly coincide.
+        for _ in 0..128 {
+            if residual.iter().all(|r| r.abs() < 1e-3) {
+                break;
+            }
+            for (j, direction) in directions.iter().enumerate() {
+                if norms[j] == 0. {
+                    continue;
+                }
+                let k = (j + 1) % POLES;
+                let dot: f64 = residual.iter().zip(direction).map(|(r, d)| r * d).sum();
+                let delta = (dot / norms[j]).clamp(-variance[j], variance[k]);
+                variance[j] += delta;
+                variance[k] -= delta;
+                for (r, d) in residual.iter_mut().zip(direction) {
+                    *r -= delta * d;
+                }
+            }
+        }
     }
 }
 
@@ -167,7 +225,7 @@ impl Bank {
             exp,
         };
         if exp == 0. {
-            bank.weights[0] = band.map_or(fmax, |b| fmax - b.low).sqrt();
+            bank.weights[0] = fmax.sqrt();
             return Ok(bank);
         }
         if let Some(band) = band {
