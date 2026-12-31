@@ -83,6 +83,8 @@ impl Circuit {
                         StageReport {
                             iterations,
                             floating_groups: vec![],
+                            // Startup precedes binding the transient terminal probes.
+                            jump_rates: None,
                             metrics: Metrics::default(),
                             balance: None,
                         },

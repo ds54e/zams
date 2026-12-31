@@ -761,19 +761,14 @@ M1 d g 0 0 n l=.18u w=1u
 .options savecurrents
 .tran .1n 2n",
     );
-    let err = b.error(&[
-        "sim",
-        "case.sp",
-        "--probe",
-        "i(@m1[ig])",
-        "--raw-out",
-        "tran.raw",
-    ]);
-    assert!(
-        err.contains("@m1[ig]") && err.contains("displacement current"),
-        "{err}"
-    );
-    assert!(!b.0.join("tran.raw").exists());
+    let csv = b.ok(&["sim", "case.sp", "--probe", "i(@m1[ig]),i(vg)"]);
+    let mut peak = 0_f64;
+    for line in csv.lines().skip(1) {
+        let row: Vec<f64> = line.split(',').map(|s| s.parse().unwrap()).collect();
+        peak = peak.max(row[1].abs());
+        assert!((row[1] + row[2]).abs() <= 1e-12, "{line}");
+    }
+    assert!(peak > 1e-9);
 }
 
 #[test]

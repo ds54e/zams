@@ -62,6 +62,66 @@ impl OsdiArena {
         result
     }
 
+    /// Physical F and Q in descriptor terminal order, before circuit ties.
+    /// Use the same transient callbacks and internal collapse as the DAE.
+    pub fn terminal_residuals(
+        &mut self,
+        bias: &[f64],
+        time: f64,
+        rates: Option<&[f64]>,
+    ) -> Result<Vec<[f64; 3]>> {
+        let slopes = rates
+            .map(|dx| {
+                let map = &self.scatter;
+                map.node_mapping
+                    .iter()
+                    .map(|&i| {
+                        if i == GROUND {
+                            Ok(0.)
+                        } else {
+                            dx.get(map.local_to_external[i as usize] as usize)
+                                .copied()
+                                .ok_or_else(|| invalid("missing OSDI pin rate"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        self.separate_pins(bias, |a, v| {
+            let count = a.scatter.terminals.len().min(a.model().terminals);
+            let mut dq = Vec::new();
+            let stamp = if let Some(slopes) = slopes {
+                let mut local = vec![0.; v.len()];
+                for (&dst, rate) in a.scatter.node_mapping.iter().zip(slopes) {
+                    if dst != GROUND {
+                        local[dst as usize] = rate;
+                    }
+                }
+                let stamp = a.eval(v, time, ANALYSIS_TRAN)?;
+                dq.resize(v.len(), 0.);
+                for (&(r, c), &cap) in stamp.scatter.jacobian.iter().zip(stamp.jq) {
+                    if r != GROUND && c != GROUND {
+                        dq[r as usize] += cap * local[c as usize];
+                    }
+                }
+                stamp
+            } else {
+                a.eval_residuals_with_gmin(v, time, ANALYSIS_TRAN, a.gmin)?
+            };
+            Ok(stamp.scatter.node_mapping[..count]
+                .iter()
+                .map(|&row| {
+                    let i = row as usize;
+                    if row == GROUND {
+                        [0.; 3]
+                    } else {
+                        [stamp.f[i], stamp.q[i], dq.get(i).copied().unwrap_or(0.)]
+                    }
+                })
+                .collect())
+        })
+    }
+
     // PSP reports active-channel order and already includes its own MULT.
     // Only the simulator multiplier is missing from each pin output.
     pub(super) fn psp_pin_current(&mut self, pin: &str) -> Result<f64> {

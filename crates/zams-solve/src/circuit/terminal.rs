@@ -793,7 +793,7 @@ impl Circuit {
         })
     }
 
-    fn with_osdi_bias<T>(
+    pub(super) fn with_osdi_bias<T>(
         &self,
         index: usize,
         x: &[f64],

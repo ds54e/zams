@@ -226,34 +226,252 @@ M1 d g 0 0 dut w=10u l=1u
         // At 1.75 ns the gate is charging at 1.2 V/ns (about 52 µA).
         assert!((column(&raw, "i(vg)")[7].0 + 52e-6).abs() < 2e-6, "{raw}");
         assert!(column(&raw, "i(@m1[id])")[7].0 > 1e-4);
+        for (gate, meter) in column(&raw, "i(@m1[ig])").iter().zip(column(&raw, "i(vg)")) {
+            assert!((gate.0 + meter.0).abs() <= 1e-12, "{raw}");
+        }
         for pin in ["ig", "is", "ib"] {
             let label = format!("@m1[{pin}]");
-            assert!(!raw.contains(&label), "{raw}");
+            let name = format!("i({label})");
             let explicit = Bench::new(&format!("{deck}\n.save tran {label}"));
-            let out = explicit.output(args);
-            assert!(!out.status.success(), "{args:?} {label}");
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                err.contains(&label) && err.contains("displacement current"),
-                "{err}"
+            explicit.run(args);
+            assert_eq!(column(&raw, &name), column(&explicit.raw(), &name));
+        }
+    }
+}
+
+#[test]
+fn tran_builtin_currents_keep_their_ordinals_after_osdi_bipolar() {
+    let b = Bench::new(
+        "pre_osdi ./vbic.osdi
+.model oq vbic13_4t
+Vq1 c1 0 0.3
+Q1 c1 0 0 0 0 oq
+.model np npn is=1e-16 bf=100 cje=20f cjc=12f
+Vq2 c2 0 1.1
+Vq3 c3 0 1.1
+Vb2 b2 0 PWL(0 0.55 50p 0.6)
+Vb3 b3 0 PWL(0 0.65 50p 0.71)
+Q2 c2 b2 0 np
+Q3 c3 b3 0 np
+.model dd d is=1e-16 cjo=30f
+Vd2 d2 0 0.56
+Vd3 d3 0 0.69
+D2 d2 0 dd
+D3 d3 0 dd
+.model nj njf beta=20u vto=-1
+Vj2 j2 0 0.2
+Vj3 j3 0 0.7
+J2 j2 0 0 nj
+J3 j3 0 0 nj
+.save i(vq1) @q2[ic] i(vq2) @q3[ic] i(vq3) @d2[id] i(vd2) @d3[id] i(vd3) @j2[id] i(vj2) @j3[id] i(vj3)
+.tran 1p 40p 0 2p",
+    );
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    native::compile(&source, &b.0.join("vbic.osdi"), &["-DVBIC_TERMINAL_PROBE"]);
+    b.run(&[
+        "sim",
+        "test.sp",
+        "--wave-grid",
+        "accepted",
+        "--raw-out",
+        "test.raw",
+        "--raw-ascii",
+    ]);
+    let raw = b.raw();
+    // The VBIC fixture draws 0.3 mA through its collector-base resistor.
+    assert!((column(&raw, "i(vq1)")[0].0 + 0.3e-3).abs() <= 1e-12);
+    for (kind, pin) in [("q", "ic"), ("d", "id"), ("j", "id")] {
+        let [a, b] = [2, 3].map(|i| {
+            let name = format!("{kind}{i}");
+            let currents = column(&raw, &format!("i(@{name}[{pin}])"));
+            let meter = column(&raw, &format!("i(v{name})"));
+            assert!(currents.len() > 1);
+            for (current, reading) in currents.iter().zip(meter) {
+                assert!(
+                    (current.0 + reading.0).abs() <= 1e-12,
+                    "{name} {current:?} {reading:?}"
+                );
+            }
+            currents[0].0
+        });
+        assert!((a - b).abs() > 1e-6, "{kind}");
+    }
+}
+
+#[test]
+fn incremental_drain_current_replays_displacement_on_a_cache_hit() {
+    // Keep the channel off so the overlap capacitance supplies the signal.
+    let b = Bench::new(
+        "Vd d 0 1.2
+Vg g 0 PWL(0 0 10p 0 50p 0.3)
+M1 d g 0 0 nm w=10u l=1u
+.model nm nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n cgdo=1n
+.tran 1p 60p 0 2p",
+    );
+    let [cold, warm] = [false, true].map(|hit| {
+        let output = b.output(&[
+            "sim",
+            "test.sp",
+            "--probe",
+            "@m1[id],i(vd)",
+            "--wave-grid",
+            "accepted",
+            "--raw-out",
+            "test.raw",
+            "--raw-ascii",
+            "--incremental",
+            "--cache-dir",
+            "prefixes",
+            "--verify-cold",
+        ]);
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains(&format!("cache_hit={hit}")), "{log}");
+        assert!(log.contains("verify_cold_0_ulp=true"), "{log}");
+        b.raw()
+    });
+    assert_eq!(cold, warm);
+    let drain = column(&warm, "i(@m1[id])");
+    assert!(drain.iter().any(|i| i.0.abs() > 1e-6));
+    for (current, meter) in drain.iter().zip(column(&warm, "i(vd)")) {
+        assert!((current.0 + meter.0).abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn tran_terminal_checkpoint_replays_every_accepted_pin_bit() {
+    let b = Bench::new(
+        "Vd d 0 1.2
+Vg g 0 PWL(0 0 10p 0 50p 1.2 70p 1.2 110p 0)
+Vs s 0 0
+Vb b 0 0
+M1 d g s b nm w=10u l=1u
+.model nm nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n cgdo=1n cbd=12f cbs=8f
+.tran 1p 120p 0 2p",
+    );
+    let samples = |name| {
+        let mut reader =
+            zams_cli::xwf2::Reader::open(fs::File::open(b.0.join(name)).unwrap()).unwrap();
+        let n = reader.rows();
+        assert_eq!(reader.labels().len(), 9);
+        (0..9)
+            .map(|i| reader.samples(i, 0..n).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for method in ["be", "trap", "trbdf2", "gear"] {
+        let run = |threads, name, extra: &[&str]| {
+            b.run(
+                &[
+                    &[
+                        "sim",
+                        "test.sp",
+                        "--method",
+                        method,
+                        "--threads",
+                        threads,
+                        "--wave-out",
+                        name,
+                        "--wave-grid",
+                        "accepted",
+                        "--probe",
+                        "i(vd),i(vg),i(vs),i(vb),@m1[id],@m1[ig],@m1[is],@m1[ib]",
+                    ][..],
+                    extra,
+                ]
+                .concat(),
             );
-            assert!(!explicit.0.join("test.raw").exists());
+            samples(name)
+        };
+        let full = run(
+            "1",
+            "full.zwf",
+            &["--save-state", "edge.ckp", "--save-at", "27p"],
+        );
+        let disk = fs::read(b.0.join("edge.ckp")).unwrap();
+        assert!(disk.windows(8).any(|s| s == b"PROBQDT1"));
+        let cut = f64::from_le_bytes(disk[40..48].try_into().unwrap());
+        assert!((27e-12..30e-12).contains(&cut));
+        for row in 0..full[0].len() {
+            for j in 1..=4 {
+                let defect = full[j][row] + full[j + 4][row];
+                assert!(
+                    defect.abs() <= 1e-12,
+                    "{method} row={row} pin={j} defect={defect:e}"
+                );
+            }
+            assert!(full[5..].iter().map(|col| col[row]).sum::<f64>().abs() <= 1e-12);
+        }
+        let offset = full[0].partition_point(|&t| t <= cut);
+        assert!(full[6][offset].abs() > 1e-6);
+        for (threads, start, args) in [
+            ("4", 0, &[][..]),
+            ("8", 0, &[][..]),
+            ("1", offset, &["--restore", "edge.ckp"][..]),
+        ] {
+            let other = run(threads, "replay.zwf", args);
+            for (reference, actual) in full.iter().zip(other) {
+                assert!(
+                    reference[start..]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(actual.iter().map(|v| v.to_bits())),
+                    "{method} threads={threads} start={start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tran_displacement_closes_resistive_drain_kcl() {
+    let b = Bench::new(
+        "Vd supply 0 1.2
+Rload d supply 1k
+Vg g 0 PWL(0 0 10p 0 50p 1.2 70p 1.2 110p 0)
+M1 d g 0 0 nm w=10u l=1u
+.model nm nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n cgdo=1n cbd=12f cbs=8f
+.tran 1p 120p 0 2p
+.save @m1[id] @rload[i]",
+    );
+    for method in ["be", "trap", "trbdf2", "gear"] {
+        b.run(&[
+            "sim",
+            "test.sp",
+            "--method",
+            method,
+            "--wave-grid",
+            "accepted",
+            "--raw-out",
+            "test.raw",
+            "--raw-ascii",
+        ]);
+        let raw = b.raw();
+        let drain = column(&raw, "i(@m1[id])");
+        // With Vgs below threshold the gate overlap can push current out of D.
+        assert!(drain.iter().any(|&(id, _)| id < -1e-6));
+        for ((id, _), (ir, _)) in drain.into_iter().zip(column(&raw, "i(@rload[i])")) {
+            assert!((id + ir).abs() <= 1e-12, "{method} id={id} ir={ir}");
         }
     }
 }
 
 #[test]
 fn control_op_pin_current_does_not_force_a_transient_save() {
-    let b = Bench::new(&PULSE.replace(
-        ".tran 1n 4n",
-        ".control
+    let b = Bench::new(
+        &PULSE
+            .replace(".option savecurrents", ".save tran @m1[id]")
+            .replace(
+                ".tran 1n 4n",
+                ".control
 set filetype=ascii
 op
 write op.raw @m1[is]
 tran 1n 4n
 write test.raw
 .endc",
-    ));
+            ),
+    );
     b.run(&["-b", "test.sp"]);
     let op = fs::read_to_string(b.0.join("op.raw")).unwrap();
     assert_eq!(column(&op, "i(@m1[is])").len(), 1);
@@ -461,8 +679,8 @@ fn issue_1072_spectre_mos1_currents_match_spice_across_output_paths() {
         }
         for pin in ["ig", "is", "ib"] {
             let label = format!("i(@m1[{pin}])");
-            assert_eq!(header.contains(&label), mode != "sim");
-            assert_eq!(raw.contains(&label), mode != "sim");
+            assert!(header.contains(&label));
+            assert!(raw.contains(&label));
         }
     }
 }
@@ -941,7 +1159,10 @@ N1 d g 0 0 dut w=10u l=1u
     // RAW includes the initial bias before the four print samples.
     assert_eq!(column(&raw, "time")[0].0, 0.);
     assert!(gm[4].0 > gm[1].0 && gm[4].0 > 0.);
-    assert_eq!(column(&raw, "i(@n1[id])"), column(&raw, "i(@n1[ide])"));
+    assert_eq!(column(&raw, "i(@n1[ide])").len(), 5);
+    for (id, meter) in column(&raw, "i(@n1[id])").iter().zip(column(&raw, "i(vd)")) {
+        assert!((id.0 + meter.0).abs() <= 1e-12, "{raw}");
+    }
     assert_eq!(column(&raw, "i(@n1[ids])").len(), 5);
 }
 

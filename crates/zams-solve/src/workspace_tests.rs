@@ -2181,6 +2181,7 @@ fn endpoint_uses_builtin_charge_at_the_requested_time() -> Result<()> {
     let time = 1_f64;
     let report = StageReport {
         floating_groups: Vec::new(),
+        jump_rates: None,
         iterations: 1,
         metrics: Metrics::default(),
         balance: Some(VerifiedBalance {
@@ -3014,6 +3015,7 @@ fn large_rc_charge_and_stage_stamps_match_ordered_rows() -> Result<()> {
         let mut history = vec![f64::NAN; N];
         let report = StageReport {
             floating_groups: Vec::new(),
+            jump_rates: None,
             iterations: 1,
             metrics: Metrics::default(),
             balance: None,

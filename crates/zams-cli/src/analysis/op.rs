@@ -160,6 +160,7 @@ impl DeviceOutput {
 pub(crate) struct Signals {
     uic: bool,
     pub names: Vec<String>,
+    terminals: Vec<(usize, zams_solve::Terminal)>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
     mos1: BTreeMap<String, MosProbe>,
@@ -451,27 +452,45 @@ impl DeviceIndex {
     }
 }
 
-pub(crate) fn check_mos_current(deck: &LoadedDeck, c: &Circuit, probe: &Observable) -> Result<()> {
-    let Observable::Device { device, param } = probe else {
-        return Ok(());
+/// Keep intrinsic operating variables (for example PSP ids) on the bias
+/// path. Only physical pin aliases require the accepted transient stencil.
+pub(crate) fn transient_terminal(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    label: &str,
+) -> Option<zams_solve::Terminal> {
+    use zams_solve::{Terminal, TerminalDevice::*};
+    let Observable::Device { device, param } = Observable::parse(label).ok()? else {
+        return None;
     };
-    if deck.mos_current_available(param) {
-        return Ok(());
+    if !param.starts_with('i') {
+        return None;
     }
-    // Resolve the instance first so bipolar base current (ib) remains valid.
-    let key = deck.element_name(device)?;
-    if DeviceIndex::get(deck, c, key).is_some_and(|slot| match slot {
-        DeviceSlot::SpectreMos1(_) | DeviceSlot::BuiltinBsim4(_) => true,
-        DeviceSlot::Element(i, native) => {
-            deck.elements()[i].kind == 'm'
-                || native
-                    .and_then(|i| c.osdi_model_info(i))
-                    .is_some_and(mos_outputs)
+    let key = deck.element_name(&device).ok()?;
+    let pin = |names: &[&str]| names.iter().position(|&s| s == param);
+    let mos = || pin(&["id", "ig", "is", "ib"]);
+    let (device, pin) = match DeviceIndex::get(deck, c, key)? {
+        DeviceSlot::Element(_, Some(i)) => (Osdi(i), c.osdi_current_pin(i, &param)?),
+        DeviceSlot::BuiltinBsim4(i) => (Bsim4(i), mos()?),
+        DeviceSlot::SpectreMos1(i) => (c.mos1_terminals(deck.extra[i].0.mos1_name()?)?, mos()?),
+        DeviceSlot::Element(i, None) => {
+            let e = &deck.elements()[i];
+            let index = || {
+                deck.elements()[..i]
+                    .iter()
+                    .filter(|elem| elem.kind == e.kind && !osdi_instance(deck, elem))
+                    .count()
+            };
+            match e.kind {
+                'm' => (c.mos1_terminals(&e.name)?, mos()?),
+                'j' => (Jfet(index()), pin(&["id", "ig", "is"])?),
+                'q' => (Bjt(index()), pin(&["ic", "ib", "ie", "is"])?),
+                'd' if param == "i" || param == "id" => (Diode(index()), 0),
+                _ => return None,
+            }
         }
-    }) {
-        return Err("transient MOS terminal saves require displacement current, which is unavailable at print points".into());
-    }
-    Ok(())
+    };
+    Some(Terminal { device, pin })
 }
 
 pub(crate) struct AcBias {
@@ -609,10 +628,17 @@ impl Signals {
     }
 
     pub(crate) fn bind_label(&mut self, deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<()> {
+        self.uic = deck.uic;
         let observable = Observable::parse(label)?;
         let column = self.names.len();
         if let Observable::Device { device, param } = &observable {
-            check_mos_current(deck, c, &observable)?;
+            if deck.transient_probes.is_some() {
+                if let Some(terminal) = transient_terminal(deck, c, label) {
+                    self.terminals.push((column, terminal));
+                    self.names.push(observable.canonical_name());
+                    return Ok(());
+                }
+            }
             let key = deck.element_name(device)?;
             match DeviceIndex::get(deck, c, key) {
                 Some(DeviceSlot::SpectreMos1(i)) => {
@@ -733,6 +759,10 @@ impl Signals {
         self.names.push(observable.canonical_name());
     }
 
+    pub(crate) fn terminals(&self) -> impl Iterator<Item = zams_solve::Terminal> + '_ {
+        self.terminals.iter().map(|&(_, p)| p)
+    }
+
     /// Sample a transient print point using the batch solver's node reader.
     /// Allocate state with c.initial() once and reuse it across print points.
     pub(crate) fn sample_from(
@@ -760,6 +790,20 @@ impl Signals {
         time: f64,
         values: &mut [f64],
     ) -> Result<()> {
+        self.sample_transient(c, x, time, false, values)
+    }
+
+    pub(crate) fn sample_transient(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        time: f64,
+        incoming: bool,
+        values: &mut [f64],
+    ) -> Result<()> {
+        for &(column, terminal) in &self.terminals {
+            values[column] = c.terminal_sample(terminal, time, incoming)?;
+        }
         // The initial solution is a DC operating point unless UIC skipped it.
         let bias = if time == 0. && !self.uic {
             SavedBias::Dc

@@ -25,6 +25,109 @@ const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
 
+// The tag occupies the old context-length slot. Its little-endian value
+// exceeds the maximum image size, so a legacy reader rejects the length
+// before copying any context. The stencil's previous time is already in
+// the controller. No method is inferred from the configured preference.
+const PROBE_QDT: &[u8; 8] = b"PROBQDT1";
+
+impl crate::Terminal {
+    fn encode(self, w: &mut Encoder) {
+        use crate::TerminalDevice::*;
+        let (kind, index) = match self.device {
+            Mos1(i) => (0, i),
+            Bjt(i) => (1, i),
+            Jfet(i) => (2, i),
+            Diode(i) => (3, i),
+            Bsim4(i) => (4, i),
+            Osdi(i) => (5, i),
+        };
+        w.word(kind);
+        w.word(index as u64);
+        w.word(self.pin as u64);
+    }
+}
+
+impl TerminalHistory {
+    // Bind waveform prefixes to the current law and sorted physical pins.
+    // The evolving charges and rates belong only in the checkpoint.
+    pub(crate) fn encode_prefix_pins(&self, w: &mut Encoder) {
+        w.blob(PROBE_QDT);
+        w.word(self.pins.len() as u64);
+        for p in &self.pins {
+            p.terminal.encode(w);
+        }
+    }
+
+    fn encode(&self, w: &mut Encoder) {
+        w.0.extend_from_slice(PROBE_QDT);
+        w.word((24 + self.pins.len() * 80) as u64);
+        w.float(self.start);
+        w.float(self.middle);
+        w.word(self.pins.len() as u64);
+        for p in &self.pins {
+            p.terminal.encode(w);
+            for v in [p.previous_q, p.q, p.rate]
+                .into_iter()
+                .chain(p.current)
+                .chain([p.settled])
+            {
+                w.float(v);
+            }
+        }
+    }
+
+    fn decode(c: &Circuit, end: f64, mut r: Decoder<'_>) -> Result<Self> {
+        use crate::TerminalDevice::*;
+        let start = r.nonnegative()?;
+        let middle = r.finite()?;
+        let count = r.count(80)?;
+        if count == 0
+            || count * 80 != r.0.len()
+            || start > end
+            || (middle != 0.5 && middle != GAMMA)
+        {
+            return Err(invalid());
+        }
+        let mut pins: Vec<terminal::PinState> = Vec::new();
+        pins.try_reserve_exact(count).map_err(|_| invalid())?;
+        for _ in 0..count {
+            let kind = r.word()?;
+            let i = r.size()?;
+            let device = match kind {
+                0 => Mos1(i),
+                1 => Bjt(i),
+                2 => Jfet(i),
+                3 => Diode(i),
+                4 => Bsim4(i),
+                5 => Osdi(i),
+                _ => return Err(invalid()),
+            };
+            let pin = r.size()?;
+            let terminal = crate::Terminal { device, pin };
+            if pin >= c.pin_count(device).ok_or_else(invalid)?
+                || pins.last().is_some_and(|p| p.terminal >= terminal)
+            {
+                return Err(invalid());
+            }
+            pins.push(terminal::PinState {
+                terminal,
+                previous_q: r.finite()?,
+                q: r.finite()?,
+                rate: r.finite()?,
+                current: [r.finite()?, r.finite()?, r.finite()?],
+                settled: r.finite()?,
+            });
+        }
+        Ok(Self {
+            start,
+            middle,
+            end,
+            pins,
+        })
+    }
+}
+
 enum Restore {
     Fresh,
     Prepared,
@@ -416,6 +519,9 @@ impl Simulator {
         if cp.time == 0. {
             w.0.extend_from_slice(UIC_START);
             w.flag(cp.uic_start);
+        }
+        if let Some(history) = &cp.terminal_history {
+            history.encode(&mut w);
         }
         w.finish_image(boundary, context, limit, prefix)
     }
@@ -956,6 +1062,25 @@ impl Simulator {
             r.0 = rest;
             if cp.time != 0. || r.flag()? != self.config.uic {
                 return Err(error("analog checkpoint startup mismatch (UIC)"));
+            }
+        }
+        cp.terminal_history = if let Some(rest) = r.0.strip_prefix(PROBE_QDT) {
+            r.0 = rest;
+            Some(Arc::new(TerminalHistory::decode(
+                &circuit,
+                cp.time,
+                Decoder(r.blob()?),
+            )?))
+        } else {
+            None
+        };
+        // A cached waveform already contains rows for the requested pins.
+        // Reject a mismatched image before installing any of its state.
+        if matches!(restore, Restore::VerifiedPrefix) {
+            match (&circuit.terminal_history, &cp.terminal_history) {
+                (None, None) => {}
+                (Some(requested), Some(saved)) if requested.same_pins(saved) => {}
+                _ => return Err(error("prefix checkpoint terminal current pins mismatch")),
             }
         }
         let context_len = r.size()?;

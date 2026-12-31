@@ -50,6 +50,8 @@ pub use charge_closure::FloatPolicy;
 mod star_mesh;
 #[path = "circuit/terminal.rs"]
 mod terminal;
+mod terminal_current;
+pub use terminal_current::{Terminal, TerminalDevice};
 pub use terminal::{CapLaw, DevicePoint, Mos1Probe, Mos1Sample, Reduction, TerminalCaps};
 #[path = "circuit_components.rs"]
 mod circuit_components;
@@ -4486,6 +4488,7 @@ impl CircuitBuilder {
             passive_network,
             rf_ports: self.rf_ports,
             itl1: self.itl1.unwrap_or(100),
+            diode_gmin: self.gmin.unwrap_or_default(),
             gmin: self.gmin.unwrap_or(Self::DEFAULT_GMIN),
             tolerances: self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES),
             // SPICE decks supply VNTOL here. Bare builders without a
@@ -4862,6 +4865,7 @@ impl CircuitBuilder {
             source_limit: SourceLimit::Normal,
             trapped_flux: Vec::new(),
             floating_jump: None,
+            terminal_history: None,
             meyer_seed: None,
             sparse_lu_mode: Default::default(),
             ordering_policy: Default::default(),
@@ -5256,6 +5260,7 @@ struct DeviceLaws {
     itl1: usize,
     tolerances: [f64; 3],
     flux_rate_atol: f64,
+    diode_gmin: f64,
     gmin: f64,
     origins: diagnosis::Origins,
     heat_capacity: Vec<f64>,
@@ -5645,6 +5650,7 @@ pub struct Circuit {
     trapped_flux: Vec<(Node, f64)>,
     // Belongs to the accepted circuit snapshot, never to its shared workspace.
     pub(crate) floating_jump: Option<f64>,
+    pub(crate) terminal_history: Option<Arc<crate::integrate::TerminalHistory>>,
     pub(crate) meyer_seed: Option<Arc<[f64]>>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
@@ -9608,6 +9614,7 @@ impl ReducedNewton {
             endpoint,
             StageReport {
                 floating_groups: Vec::new(),
+                jump_rates: None,
                 iterations,
                 metrics,
                 balance: Some(balance),
@@ -11681,10 +11688,12 @@ impl ProbeEndpoint {
 pub(crate) struct JumpSolution {
     pub(crate) x: Vec<f64>,
     pub(crate) floating_group: bool,
+    pub(crate) rates: Option<Box<[f64]>>,
 }
 
 pub(crate) struct StageReport {
     floating_groups: Vec<Vec<usize>>,
+    jump_rates: Option<Box<[f64]>>,
     pub(crate) iterations: usize,
     pub(crate) metrics: Metrics,
     balance: Option<VerifiedBalance>,
@@ -12074,6 +12083,7 @@ struct Workspace {
     dc_scratch: Option<Box<dc::DcScratch>>,
     newton_scratch: NewtonScratch,
     floating_groups: Vec<Vec<usize>>,
+    jump_rates: Option<Box<[f64]>>,
     sparse: FactorCaches,
     uic_stats: UicStats,
     lu_calls: (u64, u64),
@@ -12653,6 +12663,7 @@ impl Workspace {
             dc_scratch: None,
             newton_scratch: NewtonScratch::new(core),
             floating_groups: Vec::new(),
+            jump_rates: None,
             sparse: FactorCaches::default(),
             uic_stats: UicStats::default(),
             lu_calls: (0, 0),
@@ -20866,7 +20877,11 @@ impl Circuit {
                 }
             }
         }
-        Ok(JumpSolution { x, floating_group })
+        Ok(JumpSolution {
+            x,
+            floating_group,
+            rates: report.jump_rates,
+        })
     }
     #[cfg(test)]
     pub(crate) fn stage(
@@ -21047,6 +21062,7 @@ impl Circuit {
                         metrics,
                         balance: Some(balance),
                         floating_groups: Vec::new(),
+                        jump_rates: None,
                     },
                 ));
             }
@@ -21213,6 +21229,7 @@ impl Circuit {
         }
         let auxiliary = ordered && !eq.positive_transient();
         w.floating_groups.clear();
+        w.jump_rates = None;
         w.interior_full_newton = self.interior_full_newton(w.fast_solve);
         // A failed stage can leave a correction that was never accepted.
         if let Some(lu) = &mut w.sparse.sparse[0] {
@@ -22452,7 +22469,14 @@ impl Circuit {
                 }
                 match result? {
                     Break(solution) => return Ok(solution),
-                    Continue(next) => x = std::borrow::Cow::Owned(next),
+                    Continue(next) => {
+                        // A later tangent can be full rank even if this one
+                        // needed a differentiated jump.
+                        if matches!(eq, Equation::Jump(..)) {
+                            w.jump_rates = None;
+                        }
+                        x = std::borrow::Cow::Owned(next);
+                    }
                 }
                 followup_image = None;
                 i += 1;
@@ -22493,6 +22517,29 @@ impl Circuit {
         // correction. Neither establishes uniqueness of the tangent.
         let result = result.and_then(|solution| {
             w.certify_condensed_rank()?;
+            // A full-rank charge projection determines the state without
+            // solving for rates. Recover just the missing right limit for
+            // tracked pins, keeping the accepted Newton state unchanged.
+            if let Equation::Jump(q, current) = eq {
+                if self.terminal_history.is_some() && w.jump_rates.is_none() {
+                    let x = &solution.0;
+                    w.mode = EvalMode::SAMPLE;
+                    w.stamp_locked(
+                        self,
+                        t,
+                        x,
+                        Equation::Differentiated(current),
+                        arenas.as_deref_mut(),
+                    );
+                    if let Some(e) = w.native_error.take() {
+                        return Err(e.into());
+                    }
+                    let verified = self.differentiated_jump(t, x, q, &mut w, true, q.mode)?;
+                    if !self.small_update_in(x, &verified, q.mode) {
+                        return Err(error("terminal rate projection changed the jump state").into());
+                    }
+                }
+            }
             Ok(solution)
         });
         if matches!(eq, Equation::Transient(..)) {
@@ -22537,6 +22584,7 @@ impl Circuit {
                 x,
                 StageReport {
                     floating_groups: std::mem::take(&mut w.floating_groups),
+                    jump_rates: w.jump_rates.take(),
                     iterations: count,
                     metrics,
                     balance,
@@ -23121,6 +23169,11 @@ impl Circuit {
                 }
             }
             if !changed {
+                // Keep the solved right-hand rates only for requested
+                // terminal samples. The next Newton trial starts empty.
+                if self.terminal_history.is_some() {
+                    workspace.jump_rates = Some(rates.into());
+                }
                 trial.truncate(x.len());
                 return Ok(trial);
             }
@@ -23634,13 +23687,18 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..32 {
-            let JumpSolution { x, floating_group } =
-                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
-                    .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
+            let JumpSolution {
+                x,
+                floating_group,
+                rates,
+            } = self
+                .jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
+                .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
             if floating_group {
                 self.record_floating_jump(t);
             }
             if !self.update_switches(&x) {
+                self.project_terminal_history(t, &x, rates.as_deref())?;
                 return Ok(x);
             }
         }

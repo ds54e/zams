@@ -2276,11 +2276,18 @@ fn solve<'a>(
                 .map(|vm| vm.projections(deck, &circuit, &mut config))
                 .transpose()?
                 .unwrap_or_default();
+            let terminals = table
+                .iter()
+                .map(|(signals, _)| signals)
+                .chain(plots.iter().filter_map(|p| p.bias.as_ref()))
+                .flat_map(|signals| signals.terminals())
+                .collect();
             control::transient(
                 deck,
                 circuit,
                 config,
                 &mut readings,
+                terminals,
                 |observation| {
                     if let Some(state) = &mut vm {
                         state.observe(observation, &mut projections)?;
