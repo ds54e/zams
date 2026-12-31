@@ -2718,3 +2718,49 @@ D1 z 0 dm
         }
     }
 }
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1575_transient_white_noise_reaches_terminals_through_an_internal_node() {
+    let deck = Deck::new("");
+    deck.write(
+        "noise.va",
+        r#"`include "disciplines.vams"
+module internal_noise(a,c); inout a,c; electrical a,c,x;
+analog begin
+    I(x) <+ V(x) + white_noise(1e-20,"w");
+    I(a,c) <+ V(x) + V(a,c)/1k;
+end endmodule
+module direct_noise(a,c); inout a,c; electrical a,c;
+analog I(a,c) <+ V(a,c)/1k + white_noise(1e-20,"w");
+endmodule"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("noise.va"));
+    let stats = |model| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "noisy resistor
+V1 in 0 1
+R1 in a 1meg
+N1 a 0 mm
+C1 a 0 1p
+.model mm {model}
+.tran 1n 2u
+.trannoise fmax=250meg seed=1
+.meas tran avg AVG v(a)
+.meas tran pp PP v(a)
+.end"
+            ),
+        );
+        let run = deck.run("sim", &["--osdi", "model.osdi", "--threads", "1"]);
+        assert!(run.status.success(), "{run:?}");
+        let log = String::from_utf8(run.stderr).unwrap();
+        [measurement(&log, "avg"), measurement(&log, "pp")]
+    };
+    let [avg, pp] = stats("internal_noise");
+    let [_, reference] = stats("direct_noise");
+    close(avg, 1. / 1001., 2e-4);
+    assert!(reference > 0.005);
+    close(pp, reference, 2e-4);
+}

@@ -4567,7 +4567,22 @@ impl OsdiArena {
         }
         self.transient.forget_stamp();
         self.issue_epoch()?;
-        let flags = mode.native_flags(flags);
+        // OpenVAF omits pure small-signal columns from F and Q. In a
+        // transient noise solve their unknowns carry real samples. Even a
+        // residual-only verification needs the local G and C at this bias.
+        let noise = flags & ANALYSIS_TRAN != 0
+            && mode != EvalMode::NoiseSources
+            && self.model().noise_nodes.iter().any(|&node| {
+                let col = self.scatter.node_mapping[node] as usize;
+                self.scatter.slot_class.get(col) == Some(&crate::SlotClass::SmallSignal)
+                    && self.storage.values(self.input())[col] != 0.
+            });
+        let load = if noise && mode.residual_only() {
+            EvalMode::Newton
+        } else {
+            mode
+        };
+        let flags = load.native_flags(flags);
         self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
         let handle = self.callback_handle();
@@ -4619,7 +4634,10 @@ impl OsdiArena {
         // Commit both buffers only after a successful callback. The junction
         // loader reads the newly committed voltage.
         self.commit_buffers();
-        self.load_dae_stamp(abstime, flags, mode)?;
+        self.load_dae_stamp(abstime, flags, load)?;
+        if noise {
+            self.add_noise_residuals();
+        }
         let events = self.has_events();
         if (self.has_accept() || events)
             && dt.is_finite()
@@ -4653,6 +4671,27 @@ impl OsdiArena {
             self.transient = Transient::Chord(abstime, gmin, k);
         }
         Ok(self.stamp_output(mode, ret, bound_step, false))
+    }
+
+    // Include the internal equation and all its transfer paths, in
+    // descriptor order. A slot tied to a large-signal node has already
+    // been accounted for by the residual callback.
+    fn add_noise_residuals(&mut self) {
+        let layout = &self.lib.models[self.id].layout;
+        let solve = self.prev_solve();
+        for (k, &(row, col)) in self.scatter.jacobian.iter().enumerate() {
+            if row == GROUND
+                || col == GROUND
+                || self.scatter.slot_class[col as usize] != crate::SlotClass::SmallSignal
+            {
+                continue;
+            }
+            let value = self.storage.values(solve)[col as usize];
+            for j in 0..2 {
+                let contribution = self.storage.values(layout.jac[j])[k] * value;
+                self.storage.values_mut(layout.residual[j])[row as usize] += contribution;
+            }
+        }
     }
 
     fn stamp_output(
