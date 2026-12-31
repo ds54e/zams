@@ -490,7 +490,7 @@ impl ProbePaths {
         };
         if !matches!(
             kind,
-            "v" | "V" | "i" | "I" | "r" | "R" | "l" | "L" | "e" | "E"
+            "v" | "V" | "i" | "I" | "r" | "R" | "l" | "L" | "e" | "E" | "h" | "H" | "b" | "B"
         ) || !path.starts_with(['x', 'X'])
         {
             return Ok(None);

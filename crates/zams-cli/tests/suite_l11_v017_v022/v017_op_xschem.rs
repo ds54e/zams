@@ -1635,6 +1635,39 @@ R2 out 0 3k
 }
 
 #[test]
+fn ngspice_prefixed_h_and_b_current_probes_match_saved_branches() {
+    let b = Bench::new(
+        "V1 a 0 1
+X1 a cell
+.subckt cell p
+E1 e 0 p 0 1
+Re e 0 1k
+H1 h 0 E1 100
+Rh h 0 1k
+B1 b 0 V=v(p)*1.5
+Rb b 0 1k
+.ends
+.save i(h.x1.h1) i(b.x1.b1)
+.op",
+    );
+    b.run(&["test.sp", "-o", "op.csv"]);
+    let saved = fs::read_to_string(b.0.join("op.csv")).unwrap();
+    let probes = b.run(&[
+        "dc",
+        "--netlist",
+        "test.sp",
+        "--probe",
+        "i(H.X1.H1),i(B.X1.B1)",
+    ]);
+    for csv in [saved, probes] {
+        let row = csv.lines().nth(1).unwrap();
+        let (h, b) = row.split_once(',').unwrap();
+        assert!((h.parse::<f64>().unwrap() - 1e-4).abs() < 1e-12, "{csv}");
+        assert!((b.parse::<f64>().unwrap() + 1.5e-3).abs() < 1e-12, "{csv}");
+    }
+}
+
+#[test]
 fn ngspice_prefixed_resistor_inductor_and_vcvs_probes_bind_by_leaf_type() {
     let devices = "V1 in 0 1
 X1 in cell
