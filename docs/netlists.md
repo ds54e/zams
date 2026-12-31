@@ -279,7 +279,7 @@ Node shunts can change the solved bias and the current drawn from a supply.
 MOS1 saves and `dc --gm-id` tables use that bias and exclude the shunts
 from the transistor's pin currents, conductances and capacitances.
 
-`x1.b` reaches node `b` inside local instance `x1`. The local net can contain dots or colons, as in `x1.vp.n1` and `x1.m:1`. Use `x1.vp%2en1` to make the literal dot explicit. Nested calls inherit caller parameters. Local parameters and arguments override them. In a formal default `r={r*2}` the right-hand `r` reads the caller. SPICE expressions use the mathematical constant `pi` unless a parameter of that name is in scope.
+`x1.b` names node `b` in instance `x1`. Local nets can contain dots or colons (`x1.vp.n1`, `x1.m:1`). Write `x1.vp%2en1` for a literal dot. Nested calls inherit caller parameters unless local parameters or arguments override them. In the formal default `r={r*2}`, the right-hand `r` reads the caller's value. In SPICE, `pi` means π unless a parameter shadows it.
 
 Spectre evaluates every subcircuit argument in the caller's scope, including the multiplier `m`. With `wn=1` in the caller, `x1 (n p) stage wn=wn*4 wp=wn*8` passes 4 and 8 in either argument order. On a SPICE `X` card, an earlier argument can supply a value to a later expression.
 
@@ -293,7 +293,7 @@ B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, 
 
 Precedence falls from powers (`^`, `**`) through unary signs and `!`, products/division/remainder (`%`), sums/differences, comparisons, `&&`, `||`, then `?:`. Powers associate left to right, as do all comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`). With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` compares equality first and gives 0. `v(cmd)==(v(sense)>0.5)` gives 1. `nint` rounds ties to even.
 
-In behavioral sources, live R, C and L laws, `.meas par()` and `.control` expressions, a sign after `^` or `**` applies to the following power chain. For example, `2^-3^2` means `2^(-(3^2))` and gives 1/512. In `.param` the same expression means `(2^-3)^2` and gives 1/64. Use explicit parentheses when sharing a formula between the two contexts.
+In behavioral sources, live R, C and L laws, `.meas par()` and `.control`, a sign after `^` or `**` applies to the following power chain. `2^-3^2` gives `2^(-(3^2))` (1/512). In `.param` it gives `(2^-3)^2` (1/64). Use parentheses in shared formulas.
 
 E/G take a node pair (`a 0`, `(a 0)` or `(a,0)`) and gain. F/H take a controlling branch and gain. F, H and W accept both `x1.vs` and `v.x1.vs` for the controlling voltage source `Vs` in instance `X1`. For `POLY(n)`, supply n pairs or branches, then coefficients in ascending total degree. `m=` scales output currents for F, B with `I=`, and linear, TABLE or VALUE G.
 
