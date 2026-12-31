@@ -265,6 +265,13 @@ root against the registry and accepts trees without one.
 
 ## Bind cards and engines
 
+On a SPICE `.model` card, `level` and the literal `version` select the model
+before Zams binds other fields. Strings and version numbers retain their
+spelling, including trailing zeros. Zams warns about unknown passive
+parameters and keeps them as opaque text. It resolves OSDI inputs against
+the loaded descriptor in the declaration scope. Strict native device
+models reject unsupported keys.
+
 | Kit | Deck selection | Engine and scope |
 | --- | --- | --- |
 | [ASAP7](../crates/zams-cli/pdk/ASAP7.md) | `.lib asap7 tt` | BSIM-CMG, predictive, not silicon-correlated |
