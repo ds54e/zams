@@ -1628,6 +1628,31 @@ fn osdi_audit_uses_bound_temperature_and_private_nodes_at_both_worker_counts() {
 }
 
 #[test]
+fn osdi_audit_distinguishes_smooth_temperature_curves_from_a_step() {
+    let dir = audit_mos();
+    for (scale, exit) in [
+        ("exp(0.03*(temper-27))", 0),
+        ("1-0.00001*(temper-27)^2", 0),
+        ("temper<10 ? 1 : 8", 1),
+    ] {
+        dir.write(
+            "sweep.sp",
+            &format!(
+                "temperature sweep
+pre_osdi mos.osdi
+.model bin mos4
+M1 d g 0 0 bin rd=0 w={{1u*({scale})}} l=1u
+.end"
+            ),
+        );
+        let report = dir.check(&["--osdi-audit", "sweep.sp", "--json"], exit);
+        let doc = json::parse(&report);
+        assert_eq!(doc["summary"]["corner_count"].number(), 75.);
+        assert_eq!(report.contains("temperature discontinuity"), exit == 1);
+    }
+}
+
+#[test]
 fn osdi_audit_rejects_temperature_spike_without_losing_other_corners() {
     let dir = audit_mos();
     dir.write(
