@@ -289,6 +289,17 @@ pub struct Outcome {
     pub report_conflict: Option<String>,
 }
 impl Outcome {
+    /// Project the result/2 fields for the manifest adapter. Pass the renderer's
+    /// final binding flag, which includes checks from nested study reports.
+    pub fn result_v2(&self, checked: bool) -> zams_api::result_v3::ResultV2<'static> {
+        zams_api::result_v3::ResultV2 {
+            zams_version: crate::json_envelope::PACKAGE_VERSION,
+            status: self.exit.status(checked),
+            exit_code: self.exit as u8,
+            threads: self.threads,
+        }
+    }
+
     pub fn internal_failure(&mut self) {
         self.exit = Exit::Exec;
         self.body.clear();
@@ -535,6 +546,38 @@ impl Write for Writer {
             Ok(())
         } else {
             io::stdout().flush()
+        }
+    }
+}
+
+#[test]
+fn result_v2_projection_matches_live_envelope() {
+    use crate::machine::{object, render};
+    use Exit::*;
+    for exit in [Ok, Fail, Usage, Input, Exec, Inconclusive, Output] {
+        for binding in [false, true] {
+            let mut check = Check::new("limit", "test", exit);
+            check.binding = binding;
+            let report = Outcome {
+                exit,
+                checks: vec![check],
+                threads: binding.then_some(4),
+                ..Default::default()
+            };
+            let text = render("sim", "", &report, false).unwrap();
+            let live = object(&text).unwrap();
+            let provenance = object(live["provenance"]).unwrap();
+            let source = report.result_v2(binding);
+            assert_eq!(live["schema"], r#""zams.result/2""#);
+            assert_eq!(live["status"], quoted(source.status));
+            assert_eq!(live["exit_code"], source.exit_code.to_string());
+            assert_eq!(provenance["zams_version"], quoted(source.zams_version));
+            assert_eq!(
+                provenance["threads"],
+                source
+                    .threads
+                    .map_or_else(|| "null".into(), |n| n.to_string())
+            );
         }
     }
 }
