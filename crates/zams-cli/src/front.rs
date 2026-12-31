@@ -4771,6 +4771,11 @@ impl<'a> Template<'a> {
                 .then(|| Rc::new(self.cards.stitched.probe_paths.clone())),
             stitches: Some(&self.cards.stitched),
             osdi_ports: bindings.ports,
+            transient_adjoint: self
+                .cards
+                .invocation
+                .command
+                .filter(|_| self.cards.analysis.as_deref() == Some("tran")),
             batch_analysis: self
                 .cards
                 .analysis
@@ -10437,6 +10442,7 @@ struct Expansion<'a> {
     pins: Option<crate::rc::PinBindings<'a>>,
     extra: Vec<crate::devices::LocatedExtra>,
     batch_analysis: Option<&'a str>,
+    transient_adjoint: Option<&'static str>,
     measurement_declarations: BTreeMap<String, Vec<MeasurementDeclaration>>,
     measures: Vec<Measure>,
     four: Vec<crate::four::Request>,
@@ -12027,6 +12033,7 @@ impl<'a> Expansion<'a> {
                 globals,
                 hierarchy_warnings: self.hierarchy_warnings,
                 batch_analysis: self.batch_analysis,
+                transient_adjoint: self.transient_adjoint,
                 layout: self.layout.as_ref().map(|l| BoundLayout::new(l.fold)),
                 include_cache: self.include_cache.clone(),
                 include_replay: self.include_replay.take(),
@@ -13926,8 +13933,13 @@ impl<'a> Expansion<'a> {
                     Some(b'b' | b'k' | b'e' | b'g' | b'f' | b'h')
                 ) =>
                 {
+                    let adjoint = match self.transient_adjoint {
+                        Some("sens") => Some(crate::devices::TransientAdjoint::Sens),
+                        Some("mismatch") => Some(crate::devices::TransientAdjoint::Mismatch(key)),
+                        _ => None,
+                    };
                     let mut extra = Extra::parse(
-                        (&instance_name, &c, a),
+                        (&instance_name, &c, a, adjoint),
                         |s| {
                             if self.ngspice {
                                 s.into()
@@ -13976,7 +13988,12 @@ impl<'a> Expansion<'a> {
                             }
                         },
                     )
-                    .map_err(|e| located(l, e))?;
+                    .map_err(|e| {
+                        match e.downcast_ref::<crate::outcome::CliError>() {
+                            Some(err) => err.0.error(located(l, &e)),
+                            None => located(l, e).into(),
+                        }
+                    })?;
                     if let Extra::Mutual(name, ..) = &extra {
                         // Resolve K only after both winding multiplicities are known.
                         self.coupling_multipliers

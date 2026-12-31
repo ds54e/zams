@@ -363,7 +363,14 @@ impl Expr {
     }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
-        Self::parse_live_with(s, None, scalar, allow_ddt)
+        Self::parse_live_with_seed(s, allow_ddt, None)
+    }
+    pub(crate) fn parse_live_with_seed(
+        s: &str,
+        allow_ddt: bool,
+        seed: Option<DrawKey>,
+    ) -> Result<Self> {
+        Self::parse_live_with(s, seed, scalar, allow_ddt)
     }
     pub(crate) fn parse_live_with(
         s: &str,

@@ -6,7 +6,7 @@ use zams_solve::{Config, Node, GROUND};
 
 pub(super) const HELP: &str = "Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
 Waveform sources start at their time-zero values, even with an explicit DC bias.
-Without --threshold, report terminal voltage and its spread at the stop time.
+Without --threshold, report V(node) or I(branch) and its spread at the stop time.
 Switch Ron/Roff draws and draws in circuits with coupled inductors use paired solves.
   --probe EXPR --threshold V     Target v(node) or v(p,n) and threshold
   --direction rising|falling|either   Target edge (default either)

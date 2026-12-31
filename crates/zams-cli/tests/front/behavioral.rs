@@ -1904,6 +1904,92 @@ B1 a 0 v='time>0.5u ? 1 : 0'
 }
 
 #[test]
+fn issue_1652_transient_adjoints_reject_parameterized_step_times() {
+    let deck = "Mismatched prescribed edge
+B1 a 0 v='time>{agauss(0.5u,1n,1)} ? 1 : 0'
+R1 a out 1k
+C1 out 0 500p
+.tran 1n 1u 0 1n";
+    let named = deck
+        .replace("{agauss(0.5u,1n,1)}", "td")
+        .replace("B1", ".param td=0.5u\nB1");
+    for run in [
+        Deck::new(deck).run("tranmatch", &["--probe", "v(out)"]),
+        Deck::new(&named.replace("td=0.5u", "td=agauss(0.5u,1n,1)"))
+            .run("tranmatch", &["--probe", "v(out)"]),
+        Deck::new(&named).run("sens", &["--analysis", "tran", "--probe", "v(out)"]),
+    ] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr).unwrap().contains("step time"));
+    }
+
+    // Explicit design differences move the edge. For a 1 ns shift
+    // at one time constant, delta V = -1 ns / (e RC).
+    let design = output(Deck::new(&named).run(
+        "sens",
+        &["--analysis", "tran", "--design", "td", "--probe", "v(out)"],
+    ));
+    let doc = json::parse(&design);
+    let slope = doc["payload"]["parameters"].array()[0]["derivatives"].at(0);
+    close(slope * 1e-9, -0.002 / std::f64::consts::E, 1e-7);
+
+    // A fixed td is independent of a resistor draw. At t - td = RC
+    // the signed sensitivity to 10 ohms is -10/(e R).
+    let fixed = Deck::new(&named.replace("1k", "{agauss(1k,10,1)}"));
+    let mm = output(fixed.run("tranmatch", &["--probe", "v(out)"]));
+    close(last_value(&mm, 4), -0.01 / std::f64::consts::E, 1e-8);
+}
+
+#[test]
+fn issue_1652_terminal_step_current_matches_central_differences() {
+    let deck = "Parallel load
+B1 a 0 v='time>0.5u ? 1 : 0'
+R1 a 0 1k
+C1 a 0 500p
+.tran 1n 1u 0 1n";
+    let probe = ["--probe", "i(b1)"];
+    let terminal = |r, c| {
+        let d = Deck::new(&deck.replace("1k", r).replace("500p", c));
+        last_value(&output(d.run("sim", &probe)), 1)
+    };
+    // At tstop the step is over. I(B1) = -1/R and C draws no current.
+    let dr = (terminal("1001", "500p") - terminal("999", "500p")) / 2.;
+    let dc = (terminal("1k", "501p") - terminal("1k", "499p")) / 2e-12;
+    close(dr, 1e-6, 2e-12);
+    close(dc, 0., 1e-12);
+    let sens = |d: &str| Deck::new(d).run("sens", &["--analysis", "tran", "--probe", "i(b1)"]);
+    let mismatch = |d: &str| {
+        Deck::new(
+            &d.replace("1k", "{agauss(1k,10,1)}")
+                .replace("500p", "{agauss(500p,1p,1)}"),
+        )
+        .run("tranmatch", &probe)
+    };
+    let gradients = output(sens(deck));
+    let draws = output(mismatch(deck));
+    for (name, fd, sigma) in [("r1", dr, 10.), ("c1", dc, 1e-12)] {
+        let prefix = format!("\"{name}");
+        let row = |table: &str, column| {
+            let line = table
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            last_value(line, column)
+        };
+        close(row(&gradients, 2), fd, 2e-12);
+        close(row(&draws, 4) / sigma, fd, 2e-12);
+    }
+
+    let at_step = deck.replace("time>0.5u", "time>=1u");
+    for run in [sens(&at_step), mismatch(&at_step)] {
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert!(String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("terminal current"));
+    }
+}
+
+#[test]
 fn issue_1652_electrically_controlled_edges_still_reject_smooth_adjoints() {
     let deck = "Moving edge
 V1 in 0 PWL(0 0 1u 1)

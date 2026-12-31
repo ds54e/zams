@@ -605,7 +605,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
   --analysis noise selects output PSD derivatives using the .noise grid and probe.
-  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
+  With .tran, use --probe 'tran(V(out))' or --analysis tran for final V(node) or I(branch).
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.
@@ -2737,7 +2737,7 @@ Paired rows add linear rejection_floor, iq_gain_db and iq_phase_error_deg (+90°
 Usage: zams mismatch tran --netlist FILE [OPTIONS]
 Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
 Waveform sources start at their time-zero values, even with an explicit DC bias.
-Without --threshold, report terminal voltage and its spread at the stop time.
+Without --threshold, report V(node) or I(branch) and its spread at the stop time.
 Switch Ron/Roff draws and draws in circuits with coupled inductors use paired solves.
   --probe EXPR --threshold V     Target v(node) or v(p,n) and threshold
   --direction rising|falling|either   Target edge (default either)

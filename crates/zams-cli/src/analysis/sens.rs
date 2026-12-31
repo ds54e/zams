@@ -552,6 +552,25 @@ fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_
     Ok(config)
 }
 
+// At the step itself the Euler tape carries the impulse average, while
+// the settled state carries the outgoing current. They are different
+// objectives even when every voltage agrees.
+pub(super) fn check_terminal_current(deck: &LoadedDeck, c: &Circuit, output: Node) -> Result<()> {
+    let (_, stop) = deck.tran.ok_or("missing .tran")?;
+    for (name, expr) in deck.extra.iter().filter_map(|(e, _)| e.voltage_law()) {
+        if c.branch(name) == Some(output)
+            && expr.independent(true)
+            && crate::expr::knots::discrete_levels(expr)
+            && expr.value(&[], stop.next_down()) != expr.value(&[], stop)
+        {
+            return Err(crate::outcome::execution(format!(
+                "terminal current i({name}) is discontinuous at the voltage step"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn transient(
     deck: &LoadedDeck,
     request: Transient<'_>,
@@ -592,16 +611,14 @@ fn transient(
             Ok((dir, node))
         })
         .transpose()?;
-    let (output, reference) = match (request.probe, card) {
-        (Some(expr), _) if expr.trim_start().starts_with(['v', 'V']) => {
-            deck.resolve_pair(expr, &c)?
-        }
-        (None, Some(v @ SensOutput::Voltage(..))) => v.resolve(&c)?,
-        _ => return Err("transient sens requires a V(node) probe or .sens V(node)".into()),
+    let (output, reference) = match request.probe {
+        Some(expr) => deck.resolve_pair(expr, &c)?,
+        None => resolve_output(deck, &c)?,
     };
     if output == GROUND || reference != GROUND {
-        return Err("transient sens requires a non-ground V(node) referenced to ground".into());
+        return Err("transient sens requires a ground-referenced V(node) or I(branch)".into());
     }
+    check_terminal_current(deck, &c, output)?;
     let config = transient_config(deck, workers, ax)?;
     let axes = transient_parameters(deck, &c)?;
     if axes.params.is_empty() && axes.shorted.is_empty() {

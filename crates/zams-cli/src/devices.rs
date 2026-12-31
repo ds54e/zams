@@ -186,6 +186,11 @@ impl Resistance {
     }
 }
 
+pub(crate) enum TransientAdjoint<'a> {
+    Sens,
+    Mismatch(crate::front::DrawKey<'a>),
+}
+
 #[derive(PartialEq)]
 pub enum Extra {
     FileSource {
@@ -498,7 +503,35 @@ fn bind_per_copy_currents(expr: &mut Expr, m: f64) -> Result<()> {
     })
 }
 
+fn step_predicates(expr: &Expr) -> Vec<Expr> {
+    let mut guards = Vec::new();
+    if expr.uses_time() && !expr.is_continuous_expr() {
+        crate::expr::knots::thresholds(expr, &mut guards, &mut Vec::new());
+        guards.retain(Expr::uses_time);
+    }
+    guards
+}
+
 impl Extra {
+    pub(crate) fn voltage_law(&self) -> Option<(&str, &Expr)> {
+        match self {
+            Self::Behavior {
+                name,
+                kind: BehaviorKind::Voltage,
+                expr,
+                ..
+            } => Some((name, expr)),
+            _ => None,
+        }
+    }
+
+    // Mismatch compares the bound predicates on both sides of each draw.
+    // A named but fixed threshold need not disable a load sensitivity.
+    pub(crate) fn step_predicates(&self) -> Vec<Expr> {
+        self.voltage_law()
+            .map_or_else(Vec::new, |(_, expr)| step_predicates(expr))
+    }
+
     pub(super) fn bind_fixed_load(&mut self, voltage: impl Fn(&str) -> Option<f64>) -> Result<()> {
         let Self::Behavior {
             kind,
@@ -661,7 +694,7 @@ impl Extra {
     }
 
     pub fn parse(
-        (name, cmd, args): (&str, &str, &str),
+        (name, cmd, args, adjoint): (&str, &str, &str, Option<TransientAdjoint<'_>>),
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
         probe: impl Fn(&Expr) -> Expr,
@@ -848,8 +881,14 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if let Some(voltage) = b_voltage {
-            let expr =
-                Expr::parse_live(tail, true).map_err(|e| format!("{name}: B source: {e}"))?;
+            // Register inline draws on the same ledger as named parameters.
+            // The mismatch stencil compares the elaborated predicates.
+            let seed = match adjoint {
+                Some(TransientAdjoint::Mismatch(key)) if voltage => Some(key),
+                _ => None,
+            };
+            let expr = Expr::parse_live_with_seed(tail, true, seed)
+                .map_err(|e| format!("{name}: B source: {e}"))?;
             Some((voltage, expr))
         } else {
             None
@@ -861,12 +900,24 @@ impl Extra {
                 }
                 expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
             }
+            // Primitive transient sens has no axis for an edge parameter.
+            // Inspect the predicates before binding names to their values.
+            let variable_edge = voltage
+                && matches!(adjoint, Some(TransientAdjoint::Sens))
+                && step_predicates(&expr)
+                    .iter()
+                    .any(|guard| !guard.independent(true));
             expr.bind(&mut |e| match (e, explicit_pins) {
                 (Expr::Voltage(..), Some((p, n))) => Ok(Expr::Voltage(node(p), node(n))),
                 (Expr::Voltage(..) | Expr::Current(_), _) => Ok(probe(e)),
                 (Expr::Name(k), _) => Ok(Expr::Number(value(k)?)),
                 _ => Err(format!("{name}: unresolved source expression").into()),
             })?;
+            if variable_edge && expr.independent(true) {
+                return Err(crate::outcome::execution(format!(
+                    "{name}: transient adjoint cannot differentiate a parameterized step time"
+                )));
+            }
             return Ok(Self::Behavior {
                 name: name.into(),
                 p,

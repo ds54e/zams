@@ -201,6 +201,11 @@ fn changes(
     for ((a, loc), (b, other)) in center.extra.iter().zip(&side.extra) {
         if loc != other || fixed_device(a) != fixed_device(b) {
             let at = loc.as_ref().map(|l| format!(" at {l}")).unwrap_or_default();
+            if command == "tranmatch" && a.step_predicates() != b.step_predicates() {
+                return Err(crate::outcome::execution(format!(
+                    "transient adjoint cannot differentiate a draw-dependent step time{at}"
+                )));
+            }
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
         use crate::devices::Extra::{Laplace, Linear, Mos1, Mutual, Resistor};
@@ -1476,7 +1481,8 @@ fn transient_measure(
     {
         return Err("crossing options require --threshold".into());
     }
-    let target = tranmatch::voltage_probe(deck, &c, readout.probe)?;
+    let target = deck.resolve_pair(readout.probe, &c)?;
+    sens::check_terminal_current(deck, &c, target.0)?;
     let (mut sim, resistances, stop) = mesh.start(deck, c, workers)?;
     let Some(draws) = draws else {
         resistances

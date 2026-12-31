@@ -177,7 +177,7 @@ fn integral_splits_table_corners_and_reversed_differential_probes() -> Result<()
     for shape in ["linear", "pchip"] {
         let card = format!("out 0 TABLE {{v(b)-v(a)}} = (0.28,1) (0.29,2) (0.30,1) interp={shape}");
         let Extra::Behavior { expr, .. } = Extra::parse(
-            ("e1", "e1", &card),
+            ("e1", "e1", &card, None),
             str::to_owned,
             str::to_owned,
             Expr::clone,

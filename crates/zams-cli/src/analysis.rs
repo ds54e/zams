@@ -412,7 +412,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
   --analysis noise selects output PSD derivatives using the .noise grid and probe.
-  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
+  With .tran, use --probe 'tran(V(out))' or --analysis tran for final V(node) or I(branch).
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.",
