@@ -61,11 +61,7 @@ impl Outputs {
         }
     }
 
-    pub(crate) fn dc_failure(&self, reason: &str) -> Result<()> {
-        self.publish(reason, None, None)
-    }
-
-    pub(super) fn failure(
+    pub(crate) fn failure(
         &self,
         error: Box<dyn std::error::Error>,
         sim: Option<&Simulator>,
@@ -83,6 +79,16 @@ impl Outputs {
     }
 
     fn publish(&self, reason: &str, sim: Option<&Simulator>, method: Option<Method>) -> Result<()> {
+        // Checkpoint replay may reuse the circuit. Freeze the failed attempt first.
+        let report = self.evidence.as_ref().map(|capture| {
+            let mut r = capture.report();
+            r.method = r.method.or(method);
+            if let Some(sim) = sim {
+                r.dc_stage = Some(sim.circuit.dc_stats().stage);
+            }
+            r
+        });
+        let rejected = sim.map_or(0, |s| s.stats.rejected);
         let saved = match (&self.checkpoint, &self.last, sim) {
             (Some(path), Some(Ok(mark)), Some(sim)) => {
                 Some(mark.save(sim, path).map_err(|e| e.to_string()))
@@ -99,32 +105,20 @@ impl Outputs {
         if let Some(message) = why.filter(|_| self.checkpoint.is_some()) {
             let _ = writeln!(std::io::stderr(), "checkpoint not written: {message}");
         }
-        if let Some(path) = &self.report {
+        if let (Some(path), Some(r)) = (&self.report, report) {
             let _ = writeln!(
                 std::io::stderr(),
                 "forensics solver_threads={}",
                 self.threads
             );
-            let mut r = self
-                .evidence
-                .as_ref()
-                .map(FailureCapture::report)
-                .unwrap_or_default();
-            r.method = r.method.or(method);
-            let json = self.json(&r, reason, sim, why);
+            let json = self.json(&r, reason, rejected, why);
             publish::write_atomic_synced(path, json.as_bytes()).map_err(outcome::output)?;
             outcome::artifact(path, path, true).map_err(outcome::output)?;
         }
         saved.transpose().map(drop).map_err(outcome::output)
     }
 
-    fn json(
-        &self,
-        r: &FailureReport,
-        reason: &str,
-        sim: Option<&Simulator>,
-        why: Option<&str>,
-    ) -> String {
+    fn json(&self, r: &FailureReport, reason: &str, rejected: u64, why: Option<&str>) -> String {
         let phase = if r.method.is_some() {
             "transient"
         } else {
@@ -153,10 +147,11 @@ impl Outputs {
             number(self.t_accepted),
             number(r.dt),
             self.accepted,
-            sim.map_or(0, |s| s.stats.rejected),
+            rejected,
             r.newton_iterations,
             method,
-            sim.map_or(0, |s| s.circuit.dc_stats().stage),
+            r.dc_stage
+                .map_or_else(|| "null".into(), |stage| stage.to_string()),
             r.limiting,
             crate::cli_support::quoted_list(&r.clamps),
             json_number(r.breakpoint),
@@ -204,12 +199,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        let text = output.json(&report, reason, None, Some(reason));
+        let text = output.json(&report, reason, 0, Some(reason));
         let mut reader = Json::new(&text, "forensics");
         reader.skip_value(8).unwrap();
         assert!(reader.rest().is_empty());
         assert!(text.contains(&quoted(name)));
         assert!(text.contains(&quoted(reason)));
+        assert!(text.contains(r#""dc_stage":null"#));
         assert!(text.contains(r#""residual":null,"dx":null,"ratio":null"#));
     }
 }

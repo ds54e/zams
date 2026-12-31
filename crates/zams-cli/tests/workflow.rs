@@ -8212,6 +8212,37 @@ R2 silent 0 1k
     }
 
     #[test]
+    fn two_failing_points_report_only_the_first_in_deck_order() {
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("bench.sp"),
+            "Conflicting supplies\n.param level=1\n.step param level list 7 3\n\
+             Vone out 0 1\nVtwo out 0 {level}\n.tran 1n 4n\n.op\n.end\n",
+        )
+        .unwrap();
+        for args in [
+            ARGS,
+            &["op", "bench.sp"],
+            &["dc", "bench.sp", "--probe", "v(out)"],
+        ] {
+            let reports = ["1", "4"].map(|workers| {
+                let run = f
+                    .command(args)
+                    .args(["--threads", workers, "--forensics-out", "failure.json"])
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&run.stderr);
+                assert_eq!(run.status.code(), Some(4), "{log}");
+                assert_eq!(log.matches("forensics solver_threads=").count(), 1, "{log}");
+                read_report(&f)
+            });
+            assert_eq!(reports[0], reports[1]);
+            assert!(reports[0].contains(r#""dc_stage":0,"#));
+            assert!(reports[0].contains(r#""name":"i(vtwo)","residual":-7,"#));
+        }
+    }
+
+    #[test]
     fn singular_dc_and_first_step_do_not_publish_a_checkpoint() {
         let f = Fixture::new();
         let path = f.0.join("bench.sp");
@@ -8294,6 +8325,7 @@ C1 out 0 1e-21
         let preflight = read_report(&f);
         assert!(preflight.contains("below the configured minimum"));
         assert!(preflight.contains(r#""phase":"transient""#));
+        assert!(preflight.contains(r#""dc_stage":null"#));
         assert!(preflight.contains(r#""checkpoint_written":false"#));
         assert_eq!(last, fs::read(f.0.join("last.ckp")).unwrap());
     }

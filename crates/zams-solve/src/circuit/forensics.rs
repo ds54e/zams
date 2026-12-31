@@ -18,6 +18,8 @@ pub struct FailureReport {
     pub t: f64,
     pub dt: f64,
     pub method: Option<Method>,
+    /// Stage of the recorded DC attempt, using the numbering in DcStats.
+    pub dc_stage: Option<usize>,
     pub breakpoint: Option<f64>,
     pub newton_iterations: usize,
     pub limiting: bool,
@@ -54,8 +56,10 @@ impl FailureCapture {
         self.0.lock().unwrap().report.clone()
     }
 
-    pub(super) fn begin_dc(&self) {
-        *self.0.lock().unwrap() = Evidence::default();
+    pub(super) fn begin_dc(&self, stage: Option<usize>) {
+        let mut data = self.0.lock().unwrap();
+        *data = Evidence::default();
+        data.report.dc_stage = stage;
     }
 
     pub(super) fn direct_failure(&self) {
@@ -123,6 +127,9 @@ impl FailureCapture {
             return;
         };
         let mut data = self.0.lock().unwrap();
+        if data.direct {
+            return;
+        }
         let r = &mut data.report;
         r.t = t;
         r.newton_iterations += 1;
