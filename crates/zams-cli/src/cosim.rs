@@ -1124,7 +1124,8 @@ impl<'a> Circuit<'a> {
             solver.set_speculation_depth(64);
             solver.set_post_crossing_prefetch(false);
         }
-        if !rnm.meters.is_empty()
+        if ac_stb.is_some()
+            || !rnm.meters.is_empty()
             || mode == Mode::Event
             || wave_start.time > 0.
             || scalars.active()
@@ -1201,7 +1202,8 @@ impl<'a> Circuit<'a> {
     }
 
     fn needs_dense(&self) -> bool {
-        !self.rnm.meters.is_empty()
+        self.ac_stb.is_some()
+            || !self.rnm.meters.is_empty()
             || self.scalars.active()
             || self.resistances.iter().any(|r| !r.is_empty())
     }
@@ -3813,7 +3815,6 @@ fn exchange(
                 if let (Mode::Event, Some(period), Some(writer)) = (mode, uniform, wave.as_mut()) {
                     circuit.revise_uniform(writer, period)?;
                 }
-                let drift = ac_stb::drift(&circuit, SvTick(tick))?;
                 peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
                 let before = if let Some((row, events)) = interval.take() {
                     circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?
@@ -3822,9 +3823,7 @@ fn exchange(
                 };
                 circuit.seal(SvTick(tick))?;
                 circuit.check_feedback(SvTick(tick), &result)?;
-                if let Some(drift) = drift {
-                    drift.capture(&mut circuit)?;
-                }
+                ac_stb::Snapshots::capture(&mut circuit, SvTick(tick))?;
                 if let Some(wave) = &mut wave {
                     circuit.record(wave, session, before)?;
                 }

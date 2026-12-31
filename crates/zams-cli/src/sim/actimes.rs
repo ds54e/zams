@@ -140,13 +140,54 @@ fn max_abs(values: impl Iterator<Item = f64>) -> f64 {
 }
 
 // Accepted (time, state) history retained for the drift estimates.
-struct History {
+pub(crate) struct History {
     trap_steps: usize,
     keep: usize,
     points: Vec<(f64, Vec<f64>)>,
 }
 
 impl History {
+    pub(crate) fn new(keep: usize) -> Self {
+        Self {
+            trap_steps: 0,
+            keep,
+            points: Vec::with_capacity(keep),
+        }
+    }
+
+    pub(crate) fn accept(&mut self, step: &zams_solve::DenseStep, state: &[f64]) {
+        // A clipped seal is not a step. Keep only consecutive accepted
+        // endpoints, restarting the stencil after a replaced prefix or jump.
+        if self
+            .points
+            .last()
+            .is_none_or(|(t, x)| *t != step.start || x.as_slice() != &*step.first)
+        {
+            self.points.clear();
+            self.trap_steps = 0;
+            self.push(step.start, &step.first);
+        }
+        if matches!(step.method, Method::SpiceTrap | Method::Trapezoidal) && &*step.last == state {
+            self.trap_steps += 1;
+        } else {
+            self.trap_steps = 0;
+        }
+        self.push(step.end, state);
+    }
+
+    pub(crate) fn at_seal(&self, sim: &Simulator, window: f64) -> Result<ActimesSettlement> {
+        if sim.time != 0.
+            && self
+                .points
+                .last()
+                .is_none_or(|(t, x)| *t != sim.time || x.as_slice() != &*sim.x)
+        {
+            return Err("cosim snapshot missing accepted endpoint".into());
+        }
+        let branches = sim.circuit.branch_rows().map(|n| n.0).collect();
+        settlement(sim, &branches, self, window)
+    }
+
     fn push(&mut self, t: f64, x: &[f64]) {
         if self.points.len() == self.keep {
             self.points.remove(0);
@@ -290,17 +331,47 @@ fn settlement(
     // alternating component per branch, against the independently solved
     // DC value on *both* intervals. Retain all voltage and residual checks.
     let mut ringing = BTreeMap::new();
-    if let (Some(bias), [.., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
+    if let (Some(bias), [earlier @ .., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
         if history.trap_steps >= 2 {
-            let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
-            for &i in branches {
-                let [x, y, z] = [a[i], b[i], c[i]].map(|v| v - bias[i]);
-                if x.is_sign_positive() != y.is_sign_positive()
+            let alternates = |[x, y, z]: [f64; 3], floor: f64| {
+                x.is_sign_positive() != y.is_sign_positive()
                     && z.is_sign_positive() != y.is_sign_positive()
                     && x.midpoint(y).abs() <= floor
                     && y.midpoint(z).abs() <= floor
-                {
+            };
+            let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
+            for &i in branches {
+                if alternates([a[i], b[i], c[i]].map(|v| v - bias[i]), floor) {
                     ringing.insert(i, b[i].midpoint(c[i]));
+                }
+            }
+            // A bridge deadline can be only a few clock ULPs beyond
+            // a complete step. When charge subtraction cannot resolve
+            // even the recapture tolerance, require two *prior* Trap
+            // intervals, bit-identical landing voltages and fixed drives.
+            // Still bound the last pair by the KCL roundoff at this step.
+            if let Some((tp, p)) = earlier.last() {
+                let h0 = t1 - t0;
+                let hp = t0 - tp;
+                if history.trap_steps >= 3
+                    && h1 < h0.min(hp)
+                    && current_floor > DI_RECAPTURE_TOL
+                    && b.iter()
+                        .zip(c)
+                        .enumerate()
+                        .all(|(i, (u, v))| branches.contains(&i) || u == v)
+                    && sim.circuit.frozen_dc_residual(*t1, c)? == residual
+                    && sim.circuit.frozen_dc_residual(*t0, c)? == residual
+                    && sim.circuit.frozen_dc_residual(*tp, c)? == residual
+                {
+                    let before = roundoff(max_i.max(max_kcl_flow(sim, branches, h0.max(hp))?))
+                        * (h0.min(hp) / window).min(1.);
+                    for &i in branches {
+                        let [w, x, y, z] = [p[i], a[i], b[i], c[i]].map(|v| v - bias[i]);
+                        if alternates([w, x, y], before) && (y + z).abs() <= current_floor {
+                            ringing.entry(i).or_insert_with(|| a[i].midpoint(b[i]));
+                        }
+                    }
                 }
             }
         }
@@ -561,11 +632,7 @@ impl<'a> SnapshotPass<'a> {
         } else {
             3
         };
-        let mut history = History {
-            trap_steps: 0,
-            keep,
-            points: Vec::with_capacity(keep),
-        };
+        let mut history = History::new(keep);
         history.push(sim.time, &sim.x);
         for &t in &self.times {
             while sim.time < t {
@@ -578,15 +645,8 @@ impl<'a> SnapshotPass<'a> {
                     |_, _, _| Ok(()),
                 )?;
                 resistances.check_endpoint(&sim, &step)?;
-                if matches!(step.method, Method::SpiceTrap | Method::Trapezoidal)
-                    && *step.last == *sim.x
-                {
-                    history.trap_steps += 1;
-                } else {
-                    history.trap_steps = 0;
-                }
+                history.accept(&step, &sim.x);
                 sim.recycle_step(step);
-                history.push(sim.time, &sim.x);
             }
             if sim.time != t {
                 return Err(crate::outcome::execution(format!(

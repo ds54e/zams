@@ -156,6 +156,9 @@ impl Circuit<'_> {
             for meter in &mut self.rnm.meters {
                 meter.sample(group, segment, events)?;
             }
+            if let Some(snapshots) = &mut self.ac_stb {
+                snapshots.observe(group, segment);
+            }
             self.resistances[group].check_segment(segment)?;
             self.scalars.sample_segment(group, segment, quantum)
         };

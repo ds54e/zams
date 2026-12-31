@@ -1,4 +1,4 @@
-mod actimes;
+pub(crate) mod actimes;
 mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod dwr;
