@@ -175,6 +175,66 @@ fn pattern_source_matches_explicit_knots_in_design_commands() {
 }
 
 #[test]
+fn issue_1549_fork_source_supplies_impulse_but_free_plate_keeps_charge() {
+    let c = Case::new();
+    let deck = "* loaded step
+.param a=1
+V1 in 0 {a}
+R1 in out 1k
+C1 in out 0.1p
+C2 out 0 1p
+R2 out 0 1k
+.tran 10p 6n
+.end";
+    fs::write(c.0.join("rc.sp"), deck).unwrap();
+    let fork = c.verified(&[
+        "fork", "campaign", "rc.sp", "--at", "2n", "--branch", "a=1.5", "--probe", "v(out)",
+    ]);
+    // Feedthrough is 0.5 V * C1/(C1+C2), followed by a 0.55 ns decay.
+    let expected = 0.75 - (0.25 - 0.5 / 11.) * (-4_f64 / 0.55).exp();
+    let actual = fork["runs"].array()[0]["final_v"].number();
+    assert!((actual - expected).abs() < 1e-6, "{actual}");
+    let step = deck.replace("{a}", "PWL(0 1 2n 1 2n 1.5)");
+    fs::write(c.0.join("rc.sp"), step).unwrap();
+    let csv = c.call(&["sim", "rc.sp", "--probe", "v(out)"], 0);
+    let pwl: f64 = csv
+        .lines()
+        .last()
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert!((pwl - actual).abs() < 1e-6);
+}
+
+#[test]
+fn issue_1549_fork_load_edit_releases_gate_plates_on_fixed_rails() {
+    let c = Case::new();
+    for caps in ["cgso=0.3n cgdo=0.3n", "tox=4n"] {
+        let deck = format!(
+            "* load edit
+.param load=10f
+VDD vdd 0 1.8
+Vin in 0 0
+Mn out in 0 0 nm w=1u l=.2u
+Mp out in vdd vdd pm w=2u l=.2u
+C1 out 0 {{load}}
+.model nm nmos(level=1 vto=0.4 kp=200u {caps})
+.model pm pmos(level=1 vto=-0.4 kp=100u {caps})
+.tran 1p 3n
+.end"
+        );
+        fs::write(c.0.join("inv.sp"), deck).unwrap();
+        let fork = c.verified(&[
+            "fork", "campaign", "inv.sp", "--at", "2n", "--branch", "load=20f", "--probe", "v(out)",
+        ]);
+        assert!((fork["runs"].array()[0]["final_v"].number() - 1.8).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn campaign_gear_all_rows_match_literal_cold_edits() {
     let c = Case::new();
     let args = [

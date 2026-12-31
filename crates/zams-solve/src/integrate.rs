@@ -3227,10 +3227,24 @@ impl Simulator {
         report: CrossingReport,
     ) -> Result<Vec<Crossing>> {
         let held = self.controller.noise_cell.as_ref();
+        let own_seed =
+            Arc::ptr_eq(&seed.q_minus, &self.accepted.q) && Arc::ptr_eq(&seed.x_minus, &self.x);
+        // A reassembled parameter point can change a source voltage or a
+        // charge law on a fixed rail. Conserve free plates and floating
+        // totals as for a voltage step. Explicit charge targets stay strict.
+        let sources = (change == DriveChange::Jump
+            && own_seed
+            && !Arc::ptr_eq(&self.circuit.topology, &self.accepted.circuit.topology))
+        .then(|| self.circuit.voltage_jump_sources())
+        .transpose()?;
+        let constraints = JumpConstraints {
+            sources: sources.as_ref(),
+            ..Default::default()
+        };
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
-            DriveChange::Slope => JumpKind::HoldCurrent(held, JumpConstraints::default()),
-            DriveChange::Jump => JumpKind::Event(held, JumpConstraints::default()),
+            DriveChange::Slope => JumpKind::HoldCurrent(held, constraints),
+            DriveChange::Jump => JumpKind::Event(held, constraints),
         };
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
@@ -3238,8 +3252,6 @@ impl Simulator {
         let mut circuit = self.circuit.clone();
         let mut events = report.batch();
         let mut guards = self.guards.clone();
-        let own_seed =
-            Arc::ptr_eq(&seed.q_minus, &self.accepted.q) && Arc::ptr_eq(&seed.x_minus, &self.x);
         let candidate = settle_events(
             &mut circuit,
             &mut guards,
