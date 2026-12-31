@@ -85,6 +85,9 @@ pub use diagnosis::{
 mod dc;
 #[path = "circuit/doctor.rs"]
 mod doctor;
+#[path = "circuit/forensics.rs"]
+mod forensics;
+pub use forensics::{FailureCapture, FailureReport, FailureRow};
 pub use doctor::{ConvergenceTrace, RecoveryAttempt, Residual, RowId};
 #[cfg_attr(
     not(test),
@@ -4716,6 +4719,7 @@ impl CircuitBuilder {
             run_inputs: None,
             dcop_cache: None,
             doctor: None,
+            forensics: None,
             implicit_ptc: false,
             latch_scc: false,
             dc_block_local: true,
@@ -5446,6 +5450,7 @@ enum InputEdit {
 
 #[derive(Clone, Debug)]
 pub struct Circuit {
+    pub(crate) forensics: Option<FailureCapture>,
     doctor: Option<Arc<std::sync::Mutex<doctor::Capture>>>,
     pub(crate) run_inputs: Option<Arc<RunInputs>>,
     dcop_cache: Option<DcopCache>,
@@ -20811,6 +20816,9 @@ impl Circuit {
                 let start = Instant::now();
                 if !auxiliary && w.sparse.has_linear_stamp() {
                     if let Some(solution) = w.solve_linear_stage(self, t, eq) {
+                        if let Some(capture) = &self.forensics {
+                            capture.linear(self, w, t, x, &solution.0);
+                        }
                         return Ok(Break(solution));
                     }
                 }
@@ -20956,6 +20964,9 @@ impl Circuit {
                         }
                         w.rhs[i] = h - flow.r[i];
                     }
+                }
+                if let Some(capture) = &self.forensics {
+                    capture.stamp(self, w, eq, t, x, delta);
                 }
                 // A declined probe is restamped at x from the original
                 // limiter history. Read that stamp once, before an unlimited
@@ -21145,6 +21156,9 @@ impl Circuit {
                     }
                     (Err(e), _) => return Err(w.failed_solve(e, eq, delta, x)),
                 };
+                if let Some(capture) = &self.forensics {
+                    capture.correction(x, &y);
+                }
                 if matches!(tangent, Tangent::CheckChord(_))
                     && (metrics.sparse_fallback || y.iter().any(|v| !v.is_finite()))
                 {
@@ -21888,6 +21902,11 @@ impl Circuit {
         if nonlinear && matches!(eq, Equation::Dc(terms) if terms.swept.is_some()) {
             if let Some(factor) = factors.take() {
                 w.newton_scratch.dc_dense.recycle(factor);
+            }
+        }
+        if let Some(capture) = &self.forensics {
+            if result.is_err() || matches!(eq, Equation::Dc(_)) {
+                capture.label(self);
             }
         }
         if self.traits().osdi {

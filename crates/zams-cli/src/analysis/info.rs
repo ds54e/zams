@@ -547,8 +547,8 @@ pub(crate) fn reference(
     plan.point(point, &plan.models)
 }
 
-fn bias(deck: &LoadedDeck) -> Result<(Circuit, Vec<f64>)> {
-    let mut c = super::dc_circuit(deck, 1)?;
+fn bias(deck: &LoadedDeck, table: &Table) -> Result<(Circuit, Vec<f64>)> {
+    let mut c = table.dc_circuit(deck, 1)?;
     let x = super::dc_bias(deck, &mut c, &mut None)?;
     deck.check_swept_bias(&c, &x)?;
     Ok((c, x))
@@ -565,13 +565,13 @@ pub(super) fn op(deck: &LoadedDeck, flags: &Flags, table: &mut Table, kind: Kind
         .transpose()?;
     let base = if kind == Kind::Captab && deck.parasitics.is_some() {
         let original = reference(flags, point, false, false)?;
-        let (c, x) = bias(&original)?;
+        let (c, x) = bias(&original, table)?;
         let devices = rows(&original, &c, &x, point, None, kind, &mut report.omitted)?;
         Some((c, devices))
     } else {
         None
     };
-    let (c, x) = bias(deck)?;
+    let (c, x) = bias(deck, table)?;
     table.osdi_warnings.extend(deck.osdi_warnings(false));
     report.sample(
         deck,

@@ -41,7 +41,7 @@ impl DcRaw {
         last: bool,
     ) -> Result<()> {
         super::check_control_destinations(&deck, flags)?;
-        let mut c = super::dc_circuit(&deck, workers)?;
+        let mut c = table.dc_circuit(&deck, workers)?;
         let analysis = raw::Analysis::Dc(axis, None);
         let (mut probes, requests) = table.waveform_requests(&deck, &c, flags, analysis)?;
         // Device saves project the solved state into RAW. The stdout table
@@ -259,6 +259,12 @@ impl Output {
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
         table.emit_phase_warning()?;
+        // Only the first failing point in deck order owns the report.
+        if let (Some(output), Some(error)) = (table.forensics.take(), &point.error) {
+            if error.code == crate::Exit::Exec {
+                output.dc_failure(&error.message)?;
+            }
+        }
         // A DC source sweep can retain its prefix. Independent PXF offsets
         // can also succeed on either side of a failed solve.
         let partial = table.keep_partial_rows
@@ -702,7 +708,19 @@ pub(super) fn run(
         && points.is_none()
         && !flags.contains_key("--probe")
         && requests.iter().any(raw::Request::all);
+    let forensics = flags
+        .get("--forensics-out")
+        .map(|s| crate::sim::forensics::destination(s))
+        .transpose()?;
     let check_paths = |deck: &super::LoadedDeck| -> Result<()> {
+        if let Some(path) = &forensics {
+            let reserved = deck
+                .inputs
+                .iter()
+                .map(|p| crate::sim::output_collision_key(p))
+                .collect();
+            crate::sim::check_destination(path, &reserved)?;
+        }
         for path in &paths {
             if deck.inputs.contains(path) {
                 return Err(format!("output would overwrite input {}", path.display()).into());
@@ -713,6 +731,7 @@ pub(super) fn run(
     let point = |i, cache: &ModelCache, history: &mut Option<Box<super::RebuiltDc>>| {
         let mut table = Table {
             run: i,
+            forensics: crate::sim::forensics::Outputs::new(forensics.clone(), None, inner),
             requests: requests.clone(),
             op_requests: op_requests.clone(),
             waveform_rows: default_waveform.then(Vec::new),

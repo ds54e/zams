@@ -2542,6 +2542,21 @@ impl Simulator {
         )
     }
 
+    /// Serialize an accepted mark on private storage, even if a later
+    /// failed attempt changed the live controller, counters or native state.
+    pub fn save_analog_snapshot(
+        &self,
+        mark: &SimSnapshot,
+        out: impl std::io::Write,
+        context: &[u8],
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.lineage, &mark.lineage) {
+            return Err(error("checkpoint belongs to another simulator"));
+        }
+        self.disk_replay(mark)?
+            .save_analog_with_context(out, context)
+    }
+
     /// Independent numerical storage for disk capture and transactional restore.
     pub(crate) fn disk_replay(&self, s: &SimSnapshot) -> Result<Self> {
         self.circuit.check_disk_native()?;
@@ -2696,6 +2711,9 @@ impl Simulator {
         circuit.reset_channels(dc, prepare_band)?;
         config.max_step = config.max_step.min(circuit.max_source_step());
         if config.min_step > config.max_step {
+            if let Some(capture) = &circuit.forensics {
+                capture.trial(0., 0., config.method, None);
+            }
             return Err(error(
                 "periodic source requires a step below the configured minimum",
             ));
@@ -6013,6 +6031,11 @@ impl Simulator {
                                 })
                             });
                         }
+                        if restart {
+                            if let Some(capture) = &c.forensics {
+                                capture.method(Method::BackwardEuler);
+                            }
+                        }
                         stage(
                             Endpoint,
                             end,
@@ -7269,6 +7292,11 @@ impl Simulator {
             self.circuit.retry_rail_rows(Some(&self.x));
         }
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
+        if result.is_err() {
+            if let Some(capture) = &self.circuit.forensics {
+                capture.label(&self.circuit);
+            }
+        }
         let storage_failure = scratch.storage_failure.take();
         self.scratch = scratch;
         self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
@@ -7623,6 +7651,7 @@ impl Simulator {
             && cap == limit
             && next_break.is_some_and(|t| self.circuit.adjacent_pwl_corner(limit, t));
         let breakpoint_cap = next_break == Some(cap) || adjacent_stop;
+        let breakpoint = next_break;
         let original_cap = cap;
         if cap < limit && cap < cell_end {
             let span = next_h.min(cap - self.time);
@@ -7776,6 +7805,9 @@ impl Simulator {
             }
             end = self.circuit.limit_rate_crossings(self.time, end);
             let h = end - self.time;
+            if let Some(capture) = &self.circuit.forensics {
+                capture.trial(end, h, method, breakpoint);
+            }
             let escaping = uic.take_if(|start| start.escaped).is_some();
             if h <= 0. {
                 return Err(error("time step below floating point resolution"));

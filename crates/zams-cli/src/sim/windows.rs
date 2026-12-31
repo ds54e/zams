@@ -39,6 +39,8 @@ pub(super) fn take_period(args: &mut Vec<String>) -> Result<Option<f64>> {
         "--restart",
         "--restore",
         "--save-state",
+        "--checkpoint-on-failure",
+        "--forensics-out",
         "--checkpoint-in",
         "--checkpoint-out",
         "--flight-record",

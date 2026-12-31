@@ -2132,6 +2132,9 @@ impl Circuit {
         self.validate_dc_guess(guess, origin)?;
         #[cfg(any(test, feature = "profiling-counters"))]
         let _profile = self.profile_dc();
+        if let Some(capture) = &self.forensics {
+            capture.begin_dc();
+        }
         self.workspace.lock().unwrap().dc_stats = DcStats::default();
         let stop = AtomicBool::new(false);
         let warm = terms.swept.is_some() && !terms.cold_init && self.traits().nonlinear();
@@ -3170,6 +3173,9 @@ impl<'a> DcSearch<'a> {
             c.dc_newton(self.t, seed, self.backend, terms, self.stop)
         };
         if let Err(cause) = &mut result {
+            if let Some(capture) = &c.forensics {
+                capture.direct_failure();
+            }
             // Inspect the failed tangent before an SCC or access retry replaces it.
             failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
             failures.fatal = is_fatal_osdi_error(cause);

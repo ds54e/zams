@@ -130,6 +130,7 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                     "-o" | "--out"
                         | "-r"
                         | "--save-state"
+                        | "--checkpoint-on-failure"
                         | "--profile-phase0"
                         | "--touchstone"
                         | "--lyrdb"

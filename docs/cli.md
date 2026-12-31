@@ -308,6 +308,32 @@ columns and rows under `runs[].table`. Repeat `-o` on a deck for complete
 files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 [OpenSTA path checks](sta-paths.md) report timing separately from agreement.
 
+### Inspect a failed solve
+
+Use `--forensics-out failure.json` with `sim`, `op` or `dc` to record the first
+failed solve in deck order. The CLI writes a separate `zams.forensics/1`
+document and preserves the simulation error. Successful solves leave the file
+alone. The `threads` field points to `solver_threads=N` on stderr so the same
+failure has identical JSON bytes across worker counts. With `--json`, the
+command's worker budget also appears in `provenance.threads` on stdout.
+
+The report gives the phase, exit reason, failing stage time `t`, last accepted
+time `t_accepted` and attempted interval `dt` in seconds. A stage can fall
+inside the interval. It includes the step counts, Newton iterations in the
+last attempt, integration method, DC stage, limiting, clamps and breakpoint.
+The five largest signed equation residuals are ordered by decreasing magnitude,
+then increasing zero-based equation index. Each row includes the node or
+branch name, Newton correction `dx` and magnitude divided by the row's absolute
+tolerance. Unavailable corrections and nonfinite numbers appear as `null`.
+
+For a single transient, add `--checkpoint-on-failure last.ckp`. Zams keeps
+one accepted snapshot with its measurement history. Resume with
+`--restore last.ckp` on the same deck and settings. The first new step starts
+at the saved endpoint. A DC or first-step failure leaves the checkpoint path
+untouched and reports the reason on stderr and in the JSON. Use separate paths
+for the report, input deck, restart image and any other outputs. Omit clock
+windows, incremental mode and AC or stability snapshots with these flags.
+
 ## Checks and diagnostics
 
 - <a id="check-manifest-v2"></a> [Compare measurements and golden CSVs with a v2 manifest](checks.md#check-manifest-v2).
