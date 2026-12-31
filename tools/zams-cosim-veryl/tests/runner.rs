@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use zams_cosim_runner_core::PortValue;
 
 #[path = "../../zams-cosim-runner-core/tests/support/deliveries.rs"]
 mod deliveries;
@@ -501,5 +502,57 @@ fn wide_veryl_keeps_planes_at_word_edges() {
     assert_eq!(
         run(args, std::str::from_utf8(&input).unwrap()).as_bytes(),
         expected
+    );
+}
+
+fn logic(width: u32, a: u64, b: u64) -> PortValue {
+    use zams_cosim_runner_core::LogicVector;
+    PortValue::Logic(LogicVector::new(width, vec![a], vec![b]).unwrap())
+}
+
+fn check_steps(args: &str, steps: &[(Vec<PortValue>, PortValue)]) {
+    use zams_cosim_runner_core::FrameV4;
+    for engine in ["interp", "auto"] {
+        let args = format!("--engine {engine} {args}");
+        let (request, reply) = deliveries::handshake(&args);
+        let mut input = request.into_bytes();
+        let mut expected = reply.into_bytes();
+        for (tick, (sense, drive)) in steps.iter().enumerate() {
+            let tick = tick as u64;
+            FrameV4::Sense {
+                tick,
+                values: sense.clone(),
+            }
+            .write_line(&mut input)
+            .unwrap();
+            FrameV4::Drive {
+                tick,
+                values: vec![drive.clone()],
+            }
+            .write_line(&mut expected)
+            .unwrap();
+        }
+        assert_eq!(
+            run(&args, std::str::from_utf8(&input).unwrap()),
+            String::from_utf8(expected).unwrap(),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn sync_low_only_resets_on_a_clock_with_known_zero() {
+    let step = |clk, a, b, q| (vec![logic(1, clk, 0), logic(1, a, b)], logic(4, q, 0));
+    check_steps(
+        "-s SyncLow edges.veryl",
+        &[
+            step(1, 0, 0, 0),
+            step(0, 1, 1, 0),
+            step(1, 1, 1, 1), // X
+            step(0, 0, 1, 1),
+            step(1, 0, 1, 2), // Z
+            step(0, 0, 0, 2),
+            step(1, 0, 0, 0),
+        ],
     );
 }

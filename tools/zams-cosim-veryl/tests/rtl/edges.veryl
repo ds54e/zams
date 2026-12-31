@@ -115,3 +115,9 @@ module InternalReset (
         else { q = !q; }
     }
 }
+
+module SyncLow (clk: input clock, rn: input reset_sync_low, q: output logic<4>) {
+    always_ff {
+        if_reset { q = 0; } else { q += 1; }
+    }
+}
