@@ -300,6 +300,7 @@ class TestDispositions(GateTest):
     implementation = "pub fn legacy_response() -> i32 { 42 }"
     source = "crates/zams-solve/tests/old.rs"
     dest = "crates/zams-solve/tests/new.rs"
+    attic_crates = ("attic/crates/zams-dead", "crates/zams-api/attic/crates/zams-dead")
     case = "#[test] fn response() { assert_eq!(zams_solve::legacy::legacy_response(), 42); }"
     oracle = "#[test] fn independent() { assert_eq!(6 * 7, 42); }"
 
@@ -365,6 +366,38 @@ class TestDispositions(GateTest):
         self.verify("reused move")
         self.record(self.move.replace(self.digest, "0" * 64))
         self.verify("body_sha256 mismatch")
+
+    def test_move_requires_a_root_relative_member_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        (self.repo / self.source).unlink()
+        for directory in self.attic_crates:
+            with self.subTest(directory=directory):
+                dest = directory + "/tests/new.rs"
+                self.write(directory + "/Cargo.toml", '[package]\nname = "zams-dead"\n')
+                self.write(dest, self.case)
+                self.record(self.move.replace(self.dest, dest))
+                self.verify(f"{dest}::response: expected one reachable direct test")
+
+        # A nested member is reachable when the root actually declares its full path.
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "crates/*/attic/crates/*"]\n')
+        self.verify()
+
+    def test_approved_oracles_require_a_root_relative_member_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        destinations = [d + "/tests/new.rs" for d in self.attic_crates]
+        self.write(self.approval, "\n".join(self.grant.replace(self.dest, d) for d in destinations))
+        self.base = self.commit()
+        self.retire()
+        for directory, dest in zip(self.attic_crates, destinations):
+            with self.subTest(directory=directory):
+                self.write(directory + "/Cargo.toml", '[package]\nname = "zams-dead"\n')
+                self.write(dest, self.oracle)
+                self.record(self.removal.replace(self.dest, dest))
+                self.verify(f"{dest}::independent: expected one reachable direct test")
+
+    def test_recursive_member_glob_fails_even_after_a_match(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*", "crates/**"]\n')
+        self.verify("unsupported recursive workspace member pattern")
 
     def test_unknown_stale_or_unverified_dispositions_fail_closed(self):
         self.verify()
@@ -718,6 +751,12 @@ class WorkspaceLock(GateTest):
                            error="workspace member outside crates: tools/evil")
         self.write("Cargo.toml", workspace + 'exclude = ["zams-api", "./tools/evil/"]\n')
         self.gates(self.lock)
+
+    def test_explicit_member_prefix_cannot_hide_an_excluded_child(self):
+        self.write("crates/zams-api/child/Cargo.toml", '[package]\nname = "child"\n')
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/zams-api", "crates/zams-api/ch*"]\n'
+                   'exclude = ["crates/zams-api/child"]\n')
+        self.gates(self.lock, "explicit workspace member crates/zams-api/child overlaps exclude")
 
     def test_undeclared_local_and_incomplete_external(self):
         self.gates(self.lock + '\n[[package]]\nname = "zams-pattern"\nversion = "1"\n',

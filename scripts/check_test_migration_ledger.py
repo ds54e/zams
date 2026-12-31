@@ -30,12 +30,12 @@ import sys
 
 if __package__:
     from .cargo_toml import read_toml
-    from .workspace_lock import excluded_member
+    from .workspace_lock import declared_member, excluded_member
     from .rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, declarations, git,
                               group_end, read_source, resolve, scan_source, snapshots, tokens)
 else:
     from cargo_toml import read_toml
-    from workspace_lock import excluded_member
+    from workspace_lock import declared_member, excluded_member
     from rust_source import (ModuleGraph, Target, WrapperCheck, cargo_targets, declarations, git,
                              group_end, read_source, resolve, scan_source, snapshots, tokens)
 
@@ -127,12 +127,10 @@ def inventory(files, graph, *, destinations=None, production=None):
     ws = manifest(root)["workspace"] if root in files else {"members": ["crates/*"]}
     targets, libraries, dependencies = [], {}, {}
     for path in sorted(files):
-        if path.name != "Cargo.toml" or path.parent.parent != Path("crates"):
+        if path.name != "Cargo.toml" or path == root:
             continue
         directory = path.parent
-        if not any(directory.match(pattern) for pattern in ws["members"]):
-            continue
-        if excluded_member(ws, directory):
+        if not declared_member(ws, directory) or excluded_member(ws, directory):
             continue
         cargo = manifest(path)
         package = cargo["package"]["name"]

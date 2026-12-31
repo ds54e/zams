@@ -19,6 +19,20 @@ PINS = {
 }
 
 
+def member_patterns(workspace):
+    # Validate all patterns before a matching entry can short-circuit the search.
+    for pattern in workspace["members"]:
+        if "**" in pattern:
+            raise ValueError(f"unsupported recursive workspace member pattern: {pattern}")
+    return workspace["members"]
+
+
+def declared_member(workspace, directory):
+    """Match the whole workspace-relative path. Path.match alone accepts suffixes."""
+    return any(len(pattern.parts) == len(directory.parts) and directory.match(str(pattern))
+               for pattern in map(Path, member_patterns(workspace)))
+
+
 def excluded_member(workspace, directory):
     """Cargo checks literal workspace-relative prefixes of the manifest path."""
     manifest = directory / "Cargo.toml"
@@ -26,7 +40,7 @@ def excluded_member(workspace, directory):
         if manifest.is_relative_to(root):
             # Cargo gives explicit members precedence. Reject conflicting
             # declarations instead of hiding a package Cargo will build.
-            if directory in map(Path, workspace["members"]):
+            if any(directory.is_relative_to(member) for member in workspace["members"]):
                 raise ValueError(f"explicit workspace member {directory} overlaps exclude {root}")
             return True
     return False
@@ -34,7 +48,7 @@ def excluded_member(workspace, directory):
 
 def member_dirs(workspace):
     """Expand declared member paths, respecting explicit exclusions."""
-    for pattern in workspace["members"]:
+    for pattern in member_patterns(workspace):
         paths = list(Path(".").glob(pattern))
         if not paths:
             raise ValueError(f"missing workspace member {pattern}")
