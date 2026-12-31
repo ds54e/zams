@@ -7207,3 +7207,40 @@ bias dc param=level values=[0 0.7 0.5]";
         assert_eq!(rows(deck, threads), reference, "{threads} threads");
     }
 }
+
+#[test]
+fn issue_1538_spectre_guards_binary_calls_in_instance_and_model_values() {
+    let deck = "simulator lang=spectre
+parameters x=0
+v1 (a 0) vsource dc=1
+r1 (a b) resistor r=1K
+r2 (b c) resistor r=1K*(x>0 ? pow(x,-0.5) : 1)
+v2 (c 0) vsource dc=x==0 ? 0 : min(ln(x),0)
+op1 dc";
+    let model = deck.replace("r2 (b c) resistor", "r2 (b c) rm\nmodel rm resistor");
+    for input in [deck, &model] {
+        let run_dc = |text: &str| success(run("dc", text, &["--probe", "v(b)"]));
+        assert_eq!(run_dc(input), "v(b)\n0.5\n");
+        assert_eq!(
+            run_dc(&input.replace("pow(x,-0.5)", "max(1/x,2)")),
+            "v(b)\n0.5\n"
+        );
+        for guard in [
+            "if(x>0,pow(x,-1),1)",
+            "1+(x && pow(x,-1))",
+            "1 || pow(x,-1)",
+        ] {
+            assert_eq!(
+                run_dc(&input.replace("x>0 ? pow(x,-0.5) : 1", guard)),
+                "v(b)\n0.5\n"
+            );
+        }
+        let active = input.replace("x=0", "x=4");
+        assert_eq!(
+            run_dc(&active),
+            run_dc(&active.replace("pow(x,-0.5)", "0.5"))
+        );
+        let bad = run("op", &input.replace("x>0", "x>=0"), &[]);
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    }
+}

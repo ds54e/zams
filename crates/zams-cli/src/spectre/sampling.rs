@@ -1603,8 +1603,7 @@ impl<'a> Replay<'a> {
         self.layout.behavior_names.get(name).map(String::as_str)
     }
 
-    // The native instance reader accepts arithmetic only. Evaluate a whole
-    // function call with the CLI evaluator after lexical and sweep binding.
+    // Bind scalar calls in the instance scope after lexical and sweep binding.
     pub(crate) fn bind_card(
         &self,
         index: usize,
@@ -1664,6 +1663,17 @@ impl<'a> Replay<'a> {
                     params.0.insert(key.into(), format!("{value:e}"));
                 }
                 return Ok(format!("{marker} {header} {}", params.assignments()));
+            }
+            // The ordinary expression parser evaluates conditional arms and
+            // logical operands lazily. Extracting a call here would evaluate
+            // it before its guard, including in live behavioral expressions.
+            if line.text.contains('?')
+                || line.text.contains("&&")
+                || line.text.contains("||")
+                || front::function_sites(&line.text)
+                    .any(|(name, _)| name.eq_ignore_ascii_case("if"))
+            {
+                return Ok(marker);
             }
             let bsource = bsource_law(&line.text)?;
             let mut last = 0;
