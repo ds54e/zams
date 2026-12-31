@@ -64,6 +64,7 @@ impl<'a> Network<'a> {
             }
         }
         let mut branches = Vec::new();
+        let mut biased = Vec::new();
         let mut connect = |part, a, b, g: Option<f64>| {
             let (a, b) = (ids[a], ids[b]);
             if a != b && g.is_none_or(|value| value > 0.) {
@@ -94,7 +95,33 @@ impl<'a> Network<'a> {
                         lines.push((i, p));
                     }
                 }
-                'm' | 'q' | 'j' if p.pins.len() >= 3 => connect(i, a, p.pins[2], g),
+                'm' | 'q' | 'j' if p.pins.len() >= 3 => {
+                    let end = p.pins[2];
+                    if p.kind == 'q' {
+                        let [bc, be, ce] = s.bjt_junctions;
+                        connect(i, b, a, bc);
+                        connect(i, b, end, be);
+                        connect(i, a, end, ce);
+                    }
+                    // Only the controlled channel is excluded from the
+                    // passive bound. Its base junctions remain passive.
+                    if g.is_some()
+                        && s.drive.is_some_and(|d| {
+                            d.current.is_finite() && d.current != 0. && (d.gm != 0. || d.gmbs != 0.)
+                        })
+                    {
+                        if a != end && g.is_some_and(|v| v > 0.) {
+                            biased.push(Branch {
+                                a: ids[a],
+                                b: ids[end],
+                                part: i,
+                                g,
+                            });
+                        }
+                    } else {
+                        connect(i, a, end, g);
+                    }
+                }
                 'r' | 's' | 'w' | 'd' | 'n' if p.osdi().is_some() && p.pins.len() > 2 => {
                     // Unknown terminal roles. Short all possible pins only
                     // in the optimistic network.
@@ -144,22 +171,15 @@ impl<'a> Network<'a> {
         // their slopes to certify a drive. Keep the full small-signal G_th
         // for the witness. At zero bias and for series-reduced models the
         // channel remains a passive branch in the equivalent network.
-        let controlled = |e: &Branch| {
-            e.g.is_some()
-                && samples[e.part].drive.is_some_and(|d| {
-                    d.current.is_finite() && d.current != 0. && (d.gm != 0. || d.gmbs != 0.)
-                })
-        };
-        let loaded = branches.iter().any(controlled).then(|| {
-            let bound = Bound::new(names.len(), &branches, false);
-            branches.retain(|e| !controlled(e));
-            bound
-        });
         let low = Bound::new(names.len(), &branches, false);
         let high = branches
             .iter()
             .any(|e| e.g.is_none())
             .then(|| Bound::new(names.len(), &branches, true));
+        let loaded = (!biased.is_empty()).then(|| {
+            branches.extend(biased);
+            Bound::new(names.len(), &branches, false)
+        });
         Self {
             ids,
             names,

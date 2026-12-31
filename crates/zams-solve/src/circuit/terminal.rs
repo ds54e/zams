@@ -739,6 +739,16 @@ impl Core {
 
 impl Circuit {
     pub fn bjt_point(&self, index: usize, x: &[f64]) -> Result<DevicePoint> {
+        Ok(self.bjt_point_with_junctions(index, x)?.0)
+    }
+
+    /// Also return the passive base junction network in external B-C, B-E,
+    /// C-E order, with access resistances at this bias and no netlist GMIN.
+    pub fn bjt_point_with_junctions(
+        &self,
+        index: usize,
+        x: &[f64],
+    ) -> Result<(DevicePoint, [f64; 3])> {
         if x.len() != self.core.init.len() {
             return Err(error("BJT bias dimension"));
         }
@@ -770,6 +780,28 @@ impl Circuit {
         } else {
             -s.jf[1..4].iter().sum::<f64>()
         };
+        let n = b.nodes().len();
+        let access = |pin: usize| {
+            let i = ext[pin];
+            if i == pin {
+                0.
+            } else {
+                s.jf[i * n + i].recip()
+            }
+        };
+        // Add both base rows to cancel the internal Rb stamp, including
+        // its bias derivatives. The off-diagonals then isolate each diode.
+        let junction = |pin: usize| {
+            let mut g = -s.jf[n + pin];
+            if ext[1] != 1 {
+                g -= s.jf[ext[1] * n + pin];
+            }
+            g / (1. + g * access(pin))
+        };
+        let (bc, be, rb) = (junction(0), junction(2), access(1));
+        // Eliminate the shared internal base only once.
+        let scale = 1. + rb * (bc + be);
+        let junctions = [bc / scale, be / scale, bc * (rb * be / scale)];
         b.add_netlist_leakage(&mut s.jf);
         let nodes = ext.map(|i| b.nodes()[i]);
         let caps = TerminalCaps::new(
@@ -781,16 +813,19 @@ impl Circuit {
             &ext,
         )?;
         let sign = b.polarity();
-        Ok(DevicePoint {
-            caps,
-            ft,
-            gm,
-            gds,
-            reversed: sign * (local[0] - local[2]) < 0.,
-            drive: sign * (local[1] - local[2]),
-            vov: None,
-            headroom: -sign * (local[1] - local[0]),
-        })
+        Ok((
+            DevicePoint {
+                caps,
+                ft,
+                gm,
+                gds,
+                reversed: sign * (local[0] - local[2]) < 0.,
+                drive: sign * (local[1] - local[2]),
+                vov: None,
+                headroom: -sign * (local[1] - local[0]),
+            },
+            junctions,
+        ))
     }
 
     pub(super) fn with_osdi_bias<T>(

@@ -436,6 +436,24 @@ fn check_driver(deck: &str, extra: &[&str], exit: i32) {
 }
 
 #[test]
+fn issue_1527_dyn_highz_measures_bjt_base_junction_drive() {
+    for (kind, emitter, rail, current) in [("npn", "0", "vdd", "10u"), ("pnp", "vdd", "0", "-10u")]
+    {
+        let deck = format!("Ib 0 b {current}\nRc {rail} c 100\nQ1 c b {emitter} q\n.model q {kind} bf=100 is=1e-16");
+        // At 27 C the biased junction presents Ib / Vt, about 387 uS.
+        for (limit, exit) in [("300u", 0), ("400u", 1)] {
+            check("dyn_highz", &deck, &["--node", "b", "--g-min", limit], exit);
+        }
+    }
+    // Both junctions conduct, sharing one base resistor. At 10 uA
+    // the total input resistance is 10k + Vt/Ib, about 12.59 kohm.
+    let tied = "Ib 0 b 10u\nQ1 0 b 0 q\n.model q npn rb=10k bf=100 is=1e-16";
+    for (limit, exit) in [("79u", 0), ("80u", 1)] {
+        check("dyn_highz", tied, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
 fn dyn_highz_saturated_bjt_holds_a_discharged_gate() {
     // At 18 mV the collector current settles to zero. Grounding the
     // base instead leaves the gate genuinely floating after M2 turns off.
