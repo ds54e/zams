@@ -8280,6 +8280,28 @@ fn capacitor_model_applies_scaled_dimensions_and_preserves_zero_capacitance() {
 }
 
 #[test]
+fn passive_model_tnom_follows_the_declaration_through_a_subcircuit() {
+    let src = "* nominal temperatures
+.temp 77
+.model film r(rsh=100 tc1=.01)
+.model plate c(cj=1m tc1=.01)
+.subckt cell p
+.options tnom=77
+R1 p 0 film l=10u w=1u
+C1 p 0 plate l=10u w=10u
+.ends
+X1 in cell
+V1 in 0 AC 1
+.options tnom=27
+.ac lin 1 1meg 1meg";
+    let ac = |src: &str| deterministic_rows(&Deck::new(src), "ac", "i(v1)");
+    let actual = ac(src);
+    close(actual[0][1], -1. / 1500., 1e-16);
+    close(actual[0][2], -std::f64::consts::TAU * 1e6 * 150e-15, 1e-19);
+    assert_eq!(actual, ac(&src.replace("tc1=.01", "tc1=.01 tnom=27")));
+}
+
+#[test]
 fn capacitor_temperature_defaults_follow_model_and_instance_scopes() {
     let src = "* nominal temperatures
 .temp 77

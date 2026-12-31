@@ -192,15 +192,10 @@ impl Models {
             let x = scope.value(&expr, instance_key.named(field))?;
             instance.insert(field.into(), x);
         }
-        // Match the native stamp before folding the temperature factor into
-        // C. Model-backed capacitors use the declaring frame's TNOM.
-        let default_tnom = if !resistor {
-            frame.scope.tnom
-        } else {
-            scope.tnom
-        };
+        // A model inherits TNOM where it is declared, even when the
+        // instance supplies its own geometry or temperature coefficients.
         let temp = lookup(&frames[0].scope.env, "temper")?
-            - model.get("tnom").copied().unwrap_or(default_tnom);
+            - model.get("tnom").copied().unwrap_or(frame.scope.tnom);
         let tc = |k| {
             instance
                 .get(k)
