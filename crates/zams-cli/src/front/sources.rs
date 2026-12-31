@@ -561,6 +561,17 @@ pub(crate) fn is_voltage_port(name: &str, args: &str) -> bool {
     may_be_port(name, args) && voltage_port_args(args).is_ok_and(|args| args.is_some())
 }
 
+// Keep positional port options out of the source clauses when changing
+// the drive, whether the change comes from a sweep or a control command.
+pub(crate) fn split_voltage_port<'a>(name: &str, args: &'a str) -> Result<(&'a str, Vec<&'a str>)> {
+    if may_be_port(name, args) {
+        if let Some(port) = voltage_port_args(args)? {
+            return Ok(port);
+        }
+    }
+    Ok((args, Vec::new()))
+}
+
 fn voltage_port_args(args: &str) -> Result<Option<(&str, Vec<&str>)>> {
     let (_, rhs) = prefix(args)?;
     let mut fields = comma_fields(rhs)?;
@@ -967,10 +978,8 @@ impl Sources {
             return Ok(None);
         }
         let stepped = bias.is_some();
-        // A port's trailing options can be positional. Separate them before
-        // replacing the bias, or PORTNUM and Z0 would be part of the old DC value.
-        let (args, port) = if stepped && may_be_port(name, args) {
-            voltage_port_args(args)?.unwrap_or((args, Vec::new()))
+        let (args, port) = if stepped {
+            split_voltage_port(name, args)?
         } else {
             (args, Vec::new())
         };

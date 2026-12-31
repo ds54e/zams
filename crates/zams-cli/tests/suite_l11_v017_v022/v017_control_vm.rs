@@ -1602,6 +1602,35 @@ echo $&bias $&ac1.mag[0] $&swing > source
 }
 
 #[test]
+fn issue_1632_alter_keeps_source_clauses_before_port_options() {
+    for spec in ["portnum 1 z0 50", "noise=off Z0=50 portnum=1", "portnum 1"] {
+        both_modes(
+            &format!(
+                "loaded port
+V1 in 0 {spec}
+R1 in 0 50
+.control
+alter v1=2
+op
+print v(in)
+alter @v1[ac]=2
+ac lin 1 1k 1k
+print vm(in)
+alter @v1[z0]=150
+op
+print v(in)
+.endc
+.end"
+            ),
+            |_, out| {
+                assert_eq!(printed(out, "v(in)"), [1., 0.5], "{spec}");
+                assert_eq!(printed(out, "vm(in)"), [1.], "{spec}");
+            },
+        );
+    }
+}
+
+#[test]
 fn alter_preserves_source_clauses() {
     let b = Bench::new();
     for spec in ["dc=1", "ac 1 dc 5", "PULSE (0 1 1n 1n 1n 10n 20n)"] {

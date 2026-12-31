@@ -353,8 +353,24 @@ fn replace(
     if !model && kind.starts_with('e') && matches!(param, "" | "gain") {
         return crate::devices::replace_e_gain(name, tail, &number);
     }
+    if !model && kind.starts_with('v') && param == "z0" {
+        let (source, mut options) = crate::front::split_voltage_port(name, tail)?;
+        // Walk key [=] value pairs so an operand named z0 stays an operand.
+        let mut i = 0;
+        while i < options.len() {
+            let key = options[i];
+            i += 1 + usize::from(options.get(i + 1) == Some(&"="));
+            if key.eq_ignore_ascii_case(param) {
+                *options.get_mut(i).ok_or("missing port impedance")? = &number;
+                return Ok(format!("{name} {source} {}", options.join(" ")));
+            }
+            i += 1;
+        }
+        return Ok(format!("{card} z0={number}"));
+    }
     if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
-        let ([p, n], rhs) = crate::front::source_prefix(tail)?;
+        let (source, port) = crate::front::split_voltage_port(name, tail)?;
+        let ([p, n], rhs) = crate::front::source_prefix(source)?;
         let mut tokens = crate::front::comma_fields(rhs)?;
         // AC and DC may be in either order. Preserve AC phase, waveform
         // arguments (including "PULSE (...)") and trailing source modifiers.
@@ -403,6 +419,7 @@ fn replace(
         } else {
             tokens[0] = &number;
         }
+        tokens.extend(port);
         return Ok(format!("{name} {p} {n} {}", tokens.join(" ")));
     }
     if !model && value_field(&kind, param) {
