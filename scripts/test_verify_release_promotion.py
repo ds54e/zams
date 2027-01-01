@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Final release versions are exact, unpadded semantic version triples."""
+"""Check the exact final version and the platform-specific promotion inventory."""
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +7,17 @@ from scripts import verify_release_promotion as promotion
 
 
 class PromotionVersion(unittest.TestCase):
+    def test_linux_xezim_has_its_own_cold_build_and_archive(self):
+        with patch.object(promotion, "git", return_value=""):
+            inventory = dict(promotion.inventory("v0.78.2"))
+        linux = ("linux-x86_64", "linux-aarch64")
+        self.assertCountEqual([name for name in inventory if name.startswith("intermediate-cosim-xezim-")],
+                              [f"intermediate-cosim-xezim-{target}" for target in linux])
+        for target in linux:
+            self.assertEqual(inventory[f"intermediate-cosim-xezim-{target}"], (
+                f"build (cosim-xezim, {target})", f"cosim-xezim-{target}.tar.gz", {"zams-xezim", "xezim-LICENSE"}))
+            self.assertEqual(inventory[f"intermediate-cosim-veryl-{target}"][2], {"veryl-cosim"})
+
     def test_exact_versions_reach_remote_ref_checks(self):
         for version in ("0.78.2", "0.100.0", "1.2.3", "12.34.567", "0.0.0"):
             tag = "v" + version

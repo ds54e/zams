@@ -86,10 +86,10 @@ def inventory(tag):
         for backend in ("veryl", "celox"):
             job = f"build (cosim-{backend}, {target})"
             name = f"cosim-{backend}-{target}"
-            members = {backend + "-cosim" + exe}
-            if linux and backend == "veryl":
-                members.update(("zams-xezim", "xezim-LICENSE"))
-            yield f"intermediate-{name}", (job, name + ".tar.gz", members)
+            yield f"intermediate-{name}", (job, name + ".tar.gz", {backend + "-cosim" + exe})
+        if linux:
+            yield f"intermediate-cosim-xezim-{target}", (
+                f"build (cosim-xezim, {target})", f"cosim-xezim-{target}.tar.gz", {"zams-xezim", "xezim-LICENSE"})
         members = legal | {"zams-veryl-cosim" + exe, "zams-celox-cosim" + exe}
         if linux:
             members.update(("zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"))

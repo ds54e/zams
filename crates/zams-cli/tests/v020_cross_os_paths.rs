@@ -342,7 +342,10 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
     for job in ["prior-run", "test-windows"] {
         assert!(gate.contains(&format!("needs.{job}.result")));
     }
-    assert!(build.contains("\"windows-full-gate\""));
+    assert!(verify.contains("- *require-ci"));
+    assert!(build.contains("python3 scripts/verify_release_ci.py"));
+    let ci = fs::read_to_string(workflows.join("../../scripts/verify_release_ci.py")).unwrap();
+    assert!(ci.contains("\"windows-full-gate\""));
     let (before_upload, _) = publish.split_once("gh release create").unwrap();
     assert!(before_upload.contains("      - *download-archives\n      - *verify-archives\n"));
     let archive = fs::read_to_string(workflows.join("osdi-archive.yml")).unwrap();
@@ -372,7 +375,8 @@ release = jobs["release"]
 matrix = release["build"]["strategy"]["matrix"]
 platforms = release["package-cosim-runners"]["strategy"]["matrix"]["platform"]
 mac = {"os": "macos", "arch": "aarch64", "runner": "macos-15"}
-assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox"]
+assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox", "cosim-xezim"]
+assert matrix["exclude"] == [{"package": "cosim-xezim", "platform": platforms[2]}]
 assert matrix["include"] == [{"package": "cli", "platform": mac}]
 assert platforms == [
     {"os": "linux", "arch": "x86_64", "runner": "ubuntu-24.04"},

@@ -13,6 +13,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -25,13 +29,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: read
     outputs:
       release_tag: ${{ steps.tag.outputs.release_tag }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Check the selected commit, workspace pins and benchmark seal
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/workspace_lock.py
+          (cd docs && sha256sum -c --strict status.sha256)
       - name: Derive the archive tag and check the workspace version
         env:
           PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
@@ -49,56 +58,6 @@ jobs:
             RELEASE_TAG="v${workspace}-rc.0"
           fi
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-      - name: Require Public CI and Windows Full on the selected commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          sha=$(gh api "$repo/commits/$GITHUB_SHA" --jq .sha)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          # Each workflow needs one complete run. Never pool jobs across runs.
-          require_run() {
-            local workflow=$1 endpoint=$2 runs run
-            shift 2
-            runs=$(gh api --paginate "$endpoint" |
-              jq -r --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" --arg workflow "$workflow" '
-                .workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo
-                  and .status == "completed" and .conclusion == "success")
-                | select(
-                    if $workflow == "public-ci.yml" then
-                      (.event == "push" or .event == "workflow_dispatch") and
-                      (.head_branch == "main" or ((.head_branch // "") | startswith("release/")))
-                    else
-                      .event == "workflow_dispatch" or (.event == "schedule" and .head_branch == "main") or
-                      (.event == "push" and ((.head_branch // "") | startswith("release/")))
-                    end)
-                | .id')
-            for run in $runs; do
-              if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
-                jq -se --args '
-                  [.[].jobs[] | select(.conclusion == "success") | .name] as $passed
-                  | ($ARGS.positional - $passed) == []' "$@"; then
-                echo "$workflow passed for $sha in run $run"
-                return 0
-              fi
-            done
-            echo "No complete successful $workflow run for $sha" >&2
-            return 1
-          }
-          require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "ci-gate" "check-windows-cross" "release" "test-macos" \
-            "test (solve-a)" "test (solve-b)" "test (solve-c)" "test (solve-d)" \
-            "test (cli-0)" "test (cli-1)" "test (cli-2)" "test (cli-3)" "test (cli-4)" \
-            "test (cli-5)" "test (cli-6)" \
-            "test-windows (curated)" "test-windows (curated-integration)" "test-windows (static-release-smoke)" \
-            "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
-          require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "windows-full-gate" "prior-run" \
-            "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" \
-            "test-windows (cli-3)" "test-windows (cli-4)" "test-windows (cli-5)" "test-windows (cli-6)" \
-            "test-windows (solve-lib)" "test-windows (solve-int-a)" "test-windows (solve-int-b)" \
-            "test-windows (solve-int-c)" "test-windows (workspace)"
 
   build:
     name: build (${{ matrix.package }}, ${{ matrix.platform.os }}-${{ matrix.platform.arch }})
@@ -108,7 +67,7 @@ jobs:
       contents: read
     strategy:
       matrix:
-        package: [cli, cosim-veryl, cosim-celox]
+        package: [cli, cosim-veryl, cosim-celox, cosim-xezim]
         platform:
           - os: linux
             arch: x86_64
@@ -118,9 +77,13 @@ jobs:
             arch: aarch64
             manylinux_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
             runner: ubuntu-24.04-arm
-          - os: windows
+          - &windows
+            os: windows
             arch: x86_64
             runner: windows-latest
+        exclude:
+          - package: cosim-xezim
+            platform: *windows
         # Only the CLI has a native macOS release lane.
         include:
           - package: cli
@@ -310,6 +273,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - &require-ci
+        name: Require successful Public CI and Windows Full runs on the selected commit
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
+        run: python3 scripts/verify_release_ci.py
       - name: Verify the remote refs, cold build attempt and every artifact digest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -334,9 +304,13 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-x86_64, path: promoted/intermediate-cosim-celox-linux-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-xezim-linux-x86_64, path: promoted/intermediate-cosim-xezim-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-veryl-linux-aarch64, path: promoted/intermediate-cosim-veryl-linux-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-aarch64, path: promoted/intermediate-cosim-celox-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-xezim-linux-aarch64, path: promoted/intermediate-cosim-xezim-linux-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-veryl-windows-x86_64, path: promoted/intermediate-cosim-veryl-windows-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -395,12 +369,21 @@ jobs:
         with:
           name: intermediate-cosim-celox-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: intermediate/cosim-celox
-      - name: Verify both checksums and provenance before extracting runners
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: matrix.platform.os == 'linux'
+        with:
+          name: intermediate-cosim-xezim-linux-${{ matrix.platform.arch }}
+          path: intermediate/cosim-xezim
+      - name: Verify runner checksums and provenance before extraction
         shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           "$PYTHON" scripts/cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            chmod +x runners/zams-xezim
+          fi
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         if: inputs.promote_dry_run_id != ''
         with:
@@ -543,10 +526,15 @@ jobs:
       needs.package-cosim-runners.result == 'success' && needs.linux-smoke.result == 'success'
     permissions:
       contents: read
+      actions: read
     runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - *require-ci
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: cross-os-digest-*
@@ -661,12 +649,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - *download-archives
       - *verify-archives
+      - *require-ci
       - name: Sign checksums when a release key is pinned
         if: hashFiles('keys/zams-release.asc') != ''
         working-directory: dist

@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 permissions:
   contents: read
@@ -26,6 +26,7 @@ jobs:
       actions: read
     outputs:
       run_code: ${{ steps.classify.outputs.run_code }}
+      windows_legs: ${{ steps.classify.outputs.windows_legs }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -50,12 +51,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_PUSH: ${{ github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release/') }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_FORCED: ${{ github.event.forced }}
           HEAD_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # Always supply a valid matrix, including when the docs fast path skips code jobs.
+          if [[ "$RELEASE_PUSH" == "true" ]]; then
+            echo 'windows_legs=["static-release-smoke"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'windows_legs=["curated","curated-integration","static-release-smoke"]' >> "$GITHUB_OUTPUT"
+          fi
           run_code=true
           if [[ "$EVENT_NAME" == "push" && "$PUSH_FORCED" != "true" && "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
             tmp=$(mktemp -d)
@@ -87,7 +95,8 @@ jobs:
           fetch-depth: 0
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt && rustup default 1.100.0
-      - name: Cache Cargo registry and target/debug
+      - &debug-cache
+        name: Cache Cargo registry and target/debug
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -97,9 +106,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-pattern/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-default-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-pattern/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-default-1.100.0-
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: ./scripts/check_docs.sh
@@ -171,7 +180,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld
       - name: Install CLI build tools, simulators and FST dependencies
         if: startsWith(matrix.leg, 'cli-')
-        run: |
+        run: &cli-dependencies |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld iverilog verilator zlib1g-dev
           test -f /usr/share/verilator/include/gtkwave/fstapi.c
@@ -230,12 +239,12 @@ jobs:
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --lib --tests || rc=$?
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc || rc=$?
           exit "$rc"
-      # Keep CLI assignments identical to Windows Full, including the complementary filters.
+      # The embedded job runs the library harness. Keep the two suite filters complementary.
       - name: Test zams-cli (cli-0)
         if: matrix.leg == 'cli-0'
         run: |
           rc=0
-          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --bins \
+          cargo test --offline --locked --no-fail-fast -p zams-cli --bins \
             --test suite_l12_v023_v027 || rc=$?
           cargo test --offline --locked --no-fail-fast -p zams-cli --doc || rc=$?
           exit "$rc"
@@ -292,6 +301,24 @@ jobs:
             --test v015_b01_multirate_profile --test analog_fom_cli --test v0240_runner_v4 \
             --test v0400_frozen_stb --test rom_methods
 
+  embedded:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - name: Install CLI build tools, simulators and FST dependencies
+        run: *cli-dependencies
+      - *debug-cache
+      - run: cargo fetch --locked
+      - name: Test the default CLI library including native sessions and snapshots
+        run: cargo test --offline --locked --no-fail-fast -p zams-cli --lib
+
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
     needs: [docs]
@@ -325,6 +352,17 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-1.100.0-1.100.1-${{ hashFiles('Cargo.lock', 'tools/zams-cosim-*/Cargo.lock', 'tools/zams-cosim-*/Cargo.toml', 'tools/zams-cosim-*/src/**', 'tools/zams-cosim-*/build.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-1.100.0-1.100.1-
+      - name: Cache the root CLI build for Linux runner parity checks
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-root-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-root-1.100.0-
       - name: Build and cache zams-xezim by runner OS, architecture and pinned commit
         if: runner.os == 'Linux'
         env:
@@ -389,6 +427,10 @@ jobs:
     needs: [docs]
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [int, lib]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Cache Cargo registry and target/debug
@@ -404,7 +446,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-pattern/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
-      - name: Build and test the native ARM64 CLI and solver
+      - name: Prepare the native ARM64 toolchain and simulator
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -412,21 +454,28 @@ jobs:
           rustup default 1.100.0
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
           cargo fetch --locked
-          cargo build --offline --locked -p zams-cli --bin zams
           if ! command -v iverilog >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install icarus-verilog
           fi
           iverilog -V
+      - name: Test the CLI library
+        if: matrix.leg == 'lib'
+        run: cargo test --offline --locked --no-fail-fast -p zams-cli --lib
+      - name: Test the CLI and solver integrations
+        if: matrix.leg == 'int'
+        run: |
           rc=0
-          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor \
+          cargo test --offline --locked --no-fail-fast -p zams-cli --test v020_cross_os_paths --test v020_pdk_install_doctor \
             --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export \
             --test v0440_sim_windows --test v0460_cli_native_bsim4 || rc=$?
           cargo test --offline --locked --no-fail-fast -p zams-solve \
             --test v0460_hb_turbo --test v0460_native_bsim4_soa --test v0470_pss_turbo || rc=$?
           exit "$rc"
       - name: Verify the native binary and empty-home doctor report
+        if: matrix.leg == 'int'
         run: |
           set -euo pipefail
+          cargo build --offline --locked -p zams-cli --bin zams
           (cd target/debug && shasum -a 256 zams > zams.sha256 && shasum -a 256 -c zams.sha256)
           python3 scripts/archive_smoke.py --zams target/debug/zams --expected-sha "$GITHUB_SHA"
 
@@ -438,7 +487,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [curated, curated-integration, static-release-smoke]
+        leg: ${{ fromJson(needs.docs.outputs.windows_legs) }}
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -622,7 +671,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
+    needs: [docs, lint, embedded, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -630,6 +679,7 @@ jobs:
         env:
           DOCS_RES: ${{ needs.docs.result }}
           RUN_CODE: ${{ needs.docs.outputs.run_code }}
+          EMBEDDED_RES: ${{ needs.embedded.result }}
           LINT_RES: ${{ needs.lint.result }}
           WIN_CROSS_RES: ${{ needs.check-windows-cross.result }}
           TEST_RES: ${{ needs.test.result }}
@@ -641,6 +691,7 @@ jobs:
           set -euo pipefail
           test "$DOCS_RES" = "success"
           if [[ "$RUN_CODE" == "false" ]]; then
+            test "$EMBEDDED_RES" = "skipped"
             test "$LINT_RES" = "skipped"
             test "$WIN_CROSS_RES" = "skipped"
             test "$TEST_RES" = "skipped"
@@ -649,6 +700,7 @@ jobs:
             test "$COSIM_RES" = "skipped"
             test "$REL_RES" = "skipped"
           else
+            test "$EMBEDDED_RES" = "success"
             test "$LINT_RES" = "success"
             test "$WIN_CROSS_RES" = "success"
             test "$TEST_RES" = "success"
