@@ -73,3 +73,65 @@ print v(o)
         }
     }
 }
+
+#[test]
+fn aging_passive_temperature_matches_reloaded_decks() {
+    for card in [
+        "1k tc1=3m",
+        "1k tc2=30u",
+        "2k m=2 tc1=3m tc2=30u",
+        "film",
+        "1k tc1=3m temp=60",
+        "1k tc1=3m dtemp=10",
+    ] {
+        let solve = |temp: f64, threads| {
+            let text = run(
+                &format!(
+                    "aging
+Vdd rail 0 1.5
+Vg g 0 1
+Rs rail src {card}
+.model film r res=1k tc1=3m tc2=30u
+Rl src out 1k
+Mtop out g 0 0 nch w=1u l=1u
+.model nch NMOS(level=1 vto=0.4 kp=200u lambda=0.05)
+.temp {temp}
+.op
+.end"
+                ),
+                &[
+                    "aging",
+                    "--sens",
+                    "--netlist",
+                    "case.sp",
+                    "--threads",
+                    threads,
+                ],
+            );
+            let metrics = text
+                .lines()
+                .find(|s| s.starts_with("delta_metric="))
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.split_once('=').unwrap().1.parse::<f64>().unwrap())
+                .collect::<Vec<_>>();
+            let row = text
+                .lines()
+                .find(|s| s.starts_with("temperature_k "))
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            (
+                metrics,
+                [2, 4, 5, 6, 7].map(|i| row[i].parse::<f64>().unwrap()),
+            )
+        };
+        let center = solve(60., "1");
+        assert_eq!(center, solve(60., "4"));
+        let lo = solve(59.75, "1").0;
+        let hi = solve(60.25, "1").0;
+        for (i, slope) in center.1.into_iter().enumerate() {
+            close(slope, (hi[i] - lo[i]) / 0.5, 5e-4);
+        }
+    }
+}

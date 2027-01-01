@@ -114,8 +114,18 @@ fn block(deck: &mut LoadedDeck, probe: &str) -> Result<(Block, Node)> {
                 m.terminals = m.terminals.map(&mut local);
                 Device::Mos1(Box::new(m))
             }
-            'r' | 'c' if e.args.len() == 1 && !deck.models.contains_key(&e.args[0]) => {
-                let value = number(&e.name, &e.args[0])?;
+            'r' | 'c' if !e.args.is_empty() && !deck.models.contains_key(&e.args[0]) => {
+                // DTEMP is retained for resistor noise. Its effect on the
+                // resistance has already been applied during elaboration.
+                let copies = match e.args.as_slice() {
+                    [_] => 1.,
+                    [_, t, _] if e.kind == 'r' && t == "dtemp" => 1.,
+                    [_, t, _, m, n] if e.kind == 'r' && t == "dtemp" && m == "m" => {
+                        number(&e.name, n)?
+                    }
+                    _ => return Err(unsupported().into()),
+                };
+                let value = number(&e.name, &e.args[0])? / copies;
                 let (p, n) = (local(pin(0)?), local(pin(1)?));
                 if e.kind == 'r' {
                     Device::Resistor(p, n, value)
@@ -206,16 +216,48 @@ pub(super) fn run(path: &Path, flags: &Flags, params: Vec<String>, workers: usiz
         Analysis::DcWithStress { output, device },
         workers,
     )?;
+    // The block differentiates the already folded passive values. Pull
+    // their temperature dependence back through all five objectives,
+    // including the fresh-bias feedback in the aged and stress gradients.
+    let mut thermal = [0.; 5];
     let mut rows = Vec::new();
     for g in result.gradients {
         let parameter = parameter(g.parameter, elements);
         let d = g.derivative;
         let s = g.stress.ok_or("missing device stress gradient")?;
+        let mut derivatives = [d.shift, d.fresh, d.eol, s.delta_vth, s.delta_kp_over_kp];
+        let mut nominal = g.nominal;
+        if matches!(
+            g.parameter,
+            Parameter::Resistance(_) | Parameter::Capacitance(_)
+        ) {
+            if let Some(tc) = deck.rf.passive_tc.get(&parameter) {
+                for (total, slope) in thermal.iter_mut().zip(derivatives) {
+                    *total += slope * (nominal * tc);
+                }
+            }
+            if let Some(&(card, scale)) = deck
+                .rf
+                .resistor_nominals
+                .get(&parameter)
+                .or_else(|| deck.sensitivity_nominals.get(&parameter))
+            {
+                nominal = card;
+                derivatives = derivatives.map(|d| d * scale);
+            }
+        }
         rows.push(Row {
             parameter,
-            nominal: g.nominal,
-            derivatives: [d.shift, d.fresh, d.eol, s.delta_vth, s.delta_kp_over_kp],
+            nominal,
+            derivatives,
         });
+    }
+    let temperature = rows
+        .iter_mut()
+        .find(|r| r.parameter == "temperature_k")
+        .ok_or("missing aging temperature axis")?;
+    for (slope, passive) in temperature.derivatives.iter_mut().zip(thermal) {
+        *slope += passive;
     }
     if !params.is_empty() {
         let mut by_name: BTreeMap<_, _> = rows

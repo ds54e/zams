@@ -10654,6 +10654,7 @@ impl<'a> Expansion<'a> {
         self.rf
             .resistor_noise
             .append(&mut devices.rf.resistor_noise);
+        self.rf.passive_tc.append(&mut devices.rf.passive_tc);
         self.rf
             .resistor_nominals
             .append(&mut devices.rf.resistor_nominals);
@@ -10805,6 +10806,7 @@ impl<'a> Expansion<'a> {
                 let _ = writeln!(std::io::stderr(), "warning: {warning}");
             }
         }
+        self.rf.passive_tc.append(&mut self.passives.passive_tc);
         self.rf
             .resistor_nominals
             .append(&mut self.passives.resistor_nominals);
@@ -10928,12 +10930,16 @@ impl<'a> Expansion<'a> {
         } else {
             None
         };
+        let mut tracks_ambient = scope.local_temp.is_none();
         let dtemp = if cmd.starts_with('r') {
             match (dtemp, take_passive_parameter(&mut fields, &["temp"])?) {
                 (Some(_), Some(_)) => {
                     return Err(format!("{cmd}: specify only one of temp and dtemp").into())
                 }
-                (None, Some(expr)) => Some(scope.value(&expr, seed.named("temp"))? - ambient),
+                (None, Some(expr)) => {
+                    tracks_ambient = false;
+                    Some(scope.value(&expr, seed.named("temp"))? - ambient)
+                }
                 (other, None) => other,
             }
         } else {
@@ -11002,6 +11008,9 @@ impl<'a> Expansion<'a> {
                 }
                 None => (),
                 Some(passive::Binding::Geometry(text)) => {
+                    if !tracks_ambient {
+                        self.passives.passive_tc.remove(&scope.name(&cmd));
+                    }
                     if cmd.starts_with('r') && offset != 0. {
                         self.model_resistor_offsets
                             .entry(scope.definition.clone())
@@ -11100,6 +11109,11 @@ impl<'a> Expansion<'a> {
                     "{cmd}: TC1/TC2 temperature factor must be finite and positive"
                 )
                 .into());
+            }
+            if tracks_ambient && (tc1 != 0. || tc2 != 0.) {
+                self.rf
+                    .passive_tc
+                    .insert(scope.name(&cmd), (tc1 + 2. * delta * tc2) / factor);
             }
             (nominal, factor, m, tc1, tc2)
         };

@@ -25,6 +25,7 @@ pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
 #[derive(Default)]
 pub(super) struct Models {
     pub(super) noise: BTreeMap<String, resistor::Noise>,
+    pub(super) passive_tc: BTreeMap<String, f64>,
     pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) capacitor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
@@ -204,6 +205,12 @@ impl Models {
                 .unwrap_or(0.)
         };
         let factor = 1. + temp * (tc("tc1") + temp * tc("tc2"));
+        if tc("tc1") != 0. || tc("tc2") != 0. {
+            self.passive_tc.insert(
+                scope.name(cmd),
+                (tc("tc1") + 2. * temp * tc("tc2")) / factor,
+            );
+        }
         let scale = *instance.get("scale").unwrap_or(&1.);
         let m = *instance.get("m").unwrap_or(&1.);
         instance_key.audit_copies(&scope.name(cmd), m);
