@@ -8481,6 +8481,7 @@ impl Simulator {
                 }
             }
             end = self.circuit.limit_rate_crossings(self.time, end);
+            end = self.circuit.limit_line_excursions(self.time, end);
             let h = end - self.time;
             if let Some(capture) = &self.circuit.forensics {
                 capture.trial(end, h, method, breakpoint);

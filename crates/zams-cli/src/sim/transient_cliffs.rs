@@ -257,6 +257,54 @@ rl b 0 10k
 }
 
 #[test]
+fn issue_2388_biased_cable_preserves_delayed_pulses() -> Result<()> {
+    // Each 1 ns increment is only 1/4096 V. Both triangles miss the
+    // endpoints, midpoint and TR-BDF2 stage of the 1024..1280 ns trial.
+    let points = [(32, 1.), (160, -1.)]
+        .into_iter()
+        .flat_map(|(start, sign)| {
+            (0..=64).map(move |i| {
+                let v = 1. + sign * f64::from(i.min(64 - i)) / 4096.;
+                format!("{}n {v}", start + i)
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let deck = format!(
+        "biased line with a matched source and a 3 Z0 load
+v1 s 0 pwl(0 1 {points} 1024n 1)
+rs s a 64
+t1 a 0 b 0 z0=64 td=1024n
+rl b 0 192
+.options reltol=1e-3 method=trbdf2
+.tran 256n 1280n 0 256n
+.meas tran peak max v(b)
+.end"
+    );
+    let (peak, bytes) = transient_wave(&deck, "v(b),v(s)", 200)?;
+    // With Rs = Z0 the launched V + Z0 I equals the source voltage.
+    // The load sees 3/4 of that wave after one flight.
+    assert!((peak - 0.75 * (1. + 1. / 128.)).abs() < 1e-12, "{peak}");
+    let mut wave = Reader::open(io::Cursor::new(bytes))?;
+    let n = wave.rows();
+    let time = wave.samples(0, 0..n)?;
+    let far = wave.samples(1, 0..n)?;
+    let dip = far.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!((dip - 0.75 * (1. - 1. / 128.)).abs() < 1e-12, "{dip}");
+    let triangle = |dt: f64| (32. - dt.abs()).max(0.) / 4096.;
+    for (&t, &v) in time.iter().zip(&far) {
+        let expected = 0.75 * (1. + triangle(t * 1e9 - 1088.) - triangle(t * 1e9 - 1216.));
+        // The quadratic interpolant can round the last cell of a ramp.
+        // Its u(1-u) correction is at most 1/4 of one load increment.
+        assert!(
+            (v - expected).abs() <= 0.75 / 4096. / 4.,
+            "{t}: {v} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn issue_2389_smooth_capacitors_match_integrated_charge() -> Result<()> {
     use std::time::{Duration, Instant};
 

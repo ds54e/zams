@@ -819,6 +819,55 @@ impl Circuit {
             .zip(&self.line_history[self.core.tlines.len()..])
     }
 
+    // A series of sub-tolerance launch increments can turn around and
+    // return to bias between trial samples. Track each running extremum
+    // until the wave has moved away from it by a full voltage tolerance.
+    // Leave monotone segments to the usual curvature control.
+    pub(crate) fn limit_line_excursions(&self, start: f64, mut end: f64) -> f64 {
+        let [rel, _, abs] = self.core.tolerances;
+        let above = |x: f64, y: f64| x - y > abs + rel * x.abs().max(y.abs());
+        for (line, hist) in self.core.tlines.iter().zip(self.line_history.iter()) {
+            let td = line.spec.td;
+            if line.internal || end <= td {
+                continue;
+            }
+            let next = hist.bracket(|p| p.time + td <= start).1;
+            if next.is_none_or(|p| p.time + td >= end) {
+                continue;
+            }
+            let [a, b] = [start, end].map(|t| hist.delayed_before(t, td, Some(hist), end));
+            end = hist.samples.read(|samples| {
+                let mut high = a.map(|v| (v, start));
+                let mut low = high;
+                let knots = samples
+                    .iter()
+                    .map(|p| (p.time + td, p.left))
+                    .skip_while(|&(t, _)| t <= start)
+                    .take_while(|&(t, _)| t < end);
+                let mut limit = end;
+                for (t, wave) in knots.chain([(end, b)]) {
+                    for (k, v) in wave.into_iter().enumerate() {
+                        if v > high[k].0 {
+                            high[k] = (v, t);
+                        } else if above(high[k].0, a[k].max(v)) {
+                            limit = limit.min(high[k].1);
+                        }
+                        if v < low[k].0 {
+                            low[k] = (v, t);
+                        } else if above(a[k].min(v), low[k].0) {
+                            limit = limit.min(low[k].1);
+                        }
+                    }
+                    if limit < end {
+                        break;
+                    }
+                }
+                limit
+            });
+        }
+        end
+    }
+
     // Breakpoints carry discontinuities and slope changes. A smooth launch
     // can still traverse many accepted cells in one step at the receiver.
     // Sample the prescribed wave itself, including on a multistep restart.
