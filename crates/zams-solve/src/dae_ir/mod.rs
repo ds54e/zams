@@ -20,7 +20,10 @@ pub use assembly::{
 };
 pub(crate) use compact::Projection;
 pub use compact::{Bsim4, LevelOne};
-pub use devices::{Capacitor, Diode, Inductor, Mosfet, Resistor, Vccs, Vcvs, VoltageSource};
+pub use devices::{
+    Capacitor, Cccs, Ccvs, Diode, Inductor, Mosfet, MutualInductance, Resistor, Vccs, Vcvs,
+    VoltageSource,
+};
 pub use stamp::{Binder, Branch, Entry, Law, Slot, Stamp};
 
 pub const GROUND: usize = usize::MAX;

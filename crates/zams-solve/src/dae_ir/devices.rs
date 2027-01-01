@@ -328,3 +328,115 @@ impl DeviceIr for Vcvs {
         out.put(slots.1, drop(at, self.pins) - g * v, [1., -1., -g, g], [-v]);
     }
 }
+
+/// K card between two KVL rows. Each inductor still owns its self flux.
+/// The coupling coefficient is signed according to the winding orientations.
+#[derive(Clone, Copy)]
+pub struct MutualInductance {
+    pub branches: [usize; 2],
+    pub inductances: [usize; 2],
+    pub coupling: usize,
+}
+
+impl DeviceIr for MutualInductance {
+    type Slots = [Branch<1, 3>; 2];
+
+    fn is_affine(&self) -> bool {
+        true
+    }
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        let [a, z] = self.branches;
+        assert!(a != z && a != super::GROUND && z != super::GROUND);
+        let [l1, l2] = self.inductances;
+        [(a, z), (z, a)].map(|(row, col)| {
+            b.branch(
+                Law::Charge,
+                [row, super::GROUND],
+                [col],
+                [l1, l2, self.coupling],
+            )
+        })
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let [l1, l2] = self.inductances.map(|p| at.p[p]);
+        let [a, b] = [l1, l2].map(crate::detmath::sqrt);
+        let m = at.p[self.coupling] * a * b;
+        for (&slot, &other) in slots.iter().zip(self.branches.iter().rev()) {
+            let i = at.x[other];
+            let flux = -m * i;
+            out.put(
+                slot,
+                flux,
+                [-m],
+                [0.5 * flux / l1, 0.5 * flux / l2, -(a * b) * i],
+            );
+        }
+    }
+}
+
+/// Current-controlled current source (F). Control is an MNA current row.
+#[derive(Clone, Copy)]
+pub struct Cccs {
+    pub pins: [usize; 2],
+    pub control: usize,
+    pub gain: usize,
+}
+
+impl DeviceIr for Cccs {
+    type Slots = Branch<1, 1>;
+
+    fn is_affine(&self) -> bool {
+        true
+    }
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        assert_ne!(self.control, super::GROUND);
+        b.branch(Law::Flow, self.pins, [self.control], [self.gain])
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let i = at.x[self.control];
+        let g = at.p[self.gain];
+        out.put(*slots, g * i, [g], [i]);
+    }
+}
+
+/// Current-controlled voltage source (H). Gain is a transresistance.
+#[derive(Clone, Copy)]
+pub struct Ccvs {
+    pub pins: [usize; 2],
+    pub branch: usize,
+    pub control: usize,
+    pub gain: usize,
+}
+
+impl DeviceIr for Ccvs {
+    type Slots = (Branch<1, 0>, Branch<3, 1>);
+
+    fn is_affine(&self) -> bool {
+        true
+    }
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        assert_ne!(self.control, super::GROUND);
+        let [p, n] = self.pins;
+        (
+            incidence(b, self.pins, self.branch),
+            b.branch(
+                Law::Flow,
+                [self.branch, super::GROUND],
+                [p, n, self.control],
+                [self.gain],
+            ),
+        )
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let i = at.x[self.control];
+        let g = at.p[self.gain];
+        out.put(slots.0, at.x[self.branch], [1.], []);
+        out.put(slots.1, drop(at, self.pins) - g * i, [1., -1., -g], [-i]);
+    }
+}

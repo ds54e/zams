@@ -712,20 +712,22 @@ fn lower_osdi_bsim4_matches_shipped_bits() -> Result<()> {
 
 #[test]
 fn lower_rejects_unported_devices_explicitly() -> Result<()> {
-    for expected in ["current-controlled source", "coupled", "DeviceEval"] {
+    for expected in ["switch", "DeviceEval"] {
         let mut b = z::CircuitBuilder::new();
         let a = b.node("a");
         b.resistor(a, z::GROUND, 100.);
         match expected {
-            "current-controlled source" => {
-                let v = b.voltage(a, z::GROUND, z::Source::Dc(1.));
-                b.vccs(a, z::GROUND, v, z::GROUND, 0.1);
-            }
-            "coupled" => {
-                let n = b.node("n");
-                let l1 = b.inductor(a, n, 0.1);
-                let l2 = b.inductor(n, z::GROUND, 0.2);
-                b.mutual_inductance("k", (l1, l2), (0.1, 0.2), 0.25);
+            "switch" => {
+                b.switch(z::Switch {
+                    p: a,
+                    n: z::GROUND,
+                    control: Some((a, z::GROUND)),
+                    ron: 1.,
+                    roff: 1e9,
+                    threshold: 1.,
+                    hysteresis: 0.1,
+                    on: false,
+                });
             }
             _ => {
                 b.nonlinear_capacitor(z::NonlinearCapacitor {
@@ -1268,5 +1270,108 @@ fn lowered_rl_adjoint_matches_complex_divider() -> Result<()> {
     let expected = Z::new(0., -w * r) / (z * z);
     assert_eq!(dual.gradient.len(), 1);
     assert!((dual.gradient[0] - expected).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn mutual_flux_and_current_controls_have_signed_parameter_columns() -> Result<()> {
+    use z::dae_ir::{Cccs, Ccvs, Inductor, MutualInductance};
+    let p = [0.25, 1., -0.5, 1.75, -3.];
+    let x = [0.31, -0.23, 0.17, 0.021, -0.17, -0.1];
+    let mut b = Builder::new(x.len(), p.len(), 1);
+    for inductance in 0..2 {
+        b.push(Inductor {
+            pins: [inductance, GROUND],
+            branch: 3 + inductance,
+            inductance,
+        });
+    }
+    b.push(MutualInductance {
+        branches: [3, 4],
+        inductances: [0, 1],
+        coupling: 2,
+    });
+    b.push(Cccs {
+        pins: [1, 2],
+        control: 3,
+        gain: 3,
+    });
+    b.push(Ccvs {
+        pins: [2, 0],
+        branch: 5,
+        control: 4,
+        gain: 4,
+    });
+    let mut ir: Ir = b.build();
+    let at = At::new(EvalMode::Ac, &x, &p);
+    let a = ir.assemble(at);
+    assert_eq!(a.get(Entry::C(3, 4)), 0.25);
+    assert_eq!(a.get(Entry::C(4, 3)), 0.25);
+    assert_eq!(a.get(Entry::Q(3)), -p[0] * x[3] + 0.25 * x[4]);
+    assert_eq!(a.get(Entry::Q(4)), -p[1] * x[4] + 0.25 * x[3]);
+    assert_eq!(a.get(Entry::F(2)), -p[3] * x[3] + x[5]);
+    assert_eq!(a.get(Entry::F(5)), x[2] - x[0] - p[4] * x[4]);
+    assert_eq!(a.get(Entry::J(2, 3)), -p[3]);
+    assert_eq!(a.get(Entry::J(5, 4)), -p[4]);
+    for (i, &scale) in p.iter().enumerate() {
+        let id = ParamId::Shared(i);
+        check_column(id, scale, ir.assemble_dp(at, id)?, |delta| {
+            let mut probe = p;
+            probe[i] += delta;
+            sample(&mut ir, &x, &probe)
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn lower_k_f_h_matches_every_shipped_bit_on_real_workers() -> Result<()> {
+    use z::dae_ir::lower::try_lower_circuit;
+    for k in [-0.625, 0., 0.75] {
+        let mut b = z::CircuitBuilder::new();
+        let [input, mid, out, sense] = ["in", "mid", "out", "sense"].map(|n| b.node(n));
+        let drive = b.voltage(input, z::GROUND, z::Source::Dc(0.75));
+        let primary = b.named_inductor("l1", input, mid, 4e-6)?;
+        let secondary = b.named_inductor("l2", out, z::GROUND, 9e-6)?;
+        b.mutual_inductance("k1", (primary, secondary), (4e-6, 9e-6), k);
+        b.vccs(out, mid, drive, z::GROUND, -1.5);
+        b.vcvs(sense, z::GROUND, drive, z::GROUND, 2.75);
+        b.resistor(mid, z::GROUND, 47.);
+        b.resistor(sense, out, 125.);
+        for _ in 0..4096 {
+            b.resistor(mid, z::GROUND, 8.15e8);
+        }
+        let c = b.build()?;
+        let x = [0.71, -0.12, -0.02, 0.019, 0.18, 0.035, -0.003, 0.021];
+        compare_lowering(&c, 0., &[&x, &[0.; 8], &[-0.; 8]])?;
+        let [i, j] = ["l1", "l2"].map(|name| c.branch(name).unwrap().0);
+        let mut baseline = None;
+        for workers in [1, 4, 8] {
+            let mut ir = try_lower_circuit(&c, workers)?;
+            assert_eq!(ir.assembly_threads(), workers);
+            let at = At::new(EvalMode::Ac, &x, &[]);
+            let a = ir.assemble(at);
+            let m = k * 0.002 * 0.003;
+            assert_eq!(a.get(Entry::C(i, j)), -m);
+            assert_eq!(a.get(Entry::C(j, i)), -m);
+            let bits: Vec<_> = a
+                .entries()
+                .iter()
+                .map(|&(entry, v)| (entry, v.to_bits()))
+                .collect();
+            assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+            assert!(ir.inductor_parameter(2).is_none());
+            assert!(ir.mutual_parameter(1).is_none());
+            for (id, slope, di, dj) in [
+                (ir.inductor_parameter(0), -0.5 * m / 4e-6, -x[i], 0.),
+                (ir.inductor_parameter(1), -0.5 * m / 9e-6, 0., -x[j]),
+                (ir.mutual_parameter(0), -6e-6, 0., 0.),
+            ] {
+                let (_, dq) = ir.assemble_dp(at, id.unwrap())?;
+                assert_eq!(dq[i], di + slope * x[j]);
+                assert_eq!(dq[j], dj + slope * x[i]);
+            }
+        }
+    }
     Ok(())
 }

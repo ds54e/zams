@@ -1,4 +1,4 @@
-# F1 Device/DAE IR · Stage 3 Phase 3
+# F1 Device/DAE IR · Stage 3 Phase 4
 
 The [core IR](../../crates/zams-solve/src/dae_ir/mod.rs) lives in
 `zams_solve::dae_ir`. This harness re-exports it and retains the fixtures,
@@ -28,9 +28,12 @@ cargo test --offline --locked -p zams-solve --test dae_ir_contract -- --nocaptur
 ```
 
 [Lowering](../../crates/zams-solve/src/dae_ir/lower.rs) freezes the source
-sample time and preserves MNA branch indices. Voltage sources and VCVSs
-own KVL rows. A VCCS uses its two control voltages directly. An uncoupled
-inductor stores −LI on its KVL row, so its fixed-state partial is −I.
+sample time and preserves MNA branch indices. Voltage sources, VCVSs and
+CCVSs own KVL rows. F and H sense branch currents in the same linear
+tables as G and E. Coupled inductors store −LᵢIᵢ − MIⱼ on each KVL row,
+where M = k√L₁√L₂. Frozen parameter columns cover self inductances followed
+by coupling coefficients and include both derivatives of mutual flux.
+Behavioral and constrained windings still fail lowering.
 Use an empty parameter slice for a frozen circuit. The mixed cell compares
 every F, Q, J and C bit at 1, 4 and 8 active workers, including signed zeros.
 It checks both input-referred and output noise at every decade from 10 Hz

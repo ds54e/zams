@@ -17,7 +17,8 @@ pub struct LoweredCircuit {
     ir: ir::Circuit<GenericAssembler>,
     folds: Vec<Fold>,
     mos: Vec<usize>,
-    inductances: Vec<f64>,
+    flux_params: Vec<f64>,
+    windings: usize,
     builtin_bsim4: bool,
     compensated: bool,
     has_native: bool,
@@ -43,11 +44,15 @@ impl LoweredCircuit {
         })
     }
 
-    /// One frozen shared column per uncoupled winding in registration order.
+    /// One frozen shared column per winding in registration order.
     pub fn inductor_parameter(&self, index: usize) -> Option<ir::ParamId> {
-        self.inductances
-            .get(index)
-            .map(|_| ir::ParamId::Shared(index))
+        (index < self.windings).then_some(ir::ParamId::Shared(index))
+    }
+
+    /// K coefficients follow the self inductances, in K registration order.
+    pub fn mutual_parameter(&self, index: usize) -> Option<ir::ParamId> {
+        (index < self.flux_params.len() - self.windings)
+            .then(|| ir::ParamId::Shared(self.windings + index))
     }
 
     pub fn assemble_dp(&mut self, at: At<'_>, id: ir::ParamId) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -55,10 +60,10 @@ impl LoweredCircuit {
             return Err(error("lowered circuit parameters are frozen"));
         }
         self.ir
-            .assemble_dp(At::new(EvalMode::CleanAudit, at.x, &self.inductances), id)
+            .assemble_dp(At::new(EvalMode::CleanAudit, at.x, &self.flux_params), id)
     }
 
-    /// Sensitivities to the frozen winding inductances, in registration
+    /// Sensitivities to the frozen inductances followed by K coefficients, in registration
     /// order, for a linear circuit with fixed AC excitation.
     pub fn ac_adjoint(
         &mut self,
@@ -67,7 +72,7 @@ impl LoweredCircuit {
         x: &[crate::Complex64],
         c: &[crate::Complex64],
     ) -> Result<ir::adjoint::Adjoint<crate::Complex64>> {
-        ir::adjoint::ac(lu, &mut self.ir, &self.inductances, hz, x, c)
+        ir::adjoint::ac(lu, &mut self.ir, &self.flux_params, hz, x, c)
     }
 
     /// Check noise capability before evaluating any sources. Like the shipped
@@ -82,7 +87,7 @@ impl LoweredCircuit {
         {
             return Err(error("invalid lowered noise evaluation point"));
         }
-        Ok(self.ir.assemble(At::noise(x, &self.inductances, hz)))
+        Ok(self.ir.assemble(At::noise(x, &self.flux_params, hz)))
     }
 
     /// Physical DAE or independent noise probe. Independent drives are
@@ -94,7 +99,7 @@ impl LoweredCircuit {
                 .try_noise(at.x, at.frequency_hz())
                 .expect("unsupported lowered noise probe");
         }
-        let at = At::new(at.mode(), at.x, &self.inductances);
+        let at = At::new(at.mode(), at.x, &self.flux_params);
         let mut folds = self.folds.iter();
         self.ir.assemble_with(at, |entry, inputs, terms| {
             let fold = folds.next().unwrap();
@@ -250,7 +255,64 @@ impl DeviceIr for Junction {
 struct Linear {
     q: ChargeModel,
     jac: Vec<(Entry, f64)>,
-    windings: Vec<usize>,
+    flux: Vec<FluxPartial>,
+}
+
+struct FluxPartial {
+    row: usize,
+    col: usize,
+    param: usize,
+    slope: f64,
+}
+
+// Q and C already include both -M entries in the shipped CSR. Bind
+// their parameter columns separately, even for an initially zero K.
+fn flux_partials(c: &Circuit) -> (Vec<f64>, Vec<FluxPartial>) {
+    let coils = &c.core.inductors;
+    let mut params = Vec::new();
+    let mut flux = Vec::new();
+    for (param, &(_, _, i, l)) in coils.iter().enumerate() {
+        params.push(l);
+        flux.push(FluxPartial {
+            row: i.0,
+            col: i.0,
+            param,
+            slope: -1.,
+        });
+    }
+    for (_, device) in c.core.sens_devices.ordinary() {
+        let &super::sens::Device::Mutual {
+            branches: (i, j),
+            inductances: (l1, l2),
+            k,
+        } = device
+        else {
+            continue;
+        };
+        let [p, q] = [i, j].map(|r| {
+            coils
+                .binary_search_by_key(&r, |v| v.2)
+                .expect("validated winding")
+        });
+        let [a, b] = [l1, l2].map(crate::detmath::sqrt);
+        let m = k * a * b;
+        for (row, col) in [(i.0, j.0), (j.0, i.0)] {
+            for (param, slope) in [
+                (p, -0.5 * m / l1),
+                (q, -0.5 * m / l2),
+                (params.len(), -(a * b)),
+            ] {
+                flux.push(FluxPartial {
+                    row,
+                    col,
+                    param,
+                    slope,
+                });
+            }
+        }
+        params.push(k);
+    }
+    (params, flux)
 }
 
 impl DeviceIr for Linear {
@@ -264,10 +326,9 @@ impl DeviceIr for Linear {
                 .map(|i| b.scalar(Entry::Q(i)))
                 .collect(),
             self.jac.iter().map(|&(entry, _)| b.scalar(entry)).collect(),
-            self.windings
+            self.flux
                 .iter()
-                .enumerate()
-                .map(|(p, &i)| b.scalar(Entry::Qp(i, p)))
+                .map(|d| b.scalar(Entry::Qp(d.row, d.param)))
                 .collect(),
         )
     }
@@ -278,8 +339,8 @@ impl DeviceIr for Linear {
         for (&slot, &(_, v)) in slots.1.iter().zip(&self.jac) {
             out.scalar(slot, v);
         }
-        for (&slot, &i) in slots.2.iter().zip(&self.windings) {
-            out.scalar(slot, -at.x[i]);
+        for (&slot, d) in slots.2.iter().zip(&self.flux) {
+            out.scalar(slot, d.slope * at.x[d.col]);
         }
     }
 }
@@ -318,27 +379,8 @@ impl DeviceIr for Local {
 fn validate(c: &Circuit) -> Result<()> {
     let core = &c.core;
     let reject = |what: &str| Err(error(format!("unsupported DAE lowering: {what}")));
-    if core.coupled_windings || core.has_winding_laws || !core.flux_loops.is_empty() {
-        return reject("coupled, behavioral or constrained inductor");
-    }
-    if core.controlled_sources != 0 {
-        // A KVL branch always has its KCL incidence immediately before the
-        // voltage term. That and a series -R I term are the only supported
-        // current controls. F/H cards otherwise share the G/E tables.
-        let incidence: std::collections::BTreeSet<_> =
-            core.kvl.iter().map(|k| k.voltage_term - 1).collect();
-        let current = |n: super::Node| n != super::GROUND && core.current_rows[n.0];
-        for (i, &(p, n, a, z, _)) in core.linear_branches.iter().enumerate() {
-            if (current(a) || current(z))
-                && !incidence.contains(&i)
-                && !(p == a
-                    && n == super::GROUND
-                    && z == super::GROUND
-                    && core.resistor_branches.values().any(|&r| r == p))
-            {
-                return reject("current-controlled source");
-            }
-        }
+    if core.has_winding_laws || !core.flux_loops.is_empty() {
+        return reject("behavioral or constrained inductor");
     }
     if !c.switches.is_empty() {
         return reject("switch");
@@ -408,7 +450,8 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
     validate(c)?;
     let core = &c.core;
     let dim = core.init.len();
-    let mut b = Builder::<GenericAssembler>::new(dim, core.inductors.len(), workers);
+    let (flux_params, flux) = flux_partials(c);
+    let mut b = Builder::<GenericAssembler>::new(dim, flux_params.len(), workers);
     let diode_start = 1 + core.linear_branches.len() + core.sources.len() + core.resistors.len();
     let local_start = diode_start + core.diodes.len();
     let native_start = local_start + core.devices.len();
@@ -445,11 +488,12 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
     b.push(Linear {
         q: core.q.clone(),
         jac,
-        windings: core.inductors.iter().map(|&(_, _, row, _)| row.0).collect(),
+        flux,
     });
     // These are the original MNA terms, including KCL incidence, KVL
-    // voltage differences and signed G/E controls. Keep the two E terms
-    // separate and defer independent V offsets to the same pass as I.
+    // voltage differences and signed G/E/F/H controls. For F/H, a is a
+    // branch current and z is ground. Preserve separate E/H voltage and
+    // control terms and defer independent V offsets to the same pass as I.
     for &(p, n, a, z, gain) in &core.linear_branches {
         b.push(Link {
             pins: [p.0, n.0],
@@ -540,7 +584,8 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
         ir,
         folds: folds.into_values().collect(),
         mos,
-        inductances: core.inductors.iter().map(|&(_, _, _, l)| l).collect(),
+        flux_params,
+        windings: core.inductors.len(),
         builtin_bsim4: !core.bsim4_batches.is_empty(),
         compensated: !core.groups.is_empty(),
         has_native: !core.recipes.is_empty(),
