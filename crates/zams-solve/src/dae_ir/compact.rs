@@ -1,5 +1,5 @@
 //! Reuse terminal laws only. F1 owns projection, accumulation and solves.
-use crate::{detmath, DeviceEval, EvalPoint, LocalStamp, Mos1};
+use crate::{error, DeviceEval, EvalPoint, LocalStamp, Mos1};
 use std::sync::Mutex;
 use zams_osdi::{abi, OsdiArena};
 
@@ -161,7 +161,7 @@ impl DeviceIr for LevelOne {
         let colored = self.model.flicker_noise_sources(&x).unwrap();
         let mut power = white[0].2;
         for (_, _, law) in colored {
-            power += law.pwr / detmath::pow(at.frequency_hz(), law.exp);
+            power += law.density(at.frequency_hz()).unwrap();
         }
         out.noise(slots.sources[0], power);
     }
@@ -172,20 +172,41 @@ impl DeviceIr for LevelOne {
 pub struct Bsim4 {
     arena: Box<Mutex<OsdiArena>>,
     rows: Vec<usize>,
+    sources: Vec<[usize; 2]>,
+    time: f64,
+    gmin: f64,
 }
 
 impl Bsim4 {
     pub fn new(arena: OsdiArena) -> Self {
-        let rows = arena
+        Self::try_at(arena, 0., 0.).expect("BSIM4 requires independent noise spectra")
+    }
+
+    pub(crate) fn try_at(mut arena: OsdiArena, time: f64, gmin: f64) -> crate::Result<Self> {
+        let rows: Vec<_> = arena
             .scatter()
             .local_to_external
             .iter()
             .map(|&i| i as usize)
             .collect();
-        Self {
+        // Freeze descriptor order including sources silent at zero bias.
+        // spectral_noise rejects coherent spectra before any slots are bound.
+        let sources: Vec<_> = arena
+            .spectral_noise(&vec![0.; rows.len()], 1.)
+            .map_err(|e| error(format!("unsupported BSIM4 noise: {e}")))?
+            .into_iter()
+            .map(|(p, n, _)| [node(p), node(n)])
+            .collect();
+        if sources.is_empty() {
+            return Err(error("missing BSIM4 noise descriptors"));
+        }
+        Ok(Self {
             arena: Box::new(Mutex::new(arena)),
             rows,
-        }
+            sources,
+            time,
+            gmin,
+        })
     }
 }
 
@@ -201,24 +222,35 @@ impl DeviceIr for Bsim4 {
     type Slots = Projection;
 
     fn bind(&self, b: &mut Binder<'_>) -> Projection {
-        let mut slots = self.bind_dae(b);
-        let mut arena = self.arena.lock().unwrap();
-        // spectral_noise rejects coherent sources. Freeze the descriptor
-        // order even for sources that vanish at the binding bias.
-        for (p, n, _) in arena
-            .spectral_noise(&vec![0.; self.rows.len()], 1.)
-            .unwrap()
-        {
-            slots.sources.push(b.noise([node(p), node(n)]));
+        let mut slots = Projection::new(b, &self.rows);
+        let arena = self.arena.lock().unwrap();
+        let map = arena.scatter();
+        for k in map.active_jacobian_indices() {
+            let (i, j) = map.jacobian[k];
+            let (r, c) = (self.rows[i as usize], self.rows[j as usize]);
+            slots.j.push((k, b.scalar(Entry::J(r, c))));
+            slots.c.push((k, b.scalar(Entry::C(r, c))));
         }
-        assert!(!slots.sources.is_empty());
+        slots
+            .sources
+            .extend(self.sources.iter().map(|&pins| b.noise(pins)));
         slots
     }
 
     fn eval(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
-        self.eval_at(slots, at, out, 0., 0.);
+        // Request Q and C even in DC so the initial charge is available.
+        let flags = match at.mode() {
+            EvalMode::Ac => abi::ANALYSIS_AC,
+            EvalMode::Tran => abi::ANALYSIS_TRAN,
+            _ => abi::ANALYSIS_DC,
+        };
+        let mut arena = self.arena.lock().unwrap();
+        let s = arena
+            .eval_dae_mapped(at.x, &self.rows, self.time, flags, self.gmin, true)
+            .unwrap();
+        assert!(!s.limited);
+        slots.put(out, s.f, s.q, s.jr, s.jq);
     }
-
     fn eval_noise(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         let x: Vec<_> = self.rows.iter().map(|&i| at.x[i]).collect();
         let psd = self
@@ -231,70 +263,5 @@ impl DeviceIr for Bsim4 {
         for (&slot, (_, _, value)) in slots.sources.iter().zip(psd) {
             out.noise(slot, value);
         }
-    }
-}
-
-impl Bsim4 {
-    fn bind_dae(&self, b: &mut Binder<'_>) -> Projection {
-        let mut slots = Projection::new(b, &self.rows);
-        let arena = self.arena.lock().unwrap();
-        let map = arena.scatter();
-        for k in map.active_jacobian_indices() {
-            let (i, j) = map.jacobian[k];
-            let (r, c) = (self.rows[i as usize], self.rows[j as usize]);
-            slots.j.push((k, b.scalar(Entry::J(r, c))));
-            slots.c.push((k, b.scalar(Entry::C(r, c))));
-        }
-        slots
-    }
-
-    fn eval_at(
-        &self,
-        slots: &Projection,
-        at: DaeEvalContract<'_>,
-        out: &mut Stamp<'_>,
-        time: f64,
-        gmin: f64,
-    ) {
-        // Request Q and C even in DC so the initial charge is available.
-        let flags = match at.mode() {
-            EvalMode::Ac => abi::ANALYSIS_AC,
-            EvalMode::Tran => abi::ANALYSIS_TRAN,
-            _ => abi::ANALYSIS_DC,
-        };
-        let mut arena = self.arena.lock().unwrap();
-        let s = arena
-            .eval_dae_mapped(at.x, &self.rows, time, flags, gmin, true)
-            .unwrap();
-        assert!(!s.limited);
-        slots.put(out, s.f, s.q, s.jr, s.jq);
-    }
-}
-
-/// Lowered DAE-only instance. Binding needs no noise capability or PSD
-/// probe, including for correlated-noise models.
-pub(crate) struct NativeDae {
-    model: Bsim4,
-    time: f64,
-    gmin: f64,
-}
-
-impl NativeDae {
-    pub(crate) fn new(arena: OsdiArena, time: f64, gmin: f64) -> Self {
-        Self {
-            model: Bsim4::new(arena),
-            time,
-            gmin,
-        }
-    }
-}
-
-impl DeviceIr for NativeDae {
-    type Slots = Projection;
-    fn bind(&self, b: &mut Binder<'_>) -> Projection {
-        self.model.bind_dae(b)
-    }
-    fn eval(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
-        self.model.eval_at(slots, at, out, self.time, self.gmin);
     }
 }

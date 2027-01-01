@@ -17,9 +17,9 @@ pub use crate::circuit::lower;
 pub use assembly::{
     Assembler, Assembly, Bound, Builder, Circuit, GenericAssembler, Register, Snapshot, Work,
 };
+pub(crate) use compact::Projection;
 pub use compact::{Bsim4, LevelOne};
-pub(crate) use compact::{NativeDae, Projection};
-pub use devices::{Capacitor, Diode, Mosfet, Resistor};
+pub use devices::{Capacitor, Diode, Inductor, Mosfet, Resistor, Vccs, Vcvs, VoltageSource};
 pub use stamp::{Binder, Branch, Entry, Law, Slot, Stamp};
 
 pub const GROUND: usize = usize::MAX;

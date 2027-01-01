@@ -17,6 +17,8 @@ pub struct LoweredCircuit {
     ir: ir::Circuit<GenericAssembler>,
     folds: Vec<Fold>,
     mos: Vec<usize>,
+    inductances: Vec<f64>,
+    builtin_bsim4: bool,
     compensated: bool,
     has_native: bool,
 }
@@ -41,18 +43,46 @@ impl LoweredCircuit {
         })
     }
 
-    pub fn assemble_dp(&mut self, at: At<'_>, id: ir::ParamId) -> Result<(Vec<f64>, Vec<f64>)> {
-        self.ir.assemble_dp(at, id)
+    /// One frozen shared column per uncoupled winding in registration order.
+    pub fn inductor_parameter(&self, index: usize) -> Option<ir::ParamId> {
+        self.inductances
+            .get(index)
+            .map(|_| ir::ParamId::Shared(index))
     }
 
-    /// Physical DAE probe. The snapshot does not contain a noise or
-    /// transient-history model. Independent drives are already included in F.
+    pub fn assemble_dp(&mut self, at: At<'_>, id: ir::ParamId) -> Result<(Vec<f64>, Vec<f64>)> {
+        if !at.p.is_empty() {
+            return Err(error("lowered circuit parameters are frozen"));
+        }
+        self.ir
+            .assemble_dp(At::new(EvalMode::CleanAudit, at.x, &self.inductances), id)
+    }
+
+    /// Check noise capability before evaluating any sources. Like the shipped
+    /// solver, the built-in BSIM4 tile supports DAE probes only.
+    pub fn try_noise(&mut self, x: &[f64], hz: f64) -> Result<&ir::Assembly> {
+        if self.builtin_bsim4 {
+            return Err(error("BSIM4 noise requires bsim4_ecl.osdi"));
+        }
+        if !(hz.is_finite() && hz > 0.)
+            || x.len() != self.ir.dim()
+            || x.iter().any(|v| !v.is_finite())
+        {
+            return Err(error("invalid lowered noise evaluation point"));
+        }
+        Ok(self.ir.assemble(At::noise(x, &self.inductances, hz)))
+    }
+
+    /// Physical DAE or independent noise probe. Independent drives are
+    /// included in F. Use try_noise for fallible capability checks.
     pub fn assemble(&mut self, at: At<'_>) -> &ir::Assembly {
-        assert_ne!(
-            at.mode(),
-            EvalMode::Noise,
-            "lowering supports DAE stamps only"
-        );
+        assert!(at.p.is_empty(), "lowered circuit parameters are frozen");
+        if at.mode() == EvalMode::Noise {
+            return self
+                .try_noise(at.x, at.frequency_hz())
+                .expect("unsupported lowered noise probe");
+        }
+        let at = At::new(at.mode(), at.x, &self.inductances);
         let mut folds = self.folds.iter();
         self.ir.assemble_with(at, |entry, inputs, terms| {
             let fold = folds.next().unwrap();
@@ -131,17 +161,66 @@ impl DeviceIr for Drive {
     }
 }
 
+// The linear tables have already folded parallel resistors and controlled
+// sources. Keep one noise law per original resistor, including private RS.
+struct ResistorSpectrum {
+    pins: [usize; 2],
+    white: f64,
+    resistance: f64,
+    series: bool,
+    model: Option<crate::ResistorNoise>,
+}
+
+impl DeviceIr for ResistorSpectrum {
+    type Slots = Slot;
+    fn bind(&self, b: &mut Binder<'_>) -> Slot {
+        b.noise(self.pins)
+    }
+    fn eval(&self, _: &Slot, _: At<'_>, _: &mut Stamp<'_>) {}
+
+    fn eval_noise(&self, slot: &Slot, at: At<'_>, out: &mut Stamp<'_>) {
+        let mut power = self.white;
+        if let Some(model) = self.model {
+            let [p, n] = self.pins.map(|i| at.voltage(i));
+            let r = self.resistance;
+            let law = if self.series {
+                // A promoted resistor drives its KVL row in V²/Hz.
+                let mut law = model.flicker(p);
+                law.pwr *= r * r;
+                law
+            } else {
+                model.flicker((p - n) / r)
+            };
+            power += law.density(at.frequency_hz()).unwrap();
+        }
+        out.noise(*slot, power);
+    }
+}
+
 struct Junction(Diode);
 
 impl DeviceIr for Junction {
-    type Slots = Branch<2, 0>;
+    type Slots = (Branch<2, 0>, Slot);
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let pins = [self.0.p.0, self.0.n.0];
-        b.branch(Law::Flow, pins, pins, [])
+        (b.branch(Law::Flow, pins, pins, []), b.noise(pins))
     }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         let (_, i, g) = self.0.operating_point(at.x);
-        out.put(*slots, i, [g, -g], []);
+        out.put(slots.0, i, [g, -g], []);
+    }
+    fn eval_noise(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
+        let d = &self.0;
+        let i = d.current(at.x);
+        let mut power = crate::device::shot_noise(i);
+        if d.kf != 0. {
+            let law = crate::PowerLaw {
+                pwr: d.kf * crate::detmath::pow(i.abs(), d.af),
+                exp: 1.,
+            };
+            power += law.density(at.frequency_hz()).unwrap();
+        }
+        out.noise(slots.1, power);
     }
 }
 
@@ -150,16 +229,22 @@ impl DeviceIr for Junction {
 struct Linear {
     q: ChargeModel,
     jac: Vec<(Entry, f64)>,
+    windings: Vec<usize>,
 }
 
 impl DeviceIr for Linear {
-    type Slots = (Vec<Slot>, Vec<Slot>);
+    type Slots = (Vec<Slot>, Vec<Slot>, Vec<Slot>);
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         (
             (0..self.q.lin.dim())
                 .map(|i| b.scalar(Entry::Q(i)))
                 .collect(),
             self.jac.iter().map(|&(entry, _)| b.scalar(entry)).collect(),
+            self.windings
+                .iter()
+                .enumerate()
+                .map(|(p, &i)| b.scalar(Entry::Qp(i, p)))
+                .collect(),
         )
     }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
@@ -168,6 +253,9 @@ impl DeviceIr for Linear {
         }
         for (&slot, &(_, v)) in slots.1.iter().zip(&self.jac) {
             out.scalar(slot, v);
+        }
+        for (&slot, &i) in slots.2.iter().zip(&self.windings) {
+            out.scalar(slot, -at.x[i]);
         }
     }
 }
@@ -206,14 +294,27 @@ impl DeviceIr for Local {
 fn validate(c: &Circuit) -> Result<()> {
     let core = &c.core;
     let reject = |what: &str| Err(error(format!("unsupported DAE lowering: {what}")));
-    if !core.inductors.is_empty() {
-        return reject("inductor");
-    }
-    if core.kvl.iter().any(|k| k.source.is_some()) {
-        return reject("voltage source");
+    if core.coupled_windings || core.has_winding_laws || !core.flux_loops.is_empty() {
+        return reject("coupled, behavioral or constrained inductor");
     }
     if core.controlled_sources != 0 {
-        return reject("controlled source");
+        // A KVL branch always has its KCL incidence immediately before the
+        // voltage term. That and a series -R I term are the only supported
+        // current controls. F/H cards otherwise share the G/E tables.
+        let incidence: std::collections::BTreeSet<_> =
+            core.kvl.iter().map(|k| k.voltage_term - 1).collect();
+        let current = |n: super::Node| n != super::GROUND && core.current_rows[n.0];
+        for (i, &(p, n, a, z, _)) in core.linear_branches.iter().enumerate() {
+            if (current(a) || current(z))
+                && !incidence.contains(&i)
+                && !(p == a
+                    && n == super::GROUND
+                    && z == super::GROUND
+                    && core.resistor_branches.values().any(|&r| r == p))
+            {
+                return reject("current-controlled source");
+            }
+        }
     }
     if !c.switches.is_empty() {
         return reject("switch");
@@ -269,7 +370,7 @@ fn validate(c: &Circuit) -> Result<()> {
     Ok(())
 }
 
-/// Freeze independent current drives at t = 0 and retain all MNA indices.
+/// Freeze independent current and voltage drives at t = 0 and retain all MNA indices.
 pub fn try_lower_circuit(c: &Circuit, workers: usize) -> Result<LoweredCircuit> {
     try_lower_circuit_at(c, workers, 0.)
 }
@@ -283,8 +384,8 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
     validate(c)?;
     let core = &c.core;
     let dim = core.init.len();
-    let mut b = Builder::<GenericAssembler>::new(dim, 0, workers);
-    let diode_start = 1 + core.linear_branches.len() + core.sources.len();
+    let mut b = Builder::<GenericAssembler>::new(dim, core.inductors.len(), workers);
+    let diode_start = 1 + core.linear_branches.len() + core.sources.len() + core.resistors.len();
     let local_start = diode_start + core.diodes.len();
     let native_start = local_start + core.devices.len();
 
@@ -320,7 +421,11 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
     b.push(Linear {
         q: core.q.clone(),
         jac,
+        windings: core.inductors.iter().map(|&(_, _, row, _)| row.0).collect(),
     });
+    // These are the original MNA terms, including KCL incidence, KVL
+    // voltage differences and signed G/E controls. Keep the two E terms
+    // separate and defer independent V offsets to the same pass as I.
     for &(p, n, a, z, gain) in &core.linear_branches {
         b.push(Link {
             pins: [p.0, n.0],
@@ -333,6 +438,16 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
             pins: [p.0, n.0],
             dc: c.source_value(DcTerms::CLEAN, index, time, false),
             tran: c.source_value(DcTerms::CLEAN, index, time, true),
+        });
+    }
+    for (i, &(_, _, resistance)) in core.resistors.iter().enumerate() {
+        let (p, n, white) = c.resistor_noise(i);
+        b.push(ResistorSpectrum {
+            pins: [p.0, n.0],
+            white,
+            resistance,
+            series: core.resistor_branches.contains_key(&i),
+            model: core.resistor_models.get(&i).copied(),
         });
     }
     for d in &core.diodes {
@@ -361,13 +476,13 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
         {
             return Err(error(format!("unmapped BSIM4 terminal on instance {i}")));
         }
-        b.push(ir::NativeDae::new(arena, time, recipe.gmin));
+        b.push(ir::Bsim4::try_at(arena, time, recipe.gmin)?);
     }
     let mut folds = BTreeMap::<Entry, Fold>::new();
     b.project_inputs(|entry, key| {
         let path = key.path;
         if matches!(entry, Entry::Noise(..)) {
-            return false;
+            return true;
         }
         // The shipped Q pass skips purely resistive devices altogether.
         // Adding their zero charge would erase the sign on empty rows.
@@ -401,6 +516,8 @@ pub fn try_lower_circuit_at(c: &Circuit, workers: usize, time: f64) -> Result<Lo
         ir,
         folds: folds.into_values().collect(),
         mos,
+        inductances: core.inductors.iter().map(|&(_, _, _, l)| l).collect(),
+        builtin_bsim4: !core.bsim4_batches.is_empty(),
         compensated: !core.groups.is_empty(),
         has_native: !core.recipes.is_empty(),
     })

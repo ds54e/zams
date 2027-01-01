@@ -340,6 +340,11 @@ impl<A: Assembler> Worker<A> {
 }
 
 impl<A: Assembler> Circuit<A> {
+    /// Number of equations, including branch currents.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
     /// Actual assembly concurrency, including the caller.
     pub fn assembly_threads(&self) -> usize {
         self.assembly_threads

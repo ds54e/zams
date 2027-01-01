@@ -183,3 +183,124 @@ impl DeviceIr for Mosfet {
         out.noise(slots.2, 4.0 * BOLTZMANN * 300.0 * (2.0 / 3.0) * gm);
     }
 }
+
+/// KCL incidence of a branch current, positive from pins[0] to pins[1].
+fn incidence(b: &mut Binder<'_>, pins: [usize; 2], row: usize) -> Branch<1, 0> {
+    assert_ne!(row, super::GROUND);
+    b.branch(Law::Flow, pins, [row], [])
+}
+
+fn drop(at: DaeEvalContract<'_>, [p, n]: [usize; 2]) -> f64 {
+    at.voltage(p) - at.voltage(n)
+}
+
+/// Independent voltage source. The branch row enforces Vp - Vn = V.
+#[derive(Clone, Copy)]
+pub struct VoltageSource {
+    pub pins: [usize; 2],
+    pub branch: usize,
+    pub voltage: usize,
+}
+
+impl DeviceIr for VoltageSource {
+    type Slots = (Branch<1, 0>, Branch<2, 1>);
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        let row = [self.branch, super::GROUND];
+        (
+            incidence(b, self.pins, self.branch),
+            b.branch(Law::Flow, row, self.pins, [self.voltage]),
+        )
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        out.put(slots.0, at.x[self.branch], [1.], []);
+        out.put(
+            slots.1,
+            drop(at, self.pins) - at.p[self.voltage],
+            [1., -1.],
+            [-1.],
+        );
+    }
+}
+
+/// Vp - Vn - d(L I)/dt = 0. The stored quantity on the KVL row is -flux.
+#[derive(Clone, Copy)]
+pub struct Inductor {
+    pub pins: [usize; 2],
+    pub branch: usize,
+    pub inductance: usize,
+}
+
+impl DeviceIr for Inductor {
+    type Slots = (Branch<1, 0>, Branch<2, 0>, Branch<1, 1>);
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        let row = [self.branch, super::GROUND];
+        (
+            incidence(b, self.pins, self.branch),
+            b.branch(Law::Flow, row, self.pins, []),
+            b.branch(Law::Charge, row, [self.branch], [self.inductance]),
+        )
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let i = at.x[self.branch];
+        let l = at.p[self.inductance];
+        out.put(slots.0, i, [1.], []);
+        out.put(slots.1, drop(at, self.pins), [1., -1.], []);
+        out.put(slots.2, -l * i, [-l], [-i]);
+    }
+}
+
+/// Voltage-controlled current source (G). Gain is in siemens.
+#[derive(Clone, Copy)]
+pub struct Vccs {
+    pub pins: [usize; 2],
+    pub control: [usize; 2],
+    pub gain: usize,
+}
+
+impl DeviceIr for Vccs {
+    type Slots = Branch<2, 1>;
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        b.branch(Law::Flow, self.pins, self.control, [self.gain])
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let g = at.p[self.gain];
+        let v = drop(at, self.control);
+        out.put(*slots, g * v, [g, -g], [v]);
+    }
+}
+
+/// Voltage-controlled voltage source (E), with an explicit output current.
+#[derive(Clone, Copy)]
+pub struct Vcvs {
+    pub pins: [usize; 2],
+    pub branch: usize,
+    pub control: [usize; 2],
+    pub gain: usize,
+}
+
+impl DeviceIr for Vcvs {
+    type Slots = (Branch<1, 0>, Branch<4, 1>);
+
+    fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
+        let row = [self.branch, super::GROUND];
+        let [p, n] = self.pins;
+        let [a, z] = self.control;
+        (
+            incidence(b, self.pins, self.branch),
+            b.branch(Law::Flow, row, [p, n, a, z], [self.gain]),
+        )
+    }
+
+    fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let g = at.p[self.gain];
+        let v = drop(at, self.control);
+        out.put(slots.0, at.x[self.branch], [1.], []);
+        out.put(slots.1, drop(at, self.pins) - g * v, [1., -1., -g, g], [-v]);
+    }
+}

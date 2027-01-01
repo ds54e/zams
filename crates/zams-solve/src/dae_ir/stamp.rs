@@ -11,7 +11,7 @@ pub enum Entry {
     C(usize, usize),
     Fp(usize, usize),
     Qp(usize, usize),
-    /// Independent KCL current PSD between the two rows, in A²/Hz.
+    /// Independent PSD between two rows, in A²/Hz (KCL) or V²/Hz (KVL).
     Noise(usize, usize),
 }
 

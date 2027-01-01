@@ -8,7 +8,8 @@ use zams_solve::dae_ir::{
     Assembly, Bsim4, Builder, Capacitor, Circuit, DaeEvalContract as At, Diode, Entry, EvalMode,
     GenericAssembler, LevelOne, Mos1Param, ParamId, Resistor, GROUND, PERMANENT_SHUNT_S,
 };
-use zams_solve::linear::{Matrix, SparseFactor};
+use zams_solve::linear::{Backend, Matrix, SparseFactor};
+use zams_solve::Complex64 as Z;
 use zams_solve::{self as z, DeviceEval, Mos1, MosType, Node, Result};
 
 type Ir = Circuit<GenericAssembler>;
@@ -49,29 +50,39 @@ fn shipped_with_instances(
     m.kf = 1e-29;
     b.named_mos1("m1", m);
     if let Some(path) = native {
-        const SHA: &str = "7bcbd269ec9af017b128abdbecc70da8cdbaab7a36d632fdfc02d9a0fdeff8cd";
-        // SAFETY: the loader verifies the Stage 2 Berkeley adapter image before dlopen.
-        unsafe { b.load_osdi_library_with_sha256(path, Some(SHA))? };
-        for _ in 0..instances {
-            b.add_osdi_instance(
-                "bsim4_ecl",
-                &[
-                    ("type".into(), 1.),
-                    ("vth0".into(), 0.45),
-                    ("k1".into(), 0.53),
-                    ("k2".into(), -0.0186),
-                    ("tnoimod".into(), 0.),
-                    ("fnoimod".into(), 0.),
-                    ("kf".into(), 1e-27),
-                ],
-                &[],
-                &[("w".into(), 2e-6), ("l".into(), 0.5e-6)],
-                &[d, g, s, z::GROUND],
-                27.,
-            )?;
-        }
+        add_bsim4(&mut b, path, [d, g, s], instances)?;
     }
     b.build()
+}
+
+fn add_bsim4(
+    b: &mut z::CircuitBuilder,
+    path: &Path,
+    [d, g, s]: [Node; 3],
+    instances: usize,
+) -> Result<()> {
+    const SHA: &str = "7bcbd269ec9af017b128abdbecc70da8cdbaab7a36d632fdfc02d9a0fdeff8cd";
+    // SAFETY: the loader verifies the Stage 2 Berkeley adapter image before dlopen.
+    unsafe { b.load_osdi_library_with_sha256(path, Some(SHA))? };
+    for _ in 0..instances {
+        b.add_osdi_instance(
+            "bsim4_ecl",
+            &[
+                ("type".into(), 1.),
+                ("vth0".into(), 0.45),
+                ("k1".into(), 0.53),
+                ("k2".into(), -0.0186),
+                ("tnoimod".into(), 0.),
+                ("fnoimod".into(), 0.),
+                ("kf".into(), 1e-27),
+            ],
+            &[],
+            &[("w".into(), 2e-6), ("l".into(), 0.5e-6)],
+            &[d, g, s, z::GROUND],
+            27.,
+        )?;
+    }
+    Ok(())
 }
 
 fn bind(reference: &z::Circuit, loads: usize, workers: usize) -> Result<Ir> {
@@ -665,6 +676,11 @@ I1 0 a 0.01";
     let c = b.build()?;
     let mut x = c.initial();
     x[..3].copy_from_slice(&X);
+    let mut ir = z::dae_ir::lower::try_lower_circuit(&c, 1)?;
+    let Err(e) = ir.try_noise(&x, 10.) else {
+        panic!("missing BSIM4 noise")
+    };
+    assert!(e.to_string().contains("bsim4_ecl.osdi"));
     compare_lowering(&c, 0., &[&x])
 }
 
@@ -689,15 +705,21 @@ fn lower_osdi_bsim4_matches_shipped_bits() -> Result<()> {
 
 #[test]
 fn lower_rejects_unported_devices_explicitly() -> Result<()> {
-    for expected in ["voltage source", "controlled source", "DeviceEval"] {
+    for expected in ["current-controlled source", "coupled", "DeviceEval"] {
         let mut b = z::CircuitBuilder::new();
         let a = b.node("a");
         b.resistor(a, z::GROUND, 100.);
         match expected {
-            "voltage source" => {
-                b.voltage(a, z::GROUND, z::Source::Dc(1.));
+            "current-controlled source" => {
+                let v = b.voltage(a, z::GROUND, z::Source::Dc(1.));
+                b.vccs(a, z::GROUND, v, z::GROUND, 0.1);
             }
-            "controlled source" => b.vccs(a, z::GROUND, a, z::GROUND, 0.1),
+            "coupled" => {
+                let n = b.node("n");
+                let l1 = b.inductor(a, n, 0.1);
+                let l2 = b.inductor(n, z::GROUND, 0.2);
+                b.mutual_inductance("k", (l1, l2), (0.1, 0.2), 0.25);
+            }
             _ => {
                 b.nonlinear_capacitor(z::NonlinearCapacitor {
                     terminals: [a, z::GROUND],
@@ -711,6 +733,219 @@ fn lower_rejects_unported_devices_explicitly() -> Result<()> {
             panic!("dropped {expected}")
         };
         assert!(e.to_string().contains(expected), "{e}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mna_parameter_columns_and_kvl_signs() -> Result<()> {
+    use z::dae_ir::{Inductor, Vccs, Vcvs, VoltageSource};
+    let x = [0.7, -0.2, 0.31, 0.032, -0.4, 0.07];
+    let p = [1.2, 0.3, 0.01, -2.];
+    let mut b = Builder::new(x.len(), p.len(), 1);
+    b.push(VoltageSource {
+        pins: [0, GROUND],
+        branch: 3,
+        voltage: 0,
+    });
+    b.push(Inductor {
+        pins: [0, 1],
+        branch: 4,
+        inductance: 1,
+    });
+    b.push(Vccs {
+        pins: [1, 2],
+        control: [0, 2],
+        gain: 2,
+    });
+    b.push(Vcvs {
+        pins: [2, GROUND],
+        control: [1, 0],
+        branch: 5,
+        gain: 3,
+    });
+    let mut ir: Ir = b.build();
+    let at = At::new(EvalMode::CleanAudit, &x, &p);
+    let a = ir.assemble(at);
+    assert_eq!(a.get(Entry::F(0)), x[3] + x[4]);
+    assert_eq!(a.get(Entry::F(1)), -x[4] + p[2] * (x[0] - x[2]));
+    assert_eq!(a.get(Entry::F(3)), x[0] - p[0]);
+    assert_eq!(a.get(Entry::F(4)), x[0] - x[1]);
+    assert_eq!(a.get(Entry::F(5)), x[2] - p[3] * (x[1] - x[0]));
+    assert_eq!(a.get(Entry::Q(4)), -p[1] * x[4]);
+    assert_eq!(a.get(Entry::C(4, 4)), -p[1]);
+    assert_eq!(a.get(Entry::Qp(4, 1)), -x[4]);
+    for (i, &scale) in p.iter().enumerate() {
+        let id = ParamId::Shared(i);
+        check_column(id, scale, ir.assemble_dp(at, id)?, |delta| {
+            let mut probe = p;
+            probe[i] += delta;
+            sample(&mut ir, &x, &probe)
+        });
+    }
+    Ok(())
+}
+
+fn mna_cell(native: Option<&Path>) -> Result<z::Circuit> {
+    let mut b = z::parse_spice_str("MNA cell\n.options gmin=0", None)?.builtin_builder()?;
+    let [d, g, s, rail] = ["d", "g", "s", "rail"].map(|v| b.node(v));
+    b.named_voltage("vin", rail, z::GROUND, z::Source::Dc(0.5), Z::new(1., 0.))?;
+    assert_eq!(b.inductor(rail, d, 2.7e-6), Node(5));
+    b.vcvs(g, z::GROUND, rail, z::GROUND, 1.8);
+    b.vccs(s, z::GROUND, d, s, -1.5e-4);
+    b.capacitor(d, s, 2.5e-12);
+    b.named_spice_resistor("rs", s, z::GROUND, 680., Some(345.))?;
+    b.set_resistor_noise(
+        &[(
+            "rs".into(),
+            z::ResistorNoise {
+                enabled: true,
+                kf: 1.7e-19,
+                af: 1.1,
+                ef: 0.9,
+                copies: 2.,
+            },
+        )]
+        .into(),
+    )?;
+    // Parallel contributors reach the eight-worker threshold. Keep these
+    // on a separate pair from channel and junction noise.
+    for _ in 0..8192 {
+        b.resistor(d, z::GROUND, 1.3e8);
+    }
+    b.diode_model(
+        d,
+        s,
+        z::DiodeModel {
+            isat: 4e-13,
+            vt: 0.031,
+            kf: 2.3e-16,
+            af: 1.2,
+            ..Default::default()
+        },
+    )?;
+    let mut m = Mos1::new(MosType::Nmos, d, g, s, z::GROUND);
+    m.gmin = 0.;
+    m.kf = 1e-29;
+    b.named_mos1("m1", m);
+    if let Some(path) = native {
+        add_bsim4(&mut b, path, [d, g, s], 1)?;
+    }
+    b.build()
+}
+
+fn noise_transfer(a: &Assembly, n: usize, hz: f64, output: usize) -> Result<Vec<Z>> {
+    let omega = std::f64::consts::TAU * hz;
+    let mut block = Matrix::new(2 * n);
+    for &(key, value) in a.entries() {
+        match key {
+            Entry::J(i, j) => {
+                block.add(i, j, value);
+                block.add(i + n, j + n, value);
+            }
+            Entry::C(i, j) => {
+                block.add(i, j + n, -omega * value);
+                block.add(i + n, j, omega * value);
+            }
+            _ => {}
+        }
+    }
+    let mut lu = SparseFactor::analyze(&block)?;
+    lu.factor(&block)?;
+    let mut rhs = vec![0.; 2 * n];
+    rhs[output] = 1.;
+    lu.solve_transpose(&mut rhs, &mut vec![0.; 2 * n]);
+    Ok((0..n).map(|i| Z::new(rhs[i], -rhs[i + n])).collect())
+}
+
+fn check_mna_cell(native: Option<&Path>) -> Result<()> {
+    let c = mna_cell(native)?;
+    let op = c.inspect_operating_point(&Backend::Auto)?;
+    let x = op.bias();
+    assert_eq!(x.len(), 7);
+    compare_lowering(
+        &c,
+        0.,
+        &[x, &[0.; 7], &[-0., 0.82, 0.4, -0., 0.003, -0.021, 0.1]],
+    )?;
+    let grid = [10., 100., 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+    let reference = c.noise_sweep(&grid, (Node(2), z::GROUND), "vin", &Backend::Auto)?;
+    assert_eq!(reference.len(), grid.len());
+    let mut baseline = None;
+    for workers in [1, 4, 8] {
+        let mut ir = z::dae_ir::lower::try_lower_circuit(&c, workers)?;
+        assert_eq!(ir.assembly_threads(), workers);
+        let id = ir.inductor_parameter(0).unwrap();
+        let at = At::new(EvalMode::Ac, x, &[]);
+        let (df, dq) = ir.assemble_dp(at, id)?;
+        assert!(df.iter().all(|&v| v == 0.));
+        assert_ne!(x[5], 0.);
+        assert_eq!(dq, [0., 0., 0., 0., 0., -x[5], 0.]);
+        let mut words = Vec::new();
+        let mut peak = 0_f64;
+        for (&hz, expected) in grid.iter().zip(&reference) {
+            let h = noise_transfer(ir.assemble(at), x.len(), hz, 2)?;
+            let noise = ir.assemble(At::noise(x, &[], hz));
+            let psd = noise.output_psd(|i| h[i]);
+            // Circuit projects each source individually, whereas the IR
+            // sums parallel spectra before applying the squared gain.
+            let input = psd / h[4].norm2(); // unit excitation on Vin's KVL row
+            for (value, target) in [(psd, expected.output_psd), (input, expected.input_psd)] {
+                let rel = (value / target - 1.).abs();
+                assert!(
+                    target > 0. && rel <= 1e-12,
+                    "{hz} Hz: {value:e} vs {target:e}, relative {rel:e}"
+                );
+                peak = peak.max(rel);
+                words.push(value.to_bits());
+            }
+            words.extend(noise.entries().iter().map(|(_, v)| v.to_bits()));
+        }
+        eprintln!(
+            "{workers}T BSIM4={} max relative input/output PSD error {peak:e}",
+            native.is_some()
+        );
+        assert_eq!(&words, baseline.get_or_insert_with(|| words.clone()));
+    }
+    Ok(())
+}
+
+#[test]
+fn lowered_mna_and_noise_match_shipped_across_decades() -> Result<()> {
+    check_mna_cell(None)?;
+    let path = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if osdi_dir::configured_dir().is_some() || path.try_exists().unwrap() {
+        check_mna_cell(Some(&path))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lower_lexical_mna_keeps_branch_order_and_voltage_bias() -> Result<()> {
+    let c = z::parse_spice_str(
+        "branch order
+.options gmin=0
+V1 in 0 DC 0.73 PWL(0 0 1 1)
+L1 in mid 2u
+R1 mid 0 1370
+C1 mid 0 0.7n
+G1 mid 0 out mid 0.001
+E1 out 0 in mid 2
+D1 mid 0 1p 0.027",
+        None,
+    )?
+    .builtin_builder()?
+    .build()?;
+    let x = [0.35, -0.02, 0.31, 0.018, 0.53, -0.008];
+    compare_lowering(&c, 0.25, &[&x, &[-0.; 6]])?;
+    let mut ir = z::dae_ir::lower::try_lower_circuit_at(&c, 1, 0.25)?;
+    let v = c.branch("v1").unwrap().0;
+    let input = x[c.node("in").unwrap().0];
+    for (mode, drive) in [(EvalMode::Dc, 0.73), (EvalMode::Tran, 0.25)] {
+        assert_eq!(
+            ir.assemble(At::new(mode, &x, &[])).get(Entry::F(v)),
+            input - drive
+        );
     }
     Ok(())
 }
