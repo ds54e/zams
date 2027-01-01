@@ -83,6 +83,70 @@ Rd d 0 1k
 }
 
 #[test]
+fn issue_2267_typed_domains_use_the_same_rails_at_validation_and_newton() {
+    let f = Fixture::new();
+    for (law, expected) in [
+        ("V(a)/V(b)", 0.5),
+        ("sqrt(V(b))", 2.),
+        ("ln(V(b))", 4_f64.ln()),
+    ] {
+        fs::write(
+            f.0.join("load.vams"),
+            format!(
+                "module law(inout electrical a,b,o);
+        analog I(o) <+ -{law};
+        endmodule"
+            ),
+        )
+        .unwrap();
+        let deck = |rail: &str, analysis: &str| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!("typed domains\nVa a 0 2\nVb {rail}\nR1 o 0 1\n{analysis}\n.end"),
+            )
+            .unwrap()
+        };
+        for (cmd, analysis) in [
+            ("dc", ".op"),
+            ("sim", ".tran 1u 2u"),
+            ("ac", ".ac lin 1 1k 1k"),
+        ] {
+            deck("b 0 DC 4 AC 1", analysis);
+            let (trace, _) = f.identical_traces(&[
+                cmd,
+                "bench.sp",
+                "--probe",
+                "v(o)",
+                "--typed-vams",
+                "load.vams",
+            ]);
+            if cmd != "ac" {
+                let v = trace
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .rsplit(',')
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap();
+                assert!((v - expected).abs() < 1e-14, "{trace}");
+            }
+        }
+        deck("0 b 0", ".nodeset v(b)=1\n.op");
+        let run = f.run(&[
+            "dc",
+            "bench.sp",
+            "--probe",
+            "v(o)",
+            "--typed-vams",
+            "load.vams",
+        ]);
+        assert!(!run.status.success(), "{run:?}");
+    }
+}
+
+#[test]
 fn issue_2348_only_synthetic_stop_requests_can_retry() {
     let f = Fixture::new();
     for (task, guard, limit) in [

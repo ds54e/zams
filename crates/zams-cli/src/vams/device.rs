@@ -232,6 +232,10 @@ impl TypedDevice {
 }
 
 impl DeviceEval for TypedDevice {
+    fn needs_supply_seed(&self) -> bool {
+        true
+    }
+
     fn allows_dc_prediction(&self) -> bool {
         false
     }

@@ -369,6 +369,12 @@ pub trait DeviceEval: Send + Sync {
         None
     }
 
+    /// Sample only after independent grounded supplies are known. A typed
+    /// multiport can have a restricted domain without being a two-pin B law.
+    fn needs_supply_seed(&self) -> bool {
+        self.behavioral_source().is_some()
+    }
+
     /// A finite change in a DC control can switch the law discontinuously.
     fn has_dc_discontinuity(&self) -> bool {
         false

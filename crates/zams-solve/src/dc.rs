@@ -2509,7 +2509,7 @@ impl Circuit {
         if !terms.cold_init {
             return Ok(None);
         }
-        let hinted = self.core.has_behavioral_sources
+        let hinted = self.core.needs_supply_seed
             || !self.core.nodeset.is_empty()
             || self.core.dc_voltage_rows.iter().any(|&i| guess[i] != 0.);
         if !hinted && self.core.diode_supplies.is_empty() {

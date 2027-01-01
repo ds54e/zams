@@ -4613,6 +4613,7 @@ impl CircuitBuilder {
         let mut kind = vec![StorageKind::Linear; dim];
         let mut corners = Vec::new();
         let mut behavioral_sources = Vec::new();
+        let mut seeded_devices = Vec::new();
         for (index, dev) in self.devices.iter().enumerate() {
             let nodes = dev.0.nodes();
             if nodes.is_empty() || !nodes.iter().copied().all(valid) {
@@ -4622,6 +4623,9 @@ impl CircuitBuilder {
             // from controlled KVL rows and behavioral placeholders.
             if dev.0.behavioral_source().is_some() {
                 behavioral_sources.push(index);
+            }
+            if dev.0.needs_supply_seed() {
+                seeded_devices.push(index);
             } else {
                 validate_initial_stamp(&*dev.0, &self.init)?;
             }
@@ -4970,6 +4974,7 @@ impl CircuitBuilder {
                     )
                 }),
             has_behavioral_sources: !behavioral_sources.is_empty(),
+            needs_supply_seed: !seeded_devices.is_empty(),
             has_winding_laws: !winding_laws.is_empty(),
             has_native_flow_storage,
             difference_inputs: self.difference_inputs,
@@ -5162,7 +5167,7 @@ impl CircuitBuilder {
             circuit.restore_inputs()?;
             circuit.dcop_cache = None;
             circuit.bind_workspace(self.arenas);
-            return circuit.validate_assembly(behavioral_sources);
+            return circuit.validate_assembly(seeded_devices);
         }
         // Keep the damping of resistive feeds to nonlinear terminals, but
         // never couple separate DC networks through ground or capacitance.
@@ -5410,23 +5415,23 @@ impl CircuitBuilder {
             drivers: Drivers::new(self.drivers.into()),
             switches: self.switches.into(),
         };
-        circuit.validate_assembly(behavioral_sources)
+        circuit.validate_assembly(seeded_devices)
     }
 }
 
 impl Circuit {
-    fn validate_assembly(self, behavioral_sources: Vec<usize>) -> Result<Self> {
+    fn validate_assembly(self, seeded_devices: Vec<usize>) -> Result<Self> {
         if self.core.has_negative_capacitance {
             self.validate_capacitance()?;
         }
-        if !behavioral_sources.is_empty() {
+        if !seeded_devices.is_empty() {
             let terms = DcTerms {
                 cold_init: true,
                 ..DcTerms::CLEAN
             };
             let seed = self.cold_dc_seed(0., &self.core.init, terms)?;
             let bias = seed.as_deref().unwrap_or(&self.core.init);
-            for index in behavioral_sources {
+            for index in seeded_devices {
                 let dev = &*self.core.devices[index].0;
                 validate_initial_stamp(dev, bias)?;
             }
@@ -5781,6 +5786,7 @@ struct DeviceLaws {
     flux_loops: BTreeMap<Node, FluxLoop>,
     die: thermal::Die,
     has_behavioral_sources: bool,
+    needs_supply_seed: bool,
     has_winding_laws: bool,
     has_native_flow_storage: bool,
     difference_inputs: BTreeMap<Node, [Node; 2]>,
