@@ -9,6 +9,7 @@ use super::{
     segmented::{Segmented, WaveTap, MAX_SECTIONS},
     PassiveModel,
 };
+use crate::detmath;
 use crate::{error, CircuitBuilder, Complex64 as C, Node, Result, Tline};
 use std::{f64::consts::TAU, ops::RangeInclusive, sync::Arc};
 
@@ -54,9 +55,9 @@ impl DjordjevicSarkar {
         let log_ratio = |a: f64, b: f64| {
             let q = (a - b) / b;
             if q.is_finite() {
-                q.ln_1p()
+                detmath::log1p(q)
             } else {
-                a.ln() - b.ln()
+                detmath::log(a) - detmath::log(b)
             }
         };
         let span = log_ratio(hi, lo);
@@ -65,12 +66,13 @@ impl DjordjevicSarkar {
         // Separate scales keep the angle difference accurate both far above
         // the band and for adjacent floating-point corner frequencies.
         let top = f.max(hi);
-        let angle = (y * (width / top)).atan2(x * (hi / top) + y * (f / top));
+        let angle = detmath::atan2(y * (width / top), x * (hi / top) + y * (f / top));
         let q = width / scale;
         let re = if q < 1e150 {
-            0.5 * (q * (hi / scale + x) / (x * x + y * y)).ln_1p()
+            0.5 * detmath::log1p(q * (hi / scale + x) / (x * x + y * y))
         } else {
-            log_ratio(top, scale) + (hi / top).hypot(f / top).ln() - x.hypot(y).ln()
+            log_ratio(top, scale) + detmath::log(detmath::hypot(hi / top, f / top))
+                - detmath::log(detmath::hypot(x, y))
         };
         C::new(re / span, -angle / span)
     }
@@ -142,10 +144,15 @@ fn validate_reference(z0: f64) -> Result<()> {
 fn refine_low_frequencies(hz: &mut Vec<f64>, corner: f64) {
     let first = hz[1];
     let mut octaves = 16;
-    while first.is_finite() && first * 2_f64.powi(-octaves) > corner {
+    while first.is_finite() && first * detmath::powi(2_f64, -octaves) > corner {
         octaves += 1;
     }
-    hz.splice(1..1, (1..=octaves).rev().map(|k| first * 2_f64.powi(-k)));
+    hz.splice(
+        1..1,
+        (1..=octaves)
+            .rev()
+            .map(|k| first * detmath::powi(2_f64, -k)),
+    );
 }
 
 impl RlgcLine {
@@ -187,8 +194,8 @@ impl RlgcLine {
     fn scalar_impedance_delay(&self) -> Result<(f64, f64)> {
         // Neither L*C nor L/C need be representable. Apply a large length
         // to the smaller root first, and a small length to the larger one.
-        let l = self.l[0].sqrt();
-        let c = self.c[0].sqrt();
+        let l = detmath::sqrt(self.l[0]);
+        let c = detmath::sqrt(self.c[0]);
         let td = if self.length > 1. {
             (self.length * l.min(c)) * l.max(c)
         } else {
@@ -218,7 +225,7 @@ impl RlgcLine {
             f_high,
             delta_c: gd
                 .iter()
-                .map(|g| g * (f_high / f_low).ln() / std::f64::consts::PI.powi(2))
+                .map(|g| g * detmath::log(f_high / f_low) / detmath::powi(std::f64::consts::PI, 2))
                 .collect(),
         })
     }
@@ -334,7 +341,7 @@ impl RlgcLine {
         // The dielectric current vanishes at DC, even if converting a
         // finite GD to a capacitance would overflow before multiplying by 0.
         let dispersion = ds.filter(|_| hz != 0.).map(|d| d.dispersion(hz));
-        let sqrt_hz = hz.sqrt();
+        let sqrt_hz = detmath::sqrt(hz);
         let omega = TAU * hz;
         let z_scale = self.length / z0;
         let y_scale = self.length * z0;
@@ -450,7 +457,7 @@ impl RlgcLine {
 // Scale all terms by exp(-Re(g)) so long attenuating lines stay finite.
 fn scalar_scattering(z: C, y: C, negative: bool, out: &mut [C]) -> Result<()> {
     let square = z * y;
-    let root = ((square.abs() + square.re.abs()) * 0.5).sqrt();
+    let root = detmath::sqrt((square.abs() + square.re.abs()) * 0.5);
     let g = if root == 0. {
         C::default()
     } else if square.re >= 0. {
@@ -458,11 +465,11 @@ fn scalar_scattering(z: C, y: C, negative: bool, out: &mut [C]) -> Result<()> {
     } else {
         C::new(square.im / (2. * root), root)
     };
-    if !g.is_finite() || g.im > 2_f64.powi(50) {
+    if !g.is_finite() || g.im > detmath::powi(2_f64, 50) {
         return Err(error("unresolvable RLGC propagation"));
     }
-    let (sin, cos) = g.im.sin_cos();
-    let sh = -0.5 * (-2. * g.re).exp_m1();
+    let (sin, cos) = detmath::sin_cos(g.im);
+    let sh = -0.5 * detmath::expm1(-2. * g.re);
     let ch = 1. - sh;
     let a = C::new(ch * cos, sh * sin);
     let sinc = if root == 0. {
@@ -472,7 +479,7 @@ fn scalar_scattering(z: C, y: C, negative: bool, out: &mut [C]) -> Result<()> {
     };
     let den = a + (z * 0.5 + y * 0.5) * sinc;
     let r = (z * 0.5 - y * 0.5) * sinc / den;
-    let t = C::new((-g.re).exp(), 0.) / den;
+    let t = C::new(detmath::exp(-g.re), 0.) / den;
     let [r, t] = if negative {
         [r.conj(), t.conj()]
     } else {
@@ -700,11 +707,16 @@ fn short_section<const N: usize>(mut a: Matrix<N>) -> Result<(Matrix<N>, i32)> {
         .iter()
         .map(|r| r.iter().map(|z| z.abs()).sum())
         .fold(0., f64::max);
-    if !norm.is_finite() || norm > 2_f64.powi(50) {
+    if !norm.is_finite() || norm > detmath::powi(2_f64, 50) {
         return Err(error("unresolvable RLGC propagation"));
     }
-    let steps = (norm.log2() + 1.).ceil().max(0.) as i32;
-    let scale = 2_f64.powi(-steps);
+    // Halving is exact and the norm bound limits this to 51 iterations.
+    let mut steps = 0;
+    let mut scale = 1.;
+    while norm * scale > 0.5 {
+        scale *= 0.5;
+        steps += 1;
+    }
     for (i, row) in a.iter_mut().enumerate() {
         let loss = row[i].re.abs();
         let half_loss = 0.5 * (loss * scale);
@@ -1104,7 +1116,7 @@ impl RlgcLine {
         };
         let alpha = self.r[0] / z0;
         if matched(reference, z0) && matched(alpha, self.g[0] * z0) {
-            let gain = (-self.length * alpha).exp();
+            let gain = detmath::exp(-self.length * alpha);
             let model =
                 PassiveModel::from_modes(vec![td * 0.5; 2], vec![0., gain, gain, 0.], vec![])?;
             return Ok(Some(self.fitted(
@@ -1176,8 +1188,9 @@ impl RlgcLine {
         if !band.is_finite() {
             return Err(error("unrepresentable RLGC transient synthesis band"));
         }
-        let flight =
-            self.length * self.l[0].sqrt() * (self.c[0] + ds.map_or(0., |d| d.delta_c[0])).sqrt();
+        let flight = self.length
+            * detmath::sqrt(self.l[0])
+            * detmath::sqrt(self.c[0] + ds.map_or(0., |d| d.delta_c[0]));
         if hz.windows(2).any(|p| (p[1] - p[0]) * flight >= 0.5) {
             return Err(error("frequency grid does not resolve RLGC flight times"));
         }

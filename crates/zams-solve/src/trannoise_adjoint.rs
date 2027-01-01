@@ -19,6 +19,7 @@
 use super::sens::{diode_partials, Device, Stamp};
 use crate::adjoint::{factor, step_linearize, Measurement, PencilLu, TransientObjective};
 use crate::checkpoint_sens::MosPartial;
+use crate::detmath;
 use crate::linear::Matrix;
 use crate::noise::{white_draws, NoiseCell};
 use crate::{
@@ -206,7 +207,7 @@ fn reduce(params: &Parameters, paths: &[Vec<Path>], index: usize) -> Result<Nois
     let rows = || paths.iter().map(|p| &p[index]);
     let offset = rows().map(|p| p.value - first.value).sum::<f64>() / count;
     let centered = |p: &Path| (p.value - first.value) - offset;
-    let sigma = (rows().map(|p| centered(p).powi(2)).sum::<f64>() / count).sqrt();
+    let sigma = detmath::sqrt(rows().map(|p| detmath::powi(centered(p), 2)).sum::<f64>() / count);
     if !sigma.is_finite() || sigma <= 0. {
         return Err(error(
             "zero or non-finite noise variance has no RMS derivative",
@@ -810,8 +811,9 @@ impl Parameters {
         let z = white_draws(cfg.white_noise_seed.unwrap(), k);
         // NoiseCell::freeze_band and Circuit::scatter_white_noise reserve
         // even streams in R, diode, then device order, including quiet pins.
-        let draw =
-            |i: usize, psd: f64| (psd.sqrt() * fmax.sqrt()) * z(2 * i as u64) * cfg.noise_scale;
+        let draw = |i: usize, psd: f64| {
+            (detmath::sqrt(psd) * detmath::sqrt(fmax)) * z(2 * i as u64) * cfg.noise_scale
+        };
         let core = &c.core;
         let nr = core.resistors.len();
         for i in 0..nr {

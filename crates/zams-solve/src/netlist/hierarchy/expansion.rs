@@ -4,6 +4,7 @@ use super::{
     error, fields_with_pins, pin_limit, primitive, BTreeMap, BTreeSet, Card, Instance,
     ParsedPrimitive, Result, SourceLine, SpiceDeck, SpiceElement,
 };
+use crate::detmath;
 use crate::{escape_spice_name, CircuitBuilder, Complex64, Node};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
@@ -48,7 +49,7 @@ fn rc_literal(text: &str) -> Option<f64> {
             if !mantissa.contains(['e', 'E']) {
                 if let Ok(v) = mantissa.parse::<f64>() {
                     if v.is_finite() {
-                        return Some(v * 10_f64.powi(power));
+                        return Some(v * detmath::powi(10_f64, power));
                     }
                 }
             }

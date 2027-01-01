@@ -22,6 +22,7 @@
 //! Q accepts C B E [S] model [area | area=value] [m=value] [temp=value] [dtemp=value]
 //! for a level-1 NPN or PNP. An explicit TEMP overrides DTEMP.
 //! L accepts an optional IC=current, positive from the first pin to the second.
+use crate::detmath;
 use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
     DiodeModel, Node, Result, Source, SourceLine, Switch, GROUND,
@@ -1108,8 +1109,8 @@ fn stamp_diode<'a>(
     let vt = vt_nom * ratio;
     let emission = vt_nom / (K_OVER_Q * nominal);
     let log_is_scale =
-        (ratio - 1.) * param("eg", 1.11) / vt + param("xti", 3.) / emission * ratio.ln();
-    let isat = nominal_is * log_is_scale.exp();
+        (ratio - 1.) * param("eg", 1.11) / vt + param("xti", 3.) / emission * detmath::log(ratio);
+    let isat = nominal_is * detmath::exp(log_is_scale);
     if nominal <= 0. || !isat.is_finite() || !vt.is_finite() {
         return Err(error("invalid diode temperature scaling"));
     }

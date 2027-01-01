@@ -5,7 +5,6 @@ use crate::{output_path, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::{env, thread};
 
 const HELP: &str =
@@ -217,7 +216,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .transpose()
         .map_err(crate::outcome::output)?;
     let execute = |corner: &Corner| -> io::Result<_> {
-        let mut child = Command::new(&executable);
+        let mut child = crate::env_compat::child_command(&executable);
         child
             .args([&analysis, "--netlist", &corner.file])
             .args(corner.args())

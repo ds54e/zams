@@ -1,5 +1,6 @@
 //! Bind explicit SPICE level-one cards and models lowered by the Spectre reader.
 use super::{error, instance_values, ModelCard, Result};
+use crate::detmath;
 use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
 // Collect the setup values that are not stored on the intrinsic transistor
@@ -197,11 +198,11 @@ impl ModelCard {
                     return Err(error("MOS1 nsub must exceed intrinsic carrier density"));
                 }
                 if self.value("phi").is_none() {
-                    m.phi = (2. * 1.38064852e-23 / Q * t * (nsub / 1.45e10).ln()).max(0.1);
+                    m.phi = (2. * 1.38064852e-23 / Q * t * detmath::log(nsub / 1.45e10)).max(0.1);
                 }
                 if self.value("gamma").is_none() {
                     oxide.derived_gamma = true;
-                    m.gamma = (2. * 1.035943139907e-10 * Q * nsub * 1e6).sqrt() / m.cox;
+                    m.gamma = detmath::sqrt(2. * 1.035943139907e-10 * Q * nsub * 1e6) / m.cox;
                 }
                 if ["vto", "vt0", "vth"]
                     .iter()
@@ -216,9 +217,9 @@ impl ModelCard {
                     let offset = self.get("nss", 0.) * 1e4 * Q / m.cox;
                     oxide.threshold_slope = -sign * offset;
                     if oxide.derived_gamma {
-                        oxide.threshold_slope += m.gamma * m.phi.sqrt();
+                        oxide.threshold_slope += m.gamma * detmath::sqrt(m.phi);
                     }
-                    m.vth = sign * (gate - offset) + 0.5 * m.phi + m.gamma * m.phi.sqrt();
+                    m.vth = sign * (gate - offset) + 0.5 * m.phi + m.gamma * detmath::sqrt(m.phi);
                 }
             }
             if !setup.has_kp && m.cox != 0. {

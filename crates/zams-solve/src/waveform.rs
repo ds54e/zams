@@ -1,4 +1,5 @@
 //! Independent source sampling. Frequencies are in Hz and deck phases in degrees.
+use crate::detmath;
 use crate::{error, fingerprint::Digest, Complex64, Result, Source};
 use std::f64::consts::{LN_2, TAU};
 
@@ -58,8 +59,8 @@ impl Shape {
             amplitude,
             tone,
             damping,
-            phase_sin: tone.phase.sin(),
-            extremum_phase: ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU,
+            phase_sin: detmath::sin(tone.phase),
+            extremum_phase: (detmath::atan2(TAU * tone.hz, damping) - tone.phase) / TAU,
         }
     }
 }
@@ -227,12 +228,12 @@ impl AnalyticWaveform {
                 carrier,
             } => {
                 let (base, swing) = if modulation.hz == 0. {
-                    (envelope + amplitude * modulation.phase.sin(), 0.)
+                    (envelope + amplitude * detmath::sin(modulation.phase), 0.)
                 } else {
                     (envelope, amplitude.abs())
                 };
                 if carrier.hz == 0. {
-                    let s = carrier.phase.sin();
+                    let s = detmath::sin(carrier.phase);
                     bounds(offset + base * s, swing * s.abs())
                 } else {
                     bounds(offset, base.abs() + swing)
@@ -270,7 +271,7 @@ impl AnalyticWaveform {
             if time < delay {
                 0.
             } else {
-                ((delay - time) / tau).exp() / tau / tau
+                detmath::exp((delay - time) / tau) / tau / tau
             }
         };
         Some((pulsed - initial) * (tail(self.delays[1], fall) - tail(self.delays[0], rise)))
@@ -289,9 +290,14 @@ impl AnalyticWaveform {
             return None;
         };
         let omega = TAU * tone.hz;
-        tone.phase += omega.atan2(-damping);
+        tone.phase += detmath::atan2(omega, -damping);
         Some(Self {
-            shape: Shape::sin(0., amplitude * omega.hypot(damping), tone, damping),
+            shape: Shape::sin(
+                0.,
+                amplitude * detmath::hypot(omega, damping),
+                tone,
+                damping,
+            ),
             delays: self.delays,
         })
     }
@@ -354,7 +360,7 @@ impl AnalyticWaveform {
             });
             if let Some(i) = matching {
                 if damping == 0. && self.delays[0] == 0. {
-                    let (s, c) = tone.phase.sin_cos();
+                    let (s, c) = detmath::sin_cos(tone.phase);
                     return Ok((i, offset, crate::Complex64::new(s, -c) * (0.5 * amplitude)));
                 }
             } else if frequencies.len() > 1 {
@@ -538,7 +544,7 @@ impl AnalyticWaveform {
                 }
                 // cos(±pi/2) roundoff at a quadrature onset would turn
                 // a smooth extremum into a fictitious slope discontinuity.
-                let (s, mut c) = tone.angle(t).sin_cos();
+                let (s, mut c) = detmath::sin_cos(tone.angle(t));
                 if t == 0. && tone.phase.abs() % std::f64::consts::PI == std::f64::consts::FRAC_PI_2
                 {
                     c = 0.;
@@ -546,7 +552,7 @@ impl AnalyticWaveform {
                 let a = if damping == 0. && t.is_finite() {
                     amplitude
                 } else {
-                    amplitude * (-damping * t).exp()
+                    amplitude * detmath::exp(-damping * t)
                 };
                 (offset + a * s, a * (TAU * tone.hz * c - damping * s))
             }
@@ -564,7 +570,7 @@ impl AnalyticWaveform {
                     // Once both edges exceed half height, subtract their
                     // remaining tails. Both exp_m1 values eventually round to -1.
                     if a < -LN_2 && b < -LN_2 {
-                        let (r, f) = (a.exp(), b.exp());
+                        let (r, f) = (detmath::exp(a), detmath::exp(b));
                         if r == 0. && f == 0. {
                             return (initial, 0.);
                         }
@@ -579,7 +585,7 @@ impl AnalyticWaveform {
                         (0., 0.)
                     } else {
                         let e = -t / tau;
-                        (-e.exp_m1(), e.exp() / tau)
+                        (-detmath::expm1(e), detmath::exp(e) / tau)
                     }
                 };
                 let (u, du) = edge(t, rise);
@@ -596,8 +602,8 @@ impl AnalyticWaveform {
                 if t < 0. {
                     return (0., 0.);
                 }
-                let (m, dm) = modulation.angle(t).sin_cos();
-                let (s, c) = (carrier.angle(t) + index * m).sin_cos();
+                let (m, dm) = detmath::sin_cos(modulation.angle(t));
+                let (s, c) = detmath::sin_cos(carrier.angle(t) + index * m);
                 (
                     offset + amplitude * s,
                     amplitude * c * TAU * (carrier.hz + index * modulation.hz * dm),
@@ -613,8 +619,8 @@ impl AnalyticWaveform {
                 if t < 0. {
                     return (0., 0.);
                 }
-                let (m, dm) = modulation.angle(t).sin_cos();
-                let (s, c) = carrier.angle(t).sin_cos();
+                let (m, dm) = detmath::sin_cos(modulation.angle(t));
+                let (s, c) = detmath::sin_cos(carrier.angle(t));
                 let env = envelope + amplitude * m;
                 (
                     offset + env * s,
@@ -827,15 +833,15 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                let held = offset + amplitude * tone.phase.sin();
+                let held = offset + amplitude * detmath::sin(tone.phase);
                 assert_eq!(wave.sample(0.).0.to_bits(), held.to_bits());
-                let phase = ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU;
+                let phase = (detmath::atan2(TAU * tone.hz, damping) - tone.phase) / TAU;
                 let peak = 1. + (phase + 0.5) / tone.hz;
                 assert_eq!(wave.sin_extremum(peak - 0.01, peak + 0.01), Some(peak));
                 for t in [1., 1_f64.next_up(), peak, 1.75] {
                     let dt = t - 1.;
-                    let (s, c) = tone.angle(dt).sin_cos();
-                    let a = amplitude * (-damping * dt).exp();
+                    let (s, c) = detmath::sin_cos(tone.angle(dt));
+                    let a = amplitude * detmath::exp(-damping * dt);
                     let (value, slope) = wave.sample(t);
                     assert_eq!(value.to_bits(), (offset + a * s).to_bits());
                     assert_eq!(
@@ -853,7 +859,7 @@ mod tests {
         let step = 1. / 256.;
         let wave = Source::Analytic(AnalyticWaveform::parse("SIN", &[0., 2., 7.], step, 1.)?);
         let weights =
-            std::array::from_fn::<_, 256, _>(|i| 0.5 - 0.5 * (TAU * i as f64 * step).cos());
+            std::array::from_fn::<_, 256, _>(|i| 0.5 - 0.5 * detmath::cos(TAU * i as f64 * step));
         let mut bins = [Complex64::default(); 256];
         wave.prepare_fft_input(0., step, &weights, &mut bins)?;
         let mut scalar = std::array::from_fn::<_, 256, _>(|i| {
@@ -923,7 +929,7 @@ mod tests {
                         (0., 0.)
                     } else {
                         let e = -dt / tau;
-                        (-e.exp_m1(), e.exp() / tau)
+                        (-detmath::expm1(e), detmath::exp(e) / tau)
                     }
                 };
                 let (u, du) = edge(time - 1., rise);
@@ -972,22 +978,22 @@ mod tests {
             (
                 "sin",
                 vec![2., 3., 1., 0.125, 2., 45.],
-                2. + 3. * (-0.25_f64).exp(),
+                2. + 3. * detmath::exp(-0.25),
             ),
             (
                 "exp",
                 vec![1., 3., 0.05, 0.1, 0.2, 0.05],
-                1. + 2. * ((-1_f64).exp() - (-2_f64).exp()),
+                1. + 2. * (detmath::exp(-1.) - detmath::exp(-2.)),
             ),
             (
                 "sffm",
                 vec![2., 3., 4., 0.7, 1., 0.125, 45., 30.],
-                2. + 3. * (TAU / 2. + TAU / 12. + 0.7).sin(),
+                2. + 3. * detmath::sin(TAU / 2. + TAU / 12. + 0.7),
             ),
             (
                 "am",
                 vec![2., 3., 0.5, 1., 4., 0.125, 45., 30.],
-                2. + 3.5 * (TAU / 2. + TAU / 12.).sin(),
+                2. + 3.5 * detmath::sin(TAU / 2. + TAU / 12.),
             ),
         ] {
             let wave = AnalyticWaveform::parse(kind, &args, 1e-3, 1.).unwrap();
@@ -1038,7 +1044,7 @@ mod tests {
             (
                 "sffm",
                 [2., 3., 7., 0.5, 2., 0.25, 90., 30.],
-                2. + 3. * (TAU / 12. + 0.5).sin(),
+                2. + 3. * detmath::sin(TAU / 12. + 0.5),
             ),
             ("am", [2., 3., 0.5, 2., 7., 0.25, 90., 30.], 3.75),
         ] {

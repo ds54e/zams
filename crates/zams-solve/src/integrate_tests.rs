@@ -2001,7 +2001,7 @@ fn initial_euler_step_resolves_the_fast_active_rc_without_retries() -> Result<()
             // Avoid the full doubling used on a constant current.
             assert!((0.9..1.5).contains(&((second.end - second.start) / first.end)));
             assert_eq!(sim.stats.rejected, 0);
-            let exact = (-second.end / tau).exp();
+            let exact = detmath::exp(-second.end / tau);
             assert!((sim.voltage(fast) - exact).abs() < 1e-4);
             Ok((
                 first.end.to_bits(),
@@ -2027,7 +2027,8 @@ fn spice_trap_restarts_on_stalled_algebraic_lte() -> Result<()> {
     // the 0.1 s retry see the same defect against the old slope.
     b.smooth_current(GROUND, tap.a, |t| {
         let u = (t - 1.).max(0.) * 100.;
-        (1. - (-u * u).exp(), 200. * u * (-u * u).exp())
+        let decay = detmath::exp(-u * u);
+        (1. - decay, 200. * u * decay)
     });
     let c = b.build()?;
     let run = |osdi_workers| -> Result<_> {
@@ -2682,7 +2683,7 @@ fn native_switch_output_capacitor_keeps_full_lte() -> Result<()> {
         let mut trace = Vec::new();
         while sim.time < 1. + tau {
             sim.step(1. + tau)?;
-            let exact = 2. / 3. - (-(sim.time - 1.) / tau).exp() / 6.;
+            let exact = 2. / 3. - detmath::exp(-(sim.time - 1.) / tau) / 6.;
             let v = sim.voltage(out);
             assert!((v - exact).abs() < 1e-4, "{v} vs {exact}");
             trace.push([sim.time, v, sim.stats.last_lte].map(f64::to_bits));
@@ -2993,7 +2994,7 @@ fn osdi_predictor_and_chord_follow_rc_ramp_with_diodes_and_large_batches() -> Re
                     let u = s.end / 1e-9;
                     // Two 1 kOhm arms halve the ramp. The reverse diode
                     // leakage shifts the answer by at most 500 Ohm * Is.
-                    let exact = 0.005 * (u + (-u).exp_m1());
+                    let exact = 0.005 * (u + detmath::expm1(-u));
                     let error = (sim.voltage(pad) - exact).abs();
                     assert!(error < 2e-7, "{method:?} t={} error={error:e}", s.end);
                     if let [old, recent] = &sim.controller.charge_history[..] {
@@ -3170,7 +3171,7 @@ fn adaptive_euler_rejects_cancelling_ramp_defect() -> Result<()> {
         assert!(sim.stats.lte_rejected > 0 && first.end < 1., "{first:?}");
         sim.advance(1.)?;
         // V(t) = 25 (1 - exp(-t)) - 14 t, so V(1) = 1.803014 V.
-        let exact = 11. - 25. * (-1_f64).exp();
+        let exact = 11. - 25. * detmath::exp(-1.);
         let v = sim.voltage(out);
         assert!((v - exact).abs() < 1e-3, "{v}");
         Ok((first.end.to_bits(), v.to_bits(), sim.trajectory_hash))
@@ -3337,7 +3338,7 @@ fn unrelated_ramp_preserves_grounded_and_mixed_startup_decay() -> Result<()> {
             // Integrating (1 + 0.3 V²) dV/V for the nonlinear device
             // adds 0.15 (V² - 1) to the linear log-voltage decay.
             let correction = if device { 0.15 * (v * v - 1.) } else { 0. };
-            let expected = (-stop / 1e-6 - correction).exp();
+            let expected = detmath::exp(-stop / 1e-6 - correction);
             assert!((v - expected).abs() < 1e-10 + expected * 2e-4, "{v:e}");
             Ok((sim.trajectory_hash, v.to_bits()))
         };
@@ -3377,7 +3378,7 @@ fn floating_capacitor_startup_resolves_decay_during_unrelated_ramp() -> Result<(
         assert!(sim.stats.lte_rejected > 0);
         let v = sim.voltage(a) - sim.voltage(n);
         // The two 1 kOhm resistors discharge 1 nF in ten time constants.
-        assert!((v - (-10_f64).exp()).abs() < 2e-8, "{v:e}");
+        assert!((v - detmath::exp(-10.)).abs() < 2e-8, "{v:e}");
         Ok((sim.trajectory_hash, v.to_bits()))
     };
     assert_eq!(run(1)?, run(20)?);
@@ -4217,7 +4218,10 @@ fn coarse_print_grid_samples_short_exp_pulse() -> Result<()> {
             if step.end >= 1e-6 {
                 let u = (1e-6 - step.start) / (step.end - step.start);
                 let sample = step.node_at(a, u);
-                assert!((sample - (1. - (-20_f64).exp())).abs() < 1e-6, "{sample}");
+                assert!(
+                    (sample - (1. - detmath::exp(-20.))).abs() < 1e-6,
+                    "{sample}"
+                );
                 return Ok((sample.to_bits(), sim.trajectory_hash));
             }
         }
@@ -4310,7 +4314,10 @@ fn mx_trap_caps_growth_and_interpolates_only_the_retry_bias() -> Result<()> {
         } else {
             assert_eq!(sim.stats.rejected, 0);
             assert!(sim.controller.next_h < 1.);
-            assert_eq!(sim.controller.next_h, (0.8 / sim.stats.last_lte).cbrt());
+            assert_eq!(
+                sim.controller.next_h,
+                detmath::cbrt(0.8 / sim.stats.last_lte)
+            );
         }
         Ok(sim.trajectory_hash)
     };
@@ -4531,10 +4538,10 @@ fn mx_smooth_charge_and_pi_replay_with_full_history() -> Result<()> {
             assert_eq!(step.method, Method::SpiceTrap);
             let err = sim.stats.last_lte;
             assert!((err - 0.25).abs() < 1e-12);
-            let growth = 0.9 / err.cbrt();
+            let growth = 0.9 / detmath::cbrt(err);
             assert_eq!(
                 sim.controller.next_h,
-                0.125 * growth.min(2.).min((0.8 / err).cbrt())
+                0.125 * growth.min(2.).min(detmath::cbrt(0.8 / err))
             );
             let bits = (
                 sim.controller.next_h.to_bits(),
@@ -4639,7 +4646,7 @@ fn mx_configured_gear_policy() -> Result<()> {
         let step = sim.step(1.)?.0;
         let err = sim.stats.last_lte;
         assert!((err - target).abs() < 1e-12);
-        let growth = 0.9 / err.cbrt();
+        let growth = 0.9 / detmath::cbrt(err);
         assert_eq!(sim.controller.next_h, (step.end - step.start) * growth);
     }
     check_gear_retry(cfg)
@@ -5098,7 +5105,7 @@ fn trap_resolves_decay_after_an_unrelated_history_cut() -> Result<()> {
         assert!(step.end - step.start < 2e-9);
         sim.advance(2e-6)?;
         assert!(
-            (sim.voltage(p) - (-2_f64).exp()).abs() < 1e-4,
+            (sim.voltage(p) - detmath::exp(-2.)).abs() < 1e-4,
             "v={}",
             sim.voltage(p)
         );
@@ -5327,7 +5334,8 @@ Ro o 0 1k"
                 sim.step(5e-6)?;
                 if on != sim.circuit.switches[0].on {
                     let phase = omega * sim.time;
-                    let wave = phase.sin() + wt * ((-sim.time / 10e-9).exp() - phase.cos());
+                    let (sin, cos) = detmath::sin_cos(phase);
+                    let wave = sin + wt * (detmath::exp(-sim.time / 10e-9) - cos);
                     let v = 1.8 + 0.01 * wave / (1. + wt * wt);
                     assert!((v - level).abs() < 50e-6, "{} {v}", sim.time);
                     assert_eq!(sim.circuit.switches[0].hysteresis, 0.);
@@ -5668,7 +5676,7 @@ fn trap_capacitive_corner_preserves_charge_and_resolves_outgoing_decay() -> Resu
         assert!((step.first[out.0] - v).abs() < 1e-14);
         assert!((step.first[branch.0] + v * 0.5e-3).abs() < 1e-14);
         assert!((step.first[branch.0] - incoming - 0.5e-3).abs() < 1e-13);
-        let expected = v * (-(step.end - step.start) / 2e-6).exp();
+        let expected = v * detmath::exp(-(step.end - step.start) / 2e-6);
         assert!((step.last[out.0] - expected).abs() < 1e-6);
         Ok(sim.trajectory_hash)
     };
@@ -5695,7 +5703,7 @@ fn source_current_long_trap_sine() -> Result<()> {
             let step = sim.step(200e-6)?.0;
             let current = step.last[branch.0];
             peak = peak.max(current.abs());
-            assert!((current + 10e-15 * omega * (omega * step.end).cos()).abs() < 1e-15);
+            assert!((current + 10e-15 * omega * detmath::cos(omega * step.end)).abs() < 1e-15);
         }
         assert!((peak - 10e-15 * omega).abs() < 1e-10);
         assert_eq!(sim.stats.rejection_reasons.ringing, 0);
@@ -5806,7 +5814,8 @@ fn trap_prescribed_voltage_uses_endpoint_displacement_current() -> Result<()> {
                 let s = sim.step(0.5e-6)?.0;
                 for u in [0., 1.] {
                     let phase = omega * s.time_at(u);
-                    let current = -1e-3 * phase.sin() - 1e-9 * omega * phase.cos();
+                    let (sin, cos) = detmath::sin_cos(phase);
+                    let current = -1e-3 * sin - 1e-9 * omega * cos;
                     assert!((s.node_at(branch, u) - current).abs() < 1e-14);
                 }
             }
@@ -6245,7 +6254,7 @@ fn linear_trap_bounds_biased_startup_and_history_charge() -> Result<()> {
         let step = sim.step(1.)?.0;
         assert!(step.end < 0.01);
         sim.advance(1.)?;
-        let expected = 10. + 0.01 * (-1_f64).exp();
+        let expected = 10. + 0.01 * detmath::exp(-1.);
         assert!(
             (sim.voltage(out) - expected).abs() < 2e-6,
             "{}",
@@ -6824,5 +6833,94 @@ fn switch_settlement_reaches_the_end_of_a_deep_chain() -> Result<()> {
     assert!((sweep[1].x[out.0] - 1000. / (1e9 + 1000.)).abs() < 1e-12);
     let bias = c.operating_point(None, None, &Backend::Auto)?;
     assert!((bias[out.0] - on).abs() < 1e-12);
+    Ok(())
+}
+
+// Measured on base/v0.76.0 (c48c0d3), Linux x86_64. Eight independent
+// diode clamp transients exercise the sine source, junction current and
+// nonlinear charge. Each lane owns a corner even on the first batch.
+#[test]
+fn diode_clamp_rebaseline_and_worker_identity() -> Result<()> {
+    fn sweep(workers: usize) -> Result<Vec<(Vec<f64>, u64)>> {
+        crate::BranchPool::map_sweep(
+            8,
+            workers,
+            || Ok(()),
+            |_, corner| {
+                let r = 600 + 100 * corner;
+                let circuit = crate::parse_netlist(&format!(
+                    "Vin in 0 SIN(0.35 0.45 1G)\n\
+                     R1 in out {r}\nC1 out 0 30f\nD1 out 0 clamp\n\
+                     .model clamp D(IS=2e-14 CJO=8f M=0.37 TT=2p)"
+                ))?;
+                let out = circuit.node("out").unwrap().0;
+                let config = Config {
+                    initial_step: 1e-12,
+                    max_step: 5e-12,
+                    osdi_workers: workers,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(circuit, config, vec![], true)?;
+                let mut volts = vec![sim.x[out]];
+                for i in 1..=64 {
+                    sim.advance(i as f64 * 1.5625e-11)?;
+                    volts.push(sim.x[out]);
+                }
+                Ok((volts, sim.trajectory_hash))
+            },
+        )
+    }
+
+    // One comparator bit every 15.625 ps. Interpolate both 0.45 V crossings
+    // on that same grid so an adaptive mesh change cannot hide an edge.
+    const BASE: [(u64, [f64; 2]); 8] = [
+        (0x000000007ffffff8, [57.589638959001114, 485.0663023784617]),
+        (0x000000007ffffff8, [60.61025765613075, 487.62867124819917]),
+        (0x000000007ffffff0, [63.49318961039642, 490.0494559913508]),
+        (0x000000007ffffff0, [66.17291949973443, 492.36063403122677]),
+        (0x000000007ffffff0, [68.74077230474012, 494.58454105831004]),
+        (0x000000007ffffff0, [71.2233052303987, 496.736912927889]),
+        (0x000000007ffffff0, [73.63944722945676, 498.828899956838]),
+        (0x00000000fffffff0, [76.00333120046187, 500.7659198320354]),
+    ];
+    let reference = sweep(1)?;
+    for workers in [4, 8] {
+        for ((samples, digest), (other, other_digest)) in reference.iter().zip(sweep(workers)?) {
+            assert_eq!(
+                *digest, other_digest,
+                "{workers} workers: accepted trajectory"
+            );
+            assert!(samples
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(other.iter().map(|x| x.to_bits())));
+        }
+    }
+    let mut code_diffs = 0;
+    let mut max_shift_ps = 0.0_f64;
+    for ((samples, _), (expected, base_edges)) in reference.iter().zip(BASE) {
+        let high = |v: f64| v >= 0.45;
+        let codes = samples[1..]
+            .iter()
+            .enumerate()
+            .fold(0_u64, |word, (i, &v)| word | (u64::from(high(v)) << i));
+        code_diffs += (codes ^ expected).count_ones();
+        let mut edges = samples
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| high(pair[0]) != high(pair[1]))
+            .map(|(i, pair)| (i as f64 + (0.45 - pair[0]) / (pair[1] - pair[0])) * 15.625);
+        for baseline in base_edges {
+            let shift = (edges.next().expect("missing edge") - baseline).abs();
+            assert!(shift.is_finite());
+            max_shift_ps = max_shift_ps.max(shift);
+        }
+        assert!(edges.next().is_none(), "extra edge");
+    }
+    eprintln!(
+        "1T/4T/8T 0 ULP, base/v0.76.0 code diffs {code_diffs}, max edge shift {max_shift_ps:e} ps"
+    );
+    assert_eq!(code_diffs, 0);
+    assert!(max_shift_ps <= 0.05);
     Ok(())
 }

@@ -440,7 +440,7 @@ pub(super) fn capture(command: &mut Command, limit: u64, budget: Duration) -> Re
 pub(super) fn stop(child: &mut Child) {
     #[cfg(unix)]
     {
-        let mut kill = Command::new("/bin/kill");
+        let mut kill = crate::env_compat::child_command("/bin/kill");
         kill.arg("-KILL");
         #[cfg(not(target_os = "macos"))]
         kill.arg("--");

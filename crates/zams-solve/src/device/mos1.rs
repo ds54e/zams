@@ -1,4 +1,5 @@
 use super::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::detmath;
 use crate::pnjlim;
 #[path = "mos1_derivative.rs"]
 mod derivative;
@@ -11,14 +12,14 @@ fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
         // to retain the small-signal limit without log/exp cancellation.
         // Leave the knee continuation and extreme scales to the general law.
         if m == 0.5 && v <= fc * pb {
-            let root = (1. - v / pb).sqrt();
+            let root = detmath::sqrt(1. - v / pb);
             let q = c0 * (v / (0.5 + 0.5 * root));
             let c = c0 / root;
             if q.is_normal() && c.is_normal() {
                 return (q, c);
             }
         }
-        super::depletion_curve_math::<true>(v, c0, m, pb, fc).at_bias
+        super::depletion_curve(v, c0, m, pb, fc).at_bias
     }
 }
 
@@ -35,7 +36,7 @@ fn surface_potential(phi: f64, nominal: f64, t: f64) -> f64 {
         return phi;
     }
     let ratio = t / nominal;
-    ratio * (phi - bandgap(nominal)) + bandgap(t) - 3. * (K_OVER_Q * t) * ratio.ln()
+    ratio * (phi - bandgap(nominal)) + bandgap(t) - 3. * (K_OVER_Q * t) * detmath::log(ratio)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,13 +201,13 @@ impl Mos1 {
             let body = if self.gamma == 0. {
                 0.
             } else {
-                self.gamma * (phi.sqrt() - self.phi.max(0.).sqrt())
+                self.gamma * (detmath::sqrt(phi) - detmath::sqrt(self.phi.max(0.)))
             };
             self.vth +=
                 0.5 * (self.sign() * (bandgap(nominal) - bandgap(t)) + phi - self.phi) + body;
             self.phi = phi;
-            self.kp /= ratio * ratio.sqrt();
-            let scale = (bandgap(nominal) / (K_OVER_Q * nominal) - bandgap(t) / vt).exp();
+            self.kp /= ratio * detmath::sqrt(ratio);
+            let scale = detmath::exp(bandgap(nominal) / (K_OVER_Q * nominal) - bandgap(t) / vt);
             self.isat *= scale;
             self.js *= scale;
         }
@@ -270,8 +271,8 @@ impl Mos1 {
         // NLEV=0 uses Leff². NLEV=1 uses channel area. NLEV=2
         // refers gate noise through gm and applies AF to frequency.
         let (strength, width, exp) = match self.nlev {
-            0 => (id.abs().powf(self.af), self.l, 1.),
-            1 => (id.abs().powf(self.af), self.w, 1.),
+            0 => (detmath::pow(id.abs(), self.af), self.l, 1.),
+            1 => (detmath::pow(id.abs(), self.af), self.w, 1.),
             _ => (gm * gm, self.w, self.af),
         };
         let pwr = self.multiplier * self.kf * strength / (cox * width * self.l);
@@ -308,7 +309,7 @@ impl Mos1 {
             let (i, g) = if v == 0. {
                 (isat * v, isat / vt)
             } else {
-                let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, isat, vt);
+                let (_, i, g) = super::diode_tangent(v, isat, vt);
                 (i, g)
             };
             return [i, g, g / vt, g / vt / vt];
@@ -320,11 +321,11 @@ impl Mos1 {
         let x = (v - lo) / (hi - lo);
         let q = x * (1. - x);
         let k = vt / (hi - lo);
-        let w = x.powi(4) * (35. + x * (-84. + x * (70. - 20. * x)));
-        let dw = 140. * k * q.powi(3);
-        let ddw = 420. * k.powi(2) * q.powi(2) * (1. - 2. * x);
-        let dddw = 840. * k.powi(3) * q * (1. - 5. * q);
-        let e = isat * crate::detmath::exp(v / vt);
+        let w = detmath::powi(x, 4) * (35. + x * (-84. + x * (70. - 20. * x)));
+        let dw = 140. * k * detmath::powi(q, 3);
+        let ddw = 420. * detmath::powi(k, 2) * detmath::powi(q, 2) * (1. - 2. * x);
+        let dddw = 840. * detmath::powi(k, 3) * q * (1. - 5. * q);
+        let e = isat * detmath::exp(v / vt);
         [
             e * w - isat,
             e / vt * (w + dw),
@@ -349,10 +350,10 @@ impl Mos1 {
         if phi == 0. && vbs >= 0. {
             return (self.vth, 0.);
         }
-        let root = phi.sqrt();
+        let root = detmath::sqrt(phi);
         let (shift, slope) = if vbs <= 0. {
             // Rationalize the difference of roots near zero body bias.
-            let body = (phi - vbs).sqrt();
+            let body = detmath::sqrt(phi - vbs);
             (-vbs / (body + root), 0.5 / body)
         } else {
             // Continue the square root along its tangent under forward bias.
@@ -376,7 +377,7 @@ impl Mos1 {
         model.apply_temperature(temp)?;
         if oxide.derived_gamma {
             oxide.threshold_slope +=
-                model.gamma * (model.phi.max(0.).sqrt() - self.phi.max(0.).sqrt());
+                model.gamma * (detmath::sqrt(model.phi.max(0.)) - detmath::sqrt(self.phi.max(0.)));
         }
         let nodes = [
             d,
@@ -431,7 +432,7 @@ impl Mos1 {
             return [(0., 0., 0.), (channel, slope, 0.), (gb, dgb, 0.)];
         }
         let denom = 2. * sat - vds;
-        let denom2 = denom.powi(2);
+        let denom2 = detmath::powi(denom, 2);
         let dr = if u > MEYER_MIN_VDSAT {
             -vds / denom2
         } else {
@@ -463,9 +464,9 @@ impl Mos1 {
         let gamma = self.gamma;
         let t = self.kelvin();
         let phi = surface_potential(self.phi, t, 300.15).max(0.);
-        let root = phi.sqrt();
+        let root = detmath::sqrt(phi);
         let dvth = 0.5 * (self.sign() * (bandgap(300.15) - bandgap(t)) + self.phi - phi)
-            + gamma * (self.phi.sqrt() - root);
+            + gamma * (detmath::sqrt(self.phi) - root);
         let a = root + 0.5 * gamma;
         move |gap| {
             let g = gap + dvth;
@@ -477,7 +478,7 @@ impl Mos1 {
                 let slope = 0.5 * gamma / a;
                 return (slope * g, slope, 0.);
             }
-            let r = (a * a + g).sqrt();
+            let r = detmath::sqrt(a * a + g);
             let slope = 0.5 * gamma / r;
             (gamma * g / (r + a), slope, -0.5 * slope / (r * r))
         }
@@ -510,7 +511,7 @@ impl Mos1 {
         let (u_dep, ws, wd, shift, ds, dd) = if self.gamma == 0. {
             (bulk, 0., 0., 0., 0., 0.)
         } else if self.phi > 0. {
-            let span = (u - v).hypot(MEYER_MIN_VDSAT);
+            let span = detmath::hypot(u - v, MEYER_MIN_VDSAT);
             let skew = (u - v) / span;
             let dep = 0.5 * (u + v + span - MEYER_MIN_VDSAT);
             let ws = 0.5 * (1. + skew);
@@ -521,7 +522,7 @@ impl Mos1 {
             let (qs, ss, _) = shift(bulk - u);
             let (qd, sd, _) = shift(bulk - v);
             let diff = (u - v) + (qs - qd);
-            let span0 = diff.hypot(MEYER_MIN_VDSAT);
+            let span0 = detmath::hypot(diff, MEYER_MIN_VDSAT);
             let skew0 = diff / span0;
             let secant = (diff + (u - v)) / (span0 + span);
             let q = 0.5 * (qs + qd + secant * (qs - qd));

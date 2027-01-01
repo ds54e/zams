@@ -53,6 +53,7 @@ mod transient;
 pub use transient::WaveState;
 pub(crate) use transient::{arrival_roundoff, Channel};
 
+use crate::detmath;
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;
 
@@ -312,7 +313,7 @@ impl PassiveModel {
         let omega = TAU * hz;
         let mut h = self.core(omega);
         if let Some(line) = self.through {
-            let (sin, cos) = (-omega * line.td).sin_cos();
+            let (sin, cos) = detmath::sin_cos(-omega * line.td);
             let t = h[1] * C::new(cos, sin);
             if line.mismatch == 0. {
                 return vec![h[0], t, t, h[0]];
@@ -328,7 +329,7 @@ impl PassiveModel {
         }
         for (k, v) in h.iter_mut().enumerate() {
             let phase = -omega * (self.delays[k / self.ports()] + self.delays[k % self.ports()]);
-            let (sin, cos) = phase.sin_cos();
+            let (sin, cos) = detmath::sin_cos(phase);
             *v = *v * C::new(cos, sin);
         }
         h
@@ -389,8 +390,8 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
             // The removable singularity uses a numerical derivative. Account
             // separately for its own grid error with its trapezoidal weight.
             uncertainty += (slope(1) - slope(2)).abs() * (x[i + 1] - x[i - 1]) * 0.5;
-            let low = 2. * (x[0] / w).atanh();
-            let high = 2. * w.atanh();
+            let low = 2. * detmath::atanh(x[0] / w);
+            let high = 2. * detmath::atanh(w);
             let residual = std::f64::consts::PI * z.im - fine + z.re * (high - low);
             let allowance = bound * (low + high) + 2. * uncertainty + 0.01;
             if residual.abs() > allowance {

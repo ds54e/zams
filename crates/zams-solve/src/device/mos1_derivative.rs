@@ -1,6 +1,7 @@
 //! Mixed small-signal derivatives. Work in four terminal coordinates, before
 //! node aliasing. VTO acts like a negative gate voltage on intrinsic terms.
 use super::*;
+use crate::detmath;
 use std::array::from_fn;
 
 // Second-order forward differentiation for the intrinsic charge partition.
@@ -260,8 +261,12 @@ impl Mos1 {
             (u, gate(s) - u)
         } else {
             let span = |diff: Jet| {
-                let r = diff.v.hypot(MEYER_MIN_VDSAT);
-                diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3))
+                let r = detmath::hypot(diff.v, MEYER_MIN_VDSAT);
+                diff.map(
+                    r,
+                    diff.v / r,
+                    detmath::powi(MEYER_MIN_VDSAT, 2) / detmath::powi(r, 3),
+                )
             };
             let width = Jet::constant(MEYER_MIN_VDSAT);
             let dep = (u + v + span(u - v) - width).scale(0.5);
@@ -276,7 +281,7 @@ impl Mos1 {
                     // to the depletion law's 300.15 K reference still moves g.
                     // Differentiate q and its slope with respect to gamma.
                     let phi = surface_potential(self.phi, self.kelvin(), 300.15).max(0.);
-                    let dg = self.phi.sqrt() - phi.sqrt() - value / self.gamma;
+                    let dg = detmath::sqrt(self.phi) - detmath::sqrt(phi) - value / self.gamma;
                     q.dx += value / self.gamma + slope * dg;
                     let ds = slope * (1. - slope) / self.gamma + curve * dg;
                     for (h, g) in q.h.iter_mut().zip(gap.g) {
@@ -383,7 +388,7 @@ impl Mos1 {
             return None;
         }
         // Differentiate apply_temperature at the model's actual TNOM.
-        let dvth = self.phi.max(0.).sqrt() - nominal_phi.max(0.).sqrt();
+        let dvth = detmath::sqrt(self.phi.max(0.)) - detmath::sqrt(nominal_phi.max(0.));
         let ch = self.direction(x, Axis::Gamma { dvth });
         self.stamp_partial(x, &ch, out);
         out.f[ch.d] = self.sign() * self.multiplier * ch.current.dx;

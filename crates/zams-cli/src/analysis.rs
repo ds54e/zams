@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use zams_cli::phase_counters::PhaseCounters;
 use zams_solve::linear::Backend;
-use zams_solve::{voltage, Circuit, DcSweep};
+use zams_solve::{detmath, voltage, Circuit, DcSweep};
 
 mod acmatch;
 mod all_op;
@@ -1695,8 +1695,8 @@ fn fft_disagrees(fft: &crate::four::Spectrum, dense: &crate::four::Spectrum) -> 
     fft.harmonics()
         .zip(dense.harmonics())
         .any(|((_, _, a, p), (_, _, b, q))| {
-            let (sin, cos) = (p - q).to_radians().sin_cos();
-            (a * cos - b).hypot(a * sin) > floor + 1e-6 * b.abs()
+            let (sin, cos) = detmath::sin_cos((p - q).to_radians());
+            detmath::hypot(a * cos - b, a * sin) > floor + 1e-6 * b.abs()
         })
 }
 

@@ -207,22 +207,23 @@ fn words(workers: usize) -> Vec<u64> {
 
 fn check_derivatives() {
     // The default unit-area BJT has no Early or injection correction.
-    // Evaluate the release equations with the host's own exp and expm1.
+    // Round exp(V/VT) at each binary64 quotient using 140 decimal digits.
+    // For these biases subtracting one also gives the rounded expm1 value.
     let d = Bjt::new(BjtType::Npn, PINS, BjtModel::default(), 300.15).unwrap();
     let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
-    let junction = |v: f64| (1e-16 * (v / vt).exp_m1(), (1e-16 / vt) * (v / vt).exp());
+    let junction = |e: f64| (1e-16 * (e - 1.), (1e-16 / vt) * e);
     let mut stamp = LocalStamp::default();
-    for (be, bc) in [
-        (-30., -25.),
-        (-0., 0.),
-        (0.66, -1.4),
-        (-1.1, 0.62),
-        (0.79, 0.7),
+    for (be, bc, exp_be, exp_bc) in [
+        (-30., -25., 0., 0.),
+        (-0., 0., 1., 1.),
+        (0.66, -1.4, 120773324788.08092, 3.1102030343022834e-24),
+        (-1.1, 0.62, 3.3888183984401834e-19, 25723876437.555405),
+        (0.79, 0.7, 18398545718435.703, 567029468353.0748),
     ] {
         let x = black_box([-bc, 0., -be, 0.]);
         d.evaluate(&point(&x), &mut stamp);
-        let (f, gf) = junction(x[1] - x[2]);
-        let (r, gr) = junction(x[1] - x[0]);
+        let (f, gf) = junction(exp_be);
+        let (r, gr) = junction(exp_bc);
         let t = f - r;
         let base = f / 100. + 0.;
         let collector = r + 0.;
@@ -280,17 +281,20 @@ fn check_derivatives() {
     let mut reference = NonlinearDiode::new(Node(0), Node(1), IS, VT);
     (reference.cj, reference.mj, reference.pb, reference.tt) = (CJO, M, VJ, TT);
     let k = 0.5 * VJ;
-    for v in [
-        -25.,
-        -1.3,
-        -1e-20,
-        0.,
-        1e-20,
-        k.next_down(),
-        k,
-        k.next_up(),
-        0.55,
-        0.84,
+    // Independent (V, expm1(V/VT), exp(V/VT)) references. Evaluate at
+    // the binary64 quotient with 140 decimal digits, then round each
+    // function separately before applying the current and slope scales.
+    for (v, em1, e) in [
+        (-25., -1., 0.),
+        (-1.3, -1., 1.9287498479639042e-22),
+        (-1e-20, -3.846153846153846e-19, 1.),
+        (0., 0., 1.),
+        (1e-20, 3.846153846153846e-19, 1.),
+        (k.next_down(), 1249758.3096545278, 1249759.3096545278),
+        (k, 1249758.3096545301, 1249759.3096545301),
+        (k.next_up(), 1249758.3096545322, 1249759.3096545322),
+        (0.55, 1538149877.96788, 1538149878.96788),
+        (0.84, 107411923102374.66, 107411923102375.66),
     ] {
         let v = black_box(v);
         let s = diode_stamp(&c, v);
@@ -299,8 +303,8 @@ fn check_derivatives() {
         for (lhs, rhs) in [
             (s.q[0], r.q[0]),
             (s.jq[0], r.jq[0]),
-            (s.f[0], IS * (v / VT).exp_m1()),
-            (s.jf[0], IS / VT * (v / VT).exp()),
+            (s.f[0], IS * em1),
+            (s.jf[0], IS / VT * e),
         ] {
             assert_eq!(lhs.to_bits(), (0. + rhs).to_bits(), "V={v}");
         }
@@ -396,7 +400,8 @@ fn check_limits() {
 
     let mut d = NonlinearDiode::new(Node(0), Node(1), black_box(1e-315), 0.03125);
     d.evaluate(&point(&[720. * d.vt, 0.]), &mut s);
-    let scaled = (d.isat.ln() + 720.).exp();
+    // exp(log(IS) + 720), rounding the log and sum to binary64 first.
+    let scaled = 0.004920700922792479;
     assert_eq!(s.f[0].to_bits(), (scaled - d.isat).to_bits());
     assert_eq!(s.jf[0].to_bits(), (scaled / d.vt).to_bits());
 

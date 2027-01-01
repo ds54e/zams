@@ -11,6 +11,7 @@
 //! on whole steps clipped to the window. At an exact zero of an absolute
 //! value we use the symmetric slope zero. Use simple, isolated crossings.
 
+use crate::detmath;
 use crate::{
     adjoint::{Measurement, PencilLu, TransientObjective},
     checkpoint_sens::MosPartial,
@@ -304,8 +305,8 @@ impl AgingLaw {
             return Err(error("invalid aging stress or lifetime exponent"));
         }
         let activation = self.ea_ev / (KB_EV * t);
-        let bti = self.a_bti * (-activation).exp() * self.lifetime_s.powf(self.n);
-        let hci = self.a_hci * self.lifetime_s.powf(self.n_hci);
+        let bti = self.a_bti * detmath::exp(-activation) * detmath::pow(self.lifetime_s, self.n);
+        let hci = self.a_hci * detmath::pow(self.lifetime_s, self.n_hci);
         if !linear::all_finite(&[bti, hci, activation / t]) {
             return Err(error("non-finite aging rate"));
         }
@@ -669,23 +670,23 @@ impl Thermal {
         let t0 = card.tnom.unwrap_or(27.) + 273.15;
         let t = m.tnom.unwrap_or(27.) + 273.15;
         let eg = |x: f64| 1.16 - 7.02e-4 * x * x / (x + 1108.);
-        let deg = -7.02e-4 * t * (t + 2216.) / (t + 1108.).powi(2);
+        let deg = -7.02e-4 * t * (t + 2216.) / detmath::powi(t + 1108., 2);
         let ratio = t / t0;
-        let phi = ratio * (card.phi - eg(t0)) + eg(t) - 3. * KQ * t * ratio.ln();
+        let phi = ratio * (card.phi - eg(t0)) + eg(t) - 3. * KQ * t * detmath::log(ratio);
         let dphi = if phi <= 0. {
             0.
         } else {
-            (card.phi - eg(t0)) / t0 + deg - 3. * KQ * (1. + ratio.ln())
+            (card.phi - eg(t0)) / t0 + deg - 3. * KQ * (1. + detmath::log(ratio))
         };
-        let dvth = 0.5 * (dphi - polarity(m) * deg + m.gamma * dphi / m.phi.sqrt());
+        let dvth = 0.5 * (dphi - polarity(m) * deg + m.gamma * dphi / detmath::sqrt(m.phi));
         let dlog_is = (eg(t) / t - deg) / (KQ * t);
         let (dlog_cj, dlog_pb) = if card.cj == 0. {
             (0., 0.)
         } else {
-            let shift = |x: f64| eg(x) - x / REF * 1.1150877 - 3. * KJ * x * (x / REF).ln();
+            let shift = |x: f64| eg(x) - x / REF * 1.1150877 - 3. * KJ * x * detmath::log(x / REF);
             let p0 = (card.pb - shift(t0)) * REF / t0;
             let pb = shift(t) + t / REF * p0;
-            let dpb = deg + (p0 - 1.1150877) / REF - 3. * KJ * (1. + (t / REF).ln());
+            let dpb = deg + (p0 - 1.1150877) / REF - 3. * KJ * (1. + detmath::log(t / REF));
             let slope = 4e-4 * (t - REF) - (pb - p0) / p0;
             let dc = card.mj * (4e-4 - dpb / p0) / (1. + card.mj * slope);
             (dc, if pb <= 0. { 0. } else { dpb / m.pb })
@@ -705,9 +706,9 @@ impl Thermal {
 
     // Return (dVon/dT, -dVon/dVbs) in the polarity-normalized coordinates.
     fn threshold(&self, m: &Mos1, vbs: f64) -> (f64, f64) {
-        let root = m.phi.sqrt();
+        let root = detmath::sqrt(m.phi);
         let (droot, slope) = if vbs <= 0. {
-            let a = 0.5 / (m.phi - vbs).sqrt();
+            let a = 0.5 / detmath::sqrt(m.phi - vbs);
             (a, a)
         } else if vbs < 2. * m.phi {
             ((1. + 0.5 * vbs / m.phi) * 0.5 / root, 0.5 / root)
@@ -818,17 +819,17 @@ impl<'a> Partials<'a> {
         } else {
             const WIDTH: f64 = 0.025;
             let b = s * (x[3] - x[d]);
-            let root = m.phi.sqrt();
+            let root = detmath::sqrt(m.phi);
             let body = if b <= 0. {
-                (m.phi - b).sqrt()
+                detmath::sqrt(m.phi - b)
             } else {
                 (root - 0.5 * b / root).max(0.)
             };
             let v = s * (x[1] - x[d]) - (m.vth + m.gamma * (body - root));
-            0.5 * (u + v + (u - v).hypot(WIDTH) - WIDTH)
+            0.5 * (u + v + detmath::hypot(u - v, WIDTH) - WIDTH)
         };
         let depth = (-dep / m.phi).clamp(0., 1.);
-        let phi_partial = 0.5 * depth * depth - (2. * depth).min(1.).powi(2) / 6.;
+        let phi_partial = 0.5 * depth * depth - detmath::powi((2. * depth).min(1.), 2) / 6.;
         let charge = s * m.cox * m.w * m.l * m.multiplier;
         result[TEMP] += (weights[1].1 - weights[3].1) * charge * phi_partial * t.dphi;
 
@@ -876,15 +877,15 @@ fn mos_gradients(
 
 // Return the powered softplus and its derivative without exp(+large).
 fn softplus_power(x: f64, exponent: f64) -> (f64, f64) {
-    let a = (-x.abs()).exp();
-    let value = x.max(0.) + a.ln_1p();
+    let a = detmath::exp(-x.abs());
+    let value = x.max(0.) + detmath::log1p(a);
     if value == 0. {
         // exp(x) underflowed, but the fractional power can still be normal.
-        let power = (exponent * x).exp();
+        let power = detmath::exp(exponent * x);
         return (power, exponent * power);
     }
     let slope = if x >= 0. { 1. / (1. + a) } else { a / (1. + a) };
-    let power = value.powf(exponent);
+    let power = detmath::pow(value, exponent);
     (power, exponent * power * (slope / value))
 }
 

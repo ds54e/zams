@@ -33,6 +33,21 @@ corrupt trace. Use this to confirm that refactors, compiler upgrades and
 platform changes preserve the integration trajectory. Run
 `python3 scripts/flight_diff.py --self-test` to check the tool itself.
 
+## Deterministic math
+
+The solver uses the binary64 kernels in `zams-detmath` for native device
+equations and adaptive step control. Rounding can affect the next step
+size, so compare worker counts with the same build and circuit before
+comparing recordings from different releases.
+
+On Linux with glibc, set `ZAMS_OSDI_DIR` to an absolute bundle path containing
+`osdi/psp103.osdi` and `osdi/bsim4_ecl.osdi`. In `crates/zams-detmath`, run
+`ZAMS_AUDIT_PRELOAD=1 sh tests/preload.sh` to enable the strict
+[preload test](../crates/zams-detmath/tests/preload.sh). It checks PSP103 bindings and compares
+the math imports of each model with the symbols exported by the preload
+library. The Linux CLI removes `LD_PRELOAD` from the environment of child
+tools, including the Verilog-A compiler.
+
 ## Solver policy constants
 
 The `zams-solve` crate centralizes convergence thresholds in

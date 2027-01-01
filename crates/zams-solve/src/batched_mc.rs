@@ -9,6 +9,7 @@
 //! charges, and continuous DC, PWL and pulse sources with fixed knot times.
 
 use super::{Circuit, Core, Source};
+use crate::detmath;
 use crate::device::finfet_rf_simd::{eval_finfet_lane8, eval_finfet_scalar, FinFetCmgParams};
 use crate::high_sigma::EvalOutcome;
 use crate::high_sigma::{
@@ -62,8 +63,8 @@ fn draw(seed: u64, sample_id: u64, theta: &mut [f64]) -> Result<()> {
     for (block, chunk) in theta.chunks_mut(4).enumerate() {
         let u = philox(seed, sample_id, block as u64).map(|v| (f64::from(v) + 0.5) / 4294967296.);
         for (pair, p) in chunk.chunks_mut(2).zip(u.as_chunks::<2>().0) {
-            let r = (-2. * p[0].ln()).sqrt();
-            let (s, c) = (std::f64::consts::TAU * p[1]).sin_cos();
+            let r = detmath::sqrt(-2. * detmath::log(p[0]));
+            let (s, c) = detmath::sin_cos(std::f64::consts::TAU * p[1]);
             for (v, z) in pair.iter_mut().zip([c, s]) {
                 let draw = *v * (r * z);
                 if *v < 0. || !draw.is_finite() {
@@ -98,7 +99,7 @@ impl BatchedFinfetMc {
         eval_finfet_scalar(&model, bias)?;
         let width = model.nfin * (2. * model.hfin + model.tfin);
         let area = width * model.l_eff;
-        let sigma = pelgrom.map(|a| a / area.sqrt());
+        let sigma = pelgrom.map(|a| a / detmath::sqrt(area));
         if !area.is_finite()
             || [min_drive, sigma[0], sigma[1]]
                 .iter()
@@ -152,7 +153,7 @@ impl BatchedFinfetMc {
         let t = K_OVER_Q * p.temp_k;
         let n = p.nfactor;
         let nt = n * t;
-        let span = ((d - s) * (d - s) + t * t).sqrt() - t;
+        let span = detmath::sqrt((d - s) * (d - s) + t * t) - t;
         let gate = g + span * p.eta0;
 
         // The SIMD core shares a card. In units n = Vt = 1, gate = Vth = 0,
@@ -182,9 +183,9 @@ impl BatchedFinfetMc {
             let diff = ms - md;
             let drive = diff * (sum * (0.5 / n) + t);
             let square = diff * diff;
-            let injection = (sum + square * (square + nt * nt).sqrt().recip()) * 0.5 + nt;
+            let injection = (sum + square * detmath::sqrt(square + nt * nt).recip()) * 0.5 + nt;
             let field = drive * (injection.recip() * inv_sat);
-            let loss = (field * field + 1.).sqrt() + sum * (0.5 * (p.rdsw / w) * beta);
+            let loss = detmath::sqrt(field * field + 1.) + sum * (0.5 * (p.rdsw / w) * beta);
             let id = drive * (span * p.clm + 1.) * loss.recip() * beta;
             if beta > 0. && inv_sat > 0. && loss.is_finite() && id.is_finite() {
                 EvalOutcome::Margin(self.min_drive - id.abs())
@@ -449,7 +450,7 @@ fn mc_stats(mut x: Vec<f64>) -> Result<McStats> {
     let n = x.len() as f64;
     let center = *x.get(x.len() / 2).ok_or_else(|| error("no MC samples"))?;
     let mean = center + x.iter().map(|v| v - center).sum::<f64>() / n;
-    let std_dev = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    let std_dev = detmath::sqrt(x.iter().map(|v| detmath::powi(v - mean, 2)).sum::<f64>() / n);
     if !std_dev.is_finite() {
         return Err(error("non-finite MC moments"));
     }
@@ -678,7 +679,7 @@ impl ReferenceGrid {
         let p = passed as f64 / n;
         let z = 1.959_963_984_540_054;
         let a = z * z / n;
-        let h = z * ((p * (1. - p) + a / 4.) / n).sqrt();
+        let h = z * detmath::sqrt((p * (1. - p) + a / 4.) / n);
         let limit = |d| (p + a / 2. + d) / (1. + a);
         let lo = if passed == 0 { 0. } else { limit(-h) };
         let hi = if p == 1. { 1. } else { limit(h) };

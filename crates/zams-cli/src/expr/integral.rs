@@ -299,32 +299,39 @@ fn crossings(
 
 #[test]
 fn issue_1406_smooth_laws_have_bounds_and_integrate_within_budget() -> crate::Result<()> {
+    use super::detmath;
     let v = 0.75_f64;
-    let log_area = (1. + v) * v.ln_1p() - v;
-    let asin_area = v * v.asin() + (1. - v * v).sqrt() - 1.;
-    let atan_area = v * v.atan() - 0.5 * (v * v).ln_1p();
+    let log_area = (1. + v) * detmath::log1p(v) - v;
+    let asin_area = v * detmath::asin(v) + (1. - v * v).sqrt() - 1.;
+    let atan_area = v * detmath::atan(v) - 0.5 * detmath::log1p(v * v);
     // Choose monotone intervals so the endpoint values give exact bounds.
     for (law, expected) in [
-        ("2p/(1-x/0.9)^0.4", 3e-12 * (1. - (1. - v / 0.9).powf(0.6))),
-        ("sqrt(1+x)", ((1. + v).powf(1.5) - 1.) * 2. / 3.),
+        (
+            "2p/(1-x/0.9)^0.4",
+            3e-12 * (1. - detmath::pow(1. - v / 0.9, 0.6)),
+        ),
+        ("sqrt(1+x)", (detmath::pow(1. + v, 1.5) - 1.) * 2. / 3.),
         ("pow(x,2)", v.powi(3) / 3.),
         ("pwr(-x,2)", v.powi(3) / 3.),
         ("pwrs(-x,2)", -v.powi(3) / 3.),
-        ("hypot(x,1)", 0.5 * (v * v.hypot(1.) + v.asinh())),
-        ("exp(x)", v.exp_m1()),
+        (
+            "hypot(x,1)",
+            0.5 * (v * detmath::hypot(v, 1.) + detmath::asinh(v)),
+        ),
+        ("exp(x)", detmath::expm1(v)),
         ("ln(1+x)", log_area),
         ("log(1+x)", log_area),
         ("log10(1+x)", log_area / std::f64::consts::LN_10),
-        ("sin(x)", 1. - v.cos()),
-        ("cos(x)", v.sin()),
-        ("tan(x)", -v.cos().ln()),
+        ("sin(x)", 1. - detmath::cos(v)),
+        ("cos(x)", detmath::sin(v)),
+        ("tan(x)", -detmath::log(detmath::cos(v))),
         ("asin(x)", asin_area),
         ("acos(x)", v * std::f64::consts::FRAC_PI_2 - asin_area),
         ("atan(x)", atan_area),
         ("atan2(x,1)", atan_area),
-        ("sinh(x)", v.cosh() - 1.),
-        ("cosh(x)", v.sinh()),
-        ("tanh(x)", v.cosh().ln()),
+        ("sinh(x)", detmath::cosh(v) - 1.),
+        ("cosh(x)", detmath::sinh(v)),
+        ("tanh(x)", detmath::log(detmath::cosh(v))),
         ("abs(-x)", 0.5 * v * v),
         ("uramp(x)", 0.5 * v * v),
         ("min(x,1)", 0.5 * v * v),

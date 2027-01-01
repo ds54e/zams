@@ -1,6 +1,7 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
 use super::{PassiveModel, Through};
+use crate::detmath;
 use crate::{error, Complex64 as C, Node, Result};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -289,7 +290,7 @@ impl Window<'_> {
         // Successive steps sample adjacent intervals, so this stays linear.
         // The cells can cancel each other, or the partial ones at the edges.
         // Integrals that cancel to zero say nothing about their own scale.
-        if inner.abs() <= f64::EPSILON.sqrt() * from.abs().max(to.abs()) {
+        if inner.abs() <= detmath::sqrt(f64::EPSILON) * from.abs().max(to.abs()) {
             let cells = (a + 1..b)
                 .map(|k| (self.ends()[k] - self.ends()[k - 1]) * self.cell(k).values[port]);
             let terms = std::iter::once(left).chain(cells).chain([right]);
@@ -842,12 +843,12 @@ impl WaveState {
             return h;
         }
         if a <= FRAC_PI_4 {
-            return h * (a.tan() / a);
+            return h * (detmath::tan(a) / a);
         }
         // At pi/4 the excess tan(a) - a is 1 - pi/4 with slope 1.
         // Its double zero at pi/2 restores the ordinary step smoothly.
         let u = (a - FRAC_PI_4) / FRAC_PI_4;
-        let excess = (1. - FRAC_PI_4 + (2. - FRAC_PI_4) * u) * (1. - u).powi(2);
+        let excess = (1. - FRAC_PI_4 + (2. - FRAC_PI_4) * u) * detmath::powi(1. - u, 2);
         h * (1. + excess / a)
     }
 
@@ -1317,10 +1318,10 @@ impl WaveState {
             let b = right - initial;
             match trial.rule {
                 WaveRule::Held => b * b,
-                WaveRule::Projected | WaveRule::Filtered => ((a + 2. * b) / 3.).powi(2),
+                WaveRule::Projected | WaveRule::Filtered => detmath::powi((a + 2. * b) / 3., 2),
                 WaveRule::Linear => (a * a + a * b + b * b) / 3.,
-                WaveRule::Theta { theta: 0.5, .. } => (0.5 * (a + b)).powi(2),
-                WaveRule::Theta { theta, .. } => ((1. - theta) * a + theta * b).powi(2),
+                WaveRule::Theta { theta: 0.5, .. } => detmath::powi(0.5 * (a + b), 2),
+                WaveRule::Theta { theta, .. } => detmath::powi((1. - theta) * a + theta * b, 2),
             }
         };
         let power: f64 = (0..u.len())
@@ -1619,11 +1620,9 @@ impl Channel {
         else {
             return;
         };
-        let scale = state
-            .model
-            .rlgc
-            .as_ref()
-            .map_or(1., |line| (line.reference / self.energy_divisor).sqrt());
+        let scale = state.model.rlgc.as_ref().map_or(1., |line| {
+            detmath::sqrt(line.reference / self.energy_divisor)
+        });
         let sample =
             |time| state.transport_sample(&input, input.arrival_cell(time, td, false), time, td);
         let a = state.transport_sample(&input, k, state.time, td);
@@ -1763,7 +1762,7 @@ impl Channel {
         if rate == 0. {
             return f64::INFINITY;
         }
-        (12. * reltol).cbrt() / rate
+        detmath::cbrt(12. * reltol) / rate
     }
 
     pub(crate) fn flight_time(&self) -> Option<f64> {
@@ -1805,7 +1804,7 @@ impl Channel {
         let model = &self.state.model;
         if let Some(line) = &model.rlgc {
             // The incident unknown is either a voltage or a power wave.
-            let scale = (self.energy_divisor / line.reference).sqrt();
+            let scale = detmath::sqrt(self.energy_divisor / line.reference);
             // Embedded stages check interpolation at the receiver. Trap
             // and Gear also check waves launched into ideal lines and
             // delay taps. After cancellation there a jump small relative
@@ -2059,8 +2058,8 @@ impl Channel {
     /// Independent noise amplitudes on the incident-wave equation rows.
     /// Power waves use kT directly. Legacy voltage waves multiply the PSD by Z0.
     pub fn noise_modes(&self, scattering: &[C], temperature: f64) -> Result<Vec<Vec<C>>> {
-        let amplitude =
-            (crate::device::BOLTZMANN * temperature).sqrt() * self.energy_divisor.sqrt();
+        let amplitude = detmath::sqrt(crate::device::BOLTZMANN * temperature)
+            * detmath::sqrt(self.energy_divisor);
         super::noise::bosma_modes(scattering, self.waves.len(), amplitude)
     }
     pub fn reset(&mut self, dc: bool) {

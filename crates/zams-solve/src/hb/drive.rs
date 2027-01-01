@@ -4,6 +4,7 @@ use super::{
 };
 use crate::circuit::{assemble_linear, ChargeModel, SourceLimit, StorageKind};
 use crate::complex::ComplexSum;
+use crate::detmath;
 use crate::{Node, PulseWaveform};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
@@ -46,13 +47,13 @@ fn pulse_harmonic(p: &PulseWaveform, h: usize) -> Z {
         } else if cycles == cycles.round() {
             0.
         } else {
-            (PI * cycles).sin() / (PI * cycles)
+            detmath::sin(PI * cycles) / (PI * cycles)
         }
     };
     let rise = sinc(p.rise);
     let fall = if p.rise == p.fall { rise } else { sinc(p.fall) };
     let separation = h * duty(p);
-    let (s, c) = (PI * separation).sin_cos();
+    let (s, c) = detmath::sin_cos(PI * separation);
     let s = if separation == separation.round() {
         0.
     } else {
@@ -81,8 +82,8 @@ fn pwl_kernel(x: f64) -> (f64, f64) {
     if x.abs() < 1e-4 {
         (1. - x * x / 6., x * (x * x / 30. - 1. / 3.))
     } else {
-        let sinc = x.sin() / x;
-        (sinc, (x.cos() - sinc) / x)
+        let sinc = detmath::sin(x) / x;
+        (sinc, (detmath::cos(x) - sinc) / x)
     }
 }
 
@@ -667,11 +668,12 @@ impl Circuit {
             let (power, kept) = match source {
                 Source::Pulse(p) if p.lo != p.hi => {
                     let p = shorter_pulse(*p);
-                    let variance = (p.width + (p.rise + p.fall) / 3.) / p.period - duty(&p).powi(2);
+                    let variance =
+                        (p.width + (p.rise + p.fall) / 3.) / p.period - detmath::powi(duty(&p), 2);
                     (
-                        (p.hi - p.lo).powi(2) * variance,
+                        detmath::powi(p.hi - p.lo, 2) * variance,
                         (1..=k)
-                            .map(|h| 2. * pulse_harmonic(&p, h).abs().powi(2))
+                            .map(|h| 2. * detmath::powi(pulse_harmonic(&p, h).abs(), 2))
                             .sum::<f64>(),
                     )
                 }
@@ -691,14 +693,14 @@ impl Circuit {
                     (
                         power,
                         (1..=k)
-                            .map(|h| 2. * pwl_term(w, cycles, h).abs().powi(2))
+                            .map(|h| 2. * detmath::powi(pwl_term(w, cycles, h).abs(), 2))
                             .sum(),
                     )
                 }
                 _ => continue,
             };
             if power > 0. {
-                worst = worst.max((1. - kept / power).max(0.).sqrt());
+                worst = worst.max(detmath::sqrt((1. - kept / power).max(0.)));
             }
         }
         worst

@@ -2,6 +2,7 @@
 //! R/G two-ports. Sum paths on the section clock once, so a transient step
 //! interpolates only the original launches, never a cascade of interpolants.
 use super::RlgcLine;
+use crate::detmath;
 use crate::{Complex64 as C, Result};
 use std::f64::consts::TAU;
 
@@ -27,7 +28,7 @@ impl Segmented {
         hz: &[f64],
     ) -> Result<Option<Self>> {
         let loss = line.length * (line.r[0] / z0) + line.length * (line.g[0] * z0);
-        if (-0.5 * loss).exp() < 1e-10 {
+        if detmath::exp(-0.5 * loss) < 1e-10 {
             return Ok(None);
         }
 
@@ -112,7 +113,7 @@ impl Segmented {
         let ratio = z0.min(reference) / z0.max(reference);
         let mismatch = ((1. - ratio) / (1. + ratio)).copysign(z0 - reference);
         let den = 1. + mismatch * rh;
-        let enter = (2. * ratio.sqrt() / (1. + ratio)) * th / den;
+        let enter = (2. * detmath::sqrt(ratio) / (1. + ratio)) * th / den;
         let inside = rh - mismatch * th * th / den;
         if inside.abs() > max_reflection {
             return Ok(None);
@@ -173,7 +174,7 @@ impl Segmented {
     fn impulse_scattering(&self, hz: f64) -> Vec<C> {
         let (mut r, mut t) = (C::default(), C::default());
         for &(delay, reflection, transmission) in &self.taps {
-            let (sin, cos) = (-TAU * hz * delay).sin_cos();
+            let (sin, cos) = detmath::sin_cos(-TAU * hz * delay);
             let phase = C::new(cos, sin);
             r += phase * reflection;
             t += phase * transmission;

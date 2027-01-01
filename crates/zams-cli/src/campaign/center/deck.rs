@@ -313,7 +313,7 @@ impl Runner<'_> {
                 message.trim()
             ),
         };
-        let mut cmd = std::process::Command::new(self.zams);
+        let mut cmd = crate::env_compat::child_command(self.zams);
         let params = self.f.design_axes.iter().zip(x).chain(&c.params);
         let overlay = self
             .plan

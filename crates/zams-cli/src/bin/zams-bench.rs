@@ -75,7 +75,7 @@ impl Work {
     }
 
     fn command(&self, exe: &Path) -> Command {
-        let mut command = Command::new(exe);
+        let mut command = zams_cli::env_compat::child_command(exe);
         zams_cli::env_compat::set_child_temp_dir(&mut command, &self.dir);
         command
             .current_dir(&self.dir)

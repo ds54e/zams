@@ -62,7 +62,8 @@ mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;
 pub mod determinism_cert;
-mod detmath;
+#[doc(hidden)]
+pub mod detmath;
 pub mod device;
 mod disk_io;
 pub(crate) mod dormancy;
@@ -262,5 +263,124 @@ mod ccc_plan {
         pub fallback_devices: usize,
         pub unsupported_devices: usize,
         pub rail_only_devices: usize,
+    }
+}
+
+#[cfg(test)]
+mod device_math_tests {
+    use std::{fs, path::Path};
+
+    // Keep host math available to independent reference calculations in tests.
+    // Model test modules and standalone tests start and end at column zero.
+    fn production(source: &str) -> String {
+        let mut lines = source.lines().peekable();
+        let mut code = String::new();
+        while let Some(line) = lines.next() {
+            if line == "#[test]"
+                || (line == "#[cfg(test)]"
+                    && lines
+                        .peek()
+                        .is_some_and(|s| s.starts_with("mod ") && s.ends_with('{')))
+            {
+                for line in lines.by_ref() {
+                    if line == "}" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            code.extend(line.split("//").next().unwrap().split_whitespace());
+        }
+        code
+    }
+
+    fn host_call(source: &str) -> Option<&'static str> {
+        let code = production(source);
+        [
+            "exp", "exp2", "exp_m1", "expm1", "ln", "ln_1p", "log", "log2", "log10", "powf",
+            "powi", "sin", "cos", "sin_cos", "tan", "asin", "acos", "atan", "atan2", "sinh",
+            "cosh", "tanh", "asinh", "acosh", "atanh", "hypot", "cbrt", "sqrt", "mul_add",
+        ]
+        .into_iter()
+        .find(|name| {
+            code.contains(&format!(".{name}("))
+                || ["f64::", "<f64>::"].iter().any(|prefix| {
+                    code.match_indices(&format!("{prefix}{name}"))
+                        .any(|(i, m)| {
+                            !code[i + m.len()..]
+                                .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                        })
+                })
+        })
+    }
+
+    #[test]
+    fn first_party_device_math_uses_shared_kernels() {
+        for planted in [
+            "x\n .exp ()",
+            "f64 :: powf(x, y)",
+            "map(f64::sqrt)",
+            "<f64>::sin(x)",
+        ] {
+            assert!(host_call(planted).is_some(), "{planted}");
+        }
+        fn check(path: &Path) {
+            if path.is_dir() {
+                for entry in fs::read_dir(path).unwrap() {
+                    check(&entry.unwrap().path());
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                if let Some(name) = host_call(&fs::read_to_string(path).unwrap()) {
+                    panic!("{} calls host {name}, use crate::detmath", path.display());
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for name in [
+            "device.rs",
+            "device",
+            "osdi/bsim4_soa.rs",
+            "osdi/mismatch.rs",
+            "osdi.rs",
+            "circuit.rs",
+            "circuit/capacitance.rs",
+            "waveform.rs",
+            "lti.rs",
+            "expr.rs",
+            "expr/numbers.rs",
+            "netlist.rs",
+            "netlist/mos1.rs",
+            "netlist/hierarchy/expansion.rs",
+            "noise.rs",
+            "noise_adjoint.rs",
+            "vams/rng.rs",
+            "aging.rs",
+            "aging_adjoint.rs",
+            "adjoint/noise.rs",
+            "sens/noise.rs",
+            "batched_mc.rs",
+            "trannoise_adjoint.rs",
+            "tline.rs",
+            "hb/drive.rs",
+            "hb/pnoise.rs",
+            "guard.rs",
+            "dc_root.rs",
+            "passive/mod.rs",
+            "passive/rlgc.rs",
+            "passive/rlgc/cascade.rs",
+            "passive/rlgc/modal.rs",
+            "passive/rlgc/minors.rs",
+            "passive/transient.rs",
+            "passive/segmented.rs",
+            "passive/step.rs",
+            "passive/lumped.rs",
+            "passive/noise.rs",
+            "bjt_adjoint.rs",
+            "ccc/vx_driver.rs",
+            "integrate.rs",
+            "dc.rs",
+        ] {
+            check(&src.join(name));
+        }
     }
 }

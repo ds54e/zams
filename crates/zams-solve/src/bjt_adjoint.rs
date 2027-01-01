@@ -25,6 +25,7 @@
 //! must have unit multiplier after flattening. Unsupported laws such as
 //! excess phase and current-dependent base resistance return errors.
 
+use crate::detmath;
 use crate::expr::{number, stamp_number};
 use crate::linear::{parallel, Backend, Csc, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
@@ -217,14 +218,14 @@ impl Jet {
         }
     }
 
-    fn exp(self) -> Self {
-        let e = self.v.exp();
+    fn jet_exp(self) -> Self {
+        let e = detmath::exp(self.v);
         self.unary(e, e, e)
     }
 
-    fn ln(self) -> Self {
+    fn jet_ln(self) -> Self {
         let r = self.v.recip();
-        self.unary(self.v.ln(), r, -r * r)
+        self.unary(detmath::log(self.v), r, -r * r)
     }
 
     fn reciprocal(self) -> Self {
@@ -401,11 +402,11 @@ fn junction(v: Jet, isat: Jet, thermal: Jet) -> Jet {
         return Jet::default();
     }
     let z = v / thermal;
-    if z.v > f64::MAX.ln() && isat.v > 0. {
-        return (isat.ln() + z).exp() - isat;
+    if z.v > detmath::log(f64::MAX) && isat.v > 0. {
+        return (isat.jet_ln() + z).jet_exp() - isat;
     }
-    let e = z.v.exp();
-    isat * z.unary(z.v.exp_m1(), e, e)
+    let e = detmath::exp(z.v);
+    isat * z.unary(detmath::expm1(z.v), e, e)
 }
 
 // The depletion branch contributes only jω dC·x. Differentiate C directly
@@ -420,7 +421,7 @@ fn depletion(v: Jet, mut c: Jet, mut potential: Jet, m: Jet, fc: Jet, t: f64, tn
         let shift = |k: f64| {
             let ratio = k / REFERENCE;
             let eg = 1.16 - 7.02e-4 * k * k / (k + 1108.);
-            Jet::constant(eg - ratio * 1.1150877 - 3. * K_OVER_Q * k * ratio.ln())
+            Jet::constant(eg - ratio * 1.1150877 - 3. * K_OVER_Q * k * detmath::log(ratio))
         };
         let p0 = (potential - shift(tn)) * REFERENCE * tn.recip();
         let scaled = p0 * (t / REFERENCE) + shift(t);
@@ -429,9 +430,9 @@ fn depletion(v: Jet, mut c: Jet, mut potential: Jet, m: Jet, fc: Jet, t: f64, tn
         potential = scaled;
     }
     let cap = if v.v <= fc.v * potential.v {
-        c * (m * (one - v / potential).ln() * -1.).exp()
+        c * (m * (one - v / potential).jet_ln() * -1.).jet_exp()
     } else {
-        let knee = c * (m * (one - fc).ln() * -1.).exp();
+        let knee = c * (m * (one - fc).jet_ln() * -1.).jet_exp();
         knee * (one + m * ((v - fc * potential) / potential) / (one - fc))
     };
     Jet {
@@ -478,13 +479,13 @@ impl Bipolar<'_> {
         };
         let vt = temperature * K_OVER_Q;
         let ratio = temperature / Jet::constant(self.nominal);
-        let scale = param("eg", 1.11) * (ratio - one) / vt + param("xti", 3.) * ratio.ln();
-        let beta = (param("xtb", 0.) * ratio.ln()).exp();
-        let isat = param("is", 1e-16) * (scale.exp() * area);
+        let scale = param("eg", 1.11) * (ratio - one) / vt + param("xti", 3.) * ratio.jet_ln();
+        let beta = (param("xtb", 0.) * ratio.jet_ln()).jet_exp();
+        let isat = param("is", 1e-16) * (scale.jet_exp() * area);
         let forward = junction(be, isat, param("nf", 1.) * vt);
         // Zams applies the default AREAB/AREAC factor a second time to ISbc.
         let reverse = junction(bc, isat * area, param("nr", 1.) * vt);
-        let leakage = |v, i: Jet, n| junction(v, i * (scale / n).exp() * (area / beta), n * vt);
+        let leakage = |v, i: Jet, n| junction(v, i * (scale / n).jet_exp() * (area / beta), n * vt);
         let ibe =
             forward / (param("bf", 100.) * beta) + leakage(be, param("ise", 0.), param("ne", 1.5));
         let ibc =
@@ -512,7 +513,7 @@ impl Bipolar<'_> {
         let root = if arg.v < 0. {
             zero
         } else {
-            (param("nkf", 0.5) * arg.ln()).exp()
+            (param("nkf", 0.5) * arg.jet_ln()).jet_exp()
         };
         let inv_qb = early / ((one + root) * 0.5);
         let transport = (forward - reverse) * inv_qb;
@@ -523,7 +524,7 @@ impl Bipolar<'_> {
         let vs = (v(s) - v(terminal)) * polarity;
         let substrate = junction(
             vs,
-            param("iss", 0.) * scale.exp() * area,
+            param("iss", 0.) * scale.jet_exp() * area,
             param("ns", 1.) * vt,
         );
         for (i, key) in ["rc", "rb", "re"].into_iter().enumerate() {
@@ -558,7 +559,7 @@ impl Bipolar<'_> {
             } else {
                 forward / (forward + itf)
             };
-            let extra = tf * param("xtf", 0.) * (bc * inv("vtf") * (1. / 1.44)).exp();
+            let extra = tf * param("xtf", 0.) * (bc * inv("vtf") * (1. / 1.44)).jet_exp();
             tf = tf + extra * fraction * fraction;
         }
         // The Vbc mixed term in Qbe reaches the collector column as well.
@@ -941,8 +942,8 @@ fn experiments<'a>(
     let zin = ONE * -1. / branch;
     let value = Response {
         gain,
-        gain_db: 20. * gain.abs().log10(),
-        phase_deg: gain.im.atan2(gain.re).to_degrees(),
+        gain_db: 20. * detmath::log10(gain.abs()),
+        phase_deg: detmath::atan2(gain.im, gain.re).to_degrees(),
         zin,
         zin_mag: zin.abs(),
         zout,

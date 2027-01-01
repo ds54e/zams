@@ -7,6 +7,7 @@ mod terminal;
 use crate::circuit::{
     JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
 };
+use crate::detmath;
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
 use crate::profiling::{Integrate, Other};
@@ -188,7 +189,7 @@ fn gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
         0.85 / (12. * trtol_ratio * err)
     };
     // Rationalize the positive root to avoid cancellation.
-    (2. * target / (r + (r * r + 4. * target).sqrt())).min(1.)
+    (2. * target / (r + detmath::sqrt(r * r + 4. * target))).min(1.)
 }
 
 fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
@@ -2823,7 +2824,7 @@ impl Simulator {
             // Bound the incoming phase step as well, retaining all LTE tests.
             let hz = circuit.forced_winding_frequency();
             if hz > 0. {
-                let bound = config.rtol.sqrt() / (std::f64::consts::TAU * hz);
+                let bound = detmath::sqrt(config.rtol) / (std::f64::consts::TAU * hz);
                 config.max_step = config.max_step.min(bound.max(config.min_step));
             }
         }
@@ -3589,7 +3590,7 @@ impl Simulator {
                 charge_tol += cfg.rtol * self.accepted.q[i].abs();
             }
             let factor = 2. * budget * tau;
-            let by_charge = (factor * (charge_tol / rate)).sqrt();
+            let by_charge = detmath::sqrt(factor * (charge_tol / rate));
             let by_current = factor * (cfg.rtol + flow_atol / rate);
             h = h.min(0.9 * by_charge.max(by_current));
         }
@@ -4964,7 +4965,8 @@ impl Simulator {
 
     fn charge_pi_growth_with_exponent(&self, err: f64, exponent: f64) -> f64 {
         let previous = self.controller.previous_error.clamp(0.01, 1.);
-        let growth = (0.96 * err.max(1e-12).powf(exponent) * previous.powf(0.06)).clamp(0.5, 2.);
+        let growth = (0.96 * detmath::pow(err.max(1e-12), exponent) * detmath::pow(previous, 0.06))
+            .clamp(0.5, 2.);
         if self.config.step_ladder && err <= 1. {
             // Keep a usable coefficient while the error is in budget.
             // Limit sudden jumps after an isolated low estimate.
@@ -6778,7 +6780,7 @@ impl Simulator {
             };
         let boundary = budget
             * if charge_control {
-                1. / 0.9_f64.powi(2)
+                1. / detmath::powi(0.9_f64, 2)
             } else {
                 1.
             };
@@ -6849,7 +6851,7 @@ impl Simulator {
                 spice
                     && self.adaptive_analog()
                     && tau > 0.
-                    && self.config.max_step > tau * (8. * self.config.rtol).sqrt()
+                    && self.config.max_step > tau * detmath::sqrt(8. * self.config.rtol)
             });
             let winding_voltages = windings
                 .filter(|_| !restart)
@@ -7204,7 +7206,7 @@ impl Simulator {
                         && t > 0.
                         && !corner
                         && c.fast_winding_ramp(t, &first)
-                            .is_some_and(|ramp| h <= ramp * self.config.rtol.sqrt());
+                            .is_some_and(|ramp| h <= ramp * detmath::sqrt(self.config.rtol));
                     let check_trap_row = |i: usize| {
                         (startup_trap && !(resolved_ramp && c.has_mutual_flux(i)))
                             || free.as_ref().is_some_and(|rows| rows[i])
@@ -8129,7 +8131,7 @@ impl Simulator {
                 // fraction (h/ramp)^2 of the ramp area in excess charge.
                 // Both methods need interior samples even when both endpoints
                 // of a nonlinear transition have zero current.
-                let bound = ramp * self.config.rtol.sqrt().min(0.01);
+                let bound = ramp * detmath::sqrt(self.config.rtol).min(0.01);
                 next_h = next_h.min(bound.min(self.config.initial_step).max(floor));
             }
         }
@@ -8750,16 +8752,16 @@ impl Simulator {
                     {
                         // Use the order of the filled DD3 stencil. A
                         // square-root cut can cost multiple recovery steps.
-                        (0.85 / err.cbrt()).clamp(0.1, 0.8)
+                        (0.85 / detmath::cbrt(err)).clamp(0.1, 0.8)
                     } else if switching_control {
                         // A restart or a rate-limited row can scale only
                         // quadratically. Leave margin on the retry as the
                         // endpoint and its tolerance both move with h.
-                        (0.8 / err.sqrt()).clamp(0.05, 0.8)
+                        (0.8 / detmath::sqrt(err)).clamp(0.05, 0.8)
                     } else if charge_control {
-                        err.sqrt().recip().clamp(0.1, 0.9)
+                        detmath::sqrt(err).recip().clamp(0.1, 0.9)
                     } else {
-                        (0.85 * err.powf(-1. / 3.)).clamp(0.1, 0.8)
+                        (0.85 * detmath::pow(err, -1. / 3.)).clamp(0.1, 0.8)
                     };
                     let retry_h = self.config.retry_step(h * reduction);
                     // A fractional cut can round back to the same endpoint
@@ -9569,7 +9571,7 @@ impl Simulator {
                     // Size the first second-order step from the accepted
                     // Euler defect (quadratic in h), before DD3 is available.
                     // Keep the same twofold ratio limit as variable-step Gear.
-                    (0.9 / err.max(1e-12).sqrt()).min(2.)
+                    (0.9 / detmath::sqrt(err.max(1e-12))).min(2.)
                 } else if self.stats.accepted == 1 {
                     1.
                 } else if reduced && self.circuit.traits().nonlinear() {
@@ -9579,9 +9581,9 @@ impl Simulator {
                     // charge tolerance divided by h, the normalized error
                     // grows cubically. Use the same 10% step margin as
                     // the embedded controller for rising edge curvature.
-                    (0.9 / err.max(1e-12).cbrt()).min(2.)
+                    (0.9 / detmath::cbrt(err.max(1e-12))).min(2.)
                 } else {
-                    err.max(1e-12).sqrt().recip().min(2.)
+                    detmath::sqrt(err.max(1e-12)).recip().min(2.)
                 };
                 let growth = if !mx
                     && self.circuit.reduced_preset.is_none()
@@ -9599,7 +9601,7 @@ impl Simulator {
                         // This accepted h is the next Gear stencil's previous h.
                         mx_gear_ratio(ring_err, 1., self.config.trtol, self.mx_spice_gear())
                     } else {
-                        (0.8 / err.max(1e-12)).cbrt()
+                        detmath::cbrt(0.8 / err.max(1e-12))
                     };
                     growth.min(cap)
                 } else {
@@ -9612,8 +9614,10 @@ impl Simulator {
                 }
             } else if self.config.adaptive {
                 let e = err.max(1e-12);
-                let growth = (0.9 * e.powf(-0.23) * self.controller.previous_error.powf(0.08))
-                    .clamp(0.25, 4.);
+                let growth = (0.9
+                    * detmath::pow(e, -0.23)
+                    * detmath::pow(self.controller.previous_error, 0.08))
+                .clamp(0.25, 4.);
                 self.controller.next_h =
                     (h * growth).clamp(self.config.min_step, self.config.max_step);
                 self.controller.previous_error = e
@@ -9649,7 +9653,7 @@ impl Simulator {
             if !smooth_end && !jumped && self.adaptive_bdf() {
                 let ceiling = self.config.initial_step.min(0.1 * self.config.max_step);
                 if self.controller.next_h < ceiling && err < 0.01 {
-                    let recovery = h * (0.9 * err.max(1e-12).powf(-1. / 3.)).min(16.);
+                    let recovery = h * (0.9 * detmath::pow(err.max(1e-12), -1. / 3.)).min(16.);
                     self.controller.next_h = self.controller.next_h.max(recovery.min(ceiling));
                 }
                 self.controller.next_h = self.controller.next_h.max(self.config.min_step);

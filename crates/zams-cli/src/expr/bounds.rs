@@ -1,6 +1,6 @@
 //! Value enclosures for bound behavioral laws. An unknown range forces the
 //! caller to subdivide or report an unresolved interval.
-use super::{core, Expr};
+use super::{core, detmath, Expr};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds {
@@ -55,11 +55,11 @@ impl Bounds {
         self.lo <= 0. && self.hi >= 0.
     }
 
-    fn powf(self, power: f64) -> Option<Self> {
+    fn pow(self, power: f64) -> Option<Self> {
         if (self.lo < 0. && power.fract() != 0.) || (self.zero() && power < 0.) {
             return None;
         }
-        let ends = Self::hull(self.lo.powf(power), self.hi.powf(power));
+        let ends = Self::hull(detmath::pow(self.lo, power), detmath::pow(self.hi, power));
         Some(if self.zero() && power > 0. {
             ends.union(Self::point(0.))
         } else {
@@ -72,7 +72,7 @@ impl Bounds {
     }
 
     pub fn trig(self, cosine: bool) -> Self {
-        let f = if cosine { f64::cos } else { f64::sin };
+        let f = if cosine { detmath::cos } else { detmath::sin };
         let endpoints = Self::hull(f(self.lo), f(self.hi));
         if self.lo == self.hi {
             return endpoints;
@@ -119,10 +119,10 @@ impl Expr {
                 "*" => slope(a)?.mul(value(b)?).add(value(a)?.mul(slope(b)?)),
                 "/" => slope(a)?
                     .add(neg(value(self)?.mul(slope(b)?)))
-                    .mul(value(b)?.powf(-1.)?),
+                    .mul(value(b)?.pow(-1.)?),
                 "^" | "**" => {
                     let Self::Number(p) = **b else { return None };
-                    Bounds::point(p).mul(value(a)?.powf(p - 1.)?).mul(slope(a)?)
+                    Bounds::point(p).mul(value(a)?.pow(p - 1.)?).mul(slope(a)?)
                 }
                 _ => return None,
             },
@@ -210,9 +210,12 @@ impl Expr {
                     "*" => a.mul(b),
                     "/" if !b.zero() => Bounds::hull(a.lo / b.lo, a.hi / b.lo)
                         .union(Bounds::hull(a.lo / b.hi, a.hi / b.hi)),
-                    "^" | "**" if b.lo == b.hi => a.powf(b.lo)?,
-                    "^" | "**" if a.lo > 0. => Bounds::hull(a.lo.powf(b.lo), a.lo.powf(b.hi))
-                        .union(Bounds::hull(a.hi.powf(b.lo), a.hi.powf(b.hi))),
+                    "^" | "**" if b.lo == b.hi => a.pow(b.lo)?,
+                    "^" | "**" if a.lo > 0. => {
+                        Bounds::hull(detmath::pow(a.lo, b.lo), detmath::pow(a.lo, b.hi)).union(
+                            Bounds::hull(detmath::pow(a.hi, b.lo), detmath::pow(a.hi, b.hi)),
+                        )
+                    }
                     "<" => Bounds::bool(a.hi < b.lo, a.lo < b.hi),
                     "<=" => Bounds::bool(a.hi <= b.lo, a.lo <= b.hi),
                     ">" => Bounds::bool(a.lo > b.hi, a.hi > b.lo),
@@ -272,15 +275,18 @@ impl Expr {
                     "hypot" => {
                         let a = a.abs();
                         let b = eval(&args[1])?.abs();
-                        Bounds::new(a.lo.hypot(b.lo), a.hi.hypot(b.hi))
+                        Bounds::new(detmath::hypot(a.lo, b.lo), detmath::hypot(a.hi, b.hi))
                     }
                     "atan2" => {
                         let b = eval(&args[1])?;
                         if a.zero() && b.lo <= 0. && (a.lo != a.hi || b.lo != b.hi) {
                             Bounds::new(-std::f64::consts::PI, std::f64::consts::PI)
                         } else {
-                            Bounds::hull(a.lo.atan2(b.lo), a.lo.atan2(b.hi))
-                                .union(Bounds::hull(a.hi.atan2(b.lo), a.hi.atan2(b.hi)))
+                            Bounds::hull(detmath::atan2(a.lo, b.lo), detmath::atan2(a.lo, b.hi))
+                                .union(Bounds::hull(
+                                    detmath::atan2(a.hi, b.lo),
+                                    detmath::atan2(a.hi, b.hi),
+                                ))
                         }
                     }
                     "pwrs" => {
@@ -288,26 +294,21 @@ impl Expr {
                         if a.zero() && b.lo <= 0. {
                             return None;
                         }
-                        let powers = |x: f64| {
-                            Bounds::hull(
-                                x.abs().powf(b.lo).copysign(x),
-                                x.abs().powf(b.hi).copysign(x),
-                            )
-                        };
+                        let pwrs = core::binary(name)?;
+                        let powers = |x| Bounds::hull(pwrs(x, b.lo), pwrs(x, b.hi));
                         powers(a.lo).union(powers(a.hi))
                     }
-                    "acos" if a.lo >= -1. && a.hi <= 1. => Bounds::new(a.hi.acos(), a.lo.acos()),
                     "cosh" => {
-                        let b = Bounds::hull(a.lo.cosh(), a.hi.cosh());
+                        let b = Bounds::hull(detmath::cosh(a.lo), detmath::cosh(a.hi));
                         if a.zero() {
                             b.union(Bounds::point(1.))
                         } else {
                             b
                         }
                     }
-                    "tan" if !a.trig(true).zero() => Bounds::new(a.lo.tan(), a.hi.tan()),
                     "sin" | "cos" => a.trig(name == "cos"),
-                    "tan" if a.lo != a.hi => return None,
+                    // Away from poles, use the same unary kernel as point evaluation.
+                    "tan" if a.lo != a.hi && a.trig(true).zero() => return None,
                     "ln" | "log" | "log10" if a.lo <= 0. => return None,
                     _ if args.len() == 1 => {
                         let f = core::unary(name)?;
@@ -330,6 +331,40 @@ impl Expr {
         };
         (b.lo.is_finite() && b.hi.is_finite() && b.lo <= b.hi).then_some(b)
     }
+}
+
+#[test]
+fn trigonometric_bounds_and_slopes_share_sample_bits() -> crate::Result<()> {
+    // At these inputs some host libraries differ from the solver by one ulp.
+    for (name, time, expected) in [
+        ("sin", 0.117, 0.11673324714446585),
+        ("cos", 0.509, 0.8732322484390538),
+        ("tan", 0.082, 0.0821842850021502),
+        ("tan", 0.75, 0.9315964599440725),
+    ] {
+        let expr = Expr::parse(&format!("{name}(time)"))?;
+        let bounds = expr
+            .bounds(&|_| unreachable!(), Bounds::new(0., time))
+            .unwrap();
+        let endpoint = if name == "cos" { bounds.lo } else { bounds.hi };
+        assert_eq!(endpoint, expected, "{name}({time})");
+        assert_eq!(expr.value(&[], time), expected, "{name}({time})");
+        let derivative = |law| {
+            Expr::parse(law)
+                .unwrap()
+                .eval_path(&[], time, 1., &|_| 0.)
+                .1
+        };
+        match name {
+            "sin" => assert_eq!(-derivative("cos(time)"), expected),
+            "cos" => assert_eq!(derivative("sin(time)"), expected),
+            _ => (),
+        }
+    }
+    assert!(Expr::parse("tan(time)")?
+        .bounds(&|_| unreachable!(), Bounds::new(1., 2.))
+        .is_none());
+    Ok(())
 }
 
 #[test]

@@ -13,6 +13,7 @@
 //! power series instead of `(exp(p·t)−1)/p` so the formula keeps bit-level
 //! determinism in `1..20T` at zero ULP across repeated runs.
 
+use crate::detmath;
 use crate::{error, Complex64 as C, Result};
 
 /// One pole-residue mode of a passive macromodel.
@@ -36,7 +37,7 @@ fn use_series(x: C) -> bool {
     let (a, b) = (x.re.abs(), x.im.abs());
     a <= SERIES_THRESHOLD
         && b <= SERIES_THRESHOLD
-        && ((a < 0.25 && b < 0.25) || a.hypot(b) < SERIES_THRESHOLD)
+        && ((a < 0.25 && b < 0.25) || detmath::hypot(a, b) < SERIES_THRESHOLD)
 }
 
 // Specialize the two kernels for a negative real pole. Keep the same
@@ -56,7 +57,7 @@ fn real_kernel(pole: f64, t: f64, mean: bool, exponential: Option<f64>) -> f64 {
         let num = if x < -40. {
             -1.
         } else {
-            exponential.unwrap_or_else(|| x.exp()) - 1.0
+            exponential.unwrap_or_else(|| detmath::exp(x)) - 1.0
         };
         if mean {
             (num / x - 1.0) / pole
@@ -105,8 +106,8 @@ fn cdiv(a: C, b: C) -> C {
     }
 }
 fn cexp(x: C) -> C {
-    let r = x.re.exp();
-    let (s, c) = x.im.sin_cos();
+    let r = detmath::exp(x.re);
+    let (s, c) = detmath::sin_cos(x.im);
     C::new(r * c, r * s)
 }
 
@@ -125,7 +126,7 @@ fn step_kernel(pole: C, t: f64, exponential: Option<C>) -> C {
         let num = if exponential.is_none()
             && x.re < -64.
             && x.im.is_finite()
-            && pole.re.abs().min(pole.im) >= pole.re.abs().max(pole.im) * 2f64.powi(-32)
+            && pole.re.abs().min(pole.im) >= pole.re.abs().max(pole.im) * detmath::powi(2f64, -32)
         {
             C::new(-1., 0.)
         } else {
@@ -167,7 +168,7 @@ struct Echoes {
 
 impl Echoes {
     fn decay(self, t: f64) -> f64 {
-        self.ratio.powf((t / self.period).floor())
+        detmath::pow(self.ratio, (t / self.period).floor())
     }
 
     // Average the geometric staircase over the ramp window. Sum whole
@@ -182,10 +183,10 @@ impl Echoes {
         let rest = (duration - right) / self.period;
         let whole = rest.floor().min(last);
         let left = (duration - right - whole * self.period).max(0.);
-        let sum = (1. - self.ratio.powf(whole)) / (1. - self.ratio);
-        self.ratio.powf((last - whole - 1.).max(0.)) * (left / duration)
-            + self.ratio.powf(last - whole) * (sum * self.period / duration)
-            + self.ratio.powf(last) * (right / duration)
+        let sum = (1. - detmath::pow(self.ratio, whole)) / (1. - self.ratio);
+        detmath::pow(self.ratio, (last - whole - 1.).max(0.)) * (left / duration)
+            + detmath::pow(self.ratio, last - whole) * (sum * self.period / duration)
+            + detmath::pow(self.ratio, last) * (right / duration)
     }
 }
 
@@ -333,7 +334,7 @@ impl StepKernel {
                     let value = if age == 0.0 {
                         mean
                     } else {
-                        let exp = (pole * age).exp();
+                        let exp = detmath::exp(pole * age);
                         real_kernel(pole, age, false, Some(exp)) + exp * mean
                     };
                     y += residue * value;
@@ -391,10 +392,12 @@ impl StepKernel {
         // a rise interval that starts no earlier than `age`.
         let bound = |pole: C, residue: C, copies: f64| {
             let k = step_kernel(pole, ui, None);
-            let first =
-                copies * residue.re.hypot(residue.im) * k.re.hypot(k.im) * (pole.re * age).exp();
+            let first = copies
+                * detmath::hypot(residue.re, residue.im)
+                * detmath::hypot(k.re, k.im)
+                * detmath::exp(pole.re * age);
             if sum && first > 0.0 {
-                first / -(pole.re * ui).exp_m1()
+                first / -detmath::expm1(pole.re * ui)
             } else {
                 first
             }
@@ -517,7 +520,7 @@ impl StepKernel {
             }
         }
         // Golden-section refinement between the neighboring grid points.
-        let golden = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let golden = (detmath::sqrt(5.0_f64) - 1.0) / 2.0;
         let (mut lo, mut hi) = (center - stride, center + stride);
         let mut peak = (center, best);
         for _ in 0..40 {

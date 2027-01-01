@@ -1,6 +1,7 @@
 //! Symmetric split of the telegrapher generator. Each loss block is a
 //! positive-real multiport, between exact lossless modal flights.
 use super::*;
+use crate::detmath;
 use crate::GROUND;
 
 type Port = (Node, Node);
@@ -38,19 +39,20 @@ impl Cascade {
         let mut skin = vec![];
         if line.rs.iter().flatten().any(|&v| v != 0.) {
             for k in -6..=35 {
-                let p = TAU * 4_f64.powi(k);
+                let p = TAU * detmath::powi(4_f64, k);
                 skin.push((
                     p,
-                    (p / std::f64::consts::PI).sqrt() * 4_f64.ln() / std::f64::consts::PI,
+                    detmath::sqrt(p / std::f64::consts::PI) * detmath::log(4_f64)
+                        / std::f64::consts::PI,
                 ));
             }
         }
         let mut dielectric = vec![];
         if let Some(d) = ds {
-            let span = d.f_high.ln() - d.f_low.ln();
+            let span = detmath::log(d.f_high) - detmath::log(d.f_low);
             let count = span.ceil().max(1.) as usize;
             for k in 0..count {
-                let p = TAU * d.f_low * ((k as f64 + 0.5) * span / count as f64).exp();
+                let p = TAU * d.f_low * detmath::exp((k as f64 + 0.5) * span / count as f64);
                 dielectric.push((p, p / count as f64));
             }
         }

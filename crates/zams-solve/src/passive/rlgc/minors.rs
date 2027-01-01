@@ -2,6 +2,7 @@
 //! are applied exactly to each degree. Separate positive and negative sums
 //! preserve cancellation at a semidefinite boundary.
 use super::{Matrix, C};
+use crate::detmath;
 
 #[derive(Clone, Copy)]
 struct Product {
@@ -147,7 +148,7 @@ fn difference(mut pos: Magnitude, mut neg: Magnitude) -> (f64, i32) {
         return (0., 0);
     };
     let lower = if i > 0 {
-        pos[i - 1] as f64 * 2_f64.powi(-64)
+        pos[i - 1] as f64 * detmath::powi(2_f64, -64)
     } else {
         0.
     };
@@ -209,7 +210,8 @@ pub(super) fn series_dc(a: &[f64], n: usize, length: f64, zref: f64) -> (Matrix,
             return 0.;
         }
         let shift = e - exp;
-        ((v / det) * 2_f64.powi(shift.max(-1022))) * 2_f64.powi((shift + 1022).min(0))
+        ((v / det) * detmath::powi(2_f64, shift.max(-1022)))
+            * detmath::powi(2_f64, (shift + 1022).min(0))
     };
     let (mut r, mut t) = (Matrix::default(), Matrix::default());
     for i in 0..n {

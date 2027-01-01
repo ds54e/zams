@@ -6,6 +6,7 @@ use super::{
 };
 use crate::circuit::{terminal_bias, Diode};
 use crate::complex::ComplexSum;
+use crate::detmath;
 use crate::device::shot_noise;
 use crate::floquet::{NoiseSource, PhaseDiffusion, PhaseResponse};
 use crate::{error, Bjt, DeviceEval, Node, PowerLaw, Result};
@@ -88,7 +89,7 @@ impl HbPhaseNoisePoint {
     // squared amplitude gain can overflow or underflow before multiplication
     // by a compensating density. Apply the gain one factor at a time there.
     pub(crate) fn scale_power(power: f64, gain: f64) -> f64 {
-        let scale = gain.powi(2);
+        let scale = detmath::powi(gain, 2);
         if scale.is_normal() {
             power * scale
         } else if power == 0. {
@@ -104,9 +105,9 @@ impl HbPhaseNoisePoint {
         }
         let ssb = phase_psd * 0.5;
         let l_dbc_per_hz = if ssb.is_normal() || phase_psd == 0. {
-            10. * ssb.log10()
+            10. * detmath::log10(ssb)
         } else {
-            10. * (phase_psd.log10() - std::f64::consts::LOG10_2)
+            10. * (detmath::log10(phase_psd) - std::f64::consts::LOG10_2)
         };
         Ok(Self {
             phase_psd,
@@ -253,10 +254,13 @@ impl PhaseResponse<'_> {
         let level = if hz == 0. {
             base
         } else if diffusion.c == 0. {
-            10. * (density.log10() - std::f64::consts::LOG10_2
-                + 2. * (diffusion.f0_hz.log10() - hz.log10()))
+            10. * (detmath::log10(density) - std::f64::consts::LOG10_2
+                + 2. * (detmath::log10(diffusion.f0_hz) - detmath::log10(hz)))
         } else {
-            base + 10. * (density.log10() - std::f64::consts::LOG10_2 - diffusion.c.log10())
+            base + 10.
+                * (detmath::log10(density)
+                    - std::f64::consts::LOG10_2
+                    - detmath::log10(diffusion.c))
         };
         Ok((level, band.parts))
     }
@@ -370,7 +374,7 @@ impl PhaseResponse<'_> {
             if width > 0. { width } else { f0 },
             false,
             |hz, w, band| {
-                let d = hz.hypot(width);
+                let d = detmath::hypot(hz, width);
                 let white = (w / d) * (band.white.powers()[0] / d);
                 let colored = if flicker {
                     (w / hz) * (band.colored.powers()[0] / hz)
@@ -380,10 +384,10 @@ impl PhaseResponse<'_> {
                 [white, colored]
             },
         )?;
-        if !colored.is_finite() || colored.sqrt() * f0 > 0.1_f64.sqrt() {
+        if !colored.is_finite() || detmath::sqrt(colored) * f0 > detmath::sqrt(0.1_f64) {
             return Err(error("flicker jitter exceeds 0.1 rad^2"));
         }
-        let rms = white.sqrt().hypot(colored.sqrt()) / TAU;
+        let rms = detmath::hypot(detmath::sqrt(white), detmath::sqrt(colored)) / TAU;
         if !rms.is_finite() {
             return Err(error("non-finite integrated phase jitter"));
         }
@@ -880,7 +884,9 @@ impl Circuit {
             }
         }
         for d in self.core.diodes.iter().filter(|d| d.kf != 0.) {
-            add(d.p, d.n, &|v| d.kf * d.tangent(v).1.abs().powf(d.af))?;
+            add(d.p, d.n, &|v| {
+                d.kf * detmath::pow(d.tangent(v).1.abs(), d.af)
+            })?;
         }
         Ok(modes)
     }
@@ -990,7 +996,7 @@ impl Circuit {
                             magnitude += h.value().abs() * weight.abs();
                         }
                         band.floor[usize::from(trace.is_some())][a] +=
-                            (32. * f64::EPSILON * magnitude * amplitude).powi(2);
+                            detmath::powi(32. * f64::EPSILON * magnitude * amplitude, 2);
                         if trace.as_ref().is_some_and(|(_, split)| *split) {
                             gain.value()
                         } else {
@@ -1069,7 +1075,7 @@ impl Circuit {
                             traces.push(Trace::default());
                         }
                         index += 1;
-                        (law.pwr.sqrt(), Some(index - 1))
+                        (detmath::sqrt(law.pwr), Some(index - 1))
                     } else {
                         let density = source.white_density(dim)?;
                         if let [(p, 1.), (n, -1.)] = source.rows.as_slice() {
@@ -1087,7 +1093,7 @@ impl Circuit {
                                 continue;
                             }
                         }
-                        (density.sqrt(), None)
+                        (detmath::sqrt(density), None)
                     };
                     project(
                         i,
@@ -1109,7 +1115,7 @@ impl Circuit {
                         project(
                             i,
                             &[(p, 1.), (n, -1.)],
-                            density.sqrt(),
+                            detmath::sqrt(density),
                             None,
                             shot.ids.get(j),
                         );
@@ -1245,14 +1251,14 @@ fn flicker_integral(v: &[Z], n: usize, power: &dyn Fn(f64) -> f64) -> Result<Vec
                 for t in [-x, x] {
                     let u = (i as f64 + 0.5 * (1. + t)) / panels as f64;
                     // Integrate dx/du = 140 u³ (1-u)³ from 0 to u.
-                    let x = u.powi(4) * (35. - u * (84. - u * (70. - 20. * u)));
-                    let dx = 140. * (u * (1. - u)).powi(3);
+                    let x = detmath::powi(u, 4) * (35. - u * (84. - u * (70. - 20. * u)));
+                    let dx = 140. * detmath::powi(u * (1. - u), 3);
                     let root = super::phase(pair[0] + width * x);
                     let ac = v[1..]
                         .iter()
                         .rev()
                         .fold(Z::default(), |sum, &z| (sum + z) * root);
-                    let amplitude = power(v[0].re + 2. * ac.re).sqrt();
+                    let amplitude = detmath::sqrt(power(v[0].re + 2. * ac.re));
                     let weight = w * dx * width / (2. * TAU * panels as f64);
                     let mut term = Z::new(amplitude * weight, 0.);
                     for mode in &mut modes {
@@ -1578,9 +1584,9 @@ impl Band {
                 let (a, b) = (a.matrix(), b.matrix());
                 let p = [0, 1].map(|i| a[i][i].re.max(b[i][i].re));
                 let floor = [0, 1].map(|i| self.floor[j][i] + other.floor[j][i]);
-                let cross = 1e-8 * p[0].sqrt() * p[1].sqrt()
-                    + floor[0].sqrt() * p[1].sqrt()
-                    + floor[1].sqrt() * p[0].sqrt();
+                let cross = 1e-8 * detmath::sqrt(p[0]) * detmath::sqrt(p[1])
+                    + detmath::sqrt(floor[0]) * detmath::sqrt(p[1])
+                    + detmath::sqrt(floor[1]) * detmath::sqrt(p[0]);
                 (0..2).all(|i| {
                     let tolerance = 1e-8 * p[i] + floor[i];
                     floor[i].is_finite()

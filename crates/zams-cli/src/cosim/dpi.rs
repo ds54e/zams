@@ -3,7 +3,7 @@
 //! settling and scheduling. One process serves one host session on stdio.
 use super::{fs, vpi::DriveWord, width, Map, Path, SvTick, Tick};
 
-use std::{ffi::OsString, path::PathBuf, process::Command};
+use std::{ffi::OsString, path::PathBuf};
 
 // Keep both preprocessing passes consistent with elaboration, including
 // the warning policy for a command-line macro redefined by the source.
@@ -140,7 +140,7 @@ pub(super) fn build(
         fs::write(&reset, "`default_nettype wire\n/*verilator timing_on*/\n")?;
         // Include lowered pads and expanded headers in the timing pass.
         // Keep Verilator's line directives for diagnostics.
-        let expanded = Command::new(compiler)
+        let expanded = crate::env_compat::child_command(compiler)
             .arg("-E")
             .args(SV_FLAGS)
             .args(includes)
@@ -163,7 +163,7 @@ pub(super) fn build(
     }
     // Inlining a delayed DUT into the 1 fs harness can rescale its delays
     // to the harness time unit (Verilator 5.020).
-    let build = Command::new(compiler)
+    let build = crate::env_compat::child_command(compiler)
         .args(["--cc", "--exe", "--build"])
         .args(SV_FLAGS)
         .args([

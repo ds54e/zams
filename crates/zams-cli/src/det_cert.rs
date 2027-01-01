@@ -8,7 +8,6 @@ use std::{
     fs::{self, File},
     io::{BufReader, Write},
     path::Path,
-    process::Command,
 };
 use zams_cli::{cosim_config::reader::Json, pdk_install::hex, publish, zwf::Reader};
 use zams_solve::determinism_cert::{
@@ -117,7 +116,7 @@ impl Plan {
     fn solve(&self, exe: &Path, deck: &Path, threads: usize) -> Result<(Trace, TrialStats)> {
         let dir = Scratch::new()?;
         let path = dir.0.join("print.zwf");
-        let output = Command::new(exe)
+        let output = crate::env_compat::child_command(exe)
             .args(["sim", "--netlist"])
             .arg(deck)
             .args(["--probe", &self.probe, "--preset", self.preset_name()])

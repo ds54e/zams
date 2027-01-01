@@ -6,47 +6,47 @@
 )]
 
 mod atan;
+mod bits;
 mod exp;
 mod exp2;
+mod hyperbolic;
 mod log;
 mod log1p;
 mod pow;
 
-pub(super) use {atan::atan, exp2::exp2, log::log, log1p::log1p, pow::pow};
+pub(crate) use bits::{floor, sqrt};
+use bits::{get_high_word, scalbn, with_set_high_word, with_set_low_word};
+pub(crate) use exp::{exp, expm1};
+pub(crate) use exp2::exp2;
+pub(crate) use hyperbolic::{asinh, atanh, cosh, sinh, tanh};
+pub(crate) use {atan::atan, log::log, log1p::log1p, pow::pow};
 
-pub(super) fn exp(x: f64) -> f64 {
-    exp::exp::<false>(x)
-}
-
-fn get_high_word(x: f64) -> u32 {
-    (x.to_bits() >> 32) as u32
-}
-
-fn with_set_high_word(x: f64, high: u32) -> f64 {
-    f64::from_bits((u64::from(high) << 32) | (x.to_bits() & 0xffff_ffff))
-}
-
-fn with_set_low_word(x: f64, low: u32) -> f64 {
-    f64::from_bits((x.to_bits() & 0xffff_ffff_0000_0000) | u64::from(low))
-}
-
-mod scale;
-use scale::scalbn;
-
-pub(super) fn floor(x: f64) -> f64 {
-    let bits = x.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
-    if exponent >= 52 || x == 0.0 {
-        return x;
-    }
-    if exponent < 0 {
-        return if x.is_sign_negative() { -1.0 } else { 0.0 };
-    }
-    let fractional = (1_u64 << (52 - exponent)) - 1;
-    let truncated = f64::from_bits(bits & !fractional);
-    if x.is_sign_negative() && bits & fractional != 0 {
-        truncated - 1.0
+pub(super) fn fmax(x: f64, y: f64) -> f64 {
+    if y.is_nan() || x > y || (x == y && x.is_sign_positive()) {
+        x
     } else {
-        truncated
+        y
     }
 }
+
+pub(super) fn fmin(x: f64, y: f64) -> f64 {
+    -fmax(-x, -y)
+}
+
+pub(super) fn lround(x: f64) -> std::ffi::c_long {
+    use std::ffi::c_long;
+    // Match Linux libm's integer-indefinite result for domain errors.
+    if !x.is_finite() {
+        return c_long::MIN;
+    }
+    let a = x.abs();
+    let integer = floor(a);
+    let rounded = integer + f64::from(a - integer >= 0.5);
+    if rounded >= -(c_long::MIN as f64) {
+        c_long::MIN
+    } else {
+        rounded.copysign(x) as c_long
+    }
+}
+
+pub(crate) mod scalar;

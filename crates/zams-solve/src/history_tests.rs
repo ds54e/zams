@@ -9,8 +9,8 @@ const METHODS: [Method; 5] = [
     Method::Gear2,
 ];
 
-// Digests with the realized step cap, in METHODS order. Compare the
-// complete traces directly across workers, including every accepted LTE.
+// REBASELINE-2 with canonical MNA ordering and deterministic step control.
+// Digests follow METHODS order and cover every accepted LTE.
 fn check_transient(c: Circuit, dc: bool, stop: f64, baseline: [u64; 5]) -> Result<()> {
     for (method, expected) in METHODS.into_iter().zip(baseline) {
         let run = |osdi_workers| -> Result<_> {
@@ -51,7 +51,9 @@ fn check_transient(c: Circuit, dc: bool, stop: f64, baseline: [u64; 5]) -> Resul
             Ok(trace)
         };
         let trace = run(1)?;
-        assert_eq!(trace, run(20)?, "{method:?}");
+        for workers in [4, 8, 20] {
+            assert_eq!(trace, run(workers)?, "{method:?} with {workers} workers");
+        }
         let digest = trace
             .iter()
             .fold(FNV_OFFSET, |h, w| fnv1a(h, &w.to_le_bytes()));
@@ -79,9 +81,9 @@ fn nonlinear_lc_history_matches_bit_for_bit() -> Result<()> {
         false,
         8.,
         [
-            0x9715ca614aae1068,
-            0x101de37e993cc8ba,
-            0x90d416a9475ce7e5,
+            0x099e45d613da050a,
+            0x25672d1f47222eb1,
+            0x75a196b9144b772e,
             0x4564be605cbfa082,
             0x6f1dc911e2b68635,
         ],
@@ -102,9 +104,9 @@ S1 cap 0 ctl 0 500 1meg 0.5 0.05",
         true,
         8e-9,
         [
-            0x82af2696da9d5bf9,
-            0x400daa14cd90017d,
-            0x14c3179740490329,
+            0x6798ae97ba756ba1,
+            0x849249f66e9f3482,
+            0xe9bc219425e63c4f,
             0x25a27f60f0dafd13,
             0x224c07e0f983f089,
         ],

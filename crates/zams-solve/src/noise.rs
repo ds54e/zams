@@ -11,7 +11,8 @@ pub(crate) fn mix(mut x: u64) -> u64 {
 
 pub(crate) fn normal(key: u64) -> f64 {
     let uniform = |salt| ((mix(key ^ salt) >> 12) as f64 + 0.5) / (1_u64 << 52) as f64;
-    (-2. * uniform(0).ln()).sqrt() * (std::f64::consts::TAU * uniform(0x49a7_7bd3_4910_c863)).cos()
+    detmath::sqrt(-2. * detmath::log(uniform(0)))
+        * detmath::cos(std::f64::consts::TAU * uniform(0x49a7_7bd3_4910_c863))
 }
 
 // Fold the counters in order. XOR of separately mixed seed and source
@@ -37,7 +38,7 @@ pub(crate) fn sqrt_seconds(units: i128) -> f64 {
 fn interval(mut key: u64, mut width: f64, mut increment: i128, mut lo: f64, mut hi: f64) -> i128 {
     let mut sum = 0;
     while lo > 0. || hi < width {
-        let z = (0.5 * UNITS * width.sqrt() * normal(key)).round() as i128;
+        let z = (0.5 * UNITS * detmath::sqrt(width) * normal(key)).round() as i128;
         let left = (increment >> 1) + z;
         width *= 0.5;
         if hi <= width {
@@ -73,7 +74,7 @@ pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
         };
         let stop = end.min(base + width);
         let key = mix(stream ^ mix(base.to_bits()));
-        let whole = (UNITS * width.sqrt() * normal(key)).round() as i128;
+        let whole = (UNITS * detmath::sqrt(width) * normal(key)).round() as i128;
         let bridge = mix(key ^ 0x44cb_d12e_f462_b913);
         sum += interval(bridge, width, whole, start - base, stop - base);
         start = stop;
@@ -88,9 +89,9 @@ pub(crate) const LOG_STEP: f64 = std::f64::consts::LN_10 / 2.;
 type Poles = [(f64, f64); POLES];
 static POLE: std::sync::LazyLock<Poles> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|j| {
-        let r = (-LOG_STEP * j as f64).exp();
+        let r = detmath::exp(-LOG_STEP * j as f64);
         let dt = std::f64::consts::PI * r; // 2 pi fc / (2 fmax)
-        ((-dt).exp(), (-(-2. * dt).exp_m1()).sqrt())
+        (detmath::exp(-dt), detmath::sqrt(-detmath::expm1(-2. * dt)))
     })
 });
 
@@ -106,16 +107,16 @@ pub(crate) struct FlickerBand {
 
 impl FlickerBand {
     pub fn new(low: f64, high: f64) -> Self {
-        let span = ((high - low) / low).ln_1p();
+        let span = detmath::log1p((high - low) / low);
         let step = span / (POLES - 1) as f64;
         let poles = std::array::from_fn(|j| {
             let ratio = if j == POLES - 1 {
                 low / high
             } else {
-                (-step * j as f64).exp()
+                detmath::exp(-step * j as f64)
             };
             let dt = std::f64::consts::PI * ratio;
-            ((-dt).exp(), (-(-2. * dt).exp_m1()).sqrt())
+            (detmath::exp(-dt), detmath::sqrt(-detmath::expm1(-2. * dt)))
         });
         Self {
             low,
@@ -137,19 +138,20 @@ impl FlickerBand {
             }
         };
         if slope == 0. {
-            return std::array::from_fn(|j| width(j).sqrt());
+            return std::array::from_fn(|j| detmath::sqrt(width(j)));
         }
         let mut variance = std::array::from_fn(|j| {
             let start = (j as f64 - 0.5).max(0.) * self.step;
-            (slope * start).exp() * (slope * width(j)).exp_m1() / slope
+            detmath::exp(slope * start) * detmath::expm1(slope * width(j)) / slope
         });
         let span = self.step * (POLES - 1) as f64;
         self.fit_power_law(exp, span, &mut variance);
         // Remove accumulated roundoff in the conserved sum. exp_m1 also
         // keeps the integral accurate near exp = 1 and for narrow bands.
-        let total = (slope * span).exp_m1() / slope;
-        let gain = self.high.powf(-0.5 * slope) * (total / variance.iter().sum::<f64>()).sqrt();
-        variance.map(|v| gain * v.sqrt())
+        let total = detmath::expm1(slope * span) / slope;
+        let gain = detmath::pow(self.high, -0.5 * slope)
+            * detmath::sqrt(total / variance.iter().sum::<f64>());
+        variance.map(|v| gain * detmath::sqrt(v))
     }
 
     // Infinite-band OU quadrature needs sin(pi*exp/2). On a finite clock,
@@ -161,17 +163,17 @@ impl FlickerBand {
         // Log grid from 10*fmin to fmax/4, away from the corner roll-offs.
         // On narrow bands retain at least the central half of the log span.
         let start = (0.25 * span).min(std::f64::consts::LN_10) - span;
-        let end = -(0.25 * span).min(4_f64.ln());
+        let end = -(0.25 * span).min(detmath::log(4_f64));
         let mut residual = [1.; SAMPLES];
         let mut directions = [[0.; SAMPLES]; POLES];
         let mut norms = [0.; POLES];
         for (i, r) in residual.iter_mut().enumerate() {
-            let f = (start + (end - start) * i as f64 / (SAMPLES - 1) as f64).exp();
-            let s = (std::f64::consts::FRAC_PI_2 * f).sin();
-            let scale = f.powf(exp);
-            let row = self
-                .poles
-                .map(|(a, sigma)| scale * sigma * sigma / ((1. - a).powi(2) + 4. * a * s * s));
+            let f = detmath::exp(start + (end - start) * i as f64 / (SAMPLES - 1) as f64);
+            let s = detmath::sin(std::f64::consts::FRAC_PI_2 * f);
+            let scale = detmath::pow(f, exp);
+            let row = self.poles.map(|(a, sigma)| {
+                scale * sigma * sigma / (detmath::powi(1. - a, 2) + 4. * a * s * s)
+            });
             for j in 0..POLES {
                 *r -= variance[j] * row[j];
                 let d = row[j] - row[(j + 1) % POLES];
@@ -225,7 +227,7 @@ impl Bank {
             exp,
         };
         if exp == 0. {
-            bank.weights[0] = fmax.sqrt();
+            bank.weights[0] = detmath::sqrt(fmax);
             return Ok(bank);
         }
         if let Some(band) = band {
@@ -235,15 +237,15 @@ impl Bank {
         // A unit OU at corner c has one-sided density 2c / (pi (c²+f²)).
         // Integrating with variance sin(pi e/2) c^(1-e) d ln c gives f^-e.
         // Sum the omitted slow tail geometrically into the slowest pole.
-        let gain = fmax.powf(0.5 * (1. - exp));
-        let variance = LOG_STEP * (std::f64::consts::FRAC_PI_2 * exp.min(2. - exp)).sin();
-        let ratio = (LOG_STEP * (exp - 1.)).exp();
-        let mut remaining = 2_f64.powf(exp);
+        let gain = detmath::pow(fmax, 0.5 * (1. - exp));
+        let variance = LOG_STEP * detmath::sin(std::f64::consts::FRAC_PI_2 * exp.min(2. - exp));
+        let ratio = detmath::exp(LOG_STEP * (exp - 1.));
+        let mut remaining = detmath::pow(2_f64, exp);
         for j in (0..POLES).rev() {
             let (a, sigma) = POLE[j];
-            let mut v = variance * ratio.powi(j as i32);
+            let mut v = variance * detmath::powi(ratio, j as i32);
             if j == POLES - 1 {
-                v /= -((exp - 2.) * LOG_STEP).exp_m1();
+                v /= -detmath::expm1((exp - 2.) * LOG_STEP);
             }
             // Account for aliases near the top of the band. Close the fast
             // tail at fmax/2 using the exact sampled OU spectrum there.
@@ -254,7 +256,7 @@ impl Bank {
                 v = v.min(remaining / density);
             }
             remaining = (remaining - v * density).max(0.);
-            bank.weights[j] = gain * v.sqrt();
+            bank.weights[j] = gain * detmath::sqrt(v);
         }
         Ok(bank)
     }
@@ -357,11 +359,11 @@ impl Bank {
         let mut f = low;
         rows.clear();
         rows.extend(psd.iter().map(|&p| {
-            let sin = (std::f64::consts::FRAC_PI_2 * f / high).sin();
-            f = (f * 10f64.sqrt()).min(high / 4.);
+            let sin = detmath::sin(std::f64::consts::FRAC_PI_2 * f / high);
+            f = (f * detmath::sqrt(10f64)).min(high / 4.);
             std::array::from_fn(|j| {
                 let (a, s) = poles[j];
-                let v = s * s / ((1. - a).powi(2) + 4. * a * sin * sin) / high / p;
+                let v = s * s / (detmath::powi(1. - a, 2) + 4. * a * sin * sin) / high / p;
                 norms[j] += v * v;
                 v
             })
@@ -380,9 +382,12 @@ impl Bank {
                     *r -= delta * row[j];
                 }
             }
-            if residual.iter().all(|r| (1. - r).log10().abs() <= 0.05) {
+            if residual
+                .iter()
+                .all(|r| detmath::log10(1. - r).abs() <= 0.05)
+            {
                 for w in &mut bank.weights {
-                    *w = w.sqrt();
+                    *w = detmath::sqrt(*w);
                 }
                 return Ok(bank);
             }
@@ -523,7 +528,7 @@ impl NoiseCell {
         let sources = circuit.transient_device_noise(x, flicker)?;
         let mut current = vec![0.; x.len()];
         // One-sided PSD S gives Var[i] = S/(2*delta) = S*fmax.
-        let amplitude = fmax.sqrt();
+        let amplitude = detmath::sqrt(fmax);
         let low = config
             .noise_fmin
             .unwrap_or_else(|| stop.map_or(0., f64::recip).max(fmax * 1e-9).min(fmax));
@@ -541,7 +546,7 @@ impl NoiseCell {
             // Correlated drain/gate thermal noise also needs the clock.
             Some(&mut clock),
             &mut current,
-            |source, psd| (psd.sqrt() * amplitude) * draw(source) * scale,
+            |source, psd| (detmath::sqrt(psd) * amplitude) * draw(source) * scale,
         )?;
         if held.is_some_and(|cell| {
             cell.banks.len() != clock.laws.len()
@@ -622,7 +627,7 @@ impl NoiseCell {
             let source = resistor_streams.next().unwrap_or(i as u64);
             let stream = mix(mix(draw_seed ^ 0x464c_4943_4b45_5231) ^ mix(source));
             let value = bank.sample(stream, index, held.map(|cell| cell.index), poles)
-                * law.pwr.sqrt()
+                * detmath::sqrt(law.pwr)
                 * scale;
             banks.push(bank);
             let (p, n) = (circuit.residual_row(p), circuit.residual_row(n));
@@ -670,6 +675,7 @@ impl NoiseCell {
 
 // The pole varies with bias, so project both branches at each orbit
 // sample and apply the signed frequency response inside the fold.
+use crate::detmath;
 use crate::Complex64 as Z;
 #[derive(Clone, Copy)]
 pub(crate) struct PairGain(Z, Z, f64);
@@ -702,7 +708,7 @@ impl PairGain {
             // With zero gate transfer only the sign matters, including -0.
             x
         } else {
-            x / x.hypot(1.)
+            x / detmath::hypot(x, 1.)
         };
         self.0 + self.1 * Z::new(0., gain)
     }

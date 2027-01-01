@@ -3,6 +3,7 @@
 use crate::scaled::{scale, Scaled};
 use crate::{cards::split, expr::Expr, front::table_fields, Result};
 use std::fmt::Write;
+use zams_solve::detmath;
 
 #[derive(Clone, Copy)]
 enum Input<'a> {
@@ -374,7 +375,7 @@ fn tangents(secants: &[Scaled]) -> Vec<Scaled> {
         let exponent = Scaled::common_exponent(pair);
         let a = pair[0].relative_to(exponent);
         let b = pair[1].relative_to(exponent);
-        let norm = a.hypot(b);
+        let norm = detmath::hypot(a, b);
         if norm > 3. * sec.relative_to(exponent).abs() {
             let factor =
                 Scaled::from_parts(3. * sec.mantissa.abs() / norm, sec.exponent - exponent);
@@ -475,7 +476,7 @@ mod tests {
             if sec != 0. {
                 // Fritsch-Carlson sufficient condition on the whole cubic.
                 let (a, b) = (m[i].value() / sec, m[i + 1].value() / sec);
-                assert!(a >= 0. && b >= 0. && a.hypot(b) <= 3. + 2. * f64::EPSILON);
+                assert!(a >= 0. && b >= 0. && detmath::hypot(a, b) <= 3. + 2. * f64::EPSILON);
             } else {
                 assert_eq!((m[i].value(), m[i + 1].value()), (0., 0.));
             }

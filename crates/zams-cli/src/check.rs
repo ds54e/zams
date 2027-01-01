@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 use zams_cli::cosim_config::reader::Json;
 use zams_solve::{
@@ -1728,7 +1727,7 @@ fn simulate(
     measure: bool,
 ) -> Result<Measurements> {
     let command = analysis.command();
-    let mut sim = Command::new(std::env::current_exe()?);
+    let mut sim = crate::env_compat::child_command(std::env::current_exe()?);
     sim.arg(command).args(crate::cards::startup_args());
     for (key, value) in flags {
         sim.args([key, value]);

@@ -129,7 +129,10 @@ fn utc_date(mut days: u64) -> String {
 impl Provenance {
     fn capture() -> Self {
         let probe = |program: &str, arg: &str| -> Option<String> {
-            let output = Command::new(program).arg(arg).output().ok()?;
+            let output = zams_cli::env_compat::child_command(program)
+                .arg(arg)
+                .output()
+                .ok()?;
             let banner = stdout(output).ok()?;
             let line = banner.lines().next()?.trim();
             (!line.is_empty()).then(|| line.to_owned())

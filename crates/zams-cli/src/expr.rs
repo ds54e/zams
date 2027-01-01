@@ -5,6 +5,7 @@ pub(crate) use integral::Integral;
 pub(crate) mod knots;
 use crate::{front::DrawKey, Result};
 pub(crate) use bounds::Bounds;
+use zams_solve::detmath;
 use zams_solve::expr::{
     self as core, engineering_literal, numeric_token_len, parse_scale, ParsedScale,
 };
@@ -650,9 +651,9 @@ impl Expr {
                             [q, qi, qj, (uij - qi * vj - qj * vi - q * vij) / v]
                         }
                         "^" | "**" if matches!(**b, Expr::Number(_)) && v >= 2. => {
-                            let d = v * u.powf(v - 1.);
-                            let dd = v * (v - 1.) * u.powf(v - 2.);
-                            [u.powf(v), d * ui, d * uj, d * uij + dd * ui * uj]
+                            let d = v * detmath::pow(u, v - 1.);
+                            let dd = v * (v - 1.) * detmath::pow(u, v - 2.);
+                            [detmath::pow(u, v), d * ui, d * uj, d * uij + dd * ui * uj]
                         }
                         _ => return None,
                     }
@@ -918,12 +919,12 @@ impl Expr {
                         // Split the tail so the derivative can survive even
                         // when the value rounds to zero. Never clamp exp itself.
                         if z > 0. {
-                            let h = (-0.5 * z).exp();
+                            let h = detmath::exp(-0.5 * z);
                             let den = 1. + h * h;
                             let scaled = a * h / den;
                             return Some((scaled * h, (da * h - scaled * dz) * h / den));
                         }
-                        let e = z.exp();
+                        let e = detmath::exp(z);
                         return binary_slope(op, (a, da), (1. + e, e * dz), 0.);
                     }
                 }
@@ -1043,6 +1044,14 @@ impl Expr {
                         }
                         v
                     }
+                    "sin" | "cos" => {
+                        let (s, c) = detmath::sin_cos(a);
+                        if name == "sin" {
+                            (s, c * d)
+                        } else {
+                            (c, -s * d)
+                        }
+                    }
                     _ => {
                         let v = core::unary(name)?(a);
                         let slope = match name.as_str() {
@@ -1053,18 +1062,19 @@ impl Expr {
                             "exp" => v * d,
                             "ln" | "log" => d / a,
                             "log10" => d / a / std::f64::consts::LN_10,
-                            "sin" => a.cos() * d,
-                            "cos" => -a.sin() * d,
                             "tan" => (1. + v * v) * d,
-                            "atan" => d / a.hypot(1.) / a.hypot(1.),
+                            "atan" => {
+                                let r = detmath::hypot(a, 1.);
+                                d / r / r
+                            }
                             "asin" | "acos" if d != 0. && a.abs() != 1. => {
                                 (if name == "asin" { d } else { -d }) / ((1. - a) * (1. + a)).sqrt()
                             }
-                            "sinh" => a.cosh() * d,
-                            "cosh" => a.sinh() * d,
+                            "sinh" => detmath::cosh(a) * d,
+                            "cosh" => detmath::sinh(a) * d,
                             "tanh" => {
                                 // tanh rounds to ±1 while its slope is still representable.
-                                let q = (-2. * a.abs()).exp();
+                                let q = detmath::exp(-2. * a.abs());
                                 let denom = 1. + q;
                                 d * (4. * q / (denom * denom)).min(1.)
                             }
@@ -1161,9 +1171,9 @@ fn binary_slope(
             }
         }
         "hypot" if v != 0. => (a / v) * da + (b / v) * db,
-        "hypot" => side * da.hypot(db),
+        "hypot" => side * detmath::hypot(da, db),
         "atan2" if a != 0. || b != 0. => {
-            let r = a.hypot(b);
+            let r = detmath::hypot(a, b);
             ((b / r) * da - (a / r) * db) / r
         }
         "^" | "**" | "pow" | "pwr" | "pwrs" => {
@@ -1181,7 +1191,7 @@ fn binary_slope(
             } else if x == 0. && b < 1. {
                 f64::NAN
             } else {
-                b * x.powf(b - 1.) * dx
+                b * detmath::pow(x, b - 1.) * dx
             };
             // 0^b is constant in b throughout b > 0.
             base + if db == 0. || (x == 0. && b > 0.) {
@@ -1189,7 +1199,7 @@ fn binary_slope(
             } else if x <= 0. {
                 f64::NAN
             } else {
-                v * x.ln() * db
+                v * detmath::log(x) * db
             }
         }
         _ => 0.,
@@ -1679,7 +1689,7 @@ fn logistic_tail_preserves_live_numerator_and_exponent_slopes() -> Result<()> {
         let expr = Expr::parse(&format!("(time+2)/({den})"))?;
         for t in [705_f64, 710., 746.] {
             let (value, slope) = expr.eval_path(&[], t, 2000., &|_| 0.);
-            let h = (-t / 2.).exp();
+            let h = detmath::exp(-t / 2.);
             assert_eq!(value, (t + 2.) * h * h);
             let expected = -(t + 1.) * 2000. * h * h;
             assert!((slope - expected).abs() <= 2e-15 * expected.abs() + f64::from_bits(1));
@@ -1695,8 +1705,8 @@ fn tanh_slope_survives_saturation_and_large_chain_derivatives() -> Result<()> {
     for a in [0_f64, -0., 1e-9, -1e-9, 0.5, 19., -19., 25., -50., 350.] {
         for d in [1., -3.5, f64::MAX, -0.] {
             let (value, slope) = expr.eval_path(&[], a, d, &|_| 0.);
-            assert_eq!(value.to_bits(), a.tanh().to_bits());
-            let expected = d / a.cosh() / a.cosh();
+            assert_eq!(value.to_bits(), detmath::tanh(a).to_bits());
+            let expected = d / detmath::cosh(a) / detmath::cosh(a);
             if expected == 0. {
                 assert_eq!(slope.to_bits(), expected.to_bits());
             } else {
@@ -1966,7 +1976,7 @@ fn spice_math_derivatives_and_ranges_follow_live_inputs() -> Result<()> {
         ("atan(time)", 0.2),
         ("atan2(time,3)", 3. / 13.),
         ("atan2(3,time)", -3. / 13.),
-        ("tan(time)", 1. / 2_f64.cos().powi(2)),
+        ("tan(time)", 1. / detmath::cos(2.).powi(2)),
         ("hypot(3,time*2)", 1.6),
         ("limit(10,0,time)", 1.),
         ("pwrs(-time,3)", -12.),

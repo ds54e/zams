@@ -81,8 +81,8 @@ const P5: f64 = 4.13813679705723846039e-08; /* 0x3E663769, 0x72BEA4D0 */
 ///
 /// Calculate the exponential of `x`, that is, *e* raised to the power `x`
 /// (where *e* is the base of the natural system of logarithms, approximately 2.71828).
-pub fn exp<const COMPENSATE: bool>(x: f64) -> f64 {
-    kernel::<COMPENSATE, false>(x)
+pub(crate) fn exp(x: f64) -> f64 {
+    kernel::<false, false>(x)
 }
 
 pub(super) fn kernel<const COMPENSATE: bool, const MINUS_ONE: bool>(mut x: f64) -> f64 {
@@ -169,4 +169,29 @@ pub(super) fn kernel<const COMPENSATE: bool, const MINUS_ONE: bool>(mut x: f64) 
         return y;
     }
     scalbn(y, k)
+}
+
+pub fn expm1(x: f64) -> f64 {
+    if x.abs() > 0.5 || !x.is_finite() {
+        return kernel::<true, true>(x);
+    }
+    // Sum x + x²/2! + ... directly around zero. The first omitted term
+    // is bounded by 0.5^18/18!, well below one ulp throughout this interval.
+    if x == 0. {
+        return x;
+    }
+    const RECIP: [f64; 15] = {
+        let mut r = [0.; 15];
+        let mut i = 0;
+        while i < r.len() {
+            r[i] = 1. / (17 - i) as f64;
+            i += 1;
+        }
+        r
+    };
+    let mut p = 1.;
+    for r in RECIP {
+        p = 1. + x * (p * r);
+    }
+    x + (0.5 * x * x) * p
 }

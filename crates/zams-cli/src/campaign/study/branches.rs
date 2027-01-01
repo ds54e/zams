@@ -9,7 +9,6 @@ use crate::{
 use std::{
     collections::BTreeSet,
     io::Write,
-    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -121,7 +120,7 @@ impl Batch {
             fs::create_dir_all(dest.parent().unwrap()).map_err(outcome::output)?;
             fs::copy(src, dest).map_err(outcome::output)?;
         }
-        let output = Command::new(&self.executable)
+        let output = crate::env_compat::child_command(&self.executable)
             .current_dir(&dir)
             .args(["cosim", "--json", "--restart"])
             .arg(&self.image)

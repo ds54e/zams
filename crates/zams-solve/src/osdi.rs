@@ -20,6 +20,7 @@ mod vx;
 #[path = "adjoint/startup.rs"]
 mod startup;
 use super::*;
+use crate::detmath;
 use crate::integrate::{BypassSnapshot, NativeImage};
 use crate::linear::{
     all_finite, parallel_indexed_jobs, parallel_jobs, sticky_jobs, workers_for, CHUNK_CSC,
@@ -3019,7 +3020,7 @@ impl Circuit {
                         d.p,
                         d.n,
                         PowerLaw {
-                            pwr: d.kf * d.current(bias).abs().powf(d.af),
+                            pwr: d.kf * detmath::pow(d.current(bias).abs(), d.af),
                             exp: 1.,
                         },
                     ));
@@ -3061,7 +3062,7 @@ impl Circuit {
             return Err(error("Wiener interval outside fixed-point time range"));
         }
         let charge = |source, density: f64| {
-            k * ((0.5 * density).sqrt() * sqrt_seconds(wiener(seed, source, t, end)))
+            k * (detmath::sqrt(0.5 * density) * sqrt_seconds(wiener(seed, source, t, end)))
         };
         self.scatter_white_noise(t, x, device_sources, None, history, |i, p| {
             charge(i, p) * config.noise_scale
@@ -4651,7 +4652,7 @@ impl ProbeAnchor {
             // over the same 10 mV span as SAMPLE, with no preset multiplier.
             self.radius = if self.slope > 0. {
                 let budget = abstol / self.slope + vntol.min(1e-3 * reltol);
-                (0.25 * CURVATURE_SPAN * budget).sqrt().min(PROBE_CEILING)
+                detmath::sqrt(0.25 * CURVATURE_SPAN * budget).min(PROBE_CEILING)
             } else {
                 PROBE_CEILING
             };
@@ -5819,10 +5820,10 @@ impl CompactAffine4 {
             }
         }
         for (i, a) in self.schur.iter().enumerate() {
-            let b = (-a[0]).mul_add(dv[0], self.b_red0[i]);
-            let b = (-a[1]).mul_add(dv[1], b);
-            let b = (-a[2]).mul_add(dv[2], b);
-            tile[5 + i][9] = (-a[3]).mul_add(dv[3], b);
+            let b = detmath::mul_add(-a[0], dv[0], self.b_red0[i]);
+            let b = detmath::mul_add(-a[1], dv[1], b);
+            let b = detmath::mul_add(-a[2], dv[2], b);
+            tile[5 + i][9] = detmath::mul_add(-a[3], dv[3], b);
         }
         if !all_finite(&private) || tile[5..].iter().any(|row| !row[9].is_finite()) {
             return Err(error("nonfinite private OSDI Schur update"));
@@ -8977,7 +8978,7 @@ impl BypassCache {
             slots,
             values: vec![0.; end],
             reltol,
-            standalone_radius: (8e-6 * (abstol / 1e-12).sqrt() * (vntol / 1e-6).sqrt())
+            standalone_radius: (8e-6 * detmath::sqrt(abstol / 1e-12) * detmath::sqrt(vntol / 1e-6))
                 .clamp(4e-6, 25e-6),
             last: None,
             hits: 0,
@@ -9367,7 +9368,7 @@ impl LocalTangent {
                 squared = squared.min(2. * CURVATURE_SPAN * chgtol / q);
             }
         }
-        self.radius = squared.sqrt();
+        self.radius = detmath::sqrt(squared);
         self.valid = self.radius.is_finite();
         if self.valid {
             self.split.resize(2 * 62, 0.);

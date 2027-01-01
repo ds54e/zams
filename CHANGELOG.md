@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## v0.79.0 (2027-01-01)
+
+- Native device equations, noise calculations and adaptive step control now use shared binary64 math kernels. Rounding changes can affect transient step sizes and trajectory hashes.
+- On Linux, the CLI clears `LD_PRELOAD` for child tools. The strict OSDI audit checks PSP103 bindings and requires both PSP103 and BSIM4 ECL models.
+- Added bit-for-bit comparisons of transient histories across 1, 4, 8 and 20 workers.
+
 ## [0.78.0] - 2027-01-01
 
 ### Clients and Builds

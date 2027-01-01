@@ -38,7 +38,7 @@ pub(crate) fn compile(
     let source = dir.0.join("vpi_shim.c");
     let library = dir.0.join("zams.vpi");
     fs::write(&source, include_bytes!("vpi_shim.c"))?;
-    let mut cc = Command::new("cc");
+    let mut cc = crate::env_compat::child_command("cc");
     cc.args(["-std=c99", "-shared", "-fPIC", "-O2", target]);
     // The simulator supplies the VPI symbols when it loads the shim.
     #[cfg(target_os = "macos")]

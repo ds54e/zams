@@ -1,5 +1,6 @@
 //! One-sided PSD adjoints for independent built-in sources.
 use super::*;
+use crate::detmath;
 use std::collections::HashMap;
 
 fn inject(rhs: &mut [Z], (p, n): Pair, z: Z) {
@@ -135,7 +136,7 @@ impl Circuit {
                     let flicker = if d.kf == 0. || i == 0. {
                         0.
                     } else {
-                        d.kf * d.af * i.abs().powf(d.af - 1.) / hz
+                        d.kf * d.af * detmath::pow(i.abs(), d.af - 1.) / hz
                     };
                     let slope = w * i.signum() * (crate::device::shot_noise(1.) + flicker);
                     inject(&mut grad, (d.p, d.n), Z::new(slope * g, 0.));

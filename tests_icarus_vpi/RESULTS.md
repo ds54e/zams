@@ -23,17 +23,17 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 ## 3. Live closed-loop KT-3 benchmarks
 
-### Zams 0.5.1 release baselines
+### Zams 0.79.0 release baselines
 
 `run_kt5b.sh` checks these Icarus 12.0 results at every listed queue depth. The reference run used Rust 1.100.0 on Linux x86_64.
 
 | Fixture | Depths | Trajectory hash | Event hash | Boundary events |
 | --- | --- | --- | --- | ---: |
 | Sync | 1 | `acbb6ba1cbe64758` | `dec20208449f1e25` | 40,001 |
-| SAR | 1, 8, 64 | `f475ec728b714738` | `478e2b6e742504c8` | 32,263 |
+| SAR | 1, 8, 64 | `6427a017815cca31` | `e7c9aa03d74babe4` | 32,263 |
 | PLL | 1, 8, 64 | `affa7e871757af4c` | `d0f8f25970d33cb4` | 48,338 |
 
-At all three SAR depths, 1,024 of 1,024 conversions completed (first code 538, last code 485).
+The shared math kernels in `v0.79.0` changed the SAR trajectory and event hashes. All 1,024 conversion codes matched the previous baseline at each depth (first code 538, last code 485). The boundary count stayed at 32,263.
 
 At every PLL depth, the locked frequency was 2,399,999,838.105866909 Hz. Enforcing the binary64 realized `max_step` bound in `v0.5.1` updated the trajectory and event hashes while preserving all boundary counts, SAR conversion codes, and bit-exact depth `{1, 8, 64}` parity.
 

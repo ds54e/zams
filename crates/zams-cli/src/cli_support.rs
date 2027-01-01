@@ -483,7 +483,7 @@ mod scratch {
         let id = fs::read("/proc/sys/kernel/random/boot_id").ok()?;
         #[cfg(not(target_os = "linux"))]
         let id = {
-            let out = std::process::Command::new("/usr/bin/uname")
+            let out = crate::env_compat::child_command("/usr/bin/uname")
                 .arg("-n")
                 .output()
                 .ok()?;
@@ -991,7 +991,7 @@ pub(crate) fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     let candidate = find_ngspice(explicit)?;
     if zams_api::clean_canonicalize(&candidate)?
         == zams_api::clean_canonicalize(&env::current_exe()?)?
-        || std::process::Command::new(&candidate)
+        || crate::env_compat::child_command(&candidate)
             .arg("--version")
             .output()
             .is_ok_and(|out| {

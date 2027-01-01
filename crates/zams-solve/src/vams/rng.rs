@@ -55,7 +55,7 @@ impl VamsRng {
             let y = self.coordinate();
             let r2 = x * x + y * y;
             if r2 > 0. && r2 < 1. {
-                let scale = (-2. * detmath::log(r2) / r2).sqrt();
+                let scale = detmath::sqrt(-2. * detmath::log(r2) / r2);
                 self.spare = Some(y * scale);
                 return x * scale;
             }

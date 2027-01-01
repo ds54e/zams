@@ -7,7 +7,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 use zams_cli::pdk_cards;
 use zams_cli::pdk_install::{
@@ -802,7 +801,7 @@ fn probe_tool(path: &Path) -> std::io::Result<std::process::Output> {
         && path
             .file_stem()
             .is_some_and(|s| s.eq_ignore_ascii_case("cl"));
-    Command::new(tool_path(path).as_os_str())
+    crate::env_compat::child_command(tool_path(path).as_os_str())
         .arg(if msvc { "/?" } else { "--version" })
         .output()
 }
@@ -1254,7 +1253,7 @@ fn build(args: &[&str]) -> Result<()> {
         )));
     }
     crate::outcome::phase(crate::Exit::Exec);
-    let status = Command::new("bash")
+    let status = crate::env_compat::child_command("bash")
         .arg("--")
         .arg(path)
         .args(pass)
@@ -1442,7 +1441,7 @@ mod tests {
     fn compile_router_model(path: &Path, model: &str, marker: &str) -> Result<()> {
         let source = path.with_extension("c");
         fs::write(&source, marker)?;
-        let status = Command::new("cc")
+        let status = std::process::Command::new("cc")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["-shared", "-fPIC", "-I../zams-osdi/tests/osdi_mock"])
             .arg(format!("-DMODEL_NAME=\"{model}\""))
@@ -2107,7 +2106,7 @@ M2 d g 0 0 pch
         fs::write(models.join("device.lib"), b"* device parameters\r\n")?;
         fs::write(models.join("notes.txt"), b"unrelated")?;
         let run_stage = || {
-            Command::new(python_bin())
+            std::process::Command::new(python_bin())
                 .args(["-I", "-c", STAGE])
                 .args([&root, &cache, &stage])
                 .args(["sg13g2", name])
@@ -2140,7 +2139,7 @@ M2 d g 0 0 pch
         }
         assert!(!cards.join("notes.txt").exists());
         let verify_cards = || {
-            Command::new(python_bin())
+            std::process::Command::new(python_bin())
                 .args(["-I", "-c", STAGE, "--verify-cards"])
                 .arg(tool_path(&cards).as_os_str())
                 .output()

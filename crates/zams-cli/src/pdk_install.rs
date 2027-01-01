@@ -502,7 +502,7 @@ fn extract(stage: &Path) -> Result<PathBuf> {
         .at(&archive)?;
     let zip = signature == *b"PK";
     let tar = |flag: &str| {
-        let mut command = Command::new("tar");
+        let mut command = crate::env_compat::child_command("tar");
         command
             .current_dir(stage)
             .env_remove("TAR_OPTIONS")
@@ -764,7 +764,7 @@ fn run_probe_with_diagnostics(command: &mut Command, structured: bool) -> Result
             // ourselves, including when /bin/kill is unavailable.
             #[cfg(unix)]
             {
-                let mut kill = Command::new("/bin/kill");
+                let mut kill = crate::env_compat::child_command("/bin/kill");
                 kill.arg("-KILL");
                 #[cfg(not(target_os = "macos"))]
                 kill.arg("--");
@@ -796,7 +796,7 @@ pub fn probe_library(path: &Path, digest: &str) -> Result<()> {
 /// Select diagnostics in the child before a loader error becomes stderr text.
 pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: bool) -> Result<()> {
     check_digest(digest)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = crate::env_compat::child_command(std::env::current_exe()?);
     command.arg("__osdi-probe").arg(path).arg(digest);
     if !structured {
         command.arg("--text");
@@ -830,7 +830,7 @@ pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: boo
 /// The child uses the same digest-enforcing loader as simulation.
 pub fn probe_engine(path: &Path, digest: &str) -> Result<(String, Option<String>)> {
     let output = run_probe(
-        Command::new(std::env::current_exe()?)
+        crate::env_compat::child_command(std::env::current_exe()?)
             .arg("__pdk-probe")
             .arg(path)
             .arg(digest),
@@ -1167,7 +1167,7 @@ pub fn fetch_and_install_bundle(
 
 fn download(url: &str, archive: &Path) -> Result<()> {
     run_tool(
-        Command::new("curl")
+        crate::env_compat::child_command("curl")
             .args([
                 "--disable",
                 "--fail",

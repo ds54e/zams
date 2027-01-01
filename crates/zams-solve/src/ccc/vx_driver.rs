@@ -9,6 +9,7 @@ use super::multirate::MultiRate;
 use super::vx_islands::{Islands, Topology};
 use super::{ArenaRecipe, Circuit, Node, PartitionId, Pins, GROUND};
 use crate::circuit::osdi::native_error;
+use crate::detmath;
 use crate::linear::{self, Matrix};
 use crate::{
     error, voltage, Config, DenseStep, DeviceEval, EvalPoint, LocalStamp, Method, MosType,
@@ -515,7 +516,7 @@ impl NativeGates {
                 r[side] += table[index[i].unwrap()].resistance;
             }
             // Summing even parallel resistances bounds any conducting path.
-            cell.settle = cap * r[0].max(r[1]) * (1. / cfg.rtol).ln();
+            cell.settle = cap * r[0].max(r[1]) * detmath::log(1. / cfg.rtol);
             if !cell.settle.is_finite() || cell.settle <= 0. || !r.iter().all(|&v| v > 0.) {
                 return Err(error("invalid BSIM4 settling bound"));
             }
@@ -1128,7 +1129,11 @@ impl<'a> Engine<'a> {
             return false;
         }
         let equilibrium = (y - l.f[i] / g).clamp(0., supply);
-        let decay = if cap == 0. { 0. } else { (-h * g / cap).exp() };
+        let decay = if cap == 0. {
+            0.
+        } else {
+            detmath::exp(-h * g / cap)
+        };
         let predicted = equilibrium + (y - equilibrium) * decay;
         let limit = self.limit(y);
         (predicted - y).abs() <= limit && (l.f[i] / g).abs() <= limit

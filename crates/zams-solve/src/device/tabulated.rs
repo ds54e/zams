@@ -1,5 +1,6 @@
 //! Measured two-terminal Q(V,T) and R(V,T) tables at a fixed device temperature.
 use super::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::detmath;
 use crate::{error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +182,7 @@ impl TabulatedPassive {
             // Adding a zero interpolation offset can erase a stored -0.0.
             (k.value, k.slope)
         } else {
-            (k.slope.mul_add(v - k.voltage, k.value), k.slope)
+            (detmath::mul_add(k.slope, v - k.voltage, k.value), k.slope)
         }
     }
 }
@@ -193,7 +194,7 @@ impl DeviceEval for TabulatedPassive {
         self.quantity == Quantity::Charge
             || self.knots[..self.knots.len() - 1]
                 .iter()
-                .all(|k| (-k.slope).mul_add(k.voltage, k.value) >= 0.)
+                .all(|k| detmath::mul_add(-k.slope, k.voltage, k.value) >= 0.)
     }
     fn charge_corners(&self, corners: &mut Vec<(Node, Node, f64)>) {
         let [p, n] = self.nodes;

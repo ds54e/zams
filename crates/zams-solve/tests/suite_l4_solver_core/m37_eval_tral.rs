@@ -1,5 +1,3 @@
-#[path = "../support/libm.rs"]
-mod libm;
 #[allow(dead_code)]
 #[path = "../support/mock_mos.rs"]
 mod mock_mos;
@@ -463,15 +461,10 @@ fn cell(cap: f64) -> Result<Circuit> {
 
 #[test]
 fn t5_portfolio_and_latch() -> Result<()> {
-    // Exact v0.18.0 fingerprints across 200 cold operating points.
-    // Only the bandgap digest differs between glibc 2.34 and 2.39.
-    let bandgap = if libm::legacy_hypot() {
-        0x8306_85ef_b1c9_a7ca
-    } else {
-        0x3272_d388_895e_87fd
-    };
+    // REBASELINE-2 across 200 cold operating points. The bandgap
+    // fingerprint now uses the same diode and norm kernels on both glibc versions.
     for (family, golden) in [
-        bandgap,
+        0x18ee_b318_a5b9_3975,
         0xe696_9653_73ec_b5ba,
         0x734b_f981_0581_830c,
         0x0075_e1ef_442c_8589,

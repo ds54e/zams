@@ -108,7 +108,7 @@
           [1e-6, 3.85828948169855002e-6], [2e-6, -8.89082873458601118e-7],
           [3e-6, 5.82533868565827799e-6], [4e-6, -3.69886886069818425e-6],
           [4.99999999999999956e-6, 2.48003509095913267e-6], [6e-6, 4.41653589178654701e-6],
-          [7e-6, 6.17178702307415432e-6], [8e-6, 3.32844846064065019e-6]
+          [7e-6, 6.17178702307415432e-6], [8e-6, 3.32844846064064977e-6]
         ]
       }
     }
@@ -136,18 +136,18 @@
         "tstop": 1, "t_last": 1, "tral_enabled": false, "latent_hits": 0, "active_evals": 0,
         "measurements": {"half": 2},
         "four": [{
-          "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 1.745811730546951e-10,
+          "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 1.7458142841354342e-10,
           "harmonics": [
             {"harmonic": 0, "frequency_hz": 0, "amplitude": 2.0000000000003055, "phase_deg": 0},
             {"harmonic": 1, "frequency_hz": 1, "amplitude": 0.9999999999988483, "phase_deg": -90.0000000483825},
-            {"harmonic": 2, "frequency_hz": 2, "amplitude": 6.111893605002124e-13, "phase_deg": 0.396500232310513},
-            {"harmonic": 3, "frequency_hz": 3, "amplitude": 6.113048392702182e-13, "phase_deg": 0.8266840230408073},
-            {"harmonic": 4, "frequency_hz": 4, "amplitude": 6.115866113416014e-13, "phase_deg": 1.7818301757122361},
-            {"harmonic": 5, "frequency_hz": 5, "amplitude": 6.119706632681863e-13, "phase_deg": 3.2702692553287713},
-            {"harmonic": 6, "frequency_hz": 6, "amplitude": 6.134638425616703e-13, "phase_deg": 5.480988239298094},
-            {"harmonic": 7, "frequency_hz": 7, "amplitude": 6.169933914261087e-13, "phase_deg": 8.484872111623774},
-            {"harmonic": 8, "frequency_hz": 8, "amplitude": 6.23883336972524e-13, "phase_deg": 12.389523767676584},
-            {"harmonic": 9, "frequency_hz": 9, "amplitude": 6.370377794018758e-13, "phase_deg": 17.260912927974708}
+            {"harmonic": 2, "frequency_hz": 2, "amplitude": 6.111887096193437e-13, "phase_deg": 0.3964955725283141},
+            {"harmonic": 3, "frequency_hz": 3, "amplitude": 6.113048384880849e-13, "phase_deg": 0.826678942617849},
+            {"harmonic": 4, "frequency_hz": 4, "amplitude": 6.115868263915925e-13, "phase_deg": 1.7818244679059392},
+            {"harmonic": 5, "frequency_hz": 5, "amplitude": 6.119704529658146e-13, "phase_deg": 3.2702805477800916},
+            {"harmonic": 6, "frequency_hz": 6, "amplitude": 6.134635111855802e-13, "phase_deg": 5.480665684150269},
+            {"harmonic": 7, "frequency_hz": 7, "amplitude": 6.169794030764695e-13, "phase_deg": 8.485035362448967},
+            {"harmonic": 8, "frequency_hz": 8, "amplitude": 6.238979800483047e-13, "phase_deg": 12.389890986149874},
+            {"harmonic": 9, "frequency_hz": 9, "amplitude": 6.370449245973003e-13, "phase_deg": 17.261009373590205}
           ]
         }]
       },
@@ -414,9 +414,9 @@
         "schema_version": 1,
         "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
         "rows": [
-          ["v(out)", 1, 0, 0, 2, 0, 1.3155189304810997e-14],
-          ["v(out)", 1, 1, 1, 0.999999999527518, -90.00000441189087, 1.3155189304810997e-14],
-          ["v(out)", 1, 2, 2, 1.3155189298595406e-16, 8.285478479299025, 1.3155189304810997e-14]
+          ["v(out)", 1, 0, 0, 2, 0, 1.3155189304810998e-14],
+          ["v(out)", 1, 1, 1, 0.9999999995275178, -90.00000441189088, 1.3155189304810998e-14],
+          ["v(out)", 1, 2, 2, 1.3155189298595406e-16, 8.285478479299025, 1.3155189304810998e-14]
         ]
       }
     },
@@ -426,9 +426,9 @@
         "schema_version": 1,
         "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
         "rows": [
-          ["v(out)", 1, 0, 0, 2, 0, 5.304428454617855e-15],
-          ["v(out)", 1, 1, 1, 1, -90.00000000000001, 5.304428454617855e-15],
-          ["v(out)", 1, 2, 2, 5.304428454617855e-17, -84.4627649749316, 5.304428454617855e-15]
+          ["v(out)", 1, 0, 0, 2, 0, 5.36601775778794e-15],
+          ["v(out)", 1, 1, 1, 1, -90.00000000000001, 5.36601775778794e-15],
+          ["v(out)", 1, 2, 2, 5.3660177577879404e-17, -83.80687724944612, 5.36601775778794e-15]
         ]
       }
     }

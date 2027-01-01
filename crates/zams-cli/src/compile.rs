@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use zams_solve::{fnv1a, FNV_OFFSET};
 use zams_vams::{compile_vams_for_osdi, ElaborateOptions};
 
@@ -176,7 +175,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     let stage = Scratch::in_dir(&cache)?;
     fs::write(stage.0.join("model.va"), &va)?;
     fs::write(stage.0.join("ams.toml"), &out.ams_toml)?;
-    let run = Command::new(tool_path(&bin).as_os_str())
+    let run = crate::env_compat::child_command(tool_path(&bin).as_os_str())
         .current_dir(tool_path(&stage.0))
         .args(["--target_cpu", "generic", "model.va", "-o", "model.osdi"])
         .output()
