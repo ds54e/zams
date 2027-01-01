@@ -15801,6 +15801,17 @@ impl Circuit {
             .map(|d| (d.rate.0, d.state.0))
     }
 
+    /// Private rates read by devices whose current or charge Jacobian
+    /// can change with bias. A zero output need not mean zero AC sensitivity.
+    pub fn nonlinear_rate_rows(&self) -> impl Iterator<Item = Node> + '_ {
+        self.core.devices.iter().flat_map(move |device| {
+            let dev = &device.0;
+            dev.nodes().iter().copied().filter(move |node| {
+                self.derivative(node.0).is_some() && !dev.has_constant_jacobian()
+            })
+        })
+    }
+
     pub(crate) fn derivative(&self, row: usize) -> Option<&Derivative> {
         let pairs = &self.core.q.derivatives;
         pairs

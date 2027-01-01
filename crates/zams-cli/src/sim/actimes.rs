@@ -336,6 +336,13 @@ fn settlement(
             }
         }
     }
+    // A zero multiplier can hide the entire rate in the DC residual
+    // while its own AC column still contains the oscillating rate.
+    if !quiet_rates.is_empty() {
+        for Node(i) in sim.circuit.nonlinear_rate_rows() {
+            quiet_rates.remove(&i);
+        }
+    }
     let filtered = |(i, &v): (usize, &f64)| if quiet_rates.contains(&i) { 0. } else { v };
     let (max_v, max_i) = class_maxima(branches, sim.x.iter().enumerate().map(filtered));
     let current_floor = roundoff(max_i.max(max_kcl_flow(sim, branches, h1)?));

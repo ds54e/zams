@@ -311,3 +311,218 @@ fn self_heating_isolates_runaway_and_preserves_wire_currents() {
         }
     }
 }
+
+#[test]
+fn pex_ports_uses_expanded_function_controls() {
+    let b = Bench::new();
+    for (device, value) in [("R", "1k"), ("L", "1u")] {
+        for (call, exit) in [("controlled", 0), ("ignore", 1)] {
+            let argument = if exit == 0 { value } else { "v(ctl)" };
+            b.deck(&format!(
+                ".func controlled(x) {{x*(1+v(ctl))}}
+.subckt cell a b ctl
+{device}1 a b {device}='{call}({argument})'
+.func ignore(x) {{{value}}}
+.ends
+V1 in 0 1
+Vc c 0 1
+X1 in o c cell
+R2 o 0 1k
+.op"
+            ));
+            let (out, err) = deterministic(
+                &b,
+                &["check", "--erc", "case.sp", "--rules", "pex_ports"],
+                exit,
+            );
+            let report = out + &err;
+            if exit == 0 {
+                assert!(report.contains("PASS disconnected_port"), "{report}");
+            } else {
+                assert!(report.contains("disconnected_port(cell.ctl)"), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_four_uses_transient_charge_closure() {
+    let b = Bench::new();
+    b.deck(
+        "V1 in 0 PULSE(0 1 2n 1n 1n 8n 20n)
+C1 in top 1p
+C2 top 0 1p
+.tran 1n 20n
+.four 50meg v(top)",
+    );
+    let args = ["wave", "four", "--netlist", "case.sp"];
+    let result = b.run(&args, true);
+    let startup = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        startup.contains("passive charge closure at top"),
+        "{startup}"
+    );
+    assert!(startup.contains("artificial shunt 0.0 S"), "{startup}");
+    let csv = String::from_utf8(result.stdout).unwrap();
+    let dc = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    // Equal capacitors halve the input's 9/20 duty-weighted average.
+    assert!((dc - 0.225).abs() < 1e-12, "{csv}");
+    let strict = b.error(&["wave", "four", "--netlist", "case.sp", "--strict-dc-float"]);
+    assert!(strict.contains("no DC path to ground at top"), "{strict}");
+}
+
+#[test]
+fn actimes_keeps_rate_ripple_in_a_zero_bias_product() {
+    let b = Bench::new();
+    // The output is identically zero, but its AC gain from Ven is the
+    // instantaneous private rate, which alternates after the pulse edge.
+    b.deck(
+        "V1 a 0 pulse(0 2u 3n 1n 1n 1 2)
+Ven en 0 dc 0 ac 1
+B1 c 0 v=v(en)*ddt(v(a))
+R3 c 0 100
+.ac lin 1 10meg 10meg
+.tran 1n 3u",
+    );
+    let (out, _) = deterministic(
+        &b,
+        &[
+            "sim",
+            "--netlist",
+            "case.sp",
+            "--probe",
+            "v(c)",
+            "--actimes",
+            "0.1u,1u,2.9u",
+        ],
+        5,
+    );
+    assert_eq!(
+        out.matches("reason_code=ACTIMES_UNSETTLED").count(),
+        3,
+        "{out}"
+    );
+    assert!(!out.contains("frequency,"));
+}
+
+#[test]
+fn directed_stb_preserves_capacitive_row_sums_at_a_weak_ground() {
+    let b = Bench::new();
+    b.deck(
+        "Rp p g 1k
+Rn n g 1k
+G1 p g n g 1
+Vp p n 0
+Cp p g 1n
+Cpn p n 1u
+Rg g 0 1g
+.stb Vp dec 20 1 100meg",
+    );
+    let (csv, _) = deterministic(&b, &["stb", "case.sp"], 0);
+    // Cpn cancels from both directed combinations. The return ratio
+    // is gm / (1/Rp + 1/Rn + j omega Cp), independent of Rg.
+    let mut frequencies = Vec::new();
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        let hz = fields[0].parse::<f64>().unwrap();
+        frequencies.push(hz);
+        let b = std::f64::consts::TAU * hz * 1e-9;
+        let mag = fields[3].parse::<f64>().unwrap();
+        let phase = fields[4].parse::<f64>().unwrap();
+        assert!((mag * b.hypot(0.002) - 1.).abs() < 1e-11, "{row}");
+        assert!((phase + b.atan2(0.002).to_degrees()).abs() < 1e-9, "{row}");
+    }
+    assert_eq!(frequencies.len(), 161);
+    assert_eq!(frequencies[0], 1.);
+    assert_eq!(frequencies[160], 1e8);
+}
+
+fn thermal_ramp(deck: &str, tcr: &str, exit: i32) -> json::Json {
+    let b = Bench::new();
+    std::fs::write(b.0.join("grid.spef"), "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd n1 1 W=2u layer=M1\n2 vdd n2 1 W=2u layer=M1\n*END\n").unwrap();
+    std::fs::write(
+        b.0.join("limits.toml"),
+        "[M1]\navg = \"1 A/um\"\nrms = \"2 A/um\"\npeak = \"5 A/um\"\n",
+    )
+    .unwrap();
+    b.deck(deck);
+    let (out, _) = deterministic(
+        &b,
+        &[
+            "emir",
+            "case.sp",
+            "--spef",
+            "grid.spef",
+            "--pad",
+            "vdd",
+            "--limits",
+            "limits.toml",
+            "--solver",
+            "amg",
+            "--self-heating",
+            "--rth-ambient",
+            "1",
+            "--max-delta-t",
+            "1e12",
+            "--tcr",
+            tcr,
+        ],
+        exit,
+    );
+    json::parse(&out)
+}
+
+#[test]
+fn self_heating_preserves_segments_when_only_a_transient_step_runs_away() {
+    // DC and full-window RMS are below unit feedback. Only the last
+    // part of the ramp makes G + C/h - I² R0 TCR nonpositive.
+    let report = thermal_ramp(
+        "Rpad vdd 0 1
+I1 n1 0 pwl(0 1u 90u 1u 100u 2)
+I2 n2 0 0.1
+.tran 10u 100u",
+        "1",
+        1,
+    );
+    let segments = report["payload"]["segments"].array();
+    assert_eq!(segments[0]["status"].string(), "FAIL");
+    assert_eq!(segments[0]["reason"].string(), "thermal runaway on vdd/1");
+    assert!(segments[0]["i_rms_a"].number() < 1.);
+    assert_eq!(segments[1]["status"].string(), "PASS");
+    assert!((segments[1]["delta_t_k"].number() - 0.01 / 0.99).abs() < 1e-14);
+}
+
+#[test]
+fn self_heating_refinement_cannot_clear_a_disputed_runaway() {
+    use json::Json;
+    // Trapezoidal integration overestimates the square of the ramp.
+    // The coarse estimate crosses unit feedback, the refined one does
+    // not, and the 3e-21 s initial step permits only one bisection.
+    let report = thermal_ramp(
+        "Rpad vdd 0 1
+I1 n1 0 pwl(0 1u 1e-18 1)
+I2 n2 0 0.1
+.tran 3e-19 1e-18",
+        "2.99",
+        5,
+    );
+    assert_eq!(report["status"].string(), "INCONCLUSIVE");
+    let payload = &report["payload"];
+    assert!(matches!(payload["time_resolved"], Json::False));
+    let thermal = &payload["self_heating"];
+    assert!(matches!(thermal["converged"], Json::False));
+    assert!(matches!(thermal["max_delta_t_k"], Json::Null));
+    assert!(thermal["violators"].array().is_empty());
+    let segments = payload["segments"].array();
+    assert!(matches!(segments[0]["delta_t_k"], Json::Null));
+    assert_eq!(segments[0]["status"].string(), "INCONCLUSIVE");
+    assert_eq!(segments[1]["status"].string(), "PASS");
+}

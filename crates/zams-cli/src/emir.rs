@@ -1037,7 +1037,12 @@ fn analyze(
                     for (i, b) in report.branches.iter().enumerate() {
                         let old = thermal_branch(prior, i)?;
                         if b.thermal_runaway || old.thermal_runaway {
-                            straddles[i] |= b.thermal_runaway != old.thermal_runaway;
+                            // A finite difference is meaningless across a change
+                            // of classification. Keep this wire unresolved until
+                            // two adjacent meshes agree, even at the step floor.
+                            let disputed = b.thermal_runaway != old.thermal_runaway;
+                            thermal_error[i] = if disputed { f64::INFINITY } else { 0. };
+                            straddles[i] |= disputed;
                             continue;
                         }
                         // Thermal feedback convergence is independent of the
@@ -1122,13 +1127,20 @@ fn analyze(
     } else {
         gamma.to_string()
     };
+    let converged = thermal_error.iter().all(|e| e.is_finite())
+        && thermal
+            .as_ref()
+            .is_none_or(|r| !r.branches.iter().any(|b| b.thermal_runaway));
     if let (Some(h), Some(report)) = (&heating, &mut thermal) {
         let (steady, peak) = thermal_maxima(&report.branches, records.len())?;
-        let converged = !report.branches.iter().any(|b| b.thermal_runaway);
         report.violators.retain(|&i| {
-            report.branches[i].thermal_runaway
-                || current_verdict(thermal_rise(&report.branches[i]), h.limit, thermal_error[i])
-                    == Status::Fail
+            thermal_error[i].is_finite()
+                && (report.branches[i].thermal_runaway
+                    || current_verdict(
+                        thermal_rise(&report.branches[i]),
+                        h.limit,
+                        thermal_error[i],
+                    ) == Status::Fail)
         });
         write!(
             out,
@@ -1158,9 +1170,7 @@ fn analyze(
         };
         // An unbounded maximum has no temperature derivative. Keep
         // electrical sensitivities and the segment-level failure report.
-        let bounded = thermal
-            .as_ref()
-            .filter(|r| !r.branches.iter().any(|b| b.thermal_runaway));
+        let bounded = thermal.as_ref().filter(|_| converged);
         human = a.report(grid, heating.as_ref().zip(bounded), &mut out)?;
     }
     write!(
@@ -1191,8 +1201,12 @@ fn analyze(
         let one_way = rms
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
-        let runaway = branch.is_some_and(|b| b.thermal_runaway);
-        let dt = branch.map(|b| b.delta_t_k).or(one_way).filter(|_| !runaway);
+        let rise_error = thermal_error.get(idx).copied().unwrap_or_default();
+        let runaway = rise_error.is_finite() && branch.is_some_and(|b| b.thermal_runaway);
+        let dt = branch
+            .map(|b| b.delta_t_k)
+            .or(one_way)
+            .filter(|_| !runaway && rise_error.is_finite());
         if use_amg {
             for value in [avg, rms, peak, drop, dt, one_way].into_iter().flatten() {
                 amg_finite(value, "segment result")?;
@@ -1212,7 +1226,6 @@ fn analyze(
             && dt.is_none_or(f64::is_finite);
         let mut s = interval_verdict([avg, rms, peak], max, valid, uncertainty[idx]);
         let rise = branch.map(thermal_rise);
-        let rise_error = thermal_error.get(idx).copied().unwrap_or_default();
         if let Some((t, limit)) = rise.zip(thermal_limit) {
             s = combine(s, current_verdict(t, limit, rise_error));
         }

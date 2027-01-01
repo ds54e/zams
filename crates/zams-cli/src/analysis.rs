@@ -493,6 +493,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--fundamental",
                 "--probe",
                 "--harmonics",
+                "--strict-dc-float",
                 "--noise-fmax",
                 "--noise-fmin",
                 "--noise-seed",
@@ -1537,7 +1538,13 @@ fn run_point(
 
 fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
-    let circuit = circuit(&deck)?;
+    let mut circuit = circuit(&deck)?;
+    deck.plan_floats(
+        &mut circuit,
+        crate::cards::Analysis::Four,
+        flags,
+        std::iter::empty(),
+    )?;
     for spectrum in four_spectra(&deck, circuit, flags, fft, stop)? {
         spectrum.require_thd()?;
         spectrum_table(spectrum, table)?;

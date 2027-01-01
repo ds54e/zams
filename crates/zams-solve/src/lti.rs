@@ -11,6 +11,7 @@ use crate::sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBac
 use crate::{error, Complex64 as Z, PowerLaw, Result};
 
 use std::sync::Arc;
+use zams_lin::linear::two_prod_err;
 
 #[path = "lti/margins.rs"]
 mod margins;
@@ -3902,32 +3903,47 @@ impl Circuit {
     // into an apparent return current. Recover the low words once per
     // sweep for static linear stamps. Only use a tail where the rounded
     // sum reproduces the actual frozen coefficient.
-    fn directed_conductance_tails(&self, matrix: &FrozenMatrix) -> Vec<(usize, usize, f64)> {
+    fn directed_tails(&self, matrix: &FrozenMatrix) -> Vec<DirectedTail> {
         if !self.has_only_linear_stamps() || self.core.passive_rlc {
             return Vec::new();
         }
         let pattern = &matrix.pattern;
-        let mut sums = vec![(0., 0.); matrix.conductance.len()];
-        for &(p, n, c, d, g) in &self.core.linear_branches {
-            for (row, col, v) in super::CircuitBuilder::quad(p, n, c, d, g) {
+        let mut sums = vec![ComplexSum::default(); matrix.conductance.len()];
+        let mut stamp = |p, n, c, d, value: Z| {
+            for (row, col, sign) in super::CircuitBuilder::quad(p, n, c, d, 1.) {
                 if row == GROUND || col == GROUND {
                     continue;
                 }
                 let range = pattern.column(col.0);
                 if let Ok(k) = pattern.row_idx[range.clone()].binary_search(&row.0) {
-                    let (hi, lo) = &mut sums[range.start + k];
-                    let (sum, tail) = two_sum(*hi, v);
-                    *hi = sum;
-                    *lo += tail;
+                    sums[range.start + k].add(value * sign);
                 }
             }
+        };
+        for &(p, n, c, d, g) in &self.core.linear_branches {
+            stamp(p, n, c, d, Z::new(g, 0.));
+        }
+        for &(p, n, c) in &self.core.capacitors {
+            stamp(p, n, p, n, Z::new(0., c));
         }
         let mut tails = Vec::new();
-        for j in 0..pattern.n {
-            for k in pattern.column(j) {
-                let (g, low) = two_sum(sums[k].0, sums[k].1);
-                if low != 0. && g == matrix.conductance[k] {
-                    tails.push((pattern.row_idx[k], j, low));
+        for col in 0..pattern.n {
+            for k in pattern.column(col) {
+                let rounded = sums[k].value();
+                let low = sums[k].difference(rounded.into());
+                let g = if rounded.re == matrix.conductance[k] {
+                    low.re
+                } else {
+                    0.
+                };
+                let c = if rounded.im == matrix.capacitance[k] {
+                    low.im
+                } else {
+                    0.
+                };
+                // Even an exactly represented C can lose bits at frequency.
+                if g != 0. || c != 0. || matrix.capacitance[k] != 0. {
+                    tails.push(DirectedTail { k, col, g, c });
                 }
             }
         }
@@ -3946,7 +3962,7 @@ impl Circuit {
         let ports = self.dc_stability_probe(probe)?;
         self.with_lti(backend, |circuit, _, matrix| {
             let tails = if directed {
-                circuit.directed_conductance_tails(&matrix)
+                circuit.directed_tails(&matrix)
             } else {
                 Vec::new()
             };
@@ -4050,8 +4066,15 @@ impl Circuit {
     }
 }
 
+struct DirectedTail {
+    k: usize,
+    col: usize,
+    g: f64,
+    c: f64,
+}
+
 enum Injection<'a> {
-    Directed(&'a [(usize, usize, f64)]),
+    Directed(&'a [DirectedTail]),
     Tian,
     FrozenTian,
 }
@@ -4081,20 +4104,42 @@ impl StabilityPoint {
                 }
                 let mut residual = vec![ComplexSum::default(); rhs.len()];
                 residual[row.0].add(ONE);
-                for (j, col) in matrix.pattern.col_ptr.windows(2).enumerate() {
-                    for k in col[0]..col[1] {
-                        residual[matrix.pattern.row_idx[k]].add_product(stamp[k] * -1., rhs[j]);
+                // A weak return can amplify the error of the correction
+                // solve itself. Update the compensated residual with each
+                // increment before it is lost in the large common mode.
+                let mut increment = rhs.to_vec();
+                for _ in 0..3 {
+                    for (j, col) in matrix.pattern.col_ptr.windows(2).enumerate() {
+                        for k in col[0]..col[1] {
+                            residual[matrix.pattern.row_idx[k]]
+                                .add_product(stamp[k] * -1., increment[j]);
+                        }
                     }
-                }
-                if let Injection::Directed(tails) = kind {
-                    for &(i, j, low) in tails {
-                        residual[i].add_product(Z::new(-low, 0.), rhs[j]);
+                    if let Injection::Directed(tails) = kind {
+                        for &DirectedTail { k, col, g, c } in tails {
+                            // Match both rounded products in stamp_at, retaining
+                            // their errors as well as the low word of the C sum.
+                            let cap = matrix.capacitance[k];
+                            let cf = cap * hz;
+                            let tau = std::f64::consts::TAU;
+                            let imag = two_prod_err(cf, tau, cf * tau)
+                                + (two_prod_err(cap, hz, cf) + c * hz) * tau;
+                            residual[matrix.pattern.row_idx[k]]
+                                .add_product(Z::new(-g, -imag), increment[col]);
+                        }
                     }
-                }
-                let mut correction: Vec<_> = residual.iter().map(|z| z.value()).collect();
-                factors.solve(&mut correction);
-                for (v, d) in rhs.iter_mut().zip(correction) {
-                    *v += d;
+                    for (d, r) in increment.iter_mut().zip(&residual) {
+                        *d = r.value();
+                    }
+                    factors.solve(&mut increment);
+                    let mut small = true;
+                    for (v, &d) in rhs.iter_mut().zip(&increment) {
+                        small = small && d.abs() <= detmath::sqrt(f64::EPSILON) * v.abs();
+                        *v += d;
+                    }
+                    if small || !matches!(kind, Injection::Directed(_)) {
+                        break;
+                    }
                 }
             }
             if matches!(kind, Injection::FrozenTian) && rhs.iter().any(|z| !z.is_finite()) {

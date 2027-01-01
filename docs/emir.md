@@ -64,19 +64,23 @@ With complete limits, `--peak-basis refined` grades average and RMS integrated o
 
 Add `--self-heating` to `--solver amg` to model resistance feedback from the wire current history. Set `--tcr` in 1/K and `--rth-ambient` in K/W. The default `--max-delta-t 10` limits both steady and peak transient temperature rise to 10 K. With `--json`, inspect `summary.self_heating` for both maxima and the zero-based indices of violating segments. Run `--thermal-audit` separately with `auto` or `direct`.
 
-The wire starts at the tile temperature. Both the resistance correction
-`1 + tcr * delta_t_k` and the limit use the total rise above ambient,
-including `--tile-k`. The segment's `delta_t_k` gives the steady rise with
-feedback. If you also supply `--rth-wire`, `one_way_delta_t_k` reports the
-separate estimate using `--tc1`. Only the feedback calculation determines
-the thermal verdict.
+The wire starts at DC equilibrium with the tile as its thermal reference.
+The resistance correction `1 + tcr * delta_t_k` and the limit both use the
+total rise above ambient, including `--tile-k`. The segment's `delta_t_k`
+gives the steady rise with feedback. If you also supply `--rth-wire`,
+`one_way_delta_t_k` reports the separate estimate using `--tc1`. Only the
+feedback calculation determines the thermal verdict.
 
 With independent wire links to ambient, feedback has no finite equilibrium
 when `I² × R0 × rth_ambient × tcr` reaches one at the initial DC or
-full-window RMS current. The affected segment reports `FAIL`, a thermal
-runaway reason and a null `delta_t_k`. Both summary maxima are null and
-`converged` is false. Current checks and unaffected wire temperatures remain
-available. An unbounded temperature has no sensitivity ranking.
+full-window RMS current. A transient step of length `h` also flags runaway
+on that mesh if the interval mean square current times `R0 × tcr` reaches
+`1/rth_ambient + C/h`, with `C = 1 nJ/K`. If the last two meshes disagree
+on runaway, the thermal verdict is `INCONCLUSIVE`. Confirmed runaway gives
+`FAIL` with a reason naming the wire. In both cases the affected rise and
+both summary maxima are null, `converged` is false and the temperature
+ranking is omitted. Current checks and unaffected wire temperatures remain
+available.
 
 ## Rank wires by hotspot sensitivity
 

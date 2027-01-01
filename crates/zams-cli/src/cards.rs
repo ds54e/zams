@@ -1865,16 +1865,22 @@ impl Cards {
         }
         // Keep calls symbolic through optimization and parameter overrides.
         // Definitions in selected includes and model tails are now visible.
+        self.expand_functions()?;
+        for line in &mut self.lines {
+            crate::front::normalize_spice_units(line)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expand_functions(&mut self) -> Result<()> {
         if self
             .lines
             .iter()
             .any(|line| split(&line.text).0.eq_ignore_ascii_case(".func"))
         {
+            self.materialize_runs();
             crate::front::expand_card_functions(&mut self.lines, None)?;
             self.lines.retain(|line| !line.text.is_empty());
-        }
-        for line in &mut self.lines {
-            crate::front::normalize_spice_units(line)?;
         }
         Ok(())
     }

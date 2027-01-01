@@ -459,7 +459,10 @@ fn evaluate<'a>(
 }
 
 pub(super) fn check(path: &Path, ignored: &[String], report: &mut Report) -> Result<()> {
-    let cards = cards::Cards::load(path)?;
+    let mut cards = cards::Cards::load(path)?;
+    // Bind calls before collecting pins. A control can be introduced by
+    // the function body or disappear with an unused actual argument.
+    cards.expand_functions()?;
     let lines = cards.spice_lines()?;
     let scopes = front::port_scopes(lines)?;
     let mut globals = front::global_nodes(lines);

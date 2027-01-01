@@ -94,10 +94,11 @@ For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` 
 By default, `sim` and positive-frequency `ac` can start unobserved R/C
 islands and insulated MOS inputs with no conductive reference. The same
 choice applies separately to each `.tran` and `.ac` card in a batch deck.
-Use `--strict-dc-float` on either command or the deck invocation to require
-a conductive reference. An AC grid containing zero, DC operating points
-and sweeps, pole-zero, harmonic balance and periodic steady state retain
-the conductive check.
+Standalone `wave four --netlist` and `wave fft --netlist` use the same
+transient startup policy as batch `.four`. Use `--strict-dc-float` on any
+of these commands or the deck invocation to require a conductive reference.
+An AC grid containing zero, DC operating points and sweeps, pole-zero,
+harmonic balance and periodic steady state retain the conductive check.
 
 Each resistively connected component starts at a common potential with
 its net charge set to the sum of its terminal charges at zero bias. For

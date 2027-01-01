@@ -824,7 +824,7 @@ pub struct EmirBranchReport {
     pub i_peak_a: f64,
     /// Absolute average, RMS and peak densities in A/m².
     pub j_a_per_m2: [f64; 3],
-    /// No finite equilibrium at the initial DC or full-window RMS current.
+    /// Nonpositive feedback pivot at DC, during a step or at full-window RMS.
     /// In this case thermal quantities are lower bounds without feedback.
     pub thermal_runaway: bool,
     /// Steady Joule power and rise at the full-window RMS current.
@@ -1056,9 +1056,10 @@ fn self_heating(
                 return Err(NonFinite);
             }
             // (G + C/h - I² R0 TCR) T = I² R(tile) + C/h Tprev.
-            // A nonpositive DC pivot proves there is no finite rise.
-            // A failed finite time step alone cannot prove that.
-            runaway[i] |= alpha == 0. && feedback >= pad.g;
+            // A nonpositive pivot has no bounded nonnegative solution
+            // on this mesh. Keep the no-feedback bound for this wire
+            // and continue grading the other wires independently.
+            runaway[i] |= feedback >= pad.g + history;
             let slope = if runaway[i] { 0. } else { feedback };
             let pivot = positive(pad.g + history - slope)?;
             let base = cold * (1. + w.alpha_r * tile_k);
@@ -1075,13 +1076,13 @@ fn self_heating(
     let mut prev = vec![0.; n];
     let mut square = vec![0.; n];
     let mut interval = vec![0.; n];
-    if transient && from_dc {
+    if from_dc && (transient || independent) {
         for (q, w) in interval.iter_mut().zip(wires) {
             *q = first.currents[w.branch_id].powi(2);
         }
         (prev, _) = advance(0., &interval, &prev)?;
         for (b, &t) in branches.iter_mut().zip(&prev) {
-            b.transient_peak_k = Some(tile_k + t);
+            b.transient_peak_k = transient.then_some(tile_k + t);
         }
     }
     // Compensate both sums and enforce the peak bounds before grading flat traces.
@@ -1497,6 +1498,37 @@ mod heating {
             };
             assert_eq!(b.delta_t_k.to_bits(), expected.to_bits());
             assert_eq!(report.violators, [0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_runaway_at_a_step_or_at_zero_capacity_startup() -> Result<()> {
+        let wires = [
+            EmirWire { alpha_r: 1., ..W },
+            EmirWire { branch_id: 1, ..W },
+        ];
+        // The ramp has a zero Euler pivot (1 + 1 - 2). The falling
+        // load has unit DC gain even though its window mean square is 0.5.
+        for (c, start, end) in [(1., 0., 2.), (0., 1., 0.)] {
+            let thermal = [(0, 2, Branch { g: 1., c }), (1, 2, G)];
+            let mut wave = [sample(0., start), sample(1., end)];
+            for (_, s) in &mut wave {
+                s.currents[1] = 0.25;
+            }
+            let run =
+                |workers| analyze_emir_self_heating_from_dc(&wires, &wave, &thermal, 0., workers);
+            let report = run(1)?;
+            assert_eq!(report, run(4)?);
+            assert_eq!(report, run(8)?);
+            assert_eq!(report.violators, [0]);
+            let hot = &report.branches[0];
+            assert!(hot.thermal_runaway);
+            assert_eq!(hot.i_rms_a, (0.5 * (start * start + end * end)).sqrt());
+            assert_eq!(hot.transient_peak_k.is_some(), c > 0.);
+            let cool = &report.branches[1];
+            assert!(!cool.thermal_runaway);
+            assert_eq!(cool.delta_t_k, 0.0625 / (1. - 0.0625 * W.alpha_r));
         }
         Ok(())
     }
