@@ -24,6 +24,7 @@ use inproc::layout;
 mod observe;
 mod output;
 mod pipe;
+pub mod port_schema;
 pub(crate) mod stim;
 mod timing;
 pub(crate) use islands::address;
