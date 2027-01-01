@@ -27,7 +27,6 @@ pub use lti::{
     AcDispatchKind, FeedbackBias, NoisePoint, PoleZero, PortPoint, StabilityPoint, XfPoint,
     XfSource, XfTable,
 };
-#[path = "sens.rs"]
 mod sens;
 pub(crate) use sens::compensated_sum;
 pub use sens::{

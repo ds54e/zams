@@ -27,7 +27,7 @@ adapter described under [Reproduce](#reproduce).
 cargo test --offline --locked -p zams-solve --test dae_ir_contract -- --nocapture
 ```
 
-[Lowering](../../crates/zams-solve/src/dae_ir/lower.rs) freezes the source
+[Lowering](../../crates/zams-solve/src/lower.rs) freezes the source
 sample time and preserves MNA branch indices. Voltage sources, VCVSs and
 CCVSs own KVL rows. F and H sense branch currents in the same linear
 tables as G and E. Coupled inductors store −LᵢIᵢ − MIⱼ on each KVL row,

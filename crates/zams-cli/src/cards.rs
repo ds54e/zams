@@ -833,7 +833,7 @@ impl SaveSet {
                 .and_then(|(device, param)| {
                     let name = deck.element_name(device).ok()?;
                     c.mos1_instance(name)?;
-                    let name = crate::analysis::op::raw_device_name(deck, name);
+                    let name = crate::analysis::op::raw_device_name(deck, name, 'm');
                     Some(format!("@{name}[{param}]"))
                 });
             add(current.unwrap_or_else(|| label.clone()));

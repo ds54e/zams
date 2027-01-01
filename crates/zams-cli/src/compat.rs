@@ -634,7 +634,9 @@ fn evaluate(
     let mut language = None;
     let mut in_table = false;
     for (index, (spice, text, source)) in inventory().enumerate() {
-        // A disabled SPICE include arm still has its own language markers.
+        // An inactive .if arm cannot select the deck dialect. Honor its
+        // local language markers for the inventory so Spectre statements
+        // don't turn into SPICE elements when the reader skips that arm.
         if split(text).0 == "simulator" {
             language = match split(text).1.replace(' ', "").as_str() {
                 "lang=spectre" => Some(false),
@@ -642,7 +644,7 @@ fn evaluate(
                 _ => None,
             };
         }
-        let spice = if dialect == "spectre" && spice && !text.starts_with('.') {
+        let spice = if spice && !text.starts_with('.') {
             language.unwrap_or(spice)
         } else {
             spice

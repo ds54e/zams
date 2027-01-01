@@ -651,7 +651,7 @@ fn dual_ldo(cmos: bool) {
                 .unwrap()
                 .parse::<usize>()
                 .unwrap();
-            let window = match extra[1] {
+            let window = match extra[1].strip_suffix("ps").unwrap_or(extra[1]) {
                 "50" => 50..60,    // B still slewing
                 "80" => 80..100,   // both fully on
                 "205" => 205..220, // both released

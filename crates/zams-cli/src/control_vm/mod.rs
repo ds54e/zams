@@ -915,7 +915,15 @@ impl State {
                 target: Target::Analysis,
             },
         };
-        Plot::new(&dest, kind, deck, c, run, 0)
+        let mut plot = Plot::new(&dest, kind, deck, c, run, 0)?;
+        if let Some(signals) = &mut plot.bias {
+            signals.use_card_units(deck, c)?;
+        } else if kind == Analysis::Ac {
+            for (label, signal) in plot.labels.iter().zip(&mut plot.nodes) {
+                crate::analysis::op::use_card_units(deck, c, label, signal)?;
+            }
+        }
+        Ok(plot)
     }
     pub(super) fn observe_assertions(&mut self, deck: &LoadedDeck, transient: bool) {
         if deck.soa.iter().any(|m| m.assertion) {

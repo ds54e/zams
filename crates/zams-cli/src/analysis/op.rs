@@ -173,6 +173,7 @@ impl DeviceOutput {
 #[derive(Default)]
 pub(crate) struct Signals {
     uic: bool,
+    card_units: bool,
     pub names: Vec<String>,
     terminals: Vec<(usize, zams_solve::Terminal, f64)>,
     bias_pins: BTreeMap<TerminalDevice, Vec<(usize, usize)>>,
@@ -407,16 +408,24 @@ pub(super) fn mos_margins(
 
 // ngspice prefixes flattened X-device paths with the leaf device letter.
 // Keep the deck's escaped components intact for public probe lookup.
-pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
-    let name = deck.probe_name(name).to_ascii_lowercase();
-    if name.starts_with('x') {
-        if let Some((_, leaf)) = name.rsplit_once('.') {
-            if let Some(letter @ ('m' | 'n' | 'q' | 'j' | 'd')) = leaf.chars().next() {
-                return format!("{letter}.{name}");
+pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str, kind: char) -> String {
+    let public = deck.probe_name(name);
+    let path = public.to_ascii_lowercase();
+    if path.starts_with('x') {
+        if let Some((_, leaf)) = path.rsplit_once('.') {
+            // Routed Q cards acquire a synthetic N prefix internally.
+            // Spectre names are arbitrary, so only prefix a matching kind.
+            let kind = if kind == 'n' && public != name && leaf.starts_with('q') {
+                'q'
+            } else {
+                kind
+            };
+            if matches!(kind, 'm' | 'n' | 'q' | 'j' | 'd') && leaf.starts_with(kind) {
+                return format!("{kind}.{path}");
             }
         }
     }
-    name
+    path
 }
 
 // Keep element and native instance ordinals separate. Batch AC can also
@@ -485,14 +494,18 @@ impl DeviceIndex {
                         | DeviceSlot::Junction(..)
                 ) || e.kind == 'm'
                 {
-                    names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
+                    names
+                        .entry(raw_device_name(deck, &e.name, e.kind))
+                        .or_insert(entry);
                 }
             }
             for (slot, (extra, _)) in deck.extra.iter().enumerate() {
                 if let Some(name) = extra.mos1_name() {
                     let entry = DeviceSlot::SpectreMos1(slot);
                     names.insert(name.clone(), entry);
-                    names.entry(raw_device_name(deck, name)).or_insert(entry);
+                    names
+                        .entry(raw_device_name(deck, name, 'm'))
+                        .or_insert(entry);
                 }
             }
             Self(names)
@@ -535,36 +548,44 @@ pub(crate) struct AcBias {
 
 // Read writable resistor parameters in card units. Current and power still
 // use the physical branch, including temperature and all parallel copies.
-pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<raw::BoundSignal> {
-    let mut signal = raw::bind_static(deck, c, label)?;
-    if let raw::SampleLaw::Constant(_) = signal.2 {
-        if let Observable::Device { device, param } = Observable::parse(label)? {
-            let key = deck.element_name(&device)?;
-            let card = match deck.rf.resistor_nominals.get(key) {
-                Some(&axis) => Some(axis),
-                None => match DeviceIndex::get(deck, c, key) {
-                    Some(DeviceSlot::Element(i, _)) => {
-                        deck.sensitivity_axis(&deck.elements()[i])?
-                    }
-                    _ => None,
-                },
-            };
-            if let Some((r, _)) = card {
-                signal.2 = raw::SampleLaw::Constant(match param.as_str() {
-                    "r" | "resistance" => r,
-                    "g" | "conductance" if r != 0. => r.recip(),
-                    _ => return Ok(signal),
-                });
+pub(crate) fn use_card_units(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    label: &str,
+    signal: &mut raw::BoundSignal,
+) -> Result<()> {
+    // AC stores constant device outputs as real bias phasors.
+    let (raw::SampleLaw::Constant(value) | raw::SampleLaw::Bias(value)) = &mut signal.2 else {
+        return Ok(());
+    };
+    let Observable::Device { device, param } = Observable::parse(label)? else {
+        return Ok(());
+    };
+    let key = deck.element_name(&device)?;
+    let Some(DeviceSlot::Element(i, _)) = DeviceIndex::get(deck, c, key) else {
+        return Ok(());
+    };
+    let element = &deck.elements()[i];
+    if element.kind == 'r' {
+        let card = match deck.rf.resistor_nominals.get(key) {
+            Some(&axis) => Some(axis),
+            None => deck.sensitivity_axis(element)?,
+        };
+        if let Some((r, _)) = card {
+            match param.as_str() {
+                "r" | "resistance" => *value = r,
+                "g" | "conductance" if r != 0. => *value = r.recip(),
+                _ => {}
             }
         }
     }
-    Ok(signal)
+    Ok(())
 }
 
 // Power requires the DC solution, including for series-form resistors
 // whose sample is a branch current. Batch it with the other bias outputs.
 fn ac_device_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Option<raw::BoundSignal> {
-    let signal = bind_static(deck, c, label).ok()?;
+    let signal = raw::bind_static(deck, c, label).ok()?;
     (!matches!(signal.2, raw::SampleLaw::Power(_))).then_some(signal)
 }
 
@@ -579,7 +600,7 @@ pub(crate) fn bind_ac_output(
         return raw::bind_ac(deck, c, label);
     }
     let value = match ac_device_signal(deck, c, label) {
-        // R and G are card constants and need no bias solve.
+        // Effective R and G are constants and need no bias solve.
         Some(BoundSignal(_, _, SampleLaw::Constant(value))) => value,
         Some(signal) => return Ok(signal),
         None => Signals::at_bias(deck, c, label)?,
@@ -645,6 +666,26 @@ impl Signals {
         Ok(signals)
     }
 
+    /// Control expressions can feed a parameter back into alter. Saved
+    /// waveform observables instead report the effective branch law.
+    pub(crate) fn use_card_units(&mut self, deck: &LoadedDeck, c: &Circuit) -> Result<()> {
+        for (i, signal) in &mut self.nodes {
+            use_card_units(deck, c, &self.names[*i], signal)?;
+        }
+        self.card_units = true;
+        Ok(())
+    }
+
+    pub(crate) fn rebind(&mut self, deck: &LoadedDeck, c: &Circuit) -> Result<()> {
+        let labels = self.names.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut next = Self::bind(deck, c, &[], &labels)?;
+        if self.card_units {
+            next.use_card_units(deck, c)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
     fn bind_defaults(&mut self, deck: &LoadedDeck, c: &Circuit, defaults: &[Probe]) -> Result<()> {
         for probe in defaults {
             let node = deck.resolve(probe, c)?;
@@ -665,7 +706,7 @@ impl Signals {
             .filter(|e| osdi_instance(deck, e))
             .enumerate();
         for (index, element) in instances {
-            let device = raw_device_name(deck, &element.name);
+            let device = raw_device_name(deck, &element.name, element.kind);
             let info = c
                 .osdi_model_info(index)
                 .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
@@ -757,7 +798,7 @@ impl Signals {
                 _ => {}
             }
         }
-        self.nodes.push((column, bind_static(deck, c, label)?));
+        self.nodes.push((column, raw::bind_static(deck, c, label)?));
         self.names.push(observable.canonical_name());
         Ok(())
     }

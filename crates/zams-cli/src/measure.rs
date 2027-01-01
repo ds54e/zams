@@ -1091,6 +1091,12 @@ impl Measure {
 
     fn bind(&self, c: &Circuit, deck: Option<&LoadedDeck>) -> Result<Reading<'_>> {
         let mut reading = self.unbound();
+        // A memoryless linear branch has no charge history. Use the same
+        // endpoint chords as the recording for its integral and average.
+        // Keep dense quadrature for supply work and dynamic charge.
+        reading.trap_current = self
+            .integrated_current()
+            .filter(|&i| i != 0 || !c.is_purely_linear_for_lu_reuse() || c.has_storage());
         if let Some(dc) = deck.and_then(|d| d.dc.as_ref()) {
             reading.accumulator.dc_scale = dc.start.abs().max(dc.stop.abs());
         }
@@ -1106,7 +1112,8 @@ impl Measure {
                 if let Some(label) = signal.device_label(deck, c) {
                     if self.analysis == "ac" {
                         reading.nodes[i] = (raw::bind_ac(deck, c, &label)?, signal.component);
-                    } else if let Ok(bound) = crate::analysis::op::bind_static(deck, c, &label) {
+                    } else if let Ok(mut bound) = raw::bind_static(deck, c, &label) {
+                        crate::analysis::op::use_card_units(deck, c, &label, &mut bound)?;
                         reading.nodes[i] = (bound, signal.component);
                     } else {
                         // MOS operating variables need the full accepted state.
@@ -1133,6 +1140,7 @@ impl Measure {
                 BoundSignal(GROUND, GROUND, SampleLaw::Difference),
                 Component::Real,
             ); 3],
+            trap_current: None,
             par_inputs: Vec::new(),
             opvars: None,
             prev_defined: [true; 2],
@@ -1167,6 +1175,7 @@ struct OperatingVariables {
 
 pub struct Reading<'a> {
     nodes: [(BoundSignal, Component); 3],
+    trap_current: Option<usize>,
     par_inputs: Vec<(Node, Node)>,
     opvars: Option<Box<OperatingVariables>>,
     prev_defined: [bool; 2],
@@ -1878,8 +1887,7 @@ impl Reading<'_> {
         settled: &[f64],
         modulation_jump: bool,
     ) -> Result<()> {
-        let current = self.accumulator.spec.integrated_current();
-        if let Some(i) = current.filter(|&i| {
+        if let Some(i) = self.trap_current.filter(|&i| {
             sim.config.method == zams_solve::Method::SpiceTrap
                 && self.opvars.is_none()
                 && matches!(

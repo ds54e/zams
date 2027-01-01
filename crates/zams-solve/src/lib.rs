@@ -42,7 +42,6 @@ mod circuit {
     #[path = "circuit/dcop.rs"]
     mod dcop;
     pub mod delta_ac;
-    #[path = "dae_ir/lower.rs"]
     pub mod lower;
     pub use dcop::{DcopCache, OrbitCache};
     pub mod delta_hb;

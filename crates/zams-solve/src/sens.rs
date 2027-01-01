@@ -13,29 +13,21 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
 
-#[path = "sens/ac_mismatch.rs"]
 mod ac_mismatch;
 pub use ac_mismatch::*;
-#[path = "sens/ac_ratio.rs"]
 mod ac_ratio;
 pub use ac_ratio::*;
-#[path = "sens/dc_mismatch.rs"]
 mod dc_mismatch;
 pub use dc_mismatch::*;
 
-#[path = "sens/mutual.rs"]
 mod mutual;
 
-#[path = "sens/stb_mismatch.rs"]
 mod stb_mismatch;
 pub use stb_mismatch::*;
 
-#[path = "sens/noise.rs"]
 mod noise;
-#[path = "sens/transient.rs"]
 mod transient;
 
-#[path = "sens/wire.rs"]
 mod wire;
 
 impl crate::SpiceDeck {
@@ -2768,7 +2760,6 @@ pub(super) fn point(
 }
 
 #[cfg(test)]
-#[path = "sens/dae_ir_tests.rs"]
 mod dae_ir_tests;
 
 #[cfg(test)]

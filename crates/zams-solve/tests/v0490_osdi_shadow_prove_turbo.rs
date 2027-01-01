@@ -31,7 +31,9 @@ fn cell(dir: &Path, descriptor: &str) -> Result<Circuit> {
     let source = dir.join(format!("{descriptor}.c"));
     let library = dir.join(format!("{descriptor}.osdi"));
     fs::write(&source, model).unwrap();
-    native::compile(&source, &library, &[]);
+    // With all six mock channels off, the cross-coupled storage nodes
+    // float at DC. Use the fixture’s gate-to-bulk leakage to bias both.
+    native::compile(&source, &library, &["-DGATE_LEAKAGE"]);
     let mut deck = parse_spice_str(
         &format!("shadow cell\n.model sg13g2_lv_nmos_psp {descriptor}\n.model sg13g2_lv_pmos_psp {descriptor}"),
         None,

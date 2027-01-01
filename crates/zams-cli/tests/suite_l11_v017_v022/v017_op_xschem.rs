@@ -1631,6 +1631,37 @@ fn issue_1264_resistor_observables_follow_the_effective_resistance() {
 }
 
 #[test]
+fn resistor_control_readback_and_saved_branch_share_one_solve() {
+    let b = Bench::new(
+        "V1 in 0 1 ac 1
+R1 in 0 1k tc1=5m m=2
+.temp 127
+.save @r1[r] @r1[g]
+.control
+op
+print @r1[r] @r1[g]
+ac lin 2 1 10
+print @r1[r] @r1[g]
+.endc",
+    );
+    let out = b.run(&["-b", "-r", "test.raw", "test.sp", "--raw-ascii"]);
+    for (name, nominal, effective) in [("@r1[r]", 1000., 750.), ("@r1[g]", 0.001, 1. / 750.)] {
+        let values = out.lines().filter_map(|s| {
+            let (label, value) = s.split_once(" = ")?;
+            (label == name).then(|| value.split(',').next().unwrap().parse::<f64>().unwrap())
+        });
+        assert_eq!(values.collect::<Vec<_>>(), [nominal; 3]);
+        let raw = b.raw();
+        let saved: Vec<_> = raw
+            .split("Title: ")
+            .skip(1)
+            .flat_map(|plot| column(plot, name))
+            .collect();
+        assert_eq!(saved, [(effective, 0.); 3]);
+    }
+}
+
+#[test]
 fn shared_resistor_saves_use_bias_for_ac_power_and_constants() {
     let b = Bench::new(
         "V1 in 0 DC 2 AC 1

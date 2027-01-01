@@ -657,12 +657,15 @@ impl LoadedDeck {
             } else if !matches!(e.kind, 'm' | 'n') {
                 return Some((
                     e.name.as_str(),
+                    e.kind,
                     crate::analysis::op::junction_currents(e.kind)?,
                 ));
             }
-            Some((e.name.as_str(), mos))
+            Some((e.name.as_str(), e.kind, mos))
         });
-        for (name, pins) in ordinary.chain(self.spectre_mos1_names().map(|name| (name, mos))) {
+        for (name, kind, pins) in
+            ordinary.chain(self.spectre_mos1_names().map(|name| (name, 'm', mos)))
+        {
             if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
                 if inputs
                     .get_or_init(|| crate::wave::raw::PublicState::new(self, circuit))
@@ -672,7 +675,7 @@ impl LoadedDeck {
                     break;
                 }
             }
-            let name = crate::analysis::op::raw_device_name(self, name);
+            let name = crate::analysis::op::raw_device_name(self, name, kind);
             for param in pins {
                 saved.push((
                     Probe::Device(format!("@{name}[{param}]")),

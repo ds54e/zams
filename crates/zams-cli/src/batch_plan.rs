@@ -2440,13 +2440,11 @@ fn solve<'a>(
                     run.table.sample(axes.iter().rev().chain(&values).copied());
                 }
                 for plot in &mut *plots {
+                    let signals = plot.bias.as_mut().ok_or("missing bias signals")?;
                     if let Some(point) = point {
                         // MOS thresholds and resistor laws belong to this temperature.
-                        let labels = plot.labels.iter().map(String::as_str).collect::<Vec<_>>();
-                        plot.bias =
-                            Some(crate::analysis::op::Signals::bind(point, c, &[], &labels)?);
+                        signals.rebind(point, c)?;
                     }
-                    let signals = plot.bias.as_ref().ok_or("missing bias signals")?;
                     signals.sample(c, x, &mut plot.values)?;
                     plot.samples
                         .extend(axes.iter().chain(&plot.values).copied().map(Sample::Real));

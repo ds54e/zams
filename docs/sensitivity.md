@@ -29,6 +29,12 @@ switches expose `ron` and finite `roff`. A discrete switch must stay in the
 same state throughout the recorded transient. Omit `--checkpoints` for
 both fixed-state and smooth switches. They require the full tape.
 
+For a resistor, `.control` reads `@r1[r]` and `@r1[g]` in card units so
+an `alter` can reuse the value. Waveform saves report the effective resistance
+and conductance at the operating temperature across all parallel copies.
+For example, at nominal temperature `R1 out 0 1k m=2` gives 1 kΩ in a
+control expression and 500 Ω in a saved `@r1[r]` waveform.
+
 For SPICE R, C, L, F and G cards, the value and derivative refer to the nominal card value before parallel copies are merged. For example, `C1 out 0 1n m=3` reports a value of 1 nF. Changing that card by 1 pF changes the total capacitance by 3 pF. The derivative includes this factor and any scaling from enclosing subcircuit calls.
 
 For scalar R, C and L cards in Spectre and embedded SPICE, `sens` and
