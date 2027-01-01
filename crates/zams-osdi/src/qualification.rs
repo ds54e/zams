@@ -4,7 +4,7 @@ use crate::abi::{
     JACOBIAN_ENTRY_REACT_CONST, JACOBIAN_ENTRY_RESIST, JACOBIAN_ENTRY_RESIST_CONST,
 };
 use crate::library::{FlowResidual, invalid};
-use crate::purity::outside_probe_domain;
+use crate::purity::{outside_probe_domain, refinement_pair};
 use crate::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
 
@@ -1212,8 +1212,10 @@ fn refine_column(
         if hi - x <= min_step || x - lo <= min_step {
             break;
         }
-        let upper = sample(hi)?;
-        let lower = sample(lo)?;
+        let has_mismatch = matches!(failure, Refinement::Mismatch { .. });
+        let Some((upper, lower)) = refinement_pair(&mut sample, hi, lo, has_mismatch)? else {
+            break;
+        };
         if upper[..center.len()]
             .iter()
             .chain(&lower[..center.len()])

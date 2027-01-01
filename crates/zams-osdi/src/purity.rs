@@ -20,6 +20,21 @@ pub(crate) fn outside_probe_domain(error: &OsdiError) -> bool {
     }
 }
 
+// A guard on either side ends refinement at the last mismatch. Without
+// one, propagate the guard for a bias retry. Fatal and replay errors win.
+pub(crate) fn refinement_pair<T>(
+    mut sample: impl FnMut(f64) -> Result<T>,
+    hi: f64,
+    lo: f64,
+    has_mismatch: bool,
+) -> Result<Option<(T, T)>> {
+    match sample(hi).and_then(|upper| Ok((upper, sample(lo)?))) {
+        Ok(pair) => Ok(Some(pair)),
+        Err(err) if has_mismatch && outside_probe_domain(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn retry_probe<T>(
     original: Result<T>,
     mut retry: impl FnMut(f64) -> Result<T>,
@@ -292,7 +307,9 @@ fn diagonal_error(
             if span <= min_span {
                 break;
             }
-            let (plus, minus) = (sample(hi)?, sample(lo)?);
+            let Some((plus, minus)) = refinement_pair(&mut sample, hi, lo, error > 0.)? else {
+                break;
+            };
             let fd = (plus - minus) / span;
             let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs());
             error = (fd - c).abs();

@@ -22,6 +22,18 @@ static uint32_t storage(void *h, void *inst, void *model, OsdiSimInfo *s) {
     i->q[2] = 1e-12*(v + v*v*v);
     i->c[2*N+2] = (2 - m->scale)*1e-12*(1 + 3*v*v);
 #endif
+#ifdef GUARDED_COLUMN
+    // At 50 mV the h sample is NaN, h/8 has slope 1 instead of 0,
+    // and the lower h/64 sample stops. Other biases are valid.
+    double x = v - 0.05, step = 1.05e-6;
+    if (fabs(x - step) < 1e-12) i->f[2] = NAN;
+    if (fabs(fabs(x) - step/8) < 1e-12) i->f[2] = x;
+    if (fabs(x + step/64) < 1e-12) return EVAL_RET_FLAG_STOP;
+#endif
+#ifdef GUARDED_DIAGONAL
+    if (v == 0.05) i->c[2*N+2] = 0.;
+    if (fabs(v - 0.05 - 1.05e-6/2) < 1e-12) return EVAL_RET_FLAG_STOP;
+#endif
     return 0;
 }
 

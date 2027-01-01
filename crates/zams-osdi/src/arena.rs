@@ -5367,6 +5367,33 @@ mod setup_tests {
         Ok(())
     }
 
+    fn guarded_storage(flag: &str) -> Result<OsdiArena> {
+        let lib = compile_fixture("mock_storage.c", &[flag])?;
+        let builder = lib.instance("storage")?;
+        builder.setup_native(300., &[GROUND, GROUND, 0, GROUND], 1, 300.15, 1e-12)
+    }
+
+    #[test]
+    fn stopped_refinement_preserves_finite_slope_after_nonfinite_sample() -> Result<()> {
+        let mut arena = guarded_storage("-DGUARDED_COLUMN")?;
+        let err = arena.qualify().unwrap_err();
+        assert!(
+            matches!(&err, OsdiError::QualificationFailed { reason, .. }
+                if reason.contains("dF/dV row 0 col 0: stamped 0e0, refined FD 1e0")),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_refinement_preserves_isolated_capacitance_error() -> Result<()> {
+        let mut arena = guarded_storage("-DGUARDED_DIAGONAL")?;
+        let report = PurityReport::probe(&mut arena, 1e-9)?;
+        assert!(!report.charge_conserved, "{report:?}");
+        assert!((report.max_col_sum - 1.0075e-12).abs() < 1e-18);
+        Ok(())
+    }
+
     #[test]
     fn smooth_diagonal_charge_needs_a_smaller_centered_step() -> Result<()> {
         let lib = compile_fixture("mock_storage.c", &["-DSMOOTH_STEP"])?;

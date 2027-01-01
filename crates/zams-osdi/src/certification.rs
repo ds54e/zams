@@ -96,7 +96,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x11";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x12";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -934,7 +934,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x11");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x12");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -986,6 +986,7 @@ mod tests {
         let flags = end - 8 - 8;
         for bad in [
             corrupt,
+            replace(schema, &[17]), // stopped refinements could hide a finite mismatch
             replace(schema, &[16]), // stopped wider probes could hide a finite mismatch
             replace(schema, &[15]), // wider zero-stamp retries and linear isolated charge
             replace(0, b"ZAMS-OSDI-QUAL\x0e"), // older derivative and static probes
