@@ -176,6 +176,10 @@ for derivatives.
 - **Backward Euler with switches.** Some voltage-controlled switch decks
   still fail to converge with `--method be`, with TRAL enabled or disabled.
   Try another integration method and check the switching waveform.
+  For a behavioral resistor or current source gated by a solved voltage,
+  the adaptive solver brackets a discontinuity in the load law and takes
+  a short backward Euler step across it. This also applies to TR-BDF2.
+  A continuous knee keeps the ordinary error check.
 - **Built-in devices with `uic`.** Internal bias initialization applies only
   to OSDI devices. For a built-in diode with `rs=100` and `.ic v(c)=1.0`,
   the voltage at 1 ps can be 1.25 V with `uic` versus 1.04 V with clamped

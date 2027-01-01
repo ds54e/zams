@@ -151,3 +151,45 @@ Rd ref out 1k
     check(&log, "v2", 0.65167, 2e-4);
     check(&log, "v3", 1., 1e-6);
 }
+
+#[test]
+fn issue_2381_switched_load_brackets_the_supply_current_jump() {
+    let clock = "behavioral switch from a 1 V supply to 1 nF, closed by a clock edge at 1 us
+Vc ck 0 PULSE(0 1 1u 10n 10n 1u 4u)
+Rt ck t 100
+Ct t 0 1p
+Vs s 0 1
+R9 s q R='v(t)>0.5 ? 1k : 1e9'
+Cq q 0 1n
+.ic v(q)=0
+.tran 10n 2u
+.meas tran x find v(q) at=1.5u
+.end";
+    let ramp = "the same switch, closed by a 10 us ramp at 6.95 us
+Vt tri 0 PULSE(0 1 0 9.999u 1n 1p 10u)
+Rt tri t 100
+Ct t 0 1p
+Vs s 0 1
+R9 s q R='v(t)>0.695 ? 1k : 1e12'
+Cq q 0 1n
+.ic v(q)=0
+.tran 0.1u 9.5u
+.meas tran x find v(q) at=9u
+.end";
+    let current = clock.replace(
+        "R9 s q R='v(t)>0.5 ? 1k : 1e9'",
+        "B9 s q I='v(t)>0.5 ? v(s,q)/1k : v(s,q)/1e9'",
+    );
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        for (cards, elapsed) in [
+            (clock, 0.4949_f64),
+            (current.as_str(), 0.4949),
+            (ramp, 2.05),
+        ] {
+            let log = transient(cards, "v(t),v(q),i(vs)", method);
+            // Time since closing in units of Ron*C. BE is first order.
+            let tolerance = if method == "be" { 0.002 } else { 0.0007 };
+            check(&log, "x", 1. - (-elapsed).exp(), tolerance);
+        }
+    }
+}
