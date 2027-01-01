@@ -1228,6 +1228,7 @@ struct HistoryTolerances {
     rows: Vec<(usize, HistoryTolerance)>,
     caps: Vec<HistoryTolerance>,
     depletion: std::collections::BTreeMap<usize, [Node; 2]>,
+    line_rc: std::collections::BTreeSet<usize>,
     electrical: Option<ElectricalStencil>,
 }
 
@@ -7177,26 +7178,38 @@ impl Simulator {
                                 rows,
                                 caps,
                                 depletion: c.depletion_rows(),
+                                line_rc: c.line_rc_rows(),
                                 electrical,
                             })
                         }
                     };
                     let check_depletion =
                         !tolerances.depletion.is_empty() && !restart && self.limit_dc_bias();
+                    let check_line = !tolerances.line_rc.is_empty()
+                        && !restart
+                        && self.limit_dc_bias()
+                        && !self.current_driven_bias();
                     let score_row = |i: usize, tol: &HistoryTolerance, d| {
                         let roundoff = c
                             .diode_charge_roundoff(i, &first)
                             .max(c.linear_charge_roundoff(i, &first, &last));
-                        // Use the ordinary device charge tolerance only when
-                        // the whole stencil is reverse biased. A forward or
-                        // recovery sample retains the tight current check.
-                        let storage;
-                        let tol = if check_depletion
+                        // Keep the tight current check through recovery.
+                        let reverse = check_depletion
                             && tolerances.depletion.get(&i).is_some_and(|&[p, n]| {
                                 [&older.x[..], &previous.x, &first, &last]
                                     .into_iter()
                                     .all(|x| voltage(x, p) < voltage(x, n))
-                            }) {
+                            });
+                        // Once all four port voltages agree within RELTOL,
+                        // use the ordinary stored charge budget. The delayed
+                        // forcing still has its own midpoint check above.
+                        let settled = check_line
+                            && tolerances.line_rc.contains(&i)
+                            && [qe[i], q1[i], q2[i]]
+                                .into_iter()
+                                .all(|v| (v - q[i]).abs() <= self.config.rtol * q[i].abs());
+                        let storage;
+                        let tol = if reverse || settled {
                             storage = HistoryTolerance::new(c, i, None, &self.config);
                             &storage
                         } else {

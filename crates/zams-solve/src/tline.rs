@@ -575,18 +575,23 @@ impl LineHistory {
                     let span = last.time - p.time;
                     ((last.left[k] - p.right[k]) / span, span)
                 });
+                let wave_scale = w
+                    .abs()
+                    .max(last.right[k].abs())
+                    .max(prev.map_or(0., |p| p.right[k].abs()));
                 let rounding = 64.
                     * f64::EPSILON
-                    * w.abs()
-                        .max(corners.line_scale[k])
-                        .max(previous_scale[k])
-                        .max(last.right[k].abs())
-                        .max(prev.map_or(0., |p| p.right[k].abs()));
+                    * wave_scale.max(corners.line_scale[k]).max(previous_scale[k]);
+                // A slope reversal can be large relative to both secants
+                // while moving the launched wave by less than its voltage
+                // tolerance. Use the wave itself, since V and Z0*I can
+                // cancel at a matched port. Taps retain their kink test.
+                let resolution = if corners.tap { 0. } else { rel * wave_scale };
                 let slope_tol = if corners.previous_strict || short_tail {
                     0.
                 } else {
                     let rel = if corners.coarse { rel.max(0.5) } else { rel };
-                    abs / h.min(span) + rel * slope.abs().max(old.abs())
+                    (abs + resolution) / h.min(span) + rel * slope.abs().max(old.abs())
                 };
                 // Single-stage methods can supply a linear dense interpolant.
                 // Estimate smooth curvature on the preceding cells as well.
@@ -603,7 +608,7 @@ impl LineHistory {
                 // curvature across that start, but treat numerical noise
                 // on a plateau consistently with an exactly flat secant.
                 let prior = old.abs() * span;
-                let floor = if corners.coarse { abs } else { 0. };
+                let floor = resolution + if corners.coarse { abs } else { 0. };
                 kink |=
                     delta.abs().min(prior) <= rounding && delta.abs().max(prior) > rounding + floor;
                 let start = motion_start[k];
@@ -792,6 +797,20 @@ impl Circuit {
     /// Whether continuation depends on accepted delay or scattering history.
     pub fn has_delay_history(&self) -> bool {
         !self.line_history.is_empty() || !self.channels.is_empty()
+    }
+
+    // Only a grounded RC at a physical port has a scalar charge scale
+    // and an independent incoming-wave error check in arrival_error.
+    pub(crate) fn line_rc_rows(&self) -> BTreeSet<usize> {
+        self.core
+            .tlines
+            .iter()
+            .filter(|line| !line.internal)
+            .flat_map(Line::ports)
+            .filter_map(|(p, n)| circuit_components::grounded_rail(p, n))
+            .map(|(pin, _)| pin.0)
+            .filter(|&i| self.startup_rc(i).is_some())
+            .collect()
     }
     pub(crate) fn tap_histories(&self) -> impl Iterator<Item = (&DelayTap, &LineHistory)> + Clone {
         self.core

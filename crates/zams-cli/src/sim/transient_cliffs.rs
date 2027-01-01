@@ -201,6 +201,62 @@ Rl p 0 100
 }
 
 #[test]
+fn issue_2388_capacitive_cable_resolves_the_edge_and_settles() -> Result<()> {
+    use zams_solve::detmath::exp;
+
+    let deck = "source-matched cable with 50 pF at both ends, one 20 ns edge
+v1 s 0 pulse(0 24 0 20n 20n 100u 200u)
+rs s a 75
+ca a 0 50p
+t1 a 0 b 0 z0=75 td=25n
+cb b 0 50p
+rl b 0 10k
+.tran 50n 20u
+.meas tran vb find v(b) at=20u
+.end";
+    let (vb, bytes) = transient_wave(deck, "v(b),v(a)", 5500)?;
+    let mut wave = Reader::open(io::Cursor::new(bytes))?;
+    let n = wave.rows();
+    let time = wave.samples(0, 0..n)?;
+    let far = wave.samples(1, 0..n)?;
+    let at = |t| time.partition_point(|&x| x < t);
+    let arrival = at(25e-9);
+    assert_eq!(time[arrival], 25e-9);
+    assert!(far[..=arrival].iter().all(|v| v.abs() < 1e-10));
+
+    // Until 3 TD, the load sees the ramp filtered by two RC poles.
+    // Time constants in ns are (Rs || Z0) Ca and (Rl || Z0) Cb.
+    let gain = 10_000. / 10_075.;
+    let (a, b) = (1.875, 3.75 * gain);
+    let ramp = |t: f64| {
+        if t <= 0. {
+            return 0.;
+        }
+        t - a - b + (b * b * exp(-t / b) - a * a * exp(-t / a)) / (b - a)
+    };
+    for i in arrival..at(75e-9) {
+        let t = time[i] * 1e9 - 25.;
+        let expected = 1.2 * gain * (ramp(t) - ramp(t - 20.));
+        assert!(
+            (far[i] - expected).abs() < 0.01,
+            "{t} ns, {} vs {expected}",
+            far[i]
+        );
+    }
+    // First two reflected extrema on the original fine accepted grid.
+    let echo = &far[at(75e-9)..at(125e-9)];
+    let low = echo.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = echo.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!((low - 21.49066).abs() < 0.005, "{low}");
+    assert!((high - 24.06691).abs() < 0.005, "{high}");
+    let tail = &far[at(5e-6)..];
+    assert!(tail.len() < 1500, "{} settled samples", tail.len());
+    assert!(tail.iter().all(|v| (v - 24. * gain).abs() < 1e-4));
+    assert!((vb - 24. * gain).abs() < 1e-6, "{vb}");
+    Ok(())
+}
+
+#[test]
 fn issue_2389_smooth_capacitors_match_integrated_charge() -> Result<()> {
     use std::time::{Duration, Instant};
 
