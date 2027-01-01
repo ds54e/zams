@@ -66,16 +66,15 @@ pub(crate) fn dialect(path: &Path, title: &str, lines: &[SpiceLine]) -> &'static
     let mut hs = matches!(ext.as_str(), "hsp" | "hspice") || title.contains("hspice");
     let mut quoted_param = false;
     let mut global_gnd = false;
-    let mut guarded = 0usize;
+    // Use the reader's constant folding. Sweep- or instance-dependent
+    // arms cannot safely select a single dialect for the entire deck.
+    let mut conditions = front::MixedConditions::default();
     for line in lines {
         let (cmd, args) = split(&line.text);
         let cmd = crate::cards::lowercase(cmd);
-        match cmd.as_ref() {
-            ".if" => guarded += 1,
-            ".endif" => guarded = guarded.saturating_sub(1),
-            _ => (),
-        }
-        if guarded != 0 {
+        if !matches!(conditions.select(&cmd, args), Ok(front::MixedCard::Keep))
+            || conditions.deferred()
+        {
             continue;
         }
         match cmd.as_ref() {

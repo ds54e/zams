@@ -322,6 +322,32 @@ endmodule"#;
     }
 
     #[test]
+    fn generate_pad_declarations_inherit_enclosing_typedefs() -> Result<()> {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"pad","node":"p"}]}}}"#;
+        let src = "module dut(inout wire pad);
+            typedef logic pad_t;
+            if (1) begin : outer
+                typedef pad_t nested_t;
+                if (1) begin : inner
+                    nested_t pad;
+                    assign pad = a;
+                end
+            end
+            if (1) begin : sibling
+                pad_t pad;
+                assign pad = b;
+            end
+            assign pad = c;
+            endmodule";
+        let text = lower(src, map)?;
+        for expected in ["assign pad = a;", "assign pad = b;", "assign pad__out = c;"] {
+            assert!(text.contains(expected), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inout_shadowing_is_lexical_and_specific_to_each_pad() -> Result<()> {
         let map = r#"{"schema_version":3,"structure":{"ports":{"io":[
             {"port":"pad","node":"p"},{"port":"q","node":"q"}]}}}"#;

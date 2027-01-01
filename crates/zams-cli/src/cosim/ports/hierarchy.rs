@@ -524,30 +524,51 @@ pub(super) fn host_types<'a>(words: Words<'a>, top: &str) -> Result<Types<'a>> {
 // hide a port in the entire block, including nested blocks. Keep the
 // delimiters so an adjacent instance still has its original context.
 pub(super) fn visible_to_port<'a>(body: &[&'a str], name: &str) -> Vec<&'a str> {
-    let mut visible: Vec<&str> = Vec::with_capacity(body.len());
+    // Match once so each child sees the declarations of its own scope
+    // and its ancestors, without leaking aliases across siblings.
+    let mut ends = BTreeMap::new();
     let mut blocks = Vec::new();
-    for &word in body {
+    for (i, &word) in body.iter().enumerate() {
         if word == "begin" {
-            blocks.push(visible.len() + 1);
+            blocks.push(i);
         } else if word == "end" {
             if let Some(start) = blocks.pop() {
-                let block = match &visible[start..] {
-                    [":", _, rest @ ..] => rest,
-                    rest => rest,
-                };
-                if declares_signal(block, name) {
-                    visible.truncate(start);
-                }
+                ends.insert(start, i);
             }
         }
-        visible.push(word);
+    }
+    let mut types = Types::new();
+    add_types(declarations(body), &mut types);
+    let mut parents = Vec::new();
+    let mut visible = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        visible.push(body[i]);
+        if let Some(&end) = ends.get(&i) {
+            let block = match &body[i + 1..end] {
+                [":", _, rest @ ..] => rest,
+                rest => rest,
+            };
+            let mut child = types.clone();
+            add_types(declarations(block), &mut child);
+            if declares_signal(block, name, &child) {
+                visible.push(body[end]);
+                i = end;
+            } else {
+                parents.push(types);
+                types = child;
+            }
+        } else if body[i] == "end" {
+            if let Some(parent) = parents.pop() {
+                types = parent;
+            }
+        }
+        i += 1;
     }
     visible
 }
 
-fn declares_signal(block: Words<'_>, name: &str) -> bool {
-    let mut types = Types::new();
-    add_types(declarations(block), &mut types);
+fn declares_signal(block: Words<'_>, name: &str, types: &Types<'_>) -> bool {
     declarations(block).any(|item| {
         if let [kind, rest @ ..] = item {
             // A net may have an arbitrary user-defined element type.
@@ -556,7 +577,7 @@ fn declares_signal(block: Words<'_>, name: &str) -> bool {
                     .any(|decl| super::declared_name(decl) == Some(name));
             }
         }
-        signals(item, &types).any(|(signal, _)| signal == name)
+        signals(item, types).any(|(signal, _)| signal == name)
     })
 }
 

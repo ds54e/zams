@@ -246,6 +246,47 @@ X2 x 0 leg
 }
 
 #[test]
+fn conditional_options_select_ground_aliases_only_in_active_arms() {
+    for (guard, expected) in [
+        (".if (1)\n.option post\n.endif", 0.5),
+        (".if (0)\n.option post\n.endif", 1.0),
+        (
+            ".if (0)\n.option plotwinsize=0\n.elseif (2>1)\n.option post\n.endif",
+            0.5,
+        ),
+        (
+            ".if (1)\n.if (0)\n.option post\n.endif\n.else\n.option post\n.endif",
+            1.0,
+        ),
+    ] {
+        let deck = format!("* divider\n{guard}\nV1 in 0 1\nR1 in out 1k\nR2 out gnd! 1k\n.tran 1n 2n\n.meas tran vo max v(out)\n.end");
+        let report = super::json::parse(&direct("a.sp", &deck, &["--json"], 0));
+        assert_eq!(
+            report["runs"].array()[0]["measurements"]["vo"].number(),
+            expected,
+            "{guard}"
+        );
+    }
+}
+
+#[test]
+fn unbraced_voltage_over_current_sets_resistance() {
+    for (value, load) in [("1V/1mA", "1k"), ("100mV/10uA", "10k")] {
+        let deck = format!("* divider\nV1 a 0 1\nR1 a b {value}\nR2 b 0 {load}\n.tran 1n 2n\n.meas tran vo max v(b)\n.end");
+        let report = super::json::parse(&direct("a.sp", &deck, &["--json"], 0));
+        assert!((report["runs"].array()[0]["measurements"]["vo"].number() - 0.5).abs() < 1e-12);
+    }
+    for card in ["R1 a b 1k 50V", "C1 a b 10u 16V"] {
+        direct(
+            "a.sp",
+            &format!("* rating\nV1 a 0 1\n{card}\nR2 b 0 1k\n.op\n.end"),
+            &[],
+            3,
+        );
+    }
+}
+
+#[test]
 fn passive_ratings_require_explicit_arithmetic() {
     let dir = super::scratch("rating");
     for (kind, value) in [

@@ -32,7 +32,17 @@ pub(super) fn check_passive_rating(operands: &str) -> Result<()> {
     let Some((numerator, rest)) = value.split_once('/') else {
         return Ok(());
     };
-    if parse_scale(numerator.trim_end()).is_err() {
+    let numerator = numerator.trim_end();
+    let Ok(ParsedScale::Scaled(number, power, _)) = parse_scale(numerator) else {
+        return Ok(());
+    };
+    // A rating follows a bare value or a passive unit (e.g. 100nF/50V).
+    // Quantities such as 1V/1mA are already explicit unit arithmetic.
+    let unit = &numerator[number.len() + core::scale_len(power)..];
+    if !matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "" | "ohm" | "ohms" | "f" | "h"
+    ) {
         return Ok(());
     }
     let rest = rest.trim_start();
