@@ -19,7 +19,7 @@ static char *node_names[]={"c","b","e","s","dt"};
 #define T 2
 static char *node_names[]={"p","n"};
 #endif
-#if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE) || defined(REQUIRED_R)
+#if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE) || defined(PUSHOUT) || defined(REQUIRED_R)
 #define HAS_CHARGE 1
 #else
 #define HAS_CHARGE 0
@@ -156,6 +156,13 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
     double t=fmax(s->abstime-2.0,0.0);
     i->q[0]=1e-6*t*t*t;
     i->q[1]=-i->q[0];
+#endif
+#ifdef PUSHOUT
+    // A reverse-biased junction stores a large offset. Its analytic
+    // derivative survives even when adjacent charge values round together.
+    double tail = 2.25e-14 * exp(voltage / 0.026);
+    double root = sqrt(1. + tail);
+    branch(i->q,i->c,0,1,1e-18 * root,1e-18 * tail / (0.052 * root));
 #endif
 #ifdef CONSTANT_CHARGE
     i->q[0]=1e-14;

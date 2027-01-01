@@ -232,3 +232,48 @@ cl out 0 50f
         }
     }
 }
+
+#[test]
+fn vbic_pair_conserves_bias_at_a_step_and_starts_clocked_noise() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    // VBIC is an optional addition to the base OpenVAF bundle.
+    if !root.join("osdi/vbic_1p3.osdi").is_file() {
+        return;
+    }
+    let pair = "SG13G2 pair
+.lib $MODELS/cornerHBT.lib hbt_typ
+Vcc vcc 0 1.5
+V1 bp 0 1
+V2 bn 0 1
+Rp bp b1 50
+Rn bn b2 50
+X1 o1 b1 t 0 npn13G2 Nx=2 selft=0
+X2 out b2 t 0 npn13G2 Nx=2 selft=0
+It t 0 2m
+R1 vcc o1 200
+R2 vcc out 200
+.tran 20p 5n";
+    let step = format!("{pair}\nVu u 0 PWL(0 0 1n 0 1n 1)\nRu u 0 1k\n.end");
+    let csv = run(&root, &["vbic_1p3"], &step, &["sim", "--probe", "v(out)"]);
+    assert!(csv.lines().count() > 250);
+    for row in csv.lines().skip(1) {
+        assert!((last_value(row) - 1.30026341).abs() < 1e-7);
+    }
+    let noisy = run(
+        &root,
+        &["vbic_1p3"],
+        &format!("{pair}\n.end"),
+        &[
+            "sim",
+            "--probe",
+            "v(out)",
+            "--noise-flicker",
+            "--noise-fmax",
+            "5g",
+        ],
+    );
+    assert!((last_value(&noisy) - 1.30026341).abs() < 0.01);
+    assert_ne!(last_value(&noisy), last_value(&csv));
+}

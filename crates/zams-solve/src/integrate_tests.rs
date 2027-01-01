@@ -2560,6 +2560,7 @@ impl crate::CircuitBuilder {
 
     pub(crate) fn with_mock_model(name: &str) -> Result<Self> {
         use std::{path::PathBuf, sync::OnceLock};
+        static PUSHOUT: OnceLock<PathBuf> = OnceLock::new();
         static MOS4: OnceLock<PathBuf> = OnceLock::new();
         static RESISTOR: OnceLock<PathBuf> = OnceLock::new();
         static LIMITER: OnceLock<PathBuf> = OnceLock::new();
@@ -2573,6 +2574,7 @@ impl crate::CircuitBuilder {
         static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
         static SERIES2: OnceLock<PathBuf> = OnceLock::new();
         let path = match name {
+            "pushout" => &PUSHOUT,
             "mos4" => &MOS4,
             "tnom" => &RESISTOR,
             "limiter" => &LIMITER,
@@ -7980,5 +7982,50 @@ ry y 0 1k
     let serial = run(1)?;
     assert_eq!(serial, run(4)?);
     assert_eq!(serial, run(8)?);
+    Ok(())
+}
+#[test]
+fn native_pushout_charge_preserves_bias_across_an_unrelated_step() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_model("pushout")?;
+    let [lo, hi, step] = ["lo", "hi", "step"].map(|name| b.node(name));
+    b.current(GROUND, hi, Source::Dc(0.9e-3));
+    b.resistor(hi, GROUND, 1000.);
+    b.resistor(lo, GROUND, 1000.);
+    b.add_osdi_instance("resistor", &[], &[], &[], &[lo, hi], 27.)?;
+    b.voltage(
+        step,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (1e-9, 0.), (1e-9, 1.)]),
+    );
+    b.resistor(step, GROUND, 1000.);
+    let circuit = b.build()?;
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                osdi_workers,
+                method,
+                max_step: 20e-12,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            let before = sim.accepted_charge()[lo.0];
+            assert_eq!(before, 1e-18);
+            sim.advance(1.2e-9)?;
+            assert_eq!(sim.voltage(step), 1.);
+            assert!((sim.voltage(hi) - 0.6).abs() < 1e-10);
+            assert!((sim.voltage(lo) - 0.3).abs() < 1e-10);
+            assert_eq!(sim.accepted_charge()[lo.0], before);
+            Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        let one = run(1)?;
+        assert_eq!(one, run(4)?);
+        assert_eq!(one, run(8)?);
+    }
     Ok(())
 }

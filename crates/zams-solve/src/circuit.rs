@@ -25760,7 +25760,7 @@ impl Circuit {
         let b = &workspace.rhs;
         let n = x.len();
         let scratch = &mut workspace.newton_scratch;
-        let q = self.total_capacitance(
+        let mut q = self.total_capacitance(
             t,
             x,
             workspace.native.as_mut(),
@@ -25769,6 +25769,29 @@ impl Circuit {
             &mut scratch.flow,
         );
         let native = workspace.native.as_ref();
+        if let Some(native) = native {
+            // A saturated OSDI charge (e.g. VBIC pushout) can have a
+            // nonzero analytic slope but no resolvable change over VNTOL.
+            // An already satisfied row then cannot determine a voltage
+            // increment. Use its algebraic KCL, retaining the exact charge
+            // check on every candidate and any other storage on this row.
+            let vntol = self.core.tolerances[2];
+            for (i, &value) in native.q.iter().enumerate() {
+                if value != 0.
+                    && !self.core.thermal[i]
+                    && (target.charge[i] - value).abs() <= 8. * f64::EPSILON * value.abs()
+                {
+                    let row = q.row(i);
+                    let scale = row.iter().map(|&(_, c)| c.abs()).sum::<f64>();
+                    if scale > 0.
+                        && scale * vntol < f64::EPSILON * value.abs()
+                        && row.iter().all(|&(j, c)| c == native.jq.get(i, j))
+                    {
+                        q.replace_row(i, Vec::new());
+                    }
+                }
+            }
+        }
         // A self-heating model can have several independent electrical
         // charge groups sharing a temperature. Project the same groups
         // throughout Newton, even if a rounded pivot looks nonsingular.
@@ -25944,7 +25967,14 @@ impl Circuit {
             }
             let mut rhs = summed_kcl(rows, target.charge, &[]);
             if self.traits().nl_charge {
-                rhs += summed_kcl(rows, &cx, &[]) - summed_kcl(rows, qx, &[]);
+                // Cancel a common DC offset before adding C*x. Otherwise
+                // a small but resolved tangent can be rounded to zero.
+                if native.is_some() {
+                    rhs -= summed_kcl(rows, qx, &[]);
+                    rhs += summed_kcl(rows, &cx, &[]);
+                } else {
+                    rhs += summed_kcl(rows, &cx, &[]) - summed_kcl(rows, qx, &[]);
+                }
             }
             (r, rhs, atol)
         };
