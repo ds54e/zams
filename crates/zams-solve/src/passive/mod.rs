@@ -349,6 +349,13 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
     {
         return Err(error("invalid raw scattering grid"));
     }
+    // An isolated DC anchor fixes the static gain but cannot resolve
+    // the integral up to the measured band. With more than a 2:1 step
+    // ratio, coarsening the first two panels barely changes the wide
+    // trapezoid. Bound that interval as a missing low-frequency tail.
+    let first = usize::from(hz.len() >= 3 && hz[0] == 0. && hz[1] > 2. * (hz[2] - hz[1]));
+    let hz = &hz[first..];
+    let raw = &raw[first * n * n..];
     let count = hz.len();
     if count < 6 {
         return Ok(());

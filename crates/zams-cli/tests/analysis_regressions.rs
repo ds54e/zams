@@ -141,3 +141,80 @@ run tran step=10n stop=1u skipdc=yes
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--uic"));
 }
+
+#[test]
+fn nport_round_trips_a_measured_band_with_an_isolated_dc_anchor() {
+    let c = Case::new();
+    let ports = "P1 in 0 port=1 z0=50\nP2 out 0 port=2 z0=50\n.end\n";
+    let filter = "3rd-order 2.4 GHz LC bandpass filter
+L1 in a 10n
+C1 a b 0.44p
+R1 b m 0.5
+C2 m 0 4.4p
+L2 m c 1n
+R2 c 0 0.05
+L3 m d 10n
+C3 d e 0.44p
+R3 e out 0.5
+";
+    let cap = "100 pF series capacitor\nC1 in out 100p\n";
+    let s21 = |freq: &str| {
+        let rows = c.run(&[
+            "sp",
+            "--netlist",
+            "case.sp",
+            "--start",
+            freq,
+            "--stop",
+            freq,
+            "--points",
+            "1",
+            "--scale",
+            "lin",
+        ]);
+        let mut fields = rows.lines().last().unwrap().split(',').skip(5);
+        [(); 2].map(|_| fields.next().unwrap().parse::<f64>().unwrap())
+    };
+    for (circuit, start, stop, points, freq) in [
+        (filter, "2g", "2.9g", "201", "2.4g"),
+        (filter, "2g", "2.9g", "801", "2.4g"),
+        (filter, "1.5g", "3.5g", "201", "2.4g"),
+        (filter, "1g", "4g", "301", "2.4g"),
+        (cap, "300meg", "6g", "201", "1g"),
+    ] {
+        c.deck(&format!("{circuit}{ports}"));
+        let direct = s21(freq);
+        c.run(&[
+            "sp",
+            "--netlist",
+            "case.sp",
+            "--start",
+            start,
+            "--stop",
+            stop,
+            "--points",
+            points,
+            "--scale",
+            "lin",
+            "--touchstone",
+            "raw.s2p",
+        ]);
+        let raw = fs::read_to_string(c.0.join("raw.s2p")).unwrap();
+        let mut file = String::new();
+        for line in raw.lines() {
+            file.push_str(line);
+            file.push('\n');
+            if line.starts_with('#') {
+                file.push_str("0 1 0 0 0 0 0 1 0\n");
+            }
+        }
+        fs::write(c.0.join("t.s2p"), file).unwrap();
+        c.deck(&format!(
+            "read back\nY1 in 0 out 0 nport file=\"t.s2p\"\n{ports}"
+        ));
+        let fitted = s21(freq);
+        for (a, b) in fitted.into_iter().zip(direct) {
+            assert!((a - b).abs() < 1e-6, "{start} {points}: {a} vs {b}");
+        }
+    }
+}
