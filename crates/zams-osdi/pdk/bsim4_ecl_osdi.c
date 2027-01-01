@@ -340,10 +340,10 @@ static void rebind(Instance *x,const BSIM4model *model) {
 
 // Quasi-static imaginary stamps of b4acld at omega=1. BSIM4load has
 // already evaluated the device, including the bias-dependent overlaps.
-static double gate_cap(const Instance *x) {
-    const BSIM4instance *h=&x->device;
-    return x->pub.mid==7 ? h->BSIM4cggb :
-        h->BSIM4cggb+h->BSIM4cgdo+h->BSIM4cgso+h->pParam->BSIM4cgbo;
+// RGATEMOD=3 moves overlaps to the mid-gate stamp only. The reported
+// terminal capacitance includes them for every gate topology.
+static double terminal_cgg(const BSIM4instance *h) {
+    return h->BSIM4cggb+h->BSIM4cgdo+h->BSIM4cgso+h->pParam->BSIM4cgbo;
 }
 
 // Use the bound real pointers as compact indices, never as complex cells.
@@ -456,7 +456,8 @@ static inline CapValues cap_values(const Instance *x,bool mid,bool body) {
     const CapInputs in={h->BSIM4cggb,h->BSIM4cgdb,h->BSIM4cgsb,
         h->BSIM4cdgb,h->BSIM4cddb,h->BSIM4cdsb,h->BSIM4cbgb,h->BSIM4cbdb,h->BSIM4cbsb};
     return cap_components(&in,x->forward,mid,body,h->BSIM4mult_q*h->BSIM4m,
-        h->BSIM4mult_i*h->BSIM4m,gate_cap(x),h->BSIM4cgdo,h->BSIM4cgso,h->pParam->BSIM4cgbo,
+        h->BSIM4mult_i*h->BSIM4m,x->pub.mid==7 ? h->BSIM4cggb : terminal_cgg(h),
+        h->BSIM4cgdo,h->BSIM4cgso,h->pParam->BSIM4cgbo,
         h->BSIM4capbd,h->BSIM4capbs);
 }
 
@@ -1865,7 +1866,7 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             dev->op[P_vds-NP]=v[0]-v[2];
             dev->op[P_vbs-NP]=v[3]-v[2];
             // Match the additive stamp into an initially positive zero cell.
-            dev->op[P_cgg-NP]=0.0+(h->BSIM4mult_q*h->BSIM4m)*gate_cap(x);
+            dev->op[P_cgg-NP]=0.0+(h->BSIM4mult_q*h->BSIM4m)*terminal_cgg(h);
         }
         if (calc_noise) {
             Ndata data={.freq=1,.legacy=a->value[P_version].rValue==4.5};

@@ -1016,3 +1016,57 @@ fn pmos_corner_files_are_positive_and_published_only_after_validation() {
     assert_eq!(meta["CORNER"].string(), "ss");
     assert_eq!(meta["VGS"].array()[0].number(), 0.6);
 }
+
+#[test]
+fn issue_2183_bsim4_gate_resistance_preserves_terminal_cgg_and_ft() {
+    let lib = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !model_available(&lib) {
+        return;
+    }
+    for mode in 0..=3 {
+        let f = Fixture::new(&format!(
+            r#"BSIM4 gate capacitance
+pre_osdi "{}"
+.param len=0.2u body=0
+VD d 0 1
+VG g 0 0.8 AC 1
+VB 0 b {{body}}
+.model n nmos level=54 vth0=.45 toxe=4n cgso=3e-10 cgdo=3e-10 cgbo=1e-11 rgatemod={mode} rshg=10
+M1 d g 0 b n w=10u l={{len}} m=2
+.dc VG 0.8 0.9 0.1 VD 1 1.5 0.5
+.end"#,
+            lib.display()
+        ));
+        let grid = checked_grid(&f, "m1", "len=0.2u,1u");
+        let info = parse(&checked_output(&f, &["op", "test.sp", "--info", "oppoint"]));
+        let row = &info["rows"].array()[0];
+        let ac = gate_input(&f).1;
+        assert!((ac / 39.908e-15 - 1.).abs() < 1e-4);
+        for cgg in [grid[3], row["cgg_F"].number()] {
+            assert!((cgg / ac - 1.).abs() < 1e-8, "rgatemod={mode}");
+        }
+        assert!((grid[8] / row["ft"].number() - 1.).abs() < 1e-10);
+        for args in [
+            &["op", "test.sp"][..],
+            &["dc", "--gm-id", "--netlist", "test.sp"],
+        ] {
+            let csv = checked_output(&f, args);
+            let mut lines = csv.lines();
+            let col = lines
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|k| k == "cgg_F")
+                .unwrap();
+            let cgg: f64 = lines
+                .next()
+                .unwrap()
+                .split(',')
+                .nth(col)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((cgg / ac - 1.).abs() < 1e-8, "{csv}");
+        }
+    }
+}
