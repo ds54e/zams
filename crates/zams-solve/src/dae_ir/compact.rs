@@ -1,9 +1,9 @@
 //! Reuse terminal laws only. F1 owns projection, accumulation and solves.
+use crate::{detmath, DeviceEval, EvalPoint, LocalStamp, Mos1};
 use std::sync::Mutex;
-use zams_osdi::{OsdiArena, abi};
-use zams_solve::{DeviceEval, EvalPoint, LocalStamp, Mos1, detmath};
+use zams_osdi::{abi, OsdiArena};
 
-use crate::{Binder, DaeDevice, DaeEvalContract, Entry, EvalMode, GROUND, Slot, Stamp};
+use super::{Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, Slot, Stamp, GROUND};
 
 /// Project compact residuals and sparse Jacobian positions once, retaining
 /// all descriptor duplicates for the path-ordered gather.
@@ -59,7 +59,7 @@ impl LevelOne {
     }
 }
 
-impl DaeDevice for LevelOne {
+impl DeviceIr for LevelOne {
     type Slots = Projection;
 
     fn bind(&self, b: &mut Binder<'_>) -> Projection {
@@ -131,10 +131,14 @@ impl Bsim4 {
 }
 
 fn node(i: u32) -> usize {
-    if i == abi::GROUND { GROUND } else { i as usize }
+    if i == abi::GROUND {
+        GROUND
+    } else {
+        i as usize
+    }
 }
 
-impl DaeDevice for Bsim4 {
+impl DeviceIr for Bsim4 {
     type Slots = Projection;
 
     fn bind(&self, b: &mut Binder<'_>) -> Projection {

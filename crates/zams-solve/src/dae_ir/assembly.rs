@@ -6,34 +6,39 @@ use std::{
 };
 use zams_pattern::SlotMap;
 
-use crate::{
-    Binder, DaeDevice, DaeEvalContract, Entry, EvalMode, Stamp,
+use super::{
     stamp::{History, Input},
+    Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, Stamp, GROUND,
 };
+use crate::Complex64;
 
-/// Dispatch is the only difference between the two assembly engines.
+/// Dispatch policy for one worker's bound instances.
 pub trait Assembler: Default + Send {
     fn evaluate(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>);
 }
 
-pub trait Register<D: DaeDevice> {
+/// Bind a device to its worker once, before evaluation.
+pub trait Register<D: DeviceIr> {
     fn register(&mut self, device: Bound<D>);
 }
 
+/// Disjoint scratch for one partition. Read-only probes have no history.
 pub struct Work<'a> {
     terms: &'a mut [f64],
     history: Option<&'a mut [History]>,
 }
 
-pub struct Bound<D: DaeDevice> {
+/// A device and its worker-local stamp handles.
+pub struct Bound<D: DeviceIr> {
     device: D,
     slots: D::Slots,
     index: usize,
 }
 
-impl<D: DaeDevice> Bound<D> {
+impl<D: DeviceIr> Bound<D> {
+    /// Dispatch policies select the noise or DAE pass outside the device loop.
     #[inline]
-    pub(crate) fn eval<const NOISE: bool>(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
+    pub fn eval<const NOISE: bool>(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
         let mut stamp = Stamp {
             values: work.terms,
             history: work.history.as_deref_mut().map(|h| &mut h[self.index]),
@@ -46,11 +51,11 @@ impl<D: DaeDevice> Bound<D> {
     }
 }
 
-trait Batch: Any + Send {
+trait DeviceBatch: Any + Send {
     fn run(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>);
 }
 
-impl<D: DaeDevice> Batch for Vec<Bound<D>> {
+impl<D: DeviceIr> DeviceBatch for Vec<Bound<D>> {
     fn run(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
         if at.mode() == EvalMode::Noise {
             for device in self {
@@ -66,9 +71,9 @@ impl<D: DaeDevice> Batch for Vec<Bound<D>> {
 
 /// One dynamic call per homogeneous batch, with no model list in this engine.
 #[derive(Default)]
-pub struct GenericAssembler(BTreeMap<TypeId, Box<dyn Batch>>);
+pub struct GenericAssembler(BTreeMap<TypeId, Box<dyn DeviceBatch>>);
 
-impl<D: DaeDevice> Register<D> for GenericAssembler {
+impl<D: DeviceIr> Register<D> for GenericAssembler {
     fn register(&mut self, device: Bound<D>) {
         // Type erasure occurs at bind time only. Evaluation order can now
         // change freely because no group writes a shared destination.
@@ -124,7 +129,7 @@ impl<A: Assembler> Builder<A> {
         }
     }
 
-    pub fn push<D: DaeDevice>(&mut self, device: D)
+    pub fn push<D: DeviceIr>(&mut self, device: D)
     where
         A: Register<D>,
     {
@@ -133,7 +138,7 @@ impl<A: Assembler> Builder<A> {
 
     /// The shipped total_capacitance pass adds native before prepared
     /// stamps, unlike Q. Supply the separate ordering at bind time only.
-    pub fn push_with_capacitance_rank<D: DaeDevice>(&mut self, device: D, rank: usize)
+    pub fn push_with_capacitance_rank<D: DeviceIr>(&mut self, device: D, rank: usize)
     where
         A: Register<D>,
     {
@@ -220,10 +225,10 @@ impl Assembly {
 
     /// Project each independent source through a complex transpose solve.
     /// Both terminals see the same realization with opposite signs.
-    pub fn output_psd(&self, adjoint: impl Fn(usize) -> zams_solve::Complex64) -> f64 {
+    pub fn output_psd(&self, adjoint: impl Fn(usize) -> Complex64) -> f64 {
         let gain = |i| {
-            if i == crate::GROUND {
-                zams_solve::Complex64::default()
+            if i == GROUND {
+                Complex64::default()
             } else {
                 adjoint(i)
             }
@@ -258,6 +263,7 @@ impl Snapshot {
     }
 }
 
+/// Frozen device bindings and trial state, independent of [`crate::Circuit`].
 pub struct Circuit<A> {
     dim: usize,
     params: usize,

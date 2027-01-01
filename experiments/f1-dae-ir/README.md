@@ -1,11 +1,21 @@
-# F1 Device/DAE IR · Stage 2
+# F1 Device/DAE IR · Stage 3 Phase 1
+
+The [core IR](../../crates/zams-solve/src/dae_ir/mod.rs) lives in
+`zams_solve::dae_ir`. This harness re-exports it and retains the fixtures,
+the match-based control, the comparison solves and the benchmark. The
+shipped `zams_solve::Circuit` still uses its existing assembly path.
+[Unit tests](../../crates/zams-solve/src/dae_ir/tests.rs) check trial state,
+noise, parameter derivatives and actual assembly threads.
+[Integration tests](../../crates/zams-solve/tests/dae_ir_contract.rs) compare
+the stamps and derivatives of a three-node cell against the shipped solver.
+Set `ZAMS_OSDI_DIR` as below to include the pinned Berkeley BSIM4 model.
 
 The [same-binary gate](src/bin/overhead/main.rs) runs the shipped
 `zams-solve` 0.79.0 analyses, F1 `GenericAssembler` and the local
 `LegacyMatchAssembler` on one connected 1,044-device array. At a shared
 operating point all 3,739 F, Q, J and C comparisons are bit-exact.
 Independent solves meet the numerical limits below. No shipped path is
-enabled by this experiment.
+enabled by this experiment. The measurements below are from Stage 2.
 
 ## Stage 2 earn-gate evidence
 
@@ -52,7 +62,7 @@ then solves the real block form of J + jωC and its transpose with
 F + (Q − Qprev)/h − drive. Only the diagnostic re-evaluation supplies the
 shipped bias to F1.
 
-[The compact-model adapters](src/compact.rs) reuse the temperature-adjusted
+[The compact-model adapters](../../crates/zams-solve/src/dae_ir/compact.rs) reuse the temperature-adjusted
 MOS1 `DeviceEval` and private `osdi_probe_arena` instances rebuilt from
 the shipped recipes. MOS1 uses its resistive and charge masks. BSIM4 uses
 the active descriptor indices and preserves duplicate entries after pin
@@ -83,8 +93,8 @@ parameter derivatives. Harmonic balance is outside this test.
 
 ## Device and noise contract
 
-[The binder](src/stamp.rs) allocates contributors before pin projection.
-[The assembler](src/assembly.rs) partitions devices across workers with
+[The binder](../../crates/zams-solve/src/dae_ir/stamp.rs) allocates contributors before pin projection.
+[The assembler](../../crates/zams-solve/src/dae_ir/assembly.rs) partitions devices across workers with
 disjoint scratch. Two frozen `zams_pattern::SlotMap` gathers reduce
 contributions from +0.0 in path, family and ordinal order. One returns F,
 Q, J = ∂F/∂x, C = ∂Q/∂x, Fp and Qp. The other returns independent current
@@ -93,7 +103,8 @@ matches device types in the evaluation loop.
 
 `DaeEvalContract::noise` requires a positive finite frequency. Like AC and
 clean audit it cannot read or advance candidate limiter biases.
-`DaeDevice::eval_noise` stamps one-sided PSDs. Johnson voltage noise
+The harness calls the `DeviceIr` trait `DaeDevice` for compatibility.
+`DeviceIr::eval_noise` stamps one-sided PSDs. Johnson voltage noise
 4kTR becomes a 4kT/R Norton density. Diodes contribute 2q|I| and
 Kf |I|^Af / f. MOS1 supplies its channel white and power-law terms.
 BSIM4 uses `spectral_noise` with TNOIMOD = 0 and FNOIMOD = 0.
@@ -191,14 +202,14 @@ cargo test --release --offline --locked
 cargo run --offline --locked --release --bin overhead
 ```
 
-## Proposed v0.81.0 migration
+## v0.81.0 migration
 
-All paths below are relative to `crates/zams-solve/`. This plan leaves
-the solver and its lockfile unchanged during Stage 2.
+All paths below are relative to `crates/zams-solve/`. Phase 1 lands the core.
+The remaining steps describe future solver integration.
 
 | Order | Files | Change and verification |
 | --- | --- | --- |
-| 1 | `src/lib.rs`, new `src/dae.rs`, `src/dae/bind.rs`, `src/dae/assembly.rs` | Add a private contract and frozen bindings using the existing `zams-pattern` dependency. Keep the existing path selectable for same-binary checks. |
+| 1 | `src/lib.rs`, `src/dae_ir/`, `tests/dae_ir_contract.rs` | The harness and solver crate share one IR and frozen bindings using the existing `zams-pattern` dependency. |
 | 2 | `src/circuit.rs`, `src/circuit/flow.rs` | Bind `LinearStamps`, `flow::Plan`, `PreparedDevice` projections, masks and separate C ranks to real matrix slots. Check ground, ties and all raw F/Q/J/C bits before switching `Workspace::stamp`. |
 | 3 | `src/device.rs`, `src/device/diode_charge.rs`, `src/device/mos1.rs`, `src/osdi.rs` | Adapt existing laws and native scatter in place. Keep native state, limiter flags, worker pools, coherent sources and errors under solver ownership. Check serial and parallel replay. |
 | 4 | `src/sens.rs`, `src/dc.rs`, `src/circuit.rs` | Bind Fp/Qp to `sens_partials` and shared parameter indices. Retain continuation outside the physical stamp. Require `DcTerms::CLEAN`, full drive and disabled limiting for audits. |

@@ -1,5 +1,5 @@
-use crate::{Binder, Branch, DaeDevice, DaeEvalContract, Law, Slot, Stamp};
-use zams_solve::detmath::{exp, expm1, pow};
+use super::{Binder, Branch, DaeEvalContract, DeviceIr, Law, Slot, Stamp};
+use crate::detmath::{exp, expm1, pow};
 
 const BOLTZMANN: f64 = 1.380649e-23;
 const Q_E: f64 = 1.602176634e-19;
@@ -18,7 +18,7 @@ impl Resistor {
     }
 }
 
-impl DaeDevice for Resistor {
+impl DeviceIr for Resistor {
     type Slots = (Branch<2, 2>, Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
@@ -64,7 +64,7 @@ fn plate(out: &mut Stamp<'_>, slot: Branch<2, 1>, v: f64, c: f64, scale: f64, cu
     out.put(slot, c * dq_dc, [slope, -slope], [dq_dc]);
 }
 
-impl DaeDevice for Capacitor {
+impl DeviceIr for Capacitor {
     type Slots = Branch<2, 1>;
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
@@ -86,7 +86,7 @@ pub struct Diode {
     pub af: f64,
 }
 
-impl DaeDevice for Diode {
+impl DeviceIr for Diode {
     type Slots = (Branch<2, 2>, Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
@@ -133,7 +133,7 @@ pub struct Mosfet {
     pub cox: usize,
 }
 
-impl DaeDevice for Mosfet {
+impl DeviceIr for Mosfet {
     type Slots = (Branch<4, 2>, [Branch<2, 1>; 3], Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {

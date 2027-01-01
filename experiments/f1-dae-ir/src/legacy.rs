@@ -1,7 +1,7 @@
 //! Local control for A/B tests. Keep card order and match every instance.
 use crate::{
-    Assembler, Bsim4, Capacitor, DaeEvalContract, Diode, LevelOne, Mosfet, Register, Resistor,
-    assembly::{Bound, Work},
+    Assembler, Bound, Bsim4, Capacitor, DaeEvalContract, Diode, LevelOne, Mosfet, Register,
+    Resistor, Work,
 };
 
 #[derive(Default)]

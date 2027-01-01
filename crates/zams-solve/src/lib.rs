@@ -20,6 +20,7 @@ pub mod converter_adjoint;
 pub mod corner_pruning;
 #[cfg(feature = "legacy-islands")]
 pub mod d1_speculative;
+pub mod dae_ir;
 pub mod dbeta;
 pub mod delta_adjoint;
 pub mod delta_eco;

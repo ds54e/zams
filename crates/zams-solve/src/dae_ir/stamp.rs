@@ -1,4 +1,4 @@
-use crate::GROUND;
+use super::GROUND;
 use zams_pattern::StampKey;
 
 /// Coordinates of the DAE and independent noise outputs. The second index
@@ -30,14 +30,14 @@ pub struct Branch<const X: usize, const P: usize>(usize);
 #[derive(Clone, Copy)]
 pub struct Slot(usize);
 
-pub(crate) type Input = Option<(Entry, StampKey)>;
+pub(super) type Input = Option<(Entry, StampKey)>;
 
 pub struct Binder<'a> {
-    pub(crate) dim: usize,
-    pub(crate) params: usize,
-    pub(crate) path: usize,
-    pub(crate) start: usize,
-    pub(crate) inputs: &'a mut Vec<Input>,
+    pub(super) dim: usize,
+    pub(super) params: usize,
+    pub(super) path: usize,
+    pub(super) start: usize,
+    pub(super) inputs: &'a mut Vec<Input>,
 }
 
 impl Binder<'_> {
@@ -47,7 +47,7 @@ impl Binder<'_> {
         self.scalar(Entry::Noise(p.min(n), p.max(n)))
     }
 
-    pub(crate) fn scalar(&mut self, entry: Entry) -> Slot {
+    pub(super) fn scalar(&mut self, entry: Entry) -> Slot {
         let index = self.inputs.len();
         let key = StampKey {
             path: self.path,
@@ -100,19 +100,19 @@ impl Binder<'_> {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct History {
+pub(super) struct History {
     pub accepted: f64,
     pub trial: f64,
     pub limited: bool,
 }
 
 pub struct Stamp<'a> {
-    pub(crate) values: &'a mut [f64],
-    pub(crate) history: Option<&'a mut History>,
+    pub(super) values: &'a mut [f64],
+    pub(super) history: Option<&'a mut History>,
 }
 
 impl Stamp<'_> {
-    pub(crate) fn scalar(&mut self, slot: Slot, value: f64) {
+    pub(super) fn scalar(&mut self, slot: Slot, value: f64) {
         self.values[slot.0] = value;
     }
 
