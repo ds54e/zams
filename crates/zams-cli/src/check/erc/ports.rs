@@ -67,6 +67,28 @@ fn voltage_references(mut law: &str, pins: &mut Vec<String>) {
 fn device(text: &str) -> Result<(char, Vec<String>)> {
     let (cmd, args) = cards::split(text);
     let kind = cmd.chars().next().unwrap_or('.').to_ascii_lowercase();
+    if kind == 'w' {
+        // As in front::w, assignments may occur between terminal groups.
+        // Only a named RLGCMODEL selects a line. A switch's control branch,
+        // model and optional initial state are all positional.
+        let fields = front::grouped_fields(args, true)?;
+        let mut rest = fields.as_slice();
+        let mut line = false;
+        let mut pins = Vec::new();
+        while let Some((&field, tail)) = rest.split_first() {
+            if let ["=", _, next @ ..] = tail {
+                line |= field.eq_ignore_ascii_case("rlgcmodel");
+                rest = next;
+            } else {
+                pins.extend(front::terminal_fields(field).map(str::to_ascii_lowercase));
+                rest = tail;
+            }
+        }
+        if !line {
+            pins.truncate(2);
+        }
+        return Ok((kind, pins));
+    }
     if matches!(kind, 'b' | 'e' | 'g') {
         let (p, n, tail) = devices::source_pair(cmd, args, "output")?;
         let mut pins = vec![p.to_ascii_lowercase(), n.to_ascii_lowercase()];
@@ -96,12 +118,58 @@ fn device(text: &str) -> Result<(char, Vec<String>)> {
         'q' => pins.len().saturating_sub(1).min(4),
         'n' | 'o' => pins.len().saturating_sub(1),
         'y' if pins.last().is_some_and(|s| s == "nport") => pins.len() - 1,
-        'r' | 'c' | 'l' | 'd' | 'v' | 'i' | 'f' | 'h' | 'p' | 'w' => 2,
+        'r' | 'c' | 'l' | 'd' | 'v' | 'i' | 'f' | 'h' | 'p' => 2,
         // Like an unresolved X, an unknown device can use any positional pin.
         _ => return Ok(('x', pins)),
     };
     pins.truncate(count);
     Ok((kind, pins))
+}
+
+#[test]
+fn w_line_attaches_both_ends_of_a_subcircuit() -> Result<()> {
+    crate::command_tests::isolated(&[], || {
+        let path = Path::new("line.sp");
+        for (element, open) in [
+            ("W1 a 0 b 0 RLGCMODEL=m1 N=1 L=0.1", false),
+            ("R9 a 0 50", true),
+        ] {
+            std::fs::write(
+                path,
+                format!("* matched line\n.subckt line a b\n{element}\n.ends\n\
+                         .model m1 W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=0 Go=0\nX1 in out line\n.end"),
+            )?;
+            let mut report = Report {
+                rules: BTreeMap::from([(DISCONNECTED, Check::new(RULES[0], "erc", Exit::Ok))]),
+                hits: BTreeMap::new(),
+            };
+            check(path, &[], &mut report)?;
+            assert_eq!(
+                report.hits.contains_key(&(DISCONNECTED, "line.b".into())),
+                open
+            );
+            assert_eq!(report.hits.len(), usize::from(open));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn w_terminals_exclude_assignments_and_switch_controls() -> Result<()> {
+    for line in [
+        "w1 a1 a2 ref b1 b2 ret n=2 RlgcModel = m1 l=1",
+        "W1 (A1,A2,ref) RLGCMODEL=m1 (B1 B2 ret) N=2 L={len}",
+    ] {
+        let (kind, pins) = device(line)?;
+        assert_eq!(pins, ["a1", "a2", "ref", "b1", "b2", "ret"]);
+        let mut net = Network::default();
+        net.add(kind, &pins);
+        assert!(net.attached.contains("b2"));
+        assert!(net.wires.values().all(|links| links.is_empty()));
+        assert!(net.unresolved.is_empty());
+    }
+    assert_eq!(device("W1 A B Vsense rlgcmodel ON")?.1, ["a", "b"]);
+    Ok(())
 }
 
 #[test]
