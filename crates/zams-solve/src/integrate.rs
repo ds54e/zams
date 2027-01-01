@@ -214,7 +214,8 @@ pub struct Config {
     pub ordering_policy: crate::OrderingPolicy,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
     /// reuse its first stage's tangent. SpiceTrap, Gear2 and ladder TR-BDF2
-    /// may probe the preceding step's tangent at a matching coefficient.
+    /// may probe the preceding step's tangent at a matching coefficient
+    /// outside the AX/MX step policy.
     pub chord_depth: u8,
     /// Eliminate short passive RC chains and private OSDI rows in direct sparse
     /// transient Newton solves. Large complements also eliminate sparse
@@ -2542,6 +2543,11 @@ impl Simulator {
         self.circuit
             .check_modal_monitors(&self.guards, &self.current_probes)?;
         let sample = self.current_sample()?;
+        // An in-process rollback mark also synchronizes the workspace of
+        // callers that explicitly carry a tangent between steps.
+        if self.cross_step_chords(self.config.method) {
+            self.circuit.clear_stage_tangent();
+        }
         Ok(self.snapshot_from(&sample, self.saved_controller()))
     }
 
@@ -2730,7 +2736,7 @@ impl Simulator {
         circuit.set_reduced_fallbacks(s.reduced_fallbacks);
         circuit.restore_bypass(s.bypass_bank.as_deref());
         circuit.install_probe_replay(self.config.condense, probes);
-        if self.cross_step_chords() {
+        if self.cross_step_chords(self.config.method) {
             circuit.clear_stage_tangent();
         }
         Ok(Self {
@@ -3483,20 +3489,15 @@ impl Simulator {
     fn ladder_tr_bdf2(&self) -> bool {
         self.config.step_ladder && self.config.method == Method::TrBdf2
     }
-    fn cross_step_chords(&self) -> bool {
+    fn cross_step_chords(&self, method: Method) -> bool {
+        // AX/MX checkpoints have no numerical tangent. Keep chords within
+        // a step even when reduction falls back to the full Newton solver.
         self.config.chord_depth > 1
-            && (matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
-                || self.ladder_tr_bdf2())
+            && self.tangent_scope == TangentScope::Trajectory
+            && !self.reduced_step_control()
+            && (matches!(method, Method::SpiceTrap | Method::Gear2) || self.ladder_tr_bdf2())
     }
     fn saved_controller(&self) -> Controller {
-        // Snapshots and portable/disk checkpoints omit the numerical tangent.
-        // Start the live continuation with the same cold entry as a replay.
-        if self.cross_step_chords() {
-            self.circuit.clear_stage_tangent();
-        }
-        if self.circuit.reduced_newton {
-            self.circuit.clear_reduced_retry();
-        }
         let mut controller = self.controller.clone();
         if self.stale_multistep_history() {
             controller.reset(&self.config);
@@ -4732,7 +4733,8 @@ impl Simulator {
         // A requested chord depth can still mean full Newton for a device
         // with private limiter state. Only probe such a device if its
         // unlimited law is memoryless and there are no other callbacks.
-        let entry_chords = self.cross_step_chords() && (!c.stateful() || c.pure_osdi_transient());
+        let entry_chords = self.cross_step_chords(self.config.method)
+            && (!c.stateful() || c.pure_osdi_transient());
         if !c.traits().osdi
             || self.config.method != Method::SpiceTrap
             || !self.adaptive_analog()
@@ -8491,17 +8493,12 @@ impl Simulator {
                 return Err(error("time step below floating point resolution"));
             }
             // Only the first attempt may probe the preceding step's factor.
-            if self.tangent_scope == TangentScope::Trajectory
-                && attempt == 0
-                && (matches!(method, Method::SpiceTrap | Method::Gear2) || self.ladder_tr_bdf2())
-            {
-                self.circuit.reset_entry_gate();
-            } else {
-                self.circuit.clear_stage_tangent();
-            }
             if attempt == 0 {
+                self.circuit
+                    .begin_newton_step(self.cross_step_chords(method));
                 self.circuit.restore_accepted_trial(&self.accepted.native)?;
             } else {
+                self.circuit.clear_stage_tangent();
                 self.restore_retry(rejected_image)?;
             }
             self.circuit

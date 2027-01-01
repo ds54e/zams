@@ -12911,6 +12911,13 @@ enum StampForm {
 const DEVICE_GRAIN: usize = 128;
 
 impl Workspace {
+    fn clear_stage_tangent(&mut self) {
+        self.stage_tangent = None;
+        if let Some(plan) = &mut self.reduced {
+            plan.carry = None;
+        }
+    }
+
     fn prepare_reduced(&mut self, circuit: &Circuit) -> bool {
         if self.reduced.is_none() && self.reduced_ineligible.is_none() {
             let shape = &mut self.reduced_shape;
@@ -22464,32 +22471,29 @@ impl Circuit {
 
     pub(crate) fn clear_stage_tangent(&self) {
         if self.chord_depth > 1 || self.reduced_newton {
-            let mut w = self.workspace.lock().unwrap();
-            w.stage_tangent = None;
-            // Snapshots omit numerical tangents. The live continuation
-            // must enter with the same fresh stamp as a restored worker.
+            self.workspace.lock().unwrap().clear_stage_tangent();
+        }
+    }
+
+    pub(crate) fn begin_newton_step(&self, carry_tangent: bool) {
+        if self.chord_depth <= 1 && !self.reduced_newton {
+            return;
+        }
+        let mut w = self.workspace.lock().unwrap();
+        // Keep weighted matching local to a step, including its retries.
+        // Ordinary structural factors and the symbolic plan remain reusable.
+        if self.reduced_newton {
+            let workers = w.workers;
             if let Some(plan) = &mut w.reduced {
-                plan.carry = None;
+                plan.clear_reduced_retry(workers);
             }
         }
-    }
-
-    pub(crate) fn clear_reduced_retry(&self) {
-        let mut w = self.workspace.lock().unwrap();
-        let workers = w.workers;
-        if let Some(plan) = &mut w.reduced {
-            plan.clear_reduced_retry(workers);
-        }
-    }
-
-    pub(crate) fn reset_entry_gate(&self) {
-        if self.chord_depth > 1 {
-            if let Some(tangent) = &mut self.workspace.lock().unwrap().stage_tangent {
+        if carry_tangent {
+            if let Some(tangent) = &mut w.stage_tangent {
                 tangent.gate = EntryGate::default();
             }
-        } else if self.reduced_newton {
-            // At depth one keep reduced reuse within a single step.
-            self.clear_stage_tangent();
+        } else {
+            w.clear_stage_tangent();
         }
     }
 

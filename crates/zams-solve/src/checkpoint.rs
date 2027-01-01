@@ -631,8 +631,7 @@ impl Simulator {
         }
         c.check_disk_native()?;
         // Only a matching, noise-free accepted sample reaches here. Its
-        // controller is current. Neither saved_controller nor native tangent
-        // replay is read-only, even though both take a shared reference.
+        // controller is current and needs no history reset.
         let hashes = key(c, &self.config, &self.guards, true)?;
         let cp = self.checkpoint_values(hashes, &[], &self.accepted, self.controller.clone());
         if c.stateful() != cp.limiter_states.is_some()
@@ -646,10 +645,12 @@ impl Simulator {
         Ok(cp)
     }
 
-    // The accepted values omit both the entry chord and the matching and
-    // scales of a weighted reduced retry. Config is latched at step entry.
+    // Windows must still verify the live Newton path, including any full
+    // solver fallback. Config is latched at step entry.
     pub(crate) fn needs_window_replay(&self) -> bool {
-        self.cross_step_chords() || self.circuit.reduced_newton || self.config.reduced_newton
+        self.cross_step_chords(self.config.method)
+            || self.circuit.reduced_newton
+            || self.config.reduced_newton
     }
 
     // Like read_disk, complete all fallible validation and limiter replay
@@ -725,8 +726,12 @@ impl Simulator {
         let a = self.current_sample()?;
         if self.config.reduced_newton && !matches!(self.config.backend, Backend::Schur { .. }) {
             if let Some(image) = &a.native {
-                self.circuit
-                    .checkpoint_tangents(self.time, &self.x, a.tral.as_ref(), image)?;
+                self.circuit.validate_checkpoint_limiters(
+                    self.time,
+                    &self.x,
+                    a.tral.as_ref(),
+                    image,
+                )?;
             }
         }
         let cp = self.checkpoint_values(hashes, path_word, &a, self.saved_controller());

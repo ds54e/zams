@@ -122,6 +122,75 @@ fn check_resume(output: &Output, time: f64) {
     assert_eq!(field(output, "verify_cold_0_ulp="), "true");
 }
 
+fn check_preset_checkpoints(deck: &str, probes: &str, at: &str) {
+    for preset in ["ax", "mx"] {
+        let dir = Fixture::new();
+        fs::write(dir.0.join("rc.sp"), deck).unwrap();
+        let run = |threads, args: &[&str]| {
+            dir.invoke(
+                "sim",
+                probes,
+                threads,
+                &[&["--profile", "--preset", preset][..], args].concat(),
+                true,
+            )
+        };
+        // One independent 1T reference for every path, including the 4T runs.
+        let plain = run("1", &[]);
+        let hash = field(&plain, "trajectory_hash=");
+        for threads in ["1", "4"] {
+            let exact = |output: &Output| {
+                assert_eq!(
+                    field(output, "trajectory_hash="),
+                    hash,
+                    "{preset} {threads}T"
+                );
+                assert_eq!(output.stdout, plain.stdout, "{preset} {threads}T");
+            };
+            if threads == "4" {
+                exact(&run(threads, &[]));
+            }
+            exact(&run(threads, &["--save-state", "state", "--save-at", at]));
+            let restart = run(threads, &["--restart", "state"]);
+            assert_eq!(field(&restart, "trajectory_hash="), hash);
+            let (_, suffix) = std::str::from_utf8(&restart.stdout)
+                .unwrap()
+                .split_once('\n')
+                .unwrap();
+            assert!(!suffix.is_empty() && plain.stdout.ends_with(suffix.as_bytes()));
+
+            let cache = format!("cache-{threads}");
+            for hit in [false, true] {
+                let sim = run(
+                    threads,
+                    &["--incremental", "--cache-dir", &cache, "--verify-cold"],
+                );
+                assert_eq!(field(&sim, "cache_hit="), hit.to_string());
+                assert_eq!(field(&sim, "verify_cold_0_ulp="), "true");
+                exact(&sim);
+            }
+        }
+    }
+}
+
+#[test]
+fn rl_checkpoint_and_incremental_match_cold_zero_ulp() {
+    check_preset_checkpoints(
+        include_str!("../../../../tests/fixtures/issues/2294/rl.sp"),
+        "v(a),v(b),v(c),i(l2),i(v1)",
+        "2.5n",
+    );
+}
+
+#[test]
+fn inverter_checkpoint_and_incremental_match_cold_zero_ulp() {
+    check_preset_checkpoints(
+        include_str!("../../../../tests/fixtures/issues/2294/inv.sp"),
+        "v(a),v(b),v(c),v(d),v(e),v(f),v(vdd),i(v1),i(vdd)",
+        "3n",
+    );
+}
+
 #[test]
 fn source_driven_charge_laws_restart_and_replay_at_one_and_four_threads() {
     for (wave, law) in [

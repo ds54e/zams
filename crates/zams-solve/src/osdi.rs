@@ -1541,7 +1541,7 @@ impl Circuit {
         ]);
     }
 
-    pub(crate) fn checkpoint_tangents(
+    pub(crate) fn validate_checkpoint_limiters(
         &self,
         time: f64,
         x: &[f64],
@@ -1556,9 +1556,15 @@ impl Circuit {
             .as_ref()
             .is_some_and(|n| n.inner.strict_revoked.is_some());
         if enabled && !self.has_adapter_bypass() {
-            // Use the cold reader's unlimited native SAMPLE, including its
-            // dormant TRAL biases. This also revokes the warm stage key.
-            self.replay_limiters(time, x, tral, crate::integrate::limiter_values(image), None)?;
+            // Validate the cold reader's unlimited SAMPLE on a private
+            // arena. Replay invalidates the warm stamp even on failure.
+            self.worker_without_probes(&[])?.replay_limiters(
+                time,
+                x,
+                tral,
+                crate::integrate::limiter_values(image),
+                None,
+            )?;
         }
         Ok(())
     }

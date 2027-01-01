@@ -21,22 +21,12 @@ struct Frame {
     tral: TralStep,
 }
 
-// Saving a checkpoint clears the reduced retry factor. Match the every-step
-// recording even at steps where we omit a snapshot. TRAL with reduced Newton
-// always replays from entry and keeps the live factors between steps.
-fn prepare_step(sim: &Simulator) {
-    if sim.circuit.reduced_newton && !sim.circuit.tral_enabled() && sim.config.tral.is_none() {
-        sim.circuit.clear_reduced_retry();
-    }
-}
-
 fn advance(
     sim: &mut Simulator,
     stop: f64,
     trace: &mut TralTrace,
     digest: &mut u64,
 ) -> Result<Frame> {
-    prepare_step(sim);
     let previous = sim.previous_charge_sample().map(|s| (s.time, s.x.clone()));
     let (step, events, tral) = trace.advance(sim, stop)?;
     if !(step.end - step.start).is_finite() || step.end <= step.start {
@@ -614,7 +604,6 @@ pub(super) fn solve(
         if probe.time == stop {
             break;
         }
-        prepare_step(&probe);
         let step = probe.step(stop)?.0;
         probe.recycle_step(step);
     }

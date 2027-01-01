@@ -597,7 +597,7 @@ pub(crate) struct TralTrace {
     origins: Origins,
     arenas: Vec<zams_osdi::OsdiArena>,
     exclusive_row: Vec<bool>,
-    // Saving a snapshot clears cross-step chords and reduced retry factors.
+    // An in-process rollback snapshot can clear cross-step chords.
     // For these configurations preserve the live controller and reconstruct
     // each reverse window from the entry checkpoint.
     from_entry: bool,

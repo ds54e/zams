@@ -1737,9 +1737,20 @@ pub(super) fn check_rail_restart(
             ..Default::default()
         };
         let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        // A weighted retry now belongs to one step. Capture at that
+        // endpoint, before the next Gear coefficient can replace it.
+        let mut retried = false;
         for _ in 0..5 {
             sim.step(stop)?;
+            let mut w = sim.circuit.workspace.lock().unwrap();
+            let plan = w.reduced.as_mut().unwrap();
+            let lu = plan.lu.factorization.sparse_numeric().unwrap();
+            retried = lu.used_reduced_retry();
+            if retried {
+                break;
+            }
         }
+        assert_eq!(retried, weak_gate);
         Ok(sim)
     };
     let trace = |sim: &mut Simulator| -> Result<_> {
@@ -1759,24 +1770,16 @@ pub(super) fn check_rail_restart(
         assert_eq!(sim.circuit.newton_timing().condense_fallbacks, 0);
         Ok(trace)
     };
-    // With direct gate drive even a run that never takes a snapshot must
-    // agree. With a numerical retry, check disk-only and snapshot-only
-    // capture separately, since each must retire the old equilibration.
+    // Keep the reference free of captures, even after a weighted retry.
     let mut reference = start(1)?;
-    if weak_gate {
-        reference.save_analog(std::io::sink())?;
-    }
     let expected = trace(&mut reference)?;
     for workers in [1, 4, 8, 20] {
         let mut warm = start(workers)?;
         {
-            let mut w = warm.circuit.workspace.lock().unwrap();
+            let w = warm.circuit.workspace.lock().unwrap();
             let shape = w.reduced_shape.unwrap();
             assert_eq!(shape.max_comp_b, cells + 1);
             assert_eq!(shape.retained_components, usize::from(cells >= 256));
-            let plan = w.reduced.as_mut().unwrap();
-            let lu = plan.lu.factorization.sparse_numeric().unwrap();
-            assert_eq!(lu.used_reduced_retry(), weak_gate);
         }
         let mark = warm.snapshot()?;
         let check = |sim: &mut Simulator, path: &str| -> Result<()> {
