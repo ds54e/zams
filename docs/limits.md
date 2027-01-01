@@ -377,10 +377,8 @@ electrical driver per pad. See [EEnet bounds](cosim.md#supply-aware-eenet-pads).
 Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
 features.
 
-Verilator DPI pins are two-state. Native X and Z drives can collapse to zero.
-Schema v2 release impedances and X sensing require the corresponding
-[explicit DPI masks](cosim.md#choose-a-digital-backend) or a
-four-state backend.
+Zams no longer runs Verilator. Selecting it exits with code 3. See the
+[replacements for each platform](cosim.md#replace-the-verilator-backend).
 
 Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
 in source order. Use `-I` for include directories, `-D` for macro definitions
@@ -392,8 +390,8 @@ dependencies.
 - Prebuilt native `windows-x86_64` binaries statically link the MSVC C runtime
   and run without a separate Visual C++ Redistributable.
 - Co-simulation on Windows supports pipe-mode Icarus Verilog (`--sync sv`).
-  VPI shared-library synchronization (`--sync vpi`, `--tick 1fs`) and
-  Verilator DPI adapters remain Unix-only.
+  VPI shared-library synchronization (`--sync vpi`, `--tick 1fs`) remains
+  Unix-only.
 - Building `bsim4-ecl` from `ngspice-47` source on Windows via `zams pdk install`
   requires `python` and MSVC `cl.exe` (Visual Studio Build Tools). Building
   `sg13g2` from Verilog-A source requires the pinned `openvaf-r` digest

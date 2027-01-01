@@ -1,6 +1,6 @@
 //! HDL units retain compilation order. Only SystemVerilog participates in SV
 //! preprocessing, port discovery and source rewriting.
-use super::{filelist, Backend, DigitalBackend, Flags, Result};
+use super::{filelist, DigitalBackend, Flags, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zams_cli::cosim_config::reader::Json;
@@ -143,7 +143,6 @@ impl HdlProject {
 pub(super) enum BackendId {
     Icarus,
     Xezim,
-    Verilator,
     Celox,
     Cmd,
     SvCmd,
@@ -162,7 +161,6 @@ impl BackendId {
         match self {
             Self::Icarus => "icarus",
             Self::Xezim => "xezim",
-            Self::Verilator => "verilator",
             Self::Celox => "celox",
             Self::Cmd => "cmd",
             Self::SvCmd => "sv-cmd",
@@ -173,7 +171,7 @@ impl BackendId {
         use Language::*;
         match self {
             Self::Xezim => &[Sv, Vhdl],
-            Self::Icarus | Self::Verilator | Self::SvCmd => &[Sv],
+            Self::Icarus | Self::SvCmd => &[Sv],
             Self::Celox => &[Sv, Veryl],
             // A custom V4 peer supplies its own language adapter.
             Self::Cmd => &[Sv, Veryl, Vhdl],
@@ -181,13 +179,12 @@ impl BackendId {
     }
 }
 
-impl Backend {
-    pub fn id(&self) -> BackendId {
+impl DigitalBackend {
+    pub(super) fn id(&self) -> BackendId {
         match self {
-            Self::Sv(DigitalBackend::Icarus(_)) => BackendId::Icarus,
-            Self::Sv(DigitalBackend::Xezim(_)) => BackendId::Xezim,
-            Self::Sv(DigitalBackend::Cmd(_)) => BackendId::SvCmd,
-            Self::Verilator(_) => BackendId::Verilator,
+            Self::Icarus(_) => BackendId::Icarus,
+            Self::Xezim(_) => BackendId::Xezim,
+            Self::Cmd(_) => BackendId::SvCmd,
         }
     }
 }
@@ -302,12 +299,6 @@ impl InputPolicy {
                     return Err(format!(
                         "COSIM-INPUT-OPEN: {} cannot guarantee an open defaulted input {pin}",
                         backend.name()
-                    )
-                    .into())
-                }
-                UseDefault if backend == BackendId::Verilator => {
-                    return Err(format!(
-                        "COSIM-INPUT-DEFAULT: Verilator cannot preserve the default for {pin}"
                     )
                     .into())
                 }
@@ -516,7 +507,7 @@ mod tests {
             [Language::Sv, Language::Vhdl, Language::Vhdl, Language::Sv]
         );
         project.validate(BackendId::Xezim)?;
-        for id in [BackendId::Icarus, BackendId::Verilator, BackendId::Celox] {
+        for id in [BackendId::Icarus, BackendId::SvCmd, BackendId::Celox] {
             assert!(project
                 .validate(id)
                 .unwrap_err()
@@ -588,12 +579,7 @@ mod tests {
         assert!(resolve(Language::Vhdl, BackendId::Cmd, false).is_err());
         assert_eq!(resolve(Language::Vhdl, BackendId::Cmd, true)?.0["p"], Open);
         assert_eq!(resolve(Language::Sv, BackendId::Xezim, true)?.0["p"], Open);
-        for id in [
-            BackendId::Icarus,
-            BackendId::Verilator,
-            BackendId::Celox,
-            BackendId::SvCmd,
-        ] {
+        for id in [BackendId::Icarus, BackendId::Celox, BackendId::SvCmd] {
             assert!(resolve(Language::Sv, id, true).is_err());
         }
         Ok(())

@@ -122,14 +122,7 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
         .get("--digital-backend")
         .is_some_and(|b| b == "verilator")
     {
-        // A sweep or study can validate the same backend many times per invocation.
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| {
-            let _ = writeln!(
-                std::io::stderr(),
-                "zams: deprecated: `--digital-backend verilator` is planned for removal in v0.83.0, subject to qualification; use `celox`, `xezim`, or `icarus`"
-            );
-        });
+        return Err(super::backend::verilator_removed());
     }
     if flags.get("--digital-backend").is_some_and(|b| b == "veryl") {
         return Err(crate::outcome::input(
@@ -155,18 +148,18 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
     if flags.contains_key("--digital-engine") {
         let backend = flags.get("--digital-backend").map(String::as_str);
         let automatic_sv = matches!(backend, None | Some("auto")) && sv(flags) && !mixed(flags);
-        if automatic_sv || matches!(backend, Some("icarus" | "xezim" | "verilator" | "sv-cmd")) {
+        if automatic_sv || matches!(backend, Some("icarus" | "xezim" | "sv-cmd")) {
             return Err(digital::ENGINE_BACKENDS.into());
         }
     }
     if let Some(name) = flags.get("--digital-backend") {
         match name.as_str() {
-            "icarus" | "xezim" | "verilator" | "sv-cmd" if flags.contains_key("--veryl") => {
+            "icarus" | "xezim" | "sv-cmd" if flags.contains_key("--veryl") => {
                 return Err(format!("--digital-backend {name} conflicts with --veryl").into())
             }
-            "auto" | "icarus" | "xezim" | "verilator" | "sv-cmd" | "celox" | "cmd" => (),
+            "auto" | "icarus" | "xezim" | "sv-cmd" | "celox" | "cmd" => (),
             _ => {
-                let choices = "auto, icarus, xezim, verilator, sv-cmd, celox or cmd";
+                let choices = "auto, icarus, xezim, sv-cmd, celox or cmd";
                 return Err(
                     format!("unsupported digital backend {name:?} (expected {choices})").into(),
                 );
@@ -370,7 +363,7 @@ impl Controller {
         if !output.status.success() {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             if diagnostic.contains("is a process, which Simulator does not run") {
-                return Err("Celox cannot run this SystemVerilog process. For dual-edge logic with posedge and negedge blocks driving the same variable, use --digital-backend icarus, xezim or verilator.".into());
+                return Err("Celox cannot run this SystemVerilog process. For dual-edge logic with posedge and negedge blocks driving the same variable, use --digital-backend icarus or xezim.".into());
             }
             return Err(format!("controller interface: {diagnostic}").into());
         }

@@ -15,8 +15,8 @@ mod ckp5;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
-#[path = "cosim/verilator.rs"]
-mod verilator;
+#[path = "cosim/retired.rs"]
+mod retired;
 
 #[path = "support/xezim.rs"]
 mod xezim;
@@ -61,12 +61,6 @@ impl Bench {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(&self.0).args(args);
-        if args
-            .windows(2)
-            .any(|pair| matches!(pair, ["--digital-backend", "verilator"]))
-        {
-            verilator::configure(&mut cmd);
-        }
         for key in [
             "ZAMS_DIGITAL_BIN",
             "ZAMS_VERYL_RUNNER",
@@ -817,9 +811,6 @@ mod boundary {
         );
         let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
         peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
-        if verilator::available() {
-            peers.push(("verilator", "verilator".into()));
-        }
         if celox_available() {
             peers.push(("celox", "zams-celox-cosim".into()));
         }
@@ -854,9 +845,6 @@ mod boundary {
 
     #[test]
     fn verilator_package_delay_and_clocking_skew_across_files() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -876,49 +864,58 @@ mod boundary {
                timeunit 1ps;
                localparam real T_HALF = 20.5;
              endpackage
-             /*verilator timing_off*/",
+             `default_nettype wire\n",
         );
-        b.put(
-            "dut.sv",
-            "module sar(output logic clk);
-               timeunit 1ps;
-               parameter T_SKEW = 1;
-               assign implicit_net = clk;
-               default clocking cb @(posedge clk);
-                 default input #1step output #0;
-               endclocking
-               clocking cb2 @(posedge clk);
-                 default input #1ns output #T_SKEW;
-                 input #0.5 clk;
-               endclocking
-               initial begin clk = 0; forever #my_pkg::T_HALF clk = ~clk; end
-             endmodule",
-        );
-        b.compare_recordings(
-            &["-f", "project.f", "-D", "FOO"],
-            &["--digital-backend", "verilator", "--tick", "100fs"],
-            &["4"],
-        );
-        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
-        let changes: Vec<_> = log
-            .lines()
-            .filter(|line| line.contains("\td2a\tclk\t"))
-            .collect();
-        assert_eq!(
-            changes,
-            [
-                "0.0000000000000000\td2a\tclk\t0",
-                "210.0000000000000000\td2a\tclk\t1",
-                "420.0000000000000000\td2a\tclk\t0",
-            ]
-        );
+        for (backend, bin) in sv_compilers() {
+            // Icarus has no clocking blocks and needs parentheses around a
+            // package-scoped delay.
+            let (clocking, half) = if backend == "icarus" {
+                ("", "(my_pkg::T_HALF)")
+            } else {
+                (
+                    "default clocking cb @(posedge clk);
+                   default input #1step output #0;
+                 endclocking
+                 clocking cb2 @(posedge clk);
+                   default input #1ns output #T_SKEW;
+                   input #0.5 clk;
+                 endclocking",
+                    "my_pkg::T_HALF",
+                )
+            };
+            b.put(
+                "dut.sv",
+                &format!(
+                    "module sar(output logic clk);
+                       timeunit 1ps; timeprecision 1ps;
+                       parameter T_SKEW = 1;
+                       assign implicit_net = clk;
+                       {clocking}
+                       initial begin clk = 0; forever #{half} clk = ~clk; end
+                     endmodule"
+                ),
+            );
+            b.compare_recordings(
+                &["-f", "project.f", "-D", "FOO"],
+                &native(backend, &bin, &["--tick", "100fs"]),
+                &["4"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            let changes: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("\td2a\tclk\t"))
+                .collect();
+            // Xezim 0.12 keeps the 0.5 ps of a package-scoped delay instead of
+            // rounding it to the 1 ps precision of the module.
+            let half = if backend == "xezim" { 205 } else { 210 };
+            let expected = [(0, 0), (half, 1), (2 * half, 0)]
+                .map(|(tick, bit)| format!("{tick}.0000000000000000\td2a\tclk\t{bit}"));
+            assert_eq!(changes, expected, "{backend}");
+        }
     }
 
     #[test]
     fn verilator_preserves_header_parameters_and_rounds_absolute_delays() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -939,33 +936,25 @@ mod boundary {
                initial begin r = 0; #20.5ps r = 1; end
              endmodule",
         );
-        b.compare_recordings(
-            &["dut.sv"],
-            &[
-                "--digital-backend",
-                "verilator",
-                "--tick",
-                "100fs",
-                "--probe",
-                "d(q),d(r)",
-            ],
-            &["4"],
-        );
-        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
-        for (port, tick) in [("q", 15000), ("r", 210)] {
-            let key = format!("\td2a\t{port}\t");
-            let changes = log.lines().filter(|line| line.contains(&key));
-            let expected =
-                [(0, 0), (tick, 1)].map(|(t, bit)| format!("{t}.0000000000000000{key}{bit}"));
-            assert!(changes.eq(expected), "{port}: {log}");
+        for (backend, bin) in sv_compilers() {
+            b.compare_recordings(
+                &["dut.sv"],
+                &native(backend, &bin, &["--tick", "100fs", "--probe", "d(q),d(r)"]),
+                &["4"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            for (port, tick) in [("q", 15000), ("r", 210)] {
+                let key = format!("\td2a\t{port}\t");
+                let changes = log.lines().filter(|line| line.contains(&key));
+                let expected =
+                    [(0, 0), (tick, 1)].map(|(t, bit)| format!("{t}.0000000000000000{key}{bit}"));
+                assert!(changes.eq(expected), "{port}: {log}");
+            }
         }
     }
 
     #[test]
     fn verilator_rounds_each_delay_at_its_own_precision() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -997,27 +986,26 @@ mod boundary {
                 initial begin q = 0; forever #20.5 q = ~q; end
              endmodule",
         );
-        b.compare_recordings(
-            &["dut.sv"],
-            &["--digital-backend", "verilator", "--tick", "100fs"],
-            &["4"],
-        );
-        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
-        // Check every edge through the eleventh rise, in 100 fs ticks.
-        for (port, half) in [("a", 210), ("b", 310), ("c", 205)] {
-            let key = format!("\td2a\t{port}\t");
-            let changes = log.lines().filter(|line| line.contains(&key));
-            let expected =
-                (0..=21).map(|i| format!("{}.0000000000000000\td2a\t{port}\t{}", i * half, i % 2));
-            assert!(changes.take(22).eq(expected), "{port}: {log}");
+        for (backend, bin) in sv_compilers() {
+            b.compare_recordings(
+                &["dut.sv"],
+                &native(backend, &bin, &["--tick", "100fs"]),
+                &["4"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            // Check every edge through the eleventh rise, in 100 fs ticks.
+            for (port, half) in [("a", 210), ("b", 310), ("c", 205)] {
+                let key = format!("\td2a\t{port}\t");
+                let changes = log.lines().filter(|line| line.contains(&key));
+                let expected = (0..=21)
+                    .map(|i| format!("{}.0000000000000000\td2a\t{port}\t{}", i * half, i % 2));
+                assert!(changes.take(22).eq(expected), "{port}: {log}");
+            }
         }
     }
 
     #[test]
     fn verilator_rounds_intra_assignment_continuous_and_net_delays() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -1029,47 +1017,55 @@ mod boundary {
             {"port":"q","node":"q"},{"port":"y","node":"y"},{"port":"z","node":"n"},
             {"port":"yf","node":"yf"},{"port":"zf","node":"nf"}]}}}"#,
         );
-        b.put(
-            "dut.sv",
-            "`timescale 1ns/1ps
-             module sar(output logic q, output wire y, z, yf, zf);
-               localparam real TCQ = 0.0625;
-               logic x = 0;
-               wire d = x;
-               initial begin #1 x = 1; #4 x = 0; end
-               always @(d) q <= #TCQ d;
-               assign #1.5 y = x;
-               wire #1.5 n;
-               assign n = y;
-               assign z = n;
-               assign #0.03125 yf = x;
-               wire #0.0625 nf;
-               assign nf = yf;
-               assign zf = nf;
-             endmodule",
-        );
-        b.compare_recordings(
-            &["dut.sv"],
-            &["--digital-backend", "verilator", "--tick", "100fs"],
-            &["4"],
-        );
-        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
-        // The 1.5 ns stages are exact. The fractional stages must round
-        // separately to 31 ps and 63 ps, observable on the finer 100 fs grid.
-        for (port, delay_ps) in [("q", 63), ("y", 1500), ("z", 3000), ("yf", 31), ("zf", 94)] {
-            let key = format!("\td2a\t{port}\t");
-            let changes = log.lines().filter(|line| line.contains(&key));
-            let expected = [(0, 0), (1000 + delay_ps, 1), (5000 + delay_ps, 0)]
-                .map(|(ps, bit)| format!("{}.0000000000000000{key}{bit}", ps * 10));
-            assert!(changes.eq(expected), "{port}: {log}");
+        for (backend, bin) in sv_compilers() {
+            // Icarus 12 accepts the delay only on the assignment.
+            let nets = if backend == "icarus" {
+                "wire n, nf; assign #1.5 n = y; assign #0.0625 nf = yf;"
+            } else {
+                "wire #1.5 n; assign n = y; wire #0.0625 nf; assign nf = yf;"
+            };
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ns/1ps
+                     module sar(output logic q, output wire y, z, yf, zf);
+                       localparam real TCQ = 0.0625;
+                       logic x = 0;
+                       wire d = x;
+                       initial begin #1 x = 1; #4 x = 0; end
+                       always @(d) q <= #TCQ d;
+                       assign #1.5 y = x;
+                       assign #0.03125 yf = x;
+                       {nets}
+                       assign z = n;
+                       assign zf = nf;
+                     endmodule"
+                ),
+            );
+            b.compare_recordings(
+                &["dut.sv"],
+                &native(backend, &bin, &["--tick", "100fs"]),
+                &["4"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            // The 1.5 ns stages are exact. The fractional stages must round
+            // separately to 31 ps and 63 ps, observable on the finer 100 fs grid.
+            for (port, delay_ps) in [("q", 63), ("y", 1500), ("z", 3000), ("yf", 31), ("zf", 94)] {
+                let key = format!("\td2a\t{port}\t");
+                // Delayed nets can start at X. Compare from the first edge of x.
+                let changes = log.lines().filter(|line| {
+                    let time = line.split('.').next().unwrap();
+                    line.contains(&key) && time.parse::<u64>().unwrap() >= 10_000
+                });
+                let expected = [(1000 + delay_ps, 1), (5000 + delay_ps, 0)]
+                    .map(|(ps, bit)| format!("{}.0000000000000000{key}{bit}", ps * 10));
+                assert!(changes.eq(expected), "{port}: {log}");
+            }
         }
     }
 
     #[test]
     fn verilator_arms_derived_resets_but_not_register_driven_child_clocks() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -1106,7 +1102,8 @@ R1 div 0 1k
               wire gated_q, rst_d;
               stage gated(.clk(gclk), .q(gated_q));
               assign #1 rst_d = rst_n;
-              always @(negedge rst_d) $fatal(1, "spurious delayed reset");
+              // The net leaves X after its delay.
+              always @(negedge rst_d) if ($time > 1) $fatal(1, "spurious delayed reset");
               logic high_reset_seen = 0, local_clk = 0, other_clk = 0;
               function automatic logic f(input logic local_clk); return local_clk; endfunction
               task automatic t(input logic other_clk); endtask
@@ -1122,9 +1119,11 @@ R1 div 0 1k
               end
             endmodule"#,
         );
+        // Xezim 0.12 also sees X to 0 edges on nets driven by initialized
+        // registers. Only Icarus starts the ripple stages quietly.
         b.compare_recordings(
             &["dut.sv"],
-            &["--digital-backend", "verilator", "--probe", "d(q),d(div)"],
+            &["--digital-backend", "icarus", "--probe", "d(q),d(div)"],
             &["4"],
         );
         let mut wave = b.wave("cosim.zwf");
@@ -1136,9 +1135,6 @@ R1 div 0 1k
 
     #[test]
     fn verilator_startup_skips_generated_reset_instances() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -1171,22 +1167,19 @@ R2 q2 0 1k
                child direct(rst_n, q[2]);
              endmodule",
         );
-        b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
-        let mut wave = b.wave("cosim.zwf");
-        // Only the direct child is armed at OPEN. Both g[i].u instances
-        // must still respond to the subsequent falling edge.
-        for (i, initial) in [0., 0., 1.].into_iter().enumerate() {
-            let q = column(&mut wave, &format!("d(q[{i}])"));
-            assert_eq!(q[0], initial);
-            assert_eq!(q.last(), Some(&1.));
+        for (backend, bin) in sv_compilers() {
+            b.compare_recordings(&["dut.sv"], &native(backend, &bin, &[]), &["4"]);
+            let mut wave = b.wave("cosim.zwf");
+            // The first OPEN is an edge for every receiver, generated or direct.
+            for i in 0..3 {
+                let q = column(&mut wave, &format!("d(q[{i}])"));
+                assert!(q.iter().all(|&bit| bit == 1.), "{backend} q[{i}]: {q:?}");
+            }
         }
     }
 
     #[test]
     fn verilator_initial_async_reset_precedes_the_first_clock() {
-        if !verilator::available() {
-            return;
-        }
         let b = Bench::new();
         b.put(
             "dut.sp",
@@ -1222,10 +1215,12 @@ R3 q3 0 1k
                 end
              endmodule",
         );
-        b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
-        let mut wave = b.wave("cosim.zwf");
-        for (i, bit) in [0., 1., 1., 1.].into_iter().enumerate() {
-            assert_eq!(column(&mut wave, &format!("d(q[{i}])")).last(), Some(&bit));
+        for (backend, bin) in sv_compilers() {
+            b.compare_recordings(&["dut.sv"], &native(backend, &bin, &[]), &["4"]);
+            let mut wave = b.wave("cosim.zwf");
+            for (i, bit) in [0., 1., 1., 1.].into_iter().enumerate() {
+                assert_eq!(column(&mut wave, &format!("d(q[{i}])")).last(), Some(&bit));
+            }
         }
     }
 
@@ -2341,7 +2336,7 @@ R3 n3 0 10k
                 ],
                 "COSIM-AUTO-CONNECT",
             );
-            for backend in ["icarus", "xezim", "verilator"] {
+            for backend in ["icarus", "xezim"] {
                 reject(&b, &["--digital-backend", backend], "COSIM-AUTO-CONNECT");
             }
             if celox {
@@ -2673,13 +2668,7 @@ R3 n3 0 10k
             r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
             "io":[{"port":"pad","node":"pad"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
         );
-        let check = |backend, body| {
-            // Verilator needs the Z mask for the released drive in (q, out, oe) order.
-            let mask = if backend == "verilator" {
-                "assign zams_dpi::drive_bval = 3'b010;"
-            } else {
-                ""
-            };
+        let check = |backend: &str, bin: &str, body| {
             b.put(
                 "dut.sv",
                 &format!(
@@ -2687,14 +2676,13 @@ R3 n3 0 10k
                     module sar(inout wire pad, output logic q);
                         function automatic logic f(input logic v); f=v; endfunction
                         assign pad = 1'bz;
-                        {mask}
                         {body}
                     endmodule"
                 ),
             );
             let out = b.cosim(
                 "dut.sp",
-                &["--digital-backend", backend, "--no-wave", "--probe", "v(q)"],
+                &native(backend, bin, &["--no-wave", "--probe", "v(q)"]),
             );
             let q = scalar(&expect_code(out, 0), "v(q)");
             assert!((q - 1000. / 1050.).abs() < 1e-14, "{body}: {q}");
@@ -2704,12 +2692,13 @@ R3 n3 0 10k
             "always_comb begin q=0; priority case (pad) 1: q=f(1); default: q=f(0); endcase end",
             "function automatic logic g(input logic dummy); logic t; t=dummy; return f(pad); endfunction assign q=g(pad);",
         ] {
-            check("icarus", body);
+            check("icarus", "iverilog", body);
         }
         // Icarus 12 does not parse unique if.
-        if verilator::available() {
+        if let Some(bin) = xezim::binary() {
             check(
-                "verilator",
+                "xezim",
+                bin.to_str().unwrap(),
                 "always_comb begin q=0; unique if (pad) q=f(1); else q=f(0); end",
             );
         }
@@ -2738,7 +2727,7 @@ R3 n3 0 10k
         };
         for drive in ["child u(.p(pad));", "bufif1 g(pad,1'b0,1'b1);"] {
             dut(drive);
-            for backend in ["xezim", "icarus", "verilator"] {
+            for backend in ["xezim", "icarus"] {
                 reject(
                     &b,
                     &["--digital-backend", backend],
@@ -3829,11 +3818,15 @@ endmodule
 }
 
 fn sv_compilers() -> Vec<(&'static str, String)> {
-    let mut compilers = mc::backends();
-    if verilator::available() {
-        compilers.push(("verilator", "verilator".into()));
-    }
-    compilers
+    mc::backends()
+}
+
+fn native<'a>(backend: &'a str, bin: &'a str, options: &[&'a str]) -> Vec<&'a str> {
+    [
+        &["--digital-backend", backend, "--digital-bin", bin],
+        options,
+    ]
+    .concat()
 }
 
 #[test]
@@ -4238,9 +4231,6 @@ endmodule",
     );
     let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
     peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
-    if verilator::available() {
-        peers.push(("verilator", "verilator".into()));
-    }
     for (backend, bin) in peers {
         for mode in ["sampled", "event"] {
             let id = format!("{backend}-{mode}");
@@ -6029,59 +6019,68 @@ endmodule"#,
 
 #[test]
 fn verilator_deprecation_warns_once_on_stderr_and_preserves_json() {
-    // A map-only report exercises explicit selection even without a compiler.
+    // The v0.82.0 warning is now an error. No command may reach its inputs,
+    // start the named executable or select another simulator.
     let b = Bench::new();
     b.put("map.json", include_str!("cosim/map.json"));
-    let report = |backend: &str| {
-        let out = b.run(&[
+    let backend = ["--digital-backend", "verilator"];
+    for args in [
+        &["cosim"][..],
+        &["cosim", "--ie-report", "--connect", "map.json"],
+        &["cosim", "--ie-report", "--connect", "map.json", "--json"],
+        &["cosim", "--sv", "missing.sv", "--digital-bin", "iverilog"],
+        &["cosim", "-f", "missing.f", "--tick", "1fs"],
+        &["cosim", "--sv", "missing.sv", "--sync", "vpi"],
+        &["cosim", "--sv", "missing.sv", "--digital-engine", "jit"],
+        &["cosim", "--wire-format", "binary-batch", "missing.sv"],
+        &[
+            "mc",
+            "--netlist",
+            "missing.sp",
+            "--analysis",
             "cosim",
-            "--ie-report",
-            "--connect",
-            "map.json",
-            "--digital-backend",
-            backend,
-            "--json",
-        ]);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(json::parse(&stdout)["exit_code"].number(), 0.);
-        (stdout, stderr)
-    };
-    let (baseline, quiet) = report("icarus");
-    assert!(quiet.is_empty(), "{quiet}");
-    let (stdout, warning) = report("verilator");
-    assert_eq!(stdout, baseline);
-    assert_eq!(
-        warning,
-        "zams: deprecated: `--digital-backend verilator` is planned for removal in v0.83.0, subject to qualification; use `celox`, `xezim`, or `icarus`\n"
-    );
+            "--runs",
+            "1",
+        ],
+    ] {
+        let out = b.run(&[args, &backend].concat());
+        retired::check(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("deprecated"), "{args:?}: {err}");
+        if args.contains(&"--json") {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(json::parse(&stdout)["exit_code"].number(), 3.);
+        }
+    }
+    let out = b.run(&["cosim", "--ie-report", "--connect", "map.json", "--json"]);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    success(out);
 }
 
 #[test]
 fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
-    if !verilator::available() {
-        return;
-    }
     let b = Bench::new();
     b.put("sar.cir", include_str!("cosim/sar.cir"));
     b.put("map.json", include_str!("cosim/map.json"));
     b.put("dut.sv", include_str!("cosim/sar.sv"));
-    for backend in ["icarus", "verilator"] {
-        let output = b.recording("sar.cir", "sar", backend, &["--digital-backend", backend]);
+    for (backend, bin) in sv_compilers() {
+        let output = b.recording("sar.cir", "sar", backend, &native(backend, &bin, &[]));
         assert!(output.contains("SAR code 101"), "{output}");
+        for ext in ["events", "zwf"] {
+            assert!(
+                b.bytes(&format!("{backend}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
+                "{backend} {ext}"
+            );
+        }
     }
-    assert_eq!(b.bytes("verilator.events"), b.bytes("icarus.events"));
-    assert!(b.bytes("verilator.zwf") == b.bytes("icarus.zwf"));
-    let output = b.recording(
+    let out = b.recording_output(
         "sar.cir",
         "sar",
-        "alias",
+        "retired",
         &["--digital-backend", "verilator"],
     );
-    assert!(output.contains("SAR code 101"), "{output}");
-    assert_eq!(b.bytes("alias.events"), b.bytes("verilator.events"));
-    assert!(b.bytes("alias.zwf") == b.bytes("verilator.zwf"));
+    retired::check(&out);
+    assert!(!b.0.join("retired.zwf").exists() && !b.0.join("retired.events").exists());
 }
 
 fn mock_cosim(b: &Bench) -> PathBuf {
@@ -6803,9 +6802,6 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
     if xezim.is_some() {
         peers.push("xezim");
     }
-    if verilator::available() {
-        peers.push("verilator");
-    }
     peers.extend(["celox-veryl", "celox", "cmd"]);
     let empty = b.0.join("empty");
     fs::create_dir(&empty).unwrap();
@@ -6833,17 +6829,6 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                         "--digital-bin",
                     ])
                     .arg(&mock);
-            }
-            "verilator" => {
-                verilator::configure(cmd);
-                cmd.args([
-                    "--sv",
-                    "sar.sv",
-                    "--digital-backend",
-                    name,
-                    "--digital-bin",
-                    "verilator",
-                ]);
             }
             "icarus" => {
                 cmd.args([
@@ -6928,7 +6913,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
 fn digital_options_validate_before_loading_the_deck() {
     let b = Bench::new();
     let help = success(b.run(&["cosim", "--help"]));
-    assert!(help.contains("--digital-backend icarus|xezim|verilator|celox|cmd"));
+    assert!(help.contains("--digital-backend icarus|xezim|celox|cmd"));
     assert!(help.contains("--digital-bin PATH"));
     for old in ["--sv-backend", "--sv-bin", "--veryl-runner", "--xezim-bin"] {
         assert!(!help.contains(old));
@@ -6965,10 +6950,7 @@ fn digital_options_validate_before_loading_the_deck() {
             );
         }
         if backend == "verilator" {
-            assert!(
-                err.contains("--digital-backend verilator conflicts with --veryl"),
-                "{err}"
-            );
+            retired::check(&out);
         }
     }
 }
@@ -7176,7 +7158,6 @@ fn digital_engine_validation_precedes_loading_the_deck() {
         ("celox", "native", "interp, jit or auto"),
         ("icarus", "interp", "the celox or cmd backend"),
         ("xezim", "auto", "the celox or cmd backend"),
-        ("verilator", "jit", "the celox or cmd backend"),
         ("sv-cmd", "auto", "the celox or cmd backend"),
     ] {
         let out = b.run(&[

@@ -11,9 +11,9 @@ use crate::cosim::power::{CANARY, PINS};
 
 type Ports = BTreeMap<String, Port>;
 
-fn protected(word: &str, mask: Option<&str>) -> bool {
+fn protected(word: &str) -> bool {
     let name = sv_name(word);
-    PINS.contains(&name) || name == CANARY || mask == Some(name)
+    PINS.contains(&name) || name == CANARY
 }
 
 pub(super) fn fields(mut words: Words<'_>) -> impl Iterator<Item = Words<'_>> {
@@ -34,49 +34,6 @@ fn scalar(port: &Port) -> bool {
 
 fn constant(expr: Words<'_>) -> bool {
     matches!(expr, ["1", "'", "b0" | "b1" | "B0" | "B1"])
-}
-
-// On a two-state peer the X/Z mask is part of the canary output. An
-// unrelated expression such as ~VPWR could fake a perfect power response
-// from a buffer that always drives one. Resolve the exact bit in wire order.
-fn mask_net<'a>(body: Words<'a>, width: usize, slot: usize) -> Result<&'a str> {
-    const ERROR: &str = "drive_bval needs one bit per drive and a direct wire from the canary cell for sky130_off_x";
-    let mut wires = BTreeSet::new();
-    let mut assignment = None;
-    for item in body.split(|w| *w == ";") {
-        match item {
-            ["assign", "zams_dpi", ":", ":", "drive_bval", "=", rhs @ ..]
-                if assignment.is_none() =>
-            {
-                assignment = Some(rhs)
-            }
-            ["wire" | "logic", nets @ ..] if !nets.contains(&"[") => {
-                for net in fields(nets) {
-                    if let [id] = net {
-                        wires.insert(sv_name(id));
-                    }
-                }
-            }
-            _ if item.contains(&"drive_bval") => return Err(ERROR.into()),
-            _ => (),
-        }
-    }
-    let bits = match assignment.ok_or(ERROR)? {
-        ["{", bits @ .., "}"] => bits,
-        bit => bit,
-    };
-    let bits = fields(bits).collect::<Vec<_>>();
-    if bits.len() != width
-        || bits
-            .iter()
-            .any(|&bit| !constant(bit) && !matches!(bit, [id] if wires.contains(sv_name(id))))
-    {
-        return Err(ERROR.into());
-    }
-    match bits.into_iter().rev().nth(slot) {
-        Some([net]) if !protected(net, None) => Ok(sv_name(net)),
-        _ => Err(ERROR.into()),
-    }
 }
 
 pub(super) fn port_types(decl: Words<'_>, name: &str) -> Result<Ports> {
@@ -143,11 +100,10 @@ fn instance<'a>(item: Words<'a>) -> Result<(&'a str, Words<'a>)> {
 
 // Return true exactly for the cell driving the dedicated canary. Every cell,
 // including logic unrelated to the canary, must prove all four supply ties.
-fn cell(ports: &Ports, item: Words<'_>, mask: Option<&str>) -> Result<bool> {
+fn cell(ports: &Ports, item: Words<'_>) -> Result<bool> {
     let (instance, args) = instance(item)?;
     let mut seen = BTreeSet::new();
     let mut drives = false;
-    let mut drives_mask = false;
     let mut constants = 0;
     for argument in fields(args) {
         let [".", pin, "(", expr @ .., ")"] = argument else {
@@ -168,22 +124,18 @@ fn cell(ports: &Ports, item: Words<'_>, mask: Option<&str>) -> Result<bool> {
             if constant(expr) {
                 constants += 1;
             }
-        } else if expr.iter().any(|w| protected(w, mask)) {
+        } else if expr.iter().any(|w| protected(w)) {
             if port.direction != Direction::Output || !scalar(port) {
                 return Err(format!("unproven driver on {instance}.{pin}").into());
             }
             match expr {
                 [actual] if sv_name(actual) == CANARY && !drives => drives = true,
-                [actual] if mask == Some(sv_name(actual)) && !drives_mask => drives_mask = true,
                 _ => return Err(format!("unproven driver on {instance}.{pin}").into()),
             }
         }
     }
     if let Some(pin) = PINS.into_iter().find(|p| !seen.contains(p)) {
         return Err(format!("missing {instance}.{pin}").into());
-    }
-    if mask.is_some() && drives != drives_mask {
-        return Err("power_canary and its drive_bval bit must come from the same cell".into());
     }
     // Feeding the data input with the rail would let a power-blind buffer pass.
     if drives
@@ -209,7 +161,7 @@ fn primitive(header: Words<'_>, item: Words<'_>) -> Result<()> {
             return Err(format!("unproven primitive terminals on {name}").into());
         };
         let pin = sv_name(pin);
-        if i == 0 && expr.iter().any(|w| protected(w, None))
+        if i == 0 && expr.iter().any(|w| protected(w))
             || PINS.contains(&pin) && !matches!(expr, [net] if sv_name(net) == pin)
         {
             return Err(format!("unproven primitive connection {name}.{pin}").into());
@@ -221,20 +173,10 @@ fn primitive(header: Words<'_>, item: Words<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(
-    words: Words<'_>,
-    top: &str,
-    mask_layout: Option<(usize, usize)>,
-) -> Result<Sky130> {
+pub(super) fn validate(words: Words<'_>, top: &str) -> Result<Sky130> {
     let modules = modules(words);
     let decl = definition(&modules, top)?;
     let ports = terminals(decl, top, true)?;
-    let mask = mask_layout
-        .map(|(width, slot)| mask_net(module_parts(decl)?.2, width, slot))
-        .transpose()?;
-    if mask.is_some_and(|name| ports.contains_key(name)) {
-        return Err("drive_bval must use a dedicated internal canary wire".into());
-    }
     let mut primitives = BTreeMap::new();
     for (i, w) in words.windows(3).enumerate() {
         if let ["primitive", name, "("] = w {
@@ -252,21 +194,20 @@ pub(super) fn validate(
     let mut pending = vec![top];
     while let Some(owner) = pending.pop() {
         let (_, _, body) = module_parts(definition(&modules, owner)?)?;
-        let mask = mask.filter(|_| owner == top);
         for item in body.split(|w| *w == ";") {
             match item {
                 [] | ["endmodule"] | ["timeunit" | "timeprecision", ..] => (),
                 ["assign", assignments @ ..] => {
                     for assignment in fields(assignments) {
                         let lhs = &assignment[..boundary(assignment, &["="])];
-                        if let Some(pin) = lhs.iter().find(|w| protected(w, mask)) {
+                        if let Some(pin) = lhs.iter().find(|w| protected(w)) {
                             return Err(format!("unexpected assignment to {pin}").into());
                         }
                     }
                 }
                 ["input" | "output" | "inout" | "wire" | "tri" | "logic" | "reg" | "localparam"
                 | "parameter", rest @ ..] => {
-                    if rest.contains(&"=") && rest.iter().any(|w| protected(w, mask)) {
+                    if rest.contains(&"=") && rest.iter().any(|w| protected(w)) {
                         return Err("unproven supply or canary net initializer".into());
                     }
                 }
@@ -274,7 +215,7 @@ pub(super) fn validate(
                 // switches, pulls or gates on the externally driven supplies.
                 ["buf" | "not" | "and" | "nand" | "or" | "nor" | "xor" | "xnor" | "bufif0"
                 | "bufif1" | "notif0" | "notif1" | "pullup" | "pulldown", args @ ..]
-                    if owner != top && !args.iter().any(|w| protected(w, mask)) => {}
+                    if owner != top && !args.iter().any(|w| protected(w)) => {}
                 [word, tail @ ..] if sv_name(word).starts_with("sky130_fd_sc_") => {
                     let name = sv_name(word);
                     if owner != top && !modules.contains_key(name) {
@@ -290,8 +231,7 @@ pub(super) fn validate(
                             e.insert(terminals(definition(&modules, name)?, name, false)?)
                         }
                     };
-                    if cell(ports, tail, mask)?
-                        && (owner != top || std::mem::replace(&mut canary, true))
+                    if cell(ports, tail)? && (owner != top || std::mem::replace(&mut canary, true))
                     {
                         return Err("power_canary needs a single top-level cell driver".into());
                     }
@@ -311,7 +251,6 @@ pub(super) fn validate(
             .filter(|(_, p)| scalar(p) && p.direction != Direction::Inout)
             .map(|(name, _)| name)
             .collect(),
-        masked: mask.is_some(),
     })
 }
 
@@ -331,7 +270,7 @@ mod tests {
                     {body}
                  endmodule"
             );
-            validate(&tokens(&sv), "dut", None)
+            validate(&tokens(&sv), "dut")
         };
         let cell = "sky130_fd_sc_hd__buf_1 u(.A(1'b1), .X(power_canary),
                      .VPWR(VPWR), .VGND(VGND), .VPB(VPB), .VNB(VNB));";

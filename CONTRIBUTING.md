@@ -15,7 +15,7 @@ Use [private reporting](SECURITY.md) for security concerns.
 
 ## Run a focused check
 
-Public CI runs on Ubuntu 24.04 (`x86_64` and `aarch64`), macOS 15 (ARM64), and Windows (`x86_64`) with Rust 1.100.0, GCC/MSVC, Icarus Verilog, Verilator and zlib development headers. On Unix the FST tests compile the vendored GTKWave reader with `cc` and zlib. They run independently of Verilator. From the repository root, start with the docs check and CLI workflow tests or substitute the crate and test target you changed.
+Public CI runs on Ubuntu 24.04 (`x86_64` and `aarch64`), macOS 15 (ARM64), and Windows (`x86_64`) with Rust 1.100.0, GCC/MSVC, Icarus Verilog and zlib development headers. On Unix the FST tests compile the vendored GTKWave reader with `cc` and zlib. From the repository root, start with the docs check and CLI workflow tests or substitute the crate and test target you changed.
 
 ```sh
 ./scripts/check_docs.sh

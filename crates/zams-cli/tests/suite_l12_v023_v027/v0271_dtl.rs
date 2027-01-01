@@ -1,3 +1,5 @@
+#[path = "../cosim/retired.rs"]
+mod retired;
 #[path = "../support/v0270.rs"]
 mod support;
 use support::Bench;
@@ -134,15 +136,10 @@ fn four_state_noop_and_sample_grid() {
     assert!(b
         .ok("xz", &["--branch-stim", "steps"])
         .contains("effective_edges=1"));
-    assert_eq!(
-        b.run(
-            "bad",
-            &["--digital-backend", "verilator", "--branch-stim", "steps"]
-        )
-        .status
-        .code(),
-        Some(3)
-    );
+    retired::check(&b.run(
+        "bad",
+        &["--digital-backend", "verilator", "--branch-stim", "steps"],
+    ));
     let map = String::from_utf8(b.bytes("map.json")).unwrap();
     b.put(
         "map.json",
@@ -157,10 +154,15 @@ fn four_state_noop_and_sample_grid() {
 }
 #[test]
 fn verilator_binary_replay() {
-    if crate::oracle::verilator().is_none() {
-        return;
-    }
-    parity(&fixture(), &["--digital-backend", "verilator"]);
+    let b = fixture();
+    b.ok("saved", &["--save-at", "19ps", "--save-state", "seed"]);
+    // A replay must not reach the image with another simulator.
+    retired::check(&b.run(
+        "replay",
+        &["--digital-backend", "verilator", "--restart", "seed"],
+    ));
+    assert!(!b.0.join("replay.zwf").exists());
+    parity(&b, &["--digital-backend", "icarus"]);
 }
 
 #[test]

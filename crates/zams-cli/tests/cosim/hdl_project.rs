@@ -105,7 +105,7 @@ fn vhdl_dependencies_require_a_capable_backend_before_compilation() {
     let b = fixture(TOP, "{}");
     b.put("inv.vhdl", INV);
     b.put("project.f", "inv.vhdl");
-    for backend in ["icarus", "celox", "verilator"] {
+    for backend in ["icarus", "celox"] {
         reject(
             b.cosim(
                 "dut.sp",

@@ -183,7 +183,6 @@ For a wrapper that runs the generated SV harness, use
 | SystemVerilog | `--sv controller.sv` | `zams-xezim`, `xezim` or Icarus |
 | Veryl | `--veryl controller.veryl` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 | SystemVerilog on Celox | `--sv controller.sv --digital-backend celox` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
-| SystemVerilog on Verilator | `--sv controller.sv --digital-backend verilator` | `verilator` |
 | Veryl and SystemVerilog | `--veryl core.veryl --sv wrapper.sv` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 
 `--veryl` also accepts a directory or `Veryl.toml`. It selects Celox by default.
@@ -201,7 +200,7 @@ It rejects inline SV in the RTL, whether written as `embed (inline) sv` or
 checks. A failed assertion gives exit 4 in `cosim`.
 
 An immediate SV assertion that calls `$error` gives exit 4 in `cosim`.
-Verilator builds enable assertions. Celox sends DUT messages to stderr.
+Celox sends DUT messages to stderr.
 For Icarus, Zams recognizes the simulator's error location and time/scope
 lines even when the process exits successfully. In Monte Carlo runs, a
 digital simulation error marks that trial `failed` and other trials continue.
@@ -210,29 +209,30 @@ In studies and MC summaries, only logic 0 and 1 supply numeric measurements
 for a final `d(port)` probe. X and Z are unresolved and cannot satisfy numeric
 limits. Raw MC rows and waveform recordings retain all four logic states.
 
-**Zams v0.82.0 still supports the deprecated Verilator backend.** Selecting
-`--digital-backend verilator` prints one warning to stderr per invocation.
-The warning leaves stdout (including `--json`) and the exit code unchanged.
-Removal is planned for v0.83.0, subject to qualification. Use
-`--digital-backend celox`, `--digital-backend xezim` or `--digital-backend icarus`.
+### Replace the Verilator backend
 
-DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
-with `--sync sv`. This backend rejects `--veryl` and `--sync vpi`.
-Select the compiler with `--digital-bin PATH`.
+Zams v0.83.0 removed the Verilator backend and its two-state adapters
+(`drive_bval`, `sense_bval` and `sense_four_state`). Selecting
+`--digital-backend verilator` exits with code 3 before Zams reads the design.
+It never selects another simulator. Change the option and remove the adapter
+assignments from your RTL.
 
-Verilator DPI uses two-state pins. A literal `1'bz` or `1'bx` can become
-zero before the analog bridge sees it. Use Xezim or Icarus for native
-four-state logic. With extended electrical settings, Zams rejects logic outputs with
-explicit `rz` or `r_off` and inputs with `x_policy: "x"` unless the top
-module provides the corresponding DPI adapter.
+| Platform | Use instead |
+| --- | --- |
+| Linux | `--digital-backend celox` or `--digital-backend xezim` |
+| macOS | `--digital-backend icarus`, or `celox` with a qualified `celox-cosim` build |
+| Windows | `--digital-backend icarus`, or `celox` with the qualified companion runner |
 
-For adapted designs, drive the ordinary pin with the value bit and use
-`assign zams_dpi::drive_bval = ...` for the output mask in map order, with
-the first mapped bit at bit zero. A set mask bit means Z for a zero value
-and X for a one value. For inputs, use
-`assign zams_dpi::sense_four_state = ...` to opt in and read
-`zams_dpi::sense_bval` alongside the pins. Zams checks for these continuous
-assignments in the preprocessed top. The design supplies the mask values.
+All three backends carry native X and Z, so `rz`, `r_off` and
+`x_policy: "x"` need no adapter.
+
+### Compile your own top with sv-cmd
+
+An `sv-cmd` wrapper normally compiles the generated `cosim.sv`. In event mode,
+Zams also writes `zams_dpi.sv` and `zams_dpi.cpp` to the wrapper's working
+directory, unless the map has native Norton ports. A wrapper can ignore them
+or compile them with its own SV top. That top calls the `zams_dpi` functions
+and schedules the exchanges. The wrapper chooses and builds the simulator.
 
 ## Runner protocol and backend parity
 
@@ -358,7 +358,7 @@ in the host voltage bits to avoid NaNs in the child module.
 Use `--digital-engine interp|jit|auto` with Celox or a compatible
 `cmd` wrapper. Celox defaults to `--engine auto`. Zams forwards
 `--engine E` only when you specify `--digital-engine E`, including during
-port discovery. Icarus, Xezim and Verilator reject the option.
+port discovery. Icarus and Xezim reject the option.
 
 | Runner | Linux x86_64 | Linux aarch64 | Windows x86_64 |
 | --- | --- | --- | --- |
@@ -499,7 +499,7 @@ suffix on Windows). Zams discovers the runner there
 automatically. On Linux, place the bundled `zams-xezim` there too and
 check its version with `zams-xezim -V`. The companion archive includes
 licenses and third-party notices. Install external simulators such as
-Verilator separately.
+Icarus Verilog separately.
 
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
@@ -561,7 +561,7 @@ controller also resumes the other controllers' checkpoints at 20 ps.
 ## Verify three closed-loop AMS macros
 
 [Compare SAR ADC, PLL and LDO runs](../crates/zams-cli/tests/real_ams/README.md)
-across Icarus Verilog and Verilator.
+over VPI and the SystemVerilog pipe.
 
 ## Recordings and restore
 

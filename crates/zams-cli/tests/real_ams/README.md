@@ -1,8 +1,9 @@
 # Verify three closed-loop AMS macros
 
-On Linux, install Icarus Verilog with `vvp`, a C compiler for VPI, and
-Verilator with its C++ build tools. Run the [integration tests](../suite_l11_v017_v022/v022_real_ams_macros.rs)
-from the workspace root. Both simulators are required.
+On Linux, install Icarus Verilog with `vvp` and a C compiler for VPI. Run the
+[integration tests](../suite_l11_v017_v022/v022_real_ams_macros.rs) from the
+workspace root. Icarus runs over VPI and over the SystemVerilog pipe. If Xezim
+is installed, it must match both.
 
 ```sh
 cargo test --offline --locked -p zams-cli --test suite_l11_v017_v022 v022_real_ams_macros

@@ -3,10 +3,10 @@
 #[allow(dead_code)]
 #[path = "../../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "../cosim/retired.rs"]
+mod retired;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
-#[path = "../cosim/verilator.rs"]
-mod verilator;
 
 use std::{fs, path::PathBuf, process::Command};
 
@@ -28,11 +28,11 @@ impl Bench {
     fn run(&self, args: &[&str], code: i32) -> (String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(&self.0).args(args);
-        if args.contains(&"verilator") {
-            verilator::configure(&mut cmd);
-        }
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        if args.contains(&"verilator") {
+            retired::check(&out);
+        }
         (
             String::from_utf8(out.stdout).unwrap(),
             String::from_utf8(out.stderr).unwrap(),
@@ -119,9 +119,6 @@ fn issue_830_reactive_bias_adjoint_matches_analytic_and_rebiased_differences() {
 
 #[test]
 fn issue_831_norton_net_cannot_bypass_logic_masks() {
-    if !verilator::available() {
-        return;
-    }
     let b = Bench::new(
         "z
 Vdd vdd 0 1.2
@@ -140,39 +137,31 @@ module z(output wire p, input wire q, inout norton_net pad);
 endmodule
 ",
     );
-    for (pins, reason) in [
-        (
-            r#""d2a":[{"port":"p","node":"p","rz":"inf"}]"#,
-            "drive_bval",
-        ),
-        (
-            r#""d2a":[{"port":"p","node":"p","r_off":1000000}]"#,
-            "drive_bval",
-        ),
-        (
-            r#""a2d":[{"port":"q","node":"p","x_policy":"x"}]"#,
-            "sense_four_state",
-        ),
+    let icarus = Command::new("iverilog").arg("-V").output().is_ok();
+    for pins in [
+        r#""d2a":[{"port":"p","node":"p","rz":"inf"}]"#,
+        r#""d2a":[{"port":"p","node":"p","r_off":1000000}]"#,
+        r#""a2d":[{"port":"q","node":"p","x_policy":"x"}]"#,
     ] {
         b.write("v.json",&format!(r#"{{"schema_version":3,"structure":{{"bindings":{{"unmapped":"open"}},"domains":{{"io":{{"vdd":"vdd","vss":"0"}}}},"ports":{{{pins},"io_udn":[{{"port":"pad","node":"pad"}}]}}}}}}"#));
-        let (_, err) = b.run(
-            &[
-                "cosim",
-                "a.sp",
-                "dut.sv",
-                "--top",
-                "z",
-                "--connect",
-                "v.json",
-                "--probe",
-                "v(p)",
-                "--no-wave",
-                "--digital-backend",
-                "verilator",
-            ],
-            3,
-        );
-        assert!(err.contains("two-state") && err.contains(reason), "{err}");
+        let args = [
+            "cosim",
+            "a.sp",
+            "dut.sv",
+            "--top",
+            "z",
+            "--connect",
+            "v.json",
+            "--probe",
+            "v(p)",
+            "--no-wave",
+            "--digital-backend",
+        ];
+        b.run(&[&args[..], &["verilator"]].concat(), 3);
+        if icarus {
+            // Native four-state logic needs no mask next to a Norton net.
+            b.ok(&[&args[..], &["icarus"]].concat());
+        }
     }
 }
 

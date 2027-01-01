@@ -206,11 +206,6 @@ pub(super) fn bind(
     if path.is_none() && c.host.bits.is_empty() {
         return Ok(());
     }
-    let binary = session.map.controller.is_none()
-        && matches!(session.map.sv_backend(flags)?, Backend::Verilator(_));
-    if binary && !dtl::two_state(&c.host.bits) {
-        return Err("X/Z host init on two-state backend".into());
-    }
     if let Some(path) = path {
         let s = Arc::new(HostStim::parse(
             &crate::source_text::read_input_text(
@@ -222,7 +217,6 @@ pub(super) fn bind(
             replay.map_or(0, |r| r.cut.actual),
             session.stop.0,
             (session.mode == Mode::Sampled).then_some(session.period),
-            binary,
         )?);
         if let Some(f) = floor {
             f.host.timeline = Some(s.clone());
@@ -372,7 +366,7 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
             inspect(&ports::tokens(&read_sv(&path)?))?;
         }
     } else {
-        let backend = Backend::select(flags)?;
+        let backend = DigitalBackend::select(flags)?;
         let (project, args) = compile_project(flags, &includes, &backend)?;
         ports::inspect_sources(&project, &backend, args, |_, words, _| inspect(words))?;
     }

@@ -76,18 +76,6 @@ pub fn sta() -> Option<PathBuf> {
     .clone()
 }
 
-pub fn verilator() -> Option<PathBuf> {
-    static V: Cached = OnceLock::new();
-    V.get_or_init(|| {
-        probe(
-            [PathBuf::from("verilator")],
-            "--version",
-            &["ZAMS_REQUIRE_VERILATOR"],
-        )
-    })
-    .clone()
-}
-
 pub fn osdi_dir() -> Option<PathBuf> {
     static V: Cached = OnceLock::new();
     V.get_or_init(|| {

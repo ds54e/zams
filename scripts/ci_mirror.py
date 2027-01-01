@@ -2,7 +2,7 @@
 """Run cargo test under a sterile CI-like environment to catch local-vs-CI drift.
 
 Profiles:
-  ubuntu      iverilog + verilator only (matches public-ci Linux)
+  ubuntu      iverilog only (matches public-ci Linux)
   windows-sim iverilog only (matches public-ci Windows)
 
 Lint mode (--lint-oracles) reports Command::new calls that name ngspice, sta,
@@ -30,7 +30,6 @@ BLOCKED_TOOLS = ORACLE_TOOLS + ("xezim", "zams-xezim")
 # Exact number of direct calls in files that predate support/oracle.rs. Each
 # is guarded in place or belongs to an #[ignore] test. Do not add entries.
 REVIEWED = {
-    "cosim/verilator.rs": 1,
     "suite_l10_dogfood/v0161_dogfood_r3_dc_tran_ac.rs": 1,
     "suite_l11_v017_v022/v017_op_xschem.rs": 1,
     "suite_l11_v017_v022/v0221_pdk_jfet_npy_interop.rs": 2,
@@ -46,8 +45,8 @@ REVIEWED = {
 
 PROFILES = {
     "ubuntu": {
-        "desc": "Linux CI: iverilog + verilator only",
-        "allow_bins": ["iverilog", "verilator"],
+        "desc": "Linux CI: iverilog only",
+        "allow_bins": ["iverilog"],
     },
     "windows-sim": {
         "desc": "Windows CI: iverilog only",

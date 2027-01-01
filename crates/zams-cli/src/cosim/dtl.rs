@@ -67,7 +67,6 @@ impl HostStim {
         cut: u64,
         stop: u64,
         grid: Option<u64>,
-        binary: bool,
     ) -> Result<Self> {
         let mut lines = text.lines();
         let header = format!("#zams.dtl/1 tick_fs={fs}");
@@ -105,9 +104,6 @@ impl HostStim {
                 .get(name)
                 .ok_or_else(|| format!("{name} is not a declared host input"))?;
             let next = bits(word, width)?;
-            if binary && !two_state(&next) {
-                return Err("X/Z stimulus on two-state backend".into());
-            }
             result.effective += usize::from(values[start..start + width] != next);
             values[start..start + width].copy_from_slice(&next);
             result.edges.extend(
@@ -123,10 +119,6 @@ impl HostStim {
             .get(self.edges.partition_point(|e| e.0 <= tick))
             .map(|e| e.0)
     }
-}
-
-pub fn two_state(bits: &[Logic]) -> bool {
-    bits.iter().all(|b| matches!(b, Logic::Low | Logic::High))
 }
 
 #[cfg(test)]
@@ -152,7 +144,6 @@ mod tests {
                 2,
                 8,
                 Some(2),
-                false,
             )
         };
         assert!(parse("").unwrap().edges.is_empty());

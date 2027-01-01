@@ -2,7 +2,6 @@
 mod ac_stb;
 mod adc;
 mod backend;
-use backend::Backend;
 mod branch;
 mod checkpoint;
 mod dpi;
@@ -524,29 +523,12 @@ fn harness(
             },
         )
         .replace(
-            "@OBS_DPI@",
-            if map.rtl.is_empty() {
-                ""
-            } else {
-                "obs_flush(zams_tick($time));"
-            },
-        )
-        .replace(
             "@OPEN_DELAY@",
             if early_real {
                 "if (tick != 0) #0;"
             } else {
                 "#0;"
             },
-        )
-        .replace("@EARLY_REAL@", if early_real { "1" } else { "0" })
-        .replace(
-            "@DPI_BEFORE@",
-            split_only("before_reply = drives; pre_nba = ~pre_nba;"),
-        )
-        .replace(
-            "@DPI_AFTER@",
-            split_only("always @(pre_nba) after_reply <= drives;"),
         )
         .replace(
             "@PRE_DECL@",
@@ -1954,7 +1936,7 @@ struct SvDesign {
 fn compile_project(
     flags: &Flags,
     include_dirs: &[PathBuf],
-    backend: &Backend,
+    backend: &DigitalBackend,
 ) -> Result<(HdlProject, Vec<std::ffi::OsString>)> {
     let mut project = HdlProject::read(flags, include_dirs)?;
     project.validate(backend.id())?;
@@ -1982,38 +1964,24 @@ fn compile_project(
             *path = tool_path.into_owned();
         }
     }
-    if !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+    if !matches!(backend, DigitalBackend::Cmd(_)) {
         let sources = project.paths(Language::Sv);
         filelist::add_source_dirs(&mut project.includes, &sources);
     }
     let mut include_args = backend.include_args(&project.includes)?;
-    if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+    if matches!(backend, DigitalBackend::Cmd(_)) {
         crate::digital::engine_args(flags, &mut include_args);
     }
-    if matches!(backend, Backend::Verilator(_)) && project.defines.len() > 1 {
-        // Verilator diagnoses repeated -D names even before port discovery.
-        // Keep the last value in filelist-then-CLI order for both passes.
-        let mut seen = BTreeSet::new();
-        project.defines.reverse();
-        project
-            .defines
-            .retain(|d| seen.insert(d.split('=').next().unwrap().to_owned()));
-        project.defines.reverse();
-    }
     for mut define in project.defines.iter().cloned() {
-        if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
-            return Err("filelist defines require icarus, xezim or verilator".into());
+        if matches!(backend, DigitalBackend::Cmd(_)) {
+            return Err("filelist defines require icarus or xezim".into());
         }
-        // Xezim and Verilator expand a bare name to an empty token list.
+        // Xezim expands a bare name to an empty token list.
         // Normalize it for both port preprocessing and compilation.
         if !define.contains('=') {
             define.push_str("=1");
         }
-        if matches!(backend, Backend::Verilator(_)) {
-            include_args.push(format!("-D{define}").into());
-        } else {
-            include_args.extend(["-D".into(), define.into()]);
-        }
+        include_args.extend(["-D".into(), define.into()]);
     }
     Ok((project, include_args))
 }
@@ -2570,13 +2538,12 @@ impl Clock {
                 let pipe_only = controller
                     || matches!(
                         flags.get("--digital-backend").map(String::as_str),
-                        Some("sv-cmd" | "verilator")
+                        Some("sv-cmd")
                     );
                 if sync == "vpi" {
                     if pipe_only {
                         return Err(
-                            "--sync vpi does not support cmd, Verilator or external controllers"
-                                .into(),
+                            "--sync vpi does not support cmd or external controllers".into()
                         );
                     }
                     if !cfg!(unix) {
@@ -2660,9 +2627,9 @@ impl Session {
             let backend = map.sv_backend(flags)?;
             // Xezim 0.12.0 re-resolves native nets on every exchange.
             // Keep native SV available only for an explicit opt-in.
-            let xezim = matches!(backend, Backend::Sv(DigitalBackend::Xezim(_)));
+            let xezim = matches!(backend, DigitalBackend::Xezim(_));
             let portable = match backend {
-                Backend::Sv(DigitalBackend::Icarus(_)) | Backend::Verilator(_) => true,
+                DigitalBackend::Icarus(_) => true,
                 _ => map.portable_udn.unwrap_or(xezim),
             };
             if !portable && flags.get("--sync").is_some_and(|s| s == "auto") && quantum != Tick::Fs1
@@ -2803,16 +2770,14 @@ impl Session {
         let (mut project, include_args) = compile_project(flags, include_dirs, &backend)?;
         let (ports, include_args) =
             ports::validate(&mut project, top, &self.map, &backend, include_args)?;
-        // Xezim and Verilator run real-sensitive processes on their first
-        // settle. Icarus needs a delta to arm the DUT before changing the word.
-        let early_real = matches!(
-            backend,
-            Backend::Sv(DigitalBackend::Xezim(_)) | Backend::Verilator(_)
-        ) && self
-            .map
-            .packed_senses()
-            .iter()
-            .any(|p| ports.real.contains(&p.port));
+        // Xezim runs real-sensitive processes on its first settle. Icarus
+        // needs a delta to arm the DUT before changing the word.
+        let early_real = matches!(backend, DigitalBackend::Xezim(_))
+            && self
+                .map
+                .packed_senses()
+                .iter()
+                .any(|p| ports.real.contains(&p.port));
         Ok(self.map.design.get_or_init(|| SvDesign {
             project,
             early_real,
@@ -2892,7 +2857,7 @@ impl Session {
                 Ok(())
             })?;
             match backend {
-                Backend::Sv(DigitalBackend::Icarus(bin)) => {
+                DigitalBackend::Icarus(bin) => {
                     inputs.insert(
                         crate::digital::vvp_sibling(&bin)
                             .or_else(|| crate::digital::on_path("vvp"))
@@ -2900,8 +2865,7 @@ impl Session {
                     );
                     bin
                 }
-                Backend::Sv(DigitalBackend::Xezim(bin) | DigitalBackend::Cmd(bin))
-                | Backend::Verilator(bin) => bin,
+                DigitalBackend::Xezim(bin) | DigitalBackend::Cmd(bin) => bin,
             }
         };
         let bin = if program.components().count() == 1 {
@@ -2935,17 +2899,8 @@ impl Session {
             real,
             ..
         } = &design.ports;
-        let verilator = matches!(backend, Backend::Verilator(_));
-        if verilator && !map.rtl.is_empty() {
-            crate::outcome::field(
-                "observe_logic",
-                crate::quoted("two-state (Verilator, X/Z unavailable)"),
-            );
-        }
         let vpi_template;
-        let template = if verilator {
-            include_str!("cosim/dpi_harness.sv.in")
-        } else if self.vpi && !map.rtl.is_empty() {
+        let template = if self.vpi && !map.rtl.is_empty() {
             // The shim alone owns observations. Leave no SV callbacks or
             // ACK-delay flushes in the VPI harness.
             vpi_template = mode
@@ -2956,19 +2911,11 @@ impl Session {
         } else {
             mode.template()
         };
-        let mut sv = harness(map, top, real, stop, template, quantum, period);
-        if verilator && map.udn != 0 {
-            // DPI requests arrive after initial combinational evaluation.
-            // Verilator has no inactive #0 region.
-            sv = sv.replace("#0; if (cup", "if (cup");
-        }
+        let sv = harness(map, top, real, stop, template, quantum, period);
         let (dir, vpi, sv) = if self.vpi {
             #[cfg(unix)]
             {
                 use crate::digital::vpi;
-                let Backend::Sv(backend) = &backend else {
-                    return Err("--sync vpi does not support Verilator".into());
-                };
                 let dir = vpi::private_dir()?;
                 let schema = self.vpi_schema();
                 if schema.observe {
@@ -2976,7 +2923,7 @@ impl Session {
                 }
                 let lib = vpi::compile(
                     &dir,
-                    backend,
+                    &backend,
                     &[
                         format!("-DOFFER=\"{}\"", map.peer_offer(quantum)),
                         format!("-DDIGEST=\"{}\"", layout_digest(&map.peer_offer(quantum))),
@@ -3011,39 +2958,15 @@ impl Session {
         };
         // An SV-top command wrapper can compile these siblings instead of
         // cosim.sv. Keep the existing command argument list unchanged.
-        if verilator
-            || (matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
-                && mode == Mode::Event
-                && map.udn == 0)
-        {
-            dpi::write(
-                &dir.0,
-                map,
-                stop,
-                quantum,
-                if mode == Mode::Sampled { period } else { 0 },
-            )?;
+        if matches!(backend, DigitalBackend::Cmd(_)) && mode == Mode::Event && map.udn == 0 {
+            dpi::write(&dir.0, map, stop, quantum)?;
         }
         let wrapper = dir.0.join("cosim.sv");
         fs::write(&wrapper, sv)?;
-        let files = design.ports.dut_sources(&dir.0, map, verilator)?;
+        let files = design.ports.dut_sources(&dir.0, map)?;
         let mut sources: Vec<_> = files.iter().map(PathBuf::as_path).collect();
         sources.push(&wrapper);
         let harness_top = "zams_cosim_harness";
-        let backend = match backend {
-            Backend::Sv(backend) => backend,
-            Backend::Verilator(compiler) => {
-                let program = dpi::build(
-                    &compiler,
-                    &dir.0,
-                    harness_top,
-                    &sources,
-                    &include_args,
-                    design.ports.dpi_timing,
-                )?;
-                return backend::peer(dir, program, harness_top, Vec::new(), self.stop_fs());
-            }
-        };
         if map.udn != 0 && !map.portable_udn() {
             check_native_udn(&backend, &dir)?;
         }
@@ -3746,15 +3669,8 @@ fn exchange(
             return Err("invalid SV protocol frame header".into());
         };
         pending_blank = b"";
-        // Verilator primes real inputs in the first idle eval. The resolver
-        // can only be checked after that eval settles, before the first DRIVE.
-        if need_canary
-            && !(frame == "0"
-                && !awaiting_drives
-                && ipc_exchanges == 0
-                && !runner.xezim
-                && map.design.get().is_some_and(|d| d.early_real))
-        {
+        // The resolver check precedes the first public frame on every peer.
+        if need_canary {
             return Err("unexpected cosim frame".into());
         }
         let (time, drives) = frame
@@ -4467,7 +4383,10 @@ mod tests {
         let path = dir.0.join("project.f");
         fs::write(&path, "+define+CODE=2+code=3+FLAG=0 -f defaults.f dut.sv")?;
         fs::write(dir.0.join("defaults.f"), "-DW=1 -DW=2 +define+EMPTY")?;
-        fs::write(dir.0.join("dut.sv"), "module dut; endmodule")?;
+        fs::write(
+            dir.0.join("dut.sv"),
+            "module dut; localparam P = {`code, `W, `FLAG, `CODE `EMPTY, `EXPR}; endmodule",
+        )?;
         let mut flags = Flags::from([("-f".into(), path.display().to_string())]);
         add_defines(
             &mut flags,
@@ -4475,17 +4394,35 @@ mod tests {
                 .map(String::from)
                 .into(),
         )?;
-        let backend = Backend::Verilator("verilator".into());
-        let (_, args) = compile_project(&flags, &[], &backend)?;
+        // Icarus and Xezim take repeated definitions and keep the last one.
+        let backend = DigitalBackend::Icarus("iverilog".into());
+        let (project, args) = compile_project(&flags, &[], &backend)?;
         let defines: Vec<_> = args
-            .iter()
-            .filter_map(|arg| arg.to_str()?.strip_prefix("-D"))
+            .windows(2)
+            .filter(|pair| pair[0] == "-D")
+            .filter_map(|pair| pair[1].to_str())
             .collect();
         assert_eq!(
             defines,
-            ["code=3", "W=2", "FLAG=1", "CODE=5", "EMPTY=", "EXPR=a==b"]
+            [
+                "CODE=2",
+                "code=3",
+                "FLAG=0",
+                "W=1",
+                "W=2",
+                "EMPTY=1",
+                "CODE=4",
+                "FLAG=1",
+                "CODE=5",
+                "EMPTY=",
+                "EXPR=a==b"
+            ]
         );
-        Ok(())
+        ports::inspect_sources(&project, &backend, args, |_, words, _| {
+            let src = words.concat();
+            assert!(src.contains("P={3,2,1,5,a==b};"), "{src}");
+            Ok(())
+        })
     }
 
     #[test]

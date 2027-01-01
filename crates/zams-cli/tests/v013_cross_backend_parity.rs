@@ -3,10 +3,10 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+#[path = "cosim/retired.rs"]
+mod retired;
 #[path = "support/test_dir.rs"]
 mod test_dir;
-#[path = "cosim/verilator.rs"]
-mod verilator;
 #[path = "support/xezim.rs"]
 mod xezim;
 
@@ -76,24 +76,6 @@ module dut(input [2:0] rx, output [3:0] bus, output leak,
     assign pad = norton_thv(1, 2.0, 4.0);
     assign pad = norton_isrc(1, -1.0);
     assign pad = norton_thv(rx[0], 0.5, 2.0);
-endmodule
-"#;
-
-// Verilator carries aval on the pins and bval in the DPI package.
-const DPI: &str = r#"`timescale 1ps/1fs
-import zams_norton_pkg::*;
-module dut(input [2:0] rx, output [3:0] bus, output leak,
-           input real sample, output real echo, output [63:0] raw,
-           input [63:0] pad, output [63:0] pad__g, pad__j);
-    import zams_norton_pkg::*;
-    assign zams_dpi::sense_four_state = '1;
-    assign zams_dpi::drive_bval = {2'b11, zams_dpi::sense_bval};
-    assign bus = {1'b0, rx};
-    assign leak = 1'b0;
-    always @* echo = sample;
-    assign raw = rx[0] ? 64'd1 : 64'h8000000000000000;
-    __zams_norton_resolve #(3) sum({norton_thv(rx[0], 0.5, 2.0),
-        norton_thv(1, 2.0, 4.0), norton_isrc(1, -1.0)}, pad__g, pad__j);
 endmodule
 "#;
 
@@ -309,10 +291,6 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
             ]);
             VERYL
         }
-        "verilator" => {
-            verilator::configure(&mut cmd);
-            DPI
-        }
         _ => {
             cmd.args(["--sync", sync]);
             SV
@@ -469,9 +447,22 @@ fn iverilog_portable_and_vpi_zero_ulp() {
 
 #[test]
 fn verilator_dpi_zero_ulp() {
-    if verilator::available() {
-        compare("verilator", Path::new("verilator"), "dpi");
+    // Run from a directory without inputs. The selection fails first.
+    let dir = Dir(test_dir::create("cosim-parity"));
+    for sync in ["sv", "vpi"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&dir.0).args([
+            "cosim",
+            "--sv",
+            "dut.sv",
+            "--digital-backend",
+            "verilator",
+            "--sync",
+            sync,
+        ]);
+        retired::check(&cmd.output().unwrap());
     }
+    assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {

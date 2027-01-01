@@ -547,18 +547,6 @@ fn stale_peers_stop_before_sense_and_checkpoint_rejects_v2() {
         r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
     );
     executable::write(&b.0.join("compiler"), "#!/bin/sh\nexec iverilog \"$@\"\n").unwrap();
-    executable::write(
-        &b.0.join("dpi"),
-        r#"#!/usr/bin/env python3
-from pathlib import Path
-import sys,shutil
-obj=Path(sys.argv[sys.argv.index("--Mdir")+1])
-obj.mkdir(exist_ok=True)
-top=sys.argv[sys.argv.index("--top-module")+1]
-shutil.copy(Path(__file__).with_name("peer"),obj/("V"+top))
-"#,
-    )
-    .unwrap();
     let script = r#"#!/usr/bin/env python3
 import os,sys,socket,hashlib
 from pathlib import Path
@@ -600,14 +588,14 @@ else:
         if digest:(base/"sense").touch()
         sys.exit(2)
     (base/"checked").touch()
-    send((v+b" " if kind in ("vpi","dpi") else b"")+b"0"*64)
-if kind in ("vpi","dpi"):send(b"ZAMS_COSIM 0")
+    send((v+b" " if kind=="vpi" else b"")+b"0"*64)
+if kind=="vpi":send(b"ZAMS_COSIM 0")
 if reader.readline():(base/"sense").touch()
 "#;
     for file in ["peer", "vvp"] {
         executable::write(&b.0.join(file), script).unwrap();
     }
-    for backend in ["cmd", "celox", "celox-veryl", "vpi", "dpi"] {
+    for backend in ["cmd", "celox", "celox-veryl", "vpi"] {
         for fault in ["V1", "V2", "empty", "digest", "cap", "exit"] {
             for name in ["started", "checked"] {
                 let _ = fs::remove_file(b.0.join(name));
@@ -640,7 +628,6 @@ if reader.readline():(base/"sense").touch()
                     "--digital-bin",
                     "./compiler",
                 ]),
-                "dpi" => cmd.args(["--digital-backend", "verilator", "--digital-bin", "./dpi"]),
                 _ => cmd.args(["--digital-backend", backend, "--digital-bin", "./peer"]),
             };
             let o = cmd.output().unwrap();
@@ -669,7 +656,7 @@ fn common_electrical_syntax_reports_the_source_line() {
         "EE_pkg::EEnet other;",
     ] {
         b.pad(drive);
-        for backend in ["icarus", "xezim", "verilator", "celox", "cmd"] {
+        for backend in ["icarus", "xezim", "celox", "cmd"] {
             let o = b.sim(
                 "dut",
                 &["--digital-backend", backend, "--digital-bin", "/bin/false"],
@@ -722,7 +709,7 @@ endmodule"
             "extra.sv",
             &format!("import zams_norton_pkg::*;\n{extra}\n"),
         );
-        for backend in ["icarus", "xezim", "verilator", "celox", "cmd"] {
+        for backend in ["icarus", "xezim", "celox", "cmd"] {
             let o = b.sim(
                 "driver",
                 &[

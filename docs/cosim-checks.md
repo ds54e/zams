@@ -59,9 +59,8 @@ sample. Delay `$finish` past the edge to allow nonblocking assignments to settle
 You can also put `"rtl":[{"name":"state","path":"u_ctl.state"}]` under
 `observe` in the map. With `--observe`, the combined selection is sorted
 by path. Map-only SV harness observation retains map order and requires
-`--sync sv` with ticks of 10 fs or longer. Verilator uses its two-state DPI
-harness. Logic signals can be 1 to 1024 bits wide. Unpacked arrays are
-unsupported. The sidecar begins with
+`--sync sv` with ticks of 10 fs or longer. Logic signals can be 1 to 1024
+bits wide. Unpacked arrays are unsupported. The sidecar begins with
 `#zams.observe/1` and contains tab-separated integer femtoseconds,
 name and value. Real values use `r` followed by the 16 hexadecimal digits
 of their IEEE 754 binary64 representation. Event queries display observed
@@ -195,7 +194,7 @@ Invalid maps give exit 3 with one of these codes.
 Use `cosim --actimes` and `--stbtimes` together or separately to measure
 the circuit at committed exchanges. This three-pole amplifier changes
 feedback at 10 ns. The two sweeps capture the settled states on either
-side of the change. Use Icarus, Xezim or Verilator.
+side of the change. Use Icarus or Xezim.
 
 ```sh
 cat > amp.sp <<'SPICE'

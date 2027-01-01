@@ -2,9 +2,6 @@ use super::{column, Bench};
 
 #[test]
 fn verilator_primes_real_inputs_before_checking_pad_resolution() {
-    if !super::verilator::available() {
-        return;
-    }
     let b = Bench::new();
     b.put(
         "dut.sp",
@@ -28,19 +25,24 @@ fn verilator_primes_real_inputs_before_checking_pad_resolution() {
                  assign pad = {drive};\nendmodule\n"
             ),
         );
-        let run = |threads| {
-            b.recording(
-                "dut.sp",
-                "sar",
-                threads,
-                &["--digital-backend", "verilator", "--threads", threads],
-            );
-            let mut wave = b.wave(&format!("{threads}.zwf"));
-            let v = column(&mut wave, "v(pad)");
-            assert!((v.last().unwrap() - 0.8).abs() < 1e-12, "{net}: {v:?}");
-            v.into_iter().map(f64::to_bits).collect::<Vec<_>>()
-        };
-        assert_eq!(run("1"), run("4"));
+        for (backend, bin) in super::sv_compilers() {
+            let run = |threads| {
+                b.recording(
+                    "dut.sp",
+                    "sar",
+                    threads,
+                    &super::native(backend, &bin, &["--threads", threads]),
+                );
+                let mut wave = b.wave(&format!("{threads}.zwf"));
+                let v = column(&mut wave, "v(pad)");
+                assert!(
+                    (v.last().unwrap() - 0.8).abs() < 1e-12,
+                    "{backend} {net}: {v:?}"
+                );
+                v.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(run("1"), run("4"));
+        }
     }
 }
 

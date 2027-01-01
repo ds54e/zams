@@ -161,9 +161,6 @@ fn held_drive_drains_observations_through_the_verified_cut() {
     assert_eq!(held("icarus", "obs.ckp", &["--no-wave"]), expected);
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(super::xezim::binary().map(|exe| ("xezim", exe)));
-    if super::verilator::available() {
-        peers.push(("verilator", "verilator".into()));
-    }
     for (backend, exe) in peers {
         let path = format!("{backend}.observe");
         let extra = [

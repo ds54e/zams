@@ -11,6 +11,124 @@ schema = 1
 # Rev 3.1 Wave 1 retained each test under its existing name. Removed CLI
 # spellings are exercised as migration errors, and numerical checks use the
 # new syntax. Wave 2 moves are recorded below.
+#
+# v0.83.0 retired the Verilator DPI backend. Each test below keeps its path,
+# name and cfg, so no move or feature_removal record applies. Bodies were
+# converted in one of three ways.
+# 1. Selecting Verilator is checked as an exit 3 migration error and nothing
+# else runs: verilator_alias_selects_the_same_dpi_compiler,
+# verilator_deprecation_warns_once_on_stderr_and_preserves_json,
+# verilator_passive, verilator_power.
+# 2. Behavior that other peers support is checked on Icarus, and on Xezim if
+# installed. Some of these tests also check the migration error.
+# 3. Tests of several backends drop the Verilator case or expect the migration
+# error. Unit tests follow the removed parameters.
+#
+# crates/zams-cli/src/cosim.rs
+#   verilator_uses_the_last_definition_of_each_macro
+# crates/zams-cli/src/cosim/backend.rs
+#   verilator_alias_selects_the_same_dpi_compiler
+# crates/zams-cli/src/cosim/dpi.rs
+#   dpi_rejects_bad_frames_and_invalid_transitions
+#   verilator_sv_top_replays_event_transcript
+# crates/zams-cli/src/cosim/dtl.rs
+#   ordering_and_endianness
+# crates/zams-cli/src/cosim/event_tests.rs
+#   early_real_open_does_not_authorize_drive_before_the_canary
+# crates/zams-cli/src/cosim/ports.rs
+#   real_wrapper_keeps_mixed_norton_words_in_map_order
+#   packed_real_wrapper_needs_no_conversion
+#   specify_paths_require_effective_units_except_for_literal_zero_2117
+#   specify_paths_only_count_in_reachable_cells_2117
+#   only_reachable_top_level_delay_lists_count_as_edge_delays_2104
+# crates/zams-cli/src/cosim/ports/sky130.rs
+#   require_a_single_unconditional_canary_on_the_selected_top
+# crates/zams-cli/src/cosim/ports/timing.rs
+#   dpi_preprocessing_follows_delay_precision_and_falling_edges
+#   follows_senses_through_assignments_and_child_connections
+#   generated_scopes_do_not_create_module_level_startup_paths
+#   only_sense_driven_bits_arm_at_open
+#   member_assignment_does_not_arm_a_local_clock
+#   gated_and_delayed_edges_wait_for_transitions
+#   header_imports_preserve_parameters_and_body_delays
+#   absolute_time_literals_round_half_up_at_scope_precision
+#   package_delay_and_clocking_skew
+#   shorthand_parameter_overrides_are_not_delays
+#   rounds_min_typ_max_without_splitting_packages_or_conditionals
+#   enclosing_precision_survives_nested_scopes_and_virtual_interfaces
+#   rejects_precision_coarser_than_the_effective_time_unit
+# crates/zams-cli/src/cosim/project.rs
+#   typed_units_follow_nested_lists_and_backend_capabilities
+#   explicit_open_obeys_the_formal_language_and_backend
+# crates/zams-cli/src/cosim/wire_batch.rs
+#   rejects_unknown_format_and_non_controller_transports
+# crates/zams-cli/tests/cosim.rs
+#   bare_defines_have_numeric_values_in_cli_and_filelists
+#   verilator_package_delay_and_clocking_skew_across_files
+#   verilator_preserves_header_parameters_and_rounds_absolute_delays
+#   verilator_rounds_each_delay_at_its_own_precision
+#   verilator_rounds_intra_assignment_continuous_and_net_delays
+#   verilator_arms_derived_resets_but_not_register_driven_child_clocks
+#   verilator_startup_skips_generated_reset_instances
+#   verilator_initial_async_reset_precedes_the_first_clock
+#   auto_connect_rejects_ascending_sv_even_with_width_only_celox_ports
+#   raw_pad_procedural_reads_follow_the_pullup
+#   raw_pad_rejects_child_and_gate_drives_but_preserves_direct_assign
+#   ten_ps_nba_clock_captures_new_sense_at_event_deadline
+#   verilator_deprecation_warns_once_on_stderr_and_preserves_json
+#   verilator_dpi_preempts_deadlines_in_dut_time_units
+#   zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints
+#   digital_options_validate_before_loading_the_deck
+#   digital_engine_validation_precedes_loading_the_deck
+# crates/zams-cli/tests/cosim/adc.rs
+#   adc_spectrum_waits_for_a_known_strobe_before_reset_2110
+# crates/zams-cli/tests/cosim/checkpoint.rs
+#   held_drive_drains_observations_through_the_verified_cut
+# crates/zams-cli/tests/cosim/hdl_project.rs
+#   vhdl_dependencies_require_a_capable_backend_before_compilation
+# crates/zams-cli/tests/cosim/mc.rs
+#   issue_1004_failing_dut_assertion_is_visible_in_cosim_and_mc
+# crates/zams-cli/tests/cosim/portable.rs
+#   verilator_primes_real_inputs_before_checking_pad_resolution
+# crates/zams-cli/tests/cosim/subps.rs
+#   timing_checks_do_not_pass_with_dropped_delays_2104_2117
+# crates/zams-cli/tests/cosim/sv_top.rs
+#   nested_instances_exchange_logic_and_real_on_verilator_dpi
+# crates/zams-cli/tests/cosim/vpi.rs
+#   observe_verilator_uses_the_two_state_dpi_harness
+# crates/zams-cli/tests/suite_l10_dogfood/v0161_dogfood_analysis_cosim.rs
+#   cosim_verilator_rejects_unadapted_four_state_release
+# crates/zams-cli/tests/suite_l11_v017_v022/v0190_dogfood_cosim13.rs
+#   real_input_delivers_dc_once_and_replays_across_peers_825
+# crates/zams-cli/tests/suite_l11_v017_v022/v0200_dogfood_v0190_fixes.rs
+#   issue_831_norton_net_cannot_bypass_logic_masks
+# crates/zams-cli/tests/suite_l12_v023_v027/v0240_observe.rs
+#   verilator_passive
+#   xezim_rejects_non_signal_paths
+#   verilator_rejects_non_signal_paths
+#   real_observations_preserve_binary64
+#   sv_observation_uses_the_declaring_scope
+#   sv_observation_respects_import_precedence_and_case_generate
+# crates/zams-cli/tests/suite_l12_v023_v027/v0271_dtl.rs
+#   four_state_noop_and_sample_grid
+#   verilator_binary_replay
+# crates/zams-cli/tests/suite_l13_v028_v034/v033_eenet_svrnm.rs
+#   stale_peers_stop_before_sense_and_checkpoint_rejects_v2
+#   common_electrical_syntax_reports_the_source_line
+#   indirect_eenet_drives_are_rejected_before_backend_launch
+# crates/zams-cli/tests/suite_l7_v012/v012_xezim_backend_auto.rs
+#   explicit_sv_choices_bypass_discovery
+# crates/zams-cli/tests/suite_l8_v013_v014/v013_cosim_v2_backends.rs
+#   runner_v2_multiword_logic_real_and_norton_zero_ulp
+# crates/zams-cli/tests/v013_cross_backend_parity.rs
+#   verilator_dpi_zero_ulp
+# crates/zams-cli/tests/v0380_cosim_power.rs
+#   verilator_power
+#   power_checkpoint_preserves_a_dip_across_sv_peers
+#   sky130_checks_the_four_state_transport_of_the_selected_peer
+# crates/zams-cli/tests/v0420_cosim_isolation.rs
+#   masked_and_opaque_peers_must_prove_the_requested_slots
+#   issue_1019_dpi_masks_after_module_blocks_preserve_isolation_events
 
 # [[move]]
 # from = "crates/old/tests/regression.rs"

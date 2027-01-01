@@ -349,7 +349,6 @@ mod tests {
         for args in [
             "--digital-backend icarus",
             "--digital-backend xezim",
-            "--digital-backend verilator",
             "--digital-backend auto",
             "--digital-backend sv-cmd",
             "--digital-backend cmd --sync vpi",

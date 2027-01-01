@@ -3,6 +3,8 @@
 #[cfg(unix)]
 #[path = "../support/executable.rs"]
 mod executable;
+#[path = "../cosim/retired.rs"]
+mod retired;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 
@@ -471,32 +473,25 @@ echo 'module dut(input [0:0] a, output [0:0] y, output [1:0] data); endmodule'
 #[test]
 fn cosim_verilator_rejects_unadapted_four_state_release() {
     let case = Case::new("release\nVdd vdd 0 1\nRpull vdd y 1k\n.tran 1p 4p\n.end\n");
-    let reject = |mask: &str| {
-        let out = case.run(&[
-            "cosim",
-            "--netlist",
-            "dut.sp",
-            "--sv",
-            "dut.sv",
-            "--connect",
-            "map.json",
-            "--top",
-            "dut",
-            "--digital-backend",
-            "verilator",
-            "--wave-out",
-            "out.zwf",
-        ]);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success()
-                && err.contains("Verilator DPI")
-                && err.contains("two-state")
-                && err.contains(mask),
-            "{out:?}"
-        );
+    let args = [
+        "cosim",
+        "--netlist",
+        "dut.sp",
+        "--sv",
+        "dut.sv",
+        "--connect",
+        "map.json",
+        "--top",
+        "dut",
+        "--wave-out",
+        "out.zwf",
+        "--digital-backend",
+    ];
+    let reject = || {
+        retired::check(&case.run(&[&args[..], &["verilator"]].concat()));
         assert!(!case.0.join("out.zwf").exists());
     };
+    let icarus = Command::new("iverilog").arg("-V").output().is_ok();
     for (bit, settings) in [
         ('z', r#""rz":"inf""#),
         ('x', r#""r_off":2000"#),
@@ -511,10 +506,23 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
         }}}}}}"#
             ),
         );
-        case.write("dut.sv", &format!(
-            "module dut(output y); // assign zams_dpi::drive_bval = '1;\nassign y = 1'b{bit}; endmodule"
-        ));
-        reject("drive_bval");
+        case.write(
+            "dut.sv",
+            &format!("module dut(output y); assign y = 1'b{bit}; endmodule"),
+        );
+        reject();
+        if icarus && bit == 'z' {
+            // A four-state peer releases the pad to its pull-up.
+            case.success(&[&args[..], &["icarus"]].concat());
+            let wave = fs::File::open(case.0.join("out.zwf")).unwrap();
+            let mut wave = zams_cli::zwf::Reader::open(std::io::BufReader::new(wave)).unwrap();
+            let i = wave.labels().iter().position(|s| s == "v(y)").unwrap();
+            let rows = wave.rows();
+            for v in wave.samples(i, 0..rows).unwrap() {
+                assert!((v - 1.).abs() < 1e-5, "{settings}: {v}");
+            }
+            fs::remove_file(case.0.join("out.zwf")).unwrap();
+        }
     }
     case.write(
         "map.json",
@@ -527,5 +535,5 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
         "dut.sv",
         "module dut(input a, output y); assign y = a; endmodule",
     );
-    reject("sense_four_state");
+    reject();
 }

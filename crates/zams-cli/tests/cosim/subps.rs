@@ -376,14 +376,13 @@ fn timing_checks_do_not_pass_with_dropped_delays_2104_2117() {
             "a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}},
             "checks":{"setup_hold":[{"name":"io","data":"q","clock":"a","setup_ps":200,"hold_ps":0}]}}"#,
     );
-    let verilator = super::verilator::available();
     let xezim = xezim::binary();
     const UNUSED: &str = "module unused(output X, input A); buf #(100,900) (X,A); endmodule";
-    for (driver, library, unsupported) in [
-        ("buf #(100,900) (q, r);", "", Some("RISEFALLDLY")),
-        ("dly u(q, r);", "", Some("specify")),
-        ("buf #900 (q, r);", "", None),
-        ("buf #900 (q, r);", UNUSED, None),
+    for (driver, library) in [
+        ("buf #(100,900) (q, r);", ""),
+        ("dly u(q, r);", ""),
+        ("buf #900 (q, r);", ""),
+        ("buf #900 (q, r);", UNUSED),
     ] {
         // The specify path is unreachable in the buf cases.
         b.put(
@@ -427,21 +426,7 @@ fn timing_checks_do_not_pass_with_dropped_delays_2104_2117() {
         if let Some(bin) = &xezim {
             violation(run("xezim", bin.to_str().unwrap()));
         }
-        if verilator {
-            let out = run("verilator", "verilator");
-            // Verilator 5.020 diagnoses even unused cells at parse time.
-            // If the compiler accepts that library, the live delay must still apply.
-            if library == UNUSED && out.status.code() == Some(3) {
-                let err = String::from_utf8_lossy(&out.stderr);
-                assert!(err.contains("%Error-RISEFALLDLY"), "{err}");
-            } else if let Some(reason) = unsupported {
-                let err = String::from_utf8_lossy(&out.stderr);
-                assert_eq!(out.status.code(), Some(3), "{driver}: {out:?}");
-                assert!(err.contains(reason), "{driver}: {out:?}");
-            } else {
-                violation(out);
-            }
-        }
+        super::retired::check(&run("verilator", "verilator"));
     }
 }
 

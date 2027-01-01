@@ -402,15 +402,15 @@ impl Monitor {
                 let proof = map.design.get().and_then(|d| d.ports.power.as_ref())
                     .ok_or_else(|| crate::outcome::input("BACKEND_LACKS_4STATE_POWER: opaque peer cannot prove four-state isolation"))?;
                 for cell in &domain.cells {
-                    proof.check(&cell.name, cell.slot, self.drives)?;
-                    if let Some((name, slot, _)) = &cell.enable {
-                        proof.check(name, *slot, self.drives)?;
+                    proof.check(&cell.name)?;
+                    if let Some((name, _, _)) = &cell.enable {
+                        proof.check(name)?;
                     }
                 }
             }
-            let Some(canary) = &domain.canary else {
+            if domain.canary.is_none() {
                 continue;
-            };
+            }
             if held {
                 return Err(crate::outcome::input(
                     "SKY130 requires live exchanges after restore",
@@ -425,13 +425,6 @@ impl Monitor {
                 })?
                 .as_ref()
                 .map_err(crate::outcome::input)?;
-            // A constant zero mask can turn an unpowered X into an apparent
-            // low. Require the live canary to exercise the mask on power loss.
-            if proof.masked && !canary.off_x {
-                return Err(crate::outcome::input(
-                    "SKY130 on a two-state peer requires sky130_off_x=1 and a live X via drive_bval",
-                ));
-            }
             for reset in &domain.resets {
                 if !proof.scalar_ports.contains(&reset.name) {
                     return Err(crate::outcome::input(format!(

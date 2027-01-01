@@ -1006,9 +1006,6 @@ endmodule",
 
 #[test]
 fn observe_verilator_uses_the_two_state_dpi_harness() {
-    if !super::verilator::available() {
-        return;
-    }
     let b = observe_fixture();
     b.put(
         "dut.sv",
@@ -1019,17 +1016,17 @@ module sar(input a,output q);
     assign q=a;
 endmodule",
     );
-    success(b.cosim(
-        "dut.sp",
-        &[
-            "--digital-backend",
-            "verilator",
-            "--observe",
-            "state,a",
-            "--observe-out",
-            "rtl.observe",
-        ],
-    ));
+    let observe = [
+        "--observe",
+        "state,a",
+        "--observe-out",
+        "rtl.observe",
+        "--digital-backend",
+    ];
+    super::retired::check(&b.cosim("dut.sp", &[&observe[..], &["verilator"]].concat()));
+    assert!(!b.0.join("rtl.observe").exists());
+    // A four-state backend records the same two-state design.
+    success(b.cosim("dut.sp", &[&observe[..], &["icarus"]].concat()));
     assert_eq!(
         b.bytes("rtl.observe"),
         b"#zams.observe/1\n0\ta\t0\n0\tstate\t0\n3000\tstate\t1\n7000\tstate\t0\n"

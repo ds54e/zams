@@ -6,7 +6,7 @@ use std::process::Command;
 #[path = "../../tests/support/executable.rs"]
 mod executable;
 #[path = "../../tests/support/xezim.rs"]
-mod xezim;
+pub(super) mod xezim;
 
 fn scripted_host(backend: DigitalBackend) -> Result<()> {
     let dir = Scratch::new()?;
@@ -125,12 +125,16 @@ fn early_real_open_does_not_authorize_drive_before_the_canary() -> Result<()> {
         "pad\nVdd vdd 0 1\nVx x 0 0.6\nRp pad vdd 1k\n.tran 1p 4p\n.end\n",
     )?;
     let decks = [(String::new(), load_deck(&netlist, &Flags::new())?)];
-    for backend in ["icarus", "verilator"] {
+    // Xezim resolves real inputs early. Neither backend may send a frame first.
+    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+    peers.extend(xezim::binary().map(|exe| ("xezim", exe)));
+    for (backend, exe) in peers {
         let flags = Flags::from([
             ("--sync".into(), "sv".into()),
             ("--top".into(), "dut".into()),
             ("--sv".into(), source.display().to_string()),
             ("--digital-backend".into(), backend.into()),
+            ("--digital-bin".into(), exe.display().to_string()),
         ]);
         let map = Map::parse(
             r#"{"schema_version":3,"structure":{"ports":{
@@ -139,7 +143,7 @@ fn early_real_open_does_not_authorize_drive_before_the_canary() -> Result<()> {
         )?;
         let session = Session::new(&flags, map, 4. * PS, Clock::from_flags(&flags)?)?;
         let design = session.inspect_sv(&flags, &[])?;
-        assert_eq!(design.early_real, backend == "verilator");
+        assert_eq!(design.early_real, backend == "xezim");
 
         let peer = dir.0.join(backend);
         let sensed = dir.0.join(format!("{backend}.sense"));
@@ -168,7 +172,7 @@ echo '{SV_TAG} 0 0 0000000000000000 0000000000000000'
                 && err.contains("unexpected cosim frame"),
             "{err}"
         );
-        assert_eq!(sensed.exists(), backend == "verilator");
+        assert!(!sensed.exists());
     }
     Ok(())
 }

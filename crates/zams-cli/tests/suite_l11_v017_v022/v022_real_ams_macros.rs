@@ -1,9 +1,11 @@
 #![cfg(unix)]
 
-//! Mandatory live VPI and DPI runs. A timed RTL clock can preempt an analog
+//! Mandatory live runs over VPI and the SystemVerilog pipe. A timed RTL clock can preempt an analog
 //! reservation, even when no receiver crossing was predicted at that edge.
 #[path = "../support/test_dir.rs"]
 mod test_dir;
+#[path = "../support/xezim.rs"]
+mod xezim;
 
 use std::{fs, io::Cursor, path::PathBuf, process::Command};
 use zams_cli::zwf::Reader;
@@ -107,8 +109,11 @@ impl Wave {
 
     fn coupled_with_args(name: &str, rows: u64, args: &[&str]) -> Self {
         let vpi = run(name, "icarus", "vpi", args);
-        let dpi = run(name, "verilator", "sv", args);
-        vpi.check(&dpi, name);
+        let pipe = run(name, "icarus", "sv", args);
+        vpi.check(&pipe, name);
+        if xezim::binary().is_some() {
+            vpi.check(&run(name, "xezim", "sv", args), name);
+        }
         let reader = Reader::open(Cursor::new(vpi.wave)).unwrap();
         assert_eq!(reader.rows(), rows);
         Self(reader)

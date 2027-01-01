@@ -262,12 +262,6 @@ impl Default for Electrical {
 }
 
 impl Electrical {
-    pub(super) fn requires_release(&self) -> bool {
-        self.explicit_rz
-            || self.ie.r_off.is_some()
-            || self.ie.model.rz != IeParams::default().model.rz
-    }
-
     pub fn rails_for(&self, bit: usize) -> &[String; 2] {
         self.bit_rails.get(bit).unwrap_or(&self.rails)
     }
@@ -821,7 +815,7 @@ pub(crate) struct Map {
     pub(super) input_policy: super::project::InputPolicy,
     // Controllers and IE reports have no compiled SV harness.
     pub(super) fallback_ranges: BTreeMap<String, (i128, i128)>,
-    pub(super) backend: std::sync::OnceLock<super::Backend>,
+    pub(super) backend: std::sync::OnceLock<super::DigitalBackend>,
     pub(super) design: std::sync::OnceLock<super::SvDesign>,
     pub(super) capture: Option<Capture>,
     pub(super) rtl: Vec<(String, String)>,

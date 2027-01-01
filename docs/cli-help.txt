@@ -1269,11 +1269,9 @@ Inputs (mix positional files and flags, one per role)
   --config CONFIG             JSON, amsd or IEEE view and interface-element settings
 
 Digital simulation
-  --digital-backend icarus|xezim|verilator|celox|cmd|sv-cmd
+  --digital-backend icarus|xezim|celox|cmd|sv-cmd
                               Defaults to Xezim or Icarus for SV, Celox for Veryl or mixed designs
                               Xezim requires 0.12.0+. Use sv-cmd for an SV harness wrapper
-                              Verilator is deprecated. Removal is planned for v0.83.0,
-                              subject to qualification. Use celox, xezim, or icarus.
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Celox or cmd execution engine
   --wire-format hex|binary-batch     Default hex. Binary batches require V4 stdio
@@ -2028,10 +2026,7 @@ Measurements
                  Before ON, an inactive clamp forces X and fails isolation. Unknown
                  enables or latch values give X and INCONCLUSIVE. Violations bind
                  even in report_only. Use four-state scalar top ports on Icarus or
-                 Xezim, or explicit per-bit DPI masks on Verilator. No cmd peers.
-                 Verilator needs sense_four_state plus a read of sense_bval for
-                 each input. Drive each output mask bit from a scalar input
-                 (optionally inverted) or a bit of zams_dpi::sense_bval.
+                 Xezim. No cmd peers.
                  MAP hysteresis_v (V) widens both thresholds outwards by that
                  amount. Current hysteresis is unsupported. Deck parameter
                  cosim_power_vdd__dwell_fs qualifies both rail edges. These options
@@ -2047,10 +2042,7 @@ Measurements
                  Use four-state scalar terminals. The canary must follow VPWR through
                  live ON and BROWNOUT samples. For SKY130 power-good models, compile
                  with -DUSE_POWER_PINS and set cosim_power_vdd__sky130_off_x=1 to
-                 expect X while unpowered. Verilator requires this X response.
-                 Connect a second output on the same cell directly to the canary's
-                 drive_bval bit via a scalar wire. Use one wire or 1-bit literal per
-                 drive in the mask. Unknown supply pins or resets cannot pass.
+                 expect X while unpowered. Unknown supply pins or resets cannot pass.
   setup_hold     Array of {name, data, clock} with optional setup_ps, hold_ps, clock_edge
                  and data_edge (rising|falling|both). Reports physical and
                  wire-visible slack on mapped bits. Limits bind unless report_only is true.

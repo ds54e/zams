@@ -349,7 +349,7 @@ With observation enabled, append one `#index:hexpath` field per UTF-8
 path in zero-based order. The host checks the whole line and replies
 with the lowercase SHA-256 hex digest of the offer excluding LF.
 The runner verifies and echoes the digest.
-SV and DPI harnesses and the VPI shim prefix the echo with
+The SV harness, `sv-cmd` DPI functions and the VPI shim prefix the echo with
 `ZAMS_COSIM_RUNNER_V4 ` to separate it from DUT output. The VPI socket also
 starts with the version on its own line. Each handshake message ends with LF.
 Any disagreement aborts before Sense. Island scheduling keeps the sealed bridge image format unchanged.

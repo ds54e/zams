@@ -9,8 +9,8 @@ mod executable;
 #[path = "../src/cosim/layout.rs"]
 mod layout;
 use wave_a::result;
-#[path = "cosim/verilator.rs"]
-mod verilator;
+#[path = "cosim/retired.rs"]
+mod retired;
 #[path = "support/wave_a.rs"]
 mod wave_a;
 #[path = "support/xezim.rs"]
@@ -103,15 +103,10 @@ fn run(b: &Bench, backend: &str, flags: &[&str], code: i32) -> String {
         flags,
     ]
     .concat();
-    let result = if backend == "verilator" {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zams"));
-        verilator::configure(&mut cmd);
-        let result = cmd.current_dir(&b.0).args(&args).output().unwrap();
-        assert_eq!(result.status.code(), Some(code), "{result:?}");
-        result
-    } else {
-        b.run(&args, code)
-    };
+    let result = b.run(&args, code);
+    if backend == "verilator" {
+        retired::check(&result);
+    }
     String::from_utf8(result.stdout).unwrap()
 }
 
@@ -158,12 +153,7 @@ cd "$(dirname "$0")"
 }
 
 fn parity(backend: &str, program: &str) {
-    let available = if backend == "verilator" {
-        verilator::available()
-    } else {
-        installed(program)
-    };
-    if !available {
+    if !installed(program) {
         eprintln!("Skipping {backend}: {program} unavailable");
         return;
     }
@@ -241,7 +231,6 @@ fn parity(backend: &str, program: &str) {
             ),
             _ => {
                 let drive = match backend {
-                    "verilator" if unknown => "1'b1; assign zams_dpi::drive_bval = ~good",
                     _ if unknown => "good ? 1'b1 : 1'bx",
                     _ => "1'b1",
                 };
@@ -269,7 +258,12 @@ fn xezim_power() {
 }
 #[test]
 fn verilator_power() {
-    parity("verilator", "verilator");
+    // No mode may fall back to a backend that supports the power checks.
+    let b = bench();
+    for mode in ["sampled", "event"] {
+        run(&b, "verilator", &["--mode", mode], 3);
+        assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
+    }
 }
 #[cfg(unix)]
 #[test]
@@ -659,7 +653,6 @@ fn power_checkpoint_preserves_a_dip_across_sv_peers() {
     let peers: Vec<_> = [
         ("icarus", installed("iverilog")),
         ("xezim", installed("xezim")),
-        ("verilator", verilator::available()),
     ]
     .into_iter()
     .filter_map(|(peer, present)| present.then_some(peer))
@@ -1042,7 +1035,6 @@ endmodule
 fn sky130_checks_the_four_state_transport_of_the_selected_peer() {
     let b = gates();
     let xezim = installed("xezim");
-    let verilator = verilator::available();
     let pg = GATES
         .replace("inout wire", "input wire")
         .replace("A & VPWR & VPB & ~VGND & ~VNB", "VPWR ? A : 1'bx")
@@ -1057,21 +1049,8 @@ fn sky130_checks_the_four_state_transport_of_the_selected_peer() {
             "INCONCLUSIVE"
         );
     }
-    if verilator {
-        // Coercion of X to zero looks just like a correct low canary.
-        let out = run(&b, "verilator", &flags, 3);
-        assert!(out.contains("drive_bval"), "{out}");
-        b.put(
-            "dut.sv",
-            &pg.replace(
-                "assign rst_n",
-                "assign zams_dpi::drive_bval = 0; assign rst_n",
-            ),
-        );
-        let out = run(&b, "verilator", &flags, 3);
-        assert!(out.contains("sky130_off_x"), "{out}");
-        b.put("dut.sv", &pg);
-    }
+    // There is no two-state peer left that could coerce X to a low canary.
+    run(&b, "verilator", &flags, 3);
     #[cfg(unix)]
     {
         // A valid V4 wire layout alone cannot prove any gate connections.
@@ -1092,33 +1071,6 @@ fn sky130_checks_the_four_state_transport_of_the_selected_peer() {
     );
     if xezim {
         run(&b, "xezim", &flags, 0);
-    }
-    if verilator {
-        // A top-level mask can forge the expected X even when the actual
-        // buffer ignores all four power terminals and always drives one.
-        let bypass = pg.replace("VPWR ? A : 1'bx", "A").replace(
-            "assign rst_n",
-            "assign zams_dpi::drive_bval = {~VPWR,1'b0}; assign rst_n",
-        );
-        b.put("dut.sv", &bypass);
-        let error = run(&b, "verilator", &flags, 3);
-        assert!(error.contains("drive_bval"), "{error}");
-
-        // Encode the same power-good primitive on the existing DPI planes.
-        let planes = pg
-            .replace("output wire X", "output wire X, unknown")
-            .replace("VPWR ? A : 1'bx", "A; assign unknown = ~VPWR")
-            .replace(
-                "sky130_fd_sc_hd__buf_1 gate",
-                "wire mask; sky130_fd_sc_hd__buf_1 gate",
-            )
-            .replace(".X(power_canary)", ".X(power_canary),.unknown(mask)")
-            .replace(
-                "assign rst_n",
-                "assign zams_dpi::drive_bval = {mask,1'b0}; assign rst_n",
-            );
-        b.put("dut.sv", &planes);
-        run(&b, "verilator", &flags, 0);
     }
 }
 

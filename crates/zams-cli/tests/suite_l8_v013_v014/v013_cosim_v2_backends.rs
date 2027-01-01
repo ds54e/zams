@@ -1,10 +1,8 @@
-//! Exercise the real CLI, including the VPI shim, DPI harness and FST writer.
+//! Exercise the real CLI, including the VPI shim and FST writer.
 #![cfg(unix)]
 
 #[path = "../support/test_dir.rs"]
 mod test_dir;
-#[path = "../cosim/verilator.rs"]
-mod verilator;
 #[path = "../support/xezim.rs"]
 mod xezim;
 
@@ -19,27 +17,9 @@ impl Drop for Dir {
 }
 
 const UDN: &str = r#""io_udn":[{"node":"p","port":"pad"}]"#;
-const PAIR: &str =
-    r#""io_real":[{"node":"p","sense_port":"pad","g_port":"pad__g","j_port":"pad__j"}]"#;
 
-fn design(backend: &str, portable: bool) -> String {
-    let (pins, outputs) = match backend {
-        "verilator" => (
-            "input [63:0] pad, output [63:0] pad__g, pad__j",
-            r#"
-    assign zams_dpi::sense_four_state = '1;
-    initial #1 if (rx != {1'b1, 62'b0, 2'b11} ||
-                   zams_dpi::sense_bval != {1'b1, 62'b0, 2'b10}) $fatal(1, "sense planes");
-    assign zams_dpi::drive_bval = {zams_dpi::sense_bval[64], 2'b11, planes[63:0]};
-    assign bus = {rx[64], 2'b01, planes[127:64]};
-    __zams_norton_resolve #(4) sum({
-        norton_pair(0.25, 0.5), norton_isrc(1, -1e16),
-        norton_isrc(1, 1e16), norton_isrc(1, -0.75)}, pad__g, pad__j);
-"#,
-        ),
-        _ => (
-            "inout norton_net pad",
-            r#"
+fn design(portable: bool) -> String {
+    let outputs = r#"
     assign bus = {rx[64], 2'bzx, logic_unpack(planes[127:64], planes[63:0])};
     initial #1 if (rx !== {1'bx, 62'b0, 2'bx1}) $fatal(1, "sense value");
     initial #1 if (logic_planes(bus[63:0]) !== planes) $fatal(1, "plane round trip");
@@ -47,9 +27,7 @@ fn design(backend: &str, portable: bool) -> String {
     assign pad = norton_isrc(1, 1e16);
     assign pad = norton_isrc(1, -0.75);
     assign pad = norton_isrc(1, -1e16);
-"#,
-        ),
-    };
+"#;
     // The CLI lowers direct Thevenin and current drivers on portable UDNs.
     let driver = if portable {
         "norton_thv(1, 2.0, 4.0)"
@@ -62,7 +40,7 @@ fn design(backend: &str, portable: bool) -> String {
         r#"`timescale 1ps/1fs
 import zams_norton_pkg::*;
 module dut(input [64:0] rx, output [66:0] bus, input real near_one, output real echo,
-           output [63:0] raw, {pins});
+           output [63:0] raw, inout norton_net pad);
     import zams_norton_pkg::*;
     reg active = 1;
     reg tiny = 0;
@@ -87,8 +65,6 @@ fn run(backend: &str, bin: PathBuf, sync: &str) -> Vec<u8> {
     let dir = Dir(test_dir::create("cosim-v2"));
     let put = |name: &str, data: &str| fs::write(dir.0.join(name), data).unwrap();
     put("c.sp", "V2\nVdd vdd 0 1\nVx x 0 0.5\nVin vin 0 1.0000000000000002\nRp p 0 4\nRa a 0 10\nRb b 0 10\nRd d 0 10\n.tran 1p 4p\n.end\n");
-    let dpi = backend == "verilator";
-    let net = if dpi { PAIR } else { UDN };
     let portable = backend == "icarus" || sync == "vpi";
     let nodes = ["d"; 67];
     let mut senses = ["0"; 65];
@@ -105,15 +81,12 @@ fn run(backend: &str, bin: PathBuf, sync: &str) -> Vec<u8> {
         "a2d_real":[{{"port":"near_one","node":"vin"}}],
         "d2a_real":[{{"port":"echo","node":"a","r_ohm":10}},
                     {{"port":"raw","node":"b","r_ohm":10}}],
-        {net}
+        {UDN}
     }}}}}}"#
         ),
     );
-    put("dut.sv", &design(backend, portable));
+    put("dut.sv", &design(portable));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
-    if dpi {
-        verilator::configure(&mut cmd);
-    }
     let out = cmd
         .current_dir(&dir.0)
         .args([
@@ -220,9 +193,6 @@ fn runner_v2_multiword_logic_real_and_norton_zero_ulp() {
     if let Some(bin) = xezim::binary() {
         peers.push(("xezim", bin.clone(), "sv"));
         peers.push(("xezim", bin, "vpi"));
-    }
-    if verilator::available() {
-        peers.push(("verilator", "verilator".into(), "sv"));
     }
     if peers.is_empty() {
         eprintln!("Skipping backend comparison because no SV simulator is installed");

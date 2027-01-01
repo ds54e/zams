@@ -228,13 +228,13 @@ class PublicWorkflows(unittest.TestCase):
         installs = [step for step in body.split("\n      - ") if "apt-get" in step]
         self.assertEqual(len(installs), 2)
         apt = "sudo apt-get -o Acquire::Retries=3"
-        for prefix, packages in (("solve-", "gcc lld"), ("cli-", "gcc lld iverilog verilator zlib1g-dev")):
+        for prefix, packages in (("solve-", "gcc lld"), ("cli-", "gcc lld iverilog zlib1g-dev")):
             with self.subTest(prefix=prefix):
                 step, = [s for s in installs if f"if: startsWith(matrix.leg, '{prefix}')\n" in s]
                 self.assertEqual([line.strip() for line in step.splitlines() if "apt-get" in line], [
                     f"{apt} update", f"{apt} install -y --no-install-recommends {packages}",
                 ])
-        self.assertNotIn("/share/verilator/", (WORKFLOWS / "public-ci.yml").read_text())
+        self.assertNotIn("verilator", (WORKFLOWS / "public-ci.yml").read_text())
 
     def test_ci_collects_test_failures(self):
         for workflow in ("public-ci.yml", "windows-full.yml"):
@@ -1849,13 +1849,13 @@ class CiMirror(unittest.TestCase):
             tools, scratch, home = (Path(tmp) / name for name in ("bin", "scratch", "home"))
             for directory in (tools, scratch):
                 directory.mkdir()
-            for name in ("sta", "opensta", "ngspice", "xezim", "verilator", "python3"):
+            for name in ("sta", "opensta", "ngspice", "xezim", "verilator", "iverilog", "python3"):
                 (tools / name).write_text("")
             base = {"PATH": str(tools), "XDG_CACHE_HOME": "x", "XDG_RUNTIME_DIR": "keep",
                     "XEZIM_BIN": "x", "ZAMS_OSDI_DIR": "x", "ZAMS_REQUIRE_STA": "1",
                     "RUSTUP_HOME": "explicit"}
             env = ci_mirror.sterile_env(base, "ubuntu", str(scratch), home)
-            self.assertEqual(set(os.listdir(env["PATH"])), {"verilator", "python3"})
+            self.assertEqual(set(os.listdir(env["PATH"])), {"iverilog", "python3"})
             self.assertEqual(env["CARGO_HOME"], str(home / ".cargo"))
             self.assertEqual(env["RUSTUP_HOME"], "explicit")
             self.assertTrue(Path(env["HOME"]).is_relative_to(scratch))

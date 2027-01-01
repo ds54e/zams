@@ -12,10 +12,11 @@ mod lower;
 mod power;
 pub(super) mod readmem;
 mod sky130;
-pub(super) mod timing;
+#[cfg(test)]
+mod timing;
 use super::{
     project::{Bindings, TopRef},
-    read_sv, Backend, BackendId, DigitalBackend, HdlProject, Language, Map, Result,
+    read_sv, BackendId, DigitalBackend, HdlProject, Language, Map, Result,
 };
 use hierarchy::check_ports;
 use host::Ranges;
@@ -425,8 +426,6 @@ fn inactive_branch_len(words: &[&str], is_module: impl Fn(&str) -> bool) -> Opti
 struct InstanceTree<'a> {
     reachable: BTreeSet<&'a str>,
     delayed: BTreeSet<&'a str>,
-    specify_path: Option<&'a str>,
-    rise_fall: Option<&'a str>,
 }
 
 fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
@@ -487,17 +486,10 @@ fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
                     if !timed && delay_kind(value) == Delay::UnitDependent {
                         tree.delayed.insert(name);
                     }
-                    // Commas inside calls or concatenations are not edge delays.
-                    if boundary(value, &[","]) < value.len() {
-                        tree.rise_fall.get_or_insert(name);
-                    }
                 }
             }
-            if w == "specify" && has_specify_delay(&body[i + 1..]) {
-                tree.specify_path.get_or_insert(name);
-                if !timed {
-                    tree.delayed.insert(name);
-                }
+            if w == "specify" && !timed && has_specify_delay(&body[i + 1..]) {
+                tree.delayed.insert(name);
             }
             let child = sv_name(w);
             if modules.contains_key(child) && instance_follows(&body[i + 1..]) {
@@ -1520,7 +1512,6 @@ fn reject_struct_conditionals(words: &[&str]) -> Result<()> {
 pub(super) struct Sky130 {
     // The selected POR ports can change between trials of the same image.
     pub scalar_ports: BTreeSet<String>,
-    pub masked: bool,
 }
 
 struct PinnedHeaders {
@@ -1539,7 +1530,6 @@ pub(super) struct Validated {
     sources: Vec<PathBuf>,
     // Pinned includes must remain available for every build of this design.
     headers: Option<PinnedHeaders>,
-    pub dpi_timing: bool,
     pub real: BTreeSet<String>,
 }
 
@@ -1573,12 +1563,7 @@ pub(super) struct SourceText<'a> {
 impl Validated {
     // Both elaboration and harness compilation need the same package and
     // lowered DUT files in compilation order, with their original directives.
-    pub(super) fn dut_sources(
-        &self,
-        dir: &Path,
-        map: &Map,
-        verilator: bool,
-    ) -> Result<Vec<PathBuf>> {
+    pub(super) fn dut_sources(&self, dir: &Path, map: &Map) -> Result<Vec<PathBuf>> {
         let mut files = self.sources.clone();
         // A lowered DUT moves into a fresh directory. Keep the whole header
         // tree next to it for preprocessors that search siblings first.
@@ -1594,7 +1579,7 @@ impl Validated {
         for (index, path) in &self.vhdl {
             files.insert(*index, path.clone());
         }
-        if map.udn != 0 && !verilator {
+        if map.udn != 0 {
             let package = dir.join("zams_norton_pkg.sv");
             let source = if map.portable_udn() {
                 include_str!("portable_norton.sv")
@@ -1610,37 +1595,31 @@ impl Validated {
 
 fn preprocess(
     files: &[PathBuf],
-    backend: &Backend,
+    backend: &DigitalBackend,
     include_args: &[OsString],
     dir: &Path,
 ) -> Result<String> {
     let preprocessed = dir.join("preprocessed.sv");
-    let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
+    let is_icarus = matches!(backend, DigitalBackend::Icarus(_));
     let mut cpp = match backend {
-        Backend::Sv(DigitalBackend::Icarus(bin)) => {
+        DigitalBackend::Icarus(bin) => {
             let mut cmd = crate::env_compat::child_command(bin);
             cmd.args(["-g2012", "-E", "-o"])
                 .arg(crate::digital::sv_path(&preprocessed, true));
             cmd
         }
-        Backend::Verilator(bin) => {
-            let mut cmd = crate::env_compat::child_command(bin);
-            // Match the DPI build: separate headers may redefine a macro.
-            cmd.args(super::dpi::SV_FLAGS).args(["-E", "-P"]);
-            cmd
-        }
-        Backend::Sv(DigitalBackend::Xezim(bin)) => {
+        DigitalBackend::Xezim(bin) => {
             let mut cmd = crate::env_compat::child_command(bin);
             cmd.arg("--preprocess")
                 .env("XEZIM_CACHE_DIR", dir.join("cache"));
             cmd
         }
-        Backend::Sv(DigitalBackend::Cmd(_)) => {
+        DigitalBackend::Cmd(_) => {
             return Err("SV port validation under --digital-backend sv-cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
         }
     };
     zams_cli::env_compat::set_child_temp_dir(&mut cpp, crate::compile::tool_path(dir).as_ref());
-    if matches!(backend, Backend::Sv(DigitalBackend::Xezim(_))) {
+    if matches!(backend, DigitalBackend::Xezim(_)) {
         // Xezim peers expect defines before include paths. Keep user defines
         // before the harness defines, as in the actual compilation.
         let dirs = include_args
@@ -1676,7 +1655,7 @@ fn preprocess(
 
 pub(super) fn inspect_sources<T>(
     project: &HdlProject,
-    backend: &Backend,
+    backend: &DigitalBackend,
     mut include_args: Vec<OsString>,
     inspect: impl FnOnce(SourceText<'_>, &[&str], bool) -> Result<T>,
 ) -> Result<T> {
@@ -1696,16 +1675,16 @@ pub(super) fn inspect_sources<T>(
         );
     }
     // Xezim consumes active timescale directives during preprocessing.
-    let confirm_scales = matches!(backend, Backend::Sv(DigitalBackend::Xezim(_)))
+    let confirm_scales = matches!(backend, DigitalBackend::Xezim(_))
         && words
             .windows(2)
             .any(|w| w[0] == "`" && matches!(w[1], "include" | "timescale"));
     let scratch = crate::Scratch::new()?;
     let names = includes::pin(&mut files, &mut inputs, &project.includes, &scratch.0)?;
-    if !names.is_empty() && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+    if !names.is_empty() && !matches!(backend, DigitalBackend::Cmd(_)) {
         // Regenerate the Icarus -grelative-include prefix with the first -I.
-        // This keeps Xezim's -I pairs contiguous and Verilator's -Idir intact.
-        let prefix = usize::from(matches!(backend, Backend::Sv(DigitalBackend::Icarus(_))));
+        // This keeps Xezim's -I pairs contiguous.
+        let prefix = usize::from(matches!(backend, DigitalBackend::Icarus(_)));
         include_args.splice(
             ..prefix,
             backend.include_args(std::slice::from_ref(&scratch.0))?,
@@ -1787,7 +1766,7 @@ pub(super) fn validate(
     project: &mut HdlProject,
     top: &str,
     map: &Map,
-    backend: &Backend,
+    backend: &DigitalBackend,
     include_args: Vec<OsString>,
 ) -> Result<(Validated, Vec<OsString>)> {
     let (mut validated, args) = inspect_sources(
@@ -1815,54 +1794,18 @@ pub(super) fn validate(
             elaboration::check(backend, top, &validated, map, &source.include_args, words)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
             if map.power_domains.iter().any(|d| d.requires_four_state())
-                && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
+                && !matches!(backend, DigitalBackend::Cmd(_))
             {
-                validated.power = Some(
-                    power::PowerPorts::inspect(words, top, map, backend).map_err(|e| {
-                        crate::outcome::input(format!("BACKEND_LACKS_4STATE_POWER: {e}"))
-                    })?,
-                );
+                validated.power = Some(power::PowerPorts::inspect(words, top).map_err(|e| {
+                    crate::outcome::input(format!("BACKEND_LACKS_4STATE_POWER: {e}"))
+                })?);
             }
-            if let Some(index) = map
-                .d2a
-                .iter()
-                .position(|p| p.name == super::power::CANARY)
-                .filter(|_| {
-                    !map.power_domains.is_empty()
-                        && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
-                })
+            if map.d2a.iter().any(|p| p.name == super::power::CANARY)
+                && !map.power_domains.is_empty()
+                && !matches!(backend, DigitalBackend::Cmd(_))
             {
-                let mask = matches!(backend, Backend::Verilator(_))
-                    .then(|| (super::width(&map.d2a), super::width(&map.d2a[..index])));
                 validated.sky130 =
-                    Some(sky130::validate(words, top, mask).map_err(|e| format!("SKY130: {e}")));
-            }
-            if matches!(backend, Backend::Verilator(_)) {
-                // Reinspect rewritten pads in the actual compilation unit.
-                validated.dpi_timing =
-                    !validated.lowered.is_empty() || timing::needs_lowering(words)?;
-                // A two-state pin carries only aval. The explicit DPI adapter
-                // assigns the matching mask in the selected, preprocessed top.
-                let modules = hierarchy::modules(words);
-                let assigns = |mask| {
-                    modules.get(top).copied().flatten().is_some_and(|module| {
-                        module
-                            .windows(6)
-                            .any(|w| w == ["assign", "zams_dpi", ":", ":", mask, "="])
-                    })
-                };
-                if map.d2a.iter().any(|p| p.electrical.requires_release()) && !assigns("drive_bval")
-                {
-                    return Err("Verilator DPI two-state outputs cannot represent X/Z for rz or r_off. Assign zams_dpi::drive_bval in the top or use a four-state backend".into());
-                }
-                if map
-                    .a2d
-                    .iter()
-                    .any(|p| p.electrical.ie.policy == zams_solve::GuardPolicy::X)
-                    && !assigns("sense_four_state")
-                {
-                    return Err("Verilator DPI two-state inputs cannot represent x_policy=x. Assign zams_dpi::sense_four_state and consume sense_bval or use a four-state backend".into());
-                }
+                    Some(sky130::validate(words, top).map_err(|e| format!("SKY130: {e}")));
             }
             Ok((validated, source.include_args))
         },
@@ -2142,7 +2085,7 @@ fn validate_ports(
     confirm_scales: bool,
     top: &str,
     map: &Map,
-    backend: &Backend,
+    backend: &DigitalBackend,
 ) -> Result<Validated> {
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
@@ -2165,14 +2108,10 @@ fn validate_ports(
         body_defaults,
         ..
     } = checked;
-    // Verilator rejects input defaults and Icarus rejects them in non-ANSI
-    // declarations. Remove only mapped initializers in the scratch copy.
-    let strip_defaults = !input_defaults.is_empty()
-        && match backend {
-            Backend::Verilator(_) => true,
-            Backend::Sv(DigitalBackend::Icarus(_)) => body_defaults,
-            _ => false,
-        };
+    // Icarus rejects input defaults in non-ANSI declarations. Remove only
+    // mapped initializers in the scratch copy.
+    let strip_defaults =
+        !input_defaults.is_empty() && body_defaults && matches!(backend, DigitalBackend::Icarus(_));
     if strip_defaults
         && bindings
             .0
@@ -2216,21 +2155,7 @@ fn validate_ports(
         lowered.insert(index, text);
     }
     let tree = instance_tree(words, top);
-    // Some Verilator versions accept the syntax without RISEFALLDLY
-    // but fail to deliver the delayed transitions to the harness.
-    if let (Backend::Verilator(_), Some(name)) = (backend, tree.rise_fall) {
-        return Err(format!(
-            "Verilator RISEFALLDLY: separate edge delays in module {name} require Icarus or Xezim"
-        )
-        .into());
-    }
-    if let (Backend::Verilator(_), Some(name)) = (backend, tree.specify_path) {
-        return Err(format!(
-            "Verilator ignores specify path delays in module {name}. Use Icarus or Xezim for this design"
-        )
-        .into());
-    }
-    if matches!(backend, Backend::Sv(DigitalBackend::Icarus(_))) && !udn.is_empty() {
+    if matches!(backend, DigitalBackend::Icarus(_)) && !udn.is_empty() {
         for (index, input) in inputs.iter().enumerate() {
             let src = lowered.get(&index).unwrap_or(input);
             if let Some(text) = lower::unused_norton_ports(src, &tree.reachable)? {
@@ -2253,7 +2178,6 @@ fn validate_ports(
         ranges,
         check_timescales: tree.delayed.into_iter().map(str::to_owned).collect(),
         lowered,
-        dpi_timing: false,
         real,
     })
 }
@@ -2474,7 +2398,7 @@ mod tests {
         )?;
         let src = "module model(output real j, input real feedback,
                                 output [63:0] g, input [63:0] raw); endmodule";
-        let backend = Backend::Verilator("verilator".into());
+        let backend = DigitalBackend::Icarus("iverilog".into());
         let ports = validate_ports(&[], &tokens(src), false, "model", &map, &backend)?;
         for mode in [Mode::Event, Mode::Sampled] {
             let sv = harness(
@@ -2515,7 +2439,7 @@ mod tests {
         )?;
         let defaulted =
             "module model(input [63:0] x = {32'd2,32'd3}, output [63:0] y = 0); endmodule";
-        let backend = Backend::Verilator("verilator".into());
+        let backend = DigitalBackend::Icarus("iverilog".into());
         let ports = validate_ports(
             &[defaulted.into()],
             &tokens(defaulted),
@@ -2524,10 +2448,8 @@ mod tests {
             &map,
             &backend,
         )?;
-        assert_eq!(
-            tokens(&ports.lowered[&0]),
-            tokens("module model(input [63:0] x, output [63:0] y = 0); endmodule")
-        );
+        // Icarus accepts ANSI defaults. Only non-ANSI ones are removed.
+        assert!(ports.lowered.is_empty());
         let non_ansi = "module model(x,y); input [63:0] x=0; output [63:0] y; endmodule";
         let ports = validate_ports(
             &[non_ansi.into()],
@@ -2553,7 +2475,7 @@ mod tests {
             );
         }
         let src = "module model(input [63:0] x, output [63:0] y); endmodule";
-        let backend = Backend::Verilator("verilator".into());
+        let backend = DigitalBackend::Icarus("iverilog".into());
         let ports = validate_ports(&[], &tokens(src), false, "model", &map, &backend)?;
         let sv = harness(
             &map,
@@ -2758,9 +2680,7 @@ mod tests {
             let src = format!(
                 "module dut(input a, output q); specify (a => q) = {delay}; endspecify endmodule"
             );
-            let tree = instance_tree(&tokens(&src), "dut");
-            assert!(tree.delayed.is_empty(), "{delay}");
-            assert_eq!(tree.specify_path, None, "{delay}");
+            assert!(untimed_delays(&tokens(&src), "dut").is_empty(), "{delay}");
         }
     }
 
@@ -2775,16 +2695,11 @@ mod tests {
                 specify specparam t=1; endspecify
                 if (0) delay u(a, q);
             endmodule"#;
-        assert_eq!(instance_tree(&tokens(src), "dut").specify_path, None);
         assert!(untimed_delays(&tokens(src), "dut").is_empty());
         let active = src.replace("if (0)", "if (1)");
         assert_eq!(
             untimed_delays(&tokens(&active), "dut"),
             BTreeSet::from(["delay"])
-        );
-        assert_eq!(
-            instance_tree(&tokens(&active), "dut").specify_path,
-            Some("delay")
         );
     }
 
@@ -2792,14 +2707,19 @@ mod tests {
     fn only_reachable_top_level_delay_lists_count_as_edge_delays_2104() {
         let src = "module lib(input a, output q); buf #(100,900) (q, a); endmodule
                    module dut(input a, output q);
-                       assign #(f(100, 900)) q = a;
                        if (0) lib u(a,q);
                    endmodule";
-        assert_eq!(instance_tree(&tokens(src), "dut").rise_fall, None);
+        assert!(untimed_delays(&tokens(src), "dut").is_empty());
         let active = src.replace("if (0)", "if (1)");
         assert_eq!(
-            instance_tree(&tokens(&active), "dut").rise_fall,
-            Some("lib")
+            untimed_delays(&tokens(&active), "dut"),
+            BTreeSet::from(["lib"])
+        );
+        // A call in a single delay is no list, but it still needs a unit.
+        let call = src.replace("if (0) lib u(a,q);", "assign #(f(100, 900)) q = a;");
+        assert_eq!(
+            untimed_delays(&tokens(&call), "dut"),
+            BTreeSet::from(["dut"])
         );
     }
 

@@ -286,12 +286,12 @@ pub(super) fn norton_net<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tokens, validate_ports, Backend, DigitalBackend, Map, Result};
+    use super::super::{tokens, validate_ports, DigitalBackend, Map, Result};
 
     fn lower(src: &str, map: &str) -> Result<String> {
         let mut map = Map::parse(map)?;
         map.portable_udn = Some(true);
-        let backend = Backend::Sv(DigitalBackend::Icarus("iverilog".into()));
+        let backend = DigitalBackend::Icarus("iverilog".into());
         let mut validated =
             validate_ports(&[src.into()], &tokens(src), false, "dut", &map, &backend)?;
         Ok(validated.lowered.remove(&0).unwrap())

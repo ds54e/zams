@@ -1,9 +1,9 @@
 //! Icarus and Xezim can silently drop elaboration system tasks. Let the
 //! compiler select generate branches with the actual instance parameters.
-use super::{boundary, hierarchy, tokens, Backend, DigitalBackend, Map, Result, Validated};
+use super::{boundary, hierarchy, tokens, DigitalBackend, Map, Result, Validated};
 
 pub(super) fn check(
-    backend: &Backend,
+    backend: &DigitalBackend,
     top: &str,
     validated: &Validated,
     map: &Map,
@@ -16,12 +16,12 @@ pub(super) fn check(
         return Ok(());
     }
     let mut compiler = match backend {
-        Backend::Sv(DigitalBackend::Icarus(bin)) => {
+        DigitalBackend::Icarus(bin) => {
             let mut cmd = crate::env_compat::child_command(bin);
             cmd.args(["-g2012", "-t", "null"]);
             cmd
         }
-        Backend::Sv(DigitalBackend::Xezim(bin)) => {
+        DigitalBackend::Xezim(bin) => {
             let mut cmd = crate::env_compat::child_command(bin);
             cmd.arg("--compile");
             cmd
@@ -32,7 +32,7 @@ pub(super) fn check(
     // instance. Only elaborated instances require a definition. Never run
     // the copy or change the source used for timing and harness compilation.
     let scratch = crate::Scratch::new()?;
-    let mut files = validated.dut_sources(&scratch.0, map, false)?;
+    let mut files = validated.dut_sources(&scratch.0, map)?;
     if !validated.vhdl.is_empty() {
         compiler.arg("--ena-vhd");
         for (_, path) in &validated.vhdl {
@@ -63,7 +63,7 @@ pub(super) fn check(
     }
     let file = scratch.0.join("elaborate.sv");
     std::fs::write(&file, super::apply_edits(&src, edits)?)?;
-    let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
+    let is_icarus = matches!(backend, DigitalBackend::Icarus(_));
     zams_cli::env_compat::set_child_temp_dir(
         &mut compiler,
         crate::compile::tool_path(&scratch.0).as_ref(),

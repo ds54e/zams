@@ -5,6 +5,8 @@ use std::{fs, path::PathBuf, process::Command};
 
 #[path = "../support/executable.rs"]
 mod executable;
+#[path = "../cosim/retired.rs"]
+mod retired;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 
@@ -249,7 +251,6 @@ fn explicit_sv_choices_bypass_discovery() {
     i.tool("zams-celox-cosim", "");
     for (backend, call) in [
         ("icarus", "bin/iverilog -g2012"),
-        ("verilator", "bin/verilator --cc"),
         ("celox", "zams-celox-cosim --protocol"),
         ("xezim", "zams-xezim -V\nzams-xezim --compile"),
     ] {
@@ -257,6 +258,9 @@ fn explicit_sv_choices_bypass_discovery() {
         assert!(!error.contains("auto-selected"), "{error}");
         assert_eq!(i.calls().trim(), call, "{error}");
     }
+    // The retired name must not start its old compiler or any other tool.
+    retired::check(&i.output(&["--sv", "sar.sv", "--digital-backend", "verilator"]));
+    assert!(i.calls().is_empty());
 }
 
 #[test]

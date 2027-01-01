@@ -1,3 +1,5 @@
+#[path = "../cosim/retired.rs"]
+mod retired;
 #[path = "../support/wave_a.rs"]
 mod wave_a;
 use wave_a::*;
@@ -55,7 +57,27 @@ fn icarus_passive() {
 }
 #[test]
 fn verilator_passive() {
-    matrix("verilator", "VERILATOR", "verilator")
+    let b = Bench::new();
+    for map in [MAP.to_owned(), extended(OBS)] {
+        b.put("map.json", &map);
+        let args = [
+            "cosim",
+            "d.sp",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+            "--digital-backend",
+            "verilator",
+            "--observe-out",
+            "out.observe",
+        ];
+        retired::check(&b.run(&args, 3));
+        for file in ["out.observe", "cosim.zwf", "cosim.events"] {
+            assert!(!b.0.join(file).exists(), "{file}");
+        }
+    }
 }
 #[test]
 fn celox_passive() {
@@ -210,16 +232,17 @@ fn veryl_instance_array_is_ambiguous() {
 
 #[test]
 fn xezim_rejects_non_signal_paths() {
-    reject_non_signal_paths("xezim", "XEZIM_BIN");
+    reject_non_signal_paths("xezim", "XEZIM_BIN", "xezim");
 }
 
 #[test]
 fn verilator_rejects_non_signal_paths() {
-    reject_non_signal_paths("verilator", "VERILATOR");
+    // Icarus now covers the pipe harness next to Xezim.
+    reject_non_signal_paths("icarus", "IVERILOG", "iverilog");
 }
 
-fn reject_non_signal_paths(backend: &str, variable: &str) {
-    let binary = std::env::var(variable).unwrap_or_else(|_| backend.into());
+fn reject_non_signal_paths(backend: &str, variable: &str, default: &str) {
+    let binary = std::env::var(variable).unwrap_or_else(|_| default.into());
     if !installed(&binary) {
         return;
     }
@@ -250,7 +273,6 @@ fn reject_non_signal_paths(backend: &str, variable: &str) {
 fn real_observations_preserve_binary64() {
     for (backend, variable, default) in [
         ("xezim", "XEZIM_BIN", "xezim"),
-        ("verilator", "VERILATOR", "verilator"),
         ("icarus", "IVERILOG", "iverilog"),
     ] {
         let binary = std::env::var(variable).unwrap_or_else(|_| default.into());
@@ -290,7 +312,6 @@ fn real_observations_preserve_binary64() {
 fn sv_observation_uses_the_declaring_scope() {
     for (backend, variable, default) in [
         ("xezim", "XEZIM_BIN", "xezim"),
-        ("verilator", "VERILATOR", "verilator"),
         ("icarus", "IVERILOG", "iverilog"),
     ] {
         let binary = std::env::var(variable).unwrap_or_else(|_| default.into());
@@ -360,21 +381,14 @@ endmodule
             0,
         );
         assert_eq!(baseline, (b.read("cosim.zwf"), b.read("cosim.events")));
-        let flags = if backend == "verilator" {
-            "0001"
-        } else {
-            "xxx1"
-        };
-        let expected = format!(
-            "#zams.observe/1\n\
+        let expected = "#zams.observe/1\n\
              0\tstate\tr3ff4000000000000\n\
-             0\tflags\t{flags}\n\
+             0\tflags\txxx1\n\
              0\tmode\t01\n\
              0\tcount\t0101\n\
              0\tvalid\t1\n\
              0\titem\t1\n\
-             0\tcode\t1010\n"
-        );
+             0\tcode\t1010\n";
         assert_eq!(
             String::from_utf8(b.read("out.observe")).unwrap(),
             expected,
@@ -387,7 +401,6 @@ endmodule
 fn sv_observation_respects_import_precedence_and_case_generate() {
     for (backend, variable, default) in [
         ("xezim", "XEZIM_BIN", "xezim"),
-        ("verilator", "VERILATOR", "verilator"),
         ("icarus", "IVERILOG", "iverilog"),
     ] {
         let binary = std::env::var(variable).unwrap_or_else(|_| default.into());
@@ -433,14 +446,8 @@ endmodule
             &["--digital-bin", &binary, "--observe-out", "out.observe"],
             0,
         );
-        let flags = if backend == "verilator" {
-            "0001"
-        } else {
-            "xxx1"
-        };
-        let expected = format!(
-            "#zams.observe/1\n0\tstate\tr3ff4000000000000\n0\tflags\t{flags}\n0\tmode\t01\n"
-        );
+        let expected =
+            "#zams.observe/1\n0\tstate\tr3ff4000000000000\n0\tflags\txxx1\n0\tmode\t01\n";
         assert_eq!(
             String::from_utf8(b.read("out.observe")).unwrap(),
             expected,

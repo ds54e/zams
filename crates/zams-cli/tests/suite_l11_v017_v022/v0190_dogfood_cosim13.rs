@@ -7,8 +7,6 @@ mod executable;
 mod json;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
-#[path = "../cosim/verilator.rs"]
-mod verilator;
 
 use std::{fs, path::PathBuf, process::Command};
 use zams_cli::zwf::Reader;
@@ -40,9 +38,6 @@ impl Bench {
     fn run(&self, args: &[&str], code: i32) -> (String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(&self.0).args(args);
-        if args.contains(&"verilator") {
-            verilator::configure(&mut cmd);
-        }
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{cmd:?} {out:?}");
         (
@@ -841,23 +836,6 @@ R2 c2 0 1k
         if cfg!(unix) {
             modes.push(vec!["--digital-backend", "xezim", "--sync", "vpi"]);
         }
-    }
-    if verilator::available() {
-        modes.push(vec!["--digital-backend", "verilator"]);
-        b.cosim(&[
-            "--digital-backend",
-            "verilator",
-            "--save-at",
-            "5ps",
-            "--save-state",
-            "vl.ckp",
-        ]);
-        modes.push(vec![
-            "--digital-backend",
-            "verilator",
-            "--restart",
-            "vl.ckp",
-        ]);
     }
     for mode in modes {
         let out = b.cosim(&[mode.as_slice(), probe, &["--no-wave"]].concat());

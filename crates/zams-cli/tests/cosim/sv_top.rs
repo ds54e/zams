@@ -91,7 +91,16 @@ fn nested_instances_exchange_logic_and_real_on_xezim() {
 
 #[test]
 fn nested_instances_exchange_logic_and_real_on_verilator_dpi() {
-    if super::verilator::available() {
-        run("verilator", "verilator");
-    }
+    // The Icarus and Xezim tests above keep the exchange itself covered.
+    let b = Bench::new();
+    b.put("top.sv", "module top; endmodule");
+    super::retired::check(&b.run(&[
+        "cosim",
+        "--sv",
+        "top.sv",
+        "--top",
+        "top",
+        "--digital-backend",
+        "verilator",
+    ]));
 }

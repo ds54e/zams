@@ -89,9 +89,6 @@ fn issue_1004_failing_dut_assertion_is_visible_in_cosim_and_mc() {
         "a2d":[{"port":"d","node":"d"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
     );
     let mut peers = backends();
-    if super::verilator::available() {
-        peers.push(("verilator", "verilator".into()));
-    }
     if let Some(bin) = std::env::var_os("ZAMS_CELOX_RUNNER").filter(|p| !p.is_empty()) {
         let path = zams_api::clean_canonicalize(std::path::Path::new(&bin)).unwrap();
         peers.push(("celox", path.to_str().unwrap().into()));

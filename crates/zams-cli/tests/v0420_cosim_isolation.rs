@@ -1,7 +1,7 @@
 //! Exercise the real transport in both directions. The RTL never reads the
 //! rail, so neither the clamp nor a downstream X can originate in the DUT.
-#[path = "cosim/verilator.rs"]
-mod verilator;
+#[path = "cosim/retired.rs"]
+mod retired;
 #[path = "support/wave_a.rs"]
 mod wave_a;
 #[path = "support/xezim.rs"]
@@ -78,11 +78,13 @@ fn run(b: &Bench, backend: &str, mode: &str, flags: &[&str], code: i32) -> Strin
         "sv-cmd" | "cmd" => {
             cmd.args(["--digital-bin", "./must-not-run"]);
         }
-        "verilator" => verilator::configure(&mut cmd),
         _ => {}
     }
     let out = cmd.args(flags).output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
+    if backend == "verilator" {
+        retired::check(&out);
+    }
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -479,56 +481,24 @@ fn masked_and_opaque_peers_must_prove_the_requested_slots() {
             assert!(doc.contains("four-state scalar"), "{doc}");
         }
     }
-    if !verilator::available() {
-        return;
-    }
     b.put("dut.sv", DUT);
-    let doc = run(&b, "verilator", "sampled", &[], 3);
-    assert!(doc.contains("drive_bval"), "{doc}");
-    b.put("map.json", &crossings(r#"{"port":"a"}"#));
-    let doc = run(&b, "verilator", "sampled", &[], 3);
-    assert!(doc.contains("sense_bval"), "{doc}");
-    let adapted = DUT.replace(
-        "endmodule",
-        r#"assign zams_dpi::sense_four_state = '1;
-assign zams_dpi::drive_bval = {1'b0,zams_dpi::sense_bval[0],1'b0};
-endmodule"#,
-    );
-    for bypass in [
-        adapted.replace("= '1;", "= '0;"),
-        adapted.replace("sense_bval[0]", "sense_bval[1]"),
-    ] {
-        b.put("dut.sv", &bypass);
-        let doc = run(&b, "verilator", "sampled", &[], 3);
-        assert!(doc.contains("BACKEND_LACKS_4STATE_POWER"), "{doc}");
+    run(&b, "verilator", "sampled", &[], 3);
+    assert!(!b.0.join("cosim.zwf").exists());
+    if installed("iverilog") {
+        // Native X needs no mask. The RTL can release q after isolation and
+        // pass an unpowered input on to echo.
+        b.put("map.json", &crossings(r#"{"port":"q"}"#));
+        b.put("dut.sv", &DUT.replace("q = 1'b1", "q = iso ? 1'b1 : 1'bx"));
+        run(&b, "icarus", "sampled", &[], 1);
+        assert_eq!(
+            transitions(&b, "q"),
+            [(0, 'x'), (2, '1'), (4, 'x'), (8, '1'), (9, 'x')]
+        );
+        b.put("dut.sv", DUT);
+        b.put("map.json", &crossings(r#"{"port":"a"}"#));
+        run(&b, "icarus", "sampled", &[], 1);
+        assert_eq!(transitions(&b, "echo"), [(0, '1'), (4, 'x'), (8, '0')]);
     }
-    b.put("map.json", &crossings(r#"{"port":"q"}"#));
-    for masked in [
-        adapted.clone(),
-        adapted
-            .replace(
-                "assign zams_dpi::drive_bval",
-                "wire dead = 1'b0; assign zams_dpi::drive_bval",
-            )
-            .replace("sense_bval[0],1'b0", "sense_bval[0],dead"),
-    ] {
-        b.put("dut.sv", &masked);
-        let doc = run(&b, "verilator", "sampled", &[], 3);
-        assert!(doc.contains("drive_bval"), "{doc}");
-    }
-    b.put(
-        "dut.sv",
-        &adapted.replace("sense_bval[0],1'b0", "sense_bval[0],~iso"),
-    );
-    run(&b, "verilator", "sampled", &[], 1);
-    assert_eq!(
-        transitions(&b, "q"),
-        [(0, 'x'), (2, '1'), (4, 'x'), (8, '1'), (9, 'x')]
-    );
-    b.put("dut.sv", &adapted);
-    b.put("map.json", &crossings(r#"{"port":"a"}"#));
-    run(&b, "verilator", "sampled", &[], 1);
-    assert_eq!(transitions(&b, "echo"), [(0, '1'), (4, 'x'), (8, '0')]);
 }
 
 fn compare_result(a: &Json, b: &Json) {
@@ -738,29 +708,32 @@ fn separate_islands_share_a_clock_without_sharing_rail_history() {
 
 #[test]
 fn issue_1019_dpi_masks_after_module_blocks_preserve_isolation_events() {
-    if !verilator::available() {
+    if !installed("iverilog") {
         return;
     }
     let b = bench();
     b.put("map.json", &crossings(r#"{"port":"q"},{"port":"a"}"#));
-    let sense = "assign zams_dpi :: sense_four_state = '1;";
-    let drive = "assign\nzams_dpi::drive_bval = {1'b0,zams_dpi::sense_bval[0],~iso};";
+    // Native four-state assignments replace the DPI masks. Their position
+    // relative to procedural blocks must not matter.
+    let dut = DUT.replace("assign q = 1'b1;\n", "");
+    let drive = "assign q = iso ? 1'b1 : 1'bx;";
     let init = "reg n; initial begin n = 0; end";
     let function = "function f(input x); f = x; endfunction";
     let mut reference = None;
     for items in [
-        format!("{sense}\n{drive}\n{init}\n{function}"),
-        format!("{init}\n{sense}\n{function}\n{drive}"),
+        format!("{drive}\n{init}\n{function}"),
+        format!("{init}\n{function}\n{drive}"),
     ] {
         b.put(
             "dut.sv",
-            &DUT.replace("endmodule", &format!("{items}\nendmodule")),
+            &dut.replace("endmodule", &format!("{items}\nendmodule")),
         );
-        run(&b, "verilator", "sampled", &[], 1);
+        run(&b, "icarus", "sampled", &[], 1);
         let events = b.read("cosim.events");
         assert_eq!(reference.get_or_insert_with(|| events.clone()), &events);
     }
-    let duplicate = format!("{sense}\n{init}\n{sense}\n{drive}\nendmodule");
-    b.put("dut.sv", &DUT.replace("endmodule", &duplicate));
-    assert!(run(&b, "verilator", "sampled", &[], 3).contains("multiple sense_four_state masks"));
+    assert_eq!(
+        transitions(&b, "q"),
+        [(0, 'x'), (2, '1'), (4, 'x'), (8, '1'), (9, 'x')]
+    );
 }
