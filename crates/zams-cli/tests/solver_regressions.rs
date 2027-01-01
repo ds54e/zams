@@ -5,6 +5,10 @@
 #[path = "support/cold_cli.rs"]
 mod cold_cli;
 
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
 use cold_cli::Bench;
 
 // Compare the complete streams, including round-trip numeric fields and signs of zero.
@@ -96,4 +100,40 @@ fn pex_ports_counts_rl_voltage_controls_without_shorting_them() {
     }
     assert!(run("R1 a b 1k\nC1 ctl b 1p", 1).contains("disconnected_port(vr.ctl)"));
     assert!(run("R1 a b R='1k*(1+v(ctl,ctl.t2))'\nRtap a a.t1 1", 1).contains("FAIL isolated_rail"));
+}
+
+#[test]
+fn passive_charge_closure_survives_measurement_and_fourier_replay() {
+    let b = Bench::new();
+    for (request, expected) in [
+        (".meas tran m max v(top)", ".meas m = 5.00000000e-1"),
+        (
+            ".control\nrun\nmeas tran m max v(top)\n.endc",
+            "5.00000000e-1",
+        ),
+        (".four 50meg v(top)", "h0(v(top)) = 2.25000000e-1"),
+        (".four 50meg v(in)", "h0(v(in)) = 4.50000000e-1"),
+    ] {
+        b.deck(&format!("V1 in 0 PULSE(0 1 2n 1n 1n 8n 20n)\nC1 in top 1p\nC2 top 0 1p\n.tran 1n 20n\n.print tran v(top)\n{request}"));
+        let (out, err) = deterministic(&b, &["case.sp"], 0);
+        assert!(out.contains(expected), "{out} {err}");
+        assert!(err.contains("passive charge closure at top"), "{err}");
+        // The text summary rounds metrics to eight digits. Compare the
+        // full-precision samples, trajectory hash and harmonics as well.
+        let (report, _) = deterministic(&b, &["case.sp", "--json"], 0);
+        let parsed = json::parse(&report);
+        assert_eq!(
+            parsed["resolved_policy"]["permanent_shunt_siemens"]
+                .number()
+                .to_bits(),
+            0.0_f64.to_bits()
+        );
+        let runs = parsed["runs"].array();
+        assert_eq!(
+            runs[0]["table"]["rows"].array()[7].at(1).to_bits(),
+            0.5_f64.to_bits()
+        );
+    }
+    let (_, err) = deterministic(&b, &["case.sp", "--strict-dc-float"], 4);
+    assert!(err.contains("no DC path to ground at top"));
 }

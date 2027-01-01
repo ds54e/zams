@@ -119,11 +119,12 @@ charge through a relaxation current.
 
 Other active terminals, a source or its control pins, an initial condition or
 a nodeset on the island disqualify it. In AC, an explicit probe or `.save`
-on either terminal also disqualifies the island. In a transient, `--probe`
-and `.save` select outputs without changing the initial charge law. With
-`cx`, both leave the accepted trajectory unchanged. Wildcard and implicit
-save-all output keep every RAW column. The startup diagnostic names a
-floating node and reports the charge assumption.
+on either terminal also disqualifies the island. In a transient, `--probe`,
+`.save`, `.meas tran` and `.four` select outputs without changing the initial
+charge law. With `cx`, `--probe` and `.save` leave the accepted trajectory
+unchanged. Wildcard and implicit save-all output keep every RAW column.
+The startup diagnostic names a floating node and reports the charge
+assumption.
 
 Use `zams why --netlist FILE` to see the structural DC witness together
 with the startup explanation. The automatic live audit, `--analysis dc` and

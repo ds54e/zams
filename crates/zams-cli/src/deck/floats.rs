@@ -71,11 +71,13 @@ impl LoadedDeck {
     ) -> Result<()> {
         use Analysis::*;
         use FloatPolicy::*;
+        // Fourier analysis may replay the transient on its own circuit.
+        let transient = matches!(kind, Tran | Four);
         let policy = if flags.contains_key("--strict-dc-float") {
             StrictConductive
         } else {
             match kind {
-                Tran if !self.uic => PassiveChargeClosure,
+                Tran | Four if !self.uic => PassiveChargeClosure,
                 Ac => FloatPolicy::ac(&crate::analysis::prepare_sweep(self, "ac", flags)?),
                 Tran | Op | Dc | Noise | Sp | Tf | Sens | Four | Stb | Xf | Hb | Pss | Pnoise
                 | Hbxf => StrictConductive,
@@ -89,7 +91,7 @@ impl LoadedDeck {
                 .flat_map(|s| super::probe::list(s));
             // RAW expands "all" and supplies the sweep axis without observing
             // any individual circuit node. Other vectors remain explicit.
-            let axis = if kind == Tran { "time" } else { "frequency" };
+            let axis = if transient { "time" } else { "frequency" };
             let vectors = writes
                 .flat_map(|r| r.vectors.iter().map(String::as_str))
                 .filter(|s| !s.eq_ignore_ascii_case("all") && !s.eq_ignore_ascii_case(axis));
@@ -101,7 +103,7 @@ impl LoadedDeck {
                 .chain(cli)
                 // Transient .save and --probe select outputs only. Neither
                 // may change the initial charge law for a capacitor leaf.
-                .filter(|_| kind != Tran)
+                .filter(|_| !transient)
                 .chain(vectors)
             {
                 if self.float_probe(c, kind, label, &mut probes).is_none() {
@@ -110,13 +112,11 @@ impl LoadedDeck {
                         .map_err(outcome::execution);
                 }
             }
-            for m in measure::start_deck(self, kind.measurement_analysis(), c)? {
-                probes.extend(m.probe_pairs().flatten());
-            }
-            if kind == Tran {
-                for request in &self.four {
-                    let (_, (p, n)) = request.resolve(self, c)?;
-                    probes.extend([p, n]);
+            // Measurements and harmonics read the transient trajectory.
+            // Only AC measurements require a conductive reference here.
+            if !transient {
+                for m in measure::start_deck(self, kind.measurement_analysis(), c)? {
+                    probes.extend(m.probe_pairs().flatten());
                 }
             }
         }
