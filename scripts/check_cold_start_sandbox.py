@@ -13,9 +13,8 @@ system except /usr, removes the network and runs as an unprivileged user. Pass
 --isolation env on other hosts. The receipt then says the network and file
 system were not enforced. There is no automatic fallback.
 
-Zams embeds a commit but no dirty flag. A dirty marker in the version or commit
-fails, but a modified tree built at the expected commit is indistinguishable
-here. So --expected-binary-sha256 must pin the binary of a trusted clean build.
+Dirty version or commit markers fail. When present, provenance.git_dirty must
+be false. Pin the executable from a trusted clean build with --expected-binary-sha256.
 Local runs can pass --allow-unpinned-binary instead. An archive must ship both docs
 unless --allow-supplied-docs permits the copies in --docs-root. The receipt records
 both opt-outs.
@@ -425,6 +424,7 @@ class Replay:
         self.expected_sha = expected_sha
         self.expected_version = expected_version
         self.version = self.git_sha = None
+        self.dirty_attestation = "not_embedded"
         self.digests = {}
         self.certificate = None
 
@@ -442,7 +442,11 @@ class Replay:
                 f"{args[0]}: expected git_sha {self.expected_sha}, got {self.git_sha!r}")
         require(report.get("zams_version") == self.expected_version,
                 f"{args[0]}: expected zams_version {self.expected_version}, got {report.get('zams_version')!r}")
-        for fields in (report, report.get("provenance") or {}):
+        provenance = report.get("provenance") or {}
+        if "git_dirty" in provenance:
+            dirty = provenance["git_dirty"]
+            self.dirty_attestation = "clean" if dirty is False else "dirty" if dirty is True else "unknown"
+        for fields in (report, provenance):
             for key in ("dirty", "git_dirty"):
                 require(fields.get(key, False) is False, f"{args[0]}: dirty build ({key}={fields.get(key)!r})")
         require(report.get("exit_code") == code, f"{args[0]}: JSON and process exits differ")
@@ -611,7 +615,7 @@ def replay(source, expected_sha, expected_version, *, docs_root=ROOT, isolation=
         "opt_outs": {"allow_unpinned_binary": allow_unpinned_binary,
                      "allow_supplied_docs": allow_supplied_docs},
         "archive": None, "binary": None, "docs": None,
-        # The CLI cannot attest to a clean tree. Never imply that it did.
+        # Older releases omit provenance.git_dirty.
         "dirty_attestation": "not_embedded",
         "host": {"system": platform.system(), "machine": platform.machine()},
         "isolation": {"mode": isolation, "network_blocked": enforced, "host_files_hidden": enforced,
@@ -662,6 +666,7 @@ def replay(source, expected_sha, expected_version, *, docs_root=ROOT, isolation=
                     check(name, lambda: action(run))
             check("sandbox_clean", sandbox.final_clean)
             receipt["version"], receipt["git_sha"] = run.version, run.git_sha
+            receipt["dirty_attestation"] = run.dirty_attestation
             receipt["determinism"].update(sha256=run.digests, certificate_sha256=run.certificate)
     if all(item["status"] == "PASS" for item in checks.values()):
         receipt["verdict"] = "PASS"

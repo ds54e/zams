@@ -187,6 +187,15 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(text, json.dumps(json.loads(text), sort_keys=True, separators=(",", ":")) + "\n")
         self.assertNotIn(tempfile.gettempdir() + "/zams-cold-start", text)
 
+    def test_embedded_tree_state(self):
+        demo = self.table[key("demo", "--json")][1]
+        for dirty, state in ((False, "clean"), (True, "dirty"), (None, "unknown")):
+            with self.subTest(dirty=dirty):
+                demo["provenance"] = {"git_dirty": dirty}
+                receipt = self.replay()
+                self.assertEqual(receipt["dirty_attestation"], state)
+                self.assertEqual(receipt["verdict"], "PASS" if dirty is False else "FAIL")
+
     def test_wrong_commit_stops_the_replay(self):
         receipt = self.assert_fails("provenance", "expected git_sha f+", self.replay(sha="f" * 40))
         self.assertEqual(receipt["git_sha"], SHA)

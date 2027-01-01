@@ -2,6 +2,27 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.80.0] - 2027-01-01
+
+### Digital co-simulation
+
+- Zams requires Xezim 0.12.0 or later for the Xezim backend and checks four RTL results before use. `HdlProject` resolves input bindings and supports VHDL dependencies under a SystemVerilog top with Xezim.
+- CKP5 binds settled checkpoints to the HDL project, backend and resolved inputs. A typed `PortSchema` validates signal paths. Read-only VPI callbacks record settled DUT signals with `--observe`.
+
+### Device models and solver
+
+- Extended native SKY130 BSIM4 support for 1.8 V and 5 V devices. Added IHP SG13G2 parity checks for OSDI 0.4 and rejected ambiguous model providers.
+- Kept unrelated BSIM4 SIMD lanes separate in the sparse Jacobian and closed insulated gate-only nets by charge. Aligned cold PTC recovery for large built-in BSIM4 circuits with OSDI, refined PTC solves and applied a charge roundoff floor to the first UIC step.
+- Added opt-in `--allow-negative-cap-clamp` for small negative extracted capacitors. Solver policy and checkpoint hashes distinguish the clamp bound and affected cards.
+- `dc_root` reuses sparse ordering across matching DC pencil probes and uses approximate minimum degree (AMD) ordering to defer wide capacitance hubs during elimination.
+- Driven harmonic balance now rejects `method` and `trannoise_fmax` without a companion `.tran` analysis.
+
+### Provenance and deterministic verification
+
+- The CLI reports tracked Git changes in `--version` and JSON provenance. The offline cold-start sandbox replays the shipped help and checks circuit results from an empty home.
+- Added directional Jacobian finite-difference checks, the RPM metamorphic matrix, 16 degenerate topologies, an 84-cell option matrix, a historical S0 effectiveness gate and analytic Monte Carlo equivalence tests (TOST).
+- V2-1 groups 127 integration targets into 70 opt-in test binaries. CI runs `zams-detmath` on ARM64 Linux and macOS.
+
 ## v0.79.0 (2027-01-01)
 
 - Native device equations, noise calculations and adaptive step control now use shared binary64 math kernels. Rounding changes can affect transient step sizes and trajectory hashes.

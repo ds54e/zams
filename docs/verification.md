@@ -48,6 +48,25 @@ the math imports of each model with the symbols exported by the preload
 library. The Linux CLI removes `LD_PRELOAD` from the environment of child
 tools, including the Verilog-A compiler.
 
+## Offline cold-start replay
+
+Run the [sandbox harness](../scripts/check_cold_start_sandbox.py) from a
+checkout matching the release. Supply the full Git commit and the SHA-256
+of the executable from a trusted clean build.
+
+```sh
+python3 scripts/check_cold_start_sandbox.py ./zams --expected-sha "$COMMIT" \
+  --expected-binary-sha256 "$BINARY_SHA256" --receipt replay.json
+```
+
+The default Linux mode uses bubblewrap to block network access and hide
+the checkout. It starts with an empty home, checks the shipped help and
+build identity, and compares circuit results against analytic references
+and across worker counts. On hosts without namespaces, use
+`check_cold_start_sandbox.py --isolation env` with the same arguments.
+This mode leaves network and host file access available and records
+that limitation in the receipt.
+
 ## Solver policy constants
 
 The `zams-solve` crate centralizes convergence thresholds in

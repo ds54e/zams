@@ -146,10 +146,11 @@ Manual `a2d` and `d2a` maps require literal packed bounds. Replace
 `[W:1]` or `[0:W-1]` with the actual indices to avoid `COSIM-WIDTH`.
 A hidden typedef range assumes `[width-1:0]`.
 
-Map each top-level input that declares a default, even when the default
-matches the desired value. The connected driver supplies the value.
-Zams reports `COSIM-INPUT-DEFAULT-UNMAPPED` for an omitted input with a
-default. A disconnected harness pin can read as high impedance.
+Connect top-level inputs in `structure.ports` or assign them in
+`structure.bindings`. For example, `{"tie":{"en":1},"use_default":["rst"],"open":["scan_*"]}`
+ties `en` high, uses the declared default for `rst` and leaves matching
+scan inputs open. Name defaulted inputs explicitly. A wildcard covering
+one gives `COSIM-INPUT-UNBOUND`. Check the resolved `input_bindings` in JSON.
 
 ## Choose a digital backend
 
@@ -163,6 +164,8 @@ Both modes check four RTL results before using Xezim. Stock 0.12.0
 returns incorrect bytes and stops the run with `COSIM-XEZIM-RTL`.
 Install the [patched companion](../tools/zams-cosim-xezim/README.md)
 or a fixed upstream release. Zams caches results by executable SHA-256.
+For a SystemVerilog top with VHDL dependencies, select Xezim and list
+the VHDL sources in the project file passed with `-f`.
 
 Compile or simulation errors stop the run. Pin Icarus with
 `--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
@@ -490,9 +493,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.79.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.80.0
   with:
-    version: v0.79.0
+    version: v0.80.0
     cosim-runners: 'true'
 ```
 
@@ -573,7 +576,7 @@ Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to th
 
 Use `.four 2g v(c)` to measure the final 2 GHz period on the committed coupled trajectory. The harmonic table and THD appear on stderr and in `runs[].four` with `--json`, even with `--no-wave`. Scalar-only sweeps, checkpoints and incremental replay do not support `.four`.
 
-Explicit `--save-state FILE --save-at TIME` checkpoints are create-only. Use `--restart FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. SV replay stops on a drive mismatch.
+Explicit `--save-state FILE --save-at TIME` checkpoints are create-only. Use `--restart FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. [CKP5 replay](cosim-checks.md#checkpoint-probes) also checks the HDL project, backend and input bindings. SV replay stops on a drive mismatch.
 
 ## Reuse a coupled boundary
 

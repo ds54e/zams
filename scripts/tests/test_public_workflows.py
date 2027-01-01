@@ -189,6 +189,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("scripts/tests/test_build_osdi_archive.py", ci_text)
         self.assertIn("scripts/tests/test_check_glibc_max.py", ci_text)
         self.assertIn("scripts/tests/test_sign_osdi_manifest.py", ci_text)
+        self.assertIn("scripts/tests/test_cold_start_sandbox.py", jobs["lint"])
         self.assertIn("ci-gate:", ci_text)
         self.assertIn("docs_scope.py", ci_text)
         self.assertIn("docs_only_paths.txt", ci_text)

@@ -4,7 +4,7 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.80.0 and beyond
+## v0.81.0 and beyond
 
 Use the `zams-pattern` extraction to evaluate further package splits.
 Move tests with the code they cover and compare solver results and timings

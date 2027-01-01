@@ -176,7 +176,7 @@ outputs on that rail count as unisolated.
 
 Whenever the rail is outside ON, a missing or inactive clamp produces X and
 fails the isolation check even with `report_only`. An unknown enable or latch
-value produces X and an `INCONCLUSIVE` result. CKP4 replay preserves pending
+value produces X and an `INCONCLUSIVE` result. CKP5 replay preserves pending
 dwell times, latched bits and earlier isolation failures. See
 `zams cosim --help map` for backend and timing requirements.
 
@@ -271,11 +271,13 @@ straddling the limit gives exit 5. Undeclared ports report `NOT_CHECKED`.
 
 ## Checkpoint probes
 
-Regenerate older images with `cosim --save-at PS FILE`. CKP4 records both
-the requested tick and the first sealed exchange at or after it. Multiply
+Regenerate CKP4 and older images with `cosim --save-at TIME --save-state FILE`.
+CKP5 records the requested tick and the first sealed exchange at or after it. Multiply
 by `branch.tick_fs` for femtoseconds. The branch rollback count excludes
-the prefix. Plain `--restart FILE` permits HDL suffix edits and replays
-the HDL prefix from time zero. Only the analog prefix is skipped.
+the prefix. Plain `--restart FILE` replays the HDL prefix from time zero
+and skips the analog prefix. Keep the same HDL project, digital backend
+and resolved input bindings. Even a suffix-only HDL edit requires a new
+checkpoint. The synchronization transport can change.
 
 Add `--held-drive` to restore to stop digital execution at the cut.
 The analog solver continues to transient stop with the existing logic
@@ -285,7 +287,7 @@ at that tick.
 
 ## Branch timelines
 
-Declare each host input in the parent map before saving the CKP4 image.
+Declare each host input in the parent map before saving the CKP5 image.
 For example, add `"host":[{"port":"sel","width":2,"init":"00"}]` under
 `structure.ports`. Host inputs have no analog node. The DUT can use them
 to control its outputs. They follow all analog receivers in the sense bus.
@@ -332,7 +334,7 @@ hyphens, with no leading dot. Use literal relative HDL output paths
 within that directory. Each worker writes `result.json`, `stderr.log`
 and its own recordings. Rows follow manifest order even if a peer dies.
 For a multi-island parent, include its original `--threads` value in the
-manifest cosim options because CKP4 stores the per-island worker count.
+manifest cosim options because CKP5 stores the per-island worker count.
 Save with one thread for maximum fan-out. Every branch prepares a peer
 and replays HDL from zero, so the time saved depends on the cost of the
 analog prefix.

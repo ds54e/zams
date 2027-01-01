@@ -39,7 +39,10 @@ jobs:
           set -euo pipefail
           base=${PR_BASE:-$PUSH_BEFORE}
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-            base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+            base=$(git merge-base HEAD origin/main 2>/dev/null || true)
+            if [[ -z "$base" || "$base" == "$(git rev-parse HEAD)" ]]; then
+              base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+            fi
           fi
           ./scripts/check_invariants.sh --replay-only "$base"
       - name: Verify documentation parity and benchmark seal
@@ -139,6 +142,8 @@ jobs:
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
       - name: Test promotion versions and archive smoke checks
         run: python3 -m unittest scripts/test_verify_release_promotion.py scripts/test_archive_smoke.py
+      - name: Test offline cold-start sandbox replay
+        run: python3 -m unittest scripts/tests/test_cold_start_sandbox.py
       - name: Test the x86-64 CLI instruction checks
         run: python3 -m unittest crates/zams-osdi/pdk/test_check_osdi_isa.py
       - name: Reject external tool calls that bypass the test oracles
@@ -406,7 +411,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(env -u ZAMS_VERYL_RUNNER ./target/debug/zams --version)" = "zams 0.79.0"
+          test "$(env -u ZAMS_VERYL_RUNNER ./target/debug/zams --version)" = "zams 0.80.0"
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact || rc=$?
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked --no-fail-fast -p zams-cli --test v013_cross_backend_parity || rc=$?
