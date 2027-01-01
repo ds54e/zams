@@ -77,6 +77,45 @@ pub(super) fn split_frame(bits: &str) -> Result<(&str, &str, &str)> {
     Ok((pins, strobe, code))
 }
 
+// Quantizing one clock with arbitrary phase requires all t[i] - i*period
+// to fit in a common one-tick interval. If two residuals differ by at
+// least a tick, their order tells us which way to adjust the period.
+fn uniform(edges: &[u64]) -> bool {
+    let n = edges.len() as i128;
+    let span = i128::from(edges[edges.len() - 1] - edges[0]);
+    let remainder = span % (n - 1);
+    // A single short or long interval is indistinguishable from a slip.
+    // Require recurring evidence before accepting fractional cadence.
+    if remainder == 1 || remainder == n - 2 {
+        return false;
+    }
+    // Each pair gives strict period bounds (dt +/- 1) / di. Distinct
+    // bounds differ by at least 1/(n-1)^2, so this integer search cannot
+    // skip a feasible period. n <= 2^20 keeps all products within i128.
+    let scale = n * n;
+    let mut lo = (span - 1) * scale / (n - 1);
+    let mut hi = (span + 1) * scale / (n - 1);
+    'search: while lo <= hi {
+        let period = (lo + hi) / 2;
+        let (mut min, mut max) = (0, 0);
+        for (i, &tick) in edges.iter().enumerate() {
+            let phase = i128::from(tick - edges[0]) * scale - i as i128 * period;
+            if phase - min >= scale {
+                lo = period + 1;
+                continue 'search;
+            }
+            if max - phase >= scale {
+                hi = period - 1;
+                continue 'search;
+            }
+            min = min.min(phase);
+            max = max.max(phase);
+        }
+        return true;
+    }
+    false
+}
+
 pub(super) struct Aperture {
     n: usize,
     bin: usize,
@@ -85,9 +124,7 @@ pub(super) struct Aperture {
     osr: usize,
     hann: bool,
     high: Option<bool>,
-    first_edge: Option<u64>,
-    last_edge: Option<u64>,
-    period: Option<u64>,
+    edges: Vec<u64>,
     codes: Vec<Complex64>,
 }
 
@@ -101,9 +138,7 @@ impl Aperture {
             osr: req.osr,
             hann: req.hann,
             high: None,
-            first_edge: None,
-            last_edge: None,
-            period: None,
+            edges: Vec::new(),
             codes: Vec::new(),
         }
     }
@@ -136,27 +171,37 @@ impl Aperture {
         if self.signed && code.starts_with('1') {
             value -= 1_i64 << code.len();
         }
-        self.first_edge.get_or_insert(tick);
-        if let Some(last) = self.last_edge.replace(tick) {
+        if let Some(&last) = self.edges.last() {
             let dt = tick.checked_sub(last).ok_or("ADC strobe moved backwards")?;
-            if dt == 0 || *self.period.get_or_insert(dt) != dt {
+            if dt == 0 || (self.edges.len() >= 2 && dt.abs_diff(self.edges[1] - self.edges[0]) > 1)
+            {
                 return Err(format!("nonuniform ADC strobe at tick {tick}").into());
             }
+        }
+        self.edges.push(tick);
+        if self.edges.len() == self.n && !uniform(&self.edges) {
+            return Err(format!("nonuniform ADC strobe at tick {tick}").into());
         }
         self.codes.push(Complex64::new(value as f64, 0.));
         Ok(())
     }
 
-    // The first conversion opens the window immediately. By the time the
-    // second interval is committed the peer has supplied its period.
+    // Extrapolate the full aperture from the observed span. Round only
+    // the final endpoint, never each period independently.
     fn end_tick(&self) -> Option<u128> {
-        Some(u128::from(self.first_edge?) + self.n as u128 * u128::from(self.period?))
+        let intervals = self.edges.len().checked_sub(1)? as u128;
+        if intervals == 0 {
+            return None;
+        }
+        let first = self.edges[0];
+        let span = u128::from(self.edges.last()? - first);
+        Some(u128::from(first) + (span * self.n as u128 + intervals / 2) / intervals)
     }
 
     pub fn window(&self) -> Option<[super::PhysTime; 2]> {
         let at = |tick| super::PhysTime::at(super::SvTick(tick));
         Some([
-            at(self.first_edge?),
+            at(*self.edges.first()?),
             self.end_tick()
                 .and_then(|t| u64::try_from(t).ok())
                 .map(at)
@@ -228,6 +273,36 @@ mod tests {
             }
             assert_eq!(energy.total(), 1.);
         }
+    }
+
+    #[test]
+    fn strobe_rounding_requires_one_grid_and_extrapolates_the_mean() {
+        for numerator in [10_000_u64, 62_500, 2_500, 10_000_000] {
+            let mut adc = Aperture::new(&Request {
+                code: "code".into(),
+                strobe: "ready".into(),
+                samples: 32,
+                bin: 5,
+                harmonics: 5,
+                signed: false,
+                osr: 1,
+                hann: false,
+            });
+            let start = 1 << 60;
+            for i in 0..32 {
+                let t = start + (i * numerator + 1) / 3;
+                adc.observe(t - 1, "0", "x").unwrap();
+                adc.observe(t, "1", "1").unwrap();
+            }
+            let span = (31 * numerator + 1) / 3;
+            assert_eq!(
+                adc.end_tick(),
+                Some(u128::from(start + (32 * span + 15) / 31))
+            );
+        }
+        assert!(!uniform(&[0, 3, 6, 9, 12, 16, 20, 24]));
+        assert!(!uniform(&[0, 5, 9, 13, 17, 21, 25, 29]));
+        assert!(uniform(&[0, 3, 7, 10, 14, 17, 21, 24]));
     }
 
     fn analyze(n: usize, bin: usize, harmonics: usize, code: impl Fn(usize) -> u64) -> [f64; 4] {

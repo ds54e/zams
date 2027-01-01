@@ -2271,6 +2271,59 @@ R3 n3 0 10k
     }
 
     #[test]
+    fn adc_spectrum_is_invariant_to_fractional_clock_periods() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "ADC clock
+.param f=250meg
+Vdd vdd 0 1
+Vck ck 0 PULSE(0 1 {0.5/f} 20p 20p {0.5/f-20p} {1/f})
+Rc c 0 1k
+.tran 20p {ceil(38/f*1e9)*1n}
+.end",
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ns/1ps
+module sar(input clk, output reg stb, output reg [7:0] code);
+    integer k;
+    initial begin k = 0; code = 0; stb = 0; end
+    always @(posedge clk) begin
+        stb <= 1; code <= $rtoi(128 + 100*$sin(6.283185307179586*5*k/32)); k = k + 1;
+    end
+    always @(negedge clk) stb <= 0;
+endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},
+            "ports":{"a2d":[{"port":"clk","node":"ck"}],"d2a":[{"port":"stb","node":"c"}]},
+            "captures":{"adc":{"code":"code","strobe":"stb"}}},
+            "report":{"adc_spectrum":{"samples":32,"bin":5}}}"#,
+        );
+        let mut baseline = None;
+        for f in ["f=250meg", "f=300meg", "f=48meg", "f=1.2g"] {
+            let out = success(b.cosim(
+                "dut.sp",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--threads",
+                    "1",
+                    "--set",
+                    f,
+                    "--no-wave",
+                ],
+            ));
+            let metrics = ["adc_enob", "adc_sinad_db", "adc_sfdr_dbc", "adc_thd_dbc"]
+                .map(|key| scalar(&out, key));
+            assert!((metrics[0] - 7.845).abs() < 0.0005);
+            assert_eq!(metrics, *baseline.get_or_insert(metrics));
+        }
+    }
+
+    #[test]
     fn scalar_inout_net_spellings_share_drive_and_sense() {
         let b = Bench::new();
         b.put(
