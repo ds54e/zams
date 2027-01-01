@@ -82,6 +82,9 @@ static Handle signal_handle(const char *name, int index, int width) {
 }
 
 static Word *read_vector(Handle h);
+#if OBS_WIDTH
+static void obs_schema(void);
+#endif
 
 static void start(void) {
     if (vpi_get(vpiTimePrecision, NULL) != -15)
@@ -105,10 +108,13 @@ static void start(void) {
     if (!fgets(digest,sizeof digest,rx) || strcmp(digest,DIGEST "\n"))
         fail("V4 layout digest mismatch");
     fputs("ZAMS_COSIM_RUNNER_V4 " DIGEST "\n",tx);
+#if OBS_WIDTH
+    obs_schema();
+#endif
     if (EVENT) fputs("ZAMS_COSIM_RENEW_V4\n", tx);
     fflush(tx);
-    if (EVENT) {
-        vpi_kick = signal_handle("vpi_kick", -1, 1);
+    if (EVENT) vpi_kick = signal_handle("vpi_kick", -1, 1);
+    if (EVENT || OBS_WIDTH) {
         Word *v = read_vector(signal_handle("stop_tick", -1, 64));
         if (v[0].bval || v[1].bval) fail("unknown stop tick");
         stop_tick = ((uint64_t)(uint32_t)v[1].aval << 32) | (uint32_t)v[0].aval;
@@ -154,15 +160,17 @@ static void write_vector(Handle h, Word *words) {
     vpi_put_value(h, &val, NULL, vpiNoDelay);
 }
 
+static char digit(Word *v, int i) {
+    uint32_t mask = UINT32_C(1) << (i%32);
+    Word w = v[i/32];
+    return "01zx"[!!(w.aval & mask) + 2*!!(w.bval & mask)];
+}
+
 static void logic(Handle h, int width) {
     fputc(' ', tx);
     if (!h) { fputc('0', tx); return; }
     Word *v = read_vector(h);
-    for (int i=width-1; i>=0; i--) {
-        uint32_t mask = UINT32_C(1) << (i%32);
-        Word w = v[i/32];
-        fputc("01zx"[!!(w.aval & mask) + 2*!!(w.bval & mask)], tx);
-    }
+    for (int i=width-1; i>=0; i--) fputc(digit(v, i), tx);
 }
 
 static void schedule(int reason, int (*call)(Callback *), uint64_t delay, char *data) {
@@ -172,6 +180,10 @@ static void schedule(int reason, int (*call)(Callback *), uint64_t delay, char *
     if (!h) fail("cannot register VPI callback");
     vpi_free_object(h);
 }
+
+#if OBS_WIDTH
+#include "observe.h"
+#endif
 
 /* Only one wakeup per grant. A dirty edge remains a preemption even if
    the bus returns to its original value before the next grid point. */
@@ -248,6 +260,10 @@ static int settled(Callback *cb) {
     if (resume) c = fgetc(rx);
     if (EVENT) read_grant(c);
     else if (c != '0' || fgetc(rx) != '\n') fail("missing ACK");
+#if OBS_WIDTH
+    /* Ignore the harness's one-fs exit delay beyond the inclusive stop. */
+    obs_done = tick() == stop_tick;
+#endif
     if (resume) {
         /* Flush the muted prefix before restoring live stdout in this slot. */
         if (saved_stdout < 0 || fflush(NULL) || dup2(saved_stdout, STDOUT_FILENO) < 0)
@@ -280,7 +296,12 @@ static int sample(char *data) {
         write_vector(inputs[i], v);
     }
     if (fgetc(rx) != '\n') fail("invalid reply");
+#if OBS_WIDTH
+    obs_exchange = 1;
+    obs_arm(NULL);
+#else
     schedule(cbReadOnlySynch, settled, 0, NULL);
+#endif
     return 0;
 }
 
@@ -334,5 +355,9 @@ static void register_tasks(void) {
     static Task watch = {.type=vpiSysTask, .name="$zams_watch_dirty", .call=watch_dirty};
     if (!vpi_register_systf(&open) || !vpi_register_systf(EVENT ? &watch : &osc))
         fail("task registration");
+#if OBS_WIDTH
+    schedule(cbStartOfSimulation, obs_start, 0, NULL);
+    schedule(cbEndOfSimulation, obs_end, 0, NULL);
+#endif
 }
 void (*vlog_startup_routines[])(void) = {register_tasks, NULL};

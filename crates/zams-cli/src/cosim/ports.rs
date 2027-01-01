@@ -1886,7 +1886,7 @@ fn apply_edits(src: &str, mut original: Vec<(&str, String)>) -> Result<String> {
     Ok(text)
 }
 
-fn mappings(map: &Map) -> Mappings<'_> {
+pub(super) fn mappings(map: &Map) -> Mappings<'_> {
     // Split io ports have already been expanded into the digital lists.
     let mut mapped = BTreeMap::new();
     for pin in &map.d2a {

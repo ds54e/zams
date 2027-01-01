@@ -462,7 +462,12 @@ fn socket_bench() -> Bench {
     b
 }
 
-fn socket_run(b: &Bench, script: &str, id: &str) -> std::process::Output {
+fn socket_run(b: &Bench, script: &str, id: &str, observe: bool) -> std::process::Output {
+    let (mask, paths) = if observe {
+        ("27", " #0:64")
+    } else {
+        ("07", "")
+    };
     let peer = format!(
         r#"#!/usr/bin/env python3
 import os, socket
@@ -481,7 +486,7 @@ def send(data):
     check(os.write(fd, data) == len(data))
 def handshake():
     import hashlib
-    offer=b"ZAMS_COSIM_RUNNER_V4 07 1000 0 d:O:L:1:0000000000000000"
+    offer=b"ZAMS_COSIM_RUNNER_V4 {mask} 1000 0 d:O:L:1:0000000000000000{paths}"
     send(b"ZAMS_COSIM_RUNNER_")
     send(b"V4\n"+offer+b"\n")
     digest=reader.readline()
@@ -495,25 +500,28 @@ def reply():
 "#
     );
     executable::write(&b.0.join("vvp"), &peer).unwrap();
-    b.cosim(
-        "pad.sp",
-        &[
-            "--mode",
-            "event",
-            "--sync",
-            "vpi",
-            "--digital-backend",
-            "icarus",
-            "--digital-bin",
-            "./compiler",
-            "--max-step",
-            "1p",
-            "--wave-out",
-            &format!("{id}.zwf"),
-            "--event-log",
-            &format!("{id}.events"),
-        ],
-    )
+    let wave = format!("{id}.zwf");
+    let events = format!("{id}.events");
+    let mut args = vec![
+        "--mode",
+        "event",
+        "--sync",
+        "vpi",
+        "--digital-backend",
+        "icarus",
+        "--digital-bin",
+        "./compiler",
+        "--max-step",
+        "1p",
+        "--wave-out",
+        &wave,
+        "--event-log",
+        &events,
+    ];
+    if observe {
+        args.extend(["--observe", "d"]);
+    }
+    b.cosim("pad.sp", &args)
 }
 
 #[test]
@@ -546,7 +554,7 @@ check(reply() == 0)
 check(reply() == 128)
 "#
         );
-        let report = success(socket_run(&b, &script, id));
+        let report = success(socket_run(&b, &script, id, false));
         assert!(report.contains("ipc_exchanges=3\n"), "{report}");
         let renewals = report
             .lines()
@@ -598,7 +606,7 @@ send(b"ZAMS_COSIM 0 1")"#,
             "missing LF",
         ),
     ] {
-        let out = socket_run(&b, script, "bad");
+        let out = socket_run(&b, script, "bad", false);
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(why),
             "{out:?}"
@@ -789,5 +797,273 @@ endmodule"
                 assert_eq!(edges, expected, "{backend} {flags:?} {process}\n{log}");
             }
         }
+    }
+}
+
+fn observe_fixture() -> Bench {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "Observe\nVdd vdd 0 1\nV1 a 0 0\nR1 q 0 1k\n.tran 1p 10p\n.end\n",
+    );
+    b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}}}"#);
+    b.put(
+        "dut.sv",
+        "`timescale 1fs/1fs
+module leaf;
+    reg clk;
+    initial begin clk = 0; forever #2500 clk = ~clk; end
+    reg stage = 0, mirror = 0, glitch = 0;
+    always @(posedge clk) begin
+        glitch = 1; glitch = 0;
+        stage <= ~stage;
+    end
+    always @(stage) mirror <= stage;
+endmodule
+module sar(input wire a, output wire q, inout wire pad);
+    assign q = a;
+    leaf u();
+    reg [71:0] wide = {18{4'b10xz}};
+    real r;
+    initial begin r = 1.5; #3123 r = 0.25; end
+endmodule",
+    );
+    b
+}
+
+#[test]
+fn observe_is_read_only_settled_and_independent_of_selection_order() {
+    let expected = format!(
+        "#zams.observe/1\n0\ta\t0\n0\tpad\tz\n0\tq\t0\n0\tr\tr3ff8000000000000\n\
+         0\tu.clk\t0\n0\tu.glitch\t0\n0\tcopy\t0\n0\twide\t{}\n\
+         2500\tu.clk\t1\n2500\tcopy\t1\n3123\tr\tr3fd0000000000000\n5000\tu.clk\t0\n\
+         7500\tu.clk\t1\n7500\tcopy\t0\n10000\tu.clk\t0\n",
+        "10xz".repeat(18)
+    );
+    for (backend, bin) in peers() {
+        for (mode, tick) in [("event", "1ps"), ("sampled", "1fs")] {
+            let b = observe_fixture();
+            let args = [
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                bin.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--tick",
+                tick,
+                "--json",
+            ];
+            let run = |extra: &[&str]| {
+                let text = success(b.cosim("dut.sp", &[&args[..], extra].concat()));
+                super::json::parse(&text)
+            };
+            let baseline = run(&["--sync", "vpi"]);
+            assert!(!b.0.join("cosim.observe").exists());
+            let wave = b.bytes("cosim.zwf");
+            let events = b.bytes("cosim.events");
+            let mut hashes = None;
+            for options in [
+                &[
+                    "--observe",
+                    "wide,u.glitch,q,r",
+                    "--observe",
+                    "pad,a,u.clk,copy=u.mirror",
+                ][..],
+                &[
+                    "--sync",
+                    "vpi",
+                    "--observe",
+                    "copy=u.mirror,u.clk,a,pad,r,q,u.glitch,wide",
+                ],
+            ] {
+                let observed = run(options);
+                assert_eq!(b.bytes("cosim.zwf"), wave);
+                assert_eq!(b.bytes("cosim.events"), events);
+                for key in [
+                    "committed_trajectory_hash",
+                    "event_log_hash",
+                    "structure_sha256",
+                ] {
+                    assert_eq!(
+                        observed["summary"][key].string(),
+                        baseline["summary"][key].string()
+                    );
+                }
+                let digest = ["observe_log_hash", "observe_sha256"]
+                    .map(|k| observed["summary"][k].string().to_owned());
+                assert_eq!(&digest, hashes.get_or_insert_with(|| digest.clone()));
+                assert_eq!(
+                    String::from_utf8(b.bytes("cosim.observe")).unwrap(),
+                    expected,
+                    "{backend} {mode}"
+                );
+            }
+            success(b.run(&[
+                "wave",
+                "query",
+                "--events",
+                "cosim.events",
+                "--observe",
+                "cosim.observe",
+                "--signal",
+                "u.clk",
+                "--json",
+            ]));
+        }
+    }
+}
+
+#[test]
+fn observe_rejects_bad_selections_and_silent_vpi_startup_failure() {
+    let b = observe_fixture();
+    for selection in [
+        "a,a",
+        "a,other=a",
+        "same=a,same=q",
+        "u..clk",
+        "u.missing",
+        "a[0]",
+        "a,",
+    ] {
+        let out = b.cosim(
+            "dut.sp",
+            &["--digital-backend", "icarus", "--observe", selection],
+        );
+        assert!(!out.status.success(), "{selection}");
+    }
+    b.put(
+        "dut.sv",
+        "module sar(input a,output q); wire [7:0] arr[0:2]; assign q=a; endmodule",
+    );
+    let out = b.cosim(
+        "dut.sp",
+        &["--digital-backend", "icarus", "--observe", "arr"],
+    );
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("array"),
+        "{out:?}"
+    );
+
+    let b = socket_bench();
+    executable::write(
+        &b.0.join("vvp"),
+        "#!/bin/sh\necho '[VPI] failed to load' >&2\nexit 0\n",
+    )
+    .unwrap();
+    let out = b.cosim(
+        "pad.sp",
+        &[
+            "--digital-backend",
+            "icarus",
+            "--digital-bin",
+            "./compiler",
+            "--observe",
+            "d",
+        ],
+    );
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("before VPI handshake"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn observe_reports_abandoned_read_only_slot_on_xezim() {
+    let Some(bin) = xezim::binary() else { return };
+    let b = observe_fixture();
+    b.put(
+        "dut.sv",
+        "`timescale 1fs/1fs
+module sar(input a, output q);
+    assign q = a;
+    reg clk;
+    initial begin clk = 0; forever #2500 clk = ~clk; end
+    initial begin @(posedge clk); $finish; end
+endmodule",
+    );
+    let out = b.cosim(
+        "dut.sp",
+        &[
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            bin.to_str().unwrap(),
+            "--observe",
+            "clk",
+        ],
+    );
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("incomplete final VPI observation"),
+        "{out:?}"
+    );
+    if let Ok(log) = std::fs::read_to_string(b.0.join("cosim.observe")) {
+        assert!(!log.contains("2500\t"));
+    }
+}
+
+#[test]
+fn observe_verilator_uses_the_two_state_dpi_harness() {
+    if !super::verilator::available() {
+        return;
+    }
+    let b = observe_fixture();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input a,output q);
+    reg state=0;
+    initial begin #3 state=1; #4 state=0; end
+    assign q=a;
+endmodule",
+    );
+    success(b.cosim(
+        "dut.sp",
+        &[
+            "--digital-backend",
+            "verilator",
+            "--observe",
+            "state,a",
+            "--observe-out",
+            "rtl.observe",
+        ],
+    ));
+    assert_eq!(
+        b.bytes("rtl.observe"),
+        b"#zams.observe/1\n0\ta\t0\n0\tstate\t0\n3000\tstate\t1\n7000\tstate\t0\n"
+    );
+}
+
+#[test]
+fn observe_requires_a_matching_schema_before_open() {
+    for (record, reason) in [
+        ("ZAMS_COSIM 0", "missing VPI observation startup schema"),
+        (
+            "ZAMS_COSIM_OBS SCHEMA zams.port-schema/1 1 d:input:logic:1",
+            "port schema mismatch",
+        ),
+        (
+            "ZAMS_COSIM_OBS SCHEMA zams.port-schema/1 1 d:output:logic:2",
+            "port schema mismatch",
+        ),
+        (
+            "ZAMS_COSIM_OBS SCHEMA zams.port-schema/1 1 d:output:real:64",
+            "port schema mismatch",
+        ),
+        (
+            "ZAMS_COSIM_OBS SCHEMA zams.port-schema/1 1 x:output:logic:1",
+            "port schema mismatch",
+        ),
+    ] {
+        let b = socket_bench();
+        let script = format!("handshake()\nsend(b'{record}\\n')\nreader.read()");
+        let out = socket_run(&b, &script, "invalid", true);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{record}: {out:?}"
+        );
+        assert!(!b.0.join("cosim.observe").exists());
     }
 }

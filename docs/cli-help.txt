@@ -1276,7 +1276,7 @@ Digital simulation
   --runner-a2d LIST           Ordered controller input bindings
   --runner-d2a LIST           Ordered controller output bindings
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
-  --sync sv|vpi|auto          Default sv, auto at 1fs for SV. VPI requires Unix and cc
+  --sync sv|vpi|auto          Default sv, auto at 1fs or with --observe. VPI requires Unix and cc
   --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V4)
 
 Recordings and results
@@ -1286,7 +1286,8 @@ Recordings and results
   --wave-out FILE                 ZWF waveform (default cosim.zwf)
   --event-log FILE                Transitions (default cosim.events)
   --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
-  --observe-out FILE.observe      Record passive RTL changes separately from boundary events
+  --observe [NAME=]PATH,...       Record settled DUT signals by relative path (repeatable)
+  --observe-out FILE.observe      Separate RTL log (default cosim.observe with --observe)
   --verify-timing                 Rerun with smaller steps and tighter local error control
   --vcd-out FILE, --vcd FILE      Merged voltages and transitions in VCD
   --fst-out FILE, --fst FILE      Same trace in binary FST

@@ -22,7 +22,7 @@ use zams_solve::NortonDirection;
 
 // A qualified port is relative to --top. Each component becomes a literal
 // SV identifier in a hierarchical reference in the generated harness.
-fn port_path(name: &str) -> Result<()> {
+pub(super) fn port_path(name: &str) -> Result<()> {
     name.split('.').try_for_each(identifier)
 }
 
@@ -1268,6 +1268,9 @@ impl Map {
                 .chain(split.iter().map(|p| &p.binding.settings))
                 .chain(automatic.iter().map(acmi::Pin::settings))
                 .any(|s| s.extended_syntax);
+        if let Some(paths) = flags.get("--observe") {
+            map.add_observers(paths)?;
+        }
         let auto_connect = auto_connect.unwrap_or(false);
         let domains = domains
             .into_iter()

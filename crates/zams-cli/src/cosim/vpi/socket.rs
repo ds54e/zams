@@ -243,6 +243,7 @@ impl Peer {
             split: schema.split,
             real_out: schema.real_out,
             adc: schema.adc,
+            observe: schema.observe,
         };
         let result = schema.read_frames(reader, limit, |output| {
             frames.received()?;

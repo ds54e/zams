@@ -31,7 +31,8 @@ fn observation(
     let fs: u64 = parts.next().ok_or("missing time")?.parse()?;
     let name = parts.next().ok_or("missing signal")?;
     let value = parts.next().ok_or("missing value")?;
-    zams_cli::cosim_config::reader::identifier(name)?;
+    name.split('.')
+        .try_for_each(zams_cli::cosim_config::reader::identifier)?;
     if parts.next().is_some()
         || value.is_empty()
         || previous

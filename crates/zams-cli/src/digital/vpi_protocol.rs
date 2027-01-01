@@ -42,6 +42,7 @@ pub(crate) struct Schema {
     pub split: bool,
     pub real_out: usize,
     pub adc: bool,
+    pub observe: bool,
 }
 
 impl Schema {
@@ -72,6 +73,10 @@ impl Schema {
         let body = line
             .strip_prefix("ZAMS_COSIM")
             .ok_or("expected ZAMS_COSIM")?;
+        // The session checks the resolved schema and per-exchange OBS data.
+        if self.observe && body.starts_with("_OBS ") {
+            return Ok(());
+        }
         if let Some(bits) = body.strip_prefix("_OSC ") {
             return if self.drives > 0
                 && bits.len() == self.drives
@@ -197,6 +202,7 @@ mod tests {
             split: true,
             real_out: 1,
             adc: true,
+            observe: false,
         };
         let check = |payload| schema.validate(&format!("ZAMS_COSIM {} {payload}\n", u64::MAX));
         assert!(check("xz 11 01 8000000000000000 0 xx").is_ok());

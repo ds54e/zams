@@ -40,10 +40,28 @@ JSON checks identify the corner by `point`. For a single run, inspect
 ordered by slack, clock time and kind,
 and runt peaks and durations. Times are seconds.
 
-Put `"rtl":[{"name":"state","path":"u_ctl.state"}]` under `observe`.
-Use `--observe-out trace.observe` to record changes without waking the
-bridge. RTL observation uses SV synchronization and requires ticks of
-10 fs or longer. Verilator logic observations are two-state. The sidecar begins with
+Use `--observe clk,state=u_ctl.state` to record DUT signals without waking
+the bridge. Paths are relative to the DUT and case-sensitive. Repeat the
+flag or separate selections with commas. The path is the default label.
+Choose unique paths and labels. The log defaults to `cosim.observe` and
+`--observe-out trace.observe` selects another file. With `--no-wave` only
+the observation hash is reported.
+
+On Unix, Icarus and Xezim use VPI by default with `--observe` and support
+1 fs ticks. The shim confirms startup and resolves the selected signals
+before the first exchange. It snapshots every signal at startup and samples
+settled values once per active time slot, including changes between exchanges.
+Only the final value at each time matters. Zero-duration glitches and
+callback order are invisible. If an active-edge `$finish` cancels a pending
+read-only sample, the run reports an incomplete observation and omits that
+sample. Delay `$finish` past the edge to allow nonblocking assignments to settle.
+
+You can also put `"rtl":[{"name":"state","path":"u_ctl.state"}]` under
+`observe` in the map. With `--observe`, the combined selection is sorted
+by path. Map-only SV harness observation retains map order and requires
+`--sync sv` with ticks of 10 fs or longer. Verilator uses its two-state DPI
+harness. Logic signals can be 1 to 1024 bits wide. Unpacked arrays are
+unsupported. The sidecar begins with
 `#zams.observe/1` and contains tab-separated integer femtoseconds,
 name and value. Real values use `r` followed by the 16 hexadecimal digits
 of their IEEE 754 binary64 representation. Event queries display observed

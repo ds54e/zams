@@ -2277,6 +2277,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--connect",
         "--wave-out",
         "--event-log",
+        "--observe",
         "--observe-out",
         "--wave-grid",
         "--max-step",
@@ -2311,6 +2312,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     options.extend(["-D", "--define"]);
 
     let mut definitions = Vec::new();
+    let mut observe = Vec::new();
     let save = checkpoint::save_option(&mut args)?;
     let mut include_dirs = Vec::new();
     let args = args.into_iter().flat_map(|arg| {
@@ -2324,6 +2326,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         args,
         &options,
         |flag, value| {
+            if flag == "--observe" {
+                observe.push(value.to_owned());
+                return true;
+            }
             if matches!(flag, "-D" | "--define") {
                 definitions.push(value.to_owned());
                 return true;
@@ -2340,6 +2346,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         writeln!(crate::outcome::stdout(), "{}", help::USAGE)?;
         return Ok(());
     };
+    if !observe.is_empty() {
+        flags.insert("--observe".into(), observe.join(","));
+        if !flags.contains_key("--no-wave") && !flags.contains_key("--sweep") {
+            flags
+                .entry("--observe-out".into())
+                .or_insert_with(|| "cosim.observe".into());
+        }
+    }
     add_defines(&mut flags, definitions)?;
     ac_stb::validate(&flags, save.is_some())?;
     stim::validate(&flags, save.is_some())?;
@@ -2521,7 +2535,7 @@ impl Clock {
         // V4 controllers have their own framed transport, with no SV ACK
         // delay. SV command wrappers still run the generated harness.
         let framed = controller::requested(flags);
-        let default_sync = if quantum == Tick::Fs1
+        let default_sync = if (quantum == Tick::Fs1 || flags.contains_key("--observe"))
             && !framed
             && (flags.contains_key("--sv") || flags.contains_key("-f"))
         {
@@ -2621,7 +2635,8 @@ impl Session {
             }
         };
         let Clock { quantum, mut vpi } = clock;
-        if !map.rtl.is_empty() && vpi {
+        // Map-only observers retain their existing SV synchronization policy.
+        if !map.rtl.is_empty() && vpi && !flags.contains_key("--observe") {
             if quantum == Tick::Fs1 {
                 return Err("RTL observation requires --sync sv and is incompatible with --tick 1fs (requires VPI)".into());
             }
@@ -2755,6 +2770,7 @@ impl Session {
             split: !map.io.is_empty(),
             real_out: map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
             adc: map.capture.is_some(),
+            observe: !map.rtl.is_empty(),
         }
     }
 
@@ -2916,8 +2932,17 @@ impl Session {
                 crate::quoted("two-state (Verilator, X/Z unavailable)"),
             );
         }
+        let vpi_template;
         let template = if verilator {
             include_str!("cosim/dpi_harness.sv.in")
+        } else if self.vpi && !map.rtl.is_empty() {
+            // The shim alone owns observations. Leave no SV callbacks or
+            // ACK-delay flushes in the VPI harness.
+            vpi_template = mode
+                .template()
+                .replace("@OBSERVER@", "")
+                .replace("@OBS_FLUSH@", "");
+            &vpi_template
         } else {
             mode.template()
         };
@@ -2936,6 +2961,9 @@ impl Session {
                 };
                 let dir = vpi::private_dir()?;
                 let schema = self.vpi_schema();
+                if schema.observe {
+                    map.write_observer(&dir.0)?;
+                }
                 let lib = vpi::compile(
                     &dir,
                     backend,
@@ -2954,6 +2982,14 @@ impl Session {
                         format!("-DSPLIT={}", u8::from(schema.split)),
                         format!("-DREAL_IN={}", map.a2d_real.len()),
                         format!("-DREAL_OUT={}", schema.real_out),
+                        format!(
+                            "-DOBS_WIDTH={}",
+                            if schema.observe {
+                                port_schema::PortSchema::MAX_WIDTH
+                            } else {
+                                0
+                            }
+                        ),
                     ],
                 )?;
                 (dir, Some((lib, schema)), format!("`define ZAMS_VPI\n{sv}"))
@@ -3610,6 +3646,18 @@ fn exchange(
             raw.len() - line.len()
         };
         if let Some(obs) = line.strip_prefix("ZAMS_COSIM_OBS ") {
+            if session.vpi {
+                if let Some(time) = obs.strip_prefix("INCOMPLETE ") {
+                    return Err(format!("incomplete final VPI observation at {time} fs").into());
+                }
+                if let Some(schema) = obs.strip_prefix("SCHEMA ") {
+                    if handshake != 2 || observations.schema.is_some() {
+                        return Err("unexpected VPI observation schema".into());
+                    }
+                    observations.schema = Some(map.resolve_observer(schema)?);
+                    return Ok(());
+                }
+            }
             pending_blank = b"";
             observations.frame(obs, quantum.fs())?;
             if awaiting_cut_obs {
@@ -3635,6 +3683,9 @@ fn exchange(
             }
             pending_blank = b"";
             return Ok(());
+        }
+        if session.vpi && !map.rtl.is_empty() && observations.schema.is_none() {
+            return Err("missing VPI observation startup schema".into());
         }
         if session.vpi && raw.len() > session.frame_limit() {
             return Err("SV protocol line exceeds frame size limit".into());
@@ -3723,6 +3774,8 @@ fn exchange(
         };
         if drives.is_none() {
             observations.open(tick)?;
+        } else if session.vpi && observations.pending() && drives != Some("UNSETTLED") {
+            return Err("missing settled VPI OBS frame before DRIVE".into());
         }
         // Validate live ordering before sampling the ADC or changing any
         // latches. A replayed prefix has already been checked by the journal.
