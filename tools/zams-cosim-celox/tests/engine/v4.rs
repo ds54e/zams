@@ -936,3 +936,42 @@ fn issue_2172_unsigned_preserves_signed_operations_before_widening() {
         .collect();
     exchange("-s UnsignedCast unsigned.veryl", FOUR, steps);
 }
+
+#[test]
+fn issue_2173_negative_struct_fields_preserve_upper_bits() {
+    // Both -6 / 3 and -5 % 3 must pack as 01_1110. Also cross a 32-bit
+    // boundary with a changing upper field to detect stale or leaked bits.
+    let cases = [
+        (-6, 3, -(1i64 << 32), 0),
+        (-5, 3, -5, 0b10101),
+        (-8, 1, -1, 0b01010),
+        (-7, -3, 0, 0b10000),
+        (0, 1, 1, 0b00001),
+        (7, -3, 5, 0b11000),
+        (7, 3, (1 << 32) - 1, 0b00111),
+    ];
+    let low4 = |v: i64| v as u64 & 0xf;
+    let low33 = |v: i64| v as u64 & 0x1_ffff_ffff;
+    let steps = cases
+        .into_iter()
+        .enumerate()
+        .map(|(tick, (p, q, w, tag))| {
+            (
+                tick as u64,
+                vec![
+                    logic(4, low4(p), 0),
+                    logic(4, low4(q), 0),
+                    logic(33, low33(w), 0),
+                    logic(5, tag, 0),
+                ],
+                vec![
+                    logic(6, 0x10 | low4(p / q), 0),
+                    logic(6, 0x10 | low4(p % q), 0),
+                    logic(38, (tag << 33) | low33(w / 3), 0),
+                    logic(38, (tag << 33) | low33(w % 3), 0),
+                ],
+            )
+        })
+        .collect();
+    exchange("-s PackedDivision packed_division.veryl", FOUR, steps);
+}

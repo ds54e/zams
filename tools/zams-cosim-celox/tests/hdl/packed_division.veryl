@@ -1,0 +1,32 @@
+module PackedDivision (
+    numerator: input logic<4>,
+    divisor: input logic<4>,
+    data33: input logic<33>,
+    tag: input logic<5>,
+    quotient: output logic<6>,
+    remainder: output logic<6>,
+    quotient33: output logic<38>,
+    remainder33: output logic<38>,
+) {
+    struct S { h: logic<2>, l: signed logic<4>, }
+    struct Wide { h: logic<5>, l: signed logic<33>, }
+    var p: signed logic<4>;
+    var q: signed logic<4>;
+    var w: signed logic<33>;
+    var div: S;
+    var rem: S;
+    var div33: Wide;
+    var rem33: Wide;
+
+    assign p = numerator;
+    assign q = divisor;
+    assign w = data33;
+    assign div = S'{h: 2'd1, l: p / q};
+    assign rem = S'{h: 2'd1, l: p % q};
+    assign div33 = Wide'{h: tag, l: w / 33'sd3};
+    assign rem33 = Wide'{h: tag, l: w % 33'sd3};
+    assign quotient = {div.h, div.l};
+    assign remainder = {rem.h, rem.l};
+    assign quotient33 = {div33.h, div33.l};
+    assign remainder33 = {rem33.h, rem33.l};
+}
