@@ -498,18 +498,15 @@ fn export(
     {
         cols.remove(1);
     }
-    // Projected sweep CSV needs all axes preceding time_s, even when
-    // the probe list omits them. RAW handles its own scale and probes.
+    // Keep every coordinate needed to identify a projected sample. Imported
+    // nested DC plots have two leading scales and no time column.
     if !raw && (is_fst || psf || probes.is_some()) {
-        let time = if is_fst {
-            r.time_column()?
-        } else {
-            r.time_column().unwrap_or(0)
-        };
-        let prefix = if multi_csv || npy {
-            0..=time
-        } else {
-            time..=time
+        let prefix = match r.time_column() {
+            Ok(time) if multi_csv || npy => 0..=time,
+            Ok(time) => time..=time,
+            Err(e) if is_fst => return Err(e.into()),
+            Err(_) if matches!(dc_axes(r.labels()), Some((_, Some(_)))) => 0..=1,
+            Err(_) => 0..=0,
         };
         cols.retain(|c| !prefix.contains(c));
         cols.splice(..0, prefix);
@@ -919,6 +916,12 @@ fn dc_sweep(label: &str, outer: bool) -> Option<Sweep> {
     .find(|axis| label.eq_ignore_ascii_case(axis.axis(outer).0))
 }
 
+fn dc_axes(labels: &[String]) -> Option<(Sweep, Option<Sweep>)> {
+    let inner = dc_sweep(labels.first()?, false)?;
+    let outer = labels.get(1).and_then(|name| dc_sweep(name, true));
+    Some((inner, outer))
+}
+
 // XWF2 keeps column labels, not the original RAW header. Invert the
 // importer's layout and project the physical sample columns together with
 // their logical RAW variables, so the existing binary writer can stream them.
@@ -960,8 +963,7 @@ fn raw_projection(r: &Recording, probes: Option<&String>) -> Result<(Vec<usize>,
         }
         (cols, RawAnalysis::Ac)
     } else {
-        let inner = dc_sweep(&labels[0], false).ok_or("unrecognized RAW sweep axis")?;
-        let outer = labels.get(1).and_then(|name| dc_sweep(name, true));
+        let (inner, outer) = dc_axes(labels).ok_or("unrecognized RAW sweep axis")?;
         add(&labels[0], inner.axis(false).1.as_str())?;
         if let Some(axis) = outer {
             add(&labels[1], axis.axis(true).1.as_str())?;
