@@ -1,0 +1,29 @@
+pub module Sar3 (
+    clk  : input  clock,
+    rst  : input  reset_async_high,
+    cmp  : input  logic,
+    dac  : output logic<3>,
+    start: input  bit,
+    done : output bit,
+    code : output logic<3>,
+) {
+    var trial: logic<3>;
+    assign dac = code | trial;
+    let accepted: logic<3> = if cmp ? dac : code;
+
+    always_ff {
+        if_reset {
+            trial = 0;
+            code = 0;
+            done = 0;
+        } else if start {
+            trial = 3'b100;
+            code = 0;
+            done = 0;
+        } else {
+            trial = trial >> 1;
+            code = accepted;
+            done = trial[0];
+        }
+    }
+}

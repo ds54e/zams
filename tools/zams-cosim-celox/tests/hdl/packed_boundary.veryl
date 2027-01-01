@@ -1,0 +1,15 @@
+pub module Boundary (
+    data: input logic<8>,
+    mirror: output logic<8>,
+    sample: input bit<64>,
+    copy_sample: output bit<64>,
+    g_in: input bit<64>,
+    i_in: input bit<64>,
+    g_out: output bit<64>,
+    i_out: output bit<64>,
+) {
+    assign mirror = data;
+    assign copy_sample = sample;
+    assign g_out = g_in;
+    assign i_out = i_in;
+}

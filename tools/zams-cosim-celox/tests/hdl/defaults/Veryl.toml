@@ -1,0 +1,7 @@
+[project]
+name = "controllers"
+version = "0.9.0"
+
+[build]
+clock_type = "negedge"
+reset_type = "async_high"

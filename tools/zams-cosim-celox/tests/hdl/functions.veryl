@@ -1,0 +1,16 @@
+package util {
+    function inv (v: input logic,) -> logic {
+        return ~v;
+    }
+}
+
+module LocalFunction (a: input logic, q: output logic,) {
+    function inv (v: input logic,) -> logic {
+        return ~v;
+    }
+    assign q = inv(a);
+}
+
+module PackageFunction (a: input logic, q: output logic,) {
+    assign q = util::inv(a);
+}

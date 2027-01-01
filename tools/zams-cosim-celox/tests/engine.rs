@@ -93,11 +93,13 @@ fn split_observes_new_inputs_before_the_register_commits() {
 
 #[test]
 fn pll_feedback_divides_vco_by_four() {
+    // Reset first with the clock stopped low, then with it held high.
     let commands = format!(
-        "step\nstep rst_n=1\n{}step rst_n=0\n",
+        "step\nstep rst_n=1\n{}step rst_n=0\n\
+         step rst_n=1 vco=1\nstep vco=0\nstep vco=1\nstep rst_n=0\nstep rst_n=1\n",
         "step vco=1\nstep vco=0\n".repeat(6)
     );
-    let expected = [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 0]
+    let expected = [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0]
         .map(|v| format!("outputs feedback={v}\n"))
         .concat();
     for source in ["pll", "pll/Veryl.toml", "pll/rtl/divider.veryl"] {
@@ -149,11 +151,18 @@ fn drive_replay_restores_hidden_phase_and_high_clock_across_processes() {
     let saved = run_fixture(args, &format!("{prefix}save_state\n"));
     let image = saved.split_once("state ").unwrap().1.trim_end();
     let continuous = run_fixture(args, &format!("{prefix}{suffix}"));
-    let restored = run_fixture(args, &format!("restore_state {image}\n{suffix}"));
+    let restore = format!("restore_state {image}\n{suffix}");
+    let restored = run_fixture(args, &restore);
     assert!(restored.starts_with(
         "outputs feedback=0\noutputs feedback=0\noutputs feedback=0\noutputs feedback=1\nstate "
     ));
     assert_eq!(continuous, format!("outputs feedback=0\n{restored}"));
+    assert_eq!(run_fixture(args, &restore.repeat(2)), restored.repeat(2));
+
+    // The same divider loaded as a project has a different checkpoint identity.
+    let rejected = invoke_fixture("-s Divider pll/Veryl.toml", &restore);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
 }
 
 #[test]
@@ -167,6 +176,7 @@ fn port_width_limit_and_explicit_language_are_enforced() {
         "--emit-ports --lang sv -s Sar sar.veryl",
         "--emit-ports --lang veryl -s Sar sar.sv",
         "--emit-ports -s Sar",
+        "--emit-ports -s Missing sar.veryl",
     ] {
         let output = invoke_fixture(args, "");
         assert!(!output.status.success(), "{args}");

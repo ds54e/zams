@@ -249,7 +249,7 @@ fn live_masked(multi_island: bool, mask: &str) -> Result<()> {
 
 #[test]
 fn four_state_real_and_norton_round_trip_on_both_frontends() {
-    for lang in ["sv", "veryl"] {
+    for source in ["boundary.sv", "boundary.veryl", "packed_boundary.veryl"] {
         let mut steps = Vec::new();
         for (tick, data, sample, g_eq, i_eq) in [
             (0, logic(8, 0x96, 0x3c), -0.0, f64::from_bits(1), -0.0),
@@ -276,7 +276,7 @@ fn four_state_real_and_norton_round_trip_on_both_frontends() {
             ];
             steps.push((tick, values.clone(), values));
         }
-        exchange(&format!("{BOUNDARY} boundary.{lang}"), OFFER, steps);
+        exchange(&format!("{BOUNDARY} {source}"), OFFER, steps);
     }
 }
 

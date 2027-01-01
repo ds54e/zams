@@ -1,0 +1,10 @@
+module ProjectDefaults (
+    clk: input clock,
+    rst: input reset,
+    q: output logic,
+) {
+    always_ff {
+        if_reset { q = 1; }
+        else { q = !q; }
+    }
+}
