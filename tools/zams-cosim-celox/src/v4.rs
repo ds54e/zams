@@ -4,6 +4,9 @@ use zams_cosim_runner_core::{LogicVector, PortValue, Resolution, Result, TypedBa
 
 type Planes = (BigUint, BigUint);
 
+const NOT_FOUND: u8 = 1;
+const AMBIGUOUS: u8 = 2;
+
 fn unpack(words: &[u64]) -> BigUint {
     let digits = words
         .iter()
@@ -26,19 +29,57 @@ fn pack(width: u32, (value, mask): Planes) -> Result<LogicVector> {
 }
 
 impl<B: SimBackend> Celox<B> {
-    fn observed(&self, path: &str) -> Result<(celox::SignalRef, Resolution)> {
+    fn is_instance_array(&self, path: &str) -> bool {
+        // Index the hierarchy once, only for sessions with hierarchical probes.
+        let arrays = self.instance_arrays.get_or_init(|| {
+            self.sim
+                .program()
+                .design
+                .instances()
+                .filter_map(|instance| {
+                    let segments = &instance.path.0;
+                    let (_, index) = segments.last()?;
+                    // Any nonzero sibling rules out a scalar. Celox also retains
+                    // the explicit index in the display path for singleton [0].
+                    if *index == 0 && !instance.display_path.last()?.ends_with(']') {
+                        return None;
+                    }
+                    Some(
+                        segments
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("."),
+                    )
+                })
+                .collect()
+        });
+        arrays.contains(path)
+    }
+
+    fn observed(&self, path: &str) -> std::result::Result<(celox::SignalRef, Resolution), u8> {
+        // V4 paths carry no indices. Reject the first indexed prefix before
+        // looking up the leaf, even if the array has no element zero.
+        if path
+            .match_indices('.')
+            .any(|(i, _)| self.is_instance_array(&path[..i]))
+        {
+            return Err(AMBIGUOUS);
+        }
         let mut names = path.split('.');
-        let var = names.next_back().ok_or("empty path")?;
+        let var = names.next_back().ok_or(NOT_FOUND)?;
         let instances = names.map(|n| (n, 0)).collect::<Vec<_>>();
-        let signal = self.sim.try_child_signal(&instances, var)?;
+        let signal = self
+            .sim
+            .try_child_signal(&instances, var)
+            .map_err(|_| NOT_FOUND)?;
         // Contiguous unpacked arrays have no special backend layout. Use
         // the elaborated declaration for both shape and value kind.
         let program = self.sim.program();
-        let addr = program.get_addr(&instances, &[var])?;
-        let info = program
-            .design
-            .variable_info(&addr)
-            .ok_or("missing signal metadata")?;
+        let addr = program
+            .get_addr(&instances, &[var])
+            .map_err(|_| NOT_FOUND)?;
+        let info = program.design.variable_info(&addr).ok_or(NOT_FOUND)?;
         let resolution = Resolution {
             status: if !info.array_dims.is_empty()
                 || !info.unpacked_ranges.is_empty()
@@ -78,9 +119,9 @@ impl<B: SimBackend> TypedBackend for Celox<B> {
     }
 
     fn resolve(&self, path: &str) -> Resolution {
-        self.observed(path).map_or(
-            Resolution {
-                status: 1,
+        self.observed(path).map_or_else(
+            |status| Resolution {
+                status,
                 kind: b'L',
                 width: 0,
             },
@@ -88,7 +129,9 @@ impl<B: SimBackend> TypedBackend for Celox<B> {
         )
     }
     fn observe(&mut self, path: &str) -> Result<PortValue> {
-        let (signal, resolution) = self.observed(path)?;
+        let (signal, resolution) = self
+            .observed(path)
+            .map_err(|_| "invalid Celox observation")?;
         if resolution.status != 0 {
             return Err("invalid Celox observation".into());
         }

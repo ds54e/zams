@@ -8,7 +8,7 @@ use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,
     SignalRef, SimBackend, Simulator, VariableKind,
 };
-use std::{io::Write, process::ExitCode};
+use std::{collections::HashSet, io::Write, process::ExitCode, sync::OnceLock};
 use zams_cosim_runner_core::{
     run_stdio, DigitalBackend, Direction, Edges, Logic, Port, Result, SignalEdge,
 };
@@ -34,6 +34,7 @@ impl InternalClock {
 struct Celox<B: SimBackend> {
     id: String,
     sim: Simulator<B>,
+    instance_arrays: OnceLock<HashSet<String>>,
     time_slots: Vec<SignalRef>,
     precision_fs: u128,
     ports: Vec<Port>,
@@ -118,6 +119,7 @@ impl<B: SimBackend> Celox<B> {
         Ok(Self {
             id,
             sim,
+            instance_arrays: OnceLock::new(),
             time_slots,
             precision_fs,
             previous_data: vec![0; ports.len()],

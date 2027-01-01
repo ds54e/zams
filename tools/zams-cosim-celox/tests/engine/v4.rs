@@ -2,7 +2,8 @@ use super::{deliveries::handshake, invoke, run, JIT_SUPPORTED};
 use std::io::BufReader;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use zams_cosim_runner_core::{
-    BridgeV4, FrameV4, LogicVector, NortonNet, PortValue, ProtocolCapabilities as Caps, Result,
+    layout, BridgeV4, FrameV4, LogicVector, NortonNet, Observation, PortValue,
+    ProtocolCapabilities as Caps, Resolution, Result,
 };
 
 const OFFER: Caps = Caps {
@@ -118,6 +119,101 @@ fn connect(args: &str, offer: &str) -> Result<(Child, Host)> {
         offer,
     )?;
     Ok((child, host))
+}
+
+fn observe(engine: &str, lang: &str, paths: &[&str]) -> Result<(Child, Host)> {
+    let mut args = format!("--engine {engine} -s Observe tests/hdl/observe.{lang}");
+    for path in paths {
+        args.push_str(&format!(" --observe {path}"));
+    }
+    let paths = paths.iter().map(|&p| p.to_owned()).collect::<Vec<_>>();
+    let ports = layout::offer(1000, false, &["a:2".into()], &["y:2".into()]);
+    connect(&args, &layout::extensions(ports, &paths, false))
+}
+
+#[test]
+fn observe_rejects_instance_arrays_at_any_depth() -> Result<()> {
+    let ambiguous = Resolution {
+        status: 2,
+        kind: b'L',
+        width: 0,
+    };
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        for (lang, paths) in [
+            (
+                "sv",
+                &[
+                    "pair.tap",
+                    "offset.tap",
+                    "singleton.tap",
+                    "branch.pair.tap",
+                    "branches.single_probe.tap",
+                    "branches.pair.tap",
+                ][..],
+            ),
+            ("veryl", &["pair.tap", "singleton.tap"][..]),
+        ] {
+            let (mut child, mut host) = observe(engine, lang, paths)?;
+            assert_eq!(
+                host.receive()?,
+                Some(FrameV4::Resolve(vec![ambiguous.clone(); paths.len()])),
+                "{engine} {lang}"
+            );
+            assert_eq!(host.receive()?, None);
+            assert!(child.wait()?.success());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn observe_distinguishes_missing_paths_and_unpacked_variables() -> Result<()> {
+    let (mut child, mut host) = observe("interp", "sv", &["missing.pair.tap", "branch.memory"])?;
+    let Some(FrameV4::Resolve(items)) = host.receive()? else {
+        panic!("missing resolutions");
+    };
+    assert_eq!(items.iter().map(|r| r.status).collect::<Vec<_>>(), [1, 3]);
+    drop(host);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn observe_reads_scalar_hierarchy_beside_instance_arrays() -> Result<()> {
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let (mut child, mut host) = observe(engine, "sv", &["branch.single_probe.tap"])?;
+        assert_eq!(
+            host.receive()?,
+            Some(FrameV4::Resolve(vec![Resolution {
+                status: 0,
+                kind: b'L',
+                width: 1
+            }]))
+        );
+        for (tick, a) in [(0, 1), (1, 2)] {
+            let values = vec![logic(2, a, 0)];
+            host.send(&FrameV4::Sense {
+                tick,
+                values: values.clone(),
+            })?;
+            assert_eq!(
+                host.receive()?,
+                Some(FrameV4::ObservedDrive {
+                    tick,
+                    values,
+                    overflow: false,
+                    records: vec![Observation {
+                        fs: tick * 1000,
+                        idx: 0,
+                        value: logic(1, a >> 1, 0)
+                    }],
+                })
+            );
+        }
+        drop(host);
+        assert!(child.wait()?.success());
+    }
+    Ok(())
 }
 
 fn live_masked(multi_island: bool, mask: &str) -> Result<()> {

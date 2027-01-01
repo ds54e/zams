@@ -1,0 +1,11 @@
+module Probe (a: input logic, y: output logic) {
+    var tap: logic;
+    assign tap = a;
+    assign y = tap;
+}
+
+module Observe (a: input logic<2>, y: output logic<2>) {
+    inst pair: Probe [2] (a: a[0], y: _);
+    inst singleton: Probe [1] (a: a[1], y: _);
+    assign y = a;
+}
