@@ -3795,20 +3795,31 @@ fn coupled_charge_skips_linear_plates_but_tracks_device_motion() -> Result<()> {
 
 #[test]
 fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::BackwardEuler, false)
+    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::None)
 }
 
 #[test]
 fn trap_restart_at_flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::SpiceTrap, false)
+    check_flat_knee_lte(Method::SpiceTrap, ImpulseReference::None)
 }
 
 #[test]
 fn coincident_voltage_impulse_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::BackwardEuler, true)
+    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::Ground)
 }
 
-fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
+#[test]
+fn voltage_impulse_on_shared_ramp_keeps_independent_storage_lte() -> Result<()> {
+    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::Ramp)
+}
+
+enum ImpulseReference {
+    None,
+    Ground,
+    Ramp,
+}
+
+fn check_flat_knee_lte(method: Method, impulse: ImpulseReference) -> Result<()> {
     use crate::{CircuitBuilder, NonlinearCapacitor, Source, TabulatedPassive, GROUND};
     let run = |osdi_workers| -> Result<_> {
         // The entire trial fits inside the isolation window. Its tiny
@@ -3851,11 +3862,16 @@ fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
                 &[0., 1e-24, 3e-24],
             )?));
         }
-        let stepped = if impulse {
+        // A shared ideal ramp moves both circuits in common mode.
+        let reference = match impulse {
+            ImpulseReference::Ramp => a,
+            _ => GROUND,
+        };
+        let stepped = if !matches!(impulse, ImpulseReference::None) {
             // Step the behavioral KVL offset at the flat knee. Only this
             // branch supplies the impulse to its load.
             let out = b.node("out");
-            let row = b.dependent_voltage("bstep", out, GROUND)?;
+            let row = b.dependent_voltage("bstep", out, reference)?;
             b.stepped_voltage(row)?;
             b.smooth_current(GROUND, row, move |t| (f64::from(t >= 0.5 * h), 0.));
             b.capacitor(out, GROUND, 1e-12);
@@ -3865,8 +3881,8 @@ fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
         };
 
         let x = b.node("smooth");
-        b.resistor(x, GROUND, 1e3);
-        b.nonlinear_capacitor(NonlinearCapacitor::new(x, GROUND, 1e-12, 1e-12));
+        b.resistor(x, reference, 1e3);
+        b.nonlinear_capacitor(NonlinearCapacitor::new(x, reference, 1e-12, 1e-12));
         b.ic(x, 1.);
         let config = Config {
             method,
@@ -3886,19 +3902,15 @@ fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
             assert!(sim.circuit.is_corner(sim.time));
             sim.restart_step_proposal();
         }
-        let start = sim.voltage(x);
+        let start = sim.voltage(x) - sim.voltage(reference);
         let end = sim.time + h;
         let mut integrated = 0.;
         while sim.time < end {
             let step = sim.step(end)?.0;
-            let i = |u| step.node_at(x, u) / 1e3;
+            let i = |u| (step.node_at(x, u) - step.node_at(reference, u)) / 1e3;
             integrated += (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.;
         }
-        if let Some(out) = stepped {
-            assert_eq!(sim.voltage(out), 1.);
-            assert!(sim.stats.lte_rejected > 0);
-        }
-        let v = sim.voltage(x);
+        let v = sim.voltage(x) - sim.voltage(reference);
         let released = 1e-12 * (start + start.powi(3) - v - v.powi(3));
         // Integrate the resistor current independently of the endpoint
         // charge. First-order Euler at rtol=1e-6 should agree to 0.1%.
@@ -3906,6 +3918,10 @@ fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
             (integrated - released).abs() < 1e-3 * released,
             "{integrated:e} vs {released:e}"
         );
+        if let Some(out) = stepped {
+            assert_eq!(sim.voltage(out) - sim.voltage(reference), 1.);
+            assert!(sim.stats.lte_rejected > 0);
+        }
         Ok((
             sim.trajectory_hash,
             integrated.to_bits(),

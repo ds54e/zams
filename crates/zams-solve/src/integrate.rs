@@ -1968,7 +1968,6 @@ fn dd3_lag(restart: bool, h1: f64, h2: f64) -> impl Fn(f64, f64, f64) -> Differe
 }
 
 // Follow an imposed step through ideal branches and across moving plates.
-// Ground and stationary references cannot launch it into another load.
 fn voltage_impulse_rows(
     c: &Circuit,
     first: &[f64],
@@ -1994,11 +1993,18 @@ fn voltage_impulse_rows(
             }
         }
     }
+    let supplies = c.pinned_supply_branches();
     let mut affected = vec![false; first.len()];
     while let Some(Node(i)) = pending.pop() {
         if !affected[i] {
             affected[i] = true;
-            pending.append(&mut edges[i]);
+            // A prescribed rail can ramp, but the step only sends current
+            // back through its supply. Its other loads see no voltage jump.
+            if let Some(&branch) = supplies.get(&i) {
+                pending.push(Node(branch));
+            } else {
+                pending.append(&mut edges[i]);
+            }
         }
     }
     affected

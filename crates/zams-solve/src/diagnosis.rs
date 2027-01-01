@@ -606,7 +606,7 @@ impl Circuit {
         driven
     }
 
-    fn pinned_supply_branches(&self) -> BTreeMap<usize, usize> {
+    pub(crate) fn pinned_supply_branches(&self) -> BTreeMap<usize, usize> {
         let c = &self.core;
         // Orient each independent voltage tree toward ground. A change at
         // a pinned junction flows into its supply (possibly a zero-volt
