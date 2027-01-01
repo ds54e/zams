@@ -5982,6 +5982,37 @@ endmodule"#,
 }
 
 #[test]
+fn verilator_deprecation_warns_once_on_stderr_and_preserves_json() {
+    // A map-only report exercises explicit selection even without a compiler.
+    let b = Bench::new();
+    b.put("map.json", include_str!("cosim/map.json"));
+    let report = |backend: &str| {
+        let out = b.run(&[
+            "cosim",
+            "--ie-report",
+            "--connect",
+            "map.json",
+            "--digital-backend",
+            backend,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(json::parse(&stdout)["exit_code"].number(), 0.);
+        (stdout, stderr)
+    };
+    let (baseline, quiet) = report("icarus");
+    assert!(quiet.is_empty(), "{quiet}");
+    let (stdout, warning) = report("verilator");
+    assert_eq!(stdout, baseline);
+    assert_eq!(
+        warning,
+        "zams: deprecated: `--digital-backend verilator` is planned for removal in v0.83.0, subject to qualification; use `celox`, `xezim`, or `icarus`\n"
+    );
+}
+
+#[test]
 fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     if !verilator::available() {
         return;

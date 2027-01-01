@@ -2,11 +2,10 @@ use super::*;
 use std::{env, path::Path};
 use zams_cli::fst::{Kind, Writer as Fst};
 
-#[cfg(unix)]
-const GTK: &str = "/usr/share/verilator/include/gtkwave";
+#[path = "../support/fstapi.rs"]
+mod fstapi;
 
 // Both fixtures declare a wire, a real and optionally a dense ramp.
-#[cfg(unix)]
 const READER: &str = r#"
 #include "fstapi.h"
 #include <string.h>
@@ -53,70 +52,8 @@ fn available(present: bool, name: &str) -> bool {
     present
 }
 
-#[cfg(not(unix))]
-fn gtk() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(unix)]
-fn gtk() -> Option<PathBuf> {
-    // Reuse the reader across mutations, then drop its directory with the test thread.
-    thread_local! {
-        static BUILD: Option<Fixture> = build_gtk();
-    }
-    BUILD.with(|build| build.as_ref().map(|dir| dir.0.join("reader")))
-}
-
-#[cfg(unix)]
-fn build_gtk() -> Option<Fixture> {
-    if !available(
-        Path::new(GTK).join("fstapi.c").is_file(),
-        "GTKWave fstapi.c",
-    ) {
-        return None;
-    }
-    let dir = Fixture::new();
-    let src = dir.0.join("reader.c");
-    fs::write(&src, READER).unwrap();
-    // Only the libz.so.1 ABI used by fstapi.c on runtime-only hosts.
-    fs::write(
-        dir.0.join("zlib.h"),
-        r#"
-#ifndef ZAMS_ZLIB_H
-#define ZAMS_ZLIB_H
-#define Z_OK 0
-#define Z_DATA_ERROR (-3)
-typedef struct gzFile_s *gzFile;
-gzFile gzopen(const char *, const char *);
-gzFile gzdopen(int, const char *);
-int gzread(gzFile, void *, unsigned);
-int gzwrite(gzFile, const void *, unsigned);
-int gzclose(gzFile);
-unsigned long compressBound(unsigned long);
-int compress2(unsigned char *, unsigned long *,
-              const unsigned char *, unsigned long, int);
-int uncompress(unsigned char *, unsigned long *,
-               const unsigned char *, unsigned long);
-#endif
-"#,
-    )
-    .unwrap();
-    let mut cc = Command::new("cc");
-    if let Some(include) = env::var_os("ZAMS_ZLIB_INCLUDE").filter(|p| !p.is_empty()) {
-        cc.arg("-idirafter").arg(include);
-    }
-    let status = cc
-        .current_dir(GTK)
-        .arg("-idirafter")
-        .arg(&dir.0)
-        .args(["-I.", "-DFST_CONFIG_INCLUDE=\"fst_config.h\""])
-        .arg(src)
-        .args(["fstapi.c", "fastlz.c", "lz4.c", "-l:libz.so.1", "-o"])
-        .arg(dir.0.join("reader"))
-        .status()
-        .unwrap();
-    assert!(status.success());
-    Some(dir)
+fn gtk(path: &Path) -> Option<PathBuf> {
+    cfg!(unix).then(|| fstapi::build(path.parent().unwrap(), READER))
 }
 
 fn inspect() -> Option<PathBuf> {
@@ -157,7 +94,7 @@ fn read(exe: &Path, path: &Path) -> String {
 }
 
 fn check(path: &Path, wire: &str, real: &str, large: bool) {
-    if let Some(exe) = gtk() {
+    if let Some(exe) = gtk(path) {
         let dump = read(&exe, path);
         for (prefix, expected) in [("1 ", wire), ("2 ", real)] {
             let events = dump
@@ -435,7 +372,7 @@ fn fst_events_match_vcd_bits_and_only_anchor_before_a_voltage_slope() {
     let replaced = export(&[]);
     assert!(replaced.status.success(), "{replaced:?}");
     assert_eq!(bytes, fs::read(&path).unwrap());
-    for (exe, gtk) in [(gtk(), true), (inspect(), false)] {
+    for (exe, gtk) in [(gtk(&path), true), (inspect(), false)] {
         let Some(exe) = exe else { continue };
         let dump = read(&exe, &path);
         let mut got = [vec![], vec![], vec![]];

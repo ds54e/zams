@@ -189,12 +189,11 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld
-      - name: Install CLI build tools, simulators and FST dependencies
+      - name: Install CLI build tools, simulators and zlib
         if: startsWith(matrix.leg, 'cli-')
         run: &cli-dependencies |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld iverilog verilator zlib1g-dev
-          test -f /usr/share/verilator/include/gtkwave/fstapi.c
       - name: Cache Cargo registry and target/debug
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -326,7 +325,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
-      - name: Install CLI build tools, simulators and FST dependencies
+      - name: Install CLI build tools, simulators and zlib
         run: *cli-dependencies
       - *debug-cache
       - run: cargo fetch --locked
@@ -642,11 +641,10 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
-      - name: Install simulators and FST dependencies
+      - name: Install simulators and zlib
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc iverilog verilator zlib1g-dev
-          test -f /usr/share/verilator/include/gtkwave/fstapi.c
       - name: Cache Cargo registry and target/release
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

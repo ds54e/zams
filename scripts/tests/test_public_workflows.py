@@ -234,7 +234,7 @@ class PublicWorkflows(unittest.TestCase):
                 self.assertEqual([line.strip() for line in step.splitlines() if "apt-get" in line], [
                     f"{apt} update", f"{apt} install -y --no-install-recommends {packages}",
                 ])
-                self.assertEqual("test -f /usr/share/verilator/include/gtkwave/fstapi.c" in step, prefix == "cli-")
+        self.assertNotIn("/share/verilator/", (WORKFLOWS / "public-ci.yml").read_text())
 
     def test_ci_collects_test_failures(self):
         for workflow in ("public-ci.yml", "windows-full.yml"):

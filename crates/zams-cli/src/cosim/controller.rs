@@ -118,6 +118,19 @@ fn binary_batch(flags: &Flags) -> Result<bool> {
 }
 
 pub(super) fn validate(flags: &Flags) -> Result<()> {
+    if flags
+        .get("--digital-backend")
+        .is_some_and(|b| b == "verilator")
+    {
+        // A sweep or study can validate the same backend many times per invocation.
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "zams: deprecated: `--digital-backend verilator` is planned for removal in v0.83.0, subject to qualification; use `celox`, `xezim`, or `icarus`"
+            );
+        });
+    }
     if flags.get("--digital-backend").is_some_and(|b| b == "veryl") {
         return Err(crate::outcome::input(
             "--digital-backend veryl was removed. Use --digital-backend celox (the default for --veryl).",

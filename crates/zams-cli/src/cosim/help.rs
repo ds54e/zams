@@ -15,6 +15,8 @@ Digital simulation
   --digital-backend icarus|xezim|verilator|celox|cmd|sv-cmd
                               Defaults to Xezim or Icarus for SV, Celox for Veryl or mixed designs
                               Xezim requires 0.12.0+. Use sv-cmd for an SV harness wrapper
+                              Verilator is deprecated. Removal is planned for v0.83.0,
+                              subject to qualification. Use celox, xezim, or icarus.
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Celox or cmd execution engine
   --wire-format hex|binary-batch     Default hex. Binary batches require V4 stdio

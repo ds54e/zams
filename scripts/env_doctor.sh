@@ -36,11 +36,11 @@ check_version clippy-driver "" clippy-driver --version
 check_version iverilog "" iverilog -V
 check_version cc "" "${CC:-cc}" -dumpfullversion -dumpversion
 
-fst=/usr/share/verilator/include/gtkwave/fstapi.c
+fst=$(dirname -- "${BASH_SOURCE[0]}")/../crates/zams-cli/tests/support/gtkwave/fstapi.c
 if [[ -f $fst && -r $fst ]]; then
     echo "OK $fst"
 else
-    problem "missing $fst (Verilator FST sources)"
+    problem "missing $fst (vendored GTKWave FST sources)"
 fi
 
 tmp=${TMPDIR:-/tmp}

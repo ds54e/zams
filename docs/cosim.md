@@ -209,7 +209,12 @@ In studies and MC summaries, only logic 0 and 1 supply numeric measurements
 for a final `d(port)` probe. X and Z are unresolved and cannot satisfy numeric
 limits. Raw MC rows and waveform recordings retain all four logic states.
 
-Select Verilator with `--digital-backend verilator`.
+**Zams v0.82.0 still supports the deprecated Verilator backend.** Selecting
+`--digital-backend verilator` prints one warning to stderr per invocation.
+The warning leaves stdout (including `--json`) and the exit code unchanged.
+Removal is planned for v0.83.0, subject to qualification. Use
+`--digital-backend celox`, `--digital-backend xezim` or `--digital-backend icarus`.
+
 DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
 with `--sync sv`. This backend rejects `--veryl` and `--sync vpi`.
 Select the compiler with `--digital-bin PATH`.

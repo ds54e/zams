@@ -1,4 +1,6 @@
 //! Release gate uses Wellen from the CI Python environment, outside Cargo.
+#[path = "support/fstapi.rs"]
+mod fstapi;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 use std::{fs, path::Path, process::Command};
@@ -26,36 +28,7 @@ fn gtk(dir: &Path) -> Option<String> {
     if !cfg!(unix) {
         return None;
     }
-    let Some(gtk) = [
-        "/usr/share/verilator/include/gtkwave",
-        "/usr/local/share/verilator/include/gtkwave",
-    ]
-    .into_iter()
-    .map(Path::new)
-    .find(|p| p.join("fstapi.c").is_file()) else {
-        if std::env::var("CI").is_ok() || std::env::var("ZAMS_REQUIRE_FSTAPI").as_deref() == Ok("1")
-        {
-            panic!("install Verilator with fstapi");
-        }
-        return None;
-    };
-    let reader = dir.join("reader");
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/v0270_fst_surfer/reader.c");
-    assert!(Command::new("cc")
-        .current_dir(gtk)
-        .args([
-            "-I.",
-            r#"-DFST_CONFIG_INCLUDE="fst_config.h""#,
-            "fstapi.c",
-            "fastlz.c",
-            "lz4.c"
-        ])
-        .arg(src)
-        .args(["-lz", "-o"])
-        .arg(&reader)
-        .status()
-        .unwrap()
-        .success());
+    let reader = fstapi::build(dir, include_str!("v0270_fst_surfer/reader.c"));
     let out = Command::new(reader)
         .current_dir(dir)
         .arg("trace.fst")
@@ -114,7 +87,7 @@ for handle, name, width in [(1, "q", 1), (2, "bus", 4)]:
     let decoded = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         transitions(&decoded),
-        transitions(&gtk(&dir).expect("install Verilator with fstapi"))
+        transitions(&gtk(&dir).expect("fstapi requires Unix"))
     );
     fs::remove_dir_all(dir).unwrap();
 }

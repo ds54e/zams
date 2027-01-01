@@ -1,5 +1,6 @@
 #[cfg(unix)]
-use std::path::Path;
+#[path = "support/fstapi.rs"]
+mod fstapi;
 use std::{env, fs, io::Cursor, process::Command};
 use zams_cli::fst::{
     Decl::{Scope, Upscope, Var},
@@ -150,8 +151,8 @@ fn fst_scoped_vectors_preserve_all_frames_and_decoded_events() {
     fs::write(&path, &b).unwrap();
     let mut readers = Vec::new();
     #[cfg(unix)]
-    if let Some(gtk) = gtk_reader(&dir) {
-        let mut cmd = Command::new(gtk);
+    {
+        let mut cmd = Command::new(fstapi::build(&dir, READER));
         cmd.arg(&path).arg(&held).arg(&wide[1]);
         readers.push(cmd);
     }
@@ -243,18 +244,9 @@ fn check_vcd(vcd: &str, wide: &[String; 2], held: &str) {
     assert_eq!(events[4], [(7, "01".repeat(32).as_str()), (107, held)]);
 }
 
-// Use the same Verilator GTKWave sources and runtime-only libz fallback as
-// tests/wave/fst.rs. Ask fstapi for VCD so both readers share all assertions.
+// Ask fstapi for VCD so both readers share all assertions.
 #[cfg(unix)]
-fn gtk_reader(dir: &Path) -> Option<std::path::PathBuf> {
-    let gtk = Path::new("/usr/share/verilator/include/gtkwave");
-    if !gtk.join("fstapi.c").is_file() {
-        return None;
-    }
-    let src = dir.join("reader.c");
-    fs::write(
-        &src,
-        r#"
+const READER: &str = r#"
 #include "fstapi.h"
 #include <string.h>
 int main(int argc, char **argv) {
@@ -274,42 +266,4 @@ int main(int argc, char **argv) {
     fstReaderClose(r);
     return 0;
 }
-"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("zlib.h"),
-        r#"
-#pragma once
-#define Z_OK 0
-#define Z_DATA_ERROR (-3)
-typedef struct gzFile_s *gzFile;
-gzFile gzopen(const char *, const char *);
-gzFile gzdopen(int, const char *);
-int gzread(gzFile, void *, unsigned);
-int gzwrite(gzFile, const void *, unsigned);
-int gzclose(gzFile);
-unsigned long compressBound(unsigned long);
-int compress2(unsigned char *, unsigned long *, const unsigned char *, unsigned long, int);
-int uncompress(unsigned char *, unsigned long *, const unsigned char *, unsigned long);
-"#,
-    )
-    .unwrap();
-    let exe = dir.join("reader");
-    let mut cc = Command::new("cc");
-    if let Some(include) = env::var_os("ZAMS_ZLIB_INCLUDE").filter(|p| !p.is_empty()) {
-        cc.arg("-idirafter").arg(include);
-    }
-    let status = cc
-        .current_dir(gtk)
-        .arg("-idirafter")
-        .arg(dir)
-        .args(["-I.", "-DFST_CONFIG_INCLUDE=\"fst_config.h\""])
-        .arg(src)
-        .args(["fstapi.c", "fastlz.c", "lz4.c", "-l:libz.so.1", "-o"])
-        .arg(&exe)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    Some(exe)
-}
+"#;
