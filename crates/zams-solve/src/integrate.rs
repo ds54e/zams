@@ -8959,6 +8959,7 @@ impl Simulator {
             // smooth drive. Land on it before publishing a multistep current
             // and restart on the outgoing segment as at a source corner.
             let mut knees = Vec::new();
+            let mut project_knee = false;
             let track_knees = charge_control
                 && matches!(
                     method,
@@ -8972,6 +8973,12 @@ impl Simulator {
                     .charge_crossings(&first, &last)
                     .filter(|(_, k)| track_knees || k.isolate)
                     .inspect(|&(excess, knee)| {
+                        // A free plate can jump at constant charge. Across an
+                        // independent voltage source, one-step methods only
+                        // need isolation, not a second current sample. Keep
+                        // projection if any coincident knee needs a restart.
+                        let [p, n] = knee.terminals;
+                        project_knee |= track_knees || !self.circuit.is_prescribed_voltage(p, n);
                         // Only an endpoint at the knot needs an explicit side.
                         // Past it (e.g. at the step floor), use the actual slope.
                         if excess == 0. {
@@ -9684,10 +9691,8 @@ impl Simulator {
                 .norton_drives
                 .iter()
                 .any(|r| r.end == end && r.start < end);
-            // A TABLE corner changes the current of an ideal voltage
-            // constraint at fixed charge. Retain all coincident knees.
-            let slope_change = impulse
-                || (ramp_end || charge_corner.is_some()) && self.circuit.needs_slope_projection();
+            let slope_change =
+                impulse || (ramp_end || project_knee) && self.circuit.needs_slope_projection();
             let mut slope_only = false;
             if source_jump
                 || slope_change
