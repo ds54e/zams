@@ -8680,7 +8680,7 @@ impl Simulator {
                 floating_group,
                 smooth_mx,
                 source_jump,
-                voltage_jump,
+                mut voltage_jump,
                 restart_after_decay,
                 max_c_igid_squared,
                 first,
@@ -9496,21 +9496,18 @@ impl Simulator {
                     self.config.min_step,
                     false,
                 )?;
-                let event = circuit.update_switches(&s.last)
-                    || !switch_landing.is_empty()
-                    || changed
-                    || source_jump
-                    || line_jump;
+                let switch_event = circuit.update_switches(&s.last) || !switch_landing.is_empty();
+                let event = switch_event || changed || source_jump || line_jump;
                 if event || slope_change {
                     slope_only = !event;
                     let held = self.controller.noise_cell.as_ref();
                     let early_tap = end < cell_end
                         && held.is_some_and(|cell| cell.end_at(end) == end)
                         && self.circuit.tap_corner(end);
-                    // An ideal voltage step can supply impulse charge to its
-                    // own terminals. As at startup, conserve free plates and
-                    // floating supernode totals, without releasing them on
-                    // ordinary switch events or explicit charge projections.
+                    // A switch or delayed arrival can move a dependent voltage
+                    // law even with constant supplies. Project its output path
+                    // while conserving free plates and floating supernode sums.
+                    voltage_jump |= (switch_event || line_jump) && circuit.has_dependent_voltage();
                     let sources = voltage_jump
                         .then(|| circuit.voltage_jump_sources())
                         .transpose()?;

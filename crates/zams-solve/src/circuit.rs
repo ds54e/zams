@@ -20049,6 +20049,14 @@ impl Circuit {
         self.bridge_storage().independent.get(i) == Some(&true)
     }
 
+    pub(crate) fn has_dependent_voltage(&self) -> bool {
+        self.core.kvl.iter().any(|law| law.is_voltage_source && law.control_term.is_some())
+            || (self.has_behavioral_sources() && self.core.devices.iter().any(|d| {
+                d.0.behavioral_source().is_some()
+                    && matches!(d.0.nodes(), [GROUND, row, ..] if *row != GROUND && self.source_branch(row.0))
+            }))
+    }
+
     // A dependent voltage law can carry the same impulse as a supply
     // in series with it. Its control terminals are not on the current path.
     pub(crate) fn impulse_branches(&self) -> impl Iterator<Item = (Node, [Node; 2])> + '_ {

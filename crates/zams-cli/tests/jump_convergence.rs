@@ -1,0 +1,153 @@
+//! Replay discontinuities through the netlist front end and compare every
+//! accepted time and sample in the lossless waveform, including signed zeros.
+use std::{fs, process::Command};
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+fn transient(cards: &str, probes: &str, method: &str) -> String {
+    let run = |threads: &str| {
+        let dir = test_dir::create("jump");
+        fs::write(dir.join("case.sp"), cards).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "sim",
+                "case.sp",
+                "--probe",
+                probes,
+                "--threads",
+                threads,
+                "--method",
+                method,
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                "run.zwf",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{method} {threads}T {log}\n{cards}");
+        let wave = fs::read(dir.join("run.zwf")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        (log, wave)
+    };
+    // Some converters take millions of accepted steps. Run the independent
+    // replays concurrently, each with its own waveform and working directory.
+    std::thread::scope(|scope| {
+        let four = scope.spawn(|| run("4"));
+        let eight = scope.spawn(|| run("8"));
+        let (log, wave) = run("1");
+        assert!(!wave.is_empty());
+        for (threads, replay) in [(4, four), (8, eight)] {
+            let (other, bytes) = replay.join().unwrap();
+            assert_eq!(log, other);
+            assert!(wave == bytes, "{method} 1T vs {threads}T\n{cards}");
+        }
+        log
+    })
+}
+
+fn check(log: &str, name: &str, target: f64, tolerance: f64) {
+    let value: f64 = log
+        .lines()
+        .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+        .unwrap_or_else(|| panic!("{log}"))
+        .parse()
+        .unwrap();
+    assert!(
+        (value - target).abs() <= tolerance,
+        "{name} expected {target}, got {value}"
+    );
+}
+
+#[test]
+fn issue_2378_dependent_voltage_drives_charge_at_switch_edges() {
+    for (law, high) in [
+        ("E1 out 0 x out 1e5", 1000. / 1010. * 1e5 / 100001.),
+        ("E1 out 0 x 0 1", 1000. / 1010.),
+        ("B1 out 0 V=v(x)", 1000. / 1010.),
+        ("Vs x x2 0\nRx x2 0 1k\nH1 out 0 Vs 1k", 500. / 510.),
+        ("R1 x n 1k\nR2 n out 1k\nE1 out 0 0 n 1e5", -0.980373),
+    ] {
+        let cards = format!(
+            "opamp
+Vref ref 0 1
+Vck ck 0 PULSE(0 5 5u 10n 10n 10u 20u)
+S1 ref x ck 0 sw
+Rpd x 0 1k
+{law}
+CL out 0 100p
+.model sw sw(vt=2.5 vh=0.1 ron=10 roff=1g)
+.tran 10n 30u
+.meas tran v1 find v(out) at=4u
+.meas tran v2 find v(out) at=10u
+.meas tran v3 find v(out) at=19u
+.end"
+        );
+        let log = transient(&cards, "v(x),v(out)", "trap");
+        check(&log, "v1", 0., 1.1e-6);
+        check(&log, "v2", high, 1e-6);
+        check(&log, "v3", 0., 1.1e-6);
+        if law == "E1 out 0 x 0 1" {
+            let current = cards
+                .replace(
+                    "S1 ref x ck 0 sw",
+                    "Vs ck sense 0\nRc sense 0 1k\nW1 ref x Vs sw",
+                )
+                .replace("sw(vt=2.5 vh=0.1", "csw(it=2.5m ih=0.1m");
+            let log = transient(&current, "v(x),v(out)", "trap");
+            check(&log, "v2", high, 1e-6);
+            check(&log, "v3", 0., 1.1e-6);
+        }
+    }
+}
+
+#[test]
+fn issue_2378_delayed_step_reaches_buffer_load() {
+    for path in [
+        "Rs i a 50\nT1 a 0 q 0 z0=50 td=2n",
+        "G1 0 q i 0 0.02 TD=2n\nRs q 0 50",
+    ] {
+        let cards = format!(
+            "line
+V1 i 0 PWL(0 0 5.005n 0 5.005n 2)
+{path}
+Rl q 0 50
+E1 z 0 q 0 1
+C1 z 0 1p
+.tran 10p 20n
+.meas tran v1 find v(z) at=6.9n
+.meas tran v2 find v(z) at=12n
+.end"
+        );
+        let log = transient(&cards, "v(q),v(z)", "trap");
+        check(&log, "v1", 0., 1e-10);
+        check(&log, "v2", 1., 1e-10);
+    }
+}
+
+#[test]
+fn issue_2378_dependent_voltage_drives_meyer_gate() {
+    let cards = "mosgate
+Vref ref 0 1
+Vck ck 0 PULSE(0 5 5u 10n 10n 10u 20u)
+S1 ref x ck 0 sw
+Rpd x 0 1k
+E1 g 0 x 0 1
+M1 out g 0 0 nm W=10u L=1u
+Rd ref out 1k
+.model nm nmos(level=1 vto=0.4 kp=200u tox=10n cgso=0.3n cgdo=0.3n)
+
+.model sw sw(vt=2.5 vh=0.1 ron=10 roff=1g)
+.tran 10n 30u
+.meas tran v1 find v(out) at=4u
+.meas tran v2 find v(out) at=10u
+.meas tran v3 find v(out) at=19u
+.end";
+    let log = transient(cards, "v(g),v(out)", "trap");
+    check(&log, "v1", 1., 1e-6);
+    check(&log, "v2", 0.65167, 2e-4);
+    check(&log, "v3", 1., 1e-6);
+}
