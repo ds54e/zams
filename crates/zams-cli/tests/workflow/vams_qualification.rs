@@ -242,3 +242,42 @@ fn issue_2396_compile_advice_leads_to_a_loadable_clamp() {
         f.identical_traces(&["sim", "bench.sp", "--probe", "v(o)", "--osdi", lib.trim()]);
     assert_eq!(log_field(&report, "vo = ").parse::<f64>().unwrap(), 1.);
 }
+
+#[test]
+fn issue_2247_power_pmos_tracks_parallel_devices_over_temperature() {
+    let path = super::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !path.is_file() {
+        eprintln!("optional BSIM4 library missing {}", path.display());
+        return;
+    }
+    let f = Fixture::new();
+    for (m, temp, model, series) in [
+        (100, 85, "rsh=8", "nrd=0.03 nrs=0.03"),
+        (120, 60, "rsh=8", "nrd=0.03 nrs=0.03"),
+        (150, 85, "tnoimod=1", ""),
+        (100, 27, "rsh=8", "nrd=0.03 nrs=0.03"),
+    ] {
+        let run = |parts| {
+            let mut deck = format!("pass device\n.model p pmos level=54 version=4.8 vth0=-0.45 toxe=4e-9 {model}\nVin in 0 1.8\nVg g 0 1\n");
+            for k in 1..=parts {
+                deck.push_str(&format!("M{k} out g in in p w=10u l=0.18u m={} ad=2.5p as=2.5p pd=10.5u ps=10.5u {series}\n",m/parts));
+            }
+            deck.push_str(&format!("Rl out 0 50\n.temp {temp}\n.op\n.end"));
+            fs::write(f.0.join("bench.sp"), deck).unwrap();
+            let (csv, _) = f.identical_traces(&[
+                "dc",
+                "bench.sp",
+                "--probe",
+                "v(out)",
+                "--osdi",
+                path.to_str().unwrap(),
+            ]);
+            csv.lines().nth(1).unwrap().parse::<f64>().unwrap()
+        };
+        let single = run(1);
+        assert!((single - run(2)).abs() < 1e-10);
+        if m == 100 && temp == 85 {
+            assert!((single - 0.764347).abs() < 5e-7);
+        }
+    }
+}

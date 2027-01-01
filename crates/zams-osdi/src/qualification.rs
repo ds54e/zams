@@ -958,7 +958,7 @@ impl OsdiArena {
                         if kind == 0 && fd.is_finite() && (step < limit || nqs_row || psp_terminal)
                         {
                             let retry = (psp_terminal && step >= limit).then_some(limit);
-                            cancelled.push((row, expected, retry));
+                            cancelled.push((row, expected, retry, false));
                         } else {
                             min_step = Some(min_step.unwrap_or(0.).max(limit));
                         }
@@ -966,30 +966,42 @@ impl OsdiArena {
                 }
             }
             if !cancelled.is_empty() {
-                // A small current change on top of a large junction
-                // current can require a wider span to resolve.
-                let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
-                sample(self, hi)?;
-                let upper = self.residual_with_ground(false).to_vec();
-                sample(self, lo)?;
-                let lower = self.residual_with_ground(false);
-                for (row, expected, retry) in cancelled {
-                    let (u, v) = (upper[row], lower[row]);
-                    if !derivative_matches(
-                        (u - v) / (hi - lo),
-                        expected,
-                        FLOORS[0],
-                        u.abs().max(v.abs()),
-                        hi - lo,
-                    ) {
-                        // Curvature can make the wider PSP terminal secant
-                        // worse. Retain the original full-column refinement
-                        // and its roundoff limit when shrinking was viable.
-                        let Some(limit) = retry else {
-                            return Err(mismatch.unwrap());
-                        };
-                        min_step = Some(min_step.unwrap_or(0.).max(limit));
+                // Internal current cancellation can exceed the roundoff
+                // estimated from the net row even at 16h. For unresolved
+                // rows require agreement at two consecutive wider spans,
+                // using the original tolerances at each actual span.
+                for factor in [16., 64., 256., 1024.] {
+                    let (hi, lo) = (bias[col] + factor * h, bias[col] - factor * h);
+                    sample(self, hi)?;
+                    let upper = self.residual_with_ground(false).to_vec();
+                    sample(self, lo)?;
+                    let lower = self.residual_with_ground(false);
+                    cancelled.retain_mut(|&mut (row, expected, retry, ref mut previous)| {
+                        let (u, v) = (upper[row], lower[row]);
+                        let matched = derivative_matches(
+                            (u - v) / (hi - lo),
+                            expected,
+                            FLOORS[0],
+                            u.abs().max(v.abs()),
+                            hi - lo,
+                        );
+                        let last = std::mem::replace(previous, matched);
+                        if matched && (factor == 16. || last) {
+                            return false;
+                        }
+                        if let Some(limit) = retry {
+                            // Shrinking remains viable for curved PSP laws.
+                            min_step = Some(min_step.unwrap_or(0.).max(limit));
+                            return false;
+                        }
+                        true
+                    });
+                    if cancelled.is_empty() {
+                        break;
                     }
+                }
+                if !cancelled.is_empty() {
+                    return Err(mismatch.unwrap());
                 }
             }
             // OSDI gives units but no per-node abstol. Even an exact match
