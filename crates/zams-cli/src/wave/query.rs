@@ -1024,7 +1024,7 @@ fn raw_projection(
         for &col in &cols {
             let label = &labels[col];
             let unit = match (analysis.noise_types(units.integrated), label.as_str()) {
-                (Some((output, _)), "onoise_spectrum" | "onoise_total") => output.as_str(),
+                (Some((output, _)), name) if bare_noise_output(name) => output.as_str(),
                 (Some((_, input)), "inoise_spectrum" | "inoise_total") => input.as_str(),
                 _ => raw_probe_unit(label)?,
             };
@@ -1040,6 +1040,13 @@ fn raw_projection(
             variables,
         },
     ))
+}
+
+fn bare_noise_output(label: &str) -> bool {
+    label.strip_prefix("onoise_").is_some_and(|source| {
+        !source.contains(['+', '-', '/'])
+            && crate::deck::probe::validate_name(source, "noise contributor").is_ok()
+    })
 }
 
 fn raw_probe_unit(label: &str) -> Result<&'static str> {
@@ -2016,17 +2023,23 @@ mod tests {
             "onoise_spectrum",
             "onoise_spectrum*2",
             "inoise_spectrum/2",
+            "onoise_r1",
+            "onoise_x1.r2_thermal",
+            "onoise_spectrum/2",
             "onoise_spectrum+v()",
             "inoise_spectrum+vm()",
         ]
         .map(String::from);
         zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
         let mut reader = Reader::open(File::open(path)?)?;
-        let (_, plot) = raw_projection(&mut reader, Some(&labels[1..4].join(",")), 0)?;
+        let (_, plot) = raw_projection(&mut reader, Some(&labels[1..7].join(",")), 0)?;
         assert_eq!(plot.variables[1].unit, "voltage-density");
         assert_eq!(plot.variables[2].unit, "notype");
         assert_eq!(plot.variables[3].unit, "notype");
-        for label in &labels[4..] {
+        assert_eq!(plot.variables[4].unit, "voltage-density");
+        assert_eq!(plot.variables[5].unit, "voltage-density");
+        assert_eq!(plot.variables[6].unit, "notype");
+        for label in &labels[7..] {
             assert!(
                 raw_projection(&mut reader, Some(label), 0).is_err(),
                 "{label}"
