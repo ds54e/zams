@@ -228,7 +228,8 @@ jobs:
         run: |
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-solve \
-            --test suite_l1_core --test suite_l2_rf_adjoint --test suite_l4_solver_core --test v0410_m6_windows \
+            --test jacobian_fd_gate --test suite_l1_core --test suite_l2_rf_adjoint \
+            --test suite_l4_solver_core --test v0410_m6_windows \
             --test v0430_commercial_bench_suite --test v0430_engines_suite --test v0450_lti_parallel \
             --test v0460_hb_turbo --test v0470_pss_turbo --test v0480_sweep_mc_turbo --test v0490_amg_dc_osdi \
             --test v0490_analysis_suite --test v0490_ccc_multirate_activity_turbo \
@@ -270,7 +271,7 @@ jobs:
           cargo test --offline --locked --no-fail-fast -p zams-cli \
             --test suite_l13_v028_v034 --test v014_real_corpus_osdi --test suite_l9_v015_v016 \
             --test v025_complexity --test v0430_deck_center --test suite_l6_pdk \
-            --test char_power
+            --test char_power --test degenerate_topology_gate --test tost_mc_gate
       - name: Test zams-cli (cli-4)
         if: matrix.leg == 'cli-4'
         run: |
