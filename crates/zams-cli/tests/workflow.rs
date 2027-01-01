@@ -10021,3 +10021,93 @@ fn structural_loop_overrides_fail_for_vams_and_compiled_osdi() {
         }
     }
 }
+
+impl Fixture {
+    // Compare round-trip output, including signed zeros, at each worker count.
+    fn deterministic_output(&self, args: &[&str]) -> String {
+        let [one, four, eight] = ["1", "4", "8"].map(|workers| {
+            let mut command = self.command(args);
+            let run = command.args(["--threads", workers]).output().unwrap();
+            assert!(run.status.success(), "{args:?} {run:?}");
+            serial_provenance(std::str::from_utf8(&run.stdout).unwrap())
+        });
+        assert_eq!(one, four);
+        assert_eq!(one, eight);
+        one
+    }
+}
+
+#[test]
+fn fom_uses_deck_nodesets_for_ldo_and_converter_bias() {
+    let f = Fixture::new();
+    let ldo = r#"Self-biased regulator
+Vin in 0 3
+MP1 nb pb in in p w=20u l=1u
+MP2 pb pb in in p w=20u l=1u
+MN1 nb nb 0 0 n w=10u l=1u
+MN2 pb nb rs 0 n w=40u l=1u
+Rs rs 0 5k
+MP3 ref pb in in p w=20u l=1u
+Rref ref 0 60k
+M1 in ref out 0 n w=500u l=1u
+Iload out 0 1u
+Cout out 0 1n
+.nodeset v(nb)=0.8 v(pb)=2
+.model n nmos(level=1 vto=.5 kp=170u lambda=.05)
+.model p pmos(level=1 vto=-.5 kp=60u lambda=.05)
+.end
+"#;
+    let output = |deck: &str| {
+        fs::write(f.0.join("ldo.sp"), deck).unwrap();
+        let op = f.success(&["op", "ldo.sp"]);
+        let (names, values) = op.trim().split_once('\n').unwrap();
+        let (_, voltage) = names
+            .split(',')
+            .zip(values.split(','))
+            .find(|(name, _)| *name == "v(out)")
+            .unwrap();
+        let report = f.deterministic_output(&["fom", "ldo", "ldo.sp", "--param", "Cout", "--json"]);
+        let bias = report
+            .split_once(r#""name":"v_out_dc","unit":"V","value":"#)
+            .unwrap()
+            .1
+            .split(',')
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        // OP selects its backend automatically, LDO explicitly uses sparse LU.
+        assert!((bias - voltage.parse::<f64>().unwrap()).abs() < 1e-12);
+        bias
+    };
+    assert!((output(ldo) - 0.4116325011).abs() < 1e-9);
+    // Opposite hints must select opposite stable solutions.
+    let latch = "bistable
+Vin in 0 3
+MP1 a b in in p w=20u l=1u
+MP2 b a in in p w=20u l=1u
+MN1 a b 0 0 n w=10u l=1u
+MN2 b a 0 0 n w=10u l=1u
+R1 a out 1k
+Iload out 0 1u
+Cout out 0 1n
+.nodeset v(a)=3 v(b)=0
+.model n nmos(level=1 vto=.5 kp=170u lambda=.05)
+.model p pmos(level=1 vto=-.5 kp=60u lambda=.05)
+.end
+";
+    assert!(output(latch) > 2.9);
+    assert!(output(&latch.replace("v(a)=3 v(b)=0", "v(a)=0 v(b)=3")) < 0.);
+    let dac = "One-bit DAC\nV0 b0 0 0\nR1 b0 out 1k\nR2 out 0 1k\n.nodeset v(out)=0.5\n.end\n";
+    fs::write(f.0.join("dac.sp"), dac).unwrap();
+    let args = ["fom", "converter", "dac.sp", "--json"];
+    let report = f.deterministic_output(&args);
+    assert!(report.contains(r#""name":"full_scale_v","unit":"V","value":5e-1,"#));
+    for invalid in [
+        dac.replace(".nodeset", ".ic"),
+        dac.replace("v(out)", "v(missing)"),
+    ] {
+        fs::write(f.0.join("dac.sp"), invalid).unwrap();
+        assert_eq!(f.run(&args).status.code(), Some(3));
+    }
+}

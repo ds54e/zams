@@ -231,7 +231,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             return Err(format!("duplicate element {name}").into());
         }
         if !deck.libraries.is_empty()
-            || !deck.extra.is_empty()
+            || deck
+                .extra
+                .iter()
+                .any(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)))
             || !deck.typed.is_empty()
             || !deck.nports.is_empty()
             || deck.uic
@@ -239,6 +242,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             || !deck.capacitor_ic.is_empty()
         {
             return Err("fom requires built-in devices without initial conditions".into());
+        }
+        // LDO and converter solve the deck circuit, including its bias hints.
+        // The fixed comparator and SRAM topologies rebuild their own circuits.
+        if !deck.extra.is_empty() && matches!(mode.as_str(), "comparator" | "sram") {
+            return Err(format!("fom {mode} does not support .nodeset").into());
         }
         match mode.as_str() {
             "ldo" => regulator(&deck, &opt)?,
