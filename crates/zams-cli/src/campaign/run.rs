@@ -665,7 +665,15 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
                 } else {
                     format!("solver_policy.{}", points.len())
                 };
-                settings.insert(key, zams_cli::pdk_install::hex(&policy.digest()?));
+                // Point::fingerprint binds the deck, libraries, temperature and
+                // overrides. Only solver settings belong in the campaign lock:
+                // the assembled matrix and model identities vary per point.
+                let settings_policy = zams_api::ResolvedSolverPolicy {
+                    topology_digest: [0; 32],
+                    artifact_digest: [0; 32],
+                    ..policy
+                };
+                settings.insert(key, zams_cli::pdk_install::hex(&settings_policy.digest()?));
             }
             let point = Point {
                 sampling: None,

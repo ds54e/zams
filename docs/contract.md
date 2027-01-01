@@ -129,8 +129,11 @@ and trajectory. Use `ResultV3::from_json` to read the verification fields
 from a full CLI document or a standalone manifest.
 
 For `study mc --analysis tran`, choose `--preset cx` (default) or
-`--preset ax`. The campaign stores the resolved SOLVPOL2 digest of each
-nominal point. Changing the preset invalidates `--resume`.
+`--preset ax`. The campaign stores a digest of the resolved SOLVPOL2
+settings at each nominal point. Changing the preset blocks `--resume`.
+Deck and library inputs, temperature and parameter overrides belong to
+the point fingerprint. With unchanged solver settings, `--resume` solves
+changed points again and reuses matching chunks.
 
 ### Deck and demo results
 

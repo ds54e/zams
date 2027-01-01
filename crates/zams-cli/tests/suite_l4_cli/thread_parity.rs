@@ -127,3 +127,67 @@ write op.raw v(in) v(out)
         plots
     });
 }
+
+#[test]
+fn issue_2300_transient_resume_invalidates_circuit_edits_per_point() {
+    const DECK: &str = "divider with a random resistor
+.param rl=1k rr='agauss(1k,30,3)'
+V1 in 0 1
+R1 in out {rr}
+R2 out 0 {rl}
+.tran 10n 1u
+.dc V1 0 1 1
+.end";
+    parity(|case| {
+        let run = |dir: &str, extra: &[&str], code| {
+            let args = [
+                "study",
+                "mc",
+                "--netlist",
+                "d.sp",
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(out)",
+                "--runs",
+                "16",
+                "--seed",
+                "1",
+                "--campaign",
+                dir,
+            ];
+            let out = case.run(&[&args[..], extra].concat(), code);
+            String::from_utf8(out.stderr).unwrap()
+        };
+        let mut ledgers = Vec::new();
+        for (dir, deck, flags) in [
+            ("edit", DECK.replace("rl=1k", "rl=2k"), &[][..]),
+            ("set", DECK.into(), &["--set", "rl=2k"]),
+            ("temp", DECK.into(), &["--temp", "50"]),
+            ("source", DECK.replace("V1 in 0 1", "V1 in 0 2"), &[]),
+        ] {
+            case.put("d.sp", DECK);
+            run(dir, &[], 0);
+            case.put("d.sp", &deck);
+            let resume = [&["--resume"][..], flags].concat();
+            let log = run(dir, &resume, 0);
+            assert!(
+                log.contains("solved_chunks=1 reused_chunks=0")
+                    && log.contains("invalidated_points=[0]"),
+                "{log}"
+            );
+            let cold = format!("{dir}_cold");
+            run(&cold, flags, 0);
+            assert_eq!(
+                case.read(&format!("{dir}/report.json")),
+                case.read(&format!("{cold}/report.json"))
+            );
+            let log = run(dir, &resume, 0);
+            assert!(log.contains("solved_chunks=0 reused_chunks=1"), "{log}");
+            ledgers.push(case.read(&format!("{dir}/trials.zlg")));
+        }
+        let error = run("source", &["--resume", "--preset", "ax"], 3);
+        assert!(error.contains("settings.solver_policy"), "{error}");
+        ledgers
+    });
+}
