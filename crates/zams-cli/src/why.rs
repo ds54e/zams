@@ -181,6 +181,8 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
         options.has_cmin = flags.contains_key("--cmin");
         options.protect_outputs(&probes, saves.has_wildcards());
         let mut plan = crate::deck::DeckPlan::new(&cards, &flags, parasitics.clone())?;
+        // Match the live inventory pass before selecting individual solves.
+        plan.transient |= schedule && requested.is_none();
         if plan.typed_ir().is_none() {
             plan.template.enable_optimizations(options)?;
             plan.point(0, &ModelCache::default())?;
@@ -277,6 +279,34 @@ fn evaluate(
             crate::outcome::stdout(),
             "Live {analysis:?} solve completed."
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn live_uic_inventory_and_rebuilt_sweeps_preserve_startup() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("test.sp");
+    for sweep in ["", ".dc R1 1k 3k 1k", ".dc temp 0 50 25"] {
+        std::fs::write(
+            &path,
+            format!("UIC\nI1 0 out 1m\nR1 out 0 1k\n{sweep}\n.tran 1n 10n UIC\n.end\n"),
+        )?;
+        let mut args = vec![
+            "--netlist".into(),
+            path.display().to_string(),
+            "--live".into(),
+            "--preset".into(),
+            "ax".into(),
+        ];
+        run(args.clone())?;
+        args.extend(["--analysis".into(), "dc".into()]);
+        if sweep.is_empty() {
+            let error = run(args).unwrap_err().to_string();
+            assert!(error.contains("implicit DC initialization"), "{error}");
+        } else {
+            run(args)?;
+        }
     }
     Ok(())
 }

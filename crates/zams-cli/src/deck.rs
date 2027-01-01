@@ -1636,6 +1636,7 @@ pub struct DeckPlan<'a> {
     pub(super) transient: bool,
     // Mixed consumers such as EM/IR select the analysis after elaboration.
     deferred_analysis: bool,
+    dc_replaced: bool,
     linearize_sources: bool,
     // A batch isolates each analysis. Its transient step owns assertion
     // evaluation even when the current step has no transient window.
@@ -2248,6 +2249,7 @@ impl<'a> DeckPlan<'a> {
             },
             transient: cards.analysis.as_deref() == Some("tran"),
             deferred_analysis: cards.analysis.is_none(),
+            dc_replaced: cards.dc_replaced,
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
                 || cards.invocation.command == Some("pac")
                 || flags.contains_key("--actimes")
@@ -2571,11 +2573,14 @@ impl<'a> DeckPlan<'a> {
             self.transient || periodic_stb,
             self.deferred_analysis || self.requested == "scope",
         )?;
-        // A declared sweep has its own startup policy. With no DC or OP
-        // request, a bare dc command would instead initialize a UIC deck.
+        // why --live uses DC bindings to inventory active analyses with
+        // transient startup enabled, and replays selected sweeps separately.
+        // Only a bare DC fallback would implicitly initialize a UIC deck.
         // Resistance and temperature sweeps lose their .dc card during
         // elaboration, but the active case still has a DC curve.
         if self.requested == "dc"
+            && !self.transient
+            && !self.dc_replaced
             && !deck.op
             && deck.dc.is_none()
             && dc_list.is_none()
