@@ -42,8 +42,6 @@ const PIO2_3T: f64 = 8.47842766036889956997e-32; /* 0x397B839A, 0x252049C1 */
 //
 // caller must handle the case when reduction is not needed: |x| ~<= pi/4 */
 pub(crate) fn rem_pio2(x: f64) -> (i32, f64, f64) {
-    let x1p24 = f64::from_bits(0x4170000000000000);
-
     let sign = (f64::to_bits(x) >> 63) as i32;
     let ix = (f64::to_bits(x) >> 32) as u32 & 0x7fffffff;
 
@@ -151,6 +149,12 @@ pub(crate) fn rem_pio2(x: f64) -> (i32, f64, f64) {
         /* |x| ~< 2^20*(pi/2), medium size */
         return medium(x, ix);
     }
+    large_reduction(x, ix, sign)
+}
+
+#[cold]
+#[inline(never)]
+fn large_reduction(x: f64, ix: u32, sign: i32) -> (i32, f64, f64) {
     /*
      * all other (large) arguments
      */
@@ -168,7 +172,7 @@ pub(crate) fn rem_pio2(x: f64) -> (i32, f64, f64) {
     let mut tx = [0.0; 3];
     for term in &mut tx[..2] {
         *term = z as i32 as f64;
-        z = (z - *term) * x1p24;
+        z = (z - *term) * 16777216.0;
     }
     tx[2] = z;
     /* skip zero terms, first term is non-zero */

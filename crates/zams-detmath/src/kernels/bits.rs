@@ -24,22 +24,20 @@ pub(super) fn with_set_low_word(x: f64, low: u32) -> f64 {
     f64::from_bits((x.to_bits() & 0xffff_ffff_0000_0000) | u64::from(low))
 }
 
+#[inline]
 pub(crate) fn floor(x: f64) -> f64 {
     let bits = x.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
-    if exponent >= 52 || x == 0.0 {
+    if (exponent as u32) < 52 {
+        let shift = (52 - exponent) as u32;
+        let fractional = (1_u64 << shift) - 1;
+        let borrow = (((bits as i64) >> 63) as u64) & u64::from((bits & fractional) != 0);
+        return f64::from_bits((bits & !fractional) + (borrow << shift));
+    }
+    if exponent >= 52 || (bits << 1) == 0 {
         return x;
     }
-    if exponent < 0 {
-        return if x.is_sign_negative() { -1.0 } else { 0.0 };
-    }
-    let fractional = (1_u64 << (52 - exponent)) - 1;
-    let truncated = f64::from_bits(bits & !fractional);
-    if x.is_sign_negative() && bits & fractional != 0 {
-        truncated - 1.0
-    } else {
-        truncated
-    }
+    f64::from_bits((((bits as i64) >> 63) as u64) & (-1.0_f64).to_bits())
 }
 
 // IEEE square root is a correctly rounded Rust primitive.

@@ -9,6 +9,8 @@ mod acos;
 mod asin;
 mod atan2;
 mod fused;
+#[cfg(test)]
+pub(crate) use fused::mul_add_slow;
 mod hypot;
 mod k_cos;
 mod k_sin;
@@ -58,11 +60,37 @@ pub fn sin_cos(x: f64) -> (f64, f64) {
 }
 
 pub fn sin(x: f64) -> f64 {
-    sin_cos(x).0
+    if x.abs() < 3.725290298461914e-9 {
+        return x;
+    }
+    if x.abs() <= std::f64::consts::FRAC_PI_4 {
+        return k_sin(x, 0., 0);
+    }
+    let (n, hi, lo) = rem_pio2(x);
+    match n & 3 {
+        0 => k_sin(hi, lo, 1),
+        1 => k_cos(hi, lo),
+        2 => -k_sin(hi, lo, 1),
+        _ => -k_cos(hi, lo),
+    }
 }
+
 pub fn cos(x: f64) -> f64 {
-    sin_cos(x).1
+    if x.abs() < 3.725290298461914e-9 {
+        return 1.;
+    }
+    if x.abs() <= std::f64::consts::FRAC_PI_4 {
+        return k_cos(x, 0.);
+    }
+    let (n, hi, lo) = rem_pio2(x);
+    match n & 3 {
+        0 => k_cos(hi, lo),
+        1 => -k_sin(hi, lo, 1),
+        2 => -k_cos(hi, lo),
+        _ => k_sin(hi, lo, 1),
+    }
 }
+
 pub fn tan(x: f64) -> f64 {
     if x.abs() < 3.725290298461914e-9 {
         return x;
@@ -111,7 +139,26 @@ pub(crate) fn cbrt(x: f64) -> f64 {
     let k = e.div_euclid(3);
     let m = scalbn(a, -3 * k);
     let y = super::pow(m, 1. / 3.);
-    let sq = y * y;
-    let residual = mul_add(y, sq, -m) + y * mul_add(y, y, -sq);
-    scalbn(y - residual / (3. * sq), k - shift / 3).copysign(x)
+    let (sq_hi, sq_lo) = sq(y);
+    let residual = mul_add(y, sq_hi, -m) + y * sq_lo;
+    scalbn(y - residual / (3. * sq_hi), k - shift / 3).copysign(x)
+}
+
+#[test]
+fn cube_root_matches_integer_fma_correction_across_exponents() {
+    for e in 0..2047_u64 {
+        for fraction in [1, 0x5_5555_5555_5555, 0xf_ffff_ffff_ffff] {
+            let x = f64::from_bits((e << 52) | fraction);
+            let shift = if e == 0 { 54 } else { 0 };
+            let a = scalbn(x, shift);
+            let k = ((a.to_bits() >> 52) as i32 - 1023).div_euclid(3);
+            let m = scalbn(a, -3 * k);
+            let y = super::pow(m, 1. / 3.);
+            let square = y * y;
+            let residual = mul_add_slow(y, square, -m) + y * mul_add_slow(y, y, -square);
+            let expected = scalbn(y - residual / (3. * square), k - shift / 3);
+            assert_eq!(cbrt(x).to_bits(), expected.to_bits());
+            assert_eq!(cbrt(-x).to_bits(), (-expected).to_bits());
+        }
+    }
 }

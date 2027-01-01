@@ -549,7 +549,7 @@ fn scalar_kernels_cover_full_binary64_exponent_range() {
         }
         assert_eq!(
             mul_add(x, y, z).to_bits(),
-            x.mul_add(y, z).to_bits(),
+            mul_add_slow(x, y, z).to_bits(),
             "{x} {y} {z}"
         );
         let a = x.abs();
@@ -579,9 +579,161 @@ fn scalar_kernels_cover_full_binary64_exponent_range() {
         (f64::from_bits(1), 0.5, f64::from_bits(1)),
         (1., 1., -1.),
     ] {
-        assert_eq!(mul_add(x, y, z).to_bits(), x.mul_add(y, z).to_bits());
+        assert_eq!(mul_add(x, y, z).to_bits(), mul_add_slow(x, y, z).to_bits());
     }
     assert_eq!(powi(2., -1074).to_bits(), 1);
     assert_eq!(powi(-1., i32::MIN), 1.);
     assert_eq!(powi(-0., -3), f64::NEG_INFINITY);
+}
+
+#[test]
+fn floor_preserves_signed_zero_and_integral_boundaries() {
+    for &x in &[
+        0.0_f64,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        0.5,
+        -0.5,
+        1.0_f64.next_down(),
+        -1.0_f64.next_down(),
+        1.0,
+        -1.0,
+        1.0_f64.next_up(),
+        -1.0_f64.next_up(),
+        4503599627370495.5,  // 2^52 - 0.5
+        -4503599627370495.5, // -(2^52 - 0.5)
+        4503599627370496.0,  // 2^52
+        -4503599627370496.0, // -2^52
+        1e20,
+        -1e20,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert_eq!(floor(x).to_bits(), x.floor().to_bits(), "floor({x})");
+    }
+    assert!(floor(f64::NAN).is_nan());
+}
+
+#[test]
+fn separate_sin_and_cos_match_paired_reduction_at_edges_and_in_all_quadrants() {
+    use super::kernels::scalar;
+    let check = |x: f64| {
+        let (s, c) = scalar::sin_cos(x);
+        for (actual, expected) in [(scalar::sin(x), s), (scalar::cos(x), c)] {
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "x={x}");
+            }
+        }
+    };
+    for &x in &[
+        0.0_f64,
+        -0.0,
+        1e-12,
+        -1e-12,
+        3.725290298461914e-9_f64.next_down(),
+        3.725290298461914e-9_f64,
+        std::f64::consts::FRAC_PI_4,
+        -std::f64::consts::FRAC_PI_4,
+        std::f64::consts::FRAC_PI_4.next_up(),
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+        -1.5,
+        -3.5,
+        1e6,
+        -1e6,
+        1e20,
+        -1e20,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        check(x);
+    }
+    for i in -500_000..=500_000 {
+        let t = f64::from(i) / 500_000.;
+        check(t * std::f64::consts::FRAC_PI_4);
+        check(t * std::f64::consts::TAU);
+    }
+}
+
+#[test]
+fn fused_multiply_add_matches_integer_oracle_at_ties_and_cancellation() {
+    use super::kernels::scalar::{mul_add, mul_add_slow};
+    let mut state = 0x1234_5678_9abc_def1_u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+    let check_fma = |x: f64, y: f64, z: f64| {
+        let got = mul_add(x, y, z);
+        let expected = mul_add_slow(x, y, z);
+        if expected.is_nan() {
+            assert!(got.is_nan(), "mul_add({x}, {y}, {z})");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mul_add({x:e}, {y:e}, {z:e})"
+            );
+        }
+    };
+    // Exact tie-breaking and cancellation cases
+    for &(x, y, z) in &[
+        (1.0_f64.next_up(), 1.0_f64.next_up(), -1.0),
+        (1.0_f64.next_up(), 1.0_f64.next_down(), -1.0),
+        (1.5, 1.5, -2.25),
+        (-1.5, 1.5, 2.25),
+        (
+            1.0 + f64::EPSILON,
+            1.0 + f64::EPSILON,
+            -(1.0 + 2.0 * f64::EPSILON),
+        ),
+        (
+            f64::from_bits(573u64 << 52),
+            f64::from_bits(573u64 << 52),
+            f64::from_bits(123u64 << 52),
+        ),
+        (
+            f64::from_bits(1473u64 << 52),
+            f64::from_bits(1473u64 << 52),
+            f64::from_bits(1923u64 << 52),
+        ),
+        (0.0, 0.0, -0.0),
+        (-0.0, 1.0, -0.0),
+        (f64::INFINITY, 1.0, -f64::INFINITY),
+        (f64::NAN, 1.0, 1.0),
+    ] {
+        check_fma(x, y, z);
+    }
+    // 200,000 normal-range random triples hitting the fast path heavily
+    for _ in 0..200_000 {
+        let mk = |u: u64| {
+            let sign = u & (1u64 << 63);
+            let exp = (573 + ((u >> 52) & 0x3ff) % 900) << 52;
+            let mant = u & ((1u64 << 52) - 1);
+            f64::from_bits(sign | exp | mant)
+        };
+        let x = mk(next_u64());
+        let y = mk(next_u64());
+        let z = mk(next_u64());
+        check_fma(x, y, z);
+        // Also stress near-cancellation: z ~= -(x * y)
+        let p = x * y;
+        if p.is_finite() {
+            check_fma(x, y, -p);
+            check_fma(x, y, (-p).next_up());
+            check_fma(x, y, (-p).next_down());
+        }
+    }
 }
