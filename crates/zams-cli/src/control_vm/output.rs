@@ -619,7 +619,8 @@ impl State {
         for group in fields.chunk_by(|a, b| operator(a) || operator(b)) {
             let name = match group {
                 [name] => Cow::Borrowed(*name),
-                _ => Cow::Owned(group.concat()),
+                // Keep t - 50 distinct from a literal measurement named t-50.
+                _ => Cow::Owned(group.join(" ")),
             };
             if name.eq_ignore_ascii_case("all") {
                 // Keep explicit selections such as "all gain" unique.

@@ -689,7 +689,7 @@ impl State {
                 // template is never a valid RAW observable.
                 return Ok(());
             };
-            let values = crate::front::tokens(list)?;
+            let values = crate::front::comma_fields(list)?;
             count = count.saturating_mul(values.len());
             crate::limits::points("control device probes", count)?;
             bindings.insert(name, values);

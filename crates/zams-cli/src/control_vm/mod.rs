@@ -1247,7 +1247,13 @@ impl State {
             // Keep the whole probe and any following sample index. Stop at
             // the matching delimiter so surrounding expression syntax stays intact.
             if vector && end > 0 {
-                for (open, close) in [('(', ')'), ('[', ']')] {
+                // A device parameter uses brackets before the sample index.
+                let probe = if base.contains('@') {
+                    ('[', ']')
+                } else {
+                    ('(', ')')
+                };
+                for (open, close) in [probe, ('[', ']')] {
                     let suffix = &name[end..];
                     if suffix.starts_with(open) {
                         let mut depth = 0;

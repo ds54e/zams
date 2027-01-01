@@ -393,7 +393,9 @@ let t=52
 meas tran diff param='t-51'
 meas tran spaced param='t - 50'
 meas tran first param='tran1.v(a)[0]'
-meas tran sub param='$&t-50'",
+meas tran sub param='$&t-50'
+write spaced.raw t - 50
+write literal.raw t-50",
                 vec![
                     ("v(a)", 1.),
                     ("t-50", 5e-7),
@@ -450,6 +452,10 @@ echo script finished
                 results.push(bits);
             }
         }
+        for (path, expected) in [("spaced.raw", 2.0_f64), ("literal.raw", 5e-7)] {
+            let raw = case.read(path);
+            assert!(raw.ends_with(&expected.to_le_bytes()), "{path}");
+        }
         case.put(
             "missing.sp",
             "an unresolved result must also preserve the trace
@@ -481,6 +487,7 @@ fn issue_2305_ac_captures_implicit_device_vectors_for_each_consumer() {
                 "let q=@m1[gm]\nprint q",
                 "wrdata o.txt @m1[gm]",
                 "print @m1[gm]",
+                "echo $&@m1[gm][0]",
                 "settype conductance @m1[gm]",
             ] {
                 case.put(
@@ -511,6 +518,9 @@ echo script finished
                     let metric = &doc["runs"].array()[0]["metrics"].array()[0];
                     assert_eq!(metric["name"].string(), "y");
                     words.push(metric["value"].number().to_bits());
+                    assert_eq!(words, [gm.to_bits()]);
+                } else if command.starts_with("echo") {
+                    words.push(console.trim().parse::<f64>().unwrap().to_bits());
                     assert_eq!(words, [gm.to_bits()]);
                 } else if command.starts_with("settype") {
                     assert!(console.is_empty());
@@ -574,5 +584,31 @@ print @m1[gm] v(pad)
         assert_eq!(words, [7e-4_f64, 7e-4, 0.5, 0.5].map(f64::to_bits));
         results.push(words);
         results
+    });
+}
+
+#[test]
+fn issue_2305_foreach_discovers_comma_separated_devices() {
+    parity(|case| {
+        case.put(
+            "devices.sp",
+            "foreach device queries
+V1 g 0 dc 1 ac 1
+V2 d 0 dc 2
+M1 d g 0 0 nm w=10u l=1u
+M2 d g 0 0 nm w=20u l=1u
+.model nm nmos(vto=0.3 kp=1e-4)
+.control
+ac lin 2 1k 2k
+foreach n m1,m2
+  settype conductance @{$n}[gm]
+  echo $n
+end
+.endc
+.end",
+        );
+        let out = case.run(&["devices.sp"], 0);
+        assert!(out.stdout.starts_with(b"m1\nm2\n"), "{out:?}");
+        out.stdout
     });
 }

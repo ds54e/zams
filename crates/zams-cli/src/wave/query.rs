@@ -1023,13 +1023,9 @@ fn raw_projection(
         cols.retain(|&col| col >= axes);
         for &col in &cols {
             let label = &labels[col];
-            let unit = match analysis.noise_types(units.integrated) {
-                Some((output, _)) if label.starts_with("onoise_") => output.as_str(),
-                Some((_, input))
-                    if matches!(label.as_str(), "inoise_spectrum" | "inoise_total") =>
-                {
-                    input.as_str()
-                }
+            let unit = match (analysis.noise_types(units.integrated), label.as_str()) {
+                (Some((output, _)), "onoise_spectrum" | "onoise_total") => output.as_str(),
+                (Some((_, input)), "inoise_spectrum" | "inoise_total") => input.as_str(),
                 _ => raw_probe_unit(label)?,
             };
             add(label, unit)?;
@@ -1061,7 +1057,17 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     // Leave arbitrary labels alone. In expressions, inspect every probe
     // before the VM can reinterpret a failed differential lookup as a-b.
     let lower = label.to_ascii_lowercase();
-    if lower.contains("v(") || lower.contains("i(") {
+    let has_probe = lower.match_indices('(').any(|(i, _)| {
+        let func = lower[..i]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        matches!(
+            func,
+            "v" | "i" | "vm" | "im" | "vr" | "ir" | "vi" | "ii" | "vp" | "ip" | "vdb" | "idb"
+        )
+    });
+    if has_probe {
         let invalid = std::cell::Cell::new(false);
         let syntax = crate::batch_plan::check_expression(label, |key| {
             if let Some((head, _)) = key.split_once('(') {
@@ -2002,6 +2008,34 @@ mod tests {
     }
 
     #[test]
+    fn raw_noise_units_apply_only_to_bare_variables() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("noise.zwf");
+        let labels = [
+            "frequency",
+            "onoise_spectrum",
+            "onoise_spectrum*2",
+            "inoise_spectrum/2",
+            "onoise_spectrum+v()",
+            "inoise_spectrum+vm()",
+        ]
+        .map(String::from);
+        zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        let mut reader = Reader::open(File::open(path)?)?;
+        let (_, plot) = raw_projection(&mut reader, Some(&labels[1..4].join(",")), 0)?;
+        assert_eq!(plot.variables[1].unit, "voltage-density");
+        assert_eq!(plot.variables[2].unit, "notype");
+        assert_eq!(plot.variables[3].unit, "notype");
+        for label in &labels[4..] {
+            assert!(
+                raw_projection(&mut reader, Some(label), 0).is_err(),
+                "{label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn raw_rejects_invalid_time_and_probe_metadata() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("input.zwf");
@@ -2018,6 +2052,16 @@ mod tests {
             "v(a)+i(x,y)",
             "2*v(a)+i()",
             "abs(v(a)+v(,b))",
+            "vm(a)+idb(x,y)",
+            "vr()",
+            "vi(a,)",
+            "vp(,b)",
+            "vdb()",
+            "im(x,y)",
+            "ir(a,b)",
+            "ii()",
+            "ip(x,y)",
+            "ac1.IDB(x,y)",
         ]
         .map(String::from);
         zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
