@@ -169,6 +169,37 @@ run tran step=10n stop=1u skipdc=yes
 }
 
 #[test]
+fn rebuilt_dc_sweeps_ignore_tran_uic_but_implicit_dc_rejects_it() {
+    let c = Case::new();
+    let args = ["dc", "--netlist", "case.sp", "--probe", "v(out)"];
+    let deck = |sweep: &str| {
+        c.deck(&format!(
+            "DC sweep\nI1 0 out 1m\nR1 out 0 1k\n{sweep}\n.tran 1n 10n UIC\n.end\n"
+        ));
+    };
+    for (sweep, expected) in [
+        (".dc R1 1k 3k 1k", "r1,v(out)\n1000,1\n2000,2\n3000,3\n"),
+        (".dc temp 0 50 25", "temp,v(out)\n0,1\n25,1\n50,1\n"),
+    ] {
+        deck(sweep);
+        assert_eq!(c.run(&args), expected, "{sweep}");
+    }
+
+    deck("");
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&c.0)
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("implicit DC initialization conflicts with .tran UIC"),
+        "{err}"
+    );
+}
+
+#[test]
 fn periodic_stb_checks_transient_startup() {
     check_shooting_startup(
         "--periodic",

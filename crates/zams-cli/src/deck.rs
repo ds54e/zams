@@ -2573,11 +2573,14 @@ impl<'a> DeckPlan<'a> {
         )?;
         // A declared sweep has its own startup policy. With no DC or OP
         // request, a bare dc command would instead initialize a UIC deck.
+        // Resistance and temperature sweeps lose their .dc card during
+        // elaboration, but the active case still has a DC curve.
         if self.requested == "dc"
             && !deck.op
             && deck.dc.is_none()
             && dc_list.is_none()
             && !self.flags.contains_key("--step")
+            && self.template.dc_curve(index)?.is_none()
         {
             startup.check_dc_fallback()?;
         }
