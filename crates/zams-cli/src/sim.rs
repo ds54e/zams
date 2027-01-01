@@ -5175,6 +5175,51 @@ Rbad out out R='{law}'
         Ok(fs::read(wave)?)
     }
 
+    // The accepted grid records lossless f64 times and probe samples.
+    fn convergence_waveform(deck: &str, probes: &str, method: &str) -> Result<Vec<u8>> {
+        let run = |threads| {
+            accepted_waveform(
+                deck,
+                probes,
+                &format!("--method {method} --threads {threads}"),
+            )
+        };
+        let serial = run(1)?;
+        assert!(serial == run(4)?, "{method} differs at 4T");
+        Ok(serial)
+    }
+
+    #[test]
+    fn issue_2244_floating_pulse_rectifier() -> Result<()> {
+        let deck = "rectifier on a floating pulse source, return tied to ground by Ri
+V1 a b pulse(0 5 1u 10n 10n 5u 10u)
+D1 a d dr
+C2 d b 1u
+R2 d b 1k
+Ri b 0 1k
+.model dr d is=1e-9
+.tran 0.1u 30u
+.meas tran vmax max v(d,b)
+.end";
+        for (ri, ohms) in [("1k", 1e3), ("1m", 1e-3), ("1g", 1e9)] {
+            let deck = deck.replace("Ri b 0 1k", &format!("Ri b 0 {ri}"));
+            for method in ["trap", "gear", "be", "trbdf2"] {
+                let bytes = convergence_waveform(&deck, "v(d),v(b)", method)?;
+                let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
+                let d = wave.samples(1, 0..wave.rows())?;
+                let b = wave.samples(2, 0..wave.rows())?;
+                let peak = d.iter().zip(&b).map(|(d, b)| d - b).fold(0., f64::max);
+                assert!((peak - 4.59422).abs() < 1e-3, "{ri} {method} {peak}");
+                // Ri is the sole return. Convert the default KCL tolerance
+                // to volts across Ri before adding the voltage tolerance.
+                for v in b {
+                    assert!(v.abs() < 1e-6 + ohms * 1e-12, "{ri} {method} {v}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn vx_honors_tmax_and_tracks_tight_reference_edges() -> Result<()> {
         use crate::probe_core::crossing_coordinate;

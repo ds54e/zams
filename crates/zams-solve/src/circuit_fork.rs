@@ -27,6 +27,7 @@ impl Workspace {
             differential: p.differential.clone(),
             summed: p.summed.clone(),
             terminals: p.terminals.clone(),
+            internal_diodes: p.internal_diodes.clone(),
             clamped_winding: p.clamped_winding,
             cuts: Default::default(),
             perfect_couplings: p.perfect_couplings.clone(),

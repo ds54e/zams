@@ -11819,6 +11819,9 @@ struct Projection {
     summed: Vec<bool>,
     // Algebraic terminal KCL added to the floating rows.
     terminals: Vec<(usize, usize)>,
+    // Memoryless junctions internal to a summed KCL. Only their
+    // individual (non-summed) terminal rows retain a conduction stamp.
+    internal_diodes: BTreeMap<usize, [Node; 2]>,
     clamped_winding: bool,
     cuts: std::sync::OnceLock<InductiveCuts>,
     // Primary and secondary KVL rows and the signed turns ratio.
@@ -11893,6 +11896,34 @@ impl Projection {
                 a != b && [a, b].into_iter().flatten().any(|d| groups.contains(&d))
             })
         };
+        let mut internal_diodes = BTreeMap::new();
+        if transient && core.shorts.is_empty() && !core.diodes.is_empty() && !core.groups.is_empty()
+        {
+            // Include the charge-free end of each floating source. Equal
+            // membership means the two diode currents cancel in every sum.
+            let groups = |pin: Node| {
+                let first = terminals.partition_point(|&(i, _)| i < pin.0);
+                dest[pin.0].filter(|&row| summed[row]).into_iter().chain(
+                    terminals[first..]
+                        .iter()
+                        .take_while(move |&&(i, _)| i == pin.0)
+                        .map(|&(_, row)| row),
+                )
+            };
+            for (index, d) in core.diodes.iter().enumerate() {
+                if d.charge_device.is_none()
+                    && d.p != GROUND
+                    && d.n != GROUND
+                    && groups(d.p).next().is_some()
+                    && groups(d.p).eq(groups(d.n))
+                {
+                    internal_diodes.insert(
+                        index,
+                        [d.p, d.n].map(|pin| if summed[pin.0] { GROUND } else { pin }),
+                    );
+                }
+            }
+        }
         for (i, target) in dest.into_iter().enumerate() {
             if let Some(d) = target {
                 rows.push((i, d));
@@ -12009,6 +12040,7 @@ impl Projection {
             differential,
             summed,
             terminals,
+            internal_diodes,
             clamped_winding,
             cuts: Default::default(),
             perfect_couplings,
@@ -14015,8 +14047,14 @@ impl Workspace {
             // An ideal contact replaces its tied pin's KCL with a voltage
             // constraint. Stamp conduction on that pin before the short merges
             // the rows. Only untied junctions can reuse the projected Q slots.
-            for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
-                if floating_stage && d.projected_junction(&self.prepared).is_some() {
+            for (index, (d, slots)) in circuit.core.diodes.iter().zip(&self.diodes).enumerate() {
+                if floating_stage
+                    && (d.projected_junction(&self.prepared).is_some()
+                        || self
+                            .floating
+                            .as_ref()
+                            .is_some_and(|p| p.internal_diodes.contains_key(&index)))
+                {
                     continue;
                 }
                 let v = voltage(x, d.p) - voltage(x, d.n);
@@ -14261,6 +14299,19 @@ impl Workspace {
                         }
                     }
                     floating.stamp_matrix(entries, c);
+                    for (&index, &[p, n]) in &floating.internal_diodes {
+                        let d = &circuit.core.diodes[index];
+                        let (v, i, g) = d.operating_point(x);
+                        let offset = if delta { -i } else { g * v - i };
+                        inject(&mut self.rhs, p, offset);
+                        inject(&mut self.rhs, n, -offset);
+                        for (row, gain) in [(p, g), (n, -g)] {
+                            if row != GROUND {
+                                floating.matrix.add(row.0, d.p.0, gain);
+                                floating.matrix.add(row.0, d.n.0, -gain);
+                            }
+                        }
+                    }
                     if circuit.core.traits.nl_charge {
                         // The conducting junction has the same two pins as
                         // its charge. Keep its large incremental conductance
@@ -24019,10 +24070,13 @@ impl Circuit {
                             };
                             self.dc_converged(t, &y, p, w, check)
                         }
-                        // A purely relative error is unreliable on nearly
-                        // open diode rows. Use the full KCL test there too.
+                        // A floating KCL sum or a blocked diode can have a
+                        // zero scale after cancellation. Check absolute KCL
+                        // and charge floors there, even when every diode is
+                        // memoryless and has no separate charge device.
                         _ if !plateau
                             && self.core.devices.is_empty()
+                            && (self.core.groups.is_empty() || self.core.diodes.is_empty())
                             && differentiated.is_none() =>
                         {
                             a.backward_error(&y, b) <= 1e-10
