@@ -993,7 +993,7 @@ fn reverse_charges(
     let mut links = None;
     for bjt in &circuit.core.bjts {
         let [(b, e), (_, c), _] = bjt.junction_pairs();
-        if !bjt.diffusion_terminals().any(|node| node == c) {
+        if !bjt.diffusion_junctions().any(|(p, n)| p == c || n == c) {
             continue;
         }
         let [base, emitter, collector] = [b, e, c].map(|n| circuit.residual_row(n));

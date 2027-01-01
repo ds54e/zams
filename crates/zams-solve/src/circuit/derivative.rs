@@ -301,7 +301,7 @@ impl DerivativeGuard {
         first: &[f64],
         mut end: f64,
         last: &[f64],
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, f64)> {
         let a = level(start, first);
         let b = level(end, last);
         if a == b || !a.is_finite() || !b.is_finite() {
@@ -323,7 +323,29 @@ impl DerivativeGuard {
                 std::mem::swap(&mut right, &mut mid);
             }
         }
-        Some(((self.value)(start, &left), (self.value)(end, &right)))
+        let lo = (self.value)(start, &left);
+        let hi = (self.value)(end, &right);
+        // The last two biases can be adjacent floats. Estimate the
+        // change over that gap on each smooth arm, without including
+        // the jump itself or crossing a neighboring predicate.
+        let mut variation = |t: f64, x: &[f64], other_t: f64, other: &[f64], value: f64| {
+            let probe = t + (t - other_t);
+            for ((m, a), b) in mid.iter_mut().zip(x).zip(other) {
+                *m = a + (a - b);
+            }
+            if self.levels.iter().any(|f| f(probe, &mid) != f(t, x)) {
+                return 0.;
+            }
+            let change = ((self.value)(probe, &mid) - value).abs();
+            if change.is_finite() {
+                change
+            } else {
+                0.
+            }
+        };
+        let drift =
+            variation(start, &left, end, &right, lo).max(variation(end, &right, start, &left, hi));
+        Some((lo, hi, drift))
     }
 }
 
@@ -581,7 +603,8 @@ impl Circuit {
                 .levels
                 .iter()
                 .any(|level| {
-                    let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
+                    let Some((a, b, drift)) = guard.limits(&**level, start, &left, end, &right)
+                    else {
                         return false;
                     };
                     // A knee can itself be at zero. Include the chord's
@@ -598,12 +621,11 @@ impl Circuit {
                         DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
                         DerivativeLaw::Current => self.current_tolerance(),
                         DerivativeLaw::Voltage => self.core.flux_rate_atol,
-                        // The instantaneous R row has no absolute current or
-                        // voltage allowance. Ignore only arithmetic roundoff.
+                        // Resistance has no absolute current or voltage tolerance.
                         DerivativeLaw::Resistance => 0.,
                         DerivativeLaw::SwitchedVoltage(_) => self.core.tolerances[2],
                     };
-                    (a - b).abs() > roundoff.max(allowance)
+                    (a - b).abs() > (roundoff + drift).max(allowance)
                 })
                 .then_some(guard.law)
         })

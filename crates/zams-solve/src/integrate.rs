@@ -3825,17 +3825,23 @@ impl Simulator {
     // When diffusion charge flattens in reverse bias, a multistep
     // history can drive the voltage past equilibrium without crossing
     // ground. The new current then opposes the voltage displacement.
-    fn diffusion_overshoot(&self, i: usize, voltage: f64, rate: f64) -> bool {
+    fn diffusion_overshoot(&self, i: usize, x: &[f64], rate: f64) -> bool {
         let c = &self.circuit;
-        let delta = voltage - self.x[i];
         let start = self.accepted.qdot[i];
         c.diffusion_row(i)
             && opposed(start, rate)
-            && opposed(delta, rate)
             && start.abs().min(rate.abs()) > c.flow_atol(i)
-            && delta.abs()
-                > 16.
-                    * (c.storage_state_atol(i, self.config.atol) + self.config.rtol * voltage.abs())
+            && c.diffusion_plates(i).iter().any(|&other| {
+                // Both the displacement and its relative tolerance belong
+                // to the intrinsic junction, even on a floating supply.
+                let v = x[i] - voltage(x, other);
+                let delta = v - (self.x[i] - voltage(&self.x, other));
+                opposed(delta, rate)
+                    && delta.abs()
+                        > 16.
+                            * (c.storage_state_atol(i, self.config.atol)
+                                + self.config.rtol * v.abs())
+            })
     }
 
     fn ringing(
@@ -4029,6 +4035,10 @@ impl Simulator {
             }
             let delta = x[i] - self.x[i];
             if mx {
+                // Check recovery before the ground-referenced motion screen.
+                if self.diffusion_overshoot(i, x, rate(i)) {
+                    return true;
+                }
                 let vntol = c.storage_state_atol(i, self.config.atol);
                 if delta.abs() <= 16. * (vntol + self.config.rtol * x[i].abs()) {
                     return false;
@@ -4287,7 +4297,7 @@ impl Simulator {
                     }
                 }
                 // Trap can balance both currents even on an overshoot.
-                recovery |= self.diffusion_overshoot(i, b, d1);
+                recovery |= self.diffusion_overshoot(i, x, d1);
                 defect |= !error.is_finite() || error.abs() > tolerance;
                 diffusion |= diagnose && diffusion_turn(i).is_some();
                 // An unresolved arrival cannot excuse a later overshoot or
@@ -8310,6 +8320,13 @@ impl Simulator {
         }
         let mut end = (self.time + next_h).min(cap);
         let mut damping = self.controller.damping();
+        // Settlement at a coincident jump or a failed step can already
+        // have frozen the incoming cell. Its index survives both retries
+        // and checkpoints, independently of the pending freeze flag.
+        let noise_restart = freezing
+            || self.controller.noise_cell.as_ref().is_some_and(|cell| {
+                NoiseCell::edge_index(self.time, 0.5 / cell.fmax) == Some(cell.index)
+            });
         let mut method = match self.config.method {
             _ if meyer_start => Method::BackwardEuler,
             Method::Trapezoidal if damping > 0 => Method::TrBdf2,
@@ -8322,7 +8339,7 @@ impl Simulator {
             Method::Gear2
                 if self.controller.previous.is_none()
                     && self.time > 0.
-                    && (freezing || (reduced && self.circuit.is_corner(self.time))) =>
+                    && (noise_restart || (reduced && self.circuit.is_corner(self.time))) =>
             {
                 Method::TrBdf2
             }
@@ -8623,7 +8640,7 @@ impl Simulator {
                     // singular independently of h. Euler needs no outgoing
                     // slope, so try it once before cutting the interval.
                     let retry_euler = method == Method::TrBdf2
-                        && !freezing
+                        && !noise_restart
                         && self.config.method == Method::Gear2
                         && !retry_bias;
                     let retry_end = cutback();
@@ -8991,7 +9008,7 @@ impl Simulator {
                     self.config.errpreset == ErrPreset::Liberal
                         && self.circuit.has_diffusion()
                         && (0..self.circuit.physical_unknowns())
-                            .any(|i| self.diffusion_overshoot(i, last[i], -endpoint.flow[i]))
+                            .any(|i| self.diffusion_overshoot(i, &last, -endpoint.flow[i]))
                 } else {
                     self.config.method == Method::Gear2
                         && self.gear_decay_overshoot(h, &last, endpoint)

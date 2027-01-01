@@ -108,6 +108,77 @@ fn gear_resumes_after_one_second_order_noise_restart_on_a_fixed_grid() -> Result
 }
 
 #[test]
+fn gear_restarts_on_the_draw_frozen_by_a_coincident_source_jump() -> Result<()> {
+    let h = 2_f64.powi(-32);
+    let edge = 2. * h;
+    let circuit = crate::parse_netlist(&format!(
+        "V1 in 0 PWL(0 0 {edge} 0 {edge} 1)\nR1 in out 1k\nC1 out 0 100p"
+    ))?;
+    let config = Config {
+        method: Method::Gear2,
+        white_noise_seed: Some(1),
+        noise_fmax: Some(0.5 / edge),
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(circuit, config, vec![], true)?;
+    let stop = 4. * h;
+    sim.step(stop)?;
+    sim.step(stop)?;
+    assert_eq!(sim.time, edge);
+    assert!(!sim.will_freeze_noise());
+    let cell = sim.controller.noise_cell.as_ref().unwrap();
+    assert_eq!(cell.index, 1);
+    let draw = cell.current.clone();
+    assert_eq!(sim.step(stop)?.0.method, Method::TrBdf2);
+    assert!(Arc::ptr_eq(
+        &draw,
+        &sim.controller.noise_cell.as_ref().unwrap().current
+    ));
+    assert_eq!(sim.step(stop)?.0.method, Method::Gear2);
+    Ok(())
+}
+
+#[test]
+fn gear_retries_a_failed_cell_start_with_the_same_draw_and_order() -> Result<()> {
+    let h = 2_f64.powi(-32);
+    let config = Config {
+        method: Method::Gear2,
+        white_noise_seed: Some(1),
+        noise_fmax: Some(0.25 / h),
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        ..Default::default()
+    };
+    let circuit = crate::parse_netlist("R1 out 0 1k\nC1 out 0 100p")?;
+    let mut sim = Simulator::new(circuit, config, vec![], true)?;
+    let stop = 4. * h;
+    sim.step(stop)?;
+    sim.step(stop)?;
+    assert!(sim.will_freeze_noise());
+    // Force a terminal failure after the freeze, before accepting any interval.
+    sim.controller.next_h = h * f64::EPSILON / 2.;
+    assert!(sim
+        .step(stop)
+        .unwrap_err()
+        .to_string()
+        .contains("below floating point resolution"));
+    assert_eq!(sim.time, 2. * h);
+    let draw = sim.controller.noise_cell.as_ref().unwrap().current.clone();
+    sim.controller.next_h = h;
+    assert_eq!(sim.step(stop)?.0.method, Method::TrBdf2);
+    assert!(Arc::ptr_eq(
+        &draw,
+        &sim.controller.noise_cell.as_ref().unwrap().current
+    ));
+    assert_eq!(sim.step(stop)?.0.method, Method::Gear2);
+    Ok(())
+}
+
+#[test]
 fn uic_escape_preserves_held_noise_and_cell_boundary() -> Result<()> {
     let h = 2_f64.powi(-30);
     let config = Config {

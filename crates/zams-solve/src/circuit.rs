@@ -776,6 +776,7 @@ struct ChargeModel {
     has_diffusion: bool,
     switched_diffusion: Vec<Node>,
     diffusion_rows: Vec<bool>,
+    diffusion_plates: BTreeMap<usize, Vec<Node>>,
     corners: Vec<(Node, Node, f64)>,
     lin: Matrix,
     floating_plate: Vec<bool>,
@@ -1657,7 +1658,7 @@ pub struct CircuitBuilder {
     switch_branches: BTreeMap<usize, Node>,
     caps: Vec<(Node, Node)>,
     voltage_terminals: Vec<Node>,
-    diffusion_nodes: Vec<Node>,
+    diffusion_junctions: Vec<(Node, Node)>,
     charge_atol: BTreeMap<Node, f64>,
     derivatives: Vec<Derivative>,
     derivative_outputs: BTreeMap<usize, Vec<usize>>,
@@ -3547,7 +3548,7 @@ impl CircuitBuilder {
     // The noiseless shunt is inside RS and contributes to TT charge.
     pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64) -> f64 {
         if tt != 0. {
-            self.diffusion_nodes.extend([p, n]);
+            self.diffusion_junctions.push((p, n));
         }
         let g = self.gmin.unwrap_or(0.);
         if g != 0. {
@@ -3914,7 +3915,7 @@ impl CircuitBuilder {
             self.bjt_phase.push((self.devices.len(), rows));
             bjt.bind_phase(rows);
         }
-        self.diffusion_nodes.extend(bjt.diffusion_terminals());
+        self.diffusion_junctions.extend(bjt.diffusion_junctions());
         let bjt = Arc::new(bjt);
         self.register_device(None, bjt.clone(), true);
         self.bjts.push(bjt);
@@ -4024,7 +4025,8 @@ impl CircuitBuilder {
 
     pub fn nonlinear_diode(&mut self, d: NonlinearDiode) -> usize {
         if d.tt != 0. {
-            self.diffusion_nodes.extend(d.terminals);
+            let [p, n] = d.terminals;
+            self.diffusion_junctions.push((p, n));
         }
         self.device(Box::new(d))
     }
@@ -4700,9 +4702,13 @@ impl CircuitBuilder {
             shared_caps[branch.0] = false;
         }
         let mut diffusion_rows = vec![false; dim];
-        for node in self.diffusion_nodes {
-            if node != GROUND {
-                diffusion_rows[node.0] = true;
+        let mut diffusion_plates = BTreeMap::<usize, Vec<Node>>::new();
+        for (p, n) in self.diffusion_junctions {
+            for (row, other) in [(p, n), (n, p)] {
+                if row != GROUND {
+                    diffusion_rows[row.0] = true;
+                    diffusion_plates.entry(row.0).or_default().push(other);
+                }
             }
         }
         // Floating components have no grounded capacitance. Keep any
@@ -4733,6 +4739,7 @@ impl CircuitBuilder {
             has_diffusion: diffusion_rows.contains(&true),
             switched_diffusion,
             diffusion_rows,
+            diffusion_plates,
             corners,
         };
         // Both pins survive until after sorting, including opposite
@@ -17262,6 +17269,13 @@ impl Circuit {
             };
             core.q.shared_caps[keep.0] &= core.q.shared_caps[tie.0];
             core.q.diffusion_rows[keep.0] |= core.q.diffusion_rows[tie.0];
+            if let Some(plates) = core.q.diffusion_plates.remove(&tie.0) {
+                core.q
+                    .diffusion_plates
+                    .entry(keep.0)
+                    .or_default()
+                    .extend(plates);
+            }
         }
         core.storage_rows[tie.0] = false;
         let mut graph = core.caps.clone();
@@ -18289,6 +18303,13 @@ impl Circuit {
     pub(crate) fn diffusion_row(&self, i: usize) -> bool {
         self.core.q.diffusion_rows[i]
     }
+    pub(crate) fn diffusion_plates(&self, i: usize) -> &[Node] {
+        self.core
+            .q
+            .diffusion_plates
+            .get(&i)
+            .map_or(&[], Vec::as_slice)
+    }
     // A voltage constraint (including an ammeter) may carry the entire
     // diffusion current even when neither terminal voltage alternates.
     #[inline]
@@ -18590,6 +18611,9 @@ impl Circuit {
     pub(crate) fn unresolved_switch_band(&self, first: &[f64], last: &[f64]) -> bool {
         self.core.smooth_switch_devices.iter().any(|&(i, _)| {
             let switch = &self.switches[i];
+            if switch.ron == switch.roff {
+                return false;
+            }
             let Some((p, n)) = switch.control else {
                 return false;
             };

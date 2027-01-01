@@ -2165,6 +2165,59 @@ D1 c 0 dm temp={temp}
 }
 
 #[test]
+fn issue_2314_recovery_on_a_48v_rail_stays_within_the_differential_drive() {
+    let deck = Deck::new(
+        "Reverse recovery relative to a floating supply
+Vref ref 0 48
+V1 a ref PULSE(1 -0.5 1n 1n 1n 20n 50n)
+R1 a c 1k
+D1 c ref dm temp=120
+.model dm d(is=1e-14 rs=5 tt=5n)
+.tran 0.1n 100n
+.meas tran vmin MIN v(c,ref)
+.end",
+    );
+    for method in ["trap", "gear"] {
+        let log = replay_transient(&deck, "v(c,ref)", &["--preset", "mx", "--method", method]);
+        // After the stored charge drains, only reverse leakage separates
+        // the diode voltage from the low rail. Allow 1 mV, half the
+        // 16 * reltol * 0.5 V recovery threshold at the mx preset.
+        close(measurement(&log, "vmin"), -0.5, 1e-3);
+    }
+}
+
+fn check_smooth_load_crossing(load: &str) {
+    let deck = Deck::new(&format!(
+        "Small control ramp through 1 V
+Vc c 0 PWL(0 0.9999 1u 1.0001)
+Vs s 0 1
+{load}
+C1 q 0 1n
+R2 q 0 1k
+.tran 0.1u 1u
+.end"
+    ));
+    replay_transient(&deck, "v(q)", &[]);
+    let run = deck.run("sim", &["--probe", "v(q)", "--profile"]);
+    let log = String::from_utf8_lossy(&run.stderr).into_owned();
+    output(run);
+    assert!(
+        log.split_whitespace().any(|field| field == "rejected=0"),
+        "{log}"
+    );
+}
+
+#[test]
+fn issue_2367_continuous_steep_resistance_keeps_its_integration_step() {
+    check_smooth_load_crossing("R1 s q R='1000 + 1e6*(v(c)-1) + (v(c)>1 ? 1e6*(v(c)-1)^2 : 0)'");
+}
+
+#[test]
+fn issue_2367_constant_smooth_switch_needs_no_band_subdivision() {
+    check_smooth_load_crossing("S1 s q c 0 sm\n.model sm sw(vt=1 vh=-1u ron=1k roff=1k)");
+}
+
+#[test]
 fn issue_2367_pwm_loads_integrate_the_solved_control_pulse() {
     for load in [
         "B1 0 q I='v(t)>0.695 ? 1m : 0'",

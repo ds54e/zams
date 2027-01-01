@@ -417,14 +417,11 @@ impl Bjt {
     }
     // The first three rows are intrinsic even when series resistors
     // move the external terminals to additional rows.
-    pub(crate) fn diffusion_terminals(&self) -> impl Iterator<Item = Node> {
-        let [c, b, e] = [self.nodes[0], self.nodes[1], self.nodes[2]];
-        let forward = self.model.tf != 0.;
-        let reverse = self.model.tr != 0.;
+    pub(crate) fn diffusion_junctions(&self) -> impl Iterator<Item = (Node, Node)> {
+        let [be, bc, _] = self.junction_pairs();
         [
-            (forward || reverse).then_some(b),
-            forward.then_some(e),
-            reverse.then_some(c),
+            (self.model.tf != 0.).then_some(be),
+            (self.model.tr != 0.).then_some(bc),
         ]
         .into_iter()
         .flatten()
