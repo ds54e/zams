@@ -12832,12 +12832,22 @@ impl ContactStencils {
     // can discard the open legs before merging them with other stamps.
     fn flow_pattern(&self, core: &Core, initial: Option<&Circuit>) -> Matrix {
         let mut pattern = Matrix::clone(&core.g);
+        self.visit_flow_slots(core, initial, |i, j| stamp(&mut pattern, i, j, 1.));
+        pattern
+    }
+
+    fn visit_flow_slots(
+        &self,
+        core: &Core,
+        initial: Option<&Circuit>,
+        mut visit: impl FnMut(Node, Node),
+    ) {
         for (i, legs) in self.drivers.iter().enumerate() {
             let conductances = initial.map(|c| c.drivers[i].conductances(0.));
             for (side, st) in legs.iter().enumerate() {
                 if conductances.is_none_or(|g| g[side] > 0.) {
                     for &(row, col) in st {
-                        stamp(&mut pattern, row, col, 1.);
+                        visit(row, col);
                     }
                 }
             }
@@ -12849,12 +12859,12 @@ impl ContactStencils {
             .chain(self.diodes.iter().map(|st| st.as_slice()))
         {
             for &(i, j) in st {
-                stamp(&mut pattern, i, j, 1.);
+                visit(i, j);
             }
         }
         for l in core.layouts.iter() {
             for (i, j, _) in l.entries() {
-                stamp(&mut pattern, i, j, 1.);
+                visit(i, j);
             }
         }
         for line in &core.tlines {
@@ -12864,16 +12874,16 @@ impl ContactStencils {
                 .chain(line.wave_terms(false))
                 .chain(line.wave_terms(true))
             {
-                stamp(&mut pattern, i, j, 1.);
+                visit(i, j);
             }
         }
         for tap in &core.delay_taps {
-            stamp(&mut pattern, tap.y, tap.a, 1.);
+            visit(tap.y, tap.a);
         }
         for nodes in &core.wave_rows {
             for &i in nodes.iter() {
                 for &j in nodes.iter() {
-                    stamp(&mut pattern, i, j, 1.);
+                    visit(i, j);
                 }
             }
         }
@@ -12882,10 +12892,9 @@ impl ContactStencils {
                 continue;
             }
             for (row, col) in p.stencil() {
-                stamp(&mut pattern, row, col, 1.);
+                visit(row, col);
             }
         }
-        pattern
     }
 }
 

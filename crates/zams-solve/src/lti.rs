@@ -3901,22 +3901,63 @@ impl Circuit {
 
     // A weak ground tie turns even the rounding of a summed diagonal
     // into an apparent return current. Recover the low words once per
-    // sweep for static linear stamps. Only use a tail where the rounded
-    // sum reproduces the actual frozen coefficient.
+    // sweep, only at coordinates owned entirely by fixed linear stamps.
     fn directed_tails(&self, matrix: &FrozenMatrix) -> Vec<DirectedTail> {
-        if !self.has_only_linear_stamps() || self.core.passive_rlc {
+        if self.core.passive_rlc {
             return Vec::new();
         }
+        #[derive(Clone, Copy, Default)]
+        struct Slot {
+            sum: ComplexSum,
+            has_g: bool,
+            has_c: bool,
+            excluded: bool,
+        }
+
         let pattern = &matrix.pattern;
-        let mut sums = vec![ComplexSum::default(); matrix.conductance.len()];
+        let mut slots = vec![Slot::default(); matrix.conductance.len()];
+        let index = |row, col: Node| {
+            let row = self.residual_row(row);
+            if row == GROUND || col == GROUND {
+                return None;
+            }
+            let range = pattern.column(col.0);
+            let k = pattern.row_idx[range.clone()].binary_search(&row.0).ok()?;
+            Some(range.start + k)
+        };
+        // Use the assembly support even when a device derivative happens
+        // to vanish at this bias or rounds away beside a linear term.
+        let mut exclude = |row, col| {
+            if let Some(k) = index(row, col) {
+                slots[k].excluded = true;
+            }
+        };
+        super::ContactStencils::new(&self.core, &self.switches, &self.drivers).visit_flow_slots(
+            &self.core,
+            None,
+            &mut exclude,
+        );
+        for device in &self.core.devices {
+            device.jacobian_support(|_, row, col| exclude(row, col));
+        }
+        for delay in &matrix.line_delays {
+            for &(k, _) in &delay.slots {
+                slots[k].excluded = true;
+            }
+        }
+        for &k in matrix.channel_slots.iter().flatten() {
+            slots[k].excluded = true;
+        }
+        for &(k, _) in &matrix.dc_chords {
+            slots[k].excluded = true;
+        }
+
         let mut stamp = |p, n, c, d, value: Z| {
             for (row, col, sign) in super::CircuitBuilder::quad(p, n, c, d, 1.) {
-                if row == GROUND || col == GROUND {
-                    continue;
-                }
-                let range = pattern.column(col.0);
-                if let Ok(k) = pattern.row_idx[range.clone()].binary_search(&row.0) {
-                    sums[range.start + k].add(value * sign);
+                if let Some(k) = index(row, col) {
+                    slots[k].sum.add(value * sign);
+                    slots[k].has_g |= value.re != 0.;
+                    slots[k].has_c |= value.im != 0.;
                 }
             }
         };
@@ -3929,18 +3970,17 @@ impl Circuit {
         let mut tails = Vec::new();
         for col in 0..pattern.n {
             for k in pattern.column(col) {
-                let rounded = sums[k].value();
-                let low = sums[k].difference(rounded.into());
-                let g = if rounded.re == matrix.conductance[k] {
-                    low.re
-                } else {
-                    0.
-                };
-                let c = if rounded.im == matrix.capacitance[k] {
-                    low.im
-                } else {
-                    0.
-                };
+                let slot = &slots[k];
+                if slot.excluded {
+                    continue;
+                }
+                // Sequential assembly can differ from the rounded compensated
+                // sum. Subtract the frozen value before adding the low word.
+                // Leave unreplayed terms (e.g. winding flux) intact.
+                let assembled = Z::new(matrix.conductance[k], matrix.capacitance[k]);
+                let residual = slot.sum.difference(assembled.into());
+                let g = if slot.has_g { residual.re } else { 0. };
+                let c = if slot.has_c { residual.im } else { 0. };
                 // Even an exactly represented C can lose bits at frequency.
                 if g != 0. || c != 0. || matrix.capacitance[k] != 0. {
                     tails.push(DirectedTail { k, col, g, c });
@@ -6955,6 +6995,42 @@ R3 z 0 1k";
             error.contains("unsupported noise model") && error.contains("Opaque"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn directed_tails_exclude_only_shared_device_slots() -> Result<()> {
+        // Even a zero tangent owns (p,p). The other three Cpn slots,
+        // including both coordinates sharing a pin with it, stay linear.
+        for diode in [true, false] {
+            let mut builder = CircuitBuilder::new();
+            let p = builder.node("p");
+            let n = builder.node("n");
+            builder.resistor(p, GROUND, 1e3);
+            builder.resistor(n, GROUND, 1e3);
+            builder.capacitor(p, n, 1e-6);
+            builder.vccs(p, GROUND, n, GROUND, 1.);
+            if diode {
+                builder.diode(p, GROUND, 1e-14, 0.026);
+            } else {
+                builder.nonlinear_capacitor(crate::NonlinearCapacitor::new(p, GROUND, 0., 1e-9));
+            }
+            builder.build()?.with_lti(&Backend::Auto, |c, _, matrix| {
+                let (p, n) = (p.0, n.0);
+                let tails = c.directed_tails(&matrix);
+                let present = |row, col| {
+                    tails
+                        .iter()
+                        .any(|t| t.col == col && matrix.pattern.row_idx[t.k] == row)
+                };
+                assert!(!present(p, p), "diode={diode}");
+                assert!(
+                    present(n, n) && present(p, n) && present(n, p),
+                    "diode={diode}"
+                );
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 

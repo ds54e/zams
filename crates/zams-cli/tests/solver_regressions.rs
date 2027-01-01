@@ -415,17 +415,57 @@ R3 c 0 100
 
 #[test]
 fn directed_stb_preserves_capacitive_row_sums_at_a_weak_ground() {
+    check_weak_ground("Rn n g 1k", "Cp p g 1n\nCpn p n 1u");
+}
+
+#[test]
+fn directed_stb_recovers_parallel_capacitors_after_coupling_capacitor() {
+    // Assembly orders cards by name. Cpx follows Cpn in the (p,p) sum.
+    check_weak_ground(
+        "Rn n g 1k",
+        "Cpn p n 1u
+Cpx1 p g 250p
+Cpx2 p g 250p
+Cpx3 p g 250p
+Cpx4 p g 250p",
+    );
+}
+
+#[test]
+fn directed_stb_recovers_parallel_resistors_at_a_weak_ground() {
+    let rn = "Rn1 n g 4k
+Rn2 n g 4k
+Rn3 n g 4k
+Rn4 n g 4k";
+    check_weak_ground(rn, "Cp p g 1n\nCpn p n 1u");
+    // Like Cpn, Rload cancels from the ratio. Its 1 S stamp precedes
+    // all four Rn terms, exposing sequential rounding at (n,n).
+    check_weak_ground(rn, "Cp p g 1n\nCpn p n 1u\nRload p n 1");
+}
+
+#[test]
+fn directed_stb_preserves_linear_slots_beside_an_independent_diode() {
+    check_weak_ground(
+        "Rn n g 1k",
+        "Cp p g 1n
+Cpn p n 1u
+.model dd d
+Rd x 0 1k
+D1 x 0 dd",
+    );
+}
+
+fn check_weak_ground(rn: &str, components: &str) {
     let b = Bench::new();
-    b.deck(
+    b.deck(&format!(
         "Rp p g 1k
-Rn n g 1k
+{rn}
 G1 p g n g 1
 Vp p n 0
-Cp p g 1n
-Cpn p n 1u
+{components}
 Rg g 0 1g
-.stb Vp dec 20 1 100meg",
-    );
+.stb Vp dec 20 1 100meg"
+    ));
     let (csv, _) = deterministic(&b, &["stb", "case.sp"], 0);
     // Cpn cancels from both directed combinations. The return ratio
     // is gm / (1/Rp + 1/Rn + j omega Cp), independent of Rg.
@@ -525,4 +565,29 @@ I2 n2 0 0.1
     assert!(matches!(segments[0]["delta_t_k"], Json::Null));
     assert_eq!(segments[0]["status"].string(), "INCONCLUSIVE");
     assert_eq!(segments[1]["status"].string(), "PASS");
+}
+
+#[test]
+fn self_heating_keeps_initial_dc_runaway_at_the_refinement_floor() {
+    use json::Json;
+    let report = thermal_ramp(
+        "Rpad vdd 0 1
+I1 n1 0 1.5
+I2 n2 0 0.1
+.tran 1.5e-19 1e-18",
+        "1",
+        1,
+    );
+    assert_eq!(report["status"].string(), "FAIL");
+    let payload = &report["payload"];
+    assert!(matches!(payload["time_resolved"], Json::False));
+    let heating = &payload["self_heating"];
+    assert!(matches!(heating["converged"], Json::False));
+    assert_eq!(heating["violators"].array().len(), 1);
+    assert_eq!(heating["violators"].at(0), 0.);
+    let segments = payload["segments"].array();
+    assert_eq!(segments[0]["status"].string(), "FAIL");
+    assert_eq!(segments[0]["reason"].string(), "thermal runaway on vdd/1");
+    assert!(matches!(segments[0]["delta_t_k"], Json::Null));
+    assert_eq!(segments[1]["status"].string(), "INCONCLUSIVE");
 }

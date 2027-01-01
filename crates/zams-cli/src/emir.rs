@@ -390,6 +390,12 @@ impl SelfHeating {
     }
 }
 
+fn confirmed_runaway(b: &amg::EmirBranchReport, rise_error: f64) -> bool {
+    // Failed refinement leaves step and RMS feedback unresolved. The
+    // initial DC pivot depends only on the operating point.
+    b.initial_dc_runaway || (b.thermal_runaway && rise_error.is_finite())
+}
+
 fn thermal_rise(b: &amg::EmirBranchReport) -> f64 {
     b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.))
 }
@@ -1134,13 +1140,11 @@ fn analyze(
     if let (Some(h), Some(report)) = (&heating, &mut thermal) {
         let (steady, peak) = thermal_maxima(&report.branches, records.len())?;
         report.violators.retain(|&i| {
-            thermal_error[i].is_finite()
-                && (report.branches[i].thermal_runaway
-                    || current_verdict(
-                        thermal_rise(&report.branches[i]),
-                        h.limit,
-                        thermal_error[i],
-                    ) == Status::Fail)
+            let branch = &report.branches[i];
+            let error = thermal_error[i];
+            confirmed_runaway(branch, error)
+                || (error.is_finite()
+                    && current_verdict(thermal_rise(branch), h.limit, error) == Status::Fail)
         });
         write!(
             out,
@@ -1202,7 +1206,7 @@ fn analyze(
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
         let rise_error = thermal_error.get(idx).copied().unwrap_or_default();
-        let runaway = rise_error.is_finite() && branch.is_some_and(|b| b.thermal_runaway);
+        let runaway = branch.is_some_and(|b| confirmed_runaway(b, rise_error));
         let dt = branch
             .map(|b| b.delta_t_k)
             .or(one_way)

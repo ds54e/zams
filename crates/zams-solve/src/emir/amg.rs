@@ -824,6 +824,8 @@ pub struct EmirBranchReport {
     pub i_peak_a: f64,
     /// Absolute average, RMS and peak densities in A/m².
     pub j_a_per_m2: [f64; 3],
+    /// The initial DC pivot alone proves runaway, independent of the time mesh.
+    pub initial_dc_runaway: bool,
     /// Nonpositive feedback pivot at DC, during a step or at full-window RMS.
     /// In this case thermal quantities are lower bounds without feedback.
     pub thermal_runaway: bool,
@@ -1039,8 +1041,7 @@ fn self_heating(
     // it directly, even near unit gain where Picard iteration is slow.
     // Never infer runaway from a linear solver's iteration budget.
     let independent = from_dc && grid.fine().a.nnz() == n;
-    let mut runaway = vec![false; n];
-    let mut advance = |alpha: f64, square: &[f64], prev: &[f64]| {
+    let mut advance = |alpha: f64, square: &[f64], prev: &[f64], out: &mut [EmirBranchReport]| {
         if !independent {
             grid.update_alpha(alpha)?;
             return heat(&mut grid, wires, square, prev, tile_k);
@@ -1059,8 +1060,9 @@ fn self_heating(
             // A nonpositive pivot has no bounded nonnegative solution
             // on this mesh. Keep the no-feedback bound for this wire
             // and continue grading the other wires independently.
-            runaway[i] |= feedback >= pad.g + history;
-            let slope = if runaway[i] { 0. } else { feedback };
+            let runaway = &mut out[i].thermal_runaway;
+            *runaway |= feedback >= pad.g + history;
+            let slope = if *runaway { 0. } else { feedback };
             let pivot = positive(pad.g + history - slope)?;
             let base = cold * (1. + w.alpha_r * tile_k);
             let t = (base + history * prev[i]) / pivot;
@@ -1080,8 +1082,9 @@ fn self_heating(
         for (q, w) in interval.iter_mut().zip(wires) {
             *q = first.currents[w.branch_id].powi(2);
         }
-        (prev, _) = advance(0., &interval, &prev)?;
+        (prev, _) = advance(0., &interval, &prev, &mut branches)?;
         for (b, &t) in branches.iter_mut().zip(&prev) {
+            b.initial_dc_runaway = b.thermal_runaway;
             b.transient_peak_k = transient.then_some(tile_k + t);
         }
     }
@@ -1100,7 +1103,7 @@ fn self_heating(
             (square[i], *sq_lo) = two_sum(square[i], weight * interval[i] + *sq_lo);
         }
         if transient {
-            (prev, _) = advance(dt.recip(), &interval, &prev)?;
+            (prev, _) = advance(dt.recip(), &interval, &prev, &mut branches)?;
             for (b, &t) in branches.iter_mut().zip(&prev) {
                 b.transient_peak_k = Some((tile_k + t).max(b.transient_peak_k.unwrap_or(0.)));
             }
@@ -1112,9 +1115,8 @@ fn self_heating(
             *q = q.min(b.i_peak_a * b.i_peak_a);
         }
     }
-    let (rise, power) = advance(0., &square, &prev)?;
+    let (rise, power) = advance(0., &square, &prev, &mut branches)?;
     for (i, (b, w)) in branches.iter_mut().zip(wires).enumerate() {
-        b.thermal_runaway = runaway[i];
         b.i_rms_a = square[i].sqrt();
         b.delta_t_k = tile_k + rise[i];
         b.power_w = power[i];
@@ -1524,6 +1526,7 @@ mod heating {
             assert_eq!(report.violators, [0]);
             let hot = &report.branches[0];
             assert!(hot.thermal_runaway);
+            assert_eq!(hot.initial_dc_runaway, start == 1.);
             assert_eq!(hot.i_rms_a, (0.5 * (start * start + end * end)).sqrt());
             assert_eq!(hot.transient_peak_k.is_some(), c > 0.);
             let cool = &report.branches[1];
