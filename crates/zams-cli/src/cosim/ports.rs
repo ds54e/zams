@@ -811,6 +811,15 @@ fn connected<'a>(mapped: &Mappings<'a>, runner: Option<&'a str>) -> Result<BTree
 
 type Mappings<'a> = BTreeMap<&'a str, (&'a str, &'a str, usize)>;
 
+// An ANSI inout defaults to a net, including when only its data type
+// is given. tri and wire have the same four-state resolution.
+fn scalar_wire(kind: &[&str]) -> bool {
+    matches!(
+        kind,
+        [] | ["logic" | "wire" | "tri"] | ["wire" | "tri", "logic"]
+    )
+}
+
 fn check_module<'a>(
     words: &[&'a str],
     top: &str,
@@ -865,7 +874,7 @@ fn inspect_module<'a>(
                 // logic bit. norton_net preserves that distinction in its shape.
                 let width = width.max(1);
                 let crossing = match (actual, kind.last().copied()) {
-                    ("inout", Some("wire")) if kind == ["wire"] => Crossing::Bidir,
+                    ("inout", _) if scalar_wire(kind) => Crossing::Bidir,
                     ("inout", Some("norton_net" | "EEnet" | "interconnect")) => Crossing::N2E,
                     ("input" | "output", Some("norton_net" | "EEnet")) => {
                         return Err(format!("norton_net requires inout on {top}.{name}").into())
@@ -1088,9 +1097,9 @@ fn inspect_module<'a>(
                         .copied()
                         .or_else(|| inferred_udn.then(|| mapped[name].2));
                     if mapping == Some("inout")
-                        || (mapping == Some("acmi") && direction == "inout" && kind == ["wire"])
+                        || (mapping == Some("acmi") && direction == "inout" && scalar_wire(kind))
                     {
-                        if direction != "inout" || kind != ["wire"] || !dimension.is_empty() {
+                        if direction != "inout" || !scalar_wire(kind) || !dimension.is_empty() {
                             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
                         }
                         if mapping == Some("acmi") {
@@ -1157,7 +1166,12 @@ fn inspect_module<'a>(
                             &mut ranges,
                         )?;
                         if lowered {
-                            lower.push((port[0], format!("inout {} {}", kind.join(""), port[0])));
+                            let ty = if scalar_wire(kind) {
+                                "wire".into()
+                            } else {
+                                kind.join("")
+                            };
+                            lower.push((port[0], format!("inout {ty} {}", port[0])));
                             lowered = false;
                         }
                     }

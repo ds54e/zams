@@ -484,9 +484,27 @@ endmodule"#;
     }
 
     #[test]
+    fn equivalent_inout_nets_preserve_inherited_ports() -> Result<()> {
+        for kind in ["", "wire", "logic", "wire logic", "tri", "tri logic"] {
+            let src = format!("module dut(inout {kind} p, spare); assign p = spare; endmodule");
+            let text = lower(
+                &src,
+                r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"p","node":"pad"}]}}}"#,
+            )?;
+            assert!(text.contains("inout wire spare"), "{text}");
+            assert!(text.contains("assign p__out = spare;"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inout_wire_rejects_shape_direction_and_generated_port_conflicts() {
         for decl in [
             "input wire p",
+            "inout var logic p",
+            "inout tri0 p",
+            "inout wand p",
+            "inout logic [1:0] p",
             "inout wire [1:0] p",
             "inout wire p[0:1]",
             "inout wire p, output p__oe",

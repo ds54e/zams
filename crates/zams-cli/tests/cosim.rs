@@ -2271,6 +2271,37 @@ R3 n3 0 10k
     }
 
     #[test]
+    fn scalar_inout_net_spellings_share_drive_and_sense() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "pad\nVdd vdd 0 1.2\nRp pad 0 1k\nRy y 0 1k\n.tran 1p 50p\n.end\n",
+        );
+        for kind in ["", "wire", "logic", "wire logic", "tri"] {
+            b.put("dut.sv", &format!("module sar(inout {kind} pad, output y); assign pad = 1'b1; assign y = pad; endmodule"));
+            for key in ["io", "acmi"] {
+                b.put("map.json", &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{key}":[{{"port":"pad","node":"pad"}}],"d2a":[{{"port":"y","node":"y"}}]}}}}}}"#));
+                let out = success(b.cosim(
+                    "dut.sp",
+                    &[
+                        "--digital-backend",
+                        "icarus",
+                        "--no-wave",
+                        "--probe",
+                        "v(pad),v(y)",
+                    ],
+                ));
+                for pin in ["v(pad)", "v(y)"] {
+                    assert!(
+                        (scalar(&out, pin) - 1200. / 1050.).abs() < 1e-14,
+                        "{kind} {key}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn auto_connect_uses_the_preprocessed_top_2087() {
         let b = Bench::new();
         b.put(
