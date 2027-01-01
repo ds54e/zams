@@ -101,6 +101,23 @@ input error.
 | `diagnostics` | Code, severity, file, line, object, time in seconds (`t_s`), message and hint. Unknown details are null. |
 | `artifacts` | Path, format, bytes, SHA-256 and completeness of published files. A report excludes its own digest. |
 
+For a clean checkout, `zams --version` and `-V` print only the program
+name and package version.
+Staged or unstaged changes to tracked files anywhere in the checkout
+add a space and `<full-commit-sha>-dirty`. Untracked files are ignored.
+In CLI JSON (including `demo` and `pdk doctor`), `git_sha` keeps the full
+commit ID without a suffix. Check `provenance.git_dirty` for `false` (clean),
+`true` (modified) or `null` (unknown). Require an explicit `false` and the
+expected commit for a verified clean build.
+
+Without Git metadata, a source archive keeps the package-only version
+line and reports `null` for tree state. A valid nonzero 40-hex
+`ZAMS_BUILD_SHA` supplies the fallback commit ID, otherwise `git_sha`
+is null. Setting `RELEASE_REQUIRE_GIT_SHA=1` still requires a commit ID.
+A failed Git status check also leaves the tree state unknown.
+The build script sets `ZAMS_GIT_DIRTY` to `true`, `false` or `unknown`.
+Setting it at runtime cannot change the embedded result.
+
 The command `status` reports binding check outcomes. The verification
 `verdict` requires additional evidence for `PASS` including a nonzero Git
 identity, a SOLVPOL2 digest, worker count and trajectory hash. Absent

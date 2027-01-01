@@ -5,6 +5,34 @@ use std::{
     process::{Command, ExitCode},
 };
 
+const TEST_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn clean_version_matches_release_bytes() {
+    assert_eq!(
+        crate::version_line(Some(TEST_SHA), "false"),
+        concat!("zams ", include_str!("../../../VERSION"))
+    );
+}
+
+#[test]
+fn dirty_version_marks_the_commit_and_fails_release_comparison() {
+    let release = concat!("zams ", include_str!("../../../VERSION"));
+    let dirty = crate::version_line(Some(TEST_SHA), "true");
+    assert_eq!(dirty, format!("{release} {TEST_SHA}-dirty"));
+    assert_ne!(dirty, release);
+}
+
+#[test]
+fn archive_version_preserves_package_only_format_with_or_without_sha() {
+    for sha in [None, Some(TEST_SHA)] {
+        assert_eq!(
+            crate::version_line(sha, "null"),
+            concat!("zams ", include_str!("../../../VERSION"))
+        );
+    }
+}
+
 // The invocation report and solver settings are process-wide. Re-run just this
 // test in a scratch directory so parallel tests never share either one.
 pub(crate) fn isolated(vars: &[(&str, &str)], test: impl FnOnce() -> Result<()>) -> Result<()> {

@@ -361,6 +361,14 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+fn version_line(sha: Option<&str>, dirty: &str) -> String {
+    let version = json_envelope::PACKAGE_VERSION;
+    match (sha, dirty) {
+        (Some(sha), "true") => format!("zams {version} {sha}-dirty"),
+        _ => format!("zams {version}"),
+    }
+}
+
 fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
@@ -427,8 +435,8 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("--version" | "-V") => {
             writeln!(
                 io::stdout(),
-                "zams {}",
-                zams_cli::json_envelope::PACKAGE_VERSION
+                "{}",
+                version_line(option_env!("BUILD_GIT_SHA"), env!("BUILD_GIT_DIRTY_JSON"))
             )?;
             Ok(())
         }

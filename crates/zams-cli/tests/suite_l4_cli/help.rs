@@ -248,12 +248,42 @@ fn failure_with_code(args: &[&str], code: i32) -> String {
 }
 
 #[test]
+fn demo_reports_tree_state_without_changing_the_manifest_sha() {
+    use crate::json::{parse, Json};
+    let text = success(&["demo", "--json"]);
+    let manifest = zams_api::result_v3::ResultV3::from_json(&text).unwrap();
+    assert_eq!(manifest.git_sha.as_deref(), option_env!("BUILD_GIT_SHA"));
+    let doc = parse(&text);
+    assert!(matches!(
+        (env!("ZAMS_GIT_DIRTY"), &doc["provenance"]["git_dirty"]),
+        ("true", Json::True) | ("false", Json::False) | ("unknown", Json::Null)
+    ));
+}
+
+#[test]
 fn release_identity_and_global_switches_are_exact() {
+    let release = concat!("zams ", include_str!("../../../../VERSION"));
+    let expected = match (env!("ZAMS_GIT_DIRTY"), option_env!("BUILD_GIT_SHA")) {
+        ("true", Some(sha)) => format!("{release} {sha}-dirty\n"),
+        ("false", Some(_)) | ("unknown", _) => format!("{release}\n"),
+        state => panic!("unexpected Git state {state:?}"),
+    };
+    let spoofed = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .env(
+            "ZAMS_GIT_DIRTY",
+            if env!("ZAMS_GIT_DIRTY") == "true" {
+                "false"
+            } else {
+                "true"
+            },
+        )
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(spoofed.status.success());
+    assert_eq!(spoofed.stdout, expected.as_bytes());
     for flag in ["-V", "--version"] {
-        assert_eq!(
-            success(&[flag]),
-            concat!("zams ", include_str!("../../../../VERSION"), "\n")
-        );
+        assert_eq!(success(&[flag]), expected);
         failure(&[flag, "sim"]);
         failure(&[flag, flag]);
     }

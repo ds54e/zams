@@ -778,7 +778,12 @@ fn issue_845_companion_versions_match_cli() {
     let b = Bench::new("");
     let out = b.ok(&["--version"]);
     let version = out.trim().strip_prefix("zams ").unwrap();
-    assert_eq!(version, include_str!("../../../../VERSION"));
+    let package = include_str!("../../../../VERSION");
+    if let ("true", Some(sha)) = (env!("ZAMS_GIT_DIRTY"), option_env!("BUILD_GIT_SHA")) {
+        assert_eq!(version, format!("{package} {sha}-dirty"));
+    } else {
+        assert_eq!(version, package);
+    }
     for manifest in [
         include_str!("../../../../tools/zams-cosim-runner-core/Cargo.toml"),
         include_str!("../../../../tools/zams-cosim-celox/Cargo.toml"),

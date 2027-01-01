@@ -88,6 +88,11 @@ class ArchiveSmoke(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Unexpected version"):
             self.exercise()
 
+    def test_dirty_commit_is_not_a_release(self):
+        self.version += f" {self.sha}-dirty"
+        with self.assertRaisesRegex(SystemExit, "Unexpected version"):
+            self.exercise()
+
     def test_requires_result_schema_and_exact_fields(self):
         for cmd in self.reports:
             with self.subTest(cmd=cmd), patch.dict(self.reports[cmd], schema="zams.result/2"):

@@ -748,7 +748,7 @@ mod contract_matrix {
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            35
+            36
         );
         assert!(allowed.iter().all(|key| !key.contains('*')));
         for (names, valid) in [
@@ -766,6 +766,7 @@ mod contract_matrix {
                 &[
                     "BIN",
                     "BUILD_SHA",
+                    "GIT_DIRTY",
                     "REQUIRE_PDK_BUNDLES",
                     "TEST_CLI",
                     "VPI_SOCK",

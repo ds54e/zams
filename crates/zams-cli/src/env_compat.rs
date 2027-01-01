@@ -25,6 +25,7 @@ pub(crate) const STARTUP_ALLOWLIST: &[&str] = &[
     "DEST",
     "ENTRY",
     "FST_INSPECT",
+    "GIT_DIRTY", // Cargo forwards build metadata to run/test. Never read it at runtime.
     "INSTALL_DIR",
     "REFERENCE_HOST_TIMEOUT",
     "REQUIRE_B01_PROFILE",

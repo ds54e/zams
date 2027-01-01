@@ -362,11 +362,60 @@ class PublicWorkflows(unittest.TestCase):
                     self.assertNotEqual(failure.returncode, 0)
                     self.assertIn("requires a valid", failure.stderr)
                     self.assertNotIn("BUILD_GIT_SHA=", failure.stdout)
-            self.assertEqual(run("", "0").returncode, 0)
+            archive = run("", "0")
+            self.assertEqual(archive.returncode, 0)
+            self.assertNotIn("BUILD_GIT_SHA=", archive.stdout)
+            self.assertIn("cargo:rustc-env=ZAMS_GIT_DIRTY=unknown", archive.stdout)
+            self.assertIn("cargo:rustc-env=BUILD_GIT_DIRTY_JSON=null", archive.stdout)
             valid = run("a" * 40)
             self.assertEqual(valid.returncode, 0, valid.stderr)
             self.assertIn("cargo:rustc-env=BUILD_GIT_SHA=" + "a" * 40, valid.stdout)
+            self.assertIn("cargo:rustc-env=ZAMS_GIT_DIRTY=unknown", valid.stdout)
+            self.assertIn("cargo:rustc-env=BUILD_GIT_DIRTY_JSON=null", valid.stdout)
             self.assertIn("cargo:rerun-if-env-changed=RELEASE_REQUIRE_GIT_SHA", valid.stdout)
+
+    @unittest.skipUnless(shutil.which("cargo") and shutil.which("git"), "requires Cargo and Git")
+    def test_incremental_build_tracks_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            cli = Path("crates/zams-cli")
+            (repo / cli / "src").mkdir(parents=True)
+            shutil.copyfile(SCRIPTS.parent / cli / "build.rs", repo / cli / "build.rs")
+            (repo / cli / "Cargo.toml").write_text(
+                '[package]\nname = "probe"\nversion = "1.0.0"\nedition = "2021"\n')
+            (repo / cli / "src/main.rs").write_text(
+                'fn main() { println!("{} {}", env!("BUILD_GIT_SHA"), env!("ZAMS_GIT_DIRTY")); }')
+            (repo / "tracked file").write_text("original")
+            work = Path(tmp) / "linked"
+            env = dict(os.environ, CARGO_TARGET_DIR=str(Path(tmp) / "target"),
+                       ZAMS_BUILD_SHA="a" * 40, RELEASE_REQUIRE_GIT_SHA="1")
+
+            def git(cwd, *args):
+                return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True,
+                                               stderr=subprocess.PIPE).strip()
+
+            git(repo, "init")
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "commit", "-m", "initial")
+            sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "worktree", "add", "--detach", work)
+
+            def check(state):
+                output = subprocess.check_output(["cargo", "run", "--offline", "--quiet"],
+                                                 cwd=work / cli, env=env, text=True)
+                self.assertEqual(output.strip(), f"{sha} {state}")
+
+            (work / "untracked").write_text("ignore")
+            check("false")
+            (work / "tracked file").write_text("modified")
+            check("true")
+            git(work, "restore", "tracked file")
+            check("false")
+            git(work, "add", "untracked")
+            check("true")
+            git(work, "restore", "--staged", "untracked")
+            check("false")
 
     def test_release_runner_toolchains_are_isolated(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]

@@ -861,12 +861,13 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         .strip_suffix('}')
         .ok_or("invalid result manifest")?;
     Ok(format!(
-        r#"{fields},"command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
+        r#"{fields},"command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{},"git_dirty":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
         quoted(command),
         r.exit.status(checked),
         r.exit as u8,
         zams_cli::json_envelope::PACKAGE_VERSION,
         r.threads.map_or_else(|| "null".into(), |n| n.to_string()),
+        env!("BUILD_GIT_DIRTY_JSON"),
         runs.join(","),
         r.diagnostics.join(","),
         artifacts.join(",")
