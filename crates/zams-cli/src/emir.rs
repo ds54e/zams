@@ -31,7 +31,7 @@ pub(super) fn parse_limits(src: &str) -> Result<Limits> {
             if name.is_empty()
                 || !name
                     .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
                 || limits.insert(name.clone(), [None; 3]).is_some()
             {
                 return Err(bad().into());

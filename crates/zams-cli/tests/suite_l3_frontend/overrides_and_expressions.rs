@@ -102,3 +102,51 @@ fn center_and_trim_grade_the_requested_temperature_corners() {
     let trim = c.run(&["study", "trim", "trim.json"], 1);
     assert!(trim.contains("0.751") && trim.contains("0.335"), "{trim}");
 }
+
+#[test]
+fn emir_uses_the_entire_annotated_layer_for_limit_selection() {
+    let c = Case::new();
+    c.write(
+        "wire.sp",
+        "one wire with 1.5 mA\nVpad vdd 0 1\nI1 load 0 1.5m\n.tran 1n 10n\n.end",
+    );
+    let loose = "avg = \"1 mA/um\"\nrms = \"2 mA/um\"\npeak = \"5 mA/um\"";
+    for layer in ["M1_thin", "M1-thin", "M1.thin"] {
+        c.write("both.toml",&format!("[M1]\n{loose}\n[{layer}]\navg = \"0.1 mA/um\"\nrms = \"0.2 mA/um\"\npeak = \"0.5 mA/um\""));
+        c.write("thin.toml", &format!("[{layer}]\n{loose}"));
+        for prefix in ["layer=", "$layer=", "$ layer=", "// layer="] {
+            let path = if prefix.starts_with("//") {
+                c.write("wire.spef",&format!("*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd load 10 W=2u L=40u {prefix}{layer}\n*END\n"));
+                "wire.spef"
+            } else {
+                c.write(
+                    "wire.dspf",
+                    &format!(
+                        "*|DSPF 1.3\n*|NET vdd 0\nR1 vdd load 10 W=2u L=40u {prefix}{layer}\n"
+                    ),
+                );
+                "wire.dspf"
+            };
+            for (file, code, status) in [("both.toml", 1, "FAIL"), ("thin.toml", 0, "PASS")] {
+                let out = c.run(
+                    &[
+                        "emir",
+                        "wire.sp",
+                        "--parasitics",
+                        path,
+                        "--pad",
+                        "vdd",
+                        "--limits",
+                        file,
+                    ],
+                    code,
+                );
+                assert!(
+                    out.contains(&format!(r#""layer":"{layer}""#))
+                        && out.contains(&format!(r#""status":"{status}""#)),
+                    "{out}"
+                );
+            }
+        }
+    }
+}

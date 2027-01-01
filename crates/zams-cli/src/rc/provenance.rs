@@ -64,7 +64,7 @@ fn metal_token(word: &str) -> Option<String> {
 
 fn annotation(text: &str) -> Option<String> {
     let mut fields = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
         .filter(|s| !s.is_empty());
     if fields.any(|word| word.eq_ignore_ascii_case("layer")) {
         return fields.next().map(String::from);
