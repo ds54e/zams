@@ -6831,7 +6831,8 @@ impl<'a> Block<'a> {
         let (cmd, args) = split(&line.text);
         cmd.eq_ignore_ascii_case(".step")
             && step_header(args).is_some_and(|step| {
-                step.name.eq_ignore_ascii_case(name) && (step.explicit_param || !source)
+                step.name.eq_ignore_ascii_case(name)
+                    && (step.explicit_param || (!source && !step.is_temperature()))
             })
     }
 

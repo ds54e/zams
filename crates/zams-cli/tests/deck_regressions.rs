@@ -90,3 +90,44 @@ Q1 o b 0 qm
         );
     }
 }
+
+#[test]
+fn alterparam_temp_changes_only_the_declared_parameter_on_reset() {
+    let deck = "alterparam on a parameter named temp
+.param temp=3
+i1 0 a 1
+r1 a 0 {temp}
+.control
+op
+print v(a)
+alterparam temp=5
+reset
+op
+print v(a)
+.endc
+.end\n";
+    let run = |text: &str| {
+        let f = Fixture::new(text);
+        stable(|n| f.run(&["test.sp", "--threads", n], 0))
+    };
+    let expected =
+        "v(a) = 3.0000000000000000e0\nv(a) = 5.0000000000000000e0\nop  1 point\nop  1 point\n";
+    assert_eq!(run(deck), expected);
+    assert_eq!(run(&deck.replace("temp", "tempx")), expected);
+    let sibling = deck
+        .replace(".param temp", ".temp 42\n.params TeMp")
+        .replace("{temp}", "{temp+temper-42}")
+        .replace("alterparam temp=5", "alterparam TEMP=4\nalterparam TeMp=5");
+    assert_eq!(run(&sibling), expected);
+    let grid = deck
+        .replace(".param temp=3", ".param temp=3\n.step temp list 15 45")
+        .replace("{temp}", "{temp+temper}");
+    let voltages = run(&grid)
+        .lines()
+        .filter_map(|s| s.strip_prefix("v(a) = "))
+        .map(|v| v.parse::<f64>().unwrap().to_bits())
+        .collect::<Vec<_>>();
+    assert_eq!(voltages, [18., 48., 20., 50.].map(f64::to_bits));
+    let undeclared = Fixture::new(&deck.replace(".param temp=3", ".temp 3"));
+    undeclared.run(&["test.sp"], 3);
+}

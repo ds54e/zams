@@ -118,6 +118,17 @@ impl Cards {
         Ok(())
     }
 
+    pub(crate) fn declares_temp_parameter(&self) -> bool {
+        // A forward declaration can make .step param temp independent of --temp.
+        let mut depth = crate::cards::SpiceDepth::default();
+        self.lines.iter().any(|line| {
+            let (cmd, args) = split(&line.text);
+            depth.at_root(cmd)
+                && (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params"))
+                && crate::front::param_defs(args).is_ok_and(|defs| defs.contains_key("temp"))
+        })
+    }
+
     // A control script's set temp sets the bias for subsequent commands.
     // An explicit dc temp command still owns its full sweep.
     pub(crate) fn apply_control_temperature(&mut self, temp: f64) -> Result<()> {
@@ -154,14 +165,7 @@ impl Cards {
             return Ok(());
         };
         self.full_lines.take();
-        // A forward declaration can make .step param temp independent of --temp.
-        let mut depth = crate::cards::SpiceDepth::default();
-        let declared_temp = self.lines.iter().any(|line| {
-            let (cmd, args) = split(&line.text);
-            depth.at_root(cmd)
-                && (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params"))
-                && crate::front::param_defs(args).is_ok_and(|defs| defs.contains_key("temp"))
-        });
+        let declared_temp = self.declares_temp_parameter();
         let mut depth = crate::cards::SpiceDepth::default();
         let mut kept = Vec::with_capacity(self.lines.len());
         for mut line in std::mem::take(&mut self.lines) {

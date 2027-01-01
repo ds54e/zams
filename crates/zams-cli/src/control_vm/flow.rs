@@ -398,8 +398,8 @@ pub(crate) fn alter_path(name: &str) -> &str {
 
 #[derive(Default)]
 pub(super) struct Edits {
-    params: BTreeMap<String, f64>,
-    pending: BTreeMap<String, f64>,
+    params: BTreeMap<String, cards::ParameterOverride>,
+    pending: BTreeMap<String, cards::ParameterOverride>,
     devices: BTreeMap<String, DeviceEdits>,
     models: BTreeMap<String, DeviceEdits>,
 }
@@ -425,12 +425,22 @@ impl Edits {
     }
 
     pub fn apply(&self, cards: &mut Cards) -> Result<()> {
-        for (key, value) in &self.params {
-            cards.sets.retain(|p| p.name != *key);
-            crate::deck::apply_overrides(
-                cards,
-                &BTreeMap::from([("--set".into(), format!("{key}={value}"))]),
-            )?;
+        if !self.params.is_empty() {
+            if let Some(edit) = self.params.get("temp") {
+                if !cards.declares_temp_parameter() {
+                    return Err(crate::front::located(
+                        &edit.card,
+                        "alterparam temp requires a top-level .param temp declaration",
+                    )
+                    .into());
+                }
+            }
+            cards.sets.retain(|p| !self.params.contains_key(&p.name));
+            cards.pending_overrides = Some(Box::new(crate::deck::Overrides {
+                sets: self.params.values().cloned().collect(),
+                temp: None,
+            }));
+            cards.finish_overrides()?;
         }
         cards.device_edits.clone_from(&self.devices);
         if !cards.spectre.is_empty() && !self.models.is_empty() {
@@ -767,7 +777,23 @@ impl State {
             if !param.is_empty() {
                 return Err("expected alterparam NAME=VALUE".into());
             }
-            self.edits.pending.insert(name, value);
+            if name != "temp" && !crate::front::parameters::ordinary_parameter(&name) {
+                return Err(format!("invalid alterparam parameter {name:?}").into());
+            }
+            // The VM already evaluated the scalar. Keep its origin and bind
+            // it as a parameter on reset, independently of set temp.
+            self.edits.pending.insert(
+                name.clone(),
+                cards::ParameterOverride {
+                    card: SpiceLine {
+                        text: format!(".param {name}={value}"),
+                        source: Some(origin.clone()),
+                    },
+                    name,
+                    initial: value,
+                    fallback: false,
+                },
+            );
         } else {
             let edits = if cmd == "altermod" {
                 self.edits.models.entry(name).or_default()
