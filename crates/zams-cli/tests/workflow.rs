@@ -10401,3 +10401,63 @@ fn wave_meas_preserves_digital_bit_case_and_both_limits() {
         Some(3)
     );
 }
+
+#[test]
+fn noise_sensitivity_and_compat_locate_bipolar_refusals() {
+    let f = Fixture::new();
+    let bjt = "common-emitter stage
+Vcc vcc 0 12
+Vin in 0 dc 0 ac 1
+Cin in b 10u
+R1 vcc b 47k
+R2 b 0 10k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 100u
+Q1 c b e qn
+.model qn npn(is=1e-14 bf=200 vaf=100)
+.ac dec 5 10 10meg
+.end
+";
+    let jfet = bjt.replace("Q1 c b e qn", "J1 c b e jn").replace(
+        "qn npn(is=1e-14 bf=200 vaf=100)",
+        "jn njf(vto=-2 beta=1m lambda=.01)",
+    );
+    for (deck, reason) in [
+        (bjt.to_owned(), "BJT_UNSUPPORTED element=q1"),
+        (
+            bjt.replace("bf=200", "ptf=0 bf=200"),
+            "BJT_UNSUPPORTED element=q1",
+        ),
+        (
+            bjt.replace("bf=200", "ptf=5 tf=100p bf=200"),
+            "BJT_PTF_UNSUPPORTED element=q1",
+        ),
+        (jfet, "JFET_UNSUPPORTED element=j1"),
+    ] {
+        fs::write(f.0.join("amp.sp"), deck).unwrap();
+        let noise = [
+            "noise", "amp.sp", "--source", "vin", "--probe", "v(c)", "--start", "10k",
+        ];
+        let expected = format!("amp.sp:10: {reason} analysis=noise-sens");
+        let compat = f.run(&["compat", "amp.sp", "--analysis", "noise-sens"]);
+        assert_eq!(compat.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&compat.stdout).contains(&expected),
+            "{compat:?}"
+        );
+        for threads in ["1", "4", "8"] {
+            let refusal = f
+                .command(&noise)
+                .args(["--sens", "--threads", threads])
+                .output()
+                .unwrap();
+            assert_eq!(refusal.status.code(), Some(3));
+            assert!(
+                String::from_utf8_lossy(&refusal.stderr).contains(&expected),
+                "{refusal:?}"
+            );
+        }
+        assert!(f.deterministic_output(&noise).contains("output_psd"));
+    }
+}

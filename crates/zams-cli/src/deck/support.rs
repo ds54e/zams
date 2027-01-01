@@ -15,6 +15,18 @@ fn check_element(
     name: &str,
     origin: Option<&SourceLine>,
 ) -> Result<()> {
+    // The full noise sensitivity table needs small-signal derivatives
+    // even for a fixed BJT with PTF=0. Keep the specific nonzero-PTF
+    // diagnostic and ordinary noise support in the shared device table.
+    if matches!((kind, analysis), (Kind::Bjt, "noise-sens")) {
+        return Err(Box::new(zams_api::support::Refusal {
+            code: "BJT_UNSUPPORTED",
+            element: name.into(),
+            origin: origin.map(ToString::to_string),
+            analysis: analysis.into(),
+            hint: "BJT small-signal parameter sensitivity is unsupported even with PTF=0",
+        }));
+    }
     support(
         Element {
             kind,
