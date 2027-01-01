@@ -751,8 +751,11 @@ class PublicWorkflows(unittest.TestCase):
             run = dict(public, event=event, head_branch="release/v1")
             self.assertTrue(release_ci.matches(run, "public-ci.yml", sha))
         for event in ("push", "schedule", "workflow_dispatch"):
-            check("windows-full.yml", [dict(full, event=event, head_branch="release/v1")], {}, False)
-        check("windows-full.yml", [dict(full, event="push")], {}, False)
+            run = dict(full, event=event, head_branch="release/v1")
+            self.assertTrue(release_ci.matches(run, "windows-full.yml", sha))
+        self.assertTrue(release_ci.matches(dict(full, event="push"), "windows-full.yml", sha))
+        self.assertFalse(release_ci.matches(dict(full, event="push", head_branch="topic"), "windows-full.yml", sha))
+        self.assertFalse(release_ci.matches(dict(full, event="pull_request", head_branch="release/v1"), "windows-full.yml", sha))
 
     def test_release_ci_polling_has_one_deadline_and_no_promotion_wait(self):
         sha = "a" * 40

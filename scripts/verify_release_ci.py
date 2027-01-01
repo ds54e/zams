@@ -41,7 +41,10 @@ def matches(run, workflow, sha):
     branch = run["head_branch"] or ""
     if workflow == "public-ci.yml":
         return run["event"] in ("push", "workflow_dispatch") and (branch == "main" or branch.startswith("release/"))
-    return run["event"] in ("workflow_dispatch", "schedule") and branch == "main"
+    return (
+        run["event"] in ("push", "workflow_dispatch", "schedule")
+        and (branch == "main" or branch.startswith("release/"))
+    )
 
 
 def check_run(workflow, sha):
