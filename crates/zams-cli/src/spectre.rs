@@ -1101,6 +1101,10 @@ impl Template {
                 overrides = Some(flat.apply_overrides(*cli)?);
             }
         }
+        if let Some(dc) = &mut cards.cli_dc {
+            dc.consumed = sweep::override_inline_dc(&mut flat.lines, &dc.axis)?;
+            flat.translated |= dc.consumed;
+        }
         sampling::prepare_widths(
             &mut flat.lines,
             cards.analysis.as_deref() == Some("dcmatch"),

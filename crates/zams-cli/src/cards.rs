@@ -171,6 +171,7 @@ pub struct Cards {
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
     pub(crate) scalar_temp_override: Option<f64>,
+    pub(crate) cli_dc: Option<crate::analysis::DcOverride>,
     pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.

@@ -1850,6 +1850,11 @@ fn load_inputs_with(
             analysis == Some("sens") && flags.get("--analysis").is_some_and(|a| a == "noise");
         let mut cards = crate::cards::Cards {
             sens_rc,
+            cli_dc: if analysis == Some("dc") && flags.contains_key("--step") {
+                Some(crate::analysis::DcOverride::parse(flags)?)
+            } else {
+                None
+            },
             pending_overrides,
             ..Default::default()
         }

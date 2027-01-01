@@ -204,6 +204,7 @@ impl Deck {
             stitches: Vec::new(),
             sets: Vec::new(),
             scalar_temp_override: None,
+            cli_dc: None,
             pending_overrides: None,
             sens_rc: None,
             view_errors: Vec::new(),

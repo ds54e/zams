@@ -988,6 +988,40 @@ fn dc_operating_point(line: &Line) -> Result<bool> {
         .is_empty())
 }
 
+// A scaled inline primary cannot be swept by editing its flattened source.
+// Feed the validated range into the same parameter lowering as a deck .dc.
+pub(super) fn override_inline_dc(lines: &mut Vec<Line>, axis: &DcSweep) -> Result<bool> {
+    if !lines.iter().any(|l| l.inline.is_some()) {
+        return Ok(false);
+    }
+    let instances = super::front::SweepSources::collect(lines)?.inline_dc;
+    let Some(name) = instances
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(&axis.source))
+    else {
+        return Ok(false);
+    };
+    let text = format!(
+        ".dc {name} {:e} {:e} {:e}",
+        axis.start, axis.stop, axis.step
+    );
+    let cells = super::front::top_masters(lines)?;
+    let mut scope = ScopeDepth::default();
+    let mut targets = lines
+        .iter_mut()
+        .filter(|l| scope.top_level(l) && super::alter::analysis(l, &cells) == Some("dc"));
+    if let Some(line) = targets.next() {
+        if targets.next().is_some() {
+            return Err("multiple DC analyses for --source override".into());
+        }
+        line.text = text;
+        line.spice = true;
+    } else {
+        lines.push(Line::directive(text, lines[0].origin.clone()));
+    }
+    Ok(true)
+}
+
 pub(super) fn inline_dc(line: &Line) -> Result<Option<Params>> {
     direct_dc(line, &BTreeSet::new())
 }

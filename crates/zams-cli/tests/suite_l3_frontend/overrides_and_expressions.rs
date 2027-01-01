@@ -410,3 +410,56 @@ C1 b 0 1u
         );
     }
 }
+
+#[test]
+fn cli_inline_dc_sweeps_the_instance_argument_before_elaboration() {
+    let c = Case::new();
+    let base = "simulator lang=spectre
+inline subckt supply (p n)
+parameters dc=1 k=2
+supply (p n) vsource dc=k*dc
+ends supply
+x1 (a 0) supply dc=1
+ra (a 0) resistor r=1k";
+    let card = "swp dc dev=x1 param=dc start=0 stop=1 step=0.5";
+    let run = |start, stop, step, n| {
+        c.run(
+            &[
+                "dc",
+                "s.scs",
+                "--source",
+                "x1",
+                "--start",
+                start,
+                "--stop",
+                stop,
+                "--step",
+                step,
+                "--probe",
+                "v(a)",
+                "--threads",
+                n,
+            ],
+            0,
+        )
+    };
+    c.write("s.scs", &format!("{base}\n{card}"));
+    let reference = c.run(&["dc", "s.scs", "--probe", "v(a)", "--threads", "1"], 0);
+    assert!(reference.contains("\n0,0\n0.5,1\n1,2\n"), "{reference}");
+    assert_eq!(reference, run("0", "1", "0.5", "1"));
+    assert_eq!(reference, run("0", "1", "0.5", "4"));
+    for analysis in ["bias dc", card, ""] {
+        c.write(
+            "s.scs",
+            &format!("{base}\n{analysis}").replace("k=2", "k=3"),
+        );
+        let changed = run("2", "0", "-1", "1");
+        assert!(changed.contains("\n2,6\n1,3\n0,0\n"), "{changed}");
+    }
+    c.write(
+        "s.scs",
+        &format!("{base}\nbias dc").replace("k*dc", "dc+0.25"),
+    );
+    let affine = run("0", "1", "1", "1");
+    assert!(affine.contains("\n0,0.25\n1,1.25\n"), "{affine}");
+}

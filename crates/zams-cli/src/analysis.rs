@@ -1178,6 +1178,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
         if matches!(command, "dc" | "gm-id")
+            && !inputs.0.cli_dc.as_ref().is_some_and(|dc| dc.consumed)
             && dc_override(&flags)
             && inputs
                 .0
@@ -1217,6 +1218,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let mc_transient = mc_analysis == Some("tran");
+    // A bound instance parameter now belongs to the deck curve, including
+    // continuation and result labels. Never reapply it to the inner source.
+    if cards.cli_dc.as_ref().is_some_and(|dc| dc.consumed) {
+        for flag in DC_FLAGS {
+            flags.remove(flag);
+        }
+    }
     let control_outputs = match command {
         "dc" | "ac" => true,
         "op" => !["--info", "--devices", "--all-op"]
@@ -2214,21 +2222,36 @@ impl SourceSweep {
 
 pub(crate) const NESTED_COLUMNS: [&str; 2] = ["outer_value", "inner_value"];
 
+const DC_FLAGS: [&str; 4] = ["--source", "--start", "--stop", "--step"];
+
+pub(crate) struct DcOverride {
+    pub axis: DcSweep,
+    pub consumed: bool,
+}
+
+impl DcOverride {
+    pub(crate) fn parse(flags: &Flags) -> Result<Self> {
+        Ok(Self {
+            axis: DcSweep {
+                source: required(flags, "--source")?.into(),
+                start: scalar(flags, "--start")?,
+                stop: scalar(flags, "--stop")?,
+                step: scalar(flags, "--step")?,
+            },
+            consumed: false,
+        })
+    }
+}
+
 fn dc_override(flags: &Flags) -> bool {
-    ["--source", "--start", "--stop", "--step"]
-        .iter()
-        .any(|k| flags.contains_key(*k))
+    DC_FLAGS.iter().any(|k| flags.contains_key(*k))
 }
 
 fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
     if dc_override(flags) {
-        return SourceSweep::stepped(&DcSweep {
-            source: deck.element_name(required(flags, "--source")?)?.into(),
-            start: scalar(flags, "--start")?,
-            stop: scalar(flags, "--stop")?,
-            step: scalar(flags, "--step")?,
-        })
-        .map(Some);
+        let mut axis = DcOverride::parse(flags)?.axis;
+        axis.source = deck.element_name(&axis.source)?.into();
+        return SourceSweep::stepped(&axis).map(Some);
     }
     if let Some(axis) = &deck.dc_list {
         return Ok(Some(SourceSweep::Single {
