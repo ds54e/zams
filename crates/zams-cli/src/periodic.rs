@@ -758,9 +758,16 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         if orbit.hb_report().is_none() {
             let mut mesh = shooting_mesh(&orbit);
             drop(orbit);
-            // A switched spectrum need not approach its limit monotonically.
-            // Spend one more refinement near the 2% acceptance boundary.
-            for _ in 0..2 {
+            let reference_step = mesh.1;
+            // Refining across drive corners can give nonmonotone aliasing.
+            // Require agreement on the requested mesh there. For smooth
+            // drives, allow the mesh to catch up with fast device poles.
+            let corners = sim
+                .circuit
+                .next_break(start)
+                .is_some_and(|t| t < start + period);
+            let mut near_limit = false;
+            loop {
                 // Preserve the requested half-step grid unless breakpoints
                 // already enforce it. In that case halve the widest interval.
                 sim.config.max_step *= 0.5;
@@ -768,9 +775,12 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                     sim.config.max_step = 0.5 * mesh.1;
                 }
                 sim.config.initial_step = sim.config.max_step;
-                let refined =
+                let mut refined =
                     shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
                 refined.require_stable()?;
+                if readout == NoiseReadout::Sampled {
+                    refined.limit_sampled_flicker(reference_step)?;
+                }
                 let next = shooting_mesh(&refined);
                 if next.0 <= mesh.0 || next.1 >= mesh.1 {
                     return Err(zams_api::AmsError::NoiseUnresolved(
@@ -781,14 +791,13 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 mesh = next;
                 let fine = spectrum(&refined, &sim.circuit)?;
                 let mut change = 0_f64;
+                let mut unresolved = None;
                 for ((hz, coarse), psd) in grid.iter().zip(&values).zip(&fine) {
                     let delta = (coarse - psd).abs();
-                    if delta > 0.02 * psd {
-                        return Err(zams_api::AmsError::NoiseUnresolved(format!(
-                            "PNoise mesh differs by more than 2% at {hz:e} Hz ({coarse:e} vs {psd:e} with half step). Reduce the .tran maximum step"
-                        )).into());
+                    if delta > 0.02 * psd && unresolved.is_none() {
+                        unresolved = Some((hz, coarse, psd));
                     }
-                    if *psd > 0. {
+                    if delta > 0. {
                         change = change.max(delta / psd);
                     }
                 }
@@ -797,10 +806,24 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                     "pnoise_mesh_step_s={:.8e} max_relative_psd_change={change:.8e}",
                     sim.config.max_step
                 )?;
-                values = fine;
-                if change <= 0.01 {
+                // Bound automatic retries on large or nonconvergent grids.
+                let at_limit = mesh.0 >= 65_536;
+                if let Some((hz, coarse, psd)) = unresolved {
+                    if corners || at_limit {
+                        return Err(zams_api::AmsError::NoiseUnresolved(format!(
+                            "PNoise mesh differs by more than 2% at {hz:e} Hz ({coarse:e} vs {psd:e} with half step). Reduce the .tran maximum step"
+                        )).into());
+                    }
+                } else if change <= 1e-12 {
+                    // Retain the requested mesh's rounding for spectra that
+                    // already agree to twelve significant digits.
                     break;
                 }
+                values = fine;
+                if change <= 0.01 || (change <= 0.02 && (near_limit || at_limit)) {
+                    break;
+                }
+                near_limit = change <= 0.02;
             }
         }
         for (hz, psd) in grid.into_iter().zip(values) {

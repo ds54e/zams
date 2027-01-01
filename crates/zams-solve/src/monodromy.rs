@@ -51,6 +51,7 @@ struct ChannelOrbit {
 struct ShootingMesh {
     circuit: crate::Circuit,
     workers: usize,
+    sampled_band_step: f64,
     noise_basis: std::sync::OnceLock<Result<Option<shooting_noise::FourierBasis>>>,
     mesh_decay: std::sync::OnceLock<Result<bool>>,
     pnoise_stability: std::sync::OnceLock<Result<()>>,
@@ -1028,6 +1029,7 @@ impl ShootingMesh {
                 circuit: sim.circuit.clone(),
                 constant_pencil: if constant { pencil } else { None },
                 workers: sim.config.osdi_workers.clamp(1, 256),
+                sampled_band_step: 0.,
                 noise_basis: Default::default(),
                 mesh_decay: Default::default(),
                 pnoise_stability: Default::default(),
@@ -2994,6 +2996,12 @@ impl ShootingMesh {
 }
 
 impl ForcedOrbit {
+    pub(super) fn limit_sampled_flicker(&mut self, step: f64) {
+        if let ForcedSolution::Mesh(mesh) = &mut self.0 {
+            mesh.sampled_band_step = step;
+        }
+    }
+
     /// One-sided output PSD per Hz on a stable orbit. Scattering channels
     /// use the harmonic balance callback grid and time-average readout.
     /// On a shooting mesh the callback supplies independent source

@@ -243,3 +243,40 @@ C1 out 0 1n
         .unwrap();
     assert!(h < 10e-9, "{log}");
 }
+
+#[test]
+fn sampled_pnoise_resolves_fast_rc_on_a_smooth_drive() {
+    let b = Bench::new();
+    b.write(
+        "smooth.sp",
+        "sampled RC
+Vin in 0 sin(0 1 1meg)
+R1 in out 1k
+C1 out in 1p
+.tran 10n 2u
+.end",
+    );
+    let csv = b.run(
+        &[
+            "pss",
+            "--pnoise",
+            "--netlist",
+            "smooth.sp",
+            "--period",
+            "1u",
+            "--frequency",
+            "100k",
+            "--probe",
+            "v(out)",
+            "--readout",
+            "sampled",
+        ],
+        0,
+    );
+    // The sample interval spans 1000 time constants. Uncorrelated
+    // samples of variance kT/C give a flat one-sided PSD of 2 kT/(C fs).
+    let expected = 2. * 1.380649e-23 * 300.15 / (1e-12 * 1e6);
+    let row = csv.lines().nth(1).unwrap();
+    let psd: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+    assert!((psd / expected - 1.).abs() < 0.02, "{row}");
+}

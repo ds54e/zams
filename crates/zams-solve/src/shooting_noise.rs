@@ -563,11 +563,16 @@ impl<'a> Projection<'a> {
     }
 
     pub(super) fn output_power(
-        &self,
+        mut self,
         hz: f64,
         readout: NoiseReadout,
         mesh: &ShootingMesh,
     ) -> Result<f64> {
+        // White power already uses the actual interval widths. Keep the
+        // sampled 1/f alias sum over the same physical band on both grids.
+        if readout == NoiseReadout::Sampled {
+            self.max_step = self.max_step.max(mesh.sampled_band_step);
+        }
         let (thermal, flicker) = self.fold(hz, Some((readout, mesh)))?;
         let power = thermal + flicker;
         if !power.is_finite() {

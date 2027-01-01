@@ -320,6 +320,13 @@ name and the file path.
   [chopper measurements](../crates/zams-cli/tests/v0300/CHOPPER.md).
   There is no dedicated chopper mode. The 1% kT/C check applies separately
   to integrated sampled RC noise.
+- Driven shooting PNoise compares every output bin on successive meshes.
+  With smooth drives, Zams halves the step until the spectra agree within
+  2% or a refined mesh reaches 65,536 intervals. With drive breakpoints,
+  a change above 2% fails immediately because switching can make the error
+  nonmonotonic. Reduce the `.tran` maximum step if the check fails.
+  Sampled flicker uses the Nyquist band of the original mesh throughout
+  refinement. Its widest interval sets that band.
 - Driven periodic noise totals default to white sources. Zams warns when
   excluding model flicker. Use `--flicker` or `flicker=yes` on `.pnoise` or
   `.hbnoise` to include it. With model flicker, HB supports totals only.

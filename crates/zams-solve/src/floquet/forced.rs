@@ -275,6 +275,16 @@ impl ForcedOrbit {
         self.1.samples(self.0.samples())
     }
 
+    /// Limit sampled flicker aliases to the Nyquist band of a coarser
+    /// mesh during refinement. Pass its widest interval in seconds.
+    pub fn limit_sampled_flicker(&mut self, step: f64) -> Result<()> {
+        if !step.is_finite() || step <= 0. {
+            return Err(crate::error("invalid sampled flicker reference step"));
+        }
+        self.0.limit_sampled_flicker(step);
+        Ok(())
+    }
+
     /// Response to the MNA drive phasor referenced to the initial strobe.
     pub fn pac(
         &self,
