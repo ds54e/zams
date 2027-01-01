@@ -817,7 +817,7 @@ R2 c2 0 1k
            "d2a":[{"port":"cnt","nodes":["c0","c1","c2"]}]}}}"#,
     );
     let probe = &["--probe", "d(cnt[0]),d(cnt[1]),d(cnt[2])"][..];
-    let reference = b.cosim(&[IC, probe, &["--save-at", "5", "ic.ckp"]].concat());
+    let reference = b.cosim(&[IC, probe, &["--save-at", "5ps", "--save-state", "ic.ckp"]].concat());
     assert_eq!(scalar(&reference, "d(cnt[0])"), 0.);
     assert_eq!(scalar(&reference, "d(cnt[1])"), 1.);
     assert_eq!(scalar(&reference, "d(cnt[2])"), 0.);
@@ -829,7 +829,7 @@ R2 c2 0 1k
     let mut modes = vec![];
     if available("zams-xezim", "-V") || available("xezim", "-V") {
         modes.push(vec!["--digital-backend", "xezim", "--sync", "sv"]);
-        modes.push(vec!["--digital-backend", "xezim", "--restore", "ic.ckp"]);
+        modes.push(vec!["--digital-backend", "xezim", "--restart", "ic.ckp"]);
         if cfg!(unix) {
             modes.push(vec!["--digital-backend", "xezim", "--sync", "vpi"]);
         }
@@ -839,7 +839,7 @@ R2 c2 0 1k
         modes.push(vec![
             "--digital-backend",
             "verilator",
-            "--restore",
+            "--restart",
             "ic.ckp",
         ]);
     }
@@ -930,7 +930,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
         assert_eq!(scalar(&out, &lsb), 0.);
         let events = b.read("cosim.events");
         assert!(events.contains(&format!("\td2a\tbus[{left}]\t1")));
-        let mut wave = Reader::open(fs::File::open(b.0.join("cosim.xwf2")).unwrap()).unwrap();
+        let mut wave = Reader::open(fs::File::open(b.0.join("cosim.zwf")).unwrap()).unwrap();
         let col = wave.labels().iter().position(|s| s == &msb).unwrap();
         assert_eq!(wave.samples(col, 0..1).unwrap(), [1.]);
         let vcd = b.read("bus.vcd");

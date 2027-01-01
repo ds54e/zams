@@ -108,7 +108,12 @@ fn bank_steps(sim: &mut Simulator, count: usize) -> Result<Vec<u64>> {
 #[path = "../../../zams-osdi/tests/support/bsim4_ecl.rs"]
 mod berkeley;
 
-fn batch_simulator(circuit: &Circuit, osdi_workers: usize, chord_depth: u8) -> Result<Simulator> {
+fn batch_simulator(
+    circuit: &Circuit,
+    osdi_workers: usize,
+    chord_depth: u8,
+    batch: zams_osdi::BatchPolicy,
+) -> Result<Simulator> {
     let config = Config {
         backend: Backend::Sparse,
         method: Method::TrBdf2,
@@ -120,7 +125,9 @@ fn batch_simulator(circuit: &Circuit, osdi_workers: usize, chord_depth: u8) -> R
         tral: None,
         ..Default::default()
     };
-    Simulator::new(circuit.worker_clone()?, config, vec![], true)
+    let sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+    sim.circuit.set_osdi_batch_policy(batch);
+    Ok(sim)
 }
 
 #[test]
@@ -140,12 +147,12 @@ fn dynamic_osdi_tiles_and_deferred_colors_zero_ulp() -> Result<()> {
         }
     }
     let circuit = b.build()?;
-    let mut serial = batch_simulator(&circuit, 1, 1)?;
+    let mut serial = batch_simulator(&circuit, 1, 1, zams_osdi::BatchPolicy::default())?;
     let reference = bank_steps(&mut serial, 3)?;
     // Pin the pre-scheduler trajectory and exercise the sign bit of zero.
     assert_eq!(serial.trajectory_hash, 4_933_042_621_233_945_159);
     assert!(reference.contains(&(-0_f64).to_bits()));
-    let mut parallel = batch_simulator(&circuit, 20, 1)?;
+    let mut parallel = batch_simulator(&circuit, 20, 1, zams_osdi::BatchPolicy::default())?;
     assert_eq!(bank_steps(&mut parallel, 3)?, reference);
     Ok(())
 }
@@ -169,7 +176,8 @@ fn compare_batch_trace(path: &std::path::Path, bits: Vec<u64>, baseline: bool, w
 
 // Only a four-lane V1 call to the probe returns STOP at t=42. Check the
 // solver actually dispatches the tail, even without the Berkeley bundle.
-fn check_batch_dispatch(dir: &std::path::Path, enabled: bool) -> Result<()> {
+fn check_batch_dispatch(dir: &std::path::Path, batch: zams_osdi::BatchPolicy) -> Result<()> {
+    let enabled = batch == zams_osdi::BatchPolicy::Native;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = native::build_dir().join("probe.osdi");
     native::compile(
@@ -188,11 +196,12 @@ fn check_batch_dispatch(dir: &std::path::Path, enabled: bool) -> Result<()> {
         b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 27.)?;
     }
     let c = b.build()?;
+    c.set_osdi_batch_policy(batch);
     for workers in [1, 20] {
         // Stateful BSIM4 limits tangent reuse to one correction. A stateless
         // RC bank can also reuse the tangent across the two TR-BDF2 stages.
         let run = |chord_depth| -> Result<_> {
-            let mut sim = batch_simulator(&c, workers, chord_depth)?;
+            let mut sim = batch_simulator(&c, workers, chord_depth, batch)?;
             let mut bits = bank_steps(&mut sim, 2)?;
             let mark = sim.snapshot()?;
             let tail = bank_steps(&mut sim, 2)?;
@@ -222,32 +231,27 @@ fn check_batch_dispatch(dir: &std::path::Path, enabled: bool) -> Result<()> {
 
 #[test]
 fn osdi_batch_colors_chord_checkpoint_zero_ulp() -> Result<()> {
-    use std::{env, fmt::Write, fs, process::Command};
-
-    // Batch dispatch is process-wide. Use the same library image in both modes.
-    const DIR: &str = "ZAMS_TEST_BATCH_DIR";
-    let Some(dir) = env::var_os(DIR) else {
-        let dir = native::build_dir();
-        if let Some(lib) = berkeley::library() {
-            fs::copy(lib, dir.join("bsim4_ecl.osdi")).unwrap();
+    let dir = native::build_dir();
+    let lib = berkeley::library();
+    for batch in [
+        zams_osdi::BatchPolicy::Scalar,
+        zams_osdi::BatchPolicy::Native,
+    ] {
+        check_batch_dispatch(&dir, batch)?;
+        if let Some(lib) = &lib {
+            check_berkeley_trace(&dir, lib, batch)?;
         }
-        for enabled in [false, true] {
-            let mut cmd = Command::new(env::current_exe().unwrap());
-            cmd.args(["--exact", std::thread::current().name().unwrap()])
-                .env(DIR, &dir)
-                .env("ZAMS_OSDI_BATCH", if enabled { "1" } else { "0" });
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "batch={enabled} {output:?}");
-        }
-        return Ok(());
-    };
-    let dir = std::path::PathBuf::from(dir);
-    let enabled = env::var("ZAMS_OSDI_BATCH").as_deref() == Ok("1");
-    check_batch_dispatch(&dir, enabled)?;
-    let lib = dir.join("bsim4_ecl.osdi");
-    if !lib.exists() {
-        return Ok(());
     }
+    Ok(())
+}
+
+fn check_berkeley_trace(
+    dir: &std::path::Path,
+    lib: &std::path::Path,
+    batch: zams_osdi::BatchPolicy,
+) -> Result<()> {
+    let enabled = batch == zams_osdi::BatchPolicy::Native;
+    use std::{fmt::Write, fs};
     let mut src = String::from(
         "colored gate ramp and switching edge
 .model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
@@ -264,7 +268,7 @@ Vg g 0 PWL(0 0.2 2n 0.2005 4n 1.8 6n 1.798)
         writeln!(src, "M{i} d{} g 0 0 dut w=1u l=0.5u", i / 64 % 20).unwrap();
     }
     let mut deck = zams_solve::parse_spice_str(&src, None)?;
-    deck.libraries.push(lib);
+    deck.libraries.push(lib.to_owned());
     let circuit = unsafe { deck.build_circuit()? };
     let trace = |sim: &mut Simulator, steps| -> Result<_> {
         let mut bits = Vec::new();
@@ -284,10 +288,10 @@ Vg g 0 PWL(0 0.2 2n 0.2005 4n 1.8 6n 1.798)
     for chord_depth in [1, 4] {
         let reference = dir.join(format!("trace-{chord_depth}"));
         for osdi_workers in [1, 4, 20] {
-            let mut sim = batch_simulator(&circuit, osdi_workers, chord_depth)?;
+            let mut sim = batch_simulator(&circuit, osdi_workers, chord_depth, batch)?;
             let mut bits = trace(&mut sim, 2)?;
             let baseline = !enabled && osdi_workers == 1;
-            // Each checkpoint binds both the dispatch mode and the worker count.
+            // Keep each replay independent of the other execution lanes.
             let checkpoint = dir.join(format!("step-{enabled}-{chord_depth}-{osdi_workers}"));
             sim.save_analog(fs::File::create(&checkpoint).unwrap())?;
             let tail = trace(&mut sim, 4)?;
@@ -295,6 +299,7 @@ Vg g 0 PWL(0 0.2 2n 0.2005 4n 1.8 6n 1.798)
             assert!(timing.osdi_newton_evals > 0 && timing.osdi_residual_evals > 0);
             assert!(timing.chord_solves > 0);
             sim.restart_analog(fs::File::open(&checkpoint).unwrap())?;
+            sim.circuit.set_osdi_batch_policy(batch);
             assert!(
                 trace(&mut sim, 4)? == tail,
                 "restart batch={enabled} workers={osdi_workers} depth={chord_depth}"

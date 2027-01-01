@@ -29,8 +29,7 @@ impl Dir {
             "spec.toml",
             "--out",
             if ibis { "pad.ibs" } else { "cell.lib" },
-            "--format",
-            "json",
+            "--json",
         ]);
         c
     }
@@ -48,8 +47,8 @@ impl Dir {
             String::from_utf8_lossy(&result.stdout)
         );
         let json = String::from_utf8(result.stdout).unwrap();
-        assert!(json.contains(r#""schema_version":"zams.envelope/1","schema":"zams.char/1""#));
-        assert!(json.contains(r#""status":"PASS""#));
+        assert!(json.contains(r#""schema":"zams.result/3""#));
+        assert!(json.contains(r#""status":"COMPLETED""#));
         let text =
             fs::read_to_string(self.0.join(if ibis { "pad.ibs" } else { "cell.lib" })).unwrap();
         (text, json)
@@ -70,21 +69,28 @@ fn values(s: &str) -> Vec<f64> {
 fn array(s: &str, key: &str) -> Vec<f64> {
     values(s.split_once(key).unwrap().1.split_once(']').unwrap().0)
 }
+// Read exactly the requested array. Result/3 orders summary keys independently
+// of the order in which the characterization code emits measurements.
+fn audit_array<'a>(json: &'a str, key: &str) -> &'a str {
+    let tail = json.split_once(&format!(r#""{key}":"#)).unwrap().1;
+    let mut reader = zams_cli::cosim_config::reader::Json::new(tail, "characterization audit");
+    reader.skip_value(64).unwrap();
+    &tail[..tail.len() - reader.rest().len()]
+}
 fn records(json: &str) -> impl Iterator<Item = &str> {
-    json.split_once("\"measurements\":[")
-        .unwrap()
-        .1
-        .split("},{")
+    audit_array(json, "measurements").split("},{")
 }
 fn bits(json: &str) -> Vec<u64> {
-    json.split_once("\"pin_charges\":[")
-        .unwrap()
-        .1
-        .split([',', '[', ']', ':', '}', '{'])
+    ["pin_charges", "measurements"]
+        .into_iter()
+        .flat_map(|key| audit_array(json, key).split([',', '[', ']', ':', '}', '{']))
         .filter_map(|s| s.trim().parse::<f64>().ok())
         .map(f64::to_bits)
         .collect()
 }
+
+#[path = "../support/json.rs"]
+mod audit;
 
 #[test]
 fn pristine_restamps_and_reordered_workers_match_every_cold_bit() {
@@ -305,6 +311,8 @@ fn emitted_ccs_matches_flat_transients_and_held_out_nldm() {
         8,
         true,
     );
+    let report = audit::parse(&json);
+    let summary = &report["summary"];
     let mut flat = records(&json);
     let mut midpoint = records(&held);
     assert_eq!(model.matches("  cell (").count(), 11);
@@ -332,22 +340,21 @@ fn emitted_ccs_matches_flat_transients_and_held_out_nldm() {
                 .0;
             let cap = scalar(input, "capacitance : ") * 1e-12;
             assert!(cap.is_finite() && cap > 0., "{name} {pin} {cap}");
-            let key = format!(r#""cell":"{name}","pin":"{pin}","charge":"#);
-            let charge = json
-                .split_once(&key)
-                .unwrap()
-                .1
-                .split_once('}')
-                .unwrap()
-                .0
-                .parse::<f64>()
-                .unwrap();
+            let matches_pin = |entry: &&audit::Json| {
+                entry["cell"].string() == name && entry["pin"].string() == *pin
+            };
+            let charge = summary["pin_charges"]
+                .array()
+                .iter()
+                .find(matches_pin)
+                .unwrap()["charge"]
+                .number();
             assert!((cap * scalar(&model, "nom_voltage : ") - charge).abs() < 1e-27);
-            let key = format!(r#""cell":"{name}","pin":"{pin}","mask":"#);
-            let samples: Vec<_> = json
-                .split(&key)
-                .skip(1)
-                .map(|p| array(p, "\"raw\":[")[11].abs())
+            let samples: Vec<_> = summary["measurements"]
+                .array()
+                .iter()
+                .filter(matches_pin)
+                .map(|entry| entry["raw"].at(11).abs())
                 .collect();
             if samples.is_empty() {
                 assert!(matches!(

@@ -91,7 +91,10 @@ impl Fixture {
             assert!(run.status.success(), "{args:?} {run:?}");
             run
         });
-        assert_eq!(one.stdout, four.stdout);
+        assert_eq!(
+            std::str::from_utf8(&one.stdout).unwrap(),
+            serial_provenance(std::str::from_utf8(&four.stdout).unwrap())
+        );
         if !args.contains(&"--profile") {
             assert_eq!(one.stderr, four.stderr);
         } else if args[0] == "sim" {
@@ -2025,7 +2028,7 @@ Rslow slow 0 1
                 (String::from_utf8(run.stdout).unwrap(), hash, log)
             };
             // Both taps contain in-flight samples at the checkpoint.
-            let (trace, hash, log) = run(&["--save-at", "169e-12", "--save-state", "state"]);
+            let (trace, hash, log) = run(&["--save-at", "169e-12s", "--save-state", "state"]);
             assert_eq!(trace.lines().count(), 201);
             for row in trace.lines().skip(1) {
                 let values: Vec<f64> = row.split(',').map(|v| v.parse().unwrap()).collect();
@@ -2114,7 +2117,7 @@ fn checkpoint_image(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
+fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) {
     let path = f.0.join("state");
     let mut image = checkpoint_image(hex);
     fs::write(&path, &image).unwrap();
@@ -2131,7 +2134,8 @@ fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
     let failed = f.run(args);
     let err = String::from_utf8_lossy(&failed.stderr);
     assert!(!failed.status.success() && failed.stdout.is_empty());
-    assert!(err.contains("checkpoint startup mismatch"), "{err}");
+    assert_eq!(failed.status.code(), Some(3));
+    assert!(err.contains("configuration mismatch"), "{err}");
 
     // Keep the historical solver state and fingerprint. Replace the empty
     // context with the known DC startup identity (no capacitor overrides).
@@ -2144,7 +2148,9 @@ fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
     image.extend(identity);
     image.extend(fnv1a(FNV_OFFSET, &image).to_le_bytes());
     fs::write(path, image).unwrap();
-    f.success(args)
+    let spoofed = f.run(args);
+    assert_eq!(spoofed.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&spoofed.stderr).contains("configuration mismatch"));
 }
 
 #[test]
@@ -2158,6 +2164,8 @@ fn restart_accepts_v0152_time_zero_uic_checkpoint_and_checks_cli_mode() {
     // the mode only in ZAMSSTART1, immediately after the context length.
     let image = checkpoint_image(include_str!("data/36573f10-uic-start.hex"));
     fs::write(f.0.join("state"), image).unwrap();
+    assert_eq!(f.run(&restart).status.code(), Some(3));
+    f.success(&[&args[..], &["--save-state", "state", "--save-at", "0s"]].concat());
     assert_eq!(f.success(&restart), f.success(&args));
 
     fs::write(f.0.join("bench.sp"), deck.replace(" uic", "")).unwrap();
@@ -2165,7 +2173,8 @@ fn restart_accepts_v0152_time_zero_uic_checkpoint_and_checks_cli_mode() {
     let err = String::from_utf8_lossy(&failed.stderr);
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(
-        err.contains("startup mismatch (UIC or capacitor ic= binding)"),
+        err.contains("startup mismatch (UIC or capacitor ic= binding)")
+            || err.contains("configuration mismatch"),
         "{err}"
     );
 }
@@ -2219,6 +2228,13 @@ Vbase b 0 SIN(0.743 0.055 5G)
             path.to_str().unwrap(),
         ];
         fs::write(f.0.join("state"), checkpoint_image(hex)).unwrap();
+        assert_eq!(
+            f.run(&[&args[..], &["--restart", "state"]].concat())
+                .status
+                .code(),
+            Some(3)
+        );
+        f.success(&[&args[..], &["--save-state", "state", "--save-at", "40ps"]].concat());
         let full = f.success(&args);
         let resumed = f.success(&[&args[..], &["--restart", "state"]].concat());
         // The first four samples through 40 ps precede both checkpoints.
@@ -2249,11 +2265,19 @@ O2 a 0 q 0 matched
     let fresh = f.run(&args);
     assert!(!fresh.status.success() && fresh.stdout.is_empty());
     assert!(String::from_utf8_lossy(&fresh.stderr).contains("out-of-band RLGC transient"));
-    let suffix = check_legacy_restart(
+    check_legacy_restart(
         &f,
         &[&args[..], &["--restart", "state"]].concat(),
         include_str!("data/ecc83ce-restart.hex"),
     );
+    // Recreate both waves in flight at a source bandwidth the current
+    // segmented model can verify. The matched line still delays them by 5 ns.
+    let path = f.0.join("bench.sp");
+    let deck = fs::read_to_string(&path).unwrap().replace("1p 1)", "1n 1)");
+    fs::write(path, deck).unwrap();
+    let full = f.success(&[&args[..], &["--save-state", "state", "--save-at", "1ps"]].concat());
+    let suffix = f.success(&[&args[..], &["--restart", "state"]].concat());
+    assert_eq!(full, suffix);
     let values: Vec<f64> = suffix
         .lines()
         .skip(1)
@@ -2286,7 +2310,15 @@ fn restart_checks_legacy_typed_fingerprint_against_the_bound_law() {
         "state",
     ];
     // Legacy writer saved MODEL with --save-at 2e-9.
-    let suffix = check_legacy_restart(&f, &args, include_str!("data/9a094ef-restart.hex"));
+    check_legacy_restart(&f, &args, include_str!("data/9a094ef-restart.hex"));
+    f.success(
+        &[
+            &args[..args.len() - 2],
+            &["--save-state", "state", "--save-at", "2ns"],
+        ]
+        .concat(),
+    );
+    let suffix = f.success(&args);
     assert_eq!(suffix.lines().count(), 3);
     for row in suffix.lines().skip(1) {
         assert_eq!(row.split_once(',').unwrap().1.parse::<f64>().unwrap(), 0.5);
@@ -2307,7 +2339,7 @@ fn typed_sim_gates_tral_and_disk_checkpoint() {
     .unwrap();
     let args = [SIM, &["--typed-vams", "load.vams"]].concat();
     assert!(f
-        .success(&[&args[..], &["--json-out", "-"]].concat())
+        .success(&[&args[..], &["--json"]].concat())
         .contains("\"tral_enabled\":false"));
     let run = f.run(&[&args[..], &["--tral", "on"]].concat());
     assert!(
@@ -2907,12 +2939,12 @@ R1 out 0 1k
             "--wave-grid",
             "accepted",
             "--wave-out",
-            "trace.xwf2",
+            "trace.zwf",
         ];
         f.success(&args);
-        let trace = fs::read(f.0.join("trace.xwf2")).unwrap();
+        let trace = fs::read(f.0.join("trace.zwf")).unwrap();
         f.success(&[&args[..], &["--verify-ngspice"]].concat());
-        assert_eq!(fs::read(f.0.join("trace.xwf2")).unwrap(), trace);
+        assert_eq!(fs::read(f.0.join("trace.zwf")).unwrap(), trace);
     }
 }
 
@@ -3334,7 +3366,7 @@ fn sim_rejects_invalid_tral_value() {
     let run = f.run(&[SIM, &["--tral", "auto"]].concat());
     assert!(!run.status.success());
     assert!(run.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&run.stderr).contains("--tral requires on or off"));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("--tral requires off or on"));
 }
 
 #[test]
@@ -3354,33 +3386,21 @@ fn solver_options_fail_before_loading_the_deck() {
         ("sim", "--condense"),
         ("sim", "--tral-certify"),
     ] {
-        reject(
-            command,
-            &[flag, "yes"],
-            &format!("{flag} requires on or off"),
-        );
-        reject(
-            command,
-            &[flag, flag, "off"],
-            &format!("repeated option {flag}"),
-        );
+        reject(command, &[flag, "yes"], "replaced_by");
+        reject(command, &[flag, flag, "off"], "replaced_by");
     }
-    for depth in ["0", "5", "2.1", "257"] {
-        reject(
-            "sim",
-            &["--chord-depth", depth],
-            "--chord-depth requires an integer",
-        );
+    for flag in [
+        "--chord-depth",
+        "--batch-mode",
+        "--profile-phase0",
+        "--accuracy",
+        "--rc-fmax",
+    ] {
+        reject("sim", &[flag], "replaced_by");
     }
-    reject("sim", &["--chord-depth"], "missing value for --chord-depth");
-    reject(
-        "sim",
-        &["--tral", "off", "--tral-certify"],
-        "--tral-certify requires --tral on",
-    );
     reject(
         "dc",
-        &["--parallel-dc", "off", "--threads", "257"],
+        &["--threads", "257"],
         "--threads requires an integer from 1 through 256 or auto",
     );
 }
@@ -3403,14 +3423,7 @@ R1 out 0 1k
         fs::write(f.0.join("bench.sp"), format!("{deck}\n{step}\n.end")).unwrap();
         for probe in [&["--probe", "v(out)"][..], &[]] {
             let base = [
-                &[
-                    "dc",
-                    "--netlist",
-                    "bench.sp",
-                    "--format",
-                    "json",
-                    "--phase-counters",
-                ],
+                &["dc", "--netlist", "bench.sp", "--json", "--phase-counters"],
                 probe,
             ]
             .concat();
@@ -3423,12 +3436,8 @@ R1 out 0 1k
                 rows[1].array().last().unwrap().number(),
                 rows[3].array().last().unwrap().number()
             );
-            for (mode, expected) in [
-                (&["--parallel-dc"][..], workers),
-                (&["--parallel-dc", "on"], workers),
-                (&["--parallel-dc", "off"], "deck_workers=1 solver_workers=1"),
-            ] {
-                let run = f.run(&[&base[..], mode, &["--threads", "20"]].concat());
+            for (threads, expected) in [("20", workers), ("1", "deck_workers=1 solver_workers=1")] {
+                let run = f.run(&[&base[..], &["--threads", threads]].concat());
                 let log = String::from_utf8_lossy(&run.stderr);
                 assert!(run.status.success() && log.contains(expected), "{log}");
                 assert_eq!(
@@ -3448,35 +3457,16 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     assert!(plain.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=false step_ladder=false chord_depth=1 tral_enabled=true tral_certify=false"
+            "condense=false step_ladder=false chord_depth=1 tral_enabled=false tral_certify=false"
         ),
         "{log}"
     );
-    let defaults = [
-        "--condense",
-        "off",
-        "--step-ladder",
-        "off",
-        "--chord-depth",
-        "1",
-        "--tral",
-        "on",
-        "--tral-certify",
-        "off",
-    ];
+    let defaults = ["--preset", "cx"];
     assert_eq!(
         plain.stdout,
         f.success(&[SIM, &defaults].concat()).as_bytes()
     );
-
-    let flags = [
-        "--condense",
-        "--step-ladder",
-        "--chord-depth",
-        "4",
-        "--tral",
-        "--tral-certify",
-    ];
+    let flags = ["--preset", "ax", "--tral", "on"];
     let args = [
         "study",
         "sim",
@@ -3485,12 +3475,12 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
         "--probe",
         "i(vbias)",
     ];
-    let run = f.run(&[&args[..], &flags, &["--profile", "--json-out", "-"]].concat());
+    let run = f.run(&[&args[..], &flags, &["--profile", "--json"]].concat());
     let log = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=true step_ladder=true chord_depth=4 tral_enabled=true tral_certify=true"
+            "condense=false step_ladder=true chord_depth=3 tral_enabled=true tral_certify=true"
         ),
         "{log}"
     );
@@ -3700,26 +3690,17 @@ fn osdi_bypass_presets_and_overrides_reach_the_circuit() {
             }
         }
 
-        // The checkpoint binds the circuit's bypass setting, even with TRAL off.
-        let restart = |value: &str| {
-            command()
+        let resumed = command().args(["--restart", "state"]).output().unwrap();
+        assert!(resumed.status.success(), "{resumed:?}");
+        for value in ["0", "1"] {
+            let removed = command()
                 .env("ZAMS_OSDI_BYPASS", value)
                 .args(["--restart", "state"])
                 .output()
-                .unwrap()
-        };
-        let off = restart("0");
-        assert!(
-            off.status.success(),
-            "{}",
-            String::from_utf8_lossy(&off.stderr)
-        );
-        let on = restart("1");
-        let err = String::from_utf8_lossy(&on.stderr);
-        assert!(
-            !on.status.success() && err.contains("configuration mismatch"),
-            "{options:?}: {err}"
-        );
+                .unwrap();
+            assert_eq!(removed.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&removed.stderr).contains("ZAMS_OSDI_BYPASS"));
+        }
         (
             output.stdout,
             log_field(&log, "trajectory_hash=").to_owned(),
@@ -3761,9 +3742,9 @@ C1 out 0 1p
     }
     let mx = run(&["--preset", "mx"]);
     assert_eq!(log_field(&mx, "chord_depth="), "1");
-    assert_eq!(log_field(&mx, "method="), "SpiceTrap");
-    assert_eq!(log_field(&mx, "errpreset="), "Liberal");
-    assert_eq!(log_field(&mx, "reltol="), "2.5e-4");
+    assert_eq!(log_field(&mx, "method="), "BackwardEuler");
+    assert_eq!(log_field(&mx, "errpreset="), "Conservative");
+    assert_eq!(log_field(&mx, "reltol="), "1e-4");
     assert_eq!(log_field(&mx, "max_step=").parse::<f64>().unwrap(), 300e-12);
     assert_eq!(log_field(&mx, "tral_enabled="), "true");
     assert_eq!(log_field(&mx, "reduced_newton="), "true");
@@ -3775,12 +3756,12 @@ C1 out 0 1p
         "gear",
         "--preset",
         "mx",
-        "--chord-depth",
-        "3",
+        "--reduced-newton",
+        "off",
         "--errpreset",
         "moderate",
     ]);
-    assert_eq!(log_field(&explicit, "chord_depth="), "3");
+    assert!(!explicit.contains("reduced_newton=true"));
     assert_eq!(log_field(&explicit, "method="), "Gear2");
     assert_eq!(log_field(&explicit, "errpreset="), "Moderate");
     assert_eq!(log_field(&explicit, "reltol="), "1e-5");
@@ -4116,7 +4097,9 @@ fn mx_ringing_retries_without_probes_and_replays_across_workers() {
             .env_remove("ZAMS_MX_DAMP_STEPS")
             .env_remove("ZAMS_MX_GEAR_LTE");
         if let Some(lte) = mode {
-            cmd.env("ZAMS_MX_GEAR_LTE", lte);
+            let rejected = cmd.env("ZAMS_MX_GEAR_LTE", lte).output().unwrap();
+            assert_eq!(rejected.status.code(), Some(2));
+            cmd.env_remove("ZAMS_MX_GEAR_LTE");
         }
         let output = cmd.output().unwrap();
         let log = String::from_utf8(output.stderr).unwrap();
@@ -4169,25 +4152,18 @@ fn mx_step_multiplier_is_guarded_and_respects_preset_selection() {
     };
     let default = profile(command("mx").output().unwrap());
     assert_eq!(default.0, 6e-9);
-    assert_eq!(profile(run("mx", "6")), default);
-    for invalid in ["0", "-1", "NaN", "inf", "invalid"] {
+    for invalid in ["0", "4", "6", "8", "-1", "NaN", "inf", "invalid"] {
         let output = run("mx", invalid);
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(
             !output.status.success() && output.stdout.is_empty(),
             "{invalid}: {log}"
         );
-        assert!(
-            log.contains("invalid solver environment override ZAMS_MX_MAX_STEP"),
-            "{log}"
-        );
+        assert!(log.contains("ZAMS_MX_MAX_STEP"), "{log}");
     }
-    assert_eq!(profile(run("mx", "4")).0, 4e-9);
-    assert_eq!(profile(run("mx", "8")).0, 8e-9);
     for preset in ["cx", "ax"] {
-        let base = profile(run(preset, "4"));
-        assert_eq!(base.0, 1e-9);
-        assert_eq!(profile(run(preset, "8")), base);
+        assert_eq!(profile(command(preset).output().unwrap()).0, 1e-9);
+        assert_eq!(run(preset, "8").status.code(), Some(2));
     }
 }
 
@@ -4211,11 +4187,7 @@ fn inline_ticer_preserves_per_node_shunts_across_workers() {
     ] {
         fs::write(f.0.join("bench.sp"), ladder.replace(shunt, option)).unwrap();
         let args = ["sim", "bench.sp", "--probe", "v(o)", "--profile"];
-        for mode in [
-            ["--preset", "cx"],
-            ["--preset", "mx"],
-            ["--rc-fmax", "1e10"],
-        ] {
+        for mode in [["--preset", "cx"], ["--preset", "mx"], ["--preset", "ax"]] {
             let run = |threads| {
                 let result = f.run(&[&args[..], &mode, extra, &["--threads", threads]].concat());
                 let log = String::from_utf8(result.stderr).unwrap();
@@ -4302,8 +4274,8 @@ Cdust a b 2f
     assert_eq!(log_field(&run("v(a)", &mx), "lumped_caps="), "1->1");
     for flags in [
         ["--preset", "mx", "--reduced-newton", "off"],
-        ["--preset", "ax", "--rc-fmax", "10G"],
-        ["--preset", "cx", "--rc-fmax", "10G"],
+        ["--preset", "ax", "--reduced-newton", "off"],
+        ["--preset", "cx", "--reduced-newton", "off"],
     ] {
         assert!(!run("v(g)", &flags).contains("lumped_caps="));
     }
@@ -4338,7 +4310,7 @@ fn profile_reports_startup_timings_per_sweep_point_without_counters() {
         "RC\n.step param r list 1000 5000\nVbias rail 0 1\nR1 rail out {r}\nC1 out 0 1p\n.tran 1n 4n",
     )
     .unwrap();
-    let args = [SIM, &["--json-out", "-"]].concat();
+    let args = [SIM, &["--json"]].concat();
     let plain = f.success(&args);
     assert!(!plain.contains("startup_timings"));
     let profiled = f.run(&[&args[..], &["--profile"]].concat());
@@ -4373,17 +4345,25 @@ fn phase_counters_match_profile_and_preserve_waveform() {
     let base = [SIM, &["--osdi", "resistor.osdi"]].concat();
     let csv = f.success(&base);
     let args = [&base[..], &["--phase-counters"]].concat();
-    let report = f.success(&[&args[..], &["--threads", "1", "--json-out", "-"]].concat());
+    let report = f.success(&[&args[..], &["--threads", "1", "--json", "-o", "trace.csv"]].concat());
     let profiled = f.run(
         &[
             &args[..],
-            &["--profile", "--threads", "20", "--json-out", "stats.json"],
+            &[
+                "--profile",
+                "--threads",
+                "20",
+                "-o",
+                "stats.json",
+                "-o",
+                "trace.csv",
+            ],
         ]
         .concat(),
     );
     let log = String::from_utf8(profiled.stderr).unwrap();
     assert!(profiled.status.success(), "{log}");
-    assert_eq!(csv.as_bytes(), profiled.stdout);
+    assert_eq!(csv.as_bytes(), fs::read(f.0.join("trace.csv")).unwrap());
     let stats = fs::read_to_string(f.0.join("stats.json")).unwrap();
     assert_eq!(
         report,
@@ -4430,25 +4410,14 @@ fn phase_counters_match_between_single_runs_and_mc_tables() {
         "--osdi",
         "resistor.osdi",
     ][..];
-    for (command, analysis, format) in [
-        ("dc", "dc", ["--format", "json"]),
-        ("sim", "tran", ["--json-out", "-"]),
-    ] {
+    for (command, analysis, format) in [("dc", "dc", ["--json"]), ("sim", "tran", ["--json"])] {
         let single = f.success(&[&[command, "--phase-counters"][..], common, &format].concat());
         let reference = json::parse(&single);
         let one = &reference["runs"].array()[0]["phase_counters"];
         assert!(one["newton_iterations"].number() > 0.);
         assert!(one["lu_factorizations"].number() + one["lu_refactorizations"].number() > 0.);
         let mc = [
-            &[
-                "mc",
-                "--analysis",
-                analysis,
-                "--runs",
-                "5",
-                "--format",
-                "json",
-            ][..],
+            &["mc", "--analysis", analysis, "--runs", "5", "--json"][..],
             common,
         ]
         .concat();
@@ -4457,11 +4426,11 @@ fn phase_counters_match_between_single_runs_and_mc_tables() {
         let report =
             |threads| f.success(&[&mc[..], &["--threads", threads, "--phase-counters"]].concat());
         let serial = report("1");
-        assert_eq!(serial, report("20"));
+        assert_eq!(serial, serial_provenance(&report("20")));
         assert_eq!(serial.matches(r#""phase_counters":"#).count(), 1);
         let data = json::parse(&serial);
-        assert_eq!(data["rows"].array().len(), 5);
-        let total = &data["phase_counters"];
+        assert_eq!(data["runs"].array()[0]["table"]["rows"].array().len(), 5);
+        let total = &data["runs"].array()[0]["phase_counters"];
         for key in [
             "newton_iterations",
             "lu_factorizations",
@@ -4504,7 +4473,7 @@ R2 out 0 2k
         ),
     ] {
         let base = [args, &["--netlist", "bench.sp", "--probe", "v(out)"]].concat();
-        let plain = f.success(&[&base[..], &["--format", "json"]].concat());
+        let plain = f.success(&[&base[..], &["--json"]].concat());
         let counted = [&base[..], &["--phase-counters"]].concat();
         let csv = f.run(&counted);
         assert!(csv.status.success());
@@ -4517,8 +4486,7 @@ R2 out 0 2k
         assert_eq!(counts.lte_rejections, 0);
         let field = format!(r#","phase_counters":{}"#, counts.json());
         for threads in ["1", "20"] {
-            let report =
-                f.success(&[&counted[..], &["--format", "json", "--threads", threads]].concat());
+            let report = f.success(&[&counted[..], &["--json", "--threads", threads]].concat());
             assert_eq!(report.matches(&field).count(), 1);
             assert_eq!(
                 serial_provenance(&report.replace(&field, "")),
@@ -4538,7 +4506,7 @@ fn phase_counters_are_local_to_each_sweep_point() {
             deck.replace("Vbias", &format!("{params}\nVbias")),
         )
         .unwrap();
-        f.success(&[SIM, &["--phase-counters", "--json-out", "-"]].concat())
+        f.success(&[SIM, &["--phase-counters", "--json"]].concat())
     };
     let sweep = json::parse(&run(".step param r list 1000 5000"));
     let points = sweep["runs"].array();
@@ -4597,12 +4565,12 @@ fn restart_rejects_invalid_checkpoint_without_emitting_samples() {
 #[test]
 fn restart_binds_transient_solver_flags() {
     let f = phase_counter_fixture();
-    let base = [SIM, &["--osdi", "resistor.osdi", "--tral"]].concat();
+    let base = [SIM, &["--osdi", "resistor.osdi"]].concat();
     let flags: [&[&str]; 4] = [
-        &["--condense"],
-        &["--step-ladder"],
-        &["--chord-depth", "3"],
-        &["--tral-certify"],
+        &["--sparse-lu-mode", "full"],
+        &["--ordering-policy", "nd"],
+        &["--reduced-newton", "on"],
+        &["--tral", "on"],
     ];
     let save = ["--save-state", "state", "--save-at", "2n"];
     let saved = f.success(&[&base[..], &flags.concat(), &save].concat());
@@ -4631,11 +4599,11 @@ fn condense_notice_follows_effective_tral_once_per_sweep() {
         "RC\n.step param r list 1k 2k\nVbias rail 0 1\nR1 rail out {r}\nC1 out 0 1p\n.tran 1n 4n",
     )
     .unwrap();
-    for (condense, tral, expected) in [("on", "on", 1), ("on", "off", 0), ("off", "on", 0)] {
+    for (preset, tral, expected) in [("ax", "on", 0), ("ax", "off", 0), ("cx", "on", 0)] {
         let run = f.run(
             &[
                 SIM,
-                &["--condense", condense, "--tral", tral, "--phase-counters"],
+                &["--preset", preset, "--tral", tral, "--phase-counters"],
             ]
             .concat(),
         );
@@ -4667,7 +4635,7 @@ fn tral_certification_rejects_delay_history_before_samples() {
         "Delay\nVbias rail 0 1\nT1 rail 0 out 0 z0=50 td=1n\nRload out 0 50\n.tran 10p 2n",
     )
     .unwrap();
-    let base = [SIM, &["--condense", "on"]].concat();
+    let base = [SIM, &["--preset", "cx"]].concat();
     let plain = f.run(&[&base[..], &["--verbose"]].concat());
     let log = String::from_utf8(plain.stderr).unwrap();
     assert!(
@@ -4690,7 +4658,7 @@ fn tral_certification_rejects_delay_history_before_samples() {
     let err = String::from_utf8(run.stderr).unwrap();
     assert!(!run.status.success() && run.stdout.is_empty(), "{err}");
     assert!(
-        err.contains("--tral-certify") && err.contains("delay history"),
+        err.contains("--tral-certify") && err.contains("replaced_by"),
         "{err}"
     );
 }
@@ -4817,7 +4785,7 @@ Cl out 0 100f ic=1.8
     };
     let fresh = run("1", &[]);
     assert_eq!(
-        run("1", &["--save-state", "state", "--save-at", "0"]),
+        run("1", &["--save-state", "state", "--save-at", "0s"]),
         fresh
     );
     for workers in ["1", "4", "8"] {
@@ -4844,9 +4812,9 @@ fn osdi_node_ic_with_uic_warns_only_on_fresh_start() {
         "--uic",
     ];
     for extra in [
-        &["--save-state", "state", "--save-at", "0"][..],
+        &["--save-state", "state", "--save-at", "0s"][..],
         &["--restart", "state"][..],
-        &["--restore", "state"][..],
+        &["--restart", "state"][..],
     ] {
         let run = f.run(&[&args[..], extra].concat());
         let log = String::from_utf8(run.stderr).unwrap();
@@ -5018,10 +4986,15 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
     for (flags, enabled) in [
         (&["--tral", "on"][..], true),
         (&["--tral", "off"], false),
-        (&[], true),
+        (&[], false),
     ] {
         let dest = if enabled { "-" } else { "report.json" };
-        let run = f.run(&[&base[..], flags, &["--verbose", "--json-out", dest]].concat());
+        let format = if dest == "-" {
+            &["--json"][..]
+        } else {
+            &["-o", dest, "-o", "trace.csv"]
+        };
+        let run = f.run(&[&base[..], flags, &["--verbose"], format].concat());
         assert!(
             run.status.success(),
             "{}",
@@ -5045,7 +5018,8 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
         let json = if dest == "-" {
             stdout
         } else {
-            let last = stdout.lines().last().unwrap().split_once(',').unwrap().0;
+            let trace = fs::read_to_string(f.0.join("trace.csv")).unwrap();
+            let last = trace.lines().last().unwrap().split_once(',').unwrap().0;
             assert_eq!(last.parse::<f64>().unwrap(), 4e-9);
             fs::read_to_string(f.0.join(dest)).unwrap()
         };
@@ -5241,11 +5215,15 @@ fn sim_errpreset_overrides_the_deck_at_the_solver_boundary() {
     let moderate = f.success(&args);
     let liberal = f.success(&[&args[..], &["--errpreset", "liberal"]].concat());
     assert_ne!(liberal, moderate);
-    fs::write(f.0.join("bench.sp"), deck.replace("moderate", "liberal")).unwrap();
+    fs::write(
+        f.0.join("bench.sp"),
+        deck.replace("moderate", "liberal reltol=2.5e-4"),
+    )
+    .unwrap();
     assert_eq!(liberal, f.success(&args));
     let invalid = f.run(&[&args[..], &["--errpreset", "bad"]].concat());
     assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid errpreset"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--errpreset requires"));
 }
 
 #[test]
@@ -5296,13 +5274,13 @@ fn typed_external_ports_must_bind_uniquely_and_source_is_protected() {
         );
     }
     let src = "module m(inout electrical rail); analog I(rail) <+ V(rail); endmodule";
-    fs::write(f.0.join("load.vams"), src).unwrap();
-    for flag in ["--wave-out", "--json-out"] {
-        let run = f.run(&[SIM, &["--typed-vams", "load.vams", flag, "./load.vams"]].concat());
+    fs::write(f.0.join("load.json"), src).unwrap();
+    for flag in ["--wave-out", "-o"] {
+        let run = f.run(&[SIM, &["--typed-vams", "load.json", flag, "./load.json"]].concat());
         assert!(
             !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("overwrite")
         );
-        assert_eq!(fs::read_to_string(f.0.join("load.vams")).unwrap(), src);
+        assert_eq!(fs::read_to_string(f.0.join("load.json")).unwrap(), src);
     }
 }
 
@@ -6569,7 +6547,7 @@ t1 tran stop=2u step=10n"
         ] {
             let run = |path| {
                 let input = ["--netlist", path, "--probe", "v(o)"];
-                let noise = ["--pnoise", "--frequency", "10k,20k", "--format", "json"];
+                let noise = ["--pnoise", "--frequency", "10k,20k", "--json"];
                 f.repeatable(&[args, &input, &noise].concat()).0
             };
             let reference = run("bench.sp");
@@ -6577,7 +6555,8 @@ t1 tran stop=2u step=10n"
                 assert_eq!(run(path), reference, "{spice} {path} {args:?}");
             }
             let thermal = 4. * 1.380649e-23 * 300.15 * ohms;
-            let report = json::parse(&reference);
+            let reference_doc = json::parse(&reference);
+            let report = &reference_doc["runs"].array()[0]["table"];
             assert_eq!(report["rows"].array().len(), 2);
             for row in report["rows"].array() {
                 assert!((row.at(1) / thermal - 1.).abs() < 1e-12, "{reference}");
@@ -6809,7 +6788,7 @@ fn typed_delay_checkpoint_ignores_source_locations_and_detects_law_changes() {
             )
         };
         fs::write(f.0.join("load.vams"), &model).unwrap();
-        let saved = run(&["--save-state", "state", "--save-at", "3.7e-10"]);
+        let saved = run(&["--save-state", "state", "--save-at", "3.7e-10s"]);
         let log = String::from_utf8_lossy(&saved.stderr);
         assert!(saved.status.success(), "{log}");
         let saved_at: f64 = log_field(&log, "saved analog checkpoint at ")
@@ -6902,7 +6881,7 @@ Glin 0 g in 0 1 TD={30p + 7p} m=2
     assert_eq!(final_row[2], 2.);
     assert!(String::from_utf8_lossy(&result.stderr).contains("tral_enabled=false"));
     assert!(f
-        .success(&[&args[..], &["--json-out", "-"]].concat())
+        .success(&[&args[..], &["--json"]].concat())
         .contains("\"tral_enabled\":false"));
 }
 
@@ -6960,7 +6939,7 @@ Ef out 0 LAPLACE in 0 1 / 1,3.23606797749979e-6,5.23606797749979e-12,
             "--threads",
             workers,
             "--save-at",
-            "2.43e-6",
+            "2.43e-6s",
             "--save-state",
             "state",
         ])
@@ -7092,7 +7071,7 @@ R1 a 0 1k
             ),
         )
         .unwrap();
-        let report = f.success(&["sim", "--netlist", "bench.sp", "--json-out", "-"]);
+        let report = f.success(&["sim", "--netlist", "bench.sp", "--json"]);
         let parsed = json::parse(&report);
         let values = &parsed["runs"].array()[0]["measurements"];
         let slope = values["by_time"].number();
@@ -7144,9 +7123,9 @@ R1 out 0 10k
 .end",
     )
     .unwrap();
-    let report = f.success(&["fft", "--netlist", "bench.sp", "--format", "json"]);
+    let report = f.success(&["fft", "--netlist", "bench.sp", "--json"]);
     let parsed = json::parse(&report);
-    let rows = parsed["rows"].array();
+    let rows = parsed["runs"].array()[0]["table"]["rows"].array();
     assert_eq!(rows.len(), 10);
     assert!((rows[1].at(4) - 0.01).abs() < 1e-9, "{report}");
     assert!(rows[4].at(4) < 1e-10, "{report}");
@@ -7203,8 +7182,7 @@ timing sweep param=bias values=[3 4] {
         "corner.scs",
         "--probe",
         "v(out)",
-        "--json-out",
-        "-",
+        "--json",
     ]);
     f.success(&[
         "study",
@@ -7215,15 +7193,14 @@ timing sweep param=bias values=[3 4] {
         "SS=corner.scs",
         "--probe",
         "v(out)",
-        "--json-out",
-        "{corner}.json",
+        "--wave-out",
+        "{corner}.zwf",
     ]);
-    for file in ["TT.json", "SS.json"] {
-        assert_eq!(
-            fs::read_to_string(f.0.join(file)).unwrap().trim(),
-            report.trim()
-        );
-    }
+    assert_eq!(json::parse(&report)["runs"].array().len(), 2);
+    assert_eq!(
+        fs::read(f.0.join("TT.zwf")).unwrap(),
+        fs::read(f.0.join("SS.zwf")).unwrap()
+    );
 }
 
 #[test]
@@ -7247,31 +7224,29 @@ fn pvt_sim_protects_other_corners_checkpoints_for_both_restart_flags() {
     ]);
     let original = fs::read(f.0.join("aa.chk")).unwrap();
     fs::write(f.0.join("ba.chk"), &original).unwrap();
-    for flag in ["--restart", "--restore"] {
-        let run = f.run(&[
-            "study",
-            "sim",
-            "--jobs",
-            "1",
-            "--corner",
-            "a=corner.sp",
-            "--corner",
-            "b=corner.sp",
-            "--probe",
-            "v(out)",
-            flag,
-            "{corner}a.chk",
-            "--save-state",
-            "b{corner}.chk",
-        ]);
-        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
-        assert!(
-            String::from_utf8_lossy(&run.stderr).contains("PVT output would overwrite input"),
-            "{run:?}"
-        );
-        assert_eq!(fs::read(f.0.join("ba.chk")).unwrap(), original);
-        assert!(!f.0.join("bb.chk").exists());
-    }
+    let run = f.run(&[
+        "study",
+        "sim",
+        "--jobs",
+        "1",
+        "--corner",
+        "a=corner.sp",
+        "--corner",
+        "b=corner.sp",
+        "--probe",
+        "v(out)",
+        "--restart",
+        "{corner}a.chk",
+        "--save-state",
+        "b{corner}.chk",
+    ]);
+    assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("PVT output would overwrite input"),
+        "{run:?}"
+    );
+    assert_eq!(fs::read(f.0.join("ba.chk")).unwrap(), original);
+    assert!(!f.0.join("bb.chk").exists());
 }
 
 #[test]
@@ -7296,7 +7271,7 @@ fn pvt_sim_protects_pre_osdi_in_another_spectre_corner_before_launch() {
         "1",
         "--probe",
         "v(x)",
-        "--json-out",
+        "--wave-out",
         "{corner}.osdi",
     ]);
     assert!(!run.status.success());
@@ -7324,31 +7299,28 @@ fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
     assert!(profile.status.success());
     assert!(String::from_utf8_lossy(&profile.stderr).contains("trajectory_hash="));
     assert!(profile.stdout.starts_with(b"[slow]\n"));
-    let args = [&base[..], &["--profile", "--json-out", "-"]].concat();
+    let args = [&base[..], &["--profile", "--json"]].concat();
     let run = f.run(&args);
     let log = String::from_utf8(run.stderr).unwrap();
     assert!(run.status.success(), "{log}");
     let one = String::from_utf8(run.stdout).unwrap();
-    assert_eq!(
-        without_startup_timings(&one, &log),
-        f.success(&[
-            "sim",
-            "--netlist",
-            "corner.sp",
-            "--probe",
-            "v(x)",
-            "--json-out",
-            "-"
-        ])
-    );
-    assert_eq!(
-        json::parse(&one)["runs"].array()[0]["t_last"].number(),
-        4e-9
-    );
+    let direct =
+        json::parse(&f.success(&["sim", "--netlist", "corner.sp", "--probe", "v(x)", "--json"]));
+    let single = json::parse(&without_startup_timings(&one, &log));
+    let point = &single["runs"].array()[0];
+    assert_eq!(point["corner"].string(), "slow");
+    for name in ["t_last", "tstop", "active_evals", "latent_hits"] {
+        assert_eq!(
+            point[name].number(),
+            direct["runs"].array()[0][name].number()
+        );
+    }
     let both = f.success(&[&args[..], &["--corner", "fast=corner.sp", "--jobs", "1"]].concat());
     let report = json::parse(&both);
-    for corner in ["slow", "fast"] {
-        assert_eq!(report[corner]["runs"].array()[0]["t_last"].number(), 4e-9);
+    assert_eq!(report["runs"].array().len(), 2);
+    for (point, corner) in report["runs"].array().iter().zip(["slow", "fast"]) {
+        assert_eq!(point["corner"].string(), corner);
+        assert_eq!(point["t_last"].number(), 4e-9);
     }
 }
 
@@ -7910,7 +7882,7 @@ TrAn 1n 4n
 .end"
             );
             fs::write(f.0.join("bench.sp"), deck).unwrap();
-            let report = f.success(&["sim", "--netlist", "bench.sp", "--json-out", "-"]);
+            let report = f.success(&["sim", "--netlist", "bench.sp", "--json"]);
             let doc = json::parse(&report);
             let runs = doc["runs"].array();
             assert_eq!(runs.len(), 2);
@@ -8472,7 +8444,7 @@ endmodule",
     for (threads, options) in [
         (
             "20",
-            &["--save-state", "first", "--save-at", "2.915e-10"][..],
+            &["--save-state", "first", "--save-at", "2.915e-10s"][..],
         ),
         (
             "1",
@@ -8482,7 +8454,7 @@ endmodule",
                 "--save-state",
                 "second",
                 "--save-at",
-                "6.115e-10",
+                "6.115e-10s",
             ],
         ),
         ("20", &["--restart", "second", "--save-state", "last"]),
@@ -8515,10 +8487,10 @@ R1 out 0 1k
     )
     .unwrap();
     for (extra, count) in [(&[][..], 9), (&["--harmonics", "17"][..], 17)] {
-        let args = ["fft", "--netlist", "bench.sp", "--format", "json"];
+        let args = ["fft", "--netlist", "bench.sp", "--json"];
         let report = f.success(&[&args[..], extra].concat());
         let parsed = json::parse(&report);
-        let rows = parsed["rows"].array();
+        let rows = parsed["runs"].array()[0]["table"]["rows"].array();
         assert_eq!(rows.len(), count + 1);
         assert!((rows[1].at(4) - 2.).abs() < 1e-6, "{report}");
         assert!((rows[2].at(4) - 0.5).abs() < 1e-6, "{report}");
@@ -8605,11 +8577,10 @@ E2 outn 0 LAPLACE vn 0 {g} / 1
         "Vp,Vn",
         "--probe",
         "v(outp,outn)",
-        "--format",
-        "json",
+        "--json",
     ]);
     let parsed = json::parse(&report);
-    let row = &parsed["rows"].array()[0];
+    let row = &parsed["runs"].array()[0]["table"]["rows"].array()[0];
     assert!(row.at(10) < 1e-10, "{report}");
     assert!(
         (row.at(14) - 1.5 / 1_f64.hypot(0.5)).abs() < 1e-9,
@@ -8724,19 +8695,12 @@ fn issue_1153_dcmatch_follows_the_continued_dc_branch() {
         fs::write(&bench, deck).unwrap();
         let args = ["--netlist", "bench.sp", "--probe", probe];
         let run = |threads| {
-            f.success(
-                &[
-                    &["dcmatch"][..],
-                    &args,
-                    &["--format", "json", "--threads", threads],
-                ]
-                .concat(),
-            )
+            f.success(&[&["dcmatch"][..], &args, &["--json", "--threads", threads]].concat())
         };
         let report = run("1");
-        assert_eq!(report, run("20"));
+        assert_eq!(report, serial_provenance(&run("20")));
         let data = json::parse(&report);
-        let rows = data["rows"].array();
+        let rows = data["runs"].array()[0]["table"]["rows"].array();
         let nominal = deck
             .replace("{agauss(10k,100,1)}", "10k")
             .replace("{agauss(20k,200,1)}", "20k")
@@ -8796,11 +8760,10 @@ S1 out 0 ctl 0 contact
             "bench.sp",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ]);
         let parsed = json::parse(&report);
-        let rows = parsed["rows"].array();
+        let rows = parsed["runs"].array()[0]["table"]["rows"].array();
         // The same 0.5 V control bias is ON after 1 V and OFF after 0 V.
         let expected = [0.002, 0.002, 0.02, 0.02];
         assert_eq!(rows.len(), expected.len());
@@ -8838,16 +8801,15 @@ S1 out 0 ctl 0 contact
             "bench.sp",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
             "--threads",
             threads,
         ])
     };
     let report = run("1");
-    assert_eq!(report, run("20"));
+    assert_eq!(report, serial_provenance(&run("20")));
     let parsed = json::parse(&report);
-    let rows = parsed["rows"].array();
+    let rows = parsed["runs"].array()[0]["table"]["rows"].array();
     // At 0.5 V inside the deadband the switch retains its previous state.
     // The first row must end OFF to distinguish the next row's anchor.
     let expected = [0.002, 0.002, 0.02, 0.002, 0.02, 0.02, 0.02, 0.02, 0.02];
@@ -8895,21 +8857,11 @@ R1 out 0 1k
 .end",
     )
     .unwrap();
-    let run = |cmd| {
-        f.success(&[
-            cmd,
-            "--netlist",
-            "bench.sp",
-            "--harmonics",
-            "1",
-            "--format",
-            "json",
-        ])
-    };
+    let run = |cmd| f.success(&[cmd, "--netlist", "bench.sp", "--harmonics", "1", "--json"]);
     let fft = run("fft");
     assert_eq!(fft, run("four"));
     let parsed = json::parse(&fft);
-    let h1 = &parsed["rows"].array()[1];
+    let h1 = &parsed["runs"].array()[0]["table"]["rows"].array()[1];
     assert!((h1.at(4) - 0.00017101299).abs() < 1e-10, "{fft}");
     assert!((h1.at(5) + 90.).abs() < 1e-8, "{fft}");
 }
@@ -9064,18 +9016,17 @@ V1 vdd 0 1
                     "bench.sp",
                     "--probe",
                     "v(out)",
-                    "--format",
-                    "json",
+                    "--json",
                     "--threads",
                     threads,
                 ])
             };
             let report = run("1");
             for threads in ["4", "8"] {
-                assert_eq!(report, run(threads));
+                assert_eq!(report, serial_provenance(&run(threads)));
             }
             let parsed = json::parse(&report);
-            let rows = parsed["rows"].array();
+            let rows = parsed["runs"].array()[0]["table"]["rows"].array();
             // The same 1.5 V occurs after both ON and OFF. Each new
             // corner starts OFF even though the previous curve ended ON.
             let expected = [1000., 1000., 1., 1., 1000., 1000., 1.];
@@ -9148,7 +9099,7 @@ R2 silent 0 1k
                 "--save-state",
                 "reference.ckp",
                 "--save-at",
-                last,
+                &format!("{last}s"),
                 "--wave-out",
                 "reference.zwf",
                 "--wave-grid",
@@ -9210,7 +9161,7 @@ R2 silent 0 1k
         let restored = fail(
             &f,
             &[
-                "--restore",
+                "--restart",
                 "last.ckp",
                 "--forensics-out",
                 "failure.json",
@@ -9224,11 +9175,11 @@ R2 silent 0 1k
 
         // Replay nonempty history from an earlier ordinary mark. The full
         // accepted-grid suffix and the final disk image must be identical.
-        fail(&f, &["--save-state", "early.ckp", "--save-at", "1.4e-9"]);
+        fail(&f, &["--save-state", "early.ckp", "--save-at", "1.4e-9s"]);
         fail(
             &f,
             &[
-                "--restore",
+                "--restart",
                 "early.ckp",
                 "--wave-out",
                 "tail.zwf",
@@ -9349,7 +9300,7 @@ C1 out 0 1e-21
         assert!(report.contains(r#""checkpoint_written":true"#));
         let mut restore = flags.to_vec();
         restore[3] = "again.ckp";
-        restore.extend(["--restore", "last.ckp"]);
+        restore.extend(["--restart", "last.ckp"]);
         fail(&f, &restore);
         assert_eq!(report, read_report(&f));
         let last = fs::read(f.0.join("last.ckp")).unwrap();

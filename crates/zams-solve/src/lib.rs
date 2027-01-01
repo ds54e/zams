@@ -57,7 +57,7 @@ mod circuit {
     pub mod trannoise_adjoint;
     pub mod uic_adjoint;
 }
-mod complex;
+use zams_lin::complex;
 mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;
@@ -127,6 +127,7 @@ pub mod six_sigma_e2e;
 pub mod snap_fork;
 mod soa;
 mod solve_env;
+pub use solve_env::set_toolchain_directory;
 pub mod sorm_yield;
 pub use soa::{SoaPeak, SoaReading, SoaStress};
 mod names;

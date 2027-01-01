@@ -3,6 +3,8 @@
 
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/result.rs"]
+mod result;
 
 #[path = "suite_l12_v023_v027/v023_agent_cli.rs"]
 mod v023_agent_cli;

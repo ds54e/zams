@@ -41,8 +41,12 @@ impl Bench {
         let serial = self.run(args, "1");
         let parallel = self.run(args, "20");
         for out in [&serial, &parallel] {
-            if success {assert_eq!(out.status.code(),Some(0),"{args:?} {out:?}");}else{assert!(matches!(out.status.code(),Some(2..=4)),"{args:?} {out:?}");}
-                assert_eq!(serial.status.code(),parallel.status.code());
+            if success {
+                assert_eq!(out.status.code(), Some(0), "{args:?} {out:?}");
+            } else {
+                assert!(matches!(out.status.code(), Some(2..=4)), "{args:?} {out:?}");
+            }
+            assert_eq!(serial.status.code(), parallel.status.code());
             assert!(
                 !String::from_utf8_lossy(&out.stderr).contains("panicked"),
                 "{out:?}"
@@ -228,7 +232,7 @@ Iin 0 out SIN(0 1m 1meg)
         let (s, c) = (w * row[0]).sin_cos();
         assert!((row[1] - 0.5 * (s - x * c) / (1. + x * x)).abs() < 1e-5);
     }
-    let noise = b.report(&[&["pss","--pnoise", "--period", "1u"][..], &common].concat());
+    let noise = b.report(&[&["pss", "--pnoise", "--period", "1u"][..], &common].concat());
     // The mock's white PSD is 1e-18*(1+v²). Sum its period average
     // with the extracted resistor's Johnson noise before the RC filter.
     let density = 1e-18 * (1. + 0.125 / (1. + x * x)) + 4. * 1.380649e-23 * 300.15 / 1e3;
@@ -337,7 +341,7 @@ fn malformed_cards_and_late_readout_failures_leave_stdout_empty() {
         "--probe",
         "v(a)",
     ];
-    let noise = ["pss","--pnoise", "--netlist", "test.sp", "--period", "1n"];
+    let noise = ["pss", "--pnoise", "--netlist", "test.sp", "--period", "1n"];
     let floquet = [
         "floquet",
         "--netlist",
@@ -411,8 +415,7 @@ Rload out 0 2k
             iq,
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ]));
         assert_eq!(report["rows"].array().len(), 3 * 32);
         report
@@ -601,7 +604,8 @@ C1 out 0 1n
     );
     let run = |fmt| {
         bench.report(&[
-            "pss","--pnoise",
+            "pss",
+            "--pnoise",
             "--netlist",
             "rc.sp",
             "--engine",

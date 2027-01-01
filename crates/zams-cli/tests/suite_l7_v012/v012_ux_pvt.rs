@@ -66,7 +66,7 @@ fn shared_raw_output_is_rejected_before_any_corner_runs() {
                 jobs,
                 "--raw-out",
                 "results.raw",
-                "--json-out",
+                "-o",
                 "{corner}.json",
             ],
         );
@@ -112,7 +112,7 @@ fn all_output_options_and_cross_option_collisions_are_checked() {
     for flag in [
         "--wave-out",
         "--csv-out",
-        "--json-out",
+        "-o",
         "-o",
         "--out",
         "--save-state",
@@ -196,16 +196,19 @@ fn json_collections_are_ordered_arrays_for_single_and_multiple_corners() {
     )
     .unwrap();
     for corners in [&BOTH[..2], BOTH] {
-        let run = f.run(corners, &["--probe", "v(out)", "--json-out", "-"]);
+        let run = f.run(corners, &["--probe", "v(out)", "--json"]);
         assert!(run.status.success(), "{run:?}");
         let report = json::parse(std::str::from_utf8(&run.stdout).unwrap());
-        let results = report["corners"].array();
-        assert_eq!(results.len(), corners.len() / 2);
-        for (i, corner) in results.iter().enumerate() {
-            assert_eq!(corner["name"].string(), ["TT", "SS"][i]);
-            let runs = corner["runs"].array();
-            assert_eq!(runs.len(), i + 1);
-            assert_eq!(runs[0]["t_last"].number(), 4e-9);
+        let runs = report["runs"].array();
+        let expected = if corners.len() == 2 {
+            &["TT"][..]
+        } else {
+            &["TT", "SS", "SS"]
+        };
+        assert_eq!(runs.len(), expected.len());
+        for (run, name) in runs.iter().zip(expected) {
+            assert_eq!(run["corner"].string(), *name);
+            assert_eq!(run["t_last"].number(), 4e-9);
         }
     }
 }

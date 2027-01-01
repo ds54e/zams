@@ -82,13 +82,13 @@ impl Complex64 {
     pub fn conj(self) -> Self {
         Self::new(self.re, -self.im)
     }
-    pub(crate) fn norm2(self) -> f64 {
+    pub fn norm2(self) -> f64 {
         self.power().value()
     }
 
     /// Keep the binary exponent separate until all PSD factors are applied.
     /// Division by a power of two preserves the ordinary rounding order.
-    pub(crate) fn power(self) -> ScaledPower {
+    pub fn power(self) -> ScaledPower {
         let square = |z: Self| z.re * z.re + z.im * z.im;
         let direct = square(self);
         if direct.is_normal() || self == Self::default() || !self.is_finite() {
@@ -108,7 +108,7 @@ impl Complex64 {
 /// A power can require twice the exponent range of a phasor. Only the final
 /// weighted power or input-referred PSD must fit in a binary64.
 #[derive(Clone, Copy)]
-pub(crate) struct ScaledPower {
+pub struct ScaledPower {
     fraction: f64,
     exponent: i32,
 }
@@ -136,7 +136,7 @@ impl From<f64> for ScaledPower {
 }
 
 impl ScaledPower {
-    pub(crate) fn weighted(self, weight: f64) -> Self {
+    pub fn weighted(self, weight: f64) -> Self {
         let w = Self::from(weight);
         Self {
             fraction: self.fraction * w.fraction,
@@ -144,7 +144,7 @@ impl ScaledPower {
         }
     }
 
-    pub(crate) fn ratio(self, denominator: Self) -> f64 {
+    pub fn ratio(self, denominator: Self) -> f64 {
         Self {
             fraction: self.fraction / denominator.fraction,
             exponent: self.exponent - denominator.exponent,
@@ -152,19 +152,19 @@ impl ScaledPower {
         .value()
     }
 
-    pub(crate) fn is_zero(self) -> bool {
+    pub fn is_zero(self) -> bool {
         self.fraction == 0.
     }
 
-    pub(crate) fn is_positive_finite(self) -> bool {
+    pub fn is_positive_finite(self) -> bool {
         self.fraction > 0. && self.fraction.is_finite()
     }
 
-    pub(crate) fn ln(self) -> f64 {
+    pub fn ln(self) -> f64 {
         self.fraction.ln() + f64::from(self.exponent) * std::f64::consts::LN_2
     }
 
-    pub(crate) fn value(self) -> f64 {
+    pub fn value(self) -> f64 {
         if self.exponent == 0 || self.fraction == 0. || !self.fraction.is_finite() {
             return self.fraction;
         }
@@ -228,7 +228,7 @@ impl Div for Complex64 {
 }
 
 // Low word of (a*b)*c. Use the same operand order as the frequency stamp.
-pub(crate) fn product_tail(a: f64, b: f64, c: f64) -> f64 {
+pub fn product_tail(a: f64, b: f64, c: f64) -> f64 {
     let ab = a * b;
     ab.mul_add(c, -(ab * c)) + a.mul_add(b, -ab) * c
 }
@@ -236,7 +236,7 @@ pub(crate) fn product_tail(a: f64, b: f64, c: f64) -> f64 {
 // Keep the two quadratures separate through coherent projections and
 // residuals. A small branch response can be entirely in the low words.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ComplexSum {
+pub struct ComplexSum {
     hi: Complex64,
     lo: Complex64,
 }
@@ -297,7 +297,7 @@ impl ComplexSum {
     // If every word is an integer multiple of 2^-511, every nonzero
     // difference squares to at least MIN_POSITIVE. Four such words below
     // 2^509 leave room for both quadratures in the sum of squares.
-    pub(crate) fn direct_power_range(&self) -> bool {
+    pub fn direct_power_range(&self) -> bool {
         [self.hi.re, self.hi.im, self.lo.re, self.lo.im]
             .into_iter()
             .all(|x| x == 0. || (2_f64.powi(-511 + 52)..2_f64.powi(509)).contains(&x.abs()))

@@ -29,11 +29,11 @@ fn fixture() -> Bench {
 
 fn parity(b: &Bench, extra: &[&str]) {
     let run = |name: &str, args: &[&str]| b.ok(name, &[extra, args].concat());
-    let saved = run("parent", &["--save-at", "19", "image"]);
+    let saved = run("parent", &["--save-at", "19ps", "--save-state", "image"]);
     assert!(saved.contains("branch.t_actual=20"), "{saved}");
     let cold = run("cold", &["--branch-stim", "steps"]);
-    let branch = run("branch", &["--restore", "image", "--branch-stim", "steps"]);
-    for ext in ["events", "fst", "xwf2"] {
+    let branch = run("branch", &["--restart", "image", "--branch-stim", "steps"]);
+    for ext in ["events", "fst", "zwf"] {
         assert!(
             b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")),
             "{ext}"
@@ -62,15 +62,15 @@ fn actual_cut_stop_and_workers() {
     for n in ["1", "4", "12", "20"] {
         parity(&b, &["--threads", n]);
         std::fs::remove_file(b.0.join("image")).unwrap();
-        let wave = b.bytes("branch.xwf2");
+        let wave = b.bytes("branch.zwf");
         assert_eq!(&wave, baseline.get_or_insert(wave.clone()));
     }
 }
 #[test]
 fn invalid_edges_and_plain_restore() {
     let b = fixture();
-    b.ok("saved", &["--save-at", "19", "image"]);
-    let strict = ["--restore", "image", "--branch-stim", "steps"];
+    b.ok("saved", &["--save-at", "19ps", "--save-state", "image"]);
+    let strict = ["--restart", "image", "--branch-stim", "steps"];
     for line in [
         "20 sel 11",
         "49 sel 11",
@@ -89,17 +89,27 @@ fn invalid_edges_and_plain_restore() {
     }
     b.put("steps", "#zams.dtl/1 tick_fs=1000\n");
     b.ok("empty", &strict);
-    for ext in ["events", "fst", "xwf2"] {
+    for ext in ["events", "fst", "zwf"] {
         assert!(b.bytes(&format!("empty.{ext}")) == b.bytes(&format!("saved.{ext}")));
     }
     let src = String::from_utf8(b.bytes("dut.sv")).unwrap();
     b.put("dut.sv", src.replace("sel[0] ?", "!sel[0] ?"));
     assert_eq!(b.run("bad", &strict).status.code(), Some(3));
-    b.ok("plain", &["--restore", "image"]);
+    b.ok("plain", &["--restart", "image"]);
     assert_eq!(
-        b.run("bad", &["--save-at", "0", "new", "--branch-stim", "steps"])
-            .status
-            .code(),
+        b.run(
+            "bad",
+            &[
+                "--save-at",
+                "0ps",
+                "--save-state",
+                "new",
+                "--branch-stim",
+                "steps"
+            ]
+        )
+        .status
+        .code(),
         Some(2)
     );
 }
@@ -115,7 +125,7 @@ fn four_state_noop_and_sample_grid() {
         .find(|l| l.starts_with("committed_trajectory_hash="))
         .unwrap();
     assert!(r.contains(hash));
-    assert_ne!(b.bytes("original.xwf2"), b.bytes("noop.xwf2"));
+    assert_ne!(b.bytes("original.zwf"), b.bytes("noop.zwf"));
     b.put("steps", "#zams.dtl/1 tick_fs=1000\n21 sel xz\n");
     assert!(b
         .ok("xz", &["--branch-stim", "steps"])
@@ -156,8 +166,8 @@ fn sar_branch_agrees_with_ngspice_47() {
     };
     let b = fixture();
     b.put("steps", "#zams.dtl/1 tick_fs=1000\n21 sel 01\n");
-    b.ok("saved", &["--save-at", "19", "image"]);
-    let report = b.ok("branch", &["--restore", "image", "--branch-stim", "steps"]);
+    b.ok("saved", &["--save-at", "19ps", "--save-state", "image"]);
+    let report = b.ok("branch", &["--restart", "image", "--branch-stim", "steps"]);
     let events = String::from_utf8(b.bytes("branch.events")).unwrap();
     let mut deck = include_str!("../cosim/sar.cir")
         .split(".tran")
@@ -228,20 +238,23 @@ fn sampled_and_crossing_ticks() {
     for mode in ["sampled", "event"] {
         let b = fixture();
         b.put("steps", "#zams.dtl/1 tick_fs=1000\n24 sel 01\n33 sel 10\n");
-        b.ok("saved", &["--mode", mode, "--save-at", "19", "image"]);
+        b.ok(
+            "saved",
+            &["--mode", mode, "--save-at", "19ps", "--save-state", "image"],
+        );
         b.ok("cold", &["--mode", mode, "--branch-stim", "steps"]);
         b.ok(
             "branch",
             &[
                 "--mode",
                 mode,
-                "--restore",
+                "--restart",
                 "image",
                 "--branch-stim",
                 "steps",
             ],
         );
-        for ext in ["events", "fst", "xwf2"] {
+        for ext in ["events", "fst", "zwf"] {
             assert!(b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")));
         }
     }
@@ -266,7 +279,7 @@ fn vpi_senses_include_the_host_bus() {
                 "vpi",
                 "--digital-backend",
                 "icarus",
-                "--wave",
+                "--wave-out",
                 wave,
             ])
             .args(args)
@@ -274,14 +287,17 @@ fn vpi_senses_include_the_host_bus() {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     };
-    run("parent.xwf2", &["--save-at", "19", "image"]);
-    run("cold.xwf2", &["--branch-stim", "steps"]);
     run(
-        "branch.xwf2",
-        &["--restore", "image", "--branch-stim", "steps"],
+        "parent.zwf",
+        &["--save-at", "19ps", "--save-state", "image"],
     );
-    assert!(b.bytes("cold.xwf2") == b.bytes("branch.xwf2"));
-    assert_ne!(b.bytes("parent.xwf2"), b.bytes("branch.xwf2"));
+    run("cold.zwf", &["--branch-stim", "steps"]);
+    run(
+        "branch.zwf",
+        &["--restart", "image", "--branch-stim", "steps"],
+    );
+    assert!(b.bytes("cold.zwf") == b.bytes("branch.zwf"));
+    assert_ne!(b.bytes("parent.zwf"), b.bytes("branch.zwf"));
 }
 
 #[test]
@@ -302,19 +318,22 @@ fn three_islands_follow_one_host_bus() {
     b.ok("cold", &["--branch-stim", "steps", "--threads", "1"]);
     for n in ["1", "4", "12", "20"] {
         let image = format!("image{n}");
-        b.ok("saved", &["--threads", n, "--save-at", "0", &image]);
+        b.ok(
+            "saved",
+            &["--threads", n, "--save-at", "0ps", "--save-state", &image],
+        );
         b.ok(
             "branch",
             &[
                 "--threads",
                 n,
-                "--restore",
+                "--restart",
                 &image,
                 "--branch-stim",
                 "steps",
             ],
         );
-        for ext in ["events", "fst", "xwf2"] {
+        for ext in ["events", "fst", "zwf"] {
             assert!(
                 b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("branch.{ext}")),
                 "{n} {ext}"

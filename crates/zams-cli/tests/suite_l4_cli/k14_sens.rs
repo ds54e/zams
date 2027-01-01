@@ -17,21 +17,27 @@ fn run(command: &str, name: &str, body: &str, flags: &[&str]) -> std::process::O
 
 #[test]
 fn gain_and_hierarchical_resistance_on_a_stepped_dc_card() {
-    let out = run("sens","step","divider\n.subckt divider p n\nRtop p out 100\nRbot out n 300\n.ends\nV1 in 0 2\nE1 buf 0 in 0 {gain}\nX1 buf 0 divider\n.step param gain list 1 2\n.sens V(buf,x1.out) DC",&["--format","json"]);
+    let out = run("sens","step","divider\n.subckt divider p n\nRtop p out 100\nRbot out n 300\n.ends\nV1 in 0 2\nE1 buf 0 in 0 {gain}\nX1 buf 0 divider\n.step param gain list 1 2\n.sens V(buf,x1.out) DC",&["--json"]);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let table = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        table.contains(r#""columns":["gain","parameter","value","derivative"]"#),
-        "{table}"
-    );
-    for line in table.lines().filter(|line| line.contains("\"e1\"")) {
-        assert!(line.contains(",0.5]"), "{line}");
-    }
-    assert!(table.contains("\"x1.rtop\"") && table.contains("\"e1\""));
+    let table = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+    let columns: Vec<_> = table["columns"]
+        .array()
+        .iter()
+        .map(|c| c["name"].string())
+        .collect();
+    assert_eq!(columns, ["gain", "parameter", "value", "derivative"]);
+    let rows = table["rows"].array();
+    assert!(rows.iter().any(|r| r.array()[1].string() == "x1.rtop"));
+    let gains: Vec<_> = rows
+        .iter()
+        .filter(|r| r.array()[1].string() == "e1")
+        .map(|r| r.at(3))
+        .collect();
+    assert_eq!(gains, [0.5, 0.5]);
 }
 
 #[test]

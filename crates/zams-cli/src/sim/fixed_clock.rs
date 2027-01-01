@@ -16,7 +16,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--param-seed",
     "--osdi",
     "--osdi-dir",
-    "--json-out",
+    "--json",
 ];
 
 pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
@@ -48,9 +48,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
         .transpose()?;
     let workers = periodic::shooting_workers(flags)?;
     outcome::report().threads = Some(workers);
-    let csv = (!outcome::json() || outcome::report().sim_csv)
-        .then(crate::reserve_stdout)
-        .transpose()?;
+    let csv = (!outcome::json()).then(crate::reserve_stdout).transpose()?;
     outcome::phase(Exit::Input);
     let deck = crate::deck::load_transient_deck(path, flags)?;
     if outcome::json() {

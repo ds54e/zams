@@ -443,7 +443,13 @@ pub(crate) fn transient_config(
     if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
         return Err("expected a positive finite .tran interval and stop time".into());
     }
-    let (mut config, _) = super::measurement_config(deck, circuit, &Default::default(), stop)?;
+    let (mut config, _) = crate::solver_options::Surface::BatchPlan.measurement_config(
+        deck,
+        circuit,
+        &Default::default(),
+        stop,
+    )?;
+    config.observe_trajectory_hash = crate::outcome::json();
     super::noise::seed_trial(&mut config, trial);
     Ok(config)
 }
@@ -526,7 +532,7 @@ pub(crate) fn transient(
     if !finished {
         return Err("missing transient endpoint".into());
     }
-    Ok(())
+    super::observe_run(&sim, 0)
 }
 
 // A bare run expands only dot analyses, never the explicit commands from

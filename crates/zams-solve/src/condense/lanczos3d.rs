@@ -2687,7 +2687,7 @@ mod tests {
 
     fn generated_deck(preset: &str) -> String {
         use std::{fs, process::Command};
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::native::temp_dir().join(format!(
             "lanczos3d-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

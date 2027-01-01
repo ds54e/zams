@@ -63,7 +63,7 @@ fn install_doctor_op_and_repair_without_overrides() {
         }
         b.ok(&install);
         assert_eq!(fs::read_to_string(&pointer).unwrap().trim(), digest);
-        let report = b.ok(&["pdk", "doctor", "--format", "json"]);
+        let report = b.ok(&["pdk", "doctor", "--json"]);
         // Doctor reports the BSIM4 and PSP103 kits. BSIM3 has no kit entry.
         assert!(
             report.contains(r#""bsim4-ecl":{"descriptor":"bsim4_ecl","installed":true"#),
@@ -204,7 +204,7 @@ fn icarus_display_bytes_and_executable_recording_replacement() {
         r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}}}"#,
     )
     .unwrap();
-    let wave = b.0.join("cosim.xwf2");
+    let wave = b.0.join("cosim.zwf");
     let simulate = |value| {
         fs::write(
             b.0.join("top.sv"),

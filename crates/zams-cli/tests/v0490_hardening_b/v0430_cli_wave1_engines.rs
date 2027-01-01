@@ -1,4 +1,4 @@
-//! Exercise the opt-ins through the public binary and the result/2 envelope.
+//! Exercise the opt-ins through the public binary and the result/3 envelope.
 use crate::{
     json::{parse, Json},
     wave_a::Fixture,
@@ -18,7 +18,7 @@ C1 out 0 10p
 pub(super) fn reject(f: &Fixture, args: &[&str], code: i32, message: &str) {
     let text = f.run(&[args, &["--json"]].concat(), code);
     let doc = parse(&text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "ERROR");
     assert_eq!(doc["exit_code"].number(), f64::from(code));
     assert!(doc["runs"].array().is_empty(), "{text}");
@@ -58,7 +58,7 @@ fn coupled_newton_recycles_and_preserves_the_full_driven_spectrum() {
 
     // The full table avoids the 20-row JSON preview. Compare complex peak
     // phasors so the phase of a nearly zero harmonic cannot dominate the error.
-    let full = |args: &[&str]| parse(&f.run(&[args, &["--format", "json"]].concat(), 0));
+    let full = |args: &[&str]| crate::json::sweep_table(&f.full_report(args));
     let a = full(&hb);
     let b = full(&coupled);
     let phasor = |r: &Json| {
@@ -413,12 +413,9 @@ fn matched_y_and_z_convert_to_s_without_spending_projection_budget() {
             0,
         ));
         assert_eq!(doc["summary"]["frobenius_delta"].number(), 0.);
-        let rows = parse(&f.run(
-            &["sp", "out.s1p", "--passivity", "audit", "--format", "json"],
-            0,
-        ));
-        assert_eq!(rows["rows"].array()[0].at(0), 3e6);
-        assert!(rows["rows"].array()[0].at(1) < 1e-14);
+        let rows = parse(&f.run(&["sp", "out.s1p", "--passivity", "audit", "--json"], 0));
+        assert_eq!(rows.table()["rows"].array()[0].at(0), 3e6);
+        assert!(rows.table()["rows"].array()[0].at(1) < 1e-14);
     }
 }
 
@@ -444,11 +441,16 @@ fn invalid_or_over_budget_projection_never_replaces_files() {
         reject(&f, &[&sp[..], extra].concat(), 2, message);
     }
     let project = [&sp[..], &["project", "--touchstone"]].concat();
+    fs::write(f.0.join("saved.json"), "previous").unwrap();
     reject(
         &f,
-        &[&project[..], &["saved.ts", "--json-out", "./saved.ts"]].concat(),
+        &[&project[..], &["saved.json", "-o", "./saved.json"]].concat(),
         2,
-        "--touchstone and --json-out",
+        "output would overwrite input",
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("saved.json")).unwrap(),
+        "previous"
     );
     for (key, value) in [
         ("--margin", "-1"),
@@ -533,7 +535,8 @@ fn fixed_clock_buck_reports_only_resolved_cycles_and_matches_unskipped_voltages(
     };
     let full = cycles(&["--max-skip-cycles", "1", "--method", "trbdf2"]);
     assert_eq!(full.len(), 100);
-    let sampled = cycles(&["--json-out", "env.json"]);
+    let sampled = cycles(&[]);
+    f.run(&[&args[..], &["-o", "env.json"]].concat(), 0);
     let file = parse(&fs::read_to_string(f.0.join("env.json")).unwrap());
     assert_eq!(
         file["runs"].array()[0]["table"]["rows"].array().len(),

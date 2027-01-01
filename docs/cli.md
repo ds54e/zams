@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.76.0
+  tag=v0.77.1
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.76.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.76.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.77.1-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.77.1). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.76.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.76.0`.
+- Build from source with `git clone --branch v0.77.1 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.77.1`.
 
 ## Do this first
 
@@ -41,13 +41,13 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.76.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.77.1` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
-`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
+The default worker count is 1. Use `--threads N` for one run and `--jobs N` for independent jobs. Counts range from 1 to 256. With `auto`, Zams uses up to 8 CPUs. Pass `--thread-set 1,4,8` to compare worker counts with `cert` or `check`.
 
 Single-analysis commands accept a positive integer in an ngspice `.control` line such as `set num_threads=4` and keep the CLI worker budget. Batch execution applies the setting up to the available CPU count.
 
-`zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
+The preset selects the step policy. Changing `--reduced-newton` leaves the step policy unchanged. Keep both settings when restarting.
 
 <a id="23-primary-commands"></a>
 <a id="26-primary-commands"></a>
@@ -91,25 +91,38 @@ For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` 
 
 ## Floating passive nodes
 
-By default, `sim` and positive-frequency `ac` can start an unobserved, linear
-R/C island with no conductive reference. The same choice applies separately
-to each `.tran` and `.ac` card in a batch deck. Use `--strict-dc-float` on
-either command or the deck invocation to require a conductive reference.
-An AC grid containing zero, DC operating points and sweeps, pole-zero,
-harmonic balance and periodic steady state retain the conductive check.
+By default, `sim` and positive-frequency `ac` can start unobserved R/C
+islands and insulated MOS inputs with no conductive reference. The same
+choice applies separately to each `.tran` and `.ac` card in a batch deck.
+Use `--strict-dc-float` on either command or the deck invocation to require
+a conductive reference. An AC grid containing zero, DC operating points
+and sweeps, pole-zero, harmonic balance and periodic steady state retain
+the conductive check.
 
-At startup each resistively connected component has a common potential.
-After solving the driven network, Zams sets those potentials so each
-component has zero net charge (`Q_0 = 0`). Every floating component needs
-a capacitive path to a referenced node. Signed capacitance must give a
-positive definite projected matrix. The solver adds no shunt conductance.
-Transient steps retain the individual resistor drops and capacitor charges.
+Each resistively connected component starts at a common potential with
+its net charge set to the sum of its terminal charges at zero bias. For
+linear capacitors this is zero. Capacitive coupling between unused inputs
+keeps a separate charge constraint for each input. A gate can control a
+conducting channel, so Zams solves the charge constraints and channel
+currents together and checks the resulting DC operating point. An island
+needs a capacitive path to a reference. When only inter-pin capacitors
+are explicit, positive gate capacitance can provide that reference.
+Signed capacitance must give a positive definite projected matrix. The
+solver adds no shunt conductance. Transient steps retain the individual
+resistor drops and capacitor charges.
 
-An active device, a source or its control pins, an initial condition, a
-nodeset or an explicit probe on the island disqualifies it. This includes
-either terminal of a differential probe and explicit `.save` signals.
-Wildcard and implicit save-all output keep every RAW column. The startup
-diagnostic names a floating node and reports the charge assumption.
+MOS1 gates qualify with charge-based storage. BSIM3 requires `nqsmod=0`.
+The Berkeley BSIM4 adapter requires `trnqsmod=0` with gate current and
+gate resistance disabled. Non-quasi-static models carry part of the gate
+charge through a relaxation current.
+
+Other active terminals, a source or its control pins, an initial condition or
+a nodeset on the island disqualify it. In AC, an explicit probe or `.save`
+on either terminal also disqualifies the island. In a transient, `--probe`
+and `.save` select outputs without changing the initial charge law. With
+`cx`, both leave the accepted trajectory unchanged. Wildcard and implicit
+save-all output keep every RAW column. The startup diagnostic names a
+floating node and reports the charge assumption.
 
 Use `zams why --netlist FILE` to see the structural DC witness together
 with the startup explanation. The automatic live audit, `--analysis dc` and
@@ -119,11 +132,11 @@ to exercise transient closure, or add `--strict-dc-float` to disable it.
 ## Certify transient repeatability
 
 ```sh
-zams cert circuit.sp --probe out --preset ax --workers 1,4 --out proof.json
+zams cert circuit.sp --probe out --preset ax --thread-set 1,4 --out proof.json
 zams cert circuit.sp --verify proof.json --json
 ```
 
-Choose `cx` (default), `ax` or `mx` for `cert`. For one transient run, D0 compares two independent single-worker solves.
+Choose `cx` (default) or `ax` for `cert`. For one transient run, D0 compares two independent single-worker solves.
 D1 checks the same preset across the requested worker counts. Both compare
 every print time, node voltage and the first crossing time halfway between
 the minimum and maximum sampled voltages. A flat trace uses its first time.
@@ -283,13 +296,12 @@ For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` p
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
-| `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
-| `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
-| `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
+| `--preset cx` or omitted | Keep the full deck. Use the deck method or trap and default to `reltol=1e-4`. Folding, TICER, TRAL and reduced Newton are off | Establish a reference trajectory |
+| `--preset ax` | Prune unobserved zero-current capacitor stubs, fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
+| `--preset mx` | Add liberal LTE, a default `reltol=2.5e-4`, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
 | `--preset vx` | Honor explicit TMAX and use the `mx` tolerances and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
-| Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
-With `rshunt`, positive `cshunt` or positive `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero value for `cshunt` or `--cmin` has no effect.
+With `rshunt`, positive `cshunt` or positive `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER. A zero value for `cshunt` or `--cmin` has no effect.
 
 Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a deterministic transient. A qualified BSIM4 or PSP103 device can sleep when every terminal and private voltage moves by at most 250 µV between accepted steps. During Newton iteration the voltages must stay within 125 µV of the native linearization. The solver predicts current and charge separately and balances electrical currents and charge transfers on the bulk or implicit ground return. A private block can reuse its factors only for the same Jacobian, integration coefficient and passive stamp.
 
@@ -298,17 +310,19 @@ Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a
 
 A voltage excursion wakes the device. Failed contraction and current-balance checks wake devices that write to failing rows, including private rows. A rejected step discards speculative tangents. A cold stage retry evaluates all devices. Use `--profile` to distinguish solver skips (`dormant_evals`) and wakes (`wake_events`) from native bypass hits (`in_c_bypass_hits`). Qualify switching thresholds and floating-node voltages against `cx` before relying on this approximation.
 
-`vx` requires `--reduced-newton on` and `--tral off`. It excludes transient noise, checkpoint and incremental runs, clock windows and analysis snapshots. Other devices use their usual native evaluation.
+`vx` requires TRAL to stay off. It excludes transient noise, checkpoint and incremental runs, clock windows and analysis snapshots. Other devices use their usual native evaluation.
 
 With adaptive reduced Newton and no noise, `mx` scales the step ceiling by six. It supports certified TRAL on planar BSIM4 and leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. Its chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
 
-For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
+Choose an error budget with `--errpreset conservative|moderate|liberal`. Zams resolves each scalar independently. A scalar on the command line wins, followed by a deck `.options` value, an explicit error budget, the preset default and the base default. The three budgets supply relative tolerances of `1e-5`, `1e-4` and `2.5e-4`. See [charge tolerance](limits.md#transient-charge-tolerance).
 
-`--reduced-newton` defaults to off with cx and on with ax, mx and vx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
+Use `zams why deck.sp --analysis tran --preset ax` to identify pruned nodes, their neighbors and capacitor names. Strict DC checks inspect the original circuit. Saving all nodes, shunts, noise, mismatch and initial conditions can prevent pruning.
+
+Run `zams help expert` for the four expert options. Each sets `resolved_policy.customized` to true. Use `--reduced-newton off|on` independently of step control. The default is off with cx and on with ax, mx and vx. With `--tral on`, Zams certifies reused evaluations. Checkpoints and incremental prefixes bind the effective policy through `SOLVPOL2`. Regenerate older checkpoints before restarting.
 
 For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0670-sky130-11-bit-sar-adc).
 
-For sparse Newton solves, `--sparse-lu-mode cross-stage` reuses pivots by default. Choose `full` to factor each stage or `stale-lu-gmres` to try the last LU as a GMRES preconditioner. With `--json` or `--json-out`, `stale-lu-gmres` reports LU and GMRES counts and steps serially even with `--clock-period`. Without a JSON report, eligible runs can use [parallel clock windows](#parallel-clock-windows).
+For sparse Newton solves, `--sparse-lu-mode cross-stage` reuses pivots by default. Choose `full` to factor each stage or `stale-lu-gmres` to try the last LU as a GMRES preconditioner. With `--json`, `stale-lu-gmres` reports LU and GMRES counts. Eligible runs can use [parallel clock windows](#parallel-clock-windows).
 
 Set `--ordering-policy amd|auto-pex|nd` independently. The default is AMD. On eligible patterns, `auto-pex` uses nested dissection only if symbolic fill drops by more than 10% relative to AMD.
 
@@ -330,11 +344,11 @@ zams sim clock.sp --probe 'v(out)' --wave-grid accepted --wave-out clock.zwf \
   --clock-period 100n --threads 4 --verbose --json
 ```
 
-This example records the accepted steps of eight periods. Dense print samples, off-grid clock stops or unsupported histories can require a serial run. Omit `--clock-period` when using `--actimes`, `--stbtimes`, `--incremental`, `--restart`, `--restore`, `--save-state` or `--flight-record`.
+This example records the accepted steps of eight periods. Dense print samples, off-grid clock stops or unsupported histories can require a serial run. Omit `--clock-period` when using `--actimes`, `--stbtimes`, `--incremental`, `--restart`, `--save-state` or `--flight-record`.
 
 ## Output schemas and exits
 
-Use `--json` for [zams.result/2 and the exit table](contract.md#exit-codes).
+Use `--json` for [zams.result/3 and the exit table](contract.md#exit-codes).
 The document includes structured diagnostics on failure. Read the ordered
 columns and rows under `runs[].table`. Repeat `-o` on a deck for complete
 files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
@@ -360,7 +374,7 @@ tolerance. Unavailable corrections and nonfinite numbers appear as `null`.
 
 For a single transient, add `--checkpoint-on-failure last.ckp`. Zams keeps
 one accepted snapshot with its measurement history. Resume with
-`--restore last.ckp` on the same deck and settings. The first new step starts
+`--restart last.ckp` on the same deck and settings. The first new step starts
 at the saved endpoint. A DC or first-step failure leaves the checkpoint path
 untouched and reports the reason on stderr and in the JSON. Use separate paths
 for the report, input deck, restart image and any other outputs. Omit clock
@@ -378,10 +392,10 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 
 | After `zams wave` | Result |
 | --- | --- |
-| `query out.zwf --probe 'v(out)' --start 1u --end 1u` | Sample rows, error on empty selection. `--format json` gives columns and rows |
+| `query out.zwf --probe 'v(out)' --start 1u --end 1u` | Sample rows, error on empty selection. `--json` gives columns and rows |
 | `zoom --wave-in out.zwf --probe 'v(out)' --start 0 --end 1u` | `samples,min,max`. An empty interval returns `0,,` |
 | `find out.zwf --probe 'v(out)' --cross 0.5` | Crossings linearly interpolated between stored samples. For timing, prefer deck `.meas tran` (accepted solver steps) or record with `sim --wave-grid accepted` |
-| `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--format json` adds crossing and spectral metrics |
+| `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--json` adds crossing and spectral metrics |
 | `diff out.zwf ref.zwf --align --ttol 10p --atol 1e-6` | Compare adaptive grids over their overlap. Fail unmatched crossings or shifts over 10 ps, even if amplitudes pass. |
 | `export out.zwf --format raw --out out.raw` | Binary RAW per run. CSV also supported. FST needs a file and one run. Merge co-sim VCD/FST with `--events cosim.events` |
 | `meas out.zwf --meas '.meas tran peak MAX v(out)'` | Evaluate on stored samples |

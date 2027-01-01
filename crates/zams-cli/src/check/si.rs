@@ -12,7 +12,7 @@
 //! | 3    | Invalid input: non-finite bounds or an inverted interval or mask.    |
 //! | 5    | INCONCLUSIVE: the interval straddles a mask edge.                    |
 //!
-//! `zams.result/2` compatibility: each metric produces a [`Finding`] whose
+//! `zams.result/3` compatibility: each metric produces a [`Finding`] whose
 //! `name`, `status`, `interval`, `mask` and `unit` fields are the ones the outer
 //! envelope copies into `summary.findings` verbatim.
 
@@ -158,7 +158,7 @@ pub fn check_interval(interval: Interval, mask: Mask) -> Verdict {
     Verdict::Pass
 }
 
-/// One SI metric result, shaped for a `zams.result/2` envelope.
+/// One SI metric result, shaped for a `zams.result/3` envelope.
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub name: String,

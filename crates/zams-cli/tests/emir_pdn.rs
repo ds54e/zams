@@ -1,4 +1,6 @@
 //! Exercise the real SPICE/SPEF reader, wire report and machine envelope.
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/variation.rs"]
 mod support;
 
@@ -67,7 +69,7 @@ fn milliohm_via_tracks_load_despite_common_mode_ripple() {
         )
         .unwrap();
         let run = |n: &str| {
-            f.run(
+            result::serial_provenance(&f.run(
                 &[
                     "emir",
                     "--netlist",
@@ -83,8 +85,7 @@ fn milliohm_via_tracks_load_despite_common_mode_ripple() {
                     "--json",
                 ],
                 exit,
-            )
-            .replacen(&format!(r#""threads":{n}"#), r#""threads":1"#, 1)
+            ))
         };
         let baseline = run("1");
         for n in ["4", "8"] {
@@ -122,7 +123,7 @@ Rload load 0 1meg
     )
     .unwrap();
     let run = |n: &str| {
-        f.run(
+        result::serial_provenance(&f.run(
             &[
                 "emir",
                 "--netlist",
@@ -138,8 +139,7 @@ Rload load 0 1meg
                 "--json",
             ],
             0,
-        )
-        .replacen(&format!(r#""threads":{n}"#), r#""threads":1"#, 1)
+        ))
     };
     let nominal = run("1");
     let varied = deck
@@ -309,7 +309,7 @@ fn emir_pdn_grid_direct_amg_ldlt_parity() {
     );
     for mode in ["amg", "ldlt"] {
         let doc = parse(&run(mode));
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "PASS");
         let s = &doc["summary"];
         certificate(s, mode);

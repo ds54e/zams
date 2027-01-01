@@ -219,7 +219,7 @@ def csv_rows(data, header, count):
 
 def result(data, command):
     doc = json.loads(data)
-    require(doc["schema"] == "zams.result/2" and doc["command"] == command
+    require(doc["schema"] in ("zams.result/2", "zams.result/3") and doc["command"] == command
             and doc["exit_code"] == 0 and doc["status"] in ("PASS", "COMPLETED")
             and doc["truncated"] is False
             and all(c["status"] == "PASS" for c in doc["checks"])

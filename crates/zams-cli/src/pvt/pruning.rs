@@ -40,13 +40,10 @@ fn options(corner: &Corner, prune: bool) -> Result<Flags> {
             "--worst",
             "--source",
             "--prune-safety",
-            "--json-out",
         ],
     )?
     .ok_or("unexpected study help")?;
-    if flags.get("--analysis").is_some_and(|s| s != "op")
-        || flags.get("--json-out").is_some_and(|s| s != "-")
-    {
+    if flags.get("--analysis").is_some_and(|s| s != "op") {
         return Err("expected --analysis op and stdout JSON or -o FILE.json".into());
     }
     if !prune && (flags.contains_key("--prune-safety") || flags.contains_key("--source")) {
@@ -529,10 +526,5 @@ pub(super) fn run(corners: &[Corner], jobs: Option<usize>, prune: bool) -> Resul
         )
         .map_err(|e| outcome::classify(e.as_ref()).error(format!("corner {}: {e}", corner.name)))?;
     }
-    emit(
-        &points,
-        probe,
-        direction,
-        outcome::json() || first.contains_key("--json-out"),
-    )
+    emit(&points, probe, direction, outcome::json())
 }

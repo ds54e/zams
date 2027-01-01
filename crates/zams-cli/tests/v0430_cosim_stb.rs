@@ -239,7 +239,7 @@ fn edge_slew_and_later_recovery_share_one_gate_and_preserve_recordings() {
     }
     assert!(ac[1]["settlement"]["dv"].number() > 0.01);
     verify_mode(&ac[2], &stb[2], true);
-    assert!(!b.read("cosim.xwf2").is_empty());
+    assert!(!b.read("cosim.zwf").is_empty());
     assert!(!b.read("cosim.events").is_empty());
 }
 

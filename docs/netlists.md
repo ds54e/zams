@@ -7,7 +7,7 @@ Without a checkout, use the [standalone RC example](#standalone-rc-example). Oth
 ```sh
 cd crates/zams-cli/examples
 zams dc --netlist divider.sp --probe 'v(out)'
-zams sim --netlist divider.sp --probe 'v(out)' --wave-out divider.zwf --json-out stats.json
+zams sim --netlist divider.sp --probe 'v(out)' --wave-out divider.zwf -o stats.json
 zams wave find divider.zwf --probe 'v(out)' --cross 0.25
 ```
 
@@ -209,9 +209,9 @@ Transients start at DC by default. `.ic V(out)=1` clamps a node during initializ
 
 `.option`, `.options` and their keys ignore case. Use spaces or commas between settings. For `temp` and `tnom`, `=` is optional. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
 
-Transient noise keeps the full RC network even with the implicit `mx` cutoff. Inline TICER requires `.options trannoise_ticer=1` and an explicit `zams sim --rc-fmax`. The cutoff is the larger of that value and ten times the noise band edge. For example, `.trannoise fmax=500Meg` with `--rc-fmax 1G` checks reduction through 5 GHz and keeps noise at 500 MHz.
+Transient noise keeps the full RC network by default. With `--preset mx`, use `.options trannoise_ticer=1` to permit inline TICER. The cutoff is the larger of 10 GHz and ten times the noise band edge.
 
-The noise pass preserves saved nodes and both terminals of resistors with local temperatures, custom noise or nominal scaling. It skips device folding, coupling lumping, stub pruning and any pivot requiring negative mutual capacitance clipping. Saving all nodes disables reduction. Use `--verbose` or the `ticer` object in `--json-out` to check `noise_f_cut` in Hz, `noise_guard`, protection counts and rejected pivots. A reduced network uses independent noise streams keyed by branch identity, so compare noise power across topologies. With zero eliminations the original streams remain in use.
+The noise pass preserves saved nodes and both terminals of resistors with local temperatures, custom noise or nominal scaling. It skips device folding, coupling lumping, stub pruning and any pivot requiring negative mutual capacitance clipping. Saving all nodes disables reduction. Use `--verbose` or the `ticer` object in `--json` to check `noise_f_cut` in Hz, `noise_guard`, protection counts and rejected pivots. A reduced network uses independent noise streams keyed by branch identity, so compare noise power across topologies. With zero eliminations the original streams remain in use.
 For transient noise, `sim --noise-fmax auto`, `.trannoise fmax=auto` and
 `.options trannoise_fmax=auto` use `0.25 / TMAX` Hz. Give an explicit positive
 finite TMAX as the fourth time on `.tran`. For example, `.tran 100p 8n 0 50p`
@@ -226,7 +226,7 @@ variance integrates `Kf/f^e` over this band, giving `Kf * ln(fmax/fmin)` for
 `e = 1`. White noise is unchanged. Only `--noise-fmin` adds `trannoise.fmin_hz`
 to JSON. Repeat it on restart.
 
-With noise enabled, `sim --json-out FILE`
+With noise enabled, `sim -o FILE.json`
 reports `trannoise.fmax_hz`, `noise_fmax_source` (`auto` or `explicit`) and
 `cell_limited_steps` per run. The counter includes accepted steps that end
 on a noise cell boundary since initialization or disk restart.
@@ -350,7 +350,7 @@ Save `rc.sp` from the [standalone RC example](#standalone-rc-example), then run 
 
 ```sh
 zams check --netlist rc.sp --probe 'v(out)' --incremental --cache-dir ./cache \
-  --prefix-time 1e-6 --verify-cold --determinism-threads 1,4 --json
+  --prefix-time 1e-6 --verify-cold --thread-set 1,4 --json
 ```
 
 Pick a cut strictly inside the transient, before any edit. A changed PWL endpoint can alter the slope before the cut. Reuse binds build, solver settings, worker count, topology, model identities, source history through the cut, sweep coordinates, probes and measurements. The cache keeps up to 128 checkpoints. `cache_hit` requires every point and worker count to resume.

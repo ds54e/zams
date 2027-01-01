@@ -15,7 +15,7 @@ fn summary(text: &str) -> Json {
     let Json::Object(mut doc) = json::parse(text) else {
         panic!("{text}")
     };
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     doc.remove("summary").unwrap()
 }
 struct Fixture(PathBuf);

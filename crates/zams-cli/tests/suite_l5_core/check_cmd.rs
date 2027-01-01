@@ -86,7 +86,7 @@ fn check_help_lists_both_modes_and_gates() {
         "zams check --manifest FILE",
         "zams check --netlist FILE",
         "--threads N",
-        "--determinism-threads 1,4",
+        "--thread-set 1,4",
         "0 ULP",
         "--json",
         "--probe EXPR",
@@ -97,7 +97,7 @@ fn check_help_lists_both_modes_and_gates() {
         "schema_version 2",
         "COMPLETED",
         "INCONCLUSIVE",
-        "--preset cx|ax|mx",
+        "--preset cx|ax",
         "golden_csv",
         "--incremental",
         "--cache-dir DIR",
@@ -144,13 +144,7 @@ fn default_probes_match_sim_without_writing_deck_outputs() {
     fs::write(&path, csv.stdout).unwrap();
     let expected = zams_osdi::OsdiLibrary::file_sha256(&path).unwrap();
     let text = dir.check(
-        &[
-            "--netlist",
-            "control.sp",
-            "--determinism-threads",
-            "1,2",
-            "--json",
-        ],
+        &["--netlist", "control.sp", "--thread-set", "1,2", "--json"],
         0,
     );
     assert!(
@@ -190,7 +184,7 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
                 "gold.csv",
                 "--max-abs-v",
                 "0",
-                "--determinism-threads",
+                "--thread-set",
                 "1,2",
                 "--json",
             ],
@@ -200,7 +194,7 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with(r#"{"schema":"zams.result/2","#));
+    assert!(text.starts_with(r#"{"schema":"zams.result/3","#));
     let report = &json::parse(&text)["summary"];
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), 1.);
@@ -306,10 +300,7 @@ fn issue_1898_golden_csv_checks_device_columns_in_their_own_units() {
             "--golden-csv",
             "gold.csv",
         ];
-        let text = dir.check(
-            &[&args[..], &["--determinism-threads", "1,4", "--json"]].concat(),
-            0,
-        );
+        let text = dir.check(&[&args[..], &["--thread-set", "1,4", "--json"]].concat(), 0);
         let report = json::parse(&text);
         let case = &report["summary"]["cases"].array()[0];
         assert_eq!(case["status"].string(), "PASS");
@@ -361,13 +352,7 @@ fn golden_columns_align_by_name_and_report_the_largest_error() {
     let text = dir.check(
         &[
             &args[..],
-            &[
-                "--max-abs-v",
-                "1e-4",
-                "--json",
-                "--determinism-threads",
-                "1,2",
-            ],
+            &["--max-abs-v", "1e-4", "--json", "--thread-set", "1,2"],
         ]
         .concat(),
         1,
@@ -407,7 +392,7 @@ fn golden_sweep_coordinates_are_independent_of_voltage_tolerance_and_determinism
         "sweep.sp",
         "--golden-csv",
         "sweep.csv",
-        "--determinism-threads",
+        "--thread-set",
         "1,2",
         "--json",
     ];
@@ -465,7 +450,7 @@ run tran step=1n stop=2n
         "cases/list.json",
         r#"{"schema_version":2,"cases":[
         {"name":"z","netlist":"../divider.sp","golden_csv":"tt.csv","max_abs_v":0.002},
-        {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"mx"}
+        {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"ax"}
     ]}"#,
     );
     let args = ["--manifest", "cases/list.json", "--threads", "2", "--json"];
@@ -565,12 +550,12 @@ fn invalid_flags_do_not_run_a_partial_check() {
         ["--max-abs-v", "-1"],
         ["--threads", "0"],
         ["--threads", "257"],
-        ["--determinism-threads", "1"],
-        ["--determinism-threads", "1,1"],
-        ["--determinism-threads", "1,0"],
-        ["--determinism-threads", "1,21"],
-        ["--determinism-threads", "2,3"],
-        ["--determinism-threads", "1,"],
+        ["--thread-set", "1"],
+        ["--thread-set", "1,1"],
+        ["--thread-set", "1,0"],
+        ["--thread-set", "1,257"],
+        ["--thread-set", "2,3"],
+        ["--thread-set", "1,"],
         ["--json", "--json"],
     ] {
         dir.reject(&[&["--netlist", "divider.sp"][..], &pair].concat());
@@ -667,7 +652,7 @@ fn incremental_manifest_midpoint_and_explicit_cut_preserve_full_golden_csv() {
         &[
             "--manifest",
             "list.json",
-            "--determinism-threads",
+            "--thread-set",
             "1,2",
             "--verify-cold",
         ],
@@ -702,10 +687,10 @@ fn incremental_mx_rejects_negative_reltol() {
         "--probe",
         "v(out)",
         "--preset",
-        "mx",
+        "ax",
     ];
     let output = dir.invoke(&[&args[..], INCREMENTAL].concat(), 5);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Newton tolerance"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reltol must be finite and positive"));
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""status":"INCONCLUSIVE""#));
 }
 
@@ -782,7 +767,7 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
     dir.write(
         "list.json",
         r#"{"schema_version":2,"prefix_time":5e-10,"cases":[
-            {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"mx"}
+            {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"ax"}
         ]}"#,
     );
     let base = [
@@ -791,7 +776,7 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
         "--probe",
         "v(out),i(vin)",
         "--preset",
-        "mx",
+        "ax",
     ];
     let csv = dir.invoke(&[&["sim"][..], &base].concat(), 0).stdout;
     let reference = dir.0.join("sim.csv");
@@ -840,7 +825,7 @@ fn stat_scope_reports_shared_process_and_independent_mismatch() {
     let result = dir.check(&args, 0);
     assert_eq!(dir.check(&args, 0), result);
     let doc = json::parse(&result);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "PASS");
     let summary = &doc["summary"]["stat_scope"];
     assert_eq!(summary["process"].number(), 1.);
@@ -1300,10 +1285,7 @@ M1 d g 0 0 bin rd=0
         String::from_utf8(out.stdout).unwrap()
     };
     let report = run("1");
-    assert_eq!(
-        report,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(report, crate::result::serial_provenance(&run("4")));
     let doc = json::parse(&report);
     let summary = &doc["summary"];
     assert!(matches!(summary["bit_exact"], Json::True));
@@ -1560,10 +1542,7 @@ fn osdi_audit_uses_bound_temperature_and_private_nodes_at_both_worker_counts() {
         )
     };
     let first = run("1");
-    assert_eq!(
-        first,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(first, crate::result::serial_provenance(&run("4")));
     let doc = json::parse(&first);
     assert_eq!(doc["status"].string(), "PASS");
     let summary = &doc["summary"];
@@ -2078,4 +2057,24 @@ C1 b 0 1p
         assert!(text.contains(&format!(r#""cache_hit":{hit}"#)));
         assert!(text.contains(r#""verify_cold_0_ulp":true"#));
     }
+}
+
+#[test]
+fn issue_1528_stat_scope_ignores_startup_in_both_source_views() {
+    let dir = Fixture::new();
+    let deck = "RC with independent bias and waveform
+.param p=agauss(0,1,1)
+V1 a 0 DC {1+agauss(0,.01,1)} SIN(1 .1 1k)
+R1 a b '1k*(1+0.05*p)'
+C1 b 0 1n ic=0.1
+.op
+.tran 10n 2u
+.end";
+    let audit = |text| {
+        dir.write("rc.sp", text);
+        dir.check(&["scope", "rc.sp"], 0)
+    };
+    let dc = audit(deck);
+    assert!(dc.contains("r1") && dc.contains("v1"), "{dc}");
+    assert_eq!(audit(&deck.replace("2u", "2u uic")), dc);
 }

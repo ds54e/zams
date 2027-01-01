@@ -24,12 +24,12 @@ pub(super) fn validate(flags: &Flags, saving: bool) -> Result<()> {
     }
     // A replay skips DRIVE/SEAL pairs and has no history for these measurements.
     if saving
-        || ["--sweep", "--restore", "--incremental"]
+        || ["--sweep", "--restart", "--incremental"]
             .iter()
             .any(|k| flags.contains_key(*k))
     {
         return Err(Exit::Usage.error(
-            "cosim snapshots require a single run without --sweep, --save-at, --restore or --incremental",
+            "cosim snapshots require a single run without --sweep, --save-at, --restart or --incremental",
         ));
     }
     // As in MC, report the worker count of each analog solve. The requested
@@ -215,7 +215,7 @@ pub(super) fn bind(
         stb,
         outputs,
         probe,
-        workers: crate::analysis::threads(flags)?.min(20),
+        workers: crate::analysis::threads(flags)?,
         quantum,
         window,
         history: crate::sim::actimes::History::new(4),

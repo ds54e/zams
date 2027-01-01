@@ -53,7 +53,7 @@ jobs:
             RELEASE_TAG="$GITHUB_REF_NAME"
           fi
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.76.0 or v0.76.0-rc.1" >&2
+            echo "Expected a release tag such as v0.77.1 or v0.77.1-rc.1" >&2
             exit 1
           fi
           version=${RELEASE_TAG#v}
@@ -141,6 +141,7 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     env:
+      ZAMS_BUILD_SHA: ${{ github.sha }}
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       PACKAGE: ${{ matrix.package }}
       TARGET_OS: ${{ matrix.platform.os }}
@@ -188,7 +189,7 @@ jobs:
           MANYLINUX_IMAGE: ${{ matrix.platform.manylinux_image }}
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD:/src" -w /src -e ARCH -e CARGO_INCREMENTAL \
+          docker run --rm -v "$PWD:/src" -w /src -e ARCH -e CARGO_INCREMENTAL -e ZAMS_BUILD_SHA \
             "$MANYLINUX_IMAGE" scripts/build_linux_release.sh "$PACKAGE"
       - name: Verify Linux CLI and ELF checker
         if: matrix.platform.os == 'linux' && matrix.package == 'cli'
@@ -249,11 +250,17 @@ jobs:
           expected_ver="${tag#v}"
           expected_ver="${expected_ver%%-*}"
           test "$("$bin" --version | tr -d '\r')" = "zams $expected_ver"
+          "$bin" demo --json | "$PYTHON" -c '
+          import json, os, sys
+          result = json.load(sys.stdin)
+          if result["schema"] != "zams.result/3" or result["git_sha"] != os.environ["GITHUB_SHA"]:
+              sys.exit("Archived CLI does not report the release commit in zams.result/3")
+          '
           if [[ "$TARGET_OS" == "macos" ]]; then
             "$bin" demo
-            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --format json || true)
+            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --json || true)
             printf '%s\n' "$doctor_out" |
-              jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
+              jq -e '.schema == "zams.result/3" and .summary.ok == false and .summary.error == "no OSDI engines installed"'
           fi
           "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"

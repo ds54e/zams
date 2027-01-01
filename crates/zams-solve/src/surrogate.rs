@@ -2596,14 +2596,12 @@ int main(int argc, char **argv) {
     impl Native {
         fn start() -> Self {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let models = std::env::var_os("SKY130_MODELS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| root.join("../../../../tier3/pdks/sky130A-ext2b"));
+            let models = root.join("../../../../tier3/pdks/sky130A-ext2b");
             assert!(
                 models.join("models/parameters/lod.spice").is_file(),
-                "set SKY130_MODELS to the SKY130 TT model tree"
+                "missing SKY130 TT model tree"
             );
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::native::temp_dir().join(format!(
                 "surrogate-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
@@ -2611,7 +2609,7 @@ int main(int argc, char **argv) {
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let library = dir.join("bsim4.osdi");
             let osdi = root.join("../zams-osdi");
-            let pinned = std::env::temp_dir().join("bsim4_ecl_v37_compact.osdi");
+            let pinned = crate::native::temp_dir().join("bsim4_ecl_v37_compact.osdi");
             if pinned.is_file() {
                 fs::copy(pinned, &library).unwrap();
             } else {

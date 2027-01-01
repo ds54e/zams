@@ -61,7 +61,7 @@ fn check(output: Output, code: i32, envelope: bool) -> String {
     );
     if envelope {
         let doc = json::parse(&text);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
     }
     text
@@ -72,7 +72,7 @@ fn check(output: Output, code: i32, envelope: bool) -> String {
 fn check_threads(one: &str, four: &str) {
     assert_eq!(json::parse(one)["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(four)["provenance"]["threads"].number(), 4.);
-    assert_eq!(one.replacen(r#""threads":1"#, r#""threads":4"#, 1), four);
+    assert_eq!(one, crate::wave_a::result::serial_provenance(four));
 }
 
 fn direct_report(case: &Case, deck: &str, batch: bool, code: i32) -> Json {
@@ -772,7 +772,14 @@ R1 q 0 10k
           "host":[{"port":"en","width":1,"init":"0"}],"d2a":[{"port":"q","node":"q","tr_ps":2}]}},
           "checks":{"pulse":[{"name":"width","signal":"q","high_ps":10,"report_only":true}]}}"#,
         "icarus",
-        &["--threads", "1", "--save-at", "0", "parent.ckp"],
+        &[
+            "--threads",
+            "1",
+            "--save-at",
+            "0ps",
+            "--save-state",
+            "parent.ckp",
+        ],
         5,
     );
     case.put("pulse.dtl", "#zams.dtl/1 tick_fs=1000\n5 en 1\n11 en 0\n");
@@ -836,7 +843,7 @@ R1 q 0 10k
     assert_eq!(files.len(), 6);
     let out = zams_api::clean_canonicalize(&out).unwrap();
     for name in ["pulse", "idle"] {
-        for ext in ["events", "xwf2", "fst"] {
+        for ext in ["events", "zwf", "fst"] {
             let path = out.join(name).join(format!("cosim.{ext}"));
             let file = files
                 .iter()

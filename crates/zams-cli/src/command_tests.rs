@@ -1,5 +1,5 @@
 //! Exercise command handlers with their binding checks and exit classifications.
-use crate::{analysis::campaign::study, machine, outcome, sim, Exit, Result, Scratch};
+use crate::{analysis::campaign::study, machine, outcome, Exit, Result, Scratch};
 use std::{
     env, fs,
     process::{Command, ExitCode},
@@ -135,10 +135,12 @@ fn actimes_rejects_csv_before_opening_the_deck() -> Result<()> {
 
 #[test]
 fn actimes_validates_solver_environment() -> Result<()> {
-    isolated(&[(sim::OSDI_BATCH, "7")], || {
-        let err = actimes("1u", &[]).unwrap_err();
+    let key = format!("{}OSDI_BATCH", crate::env_compat::PREFIX);
+    isolated(&[(&key, "7")], || {
+        let err =
+            crate::env_compat::validate_startup(env::vars_os().map(|(key, _)| key)).unwrap_err();
         assert_eq!(outcome::classify(err.as_ref()), Exit::Usage);
-        assert!(err.to_string().contains(sim::OSDI_BATCH));
+        assert!(err.to_string().contains(&key));
         Ok(())
     })
 }
@@ -323,6 +325,7 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         ("4.5", true),
         ("4.500000e+0", true),
         ("4.50", true),
+        ("4.500000e+0", true),
         ("4.5.0", true),
         ("4.6", true),
         ("4.62", true),
@@ -344,8 +347,9 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         let expected = releases.iter().filter(|(_, warn)| *warn).map(|&(raw, _)| {
-            let release = if raw == "4.500000e+0" { "4.5" } else { raw };
-            format!("warning: BSIM4 version={release} evaluated with 4.8.3 equations")
+            // SKY130A scientific notation is normalized in the diagnostic only.
+            let version = if raw == "4.500000e+0" { "4.5" } else { raw };
+            format!("warning: BSIM4 version={version} evaluated with 4.8.3 equations")
         });
         assert_eq!(
             stderr.lines().collect::<Vec<_>>(),

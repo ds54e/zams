@@ -1,5 +1,5 @@
 //! Shared command-line parsing, SPICE names, and tool discovery.
-use crate::{env_compat, expr, osdi_dir, sim};
+use crate::{env_compat, expr, osdi_dir};
 pub(super) use std::collections::BTreeMap;
 use std::error::Error;
 pub(super) use std::path::{Path, PathBuf};
@@ -251,6 +251,15 @@ pub(crate) fn parse_flags_with_inputs(
             }
             continue;
         }
+        if let Some(path) = flag.strip_prefix("--profile=") {
+            if path.is_empty()
+                || !allowed.contains(&"--profile")
+                || flags.insert("--profile".into(), path.into()).is_some()
+            {
+                return Err(crate::Exit::Usage.error("expected --profile[=FILE] once"));
+            }
+            continue;
+        }
         if let Some(preset) = flag.strip_prefix("--preset=") {
             if allowed.contains(&"--preset") {
                 if flags
@@ -271,21 +280,12 @@ pub(crate) fn parse_flags_with_inputs(
             args.next_if(|next| next == "report");
         }
         // These analysis modes accept an optional operand.
-        let bare_mode = (sim::is_switch(&flag)
-            || matches!(
-                flag.as_str(),
-                "--pac"
-                    | "--pxf"
-                    | "--pnoise"
-                    | "--nf"
-                    | "--blocker"
-                    | "--load-pull"
-                    | "--parallel-dc"
-                    | "--profile-phase0"
-            ))
-            && args
-                .peek()
-                .is_none_or(|next| next.starts_with("--") || next == "-h");
+        let bare_mode = matches!(
+            flag.as_str(),
+            "--pac" | "--pxf" | "--pnoise" | "--nf" | "--blocker" | "--load-pull"
+        ) && args
+            .peek()
+            .is_none_or(|next| next.starts_with("--") || next == "-h");
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
@@ -1110,21 +1110,13 @@ mod tests {
         let bundle = r"\\server\model kits\osdi";
         let report = r"\\?\D:\Run 1\result.json";
         let flags = parse_flags(
-            [
-                "--netlist",
-                netlist,
-                "--osdi-dir",
-                bundle,
-                "--json-out",
-                report,
-            ]
-            .map(String::from),
-            &["--netlist", "--osdi-dir", "--json-out"],
+            ["--netlist", netlist, "--osdi-dir", bundle, "--out", report].map(String::from),
+            &["--netlist", "--osdi-dir", "--out"],
         )?
         .unwrap();
         assert_eq!(flags["--netlist"], netlist);
         assert_eq!(flags["--osdi-dir"], bundle);
-        assert_eq!(flags["--json-out"], report);
+        assert_eq!(flags["--out"], report);
         Ok(())
     }
 

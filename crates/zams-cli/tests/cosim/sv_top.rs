@@ -40,7 +40,7 @@ fn run(backend: &str, bin: &str) {
                     {"port":"left.u.vin","island":"a","node":"pad","r_ohm":10}]}}}"#,
     );
     for mode in ["event", "sampled"] {
-        let wave = format!("{mode}.xwf2");
+        let wave = format!("{mode}.zwf");
         success(b.run(&[
             "cosim",
             "-f",
@@ -57,7 +57,7 @@ fn run(backend: &str, bin: &str) {
             mode,
             "--wave-grid",
             "uniform",
-            "--wave",
+            "--wave-out",
             &wave,
             "--event-log",
             &format!("{mode}.events"),

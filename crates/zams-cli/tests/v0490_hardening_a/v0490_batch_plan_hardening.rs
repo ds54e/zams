@@ -50,7 +50,7 @@ impl Case {
         );
         assert_eq!(stdout.lines().count(), 1);
         let doc = json::parse(&stdout);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         if code != 0 {
             assert_eq!(doc["status"].string(), "ERROR");
@@ -85,7 +85,7 @@ impl Drop for Case {
 fn same_report(one: &str, four: &str) {
     assert_eq!(json::parse(one)["provenance"]["threads"].number(), 1.);
     assert_eq!(json::parse(four)["provenance"]["threads"].number(), 4.);
-    assert_eq!(one, four.replacen(r#""threads":4"#, r#""threads":1"#, 1));
+    assert_eq!(one, crate::wave_a::result::serial_provenance(four));
 }
 
 #[test]
@@ -951,7 +951,7 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
     let run = |dir: &str, threads: &str, extra: &[&str]| {
         c.run(
             &[
-                &["campaign"][..],
+                &["study", "mc"][..],
                 MATRIX,
                 &[
                     "--spec",
@@ -997,7 +997,7 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
             files.push(format!("{dir}/shard.json"));
         }
         let dir = format!("merged-{m}");
-        let mut args = vec!["campaign", "--campaign", &dir, "--merge-shards"];
+        let mut args = vec!["study", "mc", "--campaign", &dir, "--merge-shards"];
         if m == 3 {
             args.extend(files.iter().rev().map(String::as_str));
         } else {
@@ -1020,14 +1020,14 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
 fn campaign_shards_reject_invalid_incomplete_or_inconsistent_inputs() {
     let c = shard_fixture();
     for bad in ["0/3", "4/3", "1/0", "abc", "-1/2", "1/2/3", "1/2.5"] {
-        c.reject(&["campaign", "--shard", bad], 2, "--shard");
+        c.reject(&["study", "mc", "--shard", bad], 2, "--shard");
     }
-    c.reject(&["campaign", "--shard"], 2, "--shard");
-    c.reject(&["campaign", "--merge-shards"], 2, "--merge-shards");
+    c.reject(&["study", "mc", "--shard"], 2, "--shard");
+    c.reject(&["study", "mc", "--merge-shards"], 2, "--merge-shards");
     for extra in [&[][..], &["--shard", "1/1"]] {
         c.reject(
             &[
-                &["campaign"][..],
+                &["study", "mc"][..],
                 MATRIX,
                 &["--campaign", "out", "--rank-top-k", "0"],
                 extra,
@@ -1115,7 +1115,7 @@ fn compare_shards(c: &Case, name: &str, options: &[&str], code: i32) -> json::Js
     let run = |dir: &str, args: &[&str], expected| {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&c.0)
-            .args(["campaign", "--json", "--campaign", dir])
+            .args(["study", "mc", "--json", "--campaign", dir])
             .args(args)
             .output()
             .unwrap();

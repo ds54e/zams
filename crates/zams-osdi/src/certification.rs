@@ -53,29 +53,13 @@ const MAX_CERTIFICATES: usize = 1024;
 /// Successful full qualifications shared by deck builders and their worker forks.
 /// At capacity, admitting a new class evicts the oldest certificate.
 ///
-/// By default, reuse across processes in [InstanceBuilder::setup_cached] uses
-/// `ZAMS_OSDI_CACHE_DIR`, falling back to `$ZAMS_CACHE_DIR/qual` only if unset.
-/// An empty override or absent/empty fallback disables disk caching.
+/// Disk reuse is opt-in via QualificationCache::with_disk_cache.
 /// Use a private, trusted directory. Checksums detect corruption, not forgery.
 /// Disk failures fall back to ordinary qualification.
+#[derive(Default)]
 pub struct QualificationCache {
     entries: Mutex<Certificates>,
     directory: Option<PathBuf>,
-}
-
-impl Default for QualificationCache {
-    fn default() -> Self {
-        let directory = match std::env::var_os("ZAMS_OSDI_CACHE_DIR") {
-            Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
-            None => std::env::var_os("ZAMS_CACHE_DIR")
-                .filter(|root| !root.is_empty())
-                .map(|root| PathBuf::from(root).join("qual")),
-        };
-        Self {
-            directory,
-            entries: Mutex::default(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -532,7 +516,7 @@ impl OsdiArena {
             }));
         if lookup.model.as_ptr() != Arc::as_ptr(&self.configured_model) {
             class.card.normalize(
-                self.id,
+                self.id as usize,
                 self.tnom,
                 self.gmin,
                 self.configured_model.tolerances,
@@ -766,18 +750,18 @@ mod tests {
 
     #[test]
     fn loader_seeds_and_reuses_default_model_certificate() {
-        // Configure the environment before process start, isolated from all
-        // other unit tests. All children must see the same bytes, including
-        // any timestamps the linker embeds in the image.
-        const CHILD: &str = "ZAMS_TEST_DEFAULT_QUALIFICATION";
-        if let Some(dir) = std::env::var_os(CHILD) {
-            let cache = QualificationCache::default();
-            let expected = std::env::var_os("ZAMS_TEST_EXPECT_DISK").map(PathBuf::from);
-            assert_eq!(cache.directory, expected);
-            let cached = expected.as_deref().is_some_and(Path::exists);
+        let dir = fixture();
+        let root = mock::build_dir();
+        let run = |expected: Option<&Path>| {
+            let cache = expected.map_or_else(
+                QualificationCache::default,
+                QualificationCache::with_disk_cache,
+            );
+            assert_eq!(cache.directory.as_deref(), expected);
+            let cached = expected.is_some_and(Path::exists);
             let lib = load_mos4(Path::new(&dir));
             // Only the first configured instance may seed the disk cache.
-            assert_eq!(expected.as_deref().is_some_and(Path::exists), cached);
+            assert_eq!(expected.is_some_and(Path::exists), cached);
             let arena = lib
                 .instance("mos4")
                 .unwrap()
@@ -788,35 +772,11 @@ mod tests {
             } else {
                 assert!(arena.last_issued_epoch > 1);
             }
-            return;
-        }
-        let dir = fixture();
-        let root = mock::build_dir();
-        let cache = root.join("override");
-        let run = |osdi: Option<&Path>, general: Option<&Path>, expected: Option<&Path>| {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, &dir);
-            for (name, value) in [
-                ("ZAMS_OSDI_CACHE_DIR", osdi),
-                ("ZAMS_CACHE_DIR", general),
-                ("ZAMS_TEST_EXPECT_DISK", expected),
-            ] {
-                child.env_remove(name);
-                if let Some(path) = value {
-                    child.env(name, path);
-                }
-            }
-            let output = child.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
         };
-        run(None, None, None);
-        run(None, Some(Path::new("")), None);
-        run(Some(Path::new("")), Some(&root), None);
+        run(None);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        let reuse = |osdi, expected: &Path| {
-            run(osdi, Some(&root), Some(expected));
+        let reuse = |expected: &Path| {
+            run(Some(expected));
             let paths = fs::read_dir(expected)
                 .unwrap()
                 .collect::<io::Result<Vec<_>>>()
@@ -824,10 +784,11 @@ mod tests {
             assert_eq!(paths.len(), 1);
             paths[0].metadata().unwrap().modified().unwrap()
         };
-        assert_eq!(reuse(Some(&cache), &cache), reuse(Some(&cache), &cache));
+        let cache = root.join("explicit");
+        assert_eq!(reuse(&cache), reuse(&cache));
         let fallback = root.join("qual");
         assert!(!fallback.exists());
-        assert_eq!(reuse(None, &fallback), reuse(None, &fallback));
+        assert_eq!(reuse(&fallback), reuse(&fallback));
     }
 
     #[test]

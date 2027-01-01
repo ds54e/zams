@@ -52,13 +52,13 @@ fn tier_a_matches_goldens_and_is_bit_identical_at_one_and_four_threads() {
         "check",
         "--manifest",
         MANIFEST,
-        "--determinism-threads",
+        "--thread-set",
         "1,4",
         "--json",
     ]);
 
     assert_eq!(manifest["schema_version"].number(), 2.);
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     let report = &report["summary"];
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), CASES.len() as f64);
@@ -100,14 +100,17 @@ fn tier_a_filter_ac_and_noise_match_the_rc_response() {
             "tests/pdk_qual/decks/noise_filter.sp",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ])
     };
     let ac = sweep("ac");
     let noise = sweep("noise");
-    assert_eq!(ac["columns"].array()[3].string(), "magnitude");
-    assert_eq!(noise["columns"].array()[1].string(), "output_psd");
+    let (ac, noise) = (
+        &ac["runs"].array()[0]["table"],
+        &noise["runs"].array()[0]["table"],
+    );
+    assert_eq!(ac["columns"].array()[3]["name"].string(), "magnitude");
+    assert_eq!(noise["columns"].array()[1]["name"].string(), "output_psd");
     let gains = ac["rows"].array();
     let spectra = noise["rows"].array();
     assert_eq!(gains.len(), 5);

@@ -4071,6 +4071,45 @@ fn indexed_jobs_preserve_filtered_indices_for_send_only_items() -> Result<()> {
 }
 
 #[test]
+fn parallel_chunks_ldl_solves_match_serial_bits() -> Result<()> {
+    use ldl_railless::{LdlWorkspace, Plan};
+
+    let n = 67;
+    let mut a = Matrix::new(n);
+    for i in 0..n {
+        a.add(i, i, 4.);
+        for step in [1, 7] {
+            if i >= step {
+                a.add(i, i - step, -0.5);
+                a.add(i - step, i, -0.5);
+            }
+        }
+    }
+    // The symmetric stamp has identical CSR and CSC value order.
+    let pattern = CscPattern::from_matrix(&a)?.pattern;
+    let values: Vec<_> = a.rows().flatten().map(|&(_, v)| v).collect();
+    let plan = Plan::build_interior(n, &pattern.col_ptr, &pattern.row_idx).unwrap();
+    let mut ws = LdlWorkspace::new(&plan);
+    plan.factor_into(&values, &mut ws).unwrap();
+
+    let rhs: Vec<_> = (0..21 * n).map(|i| (i % 31) as f64 - 15.).collect();
+    let mut serial = rhs.clone();
+    for (x, b) in serial.chunks_mut(n).zip(rhs.chunks(n)) {
+        plan.apply_into(&ws, x).unwrap();
+        assert!(a.backward_error(x, b) < 1e-14);
+    }
+    for workers in [1, 4, 8, 20] {
+        let mut actual = vec![0.; rhs.len()];
+        parallel_chunks(&mut actual, n, workers, |start, x| {
+            x.copy_from_slice(&rhs[start..start + n]);
+            plan.apply_into(&ws, x).unwrap();
+        })?;
+        assert!(crate::sparse_lu::same_stamp(&actual, &serial));
+    }
+    Ok(())
+}
+
+#[test]
 fn small_chunks_stay_on_caller_without_changing_signed_zero_bits() -> Result<()> {
     let caller = std::thread::current().id();
     let run = |workers, n| -> Result<Vec<u64>> {

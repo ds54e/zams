@@ -52,12 +52,16 @@ fn help_groups_the_commands_in_six_domains() {
     assert_eq!(help, saved);
     assert!(seen.contains("mismatch") && seen.contains("demo"));
     assert!(seen.contains("hb") && seen.contains("sp") && seen.contains("pss"));
-    {
-        let internal = "tran";
-        assert!(!seen.contains(internal));
-        assert!(success(&[internal, "--help"]).starts_with("Usage: zams "));
-    }
-    assert_eq!(success(&["tran", "--help"]), success(&["sim", "--help"]));
+    assert!(!seen.contains("tran"));
+    assert!(failure(&["tran", "--help"]).contains("replaced_by sim"));
+    let expert = success(&["help", "expert"]);
+    assert_eq!(
+        expert
+            .lines()
+            .filter(|s| s.trim_start().starts_with("--"))
+            .count(),
+        4
+    );
     assert_eq!(help, success(&["-h"]));
 }
 
@@ -88,7 +92,7 @@ fn assert_usage_error(args: &[&str], message: &str) {
     let exit_code = 2;
     assert_eq!(out.status.code(), Some(exit_code), "{args:?} {out:?}");
     let report = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["schema"].string(), "zams.result/3");
     assert_eq!(report["command"].string(), command);
     assert_eq!(report["status"].string(), "ERROR");
     assert_eq!(report["exit_code"].number(), f64::from(exit_code));
@@ -131,7 +135,7 @@ fn help_describes_compat_summary_and_live_json() {
         "summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]"
     ));
     let why = success(&["why", "--live", "--json", "--help"]);
-    assert!(why.contains("zams.why/1") && why.contains("--format json"));
+    assert!(why.contains("zams.why/1") && why.contains("--json") && !why.contains("--format json"));
 }
 
 #[test]
@@ -309,7 +313,7 @@ fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
         &["wave", "unknown", "-h"],
         &["sim", "--netlist", "--help"],
         &["sim", "--netlist", "   "],
-        &["cosim", "--save-at", "1", "state", "--help"],
+        &["cosim", "--save-at", "1ps", "--save-state", "--help"],
         &["compile", "--cache-dir", "-V"],
         &["compile", "bad.vams", "--help"],
         &["__bench-vacask", "--help"],
@@ -396,8 +400,9 @@ fn command_local_switches_preserve_help_and_grouped_modes() {
         let args = [&[cmd][..], flags, &["--help"]].concat();
         assert_eq!(success(&args), success(&[cmd, "--help"]), "{args:?}");
     }
-    for (cmd, alias) in [("yield", "six-sigma"), ("rom", "reduce")] {
-        assert_eq!(success(&[cmd, "--help"]), success(&[alias, "--help"]));
+    for alias in ["six-sigma", "rom", "reduce"] {
+        let message = failure(&[alias, "--help"]);
+        assert!(message.contains("replaced_by") && message.lines().count() == 1);
     }
     assert!(success(&["fork", "tree", "--help"]).contains("--branch"));
     assert!(success(&["fom", "ldo", "--help"]).contains("--dropout"));

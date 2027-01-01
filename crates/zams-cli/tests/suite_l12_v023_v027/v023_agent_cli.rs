@@ -72,7 +72,7 @@ fn legacy_json_keeps_command_specific_statuses() {
             .unwrap();
         assert_eq!(out.status.code(), Some(3));
         let data = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(data["schema"].string(), "zams.result/2");
+        assert_eq!(data["schema"].string(), "zams.result/3");
         assert_eq!(data["status"].string(), "ERROR");
         assert_eq!(data["summary"]["status"].string(), status);
     }

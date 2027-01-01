@@ -57,10 +57,16 @@ fn opensta_design_feedback_and_determinism() {
             let (model, json) = dir.run(if cold { &reverse } else { SPEC }, &flags);
             assert_eq!(model, lib);
             assert!(json.contains("\"internal_w\":") && json.contains("\"arrival_ps\":[30."));
+            // The result/3 writer sorts summary keys. Include all audit
+            // numbers, regardless of where sta appears in that order.
+            assert!(json.contains(r#""sta":["#));
             let raw = json
-                .split_once("\"sta\":[")
+                .split_once(r#""summary":{"#)
                 .unwrap()
                 .1
+                .split_once(r#"},"runs":"#)
+                .unwrap()
+                .0
                 .split([':', ',', '[', ']', '}'])
                 .filter_map(|s| s.trim().parse::<f64>().ok())
                 .map(f64::to_bits)

@@ -137,7 +137,7 @@ fn nested_filters_resume_with_bit_identical_final_state_and_samples() {
     for threads in ["1", "20"] {
         let trace = success(run(
             threads,
-            &["--save-at", "1.75e-6", "--save-state", "state"],
+            &["--save-at", "1.75e-6s", "--save-state", "state"],
         ));
         let state = fs::read(b.0.join("state")).unwrap();
         assert!(state.starts_with(b"ZAMSCKP\0"));
@@ -251,7 +251,7 @@ Istep out 0 PWL(0 0 2u 0 2.05u 100u 6u 100u)
         "v(out)",
     );
     assert_eq!(ng.len(), 301);
-    let save = ["--save-state", "ldo.ckp", "--save-at", "2.15e-6"];
+    let save = ["--save-state", "ldo.ckp", "--save-at", "2.15e-6s"];
     let csv = success(run("sim", tran, "1", &save));
     let resumed = success(run("sim", tran, "1", &["--restart", "ldo.ckp"]));
     let suffix = resumed.lines().skip(1).collect::<Vec<_>>();

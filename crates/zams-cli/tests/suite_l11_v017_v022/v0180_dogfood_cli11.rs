@@ -54,8 +54,7 @@ impl Bench {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{deck}\n{out:?}");
-            self.read("full.json")
-                .replacen(&format!("\"threads\":{workers}"), "\"threads\":1", 1)
+            crate::result::serial_provenance(&self.read("full.json"))
         });
         assert_eq!(one, four, "{deck}");
         json::parse(&one)
@@ -382,7 +381,7 @@ fn issue_793_missing_files_are_json_input_errors() {
         (&["nofile.sp", "--json"], "nofile.sp", 3),
     ] {
         let r = b.json(args, code);
-        assert_eq!(r["schema"].string(), "zams.result/2");
+        assert_eq!(r["schema"].string(), "zams.result/3");
         assert!(r["diagnostics"].array()[0]["message"]
             .string()
             .contains(file));
@@ -896,8 +895,8 @@ R2 out 0 1k
             &[
                 "sim",
                 "ok.sp",
-                "--step-ladder",
-                "sqrt2",
+                "--preset",
+                "ax",
                 "--threads",
                 n,
                 "--profile",
@@ -913,7 +912,7 @@ R2 out 0 1k
                 n.parse().unwrap()
             };
             assert_eq!(err.matches(&format!("sim threads={workers} ")).count(), 2);
-            assert_eq!(err.matches("step_ladder=sqrt2").count(), 2);
+            assert_eq!(err.matches("step_ladder=true").count(), 2);
         }
     }
 }

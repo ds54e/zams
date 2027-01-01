@@ -215,7 +215,7 @@ R1 a 0 1k
             "--wave-grid",
             "accepted",
             "--wave-out",
-            "a.xwf2",
+            "a.zwf",
             "--raw-out",
             "a.raw",
             "--threads",
@@ -236,7 +236,7 @@ R1 a 0 1k
                 .unwrap();
             assert_eq!(value.parse::<f64>().unwrap(), 1.);
         }
-        ["a.xwf2", "a.raw"].map(|file| fs::read(f.0.join(file)).unwrap())
+        ["a.zwf", "a.raw"].map(|file| fs::read(f.0.join(file)).unwrap())
     };
     let files = record("1", &[]);
     for workers in ["1", "4"] {
@@ -251,17 +251,17 @@ R1 a 0 1k
             record(workers, &[&cache[..], &["--verify-cold"]].concat())
         );
     }
-    let query = f.success(&["query", "a.xwf2", "--probe", "v(a),v(ramp)"]);
+    let query = f.success(&["query", "a.zwf", "--probe", "v(a),v(ramp)"]);
     let rows = csv_bits(std::str::from_utf8(&query).unwrap());
     assert_eq!(read_plots(&files[1], false)[0].rows, rows);
     assert_eq!(f64::from_bits(rows[0][0]), 1.5e-6);
     assert!((f64::from_bits(rows[0][2]) - 1.5).abs() < 1e-14);
     for (name, op) in [("pk", "max"), ("av", "avg")] {
         let card = format!("tran {name} {op} v(a)");
-        let report = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        let report = f.post(&["meas", "a.zwf", "--meas", &card]);
         assert_eq!(report["measurements"][name].number(), 1.);
     }
-    let report = f.post(&["soa", "a.xwf2", "--probe", "v(a)", "--limit", "1.2"]);
+    let report = f.post(&["soa", "a.zwf", "--probe", "v(a)", "--limit", "1.2"]);
     assert!(matches!(report["violated"], super::json::Json::False));
 }
 

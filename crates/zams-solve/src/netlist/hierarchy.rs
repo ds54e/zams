@@ -1280,6 +1280,7 @@ type SweepPoint = (BTreeMap<String, f64>, SpiceDeck);
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
+    initial: ScopedValues,
     meyer_mos1: bool,
     root: Block,
     spectre: bool,
@@ -1444,20 +1445,35 @@ impl SpiceTemplate {
         // File-backed decks own the snapshot. No card borrows it after
         // continuation folding, so release it before building the hierarchy.
         drop(src);
-        Self::from_cards(cards, None)
+        Self::from_cards(cards, None, ScopedValues::default())
     }
 
     /// Read title-free, continuation-folded cards supplied by a front end.
     pub fn from_lines(lines: Vec<SpiceLine>) -> Result<Self> {
         let pack = lines.len() >= PACK_THRESHOLD;
         let cards = Self::read(lines.into_iter().map(owned_line), Path::new("."), pack)?;
-        Self::from_cards(cards, None)
+        Self::from_cards(cards, None, ScopedValues::default())
     }
 
     /// Consume title-free, continuation-folded SPICE cards directly from
     /// source spans. Only ordinary cards need owned argument strings.
     pub fn from_stream<T: AsRef<str>>(
         lines: impl Iterator<Item = (T, Option<SourceLine>)>,
+    ) -> Result<Self> {
+        Self::read_stream(lines, ScopedValues::default())
+    }
+
+    /// Keep Gaussian means symbolic for nominal optimization and delta runs.
+    /// Sampled analyses must bind their draws before using the ordinary reader.
+    pub fn from_nominal_stream<T: AsRef<str>>(
+        lines: impl Iterator<Item = (T, Option<SourceLine>)>,
+    ) -> Result<Self> {
+        Self::read_stream(lines, ScopedValues::nominal_study())
+    }
+
+    fn read_stream<T: AsRef<str>>(
+        lines: impl Iterator<Item = (T, Option<SourceLine>)>,
+        initial: ScopedValues,
     ) -> Result<Self> {
         let pack = lines.size_hint().1.is_none_or(|n| n >= PACK_THRESHOLD);
         // Some callers retain only the folded, title-free deck. Number
@@ -1474,7 +1490,7 @@ impl SpiceTemplate {
                 }),
             )
         });
-        Self::from_cards(Self::read(lines, Path::new("."), pack)?, None)
+        Self::from_cards(Self::read(lines, Path::new("."), pack)?, None, initial)
     }
 
     fn read<T: AsRef<str>>(
@@ -1520,6 +1536,7 @@ impl SpiceTemplate {
     pub(super) fn from_cards(
         cards: Vec<Card>,
         spectre_params: Option<&BTreeMap<String, &str>>,
+        initial: ScopedValues,
     ) -> Result<Self> {
         let spectre = spectre_params.is_some();
         let mut scoped_globals = false;
@@ -1591,7 +1608,7 @@ impl SpiceTemplate {
             let mut reads = super::expr::TemperatureReads::default();
             if grid
                 .take_card_with_taint(&card.cmd, &card.args, declared_temp, |s, tainted| {
-                    super::expr::definition_value(s, &root.params, tainted, &mut reads)
+                    super::expr::definition_value(&initial, s, &root.params, tainted, &mut reads)
                 })
                 .map_err(at)?
             {
@@ -1651,6 +1668,7 @@ impl SpiceTemplate {
             }
         }
         Ok(Self {
+            initial,
             root,
             spectre,
             globals,
@@ -1710,7 +1728,7 @@ impl SpiceTemplate {
             }
             let mut reads = super::expr::TemperatureReads::default();
             grid.take_card_with_taint(&card.cmd, &card.args, self.declared_temp, |s, tainted| {
-                super::expr::definition_value(s, &defs, tainted, &mut reads)
+                super::expr::definition_value(&self.initial, s, &defs, tainted, &mut reads)
             })
             .map_err(|e| super::located(card.source.as_ref(), e))?;
             // An edit can activate a previously unused conditional operand.
@@ -1852,7 +1870,7 @@ impl SpiceTemplate {
                 ports: self.root.ports.clone(),
                 multiplier: 1.,
                 values: super::expr::resolve_with_taint(
-                    &ScopedValues::default(),
+                    &self.initial,
                     &self.root.params,
                     &overrides,
                     &self.root.origins,
@@ -4599,7 +4617,8 @@ Mfixed d g GND 0 GF180MCU_FD_PR__{alias}.01 l=2 w={{width}} nf=2"
 
     #[test]
     fn passive_model_names_do_not_shadow_bare_parameter_values() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("zams-passives-{}.sp", std::process::id()));
+        let path =
+            crate::native::temp_dir().join(format!("zams-passives-{}.sp", std::process::id()));
         std::fs::write(
             &path,
             "passive parameter scope

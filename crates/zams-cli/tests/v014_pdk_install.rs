@@ -584,7 +584,7 @@ fn cold_home_discovers_archive_and_ignores_relative_xdg_homes() {
     let bundle = root.join(&digest);
     success(f.archive_command(&digest).env("XDG_DATA_HOME", "relative"));
     assert_eq!(current_bundle_dir(&root).unwrap(), bundle);
-    let doctor = ["pdk", "doctor", "--format", "json"];
+    let doctor = ["pdk", "doctor", "--json"];
     for selected in [None, Some(root), Some(bundle.join("osdi"))] {
         let mut cmd = f.cli(&doctor);
         if let Some(path) = selected {
@@ -724,7 +724,7 @@ fn installing_cards_does_not_pin_an_obsolete_archive_engine() {
     f.write_manifest();
     let second = f.pack();
     success(&mut f.archive_command(&second));
-    let report = success(&mut f.cli(&["pdk", "doctor", "--format", "json"]));
+    let report = success(&mut f.cli(&["pdk", "doctor", "--json"]));
     assert!(
         report.contains(r#""gf180mcu":{"descriptor":"bsim4_ecl","installed":true"#),
         "{report}"
@@ -862,10 +862,7 @@ fn unsigned_v1_with_optional_vbic_and_no_license_passes_doctor() {
     .unwrap();
     let digest = f.pack();
     success(f.archive_command(&digest).arg("--dest").arg(&f.dest));
-    let report = success(
-        f.cli(&["pdk", "doctor", "--format", "json", "--dest"])
-            .arg(&f.dest),
-    );
+    let report = success(f.cli(&["pdk", "doctor", "--json", "--dest"]).arg(&f.dest));
     assert!(report.contains(vbic.filename()), "{report}");
 }
 

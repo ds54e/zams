@@ -35,7 +35,7 @@ fn fields(text: &str) -> BTreeMap<String, &str> {
 
 fn certificate(text: &str) -> BTreeMap<String, &str> {
     let doc = fields(text);
-    assert_eq!(doc["schema"], r#""zams.result/2""#);
+    assert_eq!(doc["schema"], r#""zams.result/3""#);
     assert_eq!(doc["status"], r#""PASS""#);
     assert_eq!(doc["exit_code"], "0");
     assert_eq!(doc["diagnostics"], "[]");

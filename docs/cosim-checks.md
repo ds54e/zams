@@ -67,10 +67,9 @@ An empty selection succeeds. Unknown literal names and malformed logs
 give exit 3, invalid options give exit 2 and output failures give exit 6.
 
 Use `--min-pulse-ps` to check complete logic pulses during cosimulation or
-event export. Both this option and `cosim --save-at` accept plain picoseconds
-and short SPICE durations with `f`, `p`, `n` or `u`. For example, `50`, `50p`,
-`50ps`, `0.05n` and `0.05ns` all mean 50 ps. A bare `m` still scales
-picoseconds by 0.001. Write `ms` for milliseconds.
+event export. This option accepts plain picoseconds or short SPICE durations.
+Use `--save-state FILE --save-at 50ps` to record a checkpoint. Include a time
+unit with `--save-at` for both `sim` and `cosim`.
 
 An `a2d` edge completes when the receiver reaches the opposite
 known level. For example, `0 → X → 1 → X → 0` measures from the 1 to the final
@@ -79,7 +78,7 @@ No complete pulse gives exit 5. A short pulse gives exit 1 and recording
 continues. Inspect `summary.pulse_violations` and up to 20 examples alongside
 the minimum width in `checks`.
 
-Repeat `-o` for a native `.xwf2` or `.zwf` recording, `.events`, `.vcd` and
+Repeat `-o` for a native `.zwf` recording, `.events`, `.vcd` and
 `.fst`. Native files publish before conversion. Recordings survive failed limits.
 A failed cold verification discards unverified results.
 Use `--no-wave` for scalars alone. A Monte Carlo run reports map violations
@@ -234,7 +233,7 @@ out an unstable pole.
   drives and linearizes the circuit at the accepted analog state.
 - Give each flag up to 64 strictly increasing exchange ticks from zero
   through transient stop. Sampled mode requires the sample grid or stop.
-  Omit `--sweep`, `--save-at`, `--restore` and `--incremental`.
+  Omit `--sweep`, `--save-at`, `--restart` and `--incremental`.
 - A slewing bridge, excessive drift or failed DC settlement check gives
   `ACTIMES_UNSETTLED` and a `null` sweep. Other snapshots remain available.
   Unsettled states and unresolved stability give exit 5. Instability gives
@@ -257,7 +256,7 @@ straddling the limit gives exit 5. Undeclared ports report `NOT_CHECKED`.
 Regenerate older images with `cosim --save-at PS FILE`. CKP4 records both
 the requested tick and the first sealed exchange at or after it. Multiply
 by `branch.tick_fs` for femtoseconds. The branch rollback count excludes
-the prefix. Plain `--restore FILE` permits HDL suffix edits and replays
+the prefix. Plain `--restart FILE` permits HDL suffix edits and replays
 the HDL prefix from time zero. Only the analog prefix is skipped.
 
 Add `--held-drive` to restore to stop digital execution at the cut.
@@ -290,7 +289,7 @@ inclusive, and on the sample grid in sampled mode. Repeating a held value
 still schedules an exchange and contributes zero to `effective_edges`.
 A header alone requests no changes. Combining a timeline with `--save-at`,
 `--sweep`, `--incremental` or `--held-drive` gives exit 2. A timeline
-with `--restore` also requires the saved peer digest, including HDL and
+with `--restart` also requires the saved peer digest, including HDL and
 literal ROM inputs, to match.
 
 Use `zams study branches study.json --out results --threads 4 --json` to

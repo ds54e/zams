@@ -44,14 +44,26 @@ fn tral_default_trace_and_disk() -> Result<()> {
         let mut disk = Vec::new();
         sim.save_analog(&mut disk)?;
         assert_eq!(sim.trajectory_hash, hash);
-        assert_eq!(disk.len(), len);
+        // Check the entire new policy field separately. Both its artifact
+        // digest and static_params_hash bind the compiler-specific .osdi.
+        let record = zams_api::encode_solvpol2(&sim.circuit.resolved_policy(&sim.config)?)
+            .map_err(crate::error)?;
+        assert_eq!(disk.len(), len + 8 + record.len());
+        let start = len - 16;
+        assert_eq!(
+            &disk[start..start + 8],
+            &(record.len() as u64).to_le_bytes()
+        );
+        assert_eq!(&disk[start + 8..disk.len() - 16], record);
         let (body, tail) = disk.split_last_chunk::<8>().unwrap();
         assert_eq!(*tail, crate::fnv1a(crate::FNV_OFFSET, body).to_le_bytes());
         assert_eq!(
             &body[16..24],
             &sim.checkpoint(&[])?.static_params_hash().to_le_bytes()
         );
-        let portable = crate::fnv1a(crate::fnv1a(crate::FNV_OFFSET, &body[..16]), &body[24..]);
+        let prefix = crate::fnv1a(crate::FNV_OFFSET, &body[..16]);
+        let payload = crate::fnv1a(prefix, &body[24..start]);
+        let portable = crate::fnv1a(payload, &body[body.len() - 8..]);
         assert_eq!(portable.to_le_bytes(), portable_checksum);
         let stats = sim.tral_stats();
         assert!(stats.latent_hits > 0);
@@ -457,9 +469,14 @@ fn certified_checkpoint_tags_counters_and_replay() -> Result<()> {
     let mut sim = make(certified())?;
     let old = plain.checkpoint(&[])?;
     let cp = sim.checkpoint(&[])?;
-    let base = old.static_params_hash();
-    let mut all = crate::fingerprint::Digest(base);
-    assert_ne!(cp.static_params_hash(), base);
+    let base = plain.test_params_with_policy(Some(&sim))?;
+    assert_ne!(base, old.static_params_hash());
+    assert_ne!(cp.static_params_hash(), old.static_params_hash());
+    let mut combined = make(certified())?;
+    combined.config.step_ladder = true;
+    combined.config.chord_depth = 2;
+    combined.config.condense = true;
+    let mut all = crate::fingerprint::Digest(plain.test_params_with_policy(Some(&combined))?);
     for (tag, value) in [
         (*b"STEPGRID", 8),
         (*b"CHORDDEP", 2),
@@ -472,10 +489,6 @@ fn certified_checkpoint_tags_counters_and_replay() -> Result<()> {
         assert_eq!(cp.static_params_hash() == single.0, tag == *b"TRALCERT");
         all.words(&pair);
     }
-    let mut combined = make(certified())?;
-    combined.config.step_ladder = true;
-    combined.config.chord_depth = 2;
-    combined.config.condense = true;
     assert_eq!(combined.checkpoint(&[])?.static_params_hash(), all.0);
     assert!(plain.resume(&cp).is_err());
     assert!(sim.resume(&old).is_err());

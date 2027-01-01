@@ -9,6 +9,9 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 cli, bundle = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -17,7 +20,7 @@ example = Path(__file__).resolve().parents[2] / "examples/hbmatch.scs"
 
 def both(deck, *args, command="hbmatch", error=None, code=0):
     def run(n):
-        p = subprocess.run([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, "--threads", str(n), *args],
+        p = run_report([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, "--threads", str(n), *args],
                            capture_output=True)
         if error:
             assert p.returncode and not p.stdout and error in p.stderr.decode(), p
@@ -30,7 +33,7 @@ def both(deck, *args, command="hbmatch", error=None, code=0):
 
 
 def rows(*args, **kwargs):
-    data = json.loads(both(*args, "--format", "json", **kwargs))
+    data = json.loads(both(*args, "--json", **kwargs))
     return [dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
 
 

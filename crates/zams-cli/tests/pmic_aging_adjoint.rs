@@ -4,6 +4,8 @@
 #[allow(dead_code)]
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -43,7 +45,7 @@ impl Case {
         let doc = run("1");
         assert_eq!(doc, run("4"));
         let doc = json::parse(&doc);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), args[0]);
         assert_eq!(doc["status"].string(), "COMPLETED");
         let s = &doc["summary"];
@@ -248,10 +250,7 @@ RL o 0 1k
             )
         };
         let one = report("1");
-        assert_eq!(
-            one,
-            report("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-        );
+        assert_eq!(one, result::serial_provenance(&report("4")));
         json::parse(&one)
     };
     for source in [

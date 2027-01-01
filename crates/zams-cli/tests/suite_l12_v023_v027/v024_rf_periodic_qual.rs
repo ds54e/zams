@@ -7,7 +7,7 @@ use std::{
 };
 use zams_solve::Complex64 as Z;
 
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "../support/json.rs"]
 mod json;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
@@ -24,18 +24,18 @@ fn run(deck: &str, network: Option<&str>, args: &[&str]) -> Output {
         fs::write(dir.join("dut.s2p"), data).unwrap();
     }
     let invoke = |threads: &str| {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&dir)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&dir)
             .args(args)
-            .args(
-                (!envelope)
-                    .then_some(["--format", "json"])
-                    .into_iter()
-                    .flatten(),
-            )
-            .args(["--netlist", "test.sp", "--threads", threads])
-            .output()
-            .unwrap()
+            .args(["--netlist", "test.sp", "--threads", threads]);
+        if !envelope {
+            cmd.args(["-o", "full.json"]);
+        }
+        let mut output = cmd.output().unwrap();
+        if !envelope && output.status.success() {
+            output.stdout = fs::read(dir.join("full.json")).unwrap();
+        }
+        output
     };
     let serial = invoke("1");
     let parallel = invoke("4");
@@ -43,13 +43,9 @@ fn run(deck: &str, network: Option<&str>, args: &[&str]) -> Output {
     // Require identical bytes even for signed zeros, nulls and diagnostics.
     assert_eq!(serial.status, parallel.status, "{args:?}");
     assert_eq!(serial.stderr, parallel.stderr, "{args:?}");
-    assert!(
-        if envelope {
-            String::from_utf8_lossy(&serial.stdout).replace(r#""threads":1"#, r#""threads":4"#)
-                == String::from_utf8_lossy(&parallel.stdout)
-        } else {
-            serial.stdout == parallel.stdout
-        },
+    assert_eq!(
+        String::from_utf8_lossy(&serial.stdout),
+        crate::result::serial_provenance(std::str::from_utf8(&parallel.stdout).unwrap()),
         "{args:?} changed between 1T and 4T"
     );
     serial
@@ -64,7 +60,7 @@ impl Table {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let table = Self(json::parse(std::str::from_utf8(&out.stdout).unwrap()));
+        let table = Self(json::sweep_table(std::str::from_utf8(&out.stdout).unwrap()));
         assert!(!table.rows().is_empty());
         table
     }
@@ -745,20 +741,25 @@ Ydut a 0 b 0 nport file=\"dut.s2p\"
 
 fn accepted_network(data: &str, fmax: f64) -> Table {
     let out = run(NPORT, Some(data), &["sp"]);
-    let err = std::str::from_utf8(&out.stderr).unwrap();
+    assert!(out.stderr.is_empty());
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let diagnostics = report["diagnostics"].array();
     if fmax < 3e6 {
         // Even a constant fit is extrapolated beyond the last measurement.
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"].string(), "NPORT_OUT_OF_BAND");
+        assert_eq!(diagnostics[0]["severity"].string(), "warning");
+        let err = diagnostics[0]["message"].string();
         assert_eq!(err.lines().count(), 1, "{err}");
-        assert!(err.starts_with("warning: "), "{err}");
         assert!(err.contains("test.sp:4: nport ydut extrapolates "), "{err}");
         assert!(
-            err.trim_end().ends_with(&format!(
+            err.ends_with(&format!(
                 "dut.s2p to 3e6 Hz beyond Touchstone fmax {fmax:e} Hz"
             )),
             "{err}"
         );
     } else {
-        assert!(err.is_empty(), "{err}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
     let sp = Table::read(out);
     assert_eq!(sp.rows().len(), 5);

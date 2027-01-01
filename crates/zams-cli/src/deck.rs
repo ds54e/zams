@@ -1092,7 +1092,7 @@ impl LoadedDeck {
             .and_then(|h| h.get(16..24))
         {
             let saved = u64::from_le_bytes(word.try_into()?);
-            if (1..=20).contains(&saved) {
+            if (1..=256).contains(&saved) {
                 config.osdi_workers = saved as usize;
             }
         }
@@ -1974,6 +1974,18 @@ impl<'a> DeckPlan<'a> {
         Self::with_grid_ledger(cards, flags, parasitics, None, "tran")
     }
 
+    // A scope audit binds both source views without selecting an analysis
+    // or imposing simulation grid limits on the declared transient.
+    pub(crate) fn for_scope(
+        cards: &'a crate::cards::Cards,
+        flags: &'a BTreeMap<String, String>,
+        parasitics: Option<Arc<crate::rc::Network>>,
+    ) -> Result<Self> {
+        let mut plan = Self::new(cards, flags, parasitics)?;
+        plan.requested = "scope".into();
+        Ok(plan)
+    }
+
     pub(crate) fn with_grid_ledger(
         cards: &'a crate::cards::Cards,
         flags: &'a BTreeMap<String, String>,
@@ -2419,7 +2431,7 @@ impl<'a> DeckPlan<'a> {
                 crate::limits::transient(step, stop)?;
             }
         }
-        let uic = startup.resolve(self.flags, self.transient)?;
+        let uic = startup.resolve(self.flags, self.transient || self.requested == "scope")?;
         if self.transient && deck.has_tline_ic() {
             // The CLI strips UIC from the window and resolves it with --uic.
             // The line builder needs that choice before stamping the ports.
@@ -3590,6 +3602,8 @@ X1 out cell";
         let sidecar = path.with_added_extension("sha256");
         std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
         let request = LibraryRequest::from_sidecar(&path, false)?;
+        #[cfg(not(target_os = "linux"))]
+        zams_osdi::set_staging_directory(std::env::temp_dir());
         std::fs::write(&path, b"replaced")?;
         std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
         let error = crate::front::ModelRouter::load_libraries(

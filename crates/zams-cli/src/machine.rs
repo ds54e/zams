@@ -32,42 +32,17 @@ impl FileKind {
             "raw" => Self::Raw,
             "csv" => Self::Csv,
             "npy" => Self::Npy,
-            "zwf" | "xwf2" => Self::Zwf,
+            "zwf" => Self::Zwf,
             "fst" => Self::Fst,
             "vcd" => Self::Vcd,
             "json" => Self::Json,
-            _ => return Err("expected -o FILE.raw|.csv|.npy|.zwf|.xwf2|.fst|.vcd|.json".into()),
+            _ => return Err("expected -o FILE.raw|.csv|.npy|.zwf|.fst|.vcd|.json".into()),
         })
     }
 }
 
 fn presentation(command: &str, flag: &str) -> bool {
     flag == "-o" || flag == "--out" && !matches!(command, "study" | "wave" | "char" | "pdk")
-}
-
-// Only these public aliases select the unified result. Other --format
-// options (e.g. wave export) describe the artifact itself.
-fn aliases(command: &str, sub: &str) -> bool {
-    matches!(command, "op" | "dc" | "sim" | "tran") || command == "wave" && sub == "query"
-}
-
-pub fn presentation_mode(args: &[String]) -> (bool, bool) {
-    let explicit = args.iter().any(|a| a == "--json");
-    let mut words = args.iter().filter(|a| *a != "--json").map(String::as_str);
-    let command = words.next().unwrap_or_default();
-    if explicit || !aliases(command, words.next().unwrap_or_default()) {
-        return (explicit, false);
-    }
-    let file = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str());
-    let json_out = file("--json-out");
-    let format = file("--format") == Some("json");
-    let stdout = json_out == Some("-")
-        || format && (command != "wave" || file("--out").is_none_or(|s| s == "-"));
-    let sim_csv = matches!(command, "sim" | "tran")
-        && json_out.is_some()
-        && !stdout
-        && !args.iter().any(|a| presentation(command, a));
-    (stdout, sim_csv)
 }
 
 // Keep presentation flags in the power-fsm input slot for the study parser.
@@ -131,12 +106,10 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                         | "-r"
                         | "--save-state"
                         | "--checkpoint-on-failure"
-                        | "--profile-phase0"
                         | "--touchstone"
                         | "--lyrdb"
                         | "--wave-in"
                         | "--restart"
-                        | "--restore"
                         | "--config"
                         | "--manifest"
                         | "--typed-vams"
@@ -153,8 +126,6 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
 pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
     let mut words = args.iter().filter(|a| *a != "--json").map(String::as_str);
     let command = words.next().unwrap_or_default();
-    let alias = aliases(command, words.next().unwrap_or_default());
-    let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
     let mut capture = false;
     let mut reports = Vec::new();
     let batch = crate::batch_plan::handles(args);
@@ -163,9 +134,7 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
         if input.is_some_and(|n| i == n || (i == n + 1 && args[n] == "--")) {
             continue;
         }
-        let report =
-            alias && (arg == "--json-out" || command == "wave" && arg == "--out" && format_json);
-        let (value, position) = if report || presentation(command, arg) {
+        let (value, position) = if presentation(command, arg) {
             let Some(file) = args.get(i + 1) else {
                 continue;
             };
@@ -182,13 +151,8 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
             continue;
         };
         let path = Path::new(value);
-        let kind = if report {
-            FileKind::Json
-        } else {
-            let Ok(kind) = FileKind::parse(path) else {
-                continue;
-            };
-            kind
+        let Ok(kind) = FileKind::parse(path) else {
+            continue;
         };
         capture |= matches!(kind, FileKind::Csv | FileKind::Json);
         if kind != FileKind::Json || value.starts_with('-') || value.trim().is_empty() {
@@ -269,28 +233,6 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
         .cloned()
         .unwrap_or_default();
     let has = |key: &str| args.iter().any(|a| a == key);
-    let alias = aliases(&command, &sub);
-    // Diagnose a shared destination before sp or hb rejects the --json-out alias.
-    if matches!(command.as_str(), "sp" | "hb") {
-        let value = |flag: &str| {
-            args.iter().enumerate().find_map(|(i, arg)| {
-                if arg == flag {
-                    args.get(i + 1).map(String::as_str)
-                } else {
-                    arg.strip_prefix(flag)?.strip_prefix('=')
-                }
-            })
-        };
-        if let (Some(network), Some(report)) = (value("--touchstone"), value("--json-out")) {
-            let destination =
-                |s: &str| regular_output_path(Path::new(s)).unwrap_or_else(|_| s.into());
-            if destination(network) == destination(report) {
-                return Err("duplicate output path for --touchstone and --json-out. Use -o FILE.json for a separate report".into());
-            }
-        }
-    }
-    let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
-    let mut json_out = false;
     let event_query = command == "wave" && sub == "query" && has("--events");
     if matches!(command.as_str(), "op" | "dc") && has("--cmin") {
         return Err(
@@ -314,21 +256,10 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
         if arg == "--json" {
             continue;
         }
-        if alias && arg == "--format" && format_json && matches!(command.as_str(), "sim" | "tran") {
-            if iter.next().as_deref() != Some("json") {
-                return Err("expected --format json".into());
-            }
-            continue;
-        }
-        let report_file =
-            alias && (arg == "--json-out" || command == "wave" && arg == "--out" && format_json);
-        if report_file && std::mem::replace(&mut json_out, true) {
-            return Err("duplicate JSON output".into());
-        }
-        if report_file || presentation(&command, &arg) {
+        if presentation(&command, &arg) {
             let file = iter
                 .next()
-                .filter(|s| !s.starts_with('-') || report_file && s == "-")
+                .filter(|s| !s.starts_with('-'))
                 .ok_or("missing output file")?;
             if file == "-" {
                 continue;
@@ -337,10 +268,6 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
             let key = regular_output_path(path).map_err(outcome::output)?;
             if !paths.insert(key.clone()) {
                 return Err("duplicate output path".into());
-            }
-            if report_file {
-                files.insert(key);
-                continue;
             }
             if command == "cosim" && path.extension().is_some_and(|s| s == "events") {
                 result.extend(["--event-log".into(), file]);
@@ -357,13 +284,13 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
                 }
                 ("cosim", FileKind::Vcd) => "--vcd-out",
                 ("cosim", FileKind::Fst) => "--fst-out",
-                ("cosim" | "sim" | "tran", FileKind::Zwf) => "--wave-out",
+                ("cosim" | "sim", FileKind::Zwf) => "--wave-out",
                 ("wave", FileKind::Csv) if event_query => "--out",
                 ("wave", _) if sub != "query" => "--out",
                 (_, FileKind::Raw) => "--raw-out",
                 (
-                    "sim" | "tran" | "op" | "dc" | "ac" | "noise" | "stb" | "eye" | "sens" | "rf"
-                    | "pss" | "hb" | "sp" | "mc" | "mismatch" | "wave" | "cosim",
+                    "sim" | "op" | "dc" | "ac" | "noise" | "stb" | "eye" | "sens" | "rf" | "pss"
+                    | "hb" | "sp" | "mc" | "mismatch" | "wave" | "cosim",
                     FileKind::Csv,
                 ) if command != "cosim" || sweep => {
                     files.insert(key.clone());
@@ -406,11 +333,8 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     let has = |key: &str| args.iter().any(|a| a == key);
     if native && !has("--format") {
         args.push("--json".into())
-    } else if (matches!(command.as_str(), "sim" | "tran") && !has("--soa")
-        || command == "study" && sub == "sim")
-        && !has("--json-out")
-    {
-        args.extend(["--json-out".into(), "-".into()]);
+    } else if command == "sim" && !has("--soa") {
+        args.push("--json".into());
     } else if !has("--format")
         && (matches!(
             command.as_str(),
@@ -613,11 +537,7 @@ fn run(
     let lookup;
     let mut fields = fields;
     fields.remove("schema_version");
-    let analysis = quoted(if command == "sim" || command == "tran" {
-        "tran"
-    } else {
-        command
-    });
+    let analysis = quoted(if command == "sim" { "tran" } else { command });
     let analysis = fields.remove("analysis").unwrap_or(&analysis);
     let coords = fields
         .remove("coordinates")
@@ -744,6 +664,43 @@ impl StudyChecks {
         }
         Ok(())
     }
+}
+
+pub(crate) fn manifest(r: &Outcome, checked: bool) -> Result<zams_api::result_v3::ResultV3> {
+    use zams_api::result_v3::{Determinism, ResultV3, VerificationVerdict};
+    let fp_control_word_ok = zams_solve::determinism_cert::fp_control_word_ok();
+    let mut determinism = r.determinism.clone().unwrap_or(Determinism {
+        thread_count: r.threads,
+        trajectory_hash: None,
+        fp_control_word_ok,
+    });
+    determinism.fp_control_word_ok &= fp_control_word_ok;
+    let git_sha = option_env!("BUILD_GIT_SHA").filter(|sha| !sha.bytes().all(|b| b == b'0'));
+    // A passing command check (e.g. static inspection) need not have run
+    // a transient. Only award verification credit for complete evidence.
+    let missing = r
+        .policy
+        .as_ref()
+        .and_then(|p| p.solvpol2_sha256.as_ref())
+        .is_none()
+        || determinism.thread_count.is_none()
+        || determinism.trajectory_hash.is_none();
+    let mut result = ResultV3::from_v2(
+        r.result_v2(checked && !missing),
+        git_sha,
+        r.policy.clone(),
+        determinism,
+        None,
+    )?;
+    if checked && r.exit == Exit::Ok {
+        if git_sha.is_none() {
+            return Err("missing build Git identity for PASS".into());
+        }
+        if missing {
+            result.verdict = VerificationVerdict::Incomplete;
+        }
+    }
+    Ok(result)
 }
 
 pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<String> {
@@ -899,8 +856,12 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
     let extra = entries(r.provenance.iter().map(|(k, v)| (k, report_value(v))));
     let sep = if extra.is_empty() { "" } else { "," };
     let summary = entries(summary.iter().map(|(k, v)| (k, *v)));
+    let manifest = manifest(r, checked)?.to_json()?;
+    let fields = manifest
+        .strip_suffix('}')
+        .ok_or("invalid result manifest")?;
     Ok(format!(
-        r#"{{"schema":"zams.result/2","command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
+        r#"{fields},"command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
         quoted(command),
         r.exit.status(checked),
         r.exit as u8,
@@ -1037,7 +998,7 @@ pub fn finish(command: &str, args: &[String]) -> String {
     if exit == Exit::Usage && outcome::report().json_files.iter().any(|p| p.exists()) {
         let mut words = args.iter().filter(|a| *a != "--json").skip(1);
         while let Some(arg) = words.next() {
-            if presentation(command, arg) || arg == "--json-out" {
+            if presentation(command, arg) {
                 words.next();
                 continue;
             }
@@ -1067,6 +1028,9 @@ pub fn finish(command: &str, args: &[String]) -> String {
     let mut r = outcome::report();
     render(command, &text, &r, true).unwrap_or_else(|e| {
         r.record(Exit::Exec, &e.to_string());
+        // Malformed evidence must not prevent the error envelope itself.
+        r.determinism = None;
+        r.policy = None;
         render(command, "", &r, true).expect("empty report")
     })
 }

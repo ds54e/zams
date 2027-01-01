@@ -344,9 +344,9 @@ Rc out R2:1 300",
         "--parasitics",
         "pins.spef",
         "--wave-out",
-        "out.xwf2",
+        "out.zwf",
     ]);
-    b.ok(&["wave", "query", "out.xwf2", "--probe", "v(out)"]);
+    b.ok(&["wave", "query", "out.zwf", "--probe", "v(out)"]);
 
     // An unlisted capacitor keeps a terminal on the port. Save it once
     // for a wildcard and respect an explicit selection that omits it.

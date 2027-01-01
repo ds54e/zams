@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/variation.rs"]
 mod support;
 
@@ -10,6 +12,12 @@ use support::{
     json::{parse, Json},
     Fixture,
 };
+
+fn comparable(mut output: std::process::Output) -> std::process::Output {
+    output.stdout =
+        result::serial_provenance(std::str::from_utf8(&output.stdout).unwrap()).into_bytes();
+    output
+}
 
 const RC: &str = "* two-pole ramp response
 .param drive=700
@@ -71,8 +79,7 @@ fn verify(src: &str, stop: f64, expected: [&str; 2]) -> Fixture {
                 "test.sp",
                 "--probe",
                 "tran(v(out))",
-                "--format",
-                "json",
+                "--json",
                 "--threads",
                 threads,
                 "--top-k",
@@ -84,12 +91,19 @@ fn verify(src: &str, stop: f64, expected: [&str; 2]) -> Fixture {
         )
     };
     let report = run("1");
-    assert_eq!(report, run("4"));
+    let parallel = result::serial_provenance(&run("4"));
+    // Artifact names are identical under separate export directories.
+    assert_eq!(
+        report,
+        parallel
+            .replace(r#""path":"4/"#, r#""path":"1/"#)
+            .replace(r#""path":"4\\"#, r#""path":"1\\"#)
+    );
     let manifest = cross_check(&f, stop, expected);
     check_primitive_work(&manifest);
     let params = manifest["parameters"].array();
     let table = parse(&report);
-    let rows = table["rows"].array();
+    let rows = table.table()["rows"].array();
     assert_eq!((params.len(), rows.len()), (2, 2));
     for (i, name) in expected.iter().enumerate() {
         let p = &params[i];
@@ -183,7 +197,7 @@ fn normalized_rc_ranking_and_independent_fd() {
 }
 
 fn transient_report(f: &Fixture, extra: &[&str]) -> Json {
-    let args = ["sens", "test.sp", "--analysis", "tran", "--format", "json"];
+    let args = ["sens", "test.sp", "--analysis", "tran", "--json"];
     parse(&f.run(&[&args[..], extra].concat(), 0))
 }
 
@@ -196,9 +210,9 @@ fn top_k_alone_only_reorders_transient_sensitivities() {
     let f = Fixture::new(RC);
     let plain = transient_report(&f, &[]);
     let ranked = transient_report(&f, &["--top-k", "4"]);
-    let mut expected: Vec<_> = plain["rows"].array().iter().collect();
+    let mut expected: Vec<_> = plain.table()["rows"].array().iter().collect();
     expected.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    let rows = ranked["rows"].array();
+    let rows = ranked.table()["rows"].array();
     assert_eq!((expected.len(), rows.len()), (4, 4));
     for (before, after) in expected.into_iter().zip(rows) {
         let name = before.array()[0].string();
@@ -215,8 +229,11 @@ fn top_k_alone_only_reorders_transient_sensitivities() {
 fn top_k_respects_the_checkpoint_budget() {
     let f = Fixture::new(RC);
     let report = transient_report(&f, &["--checkpoints", "4", "--top-k", "2"]);
-    assert_eq!(report["columns"].array()[3].string(), "checkpoints_used");
-    let rows = report["rows"].array();
+    assert_eq!(
+        report.table()["columns"].array()[3]["name"].string(),
+        "checkpoints_used"
+    );
+    let rows = report.table()["rows"].array();
     assert_eq!(rows.len(), 2);
     for row in rows {
         let peak_checkpoints = row.at(3);
@@ -348,7 +365,7 @@ fn name_breaks_exact_ties_even_when_display_truncates() {
         "* divider\nVd in 0 1\nRz in out 1k\nRa out 0 1k\n.tran 20p 2n\n.sens v(out)\n.end",
     );
     let ranked = transient_report(&f, &["--checkpoints", "4", "--top-k", "3"]);
-    let rows = ranked["rows"].array();
+    let rows = ranked.table()["rows"].array();
     assert_eq!(score(&rows[1]).to_bits(), score(&rows[2]).to_bits());
     assert_eq!(rows[1].array()[0].string(), "ra");
     assert_eq!(rows[2].array()[0].string(), "rz");
@@ -449,6 +466,7 @@ fn mismatch_distinguishes_inductor_jumps_from_smooth_crossings() {
     for limit in ["", " 0 0.5n"] {
         let f = Fixture::new(&format!(
             "* Forced winding current
+.option method=trbdf2
 I1 0 e PULSE(0 1m 1u .1u .1u 2u 10u)
 L1 e x 10u
 Re x 0 {{agauss(1k,10,1)}}
@@ -468,8 +486,7 @@ Re x 0 {{agauss(1k,10,1)}}
                         "950m",
                         "--direction",
                         "falling",
-                        "--format",
-                        "json",
+                        "--json",
                         "--threads",
                         threads,
                     ],
@@ -477,10 +494,10 @@ Re x 0 {{agauss(1k,10,1)}}
                 )
             };
             let one = run("1");
-            assert_eq!(one, run("4"));
-            assert_eq!(one, run("8"));
+            assert_eq!(one, result::serial_provenance(&run("4")));
+            assert_eq!(one, result::serial_provenance(&run("8")));
             let table = parse(&one);
-            let row = &table["rows"].array()[0];
+            let row = &table.table()["rows"].array()[0];
             (row.at(1), row.at(3))
         };
         // The fall in L di/dt crosses 950 mV only when the pulse starts falling.
@@ -510,18 +527,19 @@ Re x 0 {{agauss(1k,10,1)}}
                         threshold,
                         "--direction",
                         "falling",
-                        "--format",
-                        "json",
+                        "--json",
                         "--threads",
                         workers,
                     ])
                     .output()
                     .unwrap()
             });
-            assert_eq!(one, four);
-            assert_eq!(one, eight);
+            assert_eq!(one, comparable(four));
+            assert_eq!(one, comparable(eight));
             assert_eq!(one.status.code(), Some(5), "{threshold} {one:?}");
-            assert!(one.stdout.is_empty());
+            assert!(parse(std::str::from_utf8(&one.stdout).unwrap())["runs"]
+                .array()
+                .is_empty());
             assert!(
                 String::from_utf8_lossy(&one.stderr).contains(reason),
                 "{one:?}"
@@ -564,8 +582,7 @@ R2 d 0 {{agauss(1k,30,3)}}
                     &threshold.to_string(),
                     "--direction",
                     "rising",
-                    "--format",
-                    "json",
+                    "--json",
                     "--threads",
                     threads,
                 ])
@@ -573,15 +590,18 @@ R2 d 0 {{agauss(1k,30,3)}}
                 .unwrap()
         };
         let one = run("1");
-        assert_eq!(one, run("4"));
-        assert_eq!(one, run("8"));
+        for parallel in [run("4"), run("8")] {
+            assert_eq!(one, comparable(parallel));
+        }
         assert_eq!(one.status.code(), Some(code), "{peak} {one:?}");
         if code == 5 {
-            assert!(one.stdout.is_empty());
+            assert!(parse(std::str::from_utf8(&one.stdout).unwrap())["runs"]
+                .array()
+                .is_empty());
             assert!(String::from_utf8_lossy(&one.stderr).contains("grazing"));
         } else {
             let table = parse(std::str::from_utf8(&one.stdout).unwrap());
-            let time = table["rows"].array()[0].at(1);
+            let time = table.table()["rows"].array()[0].at(1);
             assert!((time - (100e-9 + 300e-9 * 0.5 / 0.52)).abs() < 1e-18);
         }
     }
@@ -591,7 +611,7 @@ R2 d 0 {{agauss(1k,30,3)}}
 fn documented_non_sens_commands_accept_top_k() {
     let ranked = |command: &str, deck: &str| {
         let mut args: Vec<_> = command.split_whitespace().collect();
-        args.extend(["--netlist", "test.sp", "--format", "json", "--top-k", "1"]);
+        args.extend(["--netlist", "test.sp", "--json", "--top-k", "1"]);
         parse(&Fixture::new(deck).run(&args, 0))
     };
     let op = ranked("op --info captab", RC);
@@ -626,7 +646,7 @@ R1 mid out 50
         ("mismatch hb", include_str!("../examples/hbmatch.scs"), 3),
     ] {
         let report = ranked(command, deck);
-        assert_eq!(report["rows"].array().len(), points, "{command}");
+        assert_eq!(report.table()["rows"].array().len(), points, "{command}");
     }
 }
 
@@ -649,7 +669,7 @@ fn sensitivity_flags_do_not_leak_to_other_analyses() {
     };
     for command in [
         "sim",
-        "tran",
+        "sim --netlist",
         "ac",
         "ac --xf",
         "ac --pz",

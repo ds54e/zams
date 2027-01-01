@@ -415,7 +415,7 @@ fn four_state_bus_round_trips_msb_first_at_one_and_four_threads() {
         ],
     ]
     .concat();
-    let out = parity(&b, &args, 0, &["cosim.events", "cosim.xwf2", "bus.vcd"]);
+    let out = parity(&b, &args, 0, &["cosim.events", "cosim.zwf", "bus.vcd"]);
     assert!(String::from_utf8(out.stdout)
         .unwrap()
         .contains("effective_edges=5\n"));
@@ -455,7 +455,7 @@ fn four_state_bus_round_trips_msb_first_at_one_and_four_threads() {
         &[
             "wave",
             "export",
-            "cosim.xwf2",
+            "cosim.zwf",
             "--format",
             "vcd",
             "--events",

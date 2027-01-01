@@ -115,6 +115,14 @@ fn event_digest(time: f64, events: &[(f64, &[u8])]) -> Result<Cow<'static, str>>
         .map_err(cache_error)
 }
 
+/// Hosts without procfs supply the executable to hash for local builds.
+#[cfg(not(target_os = "linux"))]
+static HOST_IMAGE: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(not(target_os = "linux"))]
+pub fn set_host_executable(path: PathBuf) {
+    let _ = HOST_IMAGE.set(path);
+}
+
 fn build_identity() -> Result<&'static str> {
     if let Some(sha) = option_env!("ZAMS_BUILD_SHA") {
         return Ok(sha);
@@ -127,7 +135,9 @@ fn build_identity() -> Result<&'static str> {
             #[cfg(target_os = "linux")]
             let image = File::open("/proc/self/exe")?;
             #[cfg(not(target_os = "linux"))]
-            let image = File::open(std::env::current_exe()?)?;
+            let image = File::open(HOST_IMAGE.get().ok_or_else(|| {
+                io::Error::other("host executable unavailable for build fingerprint")
+            })?)?;
             sha256::digest(io::BufReader::new(image))
         })
         .as_deref()
@@ -173,7 +183,7 @@ impl PrefixCacheKey {
             return Err(error("invalid prefix cache inputs"));
         }
         let mut w = Encoder(Vec::with_capacity(1024));
-        w.blob(b"zams/prefix/v6");
+        w.blob(b"zams/prefix/v7");
         w.blob(env!("CARGO_PKG_VERSION").as_bytes());
         w.blob(inputs.solver_version.as_bytes());
         w.blob(inputs.build_fingerprint.as_bytes());
@@ -277,6 +287,12 @@ fn encode_config(c: &Config, w: &mut Encoder) {
     if c.reduced_newton {
         w.word(crate::circuit::PASSIVE_BORDER_TAG);
     }
+    // Preserve legacy keys when step policy follows the Newton selection.
+    if c.mx_step_policy
+        .is_some_and(|enabled| enabled != c.reduced_newton)
+    {
+        w.word(u64::from_le_bytes(*b"MXSTEP01"));
+    }
     if c.sqrt2_ladder() {
         w.word(u64::from_le_bytes(*b"SQRT2GR1"));
     }
@@ -372,6 +388,121 @@ impl Encoder {
     }
 }
 
+impl Circuit {
+    /// Resolve against the optimized, assembled circuit. Neither output selection
+    /// nor worker scheduling is part of the numerical policy.
+    pub fn resolved_policy(&self, config: &Config) -> Result<zams_api::ResolvedSolverPolicy> {
+        self.policy_for(config, &self.solver_policy()?)
+    }
+
+    fn policy_for(
+        &self,
+        config: &Config,
+        policy: &zams_api::SolverPolicy,
+    ) -> Result<zams_api::ResolvedSolverPolicy> {
+        use zams_api::solvpol2 as p;
+        let crate::PolicyInputs {
+            preset,
+            cmin,
+            v_bypass,
+            tighten_initial_dc,
+            mx_lumping,
+            fold,
+            prune_stubs,
+            rc_fmax,
+            ngspice_compat,
+            strict_dc_float,
+            shunt_policy,
+        } = config.policy_inputs;
+        let core = CoreFingerprint::get(&self.core)?;
+        let mx_step_policy = match self.reduced_preset {
+            Some(ReducedPreset::Ax) => p::MxStepPolicy::Ax,
+            Some(ReducedPreset::Mx { reference_max_step }) => {
+                p::MxStepPolicy::Mx { reference_max_step }
+            }
+            None if config.mx_step_policy == Some(true) => p::MxStepPolicy::Ax,
+            None => p::MxStepPolicy::Off,
+        };
+        let tral = self.tral.map(|t| p::TralPolicy {
+            rho_v: t.rho_v,
+            max_latent_steps: t.max_latent_steps,
+            enable_incremental_scatter: t.enable_incremental_scatter,
+            certify: t.certify,
+        });
+        Ok(p::ResolvedSolverPolicy {
+            preset,
+            method: match config.method {
+                crate::Method::TrBdf2 => p::Method::TrBdf2,
+                crate::Method::Trapezoidal => p::Method::Trapezoidal,
+                crate::Method::SpiceTrap => p::Method::SpiceTrap,
+                crate::Method::Gear2 => p::Method::Gear2,
+                crate::Method::BackwardEuler => p::Method::BackwardEuler,
+            },
+            errpreset: match config.errpreset {
+                crate::ErrPreset::Moderate => p::ErrPreset::Moderate,
+                crate::ErrPreset::Conservative => p::ErrPreset::Conservative,
+                crate::ErrPreset::Liberal => p::ErrPreset::Liberal,
+            },
+            reltol: config.rtol,
+            abstol: self.newton_tolerances()[1],
+            vntol: config.atol,
+            chgtol: config.chgtol,
+            trtol: config.trtol,
+            max_step: config.max_step,
+            max_step_scale: if matches!(mx_step_policy, p::MxStepPolicy::Mx { .. }) {
+                policy.env.max_step
+            } else {
+                1.
+            },
+            cmin,
+            uic: config.uic,
+            v_bypass,
+            adapter_mode: policy.adapter,
+            step_ladder: if !config.step_ladder {
+                p::StepLadder::Off
+            } else if config.sqrt2_ladder() {
+                p::StepLadder::Sqrt2
+            } else {
+                p::StepLadder::EighthOctave
+            },
+            chord_depth: config.chord_depth,
+            mx_step_policy,
+            tighten_initial_dc,
+            mx_lumping,
+            tral,
+            reduced_newton: config.reduced_newton,
+            fold,
+            prune_stubs,
+            rc_fmax,
+            dormancy: policy.adapter == zams_api::AdapterMode::Vx,
+            sparse_lu_mode: match config.sparse_lu_mode {
+                crate::SparseLuMode::CrossStageRefactor => p::SparseLuMode::CrossStageRefactor,
+                crate::SparseLuMode::FullFactorPerStage => p::SparseLuMode::FullFactorPerStage,
+                crate::SparseLuMode::StaleLuGmres => p::SparseLuMode::StaleLuGmres,
+            },
+            ordering_policy: match config.ordering_policy {
+                crate::OrderingPolicy::AmdDefault => p::OrderingPolicy::AmdDefault,
+                crate::OrderingPolicy::NestedDissection => p::OrderingPolicy::NestedDissection,
+                crate::OrderingPolicy::AutoPex => p::OrderingPolicy::AutoPex,
+            },
+            fast_residual: zams_osdi::MappedStamp::fast_residual_enabled(config.reduced_newton),
+            ngspice_compat,
+            strict_dc_float,
+            shunt_policy,
+            topology_digest: core.topology,
+            artifact_digest: core.artifacts,
+        })
+    }
+
+    pub(crate) fn policy_record(
+        &self,
+        config: &Config,
+        policy: &zams_api::SolverPolicy,
+    ) -> Result<Vec<u8>> {
+        zams_api::encode_solvpol2(&self.policy_for(config, policy)?).map_err(error)
+    }
+}
+
 fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encoder) -> Result<()> {
     let circuit = &sim.circuit;
     // Channel models, switches, drivers and transitions use the checkpoint
@@ -417,7 +548,7 @@ fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encod
     } else {
         w.floats(&[]);
     }
-    policy.encode(|word| w.word(word));
+    w.blob(&circuit.policy_record(&sim.config, policy)?);
     Ok(())
 }
 
@@ -427,6 +558,8 @@ fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encod
 struct CoreFingerprint {
     owner: Weak<super::Core>,
     digest: String,
+    topology: [u8; 32],
+    artifacts: [u8; 32],
     blocks: Mutex<BTreeMap<(usize, usize), String>>,
 }
 
@@ -446,9 +579,29 @@ impl CoreFingerprint {
         let mut w = Encoder(Vec::with_capacity(1024));
         w.blob(b"zams/prefix/core/v1");
         encode_core(core, &mut w)?;
+        let digest = sha256::digest(w.0.as_slice()).map_err(cache_error)?;
+        let mut topology = [0; 32];
+        for (byte, hex) in topology
+            .iter_mut()
+            .zip(digest.as_bytes().as_chunks::<2>().0)
+        {
+            *byte = u8::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap();
+        }
+        let mut artifacts = Encoder(Vec::new());
+        for (recipe, _) in core.recipes.iter() {
+            artifacts.blob(
+                recipe
+                    .library
+                    .sha256()
+                    .ok_or_else(|| error("missing OSDI SHA-256"))?
+                    .as_bytes(),
+            );
+        }
         let fingerprint = Arc::new(Self {
             owner: Arc::downgrade(core),
-            digest: sha256::digest(w.0.as_slice()).map_err(cache_error)?,
+            digest,
+            topology,
+            artifacts: zams_api::solvpol2::digest_bytes(&artifacts.0),
             blocks: Mutex::default(),
         });
         *slot.lock().unwrap() = Some(Arc::clone(&fingerprint));

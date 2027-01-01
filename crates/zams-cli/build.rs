@@ -1,5 +1,57 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Shared targets can also move between checkouts with older ref mtimes.
+    println!("cargo:rerun-if-env-changed=PWD");
+    println!("cargo:rerun-if-env-changed=ZAMS_BUILD_SHA");
+
+    // A linked worktree may keep HEAD and the branch in different directories.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let valid_sha = |sha: &String| {
+        sha.len() == 40
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && sha.bytes().any(|b| b != b'0')
+    };
+    // A container may see a checkout owned by the host user, or have no Git.
+    let head = git(&["rev-parse", "HEAD"])
+        .filter(valid_sha)
+        .or_else(|| git(&["-c", "safe.directory=*", "rev-parse", "HEAD"]).filter(valid_sha))
+        .or_else(|| {
+            std::env::var("ZAMS_BUILD_SHA")
+                .ok()
+                .map(|sha| sha.trim().to_owned())
+                .filter(valid_sha)
+        });
+    if let Some(head) = head {
+        println!("cargo:rustc-env=BUILD_GIT_SHA={head}");
+        // Packing can remove a loose ref without modifying HEAD. Track the
+        // common packed file when present and the loose path even if packed.
+        for name in [
+            Some("HEAD".to_owned()),
+            git(&["symbolic-ref", "-q", "HEAD"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", &name]) {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+        if let Some(path) = git(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "packed-refs",
+        ]) {
+            if std::path::Path::new(&path).is_file() {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    }
 
     // Include the actual Cargo target in offline Verilog-A cache identities.
     println!(

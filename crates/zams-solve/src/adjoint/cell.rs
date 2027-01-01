@@ -1358,7 +1358,7 @@ fn linearize_step_with_pool(
     }
     if let Some(old) = &step.older {
         let hp = points[1].t - old.t;
-        let (alpha, history) = stage_history(step.method, h, 2, Some(hp));
+        let (alpha, history) = stage_history(step.method, h, 2, Some(hp), false);
         let mut time = [vec![], vec![], vec![]];
         if moving || step.moving_older {
             // k=1/h+1/(h+hp), back=1/hp-1/(h+hp). Both widths move
@@ -1408,8 +1408,10 @@ fn linearize_step_with_pool(
         ));
     }
     let mut stages = Vec::with_capacity(biases.len() - 1);
+    // A stationary orbit can have time-varying perturbations. Keep the
+    // original linearized map for cell products, including Floquet modes.
     for (k, bias) in biases.iter().enumerate().skip(1) {
-        let (alpha, history) = stage_history(step.method, h, k, None);
+        let (alpha, history) = stage_history(step.method, h, k, None, false);
         let mut time = [vec![], vec![], vec![]];
         for (end, column) in time[..2].iter_mut().enumerate() {
             if ![step.moving_start, step.moving_end][end] {

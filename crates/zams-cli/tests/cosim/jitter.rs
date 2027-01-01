@@ -83,8 +83,11 @@ fn jitter_checkpoint_requires_the_same_measurement() {
         )
     };
     let cold = success(run("cold", &[]));
-    success(run("saved", &["--save-at", "1800", "a.ckp"]));
-    let restore = ["--restore", "a.ckp"];
+    success(run(
+        "saved",
+        &["--save-at", "1800ps", "--save-state", "a.ckp"],
+    ));
+    let restore = ["--restart", "a.ckp"];
     for (from, to) in [
         ("rising", "falling"),
         ("0.13", "0.14"),
@@ -104,7 +107,7 @@ fn jitter_checkpoint_requires_the_same_measurement() {
     let scalar = b.cosim_top(
         "dut.sp",
         "dut",
-        &["--noise-scale", "120", "--no-wave", "--restore", "a.ckp"],
+        &["--noise-scale", "120", "--no-wave", "--restart", "a.ckp"],
     );
     assert_eq!(scalar.status.code(), Some(3), "{scalar:?}");
     assert!(String::from_utf8_lossy(&scalar.stderr).contains("jitter"));
@@ -113,14 +116,17 @@ fn jitter_checkpoint_requires_the_same_measurement() {
     let removed = run("removed", &restore);
     assert_eq!(removed.status.code(), Some(3), "{removed:?}");
     assert!(String::from_utf8_lossy(&removed.stderr).contains("jitter"));
-    success(run("plain", &["--save-at", "1800", "plain.ckp"]));
+    success(run(
+        "plain",
+        &["--save-at", "1800ps", "--save-state", "plain.ckp"],
+    ));
     b.put("map.json", &map);
-    let added = run("added", &["--restore", "plain.ckp"]);
+    let added = run("added", &["--restart", "plain.ckp"]);
     assert_eq!(added.status.code(), Some(3), "{added:?}");
     assert!(String::from_utf8_lossy(&added.stderr).contains("jitter"));
     let resumed = success(run("resumed", &restore));
     assert_eq!(values(&cold), values(&resumed));
-    for suffix in ["events", "xwf2"] {
+    for suffix in ["events", "zwf"] {
         assert!(b.bytes(&format!("cold.{suffix}")) == b.bytes(&format!("resumed.{suffix}")));
     }
 }
@@ -171,7 +177,7 @@ fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
     }
 
     let csv = simulate("120", &[]);
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     let [first, second] = &rows(&csv)[..] else {
         panic!("expected two trials")
     };
@@ -182,14 +188,21 @@ fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
         second["jitter_period_sigma_s"]
     );
     let run = |tag, opts: &[&str]| {
-        let wave = format!("{tag}.xwf2");
+        let wave = format!("{tag}.zwf");
         let events = format!("{tag}.events");
-        let flags = [&["--wave", &wave, "--event-log", &events][..], opts].concat();
+        let flags = [&["--wave-out", &wave, "--event-log", &events][..], opts].concat();
         success(b.cosim_top("dut.sp", "dut", &flags))
     };
     let cold = run(
         "cold",
-        &["--noise-scale", "120", "--save-at", "1800", "cut"],
+        &[
+            "--noise-scale",
+            "120",
+            "--save-at",
+            "1800ps",
+            "--save-state",
+            "cut",
+        ],
     );
     assert!(
         cold.lines()
@@ -199,7 +212,7 @@ fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
             .unwrap()
             > 0
     );
-    let restored = run("restored", &["--noise-scale", "120", "--restore", "cut"]);
+    let restored = run("restored", &["--noise-scale", "120", "--restart", "cut"]);
     assert_eq!(values(&cold), values(&restored));
     let measured = values(&cold);
     assert_eq!(measured["jitter_floor_edges"].parse::<f64>().unwrap(), 41.);
@@ -321,8 +334,8 @@ fn noiseless_floor_preserves_noise_cell_breakpoints() {
         );
     }
     // The 0.5 ps noise grid is finer than the solver maximum and SV tick.
-    let times = super::column(&mut b.wave("quiet.xwf2"), "time_s");
-    assert_eq!(times, super::column(&mut b.wave("clocked.xwf2"), "time_s"));
+    let times = super::column(&mut b.wave("quiet.zwf"), "time_s");
+    assert_eq!(times, super::column(&mut b.wave("clocked.zwf"), "time_s"));
     for k in 1..2400 {
         let edge = k as f64 * 0.5e-12;
         let i = times.partition_point(|t| *t < edge - 1e-23);

@@ -350,15 +350,34 @@ impl DeviceEdits {
         format!("{}: unknown alter target {name}", self.0[0].command)
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply_model(&self, line: &SpiceLine) -> Result<SpiceLine> {
+        self.apply(line, |card, param, value| {
+            if param.is_empty() {
+                return Err("missing alter parameter".into());
+            }
+            crate::front::replace_model_value(card, param, &value.to_string())
+        })
+    }
+
+    pub(crate) fn apply_device(
         &self,
         line: &SpiceLine,
-        model: bool,
         passive_model: impl Fn(&str, &str) -> bool,
+        bjt_area: impl Fn(&str, &str) -> bool,
+    ) -> Result<SpiceLine> {
+        self.apply(line, |card, param, value| {
+            replace(card, param, value, &passive_model, &bjt_area)
+        })
+    }
+
+    fn apply(
+        &self,
+        line: &SpiceLine,
+        replace: impl Fn(&str, &str, f64) -> Result<String>,
     ) -> Result<SpiceLine> {
         let mut line = line.clone();
         for edit in &self.0 {
-            line.text = replace(&line.text, &edit.param, edit.value, model, &passive_model)
+            line.text = replace(&line.text, &edit.param, edit.value)
                 .map_err(|e| format!("{}: {e}", edit.command))?;
         }
         Ok(line)
@@ -439,27 +458,49 @@ fn issue_1462_alter_edits_only_top_level_source_clauses() -> Result<()> {
     ] {
         let card = format!("V1 x 0 {source}");
         assert_eq!(
-            replace(&card, target, 3., false, |_, _| false)?,
+            replace(&card, target, 3., |_, _| false, |_, _| false)?,
             format!("V1 x 0 {expected}")
         );
     }
     Ok(())
 }
 
+fn positional_area(
+    kind: &str,
+    fields: &[&str],
+    bjt_area: impl Fn(&str, &str) -> bool,
+) -> Option<usize> {
+    let (pos, _) = crate::front::parameters::split_assignments(fields);
+    let pos = match pos {
+        [rest @ .., flag] if flag.eq_ignore_ascii_case("off") => rest,
+        _ => pos,
+    };
+    match (kind.as_bytes().first()?, pos) {
+        (b'd' | b'j' | b'q', [pins, _, _]) if pins.starts_with('(') => Some(2),
+        (b'd', [_, _, _, _]) => Some(3),
+        (b'j', [_, _, _, _, _]) => Some(4),
+        // Five Q operands can end in either substrate + model or model +
+        // area. Use the same scoped lookup as terminal binding.
+        (b'q', [_, _, _, model, area]) if bjt_area(model, area) => Some(4),
+        (b'q', [_, _, _, _, _, _]) => Some(5),
+        _ => None,
+    }
+}
+
 fn replace(
     card: &str,
     param: &str,
     value: f64,
-    model: bool,
     passive_model: impl Fn(&str, &str) -> bool,
+    bjt_area: impl Fn(&str, &str) -> bool,
 ) -> Result<String> {
     let number = value.to_string();
     let (name, tail) = cards::split(card);
     let kind = name.to_ascii_lowercase();
-    if !model && kind.starts_with('e') && matches!(param, "" | "gain") {
+    if kind.starts_with('e') && matches!(param, "" | "gain") {
         return crate::devices::replace_e_gain(name, tail, &number);
     }
-    if !model && kind.starts_with('v') && param == "z0" {
+    if kind.starts_with('v') && param == "z0" {
         let (source, mut options) = crate::front::split_voltage_port(name, tail)?;
         // Walk key [=] value pairs so an operand named z0 stays an operand.
         let mut i = 0;
@@ -474,7 +515,7 @@ fn replace(
         }
         return Ok(format!("{card} z0={number}"));
     }
-    if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
+    if kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
         let (source, port) = crate::front::split_voltage_port(name, tail)?;
         let ([p, n], rhs) = crate::front::source_prefix(source)?;
         let mut tokens = crate::front::comma_fields(rhs)?;
@@ -528,7 +569,7 @@ fn replace(
         tokens.extend(port);
         return Ok(format!("{name} {p} {n} {}", tokens.join(" ")));
     }
-    if !model && value_field(&kind, param) {
+    if value_field(&kind, param) {
         use crate::front::parameters::{split_assignments, unique_assignment};
         let keys: &[&str] = match kind.as_bytes().first() {
             Some(b'r') => &["r"],
@@ -575,38 +616,20 @@ fn replace(
     if param.is_empty() {
         return Err("missing alter parameter".into());
     }
-    let (prefix, args) = if model {
-        let (model, body) = cards::split(tail);
-        let split = body.find(['(', ' ', '\t']).unwrap_or(body.len());
-        (
-            format!("{name} {model} {}", &body[..split]),
-            body[split..]
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')'),
-        )
-    } else {
-        (name.to_string(), tail)
-    };
-    let mut fields = crate::front::comma_fields(args)?;
-    if !model
-        && kind.starts_with('d')
-        && param == "area"
-        && fields
-            .get(3)
-            .is_some_and(|s| !s.eq_ignore_ascii_case("off"))
-        && fields.get(4) != Some(&"=")
-    {
-        fields[3] = &number;
-    } else if let Some(i) = fields
-        .windows(2)
-        .position(|w| w[0].eq_ignore_ascii_case(param) && w[1] == "=")
-    {
-        *fields.get_mut(i + 2).ok_or("missing parameter value")? = &number;
+    let mut fields = crate::front::comma_fields(tail)?;
+    let value = crate::front::parameters::assignment_keys(&fields)
+        .find(|(_, key)| key.eq_ignore_ascii_case(param))
+        .map(|(i, _)| i + 2)
+        .or_else(|| match param {
+            "area" => positional_area(&kind, &fields, bjt_area),
+            _ => None,
+        });
+    if let Some(i) = value {
+        *fields.get_mut(i).ok_or("missing parameter value")? = &number;
     } else {
         fields.extend([param, "=", &number]);
     }
-    Ok(format!("{prefix} {}", fields.join(" ")))
+    Ok(format!("{name} {}", fields.join(" ")))
 }
 
 pub(super) fn split_alter(args: &str) -> (&str, &str) {

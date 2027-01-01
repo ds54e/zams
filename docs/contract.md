@@ -75,7 +75,7 @@ Inspect the individual checks even after a failure.
 
 ## Versioned JSON schemas
 
-Pass `--json` for one UTF-8 `zams.result/2` document on
+Pass `--json` for one UTF-8 `zams.result/3` document on
 stdout, including on errors. Keep stderr separate. A closed output pipe
 returns 6 and cannot receive the document.
 
@@ -90,12 +90,30 @@ input error.
 | Field | How to read it |
 | --- | --- |
 | `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
-| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial and `hb --imd3` uses one per independent grid. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude provenance when comparing thread counts. |
+| `git_sha`, `zams_version`, `verdict` | Build identity and verification verdict. A completed run without binding checks is vacuous. |
+| `resolved_policy` | Preset, expert customization, policy and circuit digests, pruned stub count and permanent shunt conductance in siemens. Null when no single policy describes the runs. |
+| `determinism` | Thread count, trajectory hash and floating-point checks. A failed floating-point check precludes PASS. |
+| `rules_lock` | Causal rule evidence when supplied. |
+| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial and `hb --imd3` uses one per independent grid. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude the worker counts in provenance and determinism when comparing runs. |
 | `summary` | Command-specific counts, observations and details, such as `cases` for check. |
 | `runs` | Analysis, zero-based index, coordinates, metrics and optional table. |
 | `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |
 | `diagnostics` | Code, severity, file, line, object, time in seconds (`t_s`), message and hint. Unknown details are null. |
 | `artifacts` | Path, format, bytes, SHA-256 and completeness of published files. A report excludes its own digest. |
+
+The command `status` reports binding check outcomes. The verification
+`verdict` requires additional evidence for `PASS` including a nonzero Git
+identity, a SOLVPOL2 digest, worker count and trajectory hash. Absent
+evidence is null. A successful static check or a group of different
+trajectories can therefore have `status` of `PASS` with an `INCOMPLETE`
+verification verdict. For thread sets the count is the largest solver
+budget used. Only evidence shared by all runs is reported for the policy
+and trajectory. Use `ResultV3::from_json` to read the verification fields
+from a full CLI document or a standalone manifest.
+
+For `study mc --analysis tran`, choose `--preset cx` (default) or
+`--preset ax`. The campaign stores the resolved SOLVPOL2 digest of each
+nominal point. Changing the preset invalidates `--resume`.
 
 ### Deck and demo results
 
@@ -154,7 +172,7 @@ including on resume. An unresolved measurement in ordinary `study mc` gives
 exit 5 unless a higher-priority verdict applies. In both `study mc` and
 `study run`, a missing diagnostic alone does not lower joint yield.
 
-For `op`, `dc`, `sim` and `wave query`, `--format json` and `--json-out FILE|-` also select this schema. A named JSON file contains the full result, including errors.
+Use `-o results.json` for a named JSON report with the full result, including errors.
 
 With `--json`, `wave find`, `wave zoom` and `wave four DECK` return
 `runs[0].table`. An empty zoom window has zero samples and null bounds.
@@ -177,7 +195,7 @@ and [command-specific fields](schemas.md).
   measurement rules. Each ordered case needs a unique `name` and a `netlist`.
   Resolve paths relative to the manifest. `check` rejects `schema_version: 1`
   manifests with exit code 3 and the message `migrate to schema_version 2`.
-  The output report uses `zams.result/2`.
+  The output report uses `zams.result/3`.
 * Co-simulation accepts MAP v3 and v4 only. Set `schema_version` to integer
   `3` for nested ports and settings, or `4` for [snapshots and power domains](cosim-checks.md#map-v4).
   Earlier versions fail with `MAP-SCHEMA-V3`. The runner protocol has its own version.
@@ -191,7 +209,7 @@ and [command-specific fields](schemas.md).
 
 ## .zwf waveform format (XWF2)
 
-`.zwf` and `.xwf2` recordings share the same binary representation. All
+Use `.zwf` for waveform recordings. All
 multibyte fields are **little-endian**. Samples are IEEE 754 binary64. A time
 trace places sweep coordinates before `time_s` and probes after it. Use the
 last `time_s` as the time axis. CLI time windows include both endpoints and
@@ -439,6 +457,6 @@ Builds in the `manylinux_2_28` container require **glibc 2.28+**. Native
 Verify the CLI archive against the release's `SHA256SUMS`. For an engine
 archive, supply its trusted digest to `zams pdk install --from-archive FILE
 --sha256 HEX`. Use `--offline --sha256 HEX` to reuse a cached archive.
-Run `zams pdk doctor --format json` after installing. Use `zams pdk rollback`
+Run `zams pdk doctor --json` after installing. Use `zams pdk rollback`
 to switch back to a previous installation. Digital tools, model cards and
 native engines have their own availability requirements.

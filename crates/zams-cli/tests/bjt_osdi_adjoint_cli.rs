@@ -5,11 +5,13 @@
 #[allow(dead_code)]
 #[path = "support/cold_cli.rs"]
 mod cold_cli;
-#[path = "../../zams-solve/tests/support/json.rs"]
+#[path = "support/json.rs"]
 mod json;
 #[allow(dead_code)]
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod native;
+#[path = "support/result.rs"]
+mod result;
 
 use cold_cli::Bench;
 use std::path::{Path, PathBuf};
@@ -118,9 +120,9 @@ fn table(b: &Bench, args: &[&str]) -> json::Json {
 
 fn table_for(b: &Bench, file: &str, args: &[&str]) -> json::Json {
     let run = |threads| {
-        let mut flags = vec!["sens", file, "--format", "json", "--threads", threads];
+        let mut flags = vec!["sens", file, "--json", "--threads", threads];
         flags.extend(args);
-        b.ok(&flags)
+        result::serial_provenance(&b.ok(&flags))
     };
     let one = run("1");
     assert_eq!(one, run("4"));
@@ -145,21 +147,21 @@ fn certify(b: &Bench, library: Option<&Path>, axes: &[(&str, &str, f64)]) -> f64
         forward.extend(load);
     }
     let report = table(b, &args);
-    let columns = report["columns"]
+    let columns = report.table()["columns"]
         .array()
         .iter()
-        .map(json::Json::string)
+        .map(|col| col["name"].string())
         .collect::<Vec<_>>();
     assert_eq!(
         &columns[..4],
         ["parameter", "value", "derivative", "output_v"]
     );
-    let rows = report["rows"].array();
+    let rows = report.table()["rows"].array();
     assert_eq!(rows.len(), axes.len());
     if library.is_some() {
         args.extend(["--analysis", "tran", "--checkpoints", "4"]);
         let bounded = table(b, &args);
-        let replay = bounded["rows"].array();
+        let replay = bounded.table()["rows"].array();
         assert_eq!(rows.len(), replay.len());
         for (a, b) in rows.iter().zip(replay) {
             assert_eq!(a.array()[0].string(), b.array()[0].string());
@@ -175,7 +177,7 @@ fn certify(b: &Bench, library: Option<&Path>, axes: &[(&str, &str, f64)]) -> f64
         if let Some(set) = &change {
             flags.extend(["--set", set.as_str()]);
         }
-        let csv = b.ok(&flags);
+        let csv = result::serial_provenance(&b.ok(&flags));
         let last = csv.lines().last().unwrap();
         last.rsplit(',').next().unwrap().parse::<f64>().unwrap()
     };
@@ -225,7 +227,7 @@ Q1 out b 0 qn
         );
         std::fs::write(b.0.join(file), deck).unwrap();
         let result = table_for(&b, file, &["--compact", "bjt", "--probe", "v(out)"]);
-        result["rows"]
+        result.table()["rows"]
             .array()
             .iter()
             .map(|r| {
@@ -373,7 +375,7 @@ fn bandgap_shared_npn_pnp_and_instance_area() {
             "1",
         ],
     );
-    let rows = diff["rows"].array();
+    let rows = diff.table()["rows"].array();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].array()[0].string(), "n.is");
     let csv = b.ok(&["dc", "case.sp", "--probe", "v(bg),v(tail)"]);
@@ -384,7 +386,11 @@ fn bandgap_shared_npn_pnp_and_instance_area() {
         &b,
         &["--compact", "bjt", "--temp", "27,52", "--param", "n.is"],
     );
-    let points = sweep["rows"].array();
+    let points: Vec<_> = sweep["runs"]
+        .array()
+        .iter()
+        .flat_map(|r| r["table"]["rows"].array())
+        .collect();
     assert_eq!(points.len(), 2);
     assert_eq!([points[0].at(0), points[1].at(0)], [27., 52.]);
     assert_ne!(points[0].at(3), points[1].at(3));
@@ -412,8 +418,8 @@ fn native_geometry_shared_model_and_checkpoint_replay() {
         "v(out,dd)",
     ];
     let full = table(&b, &args);
-    assert_eq!(full["rows"].array().len(), 4);
-    let diff = full["rows"].array()[0].at(3);
+    assert_eq!(full.table()["rows"].array().len(), 4);
+    let diff = full.table()["rows"].array()[0].at(3);
     assert!((diff - (output - 1.05)).abs() < 1e-6);
 }
 
@@ -578,7 +584,7 @@ C1 out 0 20f
     );
     // Independent centered transients at reltol=1e-10 and h/|p|=5e-5.
     for (name, reference) in references {
-        let row = report["rows"]
+        let row = report.table()["rows"]
             .array()
             .iter()
             .find(|r| r.array()[0].string() == name)
@@ -636,10 +642,12 @@ fn psp103_stage() {
 fn reject_invalid_axes_probes_and_modes_without_partial_output() {
     let b = native_fixture("mos4", MOS);
     let reject = |args: &[&str]| {
-        let mut flags = vec!["sens", "case.sp", "--format", "json"];
+        let mut flags = vec!["sens", "case.sp", "--json"];
         flags.extend(args);
         let out = b.run(&flags, false);
-        assert!(out.stdout.is_empty(), "{out:?}");
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["schema"].string(), "zams.result/3");
+        assert!(doc["runs"].array().is_empty(), "{out:?}");
         let msg = String::from_utf8(out.stderr).unwrap();
         assert!(
             !msg.is_empty() && !msg.contains("panicked"),

@@ -156,9 +156,9 @@ fn mx_uses_certified_latency_without_a_native_bypass() {
     let disabled = run(&dir, "mx", "1", &["--tral", "off"]);
     assert_eq!(disabled.field("tral_enabled="), "false");
     assert_eq!(disabled.field("latent_hits="), "0");
-    let unchecked = run(&dir, "mx", "1", &["--tral-certify", "off"]);
-    assert_eq!(unchecked.field("tral_enabled="), "true");
-    assert_eq!(unchecked.field("tral_certify="), "false");
+    let certified = run(&dir, "mx", "1", &["--tral", "on"]);
+    assert_eq!(certified.field("tral_enabled="), "true");
+    assert_eq!(certified.field("tral_certify="), "true");
 }
 
 #[test]
@@ -226,12 +226,7 @@ fn mx_selects_latency_per_bsim4_card() {
     let sky = run(&dir, "mx", "1", &[]);
     assert_eq!(sky.field("tral_enabled="), "false");
     assert_eq!(sky.field("chord_depth="), "2");
-    sky.identical(&run(
-        &dir,
-        "mx",
-        "1",
-        &["--tral", "off", "--chord-depth", "2"],
-    ));
+    sky.identical(&run(&dir, "mx", "1", &["--tral", "off"]));
 
     // Re-evaluate the instance overrides after substitution at each point.
     let sweep = body

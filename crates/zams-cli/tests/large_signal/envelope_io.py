@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 zams = Path(sys.argv[1]).resolve()
@@ -13,7 +16,7 @@ fixture = Path(__file__).resolve().parents[1] / "sp/envelope.sp"
 
 
 def run(work, *flags, **kwargs):
-    return subprocess.run([zams, "hb", "--envelope", "--netlist", "deck.sp",
+    return run_report([zams, "hb", "--envelope", "--netlist", "deck.sp",
                            "--dtau", "2u", "--probe", "v(src,ref)", *flags],
                           cwd=work, env={**os.environ, "TMPDIR": str(work / "tmp")},
                           text=True, capture_output=True, **kwargs)
@@ -39,7 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
     opts = ["--am", "0.5,125k", "--points", "32"]
     for fmt in ["json", "csv"]:
         def sweep(threads):
-            return run(work, *opts, "--format", fmt, "--threads", threads, check=True)
+            return run(work, *opts, *(["--json"] if fmt == "json" else []), "--threads", threads, check=True)
         serial, parallel = sweep("1"), sweep("20")
         assert (serial.stdout, serial.stderr) == (parallel.stdout, parallel.stderr)
         if fmt == "json":

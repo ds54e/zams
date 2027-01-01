@@ -16,7 +16,10 @@ const RELATIVE_STEP: f64 = 2e-5;
 
 enum Mode {
     Bjt,
-    Osdi(Option<CheckpointSchedule>),
+    Osdi(
+        Option<CheckpointSchedule>,
+        crate::solver_options::SolverOptions,
+    ),
 }
 
 pub(super) struct Request {
@@ -62,8 +65,9 @@ impl Request {
                 Mode::Bjt
             }
             "osdi" => {
+                let solver = crate::solver_options::Surface::Sens.resolve(flags)?;
                 if !matches!(analysis, None | Some("tran"))
-                    || flags.get("--preset").is_some_and(|p| p != "cx")
+                    || solver.preset != crate::solver_options::Preset::Cx
                 {
                     return Err(
                         "--compact osdi requires transient sensitivity with preset cx".into(),
@@ -73,7 +77,7 @@ impl Request {
                 if let Some(req) = &request {
                     probe = req.probe;
                 }
-                Mode::Osdi(request.and_then(|r| r.schedule))
+                Mode::Osdi(request.and_then(|r| r.schedule), solver)
             }
             _ => return Err("--compact requires bjt or osdi".into()),
         };
@@ -97,7 +101,7 @@ impl Request {
         // sensitivity capability checks on the generic path.
         match self.mode {
             Mode::Bjt => "op",
-            Mode::Osdi(_) => "tran",
+            Mode::Osdi(..) => "tran",
         }
     }
 
@@ -130,7 +134,7 @@ impl Request {
         };
         let report = match self.mode {
             Mode::Bjt => self.bipolar(deck, output)?,
-            Mode::Osdi(schedule) => self.native(deck, output, schedule, workers)?,
+            Mode::Osdi(schedule, solver) => self.native(deck, output, schedule, workers, solver)?,
         };
         let checkpoints = report.checkpoints.filter(|_| table.json);
         table.columns(
@@ -265,6 +269,7 @@ impl Request {
         output: (&str, &str),
         schedule: Option<CheckpointSchedule>,
         workers: usize,
+        solver: crate::solver_options::SolverOptions,
     ) -> Result<Report> {
         let (_, stop) = deck.tran.ok_or("--compact osdi requires a .tran card")?;
         let c = circuit(deck)?;
@@ -282,7 +287,7 @@ impl Request {
             .cloned()
             .map(TransientParameter::Osdi)
             .collect();
-        let config = transient_config(deck, workers, false)?;
+        let config = transient_config(deck, workers, solver)?;
         let resistances = deck.resistances(&c)?;
         let mut sim = resistances
             .start(c, config, vec![])
@@ -302,6 +307,7 @@ impl Request {
         if result.gradients.len() != params.len() || !result.value.is_finite() {
             return Err("incomplete OSDI adjoint result".into());
         }
+        crate::sim::observe_run(&sim, 0)?;
         let mut rows = BTreeMap::new();
         let mut gradients = result.gradients.as_slice();
         for (key, group) in axes {
@@ -326,4 +332,21 @@ impl Request {
             checkpoints: Some(result.peak_checkpoints),
         })
     }
+}
+
+#[test]
+fn compact_transient_resolves_the_selected_preset_before_loading_osdi() {
+    let mut flags = Flags::from([
+        ("--compact".into(), "osdi".into()),
+        ("--preset".into(), "cx".into()),
+    ]);
+    let request = Request::parse(&flags).unwrap().unwrap();
+    let Mode::Osdi(_, solver) = request.mode else {
+        panic!("expected OSDI mode")
+    };
+    assert_eq!(solver.preset, crate::solver_options::Preset::Cx);
+    flags.insert("--preset".into(), "ax".into());
+    assert!(
+        matches!(Request::parse(&flags), Err(e) if e.to_string().contains("requires transient sensitivity with preset cx"))
+    );
 }

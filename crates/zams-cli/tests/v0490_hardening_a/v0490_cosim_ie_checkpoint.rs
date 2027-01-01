@@ -39,14 +39,23 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
     ] {
         let report = |source: &[&str]| {
             b.run(
-                &[&["cosim", "--ie-report"][..], source, &["--format", format]].concat(),
+                &[
+                    &["cosim", "--ie-report"][..],
+                    source,
+                    if format == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "table"]
+                    },
+                ]
+                .concat(),
                 0,
             )
             .stdout
         };
         b.put("views.json", cards);
         let config = report(&["views.json"]);
-        assert_eq!(digest(&config), config_hash);
+        assert_eq!(digest(&crate::wave_a::ie_bytes(&config)), config_hash);
         b.put(
             "views.json",
             &cards.replace(
@@ -57,13 +66,13 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
         assert_eq!(report(&["views.json"]), config);
         b.put("pins.json", &pins(&groups.join(",")));
         let map = report(&["--connect", "pins.json"]);
-        assert_eq!(digest(&map), map_hash);
+        assert_eq!(digest(&crate::wave_a::ie_bytes(&map)), map_hash);
         groups.reverse();
         b.put("pins.json", &pins(&groups.join(",")));
         assert_eq!(report(&["--connect", "pins.json"]), map);
         if format == "json" {
             let config = json::parse(std::str::from_utf8(&config).unwrap());
-            let rows = config["instances"].array();
+            let rows = config["summary"]["instances"].array();
             assert_eq!(
                 rows.iter()
                     .map(|r| r["instance"].string())
@@ -72,7 +81,7 @@ fn report_bytes_and_order_match_v0410_for_both_formats() {
             );
             assert_eq!(rows[2]["rz"].string(), "inf");
             let map = json::parse(std::str::from_utf8(&map).unwrap());
-            let rows = map["boundaries"].array();
+            let rows = map["summary"]["boundaries"].array();
             assert_eq!(
                 rows.iter().map(|r| r["port"].string()).collect::<Vec<_>>(),
                 ["q[0]", "q[1]", "dac", "adc"]
@@ -87,10 +96,19 @@ fn invalid_cards_and_crossings_fail_before_writing_a_header() {
     let reject = |args: &[&str]| {
         for format in ["table", "json"] {
             let out = b.run(
-                &[&["cosim", "--ie-report"][..], args, &["--format", format]].concat(),
+                &[
+                    &["cosim", "--ie-report"][..],
+                    args,
+                    if format == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "table"]
+                    },
+                ]
+                .concat(),
                 3,
             );
-            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(out.stdout.is_empty(), format == "table", "{out:?}");
         }
     };
     for bad in [
@@ -189,7 +207,7 @@ fn simulate(b: &Bench, workers: &str, extra: &[&str], code: i32) -> Output {
 }
 
 fn recordings(b: &Bench) -> [Vec<u8>; 2] {
-    ["cosim.xwf2", "cosim.events"].map(|p| b.read(p))
+    ["cosim.zwf", "cosim.events"].map(|p| b.read(p))
 }
 
 #[test]
@@ -200,12 +218,19 @@ fn same_cut_is_byte_stable_and_one_and_four_workers_agree() {
         let copy = format!("again{t}.ckp");
         let cold = simulate(&b, t, &[], 0).stdout;
         let reference = recordings(&b);
-        let saved = simulate(&b, t, &["--save-at", "20", &original], 0).stdout;
+        let saved = simulate(&b, t, &["--save-at", "20ps", "--save-state", &original], 0).stdout;
         assert_eq!(recordings(&b), reference);
         let resumed = simulate(
             &b,
             t,
-            &["--restore", &original, "--save-at", "20", &copy],
+            &[
+                "--restart",
+                &original,
+                "--save-at",
+                "20ps",
+                "--save-state",
+                &copy,
+            ],
             0,
         )
         .stdout;
@@ -218,7 +243,7 @@ fn same_cut_is_byte_stable_and_one_and_four_workers_agree() {
         (cold, saved, resumed, reference)
     };
     assert_eq!(run("1"), run("4"));
-    simulate(&b, "4", &["--restore", "t1.ckp"], 3);
+    simulate(&b, "4", &["--restart", "t1.ckp"], 3);
 }
 
 #[test]
@@ -236,18 +261,23 @@ fn uniform_off_grid_cut_and_changed_no_wave_probes_still_resume() {
             0,
         )
     };
-    run(&["--save-at", "20", "image"]);
+    run(&["--save-at", "20ps", "--save-state", "image"]);
     let reference = recordings(&b);
-    run(&["--restore", "image"]);
+    run(&["--restart", "image"]);
     assert_eq!(recordings(&b), reference);
     b.put("map.json", MAP);
-    simulate(&b, "1", &["--save-at", "20", "adaptive"], 0);
+    simulate(
+        &b,
+        "1",
+        &["--save-at", "20ps", "--save-state", "adaptive"],
+        0,
+    );
     b.put(
         "map.json",
         &MAP.replacen('{', r#"{"observe":{"probes":["in"]},"#, 1),
     );
-    simulate(&b, "1", &["--restore", "adaptive"], 3);
-    simulate(&b, "1", &["--restore", "adaptive", "--no-wave"], 0);
+    simulate(&b, "1", &["--restart", "adaptive"], 3);
+    simulate(&b, "1", &["--restart", "adaptive", "--no-wave"], 0);
 }
 
 fn save_image(b: &Bench, cut: &str) -> Vec<u8> {
@@ -256,10 +286,11 @@ fn save_image(b: &Bench, cut: &str) -> Vec<u8> {
         "1",
         &[
             "--save-at",
-            cut,
+            &format!("{}ps", cut),
+            "--save-state",
             "image",
-            "--wave",
-            "valid.xwf2",
+            "--wave-out",
+            "valid.zwf",
             "--event-log",
             "valid.events",
         ],
@@ -291,13 +322,13 @@ const INPUT: i32 = 3;
 const REPLAY: i32 = 4;
 
 fn reject_image(b: &Bench, extra: &[&str], phase: i32, reason: &str) {
-    let out = simulate(b, "1", &[&["--restore", "bad"][..], extra].concat(), phase);
+    let out = simulate(b, "1", &[&["--restart", "bad"][..], extra].concat(), phase);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("COSIM-RESTORE-DIVERGED") && err.contains(reason),
         "{err}"
     );
-    for name in ["cosim.xwf2", "cosim.events"] {
+    for name in ["cosim.zwf", "cosim.events"] {
         assert!(!b.0.join(name).exists());
     }
 }
@@ -450,7 +481,7 @@ fn valid_xwf2_with_wrong_schema_or_samples_fails_even_without_output() {
 fn save_never_clobbers_an_existing_or_concurrently_created_checkpoint() {
     let b = fixture();
     let original = save_image(&b, "20");
-    simulate(&b, "1", &["--save-at", "10", "image"], 2);
+    simulate(&b, "1", &["--save-at", "10ps", "--save-state", "image"], 2);
     assert_eq!(b.read("image"), original);
     // The DUT creates the file after destination preflight and before the cut.
     b.put(
@@ -464,7 +495,12 @@ fn save_never_clobbers_an_existing_or_concurrently_created_checkpoint() {
         $fclose(fd);"#,
         ),
     );
-    simulate(&b, "1", &["--save-at", "20", "winner.ckpt"], 6);
+    simulate(
+        &b,
+        "1",
+        &["--save-at", "20ps", "--save-state", "winner.ckpt"],
+        6,
+    );
     assert_eq!(b.read("winner.ckpt"), b"retained");
     assert_eq!(b.read("image"), original);
 }
@@ -476,17 +512,22 @@ fn only_the_leaf_must_be_link_free_for_save_and_restore() {
     let b = fixture();
     fs::create_dir(b.0.join("real")).unwrap();
     symlink("real", b.0.join("alias")).unwrap();
-    simulate(&b, "1", &["--save-at", "20", "alias/image"], 0);
+    simulate(
+        &b,
+        "1",
+        &["--save-at", "20ps", "--save-state", "alias/image"],
+        0,
+    );
     let original = b.read("real/image");
     let reference = recordings(&b);
-    simulate(&b, "1", &["--restore", "alias/image"], 0);
+    simulate(&b, "1", &["--restart", "alias/image"], 0);
     assert_eq!(reference, recordings(&b));
     for name in ["image", "absent"] {
         let path = format!("alias/link-{name}");
         symlink(name, b.0.join(&path)).unwrap();
-        simulate(&b, "1", &["--save-at", "10", &path], 2);
+        simulate(&b, "1", &["--save-at", "10ps", "--save-state", &path], 2);
         for sync in ["auto", "sv"] {
-            let out = simulate(&b, "1", &["--sync", sync, "--restore", &path], 3);
+            let out = simulate(&b, "1", &["--sync", sync, "--restart", &path], 3);
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(
                 err.contains("COSIM-RESTORE-IO") && err.contains("symlink"),

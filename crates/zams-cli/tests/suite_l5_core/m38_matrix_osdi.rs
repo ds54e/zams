@@ -402,7 +402,7 @@ fn repeating_pwl_exact_fourier() {
         "deck.sp",
         "triangle\nI1 0 out PWL(0 0 250n 1 500n 0) R=0\nR1 out 0 1\n.hb 1meg 7\n.end\n",
     );
-    let pure = b.ok("hb --probe v(out) --format json");
+    let pure = b.ok("hb --probe v(out) --json");
     assert!(pure.contains("null") && !pure.contains("NaN"), "{pure}");
     let a = 4. / std::f64::consts::PI.powi(2);
     for (h, expected) in [0.5, 1., a, 0., 0., 0., a / 9., 0.].into_iter().enumerate() {
@@ -683,5 +683,174 @@ fn signed_install_rejects_substitution() {
     assert!(
         err.contains("missing signed row") && !marker.exists(),
         "{err}"
+    );
+}
+
+#[test]
+fn issue_1530_compat_reports_unsupported_mismatch_and_noise_devices() {
+    let b = Bench::new();
+    let bsim4 = "M1 x in 0 0 mn w=10u l=1u\n.model mn nmos level=54 vth0=.4 k1=.53 k2=-.0186";
+    let line = "T1 x 0 out 0 z0=50 td=1n";
+    let delay = "G1 x out in 0 1m td=1n";
+    let random_load = |device| deck(device).replace("R1 x out 10", "R1 x out {agauss(10,0.1,1)}");
+    for (device, analyses, reason) in [
+        (
+            "J1 x in 0 jn\n.model jn njf vto=-2 beta=1m",
+            "acmatch noise-sens",
+            "JFET_UNSUPPORTED element=j1",
+        ),
+        (
+            "Q1 x in 0 qn\n.model qn npn bf=100 tf=10p ptf=20",
+            "acmatch noise-sens",
+            "BJT_PTF_UNSUPPORTED element=q1",
+        ),
+        (bsim4, "noise-sens", "BSIM4_UNSUPPORTED element=m1"),
+        (
+            delay,
+            "dcmatch acmatch tranmatch noise-sens",
+            "TD_UNSUPPORTED element=g1",
+        ),
+        (line, "tranmatch", "TLINE_UNSUPPORTED element=t1"),
+    ] {
+        b.write("deck.sp", &random_load(device));
+        for mode in analyses.split_whitespace() {
+            let out = b.run(&format!("compat deck.sp --analysis {mode}"));
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+            assert!(
+                report.contains(&format!("{reason} analysis={mode}")),
+                "{report}"
+            );
+        }
+    }
+    // Complete paired solves do not use the unsupported adjoint stamps.
+    for (input, mode) in [
+        (random_load(bsim4), "acmatch"),
+        (
+            random_load("M1 x in 0 0 mn w=10u l=1u\n.model mn nmos level=1 vto=-2 kp=200u"),
+            "acmatch",
+        ),
+        (
+            deck(&format!(
+                "{line}\nS1 out 0 in 0 sw\n.model sw sw ron={{agauss(10,0.1,1)}} roff=1meg vt=0.5"
+            )),
+            "tranmatch",
+        ),
+    ] {
+        b.write("deck.sp", &input);
+        let out = b.run(&format!("compat deck.sp --analysis {mode}"));
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn issue_1530_acmatch_checks_jfet_and_excess_phase_only_for_adjoints() {
+    let b = Bench::new();
+    for (device, refusal, diagnostic) in [
+        (
+            "J1 vdd out src jn\n.model jn njf vto=-2 beta=1m",
+            "JFET_UNSUPPORTED element=j1",
+            "JFET small-signal sensitivity",
+        ),
+        (
+            "Q1 vdd out src qn\n.model qn npn bf=100 tf=10p ptf=20",
+            "BJT_PTF_UNSUPPORTED element=q1",
+            "BJT PTF",
+        ),
+    ] {
+        let input = |driver| {
+            format!(
+                "follower
+VDD vdd 0 3
+VG g 0 DC 0.7 AC 1
+R1 vdd out {{agauss(10k,100,1)}}
+{driver}
+{device}
+R2 src 0 10k
+.ac dec 5 1k 1meg
+.end"
+            )
+        };
+        let compat = "compat deck.sp --analysis acmatch";
+        let mismatch = "mismatch ac --probe v(src)";
+        b.write(
+            "deck.sp",
+            &input("M1 out g 0 0 mn w=10u l=1u\n.model mn nmos level=54 vth0=.4 k1=.53 k2=-.0186"),
+        );
+        let check = b.run(compat);
+        assert!(check.status.success(), "{check:?}");
+        let csv = b.ok(mismatch);
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 16, "{csv}");
+        for row in rows {
+            let rms = row.split(',').nth(10).unwrap().parse::<f64>().unwrap();
+            assert!(rms.is_finite() && rms > 0., "{row}");
+        }
+        let noise = b.run("compat deck.sp --analysis noise-sens");
+        assert_eq!(noise.status.code(), Some(3), "{noise:?}");
+        assert!(
+            String::from_utf8_lossy(&noise.stdout).contains(refusal),
+            "{noise:?}"
+        );
+
+        let alone = input("R3 out g 10k");
+        // Even a zero first derivative still takes the nominal device check.
+        for deck in [
+            alone.clone(),
+            alone.replace("agauss(10k,100,1)", "10k+agauss(0,1,1)^2"),
+        ] {
+            b.write("deck.sp", &deck);
+            let check = b.run(compat);
+            assert_eq!(check.status.code(), Some(3), "{check:?}");
+            assert!(
+                String::from_utf8_lossy(&check.stdout).contains(refusal),
+                "{check:?}"
+            );
+            let run = b.run(&format!("{mismatch} --netlist deck.sp"));
+            assert!(
+                !run.status.success() && String::from_utf8_lossy(&run.stderr).contains(diagnostic),
+                "{run:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1530_tranmatch_distinguishes_rf_and_native_lines_with_coupling() {
+    let b = Bench::new();
+    let load = "V1 a 0 pulse(0 1 1n 0.1n 0.1n 5n 20n)
+R1 a b 50
+R2 c 0 {agauss(50,0.5,1)}
+L1 d 0 1n
+L2 e 0 1n
+K1 L1 L2 0.4
+R3 d 0 1k
+R4 e 0 1k
+.tran 0.05n 10n
+.end";
+    let compat = "compat deck.sp --analysis tranmatch";
+    let mismatch = "mismatch tran --probe v(c)";
+    for line in [
+        "T1 b 0 c 0 z0=50 td=1n",
+        "O1 b 0 c 0 tx\n.model tx LTRA(R=0 L=250n G=0 C=100p LEN=.2)",
+    ] {
+        b.write("deck.sp", &format!("coupled\n{line}\n{load}"));
+        let check = b.run(compat);
+        assert!(check.status.success(), "{check:?}");
+        b.ok(mismatch);
+    }
+    b.write("deck.sp", &format!("simulator lang=spectre\nwire (b c 0 0) mtline len=0.1 l=[250n] c=[100p]\nsimulator lang=spice\n{load}"));
+    let check = b.run(compat);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("TLINE_UNSUPPORTED element=wire"),
+        "{check:?}"
+    );
+    let run = b.run(&format!("{mismatch} --netlist deck.sp"));
+    assert!(
+        !run.status.success()
+            && String::from_utf8_lossy(&run.stderr)
+                .contains("mismatch analysis does not support RF ports or transmission lines"),
+        "{run:?}"
     );
 }

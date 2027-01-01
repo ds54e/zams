@@ -15,9 +15,9 @@ verify-driver-breaks = []
 
 [dependencies]
 zams-api = { path = "../zams-api" }
+zams-lin = { path = "../zams-lin" }
 zams-osdi = { path = "../zams-osdi" }
 zams-pattern = { path = "../zams-pattern" }
-
 
 [[bench]]
 name = "k8_heap"

@@ -4,6 +4,9 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 import tempfile
 
 cli, root = sys.argv[1], Path(sys.argv[2]).resolve()
@@ -15,7 +18,7 @@ def report(deck, cmd, *args, error=None):
         path = Path(tmp, "test.scs" if spectre else "test.sp")
         path.write_text(deck if spectre or deck.rstrip().endswith(".end") else deck + ".end\n")
         def run(n):
-            p = subprocess.run([cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", path, "--format", "json",
+            p = run_report([cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", path, "--json",
                                 "--threads", str(n), *args], capture_output=True)
             if error:
                 assert p.returncode and not p.stdout and error in p.stderr.decode(), p
@@ -70,6 +73,8 @@ for deck in (gain, vcvs):
     for cmd in ("dcmatch", "tranmatch"):
         check_slope(deck, cmd, .05)
 coupled = (issues / "0906/coupled.sp").read_text()
+# Resolve the threshold on a 1 ps mesh for the independent finite difference.
+coupled = coupled.replace(".tran 0.1n 5n", ".options reltol=1e-6\n.tran 0.1n 5n 0 1p")
 check_slope(coupled, "dcmatch", 0)
 row, = report(coupled, "acmatch", *out)
 x, k = math.tau*1e8*10e-9, .8
@@ -268,7 +273,8 @@ biased = rl.replace("{agauss(19,1,1)}", "19") + """Vbias bias 0 {agauss(.1,.001,
 Rbias bias ref 1k
 Cref ref 0 1u
 Vramp ramp 0 PWL(0 0 10u 1)
-.tran 100n 10u
+.options reltol=1e-6
+.tran 100n 10u 0 5n
 """
 row, = report(biased, "tranmatch", "--probe", "v(ramp,ref)", "--threshold", ".5")
 near(row["nominal"], 6e-6)

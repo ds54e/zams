@@ -14,6 +14,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
+  ZAMS_BUILD_SHA: ${{ github.sha }}
 
 jobs:
   docs:
@@ -29,6 +30,17 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+      - name: Keep private replay inputs and evidence out of the public tree
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=${PR_BASE:-$PUSH_BEFORE}
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+          fi
+          ./scripts/check_invariants.sh --replay-only "$base"
       - name: Verify documentation parity and benchmark seal
         run: |
           ./scripts/check_docs.sh
@@ -112,7 +124,8 @@ jobs:
       - name: Test charter gates, baseline manifests and workspace governance
         run: |
           python3 -m unittest scripts/tests/test_charter_gates.py scripts/tests/test_source_links.py \
-            scripts/tests/test_baseline_manifest.py scripts/tests/test_workspace_governance.py
+            scripts/tests/test_baseline_manifest.py scripts/tests/test_workspace_governance.py \
+            scripts/tests/test_replay_scoreboard.py
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
       - name: Test the x86-64 CLI instruction checks
@@ -367,7 +380,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.76.0"
+          test "$(env -u ZAMS_VERYL_RUNNER ./target/debug/zams --version)" = "zams 0.77.1"
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact || rc=$?
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked --no-fail-fast -p zams-cli --test v013_cross_backend_parity || rc=$?
@@ -385,7 +398,7 @@ jobs:
           cp target/debug/zams "$RUNNER_TEMP/zams"
           "$RUNNER_TEMP/zams" cosim --digital-backend auto --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar --connect crates/zams-cli/tests/cosim/map.json \
-            --wave "$RUNNER_TEMP/sar.xwf2" --event-log "$RUNNER_TEMP/sar.events" 2>&1 | tee "$RUNNER_TEMP/sar.log"
+            --wave-out "$RUNNER_TEMP/sar.zwf" --event-log "$RUNNER_TEMP/sar.events" 2>&1 | tee "$RUNNER_TEMP/sar.log"
           grep -Fx 'zams: auto-selected xezim 0.11.8' "$RUNNER_TEMP/sar.log"
           grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
 
@@ -437,9 +450,9 @@ jobs:
           shasum -a 256 -c zams.sha256
           ./zams --version | grep -E '^zams [0-9]+\.[0-9]+\.[0-9]+'
           ./zams demo
-          doctor_out=$(HOME="$(mktemp -d)" ./zams pdk doctor --format json || true)
+          doctor_out=$(HOME="$(mktemp -d)" ./zams pdk doctor --json || true)
           printf '%s\n' "$doctor_out" |
-            jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
+            jq -e '.schema == "zams.result/3" and .summary.ok == false and .summary.error == "no OSDI engines installed"'
 
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -545,14 +558,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.76.0"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.77.1"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
           ./target/release/zams.exe cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
             --connect crates/zams-cli/tests/cosim/map.json \
-            --wave-out sar.xwf2 --event-log sar.events | grep -F "SAR code 101"
+            --wave-out sar.zwf --event-log sar.events | grep -F "SAR code 101"
           mkdir -p dist
           asset="zams-smoke-windows-x86_64.zip"
           python - "dist/$asset" <<'PY'
@@ -576,7 +589,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.76.0"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.77.1"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -614,7 +627,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.76.0"
+        run: test "$(./target/release/zams --version)" = "zams 0.77.1"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench
@@ -628,13 +641,13 @@ jobs:
           ./target/release/zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
             --connect crates/zams-cli/tests/cosim/map.json \
-            --wave-out sar.xwf2 --event-log sar.events | grep -F "SAR code 101"
+            --wave-out sar.zwf --event-log sar.events | grep -F "SAR code 101"
       - name: Check 1fs VPI timing and FST export
         run: |
           ./target/release/zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
             --connect crates/zams-cli/tests/cosim/map.json \
-            --tick 1fs --sync vpi --wave-out sar_1fs.xwf2 --event-log sar_1fs.events \
+            --tick 1fs --sync vpi --wave-out sar_1fs.zwf --event-log sar_1fs.events \
             --fst-out sar_1fs.fst | grep -F "SAR code 101"
           test -s sar_1fs.fst
 

@@ -33,10 +33,9 @@ fn deterministic(deck: &str, args: &str) -> Output {
         let mut output = run(deck, &format!("{args} --threads {n}"));
         if args.contains("--json") {
             // Provenance records the requested worker count.
-            output.stdout = String::from_utf8(output.stdout)
-                .unwrap()
-                .replacen(&format!(r#""threads":{n}}}"#), r#""threads":1}"#, 1)
-                .into_bytes();
+            output.stdout =
+                crate::result::serial_provenance(std::str::from_utf8(&output.stdout).unwrap())
+                    .into_bytes();
         }
         output
     };

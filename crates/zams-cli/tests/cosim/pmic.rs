@@ -30,8 +30,8 @@ fn buck_ldo_pulse_skipping_regulates_through_a_load_step() {
             "--errpreset",
             "liberal",
             "--profile",
-            "--wave",
-            &format!("{backend}.xwf2"),
+            "--wave-out",
+            &format!("{backend}.zwf"),
             "--event-log",
             &format!("{backend}.events"),
         ]));
@@ -53,7 +53,7 @@ fn buck_ldo_pulse_skipping_regulates_through_a_load_step() {
         assert!(waste <= 9_600, "{stdout}");
         println!("{backend}\n{stdout}");
         if backend == "xezim" {
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("icarus.{ext}")) == b.bytes(&format!("xezim.{ext}")),
                     "{ext} differs between PMIC backends"
@@ -62,7 +62,7 @@ fn buck_ldo_pulse_skipping_regulates_through_a_load_step() {
         }
     }
 
-    let mut wave = b.wave("icarus.xwf2");
+    let mut wave = b.wave("icarus.zwf");
     let times = column(&mut wave, "time_s");
     let buck = column(&mut wave, "v(buck)");
     let ldo = column(&mut wave, "v(ldo)");
@@ -149,7 +149,7 @@ fn adaptive_pmic_checks_behavioral_load_without_mesh_evictions() {
         .unwrap();
     // One reservation holds at most 256 accepted steps plus its seal anchors.
     assert!((2..=260).contains(&peak), "{stdout}");
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     let times = column(&mut wave, "time_s");
     assert!(times.len() < 100_000);
     assert_eq!(times[0], 0.);

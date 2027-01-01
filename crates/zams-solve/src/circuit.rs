@@ -68,7 +68,6 @@ mod circuit_fork;
 mod circuit_probe;
 #[path = "circuit/flux.rs"]
 mod flux;
-pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
 mod condense;
@@ -3859,11 +3858,6 @@ impl CircuitBuilder {
 
     /// Build the circuit and its solver workspace.
     ///
-    /// Set `ZAMS_FAST_SOLVE=1` before building to skip linear residual checks
-    /// and refinement on finite, pivot-screened sparse corrections in iterations
-    /// 0–2 of nonlinear transient Newton. The last correction is certified
-    /// before convergence, and the physical convergence test still applies. This can change rounding and the accepted trajectory. Leave
-    /// unset for checked solves throughout.
     pub fn build(self) -> Result<Circuit> {
         self.assemble(None)
     }
@@ -11384,7 +11378,9 @@ impl Circuit {
                 }
             }
             // Never infer isolation from a device's zero tangent at one bias.
-            Stamp::Other => edges.extend(pins.iter().map(|&pin| (pin, GROUND))),
+            Stamp::Device(_) | Stamp::Native(_) | Stamp::Other => {
+                edges.extend(pins.iter().map(|&pin| (pin, GROUND)))
+            }
             Stamp::Capacitor | Stamp::Source(_) => {}
         });
         let mut reference = vec![None; n];
@@ -11855,6 +11851,8 @@ pub struct DcStats {
     pub clean_warning: Option<&'static str>,
     /// Independent, charge-certified open coordinates at the selected root.
     pub clean_open_modes: usize,
+    /// Bistable pairs assigned a state by the accepted Gmin recovery.
+    pub split_pairs: usize,
     pub steps: DcSteps,
     /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
     /// 5 for SCC, 6 for nested source stepping, 7 for implicit PTC, 8 for latch SCC.
@@ -24212,7 +24210,10 @@ impl Circuit {
                             Stamp::Source(k) => {
                                 !matches!(self.core.sources[k].2, Source::Analytic(_))
                             }
-                            Stamp::Capacitor | Stamp::Other => false,
+                            Stamp::Capacitor
+                            | Stamp::Device(_)
+                            | Stamp::Native(_)
+                            | Stamp::Other => false,
                         };
                     }
                 });

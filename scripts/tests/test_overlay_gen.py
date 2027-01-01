@@ -1,10 +1,13 @@
-"""Exercise overlay discovery and drift checks without building Rust targets."""
+"""Exercise overlay discovery, drift and libtest checks without building Rust targets."""
+import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class OverlayGen(unittest.TestCase):
@@ -48,6 +51,13 @@ class OverlayGen(unittest.TestCase):
         expected.add("mono_cli_a")
         self.assertCountEqual(output.splitlines()[-1].split(" --test ")[1:], expected)
         self.assertEqual(output, self.run_gen("--check"))
+
+    def test_serial_cli_matches_t3_pool(self):
+        scripts = Path(__file__).resolve().parents[1]
+        overlay = runpy.run_path(str(scripts / "dev/overlay_gen.py"))
+        pool = runpy.run_path(str(scripts / "run_t3_pool.py"))
+        cli = {path.stem for path in overlay["CLI_TESTS"].glob("*.rs")}
+        self.assertEqual(overlay["SERIAL_CLI"], pool["SERIAL_LANE"] & cli)
 
     def test_partition(self):
         files = {
@@ -108,6 +118,10 @@ class OverlayGen(unittest.TestCase):
             "panic.rs": "mod support;",
             "support/mod.rs": "use std::panic::set_hook as install;",
             "suite_l3_speed.rs": "#[test] fn measure() {}",
+            "other_speed.rs": "",
+            "tiny_bench.rs": "",
+            "measure.rs": "let duration = start.elapsed();",
+            "timed.rs": "#[bench] fn run() {}",
         }, ["safe"])
 
     def test_unresolved_scratch(self):
@@ -128,7 +142,54 @@ class OverlayGen(unittest.TestCase):
             "indirect_cargo.rs": 'let base = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from);',
             "helper.rs": '#[path = "support/scratch.rs"] mod scratch;',
             "support/scratch.rs": 'test_dir::create(prefix);',
-        }, ["literal", "template", "target", "thread"])
+        }, ["literal", "template", "target", "thread", "indirect", "computed"])
+
+    def test_scoped_scratch_and_helper_isolation(self):
+        helper = Path(__file__).resolve().parents[2] / "crates/zams-cli/tests/support/test_dir.rs"
+        body = helper.read_text()
+        shared = '#[path = "support/test_dir.rs"] mod test_dir; test_dir::create("same").join(file);'
+        self.assert_partition({
+            "a.rs": shared,
+            "b.rs": shared,
+            "support/test_dir.rs": body,
+            "unrelated.rs": '#[path = "other/test_dir.rs"] mod test_dir;',
+            "other/test_dir.rs": body,
+            "direct.rs": shared + 'env::temp_dir().join(name);',
+        }, ["a", "b"])
+        for change in ("std::env::set_var", "env::current_exe()", "std::env::temp_dir()"):
+            (self.tests / "support/test_dir.rs").write_text(body + change)
+            self.run_gen("--check", success=False)
+
+    def test_staged_cli_requires_exact_source_before_registration(self):
+        original = self.cargo.read_bytes()
+        (self.tests / "one.rs").touch()
+        self.run_gen("--generate")
+        self.cargo.write_bytes(original)
+        self.assertIn("staged source only", self.run_gen("--check"))
+        self.assertEqual(self.cargo.read_bytes(), original)
+        self.run_gen("--verify-bijection", success=False)
+        self.overlay.write_text("stale")
+        self.run_gen("--check", success=False)
+
+    def test_compiled_bijection(self):
+        verify = runpy.run_path(str(self.script))["verify_bijection"]
+        crate = self.tests.parent
+        mapping = {(crate, "one"): ((crate, "mono_cli_a"), "one::")}
+        cargo = "\n".join(json.dumps({
+            "reason": "compiler-artifact", "manifest_path": str(self.cargo),
+            "target": {"kind": ["test"], "name": name}, "executable": name,
+        }) for name in ("one", "mono_cli_a"))
+        old = "nested::a: test\n"
+        new = "one::" + old
+        with patch("subprocess.check_output", side_effect=[cargo, old, old, new, new]):
+            verify(mapping)
+        for full, ignored in [("", ""), (new, ""), (new * 2, new), (new + "extra: test\n", new)]:
+            with self.subTest(full=full, ignored=ignored), self.assertRaises(ValueError):
+                with patch("subprocess.check_output", side_effect=[cargo, old, old, full, ignored]):
+                    verify(mapping)
+        with patch("subprocess.check_output", return_value=cargo.splitlines()[0]):
+            with self.assertRaisesRegex(ValueError, "missing targets"):
+                verify(mapping)
 
     def test_invalid_module_names_and_missing_children(self):
         self.assert_partition({

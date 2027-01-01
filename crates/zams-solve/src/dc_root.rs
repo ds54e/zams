@@ -696,7 +696,7 @@ pub(super) fn probe(
         .map_err(|_| "invalid unlimited capacitance")?;
     c.native_restore(&image)
         .map_err(|_| "capacitance history restore")?;
-    c.check_island_charge(x)
+    c.check_island_charge(x, &q)
         .map_err(|_| "unbalanced island charge")?;
     let mut flow = dx.clone();
     p.bottom_up(&mut flow, |_, _| {});
@@ -790,6 +790,21 @@ fn certify_modes(
 ) -> Check<Vec<Mode>> {
     if report.open != open.len() {
         return Err("uncertified DC null mode");
+    }
+    // A nonzero gate current or conductance must never be overridden
+    // by a charge constraint. Match every planned component to a complete
+    // open cut, including all of its resistively connected stubs.
+    if let Some(plan) = c.charge_closure.as_ref().filter(|p| p.coupled()) {
+        for group in &plan.components {
+            if !open.iter().any(|cut| {
+                cut.nodes
+                    .iter()
+                    .copied()
+                    .eq(group.nodes.iter().map(|n| n.0))
+            }) {
+                return Err("unconfirmed gate or island charge mode");
+            }
+        }
     }
     if !open.is_empty() {
         budget.reserve()?;
@@ -1350,8 +1365,191 @@ mod tests {
         assert!(c.is_charge_row(a));
         if let Some(x) = recovered(&c, &c.initial())? {
             assert!((x[a] - 1.2).abs() < 1e-8, "{x:?}");
-            c.check_island_charge(&x)?;
+            c.check_island_charge(&x, &c.charges_at(0., &x)?)?;
             eprintln!("passive clean island={} V", x[a]);
+        }
+        Ok(())
+    }
+
+    fn unused_cmos_pins(count: usize) -> Result<Circuit> {
+        use crate::MosType::{Nmos, Pmos};
+        let mut b = CircuitBuilder::new();
+        let vdd = b.node("vdd");
+        b.voltage(vdd, GROUND, Source::Dc(1.8));
+        let mut previous = None;
+        for i in 0..count {
+            let pin = b.node(&format!("xldo.ui_in[{}]", if count == 1 { 2 } else { i }));
+            let y = b.node(&format!("out{i}"));
+            b.capacitor(pin, vdd, (8. + i as f64) * 1e-15);
+            b.capacitor(pin, GROUND, 12e-15);
+            if let Some(other) = previous {
+                b.capacitor(pin, other, 4e-15);
+            }
+            previous = Some(pin);
+            b.mos1(Mos1::new(Nmos, y, pin, GROUND, GROUND));
+            b.mos1(Mos1::new(Pmos, y, pin, vdd, vdd));
+            b.capacitor(y, GROUND, 5e-15);
+        }
+        b.build()
+    }
+
+    fn check_unused_cmos_pins(count: usize) -> Result<()> {
+        let c = unused_cmos_pins(count)?;
+        let gate = c.node("xldo.ui_in[2]").unwrap();
+        let q0 = c.charges_at(0., &c.initial())?;
+        let mut strict = c.worker_clone()?;
+        strict.plan_floats(FloatPolicy::StrictConductive, &[])?;
+        assert!(strict.dc_path_witness(true).unwrap().contains("ui_in"));
+        assert!(strict.dc(0., &Backend::Sparse).is_err());
+        assert!(Simulator::new(strict, Config::default(), vec![], true).is_err());
+
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let mut worker = c.worker_clone()?;
+            worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(worker.is_charge_row(gate.0));
+            assert_eq!(worker.enable_star_mesh(), 0);
+            worker.set_osdi_workers(workers);
+            let bias = worker.ac_bias(&Backend::Sparse)?;
+            assert_eq!(worker.dc_stats().stage, 7);
+            let report = worker.accept_dc_root(0., &bias, DcTerms::CLEAN).unwrap();
+            assert_eq!(report.open, count);
+            let config = Config {
+                osdi_workers: workers,
+                backend: Backend::Sparse,
+                max_step: 1e-10,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(worker, config, vec![], true)?;
+            let stats = sim.circuit.dc_stats();
+            assert_eq!(stats.stage, 7);
+            assert_eq!(stats.clean_warning, None);
+            assert_eq!(stats.clean_open_modes, count);
+            assert!(sim.circuit.dc_clamps().is_empty());
+            let terms = DcTerms::FROZEN;
+            assert_eq!(terms.g.to_bits(), 0.0_f64.to_bits());
+            let report = sim.circuit.accept_dc_root(0., &sim.x, terms).unwrap();
+            assert_eq!(report.open, count);
+            // The inverter output must be biased by the *released* gate.
+            // A post-solve gate projection leaves a conducting channel
+            // with an unbalanced drain even when its charge looks correct.
+            assert!(sim
+                .circuit
+                .dc_residual(0., &sim.x)?
+                .iter()
+                .all(|i| i.abs() < 1e-10));
+            let pins = sim
+                .circuit
+                .named_voltages()
+                .filter_map(|(name, n)| name.starts_with("xldo.ui_in").then_some(n.0))
+                .collect::<Vec<_>>();
+            assert_eq!(pins.len(), count);
+            let mut trace = Vec::new();
+            for end in [0., 1e-10, 2e-10] {
+                if end > 0. {
+                    sim.advance(end)?;
+                }
+                let q = sim.circuit.charges_at(end, &sim.x)?;
+                for &i in &pins {
+                    assert!(sim.x[i] > 0. && sim.x[i] < 1.8);
+                    assert!((bias[i] - sim.x[i]).abs() < 1e-6);
+                    assert!((q[i] - q0[i]).abs() < 1e-21, "pin {i}: {:?}", q[i] - q0[i]);
+                }
+                trace.extend(sim.x.iter().map(|x| x.to_bits()));
+            }
+            eprintln!(
+                "unused pins={count} {workers}T stage={} iterations={} gate={} V",
+                stats.stage, stats.iterations, bias[gate.0]
+            );
+            assert_eq!(*reference.get_or_insert_with(|| trace.clone()), trace);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unused_cmos_input_with_pex_caps_requires_charge_closure() -> Result<()> {
+        check_unused_cmos_pins(1)
+    }
+
+    #[test]
+    fn eight_capacitively_coupled_unused_cmos_inputs_keep_separate_charges() -> Result<()> {
+        check_unused_cmos_pins(8)
+    }
+
+    #[test]
+    fn inter_pin_capacitor_uses_gate_storage_for_common_mode() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let vdd = b.node("vdd");
+        let a = b.node("a");
+        let z = b.node("z");
+        b.voltage(vdd, GROUND, Source::Pwl(vec![(0., 1.8), (1e-9, 0.9)]));
+        b.capacitor(a, z, 1e-15);
+        for (gate, rail) in [(a, GROUND), (z, vdd)] {
+            let mut m = Mos1::level1(crate::MosType::Nmos, [rail, gate, rail, rail]);
+            m.cgbo = 1e-15 / m.l;
+            b.mos1(m);
+        }
+        let mut c = b.build()?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        // Three equal capacitors in series, with only the middle one
+        // visible in the explicit parasitic network.
+        let mut sim = Simulator::new(c, Config::default(), vec![], true)?;
+        for (t, supply) in [(0., 1.8), (1e-9, 0.9)] {
+            if t > 0. {
+                sim.advance(t)?;
+            }
+            assert!((sim.voltage(a) - supply / 3.).abs() < 1e-9);
+            assert!((sim.voltage(z) - 2. * supply / 3.).abs() < 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_gate_and_resistive_stub_share_one_charge_target() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let path = std::path::Path::new("bsim_cutoff");
+        let mut cache = crate::DeckModelCache::default();
+        cache.register_library(path, &CircuitBuilder::mock_osdi_library("bsim_cutoff")?);
+        cache.attach_registered(&mut b, path)?;
+        let vdd = b.node("vdd");
+        let pin = b.node("pin");
+        let gate = b.node("gate");
+        let stub = b.node("stub");
+        b.voltage(vdd, GROUND, Source::Dc(1.8));
+        b.add_osdi_instance("bsim3v3", &[], &[], &[], &[vdd, gate, GROUND, GROUND], 27.)?;
+        b.resistor(pin, gate, 20.);
+        b.capacitor(pin, vdd, 2e-15);
+        b.capacitor(gate, stub, 2e-15);
+        b.capacitor(stub, GROUND, 2e-15);
+        let mut c = b.build()?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let x = c.ac_bias(&Backend::Sparse)?;
+        assert_eq!(c.dc_stats().clean_open_modes, 2);
+        // Three equal series capacitors. The resistor is a short only at DC.
+        assert!((x[pin.0] - 1.2).abs() < 1e-9);
+        assert!((x[gate.0] - 1.2).abs() < 1e-9);
+        assert!((x[stub.0] - 0.6).abs() < 1e-9);
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[gate])?;
+        assert!(c.charge_closure.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn insulated_gate_closure_preserves_real_leakage_and_vetoes_drives() -> Result<()> {
+        let deck = "V1 vdd 0 1.8\nM1 y gate 0 0 n\n.model n nmos(level=1 vto=0.4)\nR1 y vdd 1k\nC1 gate vdd 2f\nC2 gate 0 1f";
+        for extra in [
+            "R2 gate 0 1e15",
+            "I1 gate 0 1e-18",
+            ".nodeset v(gate)=0",
+            ".ic v(gate)=0.3",
+        ] {
+            let mut c = parse_netlist(&format!("{deck}\n{extra}"))?;
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(c.charge_closure.is_none(), "{extra}");
+            if extra.starts_with('R') {
+                let x = c.ac_bias(&Backend::Sparse)?;
+                assert!(x[c.node("gate").unwrap().0].abs() < 1e-9);
+            }
         }
         Ok(())
     }

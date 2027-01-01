@@ -110,8 +110,7 @@ settle_ps={}
             "views",
             "--out",
             "report.json",
-            "--format",
-            "json",
+            "--json",
         ]);
         cmd
     }
@@ -137,8 +136,19 @@ settle_ps={}
     fn fails(&self, out: Output, status: &str) -> String {
         assert!(!out.status.success());
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["status"].string(), status);
-        report["payload"]["error"].string().to_owned()
+        assert_eq!(report["status"].string(), "ERROR");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(report["exit_code"].number(), 3.);
+        assert_eq!(report["summary"]["ccs"].string(), "ERROR");
+        let message = report["summary"]["error"].string();
+        assert_eq!(
+            report["diagnostics"].array()[0]["message"].string(),
+            message
+        );
+        // Missing validators are distinguishable from tools that actually ran.
+        let missing = message.contains("os error 2") || message.contains("os error 13");
+        assert_eq!(missing, status == "INCONCLUSIVE", "{message}");
+        message.to_owned()
     }
 }
 
@@ -290,7 +300,7 @@ fn external_receiver_strict_version_fails_closed() {
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     let wrong = strict();
     let json = json::parse(std::str::from_utf8(&wrong.stdout).unwrap());
-    assert_eq!(json["payload"]["ccs"].string(), "ERROR");
+    assert_eq!(json["summary"]["ccs"].string(), "ERROR");
     assert!(b.fails(wrong, "FAIL").contains("required OpenSTA 3.1.0"));
     assert_eq!(b.read("report.json"), "prior");
     assert!(!b.0.join("views").exists());

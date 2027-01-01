@@ -2417,17 +2417,6 @@ fn reduced_tral_indexed_endpoint_skips_stationary_rail_writers_zero_ulp() -> Res
 fn reduced_tral_indexed_endpoint_propagates_compacted_batch_failure() -> Result<()> {
     // The V1 fixture stops at t=42 only on a four-lane call. Each
     // original tile has two moving devices, separated by latent hits.
-    const CHILD: &str = "ZAMS_TEST_REDUCED_ENDPOINT_BATCH";
-    if crate::solve_env::test_input(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(CHILD, "1")
-            .env("ZAMS_OSDI_BATCH", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return Ok(());
-    }
     let library = crate::native::build_dir().join("endpoint_probe.osdi");
     crate::native::compile(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_quadratic.c"),
@@ -2439,6 +2428,10 @@ fn reduced_tral_indexed_endpoint_propagates_compacted_batch_failure() -> Result<
         // SAFETY: the in-tree fixture implements the V1 lane contract.
         unsafe { b.load_osdi_library(&library)? };
         let (c, image, guess) = anchored_endpoint_bank(b, 32, workers)?;
+        {
+            let w=c.workspace.lock().unwrap();
+            for arena in &mut w.native.as_ref().unwrap().pool.lock().unwrap().devices {arena.set_batch_policy(zams_osdi::BatchPolicy::Native);}
+        }
         c.begin_tral(Some(&image), 42., false);
         let result = c.reduced_stage(42., &guess, 1., &vec![0.; guess.len()]);
         assert!(result.is_err_and(|err| is_fatal_osdi_error(&err)));

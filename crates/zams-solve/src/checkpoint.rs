@@ -421,7 +421,15 @@ fn finish_key(
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
     }
-    policy.encode(|word| params.word(word));
+    params.bytes(&circuit.policy_record(config, policy)?);
+    Ok((layout.0, finish_params(circuit, config, params)))
+}
+
+fn finish_params(
+    circuit: &Circuit,
+    config: &Config,
+    mut params: crate::fingerprint::Digest,
+) -> u64 {
     if config.spd_ldlt {
         params.word(crate::sparse_lu::ldl::FINGERPRINT);
     }
@@ -555,14 +563,34 @@ fn finish_key(
             params.word(u64::from_le_bytes(*b"REDSTEP1"));
         }
     }
+    // Preserve legacy keys when step policy follows the Newton selection.
+    if config
+        .mx_step_policy
+        .is_some_and(|enabled| enabled != config.reduced_newton)
+    {
+        params.word(u64::from_le_bytes(*b"MXSTEP01"));
+    }
     // Explicit certified TRAL can have identical settings without Newton bypass.
     if circuit.checkpoint_osdi_bypass() {
         params.words(&[u64::from_le_bytes(*b"OSBYPASS"), 1]);
     }
-    Ok((layout.0, params.0))
+    params.0
 }
 
 impl Simulator {
+    // Test the ordered checkpoint tags independently of the SOLVPOL2 record
+    // preceding them. None reproduces the empty pre-cutover default policy.
+    #[cfg(test)]
+    pub(crate) fn test_params_with_policy(&self, source: Option<&Self>) -> Result<u64> {
+        assert!(self.guards.is_empty());
+        let (_, mut params) = self.circuit.checkpoint_key(true)?;
+        if let Some(sim) = source {
+            let policy = sim.circuit.resolved_policy(&sim.config)?;
+            params.bytes(&zams_api::encode_solvpol2(&policy).map_err(error)?);
+        }
+        Ok(finish_params(&self.circuit, &self.config, params))
+    }
+
     // A public snapshot synchronizes the live solver with a cold replay.
     // Speculation may still fail, including before the first clock stop.
     pub(crate) fn window_root(&self) -> Result<Arc<SimSnapshot>> {
@@ -906,8 +934,21 @@ fn checkpoint_binds_explicit_uic_only_until_the_first_step() -> Result<()> {
         sim.config.uic = !uic;
         assert!(sim.resume(&start).is_err());
         let err = sim.restart_analog(&disk[..]).unwrap_err();
-        assert!(err.to_string().contains("startup mismatch (UIC)"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("circuit or configuration mismatch"),
+            "{err}"
+        );
+        // Isolate the UICSTART check from the policy mismatch by changing
+        // just the startup flag in an otherwise valid image.
+        let mut wrong_flag = disk.clone();
+        let size = wrong_flag.len();
+        wrong_flag[size - 17] ^= 1;
+        let checksum = crate::fnv1a(crate::FNV_OFFSET, &wrong_flag[..size - 8]);
+        wrong_flag[size - 8..].copy_from_slice(&checksum.to_le_bytes());
         sim.config.uic = uic;
+        let err = sim.restart_analog(&wrong_flag[..]).unwrap_err();
+        assert!(err.to_string().contains("startup mismatch (UIC)"), "{err}");
         sim.resume(&start)?;
         sim.restart_analog(&disk[..])?;
     }
@@ -915,7 +956,12 @@ fn checkpoint_binds_explicit_uic_only_until_the_first_step() -> Result<()> {
     let running = sim.checkpoint(&[])?;
     let mut disk = Vec::new();
     sim.save_analog(&mut disk)?;
+    // Only the startup section disappears. SOLVPOL2 continues to bind UIC.
+    assert!(!disk[..disk.len() - 17].ends_with(b"UICSTART"));
     sim.config.uic = false;
+    assert!(sim.resume(&running).is_err());
+    assert!(sim.restart_analog(&disk[..]).is_err());
+    sim.config.uic = true;
     sim.resume(&running)?;
     sim.restart_analog(&disk[..])?;
     Ok(())

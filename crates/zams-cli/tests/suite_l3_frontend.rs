@@ -1,5 +1,7 @@
 //! Consolidated integration test suite `suite_l3_frontend` (CI Stage 2).
 
+#[path = "support/result.rs"]
+mod result;
 #[allow(dead_code)]
 #[path = "support/test_dir.rs"]
 mod test_dir;

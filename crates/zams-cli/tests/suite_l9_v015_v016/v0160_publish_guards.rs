@@ -25,7 +25,7 @@ fn simulate(dir: &Path, args: &[&str]) -> Output {
 #[cfg(unix)]
 #[test]
 fn json_and_wave_reject_fifos_and_symlinks() {
-    reject_special_outputs(&["--json-out", "--wave-out"]);
+    reject_special_outputs(&["-o", "--wave-out"]);
 }
 
 #[cfg(unix)]
@@ -80,26 +80,37 @@ fn reject_special_outputs(flags: &[&str]) {
 #[test]
 fn case_variants_cannot_overwrite_input_or_another_output() {
     let dir = test_dir::create("publish-case");
-    for args in [
-        &["--json-out", "INPUT.SP"][..],
-        &["--json-out", "out.x", "--wave-out", "OUT.X"],
-    ] {
-        let run = simulate(&dir, args);
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            !run.status.success() && err.contains("overwrite input"),
-            "{err}"
-        );
-        assert_eq!(fs::read_to_string(dir.join("input.sp")).unwrap(), DECK);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-    }
+    fs::write(dir.join("input.raw"), DECK).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&dir)
+        .env_remove("ZAMS_NGSPICE_COMPAT")
+        .args(["sim", "input.raw", "--probe", "v(a)", "-o", "INPUT.RAW"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success() && err.contains("overwrite input"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("input.raw")).unwrap(), DECK);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_file(dir.join("input.raw")).unwrap();
+
+    let run = simulate(&dir, &["-o", "out.json", "--save-state", "OUT.JSON"]);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success() && err.contains("overwrite input"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("input.sp")).unwrap(), DECK);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn json_and_wave_replace_regular_files_and_keep_json_stdout() {
     let dir = test_dir::create("publish-regular");
-    let args = ["--json-out", "run.json", "--wave-out", "run.zwf"];
+    let args = ["-o", "run.json", "--wave-out", "run.zwf"];
     for _ in 0..2 {
         let run = simulate(&dir, &args);
         assert!(
@@ -112,7 +123,7 @@ fn json_and_wave_replace_regular_files_and_keep_json_stdout() {
             .contains("\"tstop\""));
         assert!(dir.join("run.zwf").metadata().unwrap().len() > 0);
     }
-    let run = simulate(&dir, &["--json-out", "-"]);
+    let run = simulate(&dir, &["--json"]);
     assert!(
         run.status.success(),
         "{}",

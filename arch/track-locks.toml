@@ -6,6 +6,12 @@
 schema = 1
 banned = ["tools/zams-fuzz"]
 
+# Day-1 linear solver boundary, including dev and target dependencies.
+[linear_solver]
+package = "zams-lin"
+dependencies = ["zams-api", "zams-pattern"]
+consumer = "zams-solve"
+
 [feature_exclusions]
 tracks = ["S1", "S2"]
 always = [

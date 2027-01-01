@@ -919,8 +919,8 @@ fn typed_cosim_replay_and_worker_counts_are_bit_exact() {
                 "iverilog",
                 "--threads",
                 threads,
-                "--wave",
-                "wave.xwf2",
+                "--wave-out",
+                "wave.zwf",
                 "--event-log",
                 "log.events",
             ][..],
@@ -950,7 +950,7 @@ fn typed_cosim_replay_and_worker_counts_are_bit_exact() {
         (
             field("committed_trajectory_hash="),
             field("event_log_hash="),
-            fs::read(b.0.join("wave.xwf2")).unwrap(),
+            fs::read(b.0.join("wave.zwf")).unwrap(),
             fs::read(b.0.join("log.events")).unwrap(),
         )
     };
@@ -958,8 +958,8 @@ fn typed_cosim_replay_and_worker_counts_are_bit_exact() {
     for threads in ["2", "4", "8", "12"] {
         assert!(cold == run(threads, &[]), "{threads} workers");
     }
-    assert!(cold == run("1", &["--save-at", "105", "state"]));
-    assert!(cold == run("1", &["--restore", "state"]));
+    assert!(cold == run("1", &["--save-at", "105ps", "--save-state", "state"]));
+    assert!(cold == run("1", &["--restart", "state"]));
 }
 
 #[test]

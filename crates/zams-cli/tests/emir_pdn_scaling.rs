@@ -135,7 +135,7 @@ impl Grid {
         );
         let doc = parse(&one);
         drop(one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(
             doc["status"].string(),
             if self.transient {

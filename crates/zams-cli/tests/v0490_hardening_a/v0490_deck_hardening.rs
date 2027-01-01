@@ -16,7 +16,7 @@ fn report(b: &Bench, args: &[&str], exit: i32) -> String {
         assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
         let doc = json::parse(&text);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(exit));
         assert_eq!(doc["provenance"]["threads"].number().to_string(), threads);
         if exit == 3 {
@@ -25,7 +25,7 @@ fn report(b: &Bench, args: &[&str], exit: i32) -> String {
             assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "INPUT");
         }
         // The worker count is the only intentional difference in provenance.
-        let text = text.replacen(r#""threads":4}"#, r#""threads":1}"#, 1);
+        let text = crate::wave_a::result::serial_provenance(&text);
         (text, String::from_utf8(out.stderr).unwrap())
     };
     let serial = run("1");

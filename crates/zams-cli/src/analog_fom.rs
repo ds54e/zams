@@ -178,7 +178,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if params.iter().any(|p| p.is_empty() || !names.insert(p)) {
         return Err("empty or duplicate --param".into());
     }
-    let workers = flags.get("--threads").map_or(Ok(1), |v| count(v, 20))?;
+    let workers = crate::analysis::threads(&flags)?;
     let opt = Options {
         flags,
         params,

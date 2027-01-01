@@ -82,7 +82,7 @@ impl Case {
         assert_eq!(one, run("4"));
         assert_eq!(serial, full());
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "PASS");
         assert_eq!(doc["checks"].array()[0]["name"].string(), "cold_max_ulp");
         assert_eq!(doc["checks"].array()[0]["value"].number(), 0.);
@@ -535,12 +535,11 @@ fn zoom_help_uses_fork_only_with_a_deck() {
     let c = Case::new();
     let retired = c.output(&["zoom", "--help"], 2);
     let err = String::from_utf8_lossy(&retired.stderr);
-    assert!(
-        err.contains("retired command") && err.contains("zams wave zoom"),
-        "{err}"
-    );
+    assert!(err.contains("zoom replaced_by wave zoom"), "{err}");
+    let retired = c.output(&["zoom", "adc.sp", "--help"], 2);
+    assert!(String::from_utf8_lossy(&retired.stderr).contains("zoom FILE.sp replaced_by fork zoom"));
     assert_eq!(
-        c.call(&["zoom", "adc.sp", "--help"], 0),
+        c.call(&["fork", "zoom", "adc.sp", "--help"], 0),
         c.call(&["fork", "zoom", "--help"], 0)
     );
 }
@@ -563,7 +562,7 @@ fn fork_help_aliases_and_observation_only_window() {
     let window = [
         "zoom", "adc.sp", "--from", "2n", "--to", "4n", "--step", "10p", "--probe", "v(clk)",
     ];
-    let obs = c.verified(&window);
+    let obs = c.verified(&[&["fork"][..], &window].concat());
     let run = &obs["runs"].array()[0];
     assert!(run["final_v"].number() > 1.);
     assert!(run["window_steps"].number() >= 200.);

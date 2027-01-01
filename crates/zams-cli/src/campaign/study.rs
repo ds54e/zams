@@ -648,8 +648,17 @@ fn execute(
         let points = snapshot.verify()?;
         let existing = resume && path.join("campaign.json").exists();
         let run = |path: &Path, resume: bool| -> Result<()> {
-            let mut campaign = Campaign::open(path, &fp, &points, resume)
-                .map_err(|e| campaign_error(e, resume))?;
+            let mut campaign = Campaign::open(path, &fp, &points, resume).map_err(|e| {
+                // Study can stage a fresh campaign for a changed capture or
+                // recipe. Keep the typed error until the replacement decision
+                // below. Plain MC resumes still reject stale inputs.
+                match e {
+                    CampaignError::FingerprintChanged(_) => {
+                        Box::new(e) as Box<dyn std::error::Error>
+                    }
+                    _ => campaign_error(e, resume),
+                }
+            })?;
             solve(
                 &mut campaign,
                 &jobs,
@@ -981,7 +990,8 @@ pub(in crate::analysis) fn settling(deck: &crate::deck::LoadedDeck, flags: &Flag
     let c = deck.circuit()?;
     let pair = deck.resolve_pair(flags.get("--probe").ok_or("settling requires --probe")?, &c)?;
     let r = deck.resistances(&c)?;
-    let (config, _) = crate::sim::measurement_config(deck, &c, flags, stop)?;
+    let (config, _) =
+        crate::solver_options::Surface::Study.measurement_config(deck, &c, flags, stop)?;
     let mut sim = crate::sim::start_transient(deck, c, config, &r)?;
     let jumps = crate::sim::prepare_transient(&mut sim, deck, &r)?;
     r.advance(&mut sim, cap.start)?;

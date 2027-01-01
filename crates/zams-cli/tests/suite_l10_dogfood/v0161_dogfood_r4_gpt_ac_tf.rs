@@ -290,8 +290,11 @@ R1 b 0 {load}
         let tf = numeric_rows(&run(&["dc", "--tf"]));
         assert_eq!(tf[0][0], ohms);
         assert_eq!(tf[0][2], ohms);
-        let xf = json::parse(&run(&["ac", "--xf", "--format", "json"]));
-        assert_eq!(xf["rows"].array()[0].at(3), ohms);
+        let xf = json::parse(&run(&["ac", "--xf", "--json"]));
+        assert_eq!(
+            xf["runs"].array()[0]["table"]["rows"].array()[0].at(3),
+            ohms
+        );
         let pz = run(&["ac", "--pz"]);
         let summary = pz.lines().nth(1).unwrap();
         assert_eq!(
@@ -301,7 +304,7 @@ R1 b 0 {load}
         let check_sens = |args: &[&str]| {
             let sens = json::parse(&run(args));
             let derivative = |name| {
-                sens["rows"]
+                sens["runs"].array()[0]["table"]["rows"]
                     .array()
                     .iter()
                     .find(|row| row.array()[1].string() == name)
@@ -312,9 +315,9 @@ R1 b 0 {load}
             close(derivative("r1"), 1., 1e-14);
             assert_eq!(derivative("rs"), 0.);
         };
-        check_sens(&["sens", "--format", "json"]);
+        check_sens(&["sens", "--json"]);
         c.write("dut.sp", &deck.replace("v(b) ac lin 1 1 1", "v(b) dc"));
-        check_sens(&["sens", "--start", "1", "--format", "json"]);
+        check_sens(&["sens", "--start", "1", "--json"]);
     }
 }
 
@@ -571,17 +574,16 @@ R2 b out 1k
             "v(out)",
             "--start",
             "1",
-            "--format",
-            "json",
+            "--json",
         ]);
         // The shared JSON test reader lacks a null variant.
         let report = json::parse(&text.replace("null", r#""null""#));
-        let row = &report["rows"].array()[0];
+        let row = &report["runs"].array()[0]["table"]["rows"].array()[0];
         let field = |key| {
-            &row.array()[report["columns"]
+            &row.array()[report["runs"].array()[0]["table"]["columns"]
                 .array()
                 .iter()
-                .position(|k| k.string() == key)
+                .position(|k| k["name"].string() == key)
                 .unwrap()]
         };
         for name in [

@@ -539,10 +539,8 @@ impl<'a> SnapshotPass<'a> {
             )));
         }
         let stb = option == "--stbtimes";
-        for (flag, value) in flags {
-            // `--json` reaches commands as `--json-out -`.
-            let json_stdout = flag == "--json-out" && value == "-";
-            let allowed = ALLOWED.contains(&flag.as_str()) || flag == option || json_stdout;
+        for flag in flags.keys() {
+            let allowed = ALLOWED.contains(&flag.as_str()) || flag == option || flag == "--json";
             if !allowed {
                 return Err(usage(format!("{option} cannot be combined with {flag}")));
             }
@@ -685,7 +683,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             let points = sim.circuit.map_ac_frequencies_at_state(
                 &pass.frequencies,
                 (t, &sim.x),
-                workers.unwrap_or(20),
+                workers.unwrap_or(1),
                 &Backend::Auto,
                 |point| point,
             )?;
@@ -824,7 +822,7 @@ impl<'a> StbtimesRequest<'a> {
             self.frequencies,
             self.probe,
             (sim.time, &sim.x),
-            self.workers.min(20),
+            self.workers,
         ) {
             Err(e) => {
                 snapshot.reason = "STBTIMES_UNRESOLVED";

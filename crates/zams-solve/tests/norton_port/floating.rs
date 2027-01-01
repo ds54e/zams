@@ -194,13 +194,14 @@ fn checkpoint_distinguishes_the_return_and_preserves_explicit_ground_bytes() -> 
         b.set_norton_observer(port, n, vec![], NortonDirection::Both, None)?;
         let mut sim = Simulator::new(b.build()?, config(), vec![], true)?;
         sim.set_norton_drive(port, 0.25, -0.125)?;
+        let policy = sim.circuit.resolved_policy(&sim.config)?;
         let mut b = AnalogSolverBridge::new(sim, 0.25, 4)?;
         b.bind_norton_port(0, SLOT, port, driver())?;
-        Ok((b, port))
+        Ok((b, port, policy))
     };
-    let (mut legacy, id) = build(None)?;
-    let (mut grounded, _) = build(Some("gnd"))?;
-    let (mut floating, _) = build(Some("n"))?;
+    let (mut legacy, id, policy) = build(None)?;
+    let (mut grounded, _, _) = build(Some("gnd"))?;
+    let (mut floating, _, _) = build(Some("n"))?;
     for tick in 0..=4 {
         let tick = SvTick(tick);
         let at = PhysTime::at(tick);
@@ -226,8 +227,17 @@ fn checkpoint_distinguishes_the_return_and_preserves_explicit_ground_bytes() -> 
     }
     let image = floating.checkpoint()?;
     let before = grounded.checkpoint()?;
-    // Tick 4 from norton_port_with_ramp, updated for the ZAMSCKP header.
-    assert_eq!(before.as_bytes(), GROUNDED_ZAMSBRCKP1);
+    // Keep the entire tick-4 fixture. Only the nested image length, policy
+    // key, SOLVPOL2 record and two checksums change at the cutover.
+    let mut expected = GROUNDED_ZAMSBRCKP1.to_vec();
+    let record = zams_api::encode_solvpol2(&policy).unwrap();
+    assert_eq!(record.len(), 153);
+    expected[139..147].copy_from_slice(&662_u64.to_le_bytes());
+    expected[163..171].copy_from_slice(&0x95e4_b976_e322_3d1a_u64.to_le_bytes());
+    expected.splice(543..543, 153_u64.to_le_bytes().into_iter().chain(record));
+    expected[801..809].copy_from_slice(&0x1327_ad00_291c_5fe5_u64.to_le_bytes());
+    expected[955..963].copy_from_slice(&0x4db4_0b56_41a7_62b5_u64.to_le_bytes());
+    assert_eq!(before.as_bytes(), expected);
     let (v, i) = grounded.norton_port_readback(0, SLOT)?.unwrap();
     assert_eq!(
         (v.to_bits(), i.to_bits()),
@@ -240,7 +250,7 @@ fn checkpoint_distinguishes_the_return_and_preserves_explicit_ground_bytes() -> 
     assert!(grounded.restore_checkpoint(&image).is_err());
     assert_eq!(grounded.checkpoint()?.as_bytes(), before.as_bytes());
 
-    let (mut replay, _) = build(Some("n"))?;
+    let (mut replay, _, _) = build(Some("n"))?;
     replay.restore_checkpoint(&BridgeCheckpoint::read_from(image.as_bytes())?)?;
     for tick in 5..=8 {
         let tick = SvTick(tick);

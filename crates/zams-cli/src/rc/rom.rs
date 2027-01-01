@@ -34,7 +34,7 @@ a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
                        as the maximum, including ports.
   --rtol VALUE         Relative spectral Y error limit, 0 < rtol < 1 (default 1e-4)
   --z0 OHMS            Common real S reference impedance (default 50)
-  --threads N          Independent column and frequency jobs, 1..20 (default 20)
+  --threads N          Independent column and frequency jobs, 1..256 (default 1)
   --touchstone-out     Write Touchstone 1.1 S RI at DC and 100 logarithmic
                        frequencies from fmax/1e9 through fmax. Match N to the pins.
   --json               Report the band bound, realized state count, DC-open status,

@@ -1,6 +1,6 @@
 #[path = "../support/analysis_command.rs"]
 mod analysis_command;
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "../support/json.rs"]
 mod json;
 #[path = "../../../zams-osdi/tests/support/native.rs"]
 mod native;
@@ -446,8 +446,11 @@ fn batch_port_noise_uses_the_invocation_default() {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // The ngspice launcher executes in-process or via a logged child.
-        for args in [&["-b"][..], &["-b", "-o", "run.log"]] {
+        // Compatibility is explicit even if the executable is named ngspice.
+        for args in [
+            &["-b", "--ngspice-compat"][..],
+            &["--batch", "--ngspice-compat"],
+        ] {
             success(
                 Command::new(env!("CARGO_BIN_EXE_zams"))
                     .arg0("ngspice")
@@ -546,19 +549,26 @@ simulator lang=spice
 .temp 16.85"
         );
         let run = |cmd, workers, flags: &[&str]| {
-            let args = [&["--threads", workers, "--format", "json"][..], flags].concat();
-            success(b.analysis(cmd, "star.scs", &deck, &args))
+            let args = [&["--threads", workers, "-o", "star.json"][..], flags].concat();
+            success(b.analysis(cmd, "star.scs", &deck, &args));
+            fs::read_to_string(b.0.join("star.json")).unwrap()
         };
         let sp = run("sp", "1", &[]);
         let sens = run("noise", "1", &["--sens"]);
         for workers in ["4", "8"] {
-            assert_eq!(sp, run("sp", workers, &[]));
-            assert_eq!(sens, run("noise", workers, &["--sens"]));
+            assert_eq!(
+                sp,
+                crate::result::serial_provenance(&run("sp", workers, &[]))
+            );
+            assert_eq!(
+                sens,
+                crate::result::serial_provenance(&run("noise", workers, &["--sens"]))
+            );
         }
         // S21 = S23 = 1/2. SP stamps P3 as an internal 290 K or 0 K
         // resistor. Its thermal noise adds exactly one to the noise factor.
-        let sp = json::parse(&sp);
-        let sens = json::parse(&sens);
+        let sp = json::sweep_table(&sp);
+        let sens = json::sweep_table(&sens);
         let points = sp["rows"].array();
         assert_eq!(points.len(), 17);
         let rows = sens["rows"].array();
@@ -954,11 +964,7 @@ fn isolation_and_noiseless_gain_are_well_defined() {
         .collect();
     assert_eq!(fields[3], row[5]);
     assert_eq!(fields[5], row[3]);
-    let json = success(bench.run(
-        "gain.sp",
-        &deck.replace("-0.08", "0"),
-        &["--format", "json"],
-    ));
+    let json = success(bench.run("gain.sp", &deck.replace("-0.08", "0"), &["--json"]));
     assert!(
         json.contains("null,null,null,null,null") && !json.contains("NaN") && !json.contains("inf")
     );
@@ -1689,7 +1695,7 @@ fn hb_pac_cli_reports_zero_conversion_and_rejects_a_late_alias_atomically() {
         options.extend_from_slice(args);
         bench.analysis("hb", "linear.sp", deck, &options)
     };
-    let result = success(run(&["--frequency", "1.25meg", "--format", "json"]));
+    let result = success(run(&["--frequency", "1.25meg", "--json"]));
     assert!(result.contains("1250000,-2,-750000,0,0,0,null,0"));
     let out = run(&[
         "--start", "1.25e6", "--stop", "1.5e6", "--scale", "lin", "--points", "2",
@@ -2410,7 +2416,7 @@ Rd d 0 50
             &[&["--probe", "v(b),v(d)", "--threads", threads][..], flags].concat(),
         ))
     };
-    let save = |workers| simulate(workers, &["--save-state", "state", "--save-at", "3.5e-10"]);
+    let save = |workers| simulate(workers, &["--save-state", "state", "--save-at", "3.5e-10s"]);
     let resume = |workers| simulate(workers, &["--restart", "state"]);
     let serial = save("1");
     let suffix = resume("1");
@@ -4214,17 +4220,26 @@ fn qphb_tone_aliases_and_signed_mixing_spectrum() {
     let bench = Bench::new();
     let deck = "Two phases\nVa a 0 SIN(0 2 1meg 0 0 90)\nVb b 0 SIN(0 3 1.025meg)\nBmix out ref V=-1+v(a)*v(b)\nVref ref 0 2\n.hb 1meg 3";
     let run = |args: &[&str]| {
-        bench.analysis(
+        let mut out = bench.analysis(
             "hb",
             "mix.sp",
             deck,
-            &[&["--probe", "v(out,ref)", "--format", "json"][..], args].concat(),
-        )
+            &[&["--probe", "v(out,ref)", "-o", "spectrum.json"][..], args].concat(),
+        );
+        if out.status.success() {
+            out.stdout = fs::read(bench.0.join("spectrum.json")).unwrap();
+        }
+        out
     };
     let spectrum = success(run(&["--tones", "1meg,1.025meg", "--threads", "1"]));
     assert_eq!(
         spectrum,
-        success(run(&["--fund2", "1.025meg", "--threads", "20"]))
+        crate::result::serial_provenance(&success(run(&[
+            "--fund2",
+            "1.025meg",
+            "--threads",
+            "20"
+        ])))
     );
     assert_eq!(
         spectrum,
@@ -4235,7 +4250,7 @@ fn qphb_tone_aliases_and_signed_mixing_spectrum() {
         boxed,
         success(run(&["--fund2", "1.025meg", "--harmonics", "2,1"]))
     );
-    let boxed = json::parse(&boxed);
+    let boxed = json::sweep_table(&boxed);
     let indices: Vec<_> = boxed["rows"]
         .array()
         .iter()
@@ -4255,7 +4270,7 @@ fn qphb_tone_aliases_and_signed_mixing_spectrum() {
         ]
     );
 
-    let capped = success(bench.analysis(
+    success(bench.analysis(
         "hb",
         "card.sp",
         &deck.replace(".hb 1meg 3", ".hb 1meg 9"),
@@ -4264,15 +4279,16 @@ fn qphb_tone_aliases_and_signed_mixing_spectrum() {
             "1.025meg",
             "--probe",
             "v(out,ref)",
-            "--format",
-            "json",
+            "-o",
+            "spectrum.json",
         ],
     ));
+    let capped = bench.read("spectrum.json");
     assert_eq!(
         capped,
         success(run(&["--fund2", "1.025meg", "--harmonics", "7"]))
     );
-    let data = json::parse(&spectrum);
+    let data = json::sweep_table(&spectrum);
     assert_eq!(data["columns"].array()[6].string(), "amplitude");
     let rows = data["rows"].array();
     assert_eq!(rows.len(), 13);
@@ -4408,8 +4424,8 @@ rs (src out) resistor r=50";
         0.5,
     );
     let ranged = format!("{hb}\nx (out 0) qpxf values=[fc 1567] maxsideband=[1 0] iprobe=signal");
-    let data = success(run(&ranged, &["--format", "json"]));
-    let data = json::parse(&data);
+    let data = success(run(&ranged, &["--json"]));
+    let data = json::sweep_table(&data);
     let rows = data["rows"].array();
     assert_eq!(rows.len(), 6);
     for (i, row) in rows.iter().enumerate() {
@@ -5215,7 +5231,7 @@ fn sp_step_touchstone_matches_closed_form_step_ramp_and_pulse() {
         ],
     ));
     let doc = json::parse(&out);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["command"].string(), "sp");
     assert_eq!(doc["summary"]["response"].string(), "ramp");
     assert_eq!(doc["summary"]["poles"].number(), 1.);
@@ -5343,7 +5359,7 @@ fn sp_step_usage_error_preserves_existing_json() {
         assert_eq!(fs::read(&path).unwrap(), original);
         if json {
             let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-            assert_eq!(doc["schema"].string(), "zams.result/2");
+            assert_eq!(doc["schema"].string(), "zams.result/3");
         } else {
             assert!(out.stdout.is_empty());
         }
@@ -6904,15 +6920,14 @@ fn issue_1720_filtered_bias_noise_in_osc_and_event_shooting() {
                 "Vtune",
                 "--frequency",
                 "10k",
-                "--format",
-                "json",
+                "--json",
             ],
         ));
         let doc = json::parse(&text);
-        let db = doc["phase_noise"].array()[0]["l_dbc_per_hz"].number();
+        let db = doc["summary"]["phase_noise"].array()[0]["l_dbc_per_hz"].number();
         assert!((db - expected).abs() < 0.05, "{text}");
         if deck == rc {
-            assert!((doc["sigma_dT_s"].number() / 1.674e-14 - 1.).abs() < 0.02);
+            assert!((doc["summary"]["sigma_dT_s"].number() / 1.674e-14 - 1.).abs() < 0.02);
         }
     }
 

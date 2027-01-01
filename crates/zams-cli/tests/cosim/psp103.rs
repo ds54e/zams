@@ -89,7 +89,7 @@ impl<'a> Fixture<'a> {
                 "--wave-grid",
                 grid,
                 "--wave-out",
-                &format!("{prefix}.xwf2"),
+                &format!("{prefix}.zwf"),
                 "--event-log",
                 &format!("{prefix}.events"),
             ]),
@@ -105,7 +105,7 @@ fn proof(name: &str, stop: usize) {
         let mut fixed = 0;
         for mode in ["sampled", "event"] {
             let prefix = format!("{mode}-{threads}");
-            let wave = format!("{prefix}.xwf2");
+            let wave = format!("{prefix}.zwf");
             let events = format!("{prefix}.events");
             let stdout = fixture.run(threads, mode, "uniform", &prefix);
             let metric = |key: &str| {
@@ -178,8 +178,8 @@ fn proof(name: &str, stop: usize) {
         assert!(stdout
             .lines()
             .any(|l| l == format!("event_log_hash={hash:016x}")));
-        compare_grids(&b, &format!("{prefix}.xwf2"), stop);
-        assert!(b.bytes(&format!("{prefix}.xwf2")) == b.bytes("adaptive-1.xwf2"));
+        compare_grids(&b, &format!("{prefix}.zwf"), stop);
+        assert!(b.bytes(&format!("{prefix}.zwf")) == b.bytes("adaptive-1.zwf"));
     }
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)
@@ -240,7 +240,7 @@ fn psp103_cp_pll() {
 
 fn compare_grids(b: &Bench, adaptive: &str, stop: usize) {
     let mut mesh = b.wave(adaptive);
-    let mut uniform = b.wave("event-1.xwf2");
+    let mut uniform = b.wave("event-1.zwf");
     assert_eq!(mesh.labels(), uniform.labels());
     let times = column(&mut mesh, "time_s");
     assert_eq!(times.first(), Some(&0.));
@@ -282,13 +282,13 @@ fn psp103_level_shifter_and_ldo_droop() {
     };
     assert_eq!(scalars(&report), scalars(&threaded));
     b.put("power.txt", &scalars(&report));
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("cosim.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&[
         "wave",
         "export",
-        "cosim.xwf2",
+        "cosim.zwf",
         "--format",
         "csv",
         "--out",
@@ -313,13 +313,13 @@ fn psp103_rnm_pll_ngspice47() {
     for threads in ["1", "20"] {
         fixture.run(threads, "event", "uniform", threads);
     }
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("1.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&[
         "wave",
         "export",
-        "1.xwf2",
+        "1.zwf",
         "--format",
         "csv",
         "--out",

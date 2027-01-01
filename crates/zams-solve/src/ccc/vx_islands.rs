@@ -533,8 +533,8 @@ impl Topology {
             }
             let supported_cut = match (stamp, rows) {
                 _ if capacitor => true,
-                (Stamp::Other, _) if mos.next_if_eq(&rows).is_some() => return,
-                (Stamp::Other, _)
+                (Stamp::Device(_), _) if mos.next_if_eq(&rows).is_some() => return,
+                (Stamp::Native(_), _)
                     if mos.peek().is_none()
                         && native
                             .next_if(|pins| pins.iter().copied().eq(rows.iter().map(|r| r.0)))

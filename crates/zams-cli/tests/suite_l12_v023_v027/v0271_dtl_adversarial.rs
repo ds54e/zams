@@ -23,7 +23,7 @@ use support::{dtl, peer_sha, t_actual, Bench, SAR_SV};
 #[test]
 fn dtl_parser_rejects_malformed_inputs() {
     let b = Bench::new();
-    let image = b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    let image = b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     assert!(image.contains("branch.t_actual="), "{image}");
 
     // Each entry: (label, raw DTL contents). All must be refused with exit 3.
@@ -86,7 +86,7 @@ fn dtl_parser_rejects_malformed_inputs() {
         b.put("stim.dtl", body);
         let o = b.cosim(
             "branch",
-            &["--restore", "image", "--branch-stim", "stim.dtl"],
+            &["--restart", "image", "--branch-stim", "stim.dtl"],
         );
         assert_eq!(
             o.status.code(),
@@ -105,7 +105,7 @@ fn dtl_parser_rejects_malformed_inputs() {
 #[test]
 fn dtl_ticks_out_of_window_exit_3() {
     let b = Bench::new();
-    let save = b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    let save = b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     let ta = t_actual(&save).expect(&save);
     for (label, tick) in [
         ("at-t-actual", ta),
@@ -115,7 +115,7 @@ fn dtl_ticks_out_of_window_exit_3() {
         b.put("stim.dtl", dtl(1000, &[(tick, "trial", "010")]));
         let o = b.cosim(
             "branch",
-            &["--restore", "image", "--branch-stim", "stim.dtl"],
+            &["--restart", "image", "--branch-stim", "stim.dtl"],
         );
         assert_eq!(o.status.code(), Some(3), "{label} tick={tick}");
     }
@@ -128,12 +128,12 @@ fn dtl_ticks_out_of_window_exit_3() {
 #[test]
 fn a2d_port_drive_is_refused_closed() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     for (port, bits) in [("cmp", "0"), ("ready", "1"), ("cmp", "x")] {
         b.put("stim.dtl", dtl(1000, &[(25, port, bits)]));
         let o = b.cosim(
             "branch",
-            &["--restore", "image", "--branch-stim", "stim.dtl"],
+            &["--restart", "image", "--branch-stim", "stim.dtl"],
         );
         assert_eq!(
             o.status.code(),
@@ -152,11 +152,11 @@ fn d2a_branch_matches_cold_run_with_same_stim() {
     let b = Bench::new();
     // Legal stimulus: drive `trial` to `010` at tick 25, well inside (19,48].
     b.put("stim.dtl", dtl(1000, &[(25, "trial", "010")]));
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     let branch = b.cosim(
         "branch",
         &[
-            "--restore",
+            "--restart",
             "image",
             "--branch-stim",
             "stim.dtl",
@@ -178,32 +178,32 @@ fn d2a_branch_matches_cold_run_with_same_stim() {
 // ---------- 3. Strict `peer_sha256` enforcement -----------------------------
 
 /// §2.3: `peer_sha256` is enforced only with `--branch-stim` or
-/// `study branches`; plain `--restore` keeps the existing HDL-suffix freedom.
+/// `study branches`; plain `--restart` keeps the existing HDL-suffix freedom.
 #[test]
 fn peer_sha256_split_enforcement_matches_the_brief() {
     let b = Bench::new();
-    let save = b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    let save = b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     let sha_a = peer_sha(&save).expect(&save).to_owned();
 
     // 1-byte edit of the SV suffix: change the display format string.
     assert!(SAR_SV.contains("SAR code %b"));
     b.put("dut.sv", SAR_SV.replace("SAR code %b", "SAR cone %b"));
-    let save2 = b.cosim_ok("parent2", &["--save-at", "19", "image2"]);
+    let save2 = b.cosim_ok("parent2", &["--save-at", "19ps", "--save-state", "image2"]);
     let sha_b = peer_sha(&save2).expect(&save2);
     assert_ne!(sha_a, sha_b, "peer_sha256 must track SV suffix edits");
 
-    // Plain `--restore` with the edited HDL must still succeed: the existing
+    // Plain `--restart` with the edited HDL must still succeed: the existing
     // `divergences_fail_closed_and_suffix_can_branch` test relies on this.
-    let plain = b.cosim("plain", &["--restore", "image"]);
+    let plain = b.cosim("plain", &["--restart", "image"]);
     assert!(
         plain.status.success(),
-        "plain --restore must permit edited HDL suffix; stderr={}",
+        "plain --restart must permit edited HDL suffix; stderr={}",
         String::from_utf8_lossy(&plain.stderr)
     );
 
     // `--branch-stim` with the edited HDL must fail closed with exit 3.
     b.put("stim.dtl", dtl(1000, &[(25, "trial", "010")]));
-    let stim = b.cosim("stim", &["--restore", "image", "--branch-stim", "stim.dtl"]);
+    let stim = b.cosim("stim", &["--restart", "image", "--branch-stim", "stim.dtl"]);
     assert_eq!(
         stim.status.code(),
         Some(3),
@@ -224,13 +224,13 @@ fn nonliteral_readmem_refused_under_branch_stim() {
     );
     b.put("dut.sv", sv);
     b.put("data.hex", "00");
-    let o = b.cosim("save", &["--save-at", "19", "image"]);
+    let o = b.cosim("save", &["--save-at", "19ps", "--save-state", "image"]);
     // Either the save itself refuses, or the branch-stim does. Both are
     // acceptable: the point is a dynamic `$readmem*` path is never silently
     // accepted into a peer_sha256-bound run.
     if o.status.success() {
         b.put("stim.dtl", dtl(1000, &[(25, "trial", "010")]));
-        let br = b.cosim("br", &["--restore", "image", "--branch-stim", "stim.dtl"]);
+        let br = b.cosim("br", &["--restart", "image", "--branch-stim", "stim.dtl"]);
         assert_eq!(br.status.code(), Some(3));
     } else {
         assert_eq!(o.status.code(), Some(3));
@@ -241,11 +241,11 @@ fn nonliteral_readmem_refused_under_branch_stim() {
 
 /// §3 trap #5: parallel peers in one cwd race on `$dumpfile`/`$fopen(.., "w")`.
 /// `study branches` must sandbox each branch into its own working / output
-/// directory so no branch overwrites another's `.fst` / `.vcd` / `.xwf2`.
+/// directory so no branch overwrites another's `.fst` / `.vcd` / `.zwf`.
 #[test]
 fn study_branches_isolates_working_directory_per_branch() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     // Three branches, each with a distinct legal stimulus at the same tick.
     for (name, bits) in [("a", "010"), ("b", "100"), ("c", "110")] {
         b.put(&format!("{name}.dtl"), dtl(1000, &[(25, "trial", bits)]));
@@ -254,14 +254,14 @@ fn study_branches_isolates_working_directory_per_branch() {
     b.put("manifest.json", manifest);
     let o = b.study(
         "branches",
-        &["manifest.json", "--restore", "image", "--out-dir", "study"],
+        &["manifest.json", "--restart", "image", "--out-dir", "study"],
     );
     if !o.status.success() {
         // Feature not landed yet: still enforce the no-collision contract by
         // asserting that nothing was dumped into the shared cwd.
         for name in ["a", "b", "c"] {
             assert!(
-                !b.exists(&format!("{name}.xwf2")),
+                !b.exists(&format!("{name}.zwf")),
                 "branch {name} must not write into shared cwd"
             );
         }
@@ -271,7 +271,7 @@ fn study_branches_isolates_working_directory_per_branch() {
     // branch stimulus was applied, not silently collapsed to one output.
     let mut hashes = HashSet::new();
     for name in ["a", "b", "c"] {
-        let p = b.0.join("study").join(name).join("branch.xwf2");
+        let p = b.0.join("study").join(name).join("branch.zwf");
         assert!(p.exists(), "missing {}", p.display());
         hashes.insert(std::fs::read(&p).unwrap());
     }
@@ -292,20 +292,30 @@ fn serde_manifest(rows: &[(&str, &str)]) -> String {
 
 // ---------- 5. Determinism & 0 ULP invariance --------------------------------
 
-/// §2.1: the empty branch must match the uninterrupted `--restore` bit-for-bit.
+/// §2.1: the empty branch must match the uninterrupted `--restart` bit-for-bit.
 /// We write a DTL with the header only and no edges; the branch must be
-/// indistinguishable from plain `--restore` on every artefact that is replay-
+/// indistinguishable from plain `--restart` on every artefact that is replay-
 /// independent (`xwf2`, `fst`, `events`, trajectory and event hashes).
 #[test]
 fn empty_dtl_branch_matches_plain_restore_0_ulp() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image", "--threads", "1"]);
+    b.cosim_ok(
+        "parent",
+        &[
+            "--save-at",
+            "19ps",
+            "--save-state",
+            "image",
+            "--threads",
+            "1",
+        ],
+    );
     b.put("stim.dtl", "#zams.stim/1 tick_fs=1000\n");
-    let plain = b.cosim("plain", &["--restore", "image", "--threads", "1"]);
+    let plain = b.cosim("plain", &["--restart", "image", "--threads", "1"]);
     let branch = b.cosim(
         "branch",
         &[
-            "--restore",
+            "--restart",
             "image",
             "--branch-stim",
             "stim.dtl",
@@ -317,7 +327,7 @@ fn empty_dtl_branch_matches_plain_restore_0_ulp() {
         return; // feature not landed on this base
     }
     assert!(plain.status.success());
-    for ext in ["events", "fst", "xwf2"] {
+    for ext in ["events", "fst", "zwf"] {
         assert_eq!(
             b.bytes(&format!("plain.{ext}")),
             b.bytes(&format!("branch.{ext}")),
@@ -352,7 +362,7 @@ fn plain_line(stdout: &[u8], key: &str) -> Option<String> {
 #[test]
 fn study_branches_bytes_stable_across_thread_counts() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     for (name, bits) in [("a", "010"), ("b", "100"), ("c", "110")] {
         b.put(&format!("{name}.dtl"), dtl(1000, &[(25, "trial", bits)]));
     }
@@ -367,7 +377,7 @@ fn study_branches_bytes_stable_across_thread_counts() {
             "branches",
             &[
                 "manifest.json",
-                "--restore",
+                "--restart",
                 "image",
                 "--threads",
                 threads,
@@ -384,7 +394,7 @@ fn study_branches_bytes_stable_across_thread_counts() {
             let p =
                 b.0.join(format!("s-{threads}"))
                     .join(name)
-                    .join("branch.xwf2");
+                    .join("branch.zwf");
             row.push(std::fs::read(&p).unwrap());
         }
         per_thread.push(row);
@@ -403,24 +413,25 @@ fn study_branches_bytes_stable_across_thread_counts() {
 #[test]
 fn branch_stim_conflicts_exit_2() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     b.put("stim.dtl", dtl(1000, &[(25, "trial", "010")]));
     let cases: &[&[&str]] = &[
         // Clamped ACK cannot be mixed with a fresh save (§2.2 last bullet).
         &[
             "--branch-stim",
             "stim.dtl",
-            "--restore",
+            "--restart",
             "image",
             "--save-at",
-            "25",
+            "25ps",
+            "--save-state",
             "resaved",
         ],
         // --branch-stim with --sweep is a conflict (§2.6).
         &[
             "--branch-stim",
             "stim.dtl",
-            "--restore",
+            "--restart",
             "image",
             "--sweep",
             "foo",
@@ -429,7 +440,7 @@ fn branch_stim_conflicts_exit_2() {
         &[
             "--branch-stim",
             "stim.dtl",
-            "--restore",
+            "--restart",
             "image",
             "--incremental",
         ],
@@ -451,7 +462,7 @@ fn branch_stim_conflicts_exit_2() {
 #[test]
 fn exit_precedence_two_outranks_three_outranks_one() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     // Both --save-at (config conflict -> 2) AND stimulus on an a2d port
     // (runtime -> 3) AND a non-literal readmem (runtime -> 3) at once.
     b.put("stim.dtl", dtl(1000, &[(25, "cmp", "0")]));
@@ -460,10 +471,11 @@ fn exit_precedence_two_outranks_three_outranks_one() {
         &[
             "--branch-stim",
             "stim.dtl",
-            "--restore",
+            "--restart",
             "image",
             "--save-at",
-            "25",
+            "25ps",
+            "--save-state",
             "resaved",
         ],
     );
@@ -482,7 +494,7 @@ fn exit_precedence_two_outranks_three_outranks_one() {
         &[
             "--branch-stim",
             "stim.dtl",
-            "--restore",
+            "--restart",
             "image",
             "--threads",
             "99999", // worker-count mismatch is also exit 3 by §2.6
@@ -495,24 +507,24 @@ fn exit_precedence_two_outranks_three_outranks_one() {
     );
 }
 
-/// `--json` must emit exactly one `zams.result/2` envelope on stdout, even for
+/// `--json` must emit exactly one `zams.result/3` envelope on stdout, even for
 /// failing runs. The exit code and the envelope's reported status must agree.
 #[test]
 fn zams_result_v2_envelope_on_dtl_failure() {
     let b = Bench::new();
-    b.cosim_ok("parent", &["--save-at", "19", "image"]);
+    b.cosim_ok("parent", &["--save-at", "19ps", "--save-state", "image"]);
     b.put("stim.dtl", dtl(1000, &[(25, "cmp", "0")])); // a2d force -> exit 3
     let o = b.cosim(
         "env",
-        &["--json", "--restore", "image", "--branch-stim", "stim.dtl"],
+        &["--json", "--restart", "image", "--branch-stim", "stim.dtl"],
     );
     let text = String::from_utf8_lossy(&o.stdout);
-    // Envelope must start with `{"schema":"zams.result/2"` and carry an exit
+    // Envelope must start with `{"schema":"zams.result/3"` and carry an exit
     // field consistent with the process code.
     let code = o.status.code().unwrap_or(-1);
     assert!(
-        text.contains("zams.result/2"),
-        "missing zams.result/2 envelope; stdout={text}"
+        text.contains("zams.result/3"),
+        "missing zams.result/3 envelope; stdout={text}"
     );
     if code != 0 {
         assert!(
@@ -522,6 +534,6 @@ fn zams_result_v2_envelope_on_dtl_failure() {
         );
     }
     // Exactly one envelope per run (no duplicated or streamed documents).
-    let n = text.matches("zams.result/2").count();
+    let n = text.matches("zams.result/3").count();
     assert_eq!(n, 1, "expected one envelope, got {n}: {text}");
 }

@@ -176,7 +176,7 @@ endmodule"#
                     log.contains("4.0000000000000000\td2a_real\tdrive\tbff0000000000001\n"),
                     "{id}: {log}"
                 );
-                let mut wave = b.wave(&format!("{id}.xwf2"));
+                let mut wave = b.wave(&format!("{id}.zwf"));
                 let drive = column(&mut wave, "r(drive)");
                 let pad = column(&mut wave, "v(a)");
                 assert_eq!(drive[0].to_bits(), 0x3ff0000000000001, "{id}");
@@ -224,7 +224,14 @@ fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
                     }
                     let name = format!("{mode}-{sync}");
                     let common = ["--mode", mode, "--sync", sync];
-                    let ic = ["--digital-backend", "icarus", "--save-at", "0", &name];
+                    let ic = [
+                        "--digital-backend",
+                        "icarus",
+                        "--save-at",
+                        "0ps",
+                        "--save-state",
+                        &name,
+                    ];
                     b.recording("dut.sp", "sar", "reference", &[&common[..], &ic].concat());
                     let xe = [
                         "--digital-backend",
@@ -244,19 +251,19 @@ fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
                         [format!("sample {:016x}", voltage.to_bits())],
                         "{name} {sensitivity}"
                     );
-                    let mut wave = b.wave("cosim.xwf2");
+                    let mut wave = b.wave("cosim.zwf");
                     assert_eq!(
                         column(&mut wave, "r(vout)")[0].to_bits(),
                         (1.0 - voltage).to_bits()
                     );
-                    let restore = ["--restore", &name];
+                    let restore = ["--restart", &name];
                     b.recording(
                         "dut.sp",
                         "sar",
                         "restored",
                         &[&common[..], &xe, &restore].concat(),
                     );
-                    for ext in ["events", "xwf2"] {
+                    for ext in ["events", "zwf"] {
                         let reference = b.bytes(&format!("reference.{ext}"));
                         for stem in ["cosim", "restored"] {
                             assert_eq!(

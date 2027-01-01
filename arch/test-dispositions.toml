@@ -8,6 +8,10 @@
 # in scripts/check_test_migration_ledger.py for the canonical digest.
 schema = 1
 
+# Rev 3.1 retains each test under its existing name. Removed CLI spellings
+# are exercised as migration errors, and numerical checks use the new syntax.
+# No deletion or move records are needed for this cutover.
+
 # [[move]]
 # from = "crates/old/tests/regression.rs"
 # to = "crates/new/tests/regression.rs"
@@ -32,3 +36,489 @@ schema = 1
 # as the approving authority. List every oracle in ledger order as a JSON
 # array with a space after each comma.
 # Founder approves removal of <feature> and <from>::<name> with oracles ["<path>::<test>"]
+
+[[move]]
+from = "crates/zams-solve/src/complex.rs"
+to = "crates/zams-lin/src/complex.rs"
+name = "weighted_quadratures_preserve_subnormal_and_extreme_exponents"
+body_sha256 = "26369a9c383b7de73e5e0dfda19e394cd77436200bcee66e36d75b05c1ad0c8d"
+
+[[move]]
+from = "crates/zams-solve/src/complex.rs"
+to = "crates/zams-lin/src/complex.rs"
+name = "complex_projection_recovers_product_roundoff_in_both_quadratures"
+body_sha256 = "d2f726bd9d6472ce654407c1fe29797b4fbdc949a952c761bc76804da21c1c7f"
+
+[[move]]
+from = "crates/zams-solve/src/complex.rs"
+to = "crates/zams-lin/src/complex.rs"
+name = "unit_disk_resolves_the_low_bit_of_the_squared_norm"
+body_sha256 = "2d894b665d0f0068e22eb8d92f6f341e86d1d98d68ddc358848c235f1b37917b"
+
+[[move]]
+from = "crates/zams-solve/src/complex.rs"
+to = "crates/zams-lin/src/complex.rs"
+name = "division_handles_extreme_scales"
+body_sha256 = "a2fb4f7c408e72fc613d058768fb9602fa86d59801d0d5818dac1936bed936a0"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "sparse_forward_matches_every_seed_and_random_four_lane_unions"
+body_sha256 = "f11ae0f3606f28009fca662410cd7d7979fd47bcb018e23a6570fb6610c2e03d"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "stiff_sparse_hub_retains_low_terms_and_worker_bits"
+body_sha256 = "58fffc59652c3f49499d130c3f95d2d3db7714f1fb3a58b01d80c13108086765"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "sparse_guards_preserve_signed_zero_and_nonfinite_behavior"
+body_sha256 = "52fde65f47b5ea00c42668aac4db9729eef08e81a3d08b0105e0b28862d293ab"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "flat_rc_stars_and_ladder_pass_without_refinement"
+body_sha256 = "b0b6a483fb6c2938267fcdd5083cd4eeaf2a04d1574cfb2d376e87478f811126"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "packed_factor_and_solutions_match_at_every_worker_count"
+body_sha256 = "6dd93744a74774101e28ad31d5f6092b84dee533f16203c8061f0626dff74427"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "sparse_elimination_schedule_is_zero_ulp"
+body_sha256 = "4c67bc2b2059a0e5f16bfc65428926c693de3ab0a202b0cd98197403677f095c"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "positive_coupling_retains_division_remainder_and_rejects_bad_pivots"
+body_sha256 = "dfcc4f77ba2b05e2227927214708bac0e57da2c51089224aec79932723eaa9cf"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "pivot_spread_only_rejects_small_after_large"
+body_sha256 = "13f0e3b3001ca6eee8e02e7f82e7023b04c04613c44a6957271d2b542abec2a6"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "replay_depends_on_local_cancellation"
+body_sha256 = "258a75f003bba4c6ce32a305b7dfb1dae1234756b4e69669c0bd84389b83b917"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "duplicate_stamps_and_signed_branches_use_general_updates"
+body_sha256 = "f0787394560711c5efe15db65a022faa8eb22068518620cd32df1bbd50ae1493"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "grounding_diagonals_keep_caller_slots_and_zero_signs"
+body_sha256 = "d897374424b01440b981b3c11dd3e73e116949b78e825aee0744b8299c234c05"
+
+[[move]]
+from = "crates/zams-solve/src/linear/ldl_railless.rs"
+to = "crates/zams-lin/src/linear/ldl_railless.rs"
+name = "factor_errors_use_caller_columns_even_for_unused_entries"
+body_sha256 = "2ef811cd24ed71f16e00c24985dc009be37d79f11c6a2ca2ed2c44870dfa751c"
+
+[[move]]
+from = "crates/zams-solve/src/linear.rs"
+to = "crates/zams-lin/src/linear.rs"
+name = "two_prod_err_distinguishes_exact_zero_underflow_and_invalid_products"
+body_sha256 = "ba69a64fc37089172ce9d641f3eaac4a6ff894e8e0cd34b84a6bfa919e93b292"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "four_pivots_round_separately_in_every_lane_and_tail"
+body_sha256 = "716cf7d338e86512ad3dfcc27925945f86aa2ee66640ee5330305ecddc20b46b"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "shared_lower_rows_with_gaps_and_inner_zero_skips_match_serial"
+body_sha256 = "8a542cf702450eae6cae1802630a0520e70c732fdae0bfa0448708a253482548"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "narrow_schedule_declines_oversized_dimensions_and_input_slots"
+body_sha256 = "c124253760bd9f5efe5b23b37e44a11610ca2563c381ce12704c13a55ec14ab8"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "dense_suffix_rounds_products_before_subtraction"
+body_sha256 = "51ad9f68a4ef38b9b6086b6f40d5ba91d28314f663505a7d1addf4764b1a23e8"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "packed_scatter_tails_and_dense_suffix_match_single_pivots"
+body_sha256 = "789213bafaf62d4441e88cb0ad4c6cc654b63cf01a8931e98333a0697573c023"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "gapped_pairs_interleaved_with_scatter_groups_match_single_pivots"
+body_sha256 = "7836a9dca86280c52261f44ea1af2cb820be5b2d7a18fe5a1982f7f7d81ba9e0"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "band_updates_stop_at_the_last_multiplier"
+body_sha256 = "22159f26f56cbad14840efb8ae560a51a1470362d011533e70fa81c85ddaaaea"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "mixed_updates_match_scalar_pivot_order"
+body_sha256 = "09558265c7abf089907e6f65d995b33892998552d4c959723aa80df1fcdc0bcb"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/compact.rs"
+to = "crates/zams-lin/src/sparse_lu/compact.rs"
+name = "axpy_runs_split_at_gaps_and_round_products_before_subtraction"
+body_sha256 = "0df93382c701cf7e2bcf0b6e96de3208d1c7c8c9c4daa3b7f8c2d403edbf344c"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/nested_dissection.rs"
+to = "crates/zams-lin/src/sparse_lu/nested_dissection.rs"
+name = "duplicate_slot_cannot_hide_a_missing_reciprocal"
+body_sha256 = "4bed8165f4fd3f2fa7750e33dbf7765e2bc991b80c54adf3f62aef9b8036006b"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/nested_dissection.rs"
+to = "crates/zams-lin/src/sparse_lu/nested_dissection.rs"
+name = "nonmonotone_matching_preserves_reciprocal_fill_with_unsorted_rows"
+body_sha256 = "647f97b31aef8a7ed8852a2e2e63d39ef65426b6aa1fd39b111c490afb6a5679"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/nested_dissection.rs"
+to = "crates/zams-lin/src/sparse_lu/nested_dissection.rs"
+name = "flop_gate_rejects_cheaper_fill_with_more_work"
+body_sha256 = "16dde9025d2d1cc60c19d73db01ccb7a1fd80a7c41c4ce307a6b7f86e09bc4da"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/nested_dissection.rs"
+to = "crates/zams-lin/src/sparse_lu/nested_dissection.rs"
+name = "wide_separator_flops_widen_before_multiplication_and_sum"
+body_sha256 = "de3195bff6cb7b07dcebb6bb5aa033723371730ad7e9c03b282d351f936cd3ca"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "priority_tree_tracks_ties_and_removals_on_uneven_levels"
+body_sha256 = "ebcae3468e6365f06008f8e6945f27297d27df2683c022409aa6e87f8c9a3809"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "rc_twins_require_identical_dense_rails"
+body_sha256 = "aca61a1d1f659c9feb1643cc9bd5e51127472bd6a50530a3fde66a1587d61141"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "wide_tree_peels_by_depth_and_recovers_from_a_disconnected_cycle"
+body_sha256 = "2834185b9f94fd608f8063a118dcf20dcc255476b89b25b20ccb255370117ee7"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "rc_overlap_counts_supervariable_weight_and_absorbs_subsets"
+body_sha256 = "b992e7286055abdf6a72c291b57e69f4baae513764fe5d41728d14ae2300ec3b"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "rc_dense_cutoff_is_strict_and_local_to_the_block"
+body_sha256 = "e18b011885f4e7a944deec40dab3da7937df490531150de88545c1ef131de8f0"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "degree_ties_expose_independent_pivots_on_a_supply_ring"
+body_sha256 = "513e8018f5a199ac44fab5c0e28560e7c3ed955bc8d59a25d6134cf1bca11fcc"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "zero_distance_stops_rescanning_inductor_ladder_prefixes"
+body_sha256 = "a9e0b6a0a676c6d27baf5989aba25254dfb40900a54b8a3b300a8b837cd7079c"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "zero_distance_preserves_free_ties_and_nonzero_duals_after_failure"
+body_sha256 = "ee0bc5bfd687d2125019f1fc24614e38e7fc9b4d42bdea91b7469739bc1791af"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "matching_reuses_numeric_and_path_buffers_after_failed_trial"
+body_sha256 = "5f21fd7f7970f59dc692717d212ac8f01f5c8905cd29f572cdb12c561cc6f73a"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "weighted_matching_maximizes_product_and_scales_both_axes"
+body_sha256 = "ab44433262ba8368cb2e1ed327ebadf95b2edcf568be519345d9e99f731a642f"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/ordering.rs"
+to = "crates/zams-lin/src/sparse_lu/ordering.rs"
+name = "tarjan_handles_a_deep_directed_path"
+body_sha256 = "e500619ef53bac1623d20110a27030a5615de8a2603767a0367c4e76756f771c"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/panel.rs"
+to = "crates/zams-lin/src/sparse_lu/panel.rs"
+name = "flat_sweeps_match_scalar_tiles_pairs_and_dense_runs"
+body_sha256 = "505e16c86f0504b9e386b64d2d5130d11c5e3d4678473e84993da2a6e933d882"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/panel.rs"
+to = "crates/zams-lin/src/sparse_lu/panel.rs"
+name = "flat_plan_declines_oversized_storage_and_indices"
+body_sha256 = "c5a1cefd952116849fd8882eeff6b6bc51356fd3ae81a41d279d7f8eff710997"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/panel.rs"
+to = "crates/zams-lin/src/sparse_lu/panel.rs"
+name = "fused_four_column_supernode_scalar_updates_are_zero_ulp"
+body_sha256 = "061c3efbc1c1808f6114158fa8d1e7e3d874514449fdf281843e44c4a9b4da05"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/panel.rs"
+to = "crates/zams-lin/src/sparse_lu/panel.rs"
+name = "sparse_panel_load_preserves_signed_zero_and_fill_bits"
+body_sha256 = "ede2c721fb0c100c3eb452670ba84c6d3189e1f5b63c94ce0d3fed5a1350625f"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/stale_lu_gmres.rs"
+to = "crates/zams-lin/src/sparse_lu/stale_lu_gmres.rs"
+name = "compensated_live_rows_and_safe_denominators"
+body_sha256 = "aed62d5b80a075b97b0e78d602e3faca7121112b2e9700661723357431094c24"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "pex_pdn_mesh_fill_and_both_residuals"
+body_sha256 = "143d794a8daf73416e9981cc68a2271afcad94dfca5f0a4607baf2f3977d42e5"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "fixed_refactor_reuses_structure_and_rejects_bad_pivots_atomically"
+body_sha256 = "0bf4f2f3124a09279bfeb724e911534dc4869d2358451c8c5ce9b43e4b2f751d"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "indefinite_voltage_source_and_inductor"
+body_sha256 = "178afb8376ef4b39db4a0fe1052f128a68629724579a3944a68287d4ccc22e24"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "d1_order_panels_factors_solutions_and_adjoint"
+body_sha256 = "9f5f506246251ec5c015a1febfe7d9bca7efdaba4aaf18f9b252b2949f94b065"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "asymmetric_equation_order_and_reversed_csc_slots"
+body_sha256 = "b6ddc31c0e93e73cccefc2410bdbcf6acc7e50730b7b05cc991954cab01d0285"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/supernodal.rs"
+to = "crates/zams-lin/src/sparse_lu/supernodal.rs"
+name = "empty_malformed_and_non_finite_inputs"
+body_sha256 = "ef28bc01f3b429372254399ef01ef9aeaa05d90314caa5e38551e72eb4c608b2"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/triplets.rs"
+to = "crates/zams-lin/src/sparse_lu/triplets.rs"
+name = "sparse_triplets_match_stable_sort"
+body_sha256 = "607e84cc3c0d223e1188d3c6b4d332f6fbbce2484b7274d783ccb63325030417"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu/triplets.rs"
+to = "crates/zams-lin/src/sparse_lu/triplets.rs"
+name = "dense_triplets_match_stable_sort"
+body_sha256 = "817f39fcaa3b7fff195e83a833871627aeefa01f4574cb3431e7ccbe2586edca"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "stamping_roundoff_cannot_ground_a_floating_island"
+body_sha256 = "8b6f664851c680d2caed80bc3c16e75b4ada6e4afcbf7e63a155020c58c393bb"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "parallel_stamps_cannot_ground_a_floating_island"
+body_sha256 = "b978d41ac1ea73140e49ddf537ac172b4714af193120c94799d42b6eee2c337e"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "floating_gate_cannot_reuse_the_drain_pivot"
+body_sha256 = "bd76017367b5f30d7b94f4ed9476421f1f44404bfa76fa7167c19083b27262cd"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "subnormal_recovered_pivot_is_rejected"
+body_sha256 = "0efdc9b52451413b8cfe55bf174a58e40e4f14d26cb02d2d83814983a3719fed"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "rejected_shunt_leaves_clean_scratch_for_refactor"
+body_sha256 = "2b4f488d882456561602f60e921fa9063c9c866a8aea812b1bad839c16c5debd"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "positive_shunt_update_matches_fresh_factor"
+body_sha256 = "d3f05375a7943a05c9ca768ae1fa973248e653a94da3093c3cbec570667822dd"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "grounded_chain_sweep_recovers_the_reference_voltage"
+body_sha256 = "9fd7a562263a3fad88523e21c361e31cd99c6fb6e242aac825e4a2b6f0372b42"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "refactor_rechecks_a_series_return_even_with_unchanged_multipliers"
+body_sha256 = "f936d5648216927f89c8429c68a4fd78ffb56587d83c98634f5a8a2c7b6736b1"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "small_btf_sweeps_match_general_dfs_after_pivoting"
+body_sha256 = "d99a274a847283bc88f2cc859d66f00944bf53d02a8d9c6754b9b57de462abb5"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu.rs"
+to = "crates/zams-lin/src/sparse_lu.rs"
+name = "clones_share_analysis_and_solve_independently"
+body_sha256 = "f76beacbfd5db04b80b832ae5af3c5ec32758e6d18fde0545eec01bfec9a1a4a"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "stamp_comparison_checks_every_lane_and_tail_bit"
+body_sha256 = "6dfa9867147e55b69172063f78ab0f8a5ad48987357098944331f9999cd74cd8"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "gp_orders_diagonal_blocks_before_eliminating_their_couplings"
+body_sha256 = "1b6f8542ed56d6ebd7cfd875db7ea82388c7062edf6f721009bb44974f8d071b"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "complex_pivots_refactor_and_report_singular_systems"
+body_sha256 = "cd666d61a9304fc5d3893f07c698ac1d3a2a018d06360c96063e037e3594f7a4"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "frequency_workspaces_share_only_symbolic_data"
+body_sha256 = "a1cd6e16f03ce7c3fcc77c0e15f6e80719903b198ad80a7cfb663ba5a972ab10"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "noise_adjoint_reuses_buffers_when_refinement_switches"
+body_sha256 = "fbb4593038321b61ca165664973f3b3b67c74d8075b8983f4ccf1a752f6d2856"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "growth_prescreen_matches_hypot_at_extremes"
+body_sha256 = "df7f836f5941f2ac8bcb92a968a1f027b36b168381900fe7c3d2dc58a12c6bb1"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "frequency_refactor_repivots_only_on_excessive_growth"
+body_sha256 = "aeb72fe46156105da4ecbf5040c416ceda8e3967295470ff4f2b4eacc756540d"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "newton_search_reuses_elimination_order_until_first_changed_pivot"
+body_sha256 = "682ad3c5beda91a21bd5d2dd530e3bab7efd5b4336bb4c1034b8f9f56f89de46"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "partial_update_follows_changed_lower_columns"
+body_sha256 = "1f0e4a872562123d250e726eaf7be8f592a48cf60bed0a8a48e6ade2d7d23957"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "proportional_column_change_stops_at_unchanged_multipliers"
+body_sha256 = "6a409076f1f83dd528d26f5102d6884bebe26c8212cf68ecabd8a78bf1d52000"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "replay_repivots_on_indirect_change_and_reloads_remaining_columns"
+body_sha256 = "5d37eb0468a28f606af31e4d37dfdc2009930fd76b15ea9105227de64a268c00"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "fixed_pivot_matches_scalar_checks_at_extreme_magnitudes"
+body_sha256 = "94bc1807d85a882275d731521612cd3798bcc617e21d92ca5419d9edd47a1ce9"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "subnormal_pivot_threshold_distinguishes_one_bit_from_zero"
+body_sha256 = "16d8c38caf0ad57647eb3624fe89ddaa562164ac55de8dcbdd15d7f9885bfa62"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "partial_refactor_repivots_below_threshold_within_stage"
+body_sha256 = "d23a0c0b8b08586a135f9f5226854e36d6d51418624d70d2d700da983f8d5193"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "newton_rejection_certifies_the_prefix_before_reusing_it"
+body_sha256 = "9e0dde212f06122dfa65b4b0d3b4dc22d1995c5b0fb036bd57a1bfb66835cbf2"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "stage_entry_rechecks_healthy_locked_pivot_after_rollback"
+body_sha256 = "2a792a6f6ca7db90347eee61b2477401e6b62ba6aebce2da351fbc4c8a0b7fac"
+
+[[move]]
+from = "crates/zams-solve/src/sparse_lu_tests.rs"
+to = "crates/zams-lin/src/sparse_lu/tests.rs"
+name = "refactor_preserves_every_factor_slot_and_diagonal_bit"
+body_sha256 = "4a92704ca9585cef2d00f45cc89bd741ca42071cf97ce5e010ae0f8cf3bc0ac5"

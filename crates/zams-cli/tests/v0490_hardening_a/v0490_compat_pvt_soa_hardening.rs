@@ -20,7 +20,7 @@ fn run(b: &Bench, args: &[&str], code: i32) -> Output {
 fn report(b: &Bench, args: &[&str], code: i32) -> Json {
     let out = run(b, &[args, &["--json"]].concat(), code);
     let r = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(r["schema"].string(), "zams.result/2");
+    assert_eq!(r["schema"].string(), "zams.result/3");
     assert_eq!(r["exit_code"].number(), f64::from(code));
     r
 }
@@ -375,15 +375,19 @@ fn ngspice_short_and_long_batch_flags_write_the_same_raw_data() {
         let out = b.command(args).arg0("ngspice").output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
     };
-    batch(&["-bn", "-r", "short.raw", "case.sp"], 0);
-    batch(
-        &["--batch", "--no-spiceinit", "--rawfile=long.raw", "case.sp"],
-        0,
-    );
+    batch(&["-b", "-r", "short.raw", "case.sp"], 0);
+    batch(&["--batch", "-r", "long.raw", "case.sp"], 0);
     let raw = fs::read(b.0.join("short.raw")).unwrap();
     assert!(raw.starts_with(b"Title:"));
     assert_eq!(raw, fs::read(b.0.join("long.raw")).unwrap());
-    batch(&["-brbad.raw", "--rawfile=second.raw", "case.sp"], 2);
+    batch(
+        &["-b", "-r", "bad.raw", "--rawfile=second.raw", "case.sp"],
+        2,
+    );
+    batch(&["-b", "-r", "one.raw", "-r", "two.raw", "case.sp"], 0);
+    for file in ["one.raw", "two.raw"] {
+        assert_eq!(raw, fs::read(b.0.join(file)).unwrap());
+    }
     batch(&["-b", "-r", "--output", "bad.log", "case.sp"], 2);
     for file in ["bad.raw", "second.raw", "bad.log"] {
         assert!(!b.0.join(file).exists());
@@ -587,33 +591,36 @@ fn one_and_four_workers_produce_identical_corner_reports_recordings_and_equivale
         study.extend(["--corner", spec.as_str()]);
     }
     let simulate = |n: &str| {
-        let path = format!("{n}-{{corner}}.zwf");
+        let path = "{corner}.zwf";
         let out = run(
             &b,
             &[
                 &study[..],
-                &[
-                    "--jobs",
-                    n,
-                    "--threads",
-                    n,
-                    "--wave-out",
-                    &path,
-                    "--json-out",
-                    "-",
-                ],
+                &["--jobs", n, "--threads", n, "--wave-out", path, "--json"],
             ]
             .concat(),
             0,
         );
         let r = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        let names = r["corners"]
+        let names = r["runs"]
             .array()
             .iter()
-            .map(|c| c["name"].string())
+            .map(|c| c["corner"].string())
             .collect::<Vec<_>>();
         assert_eq!(names, corners);
-        (out.stdout, out.stderr)
+        // Keep artifact paths identical in the reports, then save each
+        // recording for the independent waveform comparisons below.
+        for corner in corners {
+            fs::rename(
+                b.0.join(format!("{corner}.zwf")),
+                b.0.join(format!("{n}-{corner}.zwf")),
+            )
+            .unwrap();
+        }
+        (
+            crate::wave_a::result::serial_provenance(std::str::from_utf8(&out.stdout).unwrap()),
+            out.stderr,
+        )
     };
     assert_eq!(simulate("1"), simulate("4"));
     for corner in corners {

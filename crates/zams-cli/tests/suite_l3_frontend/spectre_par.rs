@@ -292,7 +292,7 @@ simulator lang=spice
             "{csv}"
         );
     }
-    let output = run("sim", deck, &["--json-out", "-"]);
+    let output = run("sim", deck, &["--json"]);
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(
         log.contains(".four i(drive) at") && !log.contains("v__drive"),
@@ -1669,6 +1669,33 @@ sw sweep param=bias {range} {{
 }
 
 #[test]
+fn issue_1513_spectre_dc_steps_a_variable_or_temperature_inside_a_sweep() {
+    let deck = "simulator lang=spectre
+parameters r=1k v=0
+v1 (in 0) vsource dc=v
+r1 (in o) resistor r=r
+r2 (o 0) resistor r=1k
+sw sweep param=r values=[1k 3k] {
+  d dc param=v start=0 stop=1 step=0.5
+}";
+    let probe = ["--probe", "v(o)"];
+    assert_eq!(
+        deterministic("dc", deck, &probe),
+        "r,v,v(o)\n1000,0,0\n1000,0.5,0.25\n1000,1,0.5\n3000,0,0\n3000,0.5,0.125\n3000,1,0.25\n"
+    );
+
+    // Make the temperature visible in the divider as well as the row labels.
+    let temp = deck.replace("dc=v", "dc=temper").replace(
+        "param=v start=0 stop=1 step=0.5",
+        "param=temp start=0 stop=100 step=50",
+    );
+    assert_eq!(
+        deterministic("dc", &temp, &probe),
+        "r,temp,v(o)\n1000,0,0\n1000,50,25\n1000,100,50\n3000,0,0\n3000,50,12.5\n3000,100,25\n"
+    );
+}
+
+#[test]
 fn nested_spectre_pvt_sweeps_follow_declared_cartesian_order() {
     let circuit = "simulator lang=spectre
 parameters vdd=1 gain=1 ambient=temper
@@ -1701,8 +1728,7 @@ tc sweep param=temp values=[85 -40] {
                 "v(out)",
                 "--threads",
                 threads,
-                "--parallel-dc",
-                "on",
+                "--phase-counters",
             ],
         );
         assert!(
@@ -3126,7 +3152,7 @@ simulator lang=spice
 .FOUR 2k v(out)";
     let inherited = deck.replace("second tran stop=1m maxstep=1u", "");
     for source in [deck, &inherited] {
-        let json = success(run("sim", source, &["--json-out", "-"]));
+        let json = success(run("sim", source, &["--json"]));
         let frequencies: Vec<_> = json
             .split(r#""fundamental_hz":"#)
             .skip(1)
@@ -5766,7 +5792,7 @@ tran 1n 4n
 MEAS tran high max V(out)
 measure tran sample find v(out) at=2n
 .endc";
-    let output = run("sim", deck, &["--json-out", "-"]);
+    let output = run("sim", deck, &["--json"]);
     let log = String::from_utf8_lossy(&output.stderr).into_owned();
     success(output);
     for name in ["high", "sample"] {
@@ -7206,4 +7232,102 @@ bias dc param=level values=[0 0.7 0.5]";
     for threads in ["1", "4", "8"] {
         assert_eq!(rows(deck, threads), reference, "{threads} threads");
     }
+}
+
+#[test]
+fn issue_1538_spectre_guards_binary_calls_in_instance_and_model_values() {
+    let deck = "simulator lang=spectre
+parameters x=0
+v1 (a 0) vsource dc=1
+r1 (a b) resistor r=1K
+r2 (b c) resistor r=1K*(x>0 ? pow(x,-0.5) : 1)
+v2 (c 0) vsource dc=x==0 ? 0 : min(ln(x),0)
+op1 dc";
+    let model = deck.replace("r2 (b c) resistor", "r2 (b c) rm\nmodel rm resistor");
+    for input in [deck, &model] {
+        let run_dc = |text: &str| success(run("dc", text, &["--probe", "v(b)"]));
+        assert_eq!(run_dc(input), "v(b)\n0.5\n");
+        assert_eq!(
+            run_dc(&input.replace("pow(x,-0.5)", "max(1/x,2)")),
+            "v(b)\n0.5\n"
+        );
+        for guard in [
+            "if(x>0,pow(x,-1),1)",
+            "1+(x && pow(x,-1))",
+            "1 || pow(x,-1)",
+        ] {
+            assert_eq!(
+                run_dc(&input.replace("x>0 ? pow(x,-0.5) : 1", guard)),
+                "v(b)\n0.5\n"
+            );
+        }
+        let active = input.replace("x=0", "x=4");
+        assert_eq!(
+            run_dc(&active),
+            run_dc(&active.replace("pow(x,-0.5)", "0.5"))
+        );
+        let bad = run("op", &input.replace("x>0", "x>=0"), &[]);
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    }
+}
+
+#[test]
+fn issue_1538_conditional_source_keeps_independent_binary_calls() {
+    let source = |dc, mag| {
+        format!(
+            "simulator lang=spectre
+parameters x=0
+V1 (a 0) vsource dc={dc} mag={mag}
+R1 (a 0) resistor r=1K
+ac1 ac start=1K stop=2K lin=2"
+        )
+    };
+    let ac = |dc, mag| run("ac", &source(dc, mag), &["--probe", "v(a)"]);
+    let expected = success(ac("1", "4"));
+    for dc in [
+        "1",
+        "x==0 ? 1 : pow(x,-1)",
+        "if(x==0,1,min(ln(x),0))",
+        "1+(x && pow(x,-1))",
+        "(1 || pow(x,-1))",
+    ] {
+        for mag in ["min(7,4,8)", "max(1,4,2)", "pow(-2,2)", "pow(-2,3)+12"] {
+            assert_eq!(success(ac(dc, mag)), expected, "{dc} {mag}");
+        }
+        let invalid = ac(dc, "pow(-2,0.5)");
+        assert_eq!(invalid.status.code(), Some(3), "{invalid:?}");
+    }
+}
+
+#[test]
+fn issue_1537_sampled_decks_never_default_unbound_agauss_to_the_mean() {
+    let source = "simulator lang=spectre
+V1 (in 0) vsource dc=1
+Rtop (in out) resistor r=1K";
+    let args = ["--probe", "v(out)"];
+    // These expressions reach the native reader without a sampling key.
+    // Even a second, valid SPICE draw must not hide a missing site.
+    for load in [
+        "R1 (out 0) resistor r=agauss(1000,100,1)",
+        "simulator lang=spice\nR1 out 0 rm l=1 w=1\n.model rm r rsh={agauss(1000,100,1)}",
+        "parameters rr=agauss(1000,100,1)\nR1 (out 0) resistor r=rr\nsimulator lang=spice\nRdraw out 0 {agauss(2k,100,1)}",
+    ] {
+        let deck = format!("{source}\n{load}");
+        for output in [
+            run("mc", &deck, &["--probe", "v(out)", "--runs", "4", "--seed", "42"]),
+            run("dcmatch", &deck, &args),
+        ] {
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("sw_stat_mismatch"), "{output:?}");
+        }
+    }
+
+    let sampled =
+        format!("{source}\nsimulator lang=spice\n.param rr=agauss(1000,100,1)\nR1 out 0 {{rr}}");
+    let draws = samples(&mc(&sampled, "v(out)", "mismatch", "4", "1"));
+    assert_ne!(draws[0], draws[1]);
+    let csv = success(run("dcmatch", &sampled, &args));
+    let row = csv.lines().nth(1).unwrap();
+    let sigma = row.split(',').nth(3).unwrap().parse::<f64>().unwrap();
+    assert!((sigma - 0.025).abs() < 1e-10, "{csv}");
 }

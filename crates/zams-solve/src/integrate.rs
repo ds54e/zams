@@ -197,6 +197,8 @@ fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Effective deck settings that are no longer recoverable after elaboration.
+    pub policy_inputs: PolicyInputs,
     pub method: Method,
     /// Skip the transient operating point and project the initial charge (SPICE UIC).
     pub uic: bool,
@@ -223,6 +225,9 @@ pub struct Config {
     /// Enable the ax/mx history cutback and growth policy with reduced Newton.
     /// Selecting a different Newton solver alone leaves step control unchanged.
     pub reduced_step_control: bool,
+    /// Select the reduced step and latency policy independently of the
+    /// Newton algorithm. Unspecified retains the legacy solver API default.
+    pub mx_step_policy: Option<bool>,
     /// Maximum workers for transient device evaluation, native scatter and sparse LU.
     pub osdi_workers: usize,
     /// Extend the trajectory hash on accepted steps and jumps (default true).
@@ -271,9 +276,25 @@ pub struct Config {
     /// its `config` never reopen the file.
     pub flight_record_path: Option<std::path::PathBuf>,
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyInputs {
+    pub preset: zams_api::solvpol2::Preset,
+    pub cmin: f64,
+    pub v_bypass: f64,
+    pub tighten_initial_dc: bool,
+    pub mx_lumping: bool,
+    pub fold: bool,
+    pub prune_stubs: bool,
+    pub rc_fmax: Option<f64>,
+    pub ngspice_compat: bool,
+    pub strict_dc_float: bool,
+    pub shunt_policy: zams_api::solvpol2::ShuntPolicy,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            policy_inputs: PolicyInputs::default(),
             method: Method::TrBdf2,
             uic: false,
             errpreset: ErrPreset::default(),
@@ -285,6 +306,7 @@ impl Default for Config {
             condense: false,
             reduced_newton: false,
             reduced_step_control: false,
+            mx_step_policy: None,
             osdi_workers: 1,
             observe_trajectory_hash: true,
             white_noise_seed: None,
@@ -2751,12 +2773,7 @@ impl Simulator {
         dc: bool,
         prepare_band: bool,
     ) -> Result<Self> {
-        if matches!(
-            circuit.reduced_preset,
-            Some(crate::ReducedPreset::Mx { .. })
-        ) {
-            config.chgtol = None;
-        }
+        crate::determinism_cert::fp_control_word_ok();
         // A fresh run may consume a live simulator's circuit. Share the
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.
@@ -4469,8 +4486,7 @@ impl Simulator {
         self.config.method != Method::Trapezoidal
             && self.adaptive_analog()
             && self.config.min_step < self.config.max_step
-            && !self.config.reduced_newton
-            && self.circuit.reduced_preset.is_none()
+            && self.reference_step_control()
     }
 
     fn supply_rows<'a>(&self, cache: &'a mut Option<SupplyCurrents>) -> &'a [(usize, usize)] {
@@ -4581,8 +4597,7 @@ impl Simulator {
             || self.config.method != Method::SpiceTrap
             || !self.adaptive_analog()
             || self.config.min_step >= self.config.max_step
-            || self.config.reduced_newton
-            || c.reduced_preset.is_some()
+            || !self.reference_step_control()
             || entry_chords
             || c.osdi_bypass_radius().is_some()
             || c.interior_probe_radius(self.config.condense).is_some()
@@ -4763,8 +4778,26 @@ impl Simulator {
             && !self.circuit.needs_bridge_replay()
     }
 
+    fn latency_step_policy(&self, circuit: &Circuit) -> bool {
+        self.config.mx_step_policy.unwrap_or(circuit.reduced_newton)
+    }
+
+    fn mx_step_policy(&self) -> bool {
+        self.config
+            .mx_step_policy
+            .unwrap_or(self.config.reduced_newton)
+    }
+
+    // Older callers may set a circuit preset without selecting reduced Newton.
+    fn reference_step_control(&self) -> bool {
+        !self
+            .config
+            .mx_step_policy
+            .unwrap_or(self.config.reduced_newton || self.circuit.reduced_preset.is_some())
+    }
+
     fn reduced_step_control(&self) -> bool {
-        self.config.reduced_newton && self.config.reduced_step_control && self.adaptive_analog()
+        self.mx_step_policy() && self.config.reduced_step_control && self.adaptive_analog()
     }
 
     #[cfg(test)]
@@ -5900,7 +5933,7 @@ impl Simulator {
                 && !release_ic
                 && t > 0.
                 && method == Method::SpiceTrap
-                && !self.config.reduced_newton
+                && !self.mx_step_policy()
             {
                 self.project_flux_corner(c, q)?
             } else {
@@ -6777,7 +6810,8 @@ impl Simulator {
         };
         let mut restart_after_decay = false;
         let mut smooth_mx = false;
-        scratch.lte.track_tral = method == Method::Gear2 && c.reduced_newton && tral.is_some();
+        scratch.lte.track_tral =
+            method == Method::Gear2 && self.latency_step_policy(c) && tral.is_some();
         let (raw_error, lte_failure) = if !self.config.adaptive && plates.is_empty() {
             (0., None)
         } else {
@@ -7159,11 +7193,9 @@ impl Simulator {
                     // existing checks on prescribed and device terminals.
                     // Reduced trajectories have their own defect governor
                     // and must keep the same replay mesh across restarts.
-                    let free = (adaptive_trap_start
-                        && !startup_trap
-                        && !self.config.reduced_newton
-                        && c.reduced_preset.is_none())
-                    .then(|| c.free_linear_storage());
+                    let free =
+                        (adaptive_trap_start && !startup_trap && self.reference_step_control())
+                            .then(|| c.free_linear_storage());
                     // On a ramp from rest the step selector already bounds
                     // the Euler area error by (h/ramp)^2. This only suffices
                     // for winding flux when the ramp is faster than both
@@ -8208,7 +8240,7 @@ impl Simulator {
         // Work counters include retries and speculative branches, and may
         // restart at zero on another worker. Only their change within this
         // step enters the accepted controller, once all cuts have settled.
-        let governed = self.circuit.reduced_newton
+        let governed = self.latency_step_policy(&self.circuit)
             && self.circuit.tral.is_some_and(|cfg| cfg.rho_v == MX_RADIUS);
         let governor = self.controller.governor();
         let wake_start = (governed && !governor.paused()).then(|| self.tral_stats().defect_wakes);
@@ -8328,8 +8360,8 @@ impl Simulator {
                     && self.adaptive_analog()
                     && method == Method::BackwardEuler
                     && needs_repair();
-                if !c.reduced_newton {
-                    // Full Newton uses motion on any unknown, even at a stop.
+                if !self.latency_step_policy(c) {
+                    // Reference stepping uses motion on any unknown, even at a stop.
                     // Wake pure devices together for one repair step, but
                     // let private limiters wake individually.
                     let moving = c.tral_motion_eligible()
@@ -8779,7 +8811,8 @@ impl Simulator {
                         }
                     }
                 } else {
-                    sync_tral |= method == Method::Gear2 && !self.circuit.reduced_newton;
+                    sync_tral |=
+                        method == Method::Gear2 && !self.latency_step_policy(&self.circuit);
                 }
                 lte_rejected = true;
                 self.stats.lte_rejected += 1;
@@ -9298,7 +9331,9 @@ impl Simulator {
                 })
                 .transpose()?;
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
-            endpoint.circuit.check_island_charge(&endpoint.x)?;
+            endpoint
+                .circuit
+                .check_island_charge(&endpoint.x, &endpoint.q)?;
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
             endpoint.circuit.accept_dormancy(
                 &self.x,

@@ -3,14 +3,18 @@
 
 Use Python 3.11+ with --generate after adding or moving tests, or --check to
 verify without writing.
+The CLI overlay is staged as source only. Use --generate in a disposable
+checkout to register it before running the printed selectors or --verify-bijection.
 Standalone targets remain available to Cargo, including for paired benchmarks.
 """
 
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tomllib
 
@@ -56,8 +60,13 @@ def literal(match):
 # process-wide mutations and wall-clock measurements in their own binaries.
 ROOT_ONLY = re.compile(
     r"current_exe|\b(?:set_var|remove_var|set_current_dir|set_hook)\b|/tmp/"
-    r"|commercial_bench|vx_live_bench|acmi_bench|suite_l3_speed"
+    r"|commercial_bench|vx_live_bench|acmi_bench|suite_l3_speed|#\s*\[\s*bench\b"
 )
+CLI_TESTS = ROOT / "crates/zams-cli/tests"
+TEST_DIR = CLI_TESTS / "support/test_dir.rs"
+# Keep the serial CLI cases in scripts/run_t3_pool.py out of a shared process.
+SERIAL_CLI = {"suite_l3_frontend", "workflow", "v0270_fst_surfer",
+              "emir_pdn_scaling", "dwr_transient_cli", "v025_complexity"}
 CRATE_CONTEXT = re.compile(
     r"\bcrate\s*::|\bfn\s+main\s*\("
     r"|#\s*!\s*\[\s*(?:recursion_limit|feature|crate_type|crate_name|no_std|no_main|type_length_limit)\b"
@@ -73,12 +82,11 @@ INCLUDE = re.compile(
     r'\binclude\s*!\s*\(\s*(concat!\s*\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*)?'
     r'"([^"]+)"\s*,?\s*\)'
 )
-# Match the start of *every* potential scratch operation, including an
-# unrecognized use of a scratch root. A zero-argument join waits for a thread.
+# Only a join directly on a scratch root defines its namespace. Reject saved,
+# aliased or otherwise unrecognized roots, not arbitrary child path operations.
 SCRATCH = re.compile(
-    r'\btest_dir\s*::\s*create\s*\('
+    r'(?P<helper>\btest_dir\s*::\s*create\s*\()'
     r'|(?:\btemp_dir\s*\(\s*\)|"CARGO_TARGET_TMPDIR"\s*\)\s*\))\s*\.\s*join\s*\('
-    r'|(?P<join>\.\s*join\s*\((?!\s*\)))'
     r'|(?P<unknown>\btemp_dir\b|"CARGO_TARGET_TMPDIR"|\btest_dir\s*::\s*create\b)'
 )
 # literal() turns unsupported strings (including ':' format specs) into "".
@@ -109,6 +117,8 @@ def candidate(path):
     """Return this target's scratch prefixes, or None if it must run alone."""
     if not path.stem.isidentifier() or path.stem in RUST_KEYWORDS or ROOT_ONLY.search(path.stem):
         return None
+    if path.parent == CLI_TESTS and path.stem in SERIAL_CLI:
+        return None
     pending = [(path, path.parent)]
     seen = set()
     prefixes = set()
@@ -122,21 +132,31 @@ def candidate(path):
                 or "src" in source.relative_to(ROOT).parts):
             return None
         text = source.read_text(encoding="utf-8")
-        if ROOT_ONLY.search(text):
+        if ROOT_ONLY.search(text) or re.search("bench|speed", source.stem):
             return None
         code = NON_CODE.sub(literal, text)
+        if path.parent == CLI_TESTS and re.search(r"\.\s*elapsed\s*\(", code):
+            return None
+        if source == TEST_DIR:
+            # Only the allocator's own root and module salt are intentional.
+            # Keep all other isolation checks, including on the helper itself.
+            code = code.replace("let parent = std::env::temp_dir();", "", 1)
+            code = code.replace("module_path!()", "", 1)
         if CRATE_CONTEXT.search(code) or re.search(r"\binclude\s*!", INCLUDE.sub("", code)):
             return None
-        pending.extend(sources(source, module_dir, path.parent.parent, code))
+        children = list(sources(source, module_dir, path.parent.parent, code))
+        pending.extend(children)
         for call in SCRATCH.finditer(code):
+            # Only labels passed to the actual shared allocator are scoped.
+            if call["helper"] and any(child.resolve() == TEST_DIR for child, _ in children):
+                continue
             arg = SCRATCH_NAME.match(code, call.end())
             if call["unknown"] or not arg:
                 return None
             prefix = (arg[1] or arg[2]).partition("{")[0]
             if not prefix:
                 return None
-            if not call["join"]:
-                prefixes.add(prefix)
+            prefixes.add(prefix)
     return prefixes
 
 
@@ -205,7 +225,7 @@ def overlay_text(names):
     return HEADER + "".join(f'#[path = "../{s}.rs"]\nmod {s};\n' for s in names)
 
 
-def plan_crate(crate, changes):
+def plan_crate(crate, changes, *, check_only):
     cargo = crate / "Cargo.toml"
     original = cargo.read_text(encoding="utf-8")
     package = tomllib.loads(original)["package"]["name"]
@@ -224,7 +244,10 @@ def plan_crate(crate, changes):
             raise ValueError(f"unexpected overlay: {path.relative_to(ROOT)}")
 
     expected = manifest(original, target if folded else None)
-    if expected != original:
+    # Stage the CLI module map without adding a Cargo binary. Check the exact
+    # source even in this state. Once registered, check both outputs as usual.
+    staged = check_only and tests == CLI_TESTS and folded and BEGIN not in original
+    if expected != original and not staged:
         changes[cargo] = expected
     previous = overlay.read_bytes().decode() if overlay.exists() else None
     if folded:
@@ -237,29 +260,86 @@ def plan_crate(crate, changes):
         if original != manifest(original, target) or previous != overlay_text(names):
             raise ValueError(f"unexpected overlay: {overlay.relative_to(ROOT)}")
         changes[overlay] = None
-    return package, target if folded else None, len(folded), standalone
+    if staged:
+        print(f"{target} is staged source only. Run --generate before using the selectors.")
+    return package, target if folded else None, folded, standalone
 
 
-def run(generate):
+def inventory(binary):
+    """Ask libtest for compiled names, including cfg-gated and macro-generated tests."""
+    def names(*args):
+        output = subprocess.check_output([binary, "--list", "--format", "terse", *args], text=True)
+        result = Counter()
+        for line in output.splitlines():
+            name, _, kind = line.rpartition(": ")
+            if not name or kind != "test":
+                raise ValueError(f"{binary}: unexpected libtest entry {line!r}")
+            result[name] += 1
+        if any(n != 1 for n in result.values()):
+            raise ValueError(f"{binary}: duplicate libtest names")
+        return result
+
+    tests, ignored = names(), names("--ignored")
+    if ignored - tests:
+        raise ValueError(f"{binary}: ignored tests missing from full list")
+    return [(name, name in ignored) for name in tests]
+
+
+def verify_bijection(mapping):
+    """Compare every legacy target to its explicit (binary, module prefix) destination."""
+    output = subprocess.check_output(
+        ["cargo", "test", "--offline", "--locked", "--workspace", "--test", "*",
+         "--no-run", "--message-format=json-render-diagnostics"], cwd=ROOT, text=True)
+    binaries = {}
+    for line in output.splitlines():
+        event = json.loads(line)
+        if event["reason"] != "compiler-artifact" or event["target"]["kind"] != ["test"]:
+            continue
+        key = Path(event["manifest_path"]).parent, event["target"]["name"]
+        if key in binaries or not event["executable"]:
+            raise ValueError(f"duplicate or missing executable for {key}")
+        binaries[key] = event["executable"]
+    linked = {dest for dest, _ in mapping.values()}
+    expected = set(mapping) | linked
+    if expected != binaries.keys():
+        raise ValueError(f"unmapped or missing targets: {sorted(expected ^ binaries.keys())}")
+    lists = {key: inventory(binary) for key, binary in binaries.items()}
+    before = Counter((dest, prefix + name, ignored)
+                     for old, (dest, prefix) in mapping.items() for name, ignored in lists[old])
+    after = Counter((dest, name, ignored) for dest in linked for name, ignored in lists[dest])
+    if before != after:
+        raise ValueError(f"lost {before - after}, unexpected {after - before}")
+    print(f"Bijection: {before.total()} tests, {sum(ignored for _, _, ignored in before)} ignored, "
+          f"{len(mapping)} legacy targets -> {len(linked)} linked binaries")
+
+
+def run(generate, verify=False):
     # Validate the entire workspace before changing any generated output.
     changes = {}
     folded_count = standalone_count = overlays = 0
     flags = []
+    mapping = {}
     for crate in workspace_members():
         try:
-            package, target, folded, standalone = plan_crate(crate, changes)
+            package, target, folded, standalone = plan_crate(
+                crate, changes, check_only=not (generate or verify))
         except (KeyError, ValueError) as error:
             raise ValueError(f"{crate.name}: {error}") from error
         if target:
             overlays += 1
             flags.extend(("--test", target))
-        folded_count += folded
+        folded_count += len(folded)
         standalone_count += len(standalone)
-        print(f"{package}: {folded} folded, {len(standalone)} standalone")
+        print(f"{package}: {len(folded)} folded, {len(standalone)} standalone")
+        for name in folded:
+            mapping[crate, name] = ((crate, target), f"{name}::")
         for name in standalone:
+            mapping[crate, name] = ((crate, name), "")
             flags.extend(("--test", name))
     print(f"Total: {folded_count + standalone_count} legacy, {folded_count} folded, "
           f"{overlays} overlays + {standalone_count} standalone = {overlays + standalone_count} linked binaries")
+    if len(mapping) != folded_count + standalone_count:
+        raise ValueError("duplicate legacy target in module map")
     if changes and not generate:
         for path in changes:
             print(f"out of date: {path.relative_to(ROOT)}", file=sys.stderr)
@@ -270,6 +350,8 @@ def run(generate):
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(contents.encode())
+    if verify:
+        verify_bijection(mapping)
     print("t0.sh", shlex.join(flags))
     return 0
 
@@ -279,10 +361,12 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--generate", action="store_true", help="write overlays and Cargo targets")
     modes.add_argument("--check", action="store_true", help="fail on missing or stale output")
+    modes.add_argument("--verify-bijection", action="store_true",
+                       help="build and compare all libtest lists after --generate")
     args = parser.parse_args()
     try:
-        return run(args.generate)
-    except (OSError, KeyError, ValueError) as error:
+        return run(args.generate, args.verify_bijection)
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
 

@@ -420,7 +420,10 @@ pub(super) fn merge(mut args: Vec<String>, start: usize) -> Result<()> {
     }
     let flags = crate::parse_flags_with(args, &["--campaign", "--threads"], |_, _| false)?
         .ok_or("unexpected merge help")?;
-    super::super::threads(&flags)?;
+    let threads = super::super::threads(&flags)?;
+    if outcome::json() {
+        outcome::report().threads = Some(threads);
+    }
     outcome::phase(Exit::Input);
     let dirs = parts(paths)?;
     let (matrix, cases, reader) = collect(&dirs)?;

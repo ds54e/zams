@@ -35,28 +35,29 @@ fn dgsb(native:&[u32],indices:[usize;4])->[Node;4] {
 }
 
 impl ArenaRecipe {
+    // Instance selectors override the model defaults.
+    pub(in crate::circuit) fn selector(&self, key: &str, default: f64) -> f64 {
+        self.instance
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| *v)
+            .or_else(|| {
+                self.inputs
+                    .numeric
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, bits)| f64::from_bits(*bits))
+            })
+            .unwrap_or(default)
+    }
+
     // In this layout the four distinct external terminals must own exactly
     // the boundary rows. A grounded, collapsed or privately owned contact
     // cannot be substituted for an external pin by the reduced solver.
     pub(crate) fn schur5_pins(&self, rows: &[usize], local: &[usize]) -> bool {
-        // Match the selectors used by the Berkeley adapter's SKY130
-        // specialization. Instance selectors override the model defaults.
-        let selector = |key: &str, default: f64| {
-            self.instance
-                .iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| *v)
-                .or_else(|| {
-                    self.inputs
-                        .numeric
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                        .map(|(_, bits)| f64::from_bits(*bits))
-                })
-                .unwrap_or(default)
-        };
+        let selector = |key, default| self.selector(key, default);
         self.model.eq_ignore_ascii_case("bsim4_ecl")
             && rows.len() == 9
             && selector("rbodymod", 0.) == 1.

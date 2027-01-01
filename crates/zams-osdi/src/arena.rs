@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamScope {
@@ -372,17 +372,36 @@ impl MappedStamp {
     #[allow(non_upper_case_globals)]
     pub const FastResidual: BatchStamp = (Self::Residual, true);
 
-    /// The scalar fallback always evaluates ordinary residuals.
+    /// Residual mode shared by the solver and its numerical policy record.
     pub fn fast_residual_enabled(reduced_newton: bool) -> bool {
-        reduced_newton && OsdiArena::batch_policy() != BatchPolicy::Scalar
+        OsdiArenaConfig::auto(reduced_newton).fast_residual
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum BatchPolicy {
+/// Which compatible instances may share a callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchPolicy {
     Scalar,
+    #[default]
     Berkeley,
     Native,
+}
+
+/// Immutable per-instance execution choices. A scalar lane can request
+/// exactly the same residual arithmetic as a grouped Berkeley lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OsdiArenaConfig {
+    pub batch: BatchPolicy,
+    pub fast_residual: bool,
+}
+
+impl OsdiArenaConfig {
+    pub const fn auto(reduced_newton: bool) -> Self {
+        Self {
+            batch: BatchPolicy::Berkeley,
+            fast_residual: reduced_newton,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -797,7 +816,7 @@ pub(crate) struct ModelCache {
 impl ModelCache {
     fn configure(&mut self, arena: &mut OsdiArena) -> Result<()> {
         self.lookup.normalize(
-            arena.id,
+            arena.id as usize,
             arena.tnom,
             arena.gmin,
             arena.configured_model.tolerances,
@@ -839,11 +858,23 @@ pub struct InstanceSlab {
     library: Arc<OsdiLibrary>,
     descriptor: usize,
     batch: Batch,
+    config: OsdiArenaConfig,
     remaining: usize,
 }
 
 impl InstanceSlab {
     pub fn new(library: &Arc<OsdiLibrary>, model: &str, count: usize) -> Result<Self> {
+        Self::new_with_config(library, model, count, OsdiArenaConfig::auto(false))
+    }
+
+    /// Set the policy for fresh instances. Template-based instances inherit
+    /// the original arena's policy, just as they do outside a slab.
+    pub fn new_with_config(
+        library: &Arc<OsdiLibrary>,
+        model: &str,
+        count: usize,
+        config: OsdiArenaConfig,
+    ) -> Result<Self> {
         let descriptor = library
             .models
             .iter()
@@ -855,6 +886,7 @@ impl InstanceSlab {
             library: library.clone(),
             descriptor,
             batch,
+            config,
             remaining: count,
         })
     }
@@ -880,6 +912,7 @@ impl InstanceSlab {
                 storage,
                 OsdiModel::blank(model.model_bytes)?,
                 Arc::default(),
+                self.config,
             ),
         })
     }
@@ -891,6 +924,7 @@ impl InstanceSlab {
 pub struct InstanceTemplate {
     library: Arc<OsdiLibrary>,
     descriptor: usize,
+    config: OsdiArenaConfig,
     entity_seed: u32,
     model: Arc<OsdiModel>,
     scatter: Arc<ScatterMap>,
@@ -963,6 +997,7 @@ impl InstanceTemplate {
             storage,
             self.model.clone(),
             self.scatter.clone(),
+            self.config,
         );
         builder.set_entity_seed(self.entity_seed);
         builder
@@ -1129,7 +1164,10 @@ pub struct OsdiArena {
     storage: Storage,
     configured_model: Arc<OsdiModel>,
     lib: Arc<OsdiLibrary>,
-    id: usize,
+    // OSDI_NUM_DESCRIPTORS is u32. Keep the policy beside the index
+    // without growing the three-cache-line arena.
+    id: u32,
+    config: OsdiArenaConfig,
     scatter: Arc<ScatterMap>,
     tnom: f64,
     epoch: u64,
@@ -1296,7 +1334,11 @@ fn setup_status(
 }
 
 impl InstanceBuilder {
-    pub(crate) fn allocate(lib: &Arc<OsdiLibrary>, ids: &[usize]) -> Result<Vec<Self>> {
+    pub(crate) fn allocate(
+        lib: &Arc<OsdiLibrary>,
+        ids: &[usize],
+        config: OsdiArenaConfig,
+    ) -> Result<Vec<Self>> {
         let mut batch = Batch::new(ids.iter().map(|&id| &lib.models[id].layout))?;
         let mut builders = Vec::new();
         builders
@@ -1317,6 +1359,7 @@ impl InstanceBuilder {
                 batch.take(&lib.models[id].layout),
                 blank.clone(),
                 empty.clone(),
+                config,
             ));
         }
         Ok(builders)
@@ -1328,6 +1371,7 @@ impl InstanceBuilder {
         storage: Storage,
         model: Arc<OsdiModel>,
         scatter: Arc<ScatterMap>,
+        config: OsdiArenaConfig,
     ) -> Self {
         // Some OpenVAF implicit equations use the Jacobian request bits to
         // select their dynamic branch. PSP103VA and the Berkeley BSIM4 adapter have
@@ -1339,7 +1383,8 @@ impl InstanceBuilder {
             configured_model: model,
             storage,
             current: true,
-            id,
+            id: id as u32,
+            config,
             combine_psp,
             active_nodes: scatter.local_to_external.len() as u32,
             combined: false,
@@ -1700,7 +1745,7 @@ impl InstanceBuilder {
         a.tnom = tnom;
         a.gmin = gmin;
         let lib = a.lib.clone();
-        let m = &lib.models[a.id];
+        let m = &lib.models[a.id as usize];
         if terminals.len() > m.wiring_limit() {
             return Err(OsdiError::InvalidNodeIndex {
                 index: terminals.len(),
@@ -1991,7 +2036,8 @@ impl OsdiArena {
     pub fn instance_template(&self) -> InstanceTemplate {
         InstanceTemplate {
             library: self.lib.clone(),
-            descriptor: self.id,
+            descriptor: self.id as usize,
+            config: self.config,
             entity_seed: self.entity_seed(),
             model: self.configured_model.clone(),
             scatter: self.scatter.clone(),
@@ -2002,8 +2048,18 @@ impl OsdiArena {
     pub fn configured_model(&self) -> &Arc<OsdiModel> {
         &self.configured_model
     }
+    /// Choose the callback grouping for this arena only. Residual arithmetic
+    /// and Taylor eligibility remain independent of grouping.
+    pub fn set_batch_policy(&mut self, policy: BatchPolicy) {
+        self.config.batch = policy;
+    }
+
+    pub fn config(&self) -> OsdiArenaConfig {
+        self.config
+    }
+
     fn model(&self) -> &Model {
-        &self.lib.models[self.id]
+        &self.lib.models[self.id as usize]
     }
     fn data(&self) -> (Data, Data) {
         (self.storage.ptr(0), self.configured_model.storage.ptr(0))
@@ -2158,7 +2214,7 @@ impl OsdiArena {
     // capture alone cannot prove equality against an arbitrary sibling.
     fn commit_buffers(&mut self) {
         if let Transient::BerkeleyBatch { state_epoch, .. } = &mut self.transient {
-            let states = self.lib.models[self.id].layout.state;
+            let states = self.lib.models[self.id as usize].layout.state;
             let old = self.storage.values(states[self.current as usize]);
             let new = self.storage.values(states[!self.current as usize]);
             if !same_state(old, new) {
@@ -2177,14 +2233,15 @@ impl OsdiArena {
         // Independent scratch writes can outlive a failed batch prefix.
         if !STAMP
             && let Transient::BerkeleyBatch { state_epoch, .. } = &mut self.transient
-            && buffer.off == self.lib.models[self.id].layout.state[self.current as usize].off
+            && buffer.off
+                == self.lib.models[self.id as usize].layout.state[self.current as usize].off
         {
             *state_epoch = 0;
         }
         if let Transient::BerkeleyBatch { hot: Some(h), .. } = &mut self.transient {
             h.before_write(
                 buffer,
-                &self.lib.models[self.id].layout,
+                &self.lib.models[self.id as usize].layout,
                 &self.storage,
                 self.current as usize,
             );
@@ -3595,7 +3652,10 @@ impl OsdiArena {
         // Small, uncolored solver layouts have usize rows. Dispatch a
         // single Berkeley lane under the same policy as colored layouts.
         let preset = flags & (EVAL_BYPASS_AX | EVAL_BYPASS_MX);
-        if preset != 0 && self.is_berkeley_bsim4() && rows.len() <= 11 {
+        if (preset != 0 || (!load_jacobians && self.config.fast_residual))
+            && self.is_berkeley_bsim4()
+            && rows.len() <= 11
+        {
             let mut compact = [0; 11];
             for (dest, &row) in compact.iter_mut().zip(rows) {
                 *dest = u32::try_from(row).map_err(|_| invalid("invalid voltage binding"))?;
@@ -3623,7 +3683,7 @@ impl OsdiArena {
         time: f64,
         flags: u32,
         bias: impl Into<EvalBias>,
-        stamp: MappedStamp,
+        stamp: impl Into<BatchStamp>,
     ) -> Result<InstanceEvalOutput<'_>> {
         let mut output = None;
         Self::eval_mapped_batch(
@@ -3650,10 +3710,26 @@ impl OsdiArena {
         bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
     ) -> Result<InstanceEvalOutput<'_>> {
-        let bias = bias.into();
-        self.gather(x, rows, |i| i as usize)?;
+        let (stamp, fast) = stamp.into();
         let flags = flags & !(EVAL_BYPASS_AX | EVAL_BYPASS_MX);
-        let (stamp, _) = stamp.into();
+        if matches!(stamp, MappedStamp::Residual) && (self.config.fast_residual || fast) {
+            return self.eval_single_lane(x, rows, time, flags, bias, (stamp, fast));
+        }
+        self.eval_scalar_stamp(x, rows, time, flags, bias.into(), stamp)
+    }
+
+    // Final fallback for lanes that cannot enter V1, including a failed
+    // eligibility check on a singleton. Never re-enter batch selection.
+    fn eval_scalar_stamp(
+        &mut self,
+        x: &[f64],
+        rows: &[u32],
+        time: f64,
+        flags: u32,
+        bias: EvalBias,
+        stamp: MappedStamp,
+    ) -> Result<InstanceEvalOutput<'_>> {
+        self.gather(x, rows, |i| i as usize)?;
         match stamp {
             MappedStamp::Transient(k) => self.eval_transient_prepared(time, flags, bias.gmin, k),
             _ => {
@@ -3730,11 +3806,10 @@ impl OsdiArena {
         }
     }
 
-    /// Evaluate compact row bindings in instance order. Only the stateless
-    /// 12-state Berkeley BSIM4 adapter batches by default. Set `ZAMS_OSDI_BATCH=1`
-    /// before the first call to opt in other V1 callbacks, or `0` to force
-    /// scalar execution. See [Self::eval_mapped_batch_with_native] for per-call control.
-    /// [MappedStamp::FastResidual] selects direct SKY130 currents for this call.
+    /// Evaluate compact row bindings in instance order, splitting runs at
+    /// configuration boundaries. Only the stateless 12-state Berkeley BSIM4
+    /// adapter batches by default. [MappedStamp::FastResidual] also requests
+    /// direct SKY130 currents for this call.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_mapped_batch<'a, 'r>(
         arenas: &'a mut [Self],
@@ -3746,37 +3821,7 @@ impl OsdiArena {
         stamp: impl Into<BatchStamp>,
         emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
-        Self::eval_batch_slice(
-            arenas,
-            x,
-            bindings,
-            time,
-            flags,
-            bias,
-            stamp,
-            Self::batch_policy(),
-            emit,
-        )
-    }
-
-    /// The effective process override, including automatic Berkeley dispatch.
-    /// Key writers and native evaluations share the same latched selection.
-    pub fn batch_override() -> Option<bool> {
-        match Self::batch_policy() {
-            BatchPolicy::Berkeley => None,
-            BatchPolicy::Scalar => Some(false),
-            BatchPolicy::Native => Some(true),
-        }
-    }
-
-    fn batch_policy() -> BatchPolicy {
-        static POLICY: LazyLock<BatchPolicy> =
-            LazyLock::new(|| match std::env::var("ZAMS_OSDI_BATCH").as_deref() {
-                Ok("1") => BatchPolicy::Native,
-                Err(std::env::VarError::NotPresent) => BatchPolicy::Berkeley,
-                _ => BatchPolicy::Scalar,
-            });
-        *POLICY
+        Self::eval_batch_slice(arenas, x, bindings, time, flags, bias, stamp, None, emit)
     }
 
     /// Drain a selection in ascending device order for eval_mapped_batch_indexed.
@@ -3818,7 +3863,7 @@ impl OsdiArena {
             flags,
             bias,
             stamp,
-            Self::batch_policy(),
+            None,
             emit,
         )
     }
@@ -3844,7 +3889,7 @@ impl OsdiArena {
             flags,
             bias,
             stamp,
-            Self::batch_policy(),
+            None,
             emit,
         )
     }
@@ -3871,12 +3916,12 @@ impl OsdiArena {
             flags,
             bias,
             stamp,
-            Self::batch_policy(),
+            None,
             emit,
         )
     }
 
-    /// Overrides `ZAMS_OSDI_BATCH` for this call. When `native` is true,
+    /// Sets the grouping policy for this call. When `native` is true,
     /// adjacent compatible instances share one native call if the descriptor
     /// and V1 callback belong to the same loaded image. Otherwise use scalar
     /// evaluation, including transient chords and accept hooks. On failure only
@@ -3898,12 +3943,7 @@ impl OsdiArena {
         } else {
             BatchPolicy::Scalar
         };
-        // Preserve the legacy opt-in for callers explicitly overriding the
-        // batch policy. Solver batches select their own mode per request.
         let (stamp, fast) = stamp.into();
-        let fast = fast
-            || (matches!(stamp, MappedStamp::Residual)
-                && std::env::var_os("ZAMS_BSIM4_FAST_RESIDUAL").is_some_and(|v| v == "1"));
         Self::eval_batch_slice(
             arenas,
             x,
@@ -3926,7 +3966,7 @@ impl OsdiArena {
         flags: u32,
         bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
-        policy: BatchPolicy,
+        policy: impl Into<Option<BatchPolicy>>,
         mut emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
         let wrong_count = || OsdiError::LayoutMismatch("wrong batch binding count".into());
@@ -3957,7 +3997,7 @@ impl OsdiArena {
         flags: u32,
         bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
-        policy: BatchPolicy,
+        policy: impl Into<Option<BatchPolicy>>,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>),
     ) -> Result<()> {
         Self::eval_batch_bits_impl(
@@ -3982,7 +4022,7 @@ impl OsdiArena {
         flags: u32,
         bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
-        policy: BatchPolicy,
+        policy: impl Into<Option<BatchPolicy>>,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>, u32),
     ) -> Result<()> {
         Self::eval_batch_inner(
@@ -4007,24 +4047,14 @@ impl OsdiArena {
         flags: u32,
         bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
-        policy: BatchPolicy,
+        policy: impl Into<Option<BatchPolicy>>,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>, u32, Option<u64>),
     ) -> Result<()> {
         let bias = bias.into();
-        let (stamp, fast_residual) = stamp.into();
+        let policy = policy.into();
+        let (stamp, request_fast) = stamp.into();
         let preset = flags & (EVAL_BYPASS_AX | EVAL_BYPASS_MX);
         let flags = flags & !(preset | EVAL_OVERWRITE);
-        if policy == BatchPolicy::Scalar {
-            for (i, a) in arenas {
-                emit(
-                    i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
-                    0,
-                    None,
-                );
-            }
-            return Ok(());
-        }
         // Only the written prefix is passed to V1. Keep it across chunks
         // and leave the whole native workspace cold on an all-hit call.
         #[derive(Default)]
@@ -4045,17 +4075,25 @@ impl OsdiArena {
         let mut arenas = arenas.peekable();
         while let Some((first_index, first)) = arenas.peek() {
             // Check each run independently, including mixed libraries and indexed gaps.
+            let config = first.config;
+            let batch_policy = policy.unwrap_or(config.batch);
+            let scalar = batch_policy == BatchPolicy::Scalar;
+            let fast_residual =
+                (config.fast_residual || request_fast) && matches!(stamp, MappedStamp::Residual);
+            // Direct currents are available only through V1. Scalar fast
+            // residuals use the same callback with a single lane.
             let berkeley =
                 first.num_states() == 12 && first.stateless_instance() && first.is_berkeley_bsim4();
-            let Some(eval) = first
-                .lib
-                .eval_batch
-                .filter(|_| berkeley || policy == BatchPolicy::Native)
-            else {
+            let ordinary = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
+            let taylor = ordinary && matches!(preset, EVAL_BYPASS_AX | EVAL_BYPASS_MX);
+            let Some(eval) = first.lib.eval_batch.filter(|_| {
+                (berkeley && (!scalar || fast_residual || taylor))
+                    || batch_policy == BatchPolicy::Native
+            }) else {
                 let (i, a) = arenas.next().unwrap();
                 emit(
                     i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
+                    a.eval_scalar_stamp(x, rows(i)?, time, flags, bias, stamp)?,
                     0,
                     None,
                 );
@@ -4068,8 +4106,6 @@ impl OsdiArena {
             let library = Arc::as_ptr(&first.lib);
             let tnom = first.tnom;
             let tolerances = first.configured_model.tolerances;
-            let ordinary = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
-            let taylor = ordinary && matches!(preset, EVAL_BYPASS_AX | EVAL_BYPASS_MX);
             // Only opt in for plain transient loads. Exclude initialization,
             // mixed analyses and any caller-supplied private flags.
             const ORDINARY_TRAN: u32 = ANALYSIS_TRAN
@@ -4106,9 +4142,11 @@ impl OsdiArena {
             let mut status = Ok(());
             // Bound the original run before removing duplicates. A replay
             // never makes room for a finger from the following chunk.
-            while prepared < Self::BATCH_WIDTH {
+            let width = if scalar { 1 } else { Self::BATCH_WIDTH };
+            while prepared < width {
                 let Some((i, a)) = arenas.next_if(|(i, a)| {
-                    (!replay || i / Self::BATCH_WIDTH == chunk)
+                    a.config == config
+                        && (!replay || i / Self::BATCH_WIDTH == chunk)
                         && (!taylor || a.transient.can_reuse() == reuse)
                         && Arc::as_ptr(&a.lib) == library
                         && a.tnom.to_bits() == tnom.to_bits()
@@ -4183,7 +4221,7 @@ impl OsdiArena {
                 let (i, a) = arenas.next().unwrap();
                 emit(
                     i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
+                    a.eval_scalar_stamp(x, rows(i)?, time, flags, bias, stamp)?,
                     0,
                     None,
                 );
@@ -4485,6 +4523,21 @@ impl OsdiArena {
         gmin: f64,
         mode: EvalMode,
     ) -> Result<InstanceEvalOutput<'_>> {
+        if mode == EvalMode::Residuals
+            && self.config.fast_residual
+            && self.is_berkeley_bsim4()
+            && v.len() <= 11
+        {
+            let rows = std::array::from_fn::<_, 11, _>(|i| i as u32);
+            return self.eval_single_lane(
+                v,
+                &rows[..v.len()],
+                abstime,
+                flags,
+                gmin,
+                MappedStamp::Residual,
+            );
+        }
         self.prepare_local(v)?;
         self.eval_prepared(abstime, flags, gmin, mode)
     }
@@ -4529,7 +4582,7 @@ impl OsdiArena {
         if !overwrite {
             self.clear_input_suffix();
         }
-        let l = &self.lib.models[self.id].layout;
+        let l = &self.lib.models[self.id as usize].layout;
         let current = self.current as usize;
         let next = (!self.current) as usize;
         if !overwrite && l.state[current].len != 0 {
@@ -4586,7 +4639,7 @@ impl OsdiArena {
         self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
         let handle = self.callback_handle();
-        let m = &self.lib.models[self.id];
+        let m = &self.lib.models[self.id as usize];
         let bound_step;
         let corner;
         let ret;
@@ -4656,7 +4709,7 @@ impl OsdiArena {
                 gmin,
             });
         }
-        let m = &self.lib.models[self.id];
+        let m = &self.lib.models[self.id as usize];
         if let EvalMode::Combined(k) = mode
             && matches!(self.transient, Transient::Idle)
             && m.states == 0
@@ -4677,7 +4730,7 @@ impl OsdiArena {
     // descriptor order. A slot tied to a large-signal node has already
     // been accounted for by the residual callback.
     fn add_noise_residuals(&mut self) {
-        let layout = &self.lib.models[self.id].layout;
+        let layout = &self.lib.models[self.id as usize].layout;
         let solve = self.prev_solve();
         for (k, &(row, col)) in self.scatter.jacobian.iter().enumerate() {
             if row == GROUND
@@ -4737,7 +4790,7 @@ impl OsdiArena {
     }
 
     fn stamp_buffer(&self, mode: EvalMode) -> StampBuffer {
-        let l = &self.lib.models[self.id].layout;
+        let l = &self.lib.models[self.id as usize].layout;
         // F through the last output form a contiguous, initialized prefix.
         // Static Newton invalidates residency in clear_stamp. The next
         // split load clears through JQ again, including on finger replay.
@@ -4781,7 +4834,7 @@ impl OsdiArena {
             self.rebind();
         }
         self.clear_stamp(mode);
-        let m = &self.lib.models[self.id];
+        let m = &self.lib.models[self.id as usize];
         let l = &m.layout;
         // SAFETY: The descriptor fixes the callback types and node counts. Layout reserves the
         // ground sentinel and one slot per Jacobian entry. Direct values have checked type,
@@ -4881,7 +4934,9 @@ impl ParamProbe {
                 ParamScope::Model => {
                     // A native blob may contain pointers. Clone the inputs (including
                     // owned strings and given flags), then regenerate derived fields.
-                    let mut b = base.lib.instance(&base.model().name)?;
+                    let mut b = base
+                        .lib
+                        .instance_with_config(&base.model().name, base.config)?;
                     let t = base.configured_model.tolerances;
                     b.set_newton_tolerances(
                         f64::from_bits(t.reltol),
@@ -4906,7 +4961,7 @@ impl ParamProbe {
                 // Keep both signs out of the library's shared model cache.
                 let mut key = ModelKey::default();
                 key.normalize(
-                    base.id,
+                    base.id as usize,
                     base.tnom,
                     base.gmin,
                     b.0.configured_model.tolerances,
@@ -5328,7 +5383,10 @@ mod setup_tests {
         assert_eq!(good.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
         let cards = lib.configured.lock().unwrap();
         assert_eq!(cards.models.len(), 1);
-        assert_eq!(cards.models.keys().next().unwrap().descriptor, good.id);
+        assert_eq!(
+            cards.models.keys().next().unwrap().descriptor,
+            good.id as usize
+        );
         Ok(())
     }
 
@@ -5909,7 +5967,7 @@ fn psp103_transient_residual_request_omits_both_jacobians() {
 #[test]
 #[ignore = "requires third_party/osdi"]
 fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("bsim4-{}", std::process::id()));
+    let dir = crate::mock::temp_dir().join(format!("bsim4-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let path = dir.join("bsim4_ecl.osdi");
     let mut build = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });

@@ -3,6 +3,8 @@
 //! target directory and toolchain, even on a clean checkout.
 use std::{fs, path::PathBuf, process::Command};
 
+#[path = "../support/json.rs"]
+mod json;
 #[path = "../../../zams-cli/tests/support/test_dir.rs"]
 mod test_dir;
 
@@ -120,7 +122,7 @@ C1 out 0 1n
         let case = Case::new(&[("late.sp", &deck)]);
         let fd = finite_difference(&case, "late.sp", "rv=999,1001", 2.);
         for extra in [&[][..], &["--checkpoints", "5"]] {
-            let mut args = vec!["sens", "late.sp", "--analysis", "tran", "--format", "json"];
+            let mut args = vec!["sens", "late.sp", "--analysis", "tran", "--json"];
             args.extend(extra);
             let d = derivative(&case.run(&args).0, "r1");
             assert!(
@@ -155,8 +157,7 @@ M1 out in 0 0 nf w=10u l=1u m={mult}
             "tran",
             "--checkpoints",
             "5",
-            "--format",
-            "json",
+            "--json",
         ]);
         let d = derivative(&report, "m1.m");
         assert!((d / fd - 1.).abs() < 1e-5, "{model}: {d} vs {fd}");
@@ -287,14 +288,11 @@ R2 out 0 1k
         .skip(1)
         .map(|s| num(s.split(',').next().unwrap()))
         .collect();
-    let (plain, _) = case.run(&["sens", "decade.sp", "--format", "json", "--top-k", "1"]);
-    let grid: Vec<_> = plain
-        .split_once("\"rows\":")
-        .unwrap()
-        .1
-        .split('[')
-        .skip(2)
-        .map(|s| num(s.split(',').next().unwrap()))
+    let (plain, _) = case.run(&["sens", "decade.sp", "--json", "--top-k", "1"]);
+    let grid: Vec<_> = json::parse(&plain)["runs"].array()[0]["table"]["rows"]
+        .array()
+        .iter()
+        .map(|row| row.at(0))
         .collect();
     assert_eq!(grid, wires);
     assert_eq!(grid.len(), 3);
@@ -332,15 +330,8 @@ endmodule
 "#,
         ),
     ]);
-    for ladder in ["sqrt2", "off"] {
-        let args = [
-            "sim",
-            "grid.sp",
-            "--step-ladder",
-            ladder,
-            "--probe",
-            "v(src)",
-        ];
+    for preset in ["ax", "cx"] {
+        let args = ["sim", "grid.sp", "--preset", preset, "--probe", "v(src)"];
         let (control, measure) = case.run(&args);
         let (delayed, other) = case.run(&[&args[..], &["--typed-vams", "gain.va"]].concat());
         assert_eq!(control.lines().count(), 11);
@@ -411,20 +402,13 @@ Cload out 0 1n
 "#,
     )]);
     for method in ["trap", "gear", "be", "trbdf2"] {
-        for ladder in ["sqrt2", "off"] {
-            let (csv, _) = case.run(&[
-                "sim",
-                "cancel.sp",
-                "--method",
-                method,
-                "--step-ladder",
-                ladder,
-            ]);
+        for preset in ["ax", "cx"] {
+            let (csv, _) = case.run(&["sim", "cancel.sp", "--method", method, "--preset", preset]);
             assert_eq!(csv.lines().count(), 11);
             let v = num(csv.lines().last().unwrap().split_once(',').unwrap().1);
             assert!(
                 (v - (1. - std::f64::consts::FRAC_PI_2)).abs() < 1e-10,
-                "{method} {ladder}: {v}"
+                "{method} {preset}: {v}"
             );
         }
     }

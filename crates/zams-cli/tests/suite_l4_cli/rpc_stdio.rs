@@ -394,7 +394,7 @@ fn rpc_usage_errors_are_json_and_exit_two() {
             continue;
         }
         let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), "rpc");
         assert_eq!(doc["exit_code"].number(), 2.);
         assert_eq!(doc["status"].string(), "ERROR");

@@ -45,7 +45,7 @@ zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ.
 For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
 the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
-All three commands accept --format csv|json and --threads 1..256.
+All three commands accept --format csv | --json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.

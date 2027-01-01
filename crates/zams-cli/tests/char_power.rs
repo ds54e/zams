@@ -311,7 +311,7 @@ fn characterize_cmos_energy_leakage_and_opensta_report_power() {
     let (library, report) = dir.run(SPEC, &["--power"]);
     assert!(library.contains("  nom_temperature : 27;"));
     let report = json::parse(&report);
-    assert!(report["payload"]["max_cycle_relative_error"].number() <= 1e-6);
+    assert!(report["summary"]["max_cycle_relative_error"].number() <= 1e-6);
     assert!(library.contains("leakage_power_unit : \"1nW\";"));
     assert!(library.contains("power_lut_template (energy)"));
     assert!(library.contains("default_operating_conditions : nominal;"));
@@ -367,13 +367,13 @@ fn characterize_power_is_bit_exact_across_workers() {
     let (four, b) = run("4");
     assert!(one == four, "library changed across worker counts");
     assert!(
-        a.split_once("\"payload\":").unwrap().1 == b.split_once("\"payload\":").unwrap().1,
+        a.split_once("\"summary\":").unwrap().1 == b.split_once("\"summary\":").unwrap().1,
         "audit payload changed across worker counts"
     );
     let sha = digest(&one);
     for report in [a, b] {
         assert_eq!(
-            json::parse(&report)["payload"]["liberty_sha256"].string(),
+            json::parse(&report)["summary"]["liberty_sha256"].string(),
             sha
         );
     }
@@ -505,7 +505,7 @@ rrail vdd 0 1meg
     }
     assert!(nw.split_once("pin (a)").unwrap().1 == uw.split_once("pin (a)").unwrap().1);
     let parsed = json::parse(&report);
-    for point in parsed["payload"]["measurements"].array() {
+    for point in parsed["summary"]["measurements"].array() {
         let raw = &point["raw"];
         let leak = scalar(&uw, "cell_leakage_power : ") * 1e-6 * (1.5 * raw.at(2) + 600e-12);
         close(raw.at(7), leak, 1e-12);

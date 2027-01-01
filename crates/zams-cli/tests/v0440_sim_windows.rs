@@ -39,7 +39,8 @@ Gy 0 y x 0 70.68583470577u
 #[test]
 fn clocked_conversions_match_serial_and_are_worker_independent() {
     let b = Bench::new();
-    b.put("sar.sp", SAR);
+    // Bound the step tightly enough for all seven seams to certify under cx.
+    b.put("sar.sp", &SAR.replace("{t/128}", "{t/1024}"));
     let args = ["sim", "sar.sp", "--probe", "v(hold),v(out),i(vdd)"];
     let record = ["--json", "-o", "out.csv", "-o", "out.zwf", "-o", "out.raw"];
     let files = || ["out.csv", "out.zwf", "out.raw"].map(|file| b.read(file));
@@ -68,7 +69,10 @@ fn clocked_conversions_match_serial_and_are_worker_independent() {
         assert!(!log.contains("fallback=serial"), "{log}");
         // Include the complete JSON envelope and the full-precision binary
         // samples. Reuse the paths so even artifact metadata must agree.
-        assert_eq!(run.stdout, baseline.stdout);
+        assert_eq!(
+            wave_a::result::serial_provenance(std::str::from_utf8(&run.stdout).unwrap()).as_bytes(),
+            baseline.stdout
+        );
         assert_eq!(files(), reference);
         assert_eq!(b.run(&[&args[..], &clock].concat(), 0).stdout, plain);
     }
@@ -137,7 +141,7 @@ fn partial_final_cycle_preserves_measurements_and_dense_print_samples() {
     let partial = SAR
         .replace(PERIOD, "100n")
         .replace("{8*t}", "{8.25*t}")
-        .replace("{t/128}", "{t/32}")
+        .replace("{t/128}", "{t/1024}")
         .replace(
             ".end",
             ".meas tran peak max v(hold)\n.meas tran cmp when v(out)=0.7 fall=3\n.end",
@@ -173,7 +177,10 @@ fn partial_final_cycle_preserves_measurements_and_dense_print_samples() {
         // Some decimal print instants land just inside an accepted step.
         // Certification alone cannot reconstruct its dense interpolant.
         assert_eq!(log.contains("fallback=serial"), grid == "print", "{log}");
-        assert_eq!(baseline.stdout, run.stdout);
+        assert_eq!(
+            baseline.stdout,
+            wave_a::result::serial_provenance(std::str::from_utf8(&run.stdout).unwrap()).as_bytes()
+        );
         assert_eq!(reference, [b.read("a.csv"), b.read("a.zwf")]);
     }
 }

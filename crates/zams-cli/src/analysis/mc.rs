@@ -1618,9 +1618,9 @@ C1 out 0 1p
             flags.insert("--jobs".into(), jobs.into());
             assert_eq!(mc_workers(&flags)?, expected);
         }
-        flags.insert("--workers".into(), "1".into());
+        flags.insert("--jobs".into(), "257".into());
         assert!(mc_workers(&flags).is_err());
-        flags.remove("--jobs");
+        flags.insert("--jobs".into(), "1".into());
         assert_eq!(mc_workers(&flags)?, 1);
         for (points, budget, expected_outer, expected_trials) in
             [(1, 20, 1, 20), (20, 20, 20, 1), (40, 2, 2, 1), (2, 1, 1, 1)]

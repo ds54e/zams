@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/result.rs"]
+mod result;
 
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
@@ -96,8 +98,7 @@ impl Fixture {
                 "spec.toml",
                 "--out",
                 "std.lib",
-                "--format",
-                "json",
+                "--json",
                 "--threads",
                 &threads.to_string(),
             ])
@@ -310,7 +311,7 @@ fn characterize_static_cmos_truth_arcs_three_corners_and_worker_determinism() {
     let config = include_str!("characterize_subckt/library.toml");
     let serial = f.run(config, 1, 0);
     let summary = json::parse(&serial);
-    let points = summary["payload"]["corners"].array();
+    let points = summary["summary"]["corners"].array();
     assert_eq!(points.len(), PVT.len());
     let mut previous: Option<Vec<f64>> = None;
     let mut models = vec![];
@@ -334,7 +335,7 @@ fn characterize_static_cmos_truth_arcs_three_corners_and_worker_determinism() {
         models.push((file, lib));
     }
     let parallel = f.run(config, 4, 0);
-    assert_eq!(serial.replace("\"threads\":1", "\"threads\":4"), parallel);
+    assert_eq!(serial, result::serial_provenance(&parallel));
     for (file, before) in models {
         assert!(
             fs::read_to_string(f.0.join(&file)).unwrap() == before,
@@ -400,7 +401,7 @@ section="{section}"
             let lib = fs::read_to_string(f.0.join("std.TT.lib")).unwrap();
             assert!(lib.contains("function : \"!a\""));
             assert!(lib.contains("cell_rise (delay)") && lib.contains("cell_fall (delay)"));
-            (report.replace("\"threads\":1", "\"threads\":4"), lib)
+            (result::serial_provenance(&report), lib)
         };
         assert_eq!(run(1), run(4));
         eprintln!("verified {section} characterization at one and four threads");
@@ -450,7 +451,7 @@ fn characterize_rejects_nonstatic_drivers_and_feedback_before_publication() {
         fs::write(f.0.join("bad.sp"), deck).unwrap();
         let report = json::parse(&f.run(spec, 4, 3));
         assert_eq!(report["status"].string(), "ERROR");
-        let p = &report["payload"];
+        let p = &report["summary"];
         assert!(p["error"].string().contains(cause), "{p:?}");
         assert_eq!(p["code"].string(), code);
         assert_eq!(p["object"].string(), "Mystery");
@@ -470,7 +471,7 @@ fn characterize_corner_selection_is_physical_and_preserves_old_files_on_error() 
         writeln!(config, "[[corners]]\nname=\"{name}\"\nvdd=1\ntemp_c={temp}\nmodel=\"models.sp\"\nsection=\"{section}\"").unwrap();
     }
     let report = json::parse(&f.run(&config, 4, 0));
-    let points = report["payload"]["corners"].array();
+    let points = report["summary"]["corners"].array();
     let delay = |i: usize| points[i]["max_delay_ps"].number();
     assert!(delay(0) > delay(1) && delay(2) > delay(1));
     let path = f.0.join("std.low.lib");
@@ -510,7 +511,7 @@ fn characterize_six_input_boundary_and_pin_order() {
         deck.push_str(".ends\n");
         fs::write(f.0.join("stack.sp"), deck).unwrap();
         let report = json::parse(&f.run(spec, 4, if n == 6 { 0 } else { 3 }));
-        let p = &report["payload"];
+        let p = &report["summary"];
         if n == 7 {
             assert!(p["error"].string().contains("six gate inputs"));
         } else {

@@ -9,8 +9,8 @@ fn run(b: &Bench, tag: &str, extra: &[&str]) -> Output {
             &[
                 "--wave-grid",
                 "uniform",
-                "--wave",
-                &format!("{tag}.xwf2"),
+                "--wave-out",
+                &format!("{tag}.zwf"),
                 "--event-log",
                 &format!("{tag}.events"),
             ][..],
@@ -32,7 +32,7 @@ fn equal_run(b: &Bench, tag: &str, args: &[&str], cold: &str) -> String {
     for name in ["committed_trajectory_hash=", "event_log_hash="] {
         assert_eq!(metric(&output, name), metric(cold, name), "{tag} {name}");
     }
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{tag}.{ext}")) == b.bytes(&format!("cold.{ext}")),
             "{tag}.{ext}"
@@ -75,7 +75,14 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         "cold",
         &[
             &flags[..],
-            &["--save-at", "1370", "image", "--threads", "1"],
+            &[
+                "--save-at",
+                "1370ps",
+                "--save-state",
+                "image",
+                "--threads",
+                "1",
+            ],
         ]
         .concat(),
     );
@@ -88,7 +95,7 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
     equal_run(
         &b,
         "restore",
-        &[&flags[..], &["--restore", "image", "--threads", "1"]].concat(),
+        &[&flags[..], &["--restart", "image", "--threads", "1"]].concat(),
         &cold,
     );
 
@@ -98,12 +105,12 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         let error = run(
             &b,
             "mismatch",
-            &[&changed[..], &["--restore", "image", "--threads", "1"]].concat(),
+            &[&changed[..], &["--restart", "image", "--threads", "1"]].concat(),
         );
         assert!(!error.status.success());
         assert!(String::from_utf8_lossy(&error.stderr)
             .contains("checkpoint format or configuration mismatch"));
-        assert!(!b.0.join("mismatch.xwf2").exists());
+        assert!(!b.0.join("mismatch.zwf").exists());
     }
 
     let changed = run(
@@ -111,14 +118,14 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         "flicker",
         &[
             &flags[..],
-            &["--noise-flicker", "--restore", "image", "--threads", "1"],
+            &["--noise-flicker", "--restart", "image", "--threads", "1"],
         ]
         .concat(),
     );
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr)
         .contains("checkpoint format or configuration mismatch"));
-    assert!(!b.0.join("flicker.xwf2").exists());
+    assert!(!b.0.join("flicker.zwf").exists());
 
     let other_seed = success(run(
         &b,
@@ -136,7 +143,7 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         metric(&other_seed, "committed_trajectory_hash="),
         metric(&cold, "committed_trajectory_hash=")
     );
-    assert_ne!(b.bytes("other-seed.xwf2"), b.bytes("cold.xwf2"));
+    assert_ne!(b.bytes("other-seed.zwf"), b.bytes("cold.zwf"));
     if let Some(binary) = super::xezim::binary() {
         equal_run(
             &b,
@@ -169,7 +176,11 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
     let capture = run(
         &b,
         "wakes",
-        &[&peer[..], &["--save-at", "1500", "idle-image"]].concat(),
+        &[
+            &peer[..],
+            &["--save-at", "1500ps", "--save-state", "idle-image"],
+        ]
+        .concat(),
     );
     let diagnostics = String::from_utf8_lossy(&capture.stderr);
     let cut: u64 = diagnostics
@@ -183,13 +194,13 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         .unwrap();
     assert!((1500..1600).contains(&cut));
     let wakes = success(capture);
-    for ext in ["events", "xwf2"] {
+    for ext in ["events", "zwf"] {
         assert!(b.bytes(&format!("cold.{ext}")) == b.bytes(&format!("wakes.{ext}")));
     }
     equal_run(
         &b,
         "idle-restore",
-        &[&peer[..], &["--restore", "idle-image"]].concat(),
+        &[&peer[..], &["--restart", "idle-image"]].concat(),
         &cold,
     );
     assert_eq!(
@@ -231,14 +242,14 @@ C1 out 0 10p
     let saved = equal_run(
         &b,
         "saved",
-        &[&peer[..], &["--save-at", "8192", "image"]].concat(),
+        &[&peer[..], &["--save-at", "8192ps", "--save-state", "image"]].concat(),
         &cold,
     );
     assert_eq!(metric(&saved, "ipc_exchanges="), "4");
     equal_run(
         &b,
         "restored",
-        &[&peer[..], &["--restore", "image"]].concat(),
+        &[&peer[..], &["--restart", "image"]].concat(),
         &cold,
     );
 }
@@ -270,7 +281,7 @@ fn quiet_subtick_clock_coalesces_coincident_source_edges() {
             "adaptive",
         ],
     );
-    let mut wave = b.wave("quiet.xwf2");
+    let mut wave = b.wave("quiet.zwf");
     let times = column(&mut wave, "time_s");
     assert!(times.windows(2).all(|w| w[0] < w[1]));
     for k in 1..6000 {
@@ -292,7 +303,7 @@ fn noise_scale_multiplies_each_sample_and_flicker_fails_even_at_zero_gain() {
     b.put("dut.sp", deck);
     let trace = |gain, mode| {
         success(run(&b, gain, &["--mode", mode, "--noise-scale", gain]));
-        column(&mut b.wave(&format!("{gain}.xwf2")), "v(out)")
+        column(&mut b.wave(&format!("{gain}.zwf")), "v(out)")
     };
     let unit = trace("1", "event");
     assert!(unit.iter().any(|v| *v != 0.));
@@ -307,7 +318,7 @@ fn noise_scale_multiplies_each_sample_and_flicker_fails_even_at_zero_gain() {
     );
     let out = run(&b, "colored", &["--noise-scale", "0"]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("1/f"));
-    assert!(!b.0.join("colored.xwf2").exists());
+    assert!(!b.0.join("colored.zwf").exists());
 }
 
 #[test]
@@ -320,7 +331,7 @@ fn thermal_rc_variance_matches_kt_over_c() {
     );
     b.put("dut.sp", "thermal RC\nVdd vdd 0 1\nR1 out 0 1k\nC1 out 0 1p\n.tran 100p 4.2u\n.trannoise fmax=5g seed=5461");
     success(run(&b, "rc", &["--threads", "1"]));
-    let samples = column(&mut b.wave("rc.xwf2"), "v(out)");
+    let samples = column(&mut b.wave("rc.zwf"), "v(out)");
     let samples = &samples[105..]; // 4096 samples after burn-in.
     assert_eq!(samples.len(), 4096);
     let mean = samples.iter().sum::<f64>() / samples.len() as f64;
@@ -476,7 +487,7 @@ quit
         let mut trial = args;
         trial[5] = &seed;
         let save = if i == 0 {
-            &["--save-at", "2882500", "clock-image"][..]
+            &["--save-at", "2882500ps", "--save-state", "clock-image"][..]
         } else {
             &[]
         };
@@ -485,7 +496,7 @@ quit
             let warm = success(run(
                 &b,
                 "clock-restore",
-                &[&trial[..], &["--restore", "clock-image"]].concat(),
+                &[&trial[..], &["--restart", "clock-image"]].concat(),
             ));
             assert_eq!(
                 metric(&warm, "committed_trajectory_hash="),
@@ -505,7 +516,7 @@ quit
                 metric(&wakes, "committed_trajectory_hash="),
                 metric(&stdout, "committed_trajectory_hash=")
             );
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 let expected = b.bytes(&format!("{tag}.{ext}"));
                 for name in ["clock-wakes", "clock-restore"] {
                     assert!(
@@ -525,7 +536,7 @@ quit
         let observed = decisions.iter().filter(|&&s| s == "1").count() as f64 / n;
         println!("dV/sigma={z} P(high)={observed} Phi={prob}");
         assert!((observed - prob).abs() <= 4. * (prob * (1. - prob) / n).sqrt());
-        let mut wave = b.wave(&format!("{tag}.xwf2"));
+        let mut wave = b.wave(&format!("{tag}.zwf"));
         let right = column(&mut wave, "v(r)");
         let left = column(&mut wave, "v(l)");
         let settled: Vec<_> = right

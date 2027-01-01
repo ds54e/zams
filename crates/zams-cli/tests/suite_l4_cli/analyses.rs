@@ -53,10 +53,7 @@ fn deterministic_deck(deck: &str, args: &[&str], exit: i32) -> json::Json {
     let parallel = run("4");
     std::fs::remove_dir_all(dir).unwrap();
     assert!(parallel.contains(r#""threads":4}"#));
-    assert_eq!(
-        serial,
-        parallel.replacen(r#""threads":4}"#, r#""threads":1}"#, 1)
-    );
+    assert_eq!(serial, crate::result::serial_provenance(&parallel));
     json::parse(&serial)
 }
 
@@ -376,7 +373,7 @@ V#5V b 0 5
 fn dc_operating_point_and_sweep_follow_the_deck() {
     let op = success(run("dc", "rc.sp", "V(OUT)", &[]));
     assert_eq!(op, "v(out)\n2\n");
-    let output = success(run("dc", "divider.sp", "i(Vbias)", &["--format", "json"]));
+    let output = success(run("dc", "divider.sp", "i(Vbias)", &["--json"]));
     let data = json::parse(&output);
     let data = &data["runs"].array()[0]["table"];
     assert_eq!(data["columns"].array()[1]["name"].string(), "i(vbias)");
@@ -416,15 +413,15 @@ fn ac_complex_response_matches_an_rc_low_pass() {
             "v(out)",
             &[
                 "--source", "Vin", "--start", "10", "--stop", "1000", "--points", "3", "--scale",
-                scale, "--format", "json",
+                scale, "--json",
             ],
         ));
-        let data = json::parse(&output);
+        let data = crate::table(&output);
         assert_eq!(
             data["columns"]
                 .array()
                 .iter()
-                .map(|s| s.string())
+                .map(|s| s["name"].string())
                 .collect::<Vec<_>>(),
             [
                 "frequency_hz",
@@ -476,15 +473,13 @@ fn ac_linearizes_the_diode_at_its_solved_bias() {
 #[test]
 fn mc_replays_the_seed_and_solves_every_draw() {
     let sample = |seed, sigma, format| {
-        success(run(
-            "mc",
-            "divider.sp",
-            "v(out)",
-            &[
-                "--source", "Vbias", "--mean", "0.75", "--sigma", sigma, "--runs", "8", "--seed",
-                seed, "--format", format,
-            ],
-        ))
+        let mut args = vec![
+            "--source", "Vbias", "--mean", "0.75", "--sigma", sigma, "--runs", "8", "--seed", seed,
+        ];
+        if format == "json" {
+            args.push("--json");
+        }
+        success(run("mc", "divider.sp", "v(out)", &args))
     };
     let first = sample("123", "0.05", "json");
     assert_eq!(first, sample("123", "0.05", "json"));
@@ -505,15 +500,14 @@ fn mc_replays_the_seed_and_solves_every_draw() {
             "8",
             "--seed",
             "123",
-            "--format",
-            "json",
+            "--json",
             "--jobs",
             "auto",
         ],
     );
     assert_eq!(first, success(explicit));
     assert_ne!(first, sample("124", "0.05", "json"));
-    let data = json::parse(&first);
+    let data = crate::table(&first);
     let rows = data["rows"].array();
     assert_eq!(rows.len(), 8);
     assert!(rows.windows(2).any(|w| w[0].at(1) != w[1].at(1)));
@@ -646,7 +640,7 @@ fn sim_report(deck: &str) -> json::Json {
     let output = success(
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/analysis"))
-            .args(["sim", "--netlist", deck, "--json-out", "-"])
+            .args(["sim", "--netlist", deck, "--json"])
             .output()
             .unwrap(),
     );
@@ -858,7 +852,7 @@ fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
         ("dc", "divider.sp", &[][..]),
         ("ac", "rc.sp", &["--source", "Vin", "--start", "100"][..]),
     ] {
-        let args = [&["--format", "json"][..], extra].concat();
+        let args = [&["--json"][..], extra].concat();
         let expected = success(run(cmd, deck, "v(out)", &args));
         let actual = success(run(
             cmd,
@@ -866,7 +860,7 @@ fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
             "v(out)",
             &[&args[..], &["--raw-out", raw]].concat(),
         ));
-        if cmd == "dc" {
+        {
             // The result also records the newly published RAW artifact.
             assert_eq!(
                 actual.split_once(r#","artifacts":"#).unwrap().0,
@@ -874,8 +868,6 @@ fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
             );
             let report = json::parse(&actual);
             assert_eq!(report["artifacts"].array().len(), 1);
-        } else {
-            assert_eq!(actual, expected);
         }
         assert!(std::fs::read(&path).unwrap().starts_with(b"Title: "));
     }
@@ -1297,8 +1289,7 @@ R2 b 0 1k
                 "ac",
                 "--netlist",
                 "deck.sp",
-                "--format",
-                "json",
+                "--json",
                 "--raw-out",
                 "ac.raw",
             ])
@@ -1308,7 +1299,8 @@ R2 b 0 1k
     };
     let report = success(run(&[]));
     assert!(
-        report.contains(r#""magnitude(i(v1))","phase_deg(i(v1))""#),
+        report.contains(r#""name":"magnitude(i(v1))""#)
+            && report.contains(r#""name":"phase_deg(i(v1))""#),
         "{report}"
     );
     assert!(!report.contains(r#""magnitude""#), "{report}");
@@ -1318,10 +1310,13 @@ R2 b 0 1k
     assert!(!prior.is_empty());
     // Explicit probes must still resolve at every point.
     let output = run(&["--probe", "i(v2)"]);
-    assert!(
-        !output.status.success() && output.stdout.is_empty(),
-        "{output:?}"
-    );
+    assert_eq!(output.status.code(), Some(3));
+    let failure = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(failure["exit_code"].number(), 3.);
+    assert!(failure["runs"].array().is_empty());
+    assert!(failure["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("unknown probe i(v2)"));
     assert_eq!(fs::read(path).unwrap(), prior);
     fs::remove_dir_all(dir).unwrap();
 }

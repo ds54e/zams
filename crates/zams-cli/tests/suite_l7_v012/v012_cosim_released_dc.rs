@@ -43,7 +43,7 @@ fn cosim(deck: &str, sv: &str, top: &str, map: &str) -> Result<Run, String> {
         ])
         .output()
         .unwrap();
-    let wave = fs::read(dir.join("cosim.xwf2"));
+    let wave = fs::read(dir.join("cosim.zwf"));
     fs::remove_dir_all(dir).unwrap();
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());

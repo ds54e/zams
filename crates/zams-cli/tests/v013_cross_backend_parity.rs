@@ -271,6 +271,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     let dir = Dir(test_dir::create("v013-parity"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
     cmd.current_dir(&dir.0)
+        .env_remove("ZAMS_VERYL_RUNNER")
         .args([
             "cosim",
             "--netlist",
@@ -324,7 +325,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     fs::write(dir.0.join("map.json"), mapping(backend, portable)).unwrap();
     fs::write(dir.0.join(source), design).unwrap();
     success(&mut cmd);
-    let wave = fs::read(dir.0.join("cosim.xwf2")).unwrap();
+    let wave = fs::read(dir.0.join("cosim.zwf")).unwrap();
     check_samples(backend, &wave);
     Recording {
         wave,

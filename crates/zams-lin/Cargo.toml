@@ -1,0 +1,10 @@
+[package]
+repository.workspace = true
+name = "zams-lin"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+zams-api = { path = "../zams-api" }
+zams-pattern = { path = "../zams-pattern" }

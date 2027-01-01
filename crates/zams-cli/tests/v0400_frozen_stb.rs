@@ -55,6 +55,7 @@ Greturn p 0 z 0 8m
     }
 
     fn measure(deck: &str, times: &str, workers: usize) -> Result<outcome::Outcome> {
+        outcome::start(true, None);
         fs::write("loop.sp", format!("{deck}.end\n"))?;
         let args = vec![
             "--netlist".into(),
@@ -63,8 +64,6 @@ Greturn p 0 z 0 8m
             times.into(),
             "--threads".into(),
             workers.to_string(),
-            "--json-out".into(),
-            "-".into(),
         ];
         if let Err(e) = sim::run(args) {
             outcome::report().record_error(e.as_ref());

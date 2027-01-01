@@ -3234,6 +3234,80 @@ fn source_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+impl crate::Circuit {
+    /// Whether this assembled bank uses the Berkeley BSIM4 adapter.
+    pub fn has_bsim4_ecl(&self) -> bool {
+        (0..)
+            .map_while(|i| self.osdi_model_info(i))
+            .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"))
+    }
+
+    /// Match sky130() and planar() in bsim4_ecl_osdi.c after routing and sweep substitution.
+    /// The solver applies instance selectors after the card, with the last value winning.
+    pub fn uses_mx_bypass(
+        &self,
+        deck: &SpiceDeck,
+        routed: impl Fn(&SpiceElement) -> bool,
+    ) -> std::result::Result<bool, String> {
+        let mut other_osdi = false;
+        let mut planar = false;
+        for (i, device) in deck.elements().iter().filter(|e| routed(e)).enumerate() {
+            if !self
+                .osdi_model_info(i)
+                .is_some_and(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"))
+            {
+                other_osdi = true;
+                continue;
+            }
+            let card = &deck.models[&device.args[0]];
+            let (params, _) = device.args[1..].as_chunks::<2>();
+            let selector = |name: &str, default| {
+                if let Some([_, value]) = params
+                    .iter()
+                    .rev()
+                    .find(|[k, _]| k.eq_ignore_ascii_case(name))
+                {
+                    let x = crate::expr::scalar(value)?;
+                    return x
+                        .is_finite()
+                        .then_some(x)
+                        .ok_or_else(|| format!("non-finite scalar {value}"));
+                }
+                Ok(card
+                    .numeric
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map_or(default, |(_, value)| *value))
+            };
+            // The Berkeley setup rejects nonzero transient and AC NQS selectors.
+            if selector("rgatemod", 0.)? != 0.
+                || selector("igcmod", 0.)? != 0.
+                || selector("igbmod", 0.)? != 0.
+            {
+                continue;
+            }
+            let body = selector("rbodymod", 0.)?;
+            if body == 0. {
+                // A real Berkeley descriptor retains the collapsed body node.
+                planar = planar || self.osdi_node(i, "bi").is_some();
+            } else if body == 1.
+                && selector("rdsmod", 0.)? == 0.
+                && selector("capmod", 2.)? == 2.
+                && selector("mobmod", 0.)? == 0.
+                && selector("diomod", 1.)? == 1.
+                && selector("permod", 1.)? == 1.
+                && self.osdi_node(i, "bi").is_some()
+            {
+                return Ok(true);
+            }
+        }
+        // TRAL is bank-wide. Preserve generic C replay in heterogeneous OSDI
+        // banks while allowing certified latency on planar BSIM4 chains.
+        Ok(other_osdi && planar)
+    }
+}
+
 impl SpiceDeck {
     /// Compare the elaborated data outside the flat primitive cards. The
     /// parameter environment and hierarchy are inputs to elaboration. Callers

@@ -9,6 +9,9 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
 from tempfile import TemporaryDirectory
 
 cli, bundle, library = (Path(s).resolve() for s in sys.argv[1:])
@@ -23,7 +26,7 @@ width = .1
 
 def run(*args, cwd=None):
     env = dict(os.environ, TMPDIR=str(cwd), TMP=str(cwd), TEMP=str(cwd)) if cwd else None
-    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True)
+    result = run_report(args, cwd=cwd, env=env, capture_output=True)
     assert result.returncode == 0, (args, result.stderr[-4000:])
     return result.stdout
 
@@ -110,7 +113,7 @@ quit
 
 
 def report():
-    data = json.loads(both("dcmatch", "--format", "json"))
+    data = json.loads(both("dcmatch", "--json"))
     rows = [dict(zip(data["columns"], r)) for r in data["rows"]]
     assert [r["draw"] for r in rows] == sorted(label(name, p)
             for name in ("", "xa", "xb") for p in params)
@@ -169,7 +172,7 @@ def shared(z):
 
 Path("dut.scs").write_text("simulator lang=spectre\nsupply dcmatch oprobe=Vdd porti=1\n"
                             + "simulator lang=spice\n" + shared("agauss(0,.1,1)") + ".end\n")
-data = json.loads(both("dcmatch", "--format", "json"))
+data = json.loads(both("dcmatch", "--json"))
 assert len(data["rows"]) == 1
 row = dict(zip(data["columns"], data["rows"][0]))
 assert row["draw"] == "z.[0]"

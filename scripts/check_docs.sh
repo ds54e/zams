@@ -28,6 +28,7 @@ from scripts.workspace_lock import check_lock, external_pins, member_dirs
 
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
+from scripts import check_docs_bench_sep as bench
 from scripts.check_workspace_dag import CURRENT, check_lock_edges
 
 try:
@@ -86,11 +87,12 @@ package_version = cli["version"]
 if package_version == {"workspace": True}:
     package_version = workspace["package"]["version"]
 ver = read("VERSION")
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
-    fail("VERSION must contain exactly the release number")
+try:
+    ver_tuple = bench.parse_version(ver)
+except ValueError as error:
+    fail(f"VERSION: {error}")
 if package_version != ver:
     fail(f"Cargo version {package_version} != VERSION {ver}")
-ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Check Zams package pins without changing independent bridge or dependency versions.
 def check_lock_versions(path, packages=None):
@@ -133,9 +135,19 @@ for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items(
     if not isinstance(dep, dict) or "path" not in dep:
         fail(f"{capi_manifest}: expected a path dependency for {crate}")
 
-# The latest measured SAR ADC release stays pinned until the next AWS run.
+# Apply the benchmark policy before the stable release pins, including for RCs.
+notes = f".github/release-notes/v{ver}.md"
+changelog = read("CHANGELOG.md")
+try:
+    bench.check_release(ver_tuple, notes, read(notes), changelog)
+except (OSError, ValueError) as error:
+    fail(str(error))
+
+# The SAR ADC archive stays pinned independently of the current release.
 sar_version = "0.67.0"
 readme = read("README.md")
+if "## Benchmarks" in readme:
+    fail("README.md must not include a front-page Benchmarks section")
 if re.search(r"\bv\d+\.\d+\.\d+\b", readme):
     fail("README.md must stay release-invariant (no pinned release versions)")
 if re.search(r"^\|", readme, re.M):
@@ -254,7 +266,6 @@ for path in ("docs/cosim.md", ".github/workflows/release.yml", "scripts/build_li
             fail(f"{path}: wrong toolchain for cargo +{version} {args}")
 
 # Changelog parity, descending order and stale draft markers
-changelog = open("CHANGELOG.md", encoding="utf-8").read()
 headings = [legacy or dated for legacy, dated in re.findall(
     r'^## (?:\[(\d+\.\d+\.\d+)\]|v?(\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$)', changelog, re.M)]
 if not headings:
@@ -266,7 +277,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
+0.77.1 0.77.0 0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
@@ -290,7 +301,6 @@ paths = read(allowlist).splitlines() if allowlist.exists() else []
 tracked = set(subprocess.check_output(
     ["git", "--literal-pathspecs", "ls-files", "-z", "--error-unmatch", "--", *paths]
 ).decode().split("\0")) - {""}
-notes = f".github/release-notes/v{ver}.md"
 for rel in ("docs/cli-help.txt", "docs/benchmarks.json", notes):
     if rel not in tracked:
         fail(f"missing tracked public reference: {rel}")
@@ -323,6 +333,10 @@ old_map = re.compile(
     r"|\b(?:maps?|pins\.json)\b[^.\n]{0,80}\bschema_version[`\" :=]+[12]\b", re.I
 )
 for rel, txt in current_docs.items():
+    try:
+        bench.check_links(rel, txt)
+    except ValueError as error:
+        fail(str(error))
     stale = retired_tokens.search(txt)
     if stale:
         fail(f"{rel}: retired token {stale[0]!r}")
@@ -595,7 +609,7 @@ nested = {
     "study": "sim mc pss corner rfic equiv branches trim sram faults", "wave": "fft four zoom",
     "why": "pex",
 }
-expected = {"--version", "--help", "cosim --help map", *(cmd + " --help" for cmd in primary)}
+expected = {"--version", "--help", "help expert", "cosim --help map", *(cmd + " --help" for cmd in primary)}
 expected.update(f"{cmd} {mode} --help" for cmd, names in nested.items() for mode in names.split())
 if topics.keys() != expected or len(topics) != help_text.count("=== zams "):
     fail(f"unexpected or duplicate help topics: {sorted(topics.keys() ^ expected)}")
@@ -632,6 +646,9 @@ external_tool = re.compile(
     r"flight_diff\.py|pdk_diff\.py|setup_osdi_toolchain\.sh|check_char\.sh|stage\.py|prepare_bsim4_ecl\.py)(?=\s)"
 )
 peer_flags = {
+    # Historical timing records describe the options on the measured binaries.
+    "docs/benchmarks-history.md": {"--step-ladder","--accuracy"},
+    "docs/benchmarks.md": {"--step-ladder"},
     "docs/cosim.md": {"--split", "--standalone", "--lang", "--sv-source"},
     "docs/contract.md": {"--protocol", "--stdio", "--quantum-fs", "--multi-island"},
     examples + "characterization.md": {"--sky130", "--sg13g2"},
@@ -642,6 +659,8 @@ invocation_re = re.compile(r"(?:^|[|;&(])\s*(?:\$ )?(?:(?:time|env|\w+=\S+)\s+)*
 prose_invocation = re.compile(r"(?<!\S)zams[ \t]+([a-z][^|;&]*)")
 
 def check_invocation(rel, line, args):
+    if args == "help expert" and args in topics:
+        return
     if re.fullmatch(r"\d+\.\d+\.\d+", args):  # literal --version output
         return
     words = args.split()
@@ -681,7 +700,16 @@ def shell_blocks(rel):
     for block in shell_fences(rel):
         yield block[3].replace("\\\n", " ")
 
+# The packaged examples README is frozen. Verify both sides of its single
+# removed option instead of treating that option as a current sim flag.
+frozen_example = "zams sim --netlist divider.sp --json-out -"
+current_example = "zams sim --netlist divider.sp --json"
+
 def check_example(rel, line):
+    if rel == "crates/zams-cli/examples/README.md" and frozen_example in line:
+        if '("--json-out", "--json or -o FILE.json")' not in help_rs:
+            fail("missing migration for the packaged divider example")
+        line = line.replace(frozen_example, current_example)
     # Check shell commands even in pipelines with external tools. In prose,
     # avoid mistaking tool arguments (e.g. cargo --bin zams) for commands.
     code = line.partition(" #")[0]
@@ -926,7 +954,7 @@ def check_aws_run(label, run, previous, evidence, unified, version):
     if run["in_c_bypass_hits"] != run["in_c_residual_bypass_hits"] + run["in_c_jacobian_bypass_hits"]:
         fail(f"{label} {preset}: incorrect BSIM4 bypass total")
 
-def check_readme_benchmarks(aws, overview):
+def check_legacy_release_benchmarks(aws, overview):
     expected = ["| Extraction | Simulator (8T) | Wall | vs ngspice | Max edge Δ / RMSE |",
                 "| --- | --- | ---: | ---: | ---: |"]
     reltol = f"(`reltol={aws['reltol']}`)"
@@ -943,8 +971,6 @@ def check_readme_benchmarks(aws, overview):
             expected.append(f"| {label} | Zams `{preset}` {settings} | {zams:.2f} s | {speedup}× | "
                             f"{run['max_abs_edge_ps']:.2f} ps / {run['rmse_mv']:.3f} mV |")
 
-    if "## Benchmarks" in readme:
-        fail("README.md must not include a front-page Benchmarks section")
     release_summary = benchmark_section(notes, f"## Benchmarks (v{sar_version} AWS EC2 `c8a.2xlarge`)")
     if "\n".join(expected) not in release_summary:
         fail(f"{notes}: expected SAR ADC table matching benchmarks.json")
@@ -1164,8 +1190,8 @@ def check_aws(aws, version, previous=None):
     elif harness:
         conditions = ["median of 3 unprofiled runs", "3 Full-RC runs and 2 C-only runs",
                       f"reltol >= {aws['mx_reltol_min']}", f"{aws['mx_lte']} LTE", f"{aws['mx_ticer_ghz']} GHz TICER"]
-    if current:
-        check_readme_benchmarks(aws, overview)
+    if current and ver_tuple < bench.SEPARATION:
+        check_legacy_release_benchmarks(aws, overview)
     for value in (f"Zams v{version}", aws["circuit"], aws["platform"], aws["instance"], aws["cpu"],
                   aws["architecture"], "CPU only", "8 threads", f"reltol={aws['reltol']}", *conditions):
         if value not in summary:
@@ -1313,6 +1339,15 @@ def near(actual, target, tolerance, label):
 
 with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     work = Path(tmp)
+    old_example = subprocess.run([binary, *frozen_example.split()[1:]], cwd=work, text=True,
+                                 capture_output=True, timeout=60)
+    if (old_example.returncode != 2 or old_example.stdout or
+            old_example.stderr.splitlines() != ["zams: --json-out replaced_by --json or -o FILE.json"]):
+        fail("expected one replacement hint for packaged divider example")
+    divider = Path("crates/zams-cli/examples/divider.sp").resolve()
+    updated = current_example.replace("divider.sp", str(divider))
+    if json.loads(run(*updated.split()[1:]))["schema"] != "zams.result/3":
+        fail("expected result/3 from the updated divider example")
     transcript = help_header
     for topic, saved in topics.items():
         output = run(*topic.split())
@@ -1341,7 +1376,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if "--cross 0.5" not in rc or crossing["direction"] != "rise":
         fail("expected a rising 0.5 V crossing")
     for cmd in ("demo", "rc.sp"):
-        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/2":
+        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/3":
             fail(f"unexpected {cmd} schema")
 
     window = ["--probe", "v(out)", "--start", "10u", "--end", "11u"]
@@ -1430,7 +1465,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
         (work / "cases.json").write_text(json.dumps(manifest))
         output = run("check", "--manifest", "cases.json", "--json", code=code)
         report = json.loads(output)
-        if (report["schema"] != "zams.result/2" or report["exit_code"] != code
+        if (report["schema"] != "zams.result/3" or report["exit_code"] != code
                 or report["status"] != (status or "ERROR")
                 or (status and report["checks"][0]["status"] != status)):
             fail(f"expected {status}: {output}")
@@ -1451,7 +1486,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
         run("cosim", "--ie-report", "--connect", "pins.json", code=code)
 
     smoke = Path("tests/pdk_qual/tier_a_manifest.json").resolve()
-    results = json.loads(run("check", "--manifest", smoke, "--determinism-threads", "1,4", "--json"))
+    results = json.loads(run("check", "--manifest", smoke, "--thread-set", "1,4", "--json"))
     if results["summary"]["total"] != 18 or not all(c["status"] == "PASS" for c in results["checks"]):
         fail("offline smoke pack failed")
     launcher = work / "zams-ngspice"

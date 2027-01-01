@@ -101,15 +101,15 @@ module sar(output reg drive=0); initial begin #13 drive=1; #18 drive=0; end endm
         let sweep = success(b.run(&[&["cosim", "--sweep"][..], &args].concat()));
         let mc =
             success(b.run(&[&["mc", "--analysis", "cosim", "--runs", "2"][..], &args].concat()));
-        assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
-        let report = success(b.cosim("dut.sp", &["--save-at", "13", "cut"]));
+        assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
+        let report = success(b.cosim("dut.sp", &["--save-at", "13ps", "--save-state", "cut"]));
         let restored = success(b.cosim(
             "dut.sp",
             &[
-                "--restore",
+                "--restart",
                 "cut",
-                "--wave",
-                "restored.xwf2",
+                "--wave-out",
+                "restored.zwf",
                 "--event-log",
                 "restored.events",
             ],
@@ -203,7 +203,7 @@ fn power_only_voltage_traces_match_offline_exports() {
             .find_map(|s| s.strip_prefix("rail_load_avg_power_w = "))
             .unwrap();
         assert!((watts.parse::<f64>().unwrap() - 0.01).abs() < 1e-14);
-        let wave = format!("{threads}.xwf2");
+        let wave = format!("{threads}.zwf");
         let log = format!("{threads}.events");
         assert!(b.bytes(&log).is_empty());
         assert_eq!(super::column(&mut b.wave(&wave), "v(vdd)"), vec![1.; 9]);

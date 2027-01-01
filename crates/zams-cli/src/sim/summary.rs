@@ -1,4 +1,4 @@
-//! Readers of sim --json-out must agree on the wrapper version and run layout.
+//! Readers of sim --json must agree on the wrapper version and run layout.
 use crate::Result;
 use zams_cli::cosim_config::reader::Json;
 
@@ -49,7 +49,7 @@ pub(crate) fn read<'a>(
     };
     json.object(|key, j| {
         if key == "schema" {
-            if j.string()? != "zams.result/2" {
+            if j.string()? != "zams.result/3" {
                 return Err("unexpected sim schema version".into());
             }
             versioned = true;

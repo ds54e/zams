@@ -128,7 +128,7 @@ fn coarse_transient_reports_sine_peak_and_rms() {
     let soa = json::parse(&run("soa", &deck, &["--probe", "v(out)", "--limit", "0.5"]));
     assert!(matches!(soa["violated"], json::Json::True));
     assert!((soa["peak_abs"].number() - 1.).abs() < 1e-5);
-    let report = json::parse(&run("sim", &deck, &["--json-out", "-"]));
+    let report = json::parse(&run("sim", &deck, &["--json"]));
     assert!(
         (report["runs"].array()[0]["measurements"]["rms_out"].number()
             - std::f64::consts::FRAC_1_SQRT_2)
@@ -231,10 +231,10 @@ Np d g rail rail sg13g2_lv_pmos_psp w=2u l=0.13u nf=1
         ),
     )
     .unwrap();
-    let sweep = json::parse(&run("dc", &deck, &["--gm-id", "--format", "json"]));
-    let op = json::parse(&run("op", &deck, &["--format", "json", "--instance", "NP"]));
+    let sweep = json::parse(&run("dc", &deck, &["--gm-id", "--json"]));
+    let op = json::parse(&run("op", &deck, &["--json", "--instance", "NP"]));
     for report in [&op, &sweep] {
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(report["runs"].array().len(), 1);
     }
     let op = &op["runs"].array()[0]["table"];

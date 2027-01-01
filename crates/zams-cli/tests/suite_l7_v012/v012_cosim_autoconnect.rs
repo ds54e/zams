@@ -37,8 +37,6 @@ impl Design {
             .args([
                 "cosim",
                 "--ie-report",
-                "--format",
-                format,
                 "--connect",
                 "map.json",
                 "--netlist",
@@ -48,13 +46,18 @@ impl Design {
                 "--top",
                 "dut",
             ])
+            .args(if format == "json" {
+                &["--json"][..]
+            } else {
+                &["--format", "table"]
+            })
             .output()
             .unwrap();
         assert_eq!(out.status.success(), success, "{out:?}");
         if success {
             String::from_utf8(out.stdout).unwrap()
         } else {
-            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(out.stdout.is_empty(), format != "json", "{out:?}");
             String::from_utf8(out.stderr).unwrap()
         }
     }
@@ -80,8 +83,8 @@ fn v2_domain_defaults_and_specific_v1_keys_are_order_independent() {
         .replace(r#""structure":"#, r#""schema_version": 3, "structure":"#);
     assert_eq!(report, d.report(&reordered, "json", true));
     let doc = json::parse(&report);
-    assert_eq!(doc["connect_summary"]["explicit"].number(), 2.);
-    let [b, a] = doc["boundaries"].array() else {
+    assert_eq!(doc["summary"]["connect_summary"]["explicit"].number(), 2.);
+    let [b, a] = doc["summary"]["boundaries"].array() else {
         panic!("{report}")
     };
     assert_eq!(b["port"].string(), "b");
@@ -113,9 +116,12 @@ fn exact_case_bus_and_explicit_pins_have_reproducible_order() {
     d.deck("R8 vss 0 1k\nR7 override 0 1k\nR6 READY 0 1k\nR5 Z 0 1k\nR4 a 0 1k\nR3 DATA_1 0 1k\nR2 data[0] 0 1k\nR1 DATA_2 0 1k");
     assert_eq!(report, d.report(AUTO, "json", true));
     let doc = json::parse(&report);
-    assert_eq!(doc["connect_summary"]["auto_connected"].number(), 7.);
-    assert_eq!(doc["connect_summary"]["explicit"].number(), 2.);
-    let rows = doc["boundaries"].array();
+    assert_eq!(
+        doc["summary"]["connect_summary"]["auto_connected"].number(),
+        7.
+    );
+    assert_eq!(doc["summary"]["connect_summary"]["explicit"].number(), 2.);
+    let rows = doc["summary"]["boundaries"].array();
     assert_eq!(
         rows.iter().map(|r| r["port"].string()).collect::<Vec<_>>(),
         ["A", "Z", "data[0]", "data[1]", "data[2]", "GND", "manual", "Ready", "Vss"]
@@ -176,7 +182,7 @@ fn norton_and_wire_inouts_are_single_physical_pins() {
     let map = r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"dd"},"ports":{
         "acmi":[{"port":"bias","node":"bias","norton_net":true}]}}}"#;
     let doc = json::parse(&d.report(map, "json", true));
-    let rows = doc["boundaries"].array();
+    let rows = doc["summary"]["boundaries"].array();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["kind"].string(), "Bidir");
     assert_eq!(rows[0]["connection"].string(), "auto");
@@ -215,7 +221,7 @@ fn real_outputs_inherit_domain_resistance_and_check_mode() {
     let map = r#"{"schema_version":3,"structure":{"auto_connect":true,
         "domains":{"analog":{"vdd":1.8,"mode":"real","r_on":125}}}}"#;
     let doc = json::parse(&d.report(map, "json", true));
-    let pin = &doc["boundaries"].array()[0];
+    let pin = &doc["summary"]["boundaries"].array()[0];
     assert_eq!(pin["kind"].string(), "R2E");
     assert_eq!(pin["r_ohm"].number(), 125.);
     assert_eq!(pin["r_on"].number(), 125.);
@@ -261,7 +267,7 @@ fn released_outputs_are_open_or_form_a_finite_divider() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let mut wave = Reader::open(fs::File::open(d.0.join("cosim.xwf2")).unwrap()).unwrap();
+    let mut wave = Reader::open(fs::File::open(d.0.join("cosim.zwf")).unwrap()).unwrap();
     for (node, expected) in [("v(p)", 1.2), ("v(q)", 0.6)] {
         let index = wave.labels().iter().position(|name| name == node).unwrap();
         let values = wave.samples(index, 0..wave.rows()).unwrap();

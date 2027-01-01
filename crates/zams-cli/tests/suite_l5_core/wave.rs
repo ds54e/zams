@@ -267,13 +267,13 @@ X1 in sub
 .end";
     let probe = "V(X1.MID)";
     f.record_accepted(deck, probe);
-    let report = f.post_exit(&["soa", "a.xwf2", "--probe", probe, "--limit", "0.5"], 1);
+    let report = f.post_exit(&["soa", "a.zwf", "--probe", probe, "--limit", "0.5"], 1);
     assert_eq!(report["probe"].string(), "v(x1.mid)");
     assert!((report["peak_abs"].number() - 1.).abs() < 1e-9);
     assert!(matches!(report["violated"], json::Json::True));
     assert_eq!(
-        f.success(&["query", "a.xwf2", "--probe", probe]),
-        f.success(&["query", "a.xwf2", "--probe", "v(x1.mid)"])
+        f.success(&["query", "a.zwf", "--probe", probe]),
+        f.success(&["query", "a.zwf", "--probe", "v(x1.mid)"])
     );
 }
 
@@ -699,9 +699,15 @@ fn diff_extreme_opposite_values_can_have_finite_rms() {
 
 impl Fixture {
     fn diff_json(&self, args: &[&str], code: i32) -> json::Json {
-        let out = self.run(&[&["diff"][..], args, &["--format", "json"]].concat());
+        let out = self.run(&[&["diff"][..], args, &["--json"]].concat());
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
-        json::parse(std::str::from_utf8(&out.stdout).unwrap())
+        let json::Json::Object(mut report) = json::parse(std::str::from_utf8(&out.stdout).unwrap())
+        else {
+            panic!("missing diff report")
+        };
+        assert_eq!(report["schema"].string(), "zams.result/3");
+        assert_eq!(report["exit_code"].number(), f64::from(code));
+        report.remove("summary").unwrap()
     }
 
     fn trace(&self, name: &str, samples: &[[f64; 2]]) {
@@ -741,8 +747,7 @@ fn aligned_diff_on_accepted_rc_grids_discriminates_five_picoseconds() {
                 name,
                 "--threads",
                 threads,
-                "--json-out",
-                "-",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -1143,13 +1148,12 @@ impl Fixture {
                 "--probe",
                 probes,
                 "--wave-out",
-                "a.xwf2",
+                "a.zwf",
                 "--threads",
                 threads,
                 "--wave-grid",
                 grid,
-                "--json-out",
-                "-",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -1195,7 +1199,7 @@ Vout out 0 PWL(0 2 2u 10)
 .end"
     );
     let online = f.record_accepted(&deck, "v(out),v(clk)");
-    let replay = f.post(&["meas", "a.xwf2", "--meas", card]);
+    let replay = f.post(&["meas", "a.zwf", "--meas", card]);
     for report in [&online["runs"].array()[0], &replay] {
         assert!((report["measurements"]["captured"].number() - 4.).abs() < 1e-12);
     }
@@ -1215,7 +1219,7 @@ R1 out 0 1k
     for (run, expected) in [("0", 0.25), ("1", 0.85)] {
         for name in ["temper", "TEMP"] {
             let card = format!("tran x find v(out) at={{{name}/100}}");
-            let post = f.post(&["meas", "a.xwf2", "--run", run, "--meas", &card]);
+            let post = f.post(&["meas", "a.zwf", "--run", run, "--meas", &card]);
             assert!((post["measurements"]["x"].number() - expected).abs() < 1e-12);
         }
     }
@@ -1259,7 +1263,7 @@ fn check_accepted_measurements(deck: &str, probes: &str, cards: &[(&str, &str, f
     let online = &online["runs"].array()[0];
     for &(name, op, expected) in cards {
         let card = format!(".measure tran {name} {op}");
-        let replay = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        let replay = f.post(&["meas", "a.zwf", "--meas", &card]);
         let value = online["measurements"][name].number();
         assert!((value / expected - 1.).abs() < 1e-12, "{card}: {value}");
         assert_eq!(
@@ -1333,7 +1337,7 @@ fn offline_matches_online_measurements_on_accepted_endpoints() {
     let online = &online["runs"].array()[0];
     for card in cards {
         let name = card.split_whitespace().nth(1).unwrap();
-        let post = f.post(&["meas", "a.xwf2", "--meas", &format!(".meas {card}")]);
+        let post = f.post(&["meas", "a.zwf", "--meas", &format!(".meas {card}")]);
         assert_eq!(
             post["measurements"][name].number().to_bits(),
             online["measurements"][name].number().to_bits(),
@@ -1363,7 +1367,7 @@ Bload in 0 I=1m*v(in)^2
 .end";
     let online = f.record_grid(deck, "v(in),i(v1)", grid);
     let online = &online["runs"].array()[0];
-    let csv = String::from_utf8(f.success(&["export", "a.xwf2", "--format", "csv"])).unwrap();
+    let csv = String::from_utf8(f.success(&["export", "a.zwf", "--format", "csv"])).unwrap();
     let mut lines = csv.lines();
     assert_eq!(lines.next(), Some("time_s,v(in),i(v1)"));
     let rows: Vec<[f64; 3]> = lines
@@ -1384,7 +1388,7 @@ Bload in 0 I=1m*v(in)^2
     let analytic = 1e-3 * 1e-6 / 4.; // P(t) = 1 mW * (t / 1 us)^3
     for (name, op, divisor) in [("energy", "integ", 1.), ("power", "avg", 1e-6)] {
         let card = format!("tran {name} {op} p(in,v1)");
-        let post = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        let post = f.post(&["meas", "a.zwf", "--meas", &card]);
         assert!((online["measurements"][name].number() * divisor / analytic - 1.).abs() < 1e-12);
         assert!((post["measurements"][name].number() * divisor / replay_energy - 1.).abs() < 1e-14);
     }
@@ -1525,7 +1529,7 @@ R1 out 0 1k
         "v(out)",
         "print",
     );
-    let args = ["four", "a.xwf2", "--probe", "v(out)", "--fundamental", "1k"];
+    let args = ["four", "a.zwf", "--probe", "v(out)", "--fundamental", "1k"];
     for extra in [&[][..], &["--no-prune"]] {
         let run = f.run(&[&args[..], extra].concat());
         assert!(!run.status.success() && run.stdout.is_empty());
@@ -1551,7 +1555,7 @@ R1 b 0 1k
             let sim = f.record_with_threads(&deck, "v(b)", "accepted", threads);
             let out = f.run(&[
                 "four",
-                "a.xwf2",
+                "a.zwf",
                 "--probe",
                 "v(b)",
                 "--fundamental",
@@ -1577,11 +1581,7 @@ R1 b 0 1k
                 assert!((doc["harmonics"].array()[1]["amplitude"].number() - 1e-6).abs() < 1e-11);
                 assert!((doc["thd_percent"].number() / 5e7 - 1.).abs() < 1e-5);
             }
-            (
-                out.stdout,
-                out.stderr,
-                fs::read(f.0.join("a.xwf2")).unwrap(),
-            )
+            (out.stdout, out.stderr, fs::read(f.0.join("a.zwf")).unwrap())
         };
         assert_eq!(run("1"), run("4"));
     }
@@ -2428,7 +2428,7 @@ fn delayed_carriers_record_both_limits_on_and_between_print_points() {
         for grid in ["print", "accepted"] {
             f.record_grid(&deck, "v(fm),v(am)", grid);
             let csv =
-                String::from_utf8(f.success(&["export", "a.xwf2", "--format", "csv"])).unwrap();
+                String::from_utf8(f.success(&["export", "a.zwf", "--format", "csv"])).unwrap();
             let rows: Vec<Vec<f64>> = csv
                 .lines()
                 .skip(1)
@@ -2488,8 +2488,7 @@ R1 out 0 1k
                 "wave",
                 "--wave-grid",
                 "accepted",
-                "--json-out",
-                "-",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -2696,8 +2695,7 @@ simulator lang=spice
                 "trace.zwf",
                 "--probe",
                 probe,
-                "--json-out",
-                "-",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -2774,7 +2772,7 @@ fn diff_keeps_differential_columns_together_and_validates_scaled_tolerances() {
 
 fn sar_recording() -> (Fixture, [f64; 256]) {
     let f = Fixture::new();
-    let mut w = f.writer("sar.xwf2", &["d(clk)", "time_s", "code", "bias"]);
+    let mut w = f.writer("sar.zwf", &["d(clk)", "time_s", "code", "bias"]);
     // Split the aperture evenly across two 8192-row XWF2 groups. A different
     // run and two out-of-window samples must stay out of both reports.
     for i in 0..8063 {
@@ -2801,7 +2799,7 @@ fn sar_fft_256_preserves_phase_and_one_sided_power_across_xwf2_blocks() {
     let (f, codes) = sar_recording();
     let args = [
         "fft",
-        "sar.xwf2",
+        "sar.zwf",
         "--run",
         "1",
         "--probe",
@@ -2850,7 +2848,7 @@ fn xwf2_fst_export_preserves_sar_codes_and_clock_across_blocks() {
     let (f, codes) = sar_recording();
     let args = [
         "export",
-        "sar.xwf2",
+        "sar.zwf",
         "--run",
         "1",
         "--probe",
@@ -2959,7 +2957,7 @@ fn sar_fft_256_matches_direct_dft_including_quantization_spurs() {
     let (f, codes) = sar_recording();
     let out = f.success(&[
         "fft",
-        "sar.xwf2",
+        "sar.zwf",
         "--run",
         "1",
         "--probe",
@@ -3038,7 +3036,7 @@ fn issue_983_meas_replays_fixed_temperature_per_run() {
             if temperature.contains(".alter") { 2 } else { 1 }
         );
         for (i, run) in runs.iter().enumerate() {
-            let post = f.post(&["meas", "a.xwf2", "--run", &i.to_string(), "--meas", card]);
+            let post = f.post(&["meas", "a.zwf", "--run", &i.to_string(), "--meas", card]);
             let batch = f.post(&["meas", "batch.zwf", "--run", &i.to_string(), "--meas", card]);
             let expected = [first, 850e-9][i];
             for result in [run, &post, &batch] {

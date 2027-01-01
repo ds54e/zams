@@ -440,8 +440,7 @@ echo 'module dut(input [0:0] a, output [0:0] y, output [1:0] data); endmodule'
         let report = case.success(&[
             "cosim",
             "--ie-report",
-            "--format",
-            "json",
+            "--json",
             "--connect",
             "map.json",
             "--netlist",
@@ -485,7 +484,7 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
             "dut",
             "--digital-backend",
             "verilator",
-            "--wave",
+            "--wave-out",
             "out.zwf",
         ]);
         let err = String::from_utf8_lossy(&out.stderr);

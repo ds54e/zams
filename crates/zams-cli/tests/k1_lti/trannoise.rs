@@ -74,7 +74,7 @@ fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
             workers,
             "--profile",
             "--save-at",
-            "2.3e-9",
+            "2.3e-9s",
             "--save-state",
             "state",
         ]);
@@ -102,7 +102,7 @@ fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
             let (prior_trace, prior_hash): &(String, String) = prior;
             assert_eq!((&trace, &hash), (prior_trace, prior_hash));
         }
-        let warm = run(&["--threads", workers, "--profile", "--restore", "state"]);
+        let warm = run(&["--threads", workers, "--profile", "--restart", "state"]);
         assert!(String::from_utf8_lossy(&warm.stderr).contains(&format!("trajectory_hash={hash}")));
         let suffix = success(warm);
         let expected = trace
@@ -173,7 +173,7 @@ fn gain_scales_current_without_scaling_the_dc_solution() {
     };
     let quiet = success(run("0", &[]));
     let normal = success(run("1", &[]));
-    let scaled = success(run("3", &["--save-at", "2.3e-9", "--save-state", "state"]));
+    let scaled = success(run("3", &["--save-at", "2.3e-9s", "--save-state", "state"]));
     let parse = |s: &str| s.split_once(',').unwrap().1.parse::<f64>().unwrap();
     for ((zero, unit), gain) in quiet
         .lines()
@@ -184,10 +184,10 @@ fn gain_scales_current_without_scaling_the_dc_solution() {
         assert!((parse(zero) - 0.5).abs() < 1e-10);
         assert!((parse(gain) - 0.5 - 3. * (parse(unit) - 0.5)).abs() < 1e-10);
     }
-    let tail = success(run("3", &["--restore", "state"]));
+    let tail = success(run("3", &["--restart", "state"]));
     assert!(tail.lines().count() > 5);
     assert!(scaled.ends_with(tail.split_once('\n').unwrap().1));
-    let mismatch = run("2", &["--restore", "state"]);
+    let mismatch = run("2", &["--restart", "state"]);
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("mismatch"));
 }
@@ -492,7 +492,7 @@ fn scaled_restore_rejects_a_cell_inconsistent_with_checkpoint_time() {
     let bench = Bench::new("scaled-checkpoint-index");
     let deck = format!("{RC}\n.trannoise fmax=500meg scale=2");
     let run = |args: &[&str]| bench.output(&deck, "sim", &[PROBE, args].concat());
-    success(run(&["--save-at", "2.3e-9", "--save-state", "state"]));
+    success(run(&["--save-at", "2.3e-9s", "--save-state", "state"]));
     let path = bench.0.join("state");
     let mut image = std::fs::read(&path).unwrap();
     let (body, checksum) = image.split_last_chunk_mut::<8>().unwrap();
@@ -502,7 +502,7 @@ fn scaled_restore_rejects_a_cell_inconsistent_with_checkpoint_time() {
     body[40..48].copy_from_slice(&0.25e-9_f64.to_le_bytes());
     *checksum = zams_solve::fnv1a(zams_solve::FNV_OFFSET, body).to_le_bytes();
     std::fs::write(path, image).unwrap();
-    let out = run(&["--restore", "state"]);
+    let out = run(&["--restart", "state"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid analog disk checkpoint"));
 }
@@ -712,10 +712,10 @@ fn one_resistor_draw_per_print_interval_at_the_noise_clock() {
         let trace = run(
             "{50*1n}",
             workers,
-            &["--save-at", "5.12e-5", "--save-state", "state"],
+            &["--save-at", "5.12e-5s", "--save-state", "state"],
         );
         assert_eq!(trace, reference);
-        let suffix = run("{50*1n}", workers, &["--restore", "state"]);
+        let suffix = run("{50*1n}", workers, &["--restart", "state"]);
         assert!(suffix.lines().skip(1).eq(reference.lines().skip(1025)));
     }
 }

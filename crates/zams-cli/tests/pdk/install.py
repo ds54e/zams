@@ -24,9 +24,9 @@ def run(*args, error=None, code=3, stale=None, **overrides):
 
 
 def doctor():
-    report = json.loads(run("pdk", "doctor", "--format", "json"))
-    assert report["schema_version"] == 1
-    return report["pdks"]
+    report = json.loads(run("pdk", "doctor", "--json"))
+    assert report["schema"] == "zams.result/3"
+    return report["summary"]["pdks"]
 
 
 def install(kit, *args, **overrides):
@@ -141,9 +141,9 @@ with tempfile.TemporaryDirectory() as tmp:
     package = work / "package"
     package.mkdir()
     binary = shutil.copy(sys.argv[1], package)
-    report = subprocess.check_output([binary, "pdk", "doctor", "--format", "json"],
+    report = subprocess.check_output([binary, "pdk", "doctor", "--json"],
                                      cwd=work, env={**env, "ZAMS_OSDI_DIR": ""})
-    assert Path(json.loads(report)["osdi_dir"]) == package / "third_party/osdi"
+    assert Path(json.loads(report)["summary"]["osdi_dir"]) == package / "third_party/osdi"
     assert not any(entry["installed"] for entry in doctor().values())
     assert not cache.exists() and b"sg13g2" in run("pdk", "doctor")
     run("pdk", "install", "unknown", error=b"Usage", code=2)

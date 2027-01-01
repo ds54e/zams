@@ -154,7 +154,7 @@ fn smoke_is_completed_and_digest_comparison_is_an_assertion() {
     let json = dir.check(&[DIRECT, &["--threads", "2", "--json"]].concat(), 0);
     assert!(json.contains(r#""status":"COMPLETED""#), "{json}");
     assert!(json.contains(r#""passed":false"#), "{json}");
-    let text = dir.check(&[DIRECT, &["--determinism-threads", "1,2"]].concat(), 0);
+    let text = dir.check(&[DIRECT, &["--thread-set", "1,2"]].concat(), 0);
     assert!(
         text.starts_with("PASS divider ") && text.contains("0 ULP=true"),
         "{text}"

@@ -37,15 +37,19 @@ Itrim 0 b 0 AC 25u -35
 fn compare_rows(direct: &str, recycled: &str, count: usize) -> f64 {
     let a = parse(direct);
     let b = parse(recycled);
+    let (a, b) = (
+        &a["runs"].array()[0]["table"],
+        &b["runs"].array()[0]["table"],
+    );
     let labels = |doc: &wave_a::json::Json| {
         doc["columns"]
             .array()
             .iter()
-            .map(|k| k.string().to_owned())
+            .map(|k| k["name"].string().to_owned())
             .collect::<Vec<_>>()
     };
-    let columns = labels(&a);
-    assert_eq!(columns, labels(&b));
+    let columns = labels(a);
+    assert_eq!(columns, labels(b));
     assert_eq!(a["rows"].array().len(), count);
     assert_eq!(b["rows"].array().len(), count);
     let mut worst = 0_f64;
@@ -71,14 +75,10 @@ fn compare_rows(direct: &str, recycled: &str, count: usize) -> f64 {
 
 fn check_sweep(deck: &str, probes: &str, count: usize) -> (f64, wave_a::json::Json) {
     let f = Fixture::new(deck);
-    let args = ["ac", "test.sp", "--probe", probes, "--format", "json"];
-    let direct = f.run(&[&args[..], &["--threads", "1"]].concat(), 0);
-    let recycle = |threads| {
-        f.run(
-            &[&args[..], &["--recycle", "--threads", threads]].concat(),
-            0,
-        )
-    };
+    let args = ["ac", "test.sp", "--probe", probes];
+    let direct = f.full_report(&[&args[..], &["--threads", "1"]].concat());
+    let recycle =
+        |threads| f.full_report(&[&args[..], &["--recycle", "--threads", threads]].concat());
     // Compare every row and summary.ac_recycling byte for byte.
     let serial = recycle("1");
     assert_eq!(serial, recycle("4"));
@@ -96,7 +96,7 @@ I2 0 in dc 0 ac 0.02
 .ac lin 65 1meg 2meg
 .end";
     let (_, doc) = check_sweep(deck, "v(in),i(V1),i(V2)", 65);
-    let first = &doc["rows"].array()[0];
+    let first = &doc["runs"].array()[0]["table"]["rows"].array()[0];
     assert!((first.at(1) - 0.948870).abs() < 1e-6);
     assert!((first.at(2) - 0.100952).abs() < 1e-6);
 }
@@ -107,10 +107,12 @@ fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
     let args = ["ac", "test.sp", "--probe", "v(out),v(a),i(Vin),i(L2)"];
     let opt = [&args[..], &["--recycle"]].concat();
     let run = |cmd: &[&str], format, threads| {
-        f.run(
-            &[cmd, &["--format", format, "--threads", threads]].concat(),
-            0,
-        )
+        let args = [cmd, &["--threads", threads]].concat();
+        if format == "json" {
+            f.full_report(&args)
+        } else {
+            f.run(&args, 0)
+        }
     };
     let csv = run(&opt, "csv", "1");
     assert_eq!(csv, run(&opt, "csv", "4"));
@@ -124,7 +126,11 @@ fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
     assert_eq!(direct_csv.lines().next(), csv.lines().next());
     for (doc, text) in [(&rows, &csv), (&parse(&direct), &direct_csv)] {
         assert_eq!(text.lines().count(), 242);
-        for (row, line) in doc["rows"].array().iter().zip(text.lines().skip(1)) {
+        for (row, line) in doc["runs"].array()[0]["table"]["rows"]
+            .array()
+            .iter()
+            .zip(text.lines().skip(1))
+        {
             let fields = line.split(',').map(|s| s.parse::<f64>().unwrap());
             assert!(fields.eq(row.array().iter().map(|v| v.number())));
         }
@@ -343,8 +349,6 @@ C1 out 0 1n
         "test.sp",
         "--probe",
         "v(out),i(Vin)",
-        "--format",
-        "json",
         "--start",
         "10",
         "--stop",
@@ -352,8 +356,8 @@ C1 out 0 1n
         "--points",
         "241",
     ];
-    let direct = f.run(&args, 0);
-    let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+    let direct = f.full_report(&args);
+    let recycled = f.full_report(&[&args[..], &["--recycle"]].concat());
     compare_rows(&direct, &recycled, 241);
     let doc = parse(&recycled);
     let stats = &doc["summary"]["ac_recycling"].array()[0];
@@ -377,20 +381,12 @@ C1 out 0 4n
     );
     for extra in [&[][..], &["--source", "iC"]] {
         let args = [
-            &[
-                "ac",
-                "--netlist",
-                "test.sp",
-                "--probe",
-                "v(out)",
-                "--format",
-                "json",
-            ][..],
+            &["ac", "--netlist", "test.sp", "--probe", "v(out)"][..],
             extra,
         ]
         .concat();
-        let direct = f.run(&args, 0);
-        let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+        let direct = f.full_report(&args);
+        let recycled = f.full_report(&[&args[..], &["--recycle"]].concat());
         compare_rows(&direct, &recycled, 37);
     }
 
@@ -422,11 +418,11 @@ Cload out 0 1n
 ",
     );
     std::fs::write(f.0.join("drive.txt"), "0 0\n1 0\n").unwrap();
-    let base = ["ac", "test.sp", "--probe", "v(out)", "--format", "json"];
+    let base = ["ac", "test.sp", "--probe", "v(out)"];
     for source in [&[][..], &["--source", "X1.Vin"], &["--source", "Ifile"]] {
         let args = [&base[..], source].concat();
-        let direct = f.run(&args, 0);
-        let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+        let direct = f.full_report(&args);
+        let recycled = f.full_report(&[&args[..], &["--recycle"]].concat());
         compare_rows(&direct, &recycled, 37);
     }
 }
@@ -445,25 +441,20 @@ C1 out 0 1n
 ",
     );
     let run = |threads| {
-        let text = f.run(
-            &[
-                "ac",
-                "--recycle",
-                "test.sp",
-                "--probe",
-                "v(out)",
-                "--set",
-                "r=1000,2000",
-                "--threads",
-                threads,
-                "--format",
-                "json",
-                "--raw-out",
-                "ac.raw",
-                "--raw-ascii",
-            ],
-            0,
-        );
+        let text = f.full_report(&[
+            "ac",
+            "--recycle",
+            "test.sp",
+            "--probe",
+            "v(out)",
+            "--set",
+            "r=1000,2000",
+            "--threads",
+            threads,
+            "--raw-out",
+            "ac.raw",
+            "--raw-ascii",
+        ]);
         (text, std::fs::read_to_string(f.0.join("ac.raw")).unwrap())
     };
     let serial = run("1");
@@ -475,7 +466,8 @@ C1 out 0 1n
     for (i, stats) in summaries.iter().enumerate() {
         assert_eq!(stats["point"].number(), i as f64);
         assert_eq!(stats["frequencies"].number(), 31.);
-        let gain = doc["measurement_runs"].array()[i]["measurements"]["gain"].number();
+        let gain =
+            doc["runs"].array()[0]["measurement_runs"].array()[i]["measurements"]["gain"].number();
         let rc = (i + 1) as f64 * 1e-6;
         let expected = 1. / 1_f64.hypot(std::f64::consts::TAU * 1e4 * rc);
         assert!((gain / expected - 1.).abs() <= 1e-11);
@@ -498,8 +490,58 @@ fn ac_recycling_is_rejected_outside_ac_sweeps() {
         assert!(doc["runs"].array().is_empty(), "{text}");
         assert!(doc["artifacts"].array().is_empty(), "{text}");
     };
+    // Retired commands emit one zams.result/3 ERROR document under --json,
+    // and keep stdout empty in plain mode.
+    let retired_plain = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&f.0)
+        .args(["tran", "test.sp", "--recycle"])
+        .output()
+        .unwrap();
+    assert_eq!(retired_plain.status.code(), Some(2));
+    assert!(retired_plain.stdout.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&retired_plain.stderr)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["zams: tran replaced_by sim"]
+    );
+    let retired = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&f.0)
+        .args(["tran", "test.sp", "--recycle", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(retired.status.code(), Some(2));
+    let retired_text = std::str::from_utf8(&retired.stdout).unwrap();
+    let retired_doc = wave_a::json::parse(retired_text);
+    assert_eq!(
+        retired_doc["schema"].string(),
+        "zams.result/3",
+        "{retired_text}"
+    );
+    assert_eq!(retired_doc["status"].string(), "ERROR", "{retired_text}");
+    assert_eq!(
+        retired_doc["verdict"].string(),
+        "INCOMPLETE",
+        "{retired_text}"
+    );
+    assert_eq!(retired_doc["exit_code"].number(), 2., "{retired_text}");
+    let retired_diag = &retired_doc["diagnostics"].array()[0];
+    assert_eq!(retired_diag["code"].string(), "USAGE", "{retired_text}");
+    assert_eq!(
+        retired_diag["message"].string(),
+        "tran replaced_by sim",
+        "{retired_text}"
+    );
+    assert_eq!(
+        std::str::from_utf8(&retired.stderr)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["zams: tran replaced_by sim"]
+    );
     for cmd in [
-        "tran", "sim", "dc", "op", "noise", "mc", "stb", "sp", "hb", "rf", "sens", "pss",
+        "sim", "dc", "op", "noise", "mc", "stb", "sp", "hb", "rf", "sens", "pss",
     ] {
         check(&[cmd, "test.sp"]);
     }
@@ -696,12 +738,10 @@ C1 out 0 1n
     for mode in ["--xf", "--pz"] {
         reject(&f, &[mode, "--recycle"], 2, "unknown option --recycle");
     }
-    let args = [
-        "ac", "test.sp", "--source", "Vin", "--probe", "v(out)", "--format", "json",
-    ];
+    let args = ["ac", "test.sp", "--source", "Vin", "--probe", "v(out)"];
     compare_rows(
-        &f.run(&args, 0),
-        &f.run(&[&args[..], &["--recycle"]].concat(), 0),
+        &f.full_report(&args),
+        &f.full_report(&[&args[..], &["--recycle"]].concat()),
         2,
     );
     assert!(f

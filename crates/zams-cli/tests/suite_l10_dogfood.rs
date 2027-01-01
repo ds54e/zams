@@ -1,6 +1,8 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l10_dogfood` (CI Overhaul).
 
+#[path = "support/result.rs"]
+mod result;
 #[path = "suite_l10_dogfood/v0161_dogfood_analysis_cosim.rs"]
 mod v0161_dogfood_analysis_cosim;
 

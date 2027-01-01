@@ -216,16 +216,9 @@ fn unresolved_measurements_publish_every_result_before_failure() {
             assert!(b
                 .ok(&["wave", "query", "data.zwf", "--probe", "v(out)"])
                 .contains("v(out)"));
-            vec!["sim", "case.ckt", "--json-out", "-", "--raw-out", "sim.raw"]
+            vec!["sim", "case.ckt", "--json", "--raw-out", "sim.raw"]
         } else {
-            vec![
-                analysis,
-                "case.ckt",
-                "--format",
-                "json",
-                "--raw-out",
-                "sim.raw",
-            ]
+            vec![analysis, "case.ckt", "--json", "--raw-out", "sim.raw"]
         };
         let (out, err) = b.run(&args, false);
         assert!(
@@ -517,33 +510,18 @@ fn explicit_fast_accuracy_is_shared_by_sim_and_batch_but_never_mx() {
     b.deck(TINY_RC);
     let sim = ["sim", "--netlist", "case.ckt", "--probe", "v(out)"];
     let run = |extra: &[&str]| b.run(&[&sim[..], extra].concat(), true);
-    let (normal, log) = run(&[]);
-    assert!(!log.contains("accuracy="));
-    let (fast, log) = run(&["--accuracy", "fast"]);
-    assert!(
-        log.contains("accuracy=fast chgtol=1e-14 trtol=7e0"),
-        "{log}"
-    );
+    let normal = run(&[]).0;
+    for command in [&sim[..], &["case.ckt"]] {
+        let (_, log) = b.run(&[command, &["--accuracy", "fast"]].concat(), false);
+        assert!(log.contains("replaced_by --errpreset"));
+    }
+    let scalars = ["--chgtol", "1e-14", "--trtol", "7"];
+    let fast = run(&scalars).0;
     assert_ne!(fast, normal);
-    let (_, log) = b.run(&["case.ckt", "--accuracy", "fast"], true);
-    assert!(
-        log.contains("accuracy=fast chgtol=1e-14 trtol=7e0"),
-        "{log}"
-    );
-    b.run(&["case.ckt", "--accuracy", "turbo"], false);
-    let (mx, _) = run(&["--preset", "mx"]);
-    let (mx_fast, log) = run(&["--preset", "mx", "--accuracy", "fast"]);
-    assert_eq!(mx_fast, mx);
-    assert!(log.contains("accuracy=mx ignoring"));
+    let mx_fast = run(&[&["--preset", "mx"][..], &scalars].concat()).0;
     b.deck(&format!("{TINY_RC}\n.options chgtol=1e-14 trtol=7"));
-    let (custom, log) = run(&[]);
-    assert!(
-        log.contains("accuracy=custom chgtol=1e-14 trtol=7e0"),
-        "{log}"
-    );
-    assert_eq!(custom, fast);
-    b.deck(&format!("{TINY_RC}\n.options chgtol=1e-14"));
-    assert_eq!(run(&["--preset", "mx"]).0, mx);
+    assert_eq!(run(&[]).0, fast);
+    assert_eq!(run(&["--preset", "mx"]).0, mx_fast);
     for value in ["-1", "0"] {
         b.deck(&format!("{TINY_RC}\n.options chgtol={value}"));
         let (_, log) = b.run(&[&sim[..], &["--preset", "mx"]].concat(), false);
@@ -555,17 +533,13 @@ fn explicit_fast_accuracy_is_shared_by_sim_and_batch_but_never_mx() {
 fn fast_accuracy_preserves_explicit_deck_tolerances() {
     let b = Bench::new();
     let sim = ["sim", "--netlist", "case.ckt", "--probe", "v(out)"];
-    for (options, charge, truncation) in [
-        ("trtol=1", "1e-14", "1e0"),
-        ("chgtol=2e-15", "2e-15", "7e0"),
-        ("trtol=1 chgtol=2e-15", "2e-15", "1e0"),
-    ] {
+    for options in ["trtol=1", "chgtol=2e-15", "trtol=1 chgtol=2e-15"] {
         b.deck(&format!("{TINY_RC}\n.options {options}"));
-        let (fast, log) = b.run(&[&sim[..], &["--accuracy", "fast"]].concat(), true);
-        let expected = format!("chgtol={charge} trtol={truncation}");
-        assert!(log.contains(&expected), "{log}");
-        b.deck(&format!("{TINY_RC}\n.options {expected}"));
-        assert_eq!(fast, b.ok(&sim));
+        let explicit = b.ok(&[&sim[..], &["--errpreset", "liberal"]].concat());
+        b.deck(&format!(
+            "{TINY_RC}\n.options {options} errpreset=liberal reltol=2.5e-4"
+        ));
+        assert_eq!(explicit, b.ok(&sim));
     }
 }
 
@@ -581,7 +555,7 @@ fn fast_accuracy_checkpoint_requires_matching_tolerances() {
         "v(out)",
         "--profile",
     ];
-    let fast = &["--accuracy", "fast"][..];
+    let fast = &["--chgtol", "1e-14", "--trtol", "7"][..];
     let save = ["--save-state", "state", "--save-at", "30p"];
     let restart = ["--restart", "state"];
     let digest = |log: &str| {

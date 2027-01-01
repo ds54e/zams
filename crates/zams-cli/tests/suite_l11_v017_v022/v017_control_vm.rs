@@ -39,7 +39,7 @@ impl Bench {
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["schema"].string(), "zams.result/3");
         assert_eq!(
             report["exit_code"].number(),
             f64::from(out.status.code().unwrap())
@@ -366,7 +366,7 @@ C1 y 0 1u
         let mut c = b.command(input);
         match mode {
             "launcher" => {
-                c.env("ZAMS_NGSPICE_COMPAT", "1").args(["sim", "--netlist"]);
+                c.args(["--ngspice-compat", "-b"]);
             }
             "native" => {
                 c.args(["ac", "--probe", "v(y)", "--netlist"]);
@@ -557,6 +557,71 @@ print v(q) v(y)
         } else {
             assert!((printed(&out, "v(q)")[0] - 0.029852).abs() < 1e-6, "{out}");
         }
+    }
+}
+
+#[test]
+fn issue_1507_altermod_matches_aliases_in_both_directions() {
+    let mos = "MOS threshold
+V1 in 0 2
+V2 vcc 0 3
+M1 d in 0 0 nm w=10u l=1u
+R1 vcc d 100
+.model nm nmos (VT0=0.25 + 0.25, kp=100u)
+.control
+EDIT
+op
+print v(d)
+.endc
+.end";
+    let diode = "diode capacitance
+V1 in 0 dc 2 ac 1
+D1 0 a dm
+R1 in a 1k
+.model dm d is=1e-14 cjo=10p pb=0.6
+.control
+EDIT
+ac lin 1 1meg 1meg
+print vm(a)
+.endc
+.end";
+    let b = Bench::new();
+    for (deck, model, key, alias, value, probe, expected) in [
+        (mos, "nm", "VT0", "vto", "1", "v(d)", 2.95),
+        (diode, "dm", "cjo", "cj0", "50p", "vm(a)", 0.9888029),
+        (diode, "dm", "pb", "vj", "0.9", "vm(a)", 0.9993880),
+    ] {
+        let run = |text: &str, target: &str| {
+            let edit = format!("altermod {target}={value}");
+            printed(&b.run(&text.replace("EDIT", &edit)), probe)
+        };
+        let control = run(deck, &format!("{model} {key}"));
+        assert!((control[0] - expected).abs() < 1e-7);
+        assert_eq!(run(deck, &format!("{model} {alias}")), control);
+        assert_eq!(run(deck, &format!("@{model}[{alias}]")), control);
+        assert_eq!(
+            run(&deck.replace(key, alias), &format!("{model} {key}")),
+            control
+        );
+    }
+    for (deck, key, duplicate, edit, error) in [
+        (
+            mos,
+            "VT0",
+            "vto=0.3 VT0",
+            "altermod nm vto=1",
+            "conflicting MOS1 threshold",
+        ),
+        (
+            diode,
+            "cjo",
+            "cj0=2p cjo",
+            "altermod dm cj0=50p",
+            "duplicate diode model parameter",
+        ),
+    ] {
+        let err = b.fail(&deck.replace(key, duplicate).replace("EDIT", edit));
+        assert!(err.contains(error), "{err}");
     }
 }
 
@@ -2848,6 +2913,54 @@ fn zero_ac_phasor_has_finite_positive_powers() {
 }
 
 #[test]
+fn issue_1506_alter_replaces_bjt_and_jfet_positional_area() {
+    let deck = "alter area
+Vb b 0 0.65
+Vg g 0 0
+Vc c 0 2
+Vd d 0 5
+DEVICE
+.model qm npn is=1e-16 bf=100
+.model jm njf vto=-2 beta=1m
+.control
+op
+print i(SRC)
+alter @DEV[area] = 6
+op
+print i(SRC)
+.endc
+.end";
+    for (card, src, initial) in [
+        ("Q1 c b 0 qm 2", "vc", -1.64095e-5),
+        ("Q1 c b 0 0 qm 2", "vc", -1.64095e-5),
+        ("Q1 c b 0 0 qm off 2", "vc", -1.64095e-5),
+        ("Q1 (c b 0) qm {1+1} off m=2", "vc", -3.28190e-5),
+        ("J1 d g 0 jm 2", "vd", -8e-3),
+        ("J1 (d g 0) jm 2 off m=2", "vd", -16e-3),
+    ] {
+        let text = deck
+            .replace("DEVICE", card)
+            .replace("DEV", &card[..2])
+            .replace("SRC", src);
+        both_modes(&text, |_, out| {
+            let currents = printed(out, &format!("i({src})"));
+            assert_eq!(currents.len(), 2);
+            assert!((currents[0] / initial - 1.).abs() < 1e-5, "{out}");
+            assert!((currents[1] / currents[0] - 3.).abs() < 1e-6, "{out}");
+        });
+    }
+
+    // Without an area, the fifth token is a model following a substrate.
+    let text = deck
+        .replace("DEVICE", "Q1 c b 0 0 qm")
+        .replace("DEV", "q1")
+        .replace("SRC", "vc");
+    let out = Bench::new().run(&text);
+    let currents = printed(&out, "i(vc)");
+    assert!((currents[1] / currents[0] - 6.).abs() < 1e-5, "{out}");
+}
+
+#[test]
 fn alter_replaces_positional_gain_and_diode_area() {
     let gain = include_str!("../../../../tests/fixtures/issues/0958/gain.cir");
     both_modes(gain, |_, out| assert_eq!(printed(out, "v(e)"), [2., 5.]));
@@ -4995,4 +5108,28 @@ fn issue_1638_op_noise_and_sp_publish_control_files() {
         );
         assert!(!b.0.join(format!("{cmd}.txt")).exists());
     }
+}
+
+#[test]
+fn issue_1521_run_shares_each_transient_measurement_with_its_dc_plot() {
+    let deck = "two analyses per step
+.param rr=1k
+V1 in 0 dc 1 sin(0 1 10k)
+R1 in out {rr}
+R2 out 0 1k
+.step param rr list 1k 3k
+.tran 1u 200u
+.dc V1 0 1 1
+.control
+run
+meas tran pk max v(out)
+print pk
+let y = pk*2
+print y
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "pk"), [0.5, 0.25], "{out}");
+        assert_eq!(printed(out, "y"), [1., 0.5], "{out}");
+    });
 }

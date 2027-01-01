@@ -131,12 +131,12 @@ fn lossless_pair_couples_into_the_victim_and_recovers_the_data_eye() {
         "--probe",
         "v(rx),v(victim)",
         "--wave-out",
-        "link.xwf2",
+        "link.zwf",
     ]);
     let victim = json::parse(&e.run(&[
         "wave",
         "soa",
-        "link.xwf2",
+        "link.zwf",
         "--probe",
         "v(victim)",
         "--limit",
@@ -144,15 +144,7 @@ fn lossless_pair_couples_into_the_victim_and_recovers_the_data_eye() {
     ]));
     assert!((0.07..0.08).contains(&victim["peak_abs"].number()));
     let eye = json::parse(&e.run(&[
-        "wave",
-        "eye",
-        "link.xwf2",
-        "--probe",
-        "v(rx)",
-        "--ui",
-        "1e-9",
-        "--cdr",
-        "pll",
+        "wave", "eye", "link.zwf", "--probe", "v(rx)", "--ui", "1e-9", "--cdr", "pll",
     ]));
     assert_eq!(eye["cdr"].string(), "pll");
     assert!(eye["locked_transitions"].number() >= 64.);

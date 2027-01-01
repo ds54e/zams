@@ -4889,7 +4889,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         let dir = (0..)
             .find_map(|i| {
                 let path =
-                    std::env::temp_dir().join(format!("bsim4-soa-{}-{i}", std::process::id()));
+                    crate::native::temp_dir().join(format!("bsim4-soa-{}-{i}", std::process::id()));
                 match fs::create_dir(&path) {
                     Ok(()) => Some(path),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
@@ -4898,7 +4898,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             })
             .unwrap();
         let source = dir.join("host.c");
-        let exe = dir.join(format!("host{}", std::env::consts::EXE_SUFFIX));
+        let exe = dir.join(format!("host{}", crate::native::EXE_SUFFIX));
         fs::write(&source, HOST).unwrap();
         let libraries: &[&str] = if cfg!(any(windows, target_os = "macos")) {
             &[]

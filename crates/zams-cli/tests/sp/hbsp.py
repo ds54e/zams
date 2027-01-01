@@ -8,6 +8,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from cli_report import run_report
+
 zams, case = sys.argv[1:3]
 fund = 1_000_000
 ports = (1, 2)
@@ -15,7 +18,7 @@ names = ("pin", "pout")
 
 
 def run(mode, *args):
-    return subprocess.check_output([zams, mode, "--netlist", "dut.sp", *args], text=True)
+    return run_report([zams, mode, "--netlist", "dut.sp", *args], capture_output=True, check=True, text=True).stdout
 
 
 def deterministic(*args):
@@ -69,7 +72,7 @@ def cold():
     offsets, bands = [220_000, 125_000, 220_000], [2, -1, 0, 1]
     args = ["--sidebands", "2,-1,0,+1", "--offsets", "220k,125k,220k"]
     matrices = read_table(deterministic(*args), offsets, bands, z0)
-    assert read_table(deterministic(*args, "--format", "json"), offsets, bands, z0, "json") == matrices
+    assert read_table(deterministic(*args, "--json"), offsets, bands, z0, "json") == matrices
     assert matrices[0] == matrices[2]
     worst = 0.
     for offset, matrix in zip(offsets, matrices):
@@ -189,7 +192,7 @@ def mixer():
     assert run("hb", "--sp", *args, "--threads", "20") == serial
     assert network == Path("mixer.s6p").read_bytes()
     matrices = read_table(serial, offsets, bands, (50, 50))
-    doc = deterministic(*args[:4], "--format", "json")
+    doc = deterministic(*args[:4], "--json")
     assert read_table(doc, offsets, bands, (50, 50), "json") == matrices
     check_touchstone("mixer.s6p", offsets, bands, matrices)
     axis = list(itertools.product(bands, ports))

@@ -723,28 +723,26 @@ fn resume_identifies_each_changed_solver_override() {
         "--probe",
         "v(out)",
     ]);
-    for (key, initial, _) in overrides {
-        cmd.env(key, initial);
-    }
     success(&mut cmd);
     let ledger = f.ledger("out");
     cmd.arg("--resume");
     for (key, initial, changed) in overrides {
-        let out = cmd.env(key, changed).output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success()
-                && err.contains(&format!("changed campaign fields: settings.{key}")),
-            "{out:?}"
-        );
-        cmd.env(key, initial);
+        for value in [initial, changed] {
+            let out = cmd.env(key, value).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert!(
+                err.contains(key) && err.lines().count() == 1 && out.stdout.is_empty(),
+                "{out:?}"
+            );
+        }
+        cmd.env_remove(key);
     }
     assert!(success(&mut cmd).contains("reused_chunks=1"));
     assert_eq!(f.ledger("out"), ledger);
     let invalid = cmd.env("ZAMS_FAST_SOLVE", "2").output().unwrap();
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr)
-        .contains("invalid solver environment override ZAMS_FAST_SOLVE"));
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("ZAMS_FAST_SOLVE"));
 }
 
 #[test]
@@ -841,4 +839,37 @@ Y1 out 0 nport file="absent.s1p"
     for file in ["report.csv", "report.json"] {
         assert!(!f.0.join("out").join(file).exists());
     }
+}
+
+#[test]
+fn transient_resume_binds_the_resolved_solver_policy() {
+    let f = Fixture::new();
+    let run = |dir: &str, extra: &[&str]| {
+        let mut cmd = f.command(dir, 1, 1);
+        cmd.args([
+            "--corner",
+            "TT=tt.sp",
+            "--analysis",
+            "tran",
+            "--probe",
+            "v(out)",
+        ])
+        .args(extra);
+        cmd
+    };
+    let digest = |dir: &str| {
+        let doc = json::parse(std::str::from_utf8(&f.read(dir, "campaign.json")).unwrap());
+        let hash = doc["campaign"]["settings"]["solver_policy"].string();
+        assert_eq!(hash.len(), 64);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        hash.to_owned()
+    };
+    success(&mut run("out", &[]));
+    let before = f.ledger("out");
+    success(&mut run("out", &["--preset", "cx", "--resume"]));
+    let err = expect_exit(&mut run("out", &["--preset", "ax", "--resume"]), 3);
+    assert!(err.contains("settings.solver_policy"), "{err}");
+    assert_eq!(before, f.ledger("out"));
+    success(&mut run("ax", &["--preset", "ax"]));
+    assert_ne!(digest("out"), digest("ax"));
 }

@@ -43,8 +43,8 @@ fn run(b: &Bench, tag: &str, extra: &[&str]) -> std::process::Output {
             &[
                 "--wave-grid",
                 "uniform",
-                "--wave",
-                &format!("{tag}.xwf2"),
+                "--wave-out",
+                &format!("{tag}.zwf"),
                 "--event-log",
                 &format!("{tag}.events"),
                 "--max-step",
@@ -57,7 +57,7 @@ fn run(b: &Bench, tag: &str, extra: &[&str]) -> std::process::Output {
 }
 
 fn check_load(b: &Bench, output: &str) {
-    let mut wave = b.wave("cold.xwf2");
+    let mut wave = b.wave("cold.zwf");
     let p = column(&mut wave, "v(p)");
     let n = column(&mut wave, "v(n)");
     let sense = column(&mut wave, "r(sense)");
@@ -90,7 +90,11 @@ fn floating_dac_and_pump_restore_mid_ramp() {
     let cold = success(run(&b, "cold", &[]));
     check_load(&b, &cold);
     // The pump wakes the peer at 5 ps, three ps into the DAC's eight-ps slew.
-    let save = run(&b, "saved", &["--save-at", "5", "mid.ckpt"]);
+    let save = run(
+        &b,
+        "saved",
+        &["--save-at", "5ps", "--save-state", "mid.ckpt"],
+    );
     assert!(String::from_utf8_lossy(&save.stderr).contains("saved cosim checkpoint at 5 ps"));
     success(save);
     assert!(b.bytes("mid.ckpt").starts_with(b"ZAMSCOSIMCKP4"));
@@ -105,7 +109,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
                 backend,
                 "--sv-bin",
                 exe.to_str().unwrap(),
-                "--restore",
+                "--restart",
                 "mid.ckpt",
             ],
         ));
@@ -115,7 +119,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
         {
             assert!(resumed.lines().any(|l| l == metric), "missing {metric}");
         }
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{backend}.{ext}")),
                 b.bytes(&format!("cold.{ext}"))
@@ -126,7 +130,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
         "map.json",
         &MAP.replace(r#""return":"n""#, r#""return":"cm""#),
     );
-    assert!(!run(&b, "changed", &["--restore", "mid.ckpt"])
+    assert!(!run(&b, "changed", &["--restart", "mid.ckpt"])
         .status
         .success());
 }
@@ -142,7 +146,7 @@ fn floating_drives_conserve_current_under_a_common_mode_swing() {
     b.put("dut.sp", &deck);
     let output = success(run(&b, "swing", &[]));
     check_leakage(&output, 1e-15);
-    let mut wave = b.wave("swing.xwf2");
+    let mut wave = b.wave("swing.zwf");
     let p = column(&mut wave, "v(p)");
     let n = column(&mut wave, "v(n)");
     for i in 0..41 {
@@ -159,7 +163,7 @@ fn split_receiver_can_override_return_and_returns_are_local() {
         &MAP.replace(r#""v_in":"sense""#, r#""v_in":"sense","ref_node":"cm""#),
     );
     success(run(&b, "override", &[]));
-    assert!((column(&mut b.wave("override.xwf2"), "r(sense)")[0] - 0.1).abs() < 1e-12);
+    assert!((column(&mut b.wave("override.zwf"), "r(sense)")[0] - 0.1).abs() < 1e-12);
     b.put("other.sp", "second island\nR1 n 0 1k");
     for (ret, diagnostic) in [
         ("p", "distinct"),
@@ -190,7 +194,7 @@ fn floating_dac_and_pump_replay_ngspice47() {
     let b = bench();
     let output = success(run(&b, "cold", &[]));
     check_load(&b, &output);
-    let mut wave = b.wave("cold.xwf2");
+    let mut wave = b.wave("cold.zwf");
     let samples = column(&mut wave, "time_s")
         .into_iter()
         .zip(column(&mut wave, "v(p)"))

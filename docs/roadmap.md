@@ -4,10 +4,11 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.77.0
+## v0.78.0
 
-Record reproducible accuracy and phase-timing baselines for the current
-solver. Use them to evaluate changes to workspace package boundaries.
+Canonical source-order-independent circuit assembly (`SlotMap`), offline
+cold-start determinism checks, and large-sample statistical validation before
+switching to the first-party deterministic math library.
 
 ## Workspace packages
 

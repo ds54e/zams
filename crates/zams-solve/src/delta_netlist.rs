@@ -501,7 +501,7 @@ impl Design {
     }
 }
 
-// SpiceTemplate::from_stream expects folded cards without the title.
+// SpiceTemplate::from_nominal_stream expects folded cards without the title.
 // Retain the cards so a restricted build can use the very same declarations.
 fn parse_cards(sp: &str) -> Result<(Vec<String>, SpiceTemplate)> {
     let mut lines: Vec<String> = vec![];
@@ -520,7 +520,7 @@ fn parse_cards(sp: &str) -> Result<(Vec<String>, SpiceTemplate)> {
             lines.push(text.to_owned());
         }
     }
-    let template = SpiceTemplate::from_stream(lines.iter().map(|line| (line, None)))?;
+    let template = SpiceTemplate::from_nominal_stream(lines.iter().map(|line| (line, None)))?;
     Ok((lines, template))
 }
 
@@ -897,7 +897,8 @@ impl Input {
     fn adaptive(&self, times: &[f64]) -> Result<Vec<Wave>> {
         // Newton tolerances also affect the adaptive step history.
         // Rebuild with the deck's own settings, just as sim does.
-        let template = SpiceTemplate::from_stream(self.lines.iter().map(|line| (line, None)))?;
+        let template =
+            SpiceTemplate::from_nominal_stream(self.lines.iter().map(|line| (line, None)))?;
         let (c, deck) = build(template, |_| Ok(()))?;
         let mut config = deck.transient_config()?;
         config.spd_ldlt = c.sparse_rc_candidate();
@@ -1075,7 +1076,7 @@ impl Input {
             }
             Some(line.as_str())
         });
-        let template = SpiceTemplate::from_stream(lines.map(|line| (line, None)))?;
+        let template = SpiceTemplate::from_nominal_stream(lines.map(|line| (line, None)))?;
         let (c, mut local) = build(template, |b| {
             frozen_tolerances(b)?;
             for pin in cuts {

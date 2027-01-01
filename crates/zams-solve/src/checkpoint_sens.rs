@@ -909,7 +909,6 @@ impl Pullback {
 // Gear can send a contribution past the left endpoint of a replay window.
 #[derive(Clone, Default)]
 struct Boundary {
-    terminal_current: bool,
     pending: AnchorAdjoints,
     current: Pullback,
     older: Pullback,
@@ -1656,9 +1655,9 @@ impl Boundary {
         tape: &mut Tape,
         objective: &Measurement,
     ) -> Result<()> {
-        let terminal_current = std::mem::take(&mut self.terminal_current);
         let mut step = frame.step;
         let h = step.end - step.start;
+        let stationary = crate::adjoint::stationary_tr_bdf2(&step);
         let previous_h = frame.previous.as_ref().map(|(t, _)| step.start - t);
         let (alpha, back) = match step.method {
             Method::TrBdf2 => (2. / (GAMMA * h), 0.),
@@ -1741,14 +1740,9 @@ impl Boundary {
         }
         match step.method {
             Method::TrBdf2 => {
-                let weight = 1. / (GAMMA * (2. - GAMMA));
-                // Match the terminal dQ/dt cancellation in AdjointTape.
-                let charge = if terminal_current {
-                    alpha - alpha * weight
-                } else {
-                    alpha * (1. - weight)
-                };
-                self.current.history(&left, &end.rhs, charge, 0.);
+                let (left_weight, middle_weight) =
+                    crate::adjoint::tr_bdf2_history_weights(alpha, stationary);
+                self.current.history(&left, &end.rhs, left_weight, 0.);
                 let t = step.start + GAMMA * h;
                 let mut middle = tape.blank(n, true);
                 if let Some((node, weight, _)) = seed {
@@ -1760,7 +1754,7 @@ impl Boundary {
                     .then(|| circuit.transient_jacobians(t, &step.stage))
                     .transpose()?;
                 let matrices = solver.constant.as_deref().or(mid.as_ref()).unwrap();
-                middle.history(matrices, &end.rhs, alpha * weight, 0.);
+                middle.history(matrices, &end.rhs, middle_weight, 0.);
                 if let Some(m) = &mut mid {
                     tral.middle.patch(m);
                     tral.middle.history(&middle.weights, &mut middle.rhs);
@@ -2316,7 +2310,6 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         result,
     };
     let mut boundary = Boundary {
-        terminal_current: false,
         pending: AnchorAdjoints::default(),
         current: Pullback::zero(n),
         older: Pullback::zero(n),
@@ -2324,11 +2317,6 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     sweep
         .objective
         .seed(prior[0], stop, None, &mut boundary.current.rhs);
-    boundary.terminal_current = sweep
-        .sim
-        .circuit
-        .branch_rows()
-        .any(|row| boundary.current.rhs[row.0] != 0.);
     if let Some(t) = prior[0] {
         sweep
             .objective

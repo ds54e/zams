@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output},
 };
 
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "../support/json.rs"]
 mod json;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
@@ -20,13 +20,16 @@ fn run(deck: &str, args: &[&str]) -> Output {
         "test.sp"
     };
     fs::write(dir.join(name), deck).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+    let mut out = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
         .args(analysis_command::args(args[0]))
         .args(&args[1..])
-        .args(["--netlist", name, "--format", "json"])
+        .args(["--netlist", name, "-o", "full.json"])
         .output()
         .unwrap();
+    if out.status.success() {
+        out.stdout = fs::read(dir.join("full.json")).unwrap();
+    }
     fs::remove_dir_all(dir).unwrap();
     out
 }
@@ -38,7 +41,7 @@ fn report(deck: &str, args: &[&str]) -> json::Json {
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    json::parse(std::str::from_utf8(&out.stdout).unwrap())
+    json::sweep_table(std::str::from_utf8(&out.stdout).unwrap())
 }
 
 fn field(table: &json::Json, key: &str) -> f64 {

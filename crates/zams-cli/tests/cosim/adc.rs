@@ -199,7 +199,7 @@ fn adc_spectrum_postponed_frames_and_waveformless_mc() {
             .concat(),
         ),
     );
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
     let mut rows = mc.lines();
     assert_eq!(rows.next().unwrap(), "run,status,adc_enob,adc_sinad_db,adc_sfdr_dbc,adc_thd_dbc,committed_trajectory_hash,event_log_hash");
     let rows: Vec<_> = rows.map(|r| r.split(',').collect::<Vec<_>>()).collect();
@@ -208,8 +208,8 @@ fn adc_spectrum_postponed_frames_and_waveformless_mc() {
     assert_eq!(rows[0][1..], rows[1][1..]);
     for (mode, options) in [
         ("event", &[][..]),
-        ("event", &["--save-at", "98", "cut"][..]),
-        ("event", &["--restore", "cut"][..]),
+        ("event", &["--save-at", "98ps", "--save-state", "cut"][..]),
+        ("event", &["--restart", "cut"][..]),
     ] {
         let out = success(
             b.cosim_top(
@@ -219,8 +219,8 @@ fn adc_spectrum_postponed_frames_and_waveformless_mc() {
                     &[
                         "--mode",
                         mode,
-                        "--wave",
-                        &format!("{mode}{}.xwf2", options.len()),
+                        "--wave-out",
+                        &format!("{mode}{}.zwf", options.len()),
                         "--event-log",
                         &format!("{mode}{}.events", options.len()),
                     ][..],
@@ -368,13 +368,13 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains(error), "{backend}: {stderr}");
             assert_eq!(
-                b.0.join("cosim.xwf2").exists(),
+                b.0.join("cosim.zwf").exists(),
                 b.0.join("cosim.events").exists()
             );
-            if b.0.join("cosim.xwf2").exists() {
+            if b.0.join("cosim.zwf").exists() {
                 assert_eq!(out.status.code(), Some(4));
-                assert!(b.wave("cosim.xwf2").rows() > 0);
-                for path in ["cosim.xwf2", "cosim.events"] {
+                assert!(b.wave("cosim.zwf").rows() > 0);
+                for path in ["cosim.zwf", "cosim.events"] {
                     std::fs::remove_file(b.0.join(path)).unwrap();
                 }
             }
@@ -440,16 +440,20 @@ fn sampled_adc_is_rejected_before_compilation() {
 #[test]
 fn restore_verifies_raw_drive_before_validating_adc_fields() {
     let (b, sv) = bench();
-    success(b.cosim_top("dut.sp", "dut", &["--save-at", "98", "cut"]));
+    success(b.cosim_top(
+        "dut.sp",
+        "dut",
+        &["--save-at", "98ps", "--save-state", "cut"],
+    ));
     b.put("dut.sv", &sv.replacen("ready<=1", "ready<=1'bx", 1));
     let out = b.cosim_top(
         "dut.sp",
         "dut",
         &[
-            "--restore",
+            "--restart",
             "cut",
-            "--wave",
-            "replay.xwf2",
+            "--wave-out",
+            "replay.zwf",
             "--event-log",
             "replay.events",
         ],
@@ -591,8 +595,8 @@ end endmodule",
                         backend,
                         "--sv-bin",
                         bin.to_str().unwrap(),
-                        "--wave",
-                        &format!("{backend}-{threads}-{osr}.xwf2"),
+                        "--wave-out",
+                        &format!("{backend}-{threads}-{osr}.zwf"),
                         "--event-log",
                         &format!("{backend}-{threads}-{osr}.events"),
                     ],
@@ -636,9 +640,9 @@ Rload rail 0 1k
             (
                 "save",
                 "20",
-                &["--save-at", "98", &format!("{osr}.cut")][..],
+                &["--save-at", "98ps", "--save-state", &format!("{osr}.cut")][..],
             ),
-            ("resume", "20", &["--restore", &format!("{osr}.cut")][..]),
+            ("resume", "20", &["--restart", &format!("{osr}.cut")][..]),
         ] {
             let args = [&["--threads", threads][..], opts].concat();
             let report = b.recording("dut.sp", "dut", &format!("{osr}{id}"), &args);

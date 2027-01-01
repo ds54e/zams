@@ -54,7 +54,7 @@ impl Case {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(text.lines().count(), 1);
-        assert_eq!(field(&text, "schema"), r#""zams.result/2""#);
+        assert_eq!(field(&text, "schema"), r#""zams.result/3""#);
         assert_eq!(number(&text, "exit_code"), code as f64);
         text
     }
@@ -912,8 +912,7 @@ mod adjoint_center {
                 "1",
                 "--probe",
                 probe,
-                "--format",
-                "json",
+                "--json",
                 "--threads",
                 "1",
             ]);
@@ -930,7 +929,11 @@ mod adjoint_center {
                 String::from_utf8_lossy(&out.stderr)
             );
             let text = String::from_utf8(out.stdout).unwrap();
-            let row = list(&text, "rows")[0];
+            let runs = list(&text, "runs");
+            assert_eq!(runs.len(), 1);
+            let table = field(runs[0], "table");
+            assert_eq!(field(table, "truncated"), "false");
+            let row = list(table, "rows")[0];
             Json::new(row, "probe point").array(token).unwrap()[2]
                 .parse::<f64>()
                 .unwrap()

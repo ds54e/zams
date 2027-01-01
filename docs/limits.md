@@ -7,8 +7,7 @@
 | `meas requires min/max or target with abs_tol and/or rel_tol` | Incomplete or mixed bound | Use `{"name":"delay","min":0,"max":1e-9}` for a delay in seconds |
 | `empty waveform window` | No sample in the query interval | Widen the bounds to a saved timestamp or use `wave zoom --wave-in FILE.zwf` with probe and bounds for a count |
 | `MAP-SCHEMA-V3` | Old or misplaced connection fields | Follow the JSON Pointer diagnostics and use the [v3 map sections](cosim.md#pin-map) |
-| `unknown or removed solver environment override` | Unrecognized MX variable | Unset the named variable, even if its value is zero |
-| `invalid solver environment override` | Unsupported value | Unset the variable to restore the [default](#mx-solver-settings) |
+| `unsupported environment variable` | Unlisted Zams variable | Unset the named variable, even if its value is zero |
 | `16,000,000 decoded complex entries` | Touchstone file too big | Reduce points |
 | `.tran exceeds point limit` | Stop divided by step exceeds 100 million | For a 200 µs stop use `.tran 2p 200u` or shorten the interval |
 | `checkpointed adjoint does not support --preset mx` | Unsupported sensitivity preset | Rerun `sens` with `--preset cx` |
@@ -198,23 +197,19 @@ and preserves the model's own default.
 
 ## Transient charge tolerance
 
-On `cx` and `ax`, `.options chgtol=<value>` sets a charge tolerance floor
+On every preset, `.options chgtol=<value>` sets the charge tolerance floor
 in coulombs. Use a finite, positive value. The floor is off by default.
-With `--accuracy fast`, `chgtol` defaults to `1e-14` and `trtol` defaults to
-`7`. Explicit deck values take precedence. For example, if the deck sets
-only `.options trtol=3`, the flag supplies only `chgtol`. The `mx` preset
-ignores this charge relaxation.
-
-Avoid `--accuracy fast` for timing signoff or nodes below 10 fF. Edge times
-can shift by tens of picoseconds. Changing `chgtol` prevents reuse of
-checkpoints and incremental results made with a different charge tolerance.
+An explicit `--chgtol` takes precedence. Changing the charge tolerance
+invalidates existing checkpoints and incremental results.
 
 ## MX solver settings
 
 Use [the CLI presets](cli.md#presets-and-accuracy) to select solver behavior.
-Zams validates environment overrides once at startup. If an override is
-unknown or invalid, remove the named variable and restart the process.
-Setting it to zero still counts as an override.
+At startup, Zams rejects every unlisted `ZAMS_*` variable with exit 2.
+Remove obsolete solver overrides even when their value is zero. Supported
+locators include `ZAMS_CACHE_DIR`, `ZAMS_DIGITAL_BIN`, `ZAMS_OPENVAF_BIN`,
+`ZAMS_OSDI_DIR` and `ZAMS_SKY130_MODELS`. The transitional name `ZAMS_LIB`
+is accepted until v0.78.1.
 
 ## Batch validation
 

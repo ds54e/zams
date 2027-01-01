@@ -861,6 +861,9 @@ fn evaluate(
             )?;
             for i in 0..plan.template.point_count() {
                 let point = plan.point(i, &plan.models)?;
+                if let Some(analysis) = mode {
+                    plan.check_projection(&point, i, analysis)?;
+                }
                 if let Some(periodic @ ("pss" | "pac" | "pnoise")) = mode {
                     // Report the same settings refused by transient_config,
                     // once per active card even across multiple sweep points.

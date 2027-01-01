@@ -303,7 +303,7 @@ impl Plan {
 
     // Bind only for a full symmetric interior. Its CSC slots are also
     // the CSR slots used for grounding, before any AMD permutation.
-    pub(crate) fn grounding_slots(&self, row_idx: &[usize]) -> GroundingSlots {
+    pub fn grounding_slots(&self, row_idx: &[usize]) -> GroundingSlots {
         let diagonal = self
             .input_col_ptr
             .windows(2)
@@ -331,13 +331,13 @@ impl Plan {
     }
 }
 
-pub(crate) struct GroundingSlots {
+pub struct GroundingSlots {
     diagonal: Box<[usize]>,
 }
 
 impl GroundingSlots {
     // Match Matrix::get for a missing diagonal, including its zero sign.
-    pub(crate) fn diagonal(&self, values: &[f64], i: usize) -> f64 {
+    pub fn diagonal(&self, values: &[f64], i: usize) -> f64 {
         values.get(self.diagonal[i]).copied().unwrap_or(0.)
     }
 }
@@ -373,7 +373,7 @@ pub struct LdlWorkspace {
 }
 
 impl LdlWorkspace {
-    pub(crate) fn pack(&self, arena: &mut Vec<f64>) {
+    pub fn pack(&self, arena: &mut Vec<f64>) {
         debug_assert!(self.factored);
         arena.extend_from_slice(&self.l_val);
         arena.extend_from_slice(&self.d_inv);
@@ -470,7 +470,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
+    pub fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
         let (l, d) = packed.split_at(self.factor_nnz());
         // Packed factors carry no cached finiteness check.
         solve_rhs(self, l, d, rhs.as_chunks_mut::<1>().0, false);
@@ -1012,7 +1012,7 @@ impl NumericFactor<f64> for LdlFactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linear::Matrix;
+    use crate::linear::{Matrix, RowMatrix};
 
     // Unit branches and a short feed to a grounded terminal. At a flat
     // voltage v the only injected currents are the shunts times v.

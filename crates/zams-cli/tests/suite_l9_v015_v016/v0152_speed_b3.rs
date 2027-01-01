@@ -135,10 +135,7 @@ fn mx_requires_an_instantiated_bsim4_adapter_and_honors_tral_on() {
     let (wave, mixed) = run(&dir, &["--preset", "mx"]);
     assert_eq!(field(&mixed, "tral_enabled="), "false");
     assert_eq!(field(&mixed, "chord_depth="), "2");
-    let (legacy, explicit) = run(
-        &dir,
-        &["--preset", "mx", "--tral", "off", "--chord-depth", "2"],
-    );
+    let (legacy, explicit) = run(&dir, &["--preset", "mx", "--tral", "off"]);
     assert_eq!(wave, legacy);
     assert_eq!(
         field(&mixed, "trajectory_hash="),
@@ -214,7 +211,8 @@ fn check_stiff_chain(args: &[&str], steps: &str, digest: &str, limit: f64) {
 #[test]
 fn liberal_cx_preserves_ungated_rc_accuracy() {
     check_stiff_chain(
-        &["--errpreset", "liberal"],
+        // Preserve the original scalar when overriding the LTE budget.
+        &["--errpreset", "liberal", "--reltol", "1e-4"],
         "610",
         "cce8862c4ee79844",
         0.0003,
@@ -223,14 +221,21 @@ fn liberal_cx_preserves_ungated_rc_accuracy() {
 
 #[test]
 fn moderate_mx_preserves_ungated_rc_trajectory() {
-    // Exercise both the former and current default chord depths.
+    // The preset owns chord depth. Exercise explicit TRAL off and the preset default.
     // v0.37.0 V37-3/V37-12: re-pin fixed-order LU and voltage-offset refinement.
     // Both retain 300 accepted steps, 1T/4T/20T parity and max error 1.335428e-3.
-    let mx = ["--preset", "mx", "--errpreset", "moderate"];
+    let mx = [
+        "--preset",
+        "mx",
+        "--errpreset",
+        "moderate",
+        "--reltol",
+        "2.5e-4",
+    ];
     check_stiff_chain(
-        &[&mx[..], &["--tral", "off", "--chord-depth", "2"]].concat(),
+        &[&mx[..], &["--tral", "off"]].concat(),
         "300",
-        "1f7fe47dfa25fec0",
+        "6df1d152d9118cb0",
         0.0015,
     );
     check_stiff_chain(&mx, "300", "6df1d152d9118cb0", 0.0015);

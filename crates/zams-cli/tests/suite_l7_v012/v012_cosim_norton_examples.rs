@@ -52,7 +52,7 @@ fn run(top: &str) -> Recording {
         output.status
     );
     let recording = Recording {
-        wave: fs::read(dir.join("cosim.xwf2")).unwrap(),
+        wave: fs::read(dir.join("cosim.zwf")).unwrap(),
         events: fs::read(dir.join("cosim.events")).unwrap(),
         fst: fs::read(dir.join("cosim.fst")).unwrap(),
         stdout,

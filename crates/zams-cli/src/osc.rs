@@ -26,7 +26,7 @@ close on a nonzero rising-crossing orbit.
                      orbit or adjoint disagreement or an unresolved phase mode.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
-  --format json      Print the analysis object. --json wraps it in zams.result/2.
+  --json             Print the analysis as zams.result/3.
 With --sens, report frequency and period gradients, white timing diffusion,
 one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.";
 

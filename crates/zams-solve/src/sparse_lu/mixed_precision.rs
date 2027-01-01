@@ -4,8 +4,8 @@
 //! share only immutable factors. Keep each [`PxReport`] with its RHS for replay.
 
 use super::{
-    max_abs, scatter_csr_values, Columns, CscPattern, GilbertPeierls, GpLu, Scalar,
-    SparseLuBackend, StoredLu,
+    max_abs, scatter_csr_values, Columns, CscPattern, GilbertPeierls, GpLu, SparseLuBackend,
+    StoredLu,
 };
 use crate::linear::{
     all_finite, compensated_row, parallel, parallel_indexed_jobs, row_divisor, verify_refined, Csc,
@@ -72,28 +72,6 @@ pub struct PxReport {
     pub gmres_iters: usize,
     /// Contraction of the last ordinary correction in the equilibrated infinity norm.
     pub last_rho: Option<f64>,
-}
-
-// Reuse the matched BTF/AMD ordering, reach and deterministic tie breaking of
-// the real Gilbert-Peierls kernel. Elimination itself stays in binary32.
-impl Scalar for f32 {
-    const BLOCK_AMD: bool = true;
-
-    fn abs(self) -> f64 {
-        f64::from(self.abs())
-    }
-
-    fn is_finite(self) -> bool {
-        self.is_finite()
-    }
-
-    fn same_bits(self, other: Self) -> bool {
-        self.to_bits() == other.to_bits()
-    }
-
-    fn fixed_pivot(self, lower: impl Iterator<Item = Self>) -> Option<(f64, f64)> {
-        f64::from(self).fixed_pivot(lower.map(f64::from))
-    }
 }
 
 struct Scaling {

@@ -33,7 +33,17 @@ impl Deck {
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(!err.contains("panicked"), "{args:?} {err}");
-        (String::from_utf8(out.stdout).unwrap(), err)
+        let text = if args.ends_with(&["-o", "full.json"]) {
+            std::fs::read_to_string(self.0.join("full.json")).unwrap()
+        } else {
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let text = if args.contains(&"--json") || args.ends_with(&["-o", "full.json"]) {
+            crate::wave_a::result::serial_provenance(&text)
+        } else {
+            text
+        };
+        (text, err)
     }
 
     fn report(&self, args: &[&str], code: i32) -> Json {
@@ -45,9 +55,9 @@ impl Deck {
             assert_eq!(err.lines().count(), 1, "{err}");
         }
         // The result envelope records the requested thread count.
-        assert_eq!(one, four.replacen(r#""threads":4}"#, r#""threads":1}"#, 1));
+        assert_eq!(one, four);
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         doc
     }
@@ -62,13 +72,13 @@ impl Deck {
 
     fn parity(&self, options: &[&str]) -> (String, Json) {
         let table = |format| {
-            let args = [&["hb"][..], options, &["--format", format]].concat();
+            let args = [&["hb"][..], options, format].concat();
             let one = self.run(&args, "1", 0);
             assert_eq!(one, self.run(&args, "4", 0), "{args:?}");
             one.0
         };
-        let csv = table("csv");
-        let doc = json::parse(&table("json"));
+        let csv = table(&["--format", "csv"]);
+        let doc = json::sweep_table(&table(&["-o", "full.json"]));
         let rows = doc["rows"].array();
         assert!(!rows.is_empty());
         assert_eq!(csv.lines().count(), rows.len() + 1);
@@ -502,7 +512,7 @@ fn hb_imd3_two_tone_diode_matches_beat_dft_and_cubic_slope() {
             let column = columns.iter().find(|c| c["name"].string() == name).unwrap();
             assert_eq!(column["unit"].string(), unit, "{name}");
         }
-        assert_eq!(doc["stability"].string(), "STABLE");
+        assert_eq!(result["runs"].array()[0]["stability"].string(), "STABLE");
         let rows = doc["rows"].array();
         assert_eq!(rows.len(), 2);
         let reference = mixer_reference(peak, true);
@@ -599,8 +609,7 @@ Co o 0 2p
         "1",
         "--frequency",
         "50meg",
-        "--format",
-        "json",
+        "--json",
     ];
     let (reference, _) = Deck::new(mixer).run(&args, "1", 0);
     let deck = Deck::new(&mixer.replace("is=1e-14", "is=1e-14 kf=1e-16"));
@@ -609,7 +618,7 @@ Co o 0 2p
         warning.contains("white-only") && !warning.contains("--flicker"),
         "{warning}"
     );
-    let (reference, result) = (json::parse(&reference), json::parse(&result));
+    let (reference, result) = (json::sweep_table(&reference), json::sweep_table(&result));
     assert_eq!(result["rows"].array().len(), 2);
     for i in 0..2 {
         for column in ["output_psd", "half_band_psd", "reference_psd", "nf_db"] {
@@ -663,8 +672,8 @@ C2 out 0 0.1p
     );
     assert_eq!(rejected["total_rows"].number(), 0.);
     let run = |order, loads: &[&str]| {
-        let args = [&base[..], &[order], loads, &["--format", "json"]].concat();
-        json::parse(&deck.run(&args, "1", 0).0)
+        let args = [&base[..], &[order], loads, &["--json"]].concat();
+        json::sweep_table(&deck.run(&args, "1", 0).0)
     };
     // The 0.1 pF shunt changes the resistive powers by less than 1e-8 relative.
     let linear = run("1", &sweep);
@@ -693,9 +702,9 @@ fn rf_ip3_summary_keeps_its_original_json_units() {
 #[test]
 fn hb_imd3_mos1_stage_agrees_with_signed_spectrum() {
     let d = Deck::new(MOS1);
-    let base = ["hb", "--probe", "v(out)", "--format", "json"];
+    let base = ["hb", "--probe", "v(out)", "--json"];
     let raw = [&base[..], &["--tones", "2.4g,2.424g"]].concat();
-    let spectrum = json::parse(&d.run(&raw, "1", 0).0);
+    let spectrum = json::sweep_table(&d.run(&[&raw[..], &["-o", "full.json"]].concat(), "1", 0).0);
     // Reverse the requested axes. The legacy spectrum represents the upper
     // product by its conjugate at a negative signed frequency.
     let args = [
@@ -707,10 +716,10 @@ fn hb_imd3_mos1_stage_agrees_with_signed_spectrum() {
     .concat();
     let one = d.run(&args, "1", 0);
     assert_eq!(one, d.run(&args, "4", 0));
-    let table = json::parse(&one.0);
+    let table = json::sweep_table(&one.0);
     let drive = format!("peak={}", 5e-3 * 10_f64.powf(-3. / 20.));
     let reduced = [&args[..], &["--set", &drive]].concat();
-    let weak = json::parse(&d.run(&reduced, "1", 0).0);
+    let weak = json::sweep_table(&d.run(&reduced, "1", 0).0);
     for (i, fund, product) in [(0, 2.4e9, 2.376e9), (1, 2.424e9, -2.448e9)] {
         for (key, hz) in [("fund_v", fund), ("im3_v", product)] {
             let row = (0..spectrum["rows"].array().len())
@@ -923,6 +932,6 @@ load (out 0) resistor r=0.01
         "10",
     ];
     d.reject(&args, 3, "non-finite HB PAC reference");
-    let (out, _) = d.run(&[&args[..], &["--format", "json"]].concat(), "1", 3);
+    let (out, _) = d.run(&args, "1", 3);
     assert!(out.is_empty());
 }

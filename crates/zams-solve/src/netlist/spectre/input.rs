@@ -598,7 +598,7 @@ fn section_only_includes_require_a_selector() -> Result<()> {
     use super::SpiceTemplate;
     use std::fs;
 
-    let dir = std::env::temp_dir().join(format!("zams-sections-{}", std::process::id()));
+    let dir = crate::native::temp_dir().join(format!("zams-sections-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let corners = dir.join("corners.scs");
     let load = |header: &str, include: &str| {

@@ -1379,16 +1379,23 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                 "hb",
                 &library("psp103"),
                 "v(out)",
-                &["--threads", workers, "--format", "json"],
+                &["--threads", workers, "--json"],
             ))
         };
         let (serial, parallel) = thread_pair(run);
-        assert_eq!(serial, parallel);
+        assert_eq!(
+            serial
+                .replace(r#""thread_count":1"#, r#""thread_count":20"#)
+                .replace(r#""threads":1"#, r#""threads":20"#),
+            parallel
+        );
         let report = json::parse(&serial);
+        assert_eq!(report["schema"].string(), "zams.result/3");
+        let table = &report["runs"].array()[0]["table"];
         let wave = b.data("wave.dat", 2);
         assert_eq!(wave.len(), 3001);
-        assert_eq!(report["columns"].array()[4].string(), "amplitude");
-        let rows = report["rows"].array();
+        assert_eq!(table["columns"].array()[4]["name"].string(), "amplitude");
+        let rows = table["rows"].array();
         assert_eq!(rows.len(), 10);
         for (h, row) in rows.iter().take(4).enumerate() {
             let (mut re, mut im) = (0., 0.);
@@ -1669,10 +1676,10 @@ fn mc_tran_replay(
     let replays = b.parallel_cases(draws.len(), |bench, i| {
         let frozen = realized(draws[i].0);
         write(bench, &frozen);
-        success(bench.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
+        success(bench.cli_with("sim", lib, "v(draw)", &["-o", "sim.json"]));
         let report = fs::read_to_string(bench.0.join("sim.json")).unwrap();
         let result = json::parse(&report);
-        assert_eq!(result["schema"].string(), "zams.result/2");
+        assert_eq!(result["schema"].string(), "zams.result/3");
         let runs = result["runs"].array();
         assert_eq!(runs.len(), 1);
         let sim = runs[0]["measurements"]["sample"].number();
@@ -2150,7 +2157,7 @@ fn lossy_mtline_vs_ngspice47_cpl_mixed_mode_and_disk_restart() {
     let wave = sim(
         "line.sp",
         "1",
-        &["--save-state", "state", "--save-at", "4e-10"],
+        &["--save-state", "state", "--save-at", "4e-10s"],
     );
     let restart = sim("line.sp", "1", &["--restart", "state"]);
     assert!(fs::read(b.0.join("state"))

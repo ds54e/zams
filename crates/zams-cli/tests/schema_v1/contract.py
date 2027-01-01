@@ -94,10 +94,11 @@ def run(argv, error=None, *, exit_code=0):
     result = subprocess.run([sys.argv[1], *command], capture_output=True, timeout=30)
     if error is not None:
         assert result.returncode in (2, 3, 4), result
-        if argv[0] == "dc" and "json" in argv:
+        if "--json" in argv:
             document = parse(result.stdout)
-            assert document["schema"] == "zams.result/2"
+            assert document["schema"] == "zams.result/3"
             assert document["exit_code"] == result.returncode
+            assert document["diagnostics"][-1]["message"] == error
         else:
             assert not result.stdout, result
         assert result.stderr.decode().splitlines()[-1] == f"zams: {error}", result
@@ -107,11 +108,12 @@ def run(argv, error=None, *, exit_code=0):
     return result.stdout
 
 
-def unified(report):
+def unified(report, code=0):
     document = parse(report)
-    assert document["schema"] == "zams.result/2" and document["exit_code"] == 0
+    assert document["schema"] == "zams.result/3" and document["exit_code"] == code
     assert not document["truncated"]
-    del document["provenance"]["threads"]
+    workers = document["provenance"].pop("threads")
+    assert document["determinism"].pop("thread_count") == workers
     return document
 
 
@@ -120,7 +122,7 @@ def table_fields(document):
     table = run["table"]
     assert table["total_rows"] == len(table["rows"]) and not table["truncated"]
     result = {"columns": [c["name"] for c in table["columns"]], "rows": table["rows"]}
-    for field in ("measurements", "measurement_runs"):
+    for field in ("measurements", "measurement_runs", "stability", "reason_code"):
         if field in run:
             result[field] = run[field]
     return result
@@ -136,39 +138,46 @@ def check(case):
             assert monitor["schema_version"] == 1
         return
     transient = argv[0] == "sim"
-    flag = ["--json-out", "-"] if transient else ["--format", "json"]
     budgets = (None,) if argv[0] in ("four", "fft", "sens") else ("1", "20")
     for threads in budgets:
         args = argv if threads is None else [*argv, "--threads", threads]
         expected = case.get("json", {}).copy()
         unresolved = argv[0] == "mc" and any("unresolved" in row for row in expected["rows"])
         code = 5 if unresolved else 0
-        if argv[0] in ("cosim", "op", "dc", "tf", "gm-id", "sim"):
-            report = unified(run([*args, *(["--json"] if argv[0] == "cosim" else flag)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp, "report.json")
+            preview = parse(run([*args, "--json", "-o", dest], exit_code=code))
+            report = unified(dest.read_bytes(), code)
+            assert preview["schema"] == "zams.result/3" and preview["exit_code"] == code
+            assert preview["total_rows"] == len(report["runs"])
+        if expected:
             assert expected.pop("schema_version") == 1
-            if transient:
-                runs = []
-                for item in report["runs"]:
-                    row = item.copy()
-                    assert row.pop("analysis") == "tran"
-                    assert row.pop("index") == len(runs)
-                    assert row.pop("table") is None
-                    row.pop("metrics")
-                    coords = row.pop("coordinates")
-                    if coords:
-                        row["parameters"] = coords
-                    runs.append(row)
-                actual = {"runs": runs} if "runs" in expected else runs[0]
-            else:
-                actual = table_fields(report)
+        if transient:
+            runs = []
+            for item in report["runs"]:
+                row = item.copy()
+                assert row.pop("analysis") == "tran"
+                assert row.pop("index") == len(runs)
+                assert row.pop("table") is None
+                row.pop("metrics")
+                coords = row.pop("coordinates")
+                if coords:
+                    row["parameters"] = coords
+                assert not row["prune_stubs"] and row["pruned_floating_stubs"] == 0
+                for field in ("abstol", "chgtol", "chord_depth", "customized", "errpreset", "fold",
+                              "method", "mx_step_policy", "ordering_policy", "prune_stubs",
+                              "pruned_floating_stubs", "rc_fmax", "reduced_newton", "reltol",
+                              "solvpol2_sha256", "sparse_lu_mode", "step_ladder", "tral_certify",
+                              "trtol", "vntol"):
+                    row.pop(field)
+                runs.append(row)
+            actual = {"runs": runs} if "runs" in expected else runs[0]
         else:
-            report = run([*args, *flag], exit_code=code)
-            actual = parse(report)
-            assert actual["schema_version"] == 1
+            actual = table_fields(report)
         if "orbit_samples" in case:
             # Check the complete large waveforms against CSV, plus their
             # independent period, swing and endpoint constraints.
-            assert set(actual) == {"schema_version", "columns", "rows"}
+            assert set(actual) == {"columns", "rows"}
             assert actual["columns"] == ["time_s", "v(tank)"]
             assert len(actual["rows"]) == case["orbit_samples"]
             times, volts = zip(*actual["rows"])
@@ -184,7 +193,7 @@ def check(case):
             check_csv(default, case["waveform"])
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp, "report.json")
-                assert run([*args, "--json-out", dest]) == default
+                run([*args, "--json", "-o", dest])
                 compare(unified(dest.read_bytes()), report, "report")
         else:
             check_csv(default, actual)
@@ -201,7 +210,7 @@ def check_gm_id(library):
                "cgg_F", "region", "id_A", "gm_over_id_per_V"]
     for selection, devices in (([], ["mp", "mn"]), (["--instance", "MP"], ["mp"])):
         args = ["gm-id", "--netlist", "gm_id.sp", "--osdi", library, *selection]
-        report = run([*args, "--format", "json"])
+        report = run([*args, "--json"])
         table = table_fields(unified(report))
         compare(table["columns"], columns, "columns")
         expected = [[gate, dev] for gate in (1.0, 0.0, 0.75) for dev in devices]
@@ -220,7 +229,7 @@ def check_gm_id(library):
         default = run(args)
         check_csv(default, table)
         assert run([*args, "--format", "csv"]) == default
-        assert run([*args, "--format", "json"]) == report
+        assert run([*args, "--json"]) == report
 
 
 if sys.argv[2] == "gm-id":

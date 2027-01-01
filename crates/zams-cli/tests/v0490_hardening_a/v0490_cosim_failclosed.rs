@@ -182,7 +182,7 @@ fn run(b: &Bench, fault: &str, extra: &[&str], reason: &str) -> json::Json {
         "{context}"
     );
     let doc = json::parse(&stdout);
-    assert_eq!(doc["schema"].string(), "zams.result/2", "{context}");
+    assert_eq!(doc["schema"].string(), "zams.result/3", "{context}");
     assert_eq!(
         doc["exit_code"].number(),
         f64::from(status.code().unwrap()),
@@ -330,13 +330,18 @@ fn malformed_sv_replay_is_not_a_cache_miss() {
 #[test]
 fn checkpoint_replay_rejects_truncation_corruption_and_unsolicited_snapshots() {
     let b = bench();
-    run(&b, "w", &["--save-at", "2", "cut"], "expected V4 Drive tag");
+    run(
+        &b,
+        "w",
+        &["--save-at", "2ps", "--save-state", "cut"],
+        "expected V4 Drive tag",
+    );
     assert!(!b.0.join("cut").exists());
-    run(&b, "ok", &["--save-at", "3", "cut"], "");
+    run(&b, "ok", &["--save-at", "3ps", "--save-state", "cut"], "");
     let saved = b.read("cut");
-    let recordings = || [b.read("cosim.xwf2"), b.read("cosim.events")];
+    let recordings = || [b.read("cosim.zwf"), b.read("cosim.events")];
     let original = recordings();
-    let restore = ["--restore", "cut"];
+    let restore = ["--restart", "cut"];
     // CKP4 replays Sense/Drive. A native W or X reply cannot replace a Drive.
     for (fault, detail) in [
         ("partial", "missing LF"),

@@ -2647,7 +2647,7 @@ fn trim_binary_matches_exhaustive_across_corners() {
     };
     let binary = run("binary");
     let full = run("exhaustive");
-    assert_eq!(binary["schema"].string(), "zams.result/2");
+    assert_eq!(binary["schema"].string(), "zams.result/3");
     assert_eq!(binary["status"].string(), "PASS");
     let summary = &binary["summary"]["trim_summary"];
     assert_eq!(summary["total_corners"].number(), 3.);
@@ -2832,7 +2832,7 @@ M6 qb wl br 0 n w=1.5u l=1u
     let output = c.check(&args, 0).stdout;
     assert_eq!(output, c.check(&args, 0).stdout);
     let doc = json::parse(std::str::from_utf8(&output).unwrap());
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["checks"].array().len(), 3);
     let s = &doc["summary"]["sram_yield"];
     assert_eq!(s["joint_yield"].number(), 1.);
@@ -3146,7 +3146,7 @@ fn faults_window_coverage_and_gate() {
         let out = c.check(&args, code);
         assert_eq!(out.stdout, c.check(&args, code).stdout);
         let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         let s = &doc["summary"]["fault_summary"];
         assert_eq!(s["total"].number(), 3.);
@@ -3562,4 +3562,19 @@ Vx x 0 0
         assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), psd);
         assert_eq!(design["payload"]["values"].at(0), psd);
     }
+}
+
+#[test]
+fn issue_1532_study_set_preserves_island_case_and_folds_the_parameter() {
+    let f = Case::new();
+    let study = island_study(&f, "rl")
+        .replace("ia.", "IA.")
+        .replace(r#""sets":{}"#, r#""sets":{"IA.RL":"3k","ia.rl":"10k"}"#);
+    let map = fs::read_to_string(f.0.join("map.json")).unwrap();
+    f.write("map.json", map.replace("ia", "IA").replace("ib", "ia"));
+    let report = f.run(&study, "out", 1);
+    let sets = &report["points"].array()[0]["coordinate"]["sets"];
+    assert_eq!(sets["IA.rl"].string(), "3000");
+    assert_eq!(sets["ia.rl"].string(), "10000");
+    assert_eq!(report["overall"]["specs"].array()[1]["mean"].number(), 0.75);
 }

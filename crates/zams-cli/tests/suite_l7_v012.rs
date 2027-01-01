@@ -1,6 +1,8 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l7_v012` (CI Overhaul).
 
+#[path = "support/result.rs"]
+mod result;
 #[path = "suite_l7_v012/v012_check_v2.rs"]
 mod v012_check_v2;
 

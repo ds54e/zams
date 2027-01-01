@@ -320,7 +320,7 @@ fn em_unknown_never_pass() {
             expected == "PASS",
         );
         let doc = json::parse(&report);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), expected, "{case} {report}");
         let limit = if expected == "ERROR" {
             "INCONCLUSIVE"
@@ -469,10 +469,7 @@ op1 dc").unwrap();
             )
         };
         let text = solve("1");
-        assert_eq!(
-            text,
-            solve("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-        );
+        assert_eq!(text, crate::result::serial_provenance(&solve("4")));
         let report = json::parse(&text);
         assert_eq!(report["exit_code"].number(), f64::from(code));
         report

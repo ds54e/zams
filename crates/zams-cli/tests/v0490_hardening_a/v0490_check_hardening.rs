@@ -16,7 +16,7 @@ fn check(b: &Bench, args: &[&str], exit: i32) -> String {
     assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let doc = json::parse(&text);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["exit_code"].number(), f64::from(exit));
     text
 }
@@ -31,7 +31,7 @@ fn erc(b: &Bench, rules: &str, extra: &[&str], exit: i32) -> Json {
             threads.parse::<f64>().unwrap()
         );
         // Only the worker count in provenance may differ (see docs/contract.md).
-        text.replacen(&format!(r#""threads":{threads}"#), r#""threads":1"#, 1)
+        crate::wave_a::result::serial_provenance(&text)
     };
     let one = run("1");
     assert_eq!(one, run("4"));

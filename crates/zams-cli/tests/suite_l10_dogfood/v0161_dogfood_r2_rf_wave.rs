@@ -90,8 +90,7 @@ fn inclusive_endpoint_keeps_spike_in_query_soa_and_diff() {
         "7n",
         "--atol",
         "1e-6",
-        "--format",
-        "json",
+        "--json",
     ]);
     assert!(!diff.status.success());
     let json = String::from_utf8(diff.stdout).unwrap();

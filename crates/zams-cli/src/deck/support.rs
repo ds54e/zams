@@ -9,6 +9,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use zams_api::support::{support, Element, Kind};
 use zams_solve::{Source, SourceLine, SpiceDeck, SpiceElement};
 
+fn check_element(
+    analysis: &str,
+    kind: Kind,
+    name: &str,
+    origin: Option<&SourceLine>,
+) -> Result<()> {
+    support(
+        Element {
+            kind,
+            name,
+            origin: origin.map(|s| s as &dyn std::fmt::Display),
+        },
+        analysis,
+    )?;
+    Ok(())
+}
+
+fn excess_phase(card: &zams_solve::ModelCard) -> bool {
+    card.numeric.iter().any(|(key, v)| key == "ptf" && *v != 0.)
+}
+
 fn ltra_lossy(deck: &SpiceDeck, line: &SpiceElement) -> Option<bool> {
     let card = deck.models.get(line.args.first()?)?;
     (card.model_type == "ltra").then(|| {
@@ -84,15 +105,8 @@ impl super::DeckPlan<'_> {
             if analysis == "noise" && flags.contains_key("--sens") {
                 analysis = "noise-sens";
             }
-            let check = |kind, name: &str, origin: Option<&SourceLine>| {
-                support(
-                    Element {
-                        kind,
-                        name,
-                        origin: origin.map(|s| s as &dyn std::fmt::Display),
-                    },
-                    analysis,
-                )
+            let check = |kind, name: &str, site: Option<&SourceLine>| {
+                check_element(analysis, kind, name, site)
             };
             let forced = matches!(analysis, "pss" | "pac" | "pnoise" | "pstb")
                 && !flags.contains_key("--autonomous");
@@ -183,12 +197,13 @@ impl super::DeckPlan<'_> {
                         | ("trannoise", 'o')
                 ) || (kind == 'o' && forced && !hb && matches!(analysis, "pss" | "pac"))
             };
-            let ac_sens = analysis == "sens"
-                && (deck.sens.as_ref().is_some_and(|s| s.sweep.is_some())
-                    || flags.contains_key("--start"));
+            let ac_sens = analysis == "noise-sens"
+                || analysis == "sens"
+                    && (deck.sens.as_ref().is_some_and(|s| s.sweep.is_some())
+                        || flags.contains_key("--start"));
             // Batch periodic cards use HB, which supports delayed sources.
-            let check_delay =
-                matches!(analysis, "pz" | "sens") || (self.transient && forced && !hb);
+            let check_delay = matches!(analysis, "pz" | "sens" | "noise-sens")
+                || (self.transient && forced && !hb);
             // PAC switches to event shooting only if a discrete contact is
             // present. A smooth switch alone does not trigger that path.
             let auto_events = analysis == "pac" && forced && !hb && deck.tran.is_some();
@@ -210,7 +225,7 @@ impl super::DeckPlan<'_> {
                 || shooting.is_some()
                 || check_switches
                 || deck.element_kinds().any(|k| {
-                    k == 'q'
+                    (k == 'q' && analysis != "acmatch")
                         || (k == 'm' && analysis == "pnoise")
                         || (k == 'j' && ac_sens)
                         || (k == 'd' && analysis == "sens")
@@ -218,14 +233,16 @@ impl super::DeckPlan<'_> {
                 })
             {
                 for e in deck.elements() {
-                    if matches!(e.kind, 'q' | 'm') {
+                    if e.kind == 'm' || (e.kind == 'q' && analysis != "acmatch") {
                         if let Some(card) = e.args.first().and_then(|model| deck.models.get(model))
                         {
                             if e.kind == 'q' {
-                                let ptf =
-                                    card.numeric.iter().any(|(key, v)| key == "ptf" && *v != 0.);
                                 check(
-                                    if ptf { Kind::BjtExcessPhase } else { Kind::Bjt },
+                                    if excess_phase(card) {
+                                        Kind::BjtExcessPhase
+                                    } else {
+                                        Kind::Bjt
+                                    },
                                     &e.name,
                                     e.location.as_ref(),
                                 )?;
@@ -271,6 +288,11 @@ impl super::DeckPlan<'_> {
                 }
             }
             for (device, site) in extra {
+                if check_delay {
+                    if let Some(name) = transport_delay(device) {
+                        check(Kind::TransportDelay, name, site.as_ref())?;
+                    }
+                }
                 match device {
                     Extra::Behavior { name, expr, .. } if hb && expr.uses_time() => {
                         return Err(crate::front::located_at(
@@ -284,16 +306,6 @@ impl super::DeckPlan<'_> {
                     } if check_switches => {
                         discrete |= *hysteresis >= 0.;
                         first_switch.get_or_insert((*hysteresis < 0., name, site.as_ref()));
-                    }
-                    Extra::Linear {
-                        name,
-                        control: Control::Voltage { td: Some(td), .. },
-                        ..
-                    }
-                    | Extra::Behavior {
-                        name, td: Some(td), ..
-                    } if check_delay && *td > 0. => {
-                        check(Kind::TransportDelay, name, site.as_ref())?
                     }
                     Extra::Laplace { name, .. } => check(Kind::Laplace, name, site.as_ref())?,
                     Extra::Mutual(name, a, b, k)
@@ -325,6 +337,82 @@ impl super::DeckPlan<'_> {
                     Kind::DiscreteSwitch
                 };
                 check(kind, name, site)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn transport_delay(device: &Extra) -> Option<&str> {
+    match device {
+        Extra::Linear {
+            name,
+            control: Control::Voltage { td: Some(td), .. },
+            ..
+        }
+        | Extra::Behavior {
+            name, td: Some(td), ..
+        } if *td > 0. => Some(name),
+        _ => None,
+    }
+}
+
+impl super::DeckPlan<'_> {
+    // These decisions depend on the bound provider or on how the active
+    // draws reach the circuit. Only compat needs to predict the solver path.
+    pub(crate) fn check_projection(
+        &self,
+        deck: &super::LoadedDeck,
+        index: usize,
+        analysis: &str,
+    ) -> Result<()> {
+        if analysis == "noise-sens" {
+            if let Some(e) = deck
+                .elements()
+                .iter()
+                .find(|e| deck.builtin_bsim4_instance(e))
+            {
+                check_element(analysis, Kind::BuiltinBsim4, &e.name, e.location.as_ref())?;
+            }
+        }
+        if !matches!(analysis, "acmatch" | "dcmatch" | "tranmatch") {
+            return Ok(());
+        }
+        // changes() rejects RF lines before pairing, even with coupled
+        // inductors. Native T and O cards can use the paired path below.
+        if analysis == "tranmatch" {
+            if let Some(line) = deck.rf.lines.first() {
+                return check_element(
+                    analysis,
+                    Kind::TransmissionLine,
+                    &line.name,
+                    line.origin.as_ref(),
+                );
+            }
+        }
+        let candidate = match analysis {
+            "dcmatch" => None,
+            _ => deck.elements().iter().find_map(|e| {
+                let kind = match (analysis, e.kind) {
+                    ("tranmatch", 't' | 'o') => Kind::TransmissionLine,
+                    ("acmatch", 'j') => Kind::Jfet,
+                    ("acmatch", 'q') if excess_phase(deck.models.get(e.args.first()?)?) => {
+                        Kind::BjtExcessPhase
+                    }
+                    _ => return None,
+                };
+                Some((kind, e.name.as_str(), e.location.as_ref()))
+            }),
+        };
+        let delay = || {
+            deck.extra.iter().find_map(|(e, site)| {
+                transport_delay(e).map(|name| (Kind::TransportDelay, name, site.as_ref()))
+            })
+        };
+        if let Some((kind, name, site)) = candidate.or_else(delay) {
+            let require_pair = matches!(kind, Kind::Jfet | Kind::BjtExcessPhase);
+            if self.mismatch_uses_adjoint(index, analysis, require_pair)? {
+                check_element(analysis, kind, name, site)?;
             }
         }
         Ok(())

@@ -580,11 +580,24 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     if includes && controls.is_empty() {
         return Ok(None);
     }
+    expand_card_functions(&mut cards, includes.then_some(&controls))?;
+    for line in cards {
+        output[line.source.unwrap().line - 1] = Cow::Owned(line.text);
+    }
+    Ok(Some(output.join("\n")))
+}
+
+// Bind forward declarations in each lexical scope without evaluating the
+// arguments. Mixed decks with pending includes expand only control commands.
+pub(crate) fn expand_card_functions(
+    cards: &mut [SpiceLine],
+    controls: Option<&BTreeSet<usize>>,
+) -> Result<()> {
     let mut conditions = MixedConditions::default();
     let mut scopes = vec![(0, Functions::default())];
     let mut scope = 0;
     let mut active = Vec::new();
-    for line in &mut cards {
+    for line in cards {
         let (cmd, args) = split(&line.text);
         let cmd = lowercase(cmd);
         if let MixedCard::Skip = conditions
@@ -601,7 +614,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                     );
                 }
                 scopes[scope].1.declare(line, &BTreeSet::new())?;
-                if !includes {
+                if controls.is_none() {
                     line.text.clear();
                 }
             }
@@ -617,12 +630,13 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     conditions.finish()?;
     let bound = Functions::bind_scopes(scopes)?;
     for (scope, line) in active {
-        if !includes || controls.contains(&line.source.as_ref().unwrap().line) {
+        if controls.is_none_or(|sites| {
+            line.source
+                .as_ref()
+                .is_some_and(|s| sites.contains(&s.line))
+        }) {
             bound[scope].line(line)?;
         }
     }
-    for line in cards {
-        output[line.source.unwrap().line - 1] = Cow::Owned(line.text);
-    }
-    Ok(Some(output.join("\n")))
+    Ok(())
 }

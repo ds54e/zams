@@ -515,6 +515,11 @@ impl Simulator {
             w.0.extend_from_slice(FLOATING_JUMP);
             w.float(time);
         }
+        w.blob(
+            &self
+                .circuit
+                .policy_record(&self.config, &self.circuit.solver_policy()?)?,
+        );
         // Encode both modes so an absent tag unambiguously means a legacy image.
         if cp.time == 0. {
             w.0.extend_from_slice(UIC_START);
@@ -1055,6 +1060,12 @@ impl Simulator {
         } else {
             None
         };
+        let saved_policy = r
+            .blob()
+            .map_err(|_| error("expected SOLVPOL2 checkpoint"))?;
+        if saved_policy != circuit.policy_record(&self.config, &circuit.solver_policy()?)? {
+            return Err(error("analog checkpoint SOLVPOL2 policy mismatch"));
+        }
         // v0.15.2 stored UIC only in the CLI startup identity. For untagged
         // images use the caller's mode, which the CLI checks against that identity.
         cp.uic_start = cp.time == 0. && self.config.uic;
@@ -1640,37 +1651,20 @@ fn disk_checkpoint_binds_mx_gear_policy() -> Result<()> {
     };
     sim.advance(0.125)?;
     let image = save(&sim)?;
-    const CHILD: &str = "ZAMS_TEST_GEAR_DISK";
-    if crate::solve_env::test_input(CHILD).is_some() {
-        let err = sim.restart_analog(std::io::stdin().lock()).unwrap_err();
-        assert!(err.to_string().contains("configuration mismatch"));
-        assert_eq!(save(&sim)?, image);
-    } else {
-        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
-        for (key, value) in [
-            (
-                "ZAMS_MX_GEAR_LTE",
-                if policy.gear_lte == zams_api::GearLte::Spice {
-                    "strict"
-                } else {
-                    "spice"
-                },
-            ),
-            (
-                "ZAMS_MX_RADIUS_UV",
-                if policy.radius_uv == 50. { "100" } else { "50" },
-            ),
-        ] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
-                .env(key, value)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(&image).unwrap();
-            assert!(child.wait().unwrap().success(), "{key}");
+    // A changed effective gear order or charge floor must reject the image
+    // transactionally, even when the circuit and current state match.
+    let config = sim.config.clone();
+    for change in [0, 1] {
+        if change == 0 {
+            sim.config.method = Method::SpiceTrap;
+        } else {
+            sim.config.chgtol = Some(5e-17);
         }
+        let before = save(&sim)?;
+        let err = sim.restart_analog(&image[..]).unwrap_err();
+        assert!(err.to_string().contains("configuration mismatch"), "{err}");
+        assert_eq!(save(&sim)?, before);
+        sim.config = config.clone();
     }
     sim.advance(0.5)?;
     let continued = save(&sim)?;
@@ -2366,17 +2360,20 @@ fn portable_restart_across_worker_counts_matches_uninterrupted_stages() -> Resul
 #[test]
 fn every_solver_policy_field_changes_prefix_and_disk_identity() -> Result<()> {
     use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
-    use zams_api::{AdapterMode, GearLte, SolverPolicy, ZamsEnv};
+    use zams_api::{
+        solvpol2::{Preset, ShuntPolicy},
+        AdapterMode, SolverPolicy,
+    };
 
-    let sim = Simulator::new(
+    let mut sim = Simulator::new(
         crate::parse_netlist("R1 p 0 1\nC1 p 0 1")?,
         Config::default(),
         vec![],
         false,
     )?;
-    let keys = |policy: &SolverPolicy| -> Result<_> {
+    let keys = |sim: &Simulator, policy: &SolverPolicy| -> Result<_> {
         Ok((
-            PrefixCacheKey::compute_with_policy(&sim, 0., &PrefixInputs::default(), policy)?,
+            PrefixCacheKey::compute_with_policy(sim, 0., &PrefixInputs::default(), policy)?,
             finish_key(
                 &sim.circuit,
                 &sim.config,
@@ -2386,48 +2383,47 @@ fn every_solver_policy_field_changes_prefix_and_disk_identity() -> Result<()> {
             )?,
         ))
     };
-    // Start away from the untagged default. Otherwise the tag alone could
-    // mask a missing field. Destructuring forces a mutation for each field.
-    let env = ZamsEnv {
-        radius_uv: 42.,
-        max_step: 3.,
-        ..ZamsEnv::default()
-    };
-    let base = SolverPolicy {
-        env,
-        ..SolverPolicy::default()
-    };
-    let (prefix, disk) = keys(&base)?;
-    let check = |changed: SolverPolicy, field: &str| -> Result<()> {
-        let (p, d) = keys(&changed)?;
+    let base = SolverPolicy::default();
+    let (prefix, disk) = keys(&sim, &base)?;
+    let check = |sim: &Simulator, changed: SolverPolicy, field: &str| -> Result<()> {
+        let (p, d) = keys(sim, &changed)?;
         assert_ne!(p, prefix, "prefix {field}");
         assert_ne!(d, disk, "disk {field}");
         Ok(())
     };
+    let original = sim.config.policy_inputs;
     macro_rules! mutations {
         ($($field:ident => $value:expr),+ $(,)?) => {{
-            let SolverPolicy { env: ZamsEnv { $($field: _),+ }, osdi_batch: _, adapter: _ } = base;
+            let crate::PolicyInputs { $($field: _),+ } = original;
             $(
-                let change = ZamsEnv { $field: $value, ..env };
-                check(SolverPolicy { env: change, ..base }, stringify!($field))?;
+                sim.config.policy_inputs = crate::PolicyInputs { $field: $value, ..original };
+                check(&sim, base, stringify!($field))?;
             )+
         }};
     }
     mutations! {
-        max_step => env.max_step.next_up(),
-        radius_uv => env.radius_uv.next_up(),
-        gear_lte => GearLte::Strict,
-        history_free => !env.history_free,
-        osdi_bypass => !env.osdi_bypass,
-        experimental_anchor => !env.experimental_anchor,
-        tral_local_wake => !env.tral_local_wake,
-        frozen_gate => !env.frozen_gate,
+        preset => Preset::Ax,
+        cmin => 1e-14,
+        v_bypass => 1e-6,
+        tighten_initial_dc => true,
+        mx_lumping => true,
+        fold => true,
+        prune_stubs => true,
+        rc_fmax => Some(1e10),
+        ngspice_compat => true,
+        strict_dc_float => true,
+        shunt_policy => ShuntPolicy { rshunt: Some(1e12), cshunt: None },
     }
+    sim.config.policy_inputs = original;
     for adapter in [AdapterMode::Ax, AdapterMode::Mx] {
-        check(SolverPolicy { adapter, ..base }, "adapter")?;
+        check(&sim, SolverPolicy { adapter, ..base }, "adapter")?;
     }
+    // Execution lane selection no longer changes numerical policy.
     for osdi_batch in [Some(false), Some(true)] {
-        check(SolverPolicy { osdi_batch, ..base }, "osdi_batch")?;
+        assert_eq!(
+            keys(&sim, &SolverPolicy { osdi_batch, ..base })?,
+            (prefix.clone(), disk)
+        );
     }
     Ok(())
 }

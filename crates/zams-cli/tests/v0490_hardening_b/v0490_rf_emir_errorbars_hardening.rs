@@ -45,10 +45,13 @@ fn parity(f: &Fixture, args: &[&str], code: i32) -> String {
     let one = run("1");
     let four = run("4");
     if args.contains(&"--json") {
-        // The result/2 envelope records the worker budget. No other byte may change.
+        // The result/3 envelope records the worker budget. No other byte may change.
         assert_eq!(parse(&one)["provenance"]["threads"].number(), 1.);
-        assert_eq!(parse(&four)["provenance"]["threads"].number(), 4.);
-        assert_eq!(four, one.replacen(r#""threads":1}"#, r#""threads":4}"#, 1));
+        assert_eq!(
+            parse(&four)["provenance"]["threads"].number(),
+            if args[0] == "mc" { 1. } else { 4. }
+        );
+        assert_eq!(one, crate::wave_a::result::serial_provenance(&four));
     } else {
         assert_eq!(four, one);
     }
@@ -152,8 +155,7 @@ fn rf_load_pull_preserves_port_syntax_and_sweep_order() {
         "-20",
         "--temp",
         "20,30",
-        "--format",
-        "json",
+        "--json",
     ];
     let table = parity(&Fixture::new(RF), &args, 0);
     for port in ["P1 (in, 0) z0=50", "P1 in, 0 z0={max(20,50)}"] {
@@ -163,7 +165,7 @@ fn rf_load_pull_preserves_port_syntax_and_sweep_order() {
             table
         );
     }
-    let doc = parse(&table);
+    let doc = support::json::sweep_table(&table);
     let rows = doc["rows"].array();
     assert_eq!(rows.len(), 4);
     assert_eq!(
@@ -390,17 +392,17 @@ fn mc_quantiles_handle_empty_singleton_and_constant_columns() {
     ];
     reject(&f, &[&args[..], &["0"]].concat(), 2, "positive");
     for count in ["1", "9"] {
-        let text = parity(&f, &[&args[..], &[count, "--format", "json"]].concat(), 0);
+        let text = parity(&f, &[&args[..], &[count, "--json"]].concat(), 0);
         let doc = parse(&text);
-        let row = &doc["rows"].array()[0];
+        let row = &doc.table()["rows"].array()[0];
         assert_eq!(row.at(0), count.parse::<f64>().unwrap());
         assert_eq!(row.at(2), 0.);
         assert_eq!([row.at(3), row.at(4), row.at(5)], [0.5; 3]);
     }
     let pole = Fixture::new(&DIVIDER.replace(".end", ".meas tran bad PARAM='1/(vo-vo)'\n.end"));
-    let text = parity(&pole, &[&args[..], &["3", "--format", "json"]].concat(), 4);
+    let text = parity(&pole, &[&args[..], &["3", "--json"]].concat(), 4);
     let doc = parse(&text);
-    let row = doc["rows"].array()[0].array();
+    let row = doc.table()["rows"].array()[0].array();
     assert_eq!(row[7].number(), 0.);
     assert!(row[8..13].iter().all(|v| matches!(v, Json::Null)));
     let doc = parse(&parity(
@@ -431,11 +433,14 @@ fn seeded_quantiles_interpolate_in_rank_order_across_workers() {
         "1",
         "--sigma",
         ".05",
-        "--format",
-        "json",
+        "--json",
     ];
     let samples = parse(&f.run(&[&args[..], &["--threads", "1"]].concat(), 0));
-    let mut values: Vec<_> = samples["rows"].array().iter().map(|r| r.at(3)).collect();
+    let mut values: Vec<_> = samples.table()["rows"]
+        .array()
+        .iter()
+        .map(|r| r.at(3))
+        .collect();
     values.sort_by(f64::total_cmp);
     assert!(values[0] < values[8]);
     let summary = parse(&parity(
@@ -443,7 +448,7 @@ fn seeded_quantiles_interpolate_in_rank_order_across_workers() {
         &[&args[..], &["--report", "summary"]].concat(),
         0,
     ));
-    let row = &summary["rows"].array()[0];
+    let row = &summary.table()["rows"].array()[0];
     // Nine observations put the three type-7 ranks at 0.4, 4 and 7.6.
     assert_eq!(row.at(10), values[0] + (values[1] - values[0]) * 0.4);
     assert_eq!(row.at(11), values[4]);

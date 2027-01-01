@@ -179,7 +179,7 @@ mod tests {
     // Test binaries and threads can share one temporary directory.
     fn unique_path(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        std::env::temp_dir().join(format!(
+        crate::native::temp_dir().join(format!(
             "zams_flight_{name}-{}-{}.zfr",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

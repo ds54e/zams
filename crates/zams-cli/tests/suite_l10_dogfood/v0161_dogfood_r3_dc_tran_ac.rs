@@ -133,8 +133,7 @@ C1 x 0 1n
             method,
             "--probe",
             "i(E1)",
-            "--json-out",
-            "-",
+            "--json",
         ]);
         assert!(
             (measurement(&json, "sample") + 1e-3).abs() < 1e-12,
@@ -450,7 +449,7 @@ R1 a 0 1k
 .end
 ";
     let c = Case::new(deck);
-    let out = c.run(&["sim", "--netlist", "dut.sp", "--json-out", "-"]);
+    let out = c.run(&["sim", "--netlist", "dut.sp", "--json"]);
     assert!(!out.status.success());
     let json = String::from_utf8(out.stdout).unwrap();
     for name in ["pk", "p0"] {
@@ -475,7 +474,7 @@ R2 b 0 1k
 .end
 ";
     let c = Case::new(deck);
-    let json = c.success(&["sim", "--netlist", "dut.sp", "--json-out", "-"]);
+    let json = c.success(&["sim", "--netlist", "dut.sp", "--json"]);
     for name in ["da", "dw"] {
         assert!((measurement(&json, name) - 1e6).abs() < 1e-6, "{json}");
     }
@@ -498,8 +497,7 @@ R2 b 0 1k
             "crossing.zwf",
             "--wave-grid",
             "accepted",
-            "--json-out",
-            "-",
+            "--json",
         ]);
         for (name, condition) in [("da", "at=1u"), ("dw", when.as_str())] {
             let value = measurement(&json, name);
@@ -510,7 +508,7 @@ R2 b 0 1k
         }
     }
     c.write("jump.sp", &deck.replace("deriv v(b) at", "deriv v(a) at"));
-    let out = c.run(&["sim", "--netlist", "jump.sp", "--json-out", "-"]);
+    let out = c.run(&["sim", "--netlist", "jump.sp", "--json"]);
     assert!(!out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("undefined at a jump"),
@@ -573,13 +571,14 @@ R1 y 0 1k
 .end
 ";
     let c = Case::new(deck);
-    let csv = c.success(&[
+    let csv = c.success(&["sim", "--netlist", "dut.sp", "--probe", "v(y)"]);
+    c.success(&[
         "sim",
         "--netlist",
         "dut.sp",
         "--probe",
         "v(y)",
-        "--json-out",
+        "-o",
         "stats.json",
     ]);
     let row = csv.lines().nth(251).unwrap().split_once(',').unwrap();
@@ -588,7 +587,7 @@ R1 y 0 1k
     for json in [
         fs::read_to_string(c.0.join("stats.json")).unwrap(),
         c.success(&["dut.sp", "--json"]),
-        c.success(&["sim", "--netlist", "dut.sp", "--json-out", "-"]),
+        c.success(&["sim", "--netlist", "dut.sp", "--json"]),
     ] {
         for name in ["sample", "pk"] {
             assert!((measurement(&json, name) - 10.).abs() < 1e-12, "{json}");
@@ -605,8 +604,7 @@ R1 y 0 1k
         "accepted",
         "--wave-out",
         "accepted.zwf",
-        "--json-out",
-        "-",
+        "--json",
     ]);
     for (name, op) in [("sample", "find v(y) at=251n"), ("pk", "max v(y)")] {
         let card = format!("tran {name} {op}");

@@ -1525,6 +1525,7 @@ d1 dc {selector} values=[0 vin vin/2 vin/2 0]"
 impl Deck {
     // CSV uses round-trip numbers. Compare the entire output at both budgets.
     fn deterministic_sweep(&self, kind: &str, probes: &str) -> String {
+        let kind = if kind == "tran" { "sim" } else { kind };
         let run = |threads| self.run(&[kind, "--probe", probes, "--threads", threads]);
         let serial = run("1");
         assert_eq!(serial, run("4"));
@@ -1534,10 +1535,7 @@ impl Deck {
     fn deterministic_run(&self, args: &[&str]) -> String {
         let run = |threads| self.run(&[args, &["--threads", threads]].concat());
         let serial = run("1");
-        assert_eq!(
-            serial,
-            run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-        );
+        assert_eq!(serial, crate::result::serial_provenance(&run("4")));
         serial
     }
 

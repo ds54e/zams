@@ -59,7 +59,7 @@ const SAR: Design = Design {
             top[0].abs() < 0.01 && (0.5..1.8).contains(&top[65]),
             "{top:?}"
         );
-        let gate = column(&mut b.wave("cold.xwf2"), "v(xdut.xadc.reset_gate)");
+        let gate = column(&mut b.wave("cold.zwf"), "v(xdut.xadc.reset_gate)");
         assert!(gate[0].abs() < 0.01 && gate[65] > 1.1, "{gate:?}");
     },
 };
@@ -147,7 +147,7 @@ impl Design {
                 self.input_v, self.output_v
             ),
         );
-        let config = success(b.run(&["cosim", "--ie-report", "views.json", "--format", "json"]));
+        let config = success(b.run(&["cosim", "--ie-report", "views.json", "--json"]));
         let config = json::parse(&config);
         let bindings: Vec<_> = config["instances"]
             .array()
@@ -199,8 +199,7 @@ impl Design {
                 "--sv-backend",
                 "icarus",
                 "--ie-report",
-                "--format",
-                "json",
+                "--json",
             ],
         ));
         let doc = json::parse(&report);
@@ -444,7 +443,7 @@ fn matrix(design: Design, checkpoint: bool) {
             stdout
         };
         let cold = run("cold", peers[0], "1", &[]);
-        let trace = column(&mut b.wave("cold.xwf2"), &format!("v({})", design.probe));
+        let trace = column(&mut b.wave("cold.zwf"), &format!("v({})", design.probe));
         assert!(trace.iter().all(|v| v.is_finite()));
         (design.check)(&b, &trace);
         for (other, previous) in &outputs {
@@ -472,12 +471,22 @@ fn matrix(design: Design, checkpoint: bool) {
                     continue;
                 }
                 let image = format!("{tag}.ckpt");
-                let saved = run(&tag, writer, threads, &["--save-at", design.cut, &image]);
+                let saved = run(
+                    &tag,
+                    writer,
+                    threads,
+                    &[
+                        "--save-at",
+                        &format!("{}ps", design.cut),
+                        "--save-state",
+                        &image,
+                    ],
+                );
                 parity(&b, &tag, &saved, &cold);
                 assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
                 let reader = peers[1 - i];
                 let id = format!("{tag}-on-{}", reader.0);
-                let resumed = run(&id, reader, threads, &["--restore", &image]);
+                let resumed = run(&id, reader, threads, &["--restart", &image]);
                 parity(&b, &id, &resumed, &cold);
                 let count = |key| {
                     resumed
@@ -496,7 +505,7 @@ fn matrix(design: Design, checkpoint: bool) {
         }
         // The shared parity helper expects cold.* and cosim refuses to
         // overwrite a recording. Retain each reference under its view.
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             std::fs::rename(
                 b.0.join(format!("cold.{ext}")),
                 b.0.join(format!("{view}-cold.{ext}")),

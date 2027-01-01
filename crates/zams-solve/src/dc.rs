@@ -1898,11 +1898,23 @@ impl Circuit {
         }
         // Other models may sense absolute potentials. Treat their terminals
         // as possible references without hiding unrelated passive islands.
-        for node in core.devices.iter().flat_map(|d| d.0.nodes()) {
-            sets.join(node.0.min(ground), ground);
+        // An insulated gate controls channel current but cannot supply
+        // its own KCL. Its other connections still participate as usual.
+        for (i, d) in core.devices.iter().enumerate() {
+            let gate = self.insulated_gate(circuit_components::Stamp::Device(i));
+            for &node in d.0.nodes() {
+                if Some(node) != gate {
+                    sets.join(node.0.min(ground), ground);
+                }
+            }
         }
-        for &row in core.layouts.iter().flat_map(|l| l.rows()) {
-            sets.join(row, ground);
+        for (i, layout) in core.layouts.iter().enumerate() {
+            let gate = self.insulated_gate(circuit_components::Stamp::Native(i));
+            for &row in layout.rows() {
+                if Some(Node(row)) != gate {
+                    sets.join(row, ground);
+                }
+            }
         }
         for &node in core.wave_rows.iter().flat_map(|rows| rows.iter()) {
             sets.join(node.0, ground);
@@ -2309,7 +2321,15 @@ impl Circuit {
         } else {
             DcSearch::new(self, t, backend, terms, &stop)
         };
-        let result = if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
+        let result = if terms.pending_charge_projection
+            && self.charge_closure.as_ref().is_some_and(|p| p.coupled())
+        {
+            // Moving a gate after solving its channel would invalidate KCL.
+            // Solve the physical charge rows and the external bias together.
+            let result = search.ptc_stage(guess, true);
+            search.resume()?;
+            result
+        } else if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
             cache.get_or_solve(self, t, terms, backend, || {
                 self.dc_attempt(guess, &search, prev_bias, scratch, true)
             })
@@ -2638,6 +2658,49 @@ impl Circuit {
                     .any(|(r, _)| dc_root::native_mos(&r.model));
             let mut ptc_failure = String::new();
             if early_ptc {
+                // A failed backward-error check after factorization need
+                // not imply a missing DC equation. At a cold zero seed a
+                // stiff contact can also defeat the first limiter-only
+                // tangent. Establish the shunted bias with the merit search,
+                // then let the native limiters follow the release. Keep
+                // the usual order for other rank errors and explicit seeds.
+                if terms.clean()
+                    && terms.physical_ic_count.is_none()
+                    && guess.len() >= LARGE_DC_ROWS
+                    && self.core.nodeset.is_empty()
+                    && self.core.ic_nodes.is_empty()
+                    && guess.iter().all(|&x| x == 0.)
+                    && matches!(&cause, AmsError::ProtocolViolation(s)
+                        if s.starts_with("singular or inaccurate linear solve"))
+                {
+                    let mut path =
+                        DcSearch::with_history(self, t, backend, terms, stop, history.clone());
+                    let trial = self.record_stage("gmin", || path.gmin_with_damped_anchor(guess));
+                    search.resume()?;
+                    match trial {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok((root, split_pairs))
+                            if matches!(self.dc_balanced(t, &root, terms), Ok(true))
+                                && self
+                                    .accept_dc_root(t, &root, terms)
+                                    .is_ok_and(|r| r.open == 0 && !r.index_two) =>
+                        {
+                            if split_pairs > 0 {
+                                let plural = if split_pairs == 1 { "" } else { "s" };
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "warning: DC assigned a state to {split_pairs} bistable pair{plural}. Use .ic or .nodeset to choose the state."
+                                );
+                            }
+                            let mut w = self.workspace.lock().unwrap();
+                            w.dc_stats.steps = path.steps;
+                            w.dc_stats.stage = 1;
+                            w.dc_stats.split_pairs = split_pairs;
+                            return Ok(root);
+                        }
+                        _ => (),
+                    }
+                }
                 if let Some(root) = search.try_ptc(guess, true, &mut ptc_failure)? {
                     return Ok(root);
                 }
@@ -3722,6 +3785,68 @@ impl<'a> DcSearch<'a> {
         Ok(root)
     }
 
+    fn gmin_with_damped_anchor(&mut self, seed: &[f64]) -> Result<(Vec<f64>, usize)> {
+        let g = 1e-3;
+        let anchor = self.newton(seed, DcTerms { g, ..self.terms })?;
+        let release = DcTerms {
+            watchdog: Watchdog::Disabled,
+            ..self.terms
+        };
+        let root = self.reduce_gmin(anchor.clone(), g, release)?;
+        let j = self.tangent(&root)?;
+        if self.stable_feedback(&j) {
+            return Ok((root, 0));
+        }
+
+        // A symmetric equilibrium can pass KCL even when the differential
+        // mode of every latch is unstable. Split only independent pairs
+        // in the seed. Leave overlapping loops to cold PTC.
+        let c = self.circuit;
+        let mut fixed = vec![false; root.len()];
+        let (mut lo, mut hi) = (0_f64, 0_f64);
+        for (law, index) in c.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.core.linear_branches[law.voltage_term];
+            if let Some((rail, sign)) = circuit_components::grounded_rail(p, n) {
+                let v = sign * c.source_value(self.terms, index, self.t, false);
+                fixed[rail.0] = true;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        let mut split = root;
+        let mut split_pairs = 0;
+        let vntol = c.core.tolerances[2];
+        for (i, k) in self.unstable_pairs(&j) {
+            if lo == hi
+                || [i, k].iter().any(|&r| {
+                    fixed[r] || c.is_charge_row(r) || c.core.representative(Node(r)) != Node(r)
+                })
+            {
+                return Err(error("no independent differential DC seed"));
+            }
+            fixed[i] = true;
+            fixed[k] = true;
+            // The released saddle can move against the input bias. Use
+            // the pre-bifurcation sign and alternate row order only on ties.
+            let bias = anchor[i] - anchor[k];
+            let i_high = if bias.abs() > vntol {
+                bias > 0.
+            } else {
+                split_pairs % 2 == 1
+            };
+            let (low, high) = if i_high { (k, i) } else { (i, k) };
+            split[low] = lo;
+            split[high] = hi;
+            split_pairs += 1;
+        }
+        // Restart at the weakest regularization and require full release.
+        let x = self.gmin_steps(&split, GMIN_FLOOR, Watchdog::Disabled)?;
+        if !self.stable_feedback(&self.tangent(&x)?) {
+            return Err(error("unstable differential mode after Gmin release"));
+        }
+        Ok((x, split_pairs))
+    }
+
     fn gmin(&mut self, seed: &[f64], g: f64) -> Result<Vec<f64>> {
         if !g.is_finite() || g < GMIN_FLOOR {
             return Err(error("invalid Gmin continuation shunt"));
@@ -4013,20 +4138,21 @@ impl<'a> DcSearch<'a> {
     // A small residual can also describe a metastable latch. Check
     // reciprocal inverting paths even outside the pair we seeded.
     fn stable_feedback(&self, j: &Matrix) -> bool {
+        self.unstable_pairs(j).next().is_none()
+    }
+
+    fn unstable_pairs<'b>(&'b self, j: &'b Matrix) -> impl Iterator<Item = (usize, usize)> + 'b {
         let rows = &self.circuit.core.dc_voltage_rows;
-        for &i in rows {
-            for &(k, g) in j.row(i) {
-                if k > i
+        rows.iter().flat_map(move |&i| {
+            j.row(i).iter().filter_map(move |&(k, g)| {
+                (k > i
                     && g > 0.
                     && j.get(k, i) > 0.
                     && rows.binary_search(&k).is_ok()
-                    && !stable_pair(j, i, k)
-                {
-                    return false;
-                }
-            }
-        }
-        true
+                    && !stable_pair(j, i, k))
+                .then_some((i, k))
+            })
+        })
     }
 
     fn continuing_transient(&self) -> bool {

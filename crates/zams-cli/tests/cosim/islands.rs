@@ -39,7 +39,7 @@ fn simulate(b: &Bench, tag: &str, mode: &str, grid: &str, islands: &[&str]) {
         ),
     );
     let file = |ext| format!("{tag}.{ext}");
-    let (wave, events, vcd) = (file("xwf2"), file("events"), file("vcd"));
+    let (wave, events, vcd) = (file("zwf"), file("events"), file("vcd"));
     let mut args = vec![
         "cosim",
         "--mode",
@@ -52,7 +52,7 @@ fn simulate(b: &Bench, tag: &str, mode: &str, grid: &str, islands: &[&str]) {
         "dut",
         "--connect",
         "inputs/map.json",
-        "--wave",
+        "--wave-out",
         &wave,
         "--event-log",
         &events,
@@ -98,7 +98,7 @@ endmodule",
     ] {
         let tag = format!("{mode}-{grid}");
         simulate(&b, &tag, mode, grid, &["fast", "slow"]);
-        let mut merged = b.wave(&format!("{tag}.xwf2"));
+        let mut merged = b.wave(&format!("{tag}.zwf"));
         let times = bits(&mut merged, "time_s");
         let events = String::from_utf8(b.bytes(&format!("{tag}.events"))).unwrap();
         let vcd = String::from_utf8(b.bytes(&format!("{tag}.vcd"))).unwrap();
@@ -119,7 +119,7 @@ endmodule",
         for name in ["fast", "slow"] {
             let isolated = format!("{tag}-{name}");
             simulate(&b, &isolated, mode, grid, &[name]);
-            let mut reference = b.wave(&format!("{isolated}.xwf2"));
+            let mut reference = b.wave(&format!("{isolated}.zwf"));
             let oracle = bits(&mut reference, "time_s");
             if grid == "uniform" {
                 assert_eq!(times, oracle);
@@ -203,7 +203,7 @@ fn island_map_rejects_ambiguous_nodes_and_cross_island_rails() {
         ]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
 }
 
@@ -236,7 +236,7 @@ fn hierarchical_node_and_named_island_require_an_unambiguous_owner() {
     map(r#""island":"x1","node":"out""#);
     check(&["--probe", "v(x1.out)"]);
     success(b.cosim_top("main.sp", "dut", &[]));
-    assert_eq!(column(&mut b.wave("cosim.xwf2"), "v(x1.out)")[0], 0.75);
+    assert_eq!(column(&mut b.wave("cosim.zwf"), "v(x1.out)")[0], 0.75);
 
     // Only the hierarchical spelling resolves after removing the island's out.
     b.put("other.sp", "other\nVdd vdd 0 1\n.tran 1p 10p");
@@ -244,9 +244,9 @@ fn hierarchical_node_and_named_island_require_an_unambiguous_owner() {
     success(b.cosim_top(
         "main.sp",
         "dut",
-        &["--wave", "local.xwf2", "--event-log", "local.events"],
+        &["--wave-out", "local.zwf", "--event-log", "local.events"],
     ));
-    assert!((column(&mut b.wave("local.xwf2"), "v(x1.out)")[0] - 0.5).abs() < 1e-9);
+    assert!((column(&mut b.wave("local.zwf"), "v(x1.out)")[0] - 0.5).abs() < 1e-9);
 }
 
 #[test]
@@ -288,8 +288,8 @@ run tran stop=10p",
         &[
             "--probe",
             "d(a)",
-            "--wave",
-            "ie.xwf2",
+            "--wave-out",
+            "ie.zwf",
             "--event-log",
             "ie.events",
         ],
@@ -327,8 +327,8 @@ run tran stop=10p",
         &[
             "--probe",
             "d(a)",
-            "--wave",
-            "auto.xwf2",
+            "--wave-out",
+            "auto.zwf",
             "--event-log",
             "auto.events",
         ],
@@ -363,8 +363,8 @@ run tran stop=10p",
         &[
             "--probe",
             "d(a)",
-            "--wave",
-            "local_vdd.xwf2",
+            "--wave-out",
+            "local_vdd.zwf",
             "--event-log",
             "local_vdd.events",
         ],
@@ -425,7 +425,7 @@ fn fine_uniform_grid_is_batched_across_quiet_islands() {
         .parse()
         .unwrap();
     assert!(budgets > 0, "{report}");
-    let mut wave = b.wave("uniform.xwf2");
+    let mut wave = b.wave("uniform.zwf");
     assert_eq!(wave.rows(), 64_001);
     let times = column(&mut wave, "time_s");
     let ramps = column(&mut wave, "v(a.ramp)");
@@ -451,13 +451,13 @@ fn a_supply_alias_on_the_first_pin_keeps_the_rail_column_name() {
     b.put("dut.sv", "module dut(input zero); endmodule");
     success(b.cosim_top("deck.sp", "dut", &[]));
     assert_eq!(
-        b.wave("cosim.xwf2").labels(),
+        b.wave("cosim.zwf").labels(),
         ["time_s", "v(0)", "v(vdd)", "d(zero)"]
     );
 }
 
 fn named_run(b: &Bench, tag: &str, extra: &[&str]) -> Output {
-    let wave = format!("{tag}.xwf2");
+    let wave = format!("{tag}.zwf");
     let events = format!("{tag}.events");
     let mut args = vec![
         "cosim",
@@ -467,7 +467,7 @@ fn named_run(b: &Bench, tag: &str, extra: &[&str]) -> Output {
         "dut",
         "--connect",
         "map.json",
-        "--wave",
+        "--wave-out",
         &wave,
         "--event-log",
         &events,
@@ -477,7 +477,7 @@ fn named_run(b: &Bench, tag: &str, extra: &[&str]) -> Output {
 }
 
 fn same_recordings(b: &Bench, left: &str, right: &str) {
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("{left}.{ext}")) == b.bytes(&format!("{right}.{ext}")),
             "{left} differs from {right} in {ext}"
@@ -532,7 +532,11 @@ endmodule",
         let saved = format!("{tag}-saved");
         let result = run(
             &saved,
-            &[&common[..], &["--save-at", "1370", &image]].concat(),
+            &[
+                &common[..],
+                &["--save-at", "1370ps", "--save-state", &image],
+            ]
+            .concat(),
         );
         assert!(
             String::from_utf8_lossy(&result.stderr).contains("checkpoint at 1370 ps"),
@@ -543,12 +547,12 @@ endmodule",
         let resumed = format!("{tag}-resumed");
         success(run(
             &resumed,
-            &[&common[..], &["--restore", &image]].concat(),
+            &[&common[..], &["--restart", &image]].concat(),
         ));
         same_recordings(&b, &tag, &resumed);
     }
 
-    let mut combined_wave = b.wave("event-uniform.xwf2");
+    let mut combined_wave = b.wave("event-uniform.zwf");
     let a = bits(&mut combined_wave, "v(a.out)");
     let other = bits(&mut combined_wave, "v(b.out)");
     assert_ne!(
@@ -565,13 +569,13 @@ endmodule",
         "uniform",
     ];
     success(named_run(&b, "reseed", &reseed));
-    let mut changed = b.wave("reseed.xwf2");
+    let mut changed = b.wave("reseed.zwf");
     assert_ne!(bits(&mut changed, "v(a.out)"), a);
     assert_ne!(bits(&mut changed, "v(b.out)"), other);
     let incompatible = named_run(
         &b,
         "bad-seed",
-        &[&reseed[..], &["--restore", "event-uniform.ckpt"]].concat(),
+        &[&reseed[..], &["--restart", "event-uniform.ckpt"]].concat(),
     );
     assert!(!incompatible.status.success());
     assert!(String::from_utf8_lossy(&incompatible.stderr).contains("COSIM-RESTORE-DIVERGED"));
@@ -580,7 +584,7 @@ endmodule",
         success(run(name, &["--wave-grid", "uniform"]));
         assert_eq!(
             bits(
-                &mut b.wave(&format!("{name}.xwf2")),
+                &mut b.wave(&format!("{name}.zwf")),
                 &format!("v({name}.out)")
             ),
             expected
@@ -598,11 +602,11 @@ endmodule",
     b.put("b.sp", &rc.replace("1k", "2k"));
     let result = run(
         "wrong",
-        &["--wave-grid", "uniform", "--restore", "event-uniform.ckpt"],
+        &["--wave-grid", "uniform", "--restart", "event-uniform.ckpt"],
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("COSIM-RESTORE-DIVERGED"));
-    assert!(!b.0.join("wrong.xwf2").exists() && !b.0.join("wrong.events").exists());
+    assert!(!b.0.join("wrong.zwf").exists() && !b.0.join("wrong.events").exists());
 }
 
 #[test]
@@ -629,7 +633,7 @@ fn structural_report_distinguishes_implicit_rails_from_probes() {
     assert!(report.contains("islands[b] components=1 dc_boundaries=0 vetoes=1"));
     assert!(report.contains("TimeDependentSource"));
     same_recordings(&b, "cold", "inspect");
-    let mut wave = b.wave("inspect.xwf2");
+    let mut wave = b.wave("inspect.zwf");
     for (label, expected) in [("v(a.vdd)", 1.2), ("v(a.vss)", -0.25)] {
         let samples = column(&mut wave, label);
         assert!(!samples.is_empty() && samples.iter().all(|&v| (v - expected).abs() < 1e-12));
@@ -774,10 +778,10 @@ fn issue_2118_single_domain_only_loads_its_own_island() {
         .unwrap()
     };
     let serial = success(run("1"));
-    let wave = b.bytes("cosim.xwf2");
+    let wave = b.bytes("cosim.zwf");
     assert_eq!(serial, success(run("4")));
-    assert!(wave == b.bytes("cosim.xwf2"));
-    let mut trace = b.wave("cosim.xwf2");
+    assert!(wave == b.bytes("cosim.zwf"));
+    let mut trace = b.wave("cosim.zwf");
     for (node, supply, resistance) in [("v(core.n)", 1., 5000.), ("v(io.n)", 3.3, 50.)] {
         let expected = supply * 10000. / (10000. + resistance);
         assert!(
@@ -818,7 +822,7 @@ fn unqualified_domain_and_rule_rails_resolve_in_their_own_islands() {
         ])
     };
     success(run(map));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(column(&mut wave, "v(core.vc)")[0], 1.);
     assert_eq!(column(&mut wave, "v(io.vi)")[0], 2.);
     let out = run(&map.replace("io.out", "core.out"));
@@ -858,8 +862,11 @@ endmodule",
     ];
     for (tag, extra) in [
         ("cold", &["--threads", "1"][..]),
-        ("save", &["--threads", "20", "--save-at", "5", "cut"]),
-        ("resume", &["--threads", "20", "--restore", "cut"]),
+        (
+            "save",
+            &["--threads", "20", "--save-at", "5ps", "--save-state", "cut"],
+        ),
+        ("resume", &["--threads", "20", "--restart", "cut"]),
     ] {
         let log = success(named_run(&b, tag, &[&flags[..], extra].concat()));
         for (name, expected) in [
@@ -879,7 +886,7 @@ endmodule",
     }
     same_recordings(&b, "cold", "save");
     same_recordings(&b, "cold", "resume");
-    let mut wave = b.wave("cold.xwf2");
+    let mut wave = b.wave("cold.zwf");
     let out = column(&mut wave, "v(Core.out)");
     let reference = column(&mut wave, "v(Core.ref)");
     let diff = bits(&mut wave, "v(Core.out,ref)");
@@ -903,7 +910,7 @@ endmodule",
             !invalid.status.success() && invalid.stdout.is_empty(),
             "{bad}"
         );
-        assert!(!b.0.join("invalid.xwf2").exists());
+        assert!(!b.0.join("invalid.zwf").exists());
     }
     b.put(
         "map.json",

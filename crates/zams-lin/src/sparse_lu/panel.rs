@@ -3,7 +3,7 @@
 use super::{compact::tile, NONE};
 use std::sync::Arc;
 
-pub(super) const WIDTH: usize = 32;
+pub const WIDTH: usize = 32;
 const MIN_FLAT_DENSE_UPPER: usize = 6;
 
 struct Header {
@@ -18,7 +18,7 @@ struct Header {
 }
 
 #[derive(Default)]
-pub(super) struct PanelPattern {
+pub struct PanelPattern {
     cols: Vec<Header>,
     rows: Vec<usize>,
     sources: Vec<usize>,
@@ -39,7 +39,7 @@ struct ColumnState {
     changed: bool,
 }
 
-pub(super) struct Panel {
+pub struct Panel {
     pub pattern: Arc<PanelPattern>,
     state: Vec<ColumnState>,
     pub values: Vec<f64>,
@@ -50,18 +50,18 @@ pub(super) struct Panel {
     pub ratio: f64,
 }
 
-pub(super) struct ColumnPattern<'a> {
+pub struct ColumnPattern<'a> {
     pub rows: &'a [usize],
     pub diagonal: usize,
 }
 
-pub(super) struct Column<'a, I = usize> {
+pub struct Column<'a, I = usize> {
     pub rows: &'a [I],
     pub values: &'a [f64],
     pub diagonal: usize,
 }
 
-pub(super) trait SolveRow: Copy {
+pub trait SolveRow: Copy {
     fn index(self) -> usize;
 }
 
@@ -124,7 +124,7 @@ struct FlatColumn {
 
 // One immutable copy per symbolic analysis, in triangular solve order.
 // Values stay in the panels so even a partial refactor is visible immediately.
-pub(super) struct FlatSolvePlan {
+pub struct FlatSolvePlan {
     columns: Vec<FlatColumn>,
     rows: Vec<u32>,
 }
@@ -356,7 +356,7 @@ impl FlatSolvePlan {
 
     #[inline(never)]
     #[allow(clippy::type_complexity)]
-    pub(super) fn sweep_tail(
+    pub fn sweep_tail(
         &self,
         levels: &[Vec<Panel>],
         x: &mut [f64],
@@ -513,8 +513,8 @@ impl FlatSolvePlan {
 }
 
 impl PanelPattern {
-    #[cfg(test)]
-    pub(super) fn remove_scatter_cache(&mut self) -> usize {
+    #[doc(hidden)]
+    pub fn remove_scatter_cache(&mut self) -> usize {
         for col in &mut self.cols {
             col.scatter = NONE;
         }
@@ -524,6 +524,10 @@ impl PanelPattern {
     pub fn len(&self) -> usize {
         self.cols.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.cols.is_empty()
+    }
+
     /// Pivot index of a column in this panel.
     fn pivot(&self, p: usize) -> usize {
         let c = &self.cols[p];
@@ -641,7 +645,7 @@ impl PanelPattern {
             && c.strip_prefix(&pivots[2..]) == Some(tail)
     }
 
-    pub(super) fn verify_supernode_chains(levels: &mut [Vec<Self>], position: &[(usize, usize)]) {
+    pub fn verify_supernode_chains(levels: &mut [Vec<Self>], position: &[(usize, usize)]) {
         for level in 0..levels.len() {
             let (previous, rest) = levels.split_at_mut(level);
             for pattern in &mut rest[0] {
@@ -679,7 +683,7 @@ impl PanelPattern {
 // Only normalized L feeds successors. Keep short columns inline and
 // reuse one buffer per numeric workspace for longer columns. Both paths
 // compare every bit, including the sign of zero.
-pub(super) fn lower_matches<'a>(
+pub fn lower_matches<'a>(
     before: &[f64],
     scratch: &'a mut Vec<f64>,
 ) -> impl FnOnce(&[f64]) -> bool + 'a {
@@ -698,7 +702,7 @@ pub(super) fn lower_matches<'a>(
 // prefix whose predecessors are all outside the current group of levels.
 // The panel still owns the old L until its ordinary dirty check and commit.
 #[derive(Default)]
-pub(super) struct Scatter {
+pub struct Scatter {
     pub slots: Vec<usize>,
     prefix: Vec<usize>,
     values: Vec<f64>,

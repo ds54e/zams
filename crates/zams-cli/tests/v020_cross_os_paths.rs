@@ -168,7 +168,7 @@ fn regular_pointers_switch_repair_and_roll_back_without_links() {
             assert_eq!(fs::read_to_string(path).unwrap(), value);
         }
         assert_eq!(current_bundle_dir(&root).unwrap(), root.join(current));
-        let report = b.ok(&["pdk", "doctor", "--dest", STORE, "--format", "json"]);
+        let report = b.ok(&["pdk", "doctor", "--dest", STORE, "--json"]);
         assert!(
             report.contains(current) && report.contains("bsim4_ecl.osdi"),
             "{report}"
@@ -292,7 +292,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
             "shasum -a 256",
             "--version",
             "zams demo",
-            "pdk doctor --format json",
+            "pdk doctor --json",
         ] {
             assert!(mac.contains(marker), "{file}: {marker}");
         }
@@ -324,7 +324,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
         "shasum -a 256",
         "scripts/archive_smoke.py --zams",
         "\"$bin\" demo",
-        "pdk doctor --format json",
+        "pdk doctor --json",
     ] {
         assert!(build.contains(marker), "{marker}");
     }

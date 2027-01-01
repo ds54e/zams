@@ -17,7 +17,7 @@ fn deterministic(f: &Fixture, options: &[&str]) -> Json {
     assert_eq!(one, four);
     assert_eq!(one, eight);
     let doc = json::parse(&one);
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     assert_eq!(doc["status"].string(), "COMPLETED");
     let rows = doc["summary"]["sensitivities"].array();
     assert!(!rows.is_empty());
@@ -205,7 +205,7 @@ D1 0 sw 1e-10 0.026
 Rload out 0 3
 Cfilt out 0 10u
 .ic v(out)=2
-.option switch=branch reltol=1e-12 vntol=1e-13 abstol=1e-14
+.option method=trbdf2 switch=branch reltol=1e-12 vntol=1e-13 abstol=1e-14
 .tran 40n 18.45u
 .end
 "

@@ -36,9 +36,6 @@ fn point_with_inputs(
     )?;
     let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
     let mut flags = BTreeMap::new();
-    if let Some(hz) = rc_fmax {
-        flags.insert("--rc-fmax".into(), hz.to_string());
-    }
     if let Some(hz) = cli_fmax {
         flags.insert("--noise-fmax".into(), hz.to_string());
     }
@@ -225,9 +222,10 @@ fn parallel_noise_mesh_preserves_a_selected_interior_waveform() -> Result<()> {
 #[test]
 fn noise_cutoff_requires_explicit_rc_and_reaches_the_pivot_test() -> Result<()> {
     let body = format!("{LADDER}\n{OPT_IN}");
-    // mx's implicit 10 GHz alone must leave the deck untouched.
+    // The deck opt-in applies to mx's preset cutoff too.
     let (_, stats) = point(&body, 1, None, true)?;
-    assert!(stats.noise.is_none() && stats.eliminated == 0);
+    assert_eq!(stats.noise.unwrap().noise_f_cut, 5e10);
+    assert_eq!(stats.eliminated, 1);
     let (_, stats) = point(LADDER, 1, Some(1e9), true)?;
     assert!(stats.noise.is_none() && stats.eliminated == 0);
     for (hz, guard, cutoff) in [(1e9, "raised_cutoff", 5e10), (6e10, "rc_fmax", 6e10)] {

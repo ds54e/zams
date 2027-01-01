@@ -141,7 +141,7 @@ impl Definitions {
         if self.spectre_call {
             return value(rhs, caller);
         }
-        evaluate(rhs, &mut false, |key, tainted| {
+        evaluate(rhs, &mut false, |key, tainted, implicit| {
             if !self.precedes(key, "m") {
                 if let Some(value) = caller.lookup(key, tainted) {
                     return Ok(value);
@@ -149,6 +149,7 @@ impl Definitions {
             }
             self.get(key)
                 .and_then(|_| child.lookup(key, tainted))
+                .or(caller.mismatch_default(implicit))
                 .ok_or_else(|| error(format!("undefined parameter {key}")))
         })
     }
@@ -192,7 +193,10 @@ impl std::ops::DerefMut for Definitions {
 
 /// Immutable bindings shared by declarations, instances and primitive cache keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ScopedValues(Option<Arc<Frame>>);
+pub(super) struct ScopedValues {
+    frame: Option<Arc<Frame>>,
+    nominal_study: bool,
+}
 
 #[derive(Debug)]
 struct Frame {
@@ -203,6 +207,17 @@ struct Frame {
 }
 
 impl ScopedValues {
+    pub(super) fn nominal_study() -> Self {
+        Self {
+            frame: None,
+            nominal_study: true,
+        }
+    }
+
+    fn mismatch_default(&self, implicit: bool) -> Option<f64> {
+        (implicit && self.nominal_study).then_some(0.)
+    }
+
     fn child(&self, local: Values, tainted: BTreeSet<String>) -> Self {
         if local.is_empty() {
             return self.clone();
@@ -214,23 +229,26 @@ impl ScopedValues {
             (name, value.to_bits()).hash(&mut hasher);
         }
         tainted.hash(&mut hasher);
-        Self(Some(Arc::new(Frame {
-            parent: self.clone(),
-            local,
-            tainted,
-            hash: hasher.finish(),
-        })))
+        Self {
+            frame: Some(Arc::new(Frame {
+                parent: self.clone(),
+                local,
+                tainted,
+                hash: hasher.finish(),
+            })),
+            nominal_study: self.nominal_study,
+        }
     }
 
     pub(super) fn has_tainted_locals(&self, implicit_temp: bool) -> bool {
-        self.0.as_ref().is_some_and(|frame| {
+        self.frame.as_ref().is_some_and(|frame| {
             // Scalar .temp installs temp=temper at the root. Keep the
             // provenance on reads, but don't disqualify an unrelated cell
             // just for inheriting this alias. A tainted temper, any other
             // dependency or a shadowing frame still prevents reuse.
             !frame.tainted.is_empty()
                 && !(implicit_temp
-                    && frame.parent.0.is_none()
+                    && frame.parent.frame.is_none()
                     && frame.tainted.len() == 1
                     && frame.tainted.contains("temp"))
         })
@@ -249,20 +267,21 @@ impl ScopedValues {
         self.lookup(name, &mut false).is_some()
     }
 
-    fn require(&self, name: &str, tainted: &mut bool) -> Result<f64> {
+    fn require(&self, name: &str, tainted: &mut bool, implicit: bool) -> Result<f64> {
         self.lookup(name, tainted)
+            .or(self.mismatch_default(implicit))
             .ok_or_else(|| error(format!("undefined parameter {name}")))
     }
 
     // Follow the same shadowing rules for provenance as for the value.
     fn lookup(&self, name: &str, tainted: &mut bool) -> Option<f64> {
-        let mut next = self.0.as_deref();
+        let mut next = self.frame.as_deref();
         while let Some(frame) = next {
             if let Some(&value) = frame.local.get(name) {
                 *tainted |= frame.tainted.contains(name);
                 return Some(value);
             }
-            next = frame.parent.0.as_deref();
+            next = frame.parent.frame.as_deref();
         }
         // Implicit operands are not user declarations or device overrides.
         match name {
@@ -274,8 +293,8 @@ impl ScopedValues {
 
     /// The public deck exposes only the top-level parameters, once per point.
     pub(super) fn root_parameters(&self) -> Values {
-        self.0.as_ref().map_or_else(Values::new, |frame| {
-            debug_assert!(frame.parent.0.is_none());
+        self.frame.as_ref().map_or_else(Values::new, |frame| {
+            debug_assert!(frame.parent.frame.is_none());
             frame.local.clone()
         })
     }
@@ -283,7 +302,8 @@ impl ScopedValues {
 
 impl Hash for ScopedValues {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.0.as_ref().map_or(0, |frame| frame.hash));
+        self.nominal_study.hash(state);
+        state.write_u64(self.frame.as_ref().map_or(0, |frame| frame.hash));
     }
 }
 
@@ -344,7 +364,7 @@ struct Parser<'a, F> {
     active: bool,
 }
 
-impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
+impl<F: FnMut(&str, &mut bool, bool) -> Result<Operand>> Parser<'_, F> {
     fn parse(&mut self, min: u8, depth: usize) -> Result<Operand> {
         if depth > MAX_EXPRESSION_DEPTH {
             return Err(error(format!(
@@ -429,8 +449,9 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
                         _ => None,
                     }
                 } else if self.active {
-                    // Nominal GF180 wrappers validate all arguments without sampling.
-                    match (self.lookup)("sw_stat_mismatch", self.tainted)? {
+                    // Only symbolic studies may default this implicit read.
+                    // An unbound draw in a sampled deck must fail closed.
+                    match (self.lookup)("sw_stat_mismatch", self.tainted, true)? {
                         Some(0.) if b.is_some_and(|abs_var| abs_var < 0.) => {
                             return Err(error("agauss requires nonnegative abs_var"))
                         }
@@ -508,7 +529,7 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
             }
-            return (self.lookup)(key, self.tainted);
+            return (self.lookup)(key, self.tainted, false);
         }
         let n = core::numeric_token_len(s);
         if n == 0 {
@@ -526,7 +547,7 @@ fn parse_partial(
     s: &str,
     active: bool,
     tainted: &mut bool,
-    lookup: impl FnMut(&str, &mut bool) -> Result<Operand>,
+    lookup: impl FnMut(&str, &mut bool, bool) -> Result<Operand>,
 ) -> Result<Operand> {
     // Decimal overrides and model constants need no operator scan. Keep
     // signs, engineering units and diagnostics in the expression parser.
@@ -552,17 +573,19 @@ fn parse_partial(
 // An override discards the value just like an inactive conditional arm.
 // Consume the entire expression without resolving names or doing arithmetic.
 pub(super) fn check_syntax(s: &str) -> Result<()> {
-    parse_partial(s, false, &mut false, |_, _| Ok(None)).map(|_| ())
+    parse_partial(s, false, &mut false, |_, _, _| Ok(None)).map(|_| ())
 }
 
 fn evaluate(
     s: &str,
     tainted: &mut bool,
-    mut lookup: impl FnMut(&str, &mut bool) -> Result<f64>,
+    mut lookup: impl FnMut(&str, &mut bool, bool) -> Result<f64>,
 ) -> Result<f64> {
     // Only the dependency walk can return a deferred operand.
-    parse_partial(s, true, tainted, |name, flag| lookup(name, flag).map(Some))?
-        .ok_or_else(|| error("unresolved parameter expression"))
+    parse_partial(s, true, tainted, |name, flag, implicit| {
+        lookup(name, flag, implicit).map(Some)
+    })?
+    .ok_or_else(|| error("unresolved parameter expression"))
 }
 
 pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
@@ -570,7 +593,9 @@ pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
 }
 
 pub(super) fn model_value(s: &str, values: &ScopedValues, tainted: &mut bool) -> Result<f64> {
-    evaluate(s, tainted, |name, tainted| values.require(name, tainted))
+    evaluate(s, tainted, |name, tainted, implicit| {
+        values.require(name, tainted, implicit)
+    })
 }
 
 #[derive(Default)]
@@ -626,12 +651,12 @@ impl Resolver<'_> {
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
             let mut tainted = false;
-            let value = parse_partial(expr, true, &mut tainted, |key, tainted| {
+            let value = parse_partial(expr, true, &mut tainted, |key, tainted, implicit| {
                 self.reads.record(key);
                 // On an instance, W=W reads the caller even when the
                 // caller has no W. A body .param still shadows its parent.
                 if override_expr.is_some() && (self.overrides.spectre_call || key == name) {
-                    return self.caller.require(key, tainted).map(Some);
+                    return self.caller.require(key, tainted, implicit).map(Some);
                 }
                 if (override_expr.is_some() && !self.overrides.precedes(key, name))
                     || (key == name && self.defaults.positions.contains_key(name))
@@ -657,7 +682,7 @@ impl Resolver<'_> {
                     work.push(Work::Visit(key));
                     return Ok(None);
                 }
-                self.caller.require(key, tainted).map(Some)
+                self.caller.require(key, tainted, implicit).map(Some)
             })
             .map_err(|e| {
                 // Finish entries are the enclosing definitions. Rebuild the
@@ -683,7 +708,7 @@ impl Resolver<'_> {
                     }
                     // A hoisted .temp or .options temp expression can fail
                     // before the original card is evaluated.
-                    if key == self.temperature_name && self.caller.0.is_none() {
+                    if key == self.temperature_name && self.caller.frame.is_none() {
                         message.push_str("operating temperature: ");
                     }
                 }
@@ -706,15 +731,15 @@ impl Resolver<'_> {
     }
 }
 pub(super) fn definition_value(
+    empty: &ScopedValues,
     s: &str,
     defaults: &Definitions,
     tainted: &mut bool,
     reads: &mut TemperatureReads,
 ) -> Result<f64> {
-    let empty = ScopedValues::default();
     let overrides = Definitions::new();
     let mut resolver = Resolver {
-        caller: &empty,
+        caller: empty,
         defaults,
         overrides: &overrides,
         temperature_name: "temper",
@@ -723,10 +748,13 @@ pub(super) fn definition_value(
         tainted: BTreeSet::new(),
         origins: None,
     };
-    evaluate(s, tainted, |name, tainted| {
+    evaluate(s, tainted, |name, tainted, implicit| {
         resolver.reads.record(name);
         if !defaults.contains_key(name) {
-            if let Some(value) = empty.lookup(name, tainted) {
+            if let Some(value) = empty
+                .lookup(name, tainted)
+                .or(empty.mismatch_default(implicit))
+            {
                 return Ok(value);
             }
         }
@@ -884,8 +912,14 @@ mod tests {
             defs.insert(format!("p{i}"), format!("1 ? p{} : 0", i + 1));
         }
         defs.insert("p10000".into(), "p0".into());
-        let err = definition_value("p0", &defs, &mut false, &mut TemperatureReads::default())
-            .unwrap_err();
+        let err = definition_value(
+            &ScopedValues::default(),
+            "p0",
+            &defs,
+            &mut false,
+            &mut TemperatureReads::default(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("circular .param dependency at p0"));
     }
 
@@ -906,6 +940,34 @@ mod tests {
             assert!(model_value(&expr, &ScopedValues::default(), &mut tainted).is_err());
             assert!(tainted, "{expr}");
         }
+    }
+
+    #[test]
+    fn issue_1537_implicit_nominal_switch_is_local_to_study_templates() -> Result<()> {
+        let deck = ".param x=agauss(p,1,1) p=2";
+        let study = |src: &str| {
+            crate::SpiceTemplate::from_nominal_stream(src.lines().map(|line| (line, None)))?
+                .point(0)
+        };
+        let ordinary = crate::SpiceTemplate::from_stream([(deck, None)].into_iter())?;
+        assert!(ordinary
+            .point(0)
+            .unwrap_err()
+            .to_string()
+            .contains("sw_stat_mismatch"));
+        assert_eq!(study(deck)?.parameters["x"], 2.);
+        for (extra, message) in [
+            ("y=sw_stat_mismatch", "undefined parameter sw_stat_mismatch"),
+            ("sw_stat_mismatch=1", "disabled mismatch"),
+        ] {
+            let err = study(&format!("{deck} {extra}")).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        let local =
+            ".subckt cell p\n.param sw_stat_mismatch=1\nR1 p 0 {agauss(2,1,1)}\n.ends\nX1 out cell";
+        let err = study(local).unwrap_err();
+        assert!(err.to_string().contains("disabled mismatch"), "{err}");
+        Ok(())
     }
 
     #[test]
@@ -982,7 +1044,14 @@ mod tests {
         assert_eq!(value("a", &values)?, 1.);
         assert_eq!(value("p0", &values)?.to_bits(), (-0.0f64).to_bits());
         assert_eq!(
-            definition_value("p0", &defs, &mut false, &mut TemperatureReads::default())?.to_bits(),
+            definition_value(
+                &ScopedValues::default(),
+                "p0",
+                &defs,
+                &mut false,
+                &mut TemperatureReads::default()
+            )?
+            .to_bits(),
             (-0.0f64).to_bits()
         );
         Ok(())
@@ -1005,14 +1074,14 @@ mod tests {
             (0..1000).map(|i| (format!("p{i}"), i as f64)).collect(),
             BTreeSet::new(),
         );
-        let root = parent.0.as_ref().unwrap();
+        let root = parent.frame.as_ref().unwrap();
         let weak = Arc::downgrade(root);
         let mut keys = std::collections::HashSet::new();
         for i in 0..1000 {
             let overrides = [("p0".into(), i.to_string())].into_iter().collect();
             let child = resolve(&parent, &Definitions::new(), &overrides, &BTreeMap::new())?;
-            let frame = child.0.as_ref().unwrap();
-            assert!(Arc::ptr_eq(frame.parent.0.as_ref().unwrap(), root));
+            let frame = child.frame.as_ref().unwrap();
+            assert!(Arc::ptr_eq(frame.parent.frame.as_ref().unwrap(), root));
             assert_eq!(frame.local.len(), 1);
             assert_eq!(value("p0", &child)?, i as f64);
             assert_eq!(value("p999", &child)?, 999.);

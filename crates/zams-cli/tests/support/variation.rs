@@ -1,5 +1,4 @@
-#[allow(dead_code)]
-#[path = "../../../zams-solve/tests/support/json.rs"]
+#[path = "json.rs"]
 pub mod json;
 #[path = "test_dir.rs"]
 mod test_dir;

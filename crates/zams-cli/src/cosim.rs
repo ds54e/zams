@@ -683,6 +683,7 @@ struct Circuit<'a> {
     resistances: Vec<crate::devices::resistance::Resistances>,
     producers: Vec<u32>,
     named_islands: bool,
+    workers: usize,
     step_budget: usize,
     reservation_ticks: u64,
     slot_groups: Vec<usize>,
@@ -1174,6 +1175,7 @@ impl<'a> Circuit<'a> {
             resistances,
             producers,
             named_islands,
+            workers: total,
             step_budget,
             reservation_ticks,
             slot_groups,
@@ -1862,6 +1864,7 @@ fn configure(
 ) -> Result<zams_solve::Config> {
     let workers = ac_stb::transient_workers(flags)?;
     let mut config = deck.transient_noise_settings(flags, end)?;
+    config.policy_inputs = crate::sim::deck_policy_inputs(deck)?;
     config.osdi_workers = workers;
     if let Some(step) = flags.get("--max-step") {
         let value = step.strip_suffix('s').unwrap_or(step);
@@ -1874,9 +1877,9 @@ fn configure(
             return Err(format!("--max-step must be >= {:e} seconds", config.min_step).into());
         }
     }
-    if let Some(preset) = flags.get("--errpreset") {
-        config.errpreset = preset.parse()?;
-    }
+    crate::solver_options::Surface::Cosim
+        .resolve(flags)?
+        .configure_cosim(deck, &mut config);
     Ok(config)
 }
 
@@ -2262,7 +2265,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--top",
         "--connect",
         "--wave-out",
-        "--wave",
         "--event-log",
         "--observe-out",
         "--wave-grid",
@@ -2271,7 +2273,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--noise-seed",
         "--noise-flicker",
         "--noise-scale",
-        "--errpreset",
         "--profile",
         "--islands",
         "--probe",
@@ -2283,13 +2284,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--threads",
         "--branch-stim",
         "--held-drive",
-        "--restore",
+        "--restart",
         "--incremental",
         "--incremental-dir",
         "--prefix-time",
         "--verify-cold",
         "--verify-timing",
     ];
+    options.extend(crate::solver_options::transient_flags(
+        crate::solver_options::Surface::Cosim,
+    ));
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
     options.extend(INCLUDE_FLAGS);
@@ -2330,11 +2334,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     stim::validate(&flags, save.is_some())?;
     held::validate(&flags, save.is_some())?;
     incremental::validate(&flags, save.is_some())?;
-    for (alias, key) in [
-        ("--wave", "--wave-out"),
-        ("--vcd", "--vcd-out"),
-        ("--fst", "--fst-out"),
-    ] {
+    for (alias, key) in [("--vcd", "--vcd-out"), ("--fst", "--fst-out")] {
         if let Some(path) = flags.remove(alias) {
             if flags.insert(key.into(), path).is_some() {
                 return Err(format!("choose one of {alias} and {key}").into());
@@ -2373,7 +2373,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--vcd-out",
             "--fst-out",
             "--min-pulse-ps",
-            "--restore",
+            "--restart",
             "--profile",
             "--islands",
         ] {
@@ -2431,7 +2431,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     crate::outcome::field("observe_sha256", crate::quoted(&session.map.observe_sha256));
     if flags.contains_key("--verify-timing") {
         let mut fine = flags.clone();
-        fine.remove("--restore");
+        fine.remove("--restart");
         let peer = session.prepare_sv(&fine, &include_dirs)?;
         session.verify_timing(&decks, &fine, &peer, &mut scalars)?;
         if !crate::outcome::json() {
@@ -2534,7 +2534,7 @@ impl Clock {
                     }
                 }
                 let supported = cfg!(unix) && !pipe_only;
-                if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
+                if let ("auto", Some(path)) = (sync, flags.get("--restart")) {
                     supported && checkpoint::uses_vpi(path).map_err(crate::outcome::input)?
                 } else {
                     supported
@@ -3084,10 +3084,12 @@ impl CliRecording {
         let quantum = session.quantum;
         let stop = session.stop;
         if let Some(save) = &mut save {
-            save.target = save
-                .target
-                .checked_mul(quantum.per_ps())
-                .ok_or("--save-at exceeds tick range")?;
+            save.target = match save.seconds {
+                Some(t) => quantum
+                    .decimal_tick(t)
+                    .ok_or("--save-at requires a whole tick in range")?,
+                None => stop.0,
+            };
             if save.target > stop.0 {
                 return Err("--save-at exceeds transient stop".into());
             }
@@ -3208,7 +3210,7 @@ impl Session {
             map.check_save()?;
         }
         let replay = flags
-            .get("--restore")
+            .get("--restart")
             .map(|path| checkpoint::Replay::load(Path::new(path), self.vpi))
             .transpose()?;
         let named_islands =
@@ -4239,6 +4241,19 @@ fn exchange(
         cut.report(circuit.bridge.solver().metrics().rollback_count, out)?;
     }
     if crate::outcome::json() && !matches!(recording.mode, RecordingMode::Verify) {
+        // Use the committed bridge history, excluding speculative rollbacks.
+        for i in 0..decks.len() {
+            let group = circuit.bridge.solver().group(i).unwrap();
+            let policy = crate::sim::report_policy(
+                &group.circuit.resolved_policy(&group.config)?,
+                false,
+                0,
+            )?;
+            let mut observed = crate::sim::determinism(group);
+            observed.thread_count = Some(circuit.workers);
+            observed.trajectory_hash = Some(format!("{:016x}", scalars.trajectory_hash));
+            crate::outcome::report().observe(Some(policy), observed);
+        }
         if !circuit.scalars.timing.is_empty() {
             let details = circuit
                 .scalars
@@ -4638,7 +4653,7 @@ mod tests {
         let flags = Flags::from([
             ("--sync".into(), "auto".into()),
             ("--sv-backend".into(), "icarus".into()),
-            ("--restore".into(), file.to_string_lossy().into_owned()),
+            ("--restart".into(), file.to_string_lossy().into_owned()),
         ]);
         fs::write(&file, b"ZAMSCOSIMCKP4abcdef123sync=vpi\n")?;
         assert!(!Clock::from_flags(&flags)?.vpi);

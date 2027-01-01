@@ -46,7 +46,7 @@ fn summary(text: &str) -> Json {
     let Json::Object(mut doc) = json::parse(text) else {
         panic!("expected report")
     };
-    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["schema"].string(), "zams.result/3");
     doc.remove("summary").unwrap()
 }
 
@@ -71,8 +71,8 @@ impl Fixture {
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
         let report = String::from_utf8(out.stdout).unwrap();
-        if let Some(pair) = args.windows(2).find(|p| p[0] == "--threads") {
-            report.replacen(&format!(r#""threads":{}}}"#, pair[1]), r#""threads":1}"#, 1)
+        if args.contains(&"--threads") {
+            crate::result::serial_provenance(&report)
         } else {
             report
         }
@@ -358,12 +358,14 @@ Rterm out 0 1k
             "route.dspf",
             "--probe",
             "v(out)",
-            "--format",
-            "json",
+            "--json",
         ]));
         let code = i32::from(!radians);
         let result = summary(&f.expect(&["why", "route.sp", "--spec", "ph > -1", "--json"], code));
-        assert_eq!(result["value"].number(), ac["measurements"]["ph"].number());
+        assert_eq!(
+            result["value"].number(),
+            ac["runs"].array()[0]["measurements"]["ph"].number()
+        );
         assert!(matches!(
             (&result["pass"], radians),
             (Json::True, true) | (Json::False, false)

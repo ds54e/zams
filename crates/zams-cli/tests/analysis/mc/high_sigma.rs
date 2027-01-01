@@ -317,10 +317,19 @@ fn ordinary_mc_still_accepts_disabled_variation_and_keeps_compact_rows() {
     d.write("Unvaried\n.param width=0\nV1 out 0 {agauss(1,width,1)}\n.end");
     let args = ["--runs", "2", "--probe", "v(out)"];
     assert_eq!(d.run("mc", &args), "run,v(out)\n0,1\n1,1\n");
-    assert_eq!(
-        d.run("mc", &[&args[..], &["--format", "json"]].concat()),
-        "{\"schema_version\":1,\"columns\":[\"run\",\"v(out)\"],\"rows\":[[0,1]\n,[1,1]\n]}\n"
-    );
+    let table = crate::table(&d.run("mc", &[&args[..], &["--json"]].concat()));
+    let names: Vec<_> = table["columns"]
+        .array()
+        .iter()
+        .map(|c| c["name"].string())
+        .collect();
+    assert_eq!(names, ["run", "v(out)"]);
+    let rows = table["rows"].array();
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.at(0), i as f64);
+        assert_eq!(row.at(1), 1.);
+    }
 }
 
 #[test]

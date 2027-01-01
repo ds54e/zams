@@ -39,15 +39,19 @@ fn forced_model_noise_sweep_is_byte_exact_in_input_order() {
     for flicker in [true, false] {
         let spectrum = |threads: &str, format: &str| {
             let mut args = pnoise(grid, threads);
-            args.extend(["--format", format]);
+            if format == "json" {
+                args.push("--json");
+            } else {
+                args.extend(["--format", format]);
+            }
             if flicker {
                 args.push("--flicker");
             }
-            b.ok(&args)
+            crate::wave_a::result::serial_provenance(&b.ok(&args))
         };
         let csv = spectrum("1", "csv");
         let report = spectrum("1", "json");
-        let table = json::parse(&report);
+        let table = json::sweep_table(&report);
         let rows = table["rows"].array();
         assert_eq!(rows.len(), grid.split(',').count());
         let mut lines = csv.lines();

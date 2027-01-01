@@ -7,7 +7,7 @@ individual findings.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.76.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.77.1/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --thread-set 1,4 --json`.
 
 ```json
 {
@@ -36,7 +36,7 @@ columns that `zams dc` writes before the probes, including names such as `temp`
 or `r1`. An unswept operating point has only probe columns. For AC use full
 CSV or a probe with magnitude or magnitude_db and/or phase_deg. Noise uses PSD columns.
 
-For worker comparisons, `--determinism-threads 1,4` requires identical CSV hashes. A smoke run without assertions is COMPLETED. A violated assertion or an unresolved measurement with a manifest bound is FAIL. An undecidable assertion or missing comparison evidence can produce INCONCLUSIVE. In JSON, each FAIL or INCONCLUSIVE case includes a `diagnostics` array. For a measurement violation, `failed_measurement` gives the name, value and applicable bounds or target and tolerance. For simulation errors inspect `zams why --netlist circuit.sp --live`. Static `why` alone can report findings and still exit 0.
+For worker comparisons, `--thread-set 1,4` requires identical CSV hashes. A smoke run without assertions is COMPLETED. A violated assertion or an unresolved measurement with a manifest bound is FAIL. An undecidable assertion or missing comparison evidence can produce INCONCLUSIVE. In JSON, each FAIL or INCONCLUSIVE case includes a `diagnostics` array. For a measurement violation, `failed_measurement` gives the name, value and applicable bounds or target and tolerance. For simulation errors inspect `zams why --netlist circuit.sp --live`. Static `why` alone can report findings and still exit 0.
 
 ## Diagnose convergence and check electrical rules
 

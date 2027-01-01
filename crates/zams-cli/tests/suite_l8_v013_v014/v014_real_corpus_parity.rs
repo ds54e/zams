@@ -70,7 +70,11 @@ fn native(dir: &Path, case: &Json, mode: &str) -> Trace {
     let id = case["id"].string();
     let probes = case["probes"].string();
     let run = |threads| {
-        let command = if mode == "op" { "dc" } else { mode };
+        let command = match mode {
+            "op" => "dc",
+            "tran" => "sim",
+            _ => mode,
+        };
         let mut args = vec![command, "--threads", threads, "--probe", probes];
         if mode == "dc" {
             args.extend(["--raw-out", "sweep.raw"]);
@@ -502,8 +506,8 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
         let file = dir.join("circuit.sp");
         fs::write(&file, &bad).unwrap();
 
-        // Static inspection reports findings successfully. A live solve and
-        // the ordinary analysis must both fail without printing a plausible CSV.
+        // Static inspection reports findings successfully. A live DC audit
+        // and strict analysis must fail without printing a plausible CSV.
         let inspection = zams(dir, &["why"]);
         assert!(inspection.status.success(), "{id}: {inspection:?}");
         assert!(inspection.stderr.is_empty(), "{id}: {inspection:?}");
@@ -515,12 +519,36 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
             card,
         );
         let command = if case["analysis"].string() == "tran" {
-            "tran"
+            "sim"
         } else {
             "dc"
         };
         let probe = case["probes"].string().split(',').next().unwrap();
-        for args in [&["why", "--live"][..], &[command, "--probe", probe]] {
+        let mut analysis = vec![command, "--probe", probe];
+        if matches!(id, "pex_chain" | "sky130_ldo" | "pex_dac") {
+            // Removing the gate feed or probing a passive island leaves a
+            // charge-conserving startup intact. Require strict DC to diagnose
+            // the broken wire, as the automatic live audit does.
+            let closed = zams(dir, &analysis);
+            assert!(closed.status.success(), "{id}: {closed:?}");
+            let diagnostic = String::from_utf8(closed.stderr).unwrap();
+            assert!(
+                diagnostic.contains("passive charge closure"),
+                "{id}: {diagnostic}"
+            );
+            if id == "pex_dac" {
+                assert!(
+                    diagnostic.contains("passive charge closure at out"),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("artificial shunt 0.0 S"),
+                    "{diagnostic}"
+                );
+            }
+            analysis.push("--strict-dc-float");
+        }
+        for args in [&["why", "--live"][..], &analysis] {
             let failure = zams(dir, args);
             assert_eq!(failure.status.code(), Some(4), "{id} {args:?}: {failure:?}");
             assert!(failure.stdout.is_empty(), "{id} {args:?}: {failure:?}");

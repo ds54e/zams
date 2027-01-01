@@ -947,8 +947,7 @@ fn hb_single_offset_explicit_band_includes_the_lorentzian_core() {
             "0,1e-4",
             "--sens",
             "Ictrl,Vsense",
-            "--format",
-            "json",
+            "--json",
         ],
     );
     assert!(
@@ -956,7 +955,7 @@ fn hb_single_offset_explicit_band_includes_the_lorentzian_core() {
         "{out:?}"
     );
     let json = super::json::parse(&success(out));
-    let rows = json["rows"].array();
+    let rows = json["runs"].array()[0]["table"]["rows"].array();
     assert_eq!(rows.len(), 2);
     for (row, (source, unit)) in rows.iter().zip([("ictrl", "Hz/A"), ("vsense", "Hz/V")]) {
         let (f0, c) = (row.at(2), row.at(3));

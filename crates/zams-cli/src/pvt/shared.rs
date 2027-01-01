@@ -27,13 +27,13 @@ fn options(corner: &Corner) -> Option<Flags> {
             "--temp",
             "--param-seed",
             "--threads",
-            "--json-out",
+            "--json",
             "--osdi",
         ],
     )
     .ok()??;
-    if flags.get("--json-out").is_some_and(|path| path != "-") {
-        return None;
+    if crate::outcome::json() {
+        flags.insert("--json".into(), String::new());
     }
     flags.insert("info command".into(), "sim".into());
     Some(flags)
@@ -113,6 +113,10 @@ impl Template {
 }
 
 struct Row {
+    evidence: Option<(
+        zams_api::result_v3::ResolvedPolicy,
+        zams_api::result_v3::Determinism,
+    )>,
     body: String,
     log: Vec<u8>,
 }
@@ -128,7 +132,7 @@ fn transient(
         return Err("requires independent sim".into());
     }
     let circuit = template.bind(deck)?;
-    let json = flags.contains_key("--json-out");
+    let json = flags.contains_key("--json");
     let mut labels = waveform_labels(axes);
     let mut signals = Vec::new();
     if let Some(list) = flags.get("--probe") {
@@ -176,7 +180,8 @@ fn transient(
             .collect::<Vec<_>>();
         sim::append_csv_fields(&mut line, &coords);
     }
-    let (mut config, _) = sim::measurement_config(deck, &circuit, flags, stop)?;
+    let (mut config, _) =
+        crate::solver_options::Surface::Study.measurement_config(deck, &circuit, flags, stop)?;
     if config.noise_fmax.is_some() {
         return Err("requires independent noise stream".into());
     }
@@ -185,7 +190,7 @@ fn transient(
     } else {
         1
     };
-    config.observe_trajectory_hash = false;
+    config.observe_trajectory_hash = crate::outcome::json();
     let resistances = deck.resistances(&circuit)?;
     let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
     // Probes on purely algebraic decks request projection on the print
@@ -270,8 +275,19 @@ fn transient(
     }
     measures.report(&mut log)?;
     if !json {
-        return Ok(Row { body, log });
+        return Ok(Row {
+            body,
+            log,
+            evidence: None,
+        });
     }
+    let evidence = if crate::outcome::json() {
+        let policy = sim::append_run_policy(&mut metadata, &sim, false, 0)?;
+        sim::append_ordering(&mut metadata, &sim);
+        Some((policy, sim::determinism(&sim)))
+    } else {
+        None
+    };
     let stats = sim.tral_stats();
     let body = format!(
         r#"{{"tstop":{stop:e},"t_last":{stop:e},"tral_enabled":{},"latent_hits":{},"active_evals":{}{metadata}{}}}"#,
@@ -280,7 +296,11 @@ fn transient(
         stats.active_evals,
         measures.fields()
     );
-    Ok(Row { body, log })
+    Ok(Row {
+        body,
+        log,
+        evidence,
+    })
 }
 
 fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
@@ -289,7 +309,11 @@ fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
     if json {
         body.push_str(r#"{"runs":["#);
     }
+    let mut outcome = crate::outcome::Outcome::default();
     for (i, row) in rows.into_iter().enumerate() {
+        if let Some((policy, d)) = row.evidence {
+            outcome.observe(Some(policy), d);
+        }
         if json && i != 0 {
             body.push(',');
         }
@@ -298,7 +322,7 @@ fn report(rows: Vec<Row>, json: bool) -> Option<Output> {
     }
     if json {
         body.push_str("]}");
-        body = crate::machine::render("sim", &body, &Default::default(), false).ok()?;
+        body = crate::machine::render("sim", &body, &outcome, false).ok()?;
     }
     Some(Output {
         status: Default::default(),
@@ -315,9 +339,6 @@ pub(super) fn reports(corners: &[Corner], jobs: usize) -> Option<Vec<Output>> {
     let cards = load(first)?;
     let plan = DeckPlan::new(&cards, first, None).ok()?;
     if corners.len() == 1 && plan.template.point_count() == 1 {
-        return None;
-    }
-    if !sim::check_solver_environment().ok()?.1.is_empty() {
         return None;
     }
     let template = Template::new(&plan)?;
@@ -344,7 +365,7 @@ pub(super) fn reports(corners: &[Corner], jobs: usize) -> Option<Vec<Output>> {
         .ok()?;
         report(
             rows.into_iter().collect::<Option<_>>()?,
-            flags.contains_key("--json-out"),
+            flags.contains_key("--json"),
         )
     };
     if corners.len() == 1 {
@@ -484,7 +505,20 @@ Vdd dd 0 {{vcc}}
                     for (row, corner) in rows.iter().zip(&sweep) {
                         let expected = &previews[usize::from(corner.file == corners[1].file)];
                         assert!(row.status.success());
-                        assert_eq!(row.stdout, expected.body.as_bytes());
+                        let body = if flags[0].contains_key("--json") {
+                            let mut report = outcome::Outcome::default();
+                            let (policy, d) = expected.evidence.clone().unwrap();
+                            report.observe(Some(policy), d);
+                            crate::machine::render(
+                                "sim",
+                                &format!(r#"{{"runs":[{}]}}"#, expected.body),
+                                &report,
+                                false,
+                            )?
+                        } else {
+                            expected.body.clone()
+                        };
+                        assert_eq!(row.stdout, body.as_bytes());
                         assert_eq!(row.stderr, expected.log);
                     }
                 }
@@ -505,7 +539,7 @@ Vdd dd 0 {{vcc}}
                 ("--probe".into(), "v(out)".into()),
                 ("--set".into(), "vcc=1,1.1".into()),
                 ("--temp".into(), "-20,85".into()),
-                ("--json-out".into(), "-".into()),
+                ("--json".into(), String::new()),
             ],
         }];
         let shared = reports(&corners, 4).expect("supported in-process sweep");

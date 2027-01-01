@@ -44,8 +44,8 @@ endmodule"#,
             "{stdout}"
         );
     }
-    run("saved", &["--save-at", "4", "dac.ckpt"]);
-    run("resume", &["--restore", "dac.ckpt"]);
+    run("saved", &["--save-at", "4ps", "--save-state", "dac.ckpt"]);
+    run("resume", &["--restart", "dac.ckpt"]);
     b.put(
         "map.json",
         r#"{"schema_version":3,"structure":{"ports":{"io_real":[{"sense_port":"pad","node":"pad","g_port":"pad__g","j_port":"pad__j"}]}}}"#,
@@ -61,7 +61,7 @@ module sar(input [63:0] pad, output [63:0] pad__g, pad__j);
 endmodule"#,
     );
     b.recording("dut.sp", "sar", "packed", &args[..2]);
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         let oracle = b.bytes(&format!("packed.{ext}"));
         for name in ["cold", "saved", "resume"] {
             assert!(b.bytes(&format!("{name}.{ext}")) == oracle, "{name}.{ext}");
@@ -96,7 +96,7 @@ fn all_driver_permutations_preserve_picoamp_residual() {
             "dac",
             &["--xezim-bin", bin.to_str().unwrap(), "--mode", "sampled"],
         );
-        let mut wave = b.wave("dac.xwf2");
+        let mut wave = b.wave("dac.zwf");
         for (label, expected) in [("r(pad__j)", 1e-12_f64), ("r(pad__g)", 0.375)] {
             let samples = column(&mut wave, label);
             assert_eq!(samples.len(), 13);
@@ -135,7 +135,7 @@ fn malformed_drivers_cannot_publish() {
             !out.status.success() && err.contains("COSIM-UDN-DRIVER"),
             "{drive}: {err}"
         );
-        for file in ["cosim.xwf2", "cosim.events"] {
+        for file in ["cosim.zwf", "cosim.events"] {
             assert!(!b.0.join(file).exists());
         }
     }
@@ -175,7 +175,7 @@ endmodule"#,
         !out.status.success() && err.contains("COSIM-UDN-TERNARY"),
         "{err}"
     );
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
 }
 
 #[test]
@@ -257,9 +257,9 @@ endmodule"#
         b.recording("dut.sp", "sar", name, &args);
     }
     // With a 4 ohm load, check both branches and the return to the first.
-    let v = column(&mut b.wave("ternary.xwf2"), "r(pad)");
+    let v = column(&mut b.wave("ternary.zwf"), "r(pad)");
     assert_eq!([v[1], v[5], v[11]], [0.5, low_voltage, 0.5]);
-    for ext in ["xwf2", "events"] {
+    for ext in ["zwf", "events"] {
         assert!(
             b.bytes(&format!("ternary.{ext}")) == b.bytes(&format!("enabled.{ext}")),
             "{ternary}: {ext} differs"
@@ -318,7 +318,7 @@ fn command_peer_without_runtime_canary_is_rejected() {
     let out = b.cosim("dut.sp", &["--sv-backend", "cmd", "--sv-bin", "./peer"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-UDN-BACKEND"));
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn array_guards_before_launch() {
             !out.status.success() && err.contains("COSIM-UDN-PORT"),
             "{port}: {err}"
         );
-        assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+        assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
     };
     let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","nodes":["pad","pad"]}]}}}"#;
     for shape in [
@@ -459,7 +459,7 @@ endmodule"#,
         &["--xezim-bin", bin.to_str().unwrap(), "--mode", "sampled"],
     );
     assert!(stdout.contains("read 0.5 128 -1"), "{stdout}");
-    let mut wave = b.wave("array.xwf2");
+    let mut wave = b.wave("array.zwf");
     for i in 0..256 {
         let j = (i + 1) as f64;
         for (suffix, value) in [("", j / 2.), ("__g", 1.), ("__j", j)] {
@@ -490,7 +490,7 @@ endmodule"#,
         !out.status.success() && err.contains("COSIM-UDN-DRIVER: p[1]"),
         "{err}"
     );
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
 }
 
 #[test]
@@ -581,8 +581,8 @@ fn dual_ldo(cmos: bool) {
                 &[
                     "--threads",
                     threads,
-                    "--wave",
-                    &format!("{id}.xwf2"),
+                    "--wave-out",
+                    &format!("{id}.zwf"),
                     "--event-log",
                     &format!("{id}.events"),
                 ],
@@ -628,14 +628,14 @@ fn dual_ldo(cmos: bool) {
             residual.to_bits()
         });
         if id == "cold" {
-            let sensed = column(&mut b.wave("cold.xwf2"), "r(ldo[0])")[76].to_bits();
+            let sensed = column(&mut b.wave("cold.zwf"), "r(ldo[0])")[76].to_bits();
             assert!(
                 stdout.contains(&format!("overlap {sensed:016x} {sensed:016x}")),
                 "{stdout}"
             );
         }
         if id != "cold" {
-            for ext in ["xwf2", "events"] {
+            for ext in ["zwf", "events"] {
                 assert!(
                     b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("cold.{ext}")),
                     "{name} {id}.{ext} differs"
@@ -650,7 +650,7 @@ fn dual_ldo(cmos: bool) {
         )
     };
     let cold = run("cold", "1", &[]);
-    let mut wave = b.wave("cold.xwf2");
+    let mut wave = b.wave("cold.zwf");
     let time = column(&mut wave, "time_s");
     let values: Vec<_> = probes
         .iter()
@@ -711,8 +711,15 @@ fn dual_ldo(cmos: bool) {
         for cut in ["50", "80", "205"] {
             let id = format!("t{threads}_{cut}");
             let file = format!("{id}.ckp");
-            assert_eq!(run(&id, threads, &["--save-at", cut, &file]), cold);
-            assert_eq!(run(&format!("r{id}"), threads, &["--restore", &file]), cold);
+            assert_eq!(
+                run(
+                    &id,
+                    threads,
+                    &["--save-at", &format!("{}ps", cut), "--save-state", &file]
+                ),
+                cold
+            );
+            assert_eq!(run(&format!("r{id}"), threads, &["--restart", &file]), cold);
         }
     }
 }

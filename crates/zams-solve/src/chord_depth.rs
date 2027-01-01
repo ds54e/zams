@@ -587,8 +587,10 @@ fn validates_depth_and_hashes_config_before_first_step() -> Result<()> {
     for depth in 2..=4 {
         sim.config.chord_depth = depth;
         let cp = sim.checkpoint(&[])?;
+        let base = make(1)?.test_params_with_policy(Some(&sim))?;
+        assert_ne!(base, default.static_params_hash());
         let tagged = |tag, value| {
-            let mut hash = crate::fingerprint::Digest(default.static_params_hash());
+            let mut hash = crate::fingerprint::Digest(base);
             hash.words(&[u64::from_le_bytes(tag), value]);
             hash.0
         };
@@ -604,7 +606,7 @@ fn validates_depth_and_hashes_config_before_first_step() -> Result<()> {
     let depth = sim.checkpoint(&[])?;
     sim.config.step_ladder = true;
     sim.config.condense = true;
-    let mut all = crate::fingerprint::Digest(default.static_params_hash());
+    let mut all = crate::fingerprint::Digest(make(1)?.test_params_with_policy(Some(&sim))?);
     for (tag, value) in [(*b"STEPGRID", 8), (*b"CHORDDEP", 4), (*b"CONDENSE", 1)] {
         all.words(&[u64::from_le_bytes(tag), value]);
     }

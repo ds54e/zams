@@ -50,7 +50,7 @@ impl Bench {
             .unwrap()
     }
     fn trace(&self) -> [Vec<u8>; 2] {
-        ["cosim.xwf2", "cosim.events"].map(|p| self.bytes(p))
+        ["cosim.zwf", "cosim.events"].map(|p| self.bytes(p))
     }
     fn edges(&self, port: &str) -> Vec<f64> {
         String::from_utf8(self.bytes("cosim.events"))
@@ -67,7 +67,7 @@ impl Bench {
             .collect()
     }
     fn column(&self, label: &str) -> Vec<u64> {
-        let mut r = Reader::open(fs::File::open(self.0.join("cosim.xwf2")).unwrap()).unwrap();
+        let mut r = Reader::open(fs::File::open(self.0.join("cosim.zwf")).unwrap()).unwrap();
         let col = r.labels().iter().position(|l| l == label).unwrap();
         r.samples(col, 0..r.rows())
             .unwrap()
@@ -277,7 +277,7 @@ fn per_island_pex_matches_analytic_delay() {
     };
     b.put("dut.sv", "module dut(input s,t); endmodule\n");
     b.put("inputs/map.json", map);
-    success(run(&["--save-at", "50", "checkpoint"]));
+    success(run(&["--save-at", "50ps", "--save-state", "checkpoint"]));
     for (pin, rc) in [("s", 1000.), ("t", 2000.)] {
         let delay = b.edges(pin)[1] - 1.005;
         let expected = rc * std::f64::consts::LN_2;
@@ -287,10 +287,10 @@ fn per_island_pex_matches_analytic_delay() {
         );
     }
     let plain = b.column("v(a.out)");
-    assert!(!run(&["--wave", "inputs/x.spef"]).status.success());
+    assert!(!run(&["--wave-out", "inputs/x.spef"]).status.success());
     assert_eq!(b.bytes("inputs/x.spef"), spef.as_bytes());
     b.put("inputs/x.spef", &spef.replace("1 out 1", "1 out 2"));
-    assert!(!run(&["--restore", "checkpoint"]).status.success());
+    assert!(!run(&["--restart", "checkpoint"]).status.success());
     b.put("inputs/x.spef", spef);
     let solo = map
         .replace(r#","b":{"deck":"d.sp","parasitics":"x.spef"}"#, "")
@@ -299,7 +299,7 @@ fn per_island_pex_matches_analytic_delay() {
     b.put("dut.sv", "module dut(input s); endmodule\n");
     success(run(&[]));
     assert_eq!(plain, b.column("v(a.out)"));
-    for file in ["cosim.events", "cosim.xwf2"] {
+    for file in ["cosim.events", "cosim.zwf"] {
         fs::remove_file(b.0.join(file)).unwrap();
     }
     let extracted = solo.replace("\"d.sp\"", r#"{"deck":"d.sp","parasitics":"x.spef"}"#);
@@ -341,7 +341,7 @@ fn per_island_pex_matches_analytic_delay() {
             !o.status.success() && String::from_utf8_lossy(&o.stderr).contains(expected),
             "{json}: {o:?}"
         );
-        for file in ["cosim.events", "cosim.xwf2"] {
+        for file in ["cosim.events", "cosim.zwf"] {
             assert!(!b.0.join(file).exists());
         }
     }
@@ -364,12 +364,21 @@ fn checkpoint_crosses_the_scheduler_change() {
     };
     // The pre-MAP3 image binds the obsolete raw map bytes.
     assert!(!b
-        .run(&["--mode", "sampled", "--restore", "old"])
+        .run(&["--mode", "sampled", "--restart", "old"])
         .status
         .success());
-    let full = run(&["--save-at", "1", "first"]);
-    assert!(full == run(&["--restore", "first", "--save-at", "85", "next"]));
-    assert!(full == run(&["--restore", "next"]));
+    let full = run(&["--save-at", "1ps", "--save-state", "first"]);
+    assert!(
+        full == run(&[
+            "--restart",
+            "first",
+            "--save-at",
+            "85ps",
+            "--save-state",
+            "next"
+        ])
+    );
+    assert!(full == run(&["--restart", "next"]));
 }
 
 #[test]
@@ -494,7 +503,7 @@ for t in (0,3):
                 assert!(!err.contains("EOF awaiting V4 layout"), "{err}");
             }
             assert!(!b.0.join("digest").exists());
-            assert!(!b.0.join("cosim.xwf2").exists());
+            assert!(!b.0.join("cosim.zwf").exists());
         }
     }
 }

@@ -77,7 +77,7 @@ fn full_scale_xwf2() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("xwf2-scale-{}-{stamp}.xwf2", std::process::id()));
+    let path = std::env::temp_dir().join(format!("xwf2-scale-{}-{stamp}.zwf", std::process::id()));
     let mut labels: Vec<_> = (0..1025).map(|i| i.to_string()).collect();
     labels[0] = "time_s".into();
     let mut w = Writer::new(File::create_new(&path).unwrap(), &labels).unwrap();

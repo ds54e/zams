@@ -315,6 +315,8 @@ mod tests {
         let sidecar = path.with_added_extension("sha256");
         fs::write(&path, b"original")?;
         fs::write(&sidecar, osdi_sha256(&path)?)?;
+        #[cfg(not(target_os = "linux"))]
+        zams_osdi::set_staging_directory(std::env::temp_dir());
         with_inspection_receipts(|| {
             verify_osdi_digest(&path, false)?;
             fs::remove_file(sidecar)?;

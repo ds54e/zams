@@ -1454,6 +1454,130 @@ fn large_osdi_turn_on_gives_gmin_the_full_thread_budget() -> Result<()> {
     Ok(())
 }
 
+fn cross_coupled_pair(b: &mut CircuitBuilder, dd: Node, q: Node, qb: Node) {
+    use crate::MosType::{Nmos, Pmos};
+    for (d, g) in [(q, qb), (qb, q)] {
+        b.mos1(Mos1::new(Pmos, d, g, dd, dd));
+        b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+    }
+}
+
+#[test]
+fn damped_gmin_splits_independent_unstable_pairs_and_releases_the_seed() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("rail");
+    b.voltage(dd, GROUND, Source::Dc(1.8));
+    let mut pairs = Vec::new();
+    for _ in 0..3 {
+        let q = b.private_node();
+        let qb = b.private_node();
+        cross_coupled_pair(&mut b, dd, q, qb);
+        pairs.push((q, qb));
+    }
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    let mut mid = c.initial();
+    mid[dd.0] = 1.8;
+    for &(q, qb) in &pairs {
+        mid[q.0] = 0.9;
+        mid[qb.0] = 0.9;
+    }
+    let j = path.tangent(&mid)?;
+    assert_eq!(path.unstable_pairs(&j).count(), pairs.len());
+    let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+    assert_eq!(split_pairs, pairs.len());
+    for (q, qb) in pairs {
+        assert!((root[q.0] - root[qb.0]).abs() > 1.7);
+    }
+    assert!(path.stable_feedback(&path.tangent(&root)?));
+    assert!(c.accept_dc_root(0., &root, DcTerms::CLEAN).is_ok());
+    Ok(())
+}
+
+#[test]
+fn damped_gmin_splits_follow_latch_bias_in_both_row_orders() -> Result<()> {
+    for delta in [1e-8_f64, -1e-8] {
+        for reversed in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let dd = b.node("rail");
+            b.voltage(dd, GROUND, Source::Dc(1.8));
+            let first = b.node(if reversed { "qb" } else { "q" });
+            let second = b.node(if reversed { "q" } else { "qb" });
+            cross_coupled_pair(&mut b, dd, first, second);
+            let (q, qb) = if reversed {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            b.current(qb, q, Source::Dc(delta));
+            let c = b.build()?;
+            let stop = AtomicBool::new(false);
+            let mut path = search(&c, &stop);
+            let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+            let diff = root[q.0] - root[qb.0];
+            assert_eq!(split_pairs, 1, "delta={delta} reversed={reversed}");
+            assert!(
+                diff * delta.signum() > 1.7,
+                "delta={delta} reversed={reversed} diff={diff}"
+            );
+            assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn damped_gmin_split_fully_releases_a_high_impedance_node() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("rail");
+    b.voltage(dd, GROUND, Source::Dc(1.8));
+    let q = b.node("q");
+    let qb = b.node("qb");
+    cross_coupled_pair(&mut b, dd, q, qb);
+    let weak = b.node("weak");
+    b.resistor(weak, GROUND, 1e12);
+    b.current(GROUND, weak, Source::Dc(1e-13));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = search(&c, &stop);
+    let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+    assert_eq!(split_pairs, 1);
+    assert!((root[q.0] - root[qb.0]).abs() > 1.7);
+    // Even the last 1e-18 S continuation shunt would lose about 1e-7 V.
+    assert!((root[weak.0] - 0.1).abs() < 1e-12);
+    assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+    Ok(())
+}
+
+#[test]
+fn damped_gmin_anchor_releases_weak_nodes_and_rejects_a_missing_path() -> Result<()> {
+    for conductance in [1e-12, 1e-13, 0.] {
+        let mut b = CircuitBuilder::new();
+        let drain = b.node("drain");
+        let mut mos = Mos1::new(crate::MosType::Nmos, drain, GROUND, GROUND, GROUND);
+        mos.gmin = conductance;
+        mos.isat = 0.;
+        b.mos1(mos);
+        b.current(GROUND, drain, Source::Dc(1e-13));
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let trial = path.gmin_with_damped_anchor(&c.initial());
+        if conductance == 0. {
+            assert!(trial.is_err());
+            continue;
+        }
+        // Leaving even a pS in the equation would change either voltage.
+        let (x, split_pairs) = trial?;
+        assert_eq!(split_pairs, 0);
+        assert!((x[drain.0] - 1e-13 / conductance).abs() < 1e-12);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        assert_eq!(c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap().open, 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn cold_osdi_gmin_returns_the_factor_for_the_next_dc_solve() -> Result<()> {
     let c = cold_osdi_cutoff_circuit(false, 4096, 256)?;

@@ -125,11 +125,7 @@ fn macro_hidden_limit_requires_a_declared_unchanged_output() {
                 "{out:?}"
             );
             assert_eq!(fs::read_to_string(dir.0.join("cell.lib")).unwrap(), lib);
-            String::from_utf8(out.stdout).unwrap().replacen(
-                &format!(r#""threads":{workers}"#),
-                r#""threads":1"#,
-                1,
-            )
+            crate::result::serial_provenance(std::str::from_utf8(&out.stdout).unwrap())
         });
         assert_eq!(one, four);
     }

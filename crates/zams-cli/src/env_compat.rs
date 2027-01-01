@@ -7,6 +7,69 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const PREFIX: &str = "ZAMS_";
+
+// Exact suffixes from the startup manifest, including named TEST_* and
+// REQUIRE_* harness settings. Retired solver overrides are excluded.
+pub(crate) const STARTUP_ALLOWLIST: &[&str] = &[
+    // class_a_locator
+    "CACHE_DIR",
+    "DIGITAL_BIN",
+    "OPENVAF_BIN",
+    "OSDI_DIR",
+    "SKY130_MODELS",
+    // class_b_passthrough
+    "BIN",
+    "BUILD_SHA",
+    "CELOX_RUNNER",
+    "DEST",
+    "ENTRY",
+    "FST_INSPECT",
+    "INSTALL_DIR",
+    "REFERENCE_HOST_TIMEOUT",
+    "REQUIRE_B01_PROFILE",
+    "REQUIRE_CELOX",
+    "REQUIRE_FSTAPI",
+    "REQUIRE_FST_ORACLE",
+    "REQUIRE_NGSPICE",
+    "REQUIRE_OPENSTA",
+    "REQUIRE_OSDI",
+    "REQUIRE_PDK_BUNDLES",
+    "REQUIRE_STA",
+    "REQUIRE_VALGRIND",
+    "REQUIRE_VERILATOR",
+    "REQUIRE_VERYL",
+    "REQUIRE_XEZIM",
+    "TEST_CLI",
+    "TEST_OBJCACHE",
+    "TEST_OBJECTS",
+    "TIER3_DIR",
+    "VPI_MUTE_STDOUT",
+    "VPI_SOCK",
+    "VPI_STDOUT_FD",
+    "ZIP",
+    "ZLIB_INCLUDE",
+    // delete_wave2_v0781
+    "LIB",
+];
+
+/// Inspect names only. Do not copy environment values into diagnostics.
+pub(crate) fn validate_startup(names: impl IntoIterator<Item = OsString>) -> crate::Result<()> {
+    for name in names {
+        if let Some(suffix) = name.as_encoded_bytes().strip_prefix(PREFIX.as_bytes()) {
+            if !STARTUP_ALLOWLIST
+                .iter()
+                .any(|allowed| suffix == allowed.as_bytes())
+            {
+                return Err(
+                    crate::Exit::Usage.error(format!("unsupported environment variable {name:?}"))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reject malformed arguments before either binary can act on a partial command.
 pub fn arguments() -> Result<Vec<String>, String> {
     // Even commands that only hit an in-memory cache must reject relative
@@ -53,11 +116,7 @@ pub struct Setting(&'static [&'static str]);
 pub const OSDI_DIR: Setting = Setting(&["ZAMS_OSDI_DIR"]);
 pub const OPENVAF_BIN: Setting = Setting(&["ZAMS_OPENVAF_BIN"]);
 pub const SKY130_MODELS: Setting = Setting(&["ZAMS_SKY130_MODELS"]);
-pub const SV_BACKEND: Setting = Setting(&["ZAMS_SV_BACKEND"]);
 pub const DIGITAL_BIN: Setting = Setting(&["ZAMS_DIGITAL_BIN"]);
-pub const VERYL_RUNNER: Setting = Setting(&["ZAMS_VERYL_RUNNER"]);
-/// Only the external Xezim executable has a non-Zams fallback.
-pub const SV_BIN: Setting = Setting(&["ZAMS_SV_BIN", "XEZIM_BIN"]);
 pub const CACHE_DIR: Setting = Setting(&["ZAMS_CACHE_DIR"]);
 
 impl Setting {
@@ -158,24 +217,9 @@ mod tests {
 
     #[test]
     fn preferred_name_wins_and_empty_or_missing_values_fall_back() {
-        assert_eq!(
-            SV_BIN.lookup(|key| (key != "ZAMS_SV_BIN").then(|| key.into())),
-            Some(("XEZIM_BIN", "XEZIM_BIN".into()))
-        );
-        for setting in [
-            OSDI_DIR,
-            OPENVAF_BIN,
-            SKY130_MODELS,
-            DIGITAL_BIN,
-            VERYL_RUNNER,
-            SV_BACKEND,
-            SV_BIN,
-            CACHE_DIR,
-        ] {
-            assert!(setting.0[0].starts_with("ZAMS_"));
-            if setting.0 != SV_BIN.0 {
-                assert_eq!(setting.0.len(), 1);
-            }
+        for setting in [OSDI_DIR, OPENVAF_BIN, SKY130_MODELS, DIGITAL_BIN, CACHE_DIR] {
+            assert!(setting.0[0].starts_with(PREFIX));
+            assert_eq!(setting.0.len(), 1);
             for (i, &name) in setting.0.iter().enumerate() {
                 for missing in [None, Some(OsString::new())] {
                     let selected = setting.lookup(|key| {

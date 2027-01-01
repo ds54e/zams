@@ -12,13 +12,13 @@ fn default_fundamental_node_differential_and_branch() {
     let b = Bench::new();
     for (probe, sign) in [("v(out)", 1.), ("V(out,in)", -1.), ("I(Vin)", -1.)] {
         let run = |extra: &[&str]| {
-            let mut flags = vec!["--sens", probe, "--format", "json"];
+            let mut flags = vec!["--sens", probe, "--json"];
             flags.extend(extra);
             success(b.analysis("hb", "divider.sp", DIVIDER, &flags))
         };
         let output = run(&[]);
         assert_eq!(output, run(&["--sens-harmonics", "1"]));
-        let table = json::parse(&output);
+        let table = json::sweep_table(&output);
         let rows = table["rows"].array();
         assert_eq!(rows.len(), 5);
         for row in rows {
@@ -63,9 +63,9 @@ D1 b lo dm
 .model dm d is=1e-14 rs=5
 .end"
         );
-        let mut args = vec!["--fund", "1meg", "--harmonics", k, "--format", "json"];
+        let mut args = vec!["--fund", "1meg", "--harmonics", k, "--json"];
         args.extend(flags);
-        let table = json::parse(&success(b.analysis(cmd, "detector.sp", &deck, &args)));
+        let table = json::sweep_table(&success(b.analysis(cmd, "detector.sp", &deck, &args)));
         let row = table["rows"]
             .array()
             .iter()
@@ -92,19 +92,22 @@ D1 b lo dm
 fn zero_bin_keeps_complex_derivative_and_repeated_rows_in_order() {
     let b = Bench::new();
     let run = |fmt| {
-        success(b.analysis(
-            "hb",
-            "divider.sp",
-            DIVIDER,
-            &[
-                "--sens",
-                "v(out)",
-                "--sens-harmonics",
-                "0,1,0",
-                "--format",
-                fmt,
-            ],
-        ))
+        success(
+            b.analysis(
+                "hb",
+                "divider.sp",
+                DIVIDER,
+                &[
+                    &["--sens", "v(out)", "--sens-harmonics", "0,1,0"][..],
+                    if fmt == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "csv"]
+                    },
+                ]
+                .concat(),
+            ),
+        )
     };
     let csv = run("csv");
     let rows: Vec<_> = csv
@@ -133,19 +136,22 @@ Vin in 0 SIN({bias} 1 1meg)
 Bamp out 0 V={scale}*({bias}+2*(v(in)-{bias})-0.1*(v(in)-{bias})^3+{quadratic}*(v(in)-{bias})^2)
 .hb 1meg 5"
         );
-        success(b.analysis(
-            "hb",
-            "cubic.sp",
-            &deck,
-            &[
-                "--sens",
-                "v(out)",
-                "--sens-harmonics",
-                harmonics,
-                "--format",
-                format,
-            ],
-        ))
+        success(
+            b.analysis(
+                "hb",
+                "cubic.sp",
+                &deck,
+                &[
+                    &["--sens", "v(out)", "--sens-harmonics", harmonics][..],
+                    if format == "json" {
+                        &["--json"]
+                    } else {
+                        &["--format", "csv"]
+                    },
+                ]
+                .concat(),
+            ),
+        )
     };
     for scale in [1., 1e-8] {
         for bias in [0, 1] {
@@ -165,7 +171,7 @@ Bamp out 0 V={scale}*({bias}+2*(v(in)-{bias})-0.1*(v(in)-{bias})^3+{quadratic}*(
         }
         // This bin remains resolved even when its absolute amplitude falls below epsilon.
         let weak = run(1, scale, 1e-8, "2", "json");
-        let table = json::parse(&weak);
+        let table = json::sweep_table(&weak);
         let offset = table["rows"]
             .array()
             .iter()

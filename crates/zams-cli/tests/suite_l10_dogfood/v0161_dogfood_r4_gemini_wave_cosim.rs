@@ -260,14 +260,14 @@ endmodule
         "--vcd-out",
         "live.vcd",
         "--wave-out",
-        "w.xwf2",
+        "w.zwf",
         "--event-log",
         "e.events",
     ]));
     c.ok(&[
         "wave",
         "export",
-        "w.xwf2",
+        "w.zwf",
         "--format",
         "vcd",
         "--events",
@@ -739,7 +739,7 @@ module dut(input logic clk, output logic q); assign q = clk; endmodule
         "--tick",
         "100fs",
         "--wave-out",
-        "w.xwf2",
+        "w.zwf",
         "--event-log",
         "e.events",
     ]);
@@ -748,7 +748,7 @@ module dut(input logic clk, output logic q); assign q = clk; endmodule
     let replay = c.run(&[
         "wave",
         "export",
-        "w.xwf2",
+        "w.zwf",
         "--format",
         "vcd",
         "--events",

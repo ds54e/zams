@@ -10,20 +10,20 @@ use zams_solve::{passive::touchstone64, Complex64 as Z};
 #[test]
 fn network_and_report_collisions_precede_deck_loading_in_both_spellings() {
     let f = Fixture::new("");
-    let path = f.0.join("old.ts");
+    let path = f.0.join("old.json");
     fs::write(&path, "previous").unwrap();
     for cmd in ["sp", "hb"] {
         for flags in [
-            &["--touchstone=old.ts", "--json-out=./old.ts"][..],
-            &["--touchstone=./old.ts", "--json-out", "old.ts"],
-            &["--json-out=old.ts", "--touchstone", "./old.ts"],
-            &["--touchstone", "old.ts", "--json-out", "./old.ts"],
+            &["--touchstone", "old.json", "--out", "./old.json"][..],
+            &["--touchstone", "./old.json", "-o", "old.json"],
+            &["--out", "old.json", "--touchstone", "./old.json"],
+            &["-o", "./old.json", "--touchstone", "old.json"],
         ] {
             reject(
                 &f,
                 &[&[cmd, "missing.sp"][..], flags].concat(),
                 2,
-                "--touchstone and --json-out",
+                "output would overwrite input",
             );
         }
     }
@@ -224,8 +224,8 @@ fn sprim_skips_an_l_card_title_and_matches_sp_with_more_nodes_than_inductors() {
     // Both L terminals are internal nodes. SP accepts only positive frequencies.
     let sp = format!("{deck}P1 a 0\nP2 b 0\n.sp lin 100 10meg 1g 0\n.end\n");
     fs::write(f.0.join("direct.sp"), sp).unwrap();
-    let direct = parse(&f.run(&["sp", "direct.sp", "--format", "json"], 0));
-    let rows = direct["rows"].array();
+    let direct = parse(&f.full_report(&["sp", "direct.sp"]));
+    let rows = direct.table()["rows"].array();
     assert_eq!((data.samples().len(), rows.len()), (101, 100));
     for (sample, row) in data.samples()[1..].iter().zip(rows) {
         assert!((sample.freq_hz - row.at(0)).abs() < 1e-6);
@@ -278,7 +278,7 @@ fn invalid_sprim_controls_and_failed_certification_preserve_existing_output() {
     }
     for (flag, value) in [
         ("--threads", "0"),
-        ("--threads", "21"),
+        ("--threads", "257"),
         ("--fmax", "0"),
         ("--fmax", "NaN"),
         ("--rtol", "0"),

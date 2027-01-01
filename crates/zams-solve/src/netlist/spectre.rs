@@ -339,7 +339,7 @@ impl SpiceTemplate {
                 source: Some(origin.clone()),
             });
         }
-        Self::from_cards(cards, Some(&scopes[0].params))
+        Self::from_cards(cards, Some(&scopes[0].params), Default::default())
     }
 }
 

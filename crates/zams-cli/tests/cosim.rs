@@ -84,9 +84,9 @@ impl Bench {
         success(self.recording_output(deck, top, id, options))
     }
     fn recording_output(&self, deck: &str, top: &str, id: &str, options: &[&str]) -> Output {
-        let wave = format!("{id}.xwf2");
+        let wave = format!("{id}.zwf");
         let events = format!("{id}.events");
-        let paths = ["--wave", &wave, "--event-log", &events];
+        let paths = ["--wave-out", &wave, "--event-log", &events];
         self.cosim_top(deck, top, &[options, &paths].concat())
     }
     fn deterministic_recording(&self, args: &[&str]) -> String {
@@ -119,7 +119,7 @@ impl Bench {
             (
                 expect_code(out, exit),
                 self.bytes("cosim.events"),
-                self.bytes("cosim.xwf2"),
+                self.bytes("cosim.zwf"),
             )
         };
         let reference = run("1");
@@ -410,10 +410,13 @@ mod boundary {
                 })
                 .collect()
         }
-        let wave = b.bytes("cosim.xwf2");
+        let wave = b.bytes("cosim.zwf");
         let events = b.bytes("cosim.events");
         let file = format!("cut-{threads}-{cut}.ckp");
-        for flags in [&["--save-at", cut, &file][..], &["--restore", &file]] {
+        for flags in [
+            &["--save-at", &format!("{}ps", cut), "--save-state", &file][..],
+            &["--restart", &file],
+        ] {
             let result = b.cosim("dut.sp", &[args, &["--threads", threads], flags].concat());
             if flags[0] == "--save-at" {
                 assert!(
@@ -423,7 +426,7 @@ mod boundary {
                 );
             }
             assert_eq!(results(&success(result)), results(cold), "{flags:?}");
-            assert!(wave == b.bytes("cosim.xwf2"), "{flags:?}");
+            assert!(wave == b.bytes("cosim.zwf"), "{flags:?}");
             assert!(events == b.bytes("cosim.events"), "{flags:?}");
         }
     }
@@ -795,7 +798,7 @@ mod boundary {
                 ],
                 &["4"],
             );
-            let mut wave = b.wave("cosim.xwf2");
+            let mut wave = b.wave("cosim.zwf");
             assert_eq!(
                 code(&mut wave, ["d(q[0])", "d(q[1])", "d(q[2])"]),
                 4,
@@ -1079,7 +1082,7 @@ R1 div 0 1k
             &["--digital-backend", "verilator", "--probe", "d(q),d(div)"],
             &["4"],
         );
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         let q = column(&mut wave, "d(q)");
         let div = column(&mut wave, "d(div)");
         assert_eq!((q[0], div[0]), (1., 0.));
@@ -1124,7 +1127,7 @@ R2 q2 0 1k
              endmodule",
         );
         b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         // Only the direct child is armed at OPEN. Both g[i].u instances
         // must still respond to the subsequent falling edge.
         for (i, initial) in [0., 0., 1.].into_iter().enumerate() {
@@ -1175,7 +1178,7 @@ R3 q3 0 1k
              endmodule",
         );
         b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         for (i, bit) in [0., 1., 1., 1.].into_iter().enumerate() {
             assert_eq!(column(&mut wave, &format!("d(q[{i}])")).last(), Some(&bit));
         }
@@ -1215,7 +1218,7 @@ Rq q0 0 1k
             );
             let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q0)"]);
             assert_eq!(scalar(&out, "v(q0)"), 0.);
-            let mut wave = b.wave("cosim.xwf2");
+            let mut wave = b.wave("cosim.zwf");
             assert_eq!(code(&mut wave, ["d(cnt[0])", "d(cnt[1])", "d(cnt[2])"]), 3);
             let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
             assert!(log.starts_with("0.0000000000000000\ta2d\tck\t0\n"), "{log}");
@@ -1508,9 +1511,12 @@ Rq q 0 1k
         check: impl Fn(&str),
     ) {
         let events = b.bytes("cosim.events");
-        let wave = b.bytes("cosim.xwf2");
+        let wave = b.bytes("cosim.zwf");
         for &cut in cuts {
-            for flags in [&["--save-at", cut, cut][..], &["--restore", cut]] {
+            for flags in [
+                &["--save-at", &format!("{}ps", cut), "--save-state", cut][..],
+                &["--restart", cut],
+            ] {
                 let options = [args, &["--digital-backend", "icarus"], flags].concat();
                 let result = b.cosim("s.sp", &options);
                 if flags[0] == "--save-at" {
@@ -1522,7 +1528,7 @@ Rq q 0 1k
                 }
                 check(&expect_code(result, exit));
                 assert!(b.bytes("cosim.events") == events);
-                assert!(b.bytes("cosim.xwf2") == wave);
+                assert!(b.bytes("cosim.zwf") == wave);
             }
         }
     }
@@ -2161,10 +2167,10 @@ Vs s 0 PWL(0 0 500p 0 900p 1)
                 let out = expect_code(b.cosim("dut.sp", &[&common[..], args].concat()), 1);
                 scalar(&out, "timing_s_wire_setup_slack_s")
             };
-            let cold = run(&["--save-at", "450", &image]);
+            let cold = run(&["--save-at", "450ps", "--save-state", &image]);
             assert_eq!(cold, -5e-12);
             assert_eq!(
-                run(&["--restore", &image, "--held-drive", "--no-wave"]),
+                run(&["--restart", &image, "--held-drive", "--no-wave"]),
                 cold
             );
         }
@@ -2247,7 +2253,7 @@ R3 n3 0 10k
                 &[&["--digital-backend", "icarus"][..], args].concat(),
             )
         };
-        let report = success(run(&["--ie-report", "--format", "json"]));
+        let report = success(run(&["--ie-report", "--json"]));
         assert!(report.contains(r#""port":"en","node":"en""#), "{report}");
         let out = success(run(&["--no-wave", "--probe", "v(en)"]));
         assert!((scalar(&out, "v(en)") - 1000. / 1050.).abs() < 1e-14);
@@ -2496,7 +2502,7 @@ R3 n3 0 10k
                     &probes,
                 ],
             );
-            let mut wave = b.wave("cosim.xwf2");
+            let mut wave = b.wave("cosim.zwf");
             for (host, pin, value) in [(&msb, "d(a)", 1.), (&lsb, "d(b)", 0.)] {
                 assert_eq!(scalar(&out, host), value);
                 assert_eq!(scalar(&out, pin), value);
@@ -2594,7 +2600,7 @@ R3 n3 0 10k
         let options = [&mixed[..], &probes].concat();
         for sources in [["--sv", "dut.sv"], ["-f", "project.f"]] {
             let out = repeat_project(&b, &sources, &options);
-            let mut wave = b.wave("cosim.xwf2");
+            let mut wave = b.wave("cosim.zwf");
             for (host, pin, value) in [("d(sel[0])", "d(a)", 1.), ("d(sel[1])", "d(b)", 0.)] {
                 assert_eq!(scalar(&out, host), value);
                 assert_eq!(column(&mut wave, host), column(&mut wave, pin));
@@ -2783,9 +2789,9 @@ fn sar_matches_pure_analog_decisions_and_crossings_and_replays_bit_exactly() {
             "--probe",
             "v(cmp),v(b0),v(b1),v(b2)",
             "--wave-out",
-            "reference.xwf2",
+            "reference.zwf",
         ]));
-        let mut reference = b.wave("reference.xwf2");
+        let mut reference = b.wave("reference.zwf");
         let reference_code = code(&mut reference, ["v(b0)", "v(b1)", "v(b2)"]);
         assert_eq!(reference_code, expected);
         let times = column(&mut reference, "time_s");
@@ -2803,7 +2809,7 @@ fn sar_matches_pure_analog_decisions_and_crossings_and_replays_bit_exactly() {
         assert!(crossings.len() >= 2);
         let mut baseline = None;
         for (run, threads) in ["1", "1", "20", "20"].into_iter().enumerate() {
-            let wave_path = format!("sar-{vin}-{run}.xwf2");
+            let wave_path = format!("sar-{vin}-{run}.zwf");
             let event_path = format!("sar-{vin}-{run}.events");
             let out = success(b.cosim(
                 "sar.cir",
@@ -2879,7 +2885,7 @@ initial begin pin=1'bx; #4 pin=1'bz; #4 pin=1; #4 pin=0; end
 endmodule",
     );
     success(b.cosim("rails.scs", &["--wave-grid", "uniform"]));
-    let mut w = b.wave("cosim.xwf2");
+    let mut w = b.wave("cosim.zwf");
     assert_eq!(column(&mut w, "d(cmp)"), [0., 0., 1., 1., 1., 0., 0.]);
     assert_eq!(column(&mut w, "d(pin)"), [2., 3., 1., 0., 0., 0., 0.]);
     let dd = column(&mut w, "v(dd)");
@@ -2938,7 +2944,7 @@ end
 endmodule",
     );
     success(b.cosim("wide.cir", &["--wave-grid", "uniform"]));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(column(&mut wave, "d(q)"), [0., 1., 1., 1., 1.]);
     assert_eq!(column(&mut wave, "d(sense[1])"), [2.; 5]);
 }
@@ -2972,7 +2978,7 @@ fn rejects_bad_maps_unsupported_backends_and_incomplete_sessions() {
     let out = b.cosim("sar.cir", &[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("before exchange"));
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
 }
 
@@ -3010,14 +3016,13 @@ fn default_icarus_honors_env_only_override_even_for_veryl_named_sv_sources() {
                 source,
                 "--top",
                 "sar",
-                "--wave",
-                &format!("{source}.xwf2"),
+                "--wave-out",
+                &format!("{source}.zwf"),
                 "--event-log",
                 &format!("{source}.events"),
             ])
-            .env("ZAMS_SV_BIN", b.0.join("compiler"))
+            .env("ZAMS_DIGITAL_BIN", b.0.join("compiler"))
             .env("XEZIM_BIN", "wrong-xezim")
-            .env("ZAMS_VERYL_RUNNER", "wrong-runner")
             .output()
             .unwrap();
         assert!(success(output).contains("DUT startup"));
@@ -3070,7 +3075,7 @@ fn external_controller_rejects_unterminated_crlf_and_four_state_frames() {
                 !out.status.success() && err.contains(reason),
                 "{frame:?}: {err}"
             );
-            assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+            assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
         }
     }
 }
@@ -3095,7 +3100,7 @@ fn closed_reply_pipe_reports_the_unfinished_exchange() {
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("SV stopped before exchange at 0 ps"), "{err}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
         assert!(!b.0.join("cosim.events").exists());
     }
 }
@@ -3131,7 +3136,7 @@ endmodule",
                 &live,
             ],
         );
-        let wave = format!("{id}.xwf2");
+        let wave = format!("{id}.zwf");
         let events = format!("{id}.events");
         let mut recording = b.wave(&wave);
         assert_eq!(column(&mut recording, "d(cmp)"), [0., 0., 1., 1.]);
@@ -3150,7 +3155,7 @@ endmodule",
         assert_eq!(bytes[73] as i8, -15);
         assert_eq!(bytes, b.bytes(&offline));
     }
-    for ext in ["xwf2", "events", "fst"] {
+    for ext in ["zwf", "events", "fst"] {
         assert_eq!(
             b.bytes(&format!("first.{ext}")),
             b.bytes(&format!("second.{ext}"))
@@ -3184,7 +3189,7 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
 
     // Only the event log sees the pulse. The sampled node voltages stay flat
     // even when the receiver and the Norton words change between rows.
-    let mut wave = b.wave("pulse.xwf2");
+    let mut wave = b.wave("pulse.zwf");
     assert_eq!(column(&mut wave, "time_s"), [0., 4e-12]);
     assert_eq!(column(&mut wave, "d(pad__out)"), [3., 3.]);
     assert_eq!(column(&mut wave, "r(bias)"), [0., 0.]);
@@ -3209,7 +3214,7 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     ];
     let idle = [0., 0., 0., 1., 0., 0., 0., 3., 0., 0.];
     let active = [0., 0., 0., 1., 1., 0.25, 0.5, 1., 1., 1.];
-    let export = ["wave", "export", "pulse.xwf2", "--format", "fst"];
+    let export = ["wave", "export", "pulse.zwf", "--format", "fst"];
     for (out, events) in [
         ("merged.fst", &["--events", "pulse.events"][..]),
         ("samples.fst", &[]),
@@ -3280,20 +3285,35 @@ fn chained_checkpoints_preserve_fst_pulse_between_xwf2_rows() {
     run("cold", &[], None);
     // The pulse rises at 1200 fs and falls at 2700 fs. Neither edge is
     // sampled, so the second checkpoint must carry both events in its prefix.
-    run("rise", &["--save-at", "1", "rise.ckpt"], Some(1200));
-    run("direct", &["--save-at", "2", "direct.ckpt"], Some(2700));
     run(
-        "chained",
-        &["--restore", "rise.ckpt", "--save-at", "2", "chained.ckpt"],
+        "rise",
+        &["--save-at", "1ps", "--save-state", "rise.ckpt"],
+        Some(1200),
+    );
+    run(
+        "direct",
+        &["--save-at", "2ps", "--save-state", "direct.ckpt"],
         Some(2700),
     );
-    run("restored", &["--restore", "chained.ckpt"], None);
+    run(
+        "chained",
+        &[
+            "--restart",
+            "rise.ckpt",
+            "--save-at",
+            "2ps",
+            "--save-state",
+            "chained.ckpt",
+        ],
+        Some(2700),
+    );
+    run("restored", &["--restart", "chained.ckpt"], None);
     assert!(
         b.bytes("direct.ckpt") == b.bytes("chained.ckpt"),
         "checkpoint differs at falling edge"
     );
-    assert_eq!(column(&mut b.wave("restored.xwf2"), "time_s"), [0., 4e-12]);
-    for ext in ["xwf2", "events", "fst"] {
+    assert_eq!(column(&mut b.wave("restored.zwf"), "time_s"), [0., 4e-12]);
+    for ext in ["zwf", "events", "fst"] {
         let cold = b.bytes(&format!("cold.{ext}"));
         for name in ["rise", "direct", "chained", "restored"] {
             assert!(
@@ -3302,7 +3322,7 @@ fn chained_checkpoints_preserve_fst_pulse_between_xwf2_rows() {
             );
         }
     }
-    let export = ["wave", "export", "restored.xwf2", "--format", "fst"];
+    let export = ["wave", "export", "restored.zwf", "--format", "fst"];
     success(b.run(&[&export[..], &["--out", "samples.fst"]].concat()));
     let merged = ["--events", "restored.events", "--out", "merged.fst"];
     success(b.run(&[&export[..], &merged].concat()));
@@ -3316,7 +3336,7 @@ fn combinational_drive_uses_this_ticks_senses_including_at_startup() {
     inverter(&b);
     let stdout = success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     assert!(stdout.lines().any(|s| s == "DUT startup"));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.]);
     assert_eq!(column(&mut wave, "d(drv)"), [1., 1., 0., 0.]);
     assert_eq!(
@@ -3359,7 +3379,7 @@ fn initial_low_sense_does_not_trigger_a_falling_edge() {
                         bin.to_str().unwrap(),
                     ],
                 );
-                let mut wave = b.wave(&format!("{id}.xwf2"));
+                let mut wave = b.wave(&format!("{id}.zwf"));
                 assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.], "{id}");
                 assert_eq!(column(&mut wave, "d(drv)"), [1.; 4], "{id}");
             }
@@ -3380,7 +3400,7 @@ endmodule"
         ),
     );
     success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.]);
     assert_eq!(column(&mut wave, "d(drv)"), [0., 0., 1., 1.]);
 }
@@ -3425,7 +3445,7 @@ endmodule",
         String::from_utf8_lossy(&out.stderr).contains("drives did not settle at 2 ps"),
         "{out:?}"
     );
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
 }
 
@@ -3481,9 +3501,9 @@ fn icarus_replay_checks_muted_errors_before_the_cut() {
             b.cosim("dut.sp", &[&args[..], extra].concat())
         };
         let cache = ["--incremental", "--incremental-dir", "cache"];
-        let restore = ["--restore", "saved.ckp"];
+        let restore = ["--restart", "saved.ckp"];
         b.put("limit.txt", "9\n");
-        success(run(&["--save-at", "5", "saved.ckp"]));
+        success(run(&["--save-at", "5ps", "--save-state", "saved.ckp"]));
         success(run(&cache));
         assert!(!success(run(&restore)).contains("prefix text"));
         let hit = run(&cache);
@@ -3491,7 +3511,7 @@ fn icarus_replay_checks_muted_errors_before_the_cut() {
         success(hit);
 
         b.put("limit.txt", "3\n");
-        let held = ["--restore", "saved.ckp", "--held-drive"];
+        let held = ["--restart", "saved.ckp", "--held-drive"];
         for options in [&restore[..], &cache, &held] {
             let out = run(options);
             let err = String::from_utf8_lossy(&out.stderr);
@@ -3522,7 +3542,7 @@ endmodule"#,
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"));
         assert_eq!(b.bytes("rom.hex"), b"1\n");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
         assert!(!b.0.join("cosim.events").exists());
     }
 }
@@ -3552,10 +3572,7 @@ fn cosim_resolves_source_relative_and_explicit_sv_includes() {
         "map.json",
     ];
     success(b.run(&[&args[..], &["--wave-grid", "uniform"]].concat()));
-    assert_eq!(
-        column(&mut b.wave("cosim.xwf2"), "d(drv)"),
-        [1., 1., 0., 0.]
-    );
+    assert_eq!(column(&mut b.wave("cosim.zwf"), "d(drv)"), [1., 1., 0., 0.]);
 
     b.put("rtl/defs.svh", "`include \"ports.svh\"\n");
     b.put("shared headers/ports.svh", "`include \"body.svh\"\n");
@@ -3803,13 +3820,13 @@ fn included_headers_survive_either_output_path() {
     b.put("dut.sv", "`include \"outer.svh\"");
     b.put("outer.svh", "`include \"inner.svh\"");
     fs::write(b.0.join("inner.svh"), &dut).unwrap();
-    for flag in ["--event-log", "--wave", "--wave-out", "--vcd-out"] {
+    for flag in ["--event-log", "--wave-out", "--vcd-out"] {
         let out = b.cosim("inverter.cir", &[flag, "inner.svh"]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"));
         assert_eq!(b.bytes("inner.svh"), dut);
         assert!(!b.0.join("cosim.events").exists());
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
 }
 
@@ -3837,7 +3854,7 @@ status=0
 read -r -t 3 extra || status=$?
 test "$status" = 1
 echo 'received EOF'
-if test -f fail-wave; then mkdir cosim.xwf2; fi
+if test -f fail-wave; then mkdir cosim.zwf; fi
 "#,
     );
     fs::set_permissions(b.0.join("backend"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -3857,7 +3874,7 @@ if test -f fail-wave; then mkdir cosim.xwf2; fi
     let stdout = success(run());
     assert!(stdout.contains("received EOF"));
     assert!(stdout.lines().any(|line| line == "ipc_exchanges=4"));
-    fs::remove_file(b.0.join("cosim.xwf2")).unwrap();
+    fs::remove_file(b.0.join("cosim.zwf")).unwrap();
     fs::remove_file(b.0.join("cosim.events")).unwrap();
     b.put("fail-wave", "");
     let out = run();
@@ -3918,7 +3935,7 @@ endmodule",
         r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"pad","node":"pad"}]}}}"#,
     );
     success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
-    let mut w = b.wave("cosim.xwf2");
+    let mut w = b.wave("cosim.zwf");
     assert_eq!(column(&mut w, "d(pad)"), [0., 1., 1., 0.]);
     let voltages = column(&mut w, "v(pad)");
     assert!(voltages[0].abs() < 1e-9 && voltages[3].abs() < 1e-9);
@@ -3936,7 +3953,7 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
     fs::write(b.0.join("logic.inc"), &source).unwrap();
     b.put("dut.sv", "`include \"logic.inc\"");
     for backend in ["cmd", "xezim"] {
-        for flag in ["--wave", "--event-log"] {
+        for flag in ["--wave-out", "--event-log"] {
             let out = b.cosim(
                 "inverter.cir",
                 &[
@@ -3986,7 +4003,7 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
             "icarus",
             "--sv-bin",
             "compiler",
-            "--wave",
+            "--wave-out",
             "alias",
         ])
         .output()
@@ -3998,7 +4015,7 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(b.bytes("compiler"), wrapper.as_bytes());
-    for flag in ["--wave", "--event-log"] {
+    for flag in ["--wave-out", "--event-log"] {
         let out = b.cosim("inverter.cir", &["--sv-bin", "./compiler", flag, "alias"]);
         assert!(!out.status.success());
         assert!(
@@ -4049,8 +4066,8 @@ endmodule",
         let stdout = success(b.cosim(
             "quiet.sp",
             &[
-                "--wave",
-                &format!("{stop}.xwf2"),
+                "--wave-out",
+                &format!("{stop}.zwf"),
                 "--event-log",
                 &format!("{stop}.events"),
             ],
@@ -4087,7 +4104,7 @@ module sar(input ready, output reg d = 0);
 endmodule";
     b.put("dut.sv", dut);
     for mode in ["sampled", "event"] {
-        let wave = format!("{mode}.xwf2");
+        let wave = format!("{mode}.zwf");
         let log = format!("{mode}.events");
         let stdout = success(b.cosim(
             "future.sp",
@@ -4096,7 +4113,7 @@ endmodule";
                 mode,
                 "--wave-grid",
                 "uniform",
-                "--wave",
+                "--wave-out",
                 &wave,
                 "--event-log",
                 &log,
@@ -4107,14 +4124,14 @@ endmodule";
             assert!(stdout.lines().any(|s| s == "ipc_exchanges=3"), "{stdout}");
         }
     }
-    assert_eq!(b.bytes("sampled.xwf2"), b.bytes("event.xwf2"));
+    assert_eq!(b.bytes("sampled.zwf"), b.bytes("event.zwf"));
     assert_eq!(b.bytes("sampled.events"), b.bytes("event.events"));
 
     // Without the correcting drive, the committed advance must still fail.
     b.put("dut.sv", &dut.replace("#4 d <= 1", "#4 d <= 0"));
     let out = b.cosim("future.sp", &[]);
     assert_eq!(out.status.code(), Some(4));
-    assert!(b.wave("cosim.xwf2").rows() > 0);
+    assert!(b.wave("cosim.zwf").rows() > 0);
 }
 
 #[test]
@@ -4158,9 +4175,9 @@ endmodule",
                     "uniform",
                 ],
             );
-            let q = column(&mut b.wave(&format!("{id}.xwf2")), "d(q)");
+            let q = column(&mut b.wave(&format!("{id}.zwf")), "d(q)");
             assert_eq!(&q[9..=10], &[0., 1.], "{id}");
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus-sampled.{ext}")),
                     "{id} {ext}"
@@ -4199,7 +4216,7 @@ endmodule",
     let mut baseline = None;
     for (mode, threads) in [("sampled", "1"), ("event", "1"), ("event", "20")] {
         let name = format!("{mode}-{threads}");
-        let wave = format!("{name}.xwf2");
+        let wave = format!("{name}.zwf");
         let log = format!("{name}.events");
         let stdout = success(b.cosim(
             "rc.sp",
@@ -4210,7 +4227,7 @@ endmodule",
                 "uniform",
                 "--threads",
                 threads,
-                "--wave",
+                "--wave-out",
                 &wave,
                 "--event-log",
                 &log,
@@ -4291,7 +4308,7 @@ test "$rc" = 1
         ],
     ));
     assert!(stdout.lines().any(|line| line == "ipc_exchanges=5"));
-    let mut w = b.wave("cosim.xwf2");
+    let mut w = b.wave("cosim.zwf");
     assert_eq!(w.rows(), 101);
     let dv = column(&mut w, "d(d)");
     assert!(dv[..70].iter().all(|&v| v == 1.));
@@ -4354,7 +4371,7 @@ Rq q 0 1k
         for options in [&[][..], &["--wave-grid", "uniform"], &["--mode", "sampled"]] {
             let args = [&["--digital-backend", "icarus"][..], options].concat();
             success(b.cosim("dut.sp", &args));
-            let mut wave = b.wave("cosim.xwf2");
+            let mut wave = b.wave("cosim.zwf");
             let times = column(&mut wave, "time_s");
             assert!((times[0] - first).abs() < 1e-23, "{options:?} {times:?}");
             assert_eq!(times.last(), Some(&2e-9));
@@ -4365,7 +4382,7 @@ Rq q 0 1k
             }
             for measure in ["min", "avg"] {
                 let spec = format!(".meas tran result {measure} v(in)");
-                let report = success(b.run(&["wave", "meas", "cosim.xwf2", "--meas", &spec]));
+                let report = success(b.run(&["wave", "meas", "cosim.zwf", "--meas", &spec]));
                 assert!(
                     report.contains(r#""result":1.00000000000000000e0"#),
                     "{report}"
@@ -4407,16 +4424,18 @@ Rq q 0 1k
         let run = |extra: &[&str]| {
             let args = [&["--digital-backend", "icarus", flag, value][..], extra].concat();
             success(b.cosim("dut.sp", &args));
-            [b.bytes("cosim.xwf2"), b.bytes("cosim.events")]
+            [b.bytes("cosim.zwf"), b.bytes("cosim.events")]
         };
         let reference = run(&[]);
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         assert!((column(&mut wave, "v(in)")[0] - 0.325).abs() < 1e-14);
         assert_eq!(column(&mut wave, "d(q)")[0], 1.);
         for cut in ["20", "74"] {
             let image = format!("{value}-{cut}.ckpt");
-            assert!(reference == run(&["--save-at", cut, &image]));
-            assert!(reference == run(&["--restore", &image]));
+            assert!(
+                reference == run(&["--save-at", &format!("{}ps", cut), "--save-state", &image])
+            );
+            assert!(reference == run(&["--restart", &image]));
         }
     }
 }
@@ -4435,15 +4454,15 @@ fn mode_selects_the_recording_grid() {
     );
     for (mode, expected) in [("event", "adaptive"), ("sampled", "uniform")] {
         for grid in ["default", expected] {
-            let wave = format!("{mode}-{grid}.xwf2");
+            let wave = format!("{mode}-{grid}.zwf");
             let log = format!("{mode}-{grid}.events");
-            let mut flags = vec!["--mode", mode, "--wave", &wave, "--event-log", &log];
+            let mut flags = vec!["--mode", mode, "--wave-out", &wave, "--event-log", &log];
             if grid != "default" {
                 flags.extend(["--wave-grid", grid]);
             }
             success(b.cosim("inverter.cir", &flags));
         }
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{mode}-default.{ext}")),
                 b.bytes(&format!("{mode}-{expected}.{ext}"))
@@ -4451,10 +4470,10 @@ fn mode_selects_the_recording_grid() {
         }
     }
     assert_eq!(
-        column(&mut b.wave("sampled-default.xwf2"), "time_s"),
+        column(&mut b.wave("sampled-default.zwf"), "time_s"),
         [0., 2e-12, 3e-12]
     );
-    assert!(b.wave("event-default.xwf2").rows() > 3);
+    assert!(b.wave("event-default.zwf").rows() > 3);
 }
 
 #[test]
@@ -4485,7 +4504,7 @@ fn uniform_preflight_counts_the_terminal_partial_period_before_launch() {
             }
         }
     }
-    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+    assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
 }
 
 #[test]
@@ -4504,7 +4523,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
             "--wave-grid",
             "uniform",
             "--profile",
-            "--wave",
+            "--wave-out",
             "profile.wave",
             "--event-log",
             "profile.events",
@@ -4518,7 +4537,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
         total <= elapsed,
         "buckets sum to {total} ms in {elapsed} ms"
     );
-    assert_eq!(b.bytes("cosim.xwf2"), b.bytes("profile.wave"));
+    assert_eq!(b.bytes("cosim.zwf"), b.bytes("profile.wave"));
     assert_eq!(b.bytes("cosim.events"), b.bytes("profile.events"));
 
     b.put(
@@ -4530,7 +4549,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
         &[
             "--wave-grid",
             "uniform",
-            "--wave",
+            "--wave-out",
             "probe.wave",
             "--event-log",
             "probe.events",
@@ -4544,7 +4563,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
         .iter()
         .all(|v| (*v - 0.68).abs() < 1e-10));
     assert!(column(&mut wave, "v(err)").windows(2).any(|w| w[0] != w[1]));
-    assert_eq!(wave.labels().len(), b.wave("cosim.xwf2").labels().len() + 2);
+    assert_eq!(wave.labels().len(), b.wave("cosim.zwf").labels().len() + 2);
     let offline = b.run(&[
         "wave",
         "export",
@@ -4597,7 +4616,7 @@ Rq q 0 1k
     let export = [
         "wave",
         "export",
-        "cosim.xwf2",
+        "cosim.zwf",
         "--format",
         "vcd",
         "--out",
@@ -4641,7 +4660,14 @@ fn short_spice_pulse_limits_reject_a_ten_ps_drive() {
     }
     let saved = success(b.cosim(
         "dut.sp",
-        &["--min-pulse-ps", "10p", "--save-at", "20p", "pulse.ckp"],
+        &[
+            "--min-pulse-ps",
+            "10p",
+            "--save-at",
+            "20p",
+            "--save-state",
+            "pulse.ckp",
+        ],
     ));
     assert!(saved.lines().any(|line| line == "branch.t_requested=20"));
 }
@@ -4669,7 +4695,7 @@ fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
         assert!(!out.status.success());
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains("d(q) high pulse"));
-        for file in ["cosim.xwf2", "cosim.events"]
+        for file in ["cosim.zwf", "cosim.events"]
             .into_iter()
             .chain(args.iter().copied().filter(|a| a.starts_with("failed.")))
         {
@@ -4717,7 +4743,7 @@ fn icarus_native_real_acmi_closed_loop() {
                 "uniform",
             ],
         );
-        let mut wave = b.wave(&format!("{mode}.xwf2"));
+        let mut wave = b.wave(&format!("{mode}.zwf"));
         let drive = column(&mut wave, "r(drive)");
         let pad = column(&mut wave, "v(pad)");
         let sense = column(&mut wave, "r(sense)");
@@ -4805,9 +4831,9 @@ fn ie_report_resolves_manifest_and_library_relative_to_config() {
 
     let manifest = success(b.run(&["cosim", "--ie-report", "sub/Veryl.toml"]));
     assert!(manifest.contains("instance=*"), "{manifest}");
-    let report = success(b.run(&["cosim", "--ie-report", "--format", "json", "sub/views.cfg"]));
+    let report = success(b.run(&["cosim", "--ie-report", "--json", "sub/views.cfg"]));
     let doc = json::parse(&report);
-    let instance = &doc["instances"].array()[1];
+    let instance = &doc["summary"]["instances"].array()[1];
     assert_eq!(instance["instance"].string(), "U");
     assert_eq!(instance["view"].string(), "veryl");
     assert_eq!(instance["rhi"].number(), 73.);
@@ -4834,10 +4860,10 @@ fn solver_overrides_match_deck_settings_and_preserve_default_tran() {
     );
     b.put("dut.sv", "module sar(input sense); endmodule");
     let run = |name: &str, tran: &str, preset: &str, flags: &[&str]| {
-        b.put("rc.sp", &format!("RC ramp\nVdd vdd 0 1\nVr in 0 PWL(0 0 10n 1 30n 0)\nR1 in out 100\nC1 out 0 100p\n.option method=trbdf2 errpreset={preset}\n.tran {tran}\n.end"));
-        let wave = format!("{name}.xwf2");
+        b.put("rc.sp", &format!("RC ramp\nVdd vdd 0 1\nVr in 0 PWL(0 0 10n 1 30n 0)\nR1 in out 100\nC1 out 0 100p\n.option method=trbdf2 errpreset={preset} reltol=1e-4\n.tran {tran}\n.end"));
+        let wave = format!("{name}.zwf");
         let events = format!("{name}.events");
-        let mut args = vec!["--wave", &wave, "--event-log", &events];
+        let mut args = vec!["--wave-out", &wave, "--event-log", &events];
         args.extend_from_slice(flags);
         let stdout = success(b.cosim("rc.sp", &args));
         stdout
@@ -4906,7 +4932,7 @@ module fine(input arm, output reg drive=0);
 endmodule"#,
     );
     for (mode, fall, count) in [("event", 2, 4), ("sampled", 4, 3)] {
-        let wave = format!("{mode}.xwf2");
+        let wave = format!("{mode}.zwf");
         let log = format!("{mode}.events");
         let stdout = success(b.cosim(
             "quiet.sp",
@@ -4979,8 +5005,8 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
         ].into_iter().enumerate() {
             b.put("scaled.svh", "`timescale 1ps/1fs\n`define DELAY 2\n");
             b.put("dut.sv",source);
-            let wave = format!("{backend}{i}.xwf2");
-            let out = b.cosim("pad.sp",&["--sv-backend",backend,"--sv-bin",bin.to_str().unwrap(),"--wave",&wave,"--event-log",&format!("{backend}{i}.events")]);
+            let wave = format!("{backend}{i}.zwf");
+            let out = b.cosim("pad.sp",&["--sv-backend",backend,"--sv-bin",bin.to_str().unwrap(),"--wave-out",&wave,"--event-log",&format!("{backend}{i}.events")]);
             if reject {
                 assert_eq!(out.status.code(), Some(3), "{backend} {i}: {out:?}");
                 assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-UNTIMED-DELAY"), "{backend} {i}: {out:?}");
@@ -5024,7 +5050,7 @@ fn issue_1117_deck_outputs_use_the_committed_coupled_waveform() {
         "{stderr}"
     );
     assert!(success(output).contains("m1 = "));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(wave.labels().iter().filter(|s| *s == "v(c)").count(), 1);
     let c = column(&mut wave, "v(c)");
     let q = column(&mut wave, "v(q)");
@@ -5100,13 +5126,13 @@ fn cosim_rejects_enabled_savecurrents_before_recording() {
         let report = json::parse(&expect_code(run(options), 3));
         let message = report["diagnostics"].array()[0]["message"].string();
         assert!(message.contains("savecurrents") && message.contains("only voltages"));
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
     expect_code(
         run(".option savecurrents\n.options savecurrents=off\n.save v(pad)"),
         0,
     );
-    assert!(b.wave("cosim.xwf2").labels().iter().any(|s| s == "v(pad)"));
+    assert!(b.wave("cosim.zwf").labels().iter().any(|s| s == "v(pad)"));
 }
 
 #[test]
@@ -5140,8 +5166,13 @@ initial begin word=0; #2 word=$realtobits(2.0); #2 word=0; #4 word=$realtobits(2
 endmodule",
     );
     for (tag, mode, grid, checkpoint) in [
-        ("uniform", "event", "uniform", vec!["--save-at", "4", "cut"]),
-        ("restore", "event", "uniform", vec!["--restore", "cut"]),
+        (
+            "uniform",
+            "event",
+            "uniform",
+            vec!["--save-at", "4ps", "--save-state", "cut"],
+        ),
+        ("restore", "event", "uniform", vec!["--restart", "cut"]),
         ("adaptive", "event", "adaptive", vec![]),
         ("sampled", "sampled", "uniform", vec![]),
     ] {
@@ -5152,7 +5183,7 @@ endmodule",
             mode,
             "--wave-grid",
             grid,
-            "--wave",
+            "--wave-out",
             &wave,
             "--event-log",
             &events,
@@ -5293,7 +5324,7 @@ endmodule",
     let results: std::collections::BTreeMap<_, _> =
         output.lines().filter_map(|l| l.split_once(" = ")).collect();
     let number = |name: &str| results[name].parse::<f64>().unwrap();
-    let rst = column(&mut b.wave("cosim.xwf2"), "v(rst)")[0];
+    let rst = column(&mut b.wave("cosim.zwf"), "v(rst)")[0];
     assert!(rst > 0.9);
     assert!((number("minimum") - rst).abs() < 1e-12);
     assert_eq!(number("initial"), rst);
@@ -5608,7 +5639,7 @@ fn behavioral_receiver_respects_equality_at_both_thresholds() {
                 ),
             );
             b.recording("levels.sp", "sar", id, options);
-            let mut wave = b.wave(&format!("{id}.xwf2"));
+            let mut wave = b.wave(&format!("{id}.zwf"));
             for (i, code) in expected.into_iter().enumerate() {
                 let samples = column(&mut wave, &format!("d(sense[{i}])"));
                 assert_eq!(samples[0], code, "{supply} {lo} {hi} bit {i}");
@@ -5729,7 +5760,7 @@ fn behavioral_connectmodules_dispatch_at_startup_and_on_crossings() {
         .unwrap();
     assert!(rx.contains("low_ratio=0.2 high_ratio=0.8"), "{rx}");
     assert_boundary_parity(&b, "inverter.cir", "2");
-    let mut wave = b.wave("icarus-1-cold.xwf2");
+    let mut wave = b.wave("icarus-1-cold.zwf");
     assert_eq!(column(&mut wave, "d(cmp)"), [1., 1., 0., 0., 0., 1., 1.]);
     assert_eq!(column(&mut wave, "d(drv)"), [0., 0., 1., 1., 1., 0., 0.]);
     let pad = column(&mut wave, "v(pad)");
@@ -5747,7 +5778,7 @@ fn behavioral_connectmodules_dispatch_at_startup_and_on_crossings() {
             "1",
             "--wave-grid",
             "uniform",
-            "--restore",
+            "--restart",
             "icarus-1.ckpt",
         ],
     );
@@ -5781,7 +5812,7 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
             let mut run = |kind: &str, extra: &[&str]| {
                 let name = format!("{id}-{kind}");
                 b.recording(deck, "sar", &name, &[&common[..], extra].concat());
-                let files = ["events", "xwf2"].map(|ext| b.bytes(&format!("{name}.{ext}")));
+                let files = ["events", "zwf"].map(|ext| b.bytes(&format!("{name}.{ext}")));
                 if let Some(expected) = &baseline {
                     assert!(&files == expected, "{name} differs from Icarus 1T");
                 } else {
@@ -5789,10 +5820,13 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
                 }
             };
             run("cold", &[]);
-            run("save", &["--save-at", cut, &state]);
-            run("resume", &["--restore", &state]);
+            run(
+                "save",
+                &["--save-at", &format!("{}ps", cut), "--save-state", &state],
+            );
+            run("resume", &["--restart", &state]);
             if *backend == "xezim" {
-                run("cross", &["--restore", &format!("icarus-{threads}.ckpt")]);
+                run("cross", &["--restart", &format!("icarus-{threads}.ckpt")]);
             }
         }
     }
@@ -5834,7 +5868,7 @@ module sar(inout wire pad, inout norton_net bias);
 endmodule"#,
     );
     assert_boundary_parity(&b, "dut.sp", "2");
-    let mut wave = b.wave("icarus-1-cold.xwf2");
+    let mut wave = b.wave("icarus-1-cold.zwf");
     // Each weak leg rounds away on its own. Together they raise both G and J
     // by one ULP, even with the large opposing currents in the J sum.
     let weak_leg = NortonDriver::Thevenin { v: 4., r: 4e16 };
@@ -5885,7 +5919,7 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
         assert!(output.contains("SAR code 101"), "{output}");
     }
     assert_eq!(b.bytes("verilator.events"), b.bytes("icarus.events"));
-    assert!(b.bytes("verilator.xwf2") == b.bytes("icarus.xwf2"));
+    assert!(b.bytes("verilator.zwf") == b.bytes("icarus.zwf"));
     let output = b.recording(
         "sar.cir",
         "sar",
@@ -5894,7 +5928,7 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     );
     assert!(output.contains("SAR code 101"), "{output}");
     assert_eq!(b.bytes("alias.events"), b.bytes("verilator.events"));
-    assert!(b.bytes("alias.xwf2") == b.bytes("verilator.xwf2"));
+    assert!(b.bytes("alias.zwf") == b.bytes("verilator.zwf"));
 }
 
 fn mock_cosim(b: &Bench) -> PathBuf {
@@ -6002,7 +6036,7 @@ Ry y 0 1k
 }
 
 fn check_startup_wave(b: &Bench, id: &str) {
-    let mut wave = b.wave(&format!("{id}.xwf2"));
+    let mut wave = b.wave(&format!("{id}.zwf"));
     let reset_n = [0., 0., 1., 1., 1., 1.];
     assert_eq!(
         column(&mut wave, "d(clk)"),
@@ -6121,7 +6155,8 @@ endmodule
                 "-D",
                 "LEAF=Leaf",
                 "--save-at",
-                "3",
+                "3ps",
+                "--save-state",
                 "mixed.ckp",
             ][..],
         ),
@@ -6132,7 +6167,7 @@ endmodule
                 "user headers",
                 "--define",
                 "LEAF=Leaf",
-                "--restore",
+                "--restart",
                 "mixed.ckp",
             ][..],
         ),
@@ -6147,8 +6182,8 @@ endmodule
             "startup",
             "--wave-grid",
             "uniform",
-            "--wave",
-            &format!("{id}.xwf2"),
+            "--wave-out",
+            &format!("{id}.zwf"),
             "--event-log",
             &format!("{id}.events"),
         ]);
@@ -6157,7 +6192,7 @@ endmodule
         check_startup_wave(&b, id);
     }
     assert_eq!(b.bytes("full.events"), b.bytes("resumed.events"));
-    assert!(b.bytes("full.xwf2") == b.bytes("resumed.xwf2"));
+    assert!(b.bytes("full.zwf") == b.bytes("resumed.zwf"));
 }
 
 #[test]
@@ -6189,8 +6224,8 @@ fn celox_derived_clock_and_data_driven_guard_in_cosim() {
             "startup",
             "--wave-grid",
             "uniform",
-            "--wave",
-            &format!("{id}.xwf2"),
+            "--wave-out",
+            &format!("{id}.zwf"),
             "--event-log",
             &format!("{id}.events"),
         ]);
@@ -6362,10 +6397,10 @@ fn celox_mixed_pin_expressions_are_bit_exact_across_threads() {
         );
         let run = |threads| {
             let stdout = success(run_veryl(&b, "celox-mixed", threads, &[]));
-            (stdout, b.bytes("cosim.events"), b.bytes("cosim.xwf2"))
+            (stdout, b.bytes("cosim.events"), b.bytes("cosim.zwf"))
         };
         assert!(run("1") == run("4"), "recording mismatch for {pins}");
-        let mut wave = b.wave("cosim.xwf2");
+        let mut wave = b.wave("cosim.zwf");
         for i in 0..16 {
             let bits = column(&mut wave, &format!("d(q[{i}])"));
             assert_eq!(bits[0], f64::from((before >> i) & 1), "{pins} bit {i}");
@@ -6416,15 +6451,15 @@ fn real_runner_sar_parity_and_cross_backend_restore() {
                 mode,
                 "--wave-grid",
                 "uniform",
-                "--wave",
-                &format!("{name}.xwf2"),
+                "--wave-out",
+                &format!("{name}.zwf"),
                 "--event-log",
                 &format!("{name}.events"),
             ]);
             configure_real_runner(&mut cmd, name, "dut");
             success(cmd.output().unwrap());
             check_startup_wave(&b, name);
-            for ext in ["events", "xwf2"] {
+            for ext in ["events", "zwf"] {
                 assert!(
                     b.bytes(&format!("{name}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
                     "{mode} {name} {ext}"
@@ -6530,16 +6565,16 @@ fn check_sar_peers(
             "sar",
             "--connect",
             "map.json",
-            "--wave",
-            &format!("{id}.xwf2"),
+            "--wave-out",
+            &format!("{id}.zwf"),
             "--event-log",
             &format!("{id}.events"),
         ]);
         configure(&mut cmd, name, from.is_some());
         if let Some(src) = from {
-            cmd.args(["--restore", &format!("{src}.ckp")]);
+            cmd.args(["--restart", &format!("{src}.ckp")]);
         } else {
-            cmd.args(["--save-at", "20", &format!("{name}.ckp")]);
+            cmd.args(["--save-at", "20ps", "--save-state", &format!("{name}.ckp")]);
         }
         let output = cmd.output().unwrap();
         if from.is_none() {
@@ -6551,7 +6586,7 @@ fn check_sar_peers(
         }
         let out = success(output);
         // XWF2 bytes cover every adaptive-mesh time, voltage and pin at 0 ULP.
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert!(
                 b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
                 "{mode} {id} {ext}"
@@ -6567,11 +6602,11 @@ fn check_sar_peers(
     };
     let reference = run("icarus", None);
     assert_eq!(reference.len(), 2);
-    assert_eq!(column(&mut b.wave("icarus.xwf2"), "d(rst)")[0], 1.);
+    assert_eq!(column(&mut b.wave("icarus.zwf"), "d(rst)")[0], 1.);
     assert!(edges(&b.bytes("icarus.events"), "cmp").len() >= 2);
     assert_eq!(
         code(
-            &mut b.wave("icarus.xwf2"),
+            &mut b.wave("icarus.zwf"),
             ["d(trial[0])", "d(trial[1])", "d(trial[2])"]
         ),
         5
@@ -6627,14 +6662,13 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                     ])
                     .arg(&mock);
                 } else {
-                    // Infer the project from the deck and use the legacy environment override.
-                    cmd.env("ZAMS_VERYL_RUNNER", &mock);
+                    // Infer the project from the deck and use the common runner override.
+                    cmd.env("ZAMS_DIGITAL_BIN", &mock);
                 }
             }
             "celox" => {
                 cmd.env("PATH", &empty)
                     .env("MOCK_LANGUAGE", "sv")
-                    .env("ZAMS_VERYL_RUNNER", "wrong-runner")
                     .args(["--sv", "sar.sv", "--digital-backend", name, "--digital-bin"])
                     .arg(&mock);
             }
@@ -6694,7 +6728,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
             .output()
             .unwrap(),
         );
-        assert!(b.bytes("cosim.xwf2") == b.bytes("icarus.xwf2"));
+        assert!(b.bytes("cosim.zwf") == b.bytes("icarus.zwf"));
         assert_eq!(b.bytes("cosim.events"), b.bytes("icarus.events"));
     }
     let mismatch = b
@@ -6712,10 +6746,10 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
             "sar.veryl",
             "--digital-backend",
             "celox",
-            "--restore",
+            "--restart",
             "icarus.ckp",
-            "--wave",
-            "bad.xwf2",
+            "--wave-out",
+            "bad.zwf",
             "--event-log",
             "bad.events",
         ])
@@ -6731,7 +6765,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
             && error.contains("expected drives"),
         "{error}"
     );
-    assert!(!b.0.join("bad.xwf2").exists() && !b.0.join("bad.events").exists());
+    assert!(!b.0.join("bad.zwf").exists() && !b.0.join("bad.events").exists());
 }
 
 #[test]
@@ -6802,7 +6836,6 @@ fn external_runner_precedence_and_missing_diagnostic() {
             .env_remove("ZAMS_DIGITAL_BIN")
             .env_remove("ZAMS_VERYL_RUNNER")
             .env("PATH", &b.0)
-            .env("ZAMS_SV_BIN", "bad-sv")
             .env("XEZIM_BIN", "bad-xezim");
         cmd
     };
@@ -6812,19 +6845,17 @@ fn external_runner_precedence_and_missing_diagnostic() {
                 .arg(flag)
                 .arg(mock)
                 .env("ZAMS_DIGITAL_BIN", "bad-bin")
-                .env("ZAMS_VERYL_RUNNER", "bad-legacy")
                 .output()
                 .unwrap(),
         );
     }
-    success(
-        report()
-            .env("ZAMS_DIGITAL_BIN", mock)
-            .env("ZAMS_VERYL_RUNNER", "bad-legacy")
-            .output()
-            .unwrap(),
-    );
-    success(report().env("ZAMS_VERYL_RUNNER", mock).output().unwrap());
+    success(report().env("ZAMS_DIGITAL_BIN", mock).output().unwrap());
+    for key in ["ZAMS_VERYL_RUNNER", "ZAMS_SV_BIN"] {
+        let retired = report().env(key, mock).output().unwrap();
+        assert_eq!(retired.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&retired.stderr)
+            .contains(&format!("unsupported environment variable \"{key}\"")));
+    }
     success(
         report()
             .args(["--sv-backend", "cmd", "--sv-bin"])
@@ -6833,16 +6864,11 @@ fn external_runner_precedence_and_missing_diagnostic() {
             .output()
             .unwrap(),
     );
-    let missing = report()
-        .args(["--sv-backend", "cmd"])
-        .env("ZAMS_VERYL_RUNNER", mock)
-        .output()
-        .unwrap();
+    let missing = report().args(["--sv-backend", "cmd"]).output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cmd backend requires --sv-bin"));
     let missing = report()
         .args(["--digital-backend", "celox"])
-        .env("ZAMS_VERYL_RUNNER", mock)
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&missing.stderr);
@@ -6919,8 +6945,8 @@ exec vvp -n image
             ])
             .args(source)
             .args([
-                "--wave",
-                &format!("{}.xwf2", source[1]),
+                "--wave-out",
+                &format!("{}.zwf", source[1]),
                 "--event-log",
                 &format!("{}.events", source[1]),
             ])
@@ -7015,8 +7041,8 @@ exec "$MOCK" "$@"
             backend,
             "--digital-bin",
             "./runner",
-            "--wave",
-            &format!("sar-{engine}.xwf2"),
+            "--wave-out",
+            &format!("sar-{engine}.zwf"),
             "--event-log",
             &format!("sar-{engine}.events"),
         ]);
@@ -7097,7 +7123,7 @@ Ch out 0 1p
             (v - (0.9 - 0.5 * wrc / (1. + wrc * wrc))).abs() < 1e-4,
             "{out}"
         );
-        let pad = column(&mut b.wave("sh.xwf2"), "v(smp)");
+        let pad = column(&mut b.wave("sh.zwf"), "v(smp)");
         assert_eq!(pad[0], 0.);
         assert!(pad.iter().any(|&v| v > 0.1 && v < 1.7));
         assert!((pad.last().unwrap() - 1.8).abs() < 1e-10);
@@ -7143,7 +7169,7 @@ endmodule"
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(changes[0].1, 1);
         assert!((changes[0].0 - 1_075_100.).abs() < 200., "{changes:?}");
-        assert_eq!(column(&mut b.wave("filter.xwf2"), "d(s)").last(), Some(&1.));
+        assert_eq!(column(&mut b.wave("filter.zwf"), "d(s)").last(), Some(&1.));
     }
     // Now subtract the clock voltage from the observation. The shortened
     // step recovers the rising edge, then the clock immediately undoes it.
@@ -7187,7 +7213,7 @@ endmodule",
             "live.fst",
         ],
     );
-    let mut wave = b.wave("a.xwf2");
+    let mut wave = b.wave("a.zwf");
     let times = column(&mut wave, "time_s");
     let i = times.iter().rposition(|&t| t == 1500. * 1e-12).unwrap();
     assert_eq!(times[i - 1], times[i]);
@@ -7196,18 +7222,25 @@ endmodule",
     for ext in ["vcd", "fst"] {
         let export = format!("export.{ext}");
         success(b.run(&[
-            "wave", "export", "a.xwf2", "--format", ext, "--events", "a.events", "--out", &export,
+            "wave", "export", "a.zwf", "--format", ext, "--events", "a.events", "--out", &export,
         ]));
         assert_eq!(b.bytes(&format!("live.{ext}")), b.bytes(&export));
     }
     // Looking across the boundary must not commit an extra analog step.
     for (name, file, restore) in [
         ("saved", "first.ckpt", &[][..]),
-        ("resumed", "again.ckpt", &["--restore", "first.ckpt"]),
+        ("resumed", "again.ckpt", &["--restart", "first.ckpt"]),
     ] {
-        let flags = ["--digital-backend", "icarus", "--save-at", "1500", file];
+        let flags = [
+            "--digital-backend",
+            "icarus",
+            "--save-at",
+            "1500ps",
+            "--save-state",
+            file,
+        ];
         b.recording("a.sp", "dut", name, &[&flags[..], restore].concat());
-        for ext in ["events", "xwf2"] {
+        for ext in ["events", "zwf"] {
             assert_eq!(
                 b.bytes(&format!("{name}.{ext}")),
                 b.bytes(&format!("a.{ext}"))
@@ -7620,7 +7653,7 @@ done
     let offline = b.run(&[
         "wave",
         "export",
-        "cosim.xwf2",
+        "cosim.zwf",
         "--format",
         "vcd",
         "--events",

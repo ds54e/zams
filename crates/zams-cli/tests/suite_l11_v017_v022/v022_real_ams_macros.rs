@@ -76,7 +76,7 @@ fn run(name: &str, backend: &str, sync: &str, args: &[&str]) -> Recording {
             assert!(status.contains("checkpoints_saved=1"), "{status}");
         }
         Recording {
-            wave: fs::read(dir.0.join("cosim.xwf2")).unwrap(),
+            wave: fs::read(dir.0.join("cosim.zwf")).unwrap(),
             events: fs::read(dir.0.join("cosim.events")).unwrap(),
             trajectory: field("committed_trajectory_hash").to_owned(),
         }

@@ -46,7 +46,7 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --tick 10fs              SV crossing resolution for --verify-views (fixed at 10 fs)
   --views DIR              Save verified views in a new directory or check an existing set
   --threads N              Independent point workers (default 1)
-  --format text|json       Report status or a zams.char/1 envelope
+  --format text | --json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
   --lvf                    Add MOS1 early/late delay and transition sigma tables
   --lvf-mc N               Also audit each LVF point with N SPICE draws (N >= 1000)

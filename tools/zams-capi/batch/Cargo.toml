@@ -1,6 +1,6 @@
 [package]
 name = "zams-batch"
-version = "0.76.0"
+version = "0.77.1"
 edition = "2021"
 license = "Apache-2.0"
 publish = false

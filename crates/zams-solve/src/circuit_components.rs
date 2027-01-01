@@ -66,6 +66,8 @@ pub(super) enum Stamp {
     Linear(usize),
     Source(usize),
     Capacitor,
+    Device(usize),
+    Native(usize),
     Other,
 }
 
@@ -75,7 +77,7 @@ impl Stamp {
         match self {
             Self::Linear(i) => i == k.voltage_term - 1 || i == k.voltage_term,
             Self::Source(i) => k.source == Some(i),
-            Self::Capacitor | Self::Other => false,
+            Self::Capacitor | Self::Device(_) | Self::Native(_) | Self::Other => false,
         }
     }
 }
@@ -585,19 +587,19 @@ impl Circuit {
         for &(p, n, _) in &c.capacitors {
             visit(Stamp::Capacitor, &[p, n]);
         }
-        let mut element = |pins: &[Node]| visit(Stamp::Other, pins);
         for d in &c.diodes {
-            element(&[d.p, d.n]);
+            visit(Stamp::Other, &[d.p, d.n]);
         }
-        for d in &c.devices {
-            element(d.0.nodes());
+        for (i, d) in c.devices.iter().enumerate() {
+            visit(Stamp::Device(i), d.0.nodes());
         }
         let mut pins = Vec::new();
-        for layout in c.layouts.iter() {
+        for (i, layout) in c.layouts.iter().enumerate() {
             pins.clear();
             pins.extend(layout.rows().iter().copied().map(Node));
-            element(&pins);
+            visit(Stamp::Native(i), &pins);
         }
+        let mut element = |pins: &[Node]| visit(Stamp::Other, pins);
         for SmoothCurrent(p, n, _) in &c.smooth {
             element(&[*p, *n]);
         }

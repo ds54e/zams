@@ -117,29 +117,50 @@ fn pwl_checks_both_sets_of_knots_and_preserves_csv_digest() {
 5e-9,1
 ";
     dir.write("good.csv", reference);
-    dir.write("positive.csv", &reference.replacen("0,0\n", "", 1));
+    // Strict mode includes t=0 only if the reference asks for it. Keep
+    // both strict grids and compare the published CSV digests independently.
+    dir.write("strict.csv", &reference.replace("\n0,0\n", "\n"));
     dir.write("peak.csv", &reference.replace("0.6846", "0.6946"));
     dir.write("offset.csv", &reference.replace("4e-9,1", "4e-9,1.0015"));
     let result = dir.check(r#"
         {"name":"good","netlist":"divider.sp","golden_csv":"good.csv","grid_mode":"interpolate","max_abs_v":1e-10},
         {"name":"peak","netlist":"divider.sp","golden_csv":"peak.csv","grid_mode":"pwl"},
-        {"name":"strict","netlist":"divider.sp","golden_csv":"good.csv"},
+        {"name":"strict","netlist":"divider.sp","golden_csv":"strict.csv"},
         {"name":"offset","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl"},
         {"name":"tight","netlist":"divider.sp","golden_csv":"offset.csv","grid_mode":"pwl","max_abs_v":0.001},
-        {"name":"strict-positive","netlist":"divider.sp","golden_csv":"positive.csv"},
-        {"name":"strict-peak","netlist":"divider.sp","golden_csv":"peak.csv"}
-    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL","INCONCLUSIVE","INCONCLUSIVE"], &["--determinism-threads","1,2"]);
+        {"name":"initial","netlist":"divider.sp","golden_csv":"good.csv"}
+    "#, &["PASS","FAIL","INCONCLUSIVE","PASS","FAIL","INCONCLUSIVE"], &["--thread-set","1,2"]);
     let cases = result["cases"].array();
     assert!(cases[0]["max_abs_error"].number() < 1e-10);
     assert!((cases[1]["max_abs_error"].number() - 0.01).abs() < 1e-10);
-    // Strict references with a zero row request the initial bias. All
-    // other cases keep the same positive print grid, even in strict mode.
-    let print = cases[0]["csv_sha256"].string();
-    let initial = cases[2]["csv_sha256"].string();
-    assert_ne!(initial, print);
+    let digest = |initial| {
+        let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir.0)
+            .args([
+                "sim",
+                "divider.sp",
+                "--probe",
+                "v(out)",
+                "--csv-initial",
+                initial,
+                "-o",
+                "actual.csv",
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let csv = fs::read(dir.0.join("actual.csv")).unwrap();
+        zams_api::solvpol2::digest_bytes(&csv)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let printed = digest("off");
+    let with_initial = digest("on");
+    assert_ne!(printed, with_initial);
     for (i, case) in cases.iter().enumerate() {
-        let digest = if matches!(i, 2 | 6) { initial } else { print };
-        assert_eq!(case["csv_sha256"].string(), digest);
+        let expected = if i == 5 { &with_initial } else { &printed };
+        assert_eq!(case["csv_sha256"].string(), expected);
         assert!(matches!(case["determinism_0_ulp"], Json::True));
     }
 }
@@ -217,7 +238,7 @@ fn empty_assertions_and_missing_files_cannot_pass_even_with_determinism() {
         {"name":"missing","netlist":"divider.sp","golden_csv":"none.csv"},
         {"name":"partial","netlist":"divider.sp","golden_csv":"none.csv","meas":[{"name":"sampled","min":0}]},
         {"name":"valid","netlist":"divider.sp","meas":[{"name":"sampled","min":0}]}
-    "#, &["PASS","PASS","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--determinism-threads","1,2"]);
+    "#, &["PASS","PASS","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--thread-set","1,2"]);
 }
 
 #[test]

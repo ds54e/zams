@@ -353,54 +353,44 @@ fn mapped_batch_mixed_runs_match_scalar_stamps_state_and_signed_zero() {
 
 #[test]
 fn mapped_batch_requires_exact_environment_opt_in() {
-    // Isolate the process-wide setting without mutating other tests' environment.
-    const EXPECT: &str = "ZAMS_TEST_EXPECT_BATCH";
-    let Ok(expected) = std::env::var(EXPECT) else {
-        for (value, mode) in [
-            (None, "scalar"),
-            (Some("0"), "scalar"),
-            (Some("true"), "scalar"),
-            (Some("1"), "native"),
-        ] {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", std::thread::current().name().unwrap()])
-                .env(EXPECT, mode)
-                .env_remove("ZAMS_OSDI_BATCH");
-            if let Some(value) = value {
-                cmd.env("ZAMS_OSDI_BATCH", value);
-            }
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{value:?}: {output:?}");
-        }
-        return;
-    };
-
-    // Only the native singleton callback returns FINISH at t=43.
-    let [_, mos] = devices();
-    let mut arena = mos
-        .instance("mos4")
-        .unwrap()
-        .setup(300., &[0, 1, GROUND, GROUND], 2)
-        .unwrap();
-    let result = OsdiArena::eval_mapped_batch(
-        std::slice::from_mut(&mut arena),
-        &[0., 0.9],
-        std::iter::once(&[0, 1][..]),
-        43.,
-        ANALYSIS_TRAN,
-        1e-12,
-        MappedStamp::Newton,
-        |_| {},
-    );
-    if expected == "native" {
-        assert_eq!(
-            result,
-            Err(OsdiError::EvalFailed {
-                flags: EVAL_RET_FLAG_FINISH
-            })
+    for (batch, expected) in [
+        (BatchPolicy::Berkeley, "scalar"),
+        (BatchPolicy::Scalar, "scalar"),
+        (BatchPolicy::Native, "native"),
+    ] {
+        // Only the native singleton callback returns FINISH at t=43.
+        let [_, mos] = devices();
+        let mut arena = mos
+            .instance_with_config(
+                "mos4",
+                OsdiArenaConfig {
+                    batch,
+                    fast_residual: false,
+                },
+            )
+            .unwrap()
+            .setup(300., &[0, 1, GROUND, GROUND], 2)
+            .unwrap();
+        let result = OsdiArena::eval_mapped_batch(
+            std::slice::from_mut(&mut arena),
+            &[0., 0.9],
+            std::iter::once(&[0, 1][..]),
+            43.,
+            ANALYSIS_TRAN,
+            1e-12,
+            MappedStamp::Newton,
+            |_| {},
         );
-    } else {
-        result.unwrap();
+        if expected == "native" {
+            assert_eq!(
+                result,
+                Err(OsdiError::EvalFailed {
+                    flags: EVAL_RET_FLAG_FINISH
+                })
+            );
+        } else {
+            result.unwrap();
+        }
     }
 }
 
@@ -892,5 +882,62 @@ fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Resu
     )?;
     // The two access networks also match on every private voltage.
     assert_eq!(*counts.lock().unwrap(), [7]);
+    Ok(())
+}
+
+#[test]
+fn concurrent_arena_configs_are_isolated() -> Result<()> {
+    let [_, mos] = devices();
+    let native = OsdiArenaConfig {
+        batch: BatchPolicy::Native,
+        fast_residual: false,
+    };
+    let solo = OsdiArenaConfig {
+        batch: BatchPolicy::Scalar,
+        fast_residual: true,
+    };
+    let build = |cfg| {
+        mos.instance_with_config("mos4", cfg)?
+            .setup(300., &[0, 1, GROUND, GROUND], 2)
+    };
+    let mut arenas = [build(native)?, build(solo)?];
+    let start = std::sync::Barrier::new(2);
+    let eval = |arenas: &mut [OsdiArena]| {
+        // Only a singleton V1 callback returns FINISH at this time.
+        OsdiArena::eval_mapped_batch(
+            arenas,
+            &[0., 0.9],
+            std::iter::repeat_n(&[0, 1][..], arenas.len()),
+            43.,
+            ANALYSIS_TRAN,
+            1e-12,
+            MappedStamp::Residual,
+            |_| {},
+        )
+    };
+    let finish = Err(OsdiError::EvalFailed {
+        flags: EVAL_RET_FLAG_FINISH,
+    });
+    std::thread::scope(|scope| {
+        for (arena, expected) in arenas.iter_mut().zip([finish.clone(), Ok(())]) {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..32 {
+                    assert_eq!(eval(std::slice::from_mut(arena)), expected);
+                }
+            });
+        }
+    });
+    // The same image and configured model must still split at the policy
+    // boundary in a single call, even after rebuilding worker instances.
+    let templates = arenas.each_ref().map(OsdiArena::instance_template);
+    let mut workers = InstanceTemplate::grouped_builders(templates.iter())?
+        .map(|b| b.setup(300., &[0, 1, GROUND, GROUND], 2))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!([workers[0].config(), workers[1].config()], [native, solo]);
+    assert_eq!(eval(&mut workers), finish);
+    workers.reverse();
+    assert_eq!(eval(&mut workers), finish);
     Ok(())
 }

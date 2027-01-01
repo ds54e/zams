@@ -222,12 +222,12 @@ def signoff(zams, example, bundle, xezim):
     baseline = None
     for backend, binary in [("icarus", "iverilog"), ("xezim", xezim)]:
         checkpoint = backend + ".cut"
-        for mode, options in [("cold", []), ("save", ["--save-at", "67100", checkpoint]),
-                              ("restore", ["--restore", checkpoint])]:
+        for mode, options in [("cold", []), ("save", ["--save-state", checkpoint, "--save-at", "67100ps"]),
+                              ("restore", ["--restart", checkpoint])]:
             name = f"{backend}-{mode}"
-            wave, log = Path(name + ".xwf2"), Path(name + ".events")
+            wave, log = Path(name + ".zwf"), Path(name + ".events")
             proc = subprocess.run([*args, "--sv-backend", backend, "--sv-bin", binary,
-                                   "--wave", wave, "--event-log", log, *options],
+                                   "--wave-out", wave, "--event-log", log, *options],
                                   text=True, capture_output=True)
             assert proc.returncode == 0, f"{name}\n{proc.stdout}\n{proc.stderr}"
             report = proc.stdout.splitlines()

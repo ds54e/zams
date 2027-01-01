@@ -39,7 +39,8 @@ pub(crate) use initial::{has_inline_ic, passive_fields, startup_directive, Start
 mod functions;
 pub(crate) use functions::Functions;
 pub(super) use functions::{
-    arguments as function_arguments, mixed_functions, MixedCard, MixedConditions,
+    arguments as function_arguments, expand_card_functions, mixed_functions, MixedCard,
+    MixedConditions,
 };
 pub(crate) mod parameters;
 pub(crate) use parameters::visit_assignments;
@@ -499,7 +500,6 @@ pub struct TransientOptions {
     lump_caps: bool,
     profile_lumping: bool,
     fmax: Option<f64>,
-    explicit_rc_fmax: bool,
     cli_noise_fmax: Option<String>,
     workers: usize,
     extraction: Option<Arc<crate::rc::Network>>,
@@ -509,14 +509,21 @@ pub struct TransientOptions {
     result: std::sync::Mutex<OptimizationStats>,
 }
 
+pub struct PrunedStub {
+    pub leaf: String,
+    pub neighbor: String,
+    pub capacitor: String,
+}
+
 #[derive(Default)]
 pub struct OptimizationStats {
     pub cap_count: usize,
     pub caps: usize,
     pub parallel_caps: usize,
     coupling_caps: usize,
-    lumped_caps: usize,
+    pub(crate) lumped_caps: usize,
     pub floating_stubs: usize,
+    pub stub_map: Vec<PrunedStub>,
     pub mos: usize,
     pub eliminated: usize,
     pub branches: (usize, usize),
@@ -568,7 +575,6 @@ impl TransientOptions {
             lump_caps: false,
             profile_lumping: false,
             fmax,
-            explicit_rc_fmax: false,
             cli_noise_fmax: None,
             workers,
             extraction,
@@ -578,15 +584,12 @@ impl TransientOptions {
     }
 
     pub fn configure_noise(&mut self, flags: &BTreeMap<String, String>) {
-        // The mx preset supplies an implicit fmax. A noise point needs an
-        // explicit request in addition to the per-point deck opt-in.
-        self.explicit_rc_fmax = flags.contains_key("--rc-fmax");
         self.cli_noise_fmax = flags.get("--noise-fmax").cloned();
     }
 
     fn noise_ticer(&self, deck: &SpiceDeck) -> Option<NoiseReductionStats> {
         let rc_fmax = self.fmax?;
-        if !self.explicit_rc_fmax || !option_bool(deck.options.get("trannoise_ticer")?)? {
+        if !option_bool(deck.options.get("trannoise_ticer")?)? {
             return None;
         }
         // Check the bound point, since a sweep can change the noise band.
@@ -1667,7 +1670,7 @@ impl BoundLayout {
         passives: &mut Vec<PassiveCard<'_>>,
         merge: bool,
         prune: Option<&HashSet<&str>>,
-    ) -> (usize, usize) {
+    ) -> (usize, Vec<PrunedStub>) {
         let mut first = HashMap::with_capacity(passives.len() / 2);
         let mut merged = 0;
         for i in 0..passives.len() {
@@ -1712,10 +1715,10 @@ impl BoundLayout {
             merged += 1;
         }
         if first.is_empty() {
-            return (0, 0);
+            return (0, Vec::new());
         }
         drop(first);
-        let mut pruned = 0;
+        let mut pruned = Vec::new();
         if let Some(protected) = prune {
             // Count every incident terminal after merging. A degree-one
             // endpoint on a C has exactly zero conductance. Even a very
@@ -1758,13 +1761,17 @@ impl BoundLayout {
                         *remaining -= 1;
                     }
                     line.text.clear();
-                    pruned += 1;
+                    pruned.push(PrunedStub {
+                        leaf: leaf.into(),
+                        neighbor: other.into(),
+                        capacitor: e.name.clone(),
+                    });
                     break;
                 }
             }
         }
         // TICER must see exactly the surviving branches and their new sums.
-        if merged + pruned != 0 {
+        if merged != 0 || !pruned.is_empty() {
             passives.retain(|card| !lines[card.line].text.is_empty());
         }
         (merged, pruned)
@@ -2167,7 +2174,7 @@ impl BoundLayout {
             if fold || prune {
                 // A separately stamped extraction can connect an apparent
                 // leaf through an alias or port outside the host deck.
-                (stats.parallel_caps, stats.floating_stubs) = self.fold_linear_caps(
+                (stats.parallel_caps, stats.stub_map) = self.fold_linear_caps(
                     deck,
                     lines,
                     &indices,
@@ -2175,6 +2182,7 @@ impl BoundLayout {
                     fold,
                     (prune && extraction.is_none()).then_some(&protected),
                 );
+                stats.floating_stubs = stats.stub_map.len();
             }
             let Some(fmax) = fmax else {
                 return Ok((stats, None));
@@ -5373,9 +5381,7 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
         let mut fields = Vec::new();
         let mut level = None;
         visit_typed_model_params(kind, params, |key, rhs| {
-            let offset = |s: &str| s.as_ptr().addr() - line.text.as_ptr().addr();
-            let last = rhs.last().unwrap();
-            let span = offset(rhs[0])..offset(last) + last.len();
+            let span = model_value_span(&line.text, rhs);
             if key.eq_ignore_ascii_case("level") {
                 level = zams_solve::ModelToken::lex(&line.text[span.clone()])
                     .text()
@@ -9153,6 +9159,41 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
     .map_err(|e| located(line, format!(".model {name}: {e}")).into())
 }
 
+// The model parser returns nonempty operands borrowed from the logical card.
+fn model_value_span(card: &str, rhs: &[&str]) -> std::ops::Range<usize> {
+    let offset = |s: &str| s.as_ptr().addr() - card.as_ptr().addr();
+    let last = rhs.last().unwrap();
+    offset(rhs[0])..offset(last) + last.len()
+}
+
+pub(super) fn replace_model_value(card: &str, param: &str, value: &str) -> Result<String> {
+    let (kind, params) = model_parts(split(card).1);
+    // Compare aliases only within their model family. In particular MOS PB
+    // is not diode VJ, and PMOS VTH uses a different sign convention.
+    let aliases: &[&str] = match (kind.to_ascii_lowercase().as_str(), param) {
+        ("nmos" | "pmos" | "njf" | "pjf", "vto" | "vt0") => &["vto", "vt0"],
+        ("d" | "diode", "cj0" | "cjo" | "cj") => &["cj0", "cjo", "cj"],
+        ("d" | "diode", "vj" | "pb") => &["vj", "pb"],
+        _ => &[param],
+    };
+    let mut span = None;
+    visit_typed_model_params(kind, params, |key, rhs| {
+        // Leave any second occurrence intact for normal duplicate checking.
+        if span.is_none() && aliases.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            span = Some(model_value_span(card, rhs));
+        }
+        Ok(())
+    })?;
+    let mut text = card.to_owned();
+    if let Some(span) = span {
+        text.replace_range(span, value);
+    } else {
+        let end = card.trim_end().len() - usize::from(params.starts_with('('));
+        text.insert_str(end, &format!(" {param}={value}"));
+    }
+    Ok(text)
+}
+
 fn visit_model_params(params: &str, visit: impl FnMut(&str, &[&str]) -> Result<()>) -> Result<()> {
     visit_typed_model_params("", params, visit)
 }
@@ -9889,6 +9930,8 @@ impl ModelRouter {
         structured: bool,
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         use zams_osdi::OsdiLibrary;
+        #[cfg(all(test, not(target_os = "linux")))]
+        zams_osdi::set_staging_directory(std::env::temp_dir());
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -12792,7 +12835,7 @@ impl<'a> Expansion<'a> {
                     })
                     .ok_or_else(|| edit.missing(name))?;
                 let line = bins::Card::materialize_for_edit(lines[index], &b.bin_cards);
-                replacements.push((index, edit.apply(line, true, |_, _| false)?));
+                replacements.push((index, edit.apply_model(line)?));
             }
             for (index, line) in &replacements {
                 selected[*index] = line;
@@ -13104,6 +13147,10 @@ impl<'a> Expansion<'a> {
                     continue;
                 }
             }
+            // OFF can precede or follow a positional area. Remove it before
+            // both control edits and pin binding count BJT operands.
+            let without_off = instance::without_bjt_off(l, &frames).map_err(|e| located(l, e))?;
+            let l = without_off.as_ref().unwrap_or(l);
             let bjt_area = |model: &str, area: &str| {
                 let model = model.to_ascii_lowercase();
                 Frame::model(&frames, &model).is_some() && scope.value(area, key).is_ok()
@@ -13120,19 +13167,21 @@ impl<'a> Expansion<'a> {
                 self.edited.insert(name.to_owned());
                 // A bare value can be a parameter. Only a matching model
                 // in the selected instance's scope makes it a model name.
-                edited = changes.apply(l, false, |kind, name| {
-                    Frame::declaration(&frames, &name.to_ascii_lowercase())
-                        .and_then(|(_, line)| {
-                            passive::model_kind(model_parts(split(&line.text).1).0)
-                        })
-                        .is_some_and(|model| model.eq_ignore_ascii_case(kind))
-                })?;
+                edited = changes.apply_device(
+                    l,
+                    |kind, name| {
+                        Frame::declaration(&frames, &name.to_ascii_lowercase())
+                            .and_then(|(_, line)| {
+                                passive::model_kind(model_parts(split(&line.text).1).0)
+                            })
+                            .is_some_and(|model| model.eq_ignore_ascii_case(kind))
+                    },
+                    bjt_area,
+                )?;
                 &edited
             } else {
                 l
             };
-            let without_off = instance::without_bjt_off(l, &frames).map_err(|e| located(l, e))?;
-            let l = without_off.as_ref().unwrap_or(l);
             // Deferred FILE cards need the same normalized terminals and
             // options as prebound cards before pin rebinding and M extraction.
             let file_source = self

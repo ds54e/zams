@@ -69,7 +69,9 @@ fn launcher_preserves_help_and_version() {
         let wrapped = launcher(&dir).arg(flag).output().unwrap();
         assert!(wrapped.status.success(), "{wrapped:?}");
         assert!(wrapped.stderr.is_empty(), "{wrapped:?}");
-        assert!(String::from_utf8_lossy(&wrapped.stdout).contains("Zams"));
+        let direct = Command::new(ZAMS).arg(flag).output().unwrap();
+        assert!(!direct.stdout.is_empty());
+        assert_eq!(wrapped.stdout, direct.stdout);
     }
 }
 
@@ -84,14 +86,14 @@ fn launcher_sets_compat_and_preserves_arguments() {
     .unwrap();
     let output = launcher(&dir)
         .current_dir(&dir.0)
-        .env_remove("ZAMS_NGSPICE_COMPAT")
-        .args(["-b", "-o", "two words.raw", "two words.sp"])
+        .args(["-b", "-r", "two words.raw", "two words.sp"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(fs::read_to_string(dir.0.join("two words.raw"))
-        .unwrap()
-        .contains("op"));
+    assert!(
+        String::from_utf8_lossy(&fs::read(dir.0.join("two words.raw")).unwrap())
+            .contains("Plotname: Operating Point")
+    );
 }
 
 #[test]

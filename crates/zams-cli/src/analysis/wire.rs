@@ -417,7 +417,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         }
         flags.insert("--parasitics".into(), extraction.display().to_string());
     }
-    let workers = threads(&flags)?.min(20);
+    let workers = threads(&flags)?;
     let reduction = flags.get("--reduction").map(String::as_str).unwrap_or(
         if flags.contains_key("--rc-fmax") {
             "ticer"

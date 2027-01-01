@@ -7,7 +7,7 @@ mod mock;
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
 
-use std::{env, process::Command, sync::Arc};
+use std::sync::Arc;
 use zams_osdi::abi::*;
 use zams_osdi::{
     InstanceEvalOutput, MappedStamp, OsdiArena, OsdiError, OsdiLibrary, ParamScope::Instance,
@@ -17,59 +17,48 @@ use zams_osdi::{
 #[test]
 fn four_lane_tail_requires_native_opt_in() -> Result<()> {
     // Match the solver's resistor probe. Only a four-lane V1 call at t=42
-    // returns STOP on the second lane. The process caches its policy.
-    const PROBE: &str = "ZAMS_TEST_MISMATCH_PROBE";
-    let Some(path) = env::var_os(PROBE) else {
-        let dir = mock::build_dir();
-        mock::compile(
-            &dir,
-            "mock_resistor.c",
-            "probe",
-            &["-DMOCK_BATCH", "-DBATCH_PROBE"],
-            true,
-        );
-        for value in [None, Some("0"), Some("1")] {
-            let mut cmd = Command::new(env::current_exe().unwrap());
-            cmd.args(["--exact", std::thread::current().name().unwrap()])
-                .env(PROBE, dir.join("probe.osdi"))
-                .env_remove("ZAMS_OSDI_BATCH");
-            if let Some(value) = value {
-                cmd.env("ZAMS_OSDI_BATCH", value);
-            }
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "batch={value:?} {output:?}");
-        }
-        return Ok(());
-    };
+    // returns STOP on the second lane.
+    let dir = mock::build_dir();
+    mock::compile(
+        &dir,
+        "mock_resistor.c",
+        "probe",
+        &["-DMOCK_BATCH", "-DBATCH_PROBE"],
+        true,
+    );
+    let path = dir.join("probe.osdi");
     // SAFETY: the parent built the local resistor fixture.
     let lib = unsafe { OsdiLibrary::load(path)? };
-    let mut devices = lib
-        .instances(&["resistor"; 20])?
-        .into_iter()
-        .map(|b| b.setup(300., &[0, GROUND], 1))
-        .collect::<Result<Vec<_>>>()?;
-    let mut emitted = 0;
-    let result = OsdiArena::eval_mapped_batch(
-        &mut devices,
-        &[0.1],
-        std::iter::repeat_n(&[0][..], 20),
-        42.,
-        ANALYSIS_DC | ANALYSIS_STATIC,
-        1e-12,
-        MappedStamp::Newton,
-        |_| emitted += 1,
-    );
-    if env::var("ZAMS_OSDI_BATCH").as_deref() == Ok("1") {
-        assert_eq!(
-            result,
-            Err(OsdiError::EvalFailed {
-                flags: EVAL_RET_FLAG_STOP
-            })
+    for native in [false, true] {
+        let mut devices = lib
+            .instances(&["resistor"; 20])?
+            .into_iter()
+            .map(|b| b.setup(300., &[0, GROUND], 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut emitted = 0;
+        let result = OsdiArena::eval_mapped_batch_with_native(
+            &mut devices,
+            &[0.1],
+            std::iter::repeat_n(&[0][..], 20),
+            42.,
+            ANALYSIS_DC | ANALYSIS_STATIC,
+            1e-12,
+            MappedStamp::Newton,
+            native,
+            |_| emitted += 1,
         );
-        assert_eq!(emitted, 17);
-    } else {
-        result?;
-        assert_eq!(emitted, 20);
+        if native {
+            assert_eq!(
+                result,
+                Err(OsdiError::EvalFailed {
+                    flags: EVAL_RET_FLAG_STOP
+                })
+            );
+            assert_eq!(emitted, 17);
+        } else {
+            result?;
+            assert_eq!(emitted, 20);
+        }
     }
     Ok(())
 }

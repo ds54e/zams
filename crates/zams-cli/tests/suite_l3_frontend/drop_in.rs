@@ -372,12 +372,7 @@ fn drop_in_control_matches_dot_cards_without_side_effects() {
             "dut.sp",
             &format!("{base}\n.tran 1n 3n\n.control\nrun\nmeas tran peak max v(out)\nquit\n.endc"),
         );
-        let measured = success(
-            d.analysis("sim")
-                .args(["--json-out", "-"])
-                .output()
-                .unwrap(),
-        );
+        let measured = success(d.analysis("sim").args(["--json"]).output().unwrap());
         assert!(measured.contains("peak"), "{measured}");
     }
 }
@@ -865,14 +860,7 @@ fn drop_in_gf180mcu_install_doctor_bind_and_reject_corrupt_update() {
             .output()
             .unwrap()
     };
-    let doctor = || {
-        success(
-            d.cli()
-                .args(["pdk", "doctor", "--format", "json"])
-                .output()
-                .unwrap(),
-        )
-    };
+    let doctor = || success(d.cli().args(["pdk", "doctor", "--json"]).output().unwrap());
     let path = success(install());
     assert!(PathBuf::from(path.trim()).is_file());
     assert!(doctor().contains(r#""gf180mcu":{"descriptor":"bsim4_ecl","installed":true"#));
@@ -1698,10 +1686,7 @@ fn spectre_report(deck: &str) -> String {
         )
     };
     let serial = run("1");
-    assert_eq!(
-        serial,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(serial, crate::result::serial_provenance(&run("4")));
     serial
 }
 

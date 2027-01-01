@@ -51,9 +51,13 @@ pub mod binning;
 mod canonical;
 mod error;
 mod library;
+#[cfg(not(target_os = "linux"))]
+pub use library::set_staging_directory;
 mod lifecycle;
 pub use lifecycle::Lifecycle;
 mod limiter;
+#[cfg(all(test, not(target_os = "linux")))]
+extern crate self as zams_osdi;
 #[cfg(test)]
 #[path = "../tests/support/mock.rs"]
 mod mock;
@@ -65,9 +69,9 @@ pub use noise::{
 mod purity;
 mod scatter;
 pub use arena::{
-    EvalBias, InstanceBuilder, InstanceEvalOutput, InstanceSlab, InstanceTemplate, MappedStamp,
-    OsdiArena, OsdiBypassSnapshot, OsdiModel, OsdiStateSnapshot, ParamProbe, ParamScope,
-    QualificationCache, SIMULATOR_VERSION, SavedBias,
+    BatchPolicy, EvalBias, InstanceBuilder, InstanceEvalOutput, InstanceSlab, InstanceTemplate,
+    MappedStamp, OsdiArena, OsdiArenaConfig, OsdiBypassSnapshot, OsdiModel, OsdiStateSnapshot,
+    ParamProbe, ParamScope, QualificationCache, SIMULATOR_VERSION, SavedBias,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};

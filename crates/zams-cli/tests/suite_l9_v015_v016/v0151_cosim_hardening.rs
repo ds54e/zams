@@ -80,7 +80,7 @@ impl Bench {
     }
 
     fn drives(&self) -> Vec<f64> {
-        let mut wave = Reader::open(fs::File::open(self.0.join("cosim.xwf2")).unwrap()).unwrap();
+        let mut wave = Reader::open(fs::File::open(self.0.join("cosim.zwf")).unwrap()).unwrap();
         let q = wave.labels().iter().position(|p| p == "d(q)").unwrap();
         wave.samples(q, 0..wave.rows()).unwrap()
     }
@@ -163,7 +163,7 @@ hang()
         assert!(err.contains(reason), "{protocol:?} {err}");
         // Only the final timeout occurs after completed digital ticks.
         assert_eq!(
-            b.0.join("cosim.xwf2").exists(),
+            b.0.join("cosim.zwf").exists(),
             protocol == "end",
             "{protocol}"
         );
@@ -189,7 +189,7 @@ fn restore_distinguishes_inaccessible_paths_corruption_and_replay_divergence() {
     for sync in ["sv", "auto"] {
         for path in [b.0.join("nonexistent"), env::temp_dir()] {
             let path = path.to_str().unwrap();
-            let err = failure(b.run("icarus", &["--sync", sync, "--restore", path]));
+            let err = failure(b.run("icarus", &["--sync", sync, "--restart", path]));
             assert!(
                 err.contains("COSIM-RESTORE-IO")
                     && err.contains(path)
@@ -197,12 +197,12 @@ fn restore_distinguishes_inaccessible_paths_corruption_and_replay_divergence() {
                 "{err}"
             );
         }
-        let err = failure(b.run("icarus", &["--sync", sync, "--restore", "broken"]));
+        let err = failure(b.run("icarus", &["--sync", sync, "--restart", "broken"]));
         assert!(err.contains("COSIM-RESTORE-DIVERGED"), "{err}");
     }
-    success(b.sv(&["--save-at", "1", "image"]));
+    success(b.sv(&["--save-at", "1ps", "--save-state", "image"]));
     b.write("top.sv", DUT.replace("1'b1", "1'b0"));
-    let err = failure(b.sv(&["--restore", "image"]));
+    let err = failure(b.sv(&["--restart", "image"]));
     assert!(err.contains("COSIM-RESTORE-DIVERGED"), "{err}");
 }
 
@@ -211,7 +211,7 @@ fn executable_recordings_can_be_replaced_but_inputs_and_unrelated_files_are_prot
     let b = Bench::new();
     let traces = ["--vcd", "dump.vcd", "--fst", "dump.fst"];
     success(b.sv(&traces));
-    for file in ["cosim.xwf2", "cosim.events", "dump.vcd", "dump.fst"] {
+    for file in ["cosim.zwf", "cosim.events", "dump.vcd", "dump.fst"] {
         fs::set_permissions(b.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
     }
     b.write("top.sv", DUT.replace("1'b1", "1'b0"));
@@ -219,7 +219,7 @@ fn executable_recordings_can_be_replaced_but_inputs_and_unrelated_files_are_prot
     assert_eq!(b.drives(), [0.; 4]);
 
     b.write("unrelated", b"other contents");
-    symlink("cosim.xwf2", b.0.join("alias")).unwrap();
+    symlink("cosim.zwf", b.0.join("alias")).unwrap();
     for name in ["unrelated", "alias", "top.sv", "map.json", "deck.sp"] {
         let original = fs::read(b.0.join(name)).unwrap();
         let err = failure(b.sv(&["--wave-out", name]));
@@ -227,7 +227,7 @@ fn executable_recordings_can_be_replaced_but_inputs_and_unrelated_files_are_prot
         assert_eq!(fs::read(b.0.join(name)).unwrap(), original);
     }
     // Even a file carrying valid recording magic is protected as an input.
-    fs::copy(b.0.join("cosim.xwf2"), b.0.join("top.sv")).unwrap();
+    fs::copy(b.0.join("cosim.zwf"), b.0.join("top.sv")).unwrap();
     assert!(failure(b.sv(&["--wave-out", "top.sv"])).contains("conflicting"));
 }
 

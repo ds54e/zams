@@ -19,7 +19,7 @@ fn run(b: &Bench, args: &[&str], code: i32) -> (String, String) {
     );
     if args.contains(&"--json") {
         let doc = parse(&out);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["exit_code"].number(), f64::from(code));
         if code != 0 {
             assert_eq!(doc["status"].string(), "ERROR");
@@ -46,7 +46,7 @@ fn convergence(b: &Bench, code: i32) -> Json {
     assert_eq!(parse(&four.0)["provenance"]["threads"].number(), 4.);
     // The result contract records the requested worker count. Compare all
     // other bytes, including key order, whitespace, and the full stderr.
-    assert_eq!(one.0, four.0.replacen("\"threads\":4", "\"threads\":1", 1));
+    assert_eq!(one.0, crate::wave_a::result::serial_provenance(&four.0));
     assert_eq!(one.1, four.1);
     doc
 }

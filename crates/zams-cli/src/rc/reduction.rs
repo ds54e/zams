@@ -18,7 +18,7 @@ Without --reduce, --subckt-out or --sprim-order, report node, resistor and capac
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
   --fmax HZ           Positive band edge (default 1e9 Hz)
   --rtol VALUE        Maximum row-relative port admittance error (>= 0, default 0.01)
-  --threads N         Reduction workers, 1 through 20 (default 20)
+  --threads N         Reduction workers, 1 through 256 (default 1)
 
 Use --rtol 0 for exact structural reduction (mode=exact_structural).
 This mode merges parallel branches and eliminates internal nodes only when
@@ -666,13 +666,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
             format!("--fmax requires a positive, finite frequency in range, got {fmax}").into(),
         );
     }
-    let threads = match flags.get("--threads") {
-        None => 20,
-        Some(raw) => crate::integer(raw)
-            .ok()
-            .filter(|n| (1..=20).contains(n))
-            .ok_or_else(|| format!("--threads requires an integer from 1 through 20, got {raw}"))?,
-    };
+    let threads = crate::analysis::threads(&flags)?;
     let ports = flags.get("--ports").map(String::as_str);
     if ports.is_some_and(|s| s.split(',').any(|name| name.trim().is_empty())) {
         return Err("--ports requires a comma-separated list of nonempty names".into());
@@ -1038,7 +1032,7 @@ C1 b 0 1p
             ("--fmax", "0"),
             ("--fmax", "1e308"),
             ("--threads", "0"),
-            ("--threads", "21"),
+            ("--threads", "257"),
             ("--ports", "a,,b"),
         ] {
             let mut report = Vec::new();

@@ -401,30 +401,36 @@ fn doctor_diagnoses_current_and_trims_trailing_whitespace() {
     let digest = "0123456789abcdef".repeat(4);
     let generation = root.join(&digest);
     let doctor = |reason: &str| {
-        let report = c.ok(&["pdk", "doctor", "--format", "json"]);
+        let report = c.ok(&["pdk", "doctor", "--json"]);
         // The CLI reader handles escaped paths and quoted schema names.
         let mut parser = zams_cli::cosim_config::reader::Json::new(&report, "doctor");
         let mut found = false;
         parser
             .object(|key, j| {
                 match key {
-                    "schema_version" => assert_eq!(j.number()?, "1"),
-                    "current" => j.object(|field, v| {
-                        match field {
-                            "ok" => assert!(!v.boolean()?),
-                            "path" => assert_eq!(Path::new(&v.string()?), current),
-                            "error" => {
-                                assert!(v.string()?.contains(reason), "{report}");
-                                found = true;
+                    "schema" => assert_eq!(j.string()?, "zams.result/3"),
+                    "summary" => j.object(|key, j| {
+                        match key {
+                            "current" => j.object(|field, v| {
+                                match field {
+                                    "ok" => assert!(!v.boolean()?),
+                                    "path" => assert_eq!(Path::new(&v.string()?), current),
+                                    "error" => {
+                                        assert!(v.string()?.contains(reason), "{report}");
+                                        found = true;
+                                    }
+                                    _ => panic!("{report}"),
+                                }
+                                Ok(())
+                            })?,
+                            "tools" | "pdks" => j.object(|_, _| panic!("{report}"))?,
+                            _ => {
+                                j.string()?;
                             }
-                            _ => panic!("{report}"),
                         }
                         Ok(())
                     })?,
-                    "tools" | "pdks" => j.object(|_, _| panic!("{report}"))?,
-                    _ => {
-                        j.string()?;
-                    }
+                    _ => j.skip_value(32)?,
                 }
                 Ok(())
             })

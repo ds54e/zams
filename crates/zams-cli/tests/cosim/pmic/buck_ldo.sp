@@ -12,6 +12,6 @@ Cout ldo 0 100n
 Rload ldo 0 240
 * A 20 ns load edge adds 20 mA from 40 to 70 us.
 Istep ldo 0 PWL(0 0 40u 0 40.02u 20m 70u 20m 70.02u 0)
-.option method=gear
+.option method=gear reltol=1e-4
 .tran 2n 100u
 .end

@@ -23,7 +23,7 @@ module sar(input [63:0] tiny, near_one, output [63:0] v, r, g, j);
 endmodule"#,
     );
     for mode in ["event", "sampled"] {
-        let wave = format!("{mode}.xwf2");
+        let wave = format!("{mode}.zwf");
         let events = format!("{mode}.events");
         let vcd = format!("{mode}.vcd");
         let stdout = success(b.cosim(
@@ -135,7 +135,7 @@ fn mixed_split_and_norton_frames_track_the_loaded_voltage_on_both_grids() {
     let b = mixed_fixture();
     for grid in ["uniform", "adaptive"] {
         let events = format!("{grid}.events");
-        let wave = format!("{grid}.xwf2");
+        let wave = format!("{grid}.zwf");
         let stdout = success(b.cosim(
             "mixed.sp",
             &[
@@ -207,7 +207,7 @@ fn malformed_or_nonfinite_words_fail_before_publication() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(error), "{words}: {stderr}");
         assert!(!b.0.join("cosim.events").exists());
-        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.zwf").exists());
     }
 }
 
@@ -233,7 +233,7 @@ endmodule"#,
     assert!(out.contains("ipc_exchanges=3\n"), "{out}");
     assert_eq!(String::from_utf8(b.bytes("cosim.events")).unwrap(),
         "0.0000000000000000\td2a_real\tdrive\t3ff0000000000000\n5.0000000000000000\td2a_real\tdrive\t8000000000000000\n");
-    let mut reader = b.wave("cosim.xwf2");
+    let mut reader = b.wave("cosim.zwf");
     assert_eq!(
         column(&mut reader, "r(drive)")[5].to_bits(),
         (-0.0f64).to_bits()
@@ -276,7 +276,7 @@ module sar(input [63:0] va, vb, output [63:0] v, r, g, j);
 endmodule"#,
     );
     success(b.cosim("init.sp", &["--wave-grid", "uniform"]));
-    let mut wave = b.wave("cosim.xwf2");
+    let mut wave = b.wave("cosim.zwf");
     assert_eq!(column(&mut wave, "v(a)"), [1., 1., 0., 0., 0.]);
     assert_eq!(column(&mut wave, "v(b)"), [-2.; 5]);
 }
@@ -305,14 +305,14 @@ fn floating_dc_node_and_first_drive_mismatch_report_the_cause() {
         let result = b.cosim("float.sp", &[]);
         if expected.is_empty() {
             success(result);
-            assert_eq!(column(&mut b.wave("cosim.xwf2"), "v(gate)")[0], 1.);
+            assert_eq!(column(&mut b.wave("cosim.zwf"), "v(gate)")[0], 1.);
         } else {
             let err = String::from_utf8(result.stderr).unwrap();
             assert!(!result.status.success() && err.contains(expected), "{err}");
             if dc.is_empty() {
                 assert!(err.contains("gate"), "{err}");
             }
-            assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+            assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
         }
     }
 }
@@ -354,7 +354,7 @@ endmodule"#,
                 backend,
                 "--sv-bin",
                 bin.to_str().unwrap(),
-                "--wave",
+                "--wave-out",
                 backend,
                 "--event-log",
                 &events,
@@ -390,7 +390,7 @@ fn differential_levels_and_signed_slope_publish_voltage_at_the_physical_crossing
         let events = format!("{mode}.events");
         success(b.cosim(
             "rx.sp",
-            &["--mode", mode, "--wave", mode, "--event-log", &events],
+            &["--mode", mode, "--wave-out", mode, "--event-log", &events],
         ));
         let log = String::from_utf8(b.bytes(&events)).unwrap();
         let expected = [
@@ -471,7 +471,7 @@ endmodule"#,
         for (backend, exe) in &peers {
             for threads in ["1", "20"] {
                 let prefix = format!("{load}-{backend}-{threads}");
-                let wave = format!("{prefix}.xwf2");
+                let wave = format!("{prefix}.zwf");
                 let events = format!("{prefix}.events");
                 let out = success(b.cosim(
                     "pad.sp",
@@ -484,7 +484,7 @@ endmodule"#,
                         backend,
                         "--sv-bin",
                         exe.to_str().unwrap(),
-                        "--wave",
+                        "--wave-out",
                         &wave,
                         "--event-log",
                         &events,
@@ -585,7 +585,7 @@ endmodule
     peers.extend(super::xezim::binary().map(|bin| ("xezim", bin)));
     for (backend, bin) in peers {
         for mode in ["event", "sampled"] {
-            let path = format!("{backend}-{mode}.xwf2");
+            let path = format!("{backend}-{mode}.zwf");
             success(b.run(&[
                 "cosim",
                 "--netlist",
@@ -602,7 +602,7 @@ endmodule
                 bin.to_str().unwrap(),
                 "--mode",
                 mode,
-                "--wave",
+                "--wave-out",
                 &path,
                 "--event-log",
                 &format!("{backend}-{mode}.events"),

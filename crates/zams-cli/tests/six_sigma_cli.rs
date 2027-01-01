@@ -1,4 +1,4 @@
-//! Exercise the real SPICE solver through the public result/2 CLI.
+//! Exercise the real SPICE solver through the public result/3 CLI.
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 #[path = "support/test_dir.rs"]
@@ -347,7 +347,7 @@ fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
         let one = estimate("1");
         assert_eq!(one, estimate("4"));
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["status"].string(), "PASS");
         let s = &doc["summary"];
         let p = s["p_fail"].number();
@@ -416,7 +416,7 @@ R2 out 0 1k
     // the target. Each affine search has three starts and one step per start.
     let mut machine = args.to_vec();
     machine.push("--json");
-    let doc = json::parse(&run(deck, "six-sigma", &machine, 1));
+    let doc = json::parse(&run(deck, "yield", &machine, 1));
     assert_eq!(doc["status"].string(), "FAIL");
     assert_eq!(doc["exit_code"].number(), 1.);
     assert_eq!(doc["checks"].array()[0]["status"].string(), "FAIL");

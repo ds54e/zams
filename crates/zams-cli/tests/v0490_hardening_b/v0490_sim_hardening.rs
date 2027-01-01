@@ -60,7 +60,7 @@ fn clock_and_worker_errors_do_not_publish() {
         assert_eq!(error["code"].string(), "INPUT");
         assert!(error["message"].string().contains("--clock-period"));
     }
-    for other in ["--clock-period", "--checkpoint-in", "--checkpoint-out"] {
+    for other in ["--clock-period", "--restart", "--save-state"] {
         report(&b, &["--clock-period", "2p", other, "w.zwf"], 3);
     }
     report(&b, &["--clock-period"], 3);
@@ -118,8 +118,7 @@ fn accepted_clock_rows_and_artifacts_match_serial_at_one_and_four_threads() {
     let four = String::from_utf8(run(&["--threads", "4"]).stdout).unwrap();
     assert_eq!(json::parse(&four)["provenance"]["threads"].number(), 4.);
     assert_eq!(
-        four.replacen(r#""threads":4"#, r#""threads":1"#, 1)
-            .as_bytes(),
+        crate::wave_a::result::serial_provenance(&four).as_bytes(),
         serial
     );
     assert!(files() == reference);
@@ -192,8 +191,8 @@ fn explicit_solver_settings_override_every_preset_in_either_order() {
             "--reltol",
             "1e-6",
         ];
-        let steps = ["--reduced-newton", reduced, "--step-ladder", "sqrt2"];
-        let devices = ["--chord-depth", "4", "--tral", tral, "--rc-fmax", "2G"];
+        let steps = ["--reduced-newton", reduced];
+        let devices = ["--tral", tral];
         let options = [&method[..], &steps, &devices].concat();
         let run = |a: &[&str], c: &[&str]| {
             let result = b.run(&[&base[..], a, c].concat(), 0);
@@ -202,14 +201,15 @@ fn explicit_solver_settings_override_every_preset_in_either_order() {
                 .lines()
                 .find(|line| line.starts_with("profile solver "))
                 .unwrap();
-            assert!(solver.contains("step_ladder=sqrt2 chord_depth=4"), "{log}");
+            assert_eq!(solver.contains("step_ladder=true"), preset != "cx", "{log}");
+            assert_eq!(solver.contains("chord_depth=3"), preset == "ax", "{log}");
             assert_eq!(solver.contains("reduced_newton=true"), reduced == "on");
             assert!(solver.contains(&format!("tral_enabled={}", tral == "on")));
             assert!(
                 log.contains("reltol=1e-6 method=BackwardEuler errpreset=Conservative"),
                 "{log}"
             );
-            assert!(log.contains("ticer fmax=2e9 "), "{log}");
+            assert_eq!(solver.contains("tral_certify=true"), tral == "on", "{log}");
             result.stdout
         };
         assert_eq!(run(&choose, &options), run(&options, &choose));
@@ -232,7 +232,7 @@ fn missing_corrupt_and_truncated_checkpoints_leave_outputs_untouched() {
         b.put(path, "keep");
     }
     for path in ["missing", "short", "corrupt", "invalid", "."] {
-        let state = ["--checkpoint-in", path, "--checkpoint-out", "next"];
+        let state = ["--restart", path, "--save-state", "next"];
         let trace = ["--flight-record", "trace.zfr", "--probe", "v(out)"];
         let wave = ["-o", "w.csv", "-o", "w.raw", "-o", "w.zwf"];
         let doc = report(&b, &[&state[..], &trace, &wave].concat(), 3);
@@ -246,7 +246,11 @@ fn missing_corrupt_and_truncated_checkpoints_leave_outputs_untouched() {
         }
     }
     for at in ["-1p", "NaN", "1u"] {
-        report(&b, &["--checkpoint-out", "next", "--save-at", at], 3);
+        report(
+            &b,
+            &["--save-state", "next", "--save-at", at],
+            if at == "1u" { 3 } else { 2 },
+        );
         assert_eq!(b.read("next"), b"keep");
     }
 }
@@ -255,16 +259,11 @@ fn missing_corrupt_and_truncated_checkpoints_leave_outputs_untouched() {
 fn checkpoint_paths_cannot_alias_inputs_or_other_outputs() {
     let b = Bench::new();
     b.put("d.sp", PULSE);
-    report(&b, &["--checkpoint-out", "state", "--save-at", "200n"], 0);
+    report(&b, &["--save-state", "state", "--save-at", "200n"], 0);
     let saved = b.read("state");
-    for input in ["--checkpoint-in", "--restart", "--restore"] {
-        for output in [
-            "--checkpoint-out",
-            "--save-state",
-            "--flight-record",
-            "--wave-out",
-            "--raw-out",
-        ] {
+    {
+        let input = "--restart";
+        for output in ["--save-state", "--flight-record", "--wave-out", "--raw-out"] {
             let doc = report(
                 &b,
                 &[input, "state", output, "./state", "--probe", "v(out)"],
@@ -274,37 +273,32 @@ fn checkpoint_paths_cannot_alias_inputs_or_other_outputs() {
             assert_eq!(b.read("state"), saved);
         }
     }
-    report(&b, &["--checkpoint-out", "./d.sp"], 6);
+    report(&b, &["--save-state", "./d.sp"], 6);
     assert_eq!(b.read("d.sp"), PULSE.as_bytes());
-    report(
+    let collision = report(
         &b,
-        &[
-            "--checkpoint-in",
-            "missing.json",
-            "--json-out",
-            "./missing.json",
-        ],
-        6,
+        &["--restart", "missing.json", "-o", "./missing.json"],
+        2,
+    );
+    let diagnostic = &collision["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert_eq!(
+        diagnostic["message"].string(),
+        "output would overwrite input"
     );
     assert!(!b.0.join("missing.json").exists());
-    report(
-        &b,
-        &["--checkpoint-out", "new", "--flight-record", "./new"],
-        6,
-    );
+    report(&b, &["--save-state", "new", "--flight-record", "./new"], 6);
     assert!(!b.0.join("new").exists());
-    for other in ["--restart", "--restore", "--checkpoint-in"] {
-        report(&b, &["--checkpoint-in", "state", other, "second"], 2);
-    }
-    report(&b, &["--checkpoint-out", "new", "--save-state", "state"], 2);
+    report(&b, &["--restart", "state", "--restart", "second"], 2);
+    report(&b, &["--save-state", "new", "--save-state", "state"], 2);
     assert_eq!(b.read("state"), saved);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("state", b.0.join("link")).unwrap();
         fs::hard_link(b.0.join("state"), b.0.join("hard")).unwrap();
         for alias in ["link", "hard"] {
-            for output in ["--checkpoint-out", "--flight-record"] {
-                report(&b, &["--checkpoint-in", "state", output, alias], 6);
+            for output in ["--save-state", "--flight-record"] {
+                report(&b, &["--restart", "state", output, alias], 6);
                 assert_eq!(b.read(alias), saved);
                 assert_eq!(b.read("state"), saved);
             }
@@ -336,19 +330,12 @@ fn restart_restores_the_reader_budget_and_records_only_the_suffix() {
             writers,
             "--save-at",
             "200n",
-            "--checkpoint-out",
+            "--save-state",
             "mid",
         ];
         assert_eq!(run(&save), full);
         assert!(b.read("run.zfr") == trace);
-        let resume = [
-            "--checkpoint-in",
-            "mid",
-            "--threads",
-            "4",
-            "--save-state",
-            "last",
-        ];
+        let resume = ["--restart", "mid", "--threads", "4", "--save-state", "last"];
         let suffix = run(&resume);
         let end = b.read("run.zfr");
         let header = b"time_s,v(out)\n";
@@ -384,16 +371,14 @@ C1 in 0 1p
     };
     let full = rows(&[]);
     let time = |row: &str| row.split_once(',').unwrap().0.parse::<f64>().unwrap();
-    for (spec, cut) in [("0", 0.), ("1n", 1e-9)] {
-        assert_eq!(
-            rows(&["--checkpoint-out", "state", "--save-at", spec]),
-            full
-        );
+    for (spec, cut) in [("0s", 0.), ("1n", 1e-9)] {
+        assert_eq!(rows(&["--save-state", "state", "--save-at", spec]), full);
         let data: Vec<_> = full.lines().skip(1).collect();
         assert_eq!(data.iter().filter(|row| time(row) == cut).count(), 2);
         let expected = &data[data.partition_point(|row| time(row) <= cut)..];
         assert!(!expected.is_empty());
-        for flag in ["--restart", "--restore", "--checkpoint-in"] {
+        {
+            let flag = "--restart";
             let suffix = rows(&[flag, "state", "--threads", "4"]);
             assert_eq!(suffix.lines().skip(1).collect::<Vec<_>>(), expected);
         }
@@ -666,10 +651,7 @@ fn sim_one_and_four(b: &Bench, args: &[&str], exit: i32) -> json::Json {
         String::from_utf8(o.stdout).unwrap()
     };
     let one = run("1");
-    assert_eq!(
-        one,
-        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
-    );
+    assert_eq!(one, crate::wave_a::result::serial_provenance(&run("4")));
     json::parse(&one)
 }
 

@@ -130,7 +130,7 @@ fn diode_audit_tracks_tight_sim_and_is_worker_independent() {
         assert_eq!(one, audit("4"));
         assert_eq!(one, audit("8"));
         let doc = json::parse(&one);
-        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["schema"].string(), "zams.result/3");
         assert_eq!(doc["command"].string(), command);
         assert_eq!(doc["status"].string(), "PASS");
         assert!(doc["diagnostics"].array().is_empty());

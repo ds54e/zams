@@ -191,7 +191,7 @@ fn one_and_four_threads_publish_identical_networks_and_waveforms() {
         assert_eq!(r.time_window(3, 0., 0.).unwrap().count(), 1);
         bytes
     };
-    assert_eq!(record("1", "one.xwf2"), record("4", "four.xwf2"));
+    assert_eq!(record("1", "one.zwf"), record("4", "four.zwf"));
 }
 
 // Two labels of six bytes and one byte. Recompute checksums in structural

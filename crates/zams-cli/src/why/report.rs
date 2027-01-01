@@ -12,6 +12,7 @@ use zams_solve::SourceLine;
 pub(super) struct Report {
     pub enabled: bool,
     pub doctor: bool,
+    pub stubs: Vec<crate::front::PrunedStub>,
     pub circuit: Option<zams_solve::Circuit>,
     pub netlist: PathBuf,
     pub lines: Vec<zams_solve::SpiceLine>,
@@ -33,7 +34,24 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Err(err) => report.failure(&err.to_string()),
     };
     let header = v1_header(Some("zams.why/1"), status);
-    writeln!(out, r#"{{{header},"causes":[{causes}]}}"#)?;
+    let mapping = report
+        .stubs
+        .iter()
+        .map(|stub| {
+            format!(
+                r#"{{"node":{},"neighbor":{},"capacitor":{}}}"#,
+                quoted(&stub.leaf),
+                quoted(&stub.neighbor),
+                quoted(&stub.capacitor)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    writeln!(
+        out,
+        r#"{{{header},"causes":[{causes}],"pruned_floating_stubs":{},"stub_mapping":[{mapping}]}}"#,
+        report.stubs.len()
+    )?;
     result
 }
 

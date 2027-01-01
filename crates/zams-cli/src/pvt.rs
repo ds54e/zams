@@ -48,7 +48,7 @@ For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep.
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With sim --json-out -, the corners array contains a name and a runs array
+With sim --json, the corners array contains a name and a runs array
 for each corner in order. A failed corner has no runs. Single-corner --profile
 keeps the native sim report for timing comparisons.";
 
@@ -135,12 +135,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 corners.push(parse_corner(&val, &mut names)?);
             }
             "--jobs" if jobs.is_none() => {
-                jobs = Some(
-                    args.next()
-                        .and_then(|s| crate::integer::<usize>(&s).ok())
-                        .filter(|&n| n > 0)
-                        .ok_or("--jobs requires a positive integer")?,
-                );
+                jobs = Some(crate::analysis::worker_count(
+                    "--jobs",
+                    &args.next().ok_or("missing --jobs")?,
+                )?);
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in study").into()),
             "--autonomous" | "--major-carry-only" | "--cross-check" if analysis == "pss" => {
@@ -151,15 +149,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             {
                 let (key, value) = flag.split_once('=').unwrap();
                 common.push((key.into(), value.into()));
-            }
-            flag if analysis == "sim"
-                && crate::sim::is_switch(flag)
-                && args
-                    .as_slice()
-                    .first()
-                    .is_none_or(|s| s.starts_with("--") || matches!(s.as_str(), "-h" | "-o")) =>
-            {
-                common.push((arg, String::new()))
             }
             "--soa" | "--profile" | "--phase-counters" | "--noise-flicker" | "--uic"
             | "--raw-ascii" | "--incremental" | "--verify-cold" | "--verbose"
@@ -210,12 +199,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if analysis == "sim" && (prune || first.value("--analysis") == Some("op")) {
         return pruning::run(&corners, jobs, prune);
     }
-    let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
+    let jobs = jobs.unwrap_or(1);
     if analysis == "pss" {
         return tuning::run(&corners, jobs);
     }
     let executable = env::current_exe()?;
-    let json = crate::outcome::json() || corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    let json = crate::outcome::json();
     let soa = first.value("--soa").is_some();
     // Keep file writers, diagnostics and unsupported decks on the original
     // child path. The in-process path stages complete reports before emitting
@@ -229,7 +218,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .map_err(crate::outcome::output)?;
     let execute = |corner: &Corner| -> io::Result<_> {
         let mut child = Command::new(&executable);
-        child.env("ZAMS_NGSPICE_COMPAT", "native");
         child
             .args([&analysis, "--netlist", &corner.file])
             .args(corner.args())
@@ -291,6 +279,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .unwrap_or_default();
                 if crate::outcome::json() {
                     let mut parent = crate::outcome::report();
+                    if let Some(text) = report.filter(|_| output.status.success() && !soa) {
+                        // Parallelism can be across trials instead of inside a
+                        // solve. The child reports its own resolved worker budget.
+                        parent.observe_child(text, None)?;
+                    }
                     if let Some(items) = fields.get("diagnostics") {
                         parent
                             .diagnostics
@@ -483,11 +476,9 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     for corner in corners {
         for (flag, value) in &corner.options {
             match flag.as_str() {
-                "--json-out" if analysis == "sim" && value == "-" => {}
                 "--raw-out"
                 | "--wave-out"
                 | "--csv-out"
-                | "--json-out"
                 | "-o"
                 | "--out"
                 | "--save-state"
@@ -603,8 +594,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                         inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
                     }
                 }
-                "--parasitics" | "--dspf" | "--vams" | "--typed-vams" | "--restart"
-                | "--restore" => {
+                "--parasitics" | "--dspf" | "--vams" | "--typed-vams" | "--restart" => {
                     inputs.insert(zams_api::clean_canonicalize(Path::new(value))?);
                 }
                 _ => {}
