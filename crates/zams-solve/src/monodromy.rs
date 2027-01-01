@@ -2925,102 +2925,13 @@ impl ShootingMesh {
             .iter()
             .map(|s| (s.end, s.state.as_ref()))
             .collect();
-        let result = self.circuit.require_forced_stability(
+        self.circuit.require_forced_stability(
             self.start,
             self.period,
             &steps,
             |t| self.state_at(t),
             || self.decays(),
-        );
-        // A defective zero in the shifted inverse can look either growing
-        // or unresolved. Reassess only a continuous-pole refusal, and only
-        // when a lower-dimensional finite pencil can be established.
-        if let Err(crate::api::AmsError::ProtocolViolation(msg)) = &result {
-            if (msg.contains("continuous-time poles")
-                || !self.circuit.traits().nonlinear()
-                    && msg.starts_with("unstable orbit in forced shooting"))
-                && self.dynamic_decay()?
-            {
-                return Ok(());
-            }
-        }
-        result
-    }
-
-    fn dynamic_decay(&self) -> Result<bool> {
-        let n = self.initial.len();
-        if n > super::dynamic::MAX_ORDER || self.steps.is_empty() || !self.decays()? {
-            return Ok(false);
-        }
-        let c = &self.circuit;
-        let decays = |g: &Matrix, q: &Matrix| {
-            super::dynamic::finite_poles(g, q, c.floating_charge_groups()).is_some_and(|poles| {
-                poles
-                    .iter()
-                    .all(|s| s.is_finite() && s.re < -1e-9 * s.abs().max(self.period.recip()))
-            })
-        };
-        if !c.traits().nonlinear() {
-            let (g, q) = c.transient_jacobians(self.start, &self.initial)?;
-            return Ok(decays(&g, &q));
-        }
-        // Frozen decay alone cannot exclude parametric growth. Check each
-        // recorded landing and a half-step TR-BDF2 variational replay, then
-        // require agreement of the full period maps inside the unit disk.
-        if self.steps.len() as u128 * (n as u128).pow(3) > 1_000_000_000 {
-            return Ok(false);
-        }
-        let mut refined = Vec::new();
-        let mut recorder = StepRecorder::new();
-        let mut first = self.initial.clone();
-        let mut bytes = 0;
-        for step in &self.steps {
-            let mid = step.start.midpoint(step.end);
-            for (start, end) in [(step.start, mid), (mid, step.end)] {
-                let last = if end == step.end {
-                    step.state.clone()
-                } else {
-                    self.state_at(end).into()
-                };
-                let interval = DenseStep {
-                    start,
-                    end,
-                    method: Method::TrBdf2,
-                    middle: GAMMA,
-                    first,
-                    stage: self.state_at(start + GAMMA * (end - start)),
-                    last: last.clone(),
-                };
-                let mut stable = true;
-                let half = Step::factor(c, interval, &mut recorder, &[], |g, q| {
-                    stable &= decays(g, q)
-                })?;
-                bytes += half.storage();
-                if !stable || bytes > MESH_BUDGET {
-                    return Ok(false);
-                }
-                first = last;
-                refined.push(half);
-            }
-        }
-        let radius = |steps: &[Step]| -> Result<f64> {
-            let map = MonodromyColumns::collect(n, self.workers, || {
-                let mut scratch = StepWorkspace::default();
-                move |x, transpose| {
-                    let mut y = x.to_vec();
-                    apply_steps(steps, &mut y, transpose, &mut scratch);
-                    y
-                }
-            })?;
-            Ok(map
-                .spectrum()?
-                .into_iter()
-                .map(|z| z.abs())
-                .fold(0., f64::max))
-        };
-        let a = radius(&self.steps)?;
-        let b = radius(&refined)?;
-        Ok(b + 4. * (a - b).abs() + stability_tolerance(n, refined.len()) < 1.)
+        )
     }
 
     fn check_stability(&self) -> Result<()> {

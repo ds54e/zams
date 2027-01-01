@@ -44,20 +44,17 @@ fn prescribed(source: &str, law: &str, probe: &str, args: &[&str]) -> std::proce
 }
 
 fn repeatable_pss(deck: &str, period: &str, probe: &str, args: &[&str]) -> std::process::Output {
-    let dir = super::scratch("pss");
+    repeatable_periodic(deck, &["pss", "--period", period, "--probe", probe], args)
+}
+
+fn repeatable_periodic(deck: &str, mode: &[&str], args: &[&str]) -> std::process::Output {
+    let dir = super::scratch(mode[0]);
     std::fs::write(dir.join("test.sp"), deck).unwrap();
     let run = |threads| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
-            .args([
-                "pss",
-                "--netlist",
-                "test.sp",
-                "--period",
-                period,
-                "--probe",
-                probe,
-            ])
+            .args(mode)
+            .args(["--netlist", "test.sp"])
             .args(args)
             .args(["--threads", threads])
             .output()
@@ -724,6 +721,28 @@ fn shooting_swing(text: &str, period: &str, probe: &str, flags: &[&str]) -> f64 
     0.5 * (hi - lo)
 }
 
+fn hb_fundamental(deck: &str, fund: &str, k: &str, probe: &str, args: &[&str]) -> f64 {
+    let out = repeatable_periodic(
+        deck,
+        &["hb", "--fund", fund, "--harmonics", k, "--probe", probe],
+        args,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = String::from_utf8(out.stdout).unwrap();
+    csv.lines()
+        .find(|line| line.split(',').nth(2) == Some("1"))
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 #[test]
 fn pss_2347_nqs_stage_and_pair_decay_without_added_capacitance() {
     let Some((models, libs)) = shooting_psp(true) else {
@@ -758,6 +777,11 @@ It s 0 1m
     for (text, reference) in [(stage, 0.97349e-3), (pair, 0.85252e-3)] {
         let amplitude = shooting_swing(&text, "1n", "v(out)", &["--osdi", &libs]);
         assert!((amplitude / reference - 1.).abs() < 0.002, "{amplitude}");
+        let fundamental = hb_fundamental(&text, "1g", "7", "v(out)", &["--osdi", &libs]);
+        assert!(
+            (fundamental / reference - 1.).abs() < 0.002,
+            "{fundamental}"
+        );
     }
 }
 
@@ -798,6 +822,11 @@ Rl out 0 50
         let deck = amp.replace("Lgnd ge 0 0.5n", &format!("Lgnd ge 0 {lg}"));
         let amplitude = shooting_swing(&deck, "1n", "v(out)", &[]);
         assert!((amplitude / reference - 1.).abs() < 0.001, "{amplitude}");
+        let fundamental = hb_fundamental(&deck, "1g", "9", "v(out)", &[]);
+        assert!(
+            (fundamental / reference - 1.).abs() < 0.002,
+            "{fundamental}"
+        );
     }
     for (text, reference) in [
         (
@@ -841,9 +870,64 @@ Rl if2 0 50
     ] {
         let amplitude = shooting_swing(text, "10n", "v(if)", &[]);
         assert!((amplitude / reference - 1.).abs() < 0.001, "{amplitude}");
+        let fundamental = hb_fundamental(text, "100meg", "3", "v(if)", &[]);
+        assert!(
+            (fundamental / reference - 1.).abs() < 0.002,
+            "{fundamental}"
+        );
         // Even a mode disconnected from the readout must block publication.
         let growing = text.replace(".end", "Cx x 0 1p\nGx 0 x x 0 1\n.end");
+        let hb = repeatable_periodic(
+            &growing,
+            &[
+                "hb",
+                "--fund",
+                "100meg",
+                "--harmonics",
+                "3",
+                "--probe",
+                "v(if)",
+            ],
+            &[],
+        );
+        assert!(!hb.status.success() && hb.stdout.is_empty());
         let out = repeatable_pss(&growing, "10n", "v(if)", &[]);
         assert!(!out.status.success() && out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn tiny_charge_return_preserves_the_unstable_common_mode() {
+    // C2 = 2^-48 F, G1 = -2^-16 S. The isolated pair has poles
+    // -1 and +2^32 even though TR-BDF2 damps both on this mesh.
+    let deck = "fast unstable common mode
+C1 a b 1
+C2 b 0 3.552713678800501e-15
+R1 a b 1
+G1 0 b b 0 1.52587890625e-5
+V1 in 0 sin(0 1 1)
+R2 in 0 1
+.tran 0.01 1
+.end";
+    for out in [
+        repeatable_pss(deck, "1", "v(in)", &[]),
+        repeatable_pss(deck, "1", "v(in)", &["--poincare"]),
+        repeatable_periodic(
+            deck,
+            &["hb", "--fund", "1", "--harmonics", "3", "--probe", "v(in)"],
+            &[],
+        ),
+    ] {
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            matches!(out.status.code(), Some(4 | 5)) && out.stdout.is_empty(),
+            "{log}"
+        );
+        assert!(
+            log.contains("unstable orbit")
+                || log.contains("UNKNOWN")
+                || log.contains("UNDECIDABLE"),
+            "{log}"
+        );
     }
 }

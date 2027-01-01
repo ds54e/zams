@@ -1883,7 +1883,8 @@ impl Circuit {
                     .first()
                     .map(|s| s.1.to_vec())
                     .unwrap_or_else(|| sample_state(start));
-                let dc = self.transient_jacobians(start, &state)?;
+                let mut dc = self.transient_jacobians(start, &state)?;
+                FloatingPlan::build(self, std::slice::from_ref(&dc)).apply_one(&mut dc)?;
                 return assess_constant_forced(self, dc, period);
             }
             if steps.is_empty() {
@@ -2379,6 +2380,9 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<(Vec<usize>, bool)>
     if samples.is_empty() || !core.shorts.is_empty() {
         return Vec::new();
     }
+    if let Some(groups) = poles::nqs_groups(c) {
+        return groups;
+    }
     let mut edges = core
         .capacitors
         .iter()
@@ -2404,8 +2408,11 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<(Vec<usize>, bool)>
             }
         }
     }
-    for layout in core.layouts.iter() {
-        layout.conserved_charge_edges(&mut candidates);
+    let mut plates = Vec::new();
+    for (instance, layout) in core.layouts.iter().enumerate() {
+        layout.conserved_charge_edges(&mut plates);
+        poles::filter_vbic_controls(c, instance, &mut plates);
+        candidates.append(&mut plates);
         edges.extend(layout.absolute_storage_rows().map(|r| (Node(r), GROUND)));
     }
     edges.extend(candidates.iter().copied().filter(|&(p, n)| {
@@ -2457,16 +2464,34 @@ impl FloatingGroup<'_> {
         let mut col_sums = BTreeMap::<usize, (f64, f64)>::new();
         for &r in &self.rows {
             for &(col, value) in j.1.row(r) {
-                let value = self.subtract.map_or(value, |m| value - m.get(r, col));
+                let mut value = value;
+                if let Some(linear) = self.subtract {
+                    let (difference, lost) = crate::linear::two_sum(value, -linear.get(r, col));
+                    if lost != 0. {
+                        return false;
+                    }
+                    value = difference;
+                }
                 let entry = col_sums.entry(col).or_insert((0., 0.));
-                entry.0 += value;
+                // A sampled subset may have a real return outside the
+                // group. Only a structurally isolated component can rely
+                // on topology to cancel rounded plate stamps.
+                let (sum, lost) = crate::linear::two_sum(entry.0, value);
+                if self.subtract.is_some() && lost != 0. {
+                    return false;
+                }
+                entry.0 = sum;
                 entry.1 += value.abs();
             }
         }
         !col_sums.is_empty()
-            && col_sums
-                .values()
-                .all(|&(sum, norm)| sum.is_finite() && sum.abs() <= 64. * f64::EPSILON * norm)
+            && col_sums.values().all(|&(sum, norm)| {
+                sum == 0.
+                    || self.subtract.is_none()
+                        && sum.is_finite()
+                        && norm.is_finite()
+                        && sum.abs() <= 64. * f64::EPSILON * norm
+            })
     }
 }
 
@@ -2561,6 +2586,7 @@ impl<'c> FloatingPlan<'c> {
                 plan.eliminations.push(group);
             }
         }
+        poles::winding_constraints(c, &mut plan);
         // The summed KCL also contains each plate's meter current. Folding
         // just the two original rows would miss that term or restore a
         // derivative on the algebraic hub. Keep such meters explicit.
@@ -2594,10 +2620,6 @@ impl<'c> FloatingPlan<'c> {
                 "unresolved device charge return on a floating capacitor group",
             ));
         }
-        for (&row, terms) in &self.flux {
-            j.0.replace_row(row, terms.clone());
-            j.1.replace_row(row, Vec::new());
-        }
         for group in &self.eliminations {
             if !group.conserved(j) {
                 return Err(error(
@@ -2613,6 +2635,10 @@ impl<'c> FloatingPlan<'c> {
                     j.0.add(row, col, value);
                 }
             }
+            j.1.replace_row(row, Vec::new());
+        }
+        for (&row, terms) in &self.flux {
+            j.0.replace_row(row, terms.clone());
             j.1.replace_row(row, Vec::new());
         }
         // Substitute I' = I ± dQ_q/dt in the two KCLs. Keep the
@@ -4115,6 +4141,22 @@ mod driven_regressions {
             pencil.0.add(2, 2, shunt);
             assert_eq!(scaled_rc_decay(&pencil, DECAY_MARGIN), shunt > DECAY_MARGIN);
         }
+    }
+
+    #[test]
+    fn sampled_plate_group_cannot_discard_a_small_charge_return() {
+        let linear = Matrix::new(2);
+        let group = FloatingGroup {
+            rows: vec![0, 1],
+            hub: 0,
+            subtract: Some(&linear),
+        };
+        let mut c = Matrix::new(2);
+        c.add(0, 0, 1.);
+        c.add(0, 1, -1.);
+        c.add(1, 0, -1.);
+        c.add(1, 1, 1. + 2_f64.powi(-48));
+        assert!(!group.conserved(&(Matrix::new(2), c)));
     }
 
     #[test]

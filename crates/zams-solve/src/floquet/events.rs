@@ -214,9 +214,7 @@ pub(super) fn mesh_damping<'a>(
                     // growing pole in a shifted inverse. Recheck the finite
                     // pencil, retaining the same growth and damping tests.
                     let (g, q) = c.transient_jacobians(end, &state)?;
-                    let Some(poles) =
-                        super::dynamic::finite_poles(&g, &q, c.floating_charge_groups())
-                    else {
+                    let Some(poles) = super::dynamic::finite_poles(&g, &q) else {
                         return Ok(None);
                     };
                     let mut omega = 0_f64;

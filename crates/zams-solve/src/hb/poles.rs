@@ -200,3 +200,142 @@ pub(super) fn check_poles_into(
         first = false;
     }
 }
+
+// VBIC's only charge transfer between these private junctions is
+// Qbex = Cje * qdbex * (1 - wbe). The other cross entries are
+// controlling voltages of Qbep. Keep all candidates on collapsed layouts.
+pub(super) fn filter_vbic_controls(
+    c: &super::Circuit,
+    instance: usize,
+    plates: &mut Vec<(crate::Node, crate::Node)>,
+) {
+    let Some((recipe, _)) = c.core.recipes.get(instance) else {
+        return;
+    };
+    if !recipe.model.eq_ignore_ascii_case(zams_osdi::VBIC_4T)
+        || recipe.model_axis_value("wbe", 1.).ok() != Some(1.)
+    {
+        return;
+    }
+    let layout = &c.core.layouts[instance];
+    let intrinsic = ["cx", "ci", "bi", "ei"];
+    let parasitic = ["bx", "bp", "si"];
+    let private = |name| {
+        layout
+            .internal_rows()
+            .any(|i| layout.node_name(i) == Some(name))
+    };
+    if intrinsic.into_iter().chain(parasitic).all(private) {
+        let crosses = |a, b| {
+            layout.node_name(a).is_some_and(|s| intrinsic.contains(&s))
+                && layout.node_name(b).is_some_and(|s| parasitic.contains(&s))
+        };
+        plates.retain(|&(p, n)| !crosses(p.0, n.0) && !crosses(n.0, p.0));
+    }
+}
+
+// PSPNQS103VA stamps terminal ddt currents between pairs of plates.
+// NOI is different: its own grounded capacitance also controls equal and
+// opposite GP/SI and GP/DI currents. Its column connects the stencils but
+// its row must never be included in the terminal KCL. Keep the integrator
+// equations separate as well. Use the complete structural plate graph so
+// even a shunt smaller than one ulp of a plate anchors the component.
+pub(super) fn nqs_groups(c: &super::Circuit) -> Option<Vec<(Vec<usize>, bool)>> {
+    let core = &c.core;
+    if core.layouts.is_empty()
+        || !core.devices.is_empty()
+        || !core
+            .recipes
+            .iter()
+            .all(|(r, _)| r.model.eq_ignore_ascii_case("PSPNQS103VA"))
+    {
+        return None;
+    }
+    let mut private = vec![false; core.init.len()];
+    for layout in core.layouts.iter() {
+        let noise = layout.local_names().iter().position(|name| name == "NOI")?;
+        private[layout.rows()[noise]] = true;
+        for i in layout.internal_rows() {
+            if layout.node_name(i)?.starts_with("INT") {
+                private[i] = true;
+            }
+        }
+    }
+    Some(
+        core.groups
+            .iter()
+            .filter_map(|group| {
+                let rows: Vec<_> = group.iter().copied().filter(|&i| !private[i]).collect();
+                (rows.len() >= 2).then_some((rows, true))
+            })
+            .collect(),
+    )
+}
+
+// An island connected only through uncoupled inductors obeys sum(sign*i)=0.
+// Differentiate that exact KCL once and substitute L*i' = Vp-Vn. Replacing
+// one winding law by this voltage constraint preserves every finite mode
+// and removes the nilpotent chain before any shifted inverse is formed.
+pub(super) fn winding_constraints(c: &super::Circuit, plan: &mut super::FloatingPlan<'_>) {
+    use crate::circuit::{circuit_components::Stamp, floating_caps};
+    use crate::{Node, GROUND};
+    let core = &c.core;
+    if plan.eliminations.is_empty()
+        || core.inductors.len() < 2
+        || core.coupled_windings
+        || !core.shorts.is_empty()
+        || !plan.flux.is_empty()
+        || !core.layouts.is_empty()
+    {
+        return;
+    }
+    let mut edges = core.caps.clone();
+    let mut winding = vec![false; core.linear_branches.len()];
+    for law in &core.kvl {
+        if core.is_inductor_row(law.row.0) {
+            winding[law.voltage_term - 1] = true;
+            winding[law.voltage_term] = true;
+        }
+    }
+    c.visit_connections(|stamp, pins| match stamp {
+        Stamp::Linear(i) => {
+            let (p, n, _, _, _) = core.linear_branches[i];
+            if !winding[i] {
+                edges.push((p, n));
+            }
+        }
+        Stamp::Device(i) if core.mos1_group.iter().any(|&(id, _)| id == i) => {
+            edges.extend(pins.windows(2).map(|p| (p[0], p[1])));
+        }
+        Stamp::Capacitor | Stamp::Source(_) => {}
+        _ => edges.extend(pins.iter().map(|&p| (p, GROUND))),
+    });
+    for island in floating_caps(core.init.len(), &edges) {
+        let inside = |p: Node| island.contains(&p.0);
+        let Some(group) = plan
+            .eliminations
+            .iter()
+            .find(|g| g.rows.iter().all(|i| island.contains(i)))
+        else {
+            continue;
+        };
+        let mut kcl = Vec::new();
+        let mut voltage = std::collections::BTreeMap::new();
+        for &(p, n, b, l) in &core.inductors {
+            if inside(p) == inside(n) {
+                continue;
+            }
+            let sign = if inside(p) { 1. } else { -1. };
+            kcl.push((b.0, sign));
+            for (pin, w) in [(p, sign), (n, -sign)] {
+                if pin != GROUND {
+                    *voltage.entry(pin.0).or_insert(0.) += w / l;
+                }
+            }
+        }
+        if kcl.len() >= 2 && kcl.iter().all(|(i, _)| !plan.flux.contains_key(i)) {
+            plan.flux.insert(kcl[0].0, voltage.into_iter().collect());
+            plan.flux.insert(group.hub, kcl);
+        }
+    }
+}
