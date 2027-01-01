@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{flow, ChargeModel, Circuit, DcTerms, Diode};
+use crate::dae_ir::adjoint::{AcLinearization, AcStamp, Axis};
 use crate::dae_ir::{
     self as ir, Binder, Branch, Builder, DaeEvalContract as At, DeviceIr, Entry, EvalMode,
     GenericAssembler, Law, LevelOne, Slot, Stamp,
@@ -73,6 +74,12 @@ impl LoweredCircuit {
         c: &[crate::Complex64],
     ) -> Result<ir::adjoint::Adjoint<crate::Complex64>> {
         ir::adjoint::ac(lu, &mut self.ir, &self.flux_params, hz, x, c)
+    }
+
+    /// Frozen winding and MOS1 columns with full DC bias dependence.
+    /// Additional compact laws must supply analytic mixed derivatives.
+    pub fn ac_linearization(&mut self, x_dc: &[f64]) -> Result<AcLinearization> {
+        AcLinearization::new(&mut self.ir, x_dc, &self.flux_params)
     }
 
     /// Check noise capability before evaluating any sources. Like the shipped
@@ -154,6 +161,9 @@ impl DeviceIr for Link {
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, [], [])
     }
+    fn ac_partials(&self, _: At<'_>, _: &mut AcStamp) -> Result<()> {
+        Ok(())
+    }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         let [a, b] = self.control.map(|i| at.voltage(i));
         out.put(*slots, self.gain * (a - b), [], []);
@@ -173,6 +183,9 @@ impl DeviceIr for Drive {
     }
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, [], [])
+    }
+    fn ac_partials(&self, _: At<'_>, _: &mut AcStamp) -> Result<()> {
+        Ok(())
     }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         let value = if at.mode() == EvalMode::Tran {
@@ -202,6 +215,9 @@ impl DeviceIr for ResistorSpectrum {
     fn bind(&self, b: &mut Binder<'_>) -> Slot {
         b.noise(self.pins)
     }
+    fn ac_partials(&self, _: At<'_>, _: &mut AcStamp) -> Result<()> {
+        Ok(())
+    }
     fn eval(&self, _: &Slot, _: At<'_>, _: &mut Stamp<'_>) {}
 
     fn eval_noise(&self, slot: &Slot, at: At<'_>, out: &mut Stamp<'_>) {
@@ -230,6 +246,16 @@ impl DeviceIr for Junction {
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let pins = [self.0.p.0, self.0.n.0];
         (b.branch(Law::Flow, pins, pins, []), b.noise(pins))
+    }
+    fn ac_partials(&self, at: At<'_>, out: &mut AcStamp) -> Result<()> {
+        let d = &self.0;
+        let pins = [d.p.0, d.n.0];
+        let v = at.voltage(pins[0]) - at.voltage(pins[1]);
+        let dg = d.copies
+            * crate::device::junction_curvature(v, d.unit_isat, d.vt, d.breakdown, d.level_one);
+        out.link(Axis::Bias(pins[0]), pins, pins, dg, 0.);
+        out.link(Axis::Bias(pins[1]), pins, pins, -dg, 0.);
+        Ok(())
     }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         let (_, i, g) = self.0.operating_point(at.x);
@@ -331,6 +357,12 @@ impl DeviceIr for Linear {
                 .map(|d| b.scalar(Entry::Qp(d.row, d.param)))
                 .collect(),
         )
+    }
+    fn ac_partials(&self, _: At<'_>, out: &mut AcStamp) -> Result<()> {
+        for d in &self.flux {
+            out.add(Axis::Shared(d.param), d.row, d.col, 0., d.slope);
+        }
+        Ok(())
     }
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         for (i, &slot) in slots.0.iter().enumerate() {

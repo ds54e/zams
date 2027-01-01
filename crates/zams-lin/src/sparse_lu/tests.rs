@@ -611,3 +611,35 @@ fn packed_runs_resume_at_a_complete_chain_and_obey_the_cache_budget() {
         assert!(same_stamp(&panel.values, &expected), "cut {cut}");
     }
 }
+
+#[test]
+fn pivoted_real_transpose_carries_both_complex_components() -> Result<()> {
+    use crate::Complex64 as Z;
+    let (pattern, values) = CscPattern::try_from_triplets::<true>(
+        3,
+        &[
+            (0, 0, 0.),
+            (0, 1, 7.),
+            (0, 2, -2.),
+            (1, 0, 5.),
+            (1, 1, 2.),
+            (1, 2, 1.),
+            (2, 0, -3.),
+            (2, 1, 1.),
+            (2, 2, 4.),
+        ],
+    )?;
+    let mut lu = GpLu::analyze(&pattern)?;
+    lu.factor(&values)?;
+    let mut b = [Z::new(0.1, 7.), Z::new(-1., 0.3), Z::new(2., -4.)];
+    let (mut re, mut im) = (b.map(|z| z.re), b.map(|z| z.im));
+    lu.solve_transpose(&mut re, &mut [0.; 3]);
+    lu.solve_transpose(&mut im, &mut [0.; 3]);
+    lu.solve_transpose_rhs(&mut b, &mut [Z::default(); 3]);
+    for i in 0..3 {
+        assert_eq!(b[i].re.to_bits(), re[i].to_bits());
+        assert_eq!(b[i].im.to_bits(), im[i].to_bits());
+    }
+    assert_eq!(lu.stats.factor_calls, 1);
+    Ok(())
+}

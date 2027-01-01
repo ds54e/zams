@@ -7,6 +7,7 @@ use std::{
 use zams_pattern::SlotMap;
 
 use super::{
+    adjoint::AcStamp,
     stamp::{History, Input},
     Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, ParamId, Stamp, GROUND,
 };
@@ -52,6 +53,7 @@ impl<D: DeviceIr> Bound<D> {
 }
 
 trait DeviceBatch: Any + Send {
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut [AcStamp]) -> crate::Result<()>;
     fn run_dp(
         &self,
         at: DaeEvalContract<'_>,
@@ -63,6 +65,13 @@ trait DeviceBatch: Any + Send {
 }
 
 impl<D: DeviceIr> DeviceBatch for Vec<Bound<D>> {
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut [AcStamp]) -> crate::Result<()> {
+        for d in self {
+            d.device.ac_partials(at, &mut out[d.index])?;
+        }
+        Ok(())
+    }
+
     fn run_dp(
         &self,
         at: DaeEvalContract<'_>,
@@ -473,6 +482,39 @@ impl<A: Assembler> Circuit<A> {
 }
 
 impl Circuit<GenericAssembler> {
+    // Second-order probes use the same homogeneous batches and worker
+    // partitions as the DAE. Gather in path order, never in TypeId order.
+    pub(super) fn ac_stamps(&mut self, at: DaeEvalContract<'_>) -> crate::Result<Vec<AcStamp>> {
+        let count = self.workers.len();
+        let partitions: Vec<_> = (0..count)
+            .map(|_| std::sync::Mutex::new(Ok(Vec::new())))
+            .collect();
+        self.for_each_partition(|i, worker, _| {
+            let mut out = Vec::new();
+            out.resize_with(worker.history.len(), AcStamp::default);
+            let result = worker
+                .engine
+                .0
+                .values()
+                .try_for_each(|batch| batch.ac_partials(at, &mut out));
+            *partitions[i].lock().unwrap() = result.map(|()| out);
+        });
+        let size = self.workers.iter().map(|w| w.history.len()).sum();
+        let mut paths = Vec::new();
+        paths.resize_with(size, AcStamp::default);
+        for (i, partition) in partitions.into_iter().enumerate() {
+            for (dst, stamp) in paths
+                .iter_mut()
+                .skip(i)
+                .step_by(count)
+                .zip(partition.into_inner().unwrap()?)
+            {
+                *dst = stamp;
+            }
+        }
+        Ok(paths)
+    }
+
     /// Assemble (∂F/∂p, ∂Q/∂p) in node order at fixed x without changing
     /// limiter history or the pending trial. The two gathers use the same
     /// contributor order as the primal. A bad instance or column is an error.

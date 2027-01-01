@@ -988,6 +988,16 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
 impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
     /// Solve Aᵀ y = b using the current numeric factors and caller-owned scratch.
     pub fn solve_transpose(&self, rhs: &mut [T], work: &mut [T]) {
+        self.solve_transpose_rhs(rhs, work)
+    }
+
+    /// The RHS may be complex even when both triangular factors are real.
+    /// Walk each sparse column once, including on the pivoted path.
+    pub fn solve_transpose_rhs<R>(&self, rhs: &mut [R], work: &mut [R])
+    where
+        T: std::ops::Mul<R, Output = R>,
+        R: Copy + std::ops::Div<T, Output = R> + std::ops::SubAssign,
+    {
         assert!(self.valid, "solve requires a successful factorization");
         let n = self.symbolic.ordered.n;
         assert_eq!(rhs.len(), n);
@@ -1023,13 +1033,16 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
     }
 
     #[inline]
-    fn transpose_lower(
+    fn transpose_lower<R>(
         &self,
-        rhs: &mut [T],
-        work: &mut [T],
+        rhs: &mut [R],
+        work: &mut [R],
         position: impl Fn(usize) -> usize,
         row: impl Fn(usize) -> usize,
-    ) {
+    ) where
+        T: std::ops::Mul<R, Output = R>,
+        R: Copy + std::ops::SubAssign,
+    {
         for k in (0..work.len()).rev() {
             let mut v = work[k];
             for &(i, l) in self.l.column(k) {

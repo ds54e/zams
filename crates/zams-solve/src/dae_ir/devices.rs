@@ -1,3 +1,7 @@
+use super::adjoint::{
+    AcStamp,
+    Axis::{Bias, Shared},
+};
 use super::{Binder, Branch, DaeEvalContract, DeviceIr, Law, Slot, Stamp};
 use crate::detmath::{exp, expm1, pow};
 
@@ -35,6 +39,26 @@ impl DeviceIr for Resistor {
         (flow, b.noise(self.pins))
     }
 
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        let g = self.ohms(at.p).recip();
+        let factor = 1. + TC * (at.p[self.kelvin] - 300.);
+        out.link(
+            Shared(self.resistance),
+            self.pins,
+            self.pins,
+            -g / at.p[self.resistance],
+            0.,
+        );
+        out.link(
+            Shared(self.kelvin),
+            self.pins,
+            self.pins,
+            -g * TC / factor,
+            0.,
+        );
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         let [a, b] = self.pins.map(|i| at.voltage(i));
         let r = at.p[self.resistance];
@@ -68,6 +92,21 @@ fn plate(out: &mut Stamp<'_>, slot: Branch<2, 1>, v: f64, c: f64, scale: f64, cu
     out.put(slot, c * dq_dc, [slope, -slope], [dq_dc]);
 }
 
+fn plate_partials(
+    out: &mut AcStamp,
+    at: DaeEvalContract<'_>,
+    pins: [usize; 2],
+    p: usize,
+    scale: f64,
+    cubic: f64,
+) {
+    let v = drop(at, pins);
+    let curvature = 6. * at.p[p] * scale * cubic * v;
+    out.link(Shared(p), pins, pins, 0., scale * (1. + 3. * cubic * v * v));
+    out.link(Bias(pins[0]), pins, pins, 0., curvature);
+    out.link(Bias(pins[1]), pins, pins, 0., -curvature);
+}
+
 impl DeviceIr for Capacitor {
     type Slots = Branch<2, 1>;
 
@@ -77,6 +116,11 @@ impl DeviceIr for Capacitor {
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Charge, self.pins, self.pins, [self.capacitance])
+    }
+
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        plate_partials(out, at, self.pins, self.capacitance, 1., self.cubic);
+        Ok(())
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -105,6 +149,23 @@ impl DeviceIr for Diode {
             [self.saturation, self.ideality],
         );
         (flow, b.noise(self.pins))
+    }
+
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        let n = at.p[self.ideality];
+        let vt = n * 0.02585;
+        let z = drop(at, self.pins) / vt;
+        let e = exp(z);
+        let g = (at.p[self.saturation] / vt) * e;
+        for (axis, dg) in [
+            (Bias(self.pins[0]), g / vt),
+            (Bias(self.pins[1]), -g / vt),
+            (Shared(self.saturation), e / vt),
+            (Shared(self.ideality), -g * (1. + z) / n),
+        ] {
+            out.link(axis, self.pins, self.pins, dg, 0.);
+        }
+        Ok(())
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -225,6 +286,11 @@ impl DeviceIr for VoltageSource {
         )
     }
 
+    fn ac_partials(&self, _: DaeEvalContract<'_>, _: &mut AcStamp) -> crate::Result<()> {
+        // The DC source offset changes Fp only. Its AC drive is fixed.
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         out.put(slots.0, at.x[self.branch], [1.], []);
         out.put(
@@ -260,6 +326,11 @@ impl DeviceIr for Inductor {
         )
     }
 
+    fn ac_partials(&self, _: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        out.add(Shared(self.inductance), self.branch, self.branch, 0., -1.);
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         let i = at.x[self.branch];
         let l = at.p[self.inductance];
@@ -286,6 +357,11 @@ impl DeviceIr for Vccs {
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, self.control, [self.gain])
+    }
+
+    fn ac_partials(&self, _: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        out.link(Shared(self.gain), self.pins, self.control, 1., 0.);
+        Ok(())
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -319,6 +395,17 @@ impl DeviceIr for Vcvs {
             incidence(b, self.pins, self.branch),
             b.branch(Law::Flow, row, [p, n, a, z], [self.gain]),
         )
+    }
+
+    fn ac_partials(&self, _: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        out.link(
+            Shared(self.gain),
+            [self.branch, super::GROUND],
+            self.control,
+            -1.,
+            0.,
+        );
+        Ok(())
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -359,6 +446,20 @@ impl DeviceIr for MutualInductance {
         })
     }
 
+    fn ac_partials(&self, at: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        let [p, q] = self.inductances;
+        let [l1, l2] = self.inductances.map(|k| at.p[k]);
+        let [a, b] = [l1, l2].map(crate::detmath::sqrt);
+        let m = at.p[self.coupling] * a * b;
+        let [i, j] = self.branches;
+        for (row, col) in [(i, j), (j, i)] {
+            out.add(Shared(p), row, col, 0., -0.5 * m / l1);
+            out.add(Shared(q), row, col, 0., -0.5 * m / l2);
+            out.add(Shared(self.coupling), row, col, 0., -(a * b));
+        }
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         let [l1, l2] = self.inductances.map(|p| at.p[p]);
         let [a, b] = [l1, l2].map(crate::detmath::sqrt);
@@ -396,6 +497,17 @@ impl DeviceIr for Cccs {
         b.branch(Law::Flow, self.pins, [self.control], [self.gain])
     }
 
+    fn ac_partials(&self, _: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        out.link(
+            Shared(self.gain),
+            self.pins,
+            [self.control, super::GROUND],
+            1.,
+            0.,
+        );
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
         let i = at.x[self.control];
         let g = at.p[self.gain];
@@ -431,6 +543,11 @@ impl DeviceIr for Ccvs {
                 [self.gain],
             ),
         )
+    }
+
+    fn ac_partials(&self, _: DaeEvalContract<'_>, out: &mut AcStamp) -> crate::Result<()> {
+        out.add(Shared(self.gain), self.branch, self.control, -1., 0.);
+        Ok(())
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {

@@ -71,6 +71,18 @@ impl std::ops::Sub for Complex64 {
         self
     }
 }
+impl Mul<Complex64> for f64 {
+    type Output = Complex64;
+    fn mul(self, rhs: Complex64) -> Complex64 {
+        rhs * self
+    }
+}
+impl Div<f64> for Complex64 {
+    type Output = Self;
+    fn div(self, rhs: f64) -> Self {
+        Self::new(self.re / rhs, self.im / rhs)
+    }
+}
 impl Mul<f64> for Complex64 {
     type Output = Self;
     fn mul(self, rhs: f64) -> Self {

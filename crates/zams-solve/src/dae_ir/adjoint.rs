@@ -1,7 +1,7 @@
 //! Single-output sensitivities with an already factored primal matrix.
 //!
 //! The caller supplies the converged physical linearization and its current
-//! numeric LU. Neither driver factors a matrix or solves once per parameter.
+//! numeric LU. No driver factors a matrix or solves once per parameter.
 //! Objectives and AC excitation phasors are independent of the parameters.
 
 use super::{Assembly, Circuit, DaeEvalContract as At, Entry, EvalMode, GenericAssembler};
@@ -104,7 +104,7 @@ pub fn ac_transpose(lu: &SparseFactor, c: &[Z]) -> Result<Vec<Z>> {
         rhs[i] = v.re;
         rhs[i + n] = -v.im;
     }
-    lu.solve_transpose(&mut rhs, &mut vec![0.; 2 * n]);
+    lu.solve_transpose_sparse(&mut rhs, &mut vec![0.; 2 * n]);
     if rhs.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite AC adjoint"));
     }
@@ -173,4 +173,278 @@ pub fn ac(
         return Err(error("non-finite AC sensitivity"));
     }
     Ok(Adjoint { lambda, gradient })
+}
+
+/// Coordinate of a small-signal matrix derivative. A bias coordinate is
+/// a DC unknown, including branch currents. Ground is constant.
+#[derive(Clone, Copy)]
+pub enum Axis {
+    Bias(usize),
+    Shared(usize),
+    Mos1(super::Mos1Param),
+}
+
+#[derive(Clone, Copy)]
+struct Partial {
+    rows: [usize; 2],
+    cols: [usize; 2],
+    j: f64,
+    c: f64,
+}
+
+// Retain the rank-one stamp instead of expanding a two-terminal
+// derivative into four products. Coordinates are checked at binding.
+fn difference(x: &[Z], [p, n]: [usize; 2]) -> Z {
+    let v = |i| {
+        if i == super::GROUND {
+            Z::default()
+        } else {
+            x[i]
+        }
+    };
+    v(p) - v(n)
+}
+
+impl Partial {
+    fn apply(self, w: f64, x: &[Z]) -> Z {
+        Z::new(self.j, w * self.c) * difference(x, self.cols)
+    }
+}
+
+/// Sparse mixed partials of one device, before projecting tied terminals.
+/// The DC flow columns for shared parameters come from the normal DAE pass.
+#[derive(Default)]
+pub struct AcStamp {
+    terms: Vec<(Axis, Partial)>,
+    local: Vec<(super::Mos1Param, usize, f64)>,
+}
+
+impl AcStamp {
+    pub fn add(&mut self, axis: Axis, row: usize, col: usize, j: f64, c: f64) {
+        self.link(axis, [row, super::GROUND], [col, super::GROUND], j, c);
+    }
+
+    pub(crate) fn link(&mut self, axis: Axis, rows: [usize; 2], cols: [usize; 2], j: f64, c: f64) {
+        if rows[0] != rows[1] && cols[0] != cols[1] && (j != 0. || c != 0.) {
+            self.terms.push((axis, Partial { rows, cols, j, c }));
+        }
+    }
+
+    pub(crate) fn mos1(&mut self, axis: Axis, pins: [usize; 4], s: &crate::LocalStamp) {
+        for (i, row) in pins.into_iter().enumerate() {
+            if let Axis::Mos1(param) = axis {
+                self.local.push((param, row, s.f[i]));
+            }
+            for (j, col) in pins.into_iter().enumerate() {
+                self.add(axis, row, col, s.jf[4 * i + j], s.jq[4 * i + j]);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Column {
+    flow: Vec<(usize, f64)>,
+    matrix: Vec<Partial>,
+}
+
+/// The physical DC linearization's mixed derivatives. Independent of
+/// frequency, excitation and readout. Rebuild whenever the bias or p changes.
+pub struct AcLinearization {
+    dim: usize,
+    ids: Vec<super::ParamId>,
+    columns: Vec<Column>,
+    bias: Vec<(usize, Partial)>,
+}
+
+/// Both transpose solutions for the bilinear objective cᵀx. The gradient
+/// includes the bias shift. Subtract direct to isolate that contribution.
+pub struct BiasAdjoint {
+    pub lambda_ac: Vec<Z>,
+    pub lambda_dc: Vec<Z>,
+    pub direct: Vec<Z>,
+    pub gradient: Vec<Z>,
+}
+
+impl AcLinearization {
+    /// Assemble derivatives at an unlimited, converged physical DC point.
+    /// No numerical differencing, continuation or limiter history is used.
+    pub fn new(ir: &mut Circuit<GenericAssembler>, x_dc: &[f64], p: &[f64]) -> Result<Self> {
+        use super::{ParamId, GROUND};
+        let dim = ir.dim();
+        if x_dc.len() != dim || p.len() != ir.params || x_dc.iter().chain(p).any(|x| !x.is_finite())
+        {
+            return Err(error("invalid AC linearization bias or parameters"));
+        }
+        let at = At::new(EvalMode::CleanAudit, x_dc, p);
+        let mut ids: Vec<_> = (0..p.len()).map(ParamId::Shared).collect();
+        let mut columns: Vec<_> = (0..p.len()).map(|_| Column::default()).collect();
+        let mut bias = Vec::new();
+        for &(key, value) in partials(ir.assemble(at)) {
+            let Entry::Fp(row, k) = key else { break };
+            if !value.is_finite() {
+                return Err(error("non-finite DC flow partial"));
+            }
+            if value != 0. {
+                columns[k].flow.push((row, value));
+            }
+        }
+        for (path, stamp) in ir.ac_stamps(at)?.into_iter().enumerate() {
+            let start = ids.len();
+            for (parameter, row, df) in stamp.local {
+                let id = ParamId::Mos1 { path, parameter };
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                    columns.push(Column::default());
+                }
+                if !df.is_finite() {
+                    return Err(error("non-finite MOS1 flow partial"));
+                }
+                if row != GROUND && df != 0. {
+                    columns.last_mut().unwrap().flow.push((row, df));
+                }
+            }
+            for (axis, d) in stamp.terms {
+                if d.rows
+                    .into_iter()
+                    .chain(d.cols)
+                    .any(|i| i >= dim && i != GROUND)
+                    || !d.j.is_finite()
+                    || !d.c.is_finite()
+                {
+                    return Err(error("invalid AC matrix partial"));
+                }
+                match axis {
+                    Axis::Bias(GROUND) => (),
+                    Axis::Bias(i) if i < dim => bias.push((i, d)),
+                    Axis::Shared(k) if k < p.len() => columns[k].matrix.push(d),
+                    Axis::Mos1(parameter) => {
+                        let id = ParamId::Mos1 { path, parameter };
+                        let index = ids[start..]
+                            .iter()
+                            .position(|v| *v == id)
+                            .ok_or_else(|| error("missing MOS1 flow column"))?;
+                        columns[start + index].matrix.push(d);
+                    }
+                    _ => return Err(error("invalid AC derivative coordinate")),
+                }
+            }
+        }
+        Ok(Self {
+            dim,
+            ids,
+            columns,
+            bias,
+        })
+    }
+
+    /// Shared parameters, then instance-local parameters in path order.
+    pub fn parameters(&self) -> &[super::ParamId] {
+        &self.ids
+    }
+
+    fn validate(&self, dc: &SparseFactor, ac: &SparseFactor, x: &[Z], hz: f64) -> Result<f64> {
+        if dc.dim() != self.dim
+            || ac.dim() != 2 * self.dim
+            || x.len() != self.dim
+            || x.iter().any(|v| !v.is_finite())
+        {
+            return Err(error("invalid bias-coupled AC factors or phasor"));
+        }
+        omega(hz)
+    }
+
+    /// One Aᵀ solve followed by one real-factor Jᵀ sweep with a complex
+    /// RHS. The ordinary transpose convention preserves both components
+    /// of cᵀx, with no conjugation in either contraction.
+    pub fn adjoint(
+        &self,
+        dc: &SparseFactor,
+        ac: &SparseFactor,
+        hz: f64,
+        x: &[Z],
+        c: &[Z],
+    ) -> Result<BiasAdjoint> {
+        let w = self.validate(dc, ac, x, hz)?;
+        let lambda_ac = ac_transpose(ac, c)?;
+        let mut lambda_dc = vec![Z::default(); self.dim];
+        for &(i, d) in &self.bias {
+            lambda_dc[i] -= difference(&lambda_ac, d.rows) * d.apply(w, x);
+        }
+        dc.solve_transpose_complex(&mut lambda_dc, &mut vec![Z::default(); self.dim]);
+        let mut direct = Vec::with_capacity(self.ids.len());
+        let mut gradient = Vec::with_capacity(self.ids.len());
+        for column in &self.columns {
+            let mut s = Z::default();
+            for &d in &column.matrix {
+                s -= difference(&lambda_ac, d.rows) * d.apply(w, x);
+            }
+            direct.push(s);
+            for &(row, df) in &column.flow {
+                s -= lambda_dc[row] * df;
+            }
+            gradient.push(s);
+        }
+        if lambda_dc.iter().chain(&gradient).any(|v| !v.is_finite()) {
+            return Err(error("non-finite bias-coupled AC adjoint"));
+        }
+        Ok(BiasAdjoint {
+            lambda_ac,
+            lambda_dc,
+            direct,
+            gradient,
+        })
+    }
+
+    /// Forward J·v in parameter space. Solve for the DC displacement first,
+    /// then differentiate the AC residual at fixed excitation.
+    pub fn forward(
+        &self,
+        dc: &SparseFactor,
+        ac: &SparseFactor,
+        hz: f64,
+        x: &[Z],
+        direction: &[f64],
+    ) -> Result<Vec<Z>> {
+        let w = self.validate(dc, ac, x, hz)?;
+        if direction.len() != self.ids.len() || direction.iter().any(|v| !v.is_finite()) {
+            return Err(error("invalid AC parameter direction"));
+        }
+        let n = self.dim;
+        let mut dx = vec![0.; n];
+        let mut rhs = vec![0.; 2 * n];
+        let mut work = vec![0.; 2 * n];
+        let mut apply = |d: Partial, scale: f64| {
+            let v = d.apply(w, x) * scale;
+            let [p, neg] = d.rows;
+            if p != super::GROUND {
+                rhs[p] -= v.re;
+                rhs[p + n] -= v.im;
+            }
+            if neg != super::GROUND {
+                rhs[neg] += v.re;
+                rhs[neg + n] += v.im;
+            }
+        };
+        for (column, &v) in self.columns.iter().zip(direction) {
+            if v == 0. {
+                continue;
+            }
+            for &(row, df) in &column.flow {
+                dx[row] -= v * df;
+            }
+            for &d in &column.matrix {
+                apply(d, v);
+            }
+        }
+        dc.solve(&mut dx, &mut work[..n]);
+        for &(i, d) in &self.bias {
+            apply(d, dx[i]);
+        }
+        ac.solve(&mut rhs, &mut work);
+        if dx.iter().chain(&rhs).any(|v| !v.is_finite()) {
+            return Err(error("non-finite bias-coupled AC direction"));
+        }
+        Ok((0..n).map(|i| Z::new(rhs[i], rhs[i + n])).collect())
+    }
 }

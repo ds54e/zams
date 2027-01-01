@@ -104,6 +104,45 @@ impl DeviceIr for LevelOne {
         slots.put(out, &s.f, &s.q, &s.jf, &s.jq);
     }
 
+    fn ac_partials(
+        &self,
+        at: DaeEvalContract<'_>,
+        out: &mut super::adjoint::AcStamp,
+    ) -> crate::Result<()> {
+        use super::adjoint::Axis;
+        let pins = self.model.terminals.map(|node| node.0);
+        let x = pins.map(|i| at.voltage(i));
+        self.model.check_ac_bias(&x)?;
+        let mut s = self.scratch.lock().unwrap();
+        // Keep four independent local axes until after differentiating,
+        // including both axes of a source/bulk tie.
+        for (i, pin) in pins.into_iter().enumerate() {
+            if pin != GROUND {
+                self.model.ac_jacobian_partial(&x, i, &mut s);
+                out.mos1(Axis::Bias(pin), pins, &s);
+            }
+        }
+        let point = EvalPoint {
+            x: &x,
+            time: 0.,
+            init_lim: false,
+            enable_lim: false,
+            tran: false,
+        };
+        for (param, (_, _, partial)) in [Mos1Param::W, Mos1Param::L]
+            .into_iter()
+            .zip(self.model.geometry_partials())
+        {
+            partial.evaluate(&point, &mut s);
+            out.mos1(Axis::Mos1(param), pins, &s);
+        }
+        for (param, axis) in [(Mos1Param::Vto, "vth0"), (Mos1Param::Kp, "kp")] {
+            self.model.process_stamp(&x, axis, &mut s);
+            out.mos1(Axis::Mos1(param), pins, &s);
+        }
+        Ok(())
+    }
+
     fn eval_dp(
         &self,
         slots: &Projection,

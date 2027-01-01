@@ -45,9 +45,29 @@ Use `try_noise` to check availability on a built-in BSIM4 circuit.
 the factored primal matrix. DC contracts the sparse Fp entries with one
 transpose solution. Instance-local partials can use that same solution.
 Linear AC holds the excitation fixed and uses the ordinary transpose for
-the complex objective cᵀx. It rejects nonlinear bias dependence. The AC
-test compares 100 complex sensitivities with forward solves and independently
-refactored central differences.
+the complex objective cᵀx. The fixed-bias driver rejects nonlinear devices.
+
+For nonlinear AC, build `AcLinearization::new` at the converged DC bias.
+It binds the sparse partials of F, J and C in device path order. Shared
+parameters come first, followed by W, L, signed VTO and KP for each MOS1.
+Use `parameters()` to resolve the columns. The frozen circuit adapter exposes
+`ac_linearization` for winding and MOS1 parameters. Devices without analytic
+mixed partials and non-differentiable MOS1 biases return errors.
+
+For A = J + jωC, `adjoint` solves Aᵀλ = c, contracts each bias derivative
+into rᵢ = −λᵀ(∂A/∂xᵢ)x_ac and solves Jᵀμ = r. One traversal of the real
+DC factors carries the complex RHS. The returned gradient adds −μᵀFp to
+the direct term −λᵀ(∂A/∂p)x_ac. Reuse the linearization across frequencies
+and readouts while the operating point and parameters stay fixed.
+
+The diode-biased common-source test re-solves DC and AC on both sides of
+each scaled parameter and a mixed direction. It checks relative errors
+of 1e-10 against forward products and 1e-6 against central differences,
+residuals below 1e-12 and bit equality at 1, 4 and 8 active workers. The
+100-parameter timing test adds a 48 × 48 RC mesh and reads its far corner.
+It times one DC and one AC backsolve against the two adjoints including
+all coupling and parameter products. The forward comparison evaluates
+all 100 directions. Each arm reuses the same linearization and primal LUs.
 
 The DC timing test uses a 96 × 96 resistive mesh with one-way coupling and
 100 shared parameters. It compares all gradients across 1, 4 and 8 assembly

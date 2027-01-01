@@ -176,6 +176,15 @@ pub trait DeviceIr: Send + Sync + 'static {
         }
     }
 
+    /// Emit exact derivatives of J and C at an unlimited DC bias. Opaque
+    /// devices must opt in even if their first-order DAE stamps are available.
+    fn ac_partials(&self, _: DaeEvalContract<'_>, _: &mut adjoint::AcStamp) -> crate::Result<()> {
+        Err(crate::error(format!(
+            "unsupported AC derivatives for {}",
+            std::any::type_name::<Self>()
+        )))
+    }
+
     /// Overwrite each bound independent source with its one-sided PSD.
     /// Ideal storage and other noiseless devices bind no sources.
     fn eval_noise(&self, _: &Self::Slots, _: DaeEvalContract<'_>, _: &mut Stamp<'_>) {}

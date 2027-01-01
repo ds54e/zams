@@ -3919,6 +3919,20 @@ impl SparseFactor {
         self.backend.solve_transpose(rhs, work)
     }
 
+    /// Sparse selectors may skip zero products in the upper transpose.
+    pub(crate) fn solve_transpose_sparse(&self, rhs: &mut [f64], work: &mut [f64]) {
+        self.backend.solve_transpose_rhs::<true, _>(rhs, work)
+    }
+
+    /// One complex RHS through the existing real factors, in a single sweep.
+    pub fn solve_transpose_complex(
+        &self,
+        rhs: &mut [crate::Complex64],
+        work: &mut [crate::Complex64],
+    ) {
+        self.backend.solve_transpose_rhs::<true, _>(rhs, work)
+    }
+
     pub(crate) fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
         self.backend.set_workers(workers);

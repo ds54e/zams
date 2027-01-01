@@ -2725,42 +2725,111 @@ impl HelixLu {
 
     /// Solve Aᵀ x = b in the original coordinates using the current factors.
     pub fn solve_transpose(&self, rhs: &mut [f64], work: &mut [f64]) {
+        self.solve_transpose_rhs::<false, _>(rhs, work)
+    }
+
+    pub(crate) fn solve_transpose_rhs<const SPARSE: bool, R>(&self, rhs: &mut [R], work: &mut [R])
+    where
+        R: Copy
+            + Default
+            + PartialEq
+            + std::ops::Div<f64, Output = R>
+            + std::ops::SubAssign
+            + std::ops::Mul<f64, Output = R>,
+        f64: std::ops::Mul<R, Output = R>,
+    {
         assert!(self.valid);
         assert_eq!(rhs.len(), self.symbolic.perm.len());
         assert_eq!(work.len(), rhs.len());
         if self.fallback {
-            self.pivoted.as_ref().unwrap().0.solve_transpose(rhs, work);
+            self.pivoted
+                .as_ref()
+                .unwrap()
+                .0
+                .solve_transpose_rhs(rhs, work);
             return;
         }
-        if let Some(flat) = &self.symbolic.flat {
-            self.transpose_columns(rhs, work, |k| flat.column(&self.levels, k));
+        // A column view is borrowed twice per pivot. Keep its construction
+        // inside each sweep so neither half needs to materialize the view.
+        if let Some(plan) = &self.compact {
+            self.transpose_columns::<SPARSE, _, _>(
+                rhs,
+                work,
+                #[inline(always)]
+                |k| plan.column(k),
+            );
+        } else if let Some(flat) = &self.symbolic.flat {
+            self.transpose_columns::<SPARSE, _, _>(
+                rhs,
+                work,
+                #[inline(always)]
+                |k| flat.column(&self.levels, k),
+            );
         } else {
-            self.transpose_columns(rhs, work, |k| self.column(k));
+            self.transpose_columns::<SPARSE, _, _>(
+                rhs,
+                work,
+                #[inline(always)]
+                |k| self.column(k),
+            );
         }
     }
 
-    fn transpose_columns<'a, I: SolveRow + 'a>(
+    #[inline(never)]
+    fn transpose_columns<'a, const SPARSE: bool, I: SolveRow + 'a, R>(
         &self,
-        rhs: &mut [f64],
-        work: &mut [f64],
+        rhs: &mut [R],
+        work: &mut [R],
         column: impl Fn(usize) -> Column<'a, I>,
-    ) {
+    ) where
+        R: Copy
+            + Default
+            + PartialEq
+            + std::ops::Div<f64, Output = R>
+            + std::ops::SubAssign
+            + std::ops::Mul<f64, Output = R>,
+        f64: std::ops::Mul<R, Output = R>,
+    {
         // Transposing the upper BTF gives a lower block triangle. Earlier
         // blocks already contain their final solution when their rows occur
         // in a coupling column. Within each block solve Uᵀ then unit Lᵀ.
+        // A sparse selector usually reaches only a small fraction of Uᵀ.
+        // successors[k] lists every strict U(k,j), independent of numeric
+        // cancellations. Couplings from earlier blocks still enter below.
+        // Fall back to the full gather if marking becomes dense.
+        let mut sparse = SPARSE && rhs.len() >= SPARSE_MIN;
+        let mut reached = vec![false; if sparse { rhs.len() } else { 0 }];
+        let mut budget = rhs.len();
         let mut first = 0;
         for &end in &self.symbolic.block_ends {
             for k in first..end {
                 let j = self.symbolic.perm[k];
                 let mut v = rhs[j] * self.col_scale[j];
-                for &(i, slot) in &self.symbolic.off_block[k] {
-                    v -= self.input[slot] * work[i];
+                if self.symbolic.off_count != 0 {
+                    for &(i, slot) in &self.symbolic.off_block[k] {
+                        v -= self.input[slot] * work[i];
+                    }
+                }
+                if sparse && !reached[k] && v == R::default() {
+                    work[k] = v;
+                    continue;
                 }
                 let c = column(k);
                 for (i, u) in c.upper() {
                     v -= u * work[i];
                 }
                 work[k] = v / c.values[c.diagonal];
+                if sparse && work[k] != R::default() {
+                    let next = &self.symbolic.successors[k];
+                    if next.len() > budget {
+                        sparse = false;
+                    } else {
+                        budget -= next.len();
+                        for &j in next {
+                            reached[j] = true;
+                        }
+                    }
+                }
             }
             for k in (first..end).rev() {
                 let c = column(k);

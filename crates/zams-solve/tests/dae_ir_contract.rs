@@ -688,6 +688,10 @@ I1 0 a 0.01";
         panic!("missing BSIM4 noise")
     };
     assert!(e.to_string().contains("bsim4_ecl.osdi"));
+    let Err(e) = ir.ac_linearization(&x) else {
+        panic!("missing BSIM4 mixed derivatives")
+    };
+    assert!(e.to_string().contains("unsupported AC derivatives"));
     compare_lowering(&c, 0., &[&x])
 }
 
@@ -1371,6 +1375,417 @@ fn lower_k_f_h_matches_every_shipped_bit_on_real_workers() -> Result<()> {
                 assert_eq!(dq[i], di + slope * x[j]);
                 assert_eq!(dq[j], dj + slope * x[i]);
             }
+        }
+    }
+    Ok(())
+}
+
+// Source-degenerated common source. A forward-biased diode and Rbias
+// set Vg. The load puts the channel in triode so both gm and the intrinsic
+// Ward-Dutton charge partition move with bias.
+const AMP_HZ: f64 = 2.5e9;
+// Rbias, Rd, Rs, T, Is, n, Vdd, Cout per plate, W, L, signed Vto, Kp.
+const AMP: [f64; 12] = [
+    17e3, 5100., 250., 300., 2e-15, 1.2, 1.2, 3e-18, 21e-6, 1e-6, 0.4, 4e-4,
+];
+
+fn amplifier(workers: usize, p: &[f64], side: usize) -> Ir {
+    let split = p.len() - 4;
+    let mut b = Builder::new(5 + side * side, split, workers);
+    b.push(z::dae_ir::VoltageSource {
+        pins: [3, GROUND],
+        branch: 4,
+        voltage: 6,
+    });
+    let resistor = |pins, resistance| Resistor {
+        pins,
+        resistance,
+        kelvin: 3,
+    };
+    b.push(resistor([1, 3], 0));
+    b.push(resistor([0, 3], 1));
+    b.push(resistor([2, GROUND], 2));
+    b.push(Diode {
+        pins: [1, GROUND],
+        saturation: 4,
+        ideality: 5,
+        kf: 0.,
+        af: 1.,
+    });
+    let mut m = Mos1::new(MosType::Nmos, Node(0), Node(1), Node(2), z::GROUND);
+    m.gmin = 0.;
+    m.gamma = 0.32;
+    m.w = p[split];
+    m.l = p[split + 1];
+    m.vth = p[split + 2];
+    m.kp = p[split + 3];
+    b.push(LevelOne::new(m));
+    if side == 0 {
+        for _ in 0..8192 {
+            b.push(Capacitor {
+                pins: [0, GROUND],
+                capacitance: 7,
+                cubic: 0.,
+            });
+        }
+    } else {
+        // Distributed RC load for the hundred-parameter solve benchmark.
+        // Couple one corner to the amplifier and read the opposite corner.
+        for i in 0..side * side {
+            let row = i + 5;
+            let link = |j, k| resistor([row, j], 8 + (3 * i + k) % (split - 8));
+            if i == 0 {
+                b.push(link(0, 0));
+            }
+            if i % side != 0 {
+                b.push(link(row - 1, 1));
+            }
+            if i >= side {
+                b.push(link(row - side, 2));
+            }
+            b.push(Capacitor {
+                pins: [row, GROUND],
+                capacitance: 7,
+                cubic: 0.,
+            });
+        }
+    }
+    b.build()
+}
+
+struct AmpPoint {
+    dc: SparseFactor,
+    ac: SparseFactor,
+    bias: Vec<f64>,
+    x: Vec<Z>,
+    residual: f64,
+    gm: f64,
+    cgs: f64,
+}
+
+fn amp_point(ir: &mut Ir, p: &[f64]) -> Result<AmpPoint> {
+    let n = ir.dim();
+    let mut bias = vec![0.2; n];
+    bias[1..5].copy_from_slice(&[0.73, 0.05, 1.2, -0.00025]);
+    for _ in 0..20 {
+        let at = At::new(EvalMode::CleanAudit, &bias, p);
+        assert_eq!(at.shunt_s().to_bits(), 0.0_f64.to_bits());
+        let a = ir.assemble(at);
+        assert!(!a.limited);
+        let mut r: Vec<_> = (0..n).map(|i| a.get(Entry::F(i))).collect();
+        assert!(r.iter().all(|v| v.is_finite()));
+        let dc = factor(&jacobian(a, n))?;
+        let mut residual = r.iter().map(|v| v.abs()).fold(0., f64::max);
+        if residual > 2e-17 {
+            dc.solve(&mut r, &mut vec![0.; n]);
+            for (v, d) in bias.iter_mut().zip(r) {
+                *v -= d;
+            }
+            continue;
+        }
+        let a = ir.assemble(At::new(EvalMode::Ac, &bias, p));
+        let gm = a.get(Entry::J(0, 1));
+        let cgs = -a.get(Entry::C(1, 2));
+        let matrix = adjoint::ac_matrix(a, AMP_HZ)?;
+        let ac = factor(&matrix)?;
+        let mut drive = vec![0.; 2 * n];
+        drive[1] = 0.001;
+        drive[n + 1] = -0.0002;
+        let mut rhs = drive.clone();
+        ac.solve(&mut rhs, &mut vec![0.; 2 * n]);
+        for (lhs, b) in matrix.product(&rhs).into_iter().zip(drive) {
+            assert!((lhs - b).abs() <= 1e-12);
+            residual = residual.max((lhs - b).abs());
+        }
+        let x = (0..n).map(|i| Z::new(rhs[i], rhs[i + n])).collect();
+        return Ok(AmpPoint {
+            dc,
+            ac,
+            bias,
+            x,
+            residual,
+            gm,
+            cgs,
+        });
+    }
+    panic!("amplifier DC failed to converge")
+}
+
+fn complex_bits(values: &[Z]) -> impl Iterator<Item = u64> + '_ {
+    values.iter().flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+}
+
+// Compare the entire complex directional solution as well as the readout.
+fn check_ac_direction(fwd: &[Z], lo: &AmpPoint, hi: &AmpPoint, h: f64) -> f64 {
+    let mut norm = 0_f64;
+    let mut peak = 0_f64;
+    for ((&d, &a), &b) in fwd.iter().zip(&lo.x).zip(&hi.x) {
+        norm = norm.max(d.abs());
+        peak = peak.max((d - (b - a) / (2. * h)).abs());
+    }
+    assert!(
+        norm > 0. && peak <= 1e-6 * norm,
+        "Jv error {peak:e}, norm {norm:e}"
+    );
+    peak / norm
+}
+
+#[test]
+fn nonlinear_ac_includes_dc_bias_in_gain_and_gate_charge() -> Result<()> {
+    assert_eq!(PERMANENT_SHUNT_S.to_bits(), 0);
+    let mut baseline = None;
+    for workers in [1, 4, 8] {
+        let mut ir = amplifier(workers, &AMP, 0);
+        assert_eq!(ir.assembly_threads(), workers);
+        let point = amp_point(&mut ir, &AMP[..8])?;
+        let AmpPoint {
+            dc, ac, bias, x, ..
+        } = &point;
+        let mut c = [Z::default(); 5];
+        c[0].re = 1.;
+        assert!(adjoint::ac(ac, &mut ir, &AMP[..8], AMP_HZ, x, &c).is_err());
+        let lin = adjoint::AcLinearization::new(&mut ir, bias, &AMP[..8])?;
+        assert_eq!(
+            &lin.parameters()[8..],
+            &[Mos1Param::W, Mos1Param::L, Mos1Param::Vto, Mos1Param::Kp]
+                .map(|parameter| ParamId::Mos1 { path: 5, parameter })
+        );
+        let dual = lin.adjoint(dc, ac, AMP_HZ, x, &c)?;
+        let mut bits: Vec<_> = bias.iter().map(|v| v.to_bits()).collect();
+        for v in [
+            x,
+            &dual.lambda_ac,
+            &dual.lambda_dc,
+            &dual.direct,
+            &dual.gradient,
+        ] {
+            bits.extend(complex_bits(v));
+        }
+        let mut peak = 0_f64;
+        let mut peak_fd = 0_f64;
+        let mut residual = point.residual;
+        let mut witness = f64::INFINITY;
+        // Parameter-scaled directions put Is, geometry and resistance on
+        // comparable scales. Test each column and one dense direction.
+        for k in 0..=AMP.len() {
+            let direction: [f64; 12] = std::array::from_fn(|i| {
+                if k == AMP.len() {
+                    AMP[i] * ((i * 7 % 13) as f64 - 6.) / 7.
+                } else if k == i {
+                    AMP[i]
+                } else {
+                    0.
+                }
+            });
+            let fwd = lin.forward(dc, ac, AMP_HZ, x, &direction)?;
+            let dot = dual
+                .gradient
+                .iter()
+                .zip(direction)
+                .fold(Z::default(), |s, (&d, v)| s + d * v);
+            assert!(dot.abs() > 1e-7, "inactive direction {k}");
+            let err = (dot - fwd[0]).abs() / dot.abs();
+            assert!(err <= 1e-10, "{k}: {dot:?} vs {:?}, {err:e}", fwd[0]);
+            peak = peak.max(err);
+            bits.extend(complex_bits(&fwd));
+            let solve = |h: f64| {
+                let p: [f64; 12] = std::array::from_fn(|i| AMP[i] + h * direction[i]);
+                amp_point(&mut amplifier(workers, &p, 0), &p[..8])
+            };
+            let h = 2e-6;
+            let (lo, hi) = (solve(-h)?, solve(h)?);
+            residual = residual.max(lo.residual).max(hi.residual);
+            let fd = (hi.x[0] - lo.x[0]) / (2. * h);
+            let err = (fd - dot).abs() / dot.abs();
+            assert!(err <= 1e-6, "{k}: {fd:?} vs {dot:?}, {err:e}");
+            peak_fd = peak_fd.max(err).max(check_ac_direction(&fwd, &lo, &hi, h));
+            bits.extend(complex_bits(&[fd]));
+            if matches!(k, 0 | 4 | 8..=11) {
+                let shift = (dot - dual.direct[k] * AMP[k]).abs() / dot.abs();
+                assert!(shift > 0.05, "fixed bias missed only {shift:e} for {k}");
+                assert!((hi.bias[0] - lo.bias[0]).abs() > 1e-10);
+                assert!((hi.gm - lo.gm).abs() > 1e-13);
+                assert!((hi.cgs - lo.cgs).abs() > 1e-24);
+                witness = witness.min(shift);
+            }
+        }
+        assert_eq!(dual.direct[6], Z::default());
+        assert_eq!(dc.stats().factor_calls, 1);
+        assert_eq!(ac.stats().factor_calls, 1);
+        assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+        eprintln!("{workers}T nonlinear AC relative duality {peak:e}, central FD {peak_fd:e}, min bias fraction {witness:e}, max residual {residual:e}");
+    }
+    Ok(())
+}
+
+#[test]
+fn hundred_parameter_nonlinear_ac_reuses_both_primal_factors() -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+    let mut p: [f64; PARAMS] = std::array::from_fn(|i| 800. + 3. * i as f64);
+    p[..8].copy_from_slice(&AMP[..8]);
+    p[96..].copy_from_slice(&AMP[8..]);
+    let mut ir = amplifier(1, &p, 48);
+    let at = &p[..96];
+    let AmpPoint {
+        dc,
+        ac,
+        bias,
+        x,
+        residual,
+        ..
+    } = amp_point(&mut ir, at)?;
+    let n = ir.dim();
+    let mut c = vec![Z::default(); n];
+    c[n - 1] = Z::new(0.7, -0.4);
+    let lin = adjoint::AcLinearization::new(&mut ir, &bias, at)?;
+    assert_eq!(lin.parameters().len(), PARAMS);
+    let dual = lin.adjoint(&dc, &ac, AMP_HZ, &x, &c)?;
+    let v: [f64; PARAMS] = std::array::from_fn(|i| p[i] * ((i * 17 % 101) as f64 - 50.) / 51.);
+    let jv = lin.forward(&dc, &ac, AMP_HZ, &x, &v)?;
+    let dot = dual
+        .gradient
+        .iter()
+        .zip(v)
+        .fold(Z::default(), |s, (&d, v)| s + d * v);
+    assert!((dot - c[n - 1] * jv[n - 1]).abs() <= 1e-10);
+    let resolve = |step: f64| {
+        let q: [f64; PARAMS] = std::array::from_fn(|i| p[i] + step * v[i]);
+        amp_point(&mut amplifier(1, &q, 48), &q[..96])
+    };
+    let h = 2e-5;
+    let (lo, hi) = (resolve(-h)?, resolve(h)?);
+    let fd = check_ac_direction(&jv, &lo, &hi, h);
+    let residual = residual.max(lo.residual).max(hi.residual);
+    let mut direction = [0.; PARAMS];
+    let mut peak = 0_f64;
+    let mut sweeps = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        for (k, &scale) in p.iter().enumerate() {
+            direction[k] = scale;
+            let fwd = lin.forward(&dc, &ac, AMP_HZ, &x, black_box(&direction))?;
+            direction[k] = 0.;
+            let s = dual.gradient[k] * scale;
+            let err = (s - c[n - 1] * fwd[n - 1]).abs();
+            assert!(s.abs() > 1e-10 && err <= 1e-10, "{k}: {s:?}, error {err:e}");
+            peak = peak.max(err);
+        }
+        sweeps.push(start.elapsed().as_secs_f64());
+    }
+    sweeps.sort_by(f64::total_cmp);
+
+    // Time one DC and one AC backsolve in each arm, after numeric binding.
+    // The adjoint arm also forms the coupling RHS and every parameter product.
+    let mut rhs = vec![0.; 2 * n];
+    rhs[1] = 0.001;
+    rhs[1 + n] = -0.0002;
+    let primal = || {
+        let start = Instant::now();
+        for _ in 0..4 {
+            let mut work = vec![0.; 2 * n];
+            let mut b = black_box(&bias).clone();
+            dc.solve(&mut b, &mut work[..n]);
+            black_box(b);
+            let mut b = black_box(&rhs).clone();
+            ac.solve(&mut b, &mut work);
+            black_box(b);
+        }
+        start.elapsed().as_secs_f64() / 4.
+    };
+    let adj = || -> Result<f64> {
+        let start = Instant::now();
+        for _ in 0..4 {
+            black_box(lin.adjoint(&dc, &ac, AMP_HZ, black_box(&x), black_box(&c))?);
+        }
+        Ok(start.elapsed().as_secs_f64() / 4.)
+    };
+    let mut pairs = Vec::new();
+    for i in 0..21 {
+        let (p, a) = if i % 2 == 0 {
+            (primal(), adj()?)
+        } else {
+            let a = adj()?;
+            (primal(), a)
+        };
+        pairs.push((a / p, a, p));
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (ratio, adj, primal) = pairs[10];
+    let fwd = sweeps[1];
+    eprintln!("P=100 nonlinear AC duality {peak:e}, directional FD {fd:e}, residual {residual:e}, paired {ratio:.4}x primal, {:.4}% forward (primal {:.1} us, adjoint {:.1} us, forward {:.1} us)",100.*adj/fwd,1e6*primal,1e6*adj,1e6*fwd);
+    assert!(ratio <= 2. && adj <= 0.25 * fwd);
+    assert_eq!(dc.stats().factor_calls, 1);
+    assert_eq!(ac.stats().factor_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn lowered_nonlinear_ac_keeps_mos1_columns_and_rejects_bad_bias() -> Result<()> {
+    let c = shipped(1, None)?;
+    let mut lifted = z::dae_ir::lower::try_lower_circuit(&c, 1)?;
+    let mut ir = bind(&c, 1, 1)?;
+    let (bias, dc) = operating_point(&mut ir)?;
+    let hz = 1e9;
+    let a = ir.assemble(At::new(EvalMode::Ac, &bias, &P));
+    let ac = factor(&adjoint::ac_matrix(a, hz)?)?;
+    let mut rhs = [0., 1e-3, 0., 0., 0., 0.];
+    ac.solve(&mut rhs, &mut [0.; 6]);
+    let x: [Z; 3] = std::array::from_fn(|i| Z::new(rhs[i], rhs[3 + i]));
+    let read = [Z::new(0.7, 0.2), Z::default(), Z::new(-0.2, 0.)];
+    let direct =
+        adjoint::AcLinearization::new(&mut ir, &bias, &P)?.adjoint(&dc, &ac, hz, &x, &read)?;
+    let lin = lifted.ac_linearization(&bias)?;
+    let frozen = lin.adjoint(&dc, &ac, hz, &x, &read)?;
+    assert_eq!(lin.parameters().len(), 4);
+    for (i, &g) in frozen.gradient.iter().enumerate() {
+        let target = direct.gradient[P.len() + i];
+        assert!(target.abs() > 0. && (g - target).abs() <= 1e-10 * target.abs());
+    }
+    assert!(lin.adjoint(&ac, &dc, hz, &x, &read).is_err());
+    assert!(lin.forward(&dc, &ac, hz, &x, &[0.; 3]).is_err());
+    assert!(lifted.ac_linearization(&[0., 1., 0.]).is_err());
+    assert!(lifted.ac_linearization(&[0., f64::NAN, 0.]).is_err());
+    Ok(())
+}
+
+#[test]
+fn complex_dc_transpose_respects_block_couplings_and_sparse_selectors() -> Result<()> {
+    // Nonsymmetric blocks with one-way couplings and unequal scales.
+    // Exceed the LU's sparse-solve threshold and exercise both sparse
+    // and dense right-hand sides on the same numeric factors.
+    const N: usize = 600;
+    let mut a = Matrix::new(N);
+    for i in (0..N).step_by(3) {
+        for (r, c, v) in [
+            (0, 0, 1e-5),
+            (0, 1, 1.),
+            (1, 1, 1e3),
+            (1, 2, -2.),
+            (2, 0, 0.3),
+            (2, 2, 2.),
+        ] {
+            a.add(i + r, i + c, v);
+        }
+        if i % 6 == 0 {
+            a.add(i + 1, i + 5, 0.97);
+        }
+    }
+    let lu = factor(&a)?;
+    for i in [0, 1, 2, 297, 302, N - 1, N] {
+        let mut b = [Z::default(); N];
+        if i == N {
+            b.fill(Z::new(-1., 0.75));
+        } else {
+            b[i].re = 1.;
+            b[N - 1 - i].im = -0.75;
+        }
+        let mut re = b.map(|z| z.re);
+        let mut im = b.map(|z| z.im);
+        lu.solve_transpose(&mut re, &mut [0.; N]);
+        lu.solve_transpose(&mut im, &mut [0.; N]);
+        lu.solve_transpose_complex(&mut b, &mut [Z::default(); N]);
+        for j in 0..N {
+            assert_eq!(b[j], Z::new(re[j], im[j]));
         }
     }
     Ok(())
