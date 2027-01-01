@@ -3795,15 +3795,20 @@ fn coupled_charge_skips_linear_plates_but_tracks_device_motion() -> Result<()> {
 
 #[test]
 fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::BackwardEuler)
+    check_flat_knee_lte(Method::BackwardEuler, false)
 }
 
 #[test]
 fn trap_restart_at_flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::SpiceTrap)
+    check_flat_knee_lte(Method::SpiceTrap, false)
 }
 
-fn check_flat_knee_lte(method: Method) -> Result<()> {
+#[test]
+fn coincident_voltage_impulse_keeps_independent_storage_lte() -> Result<()> {
+    check_flat_knee_lte(Method::BackwardEuler, true)
+}
+
+fn check_flat_knee_lte(method: Method, impulse: bool) -> Result<()> {
     use crate::{CircuitBuilder, NonlinearCapacitor, Source, TabulatedPassive, GROUND};
     let run = |osdi_workers| -> Result<_> {
         // The entire trial fits inside the isolation window. Its tiny
@@ -3819,12 +3824,12 @@ fn check_flat_knee_lte(method: Method) -> Result<()> {
             vec![
                 (0., 0.49975),
                 (corner, 0.49975),
-                (corner + 2000. * h, 1.49975),
+                (corner + 4000. * h, 1.49975),
             ]
         } else {
             vec![(0., 0.), (2. * h, 2.)]
         };
-        b.voltage(a, GROUND, Source::Pwl(drive));
+        b.voltage(a, GROUND, Source::Pwl(drive.clone()));
         b.device(Box::new(TabulatedPassive::capacitor(
             [a, GROUND],
             300.,
@@ -3832,6 +3837,32 @@ fn check_flat_knee_lte(method: Method) -> Result<()> {
             &[300.],
             &[0., 1e-24, 1e-24],
         )?));
+
+        if method == Method::SpiceTrap {
+            // Both ramps land at 0.5 V. The later table has two nonzero
+            // slopes and must not cancel isolation of the first knee.
+            let other = b.node("other");
+            b.voltage(other, GROUND, Source::Pwl(drive));
+            b.device(Box::new(TabulatedPassive::capacitor(
+                [other, GROUND],
+                300.,
+                &[0., 0.5, 1.],
+                &[300.],
+                &[0., 1e-24, 3e-24],
+            )?));
+        }
+        let stepped = if impulse {
+            // Step the behavioral KVL offset at the flat knee. Only this
+            // branch supplies the impulse to its load.
+            let out = b.node("out");
+            let row = b.dependent_voltage("bstep", out, GROUND)?;
+            b.stepped_voltage(row)?;
+            b.smooth_current(GROUND, row, move |t| (f64::from(t >= 0.5 * h), 0.));
+            b.capacitor(out, GROUND, 1e-12);
+            Some(out)
+        } else {
+            None
+        };
 
         let x = b.node("smooth");
         b.resistor(x, GROUND, 1e3);
@@ -3862,6 +3893,10 @@ fn check_flat_knee_lte(method: Method) -> Result<()> {
             let step = sim.step(end)?.0;
             let i = |u| step.node_at(x, u) / 1e3;
             integrated += (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.;
+        }
+        if let Some(out) = stepped {
+            assert_eq!(sim.voltage(out), 1.);
+            assert!(sim.stats.lte_rejected > 0);
         }
         let v = sim.voltage(x);
         let released = 1e-12 * (start + start.powi(3) - v - v.powi(3));

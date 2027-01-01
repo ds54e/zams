@@ -1967,6 +1967,43 @@ fn dd3_lag(restart: bool, h1: f64, h2: f64) -> impl Fn(f64, f64, f64) -> Differe
     }
 }
 
+// Follow an imposed step through ideal branches and across moving plates.
+// Ground and stationary references cannot launch it into another load.
+fn voltage_impulse_rows(
+    c: &Circuit,
+    first: &[f64],
+    last: &[f64],
+    cap: &crate::linear::Matrix,
+    mut pending: Vec<Node>,
+) -> Vec<bool> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let mut edges = vec![Vec::new(); first.len()];
+    for (branch, pins) in c.impulse_branches() {
+        for pin in pins.into_iter().filter(|&p| p != crate::GROUND) {
+            edges[branch.0].push(pin);
+            edges[pin.0].push(branch);
+        }
+    }
+    // dQ_i/dV_j also reaches private rate rows, e.g. a Meyer gate.
+    for i in 0..cap.dim() {
+        for &(j, value) in cap.row(i) {
+            if i != j && value != 0. && first[j] != last[j] {
+                edges[j].push(Node(i));
+            }
+        }
+    }
+    let mut affected = vec![false; first.len()];
+    while let Some(Node(i)) = pending.pop() {
+        if !affected[i] {
+            affected[i] = true;
+            pending.append(&mut edges[i]);
+        }
+    }
+    affected
+}
+
 fn max_lte(scores: impl Iterator<Item = LteScore>) -> f64 {
     scores
         .map(|(_, _, score)| if score.is_nan() { f64::INFINITY } else { score })
@@ -7632,9 +7669,12 @@ impl Simulator {
                     c.native_restore(&endpoint.native)?;
                 }
                 let fm = &scratch.residual.r;
-                let capacitance = c
-                    .traits()
-                    .nl_charge
+                let steps = if isolated && method == Method::BackwardEuler {
+                    c.voltage_steps(&first, &last).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let capacitance = (c.traits().nl_charge || !steps.is_empty())
                     .then(|| c.capacitance(end, &last))
                     .transpose()?;
                 let charge_defect = |i: usize| {
@@ -7675,6 +7715,14 @@ impl Simulator {
                             .filter(|&p| p != crate::GROUND),
                     );
                 }
+                // Exclude the impulse before ranking so even a smaller
+                // independent defect still forces an Euler cutback.
+                let impulse_rows = capacitance.as_ref().map_or_else(Vec::new, |cap| {
+                    voltage_impulse_rows(c, &first, &last, cap, steps)
+                });
+                let keep = |&(kind, i, _): &LteScore| {
+                    matches!(kind, LteKind::Port) || impulse_rows.get(i) != Some(&true)
+                };
                 let embedded = |rows: Range<usize>| {
                     rows.map(row).filter_map(|i| {
                         // A device on another row must not introduce a charge
@@ -7824,8 +7872,12 @@ impl Simulator {
                     &mut scratch.lte,
                     physical,
                     workers,
-                    |rows| embedded(rows.clone()).chain(explicit(rows)),
-                    self.config.adaptive.then_some(ports).into_iter().flatten(),
+                    |rows| embedded(rows.clone()).chain(explicit(rows)).filter(keep),
+                    self.config
+                        .adaptive
+                        .then_some(ports.filter(keep))
+                        .into_iter()
+                        .flatten(),
                     boundary,
                     false,
                 )?
@@ -8861,7 +8913,7 @@ impl Simulator {
                             knees.push(knee);
                         }
                     })
-                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.isolate.cmp(&b.1.isolate)))
             } else {
                 None
             };
@@ -8941,9 +8993,9 @@ impl Simulator {
             } else {
                 Vec::new()
             };
-            let voltage_step = check_steps
-                && (!native_steps.is_empty()
-                    || self.circuit.voltage_steps(&first, &last).next().is_some());
+            let behavioral_step =
+                check_steps && self.circuit.voltage_steps(&first, &last).next().is_some();
+            let voltage_step = behavioral_step || !native_steps.is_empty();
             // Both asserting and releasing an idt reset change the equation.
             // A clamped endpoint has zero rate. Confirm the change with the
             // model tangents so a smooth zero crossing keeps its LTE test.
@@ -8976,10 +9028,13 @@ impl Simulator {
                 && c.unresolved_switch_band(&first, &last);
             if impulse || isolate || refine_switch {
                 let resolution = self.behavioral_step_resolution();
-                // A Trap restart is tagged Euler but uses startup LTE, which
-                // can omit independent nonlinear storage. At a flat knee
-                // require the embedded Euler quadrature before accepting.
-                if h > resolution || !euler || (isolate && method == Method::SpiceTrap) {
+                // A multistep restart is tagged Euler but uses startup LTE.
+                // Behavioral steps need the row-specific embedded check too.
+                if h > resolution
+                    || !euler
+                    || (isolate && method == Method::SpiceTrap)
+                    || (behavioral_step && method != Method::BackwardEuler)
+                {
                     if h > resolution {
                         end = self.time.midpoint(end);
                     }
@@ -8993,8 +9048,7 @@ impl Simulator {
                     continue;
                 }
             }
-            // Require Newton convergence on the short impulse step.
-            let waive_lte = (escaping || impulse || junction_start) && euler;
+            let waive_lte = (escaping || impulse || junction_start) && euler && !behavioral_step;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 // Save the converged candidate before the retry changes end,
@@ -10024,7 +10078,7 @@ impl Simulator {
                 let recovery = 1.25;
                 self.controller.next_h = self.controller.next_h.min((recovery * h).max(floor));
             }
-            if waive_lte || meyer_start {
+            if waive_lte || impulse || meyer_start {
                 self.controller.finish_uic_escape(h);
             }
             self.controller.next_h = self.controller.next_h.min(self.accepted.bound_step);
