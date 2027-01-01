@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay a table-driven mock CLI in the real sandbox and inject one fault at a time.
 
-Set ZAMS_BIN to also replay a built CLI. ZAMS_EXPECTED_SHA defaults to HEAD.
+Set ZAMS_BIN to also replay a built CLI. ZAMS_EXPECTED_SHA defaults to HEAD. Without
+ZAMS_EXPECTED_BINARY_SHA256 that replay uses the recorded --allow-unpinned-binary opt-out.
 """
 import contextlib
 import io
@@ -28,15 +29,15 @@ DIGEST = "ab" * 32
 MOCK = """#!{python} -IS
 import json, os, sys
 args = sys.argv[1:]
+{hook}
 bad = [k for k in os.environ if k.startswith(("CARGO", "RUST", "ZAMS", "LD_")) or "TOKEN" in k]
 if bad or os.listdir(os.environ["HOME"]) or os.listdir(os.environ["XDG_CONFIG_HOME"]):
     sys.exit(98)
 if os.path.basename(os.getcwd()) != "work" or not os.path.samefile(os.path.join(os.getcwd(), ".."), os.path.dirname(os.environ["HOME"])):
     sys.exit(97)
-{hook}
 code, out, err = json.loads({table!r}).get(json.dumps(args), [99, "", "unexpected " + repr(args)])
 root = os.path.dirname(os.environ["HOME"])
-sys.stdout.write(out.replace("@ROOT@", root))
+sys.stdout.buffer.write(out.replace("@ROOT@", root).encode())
 sys.stderr.write(err)
 sys.exit(code)
 """
@@ -61,7 +62,7 @@ def responses():
     for i in range(41):
         f = 10 ** (3 + i / 10)
         h = 1 / complex(1, math.tau * f * 1e-6)
-        ac.append((f, h.real, h.imag, abs(h), 0))
+        ac.append((f, h.real, h.imag, abs(h), -math.degrees(math.atan(math.tau * f * 1e-6))))
     for i in range(21):
         f = 10 ** (3 + i / 5)
         psd = 4 * 1.380649e-23 * 300.15 * 500
@@ -69,12 +70,22 @@ def responses():
     for i in range(1, 101):
         t = i * 5e-8
         tran.append((t, 1 - 1e3 * math.expm1(1e-3) * math.exp(-t / 1e-6)))
+    chain = []
+    for i in range(1, 1001):
+        # Each gate output ramps for 100 ps, 40 ps and 100 ps after the start of an input edge.
+        levels = []
+        for delay in (40, 100):
+            high = 0.0
+            for start, sign in ((1000, 1), (3100, -1), (6000, 1), (8100, -1)):
+                high += sign * min(max((i * 10 - start - delay) / 100, 0), 1)
+            levels.append(1.2 * high)
+        chain.append((i * 1e-11, 1.2 - levels[0], levels[1]))
     sweeps = {
         "dc": csv("source_value,v(out)", [(v, 0.75 * v) for v in (0, 0.5, 1, 1.5, 2)]),
         "ac": csv("frequency_hz,real(v(out)),imag(v(out)),magnitude,phase_deg", ac),
         "noise": csv("frequency_hz,output_psd,input_psd", noise),
         "tran": csv("time_s,v(out)", tran),
-        "chain": csv("time_s,v(a),v(out)", [(0, 1.2, 0), (1e-9, 0, 1.2)]),
+        "chain": csv("time_s,v(a),v(out)", chain),
     }
     table = {
         key("--version"): [0, f"zams {VERSION}\n", ""],
@@ -100,7 +111,7 @@ def responses():
             table[key(*args, "--threads", threads)] = [0, sweeps[name], ""]
     gate = ("sim", "--netlist", "floating_gate.sp", "--probe", "v(in),v(fg),i(VDD)")
     note = "passive charge closure at fg (1 floating component(s), Q_0 = 0, artificial shunt 0.0 S)\n"
-    table[key(*gate)] = [0, csv("time_s,v(in),v(fg),i(vdd)", [(0.01, 1, .75, -6.25e-6), (1, 1, .75, -6.25e-6)]), note]
+    table[key(*gate)] = [0, csv("time_s,v(in),v(fg),i(vdd)", [(i / 100, 1, .75, -6.25e-6) for i in range(1, 101)]), note]
     table[key(*gate, "--json")] = [0, report(resolved_policy={"permanent_shunt_siemens": 0}), note]
     table[key(*gate, "--strict-dc-float")] = [4, "", "singular matrix: no DC path to ground at fg\n"]
     error = "zams: invalid capacitance: c1: linear capacitance matrix is not positive semidefinite at node out\n"
@@ -134,13 +145,18 @@ class ColdStart(unittest.TestCase):
 
     def replay(self, source=None, sha=SHA, version=VERSION, **options):
         return cold.replay(source or self.mock(), sha, version,
-                           **{"docs_root": self.docs, "isolation": "env", "timeout": 30, **options})
+                           **{"docs_root": self.docs, "isolation": "env", "timeout": 30,
+                              "allow_unpinned_binary": "expected_binary_sha256" not in options, **options})
 
     def status(self, receipt):
         return {item["name"]: item["status"] for item in receipt["checks"]}
 
     def assert_fails(self, name, message, receipt=None):
-        receipt = receipt or self.replay()
+        if receipt is None:
+            # One fault needs provenance and its own check. Skip the rest for speed.
+            checks = tuple(item for item in cold.Replay.CHECKS if item[0] in ("provenance", name))
+            with patch.object(cold.Replay, "CHECKS", cold.Replay.CHECKS if name == "sandbox_clean" else checks):
+                receipt = self.replay()
         self.assertEqual(receipt["verdict"], "FAIL")
         check, = [item for item in receipt["checks"] if item["name"] == name]
         self.assertEqual(check["status"], "FAIL", receipt["checks"])
@@ -203,19 +219,55 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(self.replay(binary, expected_binary_sha256=digest)["verdict"], "PASS")
         self.assert_fails("setup", "expected binary SHA-256", self.replay(binary, expected_binary_sha256=DIGEST))
 
+    def test_unpinned_binary_needs_an_opt_out(self):
+        receipt = self.assert_fails("setup", "no trusted binary SHA-256", self.replay(allow_unpinned_binary=False))
+        self.assertIs(receipt["opt_outs"]["allow_unpinned_binary"], False)
+        self.assertEqual(self.status(receipt)["provenance"], "NOT_RUN")
+        receipt = self.replay(allow_unpinned_binary=True)
+        self.assertEqual(receipt["verdict"], "PASS", receipt["checks"])
+        self.assertIs(receipt["opt_outs"]["allow_unpinned_binary"], True)
+        self.assertIsNone(receipt["expected"]["binary_sha256"])
+        # The opt-out must not weaken a pin.
+        self.assert_fails("setup", "expected binary SHA-256",
+                          self.replay(allow_unpinned_binary=True, expected_binary_sha256=DIGEST))
+
+    PLACES = (("home/.zamsrc", "$HOME/.zamsrc"), ("config/zams", "$XDG_CONFIG_HOME/zams"),
+              ("cache/zams", "$XDG_CACHE_HOME/zams"), ("tmp/left", "$TMPDIR/left"), ("work/core", "core"),
+              ("stray", "$HOME/../stray"), ("docs/extra", "$HOME/../docs/extra"))
+
     def test_stray_files(self):
-        # Write on the last command so later mock calls do not see the file first.
         last = 'if args[0] == "sim" and "negative_cap.sp" in args:\n    '
-        for name, where in (("home", '$HOME/.zamsrc'), ("config", "$XDG_CONFIG_HOME/zams"),
-                            ("cache", "$XDG_CACHE_HOME/zams"), ("tmp", "$TMPDIR/left"), ("work", "core")):
+        for name, where in self.PLACES:
             with self.subTest(name=name):
                 self.hook = last + f'open(os.path.expandvars("{where}"), "w").close()'
-                receipt = self.assert_fails("sandbox_clean", name)
-                self.assertEqual(self.status(receipt)["negative_cap"], "PASS")
+                receipt = self.assert_fails("sandbox_clean", f"'{name}'")
+                self.assert_fails("negative_cap", f"'{name}'", receipt)
 
-    def test_changed_deck(self):
-        self.hook = 'if args[0] == "sim" and "negative_cap.sp" in args: open("op.sp", "a").write("*")'
-        self.assert_fails("sandbox_clean", "deck changed")
+    def test_intermediate_stray_file_removed_later(self):
+        for name, where in self.PLACES:
+            with self.subTest(name=name):
+                self.hook = f"""stray = os.path.expandvars("{where}")
+if args[0] == "op": open(stray, "w").close()
+elif os.path.exists(stray): os.remove(stray)"""
+                receipt = self.assert_fails("op", f"zams op .*'{name}'", self.replay())
+                self.assert_fails("sandbox_clean", f"zams op .*'{name}'", receipt)
+                failed = {name for name, status in self.status(receipt).items() if status != "PASS"}
+                self.assertEqual(failed, {"op", "sandbox_clean"})
+
+    def test_other_tree_changes(self):
+        for name, action in (("empty", 'os.mkdir("../empty")'), ("link", 'os.symlink("/nowhere", "../link")'),
+                             ("pipe", 'os.mkfifo("../pipe")'), ("data", 'os.rmdir("../data")'),
+                             ("tmp", 'os.chmod("../tmp", 0o755)'), ("work/op.sp", 'open("op.sp", "a").write("*")'),
+                             ("work/dc.sp", 'os.remove("dc.sp")')):
+            with self.subTest(name=name):
+                self.hook = f'if args[0] == "sim" and "negative_cap.sp" in args: {action}'
+                self.assert_fails("sandbox_clean", f"'{name}'")
+
+    def test_crash_and_timeout_leave_no_files(self):
+        for end in ("os.kill(os.getpid(), 11)", "import time; time.sleep(60)"):
+            with self.subTest(end=end):
+                self.hook = f'if args[0] == "--version": open("../stray", "w").close(); {end}'
+                self.assert_fails("provenance", "'stray'", self.replay(timeout=2))
 
     def test_doctor_paths_outside_the_sandbox(self):
         summary = self.table[key("pdk", "doctor", "--json")][1]["summary"]
@@ -235,6 +287,34 @@ class ColdStart(unittest.TestCase):
                 pair = receipt["determinism"]["sha256"][name]
                 self.assertNotEqual(pair["1"], pair["4"])
 
+    def test_threads_compare_raw_bytes(self):
+        row = self.table[key(*cold.SWEEPS["dc"], "--threads", "4")]
+        row[1] = row[1].replace("\n", "\r\n")
+        self.assert_fails("threads_1t_4t", "different 1T and 4T results: dc$")
+
+    def test_identical_threaded_garbage(self):
+        for name, args in cold.SWEEPS.items():
+            header, *rows = self.table[key(*args)][1].splitlines()
+            zeros = ",".join("0" for _ in header.split(","))
+            for text in (f"{header}\n{zeros}\n", "a\n1\n", "\n".join([header, *rows[:-1]]) + "\n"):
+                with self.subTest(name=name, text=text[-40:]), patch.dict(
+                        self.table, {key(*args, "--threads", n): [0, text, ""] for n in cold.THREADS}):
+                    self.assert_fails("threads_1t_4t", f"^{name} with 1 threads: ")
+
+    def test_chain_waveform(self):
+        header, *lines = self.table[key(*cold.SWEEPS["chain"])][1].splitlines()
+        rows = [list(map(float, line.split(","))) for line in lines]
+        cold.check_chain(csv(header, rows))
+        flat = [[t, 1.2, 0] for t, *_ in rows]
+        swapped = [[t, out, a] for t, a, out in rows]
+        together = [[t, 1.2 - out, out] for t, _, out in rows]
+        glitch = [[t, a, 0.5 if i == 104 else out] for i, (t, a, out) in enumerate(rows)]
+        overshoot = [[t, 1.5 if i == 101 else a, out] for i, (t, a, out) in enumerate(rows)]
+        for wrong, message in ((flat, r"v\(a\) at"), (swapped, r"v\(a\) at"), (together, "does not follow"),
+                               (glitch, "non-monotonic"), (overshoot, "beyond the rails")):
+            with self.subTest(message=message), self.assertRaisesRegex(cold.CheckError, message):
+                cold.check_chain(csv(header, wrong))
+
     def test_certificate_must_prove_zero_ulp(self):
         cert = self.table[key("cert", "chain.sp", "--probe", "out", "--thread-set", "1,4", "--json")][1]
         for target, fields in ((cert["summary"], {"max_ulp_diff": 1}), (cert["summary"], {"thread_set": [1]}),
@@ -249,13 +329,55 @@ class ColdStart(unittest.TestCase):
         for args, row, message in (
             (gate, [0, table[key(*gate)][1], ""], "0.0 S charge closure"),
             (gate, [0, table[key(*gate)][1], table[key(*gate)][2].replace("0.0 S", "1e-12 S")], "0.0 S charge"),
-            (gate, [0, table[key(*gate)][1].replace("0.75", "0.7499"), table[key(*gate)][2]], "drifted"),
+            (gate, [0, table[key(*gate)][1].replace(",0.75,", ",0.7499,"), table[key(*gate)][2]], "drifted"),
             ((*gate, "--json"), [0, report(resolved_policy={"permanent_shunt_siemens": 1e-18}), ""], "0 S permanent"),
             ((*gate, "--json"), [0, report(resolved_policy=None), ""], "0 S permanent"),
             ((*gate, "--strict-dc-float"), [0, "", ""], "expected exit 4, got 0"),
         ):
             with self.subTest(message=message), patch.dict(table, {key(*args): row}):
                 self.assert_fails("floating_gate", message)
+
+    def time_faults(self, text):
+        """Each fault keeps correct values and damages only the time coverage."""
+        header, *rows = text.splitlines()
+        for rows, message in (
+            ([rows[-1]] * len(rows), "first sample"), (rows[-1:], "first sample"),
+            (rows[:1] + [rows[-1]] * (len(rows) - 1), "no samples between"),
+            (rows + rows[-1:], "does not increase"), (rows[:50] + rows[49:], "does not increase"),
+            (rows[:40] + rows[60:], "no samples between"), (rows[:-1], "final time"),
+        ):
+            yield "\n".join([header, *rows]) + "\n", message
+
+    def test_transient_time_coverage(self):
+        args = key(*cold.SWEEPS["tran"])
+        for text, message in self.time_faults(self.table[args][1]):
+            with self.subTest(message=message), patch.dict(self.table, {args: [0, text, ""]}):
+                self.assert_fails("tran", message)
+
+    def test_floating_gate_time_coverage(self):
+        args = key("sim", "--netlist", "floating_gate.sp", "--probe", "v(in),v(fg),i(VDD)")
+        _, good, note = self.table[args]
+        for text, message in self.time_faults(good):
+            with self.subTest(message=message), patch.dict(self.table, {args: [0, text, note]}):
+                self.assert_fails("floating_gate", message)
+
+    def test_every_op_and_ac_quantity(self):
+        for name, args, column, change, message in (
+            ("op", ("op", "--netlist", "op.sp"), 0, lambda v: v * 1.01, r"v\(d\)"),
+            ("op", ("op", "--netlist", "op.sp"), 1, lambda v: 3.3, r"v\(vdd\)"),
+            ("op", ("op", "--netlist", "op.sp"), 2, lambda v: -v, r"i\(vdd\)"),
+            ("ac", cold.SWEEPS["ac"], 2, lambda v: -v, "wrong phasor"),
+            ("ac", cold.SWEEPS["ac"], 3, lambda v: -v, "magnitude"),
+            ("ac", cold.SWEEPS["ac"], 4, lambda v: 0.0, "phase"),
+            ("ac", cold.SWEEPS["ac"], 4, lambda v: -v, "phase"),
+            ("ac", cold.SWEEPS["ac"], 4, math.radians, "phase"),
+        ):
+            header, *rows = self.table[key(*args)][1].splitlines()
+            cells = list(map(float, rows[-1].split(",")))
+            cells[column] = change(cells[column])
+            text = "\n".join([header, *rows[:-1], ",".join(map(repr, cells))]) + "\n"
+            with self.subTest(name=name, column=column), patch.dict(self.table, {key(*args): [0, text, ""]}):
+                self.assert_fails(name, f"^{message}")
 
     def test_negative_capacitor_must_be_refused(self):
         args = key("negative_cap.sp")
@@ -321,10 +443,15 @@ class ColdStart(unittest.TestCase):
             return path
 
         for name in ("zams.tar.gz", "zams.zip"):
+            receipt = self.assert_fails("setup", "does not ship llms.txt and docs/cli-help.txt",
+                                        self.replay(pack(name, {"zams": binary})))
+            self.assertIs(receipt["opt_outs"]["allow_supplied_docs"], False)
             for files, origin in (({"zams": binary}, "supplied"), ({"zams": binary, **docs}, "archive")):
                 with self.subTest(name=name, origin=origin):
                     path = pack(name, files)
-                    receipt = self.replay(path)
+                    supplied = origin == "supplied"
+                    receipt = self.replay(path, allow_supplied_docs=supplied)
+                    self.assertIs(receipt["opt_outs"]["allow_supplied_docs"], supplied)
                     self.assertEqual(receipt["verdict"], "PASS", receipt["checks"])
                     self.assertEqual(receipt["docs"]["source"], origin)
                     self.assertEqual(receipt["archive"], {"name": name, "sha256": cold.sha256(path.read_bytes())})
@@ -375,11 +502,14 @@ except OSError:
 
     def test_command_line(self):
         output = self.root / "receipt.json"
-        args = [str(self.mock()), "--expected-version", VERSION, "--docs-root", str(self.docs),
+        binary = self.mock()
+        pin = ["--expected-binary-sha256", cold.sha256(binary.read_bytes())]
+        args = [str(binary), "--expected-version", VERSION, "--docs-root", str(self.docs),
                 "--isolation", "env", "--receipt", str(output)]
-        for sha, code, verdict in ((SHA, 0, "PASS"), ("f" * 40, 1, "FAIL")):
-            with self.subTest(verdict=verdict), contextlib.redirect_stderr(io.StringIO()) as log:
-                self.assertEqual(cold.main([*args, "--expected-sha", sha]), code)
+        for sha, trust, code, verdict in ((SHA, pin, 0, "PASS"), (SHA, ["--allow-unpinned-binary"], 0, "PASS"),
+                                          (SHA, [], 1, "FAIL"), ("f" * 40, pin, 1, "FAIL")):
+            with self.subTest(sha=sha, trust=trust), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(cold.main([*args, *trust, "--expected-sha", sha]), code)
                 self.assertEqual(json.loads(output.read_bytes())["verdict"], verdict)
                 self.assertIn(f"cold-start sandbox: {verdict}", log.getvalue())
 
@@ -392,10 +522,13 @@ class BuiltCli(unittest.TestCase):
         version = (cold.ROOT / "VERSION").read_text(encoding="ascii").strip()
         isolation = "namespace" if shutil.which("bwrap") else "env"
         binary = Path(os.environ["ZAMS_BIN"])
-        receipt = cold.replay(binary, sha, version, isolation=isolation)
+        digest = os.environ.get("ZAMS_EXPECTED_BINARY_SHA256")
+        trust = {"expected_binary_sha256": digest, "allow_unpinned_binary": digest is None}
+        receipt = cold.replay(binary, sha, version, isolation=isolation, **trust)
         self.assertEqual(receipt["verdict"], "PASS", receipt["checks"])
-        wrong = cold.replay(binary, "f" * 40, version, isolation=isolation)
+        wrong = cold.replay(binary, "f" * 40, version, isolation=isolation, **trust)
         self.assertEqual(wrong["verdict"], "FAIL")
+        self.assertIn("expected git_sha", wrong["checks"][1]["detail"])
 
 
 if __name__ == "__main__":
