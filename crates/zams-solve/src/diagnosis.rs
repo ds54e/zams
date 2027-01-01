@@ -612,10 +612,13 @@ impl Circuit {
         // a pinned junction flows into its supply (possibly a zero-volt
         // meter), never sideways into another load on that rail.
         let mut edges = BTreeMap::<Node, Vec<_>>::new();
-        for (law, _) in self.startup_voltage_sources() {
+        let sources = self.startup_voltage_sources().map(|(law, _)| {
             let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
-            edges.entry(p).or_default().push((n, law.row.0));
-            edges.entry(n).or_default().push((p, law.row.0));
+            (law.row, p, n)
+        });
+        for (row, p, n) in sources.chain(self.ideal_jumpers()) {
+            edges.entry(p).or_default().push((n, row.0));
+            edges.entry(n).or_default().push((p, row.0));
         }
         let mut pinned = BTreeMap::new();
         let mut pending = vec![GROUND];

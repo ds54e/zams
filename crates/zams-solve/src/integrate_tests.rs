@@ -3810,13 +3810,15 @@ fn coincident_voltage_impulse_keeps_independent_storage_lte() -> Result<()> {
 
 #[test]
 fn voltage_impulse_on_shared_ramp_keeps_independent_storage_lte() -> Result<()> {
-    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::Ramp)
+    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::Ramp)?;
+    check_flat_knee_lte(Method::BackwardEuler, ImpulseReference::RampJumper)
 }
 
 enum ImpulseReference {
     None,
     Ground,
     Ramp,
+    RampJumper,
 }
 
 fn check_flat_knee_lte(method: Method, impulse: ImpulseReference) -> Result<()> {
@@ -3865,6 +3867,11 @@ fn check_flat_knee_lte(method: Method, impulse: ImpulseReference) -> Result<()> 
         // A shared ideal ramp moves both circuits in common mode.
         let reference = match impulse {
             ImpulseReference::Ramp => a,
+            ImpulseReference::RampJumper => {
+                let rail = b.node("rail");
+                b.spice_resistor(a, rail, 0.);
+                rail
+            }
             _ => GROUND,
         };
         let stepped = if !matches!(impulse, ImpulseReference::None) {
