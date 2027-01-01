@@ -3958,11 +3958,81 @@ fn switched_buffer(release: bool, osdi_workers: usize) -> Result<(Simulator, Nod
 }
 
 #[test]
+fn issue_2378_jump_after_contact_edit_projects_only_owned_charge() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let (mut sim, out) = switched_buffer(false, workers)?;
+        let mut external = sim.jump_seed()?;
+        external.q_minus = external.q_minus.to_vec().into();
+        sim.circuit.switch_mut(0).on = true;
+        assert!(sim.jump_from(&external).is_err());
+        assert!(!sim.accepted.circuit.switches[0].on);
+        sim.jump()?;
+        assert!(sim.accepted.circuit.switches[0].on);
+        assert!((sim.voltage(out) - 1000. / 1001.).abs() < 1e-12);
+        Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2378_left_endpoint_supplies_buffer_impulse_once() -> Result<()> {
+    let c = crate::parse_netlist(
+        "Vrail rail 0 1\nVgate gate 0 PWL(0 0.5 1 1)\nS1 rail input gate 0 1 1meg 0.5 0\n\
+         R1 input 0 1k\nVbias bias 0 2\nE1 out bias input 0 1\nC1 out 0 1u",
+    )?;
+    let out = c.node("out").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 0.25,
+            max_step: 0.25,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        assert!(!sim.circuit.switches[0].on);
+        let mut prefix = sim.source_charge_ledger().clone();
+        let (_, window) = sim.record_source_window(|sim| {
+            // The ramp starts at threshold. Vbias alone supplies C * delta V.
+            for step in 1..=2 {
+                sim.step(0.5)?;
+                assert!(sim.circuit.switches[0].on);
+                assert!((sim.voltage(out) - (2. + 1000. / 1001.)).abs() < 1e-12);
+                let book = sim.source_charge_ledger();
+                assert_eq!(book.steps, step);
+                assert!(!book.unresolved_impulse);
+                let charge = book.get("Vbias").unwrap().charge;
+                assert!((charge - 1e-6 * 999. / 1001.).abs() < 1e-18, "{charge}");
+                assert!((charge - book.stored_change()).abs() < 1e-18);
+            }
+            Ok(())
+        })?;
+        window.append(&mut prefix);
+        assert_eq!(prefix.sources, sim.source_charge_ledger().sources);
+        assert_eq!(prefix.steps, 2);
+        Ok(prefix.get("Vbias").unwrap().charge.to_bits())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
+#[test]
 fn issue_2378_left_endpoint_switch_projects_buffer_charge() -> Result<()> {
     let run = |workers| -> Result<_> {
         let (mut sim, out) = switched_buffer(false, workers)?;
         assert!(!sim.circuit.switches[0].on);
-        sim.commit_left(None, &[0], &mut CrossingReport::All.batch())?;
+        sim.commit_left(
+            None,
+            &[0],
+            &mut CrossingReport::All.batch(),
+            &mut Default::default(),
+        )?;
         assert!(sim.circuit.switches[0].on);
         assert!((sim.voltage(out) - 1000. / 1001.).abs() < 1e-12);
         Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
@@ -3984,7 +4054,12 @@ fn issue_2378_switch_during_ic_release_projects_only_owned_charge() -> Result<()
         seed.q_minus = seed.q_minus.to_vec().into();
         assert!(sim.jump_from(&seed).is_err());
         assert!(sim.circuit.switches[0].on);
-        sim.commit_left(None, &[], &mut CrossingReport::All.batch())?;
+        sim.commit_left(
+            None,
+            &[],
+            &mut CrossingReport::All.batch(),
+            &mut Default::default(),
+        )?;
         assert!(!sim.circuit.switches[0].on);
         assert!((sim.voltage(out) - 1. / 1001.).abs() < 1e-12);
         Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())

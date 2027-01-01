@@ -946,6 +946,68 @@ fn issue_2380_limiter_plateau_preserves_ordinary_backtracking() -> Result<()> {
 }
 
 #[test]
+fn issue_2380_only_ordinary_storage_failures_block_comparator_retry() -> Result<()> {
+    struct Comparator {
+        pins: [Node; 2],
+        invalid: f64,
+    }
+    impl DeviceEval for Comparator {
+        fn nodes(&self) -> &[Node] {
+            &self.pins
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_dc_discontinuity(&self) -> bool {
+            true
+        }
+        fn storage_error(&self, _: &[f64]) -> Option<String> {
+            Some("invalid comparator charge".into())
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            // Every positive step increases the residual, even after 31 halvings.
+            s.f[0] = if p.x[0] > 0. { 2. } else { -1. };
+            s.f[1] = -s.f[0];
+            if p.x[0] == self.invalid {
+                s.q[0] = f64::NAN;
+            }
+            Default::default()
+        }
+    }
+
+    let probe = 2_f64.powi(-64);
+    for invalid in [probe, 0.5] {
+        let mut b = CircuitBuilder::new();
+        let gate = b.node("gate");
+        b.resistor(gate, GROUND, 1.);
+        b.device(Box::new(Comparator { pins: [gate, GROUND], invalid }));
+        square_source(&mut b, gate)?;
+        let c = b.build()?;
+        let x = c.initial();
+        let mut next = x.clone();
+        next[gate.0] = 1.;
+        assert_eq!(c.limiter_crossing(0., &x, &next, 1.), Some(probe));
+        let mut w = c.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        w.stamp(&c, 0., &x, Equation::Dc(DcTerms::CLEAN));
+        let result = c.watchdog(
+            0., &x, &mut next, DcTerms::CLEAN, 1., Watchdog::Standard.radius().unwrap(),
+            &mut w, None, &[], &AtomicBool::new(false),
+        );
+        if invalid == probe {
+            assert!(result?.crossed_jump);
+            assert_eq!(next[gate.0], 1.);
+        } else {
+            assert!(is_storage_error(&result.unwrap_err()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
     use crate::circuit::workspace_tests::ALLOCATIONS;
 

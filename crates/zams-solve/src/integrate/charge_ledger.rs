@@ -198,6 +198,33 @@ impl SourceChargeLedger {
         Ok(())
     }
 
+    // A left landing restarts integration. Replay the impulse in order,
+    // without advancing the step count or reusing the last finite increment.
+    pub(super) fn commit_impulse(
+        &mut self,
+        c: &Circuit,
+        scratch: &mut SourceScratch,
+        left: &[f64],
+        right: &[f64],
+    ) {
+        let sources = Arc::make_mut(&mut self.sources);
+        for src in sources.iter_mut() {
+            src.increment = 0.;
+        }
+        let unresolved = !Self::add_impulses(c, sources, left, right, None);
+        self.unresolved_impulse |= unresolved;
+        if let Some(window) = &mut scratch.window {
+            window.unresolved_impulse |= unresolved;
+            window
+                .increments
+                .extend(sources.iter().map(|src| src.increment));
+        }
+        for src in sources {
+            src.accumulate();
+        }
+        self.stored_charge = c.net_electrical_charge(right);
+    }
+
     pub(super) fn commit(
         &mut self,
         step: &DenseStep,
@@ -212,7 +239,7 @@ impl SourceChargeLedger {
         let mut gear = scratch
             .window
             .as_ref()
-            .filter(|w| step.method == Method::Gear2 && w.steps == w.gear.len())
+            .filter(|w| step.method == Method::Gear2 && w.increments.is_empty())
             .map(|_| GearStep {
                 coefficients: gear_coefficients(h, previous_h),
                 samples: Vec::with_capacity(sources.len()),

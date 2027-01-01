@@ -5917,7 +5917,10 @@ impl Core {
             let [_, abstol, vntol] = self.tolerances;
             let ground = self.init.len();
             let mut paths = circuit_components::Components::new(ground + 1);
-            for &(p, n, r) in &self.resistors {
+            let shunts = self.linear_branches[self.numerical_shunts.clone()]
+                .iter()
+                .map(|&(p, n, _, _, g)| (p, n, g.recip()));
+            for (p, n, r) in self.resistors.iter().copied().chain(shunts) {
                 if r > 0. && r * abstol < vntol {
                     paths.join(p.0.min(ground), n.0.min(ground));
                 }
@@ -19188,9 +19191,17 @@ impl Circuit {
     // unknowns or breakpoints because the sine starts at zero.
     pub(crate) fn add_test_tone(&mut self, row: Node, tone: Source) {
         self.edit_sources();
-        Arc::make_mut(&mut self.core)
-            .sources
-            .push((row, GROUND, tone));
+        let core = Arc::make_mut(&mut self.core);
+        core.sources.push((row, GROUND, tone));
+        // A new injection can cross a previously isolated winding cut.
+        // Rebind the replay's projected rows and factors together.
+        if !core.winding_cuts.is_empty() {
+            core.winding_cuts = winding_cut::build(core, &self.switches);
+            core.retire_plans();
+            let workers = self.workspace.lock().unwrap().workers;
+            self.workspace = self.fresh_workspace();
+            self.set_osdi_workers(workers);
+        }
     }
 
     // Change only the AC swing on a private replay. Keep pulse edges and
@@ -27010,6 +27021,63 @@ RL out 0 5",
         let one = run(1)?;
         assert_eq!(one, run(4)?);
         assert_eq!(one, run(8)?);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2383_test_tone_at_series_winding_midpoint() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [mid, load, d] = ["mid", "load", "d"].map(|name| b.node(name));
+        b.diode(d, GROUND, 1e-14, 0.026);
+        let left = b.inductor(GROUND, mid, 1e-6);
+        let right = b.inductor(mid, load, 2e-6);
+        b.resistor(load, GROUND, 1.);
+        let original = b.build()?;
+        assert_eq!(original.core.winding_cuts.len(), 1);
+        let run = |workers| -> Result<_> {
+            let mut c = original.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let tone = crate::AnalyticWaveform::parse("sin", &[0., 1e-3, 250e3], 1e-6, 4e-6)?;
+            c.add_test_tone(mid, Source::Analytic(tone));
+            // At the first peak a 1 us BE step sees 1 and 3 ohms to ground.
+            let (x, _) = c.stage(1e-6, &c.initial(), 1e6, &[], &Backend::Sparse)?;
+            assert!((x[mid.0] - 0.75e-3).abs() < 1e-15, "{x:?}");
+            assert!((x[right.0] - x[left.0] - 1e-3).abs() < 1e-15);
+            assert!(c.core.winding_cuts.is_empty());
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let one = run(1)?;
+        assert_eq!(one, run(4)?);
+        assert_eq!(one, run(8)?);
+        assert_eq!(original.core.winding_cuts.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2382_floating_plate_rshunt_matches_resistor_cards() -> Result<()> {
+        let run = |numerical, workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [p, n] = ["p", "n"].map(|name| b.node(name));
+            b.diode(p, GROUND, 1e-14, 0.026);
+            b.capacitor(p, n, 1e-9);
+            b.current(GROUND, p, Source::Dc(1e-3));
+            if numerical {
+                b.rshunt = Some(100.);
+            } else {
+                for pin in [p, n] {
+                    b.resistor(pin, GROUND, 100.);
+                }
+            }
+            let c = b.build()?;
+            c.set_osdi_workers(workers);
+            assert!(!c.projects_floating_kcl());
+            let (x, _) = c.stage(1e-7, &c.initial(), 1e7, &[], &Backend::Sparse)?;
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let cards = run(false, 1)?;
+        for workers in [1, 4, 8] {
+            assert_eq!(cards, run(true, workers)?);
+        }
         Ok(())
     }
 

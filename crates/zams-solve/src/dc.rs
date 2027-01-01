@@ -1483,7 +1483,7 @@ impl Circuit {
                         Ok(()) => (),
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                         Err(e) => {
-                            if is_storage_error(&e) {
+                            if probe.is_none() && is_storage_error(&e) {
                                 storage_failure = Some(e);
                             }
                             #[cfg(any(test, feature = "profiling-counters"))]

@@ -3320,6 +3320,20 @@ impl Simulator {
             sources,
             knees: &[],
         };
+        // A contact edit keeps the topology identity but precedes the
+        // first solve, so switch settlement cannot observe that edge.
+        let accepted_switches = &self.accepted.circuit.switches;
+        if change == DriveChange::Jump
+            && !Arc::ptr_eq(&self.circuit.switches, accepted_switches)
+            && self
+                .circuit
+                .switches
+                .iter()
+                .zip(accepted_switches.iter())
+                .any(|(a, b)| a.on != b.on)
+        {
+            event.after_switch(&self.circuit)?;
+        }
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
             DriveChange::Slope => JumpKind::HoldCurrent(held),
@@ -3462,6 +3476,7 @@ impl Simulator {
         dense: Option<&DenseStep>,
         switches: &[usize],
         events: &mut CrossingBatch,
+        source: &mut charge_ledger::SourceScratch,
     ) -> Result<()> {
         let mut guards = self.guards.clone();
         let mut assignments = vec![];
@@ -3503,6 +3518,14 @@ impl Simulator {
                 events,
             )?;
             self.restore_hysteresis(&mut accepted, switches);
+            if event.sources.is_some() {
+                self.source_charge.commit_impulse(
+                    &self.circuit,
+                    source,
+                    &seed.q_minus,
+                    &accepted.q,
+                );
+            }
             self.circuit = accepted.circuit.clone();
             self.x = accepted.x.clone();
             self.accepted = accepted;
@@ -8278,7 +8301,7 @@ impl Simulator {
             && self.meyer_start_seed().is_none()
             && self.circuit.switches.iter().any(|s| s.control.is_some())
         {
-            self.commit_left(None, &[], &mut initial_events)?;
+            self.commit_left(None, &[], &mut initial_events, &mut scratch.source)?;
         }
         let mut device_noise = self.prepare_noise(&mut initial_events)?;
         // Use the simulator's accepted image. A shared arena pool can
@@ -9394,7 +9417,12 @@ impl Simulator {
             }
             if cut == self.time && (at_start || !switch_landing.is_empty()) {
                 drop(fallbacks);
-                self.commit_left(at_start.then_some(&s), &switch_landing, &mut initial_events)?;
+                self.commit_left(
+                    at_start.then_some(&s),
+                    &switch_landing,
+                    &mut initial_events,
+                    &mut scratch.source,
+                )?;
                 // A zero-time switch or guard assignment can change the accepted bias.
                 if self.config.noise_seed().is_some() {
                     device_noise = self.prepare_noise(&mut initial_events)?;
