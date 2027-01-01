@@ -132,6 +132,10 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *info) {
 #endif
     branch(i->q,i->c,1,4,0.002*(v[1]-v[4]),0.002);
     branch(i->q,i->c,1,2,0.003*(v[1]-v[2]),0.003);
+    // A static-only charge has no role in either DC KCL or the initial
+    // transient history. Its width kink identifies spurious DC dQ/dp probes.
+    if (i->mode==6 && (info->flags & ANALYSIS_STATIC))
+        branch(i->q,i->c,0,3,fabs(i->geometry.w-1e-6),0.);
 #ifdef ZERO_VSB_ERROR
     // A constant-zero branch at exactly Vsb=0 drops the tangent of Qsb.
     double vsb = v[2] - v[3];

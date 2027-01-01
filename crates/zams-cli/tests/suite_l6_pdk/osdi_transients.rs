@@ -187,3 +187,48 @@ X2 o g vdd vdd sg13_lv_pmos w=5u l=0.3u",
     );
     assert!(inv.is_finite() && inv > 0.);
 }
+
+#[test]
+fn inverter_with_source_resistance_has_compact_geometry_gradients() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    for (card, diffusion, levels, name, expected) in [
+        ("rsh=8", "nrs=.1", "0 1.8", "mn.w", -497410.62),
+        ("rdsmod=1", "", "1.8 0", "mp.w", 236297.75),
+        ("tnoimod=1", "", "0 1.8", "mn.w", -498477.41),
+    ] {
+        let deck = format!(
+            "BSIM4 inverter
+.model n nmos level=54 vth0=.45 toxe=4e-9 {card}
+.model p pmos level=54 vth0=-.45 toxe=4e-9 {card}
+vdd dd 0 1.8
+vin in 0 pulse({levels} 100p 50p 50p 1n 2n)
+mn out in 0 0 n w=2u l=0.18u {diffusion}
+mp out in dd dd p w=4u l=0.18u {diffusion}
+cl out 0 50f
+.tran 2p 200p
+.end"
+        );
+        let csv = run(
+            &root,
+            &["bsim4_ecl"],
+            &deck,
+            &["sens", "--compact", "osdi", "--probe", "v(out)"],
+        );
+        let gradient = |param: &str| {
+            csv.lines()
+                .find(|line| line.starts_with(&format!("\"{param}\",")))
+                .unwrap()
+                .split(',')
+                .nth(2)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert!((gradient(name) / expected - 1.).abs() < 1e-4);
+        if card == "rsh=8" {
+            assert!((gradient("mn.l") / 3383720.82 - 1.).abs() < 1e-4);
+        }
+    }
+}

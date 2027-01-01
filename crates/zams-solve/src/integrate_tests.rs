@@ -2560,6 +2560,7 @@ impl crate::CircuitBuilder {
 
     pub(crate) fn with_mock_model(name: &str) -> Result<Self> {
         use std::{path::PathBuf, sync::OnceLock};
+        static MOS4: OnceLock<PathBuf> = OnceLock::new();
         static RESISTOR: OnceLock<PathBuf> = OnceLock::new();
         static LIMITER: OnceLock<PathBuf> = OnceLock::new();
         static LIMIT_HISTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -2572,6 +2573,7 @@ impl crate::CircuitBuilder {
         static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
         static SERIES2: OnceLock<PathBuf> = OnceLock::new();
         let path = match name {
+            "mos4" => &MOS4,
             "tnom" => &RESISTOR,
             "limiter" => &LIMITER,
             "limit_history" => &LIMIT_HISTORY,

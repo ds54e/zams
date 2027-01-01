@@ -418,11 +418,18 @@ impl Bank {
                                 sides.map(|s| s.f[r]),
                                 nominal.scale[r][0],
                             )?,
-                            axis.partial(
-                                nominal.law.q[r],
-                                sides.map(|s| s.q[r]),
-                                nominal.scale[r][1],
-                            )?,
+                            // The static solve uses only F. Its Q may be a
+                            // cancellation residue with no accompanying C.
+                            // The separate TRAN sample supplies initial dQ/dp.
+                            if b.flags == DC {
+                                0.
+                            } else {
+                                axis.partial(
+                                    nominal.law.q[r],
+                                    sides.map(|s| s.q[r]),
+                                    nominal.scale[r][1],
+                                )?
+                            },
                         ))
                     })
                     .collect()
@@ -1271,6 +1278,62 @@ mod tests {
         };
         let (hi, lo) = (BASE[index] + delta, BASE[index] - delta);
         Ok((terminal(hi)? - terminal(lo)?) / (hi - lo))
+    }
+
+    #[test]
+    fn static_charge_is_not_a_transient_initial_condition() -> Result<()> {
+        let solve = |workers, mode| -> Result<_> {
+            let mut b = CircuitBuilder::with_mock_model("mos4")?;
+            let [d, g, supply] = ["d", "g", "supply"].map(|name| b.node(name));
+            b.voltage(supply, GROUND, Source::Dc(1.));
+            b.voltage(g, GROUND, Source::Pwl(vec![(0., 0.), (1., 0.8)]));
+            b.resistor(supply, d, 500.);
+            b.capacitor(d, GROUND, 1e-3);
+            b.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[
+                    ("w".into(), 1e-6),
+                    ("rd".into(), 8.),
+                    ("stateful_mode".into(), mode),
+                ],
+                &[d, g, GROUND, GROUND],
+                27.,
+            )?;
+            let config = Config {
+                osdi_workers: workers,
+                adaptive: false,
+                initial_step: 1. / 32.,
+                max_step: 1. / 32.,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+            let w = ScopedParam {
+                instance: 0,
+                name: "w".into(),
+                scope: ParamScope::Instance,
+                step: 1e-10,
+            };
+            transient_sensitivity(
+                &mut sim,
+                STOP,
+                TransientObjective::Terminal(d),
+                &[w.into()],
+                Options::default(),
+            )
+        };
+        let reference = solve(1, 0.)?;
+        assert!(reference.gradients[0].derivative < 0.);
+        let one = solve(1, 6.)?;
+        assert_eq!(
+            one.gradients[0].derivative.to_bits(),
+            reference.gradients[0].derivative.to_bits()
+        );
+        for workers in [4, 8] {
+            compare(&one, &solve(workers, 6.)?);
+        }
+        Ok(())
     }
 
     #[test]
