@@ -177,36 +177,31 @@ pub(super) struct Window {
     pub(super) end: Option<f64>,
 }
 impl Window {
-    // Without an event log XWF2 has no tick metadata. Accept the recorder's
-    // product for a decimal endpoint only when both identify the same fs.
-    // Never round arbitrary cuts or the emitted CSV samples to a grid.
+    // Rounding the print step before multiplying by the sample index can
+    // put the product one ULP either side of the decimal endpoint. Only
+    // widen whole-fs cuts, and never reach into another femtosecond.
     fn sampled_window(&self, r: &mut Recording, run: u64) -> Result<Self> {
         if matches!((self.start, self.end), (Some(a), Some(b)) if a > b) {
             return Err("waveform start exceeds end".into());
         }
-        let mut bound = |s: f64, include: fn(f64, f64) -> f64| -> io::Result<f64> {
+        let mut bound = |s: f64, adjacent: fn(f64) -> f64| -> io::Result<f64> {
             let Some(fs) = Tick::Fs1.decimal_tick(s) else {
                 return Ok(s);
             };
-            let mut result = s;
-            for q in [Tick::Ps, Tick::Fs100, Tick::Fs10, Tick::Fs1] {
-                if fs.is_multiple_of(q.fs()) {
-                    let recorded = (fs / q.fs()) as f64 * q.seconds();
-                    if Tick::Fs1.nearest_tick(recorded) == Some(fs) {
-                        result = include(result, recorded);
-                    }
-                }
-            }
+            let result = adjacent(s);
             // A run can contain both representations as distinct samples.
             // An exact endpoint takes precedence in that run.
-            if result != s && !r.time_window(run, s, s)?.is_empty() {
+            if fs == 0
+                || Tick::Fs1.nearest_tick(result) != Some(fs)
+                || !r.time_window(run, s, s)?.is_empty()
+            {
                 return Ok(s);
             }
             Ok(result)
         };
         Ok(Self {
-            start: self.start.map(|s| bound(s, f64::min)).transpose()?,
-            end: self.end.map(|s| bound(s, f64::max)).transpose()?,
+            start: self.start.map(|s| bound(s, f64::next_down)).transpose()?,
+            end: self.end.map(|s| bound(s, f64::next_up)).transpose()?,
         })
     }
 
@@ -1263,6 +1258,106 @@ mod tests {
         let error = run(args).unwrap_err().to_string();
         assert!(error.starts_with(&format!("[wave {command}] ")), "{error}");
         assert!(error.contains(reason), "{flags:?}: {error}");
+    }
+
+    #[test]
+    fn inclusive_print_window_keeps_the_soa_peak_in_all_five_commands() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            use crate::outcome::report;
+            let labels = ["time_s", "v(a)"].map(String::from);
+            let mut writer = zams_cli::zwf::Writer::new(File::create("win.zwf")?, &labels)?;
+            for k in 0..=40 {
+                writer.row(&[k as f64 * 1e-6, f64::from(k == 15)])?;
+            }
+            writer.finish()?;
+            let args = [
+                "win.zwf", "--probe", "v(a)", "--start", "15u", "--end", "17u",
+            ];
+            let body = || String::from_utf8(std::mem::take(&mut report().body));
+            let invoke = |command: &str, extra: &[&str]| {
+                run(std::iter::once(command)
+                    .chain(args)
+                    .chain(extra.iter().copied())
+                    .map(str::to_owned)
+                    .collect())
+            };
+            invoke("soa", &["--limit", "0.5"])?;
+            assert_eq!(report().exit, crate::Exit::Fail);
+            assert!(body()?.contains(r#""violated":true"#));
+            crate::wave::zoom(args.map(String::from).to_vec())?;
+            assert!(body()?.contains("[[3,0,1]]"));
+            run(["summary", "win.zwf", "--from", "15u", "--to", "17u"]
+                .map(String::from)
+                .to_vec())?;
+            let summary = body()?;
+            assert!(summary.contains(r#""points":3"#) && summary.contains(r#""max":1"#));
+            for command in ["query", "export"] {
+                invoke(command, &["--format", "csv", "--out", command])?;
+                assert_eq!(
+                    fs::read_to_string(command)?,
+                    format!(
+                        "time_s,v(a)\n{},1\n{},0\n{},0\n",
+                        15. * 1e-6,
+                        16. * 1e-6,
+                        17. * 1e-6
+                    )
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn point_windows_match_print_products_but_preserve_exact_cuts() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("grid");
+        let labels = ["time_s", "v(a)"].map(String::from);
+        let point = |reader: &mut Recording, t| {
+            Window {
+                start: Some(t),
+                end: Some(t),
+            }
+            .sampled_rows(reader, 0)
+        };
+        for fs in [
+            1_000,
+            1_000_000,
+            7_000_000,
+            100_000_000,
+            300_000_000,
+            1_000_000_000,
+            10_000_000_000,
+            1_000_000_000_000_u64,
+        ] {
+            let step = fs as f64 / 1e15;
+            let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?;
+            for k in 0..=40 {
+                writer.row(&[k as f64 * step, k as f64])?;
+            }
+            writer.finish()?;
+            let mut reader = open_recording(&path)?;
+            for k in 0..=40 {
+                let t = (k * fs) as f64 / 1e15;
+                assert_eq!(point(&mut reader, t)?, k..k + 1, "{fs} fs, point {k}");
+            }
+        }
+        let t = 15e-6_f64;
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?;
+        for time in [
+            t.next_down(),
+            t,
+            t,
+            t.next_up(),
+            1_f64.next_down().next_down(),
+        ] {
+            writer.row(&[time, 0.])?;
+        }
+        writer.finish()?;
+        let mut reader = open_recording(path)?;
+        assert_eq!(point(&mut reader, t)?, 1..3);
+        assert!(point(&mut reader, t.next_up().next_up())?.is_empty());
+        assert!(point(&mut reader, 1.)?.is_empty());
+        Ok(())
     }
 
     #[test]
