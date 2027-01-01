@@ -244,3 +244,32 @@ X2 x 0 leg
         );
     }
 }
+
+#[test]
+fn passive_ratings_require_explicit_arithmetic() {
+    let dir = super::scratch("rating");
+    for (kind, value) in [
+        ("C", "100nF/50V"),
+        ("R", "1k/2W"),
+        ("L", "1mH/2A"),
+        ("R", "1K / 250mW"),
+        ("C", "4.7uF/6.3v"),
+        ("C", "100µF/25V"),
+    ] {
+        for prefix in ["", &format!("{kind}=")] {
+            let deck = format!("* value\nV1 in 0 ac 1\n{kind}1 in out {prefix}{value}\nR2 out 0 1k\n.ac lin 1 1k 1k\n.end");
+            fs::write(dir.join("a.sp"), deck).unwrap();
+            run(&dir, &["a.sp"], 3);
+            let report = run(&dir, &["compat", "a.sp"], 3);
+            assert!(report.contains("rating"), "{report}");
+        }
+    }
+    for value in ["100nF", "{100n/50}", "'100n/50'", "100n/50", "{100nF/50V}"] {
+        let deck = format!("* cap\nV1 in 0 ac 1\nC1 in out {value}\nR2 out 0 10k\n.ac lin 1 1k 1k\n.meas ac vb find vm(out) at=1k\n.end");
+        let report = super::json::parse(&direct("a.sp", &deck, &["--json"], 0));
+        let gain = report["runs"].array()[0]["measurements"]["vb"].number();
+        let expected = if value == "100nF" { 0.987570 } else { 0.124683 };
+        assert!((gain - expected).abs() < 1e-6);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

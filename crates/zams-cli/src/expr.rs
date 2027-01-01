@@ -20,6 +20,39 @@ pub fn scalar(s: &str) -> Result<f64> {
         .ok_or_else(|| format!("non-finite scalar {s}").into())
 }
 
+// Inspect the primary value before normalizing away physical units. A
+// scale alone is arithmetic (1k/2), but a unit on the divisor is ambiguous
+// with schematic ratings. Explicit expressions keep ordinary SPICE rules.
+pub(super) fn check_passive_rating(operands: &str) -> Result<()> {
+    let normalized = zams_solve::SpiceTemplate::normalize_micro_suffixes(operands)?;
+    let value = normalized
+        .split_once('=')
+        .filter(|(key, _)| matches!(key.trim(), "r" | "R" | "c" | "C" | "l" | "L"))
+        .map_or(normalized.as_ref(), |(_, rhs)| rhs.trim_start());
+    let Some((numerator, rest)) = value.split_once('/') else {
+        return Ok(());
+    };
+    if parse_scale(numerator.trim_end()).is_err() {
+        return Ok(());
+    }
+    let rest = rest.trim_start();
+    let divisor = &rest[..numeric_token_len(rest)];
+    let rated = match parse_scale(divisor) {
+        Ok(ParsedScale::AmbiguousA(_)) => true,
+        Ok(ParsedScale::Scaled(number, power, _)) => {
+            divisor.len() > number.len() + core::scale_len(power)
+        }
+        Err(_) => false,
+    };
+    if rated {
+        return Err(format!(
+            "ambiguous component rating /{divisor}. Remove the rating or enclose division in braces"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Measurements interpret standalone A as amperes and require a known unit
 /// after a scale so a typo cannot silently change a measurement bound.
 pub(super) fn measurement_scalar(s: &str) -> Result<f64> {

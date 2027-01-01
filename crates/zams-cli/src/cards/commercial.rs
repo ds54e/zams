@@ -299,6 +299,11 @@ pub(crate) fn lower_card(
 ) -> Result<Option<Vec<zams_solve::SpiceLine>>> {
     let (cmd, args) = split(&line.text);
     match cmd.to_ascii_lowercase().as_str() {
+        name if name.starts_with(['r', 'c', 'l']) && args.contains('/') => {
+            if let Ok((_, operands)) = front::source_prefix(args) {
+                crate::expr::check_passive_rating(operands).map_err(|e| located(line, e))?;
+            }
+        }
         // A title is free text, even when it follows electrical cards.
         ".title" => return Ok(Some(Vec::new())),
         ".model" if args.is_empty() => return Err(located(line, "missing model name").into()),
