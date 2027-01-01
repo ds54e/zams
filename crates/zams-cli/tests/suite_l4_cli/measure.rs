@@ -546,3 +546,32 @@ B1 o 0 V=ddt({argument})*1u
         "{reference} {rectified}"
     );
 }
+
+#[test]
+fn tank_envelope_is_independent_of_nonloading_devices() {
+    for preset in ["mx", "vx"] {
+        for (step, devices) in [
+            ("2n", ""),
+            ("2n", "E1 o 0 b 0 1\nRo o 0 1k"),
+            ("2n", "Vx q 0 1\nRx q o 1k\nDx o 0 dd\n.model dd d"),
+            ("10n", "Vx q 0 1\nRx q o 1k\nDx o 0 dd\n.model dd d"),
+            ("10n", "E1 o 0 b 0 -2\nRo o 0 1k"),
+        ] {
+            let deck = format!(
+                "Free parallel RLC decay
+L1 b 0 1u ic=0
+C1 b 0 1n ic=1
+R1 b 0 1meg
+{devices}
+.tran {step} 100u uic
+.meas tran pk max v(b) from=99.5u to=100u
+.end"
+            );
+            let [pk] = transient_measures(&deck, preset, ["pk"]);
+            // The late window contains two full cycles. Allow interpolation
+            // and the small envelope change across the measurement window.
+            let envelope = (-100e-6_f64 / (2. * 1e6 * 1e-9)).exp();
+            assert!((pk - envelope).abs() < 0.003, "{preset} {deck} {pk}");
+        }
+    }
+}

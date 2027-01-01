@@ -25785,6 +25785,17 @@ impl Circuit {
             )
         })
     }
+
+    // Only windings with storage at a terminal can exchange energy
+    // locally. Leave purely resistive terminations on the RL screen.
+    pub(crate) fn any_lc_row(&self, test: impl Fn(usize) -> bool) -> bool {
+        self.core.inductors.iter().any(|&(p, n, branch, _)| {
+            let plate = |v: Node| v != GROUND && self.differential(v.0);
+            (plate(p) || plate(n))
+                && (test(branch.0) || [p, n].into_iter().any(|v| plate(v) && test(v.0)))
+        })
+    }
+
     /// Rayleigh quotient of the *increment* at each suspect terminal. For a
     /// passive RC mode the Trap amplification changes sign when h G > 2 C,
     /// equivalently h ΔP_R > 4 ΔE, with ΔE the energy of the perturbation.

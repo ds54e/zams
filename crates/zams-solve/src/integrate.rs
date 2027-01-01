@@ -3854,6 +3854,26 @@ impl Simulator {
                 && ((q[i] - self.accepted.q[i]).abs() > charge_roundoff(i)
                     || a.abs().min(b.abs()) > c.flow_atol(i))
         };
+        // A coarse Trap chord can miss a tank extremum even when both
+        // endpoints conserve energy. Integrate the linear rate to its zero:
+        // the smaller triangular area is the peak missed by both endpoints.
+        let refine_winding = mx && method == Method::SpiceTrap && h >= 2. * self.step_floor();
+        if refine_winding
+            && c.any_lc_row(|i| {
+                let (a, b) = (self.accepted.qdot[i], rate(i));
+                if !opposed(a, b) {
+                    return false;
+                }
+                let small = a.abs().min(b.abs());
+                let missed = 0.5 * h * small * (small / (a - b).abs());
+                let magnitude = self.accepted.q[i].abs().max(q[i].abs());
+                missed
+                    > charge_roundoff(i)
+                        + self.config.trtol.unwrap_or(7.) * self.storage_tolerance(i, magnitude)
+            })
+        {
+            return Ok(Ringing::Refine);
+        }
         // A continuous knee in z can excite Trap's undamped mode in
         // y = ddt(z). Both z and y may stay positive. Require successive
         // turns of the private rate, with adjacent secants much steadier
@@ -4177,6 +4197,12 @@ impl Simulator {
         if method == Method::SpiceTrap && !c.needs_ringing_probe(&self.x, x, h, suspect) {
             return Ok(Ringing::Quiet);
         }
+        // A general DAE cannot be cleared by the passive energy test.
+        // On a winding or its terminals, a physical LC turn looks like a
+        // Trap reversal. Confirm it on two half steps before either MX
+        // shortcut can inject dissipation. Unrelated RC rows keep the fast path.
+        let magnetic_turn = mx && c.any_lc_row(suspect);
+        let direct = direct && !magnetic_turn;
         let significant_crossing = |i, a: f64, b: f64| {
             opposed(a, b)
                 && a.abs().max(b.abs())
@@ -4188,7 +4214,7 @@ impl Simulator {
         } else {
             err < 0.5
         };
-        if mx && (headroom || (direct && ringing_scope.is_some())) {
+        if mx && !magnetic_turn && (headroom || (direct && ringing_scope.is_some())) {
             // For profiling visit *all* suspects so a crossing and a defect
             // on different rows are both visible. The verdict is unchanged.
             let diagnose = direct && ringing_scope.is_some();
@@ -4444,10 +4470,12 @@ impl Simulator {
                 if !confirmed(i) {
                     return false;
                 }
-                // A transistor's diffusion current can require refinement
-                // even when the tank voltage is resolved. Honour the cut
-                // without dissipating magnetic energy in a Gear interval.
-                if active_lc && c.diffusion_row(i) && (x[i] - last[i]).abs() <= voltage_tol(i) {
+                // A rate disagreement near a magnetic turn can come from
+                // phase error or a nonlinear current check. Resolve it by
+                // subdivision on Trap, preserving the stored energy.
+                if (magnetic_turn && refine_winding && c.any_lc_row(|j| i == j))
+                    || (active_lc && c.diffusion_row(i) && (x[i] - last[i]).abs() <= voltage_tol(i))
+                {
                     verdict = Ringing::Refine;
                     return false;
                 }
