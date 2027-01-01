@@ -1024,8 +1024,8 @@ fn raw_projection(
         for &col in &cols {
             let label = &labels[col];
             let unit = match (analysis.noise_types(units.integrated), label.as_str()) {
-                (Some((output, _)), name) if bare_noise_output(name) => output.as_str(),
-                (Some((_, input)), "inoise_spectrum" | "inoise_total") => input.as_str(),
+                (Some((output, _)), name) if bare_noise_source(name, "onoise_") => output.as_str(),
+                (Some((_, input)), name) if bare_noise_source(name, "inoise_") => input.as_str(),
                 _ => raw_probe_unit(label)?,
             };
             add(label, unit)?;
@@ -1042,8 +1042,8 @@ fn raw_projection(
     ))
 }
 
-fn bare_noise_output(label: &str) -> bool {
-    label.strip_prefix("onoise_").is_some_and(|source| {
+fn bare_noise_source(label: &str, prefix: &str) -> bool {
+    label.strip_prefix(prefix).is_some_and(|source| {
         !source.contains(['+', '-', '/'])
             && crate::deck::probe::validate_name(source, "noise contributor").is_ok()
     })

@@ -106,7 +106,7 @@ fn label(labels: &mut Vec<String>, name: &str, complex: bool) {
 // A projected plot can contain just the input or just the output.
 // Infer the units from whichever noise variables actually survived.
 fn noise_column(name: &str, kind: &str, units: &mut Option<NoiseUnits>) -> Result<()> {
-    let input = matches!(name, "inoise_spectrum" | "inoise_total");
+    let input = bare_noise_source(name, "inoise_");
     if !input && !name.starts_with("onoise_") {
         return Ok(());
     }
@@ -131,6 +131,30 @@ fn noise_column(name: &str, kind: &str, units: &mut Option<NoiseUnits>) -> Resul
         return Err("inconsistent RAW noise units".into());
     }
     stored.current_input |= current;
+    Ok(())
+}
+
+#[test]
+fn raw_input_noise_contributors_round_trip_units() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("noise.zwf");
+    for name in ["inoise_r1", "inoise_x1.r2_thermal"] {
+        let data = format!(
+            "Title: noise\nFlags: real\nNo. Variables: 2\nNo. Points: 1\nVariables:\n\
+             0 frequency frequency\n1 {name} current^2-density\nValues:\n0 1 2\n"
+        );
+        raw(&mut data.as_bytes(), Some(&path))?;
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let units = reader.noise_units();
+        assert!(units.current_input && units.squared, "{name}");
+        let (_, plot) = raw_projection(&mut reader, None, 0)?;
+        assert_eq!(plot.variables[1].unit, "current^2-density", "{name}");
+    }
+    for expr in ["inoise_spectrum/2", "inoise_spectrum+vm()"] {
+        let mut units = None;
+        noise_column(expr, "current-density", &mut units)?;
+        assert!(units.is_none(), "{expr}");
+    }
     Ok(())
 }
 
