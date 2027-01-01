@@ -2165,6 +2165,58 @@ D1 c 0 dm temp={temp}
 }
 
 #[test]
+fn issue_2367_pwm_loads_integrate_the_solved_control_pulse() {
+    for load in [
+        "B1 0 q I='v(t)>0.695 ? 1m : 0'",
+        "B1 0 q I='1m*(v(t)>0.695)'",
+        "B1 0 q I='1m*u(v(t)-0.695)'",
+        "B1 0 q I='1m*stp(v(t)-0.695)'",
+        "Vs s 0 1000\nR1 s q R='v(t)>0.695 ? 1meg : 1e15'",
+        "Vs s 0 1000\nS1 s q t 0 sm\n.model sm sw(vt=0.695 vh=-1m ron=1meg roff=1e15)",
+    ] {
+        let deck = Deck::new(&format!(
+            "PWM into a charge integrator
+Vt tri 0 PULSE(0 1 0 9.999u 1n 1p 10u)
+Rt tri t 100
+Ct t 0 1p
+{load}
+Cq q 0 1u
+.ic v(q)=0
+.tran 1u 100u
+.meas tran final FIND v(q) AT=100u
+.end"
+        ));
+        for preset in ["cx", "mx"] {
+            let (_, log) = deterministic_transient(&deck, &["--preset", preset, "--probe", "v(q)"]);
+            // 10 pulses of 1 mA for 3.05 us into 1 uF. Allow 1 ns per
+            // period for finite edges, control delay and resistor loading.
+            close(measurement(&log, "final"), 0.0305, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn issue_2367_triangle_load_integrates_both_edges() {
+    let deck = Deck::new(
+        "Ten percent duty cycle into a low-pass filter
+Vt tri 0 PULSE(0 1 0 4.999u 4.999u 1n 10u)
+Rt tri t 1k
+Ct t 0 10p
+B1 0 o I='v(t)>0.9 ? 1m : 0'
+Ro o 0 1k
+Co o 0 0.1u
+.tran 0.1u 2m
+.meas tran mean AVG v(o) FROM=1m TO=2m
+.end",
+    );
+    for preset in ["cx", "mx"] {
+        let (_, log) = deterministic_transient(&deck, &["--preset", preset, "--probe", "v(o)"]);
+        // Both slopes spend 499.9 ns above threshold, plus a 1 ns plateau.
+        close(measurement(&log, "mean"), 0.10008, 1e-4);
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(

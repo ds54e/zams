@@ -85,7 +85,10 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
     // with transient LTE control, including trials for skipped cycles.
     config.adaptive = true;
     config.osdi_workers = workers;
-    let circuit = deck.circuit()?;
+    // The envelope checks each load across clock phases and skipped
+    // cycles. Retain the sampled one-step mesh for those comparisons.
+    let (builder, _) = deck.assemble(false, None, Some(crate::devices::Observer::SampledClock))?;
+    let circuit = deck.finish_circuit(builder)?;
     let node = deck.resolve(&probe, &circuit)?;
     if node == zams_solve::GROUND {
         return Err("--fixed-clock requires a non-ground voltage probe".into());

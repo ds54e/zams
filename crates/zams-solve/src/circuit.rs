@@ -18585,6 +18585,21 @@ impl Circuit {
             .fold(0., f64::max)
     }
 
+    // A negative-VH switch has no discrete state. Resolve its finite
+    // transition band even when both endpoint tangents are zero.
+    pub(crate) fn unresolved_switch_band(&self, first: &[f64], last: &[f64]) -> bool {
+        self.core.smooth_switch_devices.iter().any(|&(i, _)| {
+            let switch = &self.switches[i];
+            let Some((p, n)) = switch.control else {
+                return false;
+            };
+            let delta = |x| voltage(x, p) - voltage(x, n) - switch.threshold;
+            let (a, b) = (delta(first), delta(last));
+            let width = -switch.hysteresis;
+            a.min(b) < width && a.max(b) > -width && (b - a).abs() > width / 8.
+        })
+    }
+
     pub(crate) fn stepped_voltage_pins(&self) -> &[Node] {
         if self.core.stepped_voltages.is_empty() {
             return &[];

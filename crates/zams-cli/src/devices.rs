@@ -1278,6 +1278,7 @@ pub(crate) enum Observer<'a> {
     Drives(&'a mut BTreeMap<Node, VoltageDrive>),
     Nonfinite(&'a mut BehaviorChecks),
     Assertions,
+    SampledClock,
     Sensitivity,
     ResistorNoise(&'a mut BTreeMap<NoiseStamp, String>),
 }
@@ -1752,7 +1753,17 @@ pub fn stamp(
                     1.,
                 );
                 let timed = (voltage_law || current_law || resistor.is_some()) && expr.uses_time();
-                if transient && delay.is_none() && (timed || !derivatives.is_empty()) {
+                // A solved control can switch a current just as abruptly as
+                // a time predicate. Compare both limits of the complete
+                // law so continuous knees do not trigger impulse handling.
+                let switched_load = (current_law || resistor.is_some())
+                    && !matches!(observer, Some(Observer::SampledClock))
+                    && !expr.independent(true)
+                    && !expr.is_continuous_expr();
+                if transient
+                    && delay.is_none()
+                    && (timed || switched_load || !derivatives.is_empty())
+                {
                     let law = if resistor.is_some() {
                         DerivativeLaw::Resistance
                     } else if voltage {
@@ -1760,7 +1771,13 @@ pub fn stamp(
                     } else {
                         DerivativeLaw::Current
                     };
-                    discrete_guards(&expr, &nodes, b, law, derivatives.is_empty());
+                    discrete_guards(
+                        &expr,
+                        &nodes,
+                        b,
+                        law,
+                        derivatives.is_empty() && !switched_load,
+                    );
                 }
                 // A prescribed current corner can jump a winding voltage just
                 // as a prescribed voltage corner can jump a capacitor current.

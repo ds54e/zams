@@ -8805,20 +8805,24 @@ impl Simulator {
                     && c.derivative_steps(self.time, &first, end, &last)
                         .next()
                         .is_some());
-            if impulse {
-                let resolution = self.behavioral_step_resolution();
-                if h > resolution || !euler {
-                    if h > resolution {
-                        end = self.time.midpoint(end);
-                    } else {
-                        method = Method::BackwardEuler;
-                    }
-                    bracket = None;
-                    self.stats.rejected += 1;
-                    self.stats.rejection_reasons.other += 1;
-                    scratch.recycle_trial(&self.circuit, &self.config, stage, last);
-                    continue;
+            // Resolve a smooth transition on the configured method.
+            // Only a true jump needs the short Euler transfer below.
+            let refine = h > self.behavioral_step_resolution()
+                && (impulse
+                    || (check_steps
+                        && !self.sampled_clock
+                        && c.unresolved_switch_band(&first, &last)));
+            if refine || (impulse && !euler) {
+                if refine {
+                    end = self.time.midpoint(end);
+                } else {
+                    method = Method::BackwardEuler;
                 }
+                bracket = None;
+                self.stats.rejected += 1;
+                self.stats.rejection_reasons.other += 1;
+                scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                continue;
             }
             // Require Newton convergence on the short impulse step.
             let waive_lte = (escaping || impulse || junction_start) && euler;

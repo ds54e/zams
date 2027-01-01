@@ -1488,6 +1488,12 @@ impl Parser<'_> {
         if syntax && closed {
             return Ok((Expr::Call(name, args), height + 1));
         }
+        // Normalize the unit-step alias before binding live predicates.
+        let name = if name == "stp" && matches!(self.law, Law::Live { .. }) {
+            "u".into()
+        } else {
+            name
+        };
         if !closed
             || !match (name.as_str(), args.len()) {
                 ("if" | "limit" | "agauss" | "gauss", 3) => true,
