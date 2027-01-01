@@ -524,20 +524,16 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
     if let raw::SampleLaw::Constant(_) = signal.2 {
         if let Observable::Device { device, param } = Observable::parse(label)? {
             let key = deck.element_name(&device)?;
-            let card = deck.rf.resistor_nominals.get(key).map(|&(r, _)| r);
-            let inherited = || {
-                let DeviceSlot::Element(i, _) = DeviceIndex::get(deck, c, key)? else {
-                    return None;
-                };
-                let e = &deck.elements()[i];
-                (e.kind == 'r' && e.multiplier != 1.).then_some(e)
+            let card = match deck.rf.resistor_nominals.get(key) {
+                Some(&axis) => Some(axis),
+                None => match DeviceIndex::get(deck, c, key) {
+                    Some(DeviceSlot::Element(i, _)) => {
+                        deck.sensitivity_axis(&deck.elements()[i])?
+                    }
+                    _ => None,
+                },
             };
-            let r = match (card, inherited()) {
-                (Some(r), _) => Some(r),
-                (None, Some(e)) => Some(crate::expr::scalar(&e.args[0])? * e.multiplier),
-                _ => None,
-            };
-            if let Some(r) = r {
+            if let Some((r, _)) = card {
                 signal.2 = raw::SampleLaw::Constant(match param.as_str() {
                     "r" | "resistance" => r,
                     "g" | "conductance" if r != 0. => r.recip(),

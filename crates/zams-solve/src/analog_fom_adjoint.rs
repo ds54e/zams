@@ -166,6 +166,7 @@ struct Resistor {
     pins: [Node; 2],
     p: usize,
     r: f64,
+    scale: f64,
     series: bool,
 }
 
@@ -260,7 +261,13 @@ impl Tape {
         Ok(())
     }
 
-    fn passive(&mut self, circuit: &Circuit, e: &SpiceElement, x: &[f64]) -> Result<()> {
+    fn passive(
+        &mut self,
+        circuit: &Circuit,
+        e: &SpiceElement,
+        x: &[f64],
+        axis: Option<(f64, f64)>,
+    ) -> Result<()> {
         let name = &e.name;
         let ([a, b], [literal]) = (e.nodes.as_slice(), e.args.as_slice()) else {
             return Err(error(format!("expected scalar passive {name}")));
@@ -276,7 +283,8 @@ impl Tape {
             return Err(error(format!("invalid amplifier passive {name}")));
         }
         let p = self.parameters.len();
-        self.parameters.push((name.clone(), value));
+        let (nominal, scale) = axis.unwrap_or((value, 1.));
+        self.parameters.push((name.clone(), nominal));
         let resistor = e.kind == 'r';
         let (g, c) = if resistor {
             // A stiff link has its own KVL row Vp - Vn - R I = 0.
@@ -290,11 +298,19 @@ impl Tape {
                 pins,
                 p,
                 r: value,
+                scale,
                 series,
             });
-            (if series { -1. } else { -1. / value / value }, 0.)
+            (
+                if series {
+                    -scale
+                } else {
+                    -scale / value / value
+                },
+                0.,
+            )
         } else {
-            (0., 1.)
+            (0., scale)
         };
         let dv = voltage(x, pins[0]) - voltage(x, pins[1]);
         for (i, row) in pins.into_iter().enumerate() {
@@ -393,7 +409,7 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
                     .ok_or_else(|| error("missing intrinsic MOS1 instance or model"))?;
                 tape.mos(&e.name, m, &x)?;
             }
-            'r' | 'c' => tape.passive(&circuit, e, &x)?,
+            'r' | 'c' => tape.passive(&circuit, e, &x, deck.sensitivity_axis(e)?)?,
             _ => (),
         }
     }
@@ -789,10 +805,11 @@ impl Direction<'_> {
 
     fn resistor(&mut self, r: &Resistor) {
         let [a, b] = r.pins;
-        let resistance = self.param(r.p, r.r);
+        let mut resistance = self.param(r.p, r.r);
+        resistance.t *= r.scale;
         if r.series {
             self.pair(r.pins, a.0, resistance.scale(-1.));
-            self.pair(r.pins, self.x.len() + r.p, self.node(a).scale(-1.));
+            self.pair(r.pins, self.x.len() + r.p, self.node(a).scale(-r.scale));
             return;
         }
         let g = resistance.inv();
@@ -801,7 +818,7 @@ impl Direction<'_> {
         self.pair(
             r.pins,
             self.x.len() + r.p,
-            (self.node(b) - self.node(a)) * g * g,
+            ((self.node(b) - self.node(a)) * g * g).scale(r.scale),
         );
     }
 

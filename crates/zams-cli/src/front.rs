@@ -4799,6 +4799,11 @@ impl<'a> Template<'a> {
         };
         // Driven HB can also request derivatives in the original card units.
         let need_nominals = self.cards.requests_sensitivity()
+            || matches!(self.cards.analysis.as_deref(), Some("noise" | "sp"))
+            || matches!(
+                self.cards.invocation.command,
+                Some("noise" | "sp" | "swcap" | "aging")
+            )
             || (self.cards.analysis.as_deref() == Some("hb") && !self.cards.hb_spectrum);
         let (mut deck, check_waveforms) = match &self.body {
             Body::Alter { .. } => unreachable!(),
@@ -5144,24 +5149,8 @@ impl<'a> Template<'a> {
             // expander may already have saved the original card and its
             // temperature factor, which take precedence over this inversion.
             for element in deck.elements() {
-                // Storage with temperature coefficients keeps its instance
-                // fields through stamping, even for one copy or zero C.
-                if let Some(card) = deck.parameterized_storage(element)? {
-                    data.rf
-                        .sensitivity_nominals
-                        .insert(element.name.clone(), (card.nominal, card.scale));
+                let Some(axis) = deck.sensitivity_axis(element)? else {
                     continue;
-                }
-                let m = element.multiplier;
-                if m == 1. {
-                    continue;
-                }
-                let axis = match (element.kind, element.args.as_slice()) {
-                    ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => (crate::expr::scalar(v)? / m, m),
-                    ('r' | 'l', [v, ..]) | ('h', [_, v]) => {
-                        (crate::expr::scalar(v)? * m, m.recip())
-                    }
-                    _ => continue,
                 };
                 // The ordinary solver consumes resistor axes at stamp time.
                 // The compact BJT adjoint builds its own network.

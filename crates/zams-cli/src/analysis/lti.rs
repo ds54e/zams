@@ -669,7 +669,11 @@ pub(super) fn run(
                     let base = table.screening_fields(
                         [point.frequency_hz, point.output_psd, point.nf_db].map(Some),
                     );
-                    let rows = labels.iter().zip(point.d_output_psd).zip(point.d_nf_db);
+                    let rows = labels
+                        .iter()
+                        .zip(point.d_output_psd)
+                        .zip(point.d_nf_db)
+                        .map(|(((name, scale), psd), nf)| ((name, psd * scale), nf * scale));
                     let ranked = table.contributors(rows, |(_, d_nf)| *d_nf);
                     for (rank, ((label, d_psd), d_nf)) in ranked.enumerate() {
                         table.screening_row(

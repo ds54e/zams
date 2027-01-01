@@ -392,13 +392,15 @@ fn sensitivities(deck: &LoadedDeck, grid: &[f64], workers: usize, table: &mut Ta
                 // Project dS onto the unit phasor. Normalizing first avoids
                 // squaring a tiny response or dividing by zero at a null.
                 let unit = (mag != 0.).then(|| Z::new(s.re / mag, s.im / mag));
-                let rows = labels
-                    .iter()
-                    .zip(&point.derivatives[i][j])
-                    .map(|(label, &ds)| {
-                        let dm = unit.map(|u| u.re.mul_add(ds.re, u.im * ds.im));
-                        (label, ds, dm)
-                    });
+                let rows =
+                    labels
+                        .iter()
+                        .zip(&point.derivatives[i][j])
+                        .map(|((label, scale), &ds)| {
+                            let ds = ds * *scale;
+                            let dm = unit.map(|u| u.re.mul_add(ds.re, u.im * ds.im));
+                            (label, ds, dm)
+                        });
                 let ranked = table.contributors(rows, |(_, ds, dm)| dm.unwrap_or_else(|| ds.abs()));
                 for (rank, (label, ds, dm)) in ranked.enumerate() {
                     if dm.is_some_and(|v| !v.is_finite()) {

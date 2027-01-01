@@ -604,6 +604,7 @@ struct Plan {
 
 #[derive(Clone)]
 struct Point {
+    axes: BTreeMap<String, (f64, f64)>,
     circuit: Circuit,
     plan: Plan,
 }
@@ -623,12 +624,19 @@ impl Point {
     ) -> zams_solve::Result<Self> {
         let mut circuit = CircuitBuilder::new().build()?;
         let mut plan = Plan::default();
+        let mut axes = BTreeMap::new();
         circuit.apply_parameters_with(
             template,
             0,
             &bindings(overrides),
             &Default::default(),
             |deck, builder| {
+                // R derivatives already include the card scale in the circuit.
+                for e in deck.elements().iter().filter(|e| e.kind != 'r') {
+                    if let Some(axis) = deck.sensitivity_axis(e)? {
+                        axes.insert(e.name.clone(), axis);
+                    }
+                }
                 if let Some((_, stop)) = deck.tran {
                     plan.tran = Some((deck.transient_config()?, stop));
                 }
@@ -665,7 +673,11 @@ impl Point {
                 DcDrive::Norton { dc_g, dc_j: 0. },
             )?;
         }
-        Ok(Self { circuit, plan })
+        Ok(Self {
+            circuit,
+            plan,
+            axes,
+        })
     }
 
     fn analysis(&self, p: &Fields<'_>) -> Result<Analysis> {
@@ -953,6 +965,15 @@ impl Objective {
     }
 
     fn solve(&self, point: &Point, workers: usize) -> zams_solve::Result<Evaluation> {
+        let pullback = |mut partials: Vec<DcMismatchDerivative>| {
+            for (name, g) in self.names.iter().zip(&mut partials) {
+                if let Some(&(card, scale)) = point.axes.get(&name.to_ascii_lowercase()) {
+                    g.nominal = card;
+                    g.derivative *= scale;
+                }
+            }
+            partials
+        };
         let c = point.circuit.worker_clone()?;
         let out = c
             .probe_node(&self.node)
@@ -989,7 +1010,7 @@ impl Objective {
             );
             return Ok(Evaluation {
                 value: r.value(),
-                partials: r.gradients,
+                partials: pullback(r.gradients),
                 checkpoints,
             });
         }
@@ -1012,7 +1033,7 @@ impl Objective {
         }
         Ok(Evaluation {
             value: result.output.re,
-            partials,
+            partials: pullback(partials),
             checkpoints: "null".into(),
         })
     }

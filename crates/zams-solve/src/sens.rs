@@ -38,6 +38,26 @@ mod transient;
 #[path = "sens/wire.rs"]
 mod wire;
 
+impl crate::SpiceDeck {
+    /// Nominal card value and d(stamp)/d(card) for a folded primitive.
+    /// Resistor-aware solvers already apply the R axis during assembly.
+    pub fn sensitivity_axis(&self, e: &crate::SpiceElement) -> Result<Option<(f64, f64)>> {
+        if let Some(card) = self.parameterized_storage(e)? {
+            return Ok(Some((card.nominal, card.scale)));
+        }
+        let m = e.multiplier;
+        if m == 1. {
+            return Ok(None);
+        }
+        let number = crate::expr::stamp_number;
+        Ok(match (e.kind, e.args.as_slice()) {
+            ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => Some((number(v)? / m, m)),
+            ('r' | 'l', [v, ..]) | ('h', [_, v]) => Some((number(v)? * m, m.recip())),
+            _ => None,
+        })
+    }
+}
+
 type Entry = (String, Device);
 #[derive(Clone, Debug)]
 enum Passive {

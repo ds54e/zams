@@ -143,7 +143,7 @@ fn shorted_capacitor(e: &zams_solve::SpiceElement) -> Option<f64> {
 }
 
 // Return the card nominal and d(stamp value)/d(card value) for each axis.
-fn card_axes(deck: &LoadedDeck) -> impl Fn(&str, f64) -> Option<(f64, f64)> + '_ {
+pub(crate) fn card_axes(deck: &LoadedDeck) -> impl Fn(&str, f64) -> Option<(f64, f64)> + '_ {
     // Native Spectre sources and switches retain inherited M on the flat
     // element. The CLI also stamps current-controlled switches separately.
     let multipliers = std::cell::LazyCell::new(|| {

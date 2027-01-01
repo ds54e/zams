@@ -1817,7 +1817,8 @@ impl Table {
         &self,
         deck: &LoadedDeck,
         parameters: &[(String, f64)],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, f64)>> {
+        let card = sens::card_axes(deck);
         if parameters.is_empty() {
             return Err("--sens requires at least one differentiable device parameter".into());
         }
@@ -1825,11 +1826,15 @@ impl Table {
         parameters
             .iter()
             .map(|(name, nominal)| {
+                let (nominal, scale) = card(name, *nominal).unwrap_or((*nominal, 1.));
                 let name = sens::parameter_label(deck, name);
-                if !nominal.is_finite() || !seen.insert(name.to_ascii_lowercase()) {
+                if !scale.is_finite()
+                    || !nominal.is_finite()
+                    || !seen.insert(name.to_ascii_lowercase())
+                {
                     return Err(format!("invalid or ambiguous RF parameter {name}").into());
                 }
-                Ok(format!("{},{nominal}", hb::quoted(&name, self.json)))
+                Ok((format!("{},{nominal}", hb::quoted(&name, self.json)), scale))
             })
             .collect()
     }

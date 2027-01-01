@@ -293,14 +293,18 @@ fn saltation(
     let (value, gradient) = tape
         .gradient(objective, &axes, workers)
         .map_err(tape_error)?;
+    let card = crate::analysis::sens::card_axes(deck);
     let rows = params
         .into_iter()
         .zip(gradient)
-        .map(|(parameter, g)| Row {
-            parameter,
-            nominal: g.nominal,
-            derivative: g.derivative,
-            metrics: None,
+        .map(|(parameter, g)| {
+            let (nominal, scale) = card(&parameter, g.nominal).unwrap_or((g.nominal, 1.));
+            Row {
+                parameter,
+                nominal,
+                derivative: g.derivative * scale,
+                metrics: None,
+            }
         })
         .collect();
     report("saltation", label, value, rows)?;

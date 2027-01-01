@@ -263,3 +263,186 @@ M1 d g 0 0 np m={copies}
         }
     }
 }
+
+fn csv_fields<'a>(csv: &'a str, pattern: &str) -> Vec<&'a str> {
+    csv.lines()
+        .find(|line| line.contains(pattern))
+        .unwrap_or_else(|| panic!("missing {pattern} in {csv}"))
+        .split(',')
+        .collect()
+}
+
+#[test]
+fn rf_card_columns_agree_with_noise_adjoint_and_complex_difference() {
+    let deck = "coupled noise
+V1 in 0 DC 0 AC 1
+R1 in a 1k m=2
+L1 a out 100u m=2
+L2 b 0 1m
+R2 b out 2k
+K1 L1 L2 0.3
+G1 out 0 out 0 1m m=2
+C1 out 0 1n m=3
+.noise V(out) V1 LIN 1 100k 100k
+.end";
+    let reported = run(deck, &["noise", "case.sp", "--sens"]);
+    let reference = run(deck, &["sens", "case.sp", "--analysis", "noise"]);
+    for (name, value) in [
+        ("r1", 1000.),
+        ("l1", 1e-4),
+        ("c1", 1e-9),
+        ("g1", 1e-3),
+        ("k1", 0.3),
+    ] {
+        let row = csv_fields(&reported, name);
+        close(row[5].parse().unwrap(), value, 1e-13);
+        close(
+            row[6].parse().unwrap(),
+            csv_fields(&reference, name)[3].parse().unwrap(),
+            1e-11,
+        );
+    }
+    let deck = "ports
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+R1 a b 10
+C1 b 0 1p m=2
+.sp LIN 1 1g 1g
+.end";
+    let s = run(deck, &["sp", "case.sp", "--sens"]);
+    let row = s
+        .lines()
+        .find(|line| line.contains("s11") && line.contains("c1"))
+        .unwrap()
+        .split(',')
+        .collect::<Vec<_>>();
+    close(row[7].parse().unwrap(), 1e-12, 1e-14);
+    let response = |v| {
+        let s = run(&deck.replace("1p", v), &["sp", "case.sp"]);
+        let cells = s.lines().last().unwrap().split(',').collect::<Vec<_>>();
+        [1, 2].map(|i| cells[i].parse::<f64>().unwrap())
+    };
+    let (a, b) = (response("0.999p"), response("1.001p"));
+    for i in 0..2 {
+        close(row[8 + i].parse().unwrap(), (b[i] - a[i]) / 2e-15, 1e-6);
+    }
+}
+
+#[test]
+fn switched_and_analog_card_gradients_match_perturbations() {
+    let sw = "switched RC
+Vin vin 0 1
+Vg g 0 pulse(0 1 0 20n 20n 400n 1u)
+S1 vin out g 0 sm
+R1 out 0 4k m=4
+C1 out 0 50p m=2
+.model sm sw(ron=1k roff=1meg vt=0.5 vh=0)
+.tran 2n 100n
+.end";
+    let amp = "Asymmetric MOS amplifier
+Vdd dd 0 1.8
+Vss ss 0 0
+Vp ip 0 .75
+Vn in 0 .72
+M1 out ip ss ss n w=12u l=1u
+M2 out in ss ss n w=3u l=1u
+Rload dd out 10k m=2
+Cout out ss 1p m=2
+.model n nmos(level=1 vto=0.4 kp=180u lambda=0.08)
+.end";
+    for (deck, args, metric, params) in [
+        (
+            sw,
+            &["swcap", "case.sp"][..],
+            "saltation",
+            [("r1", "4k", 4000.), ("c1", "50p", 5e-11)],
+        ),
+        (
+            amp,
+            &[
+                "fom",
+                "analog",
+                "case.sp",
+                "--freq",
+                "1meg",
+                "--param",
+                "Rload,Cout",
+            ][..],
+            "\ngain_db",
+            [("rload", "10k", 1e4), ("cout", "1p", 1e-12)],
+        ),
+    ] {
+        let text = run(deck, args);
+        for (name, literal, value) in params {
+            let row = text
+                .split_once(metric)
+                .unwrap()
+                .1
+                .lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            close(row[1].parse().unwrap(), value, 1e-12);
+            let side = |scale: f64| {
+                let t = run(
+                    &deck.replace(literal, &format!("{:e}", value * scale)),
+                    args,
+                );
+                t.split_once(metric)
+                    .unwrap()
+                    .1
+                    .split_once('=')
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            close(
+                row[2].parse().unwrap(),
+                (side(1.001) - side(0.999)) / (0.002 * value),
+                5e-5,
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
+#[test]
+fn rpc_transient_card_axes_match_perturbations() {
+    let calls = r#"
+{"jsonrpc":"2.0","id":1,"method":"session.open"}
+{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{"session":1,"deck":"V1 in 0 pwl(0 0 1n 1)\nR1 in a 1k m=2\nL1 a out 100n m=2\nC1 out 0 1p m=3\n.options method=trbdf2\n.tran 20p 3n"}}
+{"jsonrpc":"2.0","id":3,"method":"sens.gradient","params":{"session":1,"objective":"v(out)","parameters":["r1","l1","c1"],"fixed_step":1e-11}}"#;
+    let solve = |calls: &str| {
+        let mut server = zams_cli::rpc_core::RpcServer::new();
+        let mut reply = String::new();
+        for line in calls.trim().lines() {
+            reply = server.handle_line(line).unwrap();
+        }
+        json::parse(&reply)
+    };
+    let report = solve(calls);
+    for (name, literal, value) in [
+        ("r1", "1k", 1000.),
+        ("l1", "100n", 1e-7),
+        ("c1", "1p", 1e-12),
+    ] {
+        let side = |scale: f64| {
+            solve(&calls.replace(literal, &format!("{:e}", value * scale)))["result"]["objective"]
+                .number()
+        };
+        close(report["result"]["nominal"][name].number(), value, 1e-14);
+        close(
+            report["result"]["gradients"][name].number(),
+            (side(1.001) - side(0.999)) / (0.002 * value),
+            1e-5,
+        );
+    }
+}
