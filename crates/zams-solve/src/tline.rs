@@ -28,6 +28,7 @@ pub(super) struct Line {
     pub spec: Tline,
     pub copies: f64,
     internal: bool,
+    modal: bool,
     pub(super) dc_chord: bool,
     pub currents: [Node; 2],
 }
@@ -89,12 +90,11 @@ impl CircuitBuilder {
         let line = self.tlines.len();
         let channel = self.channels.len();
         let currents = model.stamp(self, ends)?;
-        if dc_chord {
-            if currents.is_some() {
-                self.tlines[line].dc_chord = true;
-            } else {
-                self.channels[channel].dc_chord = true;
-            }
+        if currents.is_some() {
+            self.tlines[line].modal = true;
+            self.tlines[line].dc_chord |= dc_chord;
+        } else if dc_chord {
+            self.channels[channel].dc_chord = true;
         }
         Ok(())
     }
@@ -185,6 +185,7 @@ impl CircuitBuilder {
             copies,
             currents,
             internal: false,
+            modal: false,
             dc_chord,
         });
         Ok(currents)
@@ -357,6 +358,7 @@ struct Corners {
     // Sensitivities reuse the forward history's interpolation stencil.
     jumps_only: bool,
     tap: bool,
+    modal: bool,
     current: bool,
     line_scale: [f64; 2],
     coarse: bool,
@@ -586,7 +588,13 @@ impl LineHistory {
                 // while moving the launched wave by less than its voltage
                 // tolerance. Use the wave itself, since V and Z0*I can
                 // cancel at a matched port. Taps retain their kink test.
-                let resolution = if corners.tap { 0. } else { rel * wave_scale };
+                // Modal waves can cancel when transformed back to conductors.
+                // Their individual amplitudes cannot set a terminal tolerance.
+                let resolution = if corners.tap || corners.modal {
+                    0.
+                } else {
+                    rel * wave_scale
+                };
                 let slope_tol = if corners.previous_strict || short_tail {
                     0.
                 } else {
@@ -1058,6 +1066,7 @@ impl Circuit {
                 Corners {
                     jumps_only: false,
                     tap,
+                    modal: line.is_some_and(|l| l.modal),
                     current: active.is_some() && source_corner,
                     line_scale,
                     coarse: !tap && !recheck,
