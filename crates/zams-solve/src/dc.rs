@@ -1315,6 +1315,75 @@ impl Circuit {
         norm(scratch)
     }
 
+    // A clamped amplifier has zero gain at either rail. Halving a
+    // Newton step between the rails can skip its entire active range.
+    // Locate the first point off the initial plateau with a live tangent.
+    fn limiter_crossing(&self, time: f64, x: &[f64], step: &[f64], end: f64) -> Option<f64> {
+        let mut local = Vec::new();
+        let mut stamp = LocalStamp::default();
+        let mut first = None;
+        for Device(dev) in &self.core.devices {
+            let [GROUND, row, ..] = dev.nodes() else {
+                continue;
+            };
+            if *row == GROUND
+                || !self.source_branch(row.0)
+                || dev.behavioral_source().is_none()
+                || dev.has_dc_discontinuity()
+                || dev.has_nonlinear_charge()
+            {
+                continue;
+            }
+            let mut probe = |a: f64| {
+                local.clear();
+                local.extend(
+                    dev.nodes()
+                        .iter()
+                        .map(|&pin| voltage(x, pin) + a * voltage(step, pin)),
+                );
+                stamp.clear(local.len());
+                dev.evaluate(
+                    &EvalPoint {
+                        x: &local,
+                        time,
+                        init_lim: false,
+                        enable_lim: false,
+                        tran: false,
+                    },
+                    &mut stamp,
+                );
+                (
+                    stamp.f[0],
+                    stamp.jf[..local.len()]
+                        .iter()
+                        .any(|&v| v.is_finite() && v != 0.),
+                )
+            };
+            let (base, active) = probe(0.);
+            let mut hi = first.unwrap_or(end);
+            if active || !base.is_finite() || probe(hi).0 == base {
+                continue;
+            }
+            let mut lo = 0_f64;
+            for _ in 0..64 {
+                let mid = lo.midpoint(hi);
+                if mid == hi || mid == lo {
+                    break;
+                }
+                if probe(mid).0 == base {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let (value, active) = probe(hi);
+            if active && value.is_finite() && hi < end {
+                first = Some(hi);
+            }
+        }
+        first
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn watchdog(
         &self,
@@ -1413,6 +1482,13 @@ impl Circuit {
                     let actual = norm(&flow.r);
                     if attempt == 0 && actual.is_finite() && actual > initial {
                         uphill = Some((alpha, actual));
+                        if self.core.has_behavioral_sources && !self.traits().osdi && terms.clean()
+                        {
+                            if let Some(edge) = self.limiter_crossing(time, x, step, alpha) {
+                                alpha = edge;
+                                continue;
+                            }
+                        }
                     }
                     // Access resistance roundoff can dominate the merit norm
                     // even when the unlimited Newton correction is tiny. Let

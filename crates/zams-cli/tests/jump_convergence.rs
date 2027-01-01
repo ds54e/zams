@@ -193,3 +193,92 @@ Cq q 0 1n
         }
     }
 }
+
+fn dc(cards: &str, probes: &str) -> Vec<Vec<f64>> {
+    let dir = test_dir::create("regulator");
+    fs::write(dir.join("case.sp"), cards).unwrap();
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["dc", "case.sp", "--probe", probes, "--threads", threads])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{threads}T {}\n{cards}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split(',')
+                    .map(|v| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let one = run("1");
+    let bits = |rows: &[Vec<f64>]| {
+        rows.iter()
+            .flatten()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    };
+    for threads in ["4", "8"] {
+        assert_eq!(bits(&one), bits(&run(threads)), "{threads}T");
+    }
+    fs::remove_dir_all(dir).unwrap();
+    one
+}
+
+#[test]
+fn issue_2380_regulator_reaches_the_linear_region_of_a_limited_amplifier() {
+    let shunt =
+        "5 V shunt regulator: op amp with 0 V to 5 V output range and a gain of 1e6 drives an NPN
+.model qn npn is=5f bf=200 vaf=100
+vin in 0 7
+r0 in out 100
+q1 out b 0 qn
+e1 y 0 value={max(0,min(5,1e6*(v(fb)-2.5)))}
+rb y b 1k
+r1 out fb 10k
+r2 fb 0 10k
+.op
+.end";
+    for cards in [
+        shunt.to_owned(),
+        shunt.replace("e1 y 0 value=", "B1 y 0 V="),
+        shunt.replace(
+            "max(0,min(5,1e6*(v(fb)-2.5)))",
+            "limit(1e7*(v(fb)-2.5),0,5)",
+        ),
+    ] {
+        let rows = dc(&cards, "v(out),v(y),v(b)");
+        let [out, amp, base] = rows[0][..] else {
+            panic!()
+        };
+        let gain = if cards.contains("1e7") { 1e7 } else { 1e6 };
+        assert!((out - 5. - 2. * amp / gain).abs() < 1e-10);
+        assert!((amp - 0.844).abs() < 0.002 && (base - 0.749).abs() < 0.002);
+    }
+    let series = "10 ohm load, NPN pass device x10, NPN driver, limited error amplifier
+.model qn npn is=5f bf=200 vaf=100 rb=20 rc=1 ikf=100m ise=1f ne=1.5
+vin in 0 12
+rl out 0 10
+q1 in b out qn 10
+q2 b2 x 0 qn
+ro b2 b 100
+rb in b 1k
+e1 x 0 value={max(0,min(5,1e6*(v(fb)-2.5)))}
+r1 out fb 10k
+r2 fb 0 10k
+.dc vin 0 30 0.3
+.end";
+    let sweep = dc(series, "v(out)");
+    assert_eq!(sweep.len(), 101);
+    for row in &sweep[32..] {
+        assert!((row[1] - 5.000001).abs() < 2e-6, "{row:?}");
+    }
+}
