@@ -292,7 +292,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
             "shasum -a 256",
             "--version",
             "zams demo",
-            "pdk doctor --format json",
+            "pdk doctor --json",
         ] {
             assert!(mac.contains(marker), "{file}: {marker}");
         }
@@ -324,7 +324,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
         "shasum -a 256",
         "scripts/archive_smoke.py --zams",
         "\"$bin\" demo",
-        "pdk doctor --format json",
+        "pdk doctor --json",
     ] {
         assert!(build.contains(marker), "{marker}");
     }
