@@ -228,3 +228,70 @@ r2 p 0 10k
         }
     }
 }
+
+const SCHMITT: &str = ".model nch nmos level=1 vto=0.5 kp=200u lambda=0.02
+.model pch pmos level=1 vto=-0.5 kp=80u lambda=0.02
+.subckt schmitt in out vdd wn=4u wp=10u wfn=10u wfp=25u
+m1 a in 0 0 nch w={wn} l=1u
+m2 out in a 0 nch w={wn} l=1u
+m3 vdd out a 0 nch w={wfn} l=1u
+m4 b in vdd vdd pch w={wp} l=1u
+m5 out in b vdd pch w={wp} l=1u
+m6 0 out b vdd pch w={wfp} l=1u
+.ends
+vin in 0 0
+x1 in o1 vdd schmitt";
+
+#[test]
+fn folds_are_local_to_the_flipping_stage() {
+    let second = "x2 in o2 vdd schmitt wn=8u wfn=4u wfp=40u";
+    for step in ["0.01", "0.05"] {
+        let rows = dc(
+            &format!("{SCHMITT}\nvdd vdd 0 5\n{second}\n.dc vin 0 5 {step}"),
+            "v(o1),v(o2)",
+        );
+        for row in rows {
+            // Single-stage folds fall between 3.42/3.43 and 2.56/2.57 V.
+            assert_eq!(row[1] > 2.5, row[0] < 3.425, "{row:?}");
+            assert_eq!(row[2] > 2.5, row[0] < 2.565, "{row:?}");
+        }
+    }
+    let latch = "vdd2 vdd2 0 3.3
+m7 q qb 0 0 nch w=1u l=1u
+m8 q qb vdd2 vdd2 pch w=2u l=1u
+m9 qb q 0 0 nch w=1u l=1u
+m10 qb q vdd2 vdd2 pch w=2u l=1u";
+    for (q, qb) in [(0., 3.3), (3.3, 0.)] {
+        let rows = dc(&format!("{SCHMITT}\nvdd vdd 0 3.3\n{latch}\n.nodeset v(q)={q} v(qb)={qb}\n.dc vin 0 3.3 0.01"), "v(o1),v(q),v(qb)");
+        assert!(rows.first().unwrap()[1] > 3. && rows.last().unwrap()[1] < 0.1);
+        for row in rows {
+            assert!(
+                (row[2] - q).abs() < 1e-6 && (row[3] - qb).abs() < 1e-6,
+                "{row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn coarse_sweeps_stay_off_the_middle_schmitt_branch() {
+    // At 1.2 V both rails are stable in the overlap of the two
+    // input devices. The middle solution has negative orientation.
+    for step in ["0.02", "0.05", "0.1"] {
+        for (start, end, sign) in [("0", "1.2", ""), ("1.2", "0", "-")] {
+            let rows = dc(
+                &format!("{SCHMITT}\nvdd vdd 0 1.2\n.dc vin {start} {end} {sign}{step}"),
+                "v(o1)",
+            );
+            for row in rows {
+                let high = if sign.is_empty() {
+                    row[0] < 0.7 - 1e-8
+                } else {
+                    row[0] < 0.5 + 1e-8
+                };
+                let rail = if high { 1.2 } else { 0. };
+                assert!((row[1] - rail).abs() < 1e-4, "{sign}{step} {row:?}");
+            }
+        }
+    }
+}

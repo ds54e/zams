@@ -2441,6 +2441,10 @@ impl Circuit {
             }
         };
         result.and_then(|root| {
+            let root = match prev_bias {
+                Some(start) if warm => search.track_sweep(guess, start, root)?,
+                _ => root,
+            };
             self.clear_dc_failure();
             // A physical .ic can be the final constraint even when a
             // closure plan exists. Only defer for a pending projection.
@@ -3586,6 +3590,169 @@ impl<'a> DcSearch<'a> {
                 }
             }
         }
+    }
+
+    // A sweep probe is speculative. Evaluate the unlimited Jacobian
+    // at its own source coordinate without committing limiter history.
+    fn sweep_tangent(&self, x: &[f64], terms: DcTerms) -> Result<Matrix> {
+        let c = self.circuit;
+        let image = c.sweep_snapshot();
+        self.resume()?;
+        let result = {
+            let mut w = c.workspace.lock().unwrap();
+            w.mode = DC_MODE;
+            w.stamp(c, self.t, x, Equation::Dc(terms));
+            match w.native_error.take() {
+                Some(e) => Err(e),
+                None => Ok(w.matrix.clone()),
+            }
+        };
+        c.native_restore(&image)?;
+        result
+    }
+
+    // A recovery lane solves the whole system and can reset other
+    // feedback loops at a fold. The matched DC blocks exclude prescribed
+    // rails even when several stages share their input and supply.
+    fn track_sweep(&self, old: &[f64], start: f64, mut root: Vec<f64>) -> Result<Vec<f64>> {
+        let c = self.circuit;
+        let (source, target) = self.terms.swept.unwrap();
+        let Ok(blocks) = c.dc_blocks() else {
+            return Ok(root);
+        };
+        if start == target || c.can_predict_dc() {
+            return Ok(root);
+        }
+        let probe = DcTerms {
+            cold_init: false,
+            ..self.terms.sweep_probe()
+        };
+        let mut local = Vec::new();
+        let mut tangents = None;
+        for block in blocks {
+            if block.len() < 2 {
+                continue;
+            }
+            let distance = |x: &[f64]| {
+                block
+                    .iter()
+                    .filter(|&&(_, j)| c.core.is_dc_voltage_row(j))
+                    .map(|&(_, j)| (x[j] - old[j]).abs())
+                    .fold(0., f64::max)
+            };
+            let jump = distance(&root);
+            if jump <= c.core.tolerances[2] {
+                continue;
+            }
+            local.resize(old.len(), usize::MAX);
+            // Use identical matched permutations at both biases. Two
+            // reversing blocks could cancel in the global determinant.
+            let orientation = |matrix: &Matrix, local: &mut [usize]| {
+                for (k, &(_, j)) in block.iter().enumerate() {
+                    local[j] = k;
+                }
+                let mut a = Matrix::new(block.len());
+                for (k, &(i, _)) in block.iter().enumerate() {
+                    a.gather_block_row(k, matrix.row(i), local);
+                }
+                for &(_, j) in block {
+                    local[j] = usize::MAX;
+                }
+                crate::sparse_lu::determinant_sign(&a).unwrap_or(0)
+            };
+            let (last, current) = match &tangents {
+                Some(pair) => pair,
+                None => tangents.insert((
+                    self.sweep_tangent(
+                        old,
+                        DcTerms {
+                            swept: Some((source, start)),
+                            ..probe
+                        },
+                    )?,
+                    self.sweep_tangent(&root, probe)?,
+                )),
+            };
+            let before = orientation(last, &mut local);
+            let changed = before != 0 && orientation(current, &mut local) == -before;
+            // A steep change without sign reversal may be a jump to
+            // another stable branch. Retry it but allow genuine folds.
+            // Compare voltage to voltage, including for current sweeps.
+            let scale = block
+                .iter()
+                .filter(|&&(_, j)| c.core.is_dc_voltage_row(j))
+                .map(|&(_, j)| old[j].abs().max(root[j].abs()))
+                .fold(0., f64::max);
+            if !changed && jump <= 0.25 * scale {
+                continue;
+            }
+            let accepted = c.sweep_snapshot();
+            // Keep every other recovered block on its target branch.
+            // Restart this one from its last accepted coordinates. All
+            // intermediate solutions are seeds, never spliced endpoints.
+            let mut seed = root.clone();
+            for (law, index) in c.startup_voltage_sources() {
+                if index == source {
+                    let (_, _, p, n, _) = c.core.linear_branches[law.voltage_term];
+                    if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                        seed[rail.0] = old[rail.0];
+                    }
+                }
+            }
+            for &(_, j) in block {
+                seed[j] = old[j];
+            }
+            let mut replacement = None;
+            'refine: for parts in [1, 2, 4, 8, 16, 32] {
+                let mut x = seed.clone();
+                for step in 1..=parts {
+                    let value = if step == parts {
+                        target
+                    } else {
+                        start + (target - start) * (step as f64 / parts as f64)
+                    };
+                    let terms = DcTerms {
+                        swept: Some((source, value)),
+                        ..probe
+                    };
+                    let next = match self.try_newton(&x, terms)? {
+                        Some(next) => next,
+                        None => {
+                            let full = DcTerms {
+                                swept: terms.swept,
+                                ..self.terms
+                            };
+                            let Some(next) = self.try_newton(&x, full)? else {
+                                continue 'refine;
+                            };
+                            next
+                        }
+                    };
+                    if before != 0
+                        && orientation(&self.sweep_tangent(&next, terms)?, &mut local) != before
+                    {
+                        continue 'refine;
+                    }
+                    x = next;
+                }
+                if changed || distance(&x) < 0.5 * jump {
+                    replacement = Some(x);
+                    break;
+                }
+                if parts >= 4 {
+                    break;
+                }
+            }
+            c.native_restore(&accepted)?;
+            if let Some(x) = replacement {
+                // Replay at the exact requested source and history.
+                root = self.newton(&x, probe)?;
+                tangents = None;
+            } else if changed {
+                return Err(error("DC sweep lost the previous feedback branch"));
+            }
+        }
+        Ok(root)
     }
 
     fn sweep_newton(&self, guess: &[f64], prev_bias: Option<f64>) -> Result<Option<Vec<f64>>> {
