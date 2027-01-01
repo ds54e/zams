@@ -87,6 +87,10 @@ is farther from the nominal frequency than the unstable orbit's frequency,
 the trial reports `wrong_mode` (state 2), even when both lie in the accepted
 band. An unresolved retry counts as a solver failure.
 
+Free-running HB accepts the same omitted spectrum as driven HB, `reltol`/10
+within 1e-6 to 1e-4. It first tries to meet 1e-6 and warns about each
+retained harmonic above that.
+
 Free-running HB rejects a detected unstable transverse mode. A plain
 spectrum can carry a `stability unverified` warning when the additional
 adjoint residual or timing normalization check is inconclusive. Increase

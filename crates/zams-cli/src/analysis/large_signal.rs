@@ -10,6 +10,7 @@ use std::{f64::consts::TAU, sync::Arc};
 use zams_solve::{
     floquet::{ForcedOrbit, Shooting},
     AnalyticWaveform, Circuit, Complex64 as Z, Config, Node, Source, GROUND,
+    HB_MAX_TRUNCATION_RTOL,
 };
 
 pub(super) const FLAGS: &[&str] = &[
@@ -138,6 +139,8 @@ pub(super) struct Sweep<'a> {
     samples: usize,
     hb_harmonics: Option<usize>,
     workers: usize,
+    // The RF defaults supplied RELTOL, not the deck.
+    default_reltol: bool,
     // Each mesh continues from its own last closed orbit at the same carrier phase.
     strobes: [Option<Arc<[f64]>>; 2],
 }
@@ -221,6 +224,17 @@ impl Tone {
 }
 
 impl Sweep<'_> {
+    // Fundamental power is insensitive to the omitted harmonics far below
+    // the strictest limit, which the RF default RELTOL of 1e-9 would imply.
+    // Keep that limit for mixing products, and honor a RELTOL in the deck.
+    fn power_readout(&self, tone: &mut Tone) -> Result<()> {
+        if self.default_reltol {
+            tone.circuit
+                .set_hb_truncation_rtol(HB_MAX_TRUNCATION_RTOL)?;
+        }
+        Ok(())
+    }
+
     fn tone(&self, peak: f64, second: Option<(f64, f64)>) -> Result<Tone> {
         self.tone_with_builder(peak, second, self.deck.builder()?)
     }
@@ -287,7 +301,10 @@ impl Sweep<'_> {
 
     fn measure(&mut self, pin: f64, f2: Option<f64>) -> Result<(f64, Option<f64>)> {
         let peak = self.drive_peak(pin)?;
-        let tone = self.tone(peak, None)?;
+        let mut tone = self.tone(peak, None)?;
+        if f2.is_none() {
+            self.power_readout(&mut tone)?;
+        }
         // Both engines return two-sided coefficients. Vpeak = 2 |C|, P = 2 |C|² / RL.
         let dbm = |v: f64| 20. * v.log10() + 10. * (2000f64.log10() - self.rl.log10());
         let (carrier, im3) = if let Some(k) = self.hb_harmonics {
@@ -492,6 +509,7 @@ pub(super) fn prepare_sweep(
     } else {
         "1e-13"
     };
+    let default_reltol = !deck.options.contains_key("reltol");
     for (key, default) in [("reltol", "1e-9"), ("abstol", abstol), ("vntol", "1e-10")] {
         deck.options
             .entry(key.into())
@@ -509,6 +527,7 @@ pub(super) fn prepare_sweep(
         samples,
         hb_harmonics,
         workers,
+        default_reltol,
         strobes: Default::default(),
     })
 }
@@ -517,6 +536,58 @@ pub(super) struct Linearity {
     pub gain: f64,
     pub p1db: Option<(f64, f64)>,
     pub iip3: Option<f64>,
+}
+
+// Match the driven solver's own refusal, not every failed orbit.
+fn truncated(e: &dyn std::error::Error) -> bool {
+    e.to_string().starts_with("harmonic truncation at K=")
+}
+
+// The gain is uncompressed at lo and the spectrum is unresolved at hi.
+// Halve the interval until a resolved point shows 1 dB of compression.
+fn resolved_bracket(
+    sweep: &mut Sweep<'_>,
+    gain: f64,
+    mut lo: f64,
+    mut hi: f64,
+) -> Result<Option<(f64, f64)>> {
+    while hi - lo > 0.02 {
+        let mid = f64::midpoint(lo, hi);
+        match sweep.measure(mid, None) {
+            Ok((p, _)) if p <= gain + mid - 1. => return Ok(Some((lo, mid))),
+            Ok(_) => lo = mid,
+            Err(e) if truncated(e.as_ref()) => hi = mid,
+            Err(e) => {
+                return Err(crate::outcome::execution(format!(
+                    "RF sweep at {mid} dBm: {e}"
+                )))
+            }
+        }
+    }
+    Ok(None)
+}
+
+// Bisect the first observed gain crossing in input dBm.
+fn compression_point(
+    sweep: &mut Sweep<'_>,
+    gain: f64,
+    mut lo: f64,
+    mut hi: f64,
+) -> Result<(f64, f64)> {
+    while hi - lo > 0.02 {
+        let mid = f64::midpoint(lo, hi);
+        let (p, _) = sweep
+            .measure(mid, None)
+            .map_err(crate::outcome::execution)?;
+        if p <= gain + mid - 1. {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let at = f64::midpoint(lo, hi);
+    let (p, _) = sweep.measure(at, None).map_err(crate::outcome::execution)?;
+    Ok((at, p))
 }
 
 // A missing crossing or cubic region is a measurement outcome. The standalone
@@ -537,9 +608,27 @@ pub(super) fn linearity(
     for pin in powers {
         let pin = pin?;
         let pac = f2.filter(|_| iip3.is_none());
-        let (pout, im3) = sweep
-            .measure(pin, pac)
-            .map_err(|e| crate::outcome::execution(format!("RF sweep at {pin} dBm: {e}")))?;
+        let (pout, im3) = match sweep.measure(pin, pac) {
+            Ok(point) => point,
+            Err(e) => {
+                // Deep compression only brackets P1dB. If its spectrum is
+                // unresolved, look for the crossing below this power.
+                let bracket = match previous_pin {
+                    Some(lo) if compression && p1db.is_none() && truncated(e.as_ref()) => {
+                        resolved_bracket(sweep, gain, lo, pin)?
+                    }
+                    _ => None,
+                };
+                let Some((lo, hi)) = bracket else {
+                    return Err(crate::outcome::execution(format!(
+                        "RF sweep at {pin} dBm: {e}"
+                    )));
+                };
+                p1db = Some(compression_point(sweep, gain, lo, hi)?);
+                // IIP3 cannot resolve at or above this power.
+                break;
+            }
+        };
         let linear = gain + pin;
         if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
             if let Some((last_pin, last_im3)) = previous_im3 {
@@ -552,28 +641,8 @@ pub(super) fn linearity(
             previous_im3 = None;
         }
         if compression && p1db.is_none() && pout <= linear - 1. {
-            let mut lo = previous_pin.ok_or("P1dB below first sweep point; lower --start-dbm")?;
-            let mut hi = pin;
-            // Bisect the first observed gain crossing in input dBm.
-            while hi - lo > 0.02 {
-                let mid = f64::midpoint(lo, hi);
-                let (p, _) = sweep
-                    .measure(mid, None)
-                    .map_err(crate::outcome::execution)?;
-                if p <= gain + mid - 1. {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let at = f64::midpoint(lo, hi);
-            p1db = Some((
-                at,
-                sweep
-                    .measure(at, None)
-                    .map_err(crate::outcome::execution)?
-                    .0,
-            ));
+            let lo = previous_pin.ok_or("P1dB below first sweep point; lower --start-dbm")?;
+            p1db = Some(compression_point(sweep, gain, lo, pin)?);
         }
         if (!compression || p1db.is_some()) && (f2.is_none() || iip3.is_some()) {
             break;

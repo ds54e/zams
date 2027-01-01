@@ -905,14 +905,16 @@ impl QpSystem {
             // subtracting the same per-bin roundoff floor as the peak test.
             if ac_energy > rtol * rtol && checked_peak <= rtol {
                 return Err(error(format!(
-                    "QP HB truncation defect {:e} exceeds {rtol:e} (AC RMS in row {row})",
-                    ac_energy.sqrt()
+                    "QP HB truncation defect {:e} exceeds {rtol:e} (AC RMS in row {row}), {}",
+                    ac_energy.sqrt(),
+                    circuit.hb_truncation_hint()
                 )));
             }
         }
         if checked_peak > rtol {
             return Err(error(format!(
-                "QP HB truncation defect {checked_peak:e} exceeds {rtol:e} at (k1,k2,row)={worst:?}"
+                "QP HB truncation defect {checked_peak:e} exceeds {rtol:e} at (k1,k2,row)={worst:?}, {}",
+                circuit.hb_truncation_hint()
             )));
         }
         if !self.devices.nonlinear_inputs.is_empty() {

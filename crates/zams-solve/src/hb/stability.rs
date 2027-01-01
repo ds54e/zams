@@ -1626,6 +1626,7 @@ pub(super) fn check_autonomous(
     shunts: &[Option<f64>],
     f0: f64,
     refine_margin: bool,
+    orbit_error: Option<f64>,
     sample: impl Fn(f64) -> Result<Jacobian>,
 ) -> Result<AutonomousMesh> {
     samples.iter().try_for_each(check_jacobian)?;
@@ -1662,8 +1663,8 @@ pub(super) fn check_autonomous(
         // multiplier, including a second neutral or nearly neutral mode.
         let phase_offset = (phase - one).abs();
         if phase.im.abs() <= roundoff
-            && phase_offset <= 1e-6
-            && phase_offset <= phase_error + 1e-9
+            && phase_offset <= orbit_error.unwrap_or(1e-6)
+            && phase_offset <= phase_error + orbit_error.unwrap_or(1e-9)
             && upper + phase_offset + phase_error < 1.
         {
             let radius = transverse.iter().map(|z| z.abs()).fold(0., f64::max);
@@ -1698,9 +1699,13 @@ pub(super) fn check_autonomous(
         }
         previous = (phase, transverse);
     }
-    Err(error(
-        "autonomous transverse Floquet stability undecidable near the unit circle",
-    ))
+    // The error of a merely accepted orbit can merge the phase mode with a
+    // slow bias mode. That says nothing about the spectrum itself.
+    Err(error(if orbit_error.is_some() {
+        "unresolved autonomous HB orbit residual leaves transverse Floquet stability undecidable near the unit circle"
+    } else {
+        "autonomous transverse Floquet stability undecidable near the unit circle"
+    }))
 }
 
 #[derive(Debug)]

@@ -149,7 +149,7 @@ impl Step<'_> {
                     // biased voltages. Keep its rounding allowance in DC
                     // alone, independent of even a tiny carrier.
                     let rtol = if mode == SampleMode::Verify {
-                        VERIFY_RTOL
+                        system.workers[0].hb_truncation_rtol()
                     } else {
                         NEWTON_RTOL
                     };
@@ -214,13 +214,15 @@ impl Step<'_> {
     }
 
     fn verify_into(&self, x: &[Vec<Z>], gain: f64, n: usize, grid: &mut PhaseGrid) -> Result<()> {
-        let e = self.evaluate_into(x, gain, SampleMode::Verify, grid)?;
+        let mut e = self.evaluate_into(x, gain, SampleMode::Verify, grid)?;
         let mut check = Verification::default();
-        let defect = check.measure(&e, self.driven.system.omega, VERIFY_RTOL);
+        let circuit = &self.driven.system.workers[0];
+        let defect = circuit.hb_truncation_defect(&mut check, &mut e, self.driven.system.omega);
         if defect > 1. {
             let k = x.len() - 1;
             return Err(error(format!(
-                "HB envelope harmonic truncation at step {n}, K={k} (scaled defect {defect:e})"
+                "HB envelope harmonic truncation at step {n}, K={k} (scaled defect {defect:e}), {}",
+                circuit.hb_truncation_hint()
             )));
         }
         check.warn(format_args!("HB envelope step {n}"));

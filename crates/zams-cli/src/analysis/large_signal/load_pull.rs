@@ -271,7 +271,8 @@ impl Sweep<'_> {
             gamma[h - 1] = load;
         }
         let drive = super::drive_power(dbm, self.rs)?;
-        let tone = self.tone(drive.2, None)?;
+        let mut tone = self.tone(drive.2, None)?;
+        self.power_readout(&mut tone)?;
         tone.circuit.set_osdi_workers(self.workers);
         let meter = Meter::bind(self, &tone, supply, drive)?;
         let [op, on] = tone.output;
@@ -327,7 +328,8 @@ impl Sweep<'_> {
         b.capacitor(op, mid, c);
         b.inductor(mid, load, l);
         b.resistor(load, on, z.re);
-        let tone = self.tone_with_builder(drive.2, None, b)?;
+        let mut tone = self.tone_with_builder(drive.2, None, b)?;
+        self.power_readout(&mut tone)?;
         tone.circuit.set_osdi_workers(self.workers);
         let meter = Meter::bind(self, &tone, Some(supply), drive)?;
         let hb = tone.circuit.harmonic_balance(self.f1, k).map_err(|e| {

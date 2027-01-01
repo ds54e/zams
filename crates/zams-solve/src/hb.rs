@@ -19,6 +19,8 @@ pub(super) use drive::pwl_term;
 #[path = "hb/gcro_dr.rs"]
 mod gcro_dr;
 pub use gcro_dr::{GcroDr, GcroError, KrylovWork};
+pub use policy::HB_MAX_TRUNCATION_RTOL;
+use policy::VERIFY_RTOL;
 #[path = "hb/preconditioner.rs"]
 mod preconditioner;
 use preconditioner::{BandSolves, MeanRows, Operator};
@@ -86,8 +88,6 @@ const NEWTON_RESTART: usize = 2 * MAX_HARMONICS + 2;
 // Inexact Newton directions must still reduce the fresh linear defect
 // by four decades. Backtracking and nonlinear convergence remain mandatory.
 const NEWTON_STALL_RTOL: f64 = 1e-4;
-const VERIFY_RTOL: f64 = 1e-6;
-const MAX_TRUNCATION_RTOL: f64 = 1e-4;
 
 type WaveTerm = (usize, usize, Z);
 type Spectrum = Vec<Vec<Z>>;
@@ -662,6 +662,90 @@ fn verification_size(n: usize, behavioral: bool) -> usize {
     (16 * n).max(if behavioral { 8192 } else { 1024 })
 }
 
+// Accuracy limits shared by driven, two-tone, envelope, load-pull and
+// autonomous HB. Newton tolerances, the omitted spectrum and arithmetic
+// roundoff are separate budgets: loosening one never loosens another.
+mod policy {
+    use super::*;
+
+    /// Strict spectral limit. It also bounds the tightest user request.
+    pub(super) const VERIFY_RTOL: f64 = 1e-6;
+    /// Loosest spectral limit, whatever RELTOL requests.
+    pub const HB_MAX_TRUNCATION_RTOL: f64 = 1e-4;
+
+    impl Circuit {
+        /// Set the relative limit on the omitted harmonic spectrum independently
+        /// of RELTOL, e.g. for power readouts of a deck with tight Newton
+        /// tolerances. The accepted range is 1e-6 through 1e-4.
+        pub fn set_hb_truncation_rtol(&mut self, rtol: f64) -> Result<()> {
+            if !(VERIFY_RTOL..=HB_MAX_TRUNCATION_RTOL).contains(&rtol) {
+                return Err(error(format!(
+                    "HB truncation tolerance must be in {VERIFY_RTOL:e}..={HB_MAX_TRUNCATION_RTOL:e}, got {rtol:e}"
+                )));
+            }
+            self.hb_truncation = Some(rtol);
+            Ok(())
+        }
+
+        // Keep spectral truncation one decade below RELTOL. Tight decks retain
+        // the original verification threshold, and loose decks still have a cap.
+        pub(super) fn hb_truncation_rtol(&self) -> f64 {
+            self.hb_truncation.unwrap_or_else(|| {
+                (self.newton_tolerances()[0] / 10.).clamp(VERIFY_RTOL, HB_MAX_TRUNCATION_RTOL)
+            })
+        }
+
+        // Name the setting behind a refusal, but never suggest loosening a limit
+        // that is already at its ceiling.
+        pub(super) fn hb_truncation_hint(&self) -> String {
+            if self.hb_truncation_rtol() >= HB_MAX_TRUNCATION_RTOL {
+                return "increase the harmonic order".into();
+            }
+            format!(
+                "increase the harmonic order or RELTOL, which is {:e}. The limit is RELTOL/10 within {VERIFY_RTOL:e}..{HB_MAX_TRUNCATION_RTOL:e}",
+                self.newton_tolerances()[0]
+            )
+        }
+
+        // Express the absolute part of the AC budget in the same units as the
+        // retained row scale. Reserve one tenth of the KCL or KVL tolerance,
+        // capped at the deck defaults so loose DC settings cannot hide a tail.
+        pub(super) fn hb_ac_truncation_scale(&self, row: usize, scale: f64) -> f64 {
+            // A load-pull equation lives entirely in Fourier space.
+            if row >= self.core.init.len() {
+                return scale;
+            }
+            let [rel, amp, volt] = self.newton_tolerances();
+            let [_, default_amp, default_volt] = crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES;
+            let atol = if self.source_branch(row) {
+                volt.min(default_volt)
+            } else {
+                self.residual_atol(row, amp.min(default_amp))
+            };
+            // Even a sub-ABSTOL signal must resolve its own spectrum. Bound
+            // the combined budget by RELTOL and the existing spectral ceiling.
+            let rtol = self.hb_truncation_rtol();
+            let cap = rel.clamp(VERIFY_RTOL, HB_MAX_TRUNCATION_RTOL).max(rtol);
+            (scale + atol / (10. * rtol)).min(scale * (cap / rtol))
+        }
+
+        // Largest defect of an independent physical residual, in units of the
+        // deck's truncation limit. Only the AC check includes the absolute
+        // allowance. Leave DC and each retained harmonic's local scale untouched.
+        pub(super) fn hb_truncation_defect(
+            &self,
+            check: &mut Verification,
+            e: &mut Evaluation,
+            omega: f64,
+        ) -> f64 {
+            for (row, scale) in e.scale.last_mut().unwrap().iter_mut().enumerate() {
+                *scale = self.hb_ac_truncation_scale(row, *scale);
+            }
+            check.measure(e, omega, self.hb_truncation_rtol())
+        }
+    }
+}
+
 impl Circuit {
     // Even a time-invariant OSDI or typed analog law can have a narrow
     // voltage window with no tangent on the Newton grid.
@@ -935,34 +1019,6 @@ impl Circuit {
         }
         workers.push(self);
         Ok(workers)
-    }
-
-    // Keep spectral truncation one decade below RELTOL. Tight decks retain
-    // the original verification threshold, and loose decks still have a cap.
-    fn hb_truncation_rtol(&self) -> f64 {
-        (self.newton_tolerances()[0] / 10.).clamp(VERIFY_RTOL, MAX_TRUNCATION_RTOL)
-    }
-
-    // Express the absolute part of the AC budget in the same units as the
-    // retained row scale. Reserve one tenth of the KCL or KVL tolerance,
-    // capped at the deck defaults so loose DC settings cannot hide a tail.
-    fn hb_ac_truncation_scale(&self, row: usize, scale: f64) -> f64 {
-        // A load-pull equation lives entirely in Fourier space.
-        if row >= self.core.init.len() {
-            return scale;
-        }
-        let [rel, amp, volt] = self.newton_tolerances();
-        let [_, default_amp, default_volt] = crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES;
-        let atol = if self.source_branch(row) {
-            volt.min(default_volt)
-        } else {
-            self.residual_atol(row, amp.min(default_amp))
-        };
-        // Even a sub-ABSTOL signal must resolve its own spectrum. Bound
-        // the combined budget by RELTOL and the existing spectral ceiling.
-        let rtol = self.hb_truncation_rtol();
-        let cap = rel.clamp(VERIFY_RTOL, MAX_TRUNCATION_RTOL);
-        (scale + atol / (10. * rtol)).min(scale * (cap / rtol))
     }
 
     /// Solve a periodic circuit with DC, SIN and PULSE sources at f0 (Hz).
@@ -2080,18 +2136,14 @@ impl DrivenSystem {
         if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL, &mut grid.forcing)? {
             return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
-        // Only the independent AC check includes the absolute allowance.
-        // Leave DC and each retained harmonic's local scale untouched.
         let circuit = &self.system.workers[0];
-        for (row, scale) in e.scale.last_mut().unwrap().iter_mut().enumerate() {
-            *scale = circuit.hb_ac_truncation_scale(row, *scale);
-        }
-        let rtol = circuit.hb_truncation_rtol();
-        let defect = check.measure(&e, self.system.omega, rtol);
+        let defect = circuit.hb_truncation_defect(check, &mut e, self.system.omega);
         if defect > 1. {
             return Err(error(format!(
-                "harmonic truncation at K={} exceeds tolerance {rtol:e} (scaled defect {defect:e})",
-                x.len() - 1
+                "harmonic truncation at K={} exceeds tolerance {:e} (scaled defect {defect:e}), {}",
+                x.len() - 1,
+                circuit.hb_truncation_rtol(),
+                circuit.hb_truncation_hint()
             )));
         }
         let mut bins = Vec::new();

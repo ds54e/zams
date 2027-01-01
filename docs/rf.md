@@ -34,9 +34,17 @@ HB resolution and `--pnoise` for periodic noise.
 
 For single-tone HB, a PULSE or repeating PWL voltage source connected directly to a nonlinear device must retain enough harmonics to keep the omitted RMS voltage within 1% of the source’s AC RMS voltage. A narrow gate pulse can otherwise disappear below the switching threshold. Increase `--harmonics` or use `pss` if HB reports harmonic truncation.
 
-For shooting P1dB and IP3 sweeps, the default Newton tolerances are
+For the sweeps of `zams rf`, the default Newton tolerances are
 `reltol=1e-9`, `abstol=1e-13` A and `vntol=1e-10` V. Set any of these in
-`.options` to override it. Check convergence by doubling `--samples`.
+`.options` to override it. With shooting, check convergence by doubling
+`--samples`.
+
+HB also limits the spectrum beyond the retained harmonics. The relative limit
+is `reltol`/10 within 1e-6 to 1e-4, for driven, two-tone, envelope and
+free-running HB. P1dB, load-pull and hot-S read power at the fundamental, so
+they use 1e-4 unless the deck sets `reltol`. IP3 mixing products keep the
+strict limit. If HB reports harmonic truncation, increase `--harmonics`.
+Raise `reltol` only if its error is acceptable.
 
 ### Port impedance and noise figure
 

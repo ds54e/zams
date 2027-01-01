@@ -827,7 +827,7 @@ impl Oscillator {
         let mut workspace = OscillatorWorkspace::default();
         let x = self.newton(x, stage, blocks, &mut workspace)?;
         self.check_kurokawa(&x, blocks, &mut workspace)?;
-        self.verify_orbit(&x, stage)
+        self.verify_orbit(&x, stage, false)
     }
 
     fn orbit(
@@ -943,19 +943,21 @@ impl Oscillator {
                         x = self.newton(x, stage, blocks, workspace)?;
                     }
                     self.check_kurokawa(&x, blocks, workspace)?;
-                    let result = self.verify_orbit(&x, stage);
+                    let result = self.verify_orbit(&x, stage, true);
                     let mos = self.probe.n != GROUND
                         && !self.system.workers[0].core.mos1_group.is_empty();
                     // A power-of-two grid may have room for more Fourier
                     // unknowns at the same oversampling ratio. Resolve a
                     // small omitted current tail before projecting to K.
                     let original = self.system.n;
+                    let omega = self.system.omega;
                     let order = if mos {
                         REFINED_HARMONICS
                     } else {
                         (original / 4).min(MAX_HARMONICS)
                     };
-                    if order > k && result.as_ref().is_err_and(truncated) {
+                    let coarse = result.as_ref().is_err_and(truncated).then(|| x.clone());
+                    if order > k && coarse.is_some() {
                         let refined = (|| {
                             if mos {
                                 // Resolve nonsmooth cutoff on the adjoint
@@ -976,20 +978,26 @@ impl Oscillator {
                                             .abs()
                                     })
                                     .sum();
-                                if tail > VERIFY_RTOL * self.half(&y, stage) {
+                                let rtol = self.system.workers[0].hb_truncation_rtol();
+                                if tail > rtol * self.half(&y, stage) {
                                     return Err(error("unresolved probe voltage tail"));
                                 }
                             }
                             self.check_kurokawa(&y, blocks, workspace)?;
-                            self.verify_orbit(&y, stage)
+                            self.verify_orbit(&y, stage, false)
                         })();
                         self.system.n = original;
                         self.system.waves.truncate(k + 1);
                         if refined.is_ok() || refined.as_ref().is_err_and(is_fatal_osdi_error) {
                             return refined;
                         }
+                        // The refinement also moved the oscillation frequency.
+                        self.system.omega = omega;
                     }
-                    return result;
+                    return match coarse {
+                        Some(x) => self.verify_orbit(&x, stage, false),
+                        None => result,
+                    };
                 }
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                 Err(e) => {
@@ -1014,7 +1022,9 @@ impl Oscillator {
         }
     }
 
-    fn verify_orbit(&self, x: &[Vec<Z>], stage: Stage) -> Result<HarmonicBalance> {
+    // Strict verification uses VERIFY_RTOL. It decides whether a refinement
+    // is worthwhile, while the deck's own limit decides acceptance.
+    fn verify_orbit(&self, x: &[Vec<Z>], stage: Stage, strict: bool) -> Result<HarmonicBalance> {
         let mut physical = Spectrum::new();
         self.physical_into(x, stage, &mut physical);
         self.system.workers[0]
@@ -1027,15 +1037,27 @@ impl Oscillator {
             return Err(error("unresolved fundamental probe voltage"));
         }
         let n = 2 * self.system.n + 1;
-        let e = self
+        let mut e = self
             .system
             .evaluate_grid(&physical, 0., SampleMode::Verify, n, n / 2, None)?;
         let mut check = Verification::default();
-        let defect = check.measure(&e, self.system.omega, VERIFY_RTOL);
+        let circuit = &self.system.workers[0];
+        let (rtol, defect) = if strict {
+            (
+                VERIFY_RTOL,
+                check.measure(&e, self.system.omega, VERIFY_RTOL),
+            )
+        } else {
+            (
+                circuit.hb_truncation_rtol(),
+                circuit.hb_truncation_defect(&mut check, &mut e, self.system.omega),
+            )
+        };
         if defect > 1. {
             return Err(error(format!(
-                "autonomous harmonic truncation at K={} (scaled defect {defect:e})",
-                x.len() - 1
+                "autonomous harmonic truncation at K={} exceeds tolerance {rtol:e} (scaled defect {defect:e}), {}",
+                x.len() - 1,
+                circuit.hb_truncation_hint()
             )));
         }
         check.warn("autonomous HB");
@@ -1206,7 +1228,8 @@ impl Circuit {
     /// explicit final plateau. Its last value is held for the solve. The returned
     /// series has zero probe excitation and a real positive probe fundamental.
     /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
-    /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
+    /// residuals through Nyquist on a coprime 2N+1 grid. The limit is the same
+    /// RELTOL / 10 within 1e-6 through 1e-4 as for driven HB (default 1e-5).
     /// Check DC separately and compare AC against each row's largest retained AC
     /// scale. Warn when a retained harmonic exceeds tolerance on its own scale.
     pub fn harmonic_balance_auto(&self, options: AutoHb) -> Result<HarmonicBalance> {

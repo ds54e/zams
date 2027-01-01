@@ -412,7 +412,11 @@ impl Circuit {
         let samples = system.phase_samples(x, 0., SampleMode::Newton, n, &mut grid)?;
         let mut e = system.balance_samples(x, 0., n / 2, Some(&mut b), samples, &mut grid)?;
         let mut verification = Verification::default();
-        if verification.measure(&e, omega, VERIFY_RTOL) > 1. {
+        // An orbit accepted only by the deck's truncation limit carries that
+        // error into its phase mode. Strictly verified orbits keep the
+        // original phase tolerances.
+        let mut strict = verification.measure(&e, omega, VERIFY_RTOL) <= 1.;
+        if self.hb_truncation_defect(&mut verification, &mut e, omega) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
         let ncheck = 2 * n + 1;
@@ -430,12 +434,16 @@ impl Circuit {
             SampleMode::Verify
         };
         let samples = system.phase_samples(x, 0., mode, ncheck, &mut grid)?;
-        let check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
-        if verification.measure(&check, omega, VERIFY_RTOL) > 1. {
+        let mut check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
+        strict &= verification.measure(&check, omega, VERIFY_RTOL) <= 1.;
+        if self.hb_truncation_defect(&mut verification, &mut check, omega) > 1. {
             return Err(error(
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
         }
+        // The limit is a tenth of RELTOL. Products of two fields on the orbit
+        // get the whole budget.
+        let orbit_error = (!strict).then(|| 10. * self.hb_truncation_rtol());
         let roots: Vec<_> = (0..ncheck)
             .map(|i| phase(TAU * i as f64 / ncheck as f64))
             .collect();
@@ -468,6 +476,7 @@ impl Circuit {
             &self.capacitor_shunts(),
             orbit.frequency_hz,
             refine_margin,
+            orbit_error,
             |theta| {
                 let mut state = scratch.borrow_mut();
                 for (s, z) in state.iter_mut().zip(&x[0]) {
@@ -558,7 +567,7 @@ impl Circuit {
         let mut normalization_error = 0_f64;
         for (rate, weight) in grid.states.iter().zip(&grid.charge) {
             let norm: f64 = rate.iter().zip(weight).map(|(q, w)| q * w).sum();
-            if !norm.is_finite() || (norm - 1.).abs() > 1e-6 {
+            if !norm.is_finite() || (norm - 1.).abs() > orbit_error.unwrap_or(1e-6) {
                 return Err(error(format!(
                     "unresolved autonomous HB PPV normalization {norm:e}"
                 )));

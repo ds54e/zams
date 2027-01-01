@@ -996,7 +996,7 @@ fn driven_lumped_limit_does_not_extend_to_wave_or_autonomous_systems() -> Result
     )
     .unwrap_err();
     assert!(wave.to_string().contains("dense dimension limit"), "{wave}");
-    let auto = check_autonomous(&samples, &[None; 65], 1., false, |_| {
+    let auto = check_autonomous(&samples, &[None; 65], 1., false, None, |_| {
         Err(error("sampled autonomous pencil"))
     })
     .unwrap_err();

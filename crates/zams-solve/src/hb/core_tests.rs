@@ -944,6 +944,7 @@ fn reference_samples(
         jacobians,
         scale,
         roundoff,
+        ..Default::default()
     })
 }
 
@@ -1258,4 +1259,108 @@ fn stiff_internal_link_allows_only_a_reducing_newton_direction() -> Result<()> {
         .solve_with_stall_limit(&[1.], 1e-14, 1e-10, 32, 1e-4, |_, out| out[0] = 0.)
         .is_err());
     Ok(())
+}
+
+// One accuracy policy for every HB flavour: reported decks and siblings.
+mod policy {
+    use super::*;
+
+    fn bits(x: &Spectrum) -> Vec<[u64; 2]> {
+        x.iter()
+            .flatten()
+            .map(|z| [z.re.to_bits(), z.im.to_bits()])
+            .collect()
+    }
+
+    // Solve on 1, 4 and 8 workers and demand identical bits.
+    fn on_workers<T>(
+        deck: &str,
+        solve: impl Fn(&Circuit) -> Result<T>,
+        spectrum: impl Fn(&T) -> Vec<[u64; 2]>,
+    ) -> Result<(Circuit, T)> {
+        let run = |workers| -> Result<_> {
+            let c = crate::parse_netlist(deck)?;
+            c.set_osdi_workers(workers);
+            let orbit = solve(&c)?;
+            Ok((c, orbit))
+        };
+        let serial = run(1)?;
+        for workers in [4, 8] {
+            assert_eq!(
+                spectrum(&serial.1),
+                spectrum(&run(workers)?.1),
+                "workers={workers}"
+            );
+        }
+        Ok(serial)
+    }
+
+    // Peak voltage of one retained band.
+    fn peak(c: &Circuit, band: &[Z], node: &str) -> f64 {
+        2. * band[c.node(node).unwrap().0].abs()
+    }
+
+    #[test]
+    fn truncation_limit_follows_reltol_unless_a_readout_overrides_it() -> Result<()> {
+        let limit = |card: &str| -> Result<_> {
+            let c = crate::parse_netlist(&format!("V1 a 0 1\nR1 a 0 1\n{card}"))?;
+            Ok(c.hb_truncation_rtol())
+        };
+        assert_eq!(limit("")?, 1e-5);
+        assert_eq!(limit(".options reltol=1e-9")?, VERIFY_RTOL);
+        assert_eq!(limit(".options reltol=0.1")?, HB_MAX_TRUNCATION_RTOL);
+
+        let mut c = crate::parse_netlist("V1 a 0 1\nR1 a 0 1\n.options reltol=1e-9")?;
+        assert!(c.hb_truncation_hint().contains("RELTOL"));
+        for bad in [0., 1e-7, 1e-3, f64::NAN] {
+            assert!(c.set_hb_truncation_rtol(bad).is_err());
+        }
+        c.set_hb_truncation_rtol(HB_MAX_TRUNCATION_RTOL)?;
+        assert_eq!(c.hb_truncation_rtol(), HB_MAX_TRUNCATION_RTOL);
+        assert_eq!(c.newton_tolerances()[0], 1e-9);
+        // Nothing is left to loosen at the ceiling.
+        assert!(!c.hb_truncation_hint().contains("RELTOL"));
+        Ok(())
+    }
+
+    const COLPITTS: &str = "Vcc vcc 0 5
+        Rb1 vcc b 20k
+        Rb2 b 0 10k
+        Cb b 0 10n
+        L1 vcc c 1u
+        Rp vcc c 2k
+        C1 c e 15p
+        C2 e 0 60p
+        Re e 0 2k
+        Q1 c b e qn
+        .model qn npn(is=1e-15 bf=100 vaf=80 cje=1p cjc=0.5p tf=50p rb=50)
+        Ikick 0 c PWL(0 0 1n 2m 5n 2m 6n 0)";
+
+    // Issue 2252. The free-running orbit must obey the same limit as a driven one.
+    #[test]
+    fn autonomous_hb_accepts_an_orbit_within_the_reltol_limit() -> Result<()> {
+        let solve = |c: &Circuit| {
+            c.harmonic_balance_auto(AutoHb {
+                probe: (c.node("c").unwrap(), GROUND),
+                frequency_band_hz: (30e6, 70e6),
+                harmonics: 31,
+                initial_amplitude: 0.1,
+            })
+        };
+        let (c, hb) = on_workers(COLPITTS, solve, |hb| bits(&hb.harmonics))?;
+        // Autonomous shooting gives 45.464113 MHz.
+        assert!((hb.frequency_hz / 45.464113e6 - 1.).abs() < 1e-4);
+        assert!((peak(&c, &hb.harmonics[1], "c") - 1.75573).abs() < 1e-3);
+        // Its adjoint and sensitivities carry the accepted orbit error too.
+        let adjoint = c.hb_auto_adjoint(&hb)?;
+        assert!((0.99..1.).contains(&adjoint.transverse_radius));
+
+        let tight = crate::parse_netlist(&format!("{COLPITTS}\n.options reltol=1e-5"))?;
+        let err = solve(&tight).unwrap_err().to_string();
+        assert!(
+            err.contains("harmonic truncation") && err.contains("RELTOL"),
+            "{err}"
+        );
+        Ok(())
+    }
 }

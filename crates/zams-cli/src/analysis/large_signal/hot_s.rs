@@ -40,7 +40,8 @@ fn probed_waves(
         period,
     )?;
     builder.current(n, p, Source::Analytic(drive));
-    let tone = sweep.tone_with_builder(peak, None, builder)?;
+    let mut tone = sweep.tone_with_builder(peak, None, builder)?;
+    sweep.power_readout(&mut tone)?;
     let hb = solve(&tone, sweep, k)?;
     Ok(port_waves(&tone, &hb, sweep))
 }
@@ -136,7 +137,8 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
         .transpose()?;
     let k = sweep.hb_harmonics.ok_or("Hot-S requires an HB grid")?;
     let (pin, available, peak) = fixed_drive(flags, sweep.rs)?;
-    let tone = sweep.tone(peak, None)?;
+    let mut tone = sweep.tone(peak, None)?;
+    sweep.power_readout(&mut tone)?;
     let hb = solve(&tone, sweep, k)?;
     let pump = Z::new(0., -1.); // positive-frequency phasor of the incident sine
     let point = match tone.circuit.hb_hot_ports(&hb, 1, pump) {

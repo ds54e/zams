@@ -1602,7 +1602,7 @@ impl Conversion {
             }
             let defect = PhasePreconditioner::norm(mixed);
             if !defect.is_finite()
-                || defect > super::MAX_TRUNCATION_RTOL * PhasePreconditioner::norm(z)
+                || defect > super::HB_MAX_TRUNCATION_RTOL * PhasePreconditioner::norm(z)
             {
                 return Err(error("unresolved autonomous HB conversion residual"));
             }

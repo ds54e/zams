@@ -18,7 +18,7 @@ pub use hb::{
     HbPacStats, HbPhaseNoisePoint, HbPnoiseAdjoint, HbPnoiseGradient, HbPowerPoint,
     HbPowerSweepConfig, HbPowerSweepReport, HbRfAdjoint, HbRfGradient, HbSpBand, HbSpFullPoint,
     HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice,
-    QpOptions, ResonatorPoint, ResonatorReport,
+    QpOptions, ResonatorPoint, ResonatorReport, HB_MAX_TRUNCATION_RTOL,
 };
 #[path = "lti.rs"]
 mod lti;
@@ -5395,6 +5395,7 @@ impl CircuitBuilder {
             transitions: self.transitions.into(),
             tral: None,
             hb_transient_control: None,
+            hb_truncation: None,
             source_limit: SourceLimit::Normal,
             trapped_flux: Vec::new(),
             floating_jump: None,
@@ -6254,6 +6255,8 @@ pub struct Circuit {
     pub(crate) terminal_history: Option<Arc<crate::integrate::TerminalHistory>>,
     pub(crate) meyer_seed: Option<Arc<[f64]>>,
     pub(crate) hb_transient_control: Option<&'static str>,
+    // Spectral limit of an RF readout, independent of RELTOL.
+    pub(crate) hb_truncation: Option<f64>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
     pub(crate) stale_lu_band: Option<f64>,
     pub(crate) ordering_policy: crate::OrderingPolicy,

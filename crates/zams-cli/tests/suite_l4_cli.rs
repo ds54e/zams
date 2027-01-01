@@ -74,6 +74,8 @@ mod flight_record;
 mod four;
 #[path = "suite_l4_cli/frontend_dispatch.rs"]
 mod frontend_dispatch;
+#[path = "suite_l4_cli/hb_policy.rs"]
+mod hb_policy;
 #[path = "suite_l4_cli/help.rs"]
 mod help;
 #[path = "suite_l4_cli/k14_sens.rs"]
