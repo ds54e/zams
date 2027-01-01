@@ -2336,6 +2336,40 @@ R3 n3 0 10k
     }
 
     #[test]
+    fn auto_connect_reads_initializers_and_non_ansi_bus_declarations() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "auto\nVdd vdd 0 1\nVa a 0 1\nV0 b_0 0 0\nV1 b_1 0 1\nRq q 0 1k\n.tran 1p 10p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"auto_connect":true}}"#,
+        );
+        for body in [
+            "(input a, output reg q = 0); always @* q = a;",
+            "(input a, output reg q = 1'b0); always @* q = a;",
+            "(a,b,q); input a; input [1:0] b; output q; assign q = b[1];",
+        ] {
+            b.put("dut.sv", &format!("module sar{body} endmodule"));
+            let out = success(b.cosim(
+                "dut.sp",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--probe",
+                    "v(q)",
+                ],
+            ));
+            assert!(
+                (scalar(&out, "v(q)") - 1000. / 1050.).abs() < 1e-14,
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
     fn auto_connect_rejects_ascending_sv_even_with_width_only_celox_ports() {
         let b = Bench::new();
         // Exercise the normalized V4 declaration even without the companion.

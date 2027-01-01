@@ -344,61 +344,6 @@ impl Cards<'_> {
     }
 }
 
-// Only discover names and shapes here. The normal ACMI pass still validates
-// the selected top, widths, directions, wire pads and Norton declarations.
-fn top_ports(words: &[&str], top: &str) -> Result<Option<BTreeMap<String, usize>>> {
-    let Some(declarations) = ports::top_port_list(words, top)? else {
-        return Ok(None);
-    };
-    let error = || {
-        format!(
-            "COSIM-AUTO-CONNECT: expected simple top ports with literal zero-based ranges on {top}"
-        )
-    };
-    let mut ports = BTreeMap::new();
-    let mut packed = 0;
-    let mut rest = declarations;
-    while !rest.is_empty() {
-        let comma = ports::boundary(rest, &[","]);
-        let declaration = &rest[..comma];
-        rest = rest.get(comma + 1..).unwrap_or_default();
-        let declaration = &declaration[..ports::boundary(declaration, &["="])];
-        let range = |n: &str| -> Result<usize> {
-            n.parse::<usize>()
-                .ok()
-                .filter(|&n| n < 65536)
-                .map(|n| n + 1)
-                .ok_or_else(|| error().into())
-        };
-        let (prefix, name, unpacked) = match declaration {
-            [prefix @ .., name, "[", "0", ":", n, "]"] => (prefix, *name, range(n)?),
-            [prefix @ .., name] => (prefix, *name, 0),
-            _ => return Err(error().into()),
-        };
-        identifier(name)?;
-        if !prefix.is_empty() {
-            let kind;
-            (kind, packed) = match prefix {
-                [kind @ .., "[", n, ":", "0", "]"] => (kind, range(n)?),
-                _ => (prefix, 0),
-            };
-            if kind
-                .iter()
-                .any(|w| matches!(*w, "[" | "]" | "(" | ")" | "=" | "." | "`"))
-            {
-                return Err(error().into());
-            }
-        }
-        if ports
-            .insert(name.to_owned(), packed.max(unpacked))
-            .is_some()
-        {
-            return Err(format!("COSIM-AUTO-CONNECT: ambiguous port {top}.{name}").into());
-        }
-    }
-    Ok(Some(ports))
-}
-
 pub(super) fn discover(
     flags: &crate::cosim::Flags,
     includes: &[std::path::PathBuf],
@@ -407,12 +352,12 @@ pub(super) fn discover(
     let top = flags.get("--top").ok_or("auto_connect requires --top")?;
     let Some(controller) = &map.controller else {
         return ports::inspect_project(flags, includes, map, |words| {
-            top_ports(words, top)?.ok_or_else(|| {
+            ports::inventory::top_ports(words, top)?.ok_or_else(|| {
                 format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into()
             })
         });
     };
-    let ports = top_ports(&ports::tokens(&controller.interface()?), top)?
+    let ports = ports::inventory::top_ports(&ports::tokens(&controller.interface()?), top)?
         .ok_or_else(|| format!("missing top {top}"))?;
     // Celox emits [width-1:0] regardless of the SV bounds. Apply the same
     // literal range checks to the original SV top for multi-bit ports.
@@ -424,7 +369,7 @@ pub(super) fn discover(
             &crate::cosim::HdlProject::read(flags, includes)?.paths(crate::cosim::Language::Sv),
         )?;
         let words: Vec<_> = inputs.iter().flat_map(|src| ports::tokens(src)).collect();
-        let selected = top_ports(&words, top)?;
+        let selected = ports::inventory::top_ports(&words, top)?;
         if selected.is_none() && crate::cosim::stim::veryl_top(flags, top)? {
             return Ok(ports);
         }

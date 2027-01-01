@@ -831,6 +831,8 @@ fn check_module<'a>(
     inspect_module(words, top, mapped, udn, portable, leaf, None)
 }
 
+type PortVisitor<'a> = dyn FnMut(&str, &str, &[&str], &[&str], &Ranges<'_>) -> Result<()> + 'a;
+
 fn inspect_module<'a>(
     words: &[&'a str],
     top: &str,
@@ -838,7 +840,7 @@ fn inspect_module<'a>(
     udn: &BTreeMap<String, usize>,
     portable: bool,
     leaf: Option<&hierarchy::Leaf<'_>>,
-    mut inventory: Option<&mut inventory::Inventory>,
+    mut inventory: Option<&mut PortVisitor<'_>>,
 ) -> Result<Checked<'a>> {
     legacy::package(words)?;
     let check_legacy_port = |name: &str, kind: &[&str]| -> Result<()> {
@@ -1073,7 +1075,7 @@ fn inspect_module<'a>(
                         checked.initializers.extend_from_slice(initializer);
                     }
                     if let Some(ports) = &mut inventory {
-                        ports.record(name, direction, kind, dimension, &ranges)?;
+                        ports(name, direction, kind, dimension, &ranges)?;
                         continue;
                     }
                     let mapping = mapped.get(name).map(|m| m.0);
@@ -1345,7 +1347,7 @@ fn inspect_module<'a>(
                 if let Some(ports) = &mut inventory {
                     let kind = kind
                         .ok_or_else(|| format!("unsupported port expression {top}.{external}"))?;
-                    ports.record(external, direction, kind, &[], &ranges)?;
+                    ports(external, direction, kind, &[], &ranges)?;
                     continue;
                 }
                 let mapping = mapped[external].0;

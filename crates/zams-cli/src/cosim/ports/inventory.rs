@@ -172,6 +172,55 @@ pub(super) fn literal_string(token: &str) -> Option<String> {
     Some(value)
 }
 
+// Use the same declaration walk for inventories and auto-connect. The
+// latter needs the literal dimensions before parameter evaluation.
+fn visit(words: &[&str], top: &str, visitor: &mut super::PortVisitor<'_>) -> Result<()> {
+    inspect_module(
+        words,
+        top,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+        None,
+        Some(visitor),
+    )?;
+    Ok(())
+}
+
+// Only discover names and shapes here. The normal ACMI pass still validates
+// the selected top, widths, directions, wire pads and Norton declarations.
+pub(in crate::cosim) fn top_ports(
+    words: &[&str],
+    top: &str,
+) -> Result<Option<BTreeMap<String, usize>>> {
+    if super::top_port_list(words, top)?.is_none() {
+        return Ok(None);
+    }
+    let mut ports = BTreeMap::new();
+    visit(words, top, &mut |name, _, ty, unpacked, _| {
+        crate::cosim::map::identifier(name)?;
+        let error =
+            || format!("COSIM-AUTO-CONNECT: expected a literal zero-based range on {top}.{name}");
+        let packed = &ty[boundary(ty, &["["])..];
+        let width = match (packed, unpacked) {
+            ([], []) => 0,
+            (["[", n, ":", "0", "]"], []) | ([], ["[", "0", ":", n, "]"]) => {
+                n.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n < 65536)
+                    .ok_or_else(error)?
+                    + 1
+            }
+            _ => return Err(error().into()),
+        };
+        if ports.insert(name.to_owned(), width).is_some() {
+            return Err(format!("COSIM-AUTO-CONNECT: ambiguous port {top}.{name}").into());
+        }
+        Ok(())
+    })?;
+    Ok(Some(ports))
+}
+
 /// The port map is limited to the selected top. Protect literal inputs across
 /// the entire compilation, including memories initialized in child modules.
 pub(crate) fn extract(words: &[&str], top: Option<&str>) -> Result<Inventory> {
@@ -191,15 +240,9 @@ pub(crate) fn extract(words: &[&str], top: Option<&str>) -> Result<Inventory> {
         ports: BTreeMap::new(),
         readmem,
     };
-    inspect_module(
-        words,
-        top,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        false,
-        None,
-        Some(&mut inventory),
-    )?;
+    visit(words, top, &mut |name, direction, ty, unpacked, ranges| {
+        inventory.record(name, direction, ty, unpacked, ranges)
+    })?;
     Ok(inventory)
 }
 
