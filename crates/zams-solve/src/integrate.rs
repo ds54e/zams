@@ -1227,6 +1227,7 @@ struct HistoryTolerances {
     // index with its tolerance instead of rereading the optional value.
     rows: Vec<(usize, HistoryTolerance)>,
     caps: Vec<HistoryTolerance>,
+    depletion: std::collections::BTreeMap<usize, [Node; 2]>,
     electrical: Option<ElectricalStencil>,
 }
 
@@ -7138,12 +7139,6 @@ impl Simulator {
                     let h2 = previous.time - older.time;
                     let (q1, q2) = (&previous.q, &older.q);
                     let score = self.dd3_scorer(method, restart, [h, h1, h2]);
-                    let score_row = |i: usize, tol: &HistoryTolerance, d| {
-                        let roundoff = c
-                            .diode_charge_roundoff(i, &first)
-                            .max(c.linear_charge_roundoff(i, &first, &last));
-                        score(i, [qe[i], q[i]], tol, d, roundoff)
-                    };
                     // KCL needs the sum of incident charges, but a large DC
                     // charge on one branch must not set the LTE tolerance of
                     // another. Reconstruct each capacitor's own stencil from
@@ -7181,9 +7176,33 @@ impl Simulator {
                                 atol,
                                 rows,
                                 caps,
+                                depletion: c.depletion_rows(),
                                 electrical,
                             })
                         }
+                    };
+                    let check_depletion =
+                        !tolerances.depletion.is_empty() && !restart && self.limit_dc_bias();
+                    let score_row = |i: usize, tol: &HistoryTolerance, d| {
+                        let roundoff = c
+                            .diode_charge_roundoff(i, &first)
+                            .max(c.linear_charge_roundoff(i, &first, &last));
+                        // Use the ordinary device charge tolerance only when
+                        // the whole stencil is reverse biased. A forward or
+                        // recovery sample retains the tight current check.
+                        let storage;
+                        let tol = if check_depletion
+                            && tolerances.depletion.get(&i).is_some_and(|&[p, n]| {
+                                [&older.x[..], &previous.x, &first, &last]
+                                    .into_iter()
+                                    .all(|x| voltage(x, p) < voltage(x, n))
+                            }) {
+                            storage = HistoryTolerance::new(c, i, None, &self.config);
+                            &storage
+                        } else {
+                            tol
+                        };
+                        score(i, [qe[i], q[i]], tol, d, roundoff)
                     };
                     // TRAL can repair the start charge alone, without
                     // returning a replacement for the two older samples.

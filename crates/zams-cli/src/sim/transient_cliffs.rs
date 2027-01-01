@@ -5,6 +5,10 @@ use crate::zwf::Reader;
 use std::{fs, io};
 
 fn transient(deck: &str, probes: &str, max_steps: u64) -> Result<f64> {
+    Ok(transient_wave(deck, probes, max_steps)?.0)
+}
+
+fn transient_wave(deck: &str, probes: &str, max_steps: u64) -> Result<(f64, Vec<u8>)> {
     let dir = Scratch::new()?;
     let netlist = dir.0.join("circuit.sp");
     fs::write(&netlist, deck)?;
@@ -36,7 +40,7 @@ fn transient(deck: &str, probes: &str, max_steps: u64) -> Result<f64> {
     let steps = Reader::open(io::Cursor::new(&serial.0))?.rows() - 1;
     assert!((1..=max_steps).contains(&steps), "{steps} steps for {deck}");
     assert!(serial == run(4)?, "1T and 4T differ for {deck}");
-    Ok(f64::from_bits(serial.1))
+    Ok((f64::from_bits(serial.1), serial.0))
 }
 
 #[test]
@@ -126,6 +130,72 @@ Vm m 0 0
         assert!((reference - volts).abs() < 1e-6);
         let value = transient(&deck, "v(p,m),i(Vm)", limit)?;
         assert!((value - reference).abs() < 1e-6, "{value} vs {reference}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2387_mains_bridge_releases_ringing_after_diode_recovery() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let run = |tt: &str, limit| -> Result<_> {
+        let deck = format!(
+            "mains transformer with leakage, bridge
+V1 a 0 SIN(0 325 50)
+Rp a b 5
+L1 b 0 10
+L2 c e 50m
+K1 L1 L2 0.995
+D1 c p dm
+D2 e p dm
+D3 0 c dm
+D4 0 e dm
+Rg e 0 1meg
+Co p 0 1000u
+Rl p 0 100
+.model dm D(is=1e-9 rs=0.03 cjo=50p n=1.7 {tt})
+.tran 50u 9m
+.save v(p)
+.meas tran vp find v(p) at=9m
+.end"
+        );
+        let start = Instant::now();
+        let (vp, bytes) = transient_wave(&deck, "v(p),v(c,e),i(l2)", limit)?;
+        Ok((vp, bytes, start.elapsed()))
+    };
+    let (control, _, baseline) = run("", 140_000)?;
+    assert!((control - 22.71637).abs() < 1e-4);
+    for (tt, output, recovery, swing) in [
+        ("tt=1f", control, 0.000746, 4.65),
+        ("tt=2u", 22.71514, 0.013763, 6.20),
+    ] {
+        let (vp, bytes, elapsed) = run(tt, 200_000)?;
+        assert!((vp - output).abs() < 1e-4, "{tt}, {vp}");
+        // Allow scheduling jitter alongside the deterministic step bounds.
+        assert!(
+            elapsed < 3 * baseline + Duration::from_secs(1),
+            "{tt}, {elapsed:?} vs {baseline:?}"
+        );
+        let mut wave = Reader::open(io::Cursor::new(bytes))?;
+        let n = wave.rows();
+        let time = wave.samples(0, 0..n)?;
+        let at = |t| time.partition_point(|&x| x < t);
+        assert_eq!(time.last(), Some(&9e-3));
+        let tail = time.len() - at(6e-3);
+        assert!(tail < 1000, "{tt}, {tail} points after 6 ms");
+        // Pre-change accepted-grid extrema. Check the reverse current
+        // pulse and the envelope separately from the oscillation phase.
+        let secondary = wave.samples(2, 0..n)?;
+        let ring = &secondary[at(4.1e-3)..at(4.105e-3)];
+        let high = ring.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let low = ring.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((high - low - swing).abs() < 0.1, "{tt}, {low}..{high}");
+        let current = wave.samples(3, 0..n)?;
+        let peak = current[at(4.05e-3)..at(4.09e-3)]
+            .iter()
+            .copied()
+            .fold(0., f64::max);
+        assert!((peak - recovery).abs() < 0.02 * recovery, "{tt}, {peak}");
     }
     Ok(())
 }

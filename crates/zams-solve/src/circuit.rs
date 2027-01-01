@@ -18310,6 +18310,43 @@ impl Circuit {
             .get(&i)
             .map_or(&[], Vec::as_slice)
     }
+
+    // On a row storing just one junction's charge, TT * GMIN can be
+    // the entire linear diagonal. It is not the capacitance of the
+    // depletion region. Keep mixed storage and avalanche on the strict
+    // bias limit, even if a series resistance hides the junction.
+    pub(crate) fn depletion_rows(&self) -> BTreeMap<usize, [Node; 2]> {
+        let mut rows = BTreeMap::new();
+        if !self.has_diffusion() {
+            return rows;
+        }
+        let mut counts = vec![0usize; self.physical_unknowns()];
+        for Device(dev) in &self.core.devices {
+            if dev.has_nonlinear_charge() {
+                for &pin in dev.nodes() {
+                    let row = self.residual_row(pin);
+                    if row != GROUND {
+                        counts[row.0] += 1;
+                    }
+                }
+            }
+        }
+        for d in &self.core.diodes {
+            if d.gmin_cap == 0. || d.diffusion_only || d.breakdown.is_some() {
+                continue;
+            }
+            for pin in [d.p, d.n] {
+                let row = self.residual_row(pin);
+                if row != GROUND
+                    && counts[row.0] == 1
+                    && self.linear_capacitance(row.0) == Some(d.gmin_cap)
+                {
+                    rows.insert(row.0, [d.p, d.n]);
+                }
+            }
+        }
+        rows
+    }
     // A voltage constraint (including an ammeter) may carry the entire
     // diffusion current even when neither terminal voltage alternates.
     #[inline]
