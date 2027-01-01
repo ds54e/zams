@@ -3627,6 +3627,10 @@ impl<'a> DcSearch<'a> {
             cold_init: false,
             ..self.terms.sweep_probe()
         };
+        let previous = DcTerms {
+            swept: Some((source, start)),
+            ..probe
+        };
         let mut local = Vec::new();
         let mut tangents = None;
         for block in blocks {
@@ -3663,13 +3667,7 @@ impl<'a> DcSearch<'a> {
             let (last, current) = match &tangents {
                 Some(pair) => pair,
                 None => tangents.insert((
-                    self.sweep_tangent(
-                        old,
-                        DcTerms {
-                            swept: Some((source, start)),
-                            ..probe
-                        },
-                    )?,
+                    self.sweep_tangent(old, previous)?,
                     self.sweep_tangent(&root, probe)?,
                 )),
             };
@@ -3749,7 +3747,22 @@ impl<'a> DcSearch<'a> {
                 root = self.newton(&x, probe)?;
                 tangents = None;
             } else if changed {
-                return Err(error("DC sweep lost the previous feedback branch"));
+                // No same-orientation continuation reached the target. A
+                // switched input can reverse the determinant even with the
+                // feedback state frozen. Exchange only the block coordinates
+                // and require the sign to follow the external bias at both
+                // states. A jump to a middle branch follows the state instead.
+                let mut at_start = old.to_vec();
+                let mut at_target = root.clone();
+                for &(_, j) in block {
+                    at_start[j] = root[j];
+                    at_target[j] = old[j];
+                }
+                if orientation(&self.sweep_tangent(&at_target, probe)?, &mut local) != -before
+                    || orientation(&self.sweep_tangent(&at_start, previous)?, &mut local) != before
+                {
+                    return Err(error("DC sweep lost the previous feedback branch"));
+                }
             }
         }
         Ok(root)

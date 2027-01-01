@@ -94,6 +94,27 @@ fn dc(cards: &str, probes: &str) -> Vec<Vec<f64>> {
 }
 
 #[test]
+fn switched_conductance_can_reverse_the_block_determinant() {
+    // The series resistors contribute 0.5 mS at a. Switching in -1.5 mS
+    // leaves a unique solution at each bias, with opposite orientations.
+    let circuit = "V1 c 0 0
+I1 0 a 100u
+R1 a b 1k
+R2 b 0 1k
+B1 a 0 I={-1.5m*(v(c)>0.5)*v(a)}";
+    for (sweep, biases) in [("0 1 1", [0., 1.]), ("1 0 -1", [1., 0.])] {
+        let rows = dc(&format!("{circuit}\n.dc V1 {sweep}"), "v(a),v(b)");
+        assert_eq!(rows.len(), 2);
+        for (row, c) in rows.iter().zip(biases) {
+            assert_eq!(row[0], c);
+            let a = if c == 0. { 0.2 } else { -0.1 };
+            assert!((row[1] - a).abs() < 1e-9, "{row:?}");
+            assert!((row[2] - a / 2.).abs() < 1e-9, "{row:?}");
+        }
+    }
+}
+
+#[test]
 fn leakage_supported_state_ends_at_the_current_crossing() {
     // At a=1.3, b=0.9 the two saturated devices carry equal currents
     // at 0.58218 V. Below this bias the two off devices pin b to VDD/2.
