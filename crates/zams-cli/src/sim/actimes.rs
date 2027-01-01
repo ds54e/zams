@@ -318,6 +318,7 @@ fn settlement(
     // roundoff-sized samples on both intervals. A short landing alone must
     // not enlarge the allowance, nor hide drift over the print interval.
     let mut quiet_rates = BTreeSet::new();
+    let mut roundoff_rates = BTreeSet::new();
     if let (Some(bias), [.., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
         let h = h1.max(t1 - t0);
         for (Node(i), scale) in sim.accepted_rate_scales() {
@@ -327,12 +328,16 @@ fn settlement(
             // shorter step. Its interval integral uses the endpoint mean.
             // Check both means and cap even the uncentered excursion over
             // a print interval so large ringing cannot masquerade as rest.
-            let quiet = rates.iter().all(|v| v.abs() <= bound)
+            let within_roundoff = rates.iter().all(|v| v.abs() <= bound);
+            let quiet = within_roundoff
                 || history.trap_steps >= 2
                     && alternates(rates, bound)
                     && rates.iter().all(|v| v.abs() * window <= DV_RECAPTURE_TOL);
             if bias[i] == 0. && residual[i] == c[i] && quiet {
                 quiet_rates.insert(i);
+                if within_roundoff {
+                    roundoff_rates.insert(i);
+                }
             }
         }
     }
@@ -340,7 +345,11 @@ fn settlement(
     // while its own AC column still contains the oscillating rate.
     if !quiet_rates.is_empty() {
         for Node(i) in sim.circuit.nonlinear_rate_rows() {
-            quiet_rates.remove(&i);
+            if !roundoff_rates.contains(&i)
+                || !sim.circuit.quiet_current_rate(Node(i), sim.time, &sim.x)
+            {
+                quiet_rates.remove(&i);
+            }
         }
     }
     let filtered = |(i, &v): (usize, &f64)| if quiet_rates.contains(&i) { 0. } else { v };

@@ -16031,6 +16031,48 @@ impl Circuit {
         })
     }
 
+    /// Check whether differencing roundoff in a private current-law rate
+    /// leaves both KCL and the small-signal stamp within current tolerance.
+    pub fn quiet_current_rate(&self, rate: Node, t: f64, x: &[f64]) -> bool {
+        if self.derivative(rate.0).is_none_or(|d| d.flux) || x.len() != self.core.init.len() {
+            return false;
+        }
+        let mut zero = x.to_vec();
+        zero[rate.0] = 0.;
+        let mut local = Vec::new();
+        let mut live = LocalStamp::default();
+        let mut rest = LocalStamp::default();
+        let tol = self.current_tolerance();
+        for device in &self.core.devices {
+            let dev = &*device.0;
+            let Some(col) = dev.nodes().iter().position(|&n| n == rate) else {
+                continue;
+            };
+            if dev.behavioral_source().is_none() {
+                return false;
+            }
+            evaluate(dev, t, x, EvalMode::SAMPLE, &mut local, &mut live);
+            evaluate(dev, t, &zero, EvalMode::SAMPLE, &mut local, &mut rest);
+            // Reject a vanishing multiplier even if the output is zero.
+            // Compare the terminal response to each unit AC input as well.
+            let m = local.len();
+            if live.jf[col] == 0.
+                || live.jf[col] != rest.jf[col]
+                || live.jq != rest.jq
+                || !live.f[0].is_finite()
+                || !rest.f[0].is_finite()
+                || (live.f[0] - rest.f[0]).abs() > tol
+                || !live.jf[..m]
+                    .iter()
+                    .zip(&rest.jf)
+                    .all(|(a, b)| (a - b).abs() <= tol)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn derivative(&self, row: usize) -> Option<&Derivative> {
         let pairs = &self.core.q.derivatives;
         pairs
@@ -19355,9 +19397,11 @@ impl Circuit {
     // launch row. Its arrival row belongs to a later interval.
     pub(crate) fn delay_launch_inputs(&self) -> impl Iterator<Item = (Node, Node)> + '_ {
         self.tap_histories().flat_map(|(tap, _)| {
-            self.core.g.row(tap.a.0).iter().filter_map(move |&(j, g)| {
-                (j != tap.a.0 && g != 0.).then_some((Node(j), tap.a))
-            })
+            self.core
+                .g
+                .row(tap.a.0)
+                .iter()
+                .filter_map(move |&(j, g)| (j != tap.a.0 && g != 0.).then_some((Node(j), tap.a)))
         })
     }
 
