@@ -298,6 +298,21 @@ class WorkspaceGraph(GateTest):
                 self.write(path, code)
                 self.dag("--base", self.base, error=path + ": added restricted")
 
+    def test_build_sha_lookup_is_limited_to_one_in_cli_build_script(self):
+        build = "crates/zams-cli/build.rs"
+        lookup = 'let _ = std::env::var("ZAMS_BUILD_SHA");'
+        self.write(build, "fn main() {" + lookup + "}")
+        self.dag("--base", self.base)
+        base = self.commit()
+        for extra in (lookup, lookup.replace("ZAMS_BUILD_SHA", "ZAMS_OTHER")):
+            with self.subTest(extra=extra):
+                self.write(build, "fn main() {" + lookup + extra + "}")
+                self.dag("--base", base, error=build + ": added restricted")
+        self.write(build, "fn main() {" + lookup + "}")
+        other = "crates/zams-api/build.rs"
+        self.write(other, "fn main() {" + lookup + "}")
+        self.dag("--base", base, error=other + ": added restricted")
+
     def test_build_scripts_and_external_module_tree(self):
         build = "crates/zams-api/build.rs"
         self.write(build, "extern crate core; fn main() {}")

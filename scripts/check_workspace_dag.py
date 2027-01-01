@@ -341,6 +341,11 @@ def census(members, base, track, post_f4b):
             if current and (path not in previous or before[path]):
                 old = read_source(path, before[path]) if path in previous else ""
                 added = current - restricted(old)
+                # Permit one build-time lookup of the existing CI commit key.
+                # It still counts toward the CLI's overall environment ceiling.
+                if (name == "zams-cli" and path == Path("crates/zams-cli/build.rs")
+                        and current["ZAMS_BUILD_SHA"] == 1):
+                    added.pop("ZAMS_BUILD_SHA", None)
                 if name == "zams-lin" and added:
                     added -= moved_assertions(path, read_source(path), before, after)
                 check_growth(name, path, added)

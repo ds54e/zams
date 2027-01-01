@@ -284,6 +284,17 @@ class PublicWorkflows(unittest.TestCase):
         self.assertEqual(included, [("cli", "macos", "aarch64", "macos-15")])
         self.assertEqual(len(packages) * len(platforms) + len(included), 10)
 
+    def test_release_build_passes_commit_to_linux_container(self):
+        build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
+        env = re.search(r"^    env:\n((?:      .+\n)+)", build, re.MULTILINE)
+        self.assertIsNotNone(env)
+        self.assertIn("      ZAMS_BUILD_SHA: ${{ github.sha }}", env[1].splitlines())
+        docker, = [line for line in build.replace("\\\n", " ").splitlines()
+                   if line.strip().startswith("docker run ") and "scripts/build_linux_release.sh" in line]
+        args = shlex.split(docker)
+        options = args[:args.index("$MANYLINUX_IMAGE")]
+        self.assertIn(("-e", "ZAMS_BUILD_SHA"), zip(options, options[1:]))
+
     def test_release_runner_toolchains_are_isolated(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
         self.assertIn("PACKAGE: ${{ matrix.package }}", build)
