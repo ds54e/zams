@@ -4374,6 +4374,64 @@ B1 c 0 I=v(c)>0.5 ? 1m : 0
     }
 
     #[test]
+    fn sg13g2_psp103_dc_cascode_at_one_femtoamp() -> Result<()> {
+        let bundle = crate::env_compat::osdi_dir(None)?;
+        let psp = bundle.join("osdi/psp103.osdi");
+        let models = bundle.join("pdk_models/ihp-sg13g2-models/models/cornerMOSlv.lib");
+        if !psp.is_file() || !models.is_file() {
+            eprintln!("optional SG13G2 test skipped, missing PSP103 or cornerMOSlv.lib");
+            return Ok(());
+        }
+        let dir = Scratch::new()?;
+        let path = dir.0.join("casc.sp");
+        fs::write(
+            &path,
+            format!(
+                r#"SG13G2 cascode, DC sources only
+.lib "{}" mos_tt
+Vdd vdd 0 1.2
+Vg g 0 0.5
+Vc vc 0 0.9
+Vb bp 0 0.72
+X1 m g 0 0 sg13_lv_nmos w=10u l=0.3u ng=1 m=2
+X2 o vc m 0 sg13_lv_nmos w=10u l=0.2u ng=1 m=1
+X3 o bp vdd vdd sg13_lv_pmos w=20u l=0.5u ng=1 m=2
+Rl o q 20k
+Vq q 0 0.6
+Cl o 0 100f
+.tran 20p 1n
+.options reltol=1e-6 abstol=1e-15
+.end"#,
+                models.display()
+            ),
+        )?;
+        let flags = [("--osdi".into(), psp.to_str().unwrap().into())].into();
+        let run = |workers| -> Result<_> {
+            let (mut sim, stop) = start_deck(&path, &flags, workers)?;
+            let [rel, abs, _] = sim.circuit.newton_tolerances();
+            assert_eq!((rel, abs), (1e-6, 1e-15));
+            let out = sim.circuit.node("o").unwrap();
+            let bp = sim.circuit.node("bp").unwrap();
+            let dc = sim.voltage(out);
+            assert!((dc - 0.02408555).abs() < 5e-9);
+            let mut trace = Vec::new();
+            while sim.time < stop {
+                assert!(sim.stats.accepted < 56);
+                record_step(&mut sim, stop, &mut trace)?;
+                assert_eq!(sim.stats.rejected, 0);
+                assert!((sim.voltage(out) - dc).abs() < 1e-12);
+            }
+            assert_eq!(sim.stats.accepted, 56);
+            // The external gate has no stored charge. Re-sample its
+            // physical KCL independently of Newton's convergence test.
+            assert!(sim.circuit.flow(stop, &sim.x)?[bp.0].abs() <= abs);
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
     fn negative_cap_clamp_requires_a_complete_positive_capacitance() {
         for bad in [
             "1garbage", "1foo", "-1f", "0", "nan", "inf", "1e999", "1e-999", "1megmore", "1pFx",

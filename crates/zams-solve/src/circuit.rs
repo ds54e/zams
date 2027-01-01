@@ -18228,6 +18228,37 @@ impl Circuit {
         }
     }
 
+    // A native access resistance can amplify the rounding of a private
+    // voltage beyond ABSTOL. An independent grounded source with no
+    // current consumers has a unit column in just one KCL. Recover its
+    // current at the rounded voltages and let a fresh iteration verify it.
+    fn refine_rail_currents(&self, w: &Workspace, y: &mut [f64], held: &mut Vec<usize>) {
+        if w.floating.is_some() || !self.core.shorts.is_empty() || self.evolution.is_some() {
+            return;
+        }
+        let flow = &w.newton_scratch.flow;
+        for law in &self.core.kvl {
+            if law.source.is_none() || law.control_term.is_some() {
+                continue;
+            }
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            let Some((Node(row), sign)) = circuit_components::grounded_rail(p, n) else {
+                continue;
+            };
+            let r = flow.r[row];
+            let tol = self.current_tolerance() + self.core.tolerances[0] * flow.scale[row];
+            if r.abs() > tol
+                && !self.differential(row)
+                && w.transient_roundoff(row, y, &self.core, None)
+                    .is_some_and(|floor| r.abs() <= floor)
+                && !self.branch_used_by_other_element(law)
+            {
+                y[law.row.0] -= sign * r;
+                held.push(law.row.0);
+            }
+        }
+    }
+
     fn voltage_source_roundoff(
         &self,
         w: &Workspace,
@@ -22757,6 +22788,7 @@ impl Circuit {
             let mut refined_dc = false;
             let mut jump_anchor = Vec::new();
             let mut last_delta = None;
+            let mut held_currents = Vec::new();
             let mut iteration = |iter,
                                  x: &[f64],
                                  w: &mut Workspace,
@@ -23234,6 +23266,12 @@ impl Circuit {
                 } else {
                     1.
                 };
+                // Keep the recovered currents for one trial only. Their
+                // columns cannot affect any other equation. The ordinary
+                // update, unlimited KCL and rank checks still apply.
+                for i in held_currents.drain(..) {
+                    y[i] = x[i];
+                }
                 let check_update = !was_limited && sweep_scale == 1.;
                 let mut corrected = false;
                 if self.traits().osdi && check_update {
@@ -23435,6 +23473,22 @@ impl Circuit {
                             ) != Some(true);
                         if !balanced || failed_defect {
                             w.invalidate_displaced_probes();
+                        }
+                        if !balanced
+                            && transient
+                            && small_update
+                            && iter >= 2
+                            && exact
+                            && !affine
+                            && !modified
+                            && !used_latent
+                            && !used_bypass
+                        {
+                            self.refine_rail_currents(w, &mut y, &mut held_currents);
+                            if !held_currents.is_empty() {
+                                *next = Tangent::Fresh;
+                                return Ok(Continue(y));
+                            }
                         }
                         // Preserve the full solver's configured certification
                         // policy when reduced Newton is disabled.
@@ -26944,6 +26998,42 @@ RL out 0 5",
                 assert_eq!(balance.is_some(), h == atol, "row {i}, history {h}");
             }
             history[i] = 0.;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_gate_drop_recovers_algebraic_supply_current_in_both_polarities() -> Result<()> {
+        // The 1 S small-signal mock quantizes the terminal current in
+        // increments of 3.55 fA at 16.5 V. Place the load between bins.
+        let v = 16.5_f64;
+        let load = 4000. * (v.next_up() - v) + 1.15e-15;
+        for sign in [1., -1.] {
+            let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+            b.set_newton_tolerances(1e-6, 1e-15, 1e-6)?;
+            let [rail, gate] = ["rail", "gate"].map(|s| b.node(s));
+            let (p, n) = if sign > 0. {
+                (rail, GROUND)
+            } else {
+                (GROUND, rail)
+            };
+            let branch = b.voltage(p, n, Source::Dc(sign * v));
+            b.add_osdi_instance("limiter", &[], &[], &[], &[rail, gate], 25.)?;
+            b.current(gate, GROUND, Source::Dc(load));
+            b.capacitor(gate, GROUND, 1e-15);
+            let c = b.build()?;
+            let mut x = c.initial();
+            x[rail.0] = v;
+            x[gate.0] = v - load;
+            x[branch.0] = -sign * load;
+            assert!(c.flow(0., &x)?[rail.0].abs() > 1e-15);
+            let mut history = vec![0.; x.len()];
+            history[gate.0] = 1e11 * (1e-15 * x[gate.0]);
+            let (y, _) = c.stage(1e-11, &x, 1e11, &history, &Backend::Auto)?;
+            assert_eq!(y[rail.0], v);
+            assert_eq!(y[gate.0], x[gate.0]);
+            assert!(c.flow(1e-11, &y)?[rail.0].abs() < 1e-25);
+            assert_eq!(y[branch.0], -sign * (v - y[gate.0]));
         }
         Ok(())
     }
