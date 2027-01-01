@@ -557,7 +557,7 @@ impl CellTape {
                 if phases.is_none() && c.has_diffusion() && c.projects_floating_kcl() {
                     c.floating_charge_groups()
                         .iter()
-                        .filter(|g| g.iter().all(|&i| !c.device_storage(i)))
+                        .filter(|g| c.recovery_load(g))
                         .cloned()
                         .collect()
                 } else {

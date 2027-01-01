@@ -787,6 +787,7 @@ struct ChargeModel {
     history_caps: Option<Vec<(Node, Node, f64)>>,
     has_diffusion: bool,
     switched_diffusion: Vec<Node>,
+    recovery_rows: std::collections::BTreeSet<Node>,
     diffusion_rows: Vec<bool>,
     diffusion_plates: BTreeMap<usize, Vec<Node>>,
     corners: Vec<(Node, Node, f64, bool)>,
@@ -4697,7 +4698,7 @@ impl CircuitBuilder {
             }
             atol[node.0] = value;
         }
-        for Node(i) in pulse_rows {
+        for &Node(i) in &pulse_rows {
             atol[i] = atol[i].max(DEVICE_CHARGE_FLOOR);
         }
         for &Node(i) in &self.auxiliary_rows {
@@ -4767,6 +4768,7 @@ impl CircuitBuilder {
             shared_caps,
             has_diffusion: diffusion_rows.contains(&true),
             switched_diffusion,
+            recovery_rows: pulse_rows,
             diffusion_rows,
             diffusion_plates,
             has_isolated_knees: corners.iter().any(|k| k.3),
@@ -18870,6 +18872,25 @@ impl Circuit {
     pub(crate) fn diffusion_row(&self, i: usize) -> bool {
         self.core.q.diffusion_rows[i]
     }
+    // Only the TT-only switched junction and the branches carrying its
+    // recovery pulse inherit the time resolution of the switching edge.
+    pub(crate) fn recovery_row(&self, i: usize) -> bool {
+        self.core.q.recovery_rows.contains(&Node(i))
+            && (self.diffusion_row(i) || self.source_branch(i) && !self.has_charge_storage(i))
+    }
+
+    // The tiny recovery step can erase the static return on a floating
+    // load behind the freewheeling inductor. Sum just those linear plates.
+    pub(crate) fn recovery_load(&self, group: &[usize]) -> bool {
+        let pins = &self.core.q.switched_diffusion;
+        !pins.is_empty()
+            && group.iter().all(|&i| !self.device_storage(i))
+            && self.core.inductors.iter().any(|&(p, n, ..)| {
+                pins.contains(&p) && group.contains(&n.0)
+                    || pins.contains(&n) && group.contains(&p.0)
+            })
+    }
+
     pub(crate) fn diffusion_plates(&self, i: usize) -> &[Node] {
         self.core
             .q
@@ -27190,6 +27211,10 @@ V4 bias 0 1"
             assert_eq!(floor("v3"), 0.);
             assert_eq!(floor("v4"), 0.);
             assert_eq!(floor("vc"), 0.);
+            for name in ["v3", "v4", "vc"] {
+                assert!(!c.recovery_row(c.branch(name).unwrap().0));
+            }
+            assert_eq!(c.recovery_row(c.branch("v1").unwrap().0), expected != 0.);
         }
         Ok(())
     }

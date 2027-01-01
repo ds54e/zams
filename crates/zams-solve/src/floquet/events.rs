@@ -62,9 +62,7 @@ impl Trial {
                 0.
             };
             small &= tangent.iter().zip(state).enumerate().all(|(i, (d, x))| {
-                let timing = if fraction > 0.
-                    && (c.diffusion_row(i) || c.source_branch(i) && !c.has_charge_storage(i))
-                {
+                let timing = if fraction > 0. && c.recovery_row(i) {
                     fraction * (x - previous[i]).abs()
                 } else {
                     0.
