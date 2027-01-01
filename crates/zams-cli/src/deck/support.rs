@@ -144,6 +144,17 @@ impl super::DeckPlan<'_> {
                 && !flags.contains_key("--autonomous")
                 && (matches!(analysis, "hb" | "hbmatch")
                     || forced && (!rf.nports.is_empty() || hb_pnoise));
+            // A companion .tran owns these controls, even when batch is
+            // currently elaborating only the driven HB step.
+            if hb && analysis == "hb" && deck.tran.is_none() && !self.batch_has_tran {
+                for key in ["method", "trannoise_fmax"] {
+                    if deck.options.contains_key(key) {
+                        return Err(crate::outcome::input(format!(
+                            "unsupported option {key} for driven HB without .tran"
+                        )));
+                    }
+                }
+            }
             let period = if forced || hb {
                 flags.get("--period").map(|s| scalar(s)).transpose()?
             } else {
