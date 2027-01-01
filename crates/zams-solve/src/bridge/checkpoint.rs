@@ -526,13 +526,7 @@ impl Timeline {
         }
         // queue_events clamps only to the ends of its interval. A projected
         // time later than delivery can only be clamped to the recording end.
-        // At a host-specified corner, the exact fixed-point stamp may differ
-        // from the DAE clock by rounding left.time + (corner - left.at).
-        let seconds = self.seconds(at);
-        // A natural left endpoint also loses up to one 64.64 quantum when
-        // converted from solver seconds before computing the host interval.
-        let rounding = 4. * f64::EPSILON * seconds + self.tick_sec * 2_f64.powi(-64);
-        Ok((projected < at || at == recorded) && (seconds - time).abs() <= rounding)
+        Ok((projected < at || at == recorded) && self.within_clock_rounding(at, time))
     }
 
     fn valid_publication(&self, e: &Publication, routes: &[GuardRoute]) -> bool {

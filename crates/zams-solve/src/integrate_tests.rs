@@ -4478,6 +4478,7 @@ fn separate_sidewall_diffusion_marks_the_intrinsic_storage_row() -> Result<()> {
     )?;
     let a = c.node("a").unwrap();
     assert!(!c.diffusion_row(a.0));
+    assert!(c.has_diode_junctions());
     // The open bottom junction still has a structural charge entry.
     // Only the conducting sidewall stores charge at this bias.
     let x = c.dc(0., &Backend::Sparse)?;
@@ -5249,6 +5250,41 @@ fn mx_trap_damps_resolved_ripple_after_commit_and_retries_overshoot() -> Result<
         assert_eq!(run(12, excursion, overshoot)?, reference);
         assert_eq!(run(20, excursion, overshoot)?, reference);
     }
+    Ok(())
+}
+
+#[test]
+fn absent_foundry_diode_preserves_active_lc_diffusion_refinement() -> Result<()> {
+    let run = |extra: &str| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "Vcc vcc 0 5
+L1 vcc out 10u
+C1 out 0 10n
+Q1 out b 0 np
+.model np npn(is=1e-14 bf=100 tf=2u)
+V1 a 0 PWL(0 0.6 1u 0.6 2u 0.3)
+R1 a b 10
+{extra}"
+        ))?;
+        let base = c.node("b").unwrap();
+        assert!(c.diffusion_row(base.0));
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 10e-9,
+            max_step: 20e-9,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        sim.advance(2e-6)?;
+        assert!(sim.stats.rejection_reasons.ringing > 0);
+        assert_eq!(sim.stats.damping_steps, 0);
+        Ok((sim.trajectory_hash, sim.stats.rejection_reasons.ringing))
+    };
+    let reference = run("")?;
+    assert_eq!(
+        reference,
+        run("D1 vcc 0 dm area=0\n.model dm D(level=3 tt=1n)")?
+    );
     Ok(())
 }
 

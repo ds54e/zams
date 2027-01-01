@@ -18584,8 +18584,13 @@ impl Circuit {
                 && !self.core.devices.is_empty()
                 && (!self.core.capacitors.is_empty() || self.has_inductors()))
     }
-    pub(crate) fn has_diode_instances(&self) -> bool {
-        !self.core.diode_instances.is_empty()
+    // The netlist registry retains even an open, zero-area instance.
+    // A sidewall can still stamp a junction independently of bottom area.
+    pub(crate) fn has_diode_junctions(&self) -> bool {
+        self.core.diode_instances.iter().any(|d| match d {
+            DiodeInstance::Standard(_) => true,
+            DiodeInstance::Foundry { junctions, .. } => !junctions.is_empty(),
+        })
     }
 
     pub(crate) fn has_diodes(&self) -> bool {
@@ -20953,10 +20958,12 @@ impl Circuit {
         end
     }
 
-    // Keep an isolated analog corner at its natural time when replaying
-    // a whole-tick digital input. This also keeps a reflected jump on its
-    // exact arrival. Never cross a second endpoint, timer or source knot.
+    // Only a smooth corner may share a whole-tick input. A reflected
+    // jump must publish at its own arrival, even on an otherwise quiet line.
     pub(crate) fn isolated_clock_corner(&self, t: f64) -> bool {
+        if self.line_jump_arrives(t) {
+            return false;
+        }
         let slack = SOURCE_SNAP_REL * t;
         let start = (t - slack).next_down();
         if self.drivers.is_corner(t) || self.line_history.iter().any(|h| h.corner(t)) {

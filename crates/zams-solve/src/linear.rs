@@ -6482,12 +6482,21 @@ fn ordered_solution(
     state_end: usize,
 ) -> Result<Vec<f64>> {
     let mut free = vec![Vec::new(); col_rows.len()];
-    let pivots = ordered_pivots(&mut rows, col_rows, retry, state_end, &mut [], |j| {
+    // A state-first retry can overturn a rank failure. Track roundoff
+    // through elimination in both blocks: a spurious rate pivot can
+    // conceal a free state just as a spurious state pivot can. Use the
+    // cutset error bounds without giving any KCL row pivot priority.
+    let mut bounds = Vec::new();
+    if state_end != 0 {
+        bounds.resize_with(col_rows.len(), CutsetColumn::default);
+    }
+    let pivots = ordered_pivots(&mut rows, col_rows, retry, state_end, &mut bounds, |j| {
         free[j].push((j, 1.))
     })?;
     constraint_back_substitution(&rows, &pivots, free)?.unique(required)
 }
 
+#[derive(Default)]
 struct CutsetColumn {
     kcl: Option<usize>,
     peaks: BTreeMap<usize, CutsetPeak>,
@@ -6606,6 +6615,17 @@ fn ordered_pivots(
         let (r, b, floor) = std::mem::take(&mut rows[pivot_id]);
         let d = r[0].1;
         pivot(d)?;
+        // Fill can inherit an earlier cancellation even if the last
+        // subtraction did not shrink both operands. Such a pivot cannot
+        // establish uniqueness on a state-first retry.
+        if state_end != 0
+            && internal[j]
+                .peaks
+                .get(&pivot_id)
+                .is_some_and(|p| d.abs() <= p.bound())
+        {
+            return Err(error("underdetermined jump state"));
+        }
         for id in incident {
             if id == pivot_id {
                 continue;
@@ -7198,6 +7218,37 @@ mod markowitz_jump_tests {
             JumpSolve::Strict,
         )?;
         Ok([x[0], x[1], x[n]])
+    }
+
+    #[test]
+    fn state_first_retry_rejects_floating_rc_common_mode() {
+        // Both C and G annihilate [1, 1, 1]. The zero state has zero
+        // residual, even if cancellation produces a spurious third pivot.
+        let c = [[11., -2., -9.], [-2., 2., 0.], [-9., 0., 9.]];
+        let g = [[1., 0., -1.], [0., 1., -1.], [-1., -1., 2.]];
+        let mut rows = Vec::new();
+        for (charge, conductance) in c.into_iter().zip(g) {
+            let charge = charge.map(|v| v * 2_f64.powi(-50));
+            let kcl = conductance.into_iter().chain(charge);
+            rows.push((charge.into_iter().enumerate().collect(), 0., 0.));
+            rows.push((kcl.enumerate().collect(), 0., 0.));
+        }
+        for verify in [false, true] {
+            let err = jump_state_and_rates(
+                rows.clone(),
+                3,
+                verify,
+                &[1, 3, 5],
+                1e-12,
+                1e-6,
+                JumpSolve::Strict,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("underdetermined jump state"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

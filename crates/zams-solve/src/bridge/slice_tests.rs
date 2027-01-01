@@ -574,7 +574,7 @@ fn ramp_history_excludes_driven_storage_and_switch_controls_require_replay() -> 
 
 #[test]
 fn whole_tick_input_reuses_a_rounded_drive_endpoint() -> Result<()> {
-    let run = |osdi_workers| -> Result<_> {
+    let run = |osdi_workers, offset| -> Result<_> {
         let mut b = CircuitBuilder::new();
         let vdd = b.node("vdd");
         let pad = b.node("pad");
@@ -583,7 +583,12 @@ fn whole_tick_input_reuses_a_rounded_drive_endpoint() -> Result<()> {
         b.resistor(pad, GROUND, 1e6);
         let mut driver = SsL2e::new(vdd, pad, GROUND, 200., Coupling::Pin4);
         driver.transition = 50e-12;
-        driver.drive(1.65e-9, crate::Logic::High, 6, 6);
+        driver.drive(
+            f64::from_bits(1.65e-9_f64.to_bits() + offset),
+            crate::Logic::High,
+            6,
+            6,
+        );
         let edge = driver.breakpoints()[1];
         b.l2e(driver);
         let cfg = Config {
@@ -599,6 +604,19 @@ fn whole_tick_input_reuses_a_rounded_drive_endpoint() -> Result<()> {
         let tick = PhysTime::at(SvTick(1700));
         group.advance(tick)?;
         let (mut replay, _, _) = group.input_checkpoint(tick, true, &mut None)?;
+        if offset != 0 {
+            // Still inside the source snap window, but too far from the
+            // host timestamp for a publication to survive restore.
+            let host = group.seconds(tick);
+            assert!(edge - host <= crate::circuit::SOURCE_SNAP_REL * host);
+            assert!(edge - host > 4. * f64::EPSILON * host);
+            assert!(group.within_clock_rounding(tick, replay.time));
+            return Ok((
+                replay.time.to_bits(),
+                replay.x[pad.0].to_bits(),
+                replay.trajectory_hash,
+            ));
+        }
         assert_eq!(replay.time, edge);
         let step = replay.step(2e-9)?.0;
         assert!(step.end - step.start > 1e-16);
@@ -608,6 +626,94 @@ fn whole_tick_input_reuses_a_rounded_drive_endpoint() -> Result<()> {
             replay.trajectory_hash,
         ))
     };
-    assert_eq!(run(1)?, run(4)?);
+    for offset in [0_u64, 10] {
+        let serial = run(1, offset)?;
+        for workers in [4, 8] {
+            assert_eq!(run(workers, offset)?, serial);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_tick_input_preserves_future_reflected_jump_across_restore() -> Result<()> {
+    let tick = PhysTime::at(SvTick(1000));
+    let run = |ulps, osdi_workers| -> Result<_> {
+        let arrival = f64::from_bits(1e-9_f64.to_bits() + ulps);
+        let build = || -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [rail, near, far, pad] = ["rail", "near", "far", "pad"].map(|s| b.node(s));
+            b.voltage(rail, GROUND, Source::Dc(1.));
+            // A matched source launches 0.5 V. The open far end reflects
+            // the entire wave, raising the near end to 1 V after two flights.
+            b.resistor(rail, near, 64.);
+            b.tline(crate::Tline {
+                p1: near,
+                n1: GROUND,
+                p2: far,
+                n2: GROUND,
+                z0: 64.,
+                td: arrival / 2.,
+            })?;
+            b.resistor(pad, GROUND, 100.);
+            b.l2e(SsL2e::new(rail, pad, GROUND, 100., Coupling::Pin4));
+            let guard = cross(
+                near,
+                Threshold::Absolute {
+                    low: 0.75,
+                    high: 0.75,
+                },
+                0,
+                0,
+                AmsDriverHandle {
+                    net: AmsSignalId(0),
+                    ordinal: 0,
+                },
+            );
+            let cfg = Config {
+                method: Method::SpiceTrap,
+                initial_step: 100e-12,
+                max_step: 100e-12,
+                osdi_workers,
+                ..Default::default()
+            };
+            let sim = Simulator::new(b.build()?, cfg, vec![guard], false)?;
+            let mut bridge = AnalogSolverBridge::new(sim, 1e-12, 64)?;
+            bridge.bind_input(9, 0)?;
+            Ok(bridge)
+        };
+        let mut live = build()?;
+        let expected = live.groups[0].project_time(arrival, true)?;
+        assert!(expected > tick);
+        assert!(live.open(SvTick(1000))?.is_empty());
+        assert!(live.settle(tick, 1, &[drive_high()])?.is_empty());
+        assert!(live.simulator().time < arrival);
+        live.seal(SvTick(1000), tick)?;
+        let mut restored = build()?;
+        restored.restore_checkpoint(&live.checkpoint()?)?;
+        let deliver = |bridge: &mut AnalogSolverBridge| -> Result<_> {
+            let batch = bridge.drain_through(expected, &[0])?;
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].at, expected);
+            bridge.seal(SvTick(1000), expected)?;
+            let mut resumed = build()?;
+            resumed.restore_checkpoint(&bridge.checkpoint()?)?;
+            assert!(resumed.open(SvTick(1001))?.is_empty());
+            Ok((
+                batch,
+                resumed.event_hash(),
+                resumed.committed_trajectory_hash(),
+            ))
+        };
+        let result = deliver(&mut live)?;
+        assert_eq!(deliver(&mut restored)?, result);
+        Ok(result)
+    };
+    for ulps in [3_u64, 6] {
+        let serial = run(ulps, 1)?;
+        for workers in [4, 8] {
+            assert_eq!(run(ulps, workers)?, serial);
+        }
+    }
     Ok(())
 }

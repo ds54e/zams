@@ -388,6 +388,15 @@ impl Timeline {
     fn seconds(&self, t: PhysTime) -> f64 {
         t.diff_sec(self.origin, self.tick_sec)
     }
+
+    // A host corner rounds left.time + (corner - left.at). A natural
+    // left endpoint may also lose one quantum on the 64.64 clock.
+    fn within_clock_rounding(&self, at: PhysTime, time: f64) -> bool {
+        let seconds = self.seconds(at);
+        let rounding = 4. * f64::EPSILON * seconds + self.tick_sec * 2_f64.powi(-64);
+        (seconds - time).abs() <= rounding
+    }
+
     // Polls and seals never clip a natural step. The experiment stop bounds
     // the noise budget and gives FINAL_STEP an accepted endpoint.
     fn natural_step_limit(&self, from: PhysTime) -> f64 {
@@ -1053,7 +1062,10 @@ impl Timeline {
         {
             let slack = (crate::circuit::SOURCE_SNAP_REL * end).min(0.25 * self.tick_sec);
             for edge in [sim.time, next] {
-                if (edge - end).abs() <= slack && sim.circuit.isolated_clock_corner(edge) {
+                if (edge - end).abs() <= slack
+                    && self.within_clock_rounding(t, edge)
+                    && sim.circuit.isolated_clock_corner(edge)
+                {
                     return Ok(edge);
                 }
             }
@@ -1069,7 +1081,10 @@ impl Timeline {
             let merged = sim
                 .circuit
                 .coincident_pulse_end(first, next, sim.config.adaptive);
-            if merged == next {
+            if merged == next
+                && self.within_clock_rounding(t, next)
+                && !sim.circuit.line_jump_arrives(next)
+            {
                 return Ok(next);
             }
         }

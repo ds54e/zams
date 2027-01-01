@@ -31,7 +31,12 @@ fn simulate(deck: &str, probes: &str, method: &str) -> Result<BTreeMap<String, f
         Ok((fs::read_to_string(json)?, fs::read(wave)?))
     };
     let serial = run("1")?;
-    assert!(serial == run("4")?, "thread-dependent result for {deck}");
+    for threads in ["4", "8"] {
+        assert!(
+            serial == run(threads)?,
+            "thread-dependent result at {threads}T for {deck}"
+        );
+    }
     object(object(&serial.0)?["measurements"])?
         .into_iter()
         .map(|(name, value)| Ok((name.to_string(), value.parse()?)))
@@ -209,6 +214,16 @@ RL p n 1k
         let v = simulate(&deck, "v(p,n),i(ls)", "")?["vend"];
         assert!((v - 18.60).abs() < 0.06, "{model} {v}");
     }
+    // Continue through the first turn-off. A zero-volt meter isolates
+    // D1's reverse peak from the other bridge leg. With a 250 ns step
+    // cap the peak is -7.71 mA. Allow 0.1 mA on the adaptive mesh.
+    let recovery = bridge.replace("D1 s p", "Vsense s x 0\nD1 x p").replace(
+        ".tran 20u 2m",
+        ".tran 20u 6m\n.meas tran ir min i(vsense) from=5m to=6m",
+    );
+    let peak = simulate(&recovery, "v(p,n),i(ls),i(vsense)", "")?["ir"];
+    assert!((peak + 7.71e-3).abs() < 0.1e-3, "{peak}");
+
     let v = simulate(b4148, "v(p,n),i(ls)", "")?["vend"];
     assert!((v - 10.03).abs() < 0.03, "{v}");
     Ok(())
