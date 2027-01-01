@@ -125,3 +125,58 @@ Vm m 0 0
     }
     Ok(())
 }
+
+#[test]
+fn issue_2389_smooth_capacitors_match_integrated_charge() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let bridge = "400 V half bridge, Coss = 40p + 2n/sqrt(1+|v|/5)
+vin in 0 400
+vg1 g1 0 pulse(0 1 1u 10n 10n 3u 10u)
+vg2 g2 0 pulse(0 1 5u 10n 10n 4u 10u)
+s1 in sw g1 0 sm
+s2 sw 0 g2 0 sm
+ca in sw C='40p+2n/sqrt(1+abs(v(in,sw))/5)'
+cb sw 0 C='40p+2n/sqrt(1+abs(v(sw))/5)'
+db sw in db
+dc 0 sw db
+l1 sw o 50u
+c1 o 0 10u ic=130
+r1 o 0 50
+.model db d(is=1e-12 n=1 rs=0.05)
+.model sm sw(vt=0.5 vh=0.1 ron=0.1 roff=10meg)
+.tran 10n 20u uic
+.meas tran vo find v(o) at=20u
+.end";
+    let charge = "Q='40p*x+20n*(sqrt(1+abs(x)/5)-1)*sgn(x)'";
+    let control = bridge
+        .replace("C='40p+2n/sqrt(1+abs(v(in,sw))/5)'", charge)
+        .replace("C='40p+2n/sqrt(1+abs(v(sw))/5)'", charge);
+    let start = Instant::now();
+    let reference = transient(&control, "v(o),v(sw)", 4200)?;
+    let baseline = start.elapsed();
+    let start = Instant::now();
+    let value = transient(bridge, "v(o),v(sw)", 4200)?;
+    let elapsed = start.elapsed();
+    assert!((reference - 139.28554956447314).abs() < 1e-8);
+    assert!((value - reference).abs() < 1e-9, "{value} vs {reference}");
+    // Allow scheduling jitter alongside the deterministic panel-work test.
+    assert!(
+        elapsed < 8 * baseline + Duration::from_secs(1),
+        "{elapsed:?} vs {baseline:?}"
+    );
+
+    let pulse = "one capacitor, one 400 V pulse
+V1 a 0 PULSE(0 400 0 1u 1u 1u 10u)
+R1 a b 100
+C1 b 0 C='100p+1n*exp(-v(b)/50)'
+.tran 5n 5u
+.meas tran q integ i(V1) from=0 to=1.5u
+.end";
+    let control = pulse.replace("C='100p+1n*exp(-v(b)/50)'", "Q='100p*x+50n*(1-exp(-x/50))'");
+    let reference = transient(&control, "v(b),i(V1)", 1100)?;
+    let value = transient(pulse, "v(b),i(V1)", 1100)?;
+    assert!((reference + 8.998370219359893e-8).abs() < 1e-18);
+    assert!((value - reference).abs() < 1e-18, "{value} vs {reference}");
+    Ok(())
+}

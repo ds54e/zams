@@ -12,13 +12,28 @@ type Checked<T> = Result<T, &'static str>;
 // a new endpoint. Cache their exact running sum and remaining panel count.
 type Cells = BTreeMap<[u64; 4], (Checked<f64>, usize)>;
 
+// Full cells form a fixed prefix, independent of the requested endpoint.
+// Key by signed segment origin (including +/-0), incoming budget and
+// unsigned distance from zero. Positive float bits sort numerically.
+type PrefixKey = (u64, usize, u64);
+#[derive(Default)]
+struct Prefixes {
+    borders: BTreeMap<PrefixKey, (f64, usize)>,
+    // Residual and Jacobian assembly often revisit exactly the same bias.
+    recent: Vec<(PrefixKey, f64, usize)>,
+}
+
 pub struct Integral {
     pub(crate) coefficient: Expr,
     knots: Vec<f64>,
     guards: Vec<Expr>,
     rounding: Vec<Expr>,
     cubic: bool,
+    monotone: bool,
     cells: OnceLock<Mutex<Cells>>,
+    prefixes: OnceLock<Mutex<Prefixes>>,
+    #[cfg(test)]
+    panels: std::sync::atomic::AtomicUsize,
 }
 
 // Only the coefficient defines the law. Keep numerical scratch out of
@@ -67,6 +82,26 @@ fn piecewise_cubic(expr: &Expr) -> bool {
     }
 }
 
+// A single path from the state through monotone functions cannot
+// hide an interior peak. An affine absolute value is split at its
+// zero by the knot plan. Reciprocals require a finite enclosure.
+fn monotone_segments(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Input(_) => true,
+        Expr::Neg(x) => monotone_segments(x),
+        Expr::Op(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+            (a.independent(false) && monotone_segments(b))
+                || (b.independent(false) && monotone_segments(a))
+        }
+        Expr::Call(f, args) => match f.as_str() {
+            "abs" => affine_law(&args[0]),
+            "exp" | "sqrt" | "tanh" => monotone_segments(&args[0]),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl Integral {
     pub(crate) fn new(coefficient: Expr) -> Self {
         let (mut guards, mut rounding) = (Vec::new(), Vec::new());
@@ -89,13 +124,18 @@ impl Integral {
         });
         knots::sort_unique(&mut knots);
         let cubic = piecewise_cubic(&coefficient);
+        let monotone = !cubic && monotone_segments(&coefficient);
         Self {
             coefficient,
             knots,
             guards,
             rounding,
             cubic,
+            monotone,
             cells: OnceLock::new(),
+            prefixes: OnceLock::new(),
+            #[cfg(test)]
+            panels: Default::default(),
         }
     }
 
@@ -152,24 +192,67 @@ impl Integral {
 
     fn smooth(&self, start: f64, end: f64, budget: &mut usize) -> Checked<f64> {
         // Four mandatory levels on [0,1] and each subsequent octave.
-        // Cover a partial cell by its binary expansion, so even the tail
-        // samples fixed subintervals and never probes beyond the domain.
+        // Only full cells can be shared across different endpoints.
         let mut sum: f64 = 0.;
         let mut width = 1. / 16.;
         let mut a = start.abs();
         let sign = end.signum();
         let end = end.abs();
+        let prefixes = self.prefixes.get_or_init(Default::default);
+        let origin = start.copysign(sign).to_bits();
+        let initial = *budget;
+        let key = |x: f64| (origin, initial, x.to_bits());
+        {
+            let cache = prefixes.lock().unwrap();
+            if let Some(&(_, result, left)) = cache.recent.iter().find(|e| e.0 == key(end)) {
+                *budget = left;
+                return Ok(result);
+            }
+            if let Some((&(_, _, bits), &(area, left))) =
+                cache.borders.range(key(a)..=key(end)).next_back()
+            {
+                a = f64::from_bits(bits);
+                sum = area;
+                *budget = left;
+            }
+        }
         while a < end {
             while a >= 32. * width {
                 width *= 2.;
             }
             let mut b = (a + width).min(f64::MAX);
-            while b > end {
-                b = a.midpoint(b);
+            let full = b <= end;
+            if !full
+                && self.monotone
+                && self
+                    .coefficient
+                    .bounds(&|_| Bounds::hull(sign * a, sign * end), Bounds::point(0.))
+                    .is_some_and(|r| r.lo.is_finite() && r.hi.is_finite())
+            {
+                // Integrate the remaining interval once with the same
+                // adaptive error and enclosure checks as a full cell.
+                b = end;
+            } else {
+                // Keep fixed dyadic samples for general laws. Moving
+                // the nodes can miss a localized feature on a slope.
+                while b > end {
+                    b = a.midpoint(b);
+                }
             }
             sum = self.cell(sign * a, sign * b, sum, budget)?;
+            if full {
+                let mut cache = prefixes.lock().unwrap();
+                if cache.borders.len() < 512 {
+                    cache.borders.insert(key(b), (sum, *budget));
+                }
+            }
             a = b;
         }
+        let mut cache = prefixes.lock().unwrap();
+        if cache.recent.len() == 8 {
+            cache.recent.remove(0);
+        }
+        cache.recent.push((key(end), sum, *budget));
         Ok(sum)
     }
 
@@ -210,6 +293,9 @@ impl Integral {
 
     fn panel(&self, a: f64, b: f64, tolerance: f64, budget: &mut usize) -> Checked<f64> {
         *budget = budget.checked_sub(1).ok_or(BUDGET)?;
+        #[cfg(test)]
+        self.panels
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Nested 3/7 Gauss-Kronrod rules use only interior nodes. A value
         // exactly on a jump belongs to the Jacobian, never to either area.
         let mid = a.midpoint(b);
@@ -392,6 +478,64 @@ fn fixed_panels_preserve_narrow_peaks_and_endpoint_slopes() -> crate::Result<()>
             assert!((charge - x - area).abs() < 1e-13, "{law} at {x}: {charge}");
             let dq = q.value(&[x + 1e-5], 0.) - q.value(&[x - 1e-5], 0.);
             assert!((dq / 2e-5 - slope).abs() < 1e-9, "{law} at {x}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2389_sweeps_reuse_borders_with_the_cold_sum_and_budget() -> crate::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    for expr in [
+        "40p+2n/sqrt(1+abs(x)/5)",
+        "100p+1n*exp(-x/50)",
+        "2n+1n*tanh(x/50)",
+    ] {
+        let mut coefficient = Expr::parse(expr)?;
+        coefficient.bind(&mut |_| Ok(Expr::Input(0)))?;
+        let law = Integral::new(coefficient.clone());
+        // Visit one new full cell per evaluation. Work over the entire
+        // sweep must equal one cold integration, including adaptive splits.
+        let mut x = 0.;
+        let mut width = 1. / 16.;
+        for i in 1..=160 {
+            if x >= 32. * width {
+                width *= 2.;
+            }
+            x += width;
+            let area = law.integrate(x)?;
+            if i == 80 || i == 160 {
+                let cold = Integral::new(coefficient.clone());
+                assert_eq!(area.to_bits(), cold.integrate(x)?.to_bits());
+                assert_eq!(
+                    law.panels.load(Relaxed),
+                    cold.panels.load(Relaxed),
+                    "{expr}"
+                );
+            }
+        }
+        let count = law.panels.load(Relaxed);
+        for x in [400., 320., 128., 96., 4., 1.] {
+            law.integrate(x)?;
+        }
+        assert_eq!(law.panels.load(Relaxed), count);
+        // A short monotone tail just beyond a cached border needs
+        // one adaptive panel, regardless of the endpoint's bit pattern.
+        law.integrate(400.21)?;
+        assert_eq!(law.panels.load(Relaxed), count + 1, "{expr}");
+        // Neither partial tails nor the opposite polarity can seed an
+        // unrelated sum. A hit must debit the original number of panels.
+        for x in [400.21, -400.21, 400.19, 400.22, -0.003, 400.21] {
+            let cold = Integral::new(coefficient.clone());
+            let mut left = 4096;
+            let mut expected = left;
+            assert_eq!(
+                law.smooth(0., x, &mut left)?.to_bits(),
+                cold.smooth(0., x, &mut expected)?.to_bits()
+            );
+            assert_eq!(left, expected);
+            assert_eq!(law.smooth(0., x, &mut 1), Err(BUDGET));
         }
     }
     Ok(())
