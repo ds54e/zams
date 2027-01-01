@@ -5283,6 +5283,10 @@ R1 a b 10
     let reference = run("")?;
     assert_eq!(
         reference,
+        run("D1 vcc 0 dm area=0\n.model dm D(level=1 tt=1n)")?
+    );
+    assert_eq!(
+        reference,
         run("D1 vcc 0 dm area=0\n.model dm D(level=3 tt=1n)")?
     );
     Ok(())

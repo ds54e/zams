@@ -219,10 +219,13 @@ RL p n 1k
     // cap the peak is -7.71 mA. Allow 0.1 mA on the adaptive mesh.
     let recovery = bridge.replace("D1 s p", "Vsense s x 0\nD1 x p").replace(
         ".tran 20u 2m",
-        ".tran 20u 6m\n.meas tran ir min i(vsense) from=5m to=6m",
+        ".tran 20u 6m\n.meas tran ir min i(vsense) from=5m to=6m\n.meas tran iend find i(vsense) at=6m",
     );
-    let peak = simulate(&recovery, "v(p,n),i(ls),i(vsense)", "")?["ir"];
+    let currents = simulate(&recovery, "v(p,n),i(ls),i(vsense)", "")?;
+    let peak = currents["ir"];
     assert!((peak + 7.71e-3).abs() < 0.1e-3, "{peak}");
+    let tail = currents["iend"];
+    assert!(tail.abs() < 1e-6, "{tail}");
 
     let v = simulate(b4148, "v(p,n),i(ls)", "")?["vend"];
     assert!((v - 10.03).abs() < 0.03, "{v}");

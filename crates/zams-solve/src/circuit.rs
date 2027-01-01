@@ -18588,7 +18588,12 @@ impl Circuit {
     // A sidewall can still stamp a junction independently of bottom area.
     pub(crate) fn has_diode_junctions(&self) -> bool {
         self.core.diode_instances.iter().any(|d| match d {
-            DiodeInstance::Standard(_) => true,
+            DiodeInstance::Standard(i) => {
+                let d = &self.core.diodes[*i];
+                d.isat > 0.
+                    || d.charge_device.is_some()
+                    || (d.area > 0. && d.breakdown.is_some_and(|b| b.amplitude > 0.))
+            }
             DiodeInstance::Foundry { junctions, .. } => !junctions.is_empty(),
         })
     }

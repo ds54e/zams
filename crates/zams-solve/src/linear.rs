@@ -6659,7 +6659,10 @@ fn ordered_pivots(
                 let old = previous.map_or(0., |(_, v)| v);
                 let change = m * a;
                 let z = old - change;
-                if z.abs() <= 2. * ROUND_OFF * old.abs() {
+                // On a state-first retry keep every nonzero remainder and
+                // its bound until pivot selection, in both blocks. Dropping
+                // one can turn a coupled row into a false singleton.
+                if z == 0. || (state_end == 0 && z.abs() <= 2. * ROUND_OFF * old.abs()) {
                     if let Some(col) = internal.get_mut(k) {
                         col.peaks.remove(&id);
                     }
@@ -6675,7 +6678,11 @@ fn ordered_pivots(
                     peak.update(from, m.abs(), a.abs() * multiplier_error);
                     // A small fill or a surviving weak coupling is not a
                     // cancellation unless the result shrank below both terms.
-                    if z.abs() < old.abs() && z.abs() < change.abs() && z.abs() <= peak.bound() {
+                    if state_end == 0
+                        && z.abs() < old.abs()
+                        && z.abs() < change.abs()
+                        && z.abs() <= peak.bound()
+                    {
                         continue;
                     }
                     col.peaks.insert(id, peak);
@@ -7224,7 +7231,20 @@ mod markowitz_jump_tests {
     fn state_first_retry_rejects_floating_rc_common_mode() {
         // Both C and G annihilate [1, 1, 1]. The zero state has zero
         // residual, even if cancellation produces a spurious third pivot.
-        let c = [[11., -2., -9.], [-2., 2., 0.], [-9., 0., 9.]];
+        assert_floating_rc_rejected([[11., -2., -9.], [-2., 2., 0.], [-9., 0., 9.]]);
+    }
+
+    #[test]
+    fn state_first_retry_rejects_floating_rc_after_diagonal_cancellation() {
+        // Removing A from A+1 leaves a unit diagonal within the stamp
+        // error bound. Dropping it makes the -1 look like a singleton.
+        for exponent in 46..=50 {
+            let a = 2_f64.powi(exponent);
+            assert_floating_rc_rejected([[a, -a, 0.], [-a, a + 1., -1.], [0., -1., 1.]]);
+        }
+    }
+
+    fn assert_floating_rc_rejected(c: [[f64; 3]; 3]) {
         let g = [[1., 0., -1.], [0., 1., -1.], [-1., -1., 2.]];
         let mut rows = Vec::new();
         for (charge, conductance) in c.into_iter().zip(g) {
