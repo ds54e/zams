@@ -705,6 +705,19 @@ impl DeviceEval for Bsim4Device {
     fn nodes(&self) -> &[Node] {
         &self.nodes
     }
+    fn insulated_gate(&self, pin: Node) -> bool {
+        // Native admission excludes gate current, gate resistance and NQS.
+        // A shared gate loses insulation if any lane also uses it as D, S,
+        // B or a private row, including aliases within the same transistor.
+        let mut gate = false;
+        for lane in &self.lanes {
+            if self.nodes[lane[0]] == pin || lane[2..].iter().any(|&i| self.nodes[i] == pin) {
+                return false;
+            }
+            gate |= self.nodes[lane[1]] == pin;
+        }
+        gate && pin != GROUND
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         Some(self.fingerprint)
     }

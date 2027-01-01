@@ -934,6 +934,11 @@ fn pair(matrix: &mut [f64], i: usize, j: usize, value: f64) {
 }
 
 impl DeviceEval for Mos1 {
+    fn insulated_gate(&self, pin: Node) -> bool {
+        let [d, g, s, b] = self.terminals;
+        // The separate Meyer stamp is not an integrable Q(V).
+        self.meyer_cox == 0. && pin == g && g != crate::GROUND && ![d, s, b].contains(&g)
+    }
     fn ac_jacobian_partial(&self, x: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
         self.ac_partial(x, axis, out);
         true

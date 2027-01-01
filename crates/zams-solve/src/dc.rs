@@ -1902,17 +1902,17 @@ impl Circuit {
         // An insulated gate controls channel current but cannot supply
         // its own KCL. Its other connections still participate as usual.
         for (i, d) in core.devices.iter().enumerate() {
-            let gate = self.insulated_gate(circuit_components::Stamp::Device(i));
+            let insulated = self.insulated_gates(circuit_components::Stamp::Device(i));
             for &node in d.0.nodes() {
-                if Some(node) != gate {
+                if !insulated(node) {
                     sets.join(node.0.min(ground), ground);
                 }
             }
         }
         for (i, layout) in core.layouts.iter().enumerate() {
-            let gate = self.insulated_gate(circuit_components::Stamp::Native(i));
+            let insulated = self.insulated_gates(circuit_components::Stamp::Native(i));
             for &row in layout.rows() {
-                if Some(Node(row)) != gate {
+                if !insulated(Node(row)) {
                     sets.join(row, ground);
                 }
             }

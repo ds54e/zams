@@ -1536,6 +1536,119 @@ mod tests {
     }
 
     #[test]
+    fn undriven_gate_level1_osdi_and_builtin_bsim4_conserve_charge() -> Result<()> {
+        let path = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        let mut oracle = None;
+        for (level, osdi) in [(1, false), (54, true), (54, false)] {
+            let mut b = CircuitBuilder::new();
+            if osdi {
+                if !path.is_file() {
+                    continue;
+                }
+                b.attach_bsim4_fixture(&path)?;
+            }
+            let calls = b.track_native_bsim4();
+            let vdd = b.node("vdd");
+            let gate = b.node("gate");
+            b.voltage(vdd, GROUND, Source::Dc(1.8));
+            b.capacitor(gate, vdd, 20e-15);
+            b.capacitor(gate, GROUND, 10e-15);
+            let pins = [vdd, gate, GROUND, GROUND];
+            if level == 1 {
+                b.mos1(Mos1::level1(crate::MosType::Nmos, pins));
+            } else {
+                b.add_osdi_instance(
+                    "nmos",
+                    &[("level".into(), 54.), ("vth0".into(), 0.45)],
+                    &[],
+                    &[("l".into(), 160e-9), ("w".into(), 1.1e-6)],
+                    &pins,
+                    27.,
+                )?;
+            }
+            let c = b.build()?;
+            assert_eq!(c.osdi_model_info(0).is_some(), osdi);
+            let q0 = c.charges_at(0., &c.initial())?[gate.0];
+            let mut reference = None;
+            for workers in [1, 4, 8] {
+                let mut worker = c.worker_clone()?;
+                worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+                let config = Config {
+                    osdi_workers: workers,
+                    backend: Backend::Sparse,
+                    max_step: 1e-10,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(worker, config, vec![], true)?;
+                let v = sim.voltage(gate);
+                eprintln!("level={level} osdi={osdi} {workers}T gate={v}");
+                assert!(sim.circuit.is_charge_row(gate.0));
+                assert_eq!(sim.circuit.dc_stats().clean_open_modes, 1);
+                assert_eq!(DcTerms::FROZEN.g.to_bits(), 0.0_f64.to_bits());
+                assert!(sim.circuit.dc_clamps().is_empty());
+                let (conductance, _) = sim.circuit.jacobians(0., &sim.x)?;
+                assert!(conductance.row(gate.0).iter().all(|&(_, g)| g == 0.));
+                if level == 1 {
+                    assert!((v - 1.2).abs() < 1e-12);
+                } else if osdi {
+                    oracle = Some(v);
+                } else if let Some(expected) = oracle {
+                    assert!((v - expected).abs() < 1e-8);
+                }
+                let mut bits = Vec::new();
+                for t in [0., 1e-10, 2e-10] {
+                    if t > 0. {
+                        sim.advance(t)?;
+                    }
+                    let q = sim.circuit.charges_at(t, &sim.x)?;
+                    assert!((q[gate.0] - q0).abs() < 1e-21);
+                    bits.extend(sim.x.iter().chain(&q).map(|x| x.to_bits()));
+                }
+                assert_eq!(*reference.get_or_insert_with(|| bits.clone()), bits);
+            }
+            assert_eq!(calls().0 > 0, level == 54 && !osdi);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_bsim4_gate_roles_are_exclusive_across_lanes() -> Result<()> {
+        let deck = ".model n nmos level=54 rbodymod=1 tnoimod=1
+V1 dd 0 1.8
+M1 dd a 0 0 n
+M2 dd b 0 0 n
+M3 dd a 0 0 n
+C1 a dd 1p
+C2 b 0 1p";
+        let mut c = parse_netlist(deck)?;
+        let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap());
+        assert_eq!(c.core.bsim4_batches.len(), 1);
+        assert_eq!(c.unreferenced_nodes(), ["a", "b"]);
+        c.plan_floats(FloatPolicy::StrictConductive, &[])?;
+        assert!(c.dc(0., &Backend::Sparse).is_err());
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert!(c.is_charge_row(a.0) && c.is_charge_row(b.0));
+        assert_eq!(c.charge_closure.as_ref().unwrap().components.len(), 2);
+
+        for extra in [
+            "M4 a dd 0 0 n",
+            "M4 dd dd a 0 n",
+            "M4 dd dd 0 a n",
+            "M4 a a 0 0 n",
+            "R1 a 0 1e15",
+            "V2 a 0 0.3",
+        ] {
+            let mut c = parse_netlist(&format!("{deck}\n{extra}"))?;
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(!c.is_charge_row(a.0) && c.is_charge_row(b.0), "{extra}");
+        }
+        let mut c = parse_netlist(&format!("{deck}\nI1 a 0 1e-18"))?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert!(c.charge_closure.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn insulated_gate_closure_preserves_real_leakage_and_vetoes_drives() -> Result<()> {
         let deck = "V1 vdd 0 1.8\nM1 y gate 0 0 n\n.model n nmos(level=1 vto=0.4)\nR1 y vdd 1k\nC1 gate vdd 2f\nC2 gate 0 1f";
         for extra in [

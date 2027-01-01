@@ -205,34 +205,30 @@ impl Circuit {
     // Identify the owning stamp, never just its terminal numbers or a
     // locally vanishing derivative. Reject tied pins and gate-resistance
     // models whose external gate does not own all the terminal charge.
-    pub(super) fn insulated_gate(&self, stamp: Stamp) -> Option<Node> {
-        let [d, g, s, b] = match stamp {
-            Stamp::Device(i) => {
-                let models = &self.core.mos1_group;
-                let k = models.binary_search_by_key(&i, |m| m.0).ok()?;
-                let m = &models[k].1;
-                // The separate Meyer stamp is not an integrable Q(V).
-                if m.meyer_cox != 0. {
-                    return None;
-                }
-                m.terminals
-            }
-            Stamp::Native(i) => {
-                let r = &self.core.recipes.get(i)?.0;
-                let family = if r.uic_bsim4() {
-                    Bsim::Bsim4
-                } else if zams_osdi::mos::is_bsim3(&r.model) {
-                    Bsim::Bsim3
-                } else {
-                    return None;
-                };
-                if !insulated_bsim_gate(family, |key| r.selector(key, 0.)) {
-                    return None;
-                }
-                self.osdi_mos_terminals(i)?
-            }
-            _ => return None,
+    pub(super) fn insulated_gates(&self, stamp: Stamp) -> impl Fn(Node) -> bool + '_ {
+        let gate = match stamp {
+            Stamp::Native(i) => self.insulated_osdi_gate(i),
+            _ => None,
         };
+        move |pin| match stamp {
+            Stamp::Device(i) => self.core.devices[i].0.insulated_gate(pin),
+            _ => Some(pin) == gate,
+        }
+    }
+
+    fn insulated_osdi_gate(&self, i: usize) -> Option<Node> {
+        let r = &self.core.recipes.get(i)?.0;
+        let family = if r.uic_bsim4() {
+            Bsim::Bsim4
+        } else if zams_osdi::mos::is_bsim3(&r.model) {
+            Bsim::Bsim3
+        } else {
+            return None;
+        };
+        if !insulated_bsim_gate(family, |key| r.selector(key, 0.)) {
+            return None;
+        }
+        let [d, g, s, b] = self.osdi_mos_terminals(i)?;
         (g != GROUND && ![d, s, b].contains(&g)).then_some(g)
     }
 
@@ -371,10 +367,10 @@ impl Circuit {
                     }
                 }
                 Stamp::Device(_) | Stamp::Native(_) => {
-                    let gate = self.insulated_gate(stamp);
+                    let insulated = self.insulated_gates(stamp);
                     for &p in pins {
                         if let Some(i) = component(p) {
-                            veto |= Some(p) != gate;
+                            veto |= !insulated(p);
                             components[i].has_gate = true;
                         }
                         veto |= series.contains(&p);

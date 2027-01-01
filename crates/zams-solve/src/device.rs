@@ -562,6 +562,11 @@ pub trait DeviceEval: Send + Sync {
     fn read_only_terminal(&self, _row: usize) -> bool {
         false
     }
+    /// True only when this node is exclusively an insulated gate of this
+    /// stamp, with no DC current and all gate storage represented by Q(V).
+    fn insulated_gate(&self, _pin: Node) -> bool {
+        false
+    }
     /// Structural support of the DC current Jacobian over all biases.
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true
