@@ -96,7 +96,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x0f";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x10";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -553,9 +553,8 @@ impl OsdiArena {
         self.capture(entry);
         let result = (|| {
             let time = 1e-9;
-            let out = self.eval_newton_with_gmin(bias, time, ANALYSIS_TRAN, self.gmin)?;
-            let (ok, max_col_sum, ground) =
-                crate::purity::charge_balance(out.scatter, out.jq, bias, out.q, 1e-9);
+            self.eval_newton_with_gmin(bias, time, ANALYSIS_TRAN, self.gmin)?;
+            let (ok, max_col_sum, ground) = self.charge_balance(bias, None, 1e-9);
             // The two residuals, limiter scratch and both Jacobians are a
             // single initialized prefix. Check replay in the same bit order,
             // including the discarded ground row and both signed zeros.
@@ -935,7 +934,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x0f");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x10");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -987,6 +986,7 @@ mod tests {
         let flags = end - 8 - 8;
         for bad in [
             corrupt,
+            replace(schema, &[15]), // wider zero-stamp retries and linear isolated charge
             replace(0, b"ZAMS-OSDI-QUAL\x0e"), // older derivative and static probes
             replace(schema, &[2]),
             replace(0, b"ZAMS-OSDI-QUAL\x03"), // valid checksum, stale probes

@@ -576,6 +576,36 @@ impl OsdiArena {
             .storage
             .values(self.model().layout.residual[usize::from(reactive)])[..=self.active_nodes()]
     }
+
+    // Read one unmerged charge from the evaluated descriptor. The loader
+    // validated the alignment and extent of each present residual slot.
+    fn descriptor_charge(&self, node: usize) -> f64 {
+        let offset = self.model().charge_offsets[node];
+        if offset == u32::MAX {
+            return 0.;
+        }
+        self.storage.values(super::Buffer::<false> {
+            off: offset as usize,
+            len: 1,
+        })[0]
+    }
+
+    pub(crate) fn isolated_charge(&self, diagonal: usize) -> f64 {
+        self.descriptor_charge(self.model().jac[diagonal].nodes.node_1 as usize)
+    }
+
+    // Static Newton loads only Q. Its separate capacitance evaluation
+    // supplies the same descriptor slots as an ordinary dynamic stamp.
+    pub(crate) fn charge_balance(
+        &self,
+        bias: &[f64],
+        static_jq: Option<&[f64]>,
+        rel_tol: f64,
+    ) -> (bool, f64, f64) {
+        let jq = static_jq.unwrap_or_else(|| self.storage.values(self.model().layout.jac[1]));
+        crate::purity::charge_balance(self, jq, bias, self.residual_with_ground(true), rel_tol)
+    }
+
     // A tied/grounded row can also contain heat or an algebraic constraint.
     // In that case recover just its electrical contributions from the ABI's
     // declared reactive residual slots. Ordinary rows use the loaded residual.
@@ -613,11 +643,8 @@ impl OsdiArena {
             } else {
                 slot as usize
             };
-            let offset = m.charge_offsets[i];
-            if rows[row].other && m.electrical[i] && offset != u32::MAX {
-                // SAFETY: Model::read checked the extent and alignment of this electrical charge
-                // field in the evaluated instance.
-                rows[row].charge += unsafe { self.storage.ptr::<f64>(offset as usize).read() };
+            if rows[row].other && m.electrical[i] {
+                rows[row].charge += self.descriptor_charge(i);
             }
         }
         balance(
@@ -837,7 +864,7 @@ impl OsdiArena {
         // from a separate evaluation, then check the actual solver stamp
         // (including its Q) from the same native history.
         let dynamic = analysis & ANALYSIS_STATIC == 0;
-        let reactive = if !dynamic && !self.scatter().shunts.is_empty() {
+        let reactive = if !dynamic && self.scatter().shunts.iter().any(|s| !s.coupling.is_empty()) {
             let jq = self
                 .eval_newton_with_gmin(bias, 0., analysis, self.gmin)?
                 .jq
@@ -858,8 +885,13 @@ impl OsdiArena {
                 columns[c as usize].push((row_of(r), [g, cap]));
             }
         }
-        let (conserved, max, ground) =
-            crate::purity::charge_balance(out.scatter, jq, bias, out.q, 1e-9);
+        // Static Newton without coupled storage supplies no C. Its backing
+        // buffer may still hold an earlier transient stamp.
+        let (conserved, max, ground) = if dynamic || reactive.is_some() {
+            self.charge_balance(bias, reactive.as_deref(), 1e-9)
+        } else {
+            (true, 0., 0.)
+        };
         if !conserved {
             return Err(invalid(format!(
                 "nonconserving charge Jacobian column, max sum {max:e}"
@@ -942,7 +974,17 @@ impl OsdiArena {
                     }
                     let expected = jac[row][kind];
                     let scale = plus.abs().max(minus.abs());
-                    if !derivative_matches(fd, expected, floor, scale, step) {
+                    // On a large standing current the summed-row allowance
+                    // can cover a real slope. Two rounded endpoints lose at
+                    // most one ulp in their difference. Check both half spans
+                    // for a resolved change in the same direction.
+                    let monotone = kind == 0 && residual_fd && expected == 0. && {
+                        let center = nominal[kind][row];
+                        let ulp = scale - scale.next_down();
+                        ((plus > center && center > minus) || (plus < center && center < minus))
+                            && (plus - minus).abs() > ulp + floor * step
+                    };
+                    if monotone || !derivative_matches(fd, expected, floor, scale, step) {
                         let which = DERIVATIVES[kind];
                         let error = || {
                             let detail = format!(
@@ -982,7 +1024,11 @@ impl OsdiArena {
                         // usual 16 epsilon for summed currents.
                         let cancelled_current = step < limit
                             && (flat || (fd - expected).abs() * step <= 64. * f64::EPSILON * scale);
+                        // A zero stamp has no small signal to recover by widening.
+                        // The local change exceeds endpoint rounding. A wider
+                        // secant could skip it entirely. Only refine inward.
                         if kind == 0
+                            && expected != 0.
                             && fd.is_finite()
                             && (cancelled_current || nqs_row || psp_terminal)
                         {
@@ -990,7 +1036,7 @@ impl OsdiArena {
                             // Quantized currents can give identical slopes at h
                             // and 2h. If one side repeats the center, check if
                             // the other sample also repeats at the next span.
-                            let plateau = if !cancelled_current || expected == 0. {
+                            let plateau = if !cancelled_current {
                                 None
                             } else if plus == nominal[kind][row] {
                                 Some(minus)

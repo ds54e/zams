@@ -3,7 +3,7 @@ use crate::abi::{
     EVAL_RET_FLAG_STOP, INIT_LIM,
 };
 use crate::arena::same_state;
-use crate::{InstanceEvalOutput, OsdiArena, OsdiError, Result, ScatterMap};
+use crate::{InstanceEvalOutput, OsdiArena, OsdiError, OsdiStateSnapshot, Result, ScatterMap};
 
 // A synthetic voltage can be outside the model's domain. A guard may
 // terminate evaluation before the stamp is complete. Retry the whole
@@ -141,21 +141,22 @@ fn write_bits(out: &InstanceEvalOutput<'_>, words: &mut Vec<u64>) {
 
 #[cfg(test)]
 pub(crate) fn conservation(scatter: &ScatterMap, jq: &[f64], rel_tol: f64) -> (bool, f64) {
-    let (ok, max, _) = charge_balance(scatter, jq, &[], &[], rel_tol);
+    let (ok, max, _) = column_sums(scatter, jq, rel_tol, |_, _| None);
     (ok, max)
 }
 
 // A symmetric negative pair accounts for a two-terminal capacitance.
 // Only its positive diagonal excess can return to implicit ground.
-// Require independent residual evidence for the entire linear row too.
+// Retain the independent residual check on the coupled network.
 fn shunt_charge(
-    scatter: &ScatterMap,
+    arena: &OsdiArena,
     jq: &[f64],
     bias: &[f64],
     q: &[f64],
     col: u32,
     excess: f64,
 ) -> Option<f64> {
+    let scatter = arena.scatter();
     let v = *bias.get(col as usize)?;
     // Tied terminals share one loaded residual. Verify reciprocity and
     // diagonal excess per descriptor before summing their predictions.
@@ -167,6 +168,15 @@ fn shunt_charge(
         .iter()
         .filter(|s| scatter.jacobian[s.diagonal].0 == col)
     {
+        // An isolated plate shares the loaded row after a tie, but is
+        // excluded from both the column excess and total charge. Its
+        // actual Q can be nonlinear and is differentiated separately.
+        if s.coupling.is_empty() {
+            let charge = arena.isolated_charge(s.diagonal);
+            predicted += charge;
+            norm += charge.abs();
+            continue;
+        }
         let mut c = jq[s.diagonal];
         predicted += c * v;
         norm += (c * v).abs();
@@ -186,12 +196,7 @@ fn shunt_charge(
         if c < 0. {
             return None;
         }
-        // Isolated diagonals contribute to the shared residual above.
-        // Their ground return is already excluded from both the column
-        // excess and the electrical charge sum.
-        if !s.coupling.is_empty() {
-            storage += c;
-        }
+        storage += c;
     }
     (storage > 0.
         && (storage - excess).abs() <= 1e-18 + 1e-9 * storage
@@ -200,11 +205,22 @@ fn shunt_charge(
 }
 
 pub(crate) fn charge_balance(
-    scatter: &ScatterMap,
+    arena: &OsdiArena,
     jq: &[f64],
     bias: &[f64],
     q: &[f64],
     rel_tol: f64,
+) -> (bool, f64, f64) {
+    column_sums(arena.scatter(), jq, rel_tol, |col, sum| {
+        shunt_charge(arena, jq, bias, q, col, sum)
+    })
+}
+
+fn column_sums(
+    scatter: &ScatterMap,
+    jq: &[f64],
+    rel_tol: f64,
+    shunt: impl Fn(u32, f64) -> Option<f64>,
 ) -> (bool, f64, f64) {
     let mut ground = 0.;
     let mut ok = true;
@@ -223,7 +239,7 @@ pub(crate) fn charge_balance(
         }
         if sum > 1e-18 + rel_tol * norm
             && sum.is_finite()
-            && let Some(storage) = shunt_charge(scatter, jq, bias, q, entries[column[0]].1, sum)
+            && let Some(storage) = shunt(entries[column[0]].1, sum)
         {
             ground -= storage;
             continue;
@@ -236,6 +252,49 @@ pub(crate) fn charge_balance(
         });
     }
     (ok, max, ground)
+}
+
+// Compare each isolated plate before summing tied pins. The centered
+// secant has O(h^2) curvature error. Restore the same history on both
+// sides so a limiter or a previous probe cannot supply the difference.
+fn diagonal_error(
+    arena: &mut OsdiArena,
+    start: &OsdiStateSnapshot,
+    bias: &[f64],
+    time: f64,
+    flags: u32,
+    rel_tol: f64,
+) -> Result<f64> {
+    let shunts = arena.scatter().shunts.clone();
+    let mut trial = bias.to_vec();
+    let mut worst = 0_f64;
+    for s in shunts.iter().filter(|s| s.coupling.is_empty()) {
+        let col = arena.scatter().jacobian[s.diagonal].0 as usize;
+        let Some(&v) = bias.get(col) else { continue };
+        arena.restore(start)?;
+        let c = arena.eval(bias, time, flags)?.jq[s.diagonal];
+        let h = 1e-6 * (1. + v.abs());
+        let (hi, lo) = (v + h, v - h);
+        let mut sample = |x| -> Result<f64> {
+            trial[col] = x;
+            arena.restore(start)?;
+            arena.eval(&trial, time, flags)?;
+            arena.check_probe_stamp()?;
+            Ok(arena.isolated_charge(s.diagonal))
+        };
+        let (plus, minus) = (sample(hi)?, sample(lo)?);
+        trial[col] = v;
+        let fd = (plus - minus) / (hi - lo);
+        let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs()) / (hi - lo);
+        let error = (fd - c).abs();
+        if !error.is_finite() {
+            return Ok(f64::INFINITY);
+        }
+        if error > 1e-18 + rel_tol * fd.abs().max(c.abs()) + roundoff {
+            worst = worst.max(error);
+        }
+    }
+    Ok(worst)
 }
 
 impl PurityReport {
@@ -309,13 +368,13 @@ impl PurityReport {
                               dst: Option<&mut Vec<u64>>|
              -> Result<bool> {
                 let out = arena.eval(v, time, flags)?;
-                let (ok, sum, _) = charge_balance(out.scatter, out.jq, v, out.q, rel_tol);
-                charge_conserved &= ok;
-                max_col_sum = max_col_sum.max(sum);
                 if let Some(dst) = dst {
                     write_bits(&out, dst);
                 }
                 let limited = out.limited;
+                let (ok, sum, _) = arena.charge_balance(v, None, rel_tol);
+                charge_conserved &= ok;
+                max_col_sum = max_col_sum.max(sum);
                 arena.check_probe_stamp()?;
                 Ok(limited)
             };
@@ -432,6 +491,19 @@ impl PurityReport {
                 repeatable &= repeats;
                 bias_independent &= independent_of_bias_history;
                 time_independent &= independent_of_time;
+            }
+            if arena.scatter().shunts.iter().any(|s| s.coupling.is_empty()) {
+                for (mode, time) in [
+                    (ANALYSIS_DC, 0.),
+                    (ANALYSIS_TRAN, 1e-9),
+                    (ANALYSIS_TRAN, 2e-9),
+                ] {
+                    for bias in [a, b] {
+                        let error = diagonal_error(arena, &start, bias, time, mode, rel_tol)?;
+                        charge_conserved &= error == 0.;
+                        max_col_sum = max_col_sum.max(error);
+                    }
+                }
             }
             arena.restore(&start)?;
             let seq = |arena: &mut OsdiArena, dst: &mut [Vec<u64>; 3]| -> Result<()> {

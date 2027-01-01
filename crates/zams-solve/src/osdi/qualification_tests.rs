@@ -30,10 +30,18 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     if (m->scale == 2 && v[0] > 30.) i->f[0] = NAN;
 #elif defined(JUNCTION)
     double x = v[0]-v[1];
-    if (m->scale == 6 || m->scale == 7) {
+    if (m->scale == 9) {
+        // A 4 nS slope rounds away at h when two branch currents cancel.
+        memset(i->f, 0, sizeof(i->f));
+        memset(i->g, 0, sizeof(i->g));
+        branch(i->f, i->g, 0, 1, (66. + 4e-9*(x - 0.05)) - 64., 4e-9);
+        return 0;
+    }
+    if (m->scale >= 6 && m->scale <= 8) {
         x -= 0.05;
         double t = x / (m->scale == 6 ? 2e-5 : 3e-6);
-        i->f[0] = 1. + 1e-8*x*exp(-t*t);
+        double standing = m->scale == 8 ? m->r : 1.;
+        i->f[0] = standing + 1e-8*x*exp(-t*t);
         i->f[1] = -i->f[0];
         memset(i->g, 0, sizeof(i->g));
         return 0;
@@ -764,6 +772,31 @@ fn gaussian_curvature_is_not_roundoff_at_twice_the_span() -> Result<()> {
     let p = b.node("p");
     let err = add_reactive(&mut b, p, 7.).unwrap_err();
     assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn wider_span_recovers_a_real_stamp_on_two_amps_of_standing_current() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    add_reactive(&mut b, p, 9.)
+}
+
+#[test]
+fn narrow_gaussian_on_two_amps_cannot_disappear_in_a_wider_retry() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    // At 2 A both h and 2h resolve a slope, but 16h misses the bump.
+    for standing in [2., 3., 4., 10., 32.] {
+        let card = [("scale".into(), 8.), ("r".into(), standing)];
+        let err = b
+            .add_osdi_instance("reactive", &card, &[], &[], &[p, GROUND], 27.)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dF/dV row 0 col 0: stamped 0"),
+            "{err}"
+        );
+    }
     Ok(())
 }
 

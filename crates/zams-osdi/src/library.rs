@@ -594,7 +594,6 @@ fn ground_storage(
         }
     }
     let mut shunts = Vec::new();
-    let mut isolated = Vec::new();
     for i in 0..count {
         if !electrical[i] || charge_offsets[i] == u32::MAX {
             continue;
@@ -605,7 +604,7 @@ fn ground_storage(
         if rows[i].len() == 1 {
             if columns[i].len() == 1 {
                 electrical[i] = false;
-                isolated.push(Shunt {
+                shunts.push(Shunt {
                     diagonal,
                     coupling: Vec::new(),
                 });
@@ -636,11 +635,6 @@ fn ground_storage(
         if let Some(coupling) = coupling {
             shunts.push(Shunt { diagonal, coupling });
         }
-    }
-    // An isolated capacitor can share a loaded residual with a coupled
-    // row after pin mapping. Alone it needs no coupled storage check.
-    if !shunts.is_empty() {
-        shunts.extend(isolated);
     }
     shunts
 }

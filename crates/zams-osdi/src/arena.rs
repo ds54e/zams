@@ -5356,6 +5356,37 @@ mod setup_tests {
     }
 
     #[test]
+    fn nonlinear_diagonal_charge_matches_its_local_derivative() -> Result<()> {
+        let lib = compile_fixture("mock_storage.c", &[])?;
+        for pins in [[0, 0, 0, GROUND], [GROUND, GROUND, 0, GROUND]] {
+            let mut arena = lib.instance("storage")?.setup(300., &pins, 1)?;
+            let report = PurityReport::probe_at(&mut arena, &[0.05], &[0.75], 1e-9)?;
+            report.require_charge_conservation()?;
+            arena.qualify()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_reversed_diagonal_capacitance_fails_purity_and_qualification() -> Result<()> {
+        let lib = compile_fixture("mock_storage.c", &[])?;
+        for pins in [[0, 0, 0, GROUND], [GROUND, GROUND, 0, GROUND]] {
+            for scale in [2, 3] {
+                let mut builder = lib.instance("storage")?;
+                builder.set_int_param(ParamScope::Model, "scale", scale)?;
+                let mut arena = builder.setup_native(300., &pins, 1, 300.15, 1e-12)?;
+                let report = PurityReport::probe_at(&mut arena, &[0.05], &[0.75], 1e-9)?;
+                assert!(!report.charge_conserved, "{pins:?} scale {scale}");
+                assert!(matches!(
+                    arena.qualify(),
+                    Err(OsdiError::QualificationFailed { .. })
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn static_newton_hides_poisoned_jq_until_a_dynamic_load() -> Result<()> {
         let lib = compile_fixture("mock_mos4.c", &[])?;
         let run = |poison: f64, native| -> Result<_> {

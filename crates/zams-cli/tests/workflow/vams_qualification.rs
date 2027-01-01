@@ -444,15 +444,33 @@ endmodule"#
 
 #[test]
 fn issue_2373_tied_coupled_shunts_match_three_picofarads() {
-    check_tied_shunts("a,b", "", "N1 x x mm", "C1 x 0 3p");
+    check_tied_shunts("a,b", "", "N1 x x mm", "C1 x 0 3p", 0.);
 }
 
 #[test]
 fn issue_2373_tied_diagonal_and_coupled_shunts_match_four_picofarads() {
-    check_tied_shunts("a,b,c", "I(c) <+ 1p*ddt(V(c));", "N1 x x x mm", "C1 x 0 4p");
+    check_tied_shunts(
+        "a,b,c",
+        "I(c) <+ 1p*ddt(V(c));",
+        "N1 x x x mm",
+        "C1 x 0 4p",
+        0.,
+    );
 }
 
-fn check_tied_shunts(ports: &str, diagonal: &str, instance: &str, reference: &str) {
+#[test]
+fn issue_2373_tied_cubic_charge_uses_differential_capacitance() {
+    // At 50 mV the isolated plate adds 1 + 3 * 0.05^2 pF.
+    check_tied_shunts(
+        "a,b,c",
+        "I(c) <+ ddt(1p*(V(c) + V(c)*V(c)*V(c)));",
+        "N1 x x x mm",
+        "C1 x 0 4.0075p",
+        0.05,
+    );
+}
+
+fn check_tied_shunts(ports: &str, diagonal: &str, instance: &str, reference: &str, bias: f64) {
     let f = Fixture::new();
     for extra in ["", "I(a) <+ 0.1p*ddt(V(b));"] {
         if !f.compile_osdi(
@@ -475,7 +493,7 @@ endmodule"#
         let write = |load: &str| {
             fs::write(
                 f.0.join("bench.sp"),
-                format!("tied pins\nV1 p 0 ac 1\nR1 p x 1k\n{load}\n.ac lin 1 100meg 100meg\n.end"),
+                format!("tied pins\nV1 p 0 dc {bias} ac 1\nR1 p x 1k\n{load}\n.ac lin 1 100meg 100meg\n.end"),
             )
             .unwrap()
         };
