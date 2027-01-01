@@ -4,12 +4,7 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.79.0
-
-Evaluate the switch to the first-party deterministic math library using
-the canonical circuit assembly, offline BSIM4 and seeded Monte Carlo tests.
-
-## Workspace packages
+## v0.80.0 and beyond
 
 Use the `zams-pattern` extraction to evaluate further package splits.
 Move tests with the code they cover and compare solver results and timings
@@ -20,14 +15,13 @@ with the recorded baselines before proceeding.
 The planned architecture shares one representation of a circuit's equations
 across analyses:
 
-1. Deterministic math library and a Linux interposer for external binaries.
-2. Unified sparse CPU linear solver that selects kernels by subtree structure,
+1. Unified sparse CPU linear solver that selects kernels by subtree structure,
    checks residuals when reusing factors for iterative solves and compares
    results with dense solves on small circuits.
-3. Compiled Verilog-A device models checked against a reference interpreter,
+2. Compiled Verilog-A device models checked against a reference interpreter,
    retaining a loader for external binaries; harmonic balance will accept only
    models whose internal state behavior has been verified.
-4. Shared differential-algebraic equations across time integration,
+3. Shared differential-algebraic equations across time integration,
    sensitivity, harmonic balance and periodic steady-state analyses, removing
    temporary migration adapters once every supported workflow matches its
    baseline.
