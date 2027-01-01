@@ -607,6 +607,7 @@ fn transistor<'a>(
     element: &'a SpiceElement,
     pins: [Node; 4],
     builder: &mut CircuitBuilder,
+    dc_only: bool,
 ) -> Result<Bipolar<'a>> {
     let (name, args) = element
         .args
@@ -631,6 +632,9 @@ fn transistor<'a>(
         match (key, value) {
             ("level", 1.) | ("dcap", 2.) => (),
             ("tnom", _) => nominal = value,
+            // Validate noise and excess phase through model.set below, but
+            // keep them out of the DC axes. AC still needs a phase law.
+            ("kf" | "af" | "ptf", _) if dc_only => (),
             _ if key == "subs" || MODEL_FIELDS.contains(&key) => {
                 if params.insert(key, value).is_some() {
                     return Err(error(format!("repeated BJT field {name}.{key}")));
@@ -769,7 +773,7 @@ fn assemble<'a>(
                 collector = Some(b.voltage(pins[0], internal, Source::Dc(0.)));
                 pins[0] = internal;
             }
-            bjts.push(transistor(deck, e, pins, &mut b)?);
+            bjts.push(transistor(deck, e, pins, &mut b, amplifier.is_none())?);
             continue;
         }
         if !matches!(e.kind, 'r' | 'c' | 'l' | 'v' | 'i') {

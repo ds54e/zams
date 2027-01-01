@@ -56,6 +56,9 @@ The adjoint differentiates the operating point of level-one NPN and PNP
 devices with linear R/C/L elements and independent DC sources. Changing
 `np.bf` affects every transistor using model `np`. Changing `q1.area` affects
 only Q1. Omit `--param` for all supported axes, including source biases.
+The DC adjoint accepts `kf`, `af` and `ptf` on model cards. They affect
+noise or AC phase and have no DC sensitivity axis. Resistance laws using
+`rbm`, `irb` or `tre1` remain unsupported.
 
 For a smooth transient with a trusted native library, run
 `zams sens stage.sp --compact osdi --osdi bsim4_ecl.osdi --probe 'v(out)' --param m1.w,m1.l,nch.vth0 --checkpoints 4 --json`.
