@@ -223,28 +223,126 @@ struct Live<'a> {
     b: &'a [f64],
 }
 
+// For a strictly dominant diagonal the minimum margin bounds
+// ||Ax||_inf / ||x||_inf from below (take the largest component of x).
+// Applying the same argument to the transpose bounds ||A^-1||_1.
+struct Dominance {
+    margin: f64,
+    norm: f64,
+}
+
+impl Dominance {
+    fn new() -> Self {
+        Self {
+            margin: f64::INFINITY,
+            norm: 0.,
+        }
+    }
+
+    // The absolute sum is rounded up, including the pivot. Round the
+    // off-diagonal sum up and the resulting margin and rcond down.
+    fn include(&mut self, pivot: f64, sum: f64) -> bool {
+        if !sum.is_finite() {
+            return false;
+        }
+        let off = (sum - pivot).next_up();
+        self.margin = self.margin.min((pivot - off).next_down());
+        self.norm = self.norm.max(sum);
+        self.margin > 0.
+    }
+
+    fn rcond_bound(&self) -> f64 {
+        (self.margin / self.norm).next_down()
+    }
+}
+
 impl Live<'_> {
-    // A compatible RHS can conceal a lost equation or an undetermined
-    // variable. Check active entries, not just the frozen slot counts.
-    fn supported(&self, rows: &mut [f64]) -> bool {
-        rows.fill(0.);
+    // Even a nonzero compatible RHS can conceal a nullspace. Match each
+    // column to a distinct dominant row and check the same permutation
+    // in both norms, reusing the residual scratch for [pivot, row sum].
+    fn certify_rank(&self, rows: &mut [[f64; 2]], off: &mut [f64]) -> bool {
+        rows.fill([0.; 2]);
+        let mut one = Dominance::new();
         for j in 0..self.pattern.n {
-            let mut active = false;
+            let (mut row, mut pivot, mut sum) = (0, 0., 0_f64);
             for s in self.pattern.column(j) {
-                let a = self.values[s];
-                if !a.is_finite() {
-                    return false;
+                let i = self.pattern.row_idx[s];
+                let a = self.values[s].abs();
+                if a > pivot {
+                    row = i;
+                    pivot = a;
                 }
-                if a != 0. {
-                    rows[self.pattern.row_idx[s]] = 1.;
-                    active = true;
-                }
+                sum = (sum + a).next_up();
+                rows[i][1] = (rows[i][1] + a).next_up();
             }
-            if !active {
+            if !one.include(pivot, sum) || rows[row][0] != 0. {
                 return false;
             }
+            rows[row][0] = pivot;
         }
-        !rows.contains(&0.)
+        let threshold = crate::linear::rank_threshold(self.pattern.n).max(1e-10);
+        if one.rcond_bound() <= threshold {
+            return false;
+        }
+        let mut infinity = Dominance::new();
+        if rows
+            .iter()
+            .all(|&[pivot, sum]| infinity.include(pivot, sum))
+            && infinity.rcond_bound() > threshold
+        {
+            return true;
+        }
+
+        self.weighted_row_bound(rows, off, one.margin) > threshold
+    }
+
+    // A tightly driven gate can appear in many drain equations.
+    // Try strict row dominance of A D with positive column weights
+    // <= 1. This preserves strict column dominance. For y = D^-1 x,
+    // ||Ax||_inf = ||ADy||_inf >= margin * ||y||_inf >= margin * ||x||_inf.
+    // Keep the original norm of A and require the same unique largest
+    // entry in every unscaled row. D never enters the actual solve.
+    fn weighted_row_bound(
+        &self,
+        rows: &mut [[f64; 2]],
+        off: &mut [f64],
+        column_margin: f64,
+    ) -> f64 {
+        let mut norm = 0_f64;
+        for [pivot, sum] in rows.iter_mut() {
+            if !sum.is_finite() {
+                return 0.;
+            }
+            norm = norm.max(*sum);
+            // Reduce only pivots with room for twice the original
+            // off-diagonal sum and the minimum column margin.
+            *sum = (2. * (*sum - *pivot + column_margin) / *pivot).min(1.);
+        }
+        off.fill(0.);
+        for j in 0..self.pattern.n {
+            // Column dominance above guarantees a unique pivot.
+            let k = self
+                .pattern
+                .column(j)
+                .max_by(|&s, &t| self.values[s].abs().total_cmp(&self.values[t].abs()))
+                .unwrap();
+            let weight = rows[self.pattern.row_idx[k]][1];
+            for s in self.pattern.column(j) {
+                if s != k {
+                    let i = self.pattern.row_idx[s];
+                    let a = self.values[s].abs();
+                    if a >= rows[i][0] {
+                        return 0.;
+                    }
+                    off[i] = (off[i] + (a * weight).next_up()).next_up();
+                }
+            }
+        }
+        let mut margin = f64::INFINITY;
+        for (&[pivot, weight], &other) in rows.iter().zip(off.iter()) {
+            margin = margin.min(((pivot * weight).next_down() - other).next_down());
+        }
+        (margin / norm).next_down()
     }
 
     fn multiply(&self, x: &[f64], out: &mut [f64]) {
@@ -374,8 +472,7 @@ impl Krylov {
         values: &[f64],
         b: &[f64],
     ) -> Option<&[f64]> {
-        // A workspace can inherit scratch from a different circuit. Even the
-        // support check below indexes it by the live pattern's row numbers.
+        // A workspace can inherit scratch from a different circuit.
         if self.x.len() != pattern.n {
             *self = Self::for_newton(pattern.n);
         }
@@ -383,9 +480,11 @@ impl Krylov {
         self.iterations = 0;
         // Check the compensated b - A*x, independent of the QR estimate.
         // A homogeneous RHS alone cannot establish rank on a changed A.
-        let hit = all_finite(b)
+        let hit = pattern.n != 0
+            && b.len() == pattern.n
+            && values.len() == pattern.row_idx.len()
+            && all_finite(b)
             && (b.iter().any(|&v| v != 0.) || lu.matches_chord(seed_k, values))
-            && live.supported(&mut self.r)
             && !pattern.weak_reference_warning(values, &mut self.x, &mut self.work)
             && self
                 .gmres(|x, w| lu.solve(x, w), &live, Self::NEWTON)
@@ -471,6 +570,11 @@ impl Krylov {
         live: &Live<'_>,
         config: L2kConfig,
     ) -> Option<f64> {
+        // Both public entry points must pass this before any Arnoldi
+        // step or the zero-RHS shortcut can publish a candidate.
+        if !live.certify_rank(&mut self.rows, &mut self.r) {
+            return None;
+        }
         self.x.fill(0.);
         self.r.copy_from_slice(live.b);
         let mut beta = norm(&self.r);
@@ -522,6 +626,74 @@ impl Krylov {
 mod tests {
     use super::*;
     use crate::Result;
+
+    #[test]
+    fn column_dominance_alone_cannot_certify_a_dense_first_row() -> Result<()> {
+        const N: usize = 4096;
+        let mut entries = vec![(0, 0, 2_f64.powi(-33))];
+        for j in 1..N {
+            entries.extend([(0, j, 3. / 8.), (j, j, 5. / 8.)]);
+        }
+        let (pattern, values) = CscPattern::try_from_triplets::<false>(N, &entries)?;
+        // The column margin / norm is 2^-33 > 1e-10, yet the first
+        // row has 4095 off-diagonal entries larger than its pivot.
+        let live = Live {
+            pattern: &pattern,
+            values: &values,
+            b: &[1.; N],
+        };
+        assert!(!live.certify_rank(&mut vec![[0.; 2]; N], &mut vec![0.; N]));
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_row_dominance_keeps_the_unscaled_infinity_norm() -> Result<()> {
+        // The last pivot sets both inverse norms. The original maximum
+        // row sum is 5.5, while the maximum column sum is only 2.75.
+        for (tiny, accepted) in [(3e-10, false), (1e-8, true)] {
+            let mut entries = vec![(0, 0, 1.), (7, 7, tiny)];
+            for j in 1..7 {
+                entries.extend([(0, j, 0.75), (j, j, 2.)]);
+            }
+            let (pattern, values) = CscPattern::try_from_triplets::<false>(8, &entries)?;
+            let live = Live {
+                pattern: &pattern,
+                values: &values,
+                b: &[1.; 8],
+            };
+            assert_eq!(live.certify_rank(&mut [[0.; 2]; 8], &mut [0.; 8]), accepted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_dominance_still_requires_both_condition_bounds() -> Result<()> {
+        // The first row is strictly dominant by only 2^-36. Each
+        // column has margin >= 1/2. Transposition swaps the two tests.
+        for transpose in [false, true] {
+            let mut entries = [
+                (0, 0, 1.),
+                (1, 1, 1.),
+                (2, 2, 1.),
+                (0, 1, 0.5),
+                (0, 2, 0.5 - 2_f64.powi(-36)),
+            ];
+            if transpose {
+                for (i, j, _) in &mut entries {
+                    std::mem::swap(i, j);
+                }
+            }
+            let (pattern, values) = CscPattern::try_from_triplets::<false>(3, &entries)?;
+            let live = Live {
+                pattern: &pattern,
+                values: &values,
+                b: &[1.; 3],
+            };
+            assert!(!live.certify_rank(&mut [[0.; 2]; 3], &mut [0.; 3]));
+        }
+        Ok(())
+    }
+
     #[test]
     fn compensated_live_rows_and_safe_denominators() -> Result<()> {
         let (p, a) =

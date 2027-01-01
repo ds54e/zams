@@ -4542,6 +4542,14 @@ thread_local! {
     static WIDE_SPIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Read the actual dispatch generation and participating lane count on
+// the calling thread, independent of how many idle helpers it retains.
+#[cfg(test)]
+pub(crate) fn worker_dispatch() -> (u64, usize) {
+    let epoch = WORKERS.with_borrow(|pool| pool.shared.epoch.load(Ordering::SeqCst));
+    (epoch / GENERATION, (epoch % GENERATION) as usize + 1)
+}
+
 // Restore the enclosing scope even when an error or panic unwinds the stage.
 pub(crate) fn wide_spin_scope(enabled: bool) -> impl Drop {
     struct Restore(bool);

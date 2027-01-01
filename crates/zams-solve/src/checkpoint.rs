@@ -453,6 +453,9 @@ fn finish_key(
         g.hash_definition(&mut layout, &mut params)?;
     }
     params.bytes(&circuit.policy_record(config, policy)?);
+    if let Some(tag) = circuit.stale_lu_band_tag(config.sparse_lu_mode) {
+        params.words(&tag);
+    }
     Ok((layout.0, finish_params(circuit, config, params)))
 }
 

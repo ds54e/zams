@@ -8,7 +8,8 @@ use super::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::linear::SparseFactor;
 use crate::{error, Circuit, Result};
 
-use zams_lin::sparse_lu::stale_lu_gmres::{FrozenLu, Krylov as Gmres, Preconditioner};
+pub(crate) use zams_lin::sparse_lu::stale_lu_gmres::Krylov;
+use zams_lin::sparse_lu::stale_lu_gmres::{FrozenLu, Preconditioner};
 pub use zams_lin::sparse_lu::stale_lu_gmres::{
     L2kConfig, L2kEpochKey, L2kOutcome, L2kReport, L2kStats,
 };
@@ -26,81 +27,13 @@ impl Circuit {
         self.stale_lu_band = width;
         Ok(())
     }
-}
 
-// Keep the shared Arnoldi implementation. Its two orthogonalization passes
-// use serial index-order dots and separate multiplies and adds regardless
-// of the triangular solve budget. Only the residual uses product tails.
-#[derive(Debug)]
-pub(crate) struct Krylov {
-    gmres: Gmres,
-    claimed: Vec<bool>,
-    rejected: u64,
-}
-
-impl Krylov {
-    pub(crate) fn for_newton(n: usize) -> Self {
-        Self {
-            gmres: Gmres::for_newton(n),
-            claimed: vec![false; n],
-            rejected: 0,
-        }
-    }
-
-    pub(crate) fn lu_stats(&self, lu: LuStats) -> LuStats {
-        let mut stats = self.gmres.lu_stats(lu);
-        stats.gmres_fallbacks += self.rejected;
-        stats
-    }
-
-    pub(crate) fn try_newton(
-        &mut self,
-        lu: &SparseFactor,
-        seed_k: f64,
-        pattern: &CscPattern,
-        values: &[f64],
-        b: &[f64],
-    ) -> Option<&[f64]> {
-        if self.claimed.len() != pattern.n {
-            *self = Self::for_newton(pattern.n);
-        }
-        if b.len() != pattern.n || !self.certify_rank(pattern, values) {
-            self.rejected += 1;
-            return None;
-        }
-        self.gmres.try_newton(lu, seed_k, pattern, values, b)
-    }
-
-    // A compatible RHS (even a nonzero one) can miss the entire nullspace.
-    // Distinct dominant rows permute the live columns onto a strict diagonal.
-    // By the triangle inequality ||Ax||_1 >= min_j (pivot_j - off_j) ||x||_1.
-    // Round the margin down and the norm up. Inconclusive stamps go direct.
-    fn certify_rank(&mut self, pattern: &CscPattern, values: &[f64]) -> bool {
-        if pattern.n == 0 || values.len() != pattern.row_idx.len() {
-            return false;
-        }
-        self.claimed.fill(false);
-        let mut margin = f64::INFINITY;
-        let mut norm = 0_f64;
-        for j in 0..pattern.n {
-            let (mut row, mut pivot, mut off) = (0, 0., 0_f64);
-            for s in pattern.column(j) {
-                let mut a = values[s].abs();
-                if a > pivot {
-                    row = pattern.row_idx[s];
-                    std::mem::swap(&mut pivot, &mut a);
-                }
-                off = (off + a).next_up();
-            }
-            if !pivot.is_finite() || !off.is_finite() || pivot <= off || self.claimed[row] {
-                return false;
-            }
-            self.claimed[row] = true;
-            margin = margin.min((pivot - off).next_down());
-            norm = norm.max((pivot + off).next_up());
-        }
-        // Keep a decade of headroom over the Newton relative residual.
-        (margin / norm).next_down() > crate::linear::rank_threshold(pattern.n).max(1e-10)
+    // The circuit latches the configured mode at step entry. Bind only
+    // an effective band, including zero (which changes refactor policy).
+    pub(crate) fn stale_lu_band_tag(&self, mode: crate::SparseLuMode) -> Option<[u64; 2]> {
+        self.stale_lu_band
+            .filter(|_| mode == crate::SparseLuMode::StaleLuGmres)
+            .map(|w| [u64::from_le_bytes(*b"L2KBAND1"), w.abs().to_bits()])
     }
 }
 
@@ -152,6 +85,46 @@ mod tests {
         gmin_bits: 0,
         temp_bits: 0,
     };
+
+    #[test]
+    fn l2k_falls_back_before_arnoldi_for_compatible_singular_matrix() -> Result<()> {
+        let (p, identity) = CscPattern::try_from_triplets::<false>(
+            2,
+            &[(0, 0, 1.), (1, 0, 0.), (0, 1, 0.), (1, 1, 1.)],
+        )?;
+        let mut solver = L2kSolver::analyze(&p, &identity, 1, L2kConfig::default())?;
+        let mut x = [0.; 2];
+        let seed = solver.solve(KEY, &identity, &[3., 4.], &mut x)?;
+        assert_eq!(seed.outcome, L2kOutcome::DirectSeed);
+        assert_eq!(solver.frozen_key(), Some(KEY));
+        // Direct LU diagnoses singularity, so the fallback is counted
+        // even though it cannot return a solution report.
+        assert!(solver.solve(KEY, &[1.; 4], &[2.; 2], &mut x).is_err());
+        assert_eq!(
+            solver.stats(),
+            L2kStats {
+                hits: 0,
+                fallbacks: 1
+            }
+        );
+        assert_eq!(solver.lu_stats().gmres_iters, 0);
+        assert_eq!(solver.frozen_key(), None);
+        assert_eq!(x, [3., 4.]);
+        Ok(())
+    }
+
+    #[test]
+    fn l2k_refactors_an_ill_conditioned_live_matrix_even_for_zero_rhs() -> Result<()> {
+        let (p, identity) = CscPattern::try_from_triplets::<false>(2, &[(0, 0, 1.), (1, 1, 1.)])?;
+        let mut solver = L2kSolver::analyze(&p, &identity, 1, L2kConfig::default())?;
+        let mut x = [0.; 2];
+        solver.solve(KEY, &identity, &[1.; 2], &mut x)?;
+        let report = solver.solve(KEY, &[1., 1e-13], &[0.; 2], &mut x)?;
+        assert_eq!(report.outcome, L2kOutcome::DirectRefactorFallback);
+        assert_eq!(report.iterations, 0);
+        assert_eq!(x, [0.; 2]);
+        Ok(())
+    }
 
     #[test]
     fn newton_rejects_compatible_singular_and_ill_conditioned_stamps() -> Result<()> {
@@ -248,6 +221,64 @@ mod tests {
             assert_eq!(stats.gmres_hits, 1);
             assert!(stats.gmres_iters > 17);
             Ok((trace, stats))
+        };
+        let serial = run(1)?;
+        for workers in [4, 8] {
+            assert_eq!(serial, run(workers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_helix_preconditioning_is_bit_exact_across_workers() -> Result<()> {
+        use crate::linear::worker_dispatch;
+        // Independent dense 8x8 blocks give 73,728 LU slots and 18
+        // batches on one level. The permutation remains serial, so
+        // only the triangular solves can dispatch during a GMRES hit.
+        const N: usize = 9_216;
+        let mut entries = Vec::with_capacity(N * 8);
+        for i in 0..N {
+            for j in i / 8 * 8..i / 8 * 8 + 8 {
+                entries.push((i, j, if i == j { 4. } else { -0.125 }));
+            }
+        }
+        let (p, seed) = CscPattern::try_from_triplets::<false>(N, &entries)?;
+        let mut live = seed.clone();
+        let mut b = vec![0.; N];
+        for j in 0..N {
+            let exact = 1. + (j % 17) as f64 / 32.;
+            for s in p.column(j) {
+                let i = p.row_idx[s];
+                if i == j {
+                    live[s] += (1 + j % 4) as f64 / 64.;
+                }
+                b[i] += live[s] * exact;
+            }
+        }
+        let run = |workers| -> Result<_> {
+            let mut solver = L2kSolver::analyze(&p, &seed, workers, L2kConfig::default())?;
+            let mut x = vec![0.; N];
+            let first = solver.solve(KEY, &seed, &b, &mut x)?;
+            assert_eq!(first.outcome, L2kOutcome::DirectSeed);
+            let before = worker_dispatch().0;
+            let report = solver.solve(KEY, &live, &b, &mut x)?;
+            let (after, lanes) = worker_dispatch();
+            assert_eq!(report.outcome, L2kOutcome::CertifiedHit);
+            assert!(report.iterations > 1);
+            if workers == 1 {
+                assert_eq!(before, after);
+            } else {
+                assert_eq!(lanes, workers);
+                assert_eq!(after - before, report.iterations as u64);
+            }
+            for (j, &v) in x.iter().enumerate() {
+                assert!((v - (1. + (j % 17) as f64 / 32.)).abs() < 1e-10);
+            }
+            Ok((
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                report.omega.to_bits(),
+                solver.lu_stats(),
+            ))
         };
         let serial = run(1)?;
         for workers in [4, 8] {

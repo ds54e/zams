@@ -172,6 +172,24 @@ impl PrefixCacheKey {
         inputs: &PrefixInputs<'_>,
         policy: &zams_api::SolverPolicy,
     ) -> Result<Self> {
+        let (mut w, digital) = Self::encode_prefix(sim, time, inputs, policy)?;
+        if let Some(tag) = sim.circuit.stale_lu_band_tag(sim.config.sparse_lu_mode) {
+            w.words(&tag);
+        }
+        Ok(Self {
+            hex: sha256::digest(w.0.as_slice()).map_err(cache_error)?,
+            time_bits: time.to_bits(),
+            workers: sim.config.osdi_workers as u64,
+            digital,
+        })
+    }
+
+    fn encode_prefix(
+        sim: &Simulator,
+        time: f64,
+        inputs: &PrefixInputs<'_>,
+        policy: &zams_api::SolverPolicy,
+    ) -> Result<(Encoder, Option<DigitalBinding>)> {
         if !time.is_finite()
             || time < 0.
             || inputs.solver_version.trim().is_empty()
@@ -245,12 +263,7 @@ impl PrefixCacheKey {
         } else {
             None
         };
-        Ok(Self {
-            hex: sha256::digest(w.0.as_slice()).map_err(cache_error)?,
-            time_bits: time.to_bits(),
-            workers: sim.config.osdi_workers as u64,
-            digital,
-        })
+        Ok((w, digital))
     }
 
     pub fn as_hex(&self) -> &str {
@@ -1715,6 +1728,56 @@ pub fn verify_cold_equivalence(cold: &Simulator, cached: &Simulator) -> Result<(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Switch};
+
+    #[test]
+    fn stale_lu_band_preserves_legacy_keys_and_isolates_opt_in_widths() -> Result<()> {
+        use crate::SparseLuMode;
+        let make = |mode, width| {
+            let mut circuit = crate::parse_netlist("R1 p 0 1\nC1 p 0 1")?;
+            circuit.set_stale_lu_coefficient_band(width)?;
+            let config = Config {
+                sparse_lu_mode: mode,
+                ..Config::default()
+            };
+            Simulator::new(circuit, config, vec![], true)
+        };
+        let inputs = PrefixInputs::default();
+        let keys = |sim: &Simulator| -> Result<_> {
+            let cp = sim.checkpoint(&[])?;
+            let prefix = PrefixCacheKey::compute(sim, 0., &inputs)?;
+            Ok((cp.static_params_hash(), prefix))
+        };
+        let mode = SparseLuMode::StaleLuGmres;
+        let plain = make(mode, None)?;
+        let legacy = keys(&plain)?;
+        // Compare with the pre-band encodings including this build's
+        // executable fingerprint and the resolved SOLVPOL2 record.
+        assert_eq!(legacy.0, plain.test_params_with_policy(Some(&plain))?);
+        let (bytes, _) =
+            PrefixCacheKey::encode_prefix(&plain, 0., &inputs, &plain.circuit.solver_policy()?)?;
+        assert_eq!(
+            legacy.1.as_hex(),
+            sha256::digest(bytes.0.as_slice()).map_err(cache_error)?
+        );
+        let mut previous = legacy.clone();
+        let cp = plain.checkpoint(&[])?;
+        for width in [0., 0.125, 0.25] {
+            let mut banded = make(mode, Some(width))?;
+            let current = keys(&banded)?;
+            assert_ne!(current.0, legacy.0);
+            assert_ne!(current.1, legacy.1);
+            assert_ne!(current.0, previous.0);
+            assert_ne!(current.1, previous.1);
+            assert!(banded.resume(&cp).is_err());
+            previous = current;
+        }
+        let inactive = SparseLuMode::CrossStageRefactor;
+        assert_eq!(
+            keys(&make(inactive, None)?)?,
+            keys(&make(inactive, Some(0.125))?)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn series_port_noise_temperature_binds_checkpoint_and_prefix_keys() -> Result<()> {
