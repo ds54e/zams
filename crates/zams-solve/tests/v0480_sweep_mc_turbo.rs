@@ -232,14 +232,16 @@ fn sweep_mc_determinism() -> Result<()> {
         let expected = run(1, n)?;
         #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
         {
-            // Ordered f64::to_bits words, captured from 8f8bfa2fa9c6.
+            // Ordered binary64 words. Relative to 8f8bfa2fa9c6 the shared
+            // Shockley exponentials change diode, adaptive powers change tran,
+            // and Box-Muller rounding changes sigma's effective sample size.
             let golden = match name {
                 "dc" => 0x842c8dec6cd6bb2a,
                 "mc" => 0x397a688a1f0d7645,
-                "diode" => 0xe2ca2e77618dd576,
+                "diode" => 0x9000716563756e5e,
                 "ac" => 0x5eab1722644ac247,
-                "tran" => 0xe527a1c134a7cbe2,
-                "sigma" => 0x7d833ffac17f2cf6,
+                "tran" => 0x42722308ceed1aac,
+                "sigma" => 0x8cfd8903010073e1,
                 _ => unreachable!(),
             };
             assert_eq!(digest(&expected), golden, "{name} vs release");
