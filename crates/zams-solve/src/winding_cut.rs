@@ -40,6 +40,11 @@ pub(super) fn build(c: &Core, switches: &[Switch]) -> BTreeMap<usize, Cut> {
     for &(a, b, _) in &c.resistors {
         join(a, b);
     }
+    // RSHUNT is stamped outside the physical resistor list. Its
+    // current also crosses the cut and fixes the plate common mode.
+    for &(p, n, ..) in &c.linear_branches[c.numerical_shunts.clone()] {
+        join(p, n);
+    }
     for d in &c.diodes {
         join(d.p, d.n);
     }

@@ -3926,6 +3926,75 @@ fn floating_kcl_keeps_external_noise_current_once() -> Result<()> {
     Ok(())
 }
 
+fn switched_buffer(release: bool, osdi_workers: usize) -> Result<(Simulator, Node)> {
+    use crate::{CircuitBuilder, Source, Switch, GROUND};
+    let mut b = CircuitBuilder::new();
+    let [rail, gate, input, out] = ["rail", "gate", "input", "out"].map(|s| b.node(s));
+    b.voltage(rail, GROUND, Source::Dc(1.));
+    if release {
+        b.resistor(gate, GROUND, 1e3);
+        b.spice_ic(gate, 1.);
+    } else {
+        b.voltage(gate, GROUND, Source::Dc(0.5));
+    }
+    b.switch(Switch {
+        p: rail,
+        n: input,
+        control: Some((gate, GROUND)),
+        ron: 1.,
+        roff: 1e6,
+        threshold: 0.5,
+        hysteresis: 0.,
+        on: false,
+    });
+    b.resistor(input, GROUND, 1e3);
+    b.vcvs(out, GROUND, input, GROUND, 1.);
+    b.capacitor(out, GROUND, 1e-10);
+    let config = Config {
+        osdi_workers,
+        ..Default::default()
+    };
+    Ok((Simulator::new(b.build()?, config, vec![], true)?, out))
+}
+
+#[test]
+fn issue_2378_left_endpoint_switch_projects_buffer_charge() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let (mut sim, out) = switched_buffer(false, workers)?;
+        assert!(!sim.circuit.switches[0].on);
+        sim.commit_left(None, &[0], &mut CrossingReport::All.batch())?;
+        assert!(sim.circuit.switches[0].on);
+        assert!((sim.voltage(out) - 1000. / 1001.).abs() < 1e-12);
+        Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2378_switch_during_ic_release_projects_only_owned_charge() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let (mut sim, out) = switched_buffer(true, workers)?;
+        assert!(sim.circuit.switches[0].on);
+        // An explicitly supplied target stays strict even if its values
+        // match the accepted charge. The rejected jump must roll back.
+        let mut seed = sim.jump_seed()?;
+        seed.q_minus = seed.q_minus.to_vec().into();
+        assert!(sim.jump_from(&seed).is_err());
+        assert!(sim.circuit.switches[0].on);
+        sim.commit_left(None, &[], &mut CrossingReport::All.batch())?;
+        assert!(!sim.circuit.switches[0].on);
+        assert!((sim.voltage(out) - 1. / 1001.).abs() < 1e-12);
+        Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
 #[test]
 fn ic_release_settles_controlled_switch_before_dense_step() -> Result<()> {
     let deck = crate::parse_spice_str(

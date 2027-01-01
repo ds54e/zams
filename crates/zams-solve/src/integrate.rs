@@ -5,7 +5,8 @@ pub use charge_ledger::{SourceCharge, SourceChargeLedger};
 mod checkpoint;
 mod terminal;
 use crate::circuit::{
-    JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
+    EventProjection, JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP,
+    SOURCE_SNAP_REL,
 };
 use crate::detmath;
 use crate::noise::NoiseCell;
@@ -2349,9 +2350,9 @@ pub(crate) enum DriveChange {
 }
 
 enum JumpKind<'a> {
-    HoldCurrent(Option<&'a NoiseCell>, JumpConstraints<'a>),
+    HoldCurrent(Option<&'a NoiseCell>),
     CellStart(Option<&'a NoiseCell>),
-    Event(Option<&'a NoiseCell>, JumpConstraints<'a>),
+    Event(Option<&'a NoiseCell>),
 }
 
 // A VAMS guard may use the same (part, slot, driver) as an SV receiver.
@@ -2409,7 +2410,7 @@ fn settle_events(
     guards: &mut SnapshotData<Vec<SsE2l>>,
     t: f64,
     seed: &crate::JumpSeed,
-    own_seed: bool,
+    event: &mut EventProjection<'_>,
     config: &Config,
     kind: JumpKind<'_>,
     events: &mut CrossingBatch,
@@ -2426,11 +2427,11 @@ fn settle_events(
     let mut previous = seed.x_minus.clone();
     let mut project = !matches!(kind, JumpKind::CellStart(_));
     let mut hold_noise = matches!(kind, JumpKind::HoldCurrent(..));
-    let (mut cell, constraints) = match kind {
-        JumpKind::Event(held, constraints) | JumpKind::HoldCurrent(held, constraints) => {
-            (held.filter(|_| clock.is_some()).cloned(), constraints)
+    let mut cell = match kind {
+        JumpKind::Event(held) | JumpKind::HoldCurrent(held) => {
+            held.filter(|_| clock.is_some()).cloned()
         }
-        JumpKind::CellStart(held) => (held.cloned(), JumpConstraints::default()),
+        JumpKind::CellStart(held) => held.cloned(),
     };
     for _ in 0..32 {
         // A zero-time event changes the circuit under the previously held
@@ -2439,22 +2440,26 @@ fn settle_events(
             let current = cell.as_ref().map_or(&[][..], |cell| &cell.current);
             // Only our own accepted Q may be an affine approximation.
             // A caller can deliberately supply a different conserved charge.
-            let can_retry = own_seed && exact_seed.is_none() && circuit.tral.is_some();
+            let can_retry = event.own_seed && exact_seed.is_none() && circuit.tral.is_some();
             let retry = can_retry.then(|| {
                 (
                     circuit.native_snapshot(),
                     circuit.switches.clone(),
                     circuit.floating_jump,
+                    event.sources.is_some(),
                 )
             });
             let target = exact_seed.as_ref().unwrap_or(seed);
-            let result = circuit.settled_jump(t, target, current, constraints, &config.backend);
+            let result = circuit.settled_jump(t, target, current, event, &config.backend);
             match (result, retry) {
-                (Err(e), Some((image, switches, floating_jump)))
+                (Err(e), Some((image, switches, floating_jump, projected)))
                     if !crate::circuit::is_fatal_osdi_error(&e) =>
                 {
                     circuit.switches = switches;
                     circuit.floating_jump = floating_jump;
+                    if !projected {
+                        event.sources = None;
+                    }
                     let charge =
                         retry_exact_charge(circuit, &image, t, &seed.x_minus, &seed.q_minus);
                     let Some(q) = charge? else { return Err(e) };
@@ -2463,7 +2468,7 @@ fn settle_events(
                         q_minus: q.into(),
                     });
                     circuit
-                        .settled_jump(t, target, current, constraints, &config.backend)?
+                        .settled_jump(t, target, current, event, &config.backend)?
                         .into()
                 }
                 (result, _) => result?.into(),
@@ -2479,7 +2484,7 @@ fn settle_events(
                     &x,
                     &exact_seed.as_ref().unwrap_or(seed).q_minus,
                     &frozen.current,
-                    constraints,
+                    event.constraints(),
                     &config.backend,
                 )?;
                 if jump.floating_group {
@@ -2507,7 +2512,9 @@ fn settle_events(
         })?;
         let changed = apply_assignments(circuit, &assignments, &x, t, config.min_step, false)?;
         let switched = cell.is_some() && circuit.update_switches(&x);
-        if !switched && !changed {
+        if switched {
+            event.after_switch(circuit)?;
+        } else if !changed {
             circuit.accept_lines(t, &x, None, false);
             for channel in Arc::make_mut(&mut circuit.channels) {
                 channel.accept_jump(&x);
@@ -3308,14 +3315,15 @@ impl Simulator {
             && !Arc::ptr_eq(&self.circuit.topology, &self.accepted.circuit.topology))
         .then(|| self.circuit.voltage_jump_sources())
         .transpose()?;
-        let constraints = JumpConstraints {
-            sources: sources.as_ref(),
-            ..Default::default()
+        let mut event = EventProjection {
+            own_seed,
+            sources,
+            knees: &[],
         };
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
-            DriveChange::Slope => JumpKind::HoldCurrent(held, constraints),
-            DriveChange::Jump => JumpKind::Event(held, constraints),
+            DriveChange::Slope => JumpKind::HoldCurrent(held),
+            DriveChange::Jump => JumpKind::Event(held),
         };
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
@@ -3328,7 +3336,7 @@ impl Simulator {
             &mut guards,
             self.time,
             seed,
-            own_seed,
+            &mut event,
             &self.config,
             kind,
             &mut events,
@@ -3480,17 +3488,18 @@ impl Simulator {
                 self.config.min_step,
                 false,
             )?;
+            let mut event = EventProjection::internal();
+            if !switches.is_empty() {
+                event.after_switch(&circuit)?;
+            }
             let (mut accepted, cell) = settle_events(
                 &mut circuit,
                 &mut guards,
                 self.time,
                 &seed,
-                true,
+                &mut event,
                 &self.config,
-                JumpKind::Event(
-                    self.controller.noise_cell.as_ref(),
-                    JumpConstraints::default(),
-                ),
+                JumpKind::Event(self.controller.noise_cell.as_ref()),
                 events,
             )?;
             self.restore_hysteresis(&mut accepted, switches);
@@ -8087,7 +8096,7 @@ impl Simulator {
                 &mut guards,
                 self.time,
                 &self.jump_seed()?,
-                true,
+                &mut EventProjection::internal(),
                 &self.config,
                 JumpKind::CellStart(self.controller.noise_cell.as_ref()),
                 events,
@@ -9507,30 +9516,32 @@ impl Simulator {
                     // A switch or delayed arrival can move a dependent voltage
                     // law even with constant supplies. Project its output path
                     // while conserving free plates and floating supernode sums.
-                    voltage_jump |= (switch_event || line_jump) && circuit.has_dependent_voltage();
-                    let sources = voltage_jump
-                        .then(|| circuit.voltage_jump_sources())
-                        .transpose()?;
-                    let constraints = JumpConstraints {
+                    let mut projection = EventProjection {
                         knees: &knees,
-                        sources: sources.as_ref(),
-                        ..Default::default()
+                        sources: voltage_jump
+                            .then(|| circuit.voltage_jump_sources())
+                            .transpose()?,
+                        ..EventProjection::internal()
                     };
+                    if switch_event || line_jump {
+                        projection.after_switch(&circuit)?;
+                    }
                     let kind = if slope_only || early_tap {
-                        JumpKind::HoldCurrent(held, constraints)
+                        JumpKind::HoldCurrent(held)
                     } else {
-                        JumpKind::Event(held, constraints)
+                        JumpKind::Event(held)
                     };
                     let (mut accepted, cell) = settle_events(
                         &mut circuit,
                         &mut guards,
                         end,
                         &seed,
-                        true,
+                        &mut projection,
                         &self.config,
                         kind,
                         &mut events,
                     )?;
+                    voltage_jump = projection.sources.is_some();
                     accepted.circuit.clear_source_limit();
                     self.restore_hysteresis(&mut accepted, &switch_landing);
                     // Euler already recorded a fixed-time voltage step. When

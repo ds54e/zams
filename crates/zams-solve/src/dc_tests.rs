@@ -912,6 +912,40 @@ fn high_voltage_current_laws_grow_the_dc_trust_radius() -> Result<()> {
 }
 
 #[test]
+fn issue_2380_limiter_plateau_preserves_ordinary_backtracking() -> Result<()> {
+    // At gate = a the residual norm is hypot(2^-28 * (1-a), a^2).
+    // The first live tangent rounds to the initial norm. The first
+    // decreasing power-of-two step is 2^-19.
+    let mut b = CircuitBuilder::new();
+    let gate = b.node("gate");
+    b.resistor(gate, GROUND, 2_f64.powi(28));
+    b.current(GROUND, gate, Source::Dc(2_f64.powi(-28)));
+    square_source(&mut b, gate)?;
+    let c = b.build()?;
+    let x = c.initial();
+    let mut next = x.clone();
+    next[gate.0] = 1.;
+    assert_eq!(c.limiter_crossing(0., &x, &next, 1.), Some(2_f64.powi(-64)));
+    let mut w = c.workspace.lock().unwrap();
+    w.mode = DC_MODE;
+    w.stamp(&c, 0., &x, Equation::Dc(DcTerms::CLEAN));
+    c.watchdog(
+        0.,
+        &x,
+        &mut next,
+        DcTerms::CLEAN,
+        1.,
+        Watchdog::Standard.radius().unwrap(),
+        &mut w,
+        None,
+        &[],
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(next[gate.0], 2_f64.powi(-19));
+    Ok(())
+}
+
+#[test]
 fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
     use crate::circuit::workspace_tests::ALLOCATIONS;
 

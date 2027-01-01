@@ -49,13 +49,16 @@ fn transient(cards: &str, probes: &str, method: &str) -> String {
     })
 }
 
-fn check(log: &str, name: &str, target: f64, tolerance: f64) {
-    let value: f64 = log
-        .lines()
+fn measurement(log: &str, name: &str) -> f64 {
+    log.lines()
         .find_map(|s| s.strip_prefix(&format!("{name} = ")))
         .unwrap_or_else(|| panic!("{log}"))
         .parse()
-        .unwrap();
+        .unwrap()
+}
+
+fn check(log: &str, name: &str, target: f64, tolerance: f64) {
+    let value = measurement(log, name);
     assert!(
         (value - target).abs() <= tolerance,
         "{name} expected {target}, got {value}"
@@ -162,8 +165,10 @@ Vs s 0 1
 R9 s q R='v(t)>0.5 ? 1k : 1e9'
 Cq q 0 1n
 .ic v(q)=0
-.tran 10n 2u
+.tran 10n 2.2u
 .meas tran x find v(q) at=1.5u
+.meas tran closed WHEN i(vs)=-0.5m FALL=1
+.meas tran opened WHEN i(vs)=-0.2m RISE=1
 .end";
     let ramp = "the same switch, closed by a 10 us ramp at 6.95 us
 Vt tri 0 PULSE(0 1 0 9.999u 1n 1p 10u)
@@ -175,18 +180,26 @@ Cq q 0 1n
 .ic v(q)=0
 .tran 0.1u 9.5u
 .meas tran x find v(q) at=9u
+.meas tran closed WHEN i(vs)=-0.5m FALL=1
 .end";
     let current = clock.replace(
         "R9 s q R='v(t)>0.5 ? 1k : 1e9'",
         "B9 s q I='v(t)>0.5 ? v(s,q)/1k : v(s,q)/1e9'",
     );
     for method in ["trap", "gear", "be", "trbdf2"] {
-        for (cards, elapsed) in [
-            (clock, 0.4949_f64),
-            (current.as_str(), 0.4949),
-            (ramp, 2.05),
+        for (cards, sample, close) in [
+            (clock, 1.5e-6, 1.0051e-6),
+            (current.as_str(), 1.5e-6, 1.0051e-6),
+            (ramp, 9e-6, 6.949405e-6),
         ] {
             let log = transient(cards, "v(t),v(q),i(vs)", method);
+            // The control RC delays each linear ramp by 100 ps. Use the
+            // supply current to locate the actual change of conductance.
+            check(&log, "closed", close, 1e-12);
+            if cards != ramp {
+                check(&log, "opened", 2.0151e-6, 1e-12);
+            }
+            let elapsed = (sample - close) / 1e-6;
             // Time since closing in units of Ron*C. BE is first order.
             let tolerance = if method == "be" { 0.002 } else { 0.0007 };
             check(&log, "x", 1. - (-elapsed).exp(), tolerance);
@@ -320,6 +333,50 @@ Rs s 0 20
 }
 
 #[test]
+fn issue_2383_rshunt_matches_physical_winding_returns() {
+    let shunt = "shunt across winding cut
+Vin in 0 PWL(0 0 1u 1)
+D1 0 in dm
+.model dm d(is=1e-14 cjo=1p)
+L1 in p 25u
+L2 p out 20u
+RL out 0 5
+.option rshunt=100
+.tran 10n 3u
+.meas tran vp find v(p) at=2u
+.meas tran ia find i(l1) at=2u
+.meas tran ib find i(l2) at=2u
+.end";
+    let resistors = shunt.replace(
+        ".option rshunt=100",
+        "Rin in 0 100\nRp p 0 100\nRo out 0 100",
+    );
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let probes = "v(p),i(l1),i(l2)";
+        let log = transient(shunt, probes, method);
+        let reference = transient(&resistors, probes, method);
+        for name in ["vp", "ia", "ib"] {
+            check(&log, name, measurement(&reference, name), 1e-12);
+        }
+        let leakage = measurement(&log, "vp") / 100.;
+        assert!(leakage > 0.004);
+        assert!((measurement(&log, "ia") - measurement(&log, "ib") - leakage).abs() < 1e-12);
+    }
+}
+
+fn check_winding(log: &str) {
+    check(log, "kcl", 0., 1e-9);
+    // Across 1 ps on either side of turn-off, even 200 V can change
+    // the winding flux linkage by at most 4e-10 V s.
+    let before = measurement(log, "before");
+    let after = measurement(log, "after");
+    assert!(
+        before.abs() > 1e-6 && (after - before).abs() < 4e-10,
+        "{log}"
+    );
+}
+
+#[test]
 fn issue_2383_buck_and_flyback_preserve_winding_constraints() {
     let buck = "half bridge with body diodes drives two inductors in series
 Vin in 0 100
@@ -334,6 +391,9 @@ R1 b 0 5
 .model dh d(is=1e-9 n=1.5 rs=50m cjo=150p)
 .tran 50n 20u
 .meas tran x FIND i(l1) AT=20u
+.meas tran kcl FIND PAR('i(l1)-i(l2)') AT=3u
+.meas tran before FIND PAR('25u*i(l1)') AT=4930.399n
+.meas tran after FIND PAR('25u*i(l1)') AT=4930.401n
 .end";
     let flyback = "24 V flyback, leakage as a separate inductor, RCD clamp
 Vin in 0 24
@@ -354,6 +414,9 @@ Vg g 0 PULSE(0 5 1u 50n 50n 3u 10u)
 .model dm d(is=1e-9 n=1.1 rs=50m cjo=200p)
 .tran 50n 100u
 .meas tran x FIND v(o) AT=100u
+.meas tran kcl FIND PAR('i(lk)-i(lm)') AT=3u
+.meas tran before FIND PAR('50u*i(lm)+24.9975u*i(ls)') AT=4075.999n
+.meas tran after FIND PAR('50u*i(lm)+24.9975u*i(ls)') AT=4076.001n
 .end";
     for method in ["trap", "gear", "be", "trbdf2"] {
         for (cards, probe, expected) in [
@@ -361,6 +424,7 @@ Vg g 0 PULSE(0 5 1u 50n 50n 3u 10u)
             (flyback, "v(o),v(p),i(lk),i(lm)", 5.5626),
         ] {
             let log = transient(cards, probe, method);
+            check_winding(&log);
             check(&log, "x", expected, 0.02);
         }
     }
@@ -389,6 +453,9 @@ RL out 0 20
 .model dm d(is=1e-9 n=1.1 rs=20m cjo=200p)
 .tran 100n 60u
 .meas tran vo FIND v(out) AT=60u
+.meas tran kcl FIND PAR('i(l3)-i(l4)+i(lo)') AT=3u
+.meas tran before FIND PAR('100u*i(lo)') AT=5030.399n
+.meas tran after FIND PAR('100u*i(lo)') AT=5030.401n
 .end";
     let pp = "push-pull converter, center-tapped rectifier, output choke
 Vin in 0 24
@@ -421,11 +488,41 @@ RL out 0 20
 .model dm d(is=1e-9 n=1.1 rs=20m cjo=200p)
 .tran 100n 60u
 .meas tran vo FIND v(out) AT=60u
+.meas tran kcl FIND PAR('i(l3)-i(l4)+i(lo)') AT=3u
+.meas tran before FIND PAR('100u*i(lo)') AT=5030.399n
+.meas tran after FIND PAR('100u*i(lo)') AT=5030.401n
 .end";
+    // Float the entire secondary, including its load. Pinning a voltage
+    // rate cannot supply the missing voltage reference, even with UIC.
+    let island = ct
+        .replace("s1 0 800u", "s1 ct 800u")
+        .replace("0 s2 800u", "ct s2 800u")
+        .replace("Co out 0", "Co out ct")
+        .replace("RL out 0", "RL out ct");
+    let dir = test_dir::create("island");
+    fs::write(dir.join("case.sp"), island).unwrap();
+    for (flag, reason) in [
+        (None, "singular"),
+        (Some("--uic"), "underdetermined jump state"),
+    ] {
+        for workers in ["1", "4", "8"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args(["sim", "case.sp", "--probe", "v(out)", "--threads", workers])
+                .args(flag)
+                .output()
+                .unwrap();
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(4), "{log}");
+            assert!(log.contains(reason), "{log}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
     for method in ["trap", "gear", "be", "trbdf2"] {
         for (cards, probe, expected) in [(ct, "v(out),v(r)", 5.77385), (pp, "v(out),v(r)", 9.88529)]
         {
             let log = transient(cards, probe, method);
+            check_winding(&log);
             check(&log, "vo", expected, 0.02);
         }
     }

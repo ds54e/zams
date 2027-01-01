@@ -1460,7 +1460,20 @@ impl Circuit {
             .then(|| self.bsim4_terminal_norm(&flow.r, r));
             let mut storage_failure = None;
             let mut uphill = None;
-            for attempt in 0..32 {
+            // Probe the limiter once, outside the 32 ordinary halvings.
+            // A flat or invalid probe must leave the next scale intact.
+            let mut ordinary = alpha;
+            let mut crossing = None;
+            let mut attempts = 0;
+            while attempts < 32 {
+                let first = attempts == 0;
+                let probe = crossing.take();
+                alpha = probe.unwrap_or_else(|| {
+                    attempts += 1;
+                    let scale = ordinary;
+                    ordinary *= 0.5;
+                    scale
+                });
                 check_stop(stop)?;
                 for ((v, &a), &d) in trial.iter_mut().zip(x).zip(step.iter()) {
                     *v = a + alpha * d;
@@ -1475,19 +1488,15 @@ impl Circuit {
                             }
                             #[cfg(any(test, feature = "profiling-counters"))]
                             crate::profiling::count(|c| &mut c.watchdog_backtracks);
-                            alpha *= 0.5;
                             continue;
                         }
                     };
                     let actual = norm(&flow.r);
-                    if attempt == 0 && actual.is_finite() && actual > initial {
+                    if first && actual.is_finite() && actual > initial {
                         uphill = Some((alpha, actual));
                         if self.core.has_behavioral_sources && !self.traits().osdi && terms.clean()
                         {
-                            if let Some(edge) = self.limiter_crossing(time, x, step, alpha) {
-                                alpha = edge;
-                                continue;
-                            }
+                            crossing = self.limiter_crossing(time, x, step, alpha);
                         }
                     }
                     // Access resistance roundoff can dominate the merit norm
@@ -1500,12 +1509,13 @@ impl Circuit {
                         && alpha == 1.
                         && size <= self.core.tolerances[2].min(1e-9);
                     if actual < initial
-                        || ((actual <= initial
-                            || polish
-                            || (attempt == 0
-                                && terminal_norm.is_some_and(|before| {
-                                    self.bsim4_terminal_norm(&flow.r, r) < before
-                                })))
+                        || (probe.is_none()
+                            && (actual <= initial
+                                || polish
+                                || (first
+                                    && terminal_norm.is_some_and(|before| {
+                                        self.bsim4_terminal_norm(&flow.r, r) < before
+                                    })))
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
                         accepted = Some(actual);
@@ -1546,7 +1556,6 @@ impl Circuit {
                 }
                 #[cfg(any(test, feature = "profiling-counters"))]
                 crate::profiling::count(|c| &mut c.watchdog_backtracks);
-                alpha *= 0.5;
             }
             // At a comparator threshold every decreasing step can stay on
             // the wrong side. Once per solve, retry the finite, radius-limited

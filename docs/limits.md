@@ -177,9 +177,12 @@ for derivatives.
   still fail to converge with `--method be`, with TRAL enabled or disabled.
   Try another integration method and check the switching waveform.
   For a behavioral resistor or current source gated by a solved voltage,
-  the adaptive solver brackets a discontinuity in the load law and takes
-  a short backward Euler step across it. This also applies to TR-BDF2.
-  A continuous knee keeps the ordinary error check.
+  the adaptive solver can bracket a change of state between samples and
+  take a short backward Euler step across it, including with TR-BDF2.
+  A continuous knee keeps the ordinary error check. A narrow condition
+  such as `abs(v(t)-0.5)<0.001` can turn on and off within one step.
+  If both endpoints agree, the solver can miss both crossings. Limit
+  the maximum step to less than the time spent inside the window.
 - **Built-in devices with `uic`.** Internal bias initialization applies only
   to OSDI devices. For a built-in diode with `rs=100` and `.ic v(c)=1.0`,
   the voltage at 1 ps can be 1.25 V with `uic` versus 1.04 V with clamped

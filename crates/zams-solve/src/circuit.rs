@@ -5860,12 +5860,18 @@ impl Core {
     // the linear plates before adding C/h, leaving separate nonlinear
     // charge groups on their ordinary transient equations. A fixed-charge
     // jump still needs one static KCL equation for every floating group.
+    fn eligible_plate_group(&self, group: &[usize]) -> bool {
+        self.q.switched_diffusion.is_empty()
+            || group.iter().all(|&i| self.q.kind[i] == StorageKind::Linear)
+    }
+
     fn projection_groups(&self, transient: bool) -> impl Iterator<Item = &Vec<usize>> {
-        self.groups.iter().filter(move |group| {
-            !transient
-                || self.q.switched_diffusion.is_empty()
-                || group.iter().all(|&i| self.q.kind[i] == StorageKind::Linear)
-        })
+        // A winding constraint can require a transient projection even
+        // when all capacitor plates retain their individual histories.
+        let project = !transient || self.projects_floating_kcl();
+        self.groups
+            .iter()
+            .filter(move |group| project && (!transient || self.eligible_plate_group(group)))
     }
 
     fn projects_transient(&self) -> bool {
@@ -5888,7 +5894,7 @@ impl Core {
         }
         *self.plans.weak_floating_return.get_or_init(|| {
             if !self.q.switched_diffusion.is_empty() {
-                return self.projection_groups(true).next().is_some();
+                return self.groups.iter().any(|g| self.eligible_plate_group(g));
             }
             if !self.only_diode_charges
                 && self
@@ -25572,7 +25578,7 @@ impl Circuit {
         t: f64,
         seed: &JumpSeed,
         current: &[f64],
-        constraints: JumpConstraints<'_>,
+        event: &mut EventProjection<'_>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..self.switch_pass_limit() {
@@ -25586,7 +25592,7 @@ impl Circuit {
                     &seed.x_minus,
                     &seed.q_minus,
                     current,
-                    constraints,
+                    event.constraints(),
                     backend,
                 )
                 .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
@@ -25597,6 +25603,7 @@ impl Circuit {
                 self.project_terminal_history(t, &x, rates.as_deref())?;
                 return Ok(x);
             }
+            event.after_switch(self)?;
         }
         self.capture_event_failure(t, &seed.x_minus);
         Err(error("switch iteration limit"))
@@ -26079,6 +26086,39 @@ struct ChargeComponent {
     rows: Vec<usize>,
     // Empty for a floating component. Otherwise only the small shunt survives.
     column_sums: BTreeMap<usize, f64>,
+}
+
+// Keep the impulse path for all subsequent solves at this event, including
+// noise resampling. Caller-supplied charge targets must stay strict.
+pub(crate) struct EventProjection<'a> {
+    pub own_seed: bool,
+    pub knees: &'a [ChargeKnee],
+    pub sources: Option<UicSources>,
+}
+
+impl EventProjection<'_> {
+    pub fn internal() -> Self {
+        Self {
+            own_seed: true,
+            knees: &[],
+            sources: None,
+        }
+    }
+
+    pub fn after_switch(&mut self, circuit: &Circuit) -> Result<()> {
+        if self.own_seed && self.sources.is_none() && circuit.has_dependent_voltage() {
+            self.sources = Some(circuit.voltage_jump_sources()?);
+        }
+        Ok(())
+    }
+
+    pub fn constraints(&self) -> JumpConstraints<'_> {
+        JumpConstraints {
+            knees: self.knees,
+            sources: self.sources.as_ref(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -26931,6 +26971,45 @@ RL out 0 5",
             let actual = w.projection.matrix.get(p.0, p.0);
             assert!((actual - expected).abs() < 1e-12 * expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2383_winding_cut_preserves_independent_plate_history() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [a, neg, d, p, load] = ["a", "b", "d", "p", "load"].map(|name| b.node(name));
+        b.diode(d, GROUND, 1e-14, 0.026);
+        b.inductor(d, p, 25e-6);
+        b.inductor(p, load, 20e-6);
+        b.resistor(load, GROUND, 5.);
+        b.current(GROUND, a, Source::Dc(1e-3));
+        b.resistor(a, GROUND, 1e3);
+        b.resistor(neg, GROUND, 1e3);
+        b.capacitor(a, neg, 1e-9);
+        let c = b.build()?;
+        assert_eq!(c.core.winding_cuts.len(), 1);
+        assert!(!c.projects_floating_kcl());
+        let run = |workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            // Two 1 us BE steps from zero. C/h equals each return conductance.
+            let (x, _) = c.stage(1e-6, &c.initial(), 1e6, &[], &Backend::Sparse)?;
+            let mut history = c.charges_at(1e-6, &x)?;
+            for q in &mut history {
+                *q *= 1e6;
+            }
+            let (y, _) = c.stage(2e-6, &x, 1e6, &history, &Backend::Sparse)?;
+            for (v, va, vb) in [(&x, 2. / 3., 1. / 3.), (&y, 7. / 9., 2. / 9.)] {
+                assert!(
+                    (v[a.0] - va).abs() < 1e-14 && (v[neg.0] - vb).abs() < 1e-14,
+                    "{v:?}"
+                );
+            }
+            Ok(x.into_iter().chain(y).map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let one = run(1)?;
+        assert_eq!(one, run(4)?);
+        assert_eq!(one, run(8)?);
         Ok(())
     }
 

@@ -1870,7 +1870,7 @@ fn refine_solution(
     // near one even as the absolute residual shrinks. Keep the two-pass
     // path for good solves. Only a failing certificate may spend four more
     // corrections crossing a plateau, with the original checks unchanged.
-    let mut fallback = None;
+    let mut fallback: Option<(ResidualCheck, Vec<f64>)> = None;
     for step in 0..6 {
         let retry = force_first && step == 0 && current.eta > 0.;
         if !current.eta.is_finite()
@@ -1894,7 +1894,15 @@ fn refine_solution(
                     (retry && next.score() <= 1.).then(|| std::mem::take(candidate)),
                 ));
             }
-            fallback.get_or_insert_with(|| (current, x.clone()));
+            // A later plateau may start below the first one.
+            match &mut fallback {
+                None => fallback = Some((current, x.clone())),
+                Some((best, values)) if current.score() < best.score() => {
+                    *best = current;
+                    values.clone_from(x);
+                }
+                _ => {}
+            }
         }
         std::mem::swap(x, candidate);
         current = next;
@@ -5780,6 +5788,24 @@ impl Factorization {
         m.rail_solve = start.elapsed();
         Ok((x, m))
     }
+}
+
+#[test]
+fn issue_2399_refinement_retains_the_best_intermediate_certificate() -> Result<()> {
+    let mut x = vec![0.];
+    let (best, _) = refine_solution(
+        &mut x,
+        &mut Refinement::default(),
+        false,
+        |v, _| ResidualCheck {
+            eta: BACKWARD_LIMIT * [6., 7., 2., 4., 5., 3., 4.][v[0] as usize],
+            ..Default::default()
+        },
+        |_, _| Ok(vec![1.]),
+    )?;
+    assert_eq!(x, [2.]);
+    assert_eq!(best.score(), 2.);
+    Ok(())
 }
 
 #[test]
