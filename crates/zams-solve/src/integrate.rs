@@ -3822,6 +3822,22 @@ impl Simulator {
         })
     }
 
+    // When diffusion charge flattens in reverse bias, a multistep
+    // history can drive the voltage past equilibrium without crossing
+    // ground. The new current then opposes the voltage displacement.
+    fn diffusion_overshoot(&self, i: usize, voltage: f64, rate: f64) -> bool {
+        let c = &self.circuit;
+        let delta = voltage - self.x[i];
+        let start = self.accepted.qdot[i];
+        c.diffusion_row(i)
+            && opposed(start, rate)
+            && opposed(delta, rate)
+            && start.abs().min(rate.abs()) > c.flow_atol(i)
+            && delta.abs()
+                > 16.
+                    * (c.storage_state_atol(i, self.config.atol) + self.config.rtol * voltage.abs())
+    }
+
     fn ringing(
         &self,
         end: f64,
@@ -4233,6 +4249,7 @@ impl Simulator {
                 && matches!(c.reduced_preset, Some(crate::ReducedPreset::Mx { .. }));
             let mut crossing = false;
             let mut coupled_crossing = false;
+            let mut recovery = false;
             let mut defect = false;
             let mut diffusion = false;
             let mut first = None;
@@ -4269,6 +4286,8 @@ impl Simulator {
                         scratch.ringing_profile.ring_arrivals[bucket] += 1;
                     }
                 }
+                // Trap can balance both currents even on an overshoot.
+                recovery |= self.diffusion_overshoot(i, b, d1);
                 defect |= !error.is_finite() || error.abs() > tolerance;
                 diffusion |= diagnose && diffusion_turn(i).is_some();
                 // An unresolved arrival cannot excuse a later overshoot or
@@ -4281,6 +4300,9 @@ impl Simulator {
                 plan.rows.iter().copied().any(|i| suspect(i) && inspect(i));
             }
             if headroom && !defect && !crossing {
+                if recovery {
+                    return Ok(Ringing::Refine);
+                }
                 if diagnose && coupled_crossing {
                     scratch.ringing_profile.ring_soft_damps += 1;
                 }
@@ -8956,12 +8978,18 @@ impl Simulator {
                 }
                 continue;
             }
-            // Keep the reference mesh's free-discharge safeguard separate
-            // from Trap. Reduced Gear uses charge LTE alone.
-            let decay = !reduced
-                && self.config.method == Method::Gear2
-                && step_method == Method::Gear2
-                && self.gear_decay_overshoot(h, &last, endpoint);
+            // A reduced Gear stencil (including temporary damping) can
+            // also overshoot at recovery. Drop its old slope on retry.
+            let decay = step_method == Method::Gear2
+                && if reduced {
+                    self.config.errpreset == ErrPreset::Liberal
+                        && self.circuit.has_diffusion()
+                        && (0..self.circuit.physical_unknowns())
+                            .any(|i| self.diffusion_overshoot(i, last[i], -endpoint.flow[i]))
+                } else {
+                    self.config.method == Method::Gear2
+                        && self.gear_decay_overshoot(h, &last, endpoint)
+                };
             let ring_err = if smooth_mx {
                 scratch.lte.unscaled_peak / self.config.errpreset.budget()
             } else {

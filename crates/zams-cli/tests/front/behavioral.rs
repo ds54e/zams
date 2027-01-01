@@ -2138,6 +2138,33 @@ CL y 0 1n
 }
 
 #[test]
+fn issue_2314_reverse_recovery_stays_within_supply_range() {
+    for (r, temp) in [("1k", 120), ("100", 90)] {
+        let deck = Deck::new(&format!(
+            "Diode diffusion charge with no junction capacitance
+V1 a 0 PULSE(1 -5 1n 1n 1n 20n 50n)
+R1 a c {r}
+D1 c 0 dm temp={temp}
+.model dm d(is=1e-14 rs=5 tt=5n)
+.tran 0.1n 100n
+.meas tran vmin MIN v(c)
+.meas tran imin MIN i(v1)
+.end"
+        ));
+        for (preset, method) in [("mx", "trap"), ("vx", "trap"), ("mx", "gear")] {
+            let (_, log) = deterministic_transient(
+                &deck,
+                &["--preset", preset, "--method", method, "--probe", "v(c)"],
+            );
+            close(measurement(&log, "vmin"), -5., 1e-4);
+            if r == "1k" {
+                close(measurement(&log, "imin"), -0.670448e-3, 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(
