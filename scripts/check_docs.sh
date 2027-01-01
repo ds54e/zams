@@ -277,7 +277,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.80.0 0.79.0 0.78.0 0.77.1 0.77.0 0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
+0.81.0 0.80.0 0.79.0 0.78.0 0.77.1 0.77.0 0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
@@ -315,14 +315,24 @@ reports = {"docs/status.md", "docs/subsystems.md"}
 sealed = reports | {provenance}
 history_page = "docs/benchmarks-history.md"
 roots = {"README.md", "docs/README.md", "docs/index.md", "llms.txt", "AGENTS.md"}
-pages = {f for f in docs if f.startswith("docs/")} - sealed - roots - {"docs/CHANGELOG.md"}
+# Release notes are mirrored from GitHub and linked from the release index.
+# Only exact mirrors belong outside the inventory of active guides.
+mirrors = {f for f in docs if f.startswith("docs/release-notes/")}
+if f"docs/release-notes/v{ver}.md" not in mirrors:
+    fail(f"missing release notes in docs for v{ver}")
+for path in mirrors:
+    original = ".github/" + path.removeprefix("docs/")
+    if docs.get(original) != docs[path]:
+        fail(f"{path} must match {original}")
+pages = {f for f in docs if f.startswith("docs/")} - sealed - roots - mirrors - {"docs/CHANGELOG.md"}
 active = roots | pages
 examples = "crates/zams-cli/examples/"
 checked_docs = set(docs) - reports
 # History and sealed evidence may name retired interfaces. Keep the full
 # document set for link and fragment checks.
 current_docs = {rel: body for rel, body in docs.items()
-                if rel not in sealed and rel != "CHANGELOG.md" and not rel.startswith(".github/release-notes/")}
+                if rel not in sealed and rel not in mirrors and rel != "CHANGELOG.md"
+                and not rel.startswith(".github/release-notes/")}
 missing = (roots | sealed | {"CHANGELOG.md", "CONTRIBUTING.md", examples + "README.md"}) - docs.keys()
 if missing:
     fail(f"missing tracked documents: {sorted(missing)}")

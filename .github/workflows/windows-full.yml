@@ -159,6 +159,7 @@ jobs:
           cargo test --offline --locked --no-fail-fast -p zams-cli `
             --test suite_l13_v028_v034 --test v014_real_corpus_osdi --test suite_l9_v015_v016 `
             --test v025_complexity --test v0430_deck_center --test suite_l6_pdk `
+            --test card_quantities --test dc_root_gate `
             --test char_power --test degenerate_topology_gate --test tost_mc_gate --test rpm_metamorphic --test option_matrix_84 `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -235,6 +236,7 @@ jobs:
         shell: pwsh
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-solve `
+            --test dae_ir_contract `
             --test jacobian_fd_gate --test suite_l1_core --test v0490_incremental_cache_turbo `
             --test v0490_linear_complex_partition_turbo --test v0490_lti_modal_ac_noise --test v0490_osdi_shadow_prove_turbo `
             --test v0490_passive_fit_step_turbo --test v0490_passive_transient_turbo --test v0490_pz_emir_turbo `

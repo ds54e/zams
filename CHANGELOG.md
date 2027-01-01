@@ -2,6 +2,32 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.81.0] - 2027-01-01
+
+### Solver and sensitivity
+
+- F1 shares deterministic device and DAE assembly and reuses sparse factors for supported DC, mismatch and AC adjoints.
+- F2 certifies column dominance before reusing LU columns in DC pencil probes. F3 shares supernode scatter destinations in HELIX Newton refactors and preserves pivot checks.
+
+### Veryl migration
+
+- `--veryl` defaults to Celox 0.19.0. The legacy `tools/zams-cosim-veryl` runner is retired. Celox now runs 24 ported Veryl RTL, SAR and runner tests.
+- `celox-cosim --observe` rejects unindexed instance-array paths before sampling. See the [release notes](docs/release-notes/v0.81.0.md) for migration instructions.
+
+### 44 S0 correctness fixes
+
+- **Netlists and controls.** Infer the dialect from active cards across nested includes and preserve SPICE ground names (#2164, #2190). Keep Spectre measurements out of the analysis schedule (#2166). Replace model aliases in `altermod` (#2169), expand lists in `foreach` (#2175) and use nominal Gaussian parameters outside HSPICE trials (#2189). Apply positional solver flags within the deck schedule (#2197) and reject ambiguous passive ratings before scaling (#2198).
+- **DC operating points and sweeps.** Check each live block for singularity even at zero bias (#2179, #2180). Bound current imbalance by local voltage tolerance (#2181). Reapply nodesets at each inner sweep start (#2193) and release held hints before restarting feedback blocks (#2239). Seed singular loads through conducting junctions (#2213). Track feedback stages independently through folds and distinguish bias changes from branch jumps (#2192, #2240).
+- **Device quantities and sensitivities.** Read resistor parameters in nominal card units (#2170). Include passive temperature slopes in aging derivatives (#2177). Combine OSDI defaults with enclosing instance multipliers (#2178) and scale native MOS quantities by copy count (#2185). Report RF, RPC, switched-capacitor and analog sensitivities in card units, including multiplied sources and switches (#2195, #2196).
+- **Terminal currents and charge.** Align transient MOS1 probe signs with bias results (#2167). Expose diode, BJT and JFET bias currents and keep P-channel JFET currents positive into each physical pin in both analyses (#2204). Report BSIM4 gate overlaps across gate resistance modes (#2183). Project MOS1 Meyer charge through ideal steps (#2184) and retain gate charge derivatives in LDO and DAC metrics (#2187). Exclude independent diode sidewalls from breakdown (#2194).
+- **Transient waveforms.** Integrate supply work with the trapezoidal restart current (#2162). Include adjacent print samples at decimal window boundaries (#2163). Damp alternating rates after behavioral `ddt` transitions (#2165), recover plate currents from the active charge matrix (#2171) and refine LC extrema before applying damping (#2214).
+- **RF and extraction.** Check driven shooting phase noise on a finer mesh (#2182). Use each input’s delay for pole-free N-port launches (#2188) and retry oscillator startup at coupled tank terminals in Monte Carlo runs (#2212). Bind omitted-net coupling taps to host terminals per alter case (#2191) and recognize all positional RLGC line terminals in ERC (#2218).
+- **Digital co-simulation.** Use Celox for Veryl two-state initialization and X/Z conversion (#2168), signed arithmetic under unsigned casts (#2172) and division of packed structure fields (#2173). Respect block-local nets in bidirectional drivers (#2174). Bracket fractional analog-to-digital crossings on the adaptive mesh (#2176) and suppress false edges during rail collapse (#2186).
+
+### Follow-up
+
+Pre-existing open issues in the range #2241–#2400 are tracked for v0.81.1.
+
 ## [0.80.0] - 2027-01-01
 
 ### Digital co-simulation
