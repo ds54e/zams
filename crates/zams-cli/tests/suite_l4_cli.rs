@@ -20,9 +20,13 @@ mod test_dir;
 #[path = "support/result.rs"]
 mod result;
 
+fn scratch(label: &str) -> std::path::PathBuf {
+    test_dir::create(label)
+}
+
 // Numerical tests need all samples, including those outside the stdout preview.
 fn full_report(command: &mut std::process::Command) -> std::process::Output {
-    let dir = test_dir::create("full report");
+    let dir = scratch("full report");
     let path = dir.join("results.json");
     let mut output = command.arg("-o").arg(&path).output().unwrap();
     if output.status.success() {
@@ -94,13 +98,13 @@ mod examples {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use crate::json;
+    use super::json;
 
     struct Example(PathBuf);
 
     impl Example {
         fn new(files: &[&str]) -> Self {
-            let example = Self(crate::test_dir::create("zams-example"));
+            let example = Self(super::scratch("zams-example"));
             let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
             for file in files {
                 fs::copy(source.join(file), example.0.join(file)).unwrap();
@@ -248,8 +252,7 @@ mod examples {
 
 mod rf_periodic {
     //! End-to-end deck checks for RF, periodic shooting and stability.
-    use crate::json;
-    use crate::test_dir;
+    use super::{json, scratch};
 
     use std::{
         f64::consts::TAU,
@@ -268,7 +271,7 @@ mod rf_periodic {
 
     impl Bench {
         fn new() -> Self {
-            Self(test_dir::create("rf-periodic"))
+            Self(scratch("rf-periodic"))
         }
 
         fn write(&self, file: &str, text: &str) {
@@ -285,7 +288,7 @@ mod rf_periodic {
                 .args(args)
                 .args(["--threads", workers]);
             if args.contains(&"--json") {
-                let mut out = crate::full_report(&mut command);
+                let mut out = super::full_report(&mut command);
                 let text = String::from_utf8(out.stdout).unwrap();
                 out.stdout = text
                     .replace(
@@ -875,7 +878,7 @@ R2 o 0 1k
 
     #[test]
     fn bsim4_noise_selection_preserves_the_autonomous_tank_orbit() {
-        let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        let lib = super::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
         if !lib.is_file() {
             return;
         }
@@ -1371,7 +1374,7 @@ Rload out 0 2k
 .end",
         );
         let run = |iq: &str| {
-            let report = crate::table(&bench.report(&[
+            let report = super::table(&bench.report(&[
                 "hb",
                 "--netlist",
                 "iq_rotation.sp",
@@ -1597,7 +1600,7 @@ C1 out 0 1n
         };
         let csv = run("csv");
         let mut lines = csv.lines();
-        let report = crate::table(&run("json"));
+        let report = super::table(&run("json"));
         let columns = ["frequency_hz", "output_psd", "units", "half_band_psd"];
         assert_eq!(lines.next().unwrap(), columns.join(","));
         assert_eq!(

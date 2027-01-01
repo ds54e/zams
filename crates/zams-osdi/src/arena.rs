@@ -5967,8 +5967,7 @@ fn psp103_transient_residual_request_omits_both_jacobians() {
 #[test]
 #[ignore = "requires third_party/osdi"]
 fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let dir = crate::mock::temp_dir().join(format!("bsim4-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
+    let dir = crate::mock::build_dir();
     let path = dir.join("bsim4_ecl.osdi");
     let mut build = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
     build

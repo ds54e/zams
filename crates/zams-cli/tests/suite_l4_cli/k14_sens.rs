@@ -1,9 +1,10 @@
 #[allow(unused_imports)]
-use crate::osdi_dir;
+use super::osdi_dir;
 use std::{fs, process::Command};
 
 fn run(command: &str, name: &str, body: &str, flags: &[&str]) -> std::process::Output {
-    let file = std::env::temp_dir().join(format!("k14-{name}-{}.sp", std::process::id()));
+    let dir = super::scratch(name);
+    let file = dir.join("k14.sp");
     fs::write(&file, body).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zams"))
         .args([command, "--netlist"])
@@ -11,7 +12,7 @@ fn run(command: &str, name: &str, body: &str, flags: &[&str]) -> std::process::O
         .args(flags)
         .output()
         .unwrap();
-    fs::remove_file(file).unwrap();
+    fs::remove_dir_all(dir).unwrap();
     out
 }
 
@@ -23,7 +24,7 @@ fn gain_and_hierarchical_resistance_on_a_stepped_dc_card() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let table = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+    let table = super::table(std::str::from_utf8(&out.stdout).unwrap());
     let columns: Vec<_> = table["columns"]
         .array()
         .iter()

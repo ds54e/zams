@@ -29,8 +29,8 @@ class OverlayGen(unittest.TestCase):
         self.cargo = self.tests.parent / "Cargo.toml"
         self.overlay = self.tests / "overlay/mono_cli_a.rs"
 
-    def run_gen(self, mode, success=True):
-        result = subprocess.run([sys.executable, "-I", self.script, mode],
+    def run_gen(self, mode, *args, success=True):
+        result = subprocess.run([sys.executable, "-I", self.script, mode, *args],
                                 capture_output=True, text=True)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(result.returncode == 0, success, result.stderr)
@@ -58,6 +58,30 @@ class OverlayGen(unittest.TestCase):
         pool = runpy.run_path(str(scripts / "run_t3_pool.py"))
         cli = {path.stem for path in overlay["CLI_TESTS"].glob("*.rs")}
         self.assertEqual(overlay["SERIAL_CLI"], pool["SERIAL_LANE"] & cli)
+
+    def test_explain_reports_standalone_targets_without_changing_selectors(self):
+        self.assert_partition({
+            "safe.rs": "#[test] fn check() {}",
+            "workflow.rs": "",
+            "child.rs": '#[path = "support/native.rs"] mod native;',
+            "support/native.rs": 'use std::env::current_exe; // /tmp/lock',
+            "dynamic.rs": 'env::temp_dir().join(name);',
+            "one.rs": 'env::temp_dir().join("shared");',
+            "two.rs": 'env::temp_dir().join("shared");',
+            "nested/main.rs": "",
+        }, ["safe"])
+        normal = self.run_gen("--check")
+        explained = self.run_gen("--check", "--explain")
+        self.assertEqual([s for s in explained.splitlines() if not s.startswith("  ")],
+                         normal.splitlines())
+        self.assertEqual([s.strip() for s in explained.splitlines() if s.startswith("  ")], [
+            "child: root-only source (/tmp/, current_exe) in crates/zams-cli/tests/support/native.rs",
+            "dynamic: unresolved scratch path",
+            "nested: directory target (main.rs)",
+            "one: shared scratch prefixes ['shared']",
+            "two: shared scratch prefixes ['shared']",
+            "workflow: serial CLI lane",
+        ])
 
     def test_partition(self):
         files = {
@@ -132,6 +156,9 @@ class OverlayGen(unittest.TestCase):
             "thread.rs": "handle.join().unwrap();",
             "saved.rs": 'let dir = env::temp_dir(); dir.join("child");',
             "fixed.rs": 'Path::new("/tmp/fixed");',
+            "parent.rs": 'env::temp_dir().join("..");',
+            "escape.rs": 'env::temp_dir().join("child/../unique");',
+            "absolute.rs": 'env::temp_dir().join("/fixed");',
             "dynamic.rs": 'env::temp_dir().join(name);',
             "indirect.rs": 'root.join(&name);',
             "computed.rs": 'root.join("prefix".to_owned() + suffix);',
@@ -155,21 +182,52 @@ class OverlayGen(unittest.TestCase):
             "unrelated.rs": '#[path = "other/test_dir.rs"] mod test_dir;',
             "other/test_dir.rs": body,
             "direct.rs": shared + 'env::temp_dir().join(name);',
+            "saved.rs": shared + 'let parent = std::env::temp_dir();',
+            "alias.rs": '#[path = "support/test_dir.rs"] mod other; test_dir::create("fixed");',
+            "raw_a.rs": shared + 'env::temp_dir().join("collision");',
+            "raw_b.rs": shared + 'env::temp_dir().join("collision");',
         }, ["a", "b"])
-        for change in ("std::env::set_var", "env::current_exe()", "std::env::temp_dir()"):
-            (self.tests / "support/test_dir.rs").write_text(body + change)
-            self.run_gen("--check", success=False)
+        for change in ("std::env::set_var", "env::current_exe()", "std::env::temp_dir()",
+                       'env::temp_dir().join("other")', "module_path!()", "file!()"):
+            with self.subTest(change=change):
+                (self.tests / "support/test_dir.rs").write_text(body + change)
+                self.run_gen("--check", success=False)
+        for old, new in [("module_path!()", "label"), ("thread.name()", "None"), ("hash.finish()", "0"),
+                         ("z{space}{:016x}", "../{:016x}"),
+                         (".join(leaf)", ".join(label)"), ("fs::create_dir(", "fs::create_dir_all(")]:
+            with self.subTest(old=old):
+                (self.tests / "support/test_dir.rs").write_text(body.replace(old, new))
+                self.run_gen("--check", success=False)
 
     def test_staged_cli_requires_exact_source_before_registration(self):
         original = self.cargo.read_bytes()
         (self.tests / "one.rs").touch()
         self.run_gen("--generate")
         self.cargo.write_bytes(original)
-        self.assertIn("staged source only", self.run_gen("--check"))
+        # A source map without its Cargo registration cannot run the selectors.
+        self.run_gen("--check", success=False)
         self.assertEqual(self.cargo.read_bytes(), original)
         self.run_gen("--verify-bijection", success=False)
+        self.run_gen("--generate")
         self.overlay.write_text("stale")
         self.run_gen("--check", success=False)
+
+    def test_check_and_verify_together_check_drift_before_compiling(self):
+        main = runpy.run_path(str(self.script))["main"]
+        with (
+            patch.object(sys, "argv", [str(self.script), "--check", "--verify-bijection"]),
+            patch("subprocess.check_output", return_value="") as cargo,
+            patch("builtins.print"),
+        ):
+            self.assertEqual(main(), 0)
+            cargo.assert_called_once()
+            (self.tests / "one.rs").touch()
+            cargo.reset_mock()
+            self.assertEqual(main(), 1)
+            cargo.assert_not_called()
+        self.assertFalse(self.overlay.exists())
+        self.run_gen("--generate", "--verify-bijection", success=False)
+        self.assertFalse(self.overlay.exists())
 
     def test_compiled_bijection(self):
         verify = runpy.run_path(str(self.script))["verify_bijection"]
@@ -189,6 +247,24 @@ class OverlayGen(unittest.TestCase):
                     verify(mapping)
         with patch("subprocess.check_output", return_value=cargo.splitlines()[0]):
             with self.assertRaisesRegex(ValueError, "missing targets"):
+                verify(mapping)
+
+    def test_same_test_name_in_two_modules_keeps_its_own_ignore_flag(self):
+        verify = runpy.run_path(str(self.script))["verify_bijection"]
+        crate = self.tests.parent
+        mapping = {(crate, name): ((crate, "mono_cli_a"), f"{name}::") for name in ("a", "b")}
+        cargo = "\n".join(json.dumps({
+            "reason": "compiler-artifact", "manifest_path": str(self.cargo),
+            "target": {"kind": ["test"], "name": name}, "executable": name,
+        }) for name in ("a", "b", "mono_cli_a"))
+        case = "nested::same: test\n"
+        a, b = "a::" + case, "b::" + case
+        outputs = [cargo, case, case, case, "", b + a]
+        with patch("subprocess.check_output", side_effect=[*outputs, a]):
+            verify(mapping)
+        # Equal totals and equal numbers ignored can still hide a migration.
+        with patch("subprocess.check_output", side_effect=[*outputs, b]):
+            with self.assertRaisesRegex(ValueError, "lost .*unexpected"):
                 verify(mapping)
 
     def test_invalid_module_names_and_missing_children(self):

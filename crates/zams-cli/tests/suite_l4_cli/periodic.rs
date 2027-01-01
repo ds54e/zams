@@ -44,7 +44,7 @@ fn prescribed(source: &str, law: &str, probe: &str, args: &[&str]) -> std::proce
 }
 
 fn repeatable_pss(deck: &str, period: &str, probe: &str, args: &[&str]) -> std::process::Output {
-    let dir = crate::test_dir::create("pss");
+    let dir = super::scratch("pss");
     std::fs::write(dir.join("test.sp"), deck).unwrap();
     let run = |threads| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
@@ -257,7 +257,7 @@ fn pac_rejects_a_pulse_longer_than_the_shooting_period() {
 
 #[test]
 fn forced_pss_osdi_bsim4_with_a_low_resistance_supply_lead() {
-    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    let lib = super::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
     if !lib.is_file() {
         return;
     }
@@ -293,7 +293,7 @@ CL d 0 50f
 #[test]
 fn hb_and_pss_certify_a_rectifier_with_segmented_resistance() {
     use std::fmt::Write;
-    let dir = crate::test_dir::create("segmented-rectifier");
+    let dir = super::scratch("segmented-rectifier");
     for (analysis, n, options) in [
         ("hb", 300, &["--fund", "1meg", "--harmonics", "31"][..]),
         ("pss", 520, &["--period", "1u"][..]),

@@ -12,3 +12,5 @@ mod behavioral_operators;
 mod port_disciplines;
 #[path = "../typed.rs"]
 mod typed;
+#[path = "../vams_integration.rs"]
+mod vams_integration;

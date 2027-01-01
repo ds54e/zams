@@ -1,5 +1,5 @@
+use super::super::{full_report, result, scratch, table};
 use super::{json, success};
-use crate::test_dir;
 use std::{fs, path::PathBuf, process::Command};
 
 #[path = "mc/high_sigma.rs"]
@@ -11,7 +11,7 @@ struct Deck(PathBuf);
 
 impl Deck {
     fn new() -> Self {
-        Self(test_dir::create("zams-mc"))
+        Self(scratch("zams-mc"))
     }
 
     fn write(&self, text: &str) {
@@ -41,7 +41,7 @@ impl Deck {
     }
 
     fn full(&self, command: &str, args: &[&str]) -> String {
-        success(crate::full_report(&mut self.command(command, args)))
+        success(full_report(&mut self.command(command, args)))
     }
 
     fn mc(&self, analysis: &str, args: &[&str]) -> String {
@@ -238,7 +238,7 @@ fn probe_and_measurement_cannot_share_an_mc_column() {
             "V(OUT)",
         ]);
         let output = if format == "json" {
-            crate::full_report(&mut cmd)
+            full_report(&mut cmd)
         } else {
             cmd.output().unwrap()
         };
@@ -903,7 +903,7 @@ fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
                 ["amplitude"]
                 .number();
             for (cmd, tolerance) in [("four", 1e-14), ("fft", 1e-3)] {
-                let table = crate::table(&d.full(cmd, &[]));
+                let table = table(&d.full(cmd, &[]));
                 let amplitude = table["rows"].array()[1].at(4);
                 assert!(
                     (amplitude / expected - 1.).abs() < tolerance,
@@ -980,7 +980,7 @@ fn streamed_json_rows_remain_ordered_across_worker_buffers() {
             "2",
         ],
     );
-    let json = crate::table(&output);
+    let json = table(&output);
     let rows = json["rows"].array();
     assert_eq!(rows.len(), 3000);
     for (i, row) in rows.iter().enumerate() {
@@ -1482,8 +1482,8 @@ R2 out 0 1k
             assert_eq!(csv, run(report, "csv", "20"));
             let serial = run(report, "json", "1");
             let parallel = run(report, "json", "20");
-            assert_eq!(serial, crate::result::serial_provenance(&parallel));
-            let table = crate::table(&parallel);
+            assert_eq!(serial, result::serial_provenance(&parallel));
+            let table = table(&parallel);
             let rows = table["rows"].array();
             let stride = if report == "full" { 43 } else { 1 };
             assert_eq!(rows.len(), points * stride);

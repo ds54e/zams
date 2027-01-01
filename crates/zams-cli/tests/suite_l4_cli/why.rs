@@ -4,9 +4,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("n4-{}-{name}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(super::scratch(name))
     }
 
     fn write(&self, name: &str, contents: &str) {

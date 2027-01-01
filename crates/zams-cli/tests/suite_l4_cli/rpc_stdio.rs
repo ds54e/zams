@@ -1,7 +1,7 @@
 //! A client waits for each reply before sending its next request.
 #![forbid(unsafe_code)]
 
-use crate::json::{self, Json};
+use super::json::{self, Json};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},

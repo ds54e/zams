@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use crate::json;
+use super::json;
 
 use std::{
     path::Path,
@@ -97,7 +97,7 @@ fn shooting_compression_converges_with_an_inductive_emitter_lead() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{samples} samples: {out:?}");
-        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+        let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
         let dbm = report["rows"].array()[0].at(3);
         // The 512-sample reference with explicit abstol=1e-13 is 18.57777 dBm.
         assert!((dbm - 18.57777).abs() < 0.001, "{samples} samples: {dbm}");
@@ -190,9 +190,9 @@ fn hb_compression_matches_the_cubic_gain_crossing_in_json() {
     assert!(parallel.status.success());
     assert_eq!(
         std::str::from_utf8(&serial.stdout).unwrap(),
-        crate::result::serial_provenance(std::str::from_utf8(&parallel.stdout).unwrap())
+        super::result::serial_provenance(std::str::from_utf8(&parallel.stdout).unwrap())
     );
-    let report = crate::table(std::str::from_utf8(&serial.stdout).unwrap());
+    let report = super::table(std::str::from_utf8(&serial.stdout).unwrap());
     assert_eq!(
         report["columns"].array()[2]["name"].string(),
         "input_p1db_dbm"
@@ -508,7 +508,7 @@ fn hot_s_cubic_amplifier_matches_closed_form_and_load_pull() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let hot = crate::table(&invoke(&[
+    let hot = super::table(&invoke(&[
         "--hot-s",
         "--predict-gamma",
         "0.3,-0.2",
@@ -645,7 +645,7 @@ fn envelope_cli(command: &str, flags: &[&str]) -> Output {
         "--probe",
         "v(src,ref)",
     ]);
-    crate::full_report(cmd.args(flags))
+    super::full_report(cmd.args(flags))
 }
 
 #[test]
@@ -666,14 +666,14 @@ fn envelope_aliases_preserve_carrier_reference_bias_and_signed_iq() {
         assert!(parallel.status.success(), "{parallel:?}");
         assert_eq!(
             std::str::from_utf8(&serial.stdout).unwrap(),
-            crate::result::serial_provenance(
+            super::result::serial_provenance(
                 &std::str::from_utf8(&parallel.stdout)
                     .unwrap()
                     .replace(r#""command":"rf""#, r#""command":"hb""#)
                     .replace(r#""analysis":"rf""#, r#""analysis":"hb""#)
             )
         );
-        let report = crate::table(std::str::from_utf8(&serial.stdout).unwrap());
+        let report = super::table(std::str::from_utf8(&serial.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.len(), 3 * iq.len());
         let (s, c) = 30_f64.to_radians().sin_cos();
@@ -726,7 +726,7 @@ fn adaptive_envelope_visits_pwl_corners_and_holds_endpoint_gains() {
     ];
     let out = envelope_cli("rf", &args);
     assert!(out.status.success(), "{out:?}");
-    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+    let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     let mut times = vec![];
     let (frames, remainder) = rows.as_chunks::<3>();
@@ -748,14 +748,14 @@ fn adaptive_envelope_visits_pwl_corners_and_holds_endpoint_gains() {
 
 #[test]
 fn adaptive_envelope_defaults_resolve_rc_edges() {
-    let dir = crate::test_dir::create("rc-envelope");
+    let dir = super::scratch("rc-envelope");
     let run_rc = |r, modulation, gain, extra: &[&str]| {
         std::fs::write(
             dir.join("rc.sp"),
             format!("RC low-pass\nV1 in 0 SIN(0 1 1meg)\nR1 in a {r}\nC1 a 0 100p\n.end\n"),
         )
         .unwrap();
-        crate::full_report(
+        super::full_report(
             Command::new(env!("CARGO_BIN_EXE_zams"))
                 .current_dir(&dir)
                 .args([
@@ -786,7 +786,7 @@ fn adaptive_envelope_defaults_resolve_rc_edges() {
     ] {
         let out = run_rc(r, modulation, gain, &[]);
         assert!(out.status.success(), "{out:?}");
-        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+        let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.last().unwrap().at(0), 60e-6);
         let point = rows
@@ -859,7 +859,7 @@ fn envelope_cubic_port_mixer_keeps_cross_quadrature_terms() {
         args.extend(modulation);
         let out = run("cubic.sp", &args);
         assert!(out.status.success(), "{out:?}");
-        let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+        let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
         let rows = report["rows"].array();
         assert_eq!(rows.len(), 16);
         let input = 0.5 * (8. * 40. * 1e-3 * 10f64.powf(-0.5)).sqrt();
@@ -992,7 +992,7 @@ fn envelope_metrics_match_cubic_closed_form() {
     let args = [&CHANNEL[..], &["--report", "summary", "--json"]].concat();
     let out = cubic_metrics(&iq_rows(&x), &args);
     assert!(out.status.success(), "{out:?}");
-    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+    let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     assert_eq!(rows.len(), 1);
     let csv = cubic_metrics(&iq_rows(&x), &args[..4]);
@@ -1187,7 +1187,7 @@ fn envelope_iq_scales_biased_sin_coefficients_before_adding_dc() {
         ],
     );
     assert!(out.status.success(), "{out:?}");
-    let report = crate::table(std::str::from_utf8(&out.stdout).unwrap());
+    let report = super::table(std::str::from_utf8(&out.stdout).unwrap());
     let rows = report["rows"].array();
     assert_eq!(rows.len(), 4);
     assert!((rows[2].at(6) - 2.).abs() < 1e-12);
@@ -1253,7 +1253,7 @@ fn shooting_ip3_rejects_overlapping_pac_sidebands() {
 
 #[test]
 fn hb_drive_overrides_cannot_certify_deck_amplitude_assertions() {
-    let dir = crate::test_dir::create("hb-assert");
+    let dir = super::scratch("hb-assert");
     let deck = "divider
 V1 in 0 SIN(0 1 1meg)
 R1 in out 1k

@@ -1,14 +1,14 @@
 #[allow(unused_imports)]
-use crate::json;
+use super::json;
 
 use std::{fs, path::PathBuf, process::Command};
 
 struct Deck(PathBuf);
 impl Deck {
     fn new(name: &str, text: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("four-{name}-{}.sp", std::process::id()));
-        fs::write(&path, text).unwrap();
-        Self(path)
+        let dir = super::scratch(name);
+        fs::write(dir.join("four.sp"), text).unwrap();
+        Self(dir)
     }
 
     fn run(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
@@ -16,15 +16,15 @@ impl Deck {
         command
             .args(matches!(cmd, "four" | "fft").then_some("wave"))
             .args([cmd, "--netlist"])
-            .arg(&self.0)
+            .arg(self.0.join("four.sp"))
             .args(args);
         let output = if args.contains(&"--json") {
-            crate::full_report(&mut command)
+            super::full_report(&mut command)
         } else {
             command.output().unwrap()
         };
         if output.status.success() {
-            Ok(crate::result::serial_provenance(
+            Ok(super::result::serial_provenance(
                 &String::from_utf8(output.stdout).unwrap(),
             ))
         } else {
@@ -34,7 +34,7 @@ impl Deck {
 }
 impl Drop for Deck {
     fn drop(&mut self) {
-        fs::remove_file(&self.0).unwrap();
+        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
@@ -151,7 +151,7 @@ fn delayed_carrier_step_has_no_area_before_the_edge() {
     );
     for method in ["four", "fft"] {
         let output = deck.run(method, &["--harmonics", "1", "--json"]).unwrap();
-        let report = crate::table(&output);
+        let report = super::table(&output);
         let rows = report["rows"].array();
         assert!((rows[0].at(4) - 0.5).abs() < 1e-12, "{output}");
         close(rows[1].at(4), std::f64::consts::FRAC_2_PI);
@@ -167,7 +167,7 @@ fn shifted_transient_window_covers_one_rounded_period() {
     );
     for method in ["four", "fft"] {
         let report = deck.run(method, &["--harmonics", "1", "--json"]).unwrap();
-        close(crate::table(&report)["rows"].array()[1].at(4), 1.);
+        close(super::table(&report)["rows"].array()[1].at(4), 1.);
     }
 }
 
@@ -228,7 +228,7 @@ R1 a 0 1k
 fourier {tone} v(a)
 .endc",
     );
-    let report = crate::table(&deck.run("four", &["--harmonics", "2", "--json"]).unwrap());
+    let report = super::table(&deck.run("four", &["--harmonics", "2", "--json"]).unwrap());
     assert_eq!(report["columns"].array()[0]["name"].string(), "tone");
     let rows = report["rows"].array();
     assert_eq!(rows.len(), 6);
@@ -270,7 +270,7 @@ simulator lang=spice
 .four {tone} V(a) I(supply)",
     );
     let result = deck.run("four", &["--harmonics", "1", "--json"]).unwrap();
-    let report = crate::table(&result);
+    let report = super::table(&result);
     let rows = report["rows"].array();
     close(rows[1].at(4), 1.);
     close(rows[3].at(4), 1e-3);
@@ -329,7 +329,7 @@ V1 a 0 {source}
             ),
         );
         let result = deck.run("fft", &["--harmonics", "1", "--json"]).unwrap();
-        let parsed = crate::table(&result);
+        let parsed = super::table(&result);
         let rows = parsed["rows"].array();
         close(rows[0].at(4), rise);
         close(rows[1].at(4), 2. * rise);
@@ -350,7 +350,7 @@ R1 out 0 1
     );
     for cmd in ["four", "fft"] {
         let output = deck.run(cmd, &["--json"]).unwrap();
-        let report = crate::table(&output);
+        let report = super::table(&output);
         let fundamental = &report["rows"].array()[1];
         close(fundamental.at(4), 0.5e-6);
         close(fundamental.at(5), -90.);
@@ -385,7 +385,7 @@ fn noisy_fft_dc_variance_and_low_bin_match_dense_fourier() {
          .trannoise fmax=2097152 seed={seed}\n.tran 1u 0.0009765625\n.four 1024 i(vs)",
     );
     let bins = |cmd| {
-        let table = crate::table(&deck.run(cmd, &["--harmonics", "1", "--json"]).unwrap());
+        let table = super::table(&deck.run(cmd, &["--harmonics", "1", "--json"]).unwrap());
         let (pairs, remainder) = table["rows"].array().as_chunks::<2>();
         assert!(remainder.is_empty());
         pairs
@@ -468,7 +468,7 @@ Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
     };
     let serial = run(&["--threads", "1"]).unwrap();
     assert_eq!(serial, run(&["--threads", "20"]).unwrap());
-    let parsed = crate::table(&serial);
+    let parsed = super::table(&serial);
     let rows = parsed["rows"].array();
     assert_eq!(rows.len(), 5);
     for (h, (row, amp)) in rows.iter().zip([-1.94, 1.30, 0.06, 0.10]).enumerate() {
@@ -480,7 +480,7 @@ Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
     close(rows[1].at(5), -90.);
     close(rows[3].at(5), 90.);
     let override_grid = run(&["--harmonics", "7", "--fund", "1k"]).unwrap();
-    assert_eq!(crate::table(&override_grid)["rows"].array().len(), 8);
+    assert_eq!(super::table(&override_grid)["rows"].array().len(), 8);
     for args in [
         &["--fund", "2k"][..],
         &["--harmonics", "32"],
@@ -530,8 +530,8 @@ CL o 0 200f
         };
         let serial = hb("1");
         assert_eq!(serial, hb("4"));
-        let spectrum = crate::table(&serial);
-        let reference = crate::table(&deck.run("four", &["--json"]).unwrap());
+        let spectrum = super::table(&serial);
+        let reference = super::table(&deck.run("four", &["--json"]).unwrap());
         let rows = spectrum["rows"].array();
         let four = reference["rows"].array();
         assert_eq!((rows.len(), four.len()), (10, 10));
@@ -599,7 +599,7 @@ Rs in x 1m
 B1 x 0 I=1p*v(x)*v(x)
 .hb fund=1k harmonics=3",
     );
-    let data = crate::table(&deck.run("hb", &["--probe", "i(vin)", "--json"]).unwrap());
+    let data = super::table(&deck.run("hb", &["--probe", "i(vin)", "--json"]).unwrap());
     let rows = data["rows"].array();
     close(rows[0].at(4), -75e-12);
     close(rows[1].at(4), 100e-12);
@@ -621,14 +621,14 @@ V2 out a PWL(0 0 .16666666666666666 1 .3333333333333333 0 .5 1 .6666666666666666
     );
     for cmd in ["four", "fft"] {
         let report = deck.run(cmd, &["--harmonics", "3", "--json"]).unwrap();
-        let table = crate::table(&report);
+        let table = super::table(&report);
         let h1 = &table["rows"].array()[1];
         close(h1.at(4), 1e-7);
         close(h1.at(5), -90.);
     }
     let run = |workers| deck.run("sim", &["--json", "--threads", workers]).unwrap();
     let serial = run("1");
-    assert_eq!(serial, crate::result::serial_provenance(&run("20")));
+    assert_eq!(serial, super::result::serial_provenance(&run("20")));
     let table = json::parse(&serial);
     let h1 = &table["runs"].array()[0]["four"].array()[0]["harmonics"].array()[1];
     close(h1["amplitude"].number(), 1e-7);
@@ -703,7 +703,7 @@ C9 a w 30f
         let serial = run(k, "1");
         assert_eq!(serial, run(k, "4"));
         assert_eq!(serial, run(k, "8"));
-        let data = crate::table(&serial);
+        let data = super::table(&serial);
         assert_eq!(data["rows"].array().len(), k.parse::<usize>().unwrap() + 1);
         let fundamental = &data["rows"].array()[1];
         close(fundamental.at(1), 8.770895e9);

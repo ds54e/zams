@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use crate::json;
+use super::json;
 #[path = "../analysis/mc.rs"]
 mod mc;
 
@@ -34,7 +34,7 @@ fn close(actual: f64, expected: f64, tolerance: f64) {
 // Compare the full result files, including rows beyond the console limit.
 // The requested worker count is the only expected difference.
 fn deterministic_deck(deck: &str, args: &[&str], exit: i32) -> json::Json {
-    let dir = crate::test_dir::create("spice-analysis");
+    let dir = super::scratch("spice-analysis");
     std::fs::write(dir.join("test.sp"), deck).unwrap();
     let run = |threads: &str| {
         let file = format!("result-{threads}.json");
@@ -53,7 +53,7 @@ fn deterministic_deck(deck: &str, args: &[&str], exit: i32) -> json::Json {
     let parallel = run("4");
     std::fs::remove_dir_all(dir).unwrap();
     assert!(parallel.contains(r#""threads":4}"#));
-    assert_eq!(serial, crate::result::serial_provenance(&parallel));
+    assert_eq!(serial, super::result::serial_provenance(&parallel));
     json::parse(&serial)
 }
 
@@ -416,7 +416,7 @@ fn ac_complex_response_matches_an_rc_low_pass() {
                 scale, "--json",
             ],
         ));
-        let data = crate::table(&output);
+        let data = super::table(&output);
         assert_eq!(
             data["columns"]
                 .array()
@@ -507,7 +507,7 @@ fn mc_replays_the_seed_and_solves_every_draw() {
     );
     assert_eq!(first, success(explicit));
     assert_ne!(first, sample("124", "0.05", "json"));
-    let data = crate::table(&first);
+    let data = super::table(&first);
     let rows = data["rows"].array();
     assert_eq!(rows.len(), 8);
     assert!(rows.windows(2).any(|w| w[0].at(1) != w[1].at(1)));
@@ -845,7 +845,7 @@ fn screening_exports_are_bit_exact_at_one_and_twenty_threads() {
 
 #[test]
 fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
-    let dir = crate::test_dir::create("raw cli");
+    let dir = super::scratch("raw cli");
     let path = dir.join("result.raw");
     let raw = path.to_str().unwrap();
     for (cmd, deck, extra) in [
@@ -906,7 +906,7 @@ fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
 
 #[test]
 fn control_wrdata_without_raw_repeats_scales_and_preserves_vector_order() {
-    let dir = crate::test_dir::create("control wrdata");
+    let dir = super::scratch("control wrdata");
     let invoke = |cmd: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
@@ -971,7 +971,7 @@ quit
 
 #[test]
 fn control_outputs_are_staged_and_protect_inputs_on_all_three_commands() {
-    let dir = crate::test_dir::create("control staging");
+    let dir = super::scratch("control staging");
     let raw = dir.join("prior.raw");
     let path = dir.join("deck.sp");
     std::fs::write(&raw, "old result").unwrap();
@@ -1012,7 +1012,7 @@ write prior.raw
 
 #[test]
 fn control_op_wrdata_uses_the_circuit_scale_even_for_a_single_current() {
-    let dir = crate::test_dir::create("control op");
+    let dir = super::scratch("control op");
     std::fs::write(
         dir.join("bias.sp"),
         "bias
@@ -1051,7 +1051,7 @@ wrdata bias.dat i(Vin)
 #[test]
 fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() {
     use std::fs;
-    let dir = crate::test_dir::create("control outputs");
+    let dir = super::scratch("control outputs");
     let root = dir.join("deck");
     fs::create_dir_all(root.join("results")).unwrap();
     let input = root.join("input.sp");
@@ -1173,7 +1173,7 @@ fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() 
 #[test]
 fn control_destination_cannot_replace_an_input_selected_at_a_later_point() {
     use std::fs;
-    let dir = crate::test_dir::create("control deferred input");
+    let dir = super::scratch("control deferred input");
     let input = dir.join("input.sp");
     let late = dir.join("late.raw");
     let load = "R2 out 0 2k\n";
@@ -1214,7 +1214,7 @@ fn control_destination_cannot_replace_an_input_selected_at_a_later_point() {
 #[test]
 fn control_transient_runs_with_alter_fail_before_replacing_any_output() {
     use std::fs;
-    let dir = crate::test_dir::create("control transient alter");
+    let dir = super::scratch("control transient alter");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
@@ -1268,7 +1268,7 @@ V1 out 0 2
 #[test]
 fn ac_default_raw_keeps_json_phasors_aligned_when_a_branch_appears() {
     use std::fs;
-    let dir = crate::test_dir::create("ac raw branches");
+    let dir = super::scratch("ac raw branches");
     fs::write(
         dir.join("deck.sp"),
         "branch currents

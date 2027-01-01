@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Build once per test process from the pinned offline bundle.
+//! Each copy of this module builds its own library from the pinned offline bundle.
+#[allow(
+    clippy::duplicate_mod,
+    reason = "Each standalone fixture needs its own scratch allocator"
+)]
+#[path = "../../../zams-cli/tests/support/test_dir.rs"]
+mod test_dir;
+
 use super::osdi_dir;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
@@ -15,11 +22,7 @@ pub fn library() -> Option<PathBuf> {
         return None;
     }
     let path = LIBRARY.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "{}-bsim4-{}",
-            env!("CARGO_PKG_NAME"),
-            std::process::id()
-        ));
+        let dir = test_dir::create("bsim4");
         let output = dir.join("bsim4_ecl.osdi");
         let script =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/pdk/prepare_bsim4_ecl.py");

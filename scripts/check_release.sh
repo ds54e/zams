@@ -144,20 +144,44 @@ dev_checks() {
 }
 
 release_sha256() {
-  if [[ ! -f $REL_BIN || ! -x $REL_BIN || $(realpath -- "$REL_BIN") != "$REL_BIN" ]]; then
-    echo "Missing or redirected release executable: $REL_BIN" >&2
+  local digest
+  if [[ ! -f $ZAMS_BIN || ! -x $ZAMS_BIN || $(realpath -- "$ZAMS_BIN") != "$ZAMS_BIN" ]]; then
+    echo "Missing or redirected release executable: $ZAMS_BIN" >&2
     return 1
   fi
-  sha256sum < "$REL_BIN" | cut -d ' ' -f1
+  digest=$(sha256sum < "$ZAMS_BIN") || return 1
+  if [[ ! $digest =~ ^([[:xdigit:]]{64})[[:space:]]+-$ ]]; then
+    echo "Invalid SHA-256 for $ZAMS_BIN" >&2
+    return 1
+  fi
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Check even failed commands. Stop before another check can use a replaced CLI.
+post_check() {
+  local rc=0 actual
+  "$@" || rc=$?
+  if (( parallel )); then
+    actual=$(release_sha256)
+    if [[ $actual != "$release_sha" ]]; then
+      echo "Release SHA-256 changed during verification: $release_sha -> $actual" >&2
+      return 1
+    fi
+  fi
+  return "$rc"
 }
 
 stop_t3_jobs() {
   trap '' INT TERM
-  local pgid
-  for pgid in $(jobs -p); do
+  # Snapshot the active groups, including a job interrupted before storing $!.
+  local pgid groups
+  groups=$(jobs -p)
+  for pgid in $groups; do
     kill -TERM -- "-$pgid" 2>/dev/null || true
   done
-  wait
+  for pgid in $groups; do
+    wait "$pgid" || true
+  done
 }
 
 if (( parallel )); then
@@ -199,8 +223,11 @@ if (( parallel )); then
   fi
 
   export CARGO_TARGET_DIR="$TARGET_T3_REL" CARGO_BUILD_BUILD_DIR="$TARGET_T3_REL"
-  REL_BIN="$TARGET_T3_REL/release/zams"
+  # Keep the frozen override local to this shell and the live docs check.
+  readonly ZAMS_BIN="$TARGET_T3_REL/release/zams"
+  REL_BIN=$ZAMS_BIN
   release_sha=$(release_sha256)
+  readonly release_sha
   echo "T3 release SHA-256 at barrier: $release_sha  $REL_BIN"
 else
   dev_checks
@@ -209,7 +236,7 @@ else
 fi
 
 # Compare the complete byte stream. Command substitution strips trailing newlines.
-python3 - "$REL_BIN" "$version" <<'PY'
+post_check python3 - "$REL_BIN" "$version" <<'PY'
 import subprocess, sys
 try:
     result = subprocess.run([sys.argv[1], "--version"], capture_output=True)
@@ -221,23 +248,18 @@ if result.returncode or result.stderr or result.stdout != f"zams {sys.argv[2]}\n
 PY
 
 if (( parallel )); then
-  ZAMS_BIN="$REL_BIN" ./scripts/check_docs.sh
+  post_check env ZAMS_BIN="$ZAMS_BIN" ./scripts/check_docs.sh
 fi
 
 export ZAMS_OSDI_DIR="$bundle"
-cargo test --offline --locked --release -p zams-cli --test workflow -- --ignored --test-threads=2
+post_check cargo test --offline --locked --release -p zams-cli --test workflow -- --ignored --test-threads=2
 # The silicon corpus and certification tests share the consolidated PDK target.
-cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk silicon_corpus:: -- --ignored --test-threads=2
-cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk pdk_certification:: -- --test-threads=4
-./scripts/zams-bench.sh --verify
+post_check cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk silicon_corpus:: -- --ignored --test-threads=2
+post_check cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk pdk_certification:: -- --test-threads=4
+post_check ./scripts/zams-bench.sh --verify
 
 if (( parallel )); then
-  verified_sha=$(release_sha256)
-  if [[ $verified_sha != "$release_sha" ]]; then
-    echo "Release SHA-256 changed during verification: $release_sha -> $verified_sha" >&2
-    exit 1
-  fi
-  echo "T3 release SHA-256 verified: $verified_sha  $REL_BIN"
+  echo "T3 release SHA-256 verified: $release_sha  $ZAMS_BIN"
 fi
 
 echo "v$version release gate passed"

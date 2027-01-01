@@ -1,44 +1,30 @@
 //! Shared C fixture builder for the OSDI and solver tests.
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-#[allow(unused_imports)]
-pub use std::env::{consts::EXE_SUFFIX, current_exe, temp_dir};
+#[allow(
+    clippy::duplicate_mod,
+    reason = "Each standalone fixture needs its own scratch allocator"
+)]
+#[path = "../../../zams-cli/tests/support/test_dir.rs"]
+mod test_dir;
+
+// Staging must outlive the individual build directories, which tests may remove.
+#[cfg(not(target_os = "linux"))]
+fn init_staging() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| zams_osdi::set_staging_directory(test_dir::create("osdi-staging")));
+}
 
 pub fn build_dir() -> PathBuf {
     #[cfg(not(target_os = "linux"))]
-    zams_osdi::set_staging_directory(std::env::temp_dir());
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    // Unit tests do not always have CARGO_TARGET_TMPDIR. Honor the worker's
-    // isolated scratch directory in both unit and integration test processes.
-    let root = std::env::temp_dir().join("osdi-mock-build");
-    std::fs::create_dir_all(&root).unwrap();
-    // Reserve a fresh directory even across concurrent threads, recycled PIDs,
-    // or Windows NTFS delete-pending collisions (ERROR_ACCESS_DENIED).
-    let mut denied = 0_u32;
-    loop {
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("zams-osdi-{}-{suffix}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return dir,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e)
-                if cfg!(windows)
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
-                    && denied < 1024 =>
-            {
-                denied += 1;
-                continue;
-            }
-            Err(e) => panic!("fixture directory {}: {e}", dir.display()),
-        }
-    }
+    init_staging();
+    test_dir::create("osdi-mock-build")
 }
 
 pub fn compile(source: &Path, output: &Path, flags: &[&str]) {
     #[cfg(not(target_os = "linux"))]
-    zams_osdi::set_staging_directory(std::env::temp_dir());
+    init_staging();
     let shared = output.extension().is_some_and(|ext| ext == "osdi");
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
     let dir = output.parent().unwrap();

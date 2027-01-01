@@ -2,10 +2,10 @@
 use std::{fs, process::Command};
 
 #[allow(unused_imports)]
-use crate::test_dir;
+use super::scratch;
 
 fn run(analysis: &str, deck: &str) -> std::process::Output {
-    let dir = test_dir::create("zams-measure");
+    let dir = scratch("zams-measure");
     fs::write(dir.join("input.sp"), deck).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
@@ -18,7 +18,7 @@ fn run(analysis: &str, deck: &str) -> std::process::Output {
 
 #[test]
 fn issue_408_stepped_modulation_records_both_limits_at_td() {
-    let dir = test_dir::create("zams-stepped-modulation");
+    let dir = scratch("zams-stepped-modulation");
     let cli = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)

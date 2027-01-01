@@ -156,7 +156,7 @@ mod archived_deck;
 #[path = "../tests/support/mock_mos.rs"]
 mod mock_fixture;
 #[cfg(test)]
-#[path = "../../zams-osdi/tests/support/native.rs"]
+#[path = "../tests/support/native.rs"]
 mod native;
 #[cfg(test)]
 #[path = "../tests/support/osdi_dir.rs"]

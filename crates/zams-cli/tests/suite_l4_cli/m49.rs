@@ -13,7 +13,7 @@ impl Drop for Bench {
 }
 impl Bench {
     fn new() -> Self {
-        Self(crate::test_dir::create("m49"))
+        Self(super::scratch("m49"))
     }
     fn deck(&self, s: &str) {
         fs::write(self.0.join("test.sp"), s).unwrap();

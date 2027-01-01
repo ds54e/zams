@@ -8,15 +8,15 @@ use std::{
 
 #[cfg(unix)]
 #[allow(unused_imports)]
-use crate::executable;
+use super::executable;
 #[allow(unused_imports)]
-use crate::test_dir;
+use super::scratch;
 
 struct Bench(PathBuf);
 
 impl Bench {
     fn new(deck: &str) -> Self {
-        let bench = Self(test_dir::create("zams-v041"));
+        let bench = Self(scratch("zams-v041"));
         bench.write("test.sp", deck);
         bench
     }

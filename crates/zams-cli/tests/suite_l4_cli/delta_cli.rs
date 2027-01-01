@@ -1,7 +1,7 @@
 //! End-to-end transient ECO checks against the public cold simulator.
-use crate::{
+use super::{
     json::{self, Json},
-    test_dir,
+    scratch,
 };
 use std::{fs, path::PathBuf, process::Command};
 use zams_solve::delta_netlist::cold_spice_netlist;
@@ -25,7 +25,7 @@ struct Case(PathBuf);
 
 impl Case {
     fn new(base: &str) -> Self {
-        let dir = test_dir::create("zams delta");
+        let dir = scratch("zams delta");
         fs::write(dir.join("base.sp"), base).unwrap();
         Self(dir)
     }

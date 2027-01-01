@@ -2,7 +2,7 @@
 mod native;
 pub use native::build_dir;
 #[allow(unused_imports)]
-pub use native::{EXE_SUFFIX, temp_dir};
+pub use std::env::consts::EXE_SUFFIX;
 use std::path::Path;
 
 pub fn compile(dir: &Path, source: &str, out: &str, flags: &[&str], shared: bool) {

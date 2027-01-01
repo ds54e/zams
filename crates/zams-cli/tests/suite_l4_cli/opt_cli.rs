@@ -1,9 +1,9 @@
 //! Real executable, fresh deck and an independent primal DC solve.
 #![forbid(unsafe_code)]
 
-use crate::{
+use super::{
     json::{parse, Json},
-    test_dir,
+    scratch,
 };
 use std::{fs, path::PathBuf, process::Command};
 use zams_cli::pdk_install::{hex, sha256_bytes};
@@ -18,7 +18,7 @@ impl Drop for Case {
 
 impl Case {
     fn new(deck: &str) -> Self {
-        let case = Self(test_dir::create("opt-cli"));
+        let case = Self(scratch("opt-cli"));
         fs::write(case.0.join("case.sp"), deck).unwrap();
         case
     }

@@ -37,7 +37,7 @@ C3 bn 0 40f
 B1 tank n I={-3m*v(b,bn)+1m*v(b,bn)**3}
 .tran 5p 60n
 .end";
-    let dir = crate::test_dir::create("ranked-osc");
+    let dir = super::scratch("ranked-osc");
     let file = dir.join("tank.sp");
     std::fs::write(&file, deck).unwrap();
     let solve = |args: &[&str]| {
@@ -130,11 +130,11 @@ fn zero_diffusion_has_zero_jitter_and_no_ranked_devices() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let path =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("quiet-{}.sp", std::process::id()));
+    let dir = super::scratch("quiet");
+    let path = dir.join("quiet.sp");
     std::fs::write(&path, deck).unwrap();
     let output = run(path.to_str().unwrap(), &["--frequency", "1k"]);
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -185,8 +185,7 @@ fn psp103_ranks_white_devices_and_rejects_nonzero_flicker() {
         return;
     }
     let bundle = zams_api::clean_canonicalize(&bundle).unwrap();
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pnoise-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = super::scratch("pnoise");
     let stock = bundle.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod");
     let library = bundle.join("osdi/psp103.osdi");
     let deck = include_str!("../analysis/lc_vco.sp.in")
@@ -263,7 +262,7 @@ fn psp103_ranks_white_devices_and_rejects_nonzero_flicker() {
 fn bjt_shot_noise_crossings_preserve_phase_noise_and_rankings() {
     // At 3 kOhm the collector current reverses briefly, reaching -2.1 mA.
     // The reference is an independent time-domain phase sensitivity integral.
-    let dir = crate::test_dir::create("colpitts");
+    let dir = super::scratch("colpitts");
     let file = dir.join("colpitts.sp");
     let solve = |rp: &str, k: &str| {
         let deck = format!(
@@ -312,8 +311,8 @@ Ik 0 tank PWL(0 0 1n 1m 3n 1m 4n 0)
 
 #[test]
 fn high_impedance_tank_phase_noise_survives_mesh_refinement() {
-    let path =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hiz-{}.sp", std::process::id()));
+    let dir = super::scratch("hiz");
+    let path = dir.join("hiz.sp");
     // A^2 = (6u - 1/R)/(0.75 * 3u), L = kT / (R * (C A 2pi df)^2).
     let r = 220e3;
     let amplitude = ((6e-6_f64 - 1. / r) / (0.75 * 3e-6)).sqrt();
@@ -333,7 +332,6 @@ Ik tank 0 PWL(0 0 0.1u 10u 0.3u 10u 0.35u 0)
         );
         std::fs::write(&path, deck).unwrap();
         let output = run(path.to_str().unwrap(), &["--frequency", "1k"]);
-        std::fs::remove_file(&path).unwrap();
         assert!(output.status.success(), "{output:?}");
         let csv = String::from_utf8(output.stdout).unwrap();
         let level: f64 = csv
@@ -350,12 +348,13 @@ Ik tank 0 PWL(0 0 0.1u 10u 0.3u 10u 0.35u 0)
             "{step}: {level} vs {expected}"
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn phase_noise_resolves_the_comparator_even_when_the_tank_waveform_converges() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("comparator-{}.sp", std::process::id()));
+    let dir = super::scratch("comparator");
+    let path = dir.join("comparator.sp");
     // A = 4 I R / pi. Integrating gm^2 over the two zero crossings
     // (integral of sech^4 = 4/3) gives about -122.6 dBc/Hz at 1 kHz.
     for (range, step, expected) in [
@@ -380,7 +379,6 @@ I0 tank 0 PWL(0 0 1n 1m 50n 1m 51n 0)
             path.to_str().unwrap(),
             &["--frequency", "1k", "--top-k", "0"],
         );
-        std::fs::remove_file(&path).unwrap();
         assert!(output.status.success(), "{output:?}");
         let csv = String::from_utf8(output.stdout).unwrap();
         let level: f64 = csv
@@ -397,4 +395,5 @@ I0 tank 0 PWL(0 0 1n 1m 50n 1m 51n 0)
             "{range}, {step}: {level} vs {expected}"
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }

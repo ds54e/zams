@@ -103,7 +103,7 @@ mod test_dir;
 mod live {
     #![forbid(unsafe_code)]
 
-    use crate::test_dir;
+    use super::test_dir;
     use std::{
         env,
         f64::consts::TAU,

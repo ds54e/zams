@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use crate::test_dir;
+use super::scratch;
 
 use std::{fs, path::PathBuf, process::Command};
 
@@ -16,7 +16,7 @@ struct Bench(PathBuf);
 
 impl Bench {
     fn new() -> Self {
-        Self(test_dir::create("zams-mc-noise"))
+        Self(scratch("zams-mc-noise"))
     }
 
     fn run(&self, command: &str, args: &[&str]) -> (String, String) {

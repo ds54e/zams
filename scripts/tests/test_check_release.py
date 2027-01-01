@@ -51,6 +51,12 @@ fi
 if [[ $1 == run && -n ${TAMPER:-} ]]; then
   echo '# changed' >> "$CARGO_TARGET_DIR/release/zams"
 fi
+if [[ $1 == test && " $* " == *" --release "* ]]; then
+  if [[ -n ${REPLACE_EARLY:-} ]]; then
+    echo '# changed' >> "$CARGO_TARGET_DIR/release/zams"
+  fi
+  exit "${LIVE_RC:-0}"
+fi
 '''
 
 
@@ -121,6 +127,26 @@ class ReleaseGate(unittest.TestCase):
             self.assertFalse(self.calls.exists())
         self.assertIn("SHA-256 verified", self.gate(RUSTC_WRAPPER=""))
         self.assertIn("SHA-256 changed", self.gate(rc=1, TAMPER="1"))
+
+    def test_post_barrier_stops_on_first_failure_or_change(self):
+        self.gate(rc=23, LIVE_RC="23")
+        for rc in ("0", "23"):
+            output = self.gate(rc=1, REPLACE_EARLY="1", LIVE_RC=rc)
+            self.assertIn("SHA-256 changed", output)
+            self.assertNotIn("release gate passed", output)
+        calls = self.calls.read_text()
+        self.assertIn("--test workflow", calls)
+        self.assertNotIn("--test suite_l6_pdk", calls)
+        self.assertNotIn("--verify", calls)
+
+    def test_empty_digest_cannot_pass_by_matching_itself(self):
+        checksum = self.root / "scripts/sha256sum"
+        checksum.write_text("#!/bin/sh\nexit 0\n")
+        checksum.chmod(0o755)
+        self.assertIn("Invalid SHA-256", self.gate(rc=1))
+        checksum.write_text("#!/bin/sh\nprintf '%064d  -\\n' 0\nexit 1\n")
+        self.gate(rc=1)
+        self.assertNotIn("--test workflow", self.calls.read_text())
 
     def test_interrupt_stops_both_cargo_jobs(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

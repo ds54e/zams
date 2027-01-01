@@ -26,12 +26,14 @@ pub fn available() -> bool {
 // and each save and restore launches a newly linked simulator.
 pub fn configure(cmd: &mut std::process::Command) {
     if cfg!(unix) && std::env::var_os("OBJCACHE").is_none() {
-        let binary = std::env::current_exe().unwrap();
+        // Unit and integration tests share Cargo's per-build object cache.
+        // objcache.py publishes each content-addressed object atomically.
+        let objects = std::path::Path::new(env!("OUT_DIR")).join("cosim-objects");
         cmd.env("OBJCACHE", r#"python3 "$$ZAMS_TEST_OBJCACHE""#)
             .env(
                 "ZAMS_TEST_OBJCACHE",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cosim/objcache.py"),
             )
-            .env("ZAMS_TEST_OBJECTS", binary.with_file_name("cosim-objects"));
+            .env("ZAMS_TEST_OBJECTS", objects);
     }
 }

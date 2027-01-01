@@ -10,10 +10,10 @@ pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new() -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::path::absolute(std::env::temp_dir())?;
         for _ in 0..1024 {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("zams-vams-{}-{id}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("zams-vams-{}-{id}", std::process::id()));
+            let path = std::path::absolute(path)?;
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

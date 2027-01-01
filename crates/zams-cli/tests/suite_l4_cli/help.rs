@@ -91,7 +91,7 @@ fn assert_usage_error(args: &[&str], message: &str) {
     let command = args[0];
     let exit_code = 2;
     assert_eq!(out.status.code(), Some(exit_code), "{args:?} {out:?}");
-    let report = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let report = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
     assert_eq!(report["schema"].string(), "zams.result/3");
     assert_eq!(report["command"].string(), command);
     assert_eq!(report["status"].string(), "ERROR");

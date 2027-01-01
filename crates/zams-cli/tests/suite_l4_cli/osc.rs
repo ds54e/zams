@@ -1,5 +1,5 @@
 //! Black-box oscillator adjoint checks against independent waveform solves.
-use crate::json::{parse, Json};
+use super::json::{parse, Json};
 use std::{
     f64::consts::TAU,
     fs,
@@ -12,7 +12,7 @@ const TANK: &str = include_str!("../analysis/leeson_rlc.sp");
 struct Deck(PathBuf);
 impl Deck {
     fn new(text: &str) -> Self {
-        let deck = Self(crate::test_dir::create("osc-ppv"));
+        let deck = Self(super::scratch("osc-ppv"));
         deck.write(text);
         deck
     }

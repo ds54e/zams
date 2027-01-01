@@ -14,7 +14,7 @@ mod bsim4_soa;
 // BSIM4 only needs detmath::sqrt, the correctly rounded IEEE primitive.
 use std::primitive::f64 as detmath;
 #[allow(dead_code)]
-#[path = "../../zams-osdi/tests/support/native.rs"]
+#[path = "support/native.rs"]
 mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;

@@ -139,10 +139,7 @@ fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f
         eprintln!("Skipping PSP103 {name}: OSDI bundle unavailable");
         return;
     }
-    let dir = Bench(
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pss-{name}-{}", std::process::id())),
-    );
-    fs::create_dir(&dir.0).unwrap();
+    let dir = Bench(super::scratch(name));
     symlink_dir(
         zams_api::clean_canonicalize(&bundle).unwrap(),
         dir.0.join("bundle"),
@@ -275,10 +272,10 @@ fn psp103_lc_tuning() {
 
 #[test]
 fn rejects_unresolved_oscillation_and_duplicate_voltages() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let path = dir.join(format!("pss-dc-{}.sp", std::process::id()));
+    let dir = Bench(super::scratch("pss-dc"));
+    let path = dir.0.join("pss-dc.sp");
     fs::write(&path, "Static bias\nVctrl out 0 1\n.tran 1n 1u\n.end\n").unwrap();
-    let out = cli(dir)
+    let out = cli(&dir.0)
         .args(["pss", "--autonomous", "--probe", "v(out)", "--netlist"])
         .arg(&path)
         .output()
@@ -288,7 +285,7 @@ fn rejects_unresolved_oscillation_and_duplicate_voltages() {
         !out.status.success()
             && String::from_utf8_lossy(&out.stderr).contains("no resolved periodic")
     );
-    let out = cli(dir)
+    let out = cli(&dir.0)
         .args([
             "study",
             "pss",
@@ -306,7 +303,7 @@ fn rejects_unresolved_oscillation_and_duplicate_voltages() {
 
 #[test]
 fn issue_974_pss_corner_diagnostics_preserve_input_solver_and_usage_codes() {
-    let dir = Bench(crate::test_dir::create("pss-exit"));
+    let dir = Bench(super::scratch("pss-exit"));
     for (name, body) in [
         ("bad", "R1 c"),
         ("sing", "V2 c 0 2\nR1 c 0 1k"),
@@ -344,7 +341,7 @@ fn issue_974_pss_corner_diagnostics_preserve_input_solver_and_usage_codes() {
                 .output()
                 .unwrap();
             assert_eq!(out.status.code(), Some(code), "{out:?}");
-            let json = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            let json = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
             assert_eq!(json["exit_code"].number(), f64::from(code));
             let error = &json["diagnostics"].array()[0];
             assert_eq!(error["code"].string(), diagnostic);

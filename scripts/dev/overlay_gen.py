@@ -2,9 +2,8 @@
 """Generate opt-in integration test targets and print the fleet's Cargo selectors.
 
 Use Python 3.11+ with --generate after adding or moving tests, or --check to
-verify without writing.
-The CLI overlay is staged as source only. Use --generate in a disposable
-checkout to register it before running the printed selectors or --verify-bijection.
+verify without writing. Add --explain to see why targets stay standalone.
+Use --verify-bijection alone or with --check to compare the compiled tests.
 Standalone targets remain available to Cargo, including for paired benchmarks.
 """
 
@@ -64,6 +63,14 @@ ROOT_ONLY = re.compile(
 )
 CLI_TESTS = ROOT / "crates/zams-cli/tests"
 TEST_DIR = CLI_TESTS / "support/test_dir.rs"
+# Match the allocator's bounded leaf, join and atomic claim together before
+# literal() erases format specifications. Other scratch roots stay visible.
+SCOPED_SALT = re.compile(r"\bmodule_path!\(\)\s*,\s*thread\.name\(\)\s*,\s*label\b")
+SCOPED_ROOT = re.compile(
+    r'\blet\s+leaf\s*=\s*format!\("z\{space\}\{:016x\}"\s*,\s*hash\.finish\(\)\);'
+    r"\s*let\s+path\s*=\s*std::env::temp_dir\(\)\s*\.join\(leaf\)\s*;"
+    r"\s*(?://[^\n]*\s*)?match\s+fs::create_dir\(&path\)"
+)
 # Keep the serial CLI cases in scripts/run_t3_pool.py out of a shared process.
 SERIAL_CLI = {"suite_l3_frontend", "workflow", "v0270_fst_surfer",
               "emir_pdn_scaling", "dwr_transient_cli", "v025_complexity"}
@@ -98,27 +105,48 @@ SCRATCH_NAME = re.compile(
 
 
 def sources(path, module_dir, crate, code):
-    """Yield each included source and the directory for its child modules."""
+    """Yield each module name (None for includes), source and child directory."""
     for attrs, name in MODULE.findall(code):
         explicit = PATH.search(attrs)
         if explicit:
             child = path.parent / explicit[1]
-            yield child, child.parent
+            yield name, child, child.parent
         else:
             child = module_dir / name
             flat = child.with_suffix(".rs")
-            yield (flat if flat.is_file() else child / "mod.rs"), child
+            yield name, (flat if flat.is_file() else child / "mod.rs"), child
     for manifest, name in INCLUDE.findall(code):
         child = crate / name.lstrip("/") if manifest else path.parent / name
-        yield child, child.parent
+        yield None, child, child.parent
 
 
-def candidate(path):
+def source_code(source, text):
+    """Mask only the audited allocator's own root and module salt."""
+    if source != TEST_DIR:
+        return NON_CODE.sub(literal, text)
+    text, claims = SCOPED_ROOT.subn("", text, count=1)
+    code, salts = SCOPED_SALT.subn("", NON_CODE.sub(literal, text), count=1)
+    if not claims or not salts or SCRATCH.search(code):
+        return None
+    return code
+
+
+def candidate(path, reasons=None):
     """Return this target's scratch prefixes, or None if it must run alone."""
-    if not path.stem.isidentifier() or path.stem in RUST_KEYWORDS or ROOT_ONLY.search(path.stem):
-        return None
+    def reject(reason):
+        if reasons is not None:
+            location = ""
+            if source != path and source.is_relative_to(ROOT):
+                location = f" in {source.relative_to(ROOT).as_posix()}"
+            reasons[path.stem] = reason + location
+
+    source = path
+    if not path.stem.isidentifier() or path.stem in RUST_KEYWORDS:
+        return reject("invalid module name")
+    if match := ROOT_ONLY.search(path.stem):
+        return reject(f"root-only target ({match[0]})")
     if path.parent == CLI_TESTS and path.stem in SERIAL_CLI:
-        return None
+        return reject("serial CLI lane")
     pending = [(path, path.parent)]
     seen = set()
     prefixes = set()
@@ -128,48 +156,65 @@ def candidate(path):
         if source in seen:
             continue
         seen.add(source)
-        if (not source.is_file() or not source.is_relative_to(ROOT)
-                or "src" in source.relative_to(ROOT).parts):
-            return None
+        if not source.is_relative_to(ROOT):
+            return reject("source outside workspace")
+        if not source.is_file():
+            return reject("missing source")
+        if "src" in source.relative_to(ROOT).parts:
+            return reject("production source")
         text = source.read_text(encoding="utf-8")
-        if ROOT_ONLY.search(text) or re.search("bench|speed", source.stem):
-            return None
-        code = NON_CODE.sub(literal, text)
+        if matches := ROOT_ONLY.findall(text):
+            return reject(f"root-only source ({', '.join(sorted(set(matches)))})")
+        if re.search("bench|speed", source.stem):
+            return reject("benchmark or speed test")
+        code = source_code(source, text)
+        if code is None:
+            return reject("unrecognized scratch allocator")
         if path.parent == CLI_TESTS and re.search(r"\.\s*elapsed\s*\(", code):
-            return None
-        if source == TEST_DIR:
-            # Only the allocator's own root and module salt are intentional.
-            # Keep all other isolation checks, including on the helper itself.
-            code = code.replace("let parent = std::env::temp_dir();", "", 1)
-            code = code.replace("module_path!()", "", 1)
-        if CRATE_CONTEXT.search(code) or re.search(r"\binclude\s*!", INCLUDE.sub("", code)):
-            return None
-        children = list(sources(source, module_dir, path.parent.parent, code))
-        pending.extend(children)
+            return reject("CLI wall-clock measurement")
+        if match := CRATE_CONTEXT.search(code):
+            return reject(f"crate context ({match[0]})")
+        if re.search(r"\binclude\s*!", INCLUDE.sub("", code)):
+            return reject("unresolved include")
+        scoped = False
+        for name, child, directory in sources(source, module_dir, path.parent.parent, code):
+            pending.append((child, directory))
+            if name == "test_dir" and child.resolve() == TEST_DIR:
+                scoped = True
         for call in SCRATCH.finditer(code):
-            # Only labels passed to the actual shared allocator are scoped.
-            if call["helper"] and any(child.resolve() == TEST_DIR for child, _ in children):
+            if call["helper"]:
+                if not scoped:
+                    return reject("unverified test_dir helper")
                 continue
             arg = SCRATCH_NAME.match(code, call.end())
             if call["unknown"] or not arg:
-                return None
-            prefix = (arg[1] or arg[2]).partition("{")[0]
-            if not prefix:
-                return None
+                return reject("unresolved scratch path")
+            leaf = arg[1] or arg[2]
+            prefix = leaf.partition("{")[0]
+            if not prefix or "/" in leaf or leaf in (".", ".."):
+                return reject("unscoped scratch name")
             prefixes.add(prefix)
     return prefixes
 
 
-def partition(tests):
+def partition(tests, reasons=None):
     paths = sorted(tests.glob("*.rs"))
-    candidates = {p.stem: candidate(p) for p in paths}
+    candidates = {p.stem: candidate(p, reasons) for p in paths}
     counts = Counter(key for keys in candidates.values() if keys for key in keys)
     folded = [
         name for name, keys in candidates.items()
         if keys is not None and all(counts[key] == 1 for key in keys)
     ]
     standalone = set(candidates) - set(folded)
-    standalone.update(p.parent.name for p in tests.glob("*/main.rs"))
+    directories = {p.parent.name for p in tests.glob("*/main.rs")}
+    if reasons is not None:
+        for name in standalone:
+            if keys := candidates[name]:
+                shared = sorted(key for key in keys if counts[key] > 1)
+                reasons[name] = f"shared scratch prefixes {shared}"
+        for name in directories:
+            reasons[name] = "directory target (main.rs)"
+    standalone.update(directories)
     return folded, sorted(standalone)
 
 
@@ -225,7 +270,7 @@ def overlay_text(names):
     return HEADER + "".join(f'#[path = "../{s}.rs"]\nmod {s};\n' for s in names)
 
 
-def plan_crate(crate, changes, *, check_only):
+def plan_crate(crate, changes, reasons=None):
     cargo = crate / "Cargo.toml"
     original = cargo.read_text(encoding="utf-8")
     package = tomllib.loads(original)["package"]["name"]
@@ -236,7 +281,7 @@ def plan_crate(crate, changes, *, check_only):
     tests = crate / "tests"
     directory = tests / "overlay"
     overlay = directory / f"{target}.rs"
-    folded, standalone = partition(tests)
+    folded, standalone = partition(tests, reasons)
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise ValueError(f"invalid overlay directory: {directory.relative_to(ROOT)}")
     for path in directory.glob("*.rs"):
@@ -244,10 +289,7 @@ def plan_crate(crate, changes, *, check_only):
             raise ValueError(f"unexpected overlay: {path.relative_to(ROOT)}")
 
     expected = manifest(original, target if folded else None)
-    # Stage the CLI module map without adding a Cargo binary. Check the exact
-    # source even in this state. Once registered, check both outputs as usual.
-    staged = check_only and tests == CLI_TESTS and folded and BEGIN not in original
-    if expected != original and not staged:
+    if expected != original:
         changes[cargo] = expected
     previous = overlay.read_bytes().decode() if overlay.exists() else None
     if folded:
@@ -260,8 +302,6 @@ def plan_crate(crate, changes, *, check_only):
         if original != manifest(original, target) or previous != overlay_text(names):
             raise ValueError(f"unexpected overlay: {overlay.relative_to(ROOT)}")
         changes[overlay] = None
-    if staged:
-        print(f"{target} is staged source only. Run --generate before using the selectors.")
     return package, target if folded else None, folded, standalone
 
 
@@ -309,20 +349,21 @@ def verify_bijection(mapping):
     after = Counter((dest, name, ignored) for dest in linked for name, ignored in lists[dest])
     if before != after:
         raise ValueError(f"lost {before - after}, unexpected {after - before}")
-    print(f"Bijection: {before.total()} tests, {sum(ignored for _, _, ignored in before)} ignored, "
+    ignored_count = sum(ignored for _, _, ignored in before.elements())
+    print(f"Bijection: {before.total()} tests, {ignored_count} ignored, "
           f"{len(mapping)} legacy targets -> {len(linked)} linked binaries")
 
 
-def run(generate, verify=False):
+def run(generate, verify=False, explain=False):
     # Validate the entire workspace before changing any generated output.
     changes = {}
     folded_count = standalone_count = overlays = 0
     flags = []
     mapping = {}
     for crate in workspace_members():
+        reasons = {} if explain else None
         try:
-            package, target, folded, standalone = plan_crate(
-                crate, changes, check_only=not (generate or verify))
+            package, target, folded, standalone = plan_crate(crate, changes, reasons)
         except (KeyError, ValueError) as error:
             raise ValueError(f"{crate.name}: {error}") from error
         if target:
@@ -334,6 +375,8 @@ def run(generate, verify=False):
         for name in folded:
             mapping[crate, name] = ((crate, target), f"{name}::")
         for name in standalone:
+            if explain:
+                print(f"  {name}: {reasons[name]}")
             mapping[crate, name] = ((crate, name), "")
             flags.extend(("--test", name))
     print(f"Total: {folded_count + standalone_count} legacy, {folded_count} folded, "
@@ -358,14 +401,20 @@ def run(generate, verify=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group(required=True)
+    modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--generate", action="store_true", help="write overlays and Cargo targets")
     modes.add_argument("--check", action="store_true", help="fail on missing or stale output")
-    modes.add_argument("--verify-bijection", action="store_true",
-                       help="build and compare all libtest lists after --generate")
+    parser.add_argument("--verify-bijection", action="store_true",
+                        help="check for stale output, then build and compare all libtest lists")
+    parser.add_argument("--explain", action="store_true",
+                        help="show the first exclusion reason for each standalone target")
     args = parser.parse_args()
+    if args.generate and args.verify_bijection:
+        parser.error("--verify-bijection cannot be combined with --generate")
+    if not (args.generate or args.check or args.verify_bijection):
+        parser.error("specify --generate, --check or --verify-bijection")
     try:
-        return run(args.generate, args.verify_bijection)
+        return run(args.generate, args.verify_bijection, args.explain)
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
