@@ -239,7 +239,7 @@ fn dc_preserves_wire_format_and_changes_only_declared_worker_count() {
                 r#"{{"schema":"zams.result/3","zams_version":"{0}","git_sha":"{2}","verdict":"VACUOUS","#,
                 r#""resolved_policy":null,"#,
                 r#""determinism":{{"thread_count":{1},"trajectory_hash":null,"fp_control_word_ok":true}},"rules_lock":null,"command":"dc","status":"COMPLETED","exit_code":0,"#,
-                r#""provenance":{{"zams_version":"{}","threads":{}}},"summary":{{}},"#,
+                r#""provenance":{{"zams_version":"{0}","threads":{1},"git_dirty":{3}}},"summary":{{}},"#,
                 r#""runs":[{{"analysis":"dc","index":0,"coordinates":{{}},"metrics":[],"#,
                 r#""table":{{"columns":[{{"name":"source_value","unit":null}},{{"name":"v(out)","unit":"V"}}],"#,
                 r#""rows":[[1,0.5],[2,1],[3,1.5],[4,2]],"total_rows":4,"truncated":false}}}}],"#,
@@ -248,7 +248,8 @@ fn dc_preserves_wire_format_and_changes_only_declared_worker_count() {
             ),
             version,
             workers,
-            env!("BUILD_GIT_SHA")
+            env!("BUILD_GIT_SHA"),
+            env!("BUILD_GIT_DIRTY_JSON")
         );
         assert_eq!(result(&b, &args, 0, "COMPLETED"), expected);
         assert_eq!(b.ok(&args), "source_value,v(out)\n1,0.5\n2,1\n3,1.5\n4,2\n");

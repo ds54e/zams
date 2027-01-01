@@ -462,10 +462,21 @@ fn native_bias(c: &Circuit, workers: usize, devices: usize) -> Result<Vec<f64>> 
     Ok(x)
 }
 
+// This integration test is also included in the solver's unit tests.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
+fn sky130_models() -> Option<std::path::PathBuf> {
+    let root = osdi_dir::osdi_dir().join("pdk_models/sky130-models");
+    // The basic bundle only ships the 1.8 V cells.
+    root.join("cells/nfet_g5v0d10v5").is_dir().then_some(root)
+}
+
 #[test]
 fn sky130_hv_tt_dac_geometry_at_five_volts_if_present() -> Result<()> {
-    let Some(root) = std::env::var_os("ZAMS_SKY130_MODELS").map(std::path::PathBuf::from) else {
-        eprintln!("Set ZAMS_SKY130_MODELS to exercise the 5 V TT cards");
+    let Some(root) = sky130_models() else {
+        eprintln!("SKY130 bundle lacks the 5 V TT cards");
         return Ok(());
     };
     // Exercise the bin boundary at 0.5 um with explicit diffusion geometry.
@@ -501,8 +512,8 @@ fn sky130_hv_tt_dac_geometry_at_five_volts_if_present() -> Result<()> {
 // Opt in with the SkyWater primitive model tree, including LVT, HVT and HV cells.
 #[test]
 fn sky130_native_bsim4_all_corners_if_present() -> Result<()> {
-    use std::{fmt::Write, path::PathBuf};
-    let Some(root) = std::env::var_os("ZAMS_SKY130_MODELS").map(PathBuf::from) else {
+    use std::fmt::Write;
+    let Some(root) = sky130_models() else {
         return Ok(());
     };
     for (cell, bins) in [

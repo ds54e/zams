@@ -127,7 +127,10 @@ jobs:
             && git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
             BASE_SHA="$PUSH_BEFORE"
           else
-            BASE_SHA=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo HEAD)
+            BASE_SHA=$(git merge-base HEAD origin/main 2>/dev/null || true)
+            if [[ -z "$BASE_SHA" || "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
+              BASE_SHA=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+            fi
           fi
           python3 scripts/check_workspace_dag.py --base "$BASE_SHA"
           python3 scripts/check_test_migration_ledger.py "$BASE_SHA"

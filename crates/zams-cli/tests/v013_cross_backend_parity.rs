@@ -44,10 +44,10 @@ Rp p 0 4
 ";
 
 fn mapping(backend: &str, portable: bool) -> String {
-    let pad = if backend == "verilator" {
-        r#""io_real":[{"node":"p","sense_port":"pad","g_port":"pad__g","j_port":"pad__j"}]"#
-    } else {
+    let pad = if matches!(backend, "icarus" | "xezim") {
         r#""io_udn":[{"node":"p","port":"pad"}]"#
+    } else {
+        r#""io_real":[{"node":"p","sense_port":"pad","g_port":"pad__g","j_port":"pad__j"}]"#
     };
     format!(
         r#"{{

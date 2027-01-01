@@ -309,20 +309,31 @@ fn bsim4_inventory_follows_the_selected_provider() {
     let source = current(&convergence(&b, &explicit, 4));
     assert!(source < -1.);
 
-    // Deduplicate paths, retaining distinct providers in request order
-    // even when both descriptors have the same name.
+    // Aliases of one provider collapse to a single inventory row.
     fs::copy(dir.join("bsim4_ecl.osdi"), b.0.join("alternate.osdi")).unwrap();
+    for file in ["engines/bsim4_ecl.osdi", "alternate.osdi"] {
+        let mut inspect = b.command(&["pdk", "inspect", "--json", "--osdi", file]);
+        inspect.arg("--osdi").arg(format!("./{file}"));
+        let doc = json::parse(&repeated(&mut inspect, 0));
+        let rows = doc["runs"].array()[0]["table"]["rows"].array();
+        assert_eq!(rows.len(), 1);
+        assert!(Path::new(rows[0].array()[0].string()).ends_with(file));
+        assert_eq!(rows[0].array()[1].string(), "bsim4_ecl");
+    }
+
+    // Distinct libraries cannot both supply the same descriptor.
     let mut inspect = b.command(&["pdk", "inspect", "--json"]);
     inspect
         .args(explicit)
         .args(["--osdi", "./engines/bsim4_ecl.osdi,alternate.osdi"]);
-    let doc = json::parse(&repeated(&mut inspect, 0));
-    let rows = doc["runs"].array()[0]["table"]["rows"].array();
-    assert_eq!(rows.len(), 2);
-    for (row, file) in rows.iter().zip(["bsim4_ecl.osdi", "alternate.osdi"]) {
-        assert!(row.array()[0].string().ends_with(file));
-        assert_eq!(row.array()[1].string(), "bsim4_ecl");
-    }
+    let rejected = json::parse(&repeated(&mut inspect, 3));
+    assert!(rejected["runs"].array().is_empty());
+    let diagnostic = &rejected["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "INPUT");
+    let message = diagnostic["message"].string();
+    let (descriptor, paths) = message.split_once(" in ").unwrap();
+    assert!(descriptor.contains("duplicate OSDI descriptor") && descriptor.contains("bsim4_ecl"));
+    assert!(paths.contains("bsim4_ecl.osdi") && paths.contains("alternate.osdi"));
 
     fs::write(dir.join("bsim4_ecl.osdi.sha256"), "0".repeat(64)).unwrap();
     let rejected = convergence(&b, &[], 3);

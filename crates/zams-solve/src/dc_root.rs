@@ -157,7 +157,7 @@ struct EliminationRow {
 
 impl EliminationRow {
     fn load(&mut self, entries: &[(usize, f64)], inverse: &[usize]) {
-        debug_assert!(self.pending.is_empty());
+        assert!(self.pending.is_empty());
         for &(j, v) in entries {
             if v != 0. {
                 let col = inverse[j];

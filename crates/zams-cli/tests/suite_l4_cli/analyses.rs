@@ -52,7 +52,7 @@ fn deterministic_deck(deck: &str, args: &[&str], exit: i32) -> json::Json {
     let serial = run("1");
     let parallel = run("4");
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(parallel.contains(r#""threads":4}"#));
+    assert_eq!(json::parse(&parallel)["provenance"]["threads"].number(), 4.);
     assert_eq!(serial, super::result::serial_provenance(&parallel));
     json::parse(&serial)
 }
