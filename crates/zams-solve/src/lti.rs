@@ -4132,6 +4132,7 @@ pub struct FrozenStability {
     /// Frequency of the lowest signed phase margin in the sweep.
     pub unity_gain_hz: Option<f64>,
     pub phase_margin_deg: Option<f64>,
+    /// Frequency of the lowest signed gain margin in the sweep.
     pub phase_crossing_hz: Option<f64>,
     pub gain_margin_db: Option<f64>,
     /// Count of growing closed-loop modes, independent of probe observability.
@@ -4431,7 +4432,10 @@ impl FrozenStability {
                     if let Some(p) = a.crossing(b, StabilityPoint::phase_residual, &mut sample)? {
                         if p.return_ratio.re < 0. {
                             let gm = -20. * detmath::log10(p.return_ratio.abs());
-                            phase_crossing.get_or_insert((p.frequency_hz, gm));
+                            // Frequencies increase, so retain the earlier crossing on ties.
+                            if phase_crossing.is_none_or(|(_, best)| gm < best) {
+                                phase_crossing = Some((p.frequency_hz, gm));
+                            }
                         }
                     }
                 }
@@ -6582,6 +6586,64 @@ mod tests {
                 nominal.gain_margin_db.is_none(),
                 "{gain} {load}: {nominal:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_pairs_lowest_gain_margin_with_its_phase_crossing() -> Result<()> {
+        let grid = AcSweep {
+            scale: AcScale::Dec,
+            points: 400,
+            start: 100e3,
+            stop: 100e6,
+        }
+        .frequencies()?;
+        // A 10 MHz parasitic resonance adds two crossings after the main
+        // roll-off. The last has the least margin, even when it goes negative.
+        for (gain, resonance, mhz, db, poles) in [
+            (1000, 27, 10.014, 2.53, 0),
+            (1360, 27, 10.014, -0.14, 2),
+            (1000, 0, 3.001, 15.57, 0),
+        ] {
+            let c = parse_netlist(&format!(
+                "E1 a 0 0 fb {gain}
+R1 a b 1k
+C1 b 0 159.155n
+E2 c 0 b 0 1
+R2 c d 1k
+C2 d 0 53.0516p
+E3 e 0 d 0 1
+R3 e f 1k
+C3 f 0 53.0516p
+G5 0 h1 d 0 {gm}
+R5 h1 0 5k
+L5 h1 0 795.775n
+C5 h1 0 318.31p
+E6 out x f 0 1
+E7 x 0 h1 0 1
+Vp out fb 0
+Rl fb 0 1k",
+                gm = resonance as f64 / 5000.
+            ))?;
+            let mut sim = startup(c)?;
+            sim.advance(90e-6)?;
+            let sweep = |workers| {
+                sim.circuit
+                    .stb_sweep_at_state(&grid, "vp", (sim.time, &sim.x), workers)
+            };
+            let one = sweep(1)?;
+            let four = sweep(4)?;
+            let metrics = |s: &FrozenStability| {
+                [s.phase_crossing_hz.unwrap(), s.gain_margin_db.unwrap()].map(f64::to_bits)
+            };
+            assert_eq!(metrics(&one), metrics(&four));
+            assert_eq!(one.rhp_poles, Some(poles));
+            assert_eq!(one.stable, Some(poles == 0));
+            let hz = one.phase_crossing_hz.unwrap();
+            let margin = one.gain_margin_db.unwrap();
+            assert!((hz - mhz * 1e6).abs() < 1e3, "{gain} {resonance}: {hz}");
+            assert!((margin - db).abs() < 0.01, "{gain} {resonance}: {margin}");
         }
         Ok(())
     }
