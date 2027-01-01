@@ -3854,6 +3854,34 @@ impl Simulator {
                 && ((q[i] - self.accepted.q[i]).abs() > charge_roundoff(i)
                     || a.abs().min(b.abs()) > c.flow_atol(i))
         };
+        // A continuous knee in z can excite Trap's undamped mode in
+        // y = ddt(z). Both z and y may stay positive. Require successive
+        // turns of the private rate, with adjacent secants much steadier
+        // than the rates, before retrying on the Gear stencil.
+        if self.adaptive_analog() && method == Method::SpiceTrap {
+            if let [older, _] = &self.controller.charge_history[..] {
+                let prev_h = self.time - old.time;
+                for (i, j) in c.derivative_rows() {
+                    let prior = self.x[i] - old.x[i];
+                    let delta = x[i] - self.x[i];
+                    if !opposed(prior, delta) || !opposed(prior, old.x[i] - older.x[i]) {
+                        continue;
+                    }
+                    let scale = c
+                        .rate_input_scale(j, x)
+                        .max(c.rate_input_scale(j, &self.x))
+                        .max(c.rate_input_scale(j, &old.x));
+                    let tol = c.flow_atol(i)
+                        + self.config.rtol * x[i].abs().max(self.x[i].abs())
+                        + 64. * f64::EPSILON * scale / h.min(prev_h);
+                    let slope = (x[j] - self.x[j]) / h;
+                    let previous = (self.x[j] - old.x[j]) / prev_h;
+                    if prior.abs().min(delta.abs()) > tol + 2. * (slope - previous).abs() {
+                        return Ok(Ringing::Retry);
+                    }
+                }
+            }
+        }
         // A clamp can have stationary charge but a nonzero alternating
         // trapezoidal rate. The voltage reversal screen cannot see it.
         // Device charge may still move slightly as the other plates settle.

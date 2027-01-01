@@ -491,3 +491,58 @@ fn modal_ladder_preserves_driver_current_and_charge() {
         }
     }
 }
+
+#[test]
+fn solved_ddt_knees_settle_to_outgoing_ramp_slope() {
+    for (argument, options) in [
+        ("abs(v(x))", ""),
+        ("abs(v(x))", ".options reltol=1e-6 vntol=1e-9"),
+        ("max(v(x),0)", ""),
+        ("limit(v(x),-0.2,2)", ""),
+    ] {
+        for source in [
+            format!("B1 o 0 V=ddt({argument})*1u"),
+            format!("B1 0 o I=ddt({argument})*1n\nR1 o 0 1k"),
+        ] {
+            let deck = format!(
+                "Rectified ramp
+V2 s 0 PULSE(-1 1 0 2u 2u 1u 10u)
+E2 x 0 s 0 1
+{source}
+{options}
+.tran 50n 2u
+.meas tran v1 find v(o) at=1.7u
+.meas tran vmin min v(o) from=1.2u to=1.9u
+.meas tran vmax max v(o) from=1.2u to=1.9u
+.meas tran vrms rms v(o) from=1.2u to=1.9u
+.end"
+            );
+            for value in transient_measures(&deck, "cx", ["v1", "vmin", "vmax", "vrms"]) {
+                assert!((value - 1.).abs() < 1e-5, "{deck} {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rectification_preserves_filtered_sine_derivative_rms() {
+    let rms = |argument| {
+        let deck = format!(
+            "Filtered sine
+V2 s 0 SIN(0.5 1 0.5meg)
+R8 s x 1k
+C9 x 0 0.3n
+B1 o 0 V=ddt({argument})*1u
+.tran 50n 5u
+.meas tran rms rms v(o) from=1.55u to=2.05u
+.end"
+        );
+        transient_measures(&deck, "cx", ["rms"])[0]
+    };
+    let reference = rms("v(x)");
+    let rectified = rms("abs(v(x))");
+    assert!(
+        (reference - 1.032).abs() < 0.005 && (rectified - reference).abs() < 0.005,
+        "{reference} {rectified}"
+    );
+}

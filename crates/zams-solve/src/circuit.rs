@@ -15701,6 +15701,14 @@ impl Circuit {
         }
     }
 
+    pub(crate) fn derivative_rows(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.core
+            .q
+            .derivatives
+            .iter()
+            .map(|d| (d.rate.0, d.state.0))
+    }
+
     pub(crate) fn derivative(&self, row: usize) -> Option<&Derivative> {
         let pairs = &self.core.q.derivatives;
         pairs
