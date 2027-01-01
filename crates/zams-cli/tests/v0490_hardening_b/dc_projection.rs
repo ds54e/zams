@@ -84,3 +84,30 @@ fn single_sweep_does_not_promote_the_first_probe_to_an_axis() {
         "v(v-sweep),v(out)\n0,0\n1,0.5\n2,1\n"
     );
 }
+
+#[test]
+fn single_sweep_with_outer_named_signal_projects_only_requested_probes() {
+    let b = import(
+        "V1 v-outer 0 0
+R1 v-outer out 1k
+R2 out 0 1k
+.dc V1 0 2 1
+.save v(v-outer) v(out)",
+    );
+    let expected = "v(v-sweep),v(out)\n0,0\n1,0.5\n2,1\n";
+    assert_eq!(
+        b.ok(&["wave", "query", "d.zwf", "--probe", "v(out)"]),
+        expected
+    );
+    assert_eq!(
+        b.ok(&["wave", "export", "d.zwf", "--format", "csv", "--probe", "v(out)"]),
+        expected
+    );
+    b.ok(&[
+        "wave", "export", "d.zwf", "--format", "raw", "--probe", "v(out)", "--out", "only.raw",
+    ]);
+    let raw = fs::read(b.0.join("only.raw")).unwrap();
+    let header = String::from_utf8_lossy(&raw);
+    assert!(header.contains("No. Variables: 2"));
+    assert!(!header.contains("v(v-outer)"));
+}

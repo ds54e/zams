@@ -486,7 +486,7 @@ fn export(
     let multi_csv = runs.end - runs.start > 1 && csv;
     let probes = flags.get("--probe");
     let (mut cols, plot) = if raw {
-        let (cols, plot) = raw_projection(r, probes)?;
+        let (cols, plot) = raw_projection(r, probes, run)?;
         (cols, Some(plot))
     } else {
         (columns(r, probes)?, None)
@@ -505,7 +505,7 @@ fn export(
             Ok(time) if multi_csv || npy => 0..=time,
             Ok(time) => time..=time,
             Err(e) if is_fst => return Err(e.into()),
-            Err(_) if matches!(dc_axes(r.labels()), Some((_, Some(_)))) => 0..=1,
+            Err(_) if matches!(dc_axes(r, run)?, Some((_, Some(_)))) => 0..=1,
             Err(_) => 0..=0,
         };
         cols.retain(|c| !prefix.contains(c));
@@ -916,16 +916,38 @@ fn dc_sweep(label: &str, outer: bool) -> Option<Sweep> {
     .find(|axis| label.eq_ignore_ascii_case(axis.axis(outer).0))
 }
 
-fn dc_axes(labels: &[String]) -> Option<(Sweep, Option<Sweep>)> {
-    let inner = dc_sweep(labels.first()?, false)?;
-    let outer = labels.get(1).and_then(|name| dc_sweep(name, true));
-    Some((inner, outer))
+fn dc_axes(r: &mut Recording, run: u64) -> Result<Option<(Sweep, Option<Sweep>)>> {
+    let Some(inner) = r.labels().first().and_then(|name| dc_sweep(name, false)) else {
+        return Ok(None);
+    };
+    if let Some(outer) = r.labels().get(1).and_then(|name| dc_sweep(name, true)) {
+        // A probe can also be named v(v-outer). At the first change of a
+        // true outer coordinate the inner sweep restarts at its first value.
+        let rows = r.run_rows(run)?;
+        let mut start = rows.start;
+        let mut first = None;
+        while start < rows.end {
+            let end = r.block_end(start).min(rows.end);
+            let x = r.samples(0, start..end)?;
+            let y = r.samples(1, start..end)?;
+            let (x0, y0) = *first.get_or_insert((x[0], y[0]));
+            if let Some(i) = y.iter().position(|&v| v != y0) {
+                return Ok(Some((inner, (x[i] == x0).then_some(outer))));
+            }
+            start = end;
+        }
+    }
+    Ok(Some((inner, None)))
 }
 
 // XWF2 keeps column labels, not the original RAW header. Invert the
 // importer's layout and project the physical sample columns together with
 // their logical RAW variables, so the existing binary writer can stream them.
-fn raw_projection(r: &Recording, probes: Option<&String>) -> Result<(Vec<usize>, RawPlot)> {
+fn raw_projection(
+    r: &mut Recording,
+    probes: Option<&String>,
+    run: u64,
+) -> Result<(Vec<usize>, RawPlot)> {
     if let Ok(time) = r.time_column() {
         let mut cols = columns(r, probes)?;
         cols.retain(|&col| col != time);
@@ -963,7 +985,8 @@ fn raw_projection(r: &Recording, probes: Option<&String>) -> Result<(Vec<usize>,
         }
         (cols, RawAnalysis::Ac)
     } else {
-        let (inner, outer) = dc_axes(labels).ok_or("unrecognized RAW sweep axis")?;
+        let (inner, outer) = dc_axes(r, run)?.ok_or("unrecognized RAW sweep axis")?;
+        let labels = r.labels();
         add(&labels[0], inner.axis(false).1.as_str())?;
         if let Some(axis) = outer {
             add(&labels[1], axis.axis(true).1.as_str())?;

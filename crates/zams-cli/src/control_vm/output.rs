@@ -487,7 +487,10 @@ impl State {
         plots: &mut Vec<Plot>,
         destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
-        let (file, rest) = if cmd == "write" && args.is_empty() {
+        let write = cmd.eq_ignore_ascii_case("write");
+        // Only a syntactically bare write can select the default file.
+        let expanded;
+        let (file, rest) = if write && args.is_empty() {
             (
                 self.strings
                     .get("rawfile")
@@ -495,14 +498,22 @@ impl State {
                 "",
             )
         } else {
-            cards::file_arg(args)?
+            expanded = self.expand_argument(args, &mut plan.failure)?;
+            cards::file_arg(&expanded)?
         };
         // Without appendwrite, replace each destination once per command.
         let mut append = |path: &Path| self.append || !destinations.insert(path.to_owned());
-        if cmd == "write" {
+        if write {
             let path = Self::destination(file, true, plan)?;
             let append = append(&path);
-            let (mut plot, source) = self.raw_plot(rest, path, plan.options.ascii)?;
+            // Only lookup against the completed plot is an execution error.
+            let (mut plot, source) =
+                self.raw_plot(rest, path, plan.options.ascii)
+                    .inspect_err(|err| {
+                        if err.is::<expr::UnknownVector>() {
+                            plan.failure = Exit::Exec;
+                        }
+                    })?;
             plot.control_case = plan.cards.alter_case;
             plot.append = append;
             if let Some((_, redirect)) = plan

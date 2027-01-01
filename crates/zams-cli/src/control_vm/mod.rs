@@ -584,8 +584,10 @@ impl State {
             } else if cmd == "unset"
                 && args
                     .split_whitespace()
-                    .any(|k| k.eq_ignore_ascii_case("nfreqs"))
+                    .any(|k| k.contains('$') || k.eq_ignore_ascii_case("nfreqs"))
             {
+                // A computed name can expand to nfreqs after the solve.
+                // Retain the option to replay with the default count.
                 probe_choices
                     .entry("nfreqs".into())
                     .or_default()
@@ -1802,19 +1804,7 @@ impl State {
                 let current = self.current.clone();
                 let result = self.sweep_plots(&current).into_iter().try_for_each(|name| {
                     self.current = name;
-                    let args = self.expand_argument(args, &mut plan.failure)?;
-                    if cmd.eq_ignore_ascii_case("write") {
-                        // RAW vectors are resolved against the completed plot.
-                        // Keep syntax and destination errors in their own phases.
-                        self.output("write", &args, plan, plots, &mut destinations)
-                            .inspect_err(|err| {
-                                if err.is::<expr::UnknownVector>() {
-                                    plan.failure = Exit::Exec;
-                                }
-                            })
-                    } else {
-                        self.output("wrdata", &args, plan, plots, &mut destinations)
-                    }
+                    self.output(cmd, args, plan, plots, &mut destinations)
                 });
                 self.current = current;
                 result?;

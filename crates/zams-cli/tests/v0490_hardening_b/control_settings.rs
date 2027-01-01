@@ -105,3 +105,29 @@ fn invalid_counts_and_parent_traversal_are_rejected() {
     let b = ripple("op\nset rawfile=../escape.raw\nwrite");
     assert!(b.error(&["case.sp"]).contains("invalid output filename"));
 }
+
+#[test]
+fn expanded_unset_restores_default_fourier_count() {
+    let b = ripple(
+        "set key=nfreqs
+set nfreqs=30
+tran 1u 3m
+unset $key
+fourier 1k v(out)",
+    );
+    let out = b.ok(&["case.sp"]);
+    assert!(
+        out.contains("h9(v(out))") && !out.contains("h10(v(out))"),
+        "{out}"
+    );
+}
+
+#[test]
+fn empty_explicit_write_preserves_existing_raw_files() {
+    for (setup, file) in [("", "rawspice.raw"), ("set rawfile=keep.raw", "keep.raw")] {
+        let b = ripple(&format!("op\n{setup}\nset f=\"\"\nwrite $f"));
+        fs::write(b.0.join(file), "original").unwrap();
+        assert!(b.error(&["case.sp"]).contains("invalid output filename"));
+        assert_eq!(b.text(file), "original");
+    }
+}

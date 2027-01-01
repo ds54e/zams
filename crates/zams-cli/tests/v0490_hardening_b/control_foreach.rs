@@ -82,3 +82,15 @@ tran 1n $stop",
     b.ok(&["compat", "case.sp"]);
     assert!(b.ok(&["case.sp"]).contains("2001 points"));
 }
+
+#[test]
+fn compat_preserves_assignment_to_foreach_variable() {
+    let b = divider(
+        "foreach stop 1u 0
+ set stop=2u
+end
+tran 1n $stop",
+    );
+    b.ok(&["compat", "case.sp"]);
+    assert!(b.ok(&["case.sp"]).contains("2001 points"));
+}

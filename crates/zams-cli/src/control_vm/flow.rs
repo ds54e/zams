@@ -13,6 +13,27 @@ struct Frame {
     name: String,
     values: std::vec::IntoIter<String>,
 }
+
+impl Frame {
+    fn new(start: usize, args: &str, vm: &mut State) -> Result<Self> {
+        let (name, list) = cards::split(args);
+        let (list, _) = vm.shared_value("foreach list", |vm| vm.expand_fields(list, true))?;
+        let values = crate::front::comma_fields(&list)?
+            .into_iter()
+            .map(|word| unquote_word(word).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter();
+        if values.len() == 0 {
+            return Err("foreach requires values".into());
+        }
+        Ok(Self {
+            start,
+            name: name.to_ascii_lowercase(),
+            values,
+        })
+    }
+}
+
 impl Flow {
     pub fn compile(program: &[(SourceLine, String)]) -> Result<Self> {
         let mut target = vec![0; program.len()];
@@ -178,27 +199,18 @@ impl Flow {
             return Ok(());
         }
         let program = &cards.control.program;
-        let mut flow = Self::compile(program)?;
+        Self::compile(program)?;
         let mut vm = State::new(false, program);
         for (pc, (origin, text)) in program.iter().enumerate() {
             let (cmd, args) = cards::split(text);
             let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
             match cards::lowercase(cmd).as_ref() {
                 "foreach" => {
-                    flow.next(pc, program, &mut vm).map_err(located)?;
-                }
-                "end"
-                    if flow
-                        .stack
-                        .last()
-                        .is_some_and(|f| f.start == flow.target[pc]) =>
-                {
-                    // Compat visited the body only once. Subsequent analysis
-                    // cards see the final binding, as after a real loop.
-                    let mut frame = flow.stack.pop().unwrap();
-                    if let Some(last) = frame.values.next_back() {
-                        vm.strings.insert(frame.name, last);
-                    }
+                    // Visit the final iteration so assignments in its body
+                    // (including nested loops) survive the end of the loop.
+                    let mut frame = Frame::new(pc, args, &mut vm).map_err(located)?;
+                    vm.strings
+                        .insert(frame.name, frame.values.next_back().unwrap());
                 }
                 // Plot-dependent expressions can be unknown in the dry run.
                 // Require a value only when expanding an analysis that uses it.
@@ -249,22 +261,10 @@ impl Flow {
             "else" => target + 1,
             "dowhile" => pc + 1,
             "foreach" => {
-                let (name, list) = cards::split(args);
-                let name = name.to_ascii_lowercase();
-                let (list, _) =
-                    vm.shared_value("foreach list", |vm| vm.expand_fields(list, true))?;
-                let mut values = crate::front::comma_fields(&list)?
-                    .into_iter()
-                    .map(|word| unquote_word(word).to_owned())
-                    .collect::<Vec<_>>()
-                    .into_iter();
-                let value = values.next().ok_or("foreach requires values")?;
-                vm.strings.insert(name.clone(), value);
-                self.stack.push(Frame {
-                    start: pc,
-                    name,
-                    values,
-                });
+                let mut frame = Frame::new(pc, args, vm)?;
+                vm.strings
+                    .insert(frame.name.clone(), frame.values.next().unwrap());
+                self.stack.push(frame);
                 pc + 1
             }
             "end" => {
