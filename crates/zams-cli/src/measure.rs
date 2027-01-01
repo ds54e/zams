@@ -1866,34 +1866,66 @@ impl Reading<'_> {
         settled: &[f64],
         modulation_jump: bool,
     ) -> Result<()> {
-        if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
-            self.sample_dense(step, [0., 1.], [step.start, step.end]);
-            return Ok(());
-        }
-        if sim.config.method == zams_solve::Method::SpiceTrap
-            && self.opvars.is_none()
-            && matches!(
-                self.nodes[0].0,
-                BoundSignal(_, GROUND, SampleLaw::Difference)
-            )
-            && matches!(&self.accumulator.spec.kind, Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
-                if matches!(signal.probe, Probe::Current(_)))
-        {
-            // A switch spike is already present in the settled state before
-            // stepping. Integrate that restart as h * I_end (backward Euler).
-            // A PWL slope change projects a new current only in step.first,
-            // which starts the outgoing chord even for a clipped window.
-            let first = self.values(step.start, |n| zams_solve::voltage(&step.first, n));
+        let current = match &self.accumulator.spec.kind {
+            Kind::Supply(_) => Some(1),
+            Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
+                if matches!(signal.probe, Probe::Current(_)) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        };
+        if let Some(i) = current.filter(|&i| {
+            sim.config.method == zams_solve::Method::SpiceTrap
+                && self.opvars.is_none()
+                && matches!(
+                    self.nodes[i].0,
+                    BoundSignal(_, GROUND, SampleLaw::Difference)
+                )
+        }) {
+            // Integrate the same current chord for charge and work. A switch
+            // spike is present in the settled state before the BE restart,
+            // which transfers h * I_end. A PWL slope change projects a new
+            // current only in step.first and keeps the outgoing chord.
+            let mut first = self.values(step.start, |n| zams_solve::voltage(&step.first, n));
             let last = self.values(step.end, |n| zams_solve::voltage(&step.last, n));
             let jumped = step.method == zams_solve::Method::BackwardEuler
                 && self.accumulator.prev.is_some_and(|(t, v)| {
                     t == step.start
-                        && v != first
-                        && v != self.values(step.start, |n| zams_solve::voltage(settled, n))
+                        && v[i] != first[i]
+                        && v[i] != self.values(step.start, |n| zams_solve::voltage(settled, n))[i]
                 });
-            let left = if jumped { last } else { first };
-            self.record(step.start, left);
-            self.record(step.end, last);
+            if jumped {
+                first[i] = last[i];
+            }
+            if let Kind::Supply(s) = &self.accumulator.spec.kind {
+                if self.accumulator.valid_interval(step.start, step.end) {
+                    if let Some((dt, bounds)) = s.clip(step.start, step.end) {
+                        let [voltage, current] = self.curves(step);
+                        // Constant rails deliver V times the transferred
+                        // charge. On a moving rail keep the dense product
+                        // unless BE has prescribed the restart current.
+                        let chord = jumped || (voltage.a == 0. && voltage.b == 0.);
+                        let area = s.integral(dt, bounds, |u| {
+                            let amps = if chord {
+                                interpolate(first[i], last[i], u)
+                            } else {
+                                current.at(u)
+                            };
+                            [voltage.at(u), amps]
+                        });
+                        self.accumulator.add_supply(area, dt);
+                    }
+                    self.accumulator.prev = Some((step.end, last));
+                }
+            } else {
+                self.record(step.start, first);
+                self.record(step.end, last);
+            }
+            return Ok(());
+        }
+        if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
+            self.sample_dense(step, [0., 1.], [step.start, step.end]);
             return Ok(());
         }
         for (time, state) in accepted_samples(step, sim) {

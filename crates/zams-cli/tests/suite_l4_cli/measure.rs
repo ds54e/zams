@@ -361,3 +361,85 @@ fn param_rejects_forward_references_and_does_not_set_a_runtime_threshold() {
         assert!(!output.status.success() && log.contains(reason), "{log}");
     }
 }
+
+fn transient_measures<const N: usize>(deck: &str, preset: &str, names: [&str; N]) -> [f64; N] {
+    let dir = scratch("transient-measure");
+    fs::write(dir.join("input.sp"), deck).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&dir)
+        .args([
+            "sim",
+            "input.sp",
+            "--preset",
+            preset,
+            "--threads",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{deck} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = super::json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(
+        report["resolved_policy"]["permanent_shunt_siemens"].number(),
+        0.
+    );
+    let readings = &report["runs"].array()[0]["measurements"];
+    names.map(|name| readings[name].number())
+}
+
+#[test]
+fn moving_supply_keeps_dense_current_quadrature() {
+    // The integral of 1 mW * (t / 1 us)^3 is 250 pJ.
+    let [energy] = transient_measures(
+        "Quadratic load
+V1 in 0 PWL(0 0 1u 1)
+Bload in 0 I=1m*v(in)^2
+.tran 500n 1u 0 500n
+.meas tran energy integ p(in,v1)
+.end",
+        "cx",
+        ["energy"],
+    );
+    assert!((energy / 250e-12 - 1.).abs() < 1e-12, "{energy}");
+}
+
+#[test]
+fn switched_supply_work_tracks_charge_across_trap_restarts() {
+    for (supply, preset, options) in [
+        (3., "cx", ""),
+        (3., "mx", ".options reltol=1e-3"),
+        (1.8, "vx", ""),
+    ] {
+        let deck = format!(
+            "Clocked capacitor
+V2 d 0 {supply}
+S1 d e c 0 sw1
+S2 e 0 cb 0 sw1
+Ce e 0 1p
+Vc c 0 PULSE(0 1 1n 10p 10p 4n 10n)
+Vcb cb 0 PULSE(0 1 6n 10p 10p 3n 10n)
+.model sw1 sw vt=0.5 vh=0 ron=100 roff=1e12
+{options}
+.tran 0.1n 200n
+.meas tran q integ i(v2) from=0.9n to=1.77n
+.meas tran energy integ p(d,v2) from=0.9n to=1.77n
+.meas tran iavg avg i(v2)
+.meas tran pavg avg p(d,0,v2)
+.end"
+        );
+        let [q, energy, iavg, pavg] =
+            transient_measures(&deck, preset, ["q", "energy", "iavg", "pavg"]);
+        for (i, p) in [(q, energy), (iavg, pavg)] {
+            assert!(
+                i < 0. && (p / (-supply * i) - 1.).abs() < 1e-10,
+                "{preset} {i} {p}"
+            );
+        }
+    }
+}
