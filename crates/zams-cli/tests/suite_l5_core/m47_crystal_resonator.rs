@@ -149,6 +149,72 @@ C0 g d 2p
     assert!(value(&csv, "mu2_abs") < 1.);
 }
 
+// Issue 2251. The CMOS inverter drives both gates far past cutoff.
+#[test]
+fn issue_2251_resonator_hb_follows_a_strong_cmos_inverter() {
+    let pierce = |n: &str, p: &str, esr: &str| {
+        format!(
+            "CMOS Pierce oscillator, 10 MHz crystal
+.model n nmos level=1 vto=0.5 kp=200u lambda=0.05
+.model p pmos level=1 vto=-0.5 kp=70u lambda=0.05
+Vdd vdd 0 1.8
+Mn o i 0 0 n w={n} l=0.5u
+Mp o i vdd vdd p w={p} l=0.5u
+Rf i o 1meg
+C1 i 0 12p
+C2 o 0 12p
+C0 i o 3p
+Lm i m1 10m
+Rm m1 m2 {esr}
+Cm m2 o 25.33029591f
+.end"
+        )
+    };
+    let solve = |deck: &str, harmonics: &str, threads: &str| {
+        success(run(
+            deck,
+            &[
+                "--autonomous",
+                "--probe",
+                "v(i,o)",
+                "--fund-band",
+                "9.9meg,10.2meg",
+                "--harmonics",
+                harmonics,
+                "--threads",
+                threads,
+                "--spectrum",
+                ARM[0],
+                ARM[1],
+            ],
+        ))
+    };
+    // Independent free-running HB with the entire motional arm present.
+    let strong = pierce("10u", "30u", "300");
+    let lossy = pierce("10u", "30u", "1000");
+    let weaker = ["100", "300"].map(|esr| pierce("5u", "15u", esr));
+    let cases = [
+        (&strong, "15", "1", 10_016_958.436),
+        (&strong, "15", "4", 10_016_958.436),
+        (&strong, "15", "8", 10_016_958.436),
+        (&strong, "7", "1", 10_016_958.436),
+        (&weaker[0], "15", "1", 10_014_389.281),
+        (&weaker[1], "15", "1", 10_015_762.559),
+        (&lossy, "15", "1", f64::NAN),
+    ];
+    let solve = &solve;
+    let spectra = std::thread::scope(|s| {
+        let jobs = cases.map(|(deck, k, threads, _)| s.spawn(move || solve(deck, k, threads)));
+        jobs.map(|job| job.join().unwrap())
+    });
+    for (csv, (.., hz)) in spectra.iter().zip(cases) {
+        let f = fundamental(csv)[0];
+        assert!(hz.is_nan() || (f - hz).abs() < 0.1, "{f} {hz}");
+    }
+    assert_eq!(spectra[0], spectra[1]);
+    assert_eq!(spectra[0], spectra[2]);
+}
+
 #[test]
 fn issue_2001_pierce_high_q_full_hb_and_mc() {
     let deck = "10 MHz Pierce
