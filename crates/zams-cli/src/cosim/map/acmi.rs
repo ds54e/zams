@@ -416,11 +416,13 @@ pub(super) fn discover(
         .ok_or_else(|| format!("missing top {top}"))?;
     // Celox emits [width-1:0] regardless of the SV bounds. Apply the same
     // literal range checks to the original SV top for multi-bit ports.
-    if controller.backend == "celox"
+    if controller.backend == crate::cosim::BackendId::Celox
         && (flags.contains_key("--sv") || flags.contains_key("-f"))
         && ports.values().any(|&width| width > 1)
     {
-        let inputs = ports::read_sources(&crate::cosim::sv_files(flags, includes)?.sources)?;
+        let inputs = ports::read_sources(
+            &crate::cosim::HdlProject::read(flags, includes)?.paths(crate::cosim::Language::Sv),
+        )?;
         let words: Vec<_> = inputs.iter().flat_map(|src| ports::tokens(src)).collect();
         let selected = top_ports(&words, top)?;
         if selected.is_none() && crate::cosim::stim::veryl_top(flags, top)? {

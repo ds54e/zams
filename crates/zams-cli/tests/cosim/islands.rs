@@ -33,7 +33,7 @@ fn simulate(b: &Bench, tag: &str, mode: &str, grid: &str, islands: &[&str]) {
     b.put(
         "inputs/map.json",
         &format!(
-            r#"{{"schema_version":3,"structure":{{{decks}"sample_ps":9,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
+            r#"{{"schema_version":3,"structure":{{{decks}"bindings":{{"unmapped":"open"}},"sample_ps":9,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
             drives.join(","),
             senses.join(",")
         ),
@@ -505,7 +505,7 @@ endmodule",
         let fields =
             |f: &dyn Fn(&str) -> String| names.iter().map(|n| f(n)).collect::<Vec<_>>().join(",");
         format!(
-            r#"{{"schema_version":3,"structure":{{"islands":{{{}}},"sample_ps":10,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
+            r#"{{"schema_version":3,"structure":{{"islands":{{{}}},"bindings":{{"unmapped":"open"}},"sample_ps":10,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
             fields(&|n| format!(r#""{n}":"{n}.sp""#)),
             fields(&|n| format!(r#"{{"port":"{n}","node":"{n}.pad"}}"#)),
             fields(&|n| format!(r#"{{"port":"s{n}","node":"{n}.out"}}"#))

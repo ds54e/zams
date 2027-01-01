@@ -2,8 +2,8 @@
 //! reader verifies the image and the live peer must reproduce its journal.
 use super::{
     checkpoint::{self, Replay, Save},
-    output, sv_files, CliRecording, Flags, Profile, RecordingMode, Result, Scratch, Session, Trial,
-    TrialResult,
+    output, CliRecording, Flags, HdlProject, Profile, RecordingMode, Result, Scratch, Session,
+    Trial, TrialResult,
 };
 use crate::compile::{digest, file_digest};
 use std::{
@@ -62,7 +62,7 @@ fn digital_identity(
     includes: &[PathBuf],
     manifest: Option<&Path>,
 ) -> Result<String> {
-    let project = sv_files(flags, includes)?;
+    let project = HdlProject::read(flags, includes)?;
     key.push_str(&format!("{project:?}"));
     for (name, value) in flags {
         if !matches!(

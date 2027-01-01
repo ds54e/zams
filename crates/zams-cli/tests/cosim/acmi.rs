@@ -28,6 +28,7 @@ endmodule
 "#;
 
 const MAP: &str = r#"{"schema_version":3,"structure":{
+  "bindings":{"open":["unused"]},
   "instance":"top.Xcore.u",
   "domains":{"top.Xcore":{"vdd":"dd","vss":"0"}},"ports":{
   "acmi":[

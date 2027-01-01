@@ -1,6 +1,6 @@
 //! Preflight every destination before launching the peer. Keep staged files
 //! private until the run, trace conversion and pulse checks all succeed.
-use super::{checkpoint, sv_files, Flags, LoadedDeck, Tick};
+use super::{checkpoint, Flags, HdlProject, Language, LoadedDeck, Tick};
 use crate::{env_compat, wave::vcd, Result, Scratch};
 use std::{
     collections::BTreeSet,
@@ -462,18 +462,22 @@ pub(super) fn source_inputs(
             inputs.insert(path);
         }
     }
-    let project = sv_files(flags, include_dirs)?;
+    let project = HdlProject::read(flags, include_dirs)?;
+    inputs.extend(project.filelists.iter().cloned());
+    for unit in project.units.iter().filter(|u| u.language != Language::Sv) {
+        inputs.insert(zams_api::clean_canonicalize(&unit.path)?);
+    }
+    let mut sources = project.paths(Language::Sv);
     let mut dirs = project.includes;
     if protect_outputs {
         dirs.push(PathBuf::from("."));
     }
     dirs.extend(
-        project
-            .sources
+        sources
             .iter()
             .filter_map(|p| p.parent().map(Path::to_owned)),
     );
-    let mut sources = project.sources;
+
     let mut seen = BTreeSet::new();
     while let Some(path) = sources.pop() {
         let path = zams_api::clean_canonicalize(&path)?;

@@ -33,6 +33,7 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
         "zams_cosim_harness",
         &[&fixtures.join("event_dut.sv"), &wrapper],
         Some(BoundaryRun {
+            vhdl: false,
             stop_fs: stop.0 * 1000,
             check_timescales: Vec::new(),
             include_args: Vec::new(),
@@ -622,6 +623,7 @@ def request(body):
         "dut",
         &[],
         Some(BoundaryRun {
+            vhdl: false,
             stop_fs: session.stop_fs(),
             check_timescales: vec![],
             include_args: vec![],

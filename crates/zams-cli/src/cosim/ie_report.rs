@@ -34,7 +34,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                     _ => return Err("--ie-report requires --format table or json".into()),
                 });
             }
-            "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl"
+            "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl" | "vhdl"
             | "--digital-backend" | "--digital-engine" | "--digital-bin" | "-f" | "-I"
             | "--include-dir" | "--sv-include" | "-D" | "--define" => {
                 let value = iter

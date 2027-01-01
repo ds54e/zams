@@ -404,10 +404,46 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 mod boundary;
 
 #[test]
+fn v4_ties_follow_live_inputs_without_consuming_a_sense_bit() -> Result<()> {
+    use boundary::{Binding::Logic, RunnerV4};
+    let mut host = RunnerV4 {
+        ties: b"01xz".to_vec(),
+        inputs: vec![Logic(4)],
+        offer: String::new(),
+        adc_indices: None,
+        mapped_bits: 0,
+        capture_bits: 0,
+        outputs: vec![],
+        logic_width: 0,
+        period: None,
+        stop: 1,
+        udn: false,
+    };
+    // Bits 1 and 2 have aval set. Bits 2 and 3 have bval set.
+    let field = |width: u32, aval: u64, bval: u64| {
+        let mut bytes = vec![b'L'];
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(aval.to_be_bytes());
+        bytes.extend(bval.to_be_bytes());
+        bytes
+    };
+    let mut frame = Vec::new();
+    host.sense_values(&mut frame, "0")?;
+    assert_eq!(frame, field(4, 6, 12));
+    host.inputs.insert(0, Logic(2));
+    frame.clear();
+    host.sense_values(&mut frame, "10")?;
+    assert_eq!(frame, [field(2, 2, 0), field(4, 6, 12)].concat());
+    assert!(host.sense_values(&mut Vec::new(), "1").is_err());
+    Ok(())
+}
+
+#[test]
 fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
     use boundary::{Binding::*, RunnerV4};
     let ports = vec![Logic(129), Real, Norton];
     let host = RunnerV4 {
+        ties: Vec::new(),
         inputs: ports.clone(),
         offer: "ZAMS_COSIM_RUNNER_V4 07 1000 0".into(),
         adc_indices: None,

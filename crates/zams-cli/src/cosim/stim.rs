@@ -21,7 +21,13 @@ fn declares_top(words: &[&str], top: &str) -> bool {
 // A mixed project's SV top can be hidden behind a macro or include.
 // Only assume Veryl indexing when the Veryl source declares the top.
 pub(super) fn veryl_top(flags: &Flags, top: &str) -> Result<bool> {
-    let Some(path) = flags.get("--veryl").map(Path::new) else {
+    let project = HdlProject::read(flags, &[])?;
+    let Some(path) = project
+        .units
+        .iter()
+        .find(|unit| unit.language == super::Language::Veryl)
+        .map(|unit| unit.path.as_path())
+    else {
         return Ok(false);
     };
     let sources = if path.is_dir() {
@@ -51,8 +57,8 @@ pub(super) fn load_host_bounds(map: &Map, flags: &Flags, includes: &[PathBuf]) -
     let top = flags.get("--top").map(String::as_str);
     if map.controller.is_some() {
         // The controller interface carries widths only.
-        let inputs = sv_files(flags, includes)?
-            .sources
+        let inputs = HdlProject::read(flags, includes)?
+            .paths(crate::cosim::Language::Sv)
             .iter()
             .map(|p| read_sv(p))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -365,12 +371,12 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
         Ok(())
     };
     if controller::requested(flags) {
-        for path in sv_files(flags, &includes)?.sources {
+        for path in HdlProject::read(flags, &includes)?.paths(crate::cosim::Language::Sv) {
             inspect(&ports::tokens(&read_sv(&path)?))?;
         }
     } else {
         let backend = Backend::select(flags)?;
-        let (project, args) = sv_project(flags, &includes, &backend)?;
+        let (project, args) = compile_project(flags, &includes, &backend)?;
         ports::inspect_sources(&project, &backend, args, |_, words, _| inspect(words))?;
     }
     Ok((runtime, files))

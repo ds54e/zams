@@ -113,6 +113,7 @@ pub(super) enum DigitalBackend {
 
 /// The generated harness owns exchanges and finishes after its last reply.
 pub(super) struct BoundaryRun {
+    pub vhdl: bool,
     pub stop_fs: u64,
     /// Xezim preprocessing can strip effective time units. Check these modules
     /// against the diagnostics from compiling the shared harness image.
@@ -456,6 +457,9 @@ impl DigitalBackend {
             (Self::Xezim(bin), Some(run)) => {
                 let image = dir.0.join("cosim.xezbc");
                 let mut libraries = Vec::new();
+                if run.vhdl {
+                    libraries.push(OsString::from("--ena-vhd"));
+                }
                 if let Some((lib, _)) = vpi {
                     libraries.extend([OsString::from("--vpi-lib"), lib.as_os_str().to_owned()]);
                 }

@@ -5,7 +5,7 @@
 //! first, so three consecutive 64, 64 and 1 bit entries can bind data.
 use super::{
     io::{Binding, RunnerV4, PROTOCOL_V4},
-    pipe, Flags, Mode, PreparedSv, Result, Scratch, Session,
+    pipe, BackendId, Flags, HdlProject, Language, Mode, PreparedSv, Result, Scratch, Session,
 };
 use crate::digital::{self, PeerOutput, Reply};
 use std::{
@@ -36,12 +36,13 @@ pub(super) fn check_protocol(line: &[u8]) -> Result<()> {
 }
 
 pub(super) struct Controller {
-    pub(super) backend: String,
+    pub(super) backend: BackendId,
     pub(super) companion: bool,
     pub(super) binary_batch: bool,
     single_celox_sv: bool,
     check_processes: bool,
     pub(super) program: PathBuf,
+    pub(super) project: HdlProject,
     source_args: Vec<OsString>,
     top: String,
     inputs: Option<String>,
@@ -98,7 +99,7 @@ pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) 
 }
 
 fn sv(flags: &Flags) -> bool {
-    flags.contains_key("--sv") || flags.contains_key("-f")
+    flags.contains_key("--sv") || flags.contains_key("-f") || flags.contains_key("vhdl")
 }
 
 fn mixed(flags: &Flags) -> bool {
@@ -204,14 +205,27 @@ pub(super) fn resolve<'a>(
             )
         }
     };
-    let (source_args, check_processes) = source_args(flags, backend, includes, &projects)?;
+    let mut project = HdlProject::read(flags, includes)?;
+    project.validate(BackendId::controller(backend))?;
+    let (source_args, check_processes) = source_args(flags, backend, &project, &projects)?;
+    if !sv(flags) && !project.has(Language::Veryl) {
+        project.units.push(super::project::DigitalUnit {
+            language: Language::Veryl,
+            path: PathBuf::from(source_args.last().unwrap()),
+        });
+    }
+    if project.has(Language::Veryl)
+        && (!project.has(Language::Sv) || super::stim::veryl_top(flags, top)?)
+    {
+        project.top.language = Language::Veryl;
+    }
     let program = match (automatic, default) {
         (true, Some(name)) => digital::program_override(flags)
             .map_or_else(|| digital::auto_controller(flags, backend, name), Ok)?,
         _ => digital::program(flags, default)?,
     };
     Ok(Some(Controller {
-        backend: backend.to_owned(),
+        backend: BackendId::controller(backend),
         companion: matches!(backend, "celox" | "veryl"),
         binary_batch,
         check_processes,
@@ -220,6 +234,7 @@ pub(super) fn resolve<'a>(
             && !mixed(flags)
             && !flags.contains_key("-f"),
         program,
+        project,
         source_args,
         top: top.clone(),
         inputs: flags.get("--runner-a2d").cloned(),
@@ -233,7 +248,7 @@ pub(super) fn resolve<'a>(
 fn source_args(
     flags: &Flags,
     backend: &str,
-    includes: &[PathBuf],
+    project: &HdlProject,
     projects: &BTreeSet<&PathBuf>,
 ) -> Result<(Vec<OsString>, bool)> {
     let canonical = |path: PathBuf| -> Result<OsString> {
@@ -244,23 +259,29 @@ fn source_args(
     let mut args = Vec::new();
     digital::engine_args(flags, &mut args);
     let (mut rising, mut falling) = (false, false);
-    let mixed = mixed(flags);
-    if sv(flags) {
+    let veryl = project.paths(Language::Veryl);
+    if veryl.len() > 1 {
+        return Err("multiple Veryl sources require a single Veryl.toml project".into());
+    }
+    if project.has(Language::Sv) || project.has(Language::Vhdl) {
+        let mixed = !veryl.is_empty();
         args.extend(["--lang".into(), if mixed { "mixed" } else { "sv" }.into()]);
-        let project = super::sv_files(flags, includes)?;
+
         if backend != "celox" && (!project.defines.is_empty() || !project.includes.is_empty()) {
             return Err("mixed cmd filelists support source paths only".into());
         }
-        for dir in project.includes {
+        for dir in project.includes.iter().cloned() {
             args.extend(["--include-dir".into(), canonical(dir)?]);
         }
-        for value in project.defines {
+        for value in &project.defines {
             args.extend(["--define".into(), value.into()]);
         }
-        if project.sources.is_empty() {
-            return Err("empty SV filelist".into());
-        }
-        for path in project.sources {
+        for unit in project
+            .units
+            .iter()
+            .filter(|u| u.language != Language::Veryl)
+        {
+            let path = unit.path.clone();
             // Scan the same resolved sources for positional and -f projects.
             // Only the runner can tell whether the edges share a driver.
             if backend == "celox" && !(rising && falling) {
@@ -277,16 +298,16 @@ fn source_args(
         if !mixed {
             return Ok((args, rising && falling));
         }
-    } else if !includes.is_empty() || flags.contains_key("--define") {
+    } else if flags.contains_key("-f") && veryl.is_empty() {
+        return Err("empty SV filelist".into());
+    } else if !project.includes.is_empty() || !project.defines.is_empty() {
         return Err("SV preprocessing options require SV sources".into());
-    } else if flags.contains_key("-f") {
-        return Err("Veryl conflicts with -f".into());
     } else if backend != "veryl" {
         args.extend(["--lang".into(), "veryl".into()]);
     }
 
-    let path = if let Some(path) = flags.get("--veryl").or_else(|| flags.get("--sv")) {
-        PathBuf::from(path)
+    let path = if let Some(path) = veryl.into_iter().next() {
+        path
     } else if projects.len() > 1 {
         return Err("multiple Veryl projects selected, specify --veryl".into());
     } else if let Some(path) = projects.first() {
@@ -593,7 +614,7 @@ impl Controller {
                 *sources.last_mut().unwrap() = adapted.into_os_string();
             }
         }
-        let inputs = bindings(
+        let mut inputs = bindings(
             &mut args,
             "--a2d",
             self.inputs.as_deref(),
@@ -605,6 +626,19 @@ impl Controller {
                 .collect(),
             map.a2d_real.len(),
         )?;
+        // Constants are immutable V4 input fields. They never acquire host
+        // stimulus slots or analog receivers, even on a checkpoint branch.
+        let mut ties = Vec::new();
+        for (name, binding) in &self.project.bindings.0 {
+            if let super::InputBinding::Tie(value) = binding {
+                super::map::identifier(name)?;
+                let bits = super::project::tie_bits(value)?;
+                let width = u32::try_from(bits.len())?;
+                args.extend(["--a2d".into(), format!("{name}:{width}").into()]);
+                inputs.push(Binding::Logic(width));
+                ties.extend(bits);
+            }
+        }
         let mut real = Vec::new();
         for drive in &map.d2a_real {
             match &drive.source {
@@ -718,6 +752,7 @@ impl Controller {
             session.stop_fs(),
         )?;
         let layout = RunnerV4 {
+            ties,
             inputs,
             outputs,
             offer,
@@ -809,6 +844,10 @@ mod tests {
             flags.insert("--digital-backend".into(), backend.into());
             assert_eq!(controller(&flags)?.source_args, expected);
         }
+        let mut listed = flags.clone();
+        listed.remove("--veryl");
+        std::fs::write(&list, "a.sv -f nested.f core.veryl")?;
+        assert_eq!(controller(&listed)?.source_args, expected);
         std::fs::write(&list, "+incdir+. +define+FLAG+N=4 a.sv -f nested.f")?;
         let mut expanded = expected;
         expanded.splice(

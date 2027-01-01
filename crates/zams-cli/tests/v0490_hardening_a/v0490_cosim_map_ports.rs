@@ -468,7 +468,7 @@ fn deckless_ie_report_without_listed_ports_2111() {
     );
     b.put(
         "map.json",
-        r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"code","strobe":"ready"}}}}"#,
+        r#"{"schema_version":3,"structure":{"bindings":{"open":["a"]},"captures":{"adc":{"code":"code","strobe":"ready"}}}}"#,
     );
     assert!(json::parse(&report())["summary"]["boundaries"]
         .array()

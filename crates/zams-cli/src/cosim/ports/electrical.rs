@@ -1,7 +1,7 @@
 //! Common, bounded electrical boundary syntax. Resolve capacitance from
 //! literal driver arguments before constructing the analog circuit.
 use super::{boundary, hierarchy, sv_name, tokens, BTreeMap, BTreeSet, Result};
-use crate::cosim::{sv_files, Flags};
+use crate::cosim::{Flags, HdlProject};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,9 +38,9 @@ struct Scanner {
 
 impl Scanner {
     fn sources(flags: &Flags, includes: &[PathBuf]) -> Result<Vec<Source>> {
-        let project = sv_files(flags, includes)?;
+        let project = HdlProject::read(flags, includes)?;
         let paths = project
-            .sources
+            .paths(crate::cosim::Language::Sv)
             .iter()
             .map(|p| zams_api::clean_canonicalize(p))
             .collect::<std::io::Result<Vec<_>>>()?;

@@ -13,7 +13,10 @@ mod power;
 pub(super) mod readmem;
 mod sky130;
 pub(super) mod timing;
-use super::{read_sv, Backend, DigitalBackend, Map, Result};
+use super::{
+    project::{Bindings, TopRef},
+    read_sv, Backend, BackendId, DigitalBackend, HdlProject, Language, Map, Result,
+};
 use hierarchy::check_ports;
 use host::Ranges;
 use std::{
@@ -781,6 +784,7 @@ pub(super) enum Crossing {
 
 #[derive(Default, Debug)]
 struct Checked<'a> {
+    inputs: BTreeSet<&'a str>,
     input_defaults: BTreeSet<&'a str>,
     initializers: Vec<&'a str>,
     body_defaults: bool,
@@ -790,29 +794,27 @@ struct Checked<'a> {
     real: BTreeSet<String>,
 }
 
-// ACMI inference, host label lookup and pad lowering use partial maps.
-// Check defaults only once all connections to the selected top are known.
-impl Checked<'_> {
-    fn check_defaults(
-        &self,
-        top: &str,
-        mapped: &Mappings<'_>,
-        bindings: Option<&str>,
-    ) -> Result<()> {
-        for &name in &self.input_defaults {
-            let bound = match bindings {
-                Some(specs) => specs.split_ascii_whitespace().any(|spec| {
-                    spec.split_once(':')
-                        .is_some_and(|(pins, _)| pins.split(',').any(|pin| pin == name))
-                }),
-                None => mapped.get(name).is_some_and(|entry| entry.1 == "input"),
-            };
-            if !bound {
-                return Err(format!("COSIM-INPUT-DEFAULT-UNMAPPED: explicitly map input {top}.{name} with a default value").into());
+// Partial walks for range discovery and ACMI do not yet know all connections.
+fn connected<'a>(mapped: &Mappings<'a>, runner: Option<&'a str>) -> Result<BTreeSet<&'a str>> {
+    let Some(specs) = runner else {
+        return Ok(mapped
+            .iter()
+            .filter_map(|(&name, m)| (m.1 == "input").then_some(name))
+            .collect());
+    };
+    let mut names = BTreeSet::new();
+    for spec in specs.split_ascii_whitespace() {
+        if let Some((pins, _)) = spec.split_once(':') {
+            for pin in pins.split(',') {
+                if !names.insert(pin) {
+                    return Err(
+                        format!("COSIM-INPUT-DUPLICATE: multiple bindings for {pin}").into(),
+                    );
+                }
             }
         }
-        Ok(())
     }
+    Ok(names)
 }
 
 type Mappings<'a> = BTreeMap<&'a str, (&'a str, &'a str, usize)>;
@@ -1015,8 +1017,7 @@ fn inspect_module<'a>(
                 ports = ports.get(comma + 1..).unwrap_or_default();
                 if let Some(index) = declared_index(port) {
                     let name = sv_name(port[index]);
-                    if !declared.insert(name) && (mapped.contains_key(name) || inventory.is_some())
-                    {
+                    if !declared.insert(name) {
                         return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
                     }
                     if ansi
@@ -1063,6 +1064,9 @@ fn inspect_module<'a>(
                     let ic = kind.first() == Some(&"interconnect");
                     let suffix = &tail[pos + 1..];
                     let (dimension, initializer) = suffix.split_at(boundary(suffix, &["="]));
+                    if direction == "input" && leaf.is_none() {
+                        checked.inputs.insert(name);
+                    }
                     if direction == "input" && !initializer.is_empty() && leaf.is_none() {
                         checked.input_defaults.insert(name);
                         checked.initializers.extend_from_slice(initializer);
@@ -1256,12 +1260,24 @@ fn inspect_module<'a>(
                             if pos > 0 {
                                 kind = &decl[..pos];
                             }
-                            if word == "input" && decl.get(pos + 1) == Some(&"=") {
+                            if word == "input" {
+                                for pin in internal
+                                    .get(name)
+                                    .into_iter()
+                                    .chain(unbound.get(name))
+                                    .flatten()
+                                {
+                                    checked.inputs.insert(pin.external);
+                                }
+                            }
+                            let suffix = &decl[pos + 1..];
+                            let initializer = &suffix[boundary(suffix, &["="])..];
+                            if word == "input" && !initializer.is_empty() {
                                 let pins = internal.get(name).into_iter().chain(unbound.get(name));
                                 for pin in pins.flatten() {
                                     checked.input_defaults.insert(pin.external);
                                 }
-                                checked.initializers.extend_from_slice(&decl[pos + 1..]);
+                                checked.initializers.extend_from_slice(initializer);
                                 checked.body_defaults = true;
                             }
                             if let Some(externals) = internal.get(name) {
@@ -1513,6 +1529,8 @@ struct PinnedHeaders {
 }
 
 pub(super) struct Validated {
+    bindings: Bindings,
+    pub(super) vhdl: Vec<(usize, PathBuf)>,
     pub power: Option<power::PowerPorts>,
     pub sky130: Option<std::result::Result<Sky130, String>>,
     pub ranges: BTreeMap<String, (i128, i128)>,
@@ -1572,6 +1590,9 @@ impl Validated {
         for (&index, text) in &self.lowered {
             files[index] = dir.join(format!("dut-{index}.sv"));
             std::fs::write(&files[index], text)?;
+        }
+        for (index, path) in &self.vhdl {
+            files.insert(*index, path.clone());
         }
         if map.udn != 0 && !verilator {
             let package = dir.join("zams_norton_pkg.sv");
@@ -1654,12 +1675,12 @@ fn preprocess(
 }
 
 pub(super) fn inspect_sources<T>(
-    project: &super::filelist::FileList,
+    project: &HdlProject,
     backend: &Backend,
     mut include_args: Vec<OsString>,
     inspect: impl FnOnce(SourceText<'_>, &[&str], bool) -> Result<T>,
 ) -> Result<T> {
-    let mut files = project.sources.clone();
+    let mut files = project.paths(Language::Sv);
     let mut inputs = read_sources(&files)?;
     let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
     if !needs_preprocessing(&words) {
@@ -1711,7 +1732,7 @@ pub(super) fn inspect_project<T>(
     inspect: impl FnOnce(&[&str]) -> Result<T>,
 ) -> Result<T> {
     let backend = map.sv_backend(flags)?;
-    let (project, args) = super::sv_project(flags, includes, &backend)?;
+    let (project, args) = super::compile_project(flags, includes, &backend)?;
     inspect_sources(&project, &backend, args, |_, words, _| inspect(words))
 }
 
@@ -1763,13 +1784,13 @@ pub(super) fn infer<'a>(
 }
 
 pub(super) fn validate(
-    project: &super::filelist::FileList,
+    project: &mut HdlProject,
     top: &str,
     map: &Map,
     backend: &Backend,
     include_args: Vec<OsString>,
 ) -> Result<(Validated, Vec<OsString>)> {
-    inspect_sources(
+    let (mut validated, args) = inspect_sources(
         project,
         backend,
         include_args,
@@ -1782,6 +1803,13 @@ pub(super) fn validate(
             }
             let mut validated =
                 validate_ports(source.inputs, words, confirm_scales, top, map, backend)?;
+            validated.vhdl = project
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u.language == Language::Vhdl)
+                .map(|(i, u)| (i, u.path.clone()))
+                .collect();
             validated.sources = source.files;
             validated.headers = source.headers;
             elaboration::check(backend, top, &validated, map, &source.include_args, words)?;
@@ -1838,7 +1866,9 @@ pub(super) fn validate(
             }
             Ok((validated, source.include_args))
         },
-    )
+    )?;
+    project.bindings = std::mem::take(&mut validated.bindings);
+    Ok((validated, args))
 }
 
 fn apply_edits(src: &str, mut original: Vec<(&str, String)>) -> Result<String> {
@@ -1884,23 +1914,27 @@ fn mappings(map: &Map) -> Mappings<'_> {
     mapped
 }
 
-// Scalar controller and report paths otherwise skip declaration checks.
-// Also recognize non-ANSI declarations in the selected module body.
-fn may_have_defaults(words: &[&str], top: &str) -> Result<bool> {
-    let Some(Some(decl)) = hierarchy::modules(words).get(top).copied() else {
-        return Ok(false);
+// A literal ANSI header gives us the formals without launching a controller.
+// In particular, macros in an instance or memory initializer do not require
+// --emit-ports. Non-ANSI declarations can live inside the module body.
+fn controller_needs_interface(words: &[&str], top: &str) -> bool {
+    if !needs_preprocessing(words) {
+        return false;
+    }
+    let Ok(Some(ports)) = top_port_list(words, top) else {
+        return true;
     };
-    let (_, ports, body) = hierarchy::module_parts(decl)?;
-    Ok(ports.contains(&"=")
-        || body
-            .split(|w| *w == ";")
-            .any(|item| item.starts_with(&["input"]) && item.contains(&"=")))
+    needs_preprocessing(ports)
+        || (!ports.is_empty()
+            && !ports
+                .iter()
+                .any(|w| matches!(*w, "input" | "output" | "inout" | "ref")))
 }
 
 // V4 only carries widths. Validate the mapped SV buses using the same
 // declaration walk as a native harness, ignoring unrelated port shapes.
 pub(super) fn controller_ranges(
-    map: &Map,
+    map: &mut Map,
     flags: &super::Flags,
     includes: &[PathBuf],
 ) -> Result<BTreeMap<String, (i128, i128)>> {
@@ -1921,19 +1955,134 @@ pub(super) fn controller_ranges(
                     .any(|spec| spec.split_once(':').is_some_and(|(pin, _)| pin == *name))
             })
     });
-    let top = &flags["--top"];
-    if super::stim::veryl_top(flags, top)? {
-        return Ok(BTreeMap::new());
+    let project;
+    let (project, backend) = if let Some(controller) = &map.controller {
+        (&controller.project, controller.backend)
+    } else {
+        project = HdlProject::read(flags, includes)?;
+        (&project, BackendId::Celox)
+    };
+    let top = &project.top;
+    let names = connected(&mapped, flags.get("--runner-a2d").map(String::as_str))?;
+    let sources = match map.controller.as_ref().and_then(|c| c.veryl_manifest()) {
+        Some(path) if top.language == Language::Veryl => {
+            zams_vams::VerylProject::source_files(&path)?
+        }
+        _ => project.paths(top.language),
+    };
+    let mut inputs = read_sources(&sources)?;
+    if top.language == Language::Vhdl {
+        for text in &mut inputs {
+            *text = text
+                .lines()
+                .map(|line| line.split("--").next().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
     }
-    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
-    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    // External V4 controllers may consume a non-SV project (e.g. VHDL).
-    if buses.is_empty() && !may_have_defaults(&words, top)? {
-        return Ok(BTreeMap::new());
+    let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    // A controller that preprocesses the design owns the active interface.
+    // Do not bind inputs from an inactive branch of a conditional header.
+    let interface;
+    if top.language == Language::Sv && controller_needs_interface(&words, &top.name) {
+        if let Some(ctrl) = &map.controller {
+            interface = ctrl.interface()?;
+            words = tokens(&interface);
+            if top_port_list(&words, &top.name)?.is_none() {
+                return Err(format!(
+                    "COSIM-HDL-TOP: missing controller interface for {}",
+                    top.name
+                )
+                .into());
+            }
+        }
     }
-    let checked = check_ports(&words, top, &buses, &BTreeMap::new(), false)?;
-    checked.check_defaults(top, &mapped, flags.get("--runner-a2d").map(String::as_str))?;
-    Ok(checked.ranges)
+    let checked = if top.language == Language::Vhdl {
+        vhdl_inputs(&words, &top.name)?
+    } else if top.language == Language::Veryl {
+        let mut checked = Checked::default();
+        if let Some(i) = words.windows(2).position(|w| w == ["module", &top.name]) {
+            let header = &words[i + 2..];
+            let header = &header[..boundary(header, &["{"])];
+            for (i, field) in header.windows(3).enumerate() {
+                if let [name, ":", "input"] = field {
+                    checked.inputs.insert(name);
+                    let tail = &header[i + 3..];
+                    if tail[..boundary(tail, &[",", ")"])].contains(&"=") {
+                        checked.input_defaults.insert(name);
+                    }
+                }
+            }
+        } else {
+            checked.inputs.clone_from(&names);
+        }
+        checked
+    } else if hierarchy::modules(&words).contains_key(top.name.as_str()) || !buses.is_empty() {
+        check_ports(&words, &top.name, &buses, &BTreeMap::new(), false)?
+    } else {
+        // An external adapter can own the complete design behind its V4 interface.
+        Checked {
+            inputs: names.clone(),
+            ..Default::default()
+        }
+    };
+    let bindings = map.input_policy.resolve(
+        top,
+        &checked.inputs,
+        &checked.input_defaults,
+        &names,
+        backend,
+    )?;
+    let ranges = checked.ranges;
+    if let Some(ctrl) = &mut map.controller {
+        ctrl.project.bindings = bindings;
+    }
+    Ok(ranges)
+}
+
+fn vhdl_inputs<'a>(words: &[&'a str], top: &str) -> Result<Checked<'a>> {
+    let mut checked = Checked::default();
+    let i = words
+        .windows(3)
+        .position(|w| {
+            w[0].eq_ignore_ascii_case("entity")
+                && w[1].eq_ignore_ascii_case(top)
+                && w[2].eq_ignore_ascii_case("is")
+        })
+        .ok_or_else(|| format!("COSIM-HDL-TOP: missing VHDL entity {top}"))?;
+    let body = &words[i + 3..];
+    let Some(i) = body
+        .windows(2)
+        .take_while(|w| !w[0].eq_ignore_ascii_case("end"))
+        .position(|w| w[0].eq_ignore_ascii_case("port") && w[1] == "(")
+    else {
+        return Ok(checked);
+    };
+    let ports = &body[i + 2..];
+    for decl in ports[..boundary(ports, &[")"])].split(|w| *w == ";") {
+        let Some(colon) = decl.iter().position(|w| *w == ":") else {
+            continue;
+        };
+        let tail = &decl[colon + 1..];
+        if tail.first().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "out" | "inout" | "buffer" | "linkage"
+            )
+        }) {
+            continue;
+        }
+        for name in decl[..colon]
+            .split(|w| *w == ",")
+            .filter_map(|part| part.last())
+        {
+            checked.inputs.insert(name);
+            if tail.windows(2).any(|w| w == [":", "="]) {
+                checked.input_defaults.insert(name);
+            }
+        }
+    }
+    Ok(checked)
 }
 
 // A dry run has no later harness validation. Inspect literal declarations
@@ -1943,7 +2092,11 @@ pub(super) fn check_report(
     flags: &super::Flags,
     includes: &[PathBuf],
 ) -> Result<BTreeMap<String, (i128, i128)>> {
-    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
+    let project = HdlProject::read(flags, includes)?;
+    if project.has(Language::Vhdl) {
+        project.validate(map.sv_backend(flags)?.id())?;
+    }
+    let inputs = read_sources(&project.paths(Language::Sv))?;
     if inputs.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1954,17 +2107,26 @@ pub(super) fn check_report(
             Some(top) => top.as_str(),
             None => inventory::infer_single_top(words)?,
         };
-        // Scalar reports with a deck or inferred top can use a hierarchical
-        // scope. Only require a module here when it declares a default.
-        if !map.has_logic_bus()
-            && (flags.contains_key("--netlist") || !flags.contains_key("--top") || expand)
-            && !may_have_defaults(words, top)?
-        {
+        // Deck-only reports can name a hierarchical scope without a DUT.
+        if !map.has_logic_bus() && !hierarchy::modules(words).contains_key(top) {
             return Ok(BTreeMap::new());
         }
         let mapped = mappings(map);
         let checked = check_ports(words, top, &mapped, &map.udn_shapes, false)?;
-        checked.check_defaults(top, &mapped, None)?;
+        map.input_policy.resolve(
+            &TopRef {
+                language: Language::Sv,
+                name: top.into(),
+            },
+            &checked.inputs,
+            &checked.input_defaults,
+            &connected(&mapped, None)?,
+            if checked.input_defaults.is_empty() {
+                BackendId::Icarus
+            } else {
+                map.sv_backend(flags)?.id()
+            },
+        )?;
         Ok(checked.ranges)
     };
     if expand {
@@ -1985,7 +2147,16 @@ fn validate_ports(
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
     let checked = check_ports(words, top, &mapped, udn, map.portable_udn)?;
-    checked.check_defaults(top, &mapped, None)?;
+    let bindings = map.input_policy.resolve(
+        &TopRef {
+            language: Language::Sv,
+            name: top.into(),
+        },
+        &checked.inputs,
+        &checked.input_defaults,
+        &connected(&mapped, None)?,
+        backend.id(),
+    )?;
     let Checked {
         lower,
         real,
@@ -2002,6 +2173,14 @@ fn validate_ports(
             Backend::Sv(DigitalBackend::Icarus(_)) => body_defaults,
             _ => false,
         };
+    if strip_defaults
+        && bindings
+            .0
+            .values()
+            .any(|b| matches!(b, super::InputBinding::UseDefault))
+    {
+        return Err("COSIM-INPUT-DEFAULT: backend cannot preserve non-ANSI input defaults".into());
+    }
     // Lower mapped drivers in a scratch copy of the selected top.
     // Keep original directives (preprocessing consumes timescales).
     let mut lowered = BTreeMap::new();
@@ -2065,6 +2244,8 @@ fn validate_ports(
         }
     }
     Ok(Validated {
+        bindings,
+        vhdl: Vec::new(),
         sources: Vec::new(),
         headers: None,
         sky130: None,
@@ -2136,6 +2317,15 @@ mod tests {
     }
 
     #[test]
+    fn controller_inspects_only_macros_that_can_change_the_port_list() {
+        let needs = |src| controller_needs_interface(&tokens(src), "dut");
+        assert!(!needs("module dut(output d); rom #(`CFG) u(d); endmodule"));
+        assert!(needs("module dut(input a, `EXTRA output d); endmodule"));
+        assert!(needs("module dut(a,d); `FORMALS endmodule"));
+        assert!(needs("`include \"dut.svh\""));
+    }
+
+    #[test]
     fn controller_bus_ranges_ignore_unmapped_dimensions() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let path = dir.0.join("design.sv");
@@ -2149,20 +2339,20 @@ mod tests {
             ("--sv".into(), path.display().to_string()),
             ("--top".into(), "dut".into()),
         ]);
-        let map = Map::parse(
-            r#"{"schema_version":3,"structure":{"ports":{
+        let mut map = Map::parse(
+            r#"{"schema_version":3,"structure":{"bindings":{"open":["dbg","spare"]},"ports":{
             "a2d":[{"port":"a","nodes":["a0","a1","a2"]}],
             "d2a":[{"port":"b","nodes":["b0","b1","b2"]}]}}}"#,
         )?;
         assert_eq!(
-            controller_ranges(&map, &flags, &[])?,
+            controller_ranges(&mut map, &flags, &[])?,
             BTreeMap::from([("a".into(), (0, 2)), ("b".into(), (4, 2))])
         );
         std::fs::write(
             &path,
             "`define RANGE [0:2]\nmodule dut(input `RANGE a, output [4:2] b); endmodule",
         )?;
-        assert!(controller_ranges(&map, &flags, &[])
+        assert!(controller_ranges(&mut map, &flags, &[])
             .unwrap_err()
             .to_string()
             .contains("COSIM-WIDTH"));
@@ -2358,7 +2548,7 @@ mod tests {
                 .unwrap();
             assert!(
                 err.to_string()
-                    .contains("COSIM-INPUT-DEFAULT-UNMAPPED: explicitly map input model.rst"),
+                    .contains("COSIM-INPUT-UNBOUND: explicitly bind input model.rst"),
                 "{err}"
             );
         }

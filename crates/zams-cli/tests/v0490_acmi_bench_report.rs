@@ -149,7 +149,12 @@ fn acmi_rejects_missing_duplicate_and_misdirected_bindings() {
 fn norton_rails_cannot_mask_logic_fields_in_either_key_order() {
     let b = Bench::new();
     b.put("dut.sv", MIXED);
-    let pin = |fields: &str| map(&format!(r#"{{"port":"n","node":"p",{fields}}}"#));
+    let pin = |fields: &str| {
+        map(&format!(r#"{{"port":"n","node":"p",{fields}}}"#)).replace(
+            r#""ports":"#,
+            r#""bindings":{"open":["a","sample"]},"ports":"#,
+        )
+    };
     let rails = r#""vdd":"dd","vss":"0""#;
     let valid = inspect(&b, &pin(rails), "json", 0);
     assert_eq!(

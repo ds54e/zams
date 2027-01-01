@@ -32,7 +32,14 @@ pub(super) fn check(
     // instance. Only elaborated instances require a definition. Never run
     // the copy or change the source used for timing and harness compilation.
     let scratch = crate::Scratch::new()?;
-    let files = validated.dut_sources(&scratch.0, map, false)?;
+    let mut files = validated.dut_sources(&scratch.0, map, false)?;
+    if !validated.vhdl.is_empty() {
+        compiler.arg("--ena-vhd");
+        for (_, path) in &validated.vhdl {
+            compiler.arg(path);
+        }
+        files.retain(|p| super::Language::of(p) == super::Language::Sv);
+    }
     let src = super::preprocess(&files, backend, include_args, &scratch.0)?;
     let words = tokens(&src);
     let mut edits = Vec::new();

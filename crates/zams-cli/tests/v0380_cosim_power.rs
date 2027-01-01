@@ -1076,8 +1076,13 @@ fn sky130_checks_the_four_state_transport_of_the_selected_peer() {
     {
         // A valid V4 wire layout alone cannot prove any gate connections.
         vhdl(&b, "ghdl", "good");
+        b.put(
+            "map.json",
+            &PINS.replace(r#""ports":"#, r#""bindings":{"tie":{"good":1}},"ports":"#),
+        );
         let out = run(&b, "ghdl", &flags, 3);
         assert!(out.contains("gate-level bindings unproven"), "{out}");
+        b.put("map.json", PINS);
     }
 
     let deck = String::from_utf8(b.read("d.sp")).unwrap();

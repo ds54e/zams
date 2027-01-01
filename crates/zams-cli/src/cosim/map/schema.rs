@@ -88,6 +88,7 @@ fn canonical(j: &mut Json<'_>, depth: usize) -> Result<String> {
 
 pub(in crate::cosim) struct Document<'a> {
     pub fields: BTreeMap<String, &'a str>,
+    pub bindings: crate::cosim::project::InputPolicy,
     pub structure: String,
     pub observe: String,
 }
@@ -159,6 +160,7 @@ pub(in crate::cosim) fn parse(text: &str) -> Result<Document<'_>> {
     }
     let mut doc = Document {
         fields: BTreeMap::new(),
+        bindings: Default::default(),
         structure: String::new(),
         observe: "{}".into(),
     };
@@ -169,12 +171,7 @@ pub(in crate::cosim) fn parse(text: &str) -> Result<Document<'_>> {
             "observe" => doc.observe = canonical(&mut j, 32)?,
             _ => (),
         }
-        collect(
-            v4,
-            &root,
-            &mut Json::new(src, "connect map"),
-            &mut doc.fields,
-        )?;
+        collect(v4, &root, &mut Json::new(src, "connect map"), &mut doc)?;
     }
     if doc.structure.is_empty() {
         return Err(format!("MAP-SCHEMA-V{}: missing /structure", version.unwrap_or("3")).into());
@@ -199,15 +196,16 @@ fn too_new(path: &str) -> Box<dyn std::error::Error> {
     ))
 }
 
-fn collect<'a>(
-    v4: bool,
-    parent: &str,
-    j: &mut Json<'a>,
-    fields: &mut BTreeMap<String, &'a str>,
-) -> Result<()> {
+fn collect<'a>(v4: bool, parent: &str, j: &mut Json<'a>, doc: &mut Document<'a>) -> Result<()> {
     j.object(|k, j| {
+        // The binding policy is a typed object with port names as keys.
+        // Keep it separate from the flattened electrical settings.
+        if parent == "structure" && k == "bindings" {
+            doc.bindings = crate::cosim::project::InputPolicy::parse(j)?;
+            return Ok(());
+        }
         if parent == "structure" && matches!(k, "settings" | "ports" | "captures") {
-            return collect(v4, &format!("structure/{k}"), j, fields);
+            return collect(v4, &format!("structure/{k}"), j, doc);
         }
         // Only the version-checked root declaration may enter the flat field map.
         if k == "power_domains" {
@@ -233,7 +231,8 @@ fn collect<'a>(
         }
         let start = j.rest();
         j.skip_value(30)?;
-        fields.insert(k.to_owned(), &start[..start.len() - j.rest().len()]);
+        doc.fields
+            .insert(k.to_owned(), &start[..start.len() - j.rest().len()]);
         Ok(())
     })
 }

@@ -184,6 +184,7 @@ pub(super) enum Binding {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct RunnerV4 {
+    pub ties: Vec<u8>, // LSB first, after the mapped logic bits.
     pub inputs: Vec<Binding>,
     pub offer: String,
     pub adc_indices: Option<[usize; 2]>,
@@ -329,12 +330,21 @@ impl RunnerV4 {
     pub(super) fn sense_values(&self, frame: &mut Vec<u8>, reply: &str) -> Result<()> {
         let mut fields = reply.split(' ');
         let logic = fields.next().unwrap();
-        let has_logic = self.inputs.iter().any(|b| matches!(b, Binding::Logic(_)));
+        let width: usize = self
+            .inputs
+            .iter()
+            .map(|b| match b {
+                Binding::Logic(n) => *n as usize,
+                _ => 0,
+            })
+            .sum();
+        let has_logic = width > self.ties.len();
         let mut bits = match (has_logic, logic) {
             (false, "0") => "".bytes().rev(),
             (false, _) => return Err("invalid empty V4 sense placeholder".into()),
             _ => logic.bytes().rev(),
-        };
+        }
+        .chain(self.ties.iter().copied());
         for &binding in &self.inputs {
             match binding {
                 Binding::Logic(width) => {
@@ -680,6 +690,7 @@ mod tests {
 fn shared_v3_golden() -> Result<()> {
     let cap = 1e-12_f64.to_bits();
     let host = RunnerV4 {
+        ties: Vec::new(),
         inputs: vec![],
         outputs: vec![Binding::Logic(129), Binding::Ee(cap)],
         offer: String::new(),

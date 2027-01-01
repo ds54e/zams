@@ -18,7 +18,7 @@ impl Peer {
             .and_then(|c| c.veryl_manifest());
         let mut inputs = output::source_inputs(flags, includes, manifest.as_deref(), false)?;
         let kind = if let Some(controller) = &session.map.controller {
-            for path in sv_files(flags, includes)?.sources {
+            for path in controller.project.paths(Language::Sv) {
                 let source = read_sv(&path)?;
                 let words = ports::tokens(&source);
                 for (i, w) in words.iter().enumerate() {
@@ -27,7 +27,7 @@ impl Peer {
                     }
                 }
             }
-            controller.backend.as_str()
+            controller.backend.name()
         } else {
             let backend = session.map.sv_backend(flags)?;
             let (kind, exe) = match &backend {
@@ -42,7 +42,7 @@ impl Peer {
                 exe.clone()
             };
             key.push_str(&file_digest(&bin)?);
-            let (project, args) = sv_project(flags, includes, &backend)?;
+            let (project, args) = compile_project(flags, includes, &backend)?;
             key.push_str(&format!("{args:?}"));
             ports::inspect_sources(&project, &backend, args, |_, words, _| {
                 for (i, w) in words.iter().enumerate() {

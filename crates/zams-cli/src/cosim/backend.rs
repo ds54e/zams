@@ -1,5 +1,5 @@
 //! Additional live peers use the same process and stdio handling as command wrappers.
-use super::{BoundaryRun, DigitalBackend, Flags, PreparedSv, Result, Scratch};
+use super::{BoundaryRun, DigitalBackend, Flags, HdlProject, PreparedSv, Result, Scratch};
 use crate::digital;
 use std::{ffi::OsString, path::PathBuf};
 use zams_cli::cosim_config::reader::Json;
@@ -44,7 +44,7 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     }
     // An ACMI port can be an inferred norton_net or interconnect.
     // Includes or macros can hide the declaration until preprocessing.
-    for path in super::sv_files(flags, &[])?.sources {
+    for path in HdlProject::read(flags, &[])?.paths(crate::cosim::Language::Sv) {
         let source = super::read_sv(&path)?;
         if source.contains("norton_net")
             || source.contains("interconnect")
@@ -67,6 +67,7 @@ impl super::Map {
             return Ok(selected.clone());
         }
         let selected = Backend::select(flags)?;
+        HdlProject::read(flags, &[])?.validate(selected.id())?;
         Ok(self.backend.get_or_init(|| selected).clone())
     }
 }
@@ -74,6 +75,9 @@ impl super::Map {
 impl Backend {
     pub(super) fn select(flags: &Flags) -> Result<Self> {
         let backend = match flags.get("--digital-backend").map(String::as_str) {
+            None | Some("auto") if HdlProject::read(flags, &[])?.has(super::Language::Vhdl) => {
+                DigitalBackend::xezim(digital::program(flags, Some("xezim"))?)?
+            }
             None | Some("auto") => digital::auto_sv(flags, || needs_portable(flags))?,
             Some("verilator") => {
                 return Ok(Self::Verilator(digital::program(flags, Some("verilator"))?))
@@ -117,6 +121,7 @@ pub(super) fn peer(
         Some(BoundaryRun {
             stop_fs,
             check_timescales: Vec::new(),
+            vhdl: false,
             include_args: args,
             vpi: None,
         }),

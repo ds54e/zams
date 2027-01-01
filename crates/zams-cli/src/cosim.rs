@@ -31,6 +31,8 @@ mod map;
 mod ports;
 mod power;
 mod profile;
+mod project;
+use project::{BackendId, HdlProject, InputBinding, Language};
 use zams_cli::publish;
 mod recording;
 mod scalar;
@@ -298,6 +300,15 @@ fn harness(
     period: u64,
 ) -> String {
     let mut connections = Connections::default();
+    if let Some(design) = map.design.get() {
+        for (port, binding) in &design.project.bindings.0 {
+            match binding {
+                InputBinding::Open => connections.connect(port, "", false),
+                InputBinding::Tie(value) => connections.connect(port, value, false),
+                InputBinding::UseDefault | InputBinding::Connect => (),
+            }
+        }
+    }
     let mut checks = String::new();
     for (ports, bus, drive) in [(&map.d2a, "drives", true), (&map.a2d, "senses", false)] {
         let mut offset = 0;
@@ -1921,48 +1932,47 @@ fn read_sv_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
-fn sv_files(flags: &Flags, include_dirs: &[PathBuf]) -> Result<filelist::FileList> {
-    let mut project = match flags.get("-f") {
-        Some(path) => filelist::FileList::read(Path::new(path))?,
-        None => filelist::FileList::default(),
-    };
-    project.sources.extend(flags.get("--sv").map(PathBuf::from));
-    project.includes.extend_from_slice(include_dirs);
-    if let Some(values) = flags.get("--define") {
-        project
-            .defines
-            .extend(values.split('\0').map(str::to_owned));
-    }
-    Ok(project)
-}
-
 struct SvDesign {
+    project: HdlProject,
     early_real: bool,
     include_args: Vec<std::ffi::OsString>,
     ports: ports::Validated,
 }
 
-fn sv_project(
+fn compile_project(
     flags: &Flags,
     include_dirs: &[PathBuf],
     backend: &Backend,
-) -> Result<(filelist::FileList, Vec<std::ffi::OsString>)> {
-    let mut project = sv_files(flags, include_dirs)?;
-    if project.sources.is_empty() {
+) -> Result<(HdlProject, Vec<std::ffi::OsString>)> {
+    let mut project = HdlProject::read(flags, include_dirs)?;
+    project.validate(backend.id())?;
+    if project.has(Language::Vhdl) && !project.has(Language::Sv) {
+        return Err(crate::outcome::input(
+            "COSIM-HDL-TOP: Xezim mixed-language cosim requires an SV top and VHDL dependencies",
+        ));
+    }
+    if project.units.is_empty() {
         return Err("missing --sv source or nonempty -f filelist".into());
     }
-    for path in &mut project.sources {
+    for unit in &mut project.units {
+        let path = &mut unit.path;
         *path =
             zams_api::clean_canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    for path in project.sources.iter_mut().chain(&mut project.includes) {
+    for path in project
+        .units
+        .iter_mut()
+        .map(|u| &mut u.path)
+        .chain(&mut project.includes)
+    {
         let tool_path = crate::compile::tool_path(path);
         if tool_path.as_os_str() != path.as_os_str() {
             *path = tool_path.into_owned();
         }
     }
     if !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
-        filelist::add_source_dirs(&mut project.includes, &project.sources);
+        let sources = project.paths(Language::Sv);
+        filelist::add_source_dirs(&mut project.includes, &sources);
     }
     let mut include_args = backend.include_args(&project.includes)?;
     if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
@@ -1978,7 +1988,7 @@ fn sv_project(
             .retain(|d| seen.insert(d.split('=').next().unwrap().to_owned()));
         project.defines.reverse();
     }
-    for mut define in std::mem::take(&mut project.defines) {
+    for mut define in project.defines.iter().cloned() {
         if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
             return Err("filelist defines require icarus, xezim or verilator".into());
         }
@@ -2201,6 +2211,7 @@ fn input_role(arg: &str) -> Result<&'static str> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("sp" | "cir" | "scs" | "spice") => Ok("--netlist"),
         Some("sv" | "v") => Ok("--sv"),
+        _ if Language::of(path) == Language::Vhdl => Ok("vhdl"),
         Some("veryl") => Ok("--veryl"),
         Some("f") => Ok("-f"),
         None => Err(format!(
@@ -2423,6 +2434,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         stim::run(&session, &flags, &include_dirs, trial, &mut recording)?
     };
+    let (project, backend) = session.project(&flags, &include_dirs)?;
+    let table = project.bindings.json();
+    if crate::outcome::json() {
+        crate::outcome::field("input_bindings", table);
+        crate::outcome::field("digital_backend", crate::quoted(backend.name()));
+        crate::outcome::field("sample_region", crate::quoted("settled"));
+    } else {
+        writeln!(crate::outcome::stdout(), "input_bindings={table}")?;
+    }
     crate::outcome::field(
         "structure_sha256",
         crate::quoted(&session.map.structure_sha256),
@@ -2562,6 +2582,19 @@ pub(crate) struct Session {
     vpi: bool,
     adaptive: bool,
     sweep: bool,
+}
+
+impl Session {
+    fn project(&self, flags: &Flags, includes: &[PathBuf]) -> Result<(&HdlProject, BackendId)> {
+        if let Some(ctrl) = &self.map.controller {
+            Ok((&ctrl.project, ctrl.backend))
+        } else {
+            Ok((
+                &self.inspect_sv(flags, includes)?.project,
+                self.map.sv_backend(flags)?.id(),
+            ))
+        }
+    }
 }
 
 impl Session {
@@ -2734,9 +2767,9 @@ impl Session {
         let backend = self.map.sv_backend(flags)?;
         let top = flags.get("--top").ok_or("missing --top")?;
         map::identifier(top)?;
-        let (project, include_args) = sv_project(flags, include_dirs, &backend)?;
+        let (mut project, include_args) = compile_project(flags, include_dirs, &backend)?;
         let (ports, include_args) =
-            ports::validate(&project, top, &self.map, &backend, include_args)?;
+            ports::validate(&mut project, top, &self.map, &backend, include_args)?;
         // Xezim and Verilator run real-sensitive processes on their first
         // settle. Icarus needs a delta to arm the DUT before changing the word.
         let early_real = matches!(
@@ -2748,6 +2781,7 @@ impl Session {
             .iter()
             .any(|p| ports.real.contains(&p.port));
         Ok(self.map.design.get_or_init(|| SvDesign {
+            project,
             early_real,
             include_args,
             ports,
@@ -2762,7 +2796,7 @@ impl Session {
         let manifest = controller.and_then(|c| c.veryl_manifest());
         let mut inputs = output::digital_inputs(flags, &[], manifest.as_deref())?;
         inputs.retain(|p| p.is_file());
-        inputs.extend(sv_files(flags, &[])?.filelists);
+        inputs.extend(HdlProject::read(flags, &[])?.filelists);
         let connect = zams_api::clean_canonicalize(Path::new(&flags["--connect"]))?;
         let dir = connect.parent().ok_or("missing connect map directory")?;
         let read =
@@ -2803,7 +2837,7 @@ impl Session {
         };
         let mut sv_sha256 = None;
         let program = if let Some(ctrl) = controller {
-            let texts = ports::read_sources(&sv_files(flags, &[])?.sources)?;
+            let texts = ports::read_sources(&HdlProject::read(flags, &[])?.paths(Language::Sv))?;
             let words: Vec<_> = texts.iter().flat_map(|src| ports::tokens(src)).collect();
             // The controller receives raw sources. An unexpanded macro can
             // override a filename even when its guarded default is empty.
@@ -2815,7 +2849,7 @@ impl Session {
             ctrl.program.clone()
         } else {
             let backend = self.map.sv_backend(flags)?;
-            let (project, args) = sv_project(flags, &[], &backend)?;
+            let (project, args) = compile_project(flags, &[], &backend)?;
             ports::inspect_sources(&project, &backend, args, |_, words, _| {
                 reads(words, top)?;
                 // A macro can choose a header whose path never occurs in
@@ -2856,13 +2890,12 @@ impl Session {
             period,
             ..
         } = *self;
-        let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
         if let Some(controller) = &map.controller {
             return controller.prepare(self);
         }
         let backend = self.map.sv_backend(flags)?;
-        let top = required("--top")?;
         let design = self.inspect_sv(flags, include_dirs)?;
+        let top = &design.project.top.name;
         let include_args = design.include_args.clone();
         let ports::Validated {
             check_timescales,
@@ -2965,6 +2998,7 @@ impl Session {
             Some(BoundaryRun {
                 stop_fs: self.stop_fs(),
                 check_timescales: check_timescales.clone(),
+                vhdl: design.project.has(Language::Vhdl),
                 include_args,
                 vpi,
             }),
@@ -4386,7 +4420,7 @@ mod tests {
                 .into(),
         )?;
         let backend = Backend::Verilator("verilator".into());
-        let (_, args) = sv_project(&flags, &[], &backend)?;
+        let (_, args) = compile_project(&flags, &[], &backend)?;
         let defines: Vec<_> = args
             .iter()
             .filter_map(|arg| arg.to_str()?.strip_prefix("-D"))

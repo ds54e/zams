@@ -24,6 +24,9 @@ mod xezim;
 #[path = "cosim/xezim_rtl.rs"]
 mod xezim_rtl;
 
+#[path = "cosim/hdl_project.rs"]
+mod hdl_project;
+
 struct Bench(PathBuf);
 impl Bench {
     fn new() -> Self {
@@ -3035,7 +3038,7 @@ fn rejects_bad_maps_unsupported_backends_and_incomplete_sessions() {
         let out = b.cosim("default.sp", &args);
         assert_eq!(out.status.code(), Some(3), "{out:?}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("COSIM-INPUT-DEFAULT-UNMAPPED"),
+            String::from_utf8_lossy(&out.stderr).contains("COSIM-INPUT-UNBOUND"),
             "{out:?}"
         );
         b.put("dut.sv", dut);
@@ -3997,7 +4000,7 @@ endmodule",
     );
     b.put(
         "map.json",
-        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"pad","node":"pad"}]}}}"#,
+        r#"{"schema_version":3,"structure":{"bindings":{"open":["cmp","rail","zero"]},"ports":{"d2a":[{"port":"pad","node":"pad"}]}}}"#,
     );
     success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.zwf");
@@ -5056,7 +5059,7 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
     );
     b.put(
         "map.json",
-        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+        r#"{"schema_version":3,"structure":{"bindings":{"unmapped":"open"},"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
     );
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(xezim::binary().map(|p| ("xezim", p)));

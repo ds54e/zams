@@ -5,6 +5,8 @@
 mod json;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
+#[path = "../support/xezim.rs"]
+mod xezim;
 
 use std::{
     fs,
@@ -550,6 +552,10 @@ echo $&count $&extra $&p $&tran2.p > check.txt
 #[test]
 fn neon_02_norton_constructor_arity_is_checked_before_backend_launch() {
     let c = Case::new("Norton load\nVdd vdd 0 1.2\nR0 pad 0 1k\n.tran 1p 10p\n.end");
+    // Xezim must pass discovery and its RTL probe before any design is
+    // inspected. Both peers must report the frontend error before compiling.
+    let mut peers = vec![("icarus", PathBuf::from("./absent-runner"))];
+    peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
     c.write(
         "pins.json",
         r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}},"observe":{"probes":["pad"]}}"#,
@@ -568,7 +574,7 @@ assign pad = {name}({args});
 endmodule"
             ),
         );
-        for backend in ["xezim", "icarus"] {
+        for (backend, bin) in &peers {
             let out = c.run(
                 &[
                     "cosim",
@@ -581,7 +587,7 @@ endmodule"
                     "--digital-backend",
                     backend,
                     "--digital-bin",
-                    "./absent-runner",
+                    bin.to_str().unwrap(),
                     "--probe",
                     "v(pad)",
                     "--no-wave",
@@ -589,7 +595,11 @@ endmodule"
                 3,
             );
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains(name) && err.contains("arguments"), "{err}");
+            assert!(
+                err.contains(&format!("COSIM-UDN-DRIVER: {name} expects"))
+                    && err.contains("arguments"),
+                "{err}"
+            );
         }
     }
 }

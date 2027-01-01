@@ -818,6 +818,7 @@ pub(super) struct Capture {
     pub code: String,
 }
 pub(crate) struct Map {
+    pub(super) input_policy: super::project::InputPolicy,
     // Controllers and IE reports have no compiled SV harness.
     pub(super) fallback_ranges: BTreeMap<String, (i128, i128)>,
     pub(super) backend: std::sync::OnceLock<super::Backend>,
@@ -1038,6 +1039,7 @@ impl Map {
         let mut report_only = false;
         let mut map = Self {
             fallback_ranges: BTreeMap::new(),
+            input_policy: doc.bindings,
             backend: Default::default(),
             design: Default::default(),
             capture: None,
@@ -1444,7 +1446,9 @@ impl Map {
             }
         }
         if let Some(adc) = &map.capture {
-            for source in super::sv_files(flags, includes)?.sources {
+            for source in
+                super::HdlProject::read(flags, includes)?.paths(crate::cosim::Language::Sv)
+            {
                 let src = super::read_sv(&source)?;
                 let words = super::ports::tokens(&src);
                 for w in words.windows(6) {
@@ -1547,8 +1551,8 @@ impl Map {
             map.a2d.push(scalar(pin.input, Load::default()));
             map.io.push(pin.model);
         }
-        if map.controller.is_some() && (flags.contains_key("--sv") || flags.contains_key("-f")) {
-            map.fallback_ranges = super::ports::controller_ranges(&map, flags, includes)?;
+        if map.controller.is_some() {
+            map.fallback_ranges = super::ports::controller_ranges(&mut map, flags, includes)?;
         }
         let host_bounds = super::stim::load_host_bounds(&map, flags, includes)?;
         map.fallback_ranges.extend(host_bounds);

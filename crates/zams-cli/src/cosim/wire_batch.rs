@@ -208,6 +208,7 @@ mod tests {
     fn host() -> RunnerV4 {
         let ports = vec![Binding::Logic(4), Binding::Real, Binding::Norton];
         RunnerV4 {
+            ties: Vec::new(),
             inputs: ports.clone(),
             outputs: ports,
             offer: layout::offer(1000, false, &[], &[]),
