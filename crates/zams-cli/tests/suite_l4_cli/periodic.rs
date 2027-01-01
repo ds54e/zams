@@ -663,3 +663,52 @@ Rl out 0 600
         assert!((peak - 0.0079314).abs() < 3e-5);
     }
 }
+
+#[test]
+fn pss_2253_diffusion_only_freewheel_recovery_and_pac() {
+    let ind = "switched inductor with freewheel diode
+Vin in 0 12 AC 1
+Vg g 0 pulse(0 5 10n 10n 10n 400n 1u)
+S1 in sw g 0 swm
+.model swm sw(ron=0.05 roff=1meg vt=2.5)
+D1 0 sw dd
+.model dd d(is=1e-8 tt=5n)
+L1 sw out 10u
+Rload out 0 3
+.tran 5n 10u
+.end";
+    let buck = "buck with freewheel diode
+Vin in 0 12 AC 1
+Vg g 0 pulse(0 5 10n 10n 10n 400n 1u)
+S1 in sw g 0 swm
+.model swm sw(ron=0.05 roff=1meg vt=2.5 vh=0.2)
+D1 0 sw dd
+.model dd d(is=1e-8 rs=30m n=1.05 tt=5n)
+L1 sw out 10u
+C1 out c 22u
+Resr c 0 10m
+Rload out 0 3
+.tran 5n 20u
+.end";
+    for (deck, probe, expected, gain) in [
+        (ind, "i(l1)", 1.3921, 0.130),
+        (buck, "v(out)", 4.5586, 1.752),
+    ] {
+        for tt in ["1n", "5n"] {
+            let text = deck.replace("tt=5n", &format!("tt={tt}"));
+            let (log, orbit) = rows(repeatable_pss(&text, "1u", probe, &["--poincare"]));
+            assert!(log.contains("STABLE lambda="));
+            // The 5 ns grid has a small turn-off error relative to the
+            // settled transient. Check both the orbit and conversion.
+            assert!((orbit.last().unwrap()[1] / expected - 1.).abs() < 0.006);
+            let (_, pac) = rows(repeatable_pss(
+                &text,
+                "1u",
+                "i(l1)",
+                &["--pac", "--frequency", "10k", "--source", "vin"],
+            ));
+            assert!((pac[0][3] / gain - 1.).abs() < 0.05, "{pac:?}");
+            assert!(pac[0][7] < 0.01);
+        }
+    }
+}

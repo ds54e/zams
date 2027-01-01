@@ -37,14 +37,41 @@ impl Trial {
         // account for the entire voltage ripple a quarter period later.
         // Check the physical correction at every sample, including jumps.
         let delta: Vec<_> = dx.iter().zip(scale).map(|(d, s)| d * s).collect();
-        let mut samples = self.orbit.tape.samples().skip(1);
+        let mut samples = self.orbit.tape.samples();
         let mut small = true;
+        let c = self.orbit.tape.initial_circuit();
+        let (mut previous_time, mut previous) = samples.next().unwrap();
+        let mut intervals = 0_f64;
         self.map.propagate_observed(&delta, None, |tangent| {
-            let (_, state) = samples.next().unwrap();
-            small &= tangent
-                .iter()
-                .zip(state)
-                .all(|(d, x)| d.abs() <= cfg.atol + cfg.rtol * x.abs());
+            let (t, state) = samples.next().unwrap();
+            // During reverse recovery the voltage transition can take
+            // just a few time ulps. Convert the accumulated time rounding
+            // since the jump into sample units using the local secant.
+            // As in smooth shooting, retain a 64-epsilon cancellation
+            // floor and cap the allowance at 1% of the local excursion.
+            // Exact jumps, winding states and the seam keep strict bounds.
+            intervals = if t > previous_time {
+                intervals + 1.
+            } else {
+                0.
+            };
+            let fraction = if t > previous_time && c.has_diffusion() {
+                ((8. * intervals.sqrt()).max(64.) * f64::EPSILON * t.abs() / (t - previous_time))
+                    .min(0.01)
+            } else {
+                0.
+            };
+            small &= tangent.iter().zip(state).enumerate().all(|(i, (d, x))| {
+                let timing = if fraction > 0.
+                    && (c.diffusion_row(i) || c.source_branch(i) && !c.has_charge_storage(i))
+                {
+                    fraction * (x - previous[i]).abs()
+                } else {
+                    0.
+                };
+                d.abs() <= cfg.atol + cfg.rtol * x.abs() + timing
+            });
+            (previous_time, previous) = (t, state);
         })?;
         Ok(small)
     }

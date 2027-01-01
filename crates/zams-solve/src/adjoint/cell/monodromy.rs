@@ -38,6 +38,7 @@ enum EndTime {
 }
 
 struct TangentStep {
+    groups: Arc<[Vec<usize>]>,
     start: Point,
     end: Point,
     stages: Vec<TangentStage>,
@@ -105,6 +106,7 @@ impl TangentStep {
         phases: Option<&Phases>,
         pool: &mut AdjointPool,
         cache: &mut StepCache,
+        groups: Arc<[Vec<usize>]>,
     ) -> Result<Self> {
         let h = step.end.t - start.t;
         // A Gear step needs an older charge tangent outside the one-step map.
@@ -123,15 +125,36 @@ impl TangentStep {
             Some(mid) => &[start, mid, &step.end],
             None => &[start, &step.end],
         };
-        let (biases, stages) = linearize_step_with_pool(
+        // Sum floating KCL before adding alpha*C. At recovery edges
+        // C/h can otherwise erase the entire return path. Apply the same
+        // row operation to histories, event time columns and PAC drives.
+        let (biases, mut stages) = linearize_step_with_pool(
             &segment.circuit,
             points,
             step,
             h,
-            |m| lift(m, phases),
+            |mut m| {
+                for group in groups.iter() {
+                    for &row in &group[1..] {
+                        for (j, v) in m.row(row).to_vec() {
+                            m.add(group[0], j, v);
+                        }
+                    }
+                }
+                lift(m, phases)
+            },
             pool,
             cache,
         )?;
+        for stage in &mut stages {
+            for column in &mut stage.time {
+                if !column.is_empty() {
+                    for group in groups.iter() {
+                        column[group[0]] = group.iter().map(|&i| column[i]).sum();
+                    }
+                }
+            }
+        }
         let n = biases[0].f.dim();
         let end_time = if let Some(g) = &step.guard {
             let (velocity, rate) = guard_velocity(g, &biases, &stages, &mut vec![0.; n])?;
@@ -196,6 +219,7 @@ impl TangentStep {
             });
         }
         Ok(Self {
+            groups,
             start: start.clone(),
             end: step.end.clone(),
             stages: factors,
@@ -229,6 +253,11 @@ impl TangentStep {
             if let Some(tone) = tone.as_ref() {
                 for &(t, w) in &stage.forcing {
                     let z = tone.phase(t) * w;
+                    for group in self.groups.iter() {
+                        for &i in &group[1..] {
+                            rhs[group[0]] += tone.part(z * tone.drive[i]);
+                        }
+                    }
                     for (r, &b) in rhs.iter_mut().zip(tone.drive) {
                         *r += tone.part(z * b);
                     }
@@ -523,6 +552,17 @@ impl CellTape {
                 )?)));
             }
             // Share identical factors only within a continuous segment.
+            let c = &segment.circuit;
+            let groups: Arc<[Vec<usize>]> =
+                if phases.is_none() && c.has_diffusion() && c.projects_floating_kcl() {
+                    c.floating_charge_groups()
+                        .iter()
+                        .filter(|g| g.iter().all(|&i| !c.device_storage(i)))
+                        .cloned()
+                        .collect()
+                } else {
+                    Arc::default()
+                };
             let mut cache = StepCache::default();
             let mut start = &segment.start;
             for step in &segment.steps {
@@ -533,6 +573,7 @@ impl CellTape {
                     phases.as_ref(),
                     &mut pool,
                     &mut cache,
+                    groups.clone(),
                 )?));
                 start = &step.end;
             }
