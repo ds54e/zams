@@ -221,3 +221,156 @@ fn pex_blocked_refactor_matches_single_pivot_replay() -> Result<()> {
     assert_eq!(lu.stats().refactor_partial, 3);
     Ok(())
 }
+
+// Two Newton tangents per trapezoidal step. Reuse the two-rail grid,
+// with distributed wire and device capacitance to substrate.
+fn transient_stamps(side: usize, count: usize) -> Result<(CscPattern, Vec<Vec<f64>>)> {
+    let map = CscPattern::from_matrix(&grid(side, 1.))?;
+    let mut stamps = Vec::new();
+    for step in 0..=count {
+        let h = (16 + (step / 2 * 17) % 37) as f64 * 32e-15;
+        let g = grid(side, 1. + step as f64 / 1024.);
+        let mut stamp = vec![0.; g.nnz()];
+        for (bits, &s) in g.value_bits().zip(&map.csr_to_csc) {
+            stamp[s] = f64::from_bits(bits);
+        }
+        for j in 0..g.dim() {
+            let c = (10 + j % 13) as f64 * 1e-15;
+            let d = map
+                .pattern
+                .column(j)
+                .find(|&s| map.pattern.row_idx[s] == j)
+                .unwrap();
+            stamp[d] += (2. / h) * c;
+        }
+        stamps.push(stamp);
+    }
+    Ok((map.pattern, stamps))
+}
+
+fn transient_residual(a: &CscPattern, values: &[f64], x: &[f64], rhs: &[f64]) -> f64 {
+    // Compensate the products and subtractions in original CSC order.
+    let mut sum = rhs.to_vec();
+    let mut tail = vec![0.; a.n];
+    let mut scale: Vec<_> = rhs.iter().map(|b| b.abs()).collect();
+    for (j, &v) in x.iter().enumerate() {
+        for s in a.column(j) {
+            let r = a.row_idx[s];
+            let term = zams_lin::linear::subtract_product(&mut sum[r], &mut tail[r], values[s], v);
+            scale[r] += term.abs();
+        }
+    }
+    let mut worst = 0_f64;
+    for i in 0..a.n {
+        let residual = (sum[i] + tail[i]).abs();
+        assert!(
+            residual <= 1e-13 && residual <= 1e-13 * scale[i],
+            "row {i}: {residual:e}"
+        );
+        worst = worst.max(residual);
+    }
+    worst
+}
+
+fn transient_pex(side: usize, count: usize, time: bool) -> Result<()> {
+    use crate::sparse_lu::same_stamp;
+    use std::sync::Arc;
+    let (a, stamps) = transient_stamps(side, count)?;
+    let plan = HelixLu::newton_plan(&a)?;
+    // Give the ordinary cached scatter exactly the same matching, AMD
+    // order, cache allowance, dirty propagation and worker budget.
+    let matched = super::super::matching(&a)?;
+    let order = (plan.perm.clone(), plan.block_ends.clone());
+    let ordinary = Arc::new(super::Symbolic::build_panels(
+        &a,
+        &matched,
+        super::hard_limit(&a),
+        order,
+        false,
+    )?);
+    let rhs: Vec<_> = (0..a.n).map(|i| (i % 37) as f64 * 1e-5 - 1.8e-4).collect();
+    let mut work = vec![0.; a.n];
+    let mut worst = 0_f64;
+    let mut reference = HelixLu::from_newton_plan(ordinary.clone(), 1);
+    let mut candidates = [1, 4, 8].map(|workers| HelixLu::from_newton_plan(plan.clone(), workers));
+    for (step, values) in stamps.iter().enumerate() {
+        reference.update_csc(step % 2, values)?;
+        let mut expected = rhs.clone();
+        reference.solve(&mut expected, &mut work);
+        worst = worst.max(transient_residual(&a, values, &expected, &rhs));
+        for lu in &mut candidates {
+            lu.update_csc(step % 2, values)?;
+            assert_eq!(lu.stats(), reference.stats());
+            for k in 0..a.n {
+                assert!(
+                    same_stamp(lu.column(k).values, reference.column(k).values),
+                    "{}T step {step}, column {k}",
+                    lu.workers
+                );
+            }
+            let mut x = rhs.clone();
+            lu.solve(&mut x, &mut work);
+            assert!(same_stamp(&x, &expected), "{}T step {step}", lu.workers);
+        }
+    }
+    let stats = reference.stats();
+    assert_eq!(stats.repivots, 0);
+    assert_eq!(stats.refactor_partial, (count / 2) as u64);
+    assert_eq!(stats.refactor_full, (count / 2) as u64);
+    if time {
+        eprintln!(
+            "n={} nnz={} updates={count} residual_inf={worst:e} shape={:?}",
+            a.n,
+            a.row_idx.len(),
+            reference.shape()
+        );
+        for mut lu in candidates {
+            let mut baseline = HelixLu::from_newton_plan(ordinary.clone(), lu.workers);
+            let measure = |lu: &mut HelixLu| -> Result<Duration> {
+                lu.factor(&stamps[0])?;
+                let start = Instant::now();
+                for (i, values) in stamps[1..].iter().enumerate() {
+                    lu.update_csc((i + 1) % 2, values)?;
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(lu.stats().repivots, 0);
+                Ok(elapsed)
+            };
+            let mut before = [Duration::ZERO; 5];
+            let mut after = before;
+            for i in 0..5 {
+                if i % 2 == 0 {
+                    before[i] = measure(&mut baseline)?;
+                    after[i] = measure(&mut lu)?;
+                } else {
+                    after[i] = measure(&mut lu)?;
+                    before[i] = measure(&mut baseline)?;
+                }
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            eprintln!(
+                "{}T median {:?} -> {:?}, per update {:?} -> {:?}, {:.3}x",
+                lu.workers,
+                before[2],
+                after[2],
+                before[2] / count as u32,
+                after[2] / count as u32,
+                before[2].as_secs_f64() / after[2].as_secs_f64()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn transient_pex_factor_and_solve_bits() -> Result<()> {
+    transient_pex(10, 4, false)
+}
+
+#[test]
+#[ignore = "RC-PEX Newton updates, interleaved median of five"]
+fn bench_transient_pex() -> Result<()> {
+    transient_pex(10, 200, true)?;
+    transient_pex(16, 10, true)
+}

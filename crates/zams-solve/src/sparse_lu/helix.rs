@@ -476,7 +476,19 @@ impl Symbolic {
         a: &CscPattern,
         matched: &[usize],
         limit: usize,
+        order: (Vec<usize>, Vec<usize>),
+    ) -> Result<Self> {
+        // Small startup factors use the serial solve and usually the
+        // compact numeric schedule. Keep the ordinary scatter there.
+        Self::build_panels(a, matched, limit, order, a.n >= SPARSE_MIN)
+    }
+
+    fn build_panels(
+        a: &CscPattern,
+        matched: &[usize],
+        limit: usize,
         (perm, block_ends): (Vec<usize>, Vec<usize>),
+        runs: bool,
     ) -> Result<Self> {
         let n = a.n;
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
@@ -557,10 +569,18 @@ impl Symbolic {
                     .saturating_mul(256)
                     .min(cache_limit.saturating_sub(total_cached));
                 let mut cache_offsets = column_limit != 0 && rows.len() <= u16::MAX as usize + 1;
-                if cache_offsets && diagonal != 0 {
+                // Pack longer U columns by supernode. Oversized hubs
+                // use the row map, reserving cache space for later columns.
+                let use_runs = runs && diagonal >= 16;
+                if cache_offsets
+                    && diagonal != 0
+                    && (!use_runs || rows.len() <= PanelPattern::RUN_ROWS)
+                {
                     for (slot, &row) in rows.iter().enumerate() {
                         local_slot[row] = slot as u16;
                     }
+                }
+                if cache_offsets && !use_runs {
                     for &u in &rows[..diagonal] {
                         let (l, p) = position[u];
                         let panel = &levels[l][p / WIDTH];
@@ -580,9 +600,9 @@ impl Symbolic {
                         products.extend(address.map(|v| v as u16));
                         products.extend(lower.iter().map(|&i| local_slot[i]));
                     }
-                }
-                if cache_offsets {
-                    total_cached = total_cached.saturating_add(products.len());
+                    if cache_offsets {
+                        total_cached += products.len();
+                    }
                 }
                 sizes.0 += rows.len() - diagonal - 1;
                 sizes.1 += diagonal;
@@ -595,14 +615,14 @@ impl Symbolic {
                     levels.push(Vec::new());
                     level_work.push(0);
                 }
-                level_work[level] += rows.len() + scatter_work;
                 let chain = if k > first {
                     let (l, p) = position[k - 1];
                     levels[l][p / WIDTH].extend_chain(p % WIDTH, &rows[diagonal..])
                 } else {
                     1
                 };
-                let group = &mut levels[level];
+                let (previous, current) = levels.split_at_mut(level);
+                let group = &mut current[0];
                 if group.last().is_none_or(|p| p.len() == WIDTH) {
                     group.push(PanelPattern::default());
                     panels += 1;
@@ -611,15 +631,25 @@ impl Symbolic {
                     level,
                     (group.len() - 1) * WIDTH + group.last().unwrap().len(),
                 );
-                group.last_mut().unwrap().push(
+                let panel = group.last_mut().unwrap();
+                panel.push(
                     &rows,
                     diagonal,
                     perm[k],
                     &sources,
                     zero_slot,
-                    cache_offsets.then_some(products.as_slice()),
+                    (cache_offsets && !use_runs).then_some(products.as_slice()),
                     chain,
                 );
+                if cache_offsets && use_runs {
+                    if let Some((entries, work)) =
+                        panel.cache_runs(previous, &position, &local_slot, column_limit)
+                    {
+                        total_cached += entries;
+                        scatter_work = work;
+                    }
+                }
+                level_work[level] += rows.len() + scatter_work;
             }
             first = end;
         }
@@ -3269,6 +3299,55 @@ mod tests {
             a.n += width;
         }
         a
+    }
+
+    #[test]
+    fn run_scatter_rejects_weak_pivots_and_excessive_growth() -> Result<()> {
+        // Isolate a panel with a single long supernode. Structural zeros
+        // and a late threshold crossing must survive the packed replay.
+        let n = 40;
+        let a = dense_blocks([n].into_iter());
+        let identity: Vec<_> = (0..n).collect();
+        let mut plan = Symbolic::build_panels(
+            &a,
+            &identity,
+            hard_limit(&a),
+            (identity.clone(), vec![n]),
+            true,
+        )?;
+        plan.compact = None;
+        let plan = Arc::new(plan);
+        let mut stamp = vec![-0.; n * n];
+        for i in 0..n {
+            stamp[i * n + i] = 1.;
+        }
+        let d = 33 * (n + 1);
+        stamp[d + 1] = -1.;
+        for workers in [1, 4, 8] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            lu.factor(&stamp)?;
+            let mut values = stamp.clone();
+            values[d] = 0.1;
+            assert_eq!(lu.refactor(&values)?, RefactorStatus::Reused);
+            values[d] = 0.1_f64.next_down();
+            assert_eq!(lu.refactor(&values)?, RefactorStatus::Repivoted);
+            assert!(lu.fallback);
+            values[d] = f64::NAN;
+            assert!(lu.refactor(&values).is_err());
+            assert!(!lu.is_valid());
+
+            // Wilkinson growth in the last column, despite unit pivots.
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            lu.factor(&stamp)?;
+            for j in 0..n - 1 {
+                values[j * n + j..(j + 1) * n].fill(-1.);
+                values[j * n + j] = 1.;
+            }
+            values[(n - 1) * n..].fill(1.);
+            assert_eq!(lu.refactor(&values)?, RefactorStatus::Repivoted);
+            assert!(lu.fallback);
+        }
+        Ok(())
     }
 
     #[test]

@@ -544,3 +544,70 @@ fn refactor_preserves_every_factor_slot_and_diagonal_bit() {
         .zip(previous.2)
         .all(|(v, bits)| v.to_bits() == bits));
 }
+
+#[test]
+fn packed_runs_resume_at_a_complete_chain_and_obey_the_cache_budget() {
+    use panel::{Panel, PanelPattern, Scatter};
+
+    // Two chains with different gaps. The parallel frontier falls three
+    // pivots into the second chain, whose updates must all wait for commit.
+    let rows: Vec<_> = (0..45).collect();
+    let position: Vec<_> = rows.iter().map(|&j| (j, 0)).collect();
+    let local: Vec<u16> = (0..45).collect();
+    let mut previous = Vec::new();
+    let mut products = 0;
+    for j in 0..40 {
+        let (start, end, tail) = if j < 33 {
+            (0, 33, [41, 43])
+        } else {
+            (33, 40, [42, 43])
+        };
+        let lower: Vec<_> = (j..end).chain(tail).collect();
+        let mut pattern = PanelPattern::default();
+        pattern.push(&lower, 0, j, &rows, 45, None, j - start + 1);
+        products += lower.len() - 1;
+        previous.push(vec![pattern]);
+    }
+    let mut target = PanelPattern::default();
+    target.push(&rows, 40, 40, &rows, 45, None, 1);
+    let words = 2 * (2 + 2) + 3 * 40;
+    assert_eq!(
+        target.cache_runs(&previous, &position, &local, words - 1),
+        None
+    );
+    assert_eq!(target.remove_scatter_cache(), 0);
+    assert_eq!(
+        target.cache_runs(&previous, &position, &local, words),
+        Some((words, products))
+    );
+
+    let mut input: Vec<_> = rows.iter().map(|&i| (i as f64 - 17.) / 51.).collect();
+    input[40] = 4.;
+    input[44] = -0.;
+    let mut expected = input.clone();
+    let levels: Vec<_> = previous
+        .into_iter()
+        .enumerate()
+        .map(|(j, mut level)| {
+            let mut p = Panel::new(&Arc::new(level.pop().unwrap()));
+            for (i, v) in p.values.iter_mut().enumerate() {
+                *v = ((i + j) % 11) as f64 / 97.;
+            }
+            let u = expected[j];
+            for (r, m) in p.column(0).lower() {
+                expected[r] -= m * u;
+            }
+            vec![p]
+        })
+        .collect();
+    for x in &mut expected[41..] {
+        *x /= 4.;
+    }
+    let mut panel = Panel::new(&Arc::new(target));
+    let mut work = Scatter::default();
+    for cut in [36, 32, 40] {
+        work.prepare(&panel, &levels[..cut], &position, &input, None);
+        panel.numeric::<true>(0, &levels, &position, &input, true, Some(&mut work));
+        assert!(same_stamp(&panel.values, &expected), "cut {cut}");
+    }
+}

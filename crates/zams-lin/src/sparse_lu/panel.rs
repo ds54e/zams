@@ -11,6 +11,7 @@ struct Header {
     end: usize,
     diagonal: usize,
     scatter: usize,
+    runs: usize,
     original: usize,
     chain: usize,
     input_start: usize,
@@ -23,7 +24,9 @@ pub struct PanelPattern {
     rows: Vec<usize>,
     sources: Vec<usize>,
     inputs: Vec<(u32, u32)>,
-    // Per cached U entry: distance to its earlier level, panel index,
+    // The two encodings are mutually exclusive per column and share the
+    // same storage budget. For runs see cache_runs.
+    // Per ordinary U entry: distance to its earlier level, panel index,
     // start and length of L, then one destination per multiplier.
     scatter: Vec<u16>,
     // One bit per panel row, set only at certified four-column starts.
@@ -517,6 +520,7 @@ impl PanelPattern {
     pub fn remove_scatter_cache(&mut self) -> usize {
         for col in &mut self.cols {
             col.scatter = NONE;
+            col.runs = NONE;
         }
         std::mem::take(&mut self.scatter).len()
     }
@@ -618,10 +622,164 @@ impl PanelPattern {
             diagonal,
             original,
             chain,
+            runs: NONE,
             scatter: if scatter.is_some() { offset } else { NONE },
             input_start,
             input_end,
         });
+    }
+
+    /// A run stores one destination list for a whole chain of L columns.
+    /// Bound both the gather workspace and the u16 addresses. Longer
+    /// columns can still use the row map without storing per-product slots.
+    pub const RUN_ROWS: usize = 1024;
+
+    /// Cache the last column's runs and return the storage and product
+    /// counts. A record is [width, tail length], one [level distance,
+    /// panel, L start] per pivot, then the common tail's local destinations.
+    pub fn cache_runs(
+        &mut self,
+        previous: &[Vec<Self>],
+        position: &[(usize, usize)],
+        local: &[u16],
+        limit: usize,
+    ) -> Option<(usize, usize)> {
+        let c = self.cols.last_mut()?;
+        if c.end - c.start > Self::RUN_ROWS || c.scatter != NONE {
+            return None;
+        }
+        let start = self.scatter.len();
+        let upper = &self.rows[c.start..c.start + c.diagonal];
+        match Self::build_runs(
+            upper,
+            previous,
+            position,
+            local,
+            &mut self.scatter,
+            start + limit,
+        ) {
+            Some(work) => {
+                c.runs = start;
+                Some((self.scatter.len() - start, work))
+            }
+            None => {
+                self.scatter.truncate(start);
+                None
+            }
+        }
+    }
+
+    fn build_runs(
+        upper: &[usize],
+        previous: &[Vec<Self>],
+        position: &[(usize, usize)],
+        local: &[u16],
+        out: &mut Vec<u16>,
+        limit: usize,
+    ) -> Option<usize> {
+        let predecessor = |k: usize| {
+            let (l, i) = position[k];
+            let panel = &previous[l][i / WIDTH];
+            let c = &panel.cols[i % WIDTH];
+            (l, i / WIDTH, panel, c)
+        };
+        let mut work = 0;
+        let mut first = 0;
+        while first < upper.len() {
+            // extend_chain certified each full ordered lower pattern,
+            // including the next pivot. Only join consecutive U rows.
+            let mut end = first + 1;
+            while end < upper.len()
+                && upper[end] == upper[end - 1] + 1
+                && predecessor(upper[end]).3.chain > end - first
+            {
+                end += 1;
+            }
+            let width = end - first;
+            let (_, _, panel, last) = predecessor(upper[end - 1]);
+            let tail = &panel.rows[last.start + last.diagonal + 1..last.end];
+            if out.len() + 2 + 3 * width + tail.len() > limit {
+                return None;
+            }
+            out.extend([width as u16, tail.len() as u16]);
+            for &k in &upper[first..end] {
+                let (l, panel, _, c) = predecessor(k);
+                let start = c.start + c.diagonal + 1;
+                work += c.end - start;
+                for v in [previous.len() - l, panel, start] {
+                    out.push(u16::try_from(v).ok()?);
+                }
+            }
+            out.extend(tail.iter().map(|&row| local[row]));
+            first = end;
+        }
+        Some(work)
+    }
+
+    // Only complete runs can be staged before a batch. Resume at the
+    // first unscheduled pivot with the same relative level addresses.
+    fn apply_runs(
+        &self,
+        x: &mut [f64],
+        previous: &[Vec<Panel>],
+        level: usize,
+        mut prefix: Prefix,
+        end: usize,
+    ) -> Prefix {
+        let mut scratch = [0.; Self::RUN_ROWS];
+        while prefix.pivots < end {
+            let plan = &self.scatter[prefix.offset..];
+            let width = plan[0] as usize;
+            let n = plan[1] as usize;
+            let i = prefix.pivots;
+            if i + width > end {
+                break;
+            }
+            let addr = &plan[2..2 + 3 * width];
+            let slots = &plan[2 + 3 * width..2 + 3 * width + n];
+            let lower = |j: usize| {
+                let &[distance, index, start] = addr[j * 3..].first_chunk::<3>().unwrap();
+                let panel = &previous[level - distance as usize][index as usize];
+                let start = start as usize;
+                &panel.values[start..start + n + width - j - 1]
+            };
+            if width == 1 {
+                let u = x[i];
+                for (&slot, &m) in slots.iter().zip(lower(0)) {
+                    x[slot as usize] -= m * u;
+                }
+            } else {
+                // All pivots precede the common tail. Gather it once and
+                // apply the same rounded multiply/subtract pairs in order.
+                let y = &mut scratch[..width + n];
+                y[..width].copy_from_slice(&x[i..i + width]);
+                for (v, &s) in y[width..].iter_mut().zip(slots) {
+                    *v = x[s as usize];
+                }
+                let mut j = 0;
+                while j + 4 <= width {
+                    let [a, b, c, d] = std::array::from_fn(|r| lower(j + r));
+                    let (u, dst) = y[j..].split_first_chunk_mut::<4>().unwrap();
+                    tile::lower::<false>(u, a, b, c);
+                    tile::update(dst, [&a[3..], &b[2..], &c[1..], d], *u);
+                    j += 4;
+                }
+                while j < width {
+                    let u = y[j];
+                    for (dst, &m) in y[j + 1..].iter_mut().zip(lower(j)) {
+                        *dst -= m * u;
+                    }
+                    j += 1;
+                }
+                x[i..i + width].copy_from_slice(&y[..width]);
+                for (&v, &s) in y[width..].iter().zip(slots) {
+                    x[s as usize] = v;
+                }
+            }
+            prefix.pivots += width;
+            prefix.offset += 2 + 3 * width + n;
+        }
+        prefix
     }
 
     fn is_fused(&self, row: usize) -> bool {
@@ -698,13 +856,19 @@ pub fn lower_matches<'a>(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    pivots: usize,
+    offset: usize,
+}
+
 // One workspace for a narrow level. A parallel pass may stage the U
 // prefix whose predecessors are all outside the current group of levels.
 // The panel still owns the old L until its ordinary dirty check and commit.
 #[derive(Default)]
 pub struct Scatter {
     pub slots: Vec<usize>,
-    prefix: Vec<usize>,
+    prefix: Vec<Prefix>,
     values: Vec<f64>,
 }
 
@@ -784,7 +948,7 @@ impl Scatter {
     ) {
         let pattern = &panel.pattern;
         self.prefix.clear();
-        self.prefix.resize(pattern.len(), 0);
+        self.prefix.resize(pattern.len(), Prefix::default());
         for (p, c) in pattern.cols.iter().enumerate() {
             if c.scatter != NONE || c.diagonal < WIDTH {
                 continue;
@@ -806,8 +970,21 @@ impl Scatter {
             self.values.resize(panel.values.len(), 0.);
             let x = &mut self.values[c.start..c.end];
             pattern.load(p, input, x);
-            Self::apply(&mut self.slots, x, rows, 0..end, previous, position);
-            self.prefix[p] = end;
+            if c.runs != NONE {
+                self.prefix[p] = pattern.apply_runs(
+                    x,
+                    previous,
+                    position[rows[c.diagonal]].0,
+                    Prefix {
+                        pivots: 0,
+                        offset: c.runs,
+                    },
+                    end,
+                );
+            } else {
+                Self::apply(&mut self.slots, x, rows, 0..end, previous, position);
+                self.prefix[p].pivots = end;
+            }
         }
     }
 
@@ -942,27 +1119,48 @@ impl Panel {
         let x = &mut self.values[c.start..c.end];
         let unchanged =
             PARTIAL.then(|| lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch));
-        let upper_max = if let Some(work) = slots.filter(|_| c.scatter == NONE && c.diagonal >= 8) {
-            let start = work.prefix.get(p).copied().unwrap_or(0);
-            if start == 0 {
-                self.pattern.load(p, input, x);
+        let upper_max =
+            if c.runs != NONE || (slots.is_some() && c.scatter == NONE && c.diagonal >= 8) {
+                let mut prefix = Prefix {
+                    pivots: 0,
+                    offset: c.runs,
+                };
+                if let Some(work) = slots.as_deref() {
+                    if let Some(&prepared) = work.prefix.get(p).filter(|v| v.pivots != 0) {
+                        prefix = prepared;
+                        x.copy_from_slice(&work.values[c.start..c.end]);
+                    }
+                }
+                if prefix.pivots == 0 {
+                    self.pattern.load(p, input, x);
+                }
+                if c.runs != NONE {
+                    self.pattern
+                        .apply_runs(x, previous, previous.len(), prefix, c.diagonal);
+                } else {
+                    Scatter::apply(
+                        &mut slots.unwrap().slots,
+                        x,
+                        rows,
+                        prefix.pivots..c.diagonal,
+                        previous,
+                        position,
+                    );
+                }
+                super::max_abs(0., x[..c.diagonal].iter().copied())
             } else {
-                x.copy_from_slice(&work.values[c.start..c.end]);
-            }
-            Scatter::apply(
-                &mut work.slots,
-                x,
-                rows,
-                start..c.diagonal,
-                previous,
-                position,
-            );
-            super::max_abs(0., x[..c.diagonal].iter().copied())
-        } else {
-            self.pattern.load(p, input, x);
-            Self::scalar_updates(&self.pattern, p, x, previous, position)
-        };
-        if !upper_max.is_finite() {
+                self.pattern.load(p, input, x);
+                Self::scalar_updates(&self.pattern, p, x, previous, position)
+            };
+        // Use the same columnwise growth budget as GP's PTC check.
+        // On failure HELIX discards the static factors and repivots.
+        if !upper_max.is_finite()
+            || (c.runs != NONE && {
+                let peak = super::max_abs(0., self.pattern.sources(p).iter().map(|&s| input[s]));
+                upper_max.max(x[c.diagonal].abs())
+                    > peak * (crate::linear::BACKWARD_LIMIT / f64::EPSILON)
+            })
+        {
             state.ratio = 0.;
             return true;
         }

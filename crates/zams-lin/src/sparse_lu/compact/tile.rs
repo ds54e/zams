@@ -42,26 +42,13 @@ pub(in crate::sparse_lu) fn update(
 ) {
     let n = dst.len();
     let (a, b, c, d) = (&a[..n], &b[..n], &c[..n], &d[..n]);
-    let (rows, tail) = dst.as_chunks_mut::<4>();
-    let (a, at) = a.as_chunks::<4>();
-    let (b, bt) = b.as_chunks::<4>();
-    let (c, ct) = c.as_chunks::<4>();
-    let (d, dt) = d.as_chunks::<4>();
-    // Visit independent groups from the far end. This keeps the four
-    // adjacent lanes together when LLVM vectorizes the inner loop.
-    for (j, row) in rows.iter_mut().enumerate().rev() {
-        for i in 0..4 {
-            row[i] -= a[j][i] * u;
-            row[i] -= b[j][i] * v;
-            row[i] -= c[j][i] * w;
-            row[i] -= d[j][i] * z;
-        }
-    }
-    for (i, x) in tail.iter_mut().enumerate() {
-        *x -= at[i] * u;
-        *x -= bt[i] * v;
-        *x -= ct[i] * w;
-        *x -= dt[i] * z;
+    // A single contiguous range lets LLVM vectorize across rows while
+    // retaining all four separately rounded subtractions within a row.
+    for i in 0..n {
+        dst[i] -= a[i] * u;
+        dst[i] -= b[i] * v;
+        dst[i] -= c[i] * w;
+        dst[i] -= d[i] * z;
     }
 }
 
