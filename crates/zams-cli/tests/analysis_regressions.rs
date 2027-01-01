@@ -218,3 +218,75 @@ R3 e out 0.5
         }
     }
 }
+
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
+#[test]
+fn psp103_miller_margins_are_independent_of_the_low_frequency_tail() {
+    let dir = osdi_dir::osdi_dir();
+    let psp = dir.join("osdi/psp103.osdi");
+    let lib = dir.join("ihp_sg13g2/models/cornerMOSlv.lib");
+    if !psp.is_file() || !lib.is_file() {
+        eprintln!("skipping live PSP103 test without SG13G2 bundle");
+        return;
+    }
+    let c = Case::new();
+    let src = format!(
+        "two-stage Miller op amp in unity feedback, SG13G2
+.lib \"{}\" mos_tt_mismatch
+Vdd vdd 0 1.2
+Ib vdd b 20u
+Vin p 0 0.6
+Xm1 x fb s 0 sg13_lv_nmos w=10u l=0.5u mm_ok=1
+Xm2 o1 p s 0 sg13_lv_nmos w=10u l=0.5u mm_ok=1
+Xm3 x x vdd vdd sg13_lv_pmos w=10u l=0.5u mm_ok=1
+Xm4 o1 x vdd vdd sg13_lv_pmos w=10u l=0.5u mm_ok=1
+Xm5 s b 0 0 sg13_lv_nmos w=10u l=1u m=2 mm_ok=1
+Xm6 b b 0 0 sg13_lv_nmos w=10u l=1u mm_ok=1
+Xm7 o o1 vdd vdd sg13_lv_pmos w=40u l=0.3u mm_ok=1
+Xm8 o b 0 0 sg13_lv_nmos w=10u l=1u m=4 mm_ok=1
+Rz o1 z 1k
+Cc z o 1p
+Cl o 0 2p
+Vp o fb 0
+.stb Vp dec 20 1k 10g
+.end
+",
+        lib.display()
+    );
+    let solve = |deck: &str| {
+        c.deck(deck);
+        let rows = c.run(&[
+            "mismatch",
+            "stb",
+            "case.sp",
+            "--osdi",
+            psp.to_str().unwrap(),
+        ]);
+        ["unity_gain_hz", "phase_margin_deg", "gain_margin_db"].map(|metric| {
+            let row = rows
+                .lines()
+                .find(|line| line.starts_with(&format!("\"{metric}\",")))
+                .unwrap();
+            let mut fields = row.split(',').skip(1);
+            [(); 2].map(|_| fields.next().unwrap().parse::<f64>().unwrap())
+        })
+    };
+    for deck in [src.clone(), src.replace("20u", "10u")] {
+        let low = solve(&deck);
+        let high = solve(&deck.replace("20 1k", "20 1meg"));
+        for (a, b) in low.into_iter().flatten().zip(high.into_iter().flatten()) {
+            assert!(a > 0. && (a / b - 1.).abs() < 1e-6, "{a} vs {b}");
+        }
+        if deck == src {
+            for (a, b) in low
+                .into_iter()
+                .flatten()
+                .zip([40.345e6, 0.541e6, 55.94, 0.30034, 20.56, 0.281])
+            {
+                assert!((a / b - 1.).abs() < 0.002, "{a} vs {b}");
+            }
+        }
+    }
+}

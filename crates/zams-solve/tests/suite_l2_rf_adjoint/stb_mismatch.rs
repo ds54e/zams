@@ -345,3 +345,39 @@ Vloop p fb 0",
     }
     Ok(())
 }
+
+#[test]
+fn margin_only_projection_matches_full_tian_columns_at_both_crossings() -> Result<()> {
+    // The full fixed-frequency API still supplies every gradient. The
+    // margin search can omit those columns even on the first bracket.
+    let c = parse_netlist(
+        "Vloop p n 0
+G1 0 x n 0 1
+R1 x 0 1
+C1 x 0 1
+G2 0 y x 0 1
+R2 y 0 1
+C2 y 0 1
+Ga p 0 y 0 3
+Gb 0 p x 0 1
+Rp p 0 1",
+    )?;
+    let grid: Vec<_> = (0..53).map(|i| f64::from(i) * 0.071 / TAU).collect();
+    let axes = ["ga", "gb"].map(primitive);
+    let draws = [vec![(0, 0.1), (1, -0.2)], vec![(1, 0.3)]];
+    let mut full = c.stb_mismatch(&grid, "vloop", &axes, &draws, None, &Backend::Sparse)?;
+    for point in &mut full.points {
+        assert_eq!(point.derivatives.len(), axes.len());
+        assert_eq!(point.sensitivities.len(), draws.len());
+        point.derivatives.clear();
+        point.sensitivities.clear();
+    }
+    assert!(full.phase_margin_deg.is_some() && full.gain_margin_db.is_some());
+    for workers in [1, 4, 8] {
+        c.set_osdi_workers(workers);
+        let margins =
+            c.stb_refined_margins(&grid, "vloop", &axes, &draws, None, &Backend::Sparse)?;
+        assert_eq!(bits(&margins), bits(&full));
+    }
+    Ok(())
+}

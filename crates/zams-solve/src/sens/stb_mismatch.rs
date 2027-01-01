@@ -54,7 +54,7 @@ impl Circuit {
         self.check_ac_sensitivity_devices()?;
         let correlation = ac_projection(parameters, draws, correlation)?;
         let draws: Vec<_> = draws.iter().map(AsRef::as_ref).collect();
-        self.stb_project(frequencies, probe, parameters, &draws, correlation, backend)
+        self.stb_project::<false>(frequencies, probe, parameters, &draws, correlation, backend)
     }
 
     /// Refine the same moving crossings without requesting any card derivatives.
@@ -64,10 +64,10 @@ impl Circuit {
         probe: &str,
         backend: &Backend,
     ) -> Result<StbMismatch> {
-        self.stb_project(frequencies, probe, &[], &[], None, backend)
+        self.stb_project::<false>(frequencies, probe, &[], &[], None, backend)
     }
 
-    fn stb_project(
+    pub(in crate::circuit) fn stb_project<const MARGINS_ONLY: bool>(
         &self,
         frequencies: &[f64],
         probe: &str,
@@ -97,67 +97,76 @@ impl Circuit {
             let dc = (c.traits().nonlinear() && parts.stamps.iter().any(|s| !s.dc.is_zero()))
                 .then(|| AdjointLu::factor(&c.jacobians(0., bias)?.0))
                 .transpose()?;
-            let sample = |worker: &Circuit, hz: f64, lu: &ComplexGpLu, work: &mut [Z]| {
-                let mut v = vec![Z::default(); work.len()];
-                let mut i = v.clone();
-                v[branch.0].re = 1.;
-                lu.solve(&mut v, work);
-                i[p.0].re = 1.;
-                lu.solve(&mut i, work);
-                let ip = i[branch.0];
-                i.fill(Z::default());
-                i[n.0].re = 1.;
-                lu.solve(&mut i, work);
-                let (vp, vn, iv) = (v[p.0], v[n.0], v[branch.0]);
-                let (ineg, vs) = (i[branch.0], i[n.0]);
-                let (t, d) = StabilityPoint::tian_parts([vp, vn, iv], [ip, ineg, vs]);
+            let sample =
+                |worker: &Circuit, hz: f64, lu: &ComplexGpLu, work: &mut [Z], project: bool| {
+                    let mut v = vec![Z::default(); work.len()];
+                    let mut i = v.clone();
+                    v[branch.0].re = 1.;
+                    lu.solve(&mut v, work);
+                    i[p.0].re = 1.;
+                    lu.solve(&mut i, work);
+                    let ip = i[branch.0];
+                    i.fill(Z::default());
+                    i[n.0].re = 1.;
+                    lu.solve(&mut i, work);
+                    let (vp, vn, iv) = (v[p.0], v[n.0], v[branch.0]);
+                    let (ineg, vs) = (i[branch.0], i[n.0]);
+                    let (t, d) = StabilityPoint::tian_parts([vp, vn, iv], [ip, ineg, vs]);
 
-                // T + 1 = (Vp - Vn)(Ip - In)/D = 1/D. The two shorted
-                // injections differ only by unit branch current, so dIp = dIn.
-                // Likewise dVp = dVn. Differentiate D = Ip Vp + In Vn - 2 Iv Vs.
-                let scale = (Z::new(-1., 0.) / d) / d;
-                let mut hv = vec![Z::default(); work.len()];
-                let mut hi = hv.clone();
-                hv[p.0] = (ip + ineg) * scale;
-                hv[branch.0] = vs * scale * -2.;
-                hi[branch.0] = (vp + vn) * scale;
-                hi[n.0] = iv * scale * -2.;
-                let mut slope = Z::default();
-                let mut derivatives = vec![Z::default(); parameters.len()];
-                for (x, mut h) in [(&v, hv), (&i, hi)] {
-                    lu.solve_transpose(&mut h, work);
-                    slope += matrix.charge_product(&h, x);
-                    let dual = dc
-                        .as_ref()
-                        .map(|dc| worker.sens_bias_dual(bias, dc, x, &h, hz))
-                        .transpose()?;
-                    for s in &parts.stamps {
-                        derivatives[s.param] += s.ac_matrix(&h, x, hz);
-                        if let Some(dual) = &dual {
-                            derivatives[s.param] += s.ac_bias(dual);
+                    // T + 1 = (Vp - Vn)(Ip - In)/D = 1/D. The two shorted
+                    // injections differ only by unit branch current, so dIp = dIn.
+                    // Likewise dVp = dVn. Differentiate D = Ip Vp + In Vn - 2 Iv Vs.
+                    let scale = (Z::new(-1., 0.) / d) / d;
+                    let mut hv = vec![Z::default(); work.len()];
+                    let mut hi = hv.clone();
+                    hv[p.0] = (ip + ineg) * scale;
+                    hv[branch.0] = vs * scale * -2.;
+                    hi[branch.0] = (vp + vn) * scale;
+                    hi[n.0] = iv * scale * -2.;
+                    let mut slope = Z::default();
+                    let mut derivatives =
+                        vec![Z::default(); if project { parameters.len() } else { 0 }];
+                    for (x, mut h) in [(&v, hv), (&i, hi)] {
+                        lu.solve_transpose(&mut h, work);
+                        slope += matrix.charge_product(&h, x);
+                        if !project {
+                            continue;
+                        }
+                        let dual = dc
+                            .as_ref()
+                            .map(|dc| worker.sens_bias_dual(bias, dc, x, &h, hz))
+                            .transpose()?;
+                        for s in &parts.stamps {
+                            derivatives[s.param] += s.ac_matrix(&h, x, hz);
+                            if let Some(dual) = &dual {
+                                derivatives[s.param] += s.ac_bias(dual);
+                            }
                         }
                     }
-                }
-                if !t.is_finite()
-                    || !slope.is_finite()
-                    || derivatives.iter().any(|z| !z.is_finite())
-                {
-                    return Err(error(format!("undefined STB sensitivity at {hz} Hz")));
-                }
-                Ok(StbMismatchPoint {
-                    frequency_hz: hz,
-                    return_ratio: t,
-                    d_t_d_omega: Z::new(slope.im, -slope.re),
-                    sensitivities: project_draws(&derivatives, draws)?,
-                    derivatives,
-                })
-            };
+                    if !t.is_finite()
+                        || !slope.is_finite()
+                        || derivatives.iter().any(|z| !z.is_finite())
+                    {
+                        return Err(error(format!("undefined STB sensitivity at {hz} Hz")));
+                    }
+                    Ok(StbMismatchPoint {
+                        frequency_hz: hz,
+                        return_ratio: t,
+                        d_t_d_omega: Z::new(slope.im, -slope.re),
+                        sensitivities: if project {
+                            project_draws(&derivatives, draws)?
+                        } else {
+                            Vec::new()
+                        },
+                        derivatives,
+                    })
+                };
             let (workers, init) = c.sens_workers(frequencies.len());
             let points = matrix.sweep_with_workers(
                 frequencies,
                 workers,
                 init,
-                |w, _, hz, lu, work, _| sample(w, hz, lu, work),
+                |w, _, hz, lu, work, _| sample(w, hz, lu, work, !MARGINS_ONLY),
             )?;
             let mut report = StbMismatch {
                 parameters: parts.labels.clone(),
@@ -167,16 +176,32 @@ impl Circuit {
                 phase_crossing_hz: None,
                 gain_margin_db: None,
             };
-            // Allocate a single reusable LU only if off-grid refinement is needed.
-            let mut refine = None;
-            report.margins(correlation.as_ref(), |hz| {
-                let next = match &mut refine {
-                    Some(next) => next,
-                    None => {
-                        refine.insert(matrix.sampler(|_, hz, lu, work, _| sample(c, hz, lu, work))?)
-                    }
-                };
-                next(hz)
+            // The search needs only T and its angular slope. A margin
+            // request contracts the parameter and bias adjoints at the
+            // accepted roots, including exact grid hits. A full sweep
+            // already carries those columns on every sample.
+            let sample = &sample;
+            let matrix = &matrix;
+            let sampler = |project| {
+                let mut lane = None;
+                move |hz| {
+                    let next =
+                        match &mut lane {
+                            Some(next) => next,
+                            None => lane.insert(matrix.sampler(move |_, hz, lu, work, _| {
+                                sample(c, hz, lu, work, project)
+                            })?),
+                        };
+                    next(hz)
+                }
+            };
+            let mut project = sampler(true);
+            report.margins(correlation.as_ref(), sampler(!MARGINS_ONLY), |p| {
+                if MARGINS_ONLY {
+                    project(p.frequency_hz)
+                } else {
+                    Ok(p)
+                }
             })?;
             Ok(report)
         })
@@ -232,6 +257,7 @@ impl StbMismatch {
         &mut self,
         r: Option<&CorrelationFactor>,
         mut sample: impl FnMut(f64) -> Result<StbMismatchPoint>,
+        mut at_root: impl FnMut(StbMismatchPoint) -> Result<StbMismatchPoint>,
     ) -> Result<()> {
         let mut previous = None;
         let mut previous_phase = None;
@@ -255,6 +281,7 @@ impl StbMismatch {
                 )? {
                     let k = p.d_t_d_omega / p.return_ratio;
                     if k.re != 0. {
+                        let p = at_root(p)?;
                         self.unity_gain_hz =
                             Some(p.metric(p.frequency_hz, r, |g| -g.re / k.re / TAU)?);
                         let left = previous_phase.unwrap_or_else(|| wrap(p.phase()));
@@ -296,6 +323,7 @@ impl StbMismatch {
                     {
                         let k = p.d_t_d_omega / p.return_ratio;
                         if k.im != 0. {
+                            let p = at_root(p)?;
                             self.phase_crossing_hz = Some(p.frequency_hz);
                             self.gain_margin_db =
                                 Some(p.metric(-20. * p.return_ratio.abs().log10(), r, |g| {

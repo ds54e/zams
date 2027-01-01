@@ -67,6 +67,9 @@ fn metric(
 
 impl Circuit {
     /// Refine the first simple Tian crossings with signed draw sensitivities.
+    /// Grid points retain nominal ratios and angular slopes. Only the
+    /// margins carry parameter columns. Use [Self::stb_mismatch] for
+    /// fixed-frequency derivatives across the whole grid.
     /// Empty parameter and draw lists request nominal values only. If Newton
     /// stalls, use the frozen STB sign bracket and re-evaluate the adjoints
     /// at the accepted frequencies, without differentiating an interpolant.
@@ -84,7 +87,10 @@ impl Circuit {
             if nominal {
                 self.stb_values(hz, probe, backend)
             } else {
-                self.stb_mismatch(hz, probe, parameters, draws, correlation, backend)
+                self.check_ac_sensitivity_devices()?;
+                let factor = sens::ac_projection(parameters, draws, correlation)?;
+                let columns: Vec<_> = draws.iter().map(Vec::as_slice).collect();
+                self.stb_project::<true>(hz, probe, parameters, &columns, factor, backend)
             }
         };
         let failure = match solve(grid) {
@@ -115,7 +121,13 @@ impl Circuit {
             )
         };
         let at = |root: StabilityPoint| -> Result<StbMismatchPoint> {
-            let p = solve(&[root.frequency_hz])?.points.remove(0);
+            let hz = &[root.frequency_hz];
+            let mut report = if nominal {
+                self.stb_values(hz, probe, backend)?
+            } else {
+                self.stb_mismatch(hz, probe, parameters, draws, correlation, backend)?
+            };
+            let p = report.points.remove(0);
             if (p.return_ratio - root.return_ratio).abs()
                 > f64::EPSILON.sqrt() * root.return_ratio.abs()
             {
