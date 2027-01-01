@@ -364,7 +364,7 @@ fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
 fn vcd_checks_both_sides_of_an_edge_across_wave_blocks() {
     let b = Bench::new();
     let file = std::fs::File::create(b.0.join("pair.zwf")).unwrap();
-    let mut writer = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "d(ck)".into()]).unwrap();
+    let mut writer = zams_cli::zwf::Writer::new(file, &["time_s".into(), "d(ck)".into()]).unwrap();
     for tick in 0..8192 {
         writer.row(&[f64::from(tick) * 1e-12, 0.]).unwrap();
     }

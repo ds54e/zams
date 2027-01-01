@@ -127,7 +127,7 @@ endmodule\n",
             voltage(&out, "drv", 1. / 1.05);
             if mode == "event" {
                 assert!(
-                    out.contains("committed_trajectory_hash=2a7650653c1e1101"),
+                    out.contains("committed_trajectory_hash=0b8c7cce2ba20dcd"),
                     "{out}"
                 );
                 assert!(out.contains("event_log_hash=92dfcb267b779d4b"), "{out}");

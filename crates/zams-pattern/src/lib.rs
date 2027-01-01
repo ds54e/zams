@@ -9,6 +9,9 @@ use std::fmt;
 use std::mem;
 use std::ops::Range;
 
+mod slot_map;
+pub use slot_map::{SlotMap, StampKey};
+
 const NONE: usize = usize::MAX;
 type Result<T> = std::result::Result<T, &'static str>;
 

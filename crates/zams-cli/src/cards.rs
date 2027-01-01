@@ -164,8 +164,8 @@ impl SourceMode {
 
 #[derive(Default)]
 pub struct Cards {
-    #[cfg(feature = "embedded")]
-    pub(crate) embedded: bool,
+    #[cfg(test)]
+    pub(crate) snapshot: bool,
     pub(crate) stitched: crate::rc::stitch::Origins,
     pub(crate) stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
@@ -2113,11 +2113,11 @@ impl Cards {
     }
 
     /// Feed the ordinary SPICE reader a caller-owned root. No startup files
-    /// or on-disk syntax cache are consulted for an embedded invocation.
-    #[cfg(feature = "embedded")]
+    /// or on-disk syntax cache are consulted for a snapshot test.
+    #[cfg(test)]
     pub(crate) fn snapshot(path: &Path, text: String) -> Result<Self> {
         let mut cards = Self {
-            embedded: true,
+            snapshot: true,
             invocation: Invocation {
                 sequential: true,
                 command: None,
@@ -2134,7 +2134,10 @@ impl Cards {
         cards.read_root(path, path, &mut cache)?;
         for line in &cards.lines {
             if crate::spectre::pwl::Files::file_card(line)?.is_some() {
-                return Err(crate::embedded::Error::Unsupported("external PWL file".into()).into());
+                return Err(crate::batch_plan::snapshot::Error::Unsupported(
+                    "external PWL file".into(),
+                )
+                .into());
             }
         }
         Self::finish_root(&mut cards, cache, Some("tran"))?;
@@ -2352,9 +2355,9 @@ impl Cards {
             parsed.clone()
         } else {
             let src = cache.source(path)?;
-            #[cfg(feature = "embedded")]
-            if self.embedded {
-                crate::embedded::check_source(src, true)?;
+            #[cfg(test)]
+            if self.snapshot {
+                crate::batch_plan::snapshot::check_source(src, true)?;
             }
             let mut parsed = ParsedCards::default();
             if let Err(error) = parsed.parse(
@@ -2494,9 +2497,9 @@ impl Cards {
                     loaded?;
                 }
                 Action::Deferred(site) => {
-                    #[cfg(feature = "embedded")]
-                    if self.embedded {
-                        return Err(crate::embedded::Error::Unsupported(
+                    #[cfg(test)]
+                    if self.snapshot {
+                        return Err(crate::batch_plan::snapshot::Error::Unsupported(
                             "deferred SPICE include".into(),
                         )
                         .into());

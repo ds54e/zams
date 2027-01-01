@@ -2711,9 +2711,14 @@ fn issue_1248_ngspice_verifies_named_bjt_area() {
         return;
     }
     let f = Fixture::new();
+    // Keep the load after both Q1 and X1.Q1 in assembly order so the
+    // bitwise comparison isolates area syntax from summation order.
     let deck = "BJT follower
 V1 in 0 SIN(0.8 0.1 1meg)
-R1 in out 200
+.subckt link a b
+R1 a b 200
+.ends
+Xr in out link
 C1 out 0 50p
 Q1 out out 0 qm 2
 .model qm NPN(bf=100)
@@ -3457,7 +3462,7 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     assert!(plain.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=false step_ladder=false chord_depth=1 tral_enabled=false tral_certify=false"
+            "profile solver step_ladder=false chord_depth=1 tral_enabled=false tral_certify=false"
         ),
         "{log}"
     );
@@ -3480,7 +3485,7 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     assert!(run.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=false step_ladder=true chord_depth=3 tral_enabled=true tral_certify=true"
+            "profile solver step_ladder=true chord_depth=3 tral_enabled=true tral_certify=true"
         ),
         "{log}"
     );
@@ -4952,8 +4957,12 @@ fn uic_vbic_retry_names_the_device() {
         return;
     }
     let f = Fixture::new();
+    // Forward-bias N1 enough to exercise the retry on Rev. 3.1. A quiet
+    // N2 comes first in the source but follows N1 in the native arena.
     let deck = include_str!("../../zams-solve/tests/support/v0161/vbic4.sp")
-        .replace("pre_osdi osdi/vbic_1p3.osdi\n", "");
+        .replace("pre_osdi osdi/vbic_1p3.osdi\n", "")
+        .replace("v(b)=0.8", "v(b)=0.85")
+        .replace("N1 c b", "N2 0 0 0 0 dut\nN1 c b");
     fs::write(f.0.join("bench.sp"), deck).unwrap();
     let run = f.run(&[
         "sim",
@@ -4966,7 +4975,7 @@ fn uic_vbic_retry_names_the_device() {
     let log = String::from_utf8(run.stderr).unwrap();
     assert!(run.status.success(), "{log}");
     assert_eq!(
-        log.matches("OSDI n1 (instance 0) uic jump failed").count(),
+        log.matches("OSDI n1 (instance 1) uic jump failed").count(),
         1,
         "{log}"
     );
@@ -5848,8 +5857,6 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
     }
 }
 
-const DIVIDER_SMOKE: &str = "dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)'";
-
 #[test]
 fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     let public_ci = include_str!("../../../.github/workflows/public-ci.yml");
@@ -5873,8 +5880,14 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
         public_ci.contains("Add-MpPreference -ExclusionPath"),
         "public-ci.yml must exclude Defender"
     );
-    for binary in ["zams", "zams.exe"] {
-        assert!(public_ci.contains(&format!("./target/release/{binary} {DIVIDER_SMOKE}")));
+    for binary in [
+        "target/debug/zams",
+        "target/release/zams",
+        r#""$(cygpath -m "$unpack/zams.exe")""#,
+    ] {
+        assert!(public_ci.contains(&format!(
+            r#"scripts/archive_smoke.py --zams {binary} --expected-sha "$GITHUB_SHA""#
+        )));
     }
     let py_pos = public_ci
         .find("C:\\hostedtoolcache\\windows\\Python\\3.*\\x64")
@@ -5945,7 +5958,10 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
     let (producers, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
     let (build, promote) = producers.split_once("\n  promote-fetch:\n").unwrap();
-    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
+    assert!(build.contains("on:\n  workflow_dispatch:\n"));
+    assert!(!release.contains("\n  push:") && !release.contains("github.event_name == 'push'"));
+    assert!(build.contains("-e RELEASE_REQUIRE_GIT_SHA=1"));
+    assert!(build.contains("RELEASE_REQUIRE_GIT_SHA: \"1\""));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!before_publish.contains("contents: write"));
     assert!(!before_publish.contains("gh release"));
@@ -6003,31 +6019,32 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             actions.push(action);
         }
     }
-    let mut expected = vec![
-        "actions/checkout",
-        "actions/checkout",
-        "actions/upload-artifact",
-        "actions/upload-artifact",
-        "actions/upload-artifact",
-        "actions/checkout",
-    ];
-    // Promotion mirrors two OSDI smoke fixtures, four CLIs and six runner inputs.
-    expected.extend(["actions/upload-artifact"; 12]);
-    expected.extend([
-        "actions/checkout",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/upload-artifact",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/checkout",
-    ]);
+    let mut expected = vec!["actions/checkout", "actions/checkout"];
+    expected.extend(["actions/upload-artifact"; 4]);
+    expected.push("actions/checkout");
+    // Promotion mirrors seven archives, four digests, two OSDI fixtures and eight runner inputs.
+    expected.extend(["actions/upload-artifact"; 21]);
+    expected.push("actions/checkout");
+    expected.extend(["actions/download-artifact"; 4]);
+    expected.push("actions/upload-artifact");
+    expected.extend(["actions/download-artifact"; 2]);
+    expected.push("actions/checkout");
+    expected.extend(["actions/download-artifact"; 2]);
+    expected.push("actions/checkout");
     assert_eq!(actions, expected);
     assert!(build.contains("needs: preflight"));
-    assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
-    assert!(build.contains("package: [cli, cosim-veryl, cosim-celox]"));
-    assert!(build.contains("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''"));
+    // Builds overlap CI. Promotion, verification and signing still require
+    // both complete workflows on the selected commit.
+    let gate = include_str!("../../../scripts/verify_release_ci.py");
+    assert!(gate.contains("workflows/{workflow}/runs?head_sha={sha}"));
+    for workflow in ["public-ci.yml", "windows-full.yml"] {
+        assert!(gate.contains(&format!(r#""{workflow}": {{"#)));
+    }
+    assert!(download.contains("      - *require-ci\n"));
+    assert!(build.contains("package: [cli, cosim-veryl, cosim-celox, cosim-xezim]"));
+    assert!(build
+        .contains("exclude:\n          - package: cosim-xezim\n            platform: *windows"));
+    assert!(build.contains("if: inputs.promote_dry_run_id == ''"));
     assert!(promote.starts_with(concat!(
         "    needs: preflight\n",
         "    if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''\n"
@@ -6035,7 +6052,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (before_upload, _) = promote
         .split_once("uses: actions/upload-artifact@")
         .unwrap();
-    assert!(before_upload.contains("run: python3 scripts/verify_release_promotion.py"));
+    let (before_promotion, _) = before_upload
+        .split_once("run: python3 scripts/verify_release_promotion.py")
+        .unwrap();
+    let (_, gate_step) = before_promotion
+        .split_once("      - &require-ci\n")
+        .unwrap();
+    assert!(gate_step.contains("run: python3 scripts/verify_release_ci.py"));
     for job in [package, smoke] {
         assert!(job.contains("needs: [preflight, build, promote-fetch]"));
     }
@@ -6048,9 +6071,21 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     for backend in ["veryl", "celox"] {
         assert!(package.contains(&format!("name: intermediate-cosim-{backend}-")));
     }
+    for arch in ["x86_64", "aarch64"] {
+        assert!(promote.contains(&format!("name: intermediate-cosim-xezim-linux-{arch},")));
+    }
+    assert!(package.contains(concat!(
+        "if: matrix.platform.os == 'linux'\n",
+        "        with:\n",
+        "          name: intermediate-cosim-xezim-linux-${{ matrix.platform.arch }}\n",
+        "          path: intermediate/cosim-xezim\n"
+    )));
     assert!(package.contains("name: release-cosim-runners-"));
     assert!(package.contains("ZAMS_COSIM_RUNNER_V4"));
     assert!(package.contains("unpacked/zams-xezim -V"));
+    assert!(package.contains("unpacked/zams-xezim -s inverter inverter.sv"));
+    assert!(package.contains("diff -r bundle unpacked"));
+    assert!(download.contains("pattern: cross-os-digest-*"));
     assert!(download.contains("pattern: release-*"));
     assert!(!release.contains("RELEASE_COSIM_RUNNERS"));
     assert!(build.contains("build --release --locked"));
@@ -6061,8 +6096,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(build.contains("zams-$tag-windows-$ARCH.zip"));
     let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
-    assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
-    assert!(checks.contains("scripts/archive_smoke.py --zams"));
+    assert!(
+        checks.contains(r#"scripts/archive_smoke.py --zams "$bin" --expected-sha "$GITHUB_SHA""#)
+    );
+    assert!(checks.contains(r#"--digest-target "$TARGET_OS-$ARCH""#));
+    assert!(!checks.contains("jq ") && !checks.contains("divider.csv"));
     assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
     assert!(smoke.contains("if: *inputs-ready"));
     for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
@@ -6088,8 +6126,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(publish.starts_with(concat!(
         "    if: >-\n",
         "      !cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&\n",
-        "      ((github.event_name == 'push' && github.ref_type == 'tag') ||\n",
-        "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''))\n"
+        "      github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''\n"
     )));
     assert!(publish.contains("needs: [preflight, verify]"));
     assert!(publish.contains("permissions:\n      contents: write"));
@@ -6097,7 +6134,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         .split_once(r#"gh release create "$RELEASE_TAG""#)
         .unwrap();
     let (before_signing, _) = before_upload.split_once("secrets.").unwrap();
-    assert!(before_signing.contains("      - *download-archives\n      - *verify-archives\n"));
+    assert!(before_signing.contains(concat!(
+        "      - *download-archives\n",
+        "      - *verify-archives\n",
+        "      - *require-ci\n"
+    )));
     assert!(before_upload.trim_end().ends_with("check_promotion_refs"));
     assert!(upload.contains("--draft --verify-tag --notes-file .github/release-notes/v${VER}.md"));
     assert!(!upload.contains("--generate-notes"));
@@ -9089,9 +9130,9 @@ R2 silent 0 1k
         let f = Fixture::new();
         fs::write(f.0.join("bench.sp"), DECK).unwrap();
         let ordinary = fail(&f, &[]);
-        // Golden CSV and postmortem bytes from rc/v0.70.0.
+        // Original CSV and canonical-row postmortem bytes.
         assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stdout), 0x94c6a4cc179b2a71);
-        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stderr), 0xada3946d58f3a75a);
+        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stderr), 0xd259903ad114620e);
         let last = "0.0000000014999999999998492";
         let reference = fail(
             &f,
@@ -9150,9 +9191,9 @@ R2 silent 0 1k
         assert!(json.ends_with(concat!(
             r#""residuals":[{"equation_index":4,"name":"bad","residual":-2,"dx":2,"ratio":2000000000000},"#,
             r#"{"equation_index":5,"name":"tied","residual":-2,"dx":2,"ratio":2000000000000},"#,
-            r#"{"equation_index":0,"name":"in","residual":-0.00000000000000000002710505431213761,"dx":0,"ratio":0.00000002710505431213761},"#,
-            r#"{"equation_index":1,"name":"i(vbias)","residual":-0,"dx":0,"ratio":0},"#,
-            r#"{"equation_index":2,"name":"out","residual":-0,"dx":0,"ratio":0}]}"#,
+            r#"{"equation_index":0,"name":"in","residual":-0,"dx":0,"ratio":0},"#,
+            r#"{"equation_index":1,"name":"out","residual":-0,"dx":0,"ratio":0},"#,
+            r#"{"equation_index":2,"name":"silent","residual":-0,"dx":0,"ratio":0}]}"#,
             "\n"
         )), "{json}");
 

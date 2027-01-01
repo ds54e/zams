@@ -56,7 +56,7 @@ fn finite_supply_impedance_couples_loads_downstream_of_a_legal_cut() -> Result<(
     );
     assert_eq!(
         report.topology.components,
-        [vec![c.node("rail").unwrap(), a, b]]
+        [vec![a, b, c.node("rail").unwrap()]]
     );
     Ok(())
 }

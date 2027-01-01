@@ -1,6 +1,6 @@
 use super::{json, Fixture};
 use std::fs::File;
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 const UI: f64 = 97e-12;
 const PHASE: f64 = 25e-12;

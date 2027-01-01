@@ -166,7 +166,6 @@ tests = re.compile(r'#\s*\[\s*test\s*\]\s*(?:#\[[^\n]*?\]\s*)*'
                    r'(?:pub(?:\([^)]*\))?\s+)?fn\s+((?:r#|\$)?\w+)')
 shared = r'\bZAMS_\w*|\bthread_local\s*!|\bdebug_assert\w*\s*!'
 core = re.compile(shared + r'|\bunsafe\b|\bextern\s+"C"')
-ffi = re.compile(shared)
 # Include cfg_attr(..., target_feature(...)) but allow cfg!(target_feature = "...").
 # A ')' inside a comment must not truncate the enable list.
 comment = r'//[^\n]*\n|/\*.*?\*/'
@@ -200,13 +199,9 @@ def check_rust(path, before, after, dispositions, cached):
         missing -= dispositions.get(path, Counter())
     if missing:
         sys.exit(f'{path} lost tests {missing}')
-    if path.startswith(('tools/zams-capi/src/', 'tools/zams-capi/ffi/')):
-        restricted = ffi
-    elif '/src/' in path or path.startswith('tools/zams-capi/'):
-        restricted = core
-    else:
+    if '/src/' not in path and not path.startswith('tools/zams-capi/'):
         return
-    added = Counter(restricted.findall(after)) - Counter(restricted.findall(before))
+    added = Counter(core.findall(after)) - Counter(core.findall(before))
     if added and path.startswith('crates/zams-lin/src/'):
         added -= moved_assertions(pathlib.Path(path), after, *assertion_snapshots(cached))
     if added:

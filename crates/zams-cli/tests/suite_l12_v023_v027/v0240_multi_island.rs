@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 struct Bench(PathBuf);
 impl Drop for Bench {

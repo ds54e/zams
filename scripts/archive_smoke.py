@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise an extracted Zams CLI without an installed PDK or existing profile."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,12 @@ import re
 import subprocess
 import tempfile
 
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = "zams.result/3"
+TARGETS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64")
+DIVIDER = ROOT / "crates/zams-cli/examples/divider.sp"
+DIVIDER_CSV = "source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n"
 
 CROSSOVER = """CMOS crossover current with an unrelated RC (#811)
 .model n nmos level=1 vto=0.5 kp=200u
@@ -48,9 +55,22 @@ C1 out 0 1n
 """
 
 
-def smoke(binary, work, home):
+def result(output, command):
+    try:
+        report = json.loads(output)
+    except ValueError as exc:
+        raise SystemExit(f"{command}: invalid JSON: {exc}") from exc
+    if not isinstance(report, dict) or report.get("schema") != SCHEMA:
+        raise SystemExit(f"{command}: expected {SCHEMA}")
+    return report
+
+
+def smoke(binary, work, home, expected_sha, digest_target=None):
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_sha) or expected_sha == "0" * 40:
+        raise SystemExit("Expected a nonzero 40-hex commit SHA")
     env = dict(os.environ, HOME=home, USERPROFILE=home)
     env.pop("ZAMS_OSDI_DIR", None)
+    env.pop("ZAMS_CACHE_DIR", None)
 
     def run(*args, code=0):
         result = subprocess.run([binary, *args], cwd=work, env=env, capture_output=True,
@@ -60,11 +80,31 @@ def smoke(binary, work, home):
                              f"{result.stderr}\n{result.stdout[:400]}")
         return result
 
-    version = run("--version").stdout.strip()
-    if not re.fullmatch(r"zams \d+\.\d+\.\d+", version):
-        raise SystemExit(f"Unexpected version: {version}")
-    if json.loads(run("demo", "--json").stdout)["schema"] != "zams.result/3":
-        raise SystemExit("Unexpected demo schema")
+    version = run("--version").stdout.rstrip("\n")
+    expected = "zams " + (ROOT / "VERSION").read_text(encoding="ascii")
+    if version != expected:
+        raise SystemExit(f"Unexpected version: {version!r}, expected {expected!r}")
+    demo = result(run("demo", "--json").stdout, "demo")
+    if demo.get("git_sha") != expected_sha:
+        raise SystemExit(f"Unexpected demo git_sha: {demo.get('git_sha')!r}, expected {expected_sha}")
+    doctor = result(run("pdk", "doctor", "--json").stdout, "pdk doctor")
+    summary = doctor.get("summary")
+    if (not isinstance(summary, dict) or summary.get("ok") is not False
+            or summary.get("error") != "no OSDI engines installed"):
+        raise SystemExit(f"Unexpected empty-home doctor report: {summary!r}")
+
+    # The DC sweep uses only two equal resistors and a voltage source. Hash
+    # the CLI's actual CSV, with universal newlines and no host metadata.
+    def divider(threads):
+        return run("dc", "--netlist", DIVIDER, "--probe", "v(out)", "--threads", threads).stdout
+
+    csv = divider("1")
+    if csv != DIVIDER_CSV:
+        raise SystemExit(f"Unexpected divider sweep: {csv!r}")
+    if digest_target:
+        for threads in ("4", "8"):
+            if divider(threads) != csv:
+                raise SystemExit(f"Different 1T and {threads}T divider sweeps")
 
     for drive, violation in (("PWL(0 -5 1u 6 2u 6)", True), ("0", False)):
         (work / "peak.sp").write_text(CROSSOVER.format(drive=drive), encoding="ascii")
@@ -76,6 +116,9 @@ def smoke(binary, work, home):
             raise SystemExit(f"Missing assertion diagnostic: {direct.stderr}")
 
     (work / "inverter.sp").write_text(INVERTER, encoding="ascii")
+    erc = result(run("check", "--erc", "inverter.sp", "--json").stdout, "check --erc")
+    if erc.get("status") != "PASS" or erc.get("verdict") != "PASS":
+        raise SystemExit(f"Inverter ERC did not pass: {erc}")
     inverter = json.loads(run("sim", "--soa", "--netlist", "inverter.sp").stdout)
     if inverter["violated"] is not False or abs(inverter["value"] - 1.2) > 0.01:
         raise SystemExit(f"Wrong switching inverter verdict: {inverter}")
@@ -88,12 +131,18 @@ def smoke(binary, work, home):
     reference = trace("1")
     if "v(out)" not in reference or len(reference.splitlines()) < 50 or trace("4") != reference:
         raise SystemExit("Missing RC samples or different 1T and 4T traces")
-    print(f"{version} archive smoke passed (demo, #811, RC 1T = 4T)")
+    if digest_target:
+        digest = hashlib.sha256(csv.encode("ascii")).hexdigest()
+        Path(f"cross-os-digest-{digest_target}.txt").write_bytes(f"{digest}  {digest_target}\n".encode("ascii"))
+        print(f"Divider DC 1T = 4T = 8T: {digest}  {digest_target}")
+    print(f"{version} archive smoke passed (demo, doctor, ERC, divider, #811, RC 1T = 4T)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zams", type=Path, required=True)
+    parser.add_argument("--expected-sha", required=True, help="exact Git commit used to build the CLI")
+    parser.add_argument("--digest-target", choices=TARGETS, help="also emit a cross-OS divider digest")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as home:
-        smoke(args.zams.resolve(strict=True), Path(work), home)
+        smoke(args.zams.resolve(strict=True), Path(work), home, args.expected_sha, args.digest_target)

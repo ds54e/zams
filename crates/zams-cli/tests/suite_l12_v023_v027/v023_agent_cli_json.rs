@@ -9,7 +9,7 @@ mod test_dir;
 
 use json::Json;
 use std::{fs, path::PathBuf, process::Command};
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 fn summary(text: &str) -> Json {
     let Json::Object(mut doc) = json::parse(text) else {

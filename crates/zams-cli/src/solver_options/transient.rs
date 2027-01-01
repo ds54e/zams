@@ -748,7 +748,7 @@ mod contract_matrix {
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            36
+            35
         );
         assert!(allowed.iter().all(|key| !key.contains('*')));
         for (names, valid) in [
@@ -773,7 +773,7 @@ mod contract_matrix {
                 ][..],
                 true,
             ),
-            (&["LIB"][..], true),
+            (&["LIB"][..], false),
             (&["OSDI_BATCH"][..], false),
             (&["TEST_ISOLATED"][..], false),
             (&["REQUIRE_UNLISTED"][..], false),

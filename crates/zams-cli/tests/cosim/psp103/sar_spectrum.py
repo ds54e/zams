@@ -41,7 +41,7 @@ def vpi_parity(command, xezim, work, expected):
                 stem = work / f"{backend}-{threads}-{reader}"
                 wave, events = stem.with_suffix(".zwf"), stem.with_suffix(".events")
                 report = run([*command, "--sync", "vpi", "--threads", str(threads),
-                              "--sv-backend", reader, "--sv-bin", exe, *cut,
+                              "--digital-backend", reader, "--digital-bin", exe, *cut,
                               "--wave-out", wave, "--event-log", events], ".")
                 assert checkpoint.read_bytes().startswith(b"ZAMSCOSIMCKP4sync=vpi\n")
                 assert signature(report, wave, events) == expected, stem
@@ -73,7 +73,7 @@ def check(zams, bundle, xezim):
     baseline = None
     for backend, binary in [("icarus", "iverilog"), ("xezim", xezim)]:
         for threads in [1, 20]:
-            flags = ["--threads", str(threads), "--sv-backend", backend, "--sv-bin", binary]
+            flags = ["--threads", str(threads), "--digital-backend", backend, "--digital-bin", binary]
             table = run([*mc, *flags], ".")
             assert not Path("cosim.events").exists() and not Path("cosim.zwf").exists()
             if baseline is None:

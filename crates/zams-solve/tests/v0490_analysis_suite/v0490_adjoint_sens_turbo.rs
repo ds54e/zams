@@ -244,9 +244,9 @@ fn adjoint_and_forward_zero_ulp() -> Result<()> {
             assert_eq!(a, b, "{workers}T word {i}");
         }
     }
-    // Baseline 106c1645. The nonlinear AC response can depend on libm.
+    // Canonical MNA order. The nonlinear AC response can depend on libm.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-    assert_eq!(digest(&reference), 0x7ee9_5bf8_6447_ef91);
+    assert_eq!(digest(&reference), 0xf683_1412_cb9d_5210);
     Ok(())
 }
 

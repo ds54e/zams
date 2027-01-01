@@ -1,4 +1,4 @@
-"""Run from the checkout with ZAMS_LIB and ZAMS_BIN pointing at release builds."""
+"""Requires an externally installed ABI 2 library and ZAMS_BIN."""
 
 import ast
 import concurrent.futures

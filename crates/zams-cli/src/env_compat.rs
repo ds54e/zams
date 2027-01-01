@@ -49,8 +49,6 @@ pub(crate) const STARTUP_ALLOWLIST: &[&str] = &[
     "VPI_STDOUT_FD",
     "ZIP",
     "ZLIB_INCLUDE",
-    // delete_wave2_v0781
-    "LIB",
 ];
 
 /// Inspect names only. Do not copy environment values into diagnostics.

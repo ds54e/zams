@@ -169,7 +169,12 @@ fn psp103_ring_vco_pass_ldo_islands() {
     b.put("dut.sv", include_str!("island_loop.sv"));
     b.put("map.json", include_str!("island_loop.json"));
     let exe = xezim::binary().expect("set XEZIM_BIN for the cross-backend silicon test");
-    let xezim = ["--sv-backend", "xezim", "--sv-bin", exe.to_str().unwrap()];
+    let xezim = [
+        "--digital-backend",
+        "xezim",
+        "--digital-bin",
+        exe.to_str().unwrap(),
+    ];
     for (grid, target) in [("adaptive", "1650"), ("uniform", "3200")] {
         let baseline = run(&b, grid, &osdi, "1", grid, &[]);
         let slow = count(&baseline, "island[ldo].accepted_steps");

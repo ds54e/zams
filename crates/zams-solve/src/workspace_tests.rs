@@ -2919,8 +2919,8 @@ fn check_dense_rc_ladder(gaps: bool) -> Result<()> {
             b.resistor(p, n, 91. * distance);
             if !gaps || (i + j) % 7 != 0 {
                 b.capacitor(n, p, 3.1e-14 / distance);
-                // Parallel sub-ulp contributions distinguish compensated C
-                // from a naive sum and from scaling before accumulation.
+                // Sub-ulp contributions distinguish the canonical left
+                // fold from compensation and from scaling before the fold.
                 b.capacitor(p, n, 1.3e-30 / distance);
                 b.capacitor(n, p, 1.3e-30 / distance);
             }
@@ -2936,14 +2936,11 @@ fn check_dense_rc_ladder(gaps: bool) -> Result<()> {
             stamp(&mut g, i, j, v);
         }
     }
-    let mut caps = vec![vec![(0., 0.); N]; N];
+    let mut caps = vec![vec![0.; N]; N];
     for &(p, n, c) in &circuit.core.capacitors {
         for (i, j, v) in quad(p, n, c) {
             if i != GROUND && j != GROUND {
-                let (sum, tail) = &mut caps[i.0][j.0];
-                let (next, low) = crate::linear::two_sum(*sum, v);
-                *sum = next;
-                *tail += low;
+                caps[i.0][j.0] += v;
             }
         }
     }
@@ -2969,8 +2966,8 @@ fn check_dense_rc_ladder(gaps: bool) -> Result<()> {
         if let Some(scale) = scale {
             for (i, row) in caps.iter().enumerate() {
                 rhs[i] += history[i];
-                for (j, &(sum, tail)) in row.iter().enumerate() {
-                    a.add(i, j, scale * (sum + tail));
+                for (j, &sum) in row.iter().enumerate() {
+                    a.add(i, j, scale * sum);
                 }
             }
         }

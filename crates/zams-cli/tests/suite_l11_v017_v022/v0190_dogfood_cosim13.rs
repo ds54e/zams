@@ -11,7 +11,7 @@ mod test_dir;
 mod verilator;
 
 use std::{fs, path::PathBuf, process::Command};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 struct Bench(PathBuf);
 

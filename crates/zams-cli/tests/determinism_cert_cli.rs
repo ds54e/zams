@@ -14,7 +14,7 @@ use std::{
 };
 use zams_cli::{
     pdk_install::{hex, sha256_bytes},
-    xwf2::Reader,
+    zwf::Reader,
 };
 use zams_solve::determinism_cert::IsaTier;
 

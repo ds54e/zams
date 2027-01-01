@@ -4,11 +4,10 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.78.0
+## v0.79.0
 
-Canonical source-order-independent circuit assembly (`SlotMap`), offline
-cold-start determinism checks, and large-sample statistical validation before
-switching to the first-party deterministic math library.
+Evaluate the switch to the first-party deterministic math library using
+the canonical circuit assembly, offline BSIM4 and seeded Monte Carlo tests.
 
 ## Workspace packages
 

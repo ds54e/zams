@@ -4,11 +4,10 @@
 //! admittances, elimination records and the reduced factorization.
 #![forbid(unsafe_code)]
 
-#[path = "condense/lanczos3d.rs"]
 pub(crate) mod lanczos3d;
-#[path = "condense/reduced.rs"]
-pub mod reduced;
-#[path = "condense/second.rs"]
+#[path = "../condense/reduced.rs"]
+pub(super) mod reduced;
+#[path = "schur_second.rs"]
 mod second;
 
 use super::*;
@@ -237,7 +236,7 @@ fn grow_block(
     limit: usize,
 ) -> (Vec<usize>, Vec<usize>) {
     let adjacent = |i: usize| neighbors[i].as_ref();
-    debug_assert!(adjacent(seed).len() <= limit);
+    assert!(adjacent(seed).len() <= limit);
     let mut group = Vec::with_capacity(MAX_INTERIOR);
     group.push(seed);
     eligible[seed] = false;
@@ -1677,7 +1676,7 @@ impl Output {
         } else {
             N
         };
-        debug_assert_eq!(block.interior.len(), n);
+        assert_eq!(block.interior.len(), n);
         let rook = &mut self.rook;
         let m = block.boundary.len();
         let (u, rest) = self.data.split_at_mut(m * m);
@@ -1955,7 +1954,7 @@ impl DirtySlots {
     }
 
     pub(super) fn cap_lanes(&self, lanes: usize, chunk_size: usize) -> usize {
-        debug_assert_eq!(chunk_size % 64, 0);
+        assert_eq!(chunk_size % 64, 0);
         if lanes <= 1 {
             return lanes;
         }
@@ -1968,7 +1967,7 @@ impl DirtySlots {
     }
 
     pub(super) fn indices(&self, start: usize, len: usize) -> impl Iterator<Item = usize> + '_ {
-        debug_assert_eq!(start % 64, 0);
+        assert_eq!(start % 64, 0);
         self.0[start / 64..][..len.div_ceil(64)]
             .iter()
             .copied()

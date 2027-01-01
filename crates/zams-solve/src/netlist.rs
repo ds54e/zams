@@ -390,11 +390,12 @@ fn stamp_linear_poly(
     Ok(())
 }
 
-// Allocate output branches in card order, then bind controls in the same
+// Allocate output branches in qualified path order, then bind controls in the same
 // order once all branch names (including later E and H cards) are known.
 pub(crate) enum BranchControl {
     Switch(usize),
     Gain {
+        rank: usize,
         name: String,
         rows: (Node, Node),
         gain: f64,
@@ -416,6 +417,7 @@ impl BranchControl {
             (p, n)
         };
         Ok(Self::Gain {
+            rank: b.instance_rank(),
             name: name.into(),
             rows,
             gain,
@@ -427,11 +429,13 @@ impl BranchControl {
         match self {
             Self::Switch(index) => b.bind_switch_current(index, control),
             Self::Gain {
+                rank,
                 name,
                 rows,
                 gain,
                 voltage,
             } => {
+                b.begin_control(rank);
                 let branch = b.lookup_branch(control)?;
                 b.record_sens_gain(&name, rows, (branch, GROUND), gain, voltage)?;
                 if voltage {
@@ -1701,7 +1705,8 @@ fn apply_solver_options(
 }
 
 // Adjacent ladder cards commonly reuse the preceding non-ground pin.
-// node_at has already recorded its first physical use.
+// Cards arrive in assembly order, so a cache hit can still be the
+// earliest physical use of the terminal.
 fn terminal<'a>(
     b: &mut CircuitBuilder,
     name: &'a str,
@@ -1713,6 +1718,8 @@ fn terminal<'a>(
     }
     if last.0 != name {
         *last = (name, b.node_at(name, Some(loc)));
+    } else {
+        b.record_source_line(last.1, loc.clone());
     }
     last.1
 }
@@ -1742,7 +1749,7 @@ impl<'a> Literal<'a> {
 
 // A flat array can have millions of literal devices but only a handful
 // of declarations. Let the hierarchy reader resolve the latter (including
-// forward model references) and stamp the array directly in card order.
+// forward model references) and stamp the array in qualified name order.
 // Anything outside this grammar, including a failed stamp, goes through
 // the full reader for model selection, expression handling and diagnostics.
 fn flat_mos(input: &str) -> Option<CircuitBuilder> {
@@ -1772,7 +1779,7 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
         match s.split_whitespace().next()? {
             ".end" => break,
             ".model" | ".option" | ".options" | ".temp" | ".tran" | ".param" | ".params" => (),
-            _ if body.is_empty() && matches!(kind, b'v' | b'i') => (),
+            _ if matches!(kind, b'v' | b'i') => (),
             _ => return None,
         }
         loc.line = i + 1;
@@ -1783,7 +1790,7 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
         return None;
     }
     let template = SpiceTemplate::from_stream(header.into_iter()).ok()?;
-    let deck = hierarchy::single_point(template, &[], None).ok()?;
+    let mut deck = hierarchy::single_point(template, &[], None).ok()?;
     // Exclude bins, escaped keys and names that could shadow a literal.
     for (name, model) in &deck.models {
         if !model.is_mos1()
@@ -1794,14 +1801,61 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
         }
     }
     let scale = deck.option("scale", 1.).ok()?;
+    // Merge the resolved sources back into the literal stream. In
+    // particular, a voltage branch must follow a MOS private unknown.
+    let sources = std::mem::take(&mut deck.elements);
     let mut b = deck.builtin_builder().ok()?;
     b.reserve_spice(&counts, false);
+    let pins = body.iter().flat_map(|(_, s)| {
+        s.split_whitespace()
+            .skip(1)
+            .take(if s.starts_with('m') { 4 } else { 2 })
+    });
+    bind_terminals(
+        &mut b,
+        pins.chain(
+            sources
+                .iter()
+                .flat_map(|e| e.nodes.iter().map(String::as_str)),
+        ),
+    );
+    let mut drives = HashMap::new();
+    for (ordinal, e) in sources.iter().enumerate() {
+        let line = e.location.as_ref()?.line;
+        drives.insert(line, (ordinal, e));
+        body.push((line, &e.name));
+    }
+    body.sort_unstable_by_key(|(_, s)| s.split_whitespace().next());
     let mut last = ("", GROUND);
     let mut args = Vec::with_capacity(8);
     let mut literals = [Literal::default(), Literal::default()];
     let mut names = std::collections::HashSet::with_capacity(body.len());
     for (line, s) in body {
+        b.begin_instance(line);
         loc.line = line;
+        if let Some(&(ordinal, e)) = drives.get(&line) {
+            let [p, n] = e.nodes.as_slice() else {
+                return None;
+            };
+            let p = b.node_at(p, Some(&loc));
+            let n = b.node_at(n, Some(&loc));
+            args.clear();
+            args.extend(e.args.iter().map(String::as_str));
+            let drive = source(&mut b, &args, deck.tran.unwrap_or((1e-12, 1.))).ok()?;
+            let ac = e.ac.unwrap_or_default();
+            match e.kind {
+                'v' => {
+                    let row = b.named_voltage(&e.name, p, n, drive, ac).ok()?;
+                    b.record_source_line(row, loc.clone());
+                }
+                'i' => b
+                    .named_current_scaled(&e.name, p, n, drive, ac, e.multiplier)
+                    .ok()?,
+                _ => return None,
+            }
+            b.record_sens_primitive(&e.name, e.kind, deck.ac_polar(ordinal));
+            continue;
+        }
         let mut words = s.split_whitespace();
         let name = words.next()?;
         let mos = name.starts_with('m');
@@ -1844,7 +1898,42 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
             b.record_sens_primitive(name, char::from(name.as_bytes()[0]), None);
         }
     }
+    b.finish_instances();
     Some(b)
+}
+
+// Allocate the voltage domain before any branch, private device or
+// generated unknown. NameArena IDs are intern handles, never row numbers.
+fn bind_terminals<'a>(b: &mut CircuitBuilder, names: impl Iterator<Item = &'a str>) {
+    let mut pins: Vec<_> = names.collect();
+    pins.sort_unstable();
+    pins.dedup();
+    for pin in pins {
+        b.node(pin);
+    }
+}
+
+fn compact_fields<'a>(
+    s: &'a str,
+    grouped_card: bool,
+    words: &mut Vec<&'a str>,
+) -> Result<Option<usize>> {
+    let mut grouped = None;
+    words.clear();
+    // Without grouping or field separators the full lexer produces
+    // exactly the same fields as split_whitespace, including Unicode.
+    if grouped_card && field_syntax(s) {
+        let kind = s.as_bytes()[0];
+        let fields =
+            hierarchy::fields_with_pins(s, 1..hierarchy::pin_limit(kind).saturating_add(1))?;
+        let (pins, count) = hierarchy::instance_fields(kind, &fields[1..])?;
+        grouped = count;
+        words.push(fields[0]);
+        words.extend_from_slice(&pins);
+    } else {
+        words.extend(s.split_whitespace());
+    }
+    Ok(grouped)
 }
 
 pub fn parse_netlist(input: &str) -> Result<Circuit> {
@@ -2112,26 +2201,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut capacitance = Literal::default();
     let mut last = ("", GROUND);
     let mut names = HashMap::with_capacity(counts.elements);
+    let mut pins = Vec::new();
+    let mut order = Vec::with_capacity(counts.elements);
+    let mut directives = Vec::new();
     let mut location = location(0);
     for (line, (s, grouped_card)) in lines.iter().enumerate() {
         if s.is_empty() {
             continue;
         }
-        let mut grouped = None;
-        words.clear();
-        // Without grouping or field separators the full lexer produces
-        // exactly the same fields as split_whitespace, including Unicode.
-        if *grouped_card && field_syntax(s) {
-            let kind = s.as_bytes()[0];
-            let fields =
-                hierarchy::fields_with_pins(s, 1..hierarchy::pin_limit(kind).saturating_add(1))?;
-            let (pins, count) = hierarchy::instance_fields(kind, &fields[1..])?;
-            grouped = count;
-            words.push(fields[0]);
-            words.extend_from_slice(&pins);
-        } else {
-            words.extend(s.split_whitespace());
-        }
+        let grouped = compact_fields(s, *grouped_card, &mut words)?;
         let w = &words;
         if w.is_empty()
             || w[0].starts_with('*')
@@ -2175,6 +2253,43 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let deck = hierarchy::parse_untitled(input)?;
             return deck.check_output(deck.builtin_builder()?.build()?);
         }
+        if w[0].starts_with('.') {
+            directives.push((w[0], line, 0));
+            continue;
+        }
+        // Use the very same pin grammar as the value pass. In particular
+        // neither a BJT model nor a branch control is a voltage terminal.
+        let kind = w[0].as_bytes()[0];
+        let count = match kind {
+            b'q' => bjt_pin_count(
+                &w[1..],
+                grouped,
+                |s| models.contains_key(s),
+                |s| eval(s).is_ok(),
+            )
+            .map_err(|e| error(format!("line {}: {e}", line + 1)))?,
+            b'j' => 3,
+            b'o' => w.len().saturating_sub(2),
+            b'e' | b'g' if w.get(3) == Some(&"poly") => {
+                let poly = hierarchy::linear_poly(&w[1..])
+                    .map_err(|e| error(format!("line {}: {e}", line + 1)))?;
+                pins.extend(poly.pins);
+                0
+            }
+            b'e' | b'g' | b's' | b't' => 4,
+            _ => 2,
+        };
+        pins.extend(w.iter().skip(1).take(count).copied());
+        order.push((w[0], line, capacitor_count));
+        capacitor_count += usize::from(kind == b'c');
+    }
+    bind_terminals(&mut b, pins.into_iter());
+    order.sort_unstable_by_key(|&(name, ..)| name);
+    for (_, line, capacitor_count) in directives.into_iter().chain(order) {
+        let (s, grouped_card) = &lines[line];
+        let grouped = compact_fields(s, *grouped_card, &mut words)?;
+        let w = &words;
+        location.line = line + 1;
         let parse = || -> Result<()> {
             if w[0] == ".nodeset" {
                 return hierarchy::nodeset(
@@ -2204,6 +2319,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             if w.len() < 3 {
                 return Err(error("missing terminals"));
             }
+            b.begin_instance(line);
             let p = terminal(&mut b, w[1], &location, &mut last);
             let n = terminal(&mut b, w[2], &location, &mut last);
             let args = &w[3..];
@@ -2501,8 +2617,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         };
         let mut parse = parse;
         parse().map_err(|e| error(format!("line {}: {e}", line + 1)))?;
-        capacitor_count += usize::from(w[0].starts_with('c'));
     }
+    b.finish_instances();
     for (device, control, loc) in branch_controls {
         device
             .bind(&mut b, control)
@@ -2827,6 +2943,8 @@ pub struct StbSweep {
 }
 #[derive(Clone, Debug, Default)]
 pub struct SpiceDeck {
+    // Only the restart reader may request the pre-SlotMap row layout.
+    legacy_checkpoint_order: bool,
     /// A top-level SPICE terminal used the GND spelling of node zero.
     pub named_ground: bool,
     pub instance_cells: BTreeMap<String, String>,
@@ -3309,6 +3427,25 @@ impl crate::Circuit {
 }
 
 impl SpiceDeck {
+    /// Flat cards in numerical assembly order, paired with the original
+    /// ordinal for clients that keep their reports in declaration order.
+    pub fn assembly_order(&self) -> Vec<(usize, &SpiceElement)> {
+        let mut cards: Vec<_> = self.elements().iter().enumerate().collect();
+        if !self.legacy_checkpoint_order {
+            cards.sort_unstable_by_key(|(_, e)| &e.name);
+        }
+        cards
+    }
+
+    /// Recreate the first-use indices of an old checkpoint for a retry
+    /// after a layout mismatch. The checkpoint reader must still verify
+    /// both fingerprints and the complete payload before accepting it.
+    pub fn for_legacy_checkpoint(&self) -> Self {
+        let mut deck = self.clone();
+        deck.legacy_checkpoint_order = true;
+        deck
+    }
+
     /// Compare the elaborated data outside the flat primitive cards. The
     /// parameter environment and hierarchy are inputs to elaboration. Callers
     /// differentiating those inputs must compare `elements()` separately.
@@ -3532,8 +3669,10 @@ impl SpiceDeck {
     fn elements_mut(&mut self) -> &mut [SpiceElement] {
         if !self.expansion.is_empty() {
             self.elements = self.flat_view.take().unwrap_or_else(|| self.flatten());
-            self.expansion = Default::default();
         }
+        // Even a flat deck caches its terminal arena in the expansion.
+        // Removing a branch or rewiring a pin can change the set of rows.
+        self.expansion = Default::default();
         &mut self.elements
     }
 
@@ -3942,7 +4081,8 @@ impl SpiceDeck {
             .build()
     }
 
-    pub(crate) fn builtin_builder(&self) -> Result<CircuitBuilder> {
+    /// Build a deck using only built-in devices. Reject external model libraries.
+    pub fn builtin_builder(&self) -> Result<CircuitBuilder> {
         let reject = || error("native libraries require the explicit deck builder");
         if !self.libraries.is_empty() {
             return Err(reject());
@@ -4016,8 +4156,12 @@ impl SpiceDeck {
             }
         }
         b.reserve_spice(&counts, branch_switch);
-        if !self.expansion.is_empty() {
-            b.share_names(self.terminal_names()?);
+        if !self.elements.is_empty() || !self.expansion.is_empty() {
+            let terminals = self.terminal_names()?;
+            b.share_names(terminals.clone());
+            if !self.legacy_checkpoint_order {
+                bind_terminals(&mut b, terminals.iter().map(|(name, _)| name));
+            }
         }
         b.initial_conditions.reserve(self.ic.len());
         // Resolve instance.local ICs only for requested paths. A real net
@@ -4028,8 +4172,6 @@ impl SpiceDeck {
                 internal_ic.entry(path).or_default().push(local);
             }
         }
-        let mut ordinal = 0;
-        let mut capacitor_count = 0;
         let mut branch_controls = Vec::with_capacity(counts.branch_controls);
         // Bind each referenced native card once, in first-use order. The
         // qualified key also distinguishes shadowed subcircuit models.
@@ -4037,9 +4179,10 @@ impl SpiceDeck {
         self.expansion.stamp(
             &self.elements,
             &mut b,
+            self.legacy_checkpoint_order,
             |b, element: hierarchy::ElementView| {
-                let polar = self.ac_polar(ordinal);
-                ordinal += 1;
+                b.begin_instance(element.ordinal);
+                let polar = self.ac_polar(element.ordinal);
                 let name = element.name;
                 // Some device laws read ambient directly from the builder.
                 // Always start from the deck value, even after a local stamp.
@@ -4061,9 +4204,8 @@ impl SpiceDeck {
                     )
                     .map_err(|e| located(loc, e))?;
                 }
-                let cap_index = capacitor_count;
+                let cap_index = element.cap_index;
                 let cap_ic = if element.kind == 'c' {
-                    capacitor_count += 1;
                     self.capacitor_ic
                         .get(name)
                         .map(|&volts| (cap_index, name, volts))
@@ -4439,6 +4581,7 @@ impl SpiceDeck {
             },
         )?;
         b.temp_c = Some(temp);
+        b.finish_instances();
         // The caller can still add branches, including file-backed voltage
         // sources. Resolve controls once the builder has the entire circuit.
         b.branch_controls = branch_controls;
@@ -4958,6 +5101,25 @@ mod lowering_tests {
                     let circuit = parse_netlist(&cards)?;
                     let stored = circuit.node("stored").unwrap();
                     let out = circuit.node("out").unwrap();
+                    // E1/H1 sort before Vin at the root and after it in X1.
+                    // Compare every state and adjoint in the same logical order.
+                    let mut rows = vec![
+                        out,
+                        circuit.node("rail").unwrap(),
+                        circuit.node("ref").unwrap(),
+                        stored,
+                        circuit
+                            .node("tap")
+                            .or_else(|| circuit.node("x1.tap"))
+                            .unwrap(),
+                    ];
+                    for name in ["e1", "h1", "vin", "vref", "vsense"] {
+                        rows.extend(
+                            circuit
+                                .branch(name)
+                                .or_else(|| circuit.branch(&format!("x1.{name}"))),
+                        );
+                    }
                     let config = Config {
                         method: crate::Method::BackwardEuler,
                         initial_step: 1e-12,
@@ -4978,8 +5140,11 @@ mod lowering_tests {
                     let bits: Vec<_> = heat
                         .samples
                         .iter()
-                        .flat_map(|s| s.state.iter().chain(&s.lambda))
-                        .map(|v| v.to_bits())
+                        .flat_map(|s| [&s.state[..], &s.lambda[..]])
+                        .flat_map(|x| {
+                            assert_eq!(x.len(), rows.len());
+                            rows.iter().map(move |row| x[row.0].to_bits())
+                        })
                         .collect();
                     assert_eq!(
                         &bits,
@@ -5013,12 +5178,201 @@ mod lowering_tests {
         Ok(())
     }
 
+    #[derive(Debug, PartialEq)]
+    struct Trajectory {
+        op: Vec<u64>,
+        ac: Vec<[u64; 2]>,
+        waveform: Vec<u64>,
+        digest: u64,
+    }
+
+    fn trajectory(cards: &str, workers: usize) -> Result<Trajectory> {
+        let c = parse_netlist(cards)?;
+        c.set_osdi_workers(workers);
+        let op = c
+            .dc(0., &Backend::Auto)?
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+        let sweep = AcSweep {
+            scale: AcScale::Lin,
+            points: 3,
+            start: 1e6,
+            stop: 1e9,
+        };
+        let ac = c
+            .ac_sweep(&sweep, &Backend::Auto)?
+            .into_iter()
+            .flat_map(|point| point.x)
+            .map(|v| [v.re.to_bits(), v.im.to_bits()])
+            .collect();
+        let config = Config {
+            initial_step: 2e-12,
+            max_step: 20e-12,
+            osdi_workers: workers,
+            observe_trajectory_hash: true,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        let mut waveform = Vec::new();
+        while sim.time < 200e-12 {
+            let (step, _) = sim.step(200e-12)?;
+            waveform.extend([step.start, step.middle, step.end].map(f64::to_bits));
+            for state in [&step.first[..], &step.stage[..], &step.last[..]] {
+                waveform.extend(state.iter().map(|v| v.to_bits()));
+            }
+        }
+        let digest = sim.trajectory_digest().expect("complete trajectory");
+        Ok(Trajectory {
+            op,
+            ac,
+            waveform,
+            digest,
+        })
+    }
+
+    #[test]
+    fn cancellation_follows_paths_across_device_families() -> Result<()> {
+        // D1 contributes a small tangent before Ga and Gz cancel. Only
+        // R1 survives. In AC and DC, Ib falls between Ia
+        // and Iz and rounds away. Gm aliases its two control terminals.
+        let cards = "R1 y 0 1
+Gz y 0 y 0 -1e20
+Ia 0 y 1e20 AC 1e20
+Ga y 0 y 0 1e20
+Iz y 0 1e20 AC 1e20
+D1 y 0 1p 0.026
+Ib 0 y 1 AC 1
+Gm y 0 y y 2";
+        for input in [
+            cards.to_owned(),
+            cards.lines().rev().collect::<Vec<_>>().join("\n"),
+        ] {
+            let c = parse_netlist(&input)?;
+            let x = c.dc(0., &Backend::Auto)?;
+            let y = c.node("y").unwrap().0;
+            assert_eq!(x[y].to_bits(), 0);
+            let (g, _) = c.jacobians(0., &x)?;
+            assert_eq!(g.get(y, y).to_bits(), 1f64.to_bits());
+            let sweep = AcSweep {
+                scale: AcScale::Lin,
+                points: 1,
+                start: 1.,
+                stop: 1.,
+            };
+            let v = c.ac_sweep(&sweep, &Backend::Auto)?[0].x[y];
+            assert_eq!([v.re.to_bits(), v.im.to_bits()], [0, 0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_slots_100_shuffles_dc_ac_transient() -> Result<()> {
+        // Exercise the compact reader, the literal MOS array path and
+        // repeated hierarchy with shared ports, junctions and private rows.
+        let model = ".model nf nmos level=1 vto=0.35 kp=150u lambda=0.02";
+        let cell = format!(
+            "{model}
+.model dj d(is=1e-14 rs=2 cjo=5f)
+.option rshunt=1e12 cshunt=1e-17
+.subckt inv g y v
+Rload v y 2k
+M1 y g 0 0 nf w=4u l=1u
+D1 y 0 dj
+C1 y 0 20f
+.ends"
+        );
+        let drive = "Vin in 0 PWL(0 0.1 40p 0.1 80p 0.95 200p 0.95) AC 1";
+        // Eight full device chunks make worker dispatch observable even
+        // on this two-node netlist. Distinct junction areas share one row.
+        let mut bank = String::from("Rb in out 1k\nCb out 0 1p\n");
+        for i in 0..1024 {
+            writeln!(bank, "D{i} 0 out db area={}", i % 7 + 1).unwrap();
+        }
+        let mut seed = 0x7801_f00d_u64;
+        for (header, body) in [
+            ("", "Rin in out 100\nRa out 0 1k\nRb out 0 20k\nRc out 0 3k\nC1 out 0 1p\nC2 in out 20f\nIa 0 out 1u AC 1m\nIz out 0 0.3u AC 0.1m"),
+            (model, "Vdd rail 0 1\nRz rail out 3k\nCa out 0 50f\nMa out in 0 0 nf w=4u l=1u\nMb out in 0 0 nf w=1u l=1u\nMc out in 0 0 nf w=2u l=1u\nMd out in 0 0 nf w=3u l=1u"),
+            (cell.as_str(), "Vdd rail 0 1\nXz in out rail inv\nXa in mid rail inv\nXb mid out rail inv\nC2 mid out 10f\nGtie out 0 mid mid 1u\nF1 out 0 Vdd 0.01"),
+            (".model db d(is=1e-18 cjo=1e-18)", bank.as_str()),
+        ] {
+            let mut cards: Vec<_> = body.lines().chain([drive]).collect();
+            let deck = |cards: &[&str]| format!("{header}\n{}", cards.join("\n"));
+            let reference = trajectory(&deck(&cards), 1)?;
+            assert!(!reference.waveform.is_empty());
+            for shuffle in 0..100 {
+                for i in (1..cards.len()).rev() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    cards.swap(i, (seed % (i as u64 + 1)) as usize);
+                }
+                let input = deck(&cards);
+                for workers in [1, 4, 8] {
+                    let actual = trajectory(&input, workers)?;
+                    assert_eq!(actual.op, reference.op, "DC {shuffle} {workers}T\n{input}");
+                    assert_eq!(actual.ac, reference.ac, "AC {shuffle} {workers}T\n{input}");
+                    assert_eq!(actual.digest, reference.digest, "hash {shuffle} {workers}T\n{input}");
+                    assert_eq!(actual.waveform, reference.waveform, "waveform {shuffle} {workers}T");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inverter_print_grid_matches_v076_codes_and_edges() -> Result<()> {
+        // base/v0.76.0, sim --probe 'v(out)', midpoint crossings linearly
+        // interpolated between adjacent 100 ps print samples.
+        let deck = parse_spice_str(
+            include_str!("../../../tests/pdk_qual/decks/cmos_inverter.sp"),
+            None,
+        )?;
+        let (period, stop) = deck.tran.unwrap();
+        let circuit = deck.builtin_builder()?.build()?;
+        let out = circuit.node("out").unwrap();
+        let mut sim = Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
+        let mut samples = Vec::new();
+        while sim.time < stop {
+            let (step, _) = sim.step(stop)?;
+            loop {
+                let t = period * (samples.len() + 1) as f64;
+                if t > step.end {
+                    break;
+                }
+                samples.push(step.node_at(out, (t - step.start) / (step.end - step.start)));
+            }
+        }
+        let codes: String = samples
+            .iter()
+            .map(|&v| if v >= 0.9 { '1' } else { '0' })
+            .collect();
+        assert_eq!(codes, "1111111111000000000000000111111111111111");
+        let edges = samples
+            .windows(2)
+            .enumerate()
+            .filter(|(_, s)| (s[0] >= 0.9) != (s[1] >= 0.9))
+            .map(|(i, s)| (i as f64 + 1. + (0.9 - s[0]) / (s[1] - s[0])) * period * 1e12);
+        for (ps, reference) in edges.zip([1027.2110411705667, 2527.2077218176673]) {
+            assert!((ps - reference).abs() <= 0.05, "{ps} ps vs {reference} ps");
+        }
+        Ok(())
+    }
+
     const STAGES: usize = 12;
 
     fn rc_ladders() -> Result<[Circuit; 4]> {
-        // Stamp the reference directly, with no deck capacity hints. A zero-volt
-        // probe in every stage interleaves branch rows with first-use nodes.
+        // Allocate the direct reference by canonical terminal and branch
+        // names. The hierarchy spells tap<i> as x<i>.tap.
         let mut b = CircuitBuilder::new();
+        let mut nodes: Vec<_> = (0..=STAGES)
+            .map(|i| format!("n{i}"))
+            .chain((1..=STAGES).map(|i| format!("tap{i}")))
+            .collect();
+        nodes.sort();
+        for name in &nodes {
+            b.node(name);
+        }
         let mut input = b.node("n0");
         b.voltage(input, GROUND, Source::Pwl(vec![(0., 0.25), (1e-9, 1.)]));
         let mut flat = String::from("Vin n0 0 PWL(0 0.25 1e-9 1)\n");
@@ -5029,7 +5383,6 @@ mod lowering_tests {
             let tap = b.node(&format!("tap{i}"));
             b.resistor(input, tap, 100.);
             input = b.node(&format!("n{i}"));
-            b.voltage(tap, input, Source::Dc(0.));
             b.capacitor(input, GROUND, 1e-12);
             let prev = i - 1;
             writeln!(
@@ -5038,6 +5391,13 @@ mod lowering_tests {
             )
             .unwrap();
             writeln!(hierarchy, "X{i} n{prev} n{i} stage").unwrap();
+        }
+        let mut stages: Vec<_> = (1..=STAGES).collect();
+        stages.sort_by_key(|i| i.to_string());
+        for &i in &stages {
+            let tap = b.node(&format!("tap{i}"));
+            let output = b.node(&format!("n{i}"));
+            b.voltage(tap, output, Source::Dc(0.));
         }
         b.resistor(input, GROUND, 1200.);
         for deck in [&mut flat, &mut hierarchy] {
@@ -5054,15 +5414,19 @@ mod lowering_tests {
         ];
         assert!(nested.flat_view.get().is_none());
         for (j, circuit) in circuits.iter().enumerate().skip(1) {
-            assert_eq!(circuit.branch("vin"), Some(Node(1)));
-            for i in 1..=STAGES {
+            assert_eq!(circuit.branch("vin"), Some(Node(nodes.len())));
+            for (rank, i) in stages.iter().enumerate() {
                 let probe = if j == 3 {
                     format!("x{i}.vs")
                 } else {
                     format!("vs{i}")
                 };
-                assert_eq!(circuit.node(&format!("n{i}")), Some(Node(3 * i)));
-                assert_eq!(circuit.branch(&probe), Some(Node(3 * i + 1)));
+                let node = format!("n{i}");
+                assert_eq!(
+                    circuit.node(&node),
+                    Some(Node(nodes.binary_search(&node).unwrap()))
+                );
+                assert_eq!(circuit.branch(&probe), Some(Node(nodes.len() + rank + 1)));
             }
         }
         Ok(circuits)
@@ -5075,7 +5439,7 @@ mod lowering_tests {
             for circuit in rc_ladders()? {
                 circuit.set_osdi_workers(workers);
                 let dc = circuit.dc(0., &Backend::Auto)?;
-                assert!((dc[3 * STAGES] - 0.125).abs() < 1e-8);
+                assert!((dc[circuit.node(&format!("n{STAGES}")).unwrap().0] - 0.125).abs() < 1e-8);
                 let bits: Vec<_> = dc.into_iter().map(f64::to_bits).collect();
                 assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
             }
@@ -5095,6 +5459,7 @@ mod lowering_tests {
                     adaptive: false,
                     ..Config::default()
                 };
+                let out = circuit.node(&format!("n{STAGES}")).unwrap();
                 let mut sim = Simulator::new(circuit, config, vec![], true)?;
                 let mut trace = Vec::new();
                 while sim.time < 2e-9 {
@@ -5104,7 +5469,7 @@ mod lowering_tests {
                         trace.extend(state.iter().map(|v| v.to_bits()));
                     }
                 }
-                assert!(sim.voltage(Node(3 * STAGES)) > 0.125);
+                assert!(sim.voltage(out) > 0.125);
                 assert_eq!(&trace, reference.get_or_insert_with(|| trace.clone()));
             }
         }

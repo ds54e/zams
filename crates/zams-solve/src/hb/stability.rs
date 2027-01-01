@@ -2242,7 +2242,7 @@ fn dissipative_wave_load(
     // Line current columns contain the incidence directly. Power-wave
     // ports stamp I = 2a/sqrt(Z) - V/Z, a = V/sqrt(Z) - b. Undo
     // the local -1/Z stamp before checking the physical termination.
-    let mut load = g.clone();
+    let mut load = Matrix::clone(g);
     if !core.devices.is_empty() && !junction_damping(c, orbit, &mut load) {
         return false;
     }

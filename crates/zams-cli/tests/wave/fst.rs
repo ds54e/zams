@@ -315,7 +315,7 @@ fn xwf2_to_fst_preserves_binary_control_bytes_and_wide_ticks() {
     w.finish().unwrap();
     let bytes = fs::read(f.0.join(input)).unwrap();
     assert_eq!(&bytes[16..20], &5u32.to_le_bytes());
-    let mut reader = zams_cli::xwf2::Reader::open(Cursor::new(bytes)).unwrap();
+    let mut reader = zams_cli::zwf::Reader::open(Cursor::new(bytes)).unwrap();
     assert_eq!(reader.labels()[0], "v(µ)");
     assert_eq!(reader.samples(0, 0..1).unwrap()[0].to_le_bytes(), payload);
 

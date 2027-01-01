@@ -2601,7 +2601,7 @@ fn failed_recording_preserves_previous_waveform_and_library() {
     }
     assert_eq!(fs::read_to_string(d.0.join("part.lib")).unwrap(), part);
     let published = fs::read(d.0.join("run.wave")).unwrap();
-    assert!(published.starts_with(zams_cli::xwf2::MAGIC));
+    assert!(published.starts_with(zams_cli::zwf::MAGIC));
     let failure = d.run("sim", &["--probe", "v(missing)", "--wave-out", "run.wave"]);
     assert!(!failure.status.success());
     assert_eq!(fs::read(d.0.join("run.wave")).unwrap(), published);
@@ -3212,7 +3212,7 @@ fn accepted_restart_emits_only_new_endpoints() {
     );
     let read = |name| {
         let mut reader =
-            zams_cli::xwf2::Reader::open(fs::File::open(d.0.join(name)).unwrap()).unwrap();
+            zams_cli::zwf::Reader::open(fs::File::open(d.0.join(name)).unwrap()).unwrap();
         let rows = reader.run_rows(0).unwrap();
         let times = reader.samples(0, rows.clone()).unwrap();
         times
@@ -7438,7 +7438,7 @@ fn accepted_grid_restart_at_tstop_writes_an_empty_run() {
         ],
     ));
     let mut wave =
-        zams_cli::xwf2::Reader::open(fs::File::open(d.0.join("suffix.zwf")).unwrap()).unwrap();
+        zams_cli::zwf::Reader::open(fs::File::open(d.0.join("suffix.zwf")).unwrap()).unwrap();
     assert_eq!(wave.labels(), ["time_s", "v(out)"]);
     assert_eq!(wave.run_count(), 1);
     assert_eq!(wave.rows(), 0);
@@ -16162,7 +16162,7 @@ MP c b vdd vdd p w={}u l=1u
         let run = |threads| trap_wave(&deck, "v(c),i(vdd)", threads).1;
         let serial = run("1");
         assert!(serial == run("4"));
-        let mut wave = zams_cli::xwf2::Reader::open(std::io::Cursor::new(serial)).unwrap();
+        let mut wave = zams_cli::zwf::Reader::open(std::io::Cursor::new(serial)).unwrap();
         let rows = wave.run_rows(0).unwrap();
         let times = wave.samples(0, rows.clone()).unwrap();
         let volts = wave.samples(1, rows).unwrap();
@@ -18861,7 +18861,11 @@ fn issue_1315_osdi_n_and_m_cards_follow_the_same_channel() {
 fn issue_0901_bjt_parasitic_pins_end_before_instance_options() {
     let source = include_str!("../../../../tests/fixtures/issues/0901/m.sp");
     let wire = include_str!("../../../../tests/fixtures/issues/0901/wire.spef");
-    let hand = source.replace("Q1 col base", "Rw base b1 10\nQ1 col b1");
+    // The extracted base pins are qualified names after the collector.
+    // Use the same canonical row permutation for the hand-wired oracle.
+    let hand = source
+        .replace("Q1 col base", "Rw base b1 10\nQ1 col b1")
+        .replace("col", "a_col");
     let expected = output(Deck::new(&hand).run("dc", &["--probe", "i(vcc)"]));
     for card in [
         "qmod m=2",
@@ -20449,7 +20453,8 @@ simulator lang=spice
     );
     assert_eq!(
         simulate("I1 0 i 1m\nL1 i 0 1u Rser=100 m=2 ic=0.1m", "uic"),
-        simulate("I1 0 i 1m\nRs i x 100 m=2\nL1 x 0 1u m=2 ic=0.1m", "uic")
+        // The generated series node sorts before i.
+        simulate("I1 0 i 1m\nRs i a 100 m=2\nL1 a 0 1u m=2 ic=0.1m", "uic")
     );
 }
 

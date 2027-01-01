@@ -7,7 +7,7 @@ on:
     - cron: '0 18 * * *' # 03:00 JST
 
 concurrency:
-  group: windows-full-${{ github.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -26,14 +26,14 @@ jobs:
     outputs:
       duplicate: ${{ steps.check.outputs.duplicate }}
     steps:
-      # Concurrency serializes runs. Skip a queued push/dispatch only after
-      # the other event actually passed the matrix on this same commit.
+      # A release push cannot satisfy the main-only release gate. Never let
+      # such a run suppress a main dispatch on the same commit.
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then exit 0; fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/heads/main ]]; then exit 0; fi
           api="repos/$GITHUB_REPOSITORY/actions"
           runs=$(gh api --paginate "$api/workflows/windows-full.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" |
             jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg event "$GITHUB_EVENT_NAME" '
@@ -45,7 +45,7 @@ jobs:
             if gh api --paginate "$api/runs/$run/jobs?filter=latest&per_page=100" |
               jq -se '[.[].jobs[] | select(.conclusion == "success") | .name] as $passed
                 | ["cli-0", "cli-1", "cli-2", "cli-3", "cli-4", "cli-5", "cli-6",
-                   "solve-lib", "solve-int-a", "solve-int-b", "solve-int-c", "workspace"]
+                   "solve-lib-a", "solve-lib-b", "solve-int-a", "solve-int-b", "solve-int-c", "workspace"]
                 | (map("test-windows (" + . + ")") - $passed) == []'; then
               echo "Windows Full already passed in run $run"
               echo "duplicate=true" >> "$GITHUB_OUTPUT"
@@ -60,9 +60,9 @@ jobs:
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      # Keep the CLI targets and complementary suite filters in sync with Public CI.
+      # Test the complete Cargo target inventory independently of the Linux assignments.
       matrix:
-        leg: [cli-0, cli-1, cli-2, cli-3, cli-4, cli-5, cli-6, solve-lib, solve-int-a, solve-int-b, solve-int-c, workspace]
+        leg: [cli-0, cli-1, cli-2, cli-3, cli-4, cli-5, cli-6, solve-lib-a, solve-lib-b, solve-int-a, solve-int-b, solve-int-c, workspace]
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -142,18 +142,9 @@ jobs:
         if: matrix.leg == 'cli-1'
         shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $rc = 0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core `
             -- front:: m45_info_captab:: m46_study:: m47_crystal_resonator:: --test-threads=4
-          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
-          cargo test --offline --locked --no-fail-fast -p zams-cli `
-            --test suite_l10_dogfood --test v0490_hardening_b --test suite_l7_v012 `
-            --test bjt_osdi_adjoint_cli --test v0440_shared_tape_mc --test v0440_rom_export `
-            --test determinism_cert_cli --test ac_recycling --test saltation_swcap_cli `
-            -- --test-threads=4
-          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
-          exit $rc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test zams-cli (cli-2) on Windows x64
         if: matrix.leg == 'cli-2'
         shell: pwsh
@@ -188,6 +179,8 @@ jobs:
         if: matrix.leg == 'cli-5'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $rc = 0
           cargo test --offline --locked --no-fail-fast -p zams-cli `
             --test emir_pdn_scaling --test dwr_transient_cli --test six_sigma_cli `
             --test v032_finfet_gan_osdi --test v020_pdk_install_doctor --test v0490_pdk_hardening `
@@ -195,7 +188,14 @@ jobs:
             --test fork_study_cli --test sp_noise_sens --test v012_gui_op_dc_raw `
             --test v0420_cosim_isolation --test v0380_cosim_power --test v014_pdk_install `
             -- --test-threads=4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test suite_l10_dogfood --test v0490_hardening_b --test suite_l7_v012 `
+            --test bjt_osdi_adjoint_cli --test v0440_shared_tape_mc --test v0440_rom_export `
+            --test determinism_cert_cli --test ac_recycling --test saltation_swcap_cli `
+            -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          exit $rc
       - name: Test zams-cli (cli-6) on Windows x64
         if: matrix.leg == 'cli-6'
         shell: pwsh
@@ -209,20 +209,33 @@ jobs:
             --test v0400_frozen_stb --test rom_methods `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # Keep the cfg(test) library build separate from the integration and doc tests.
-      - name: Test zams-solve library on Windows x64
-        if: matrix.leg == 'solve-lib'
+      # The filters are ORed. Skipping those same modules selects the exact complement.
+      - name: Test zams-solve library shard A on Windows x64
+        if: matrix.leg == 'solve-lib-a'
         shell: pwsh
         run: |
-          cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- --test-threads=4
+          $tests = cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- --list --format terse circuit:: netlist::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # Isolate the two slow suites. The workflow tests compare all three lists with Cargo.
+          $count = @($tests | Where-Object { $_ -match ': test$' }).Count
+          if ($count -lt 100) { throw "solve-lib-a selected only $count tests" }
+          cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- circuit:: netlist:: --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test zams-solve library shard B on Windows x64
+        if: matrix.leg == 'solve-lib-b'
+        shell: pwsh
+        run: |
+          $tests = cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- --list --format terse --skip circuit:: --skip netlist::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $count = @($tests | Where-Object { $_ -match ': test$' }).Count
+          if ($count -lt 100) { throw "solve-lib-b selected only $count tests" }
+          cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- --skip circuit:: --skip netlist:: --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test zams-solve integration shard A on Windows x64
         if: matrix.leg == 'solve-int-a'
         shell: pwsh
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-solve `
-            --test suite_l1_core --test suite_l4_solver_core --test v0490_incremental_cache_turbo `
+            --test suite_l1_core --test v0490_incremental_cache_turbo `
             --test v0490_linear_complex_partition_turbo --test v0490_lti_modal_ac_noise --test v0490_osdi_shadow_prove_turbo `
             --test v0490_passive_fit_step_turbo --test v0490_passive_transient_turbo --test v0490_pz_emir_turbo `
             --test v0490_sparse_lu_turbo --test v0490_sparse_ordering_solveplan_turbo `
@@ -235,7 +248,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $rc = 0
           cargo test --offline --locked --no-fail-fast -p zams-solve `
-            --test suite_l3_speed --test v0460_native_bsim4_soa --test v0490_bsim4_soa_turbo `
+            --test suite_l3_speed --test suite_l4_solver_core --test v0460_native_bsim4_soa --test v0490_bsim4_soa_turbo `
             --test v0490_ccc_multirate_activity_turbo --test v0490_checkpoint_io_turbo --test v0490_checkpoint_sens_turbo `
             --test v0490_circuits_suite --test v0490_condense_second_rom_turbo --test v0490_dormancy_stepladder_turbo `
             --test v0490_hb_ppv_hotport_turbo --test v0490_hb_qp_sensitivity_turbo --test v0490_hb_resonator_tangent_turbo `
@@ -270,3 +283,17 @@ jobs:
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
           exit $rc
+
+  windows-full-gate:
+    needs: [prior-run, test-windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every Windows Full job to succeed
+        env:
+          PRIOR_RUN: ${{ needs.prior-run.result }}
+          TEST_WINDOWS: ${{ needs.test-windows.result }}
+        run: |
+          set -euo pipefail
+          test "$PRIOR_RUN" = success
+          test "$TEST_WINDOWS" = success

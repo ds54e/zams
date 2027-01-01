@@ -1,7 +1,5 @@
 name: Release binaries
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       promote_dry_run_id:
@@ -15,6 +13,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -27,13 +29,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: read
     outputs:
       release_tag: ${{ steps.tag.outputs.release_tag }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Check the selected commit, workspace pins and benchmark seal
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/workspace_lock.py
+          (cd docs && sha256sum -c --strict status.sha256)
       - name: Derive the archive tag and check the workspace version
         env:
           PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
@@ -42,83 +49,25 @@ jobs:
         run: |
           set -euo pipefail
           workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            if [[ -n "${PROMOTE_DRY_RUN_ID:-}" ]]; then
-              RELEASE_TAG=${PROMOTE_TAG:?promote_tag is required for promotion}
-              [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            else
-              RELEASE_TAG="v${workspace}-rc.0"
-            fi
+          [[ "$workspace" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '%s' "$workspace" | cmp - VERSION
+          if [[ -n "$PROMOTE_DRY_RUN_ID" ]]; then
+            RELEASE_TAG=${PROMOTE_TAG:?promote_tag is required for promotion}
+            test "$RELEASE_TAG" = "v$workspace"
           else
-            RELEASE_TAG="$GITHUB_REF_NAME"
+            RELEASE_TAG="v${workspace}-rc.0"
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.77.1 or v0.77.1-rc.1" >&2
-            exit 1
-          fi
-          version=${RELEASE_TAG#v}
-          test "${version%%-rc.*}" = "$workspace"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-      - name: Require Public CI and Windows Full on the selected commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          sha=$(gh api "$repo/commits/$GITHUB_SHA" --jq .sha)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          # Each workflow needs one complete run. Never pool jobs across runs.
-          require_run() {
-            local workflow=$1 endpoint=$2 runs run
-            shift 2
-            runs=$(gh api --paginate "$endpoint" |
-              jq -r --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" --arg workflow "$workflow" '
-                .workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo
-                  and .status == "completed" and .conclusion == "success")
-                | select(
-                    if $workflow == "public-ci.yml" then
-                      (.event == "push" or .event == "workflow_dispatch") and
-                      (.head_branch == "main" or ((.head_branch // "") | startswith("release/")))
-                    else
-                      .event == "workflow_dispatch" or (.event == "schedule" and .head_branch == "main") or
-                      (.event == "push" and ((.head_branch // "") | startswith("release/")))
-                    end)
-                | .id')
-            for run in $runs; do
-              if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
-                jq -se --args '
-                  [.[].jobs[] | select(.conclusion == "success") | .name] as $passed
-                  | ($ARGS.positional - $passed) == []' "$@"; then
-                echo "$workflow passed for $sha in run $run"
-                return 0
-              fi
-            done
-            echo "No complete successful $workflow run for $sha" >&2
-            return 1
-          }
-          require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "ci-gate" "embedded" "check-windows-cross" "release" "test-macos" \
-            "test (solve-a)" "test (solve-b)" "test (solve-c)" "test (solve-d)" \
-            "test (cli-0)" "test (cli-1)" "test (cli-2)" "test (cli-3)" "test (cli-4)" \
-            "test (cli-5)" "test (cli-6)" \
-            "test-windows (curated)" "test-windows (curated-integration)" "test-windows (static-release-smoke)" \
-            "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
-          require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "prior-run" \
-            "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" \
-            "test-windows (cli-3)" "test-windows (cli-4)" "test-windows (cli-5)" "test-windows (cli-6)" \
-            "test-windows (solve-lib)" "test-windows (solve-int-a)" "test-windows (solve-int-b)" \
-            "test-windows (solve-int-c)" "test-windows (workspace)"
 
   build:
     name: build (${{ matrix.package }}, ${{ matrix.platform.os }}-${{ matrix.platform.arch }})
     needs: preflight
-    if: github.event_name == 'push' || inputs.promote_dry_run_id == ''
+    if: inputs.promote_dry_run_id == ''
     permissions:
       contents: read
     strategy:
       matrix:
-        package: [cli, cosim-veryl, cosim-celox]
+        package: [cli, cosim-veryl, cosim-celox, cosim-xezim]
         platform:
           - os: linux
             arch: x86_64
@@ -128,9 +77,13 @@ jobs:
             arch: aarch64
             manylinux_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
             runner: ubuntu-24.04-arm
-          - os: windows
+          - &windows
+            os: windows
             arch: x86_64
             runner: windows-latest
+        exclude:
+          - package: cosim-xezim
+            platform: *windows
         # Only the CLI has a native macOS release lane.
         include:
           - package: cli
@@ -190,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD:/src" -w /src -e ARCH -e CARGO_INCREMENTAL -e ZAMS_BUILD_SHA \
-            "$MANYLINUX_IMAGE" scripts/build_linux_release.sh "$PACKAGE"
+            -e RELEASE_REQUIRE_GIT_SHA=1 "$MANYLINUX_IMAGE" scripts/build_linux_release.sh "$PACKAGE"
       - name: Verify Linux CLI and ELF checker
         if: matrix.platform.os == 'linux' && matrix.package == 'cli'
         run: |
@@ -204,6 +157,8 @@ jobs:
           if-no-files-found: error
       - name: Build native macOS and Windows release binaries
         if: matrix.platform.os != 'linux' && matrix.package == 'cli'
+        env:
+          RELEASE_REQUIRE_GIT_SHA: "1"
         shell: bash
         run: |
           set -euo pipefail
@@ -247,31 +202,20 @@ jobs:
               powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
             bin="$RUNNER_TEMP/zams.exe"
           fi
-          expected_ver="${tag#v}"
-          expected_ver="${expected_ver%%-*}"
-          test "$("$bin" --version | tr -d '\r')" = "zams $expected_ver"
-          "$bin" demo --json | "$PYTHON" -c '
-          import json, os, sys
-          result = json.load(sys.stdin)
-          if result["schema"] != "zams.result/3" or result["git_sha"] != os.environ["GITHUB_SHA"]:
-              sys.exit("Archived CLI does not report the release commit in zams.result/3")
-          '
-          if [[ "$TARGET_OS" == "macos" ]]; then
-            "$bin" demo
-            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --json || true)
-            printf '%s\n' "$doctor_out" |
-              jq -e '.schema == "zams.result/3" and .summary.ok == false and .summary.error == "no OSDI engines installed"'
-          fi
-          "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
-          printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"
-          # Native archive-smoke for both Linux architectures, macOS and Windows.
           if [[ "$TARGET_OS" == windows ]]; then
             bin=$(cygpath -m "$bin")
           fi
           export PYTHONUTF8=1
-          python3 scripts/archive_smoke.py --zams "$bin"
+          "$PYTHON" scripts/archive_smoke.py --zams "$bin" --expected-sha "$GITHUB_SHA" \
+            --digest-target "$TARGET_OS-$ARCH"
           cold_home=$(mktemp -d)
           ZAMS_BIN="$bin" HOME="$cold_home" USERPROFILE="$cold_home" ./scripts/check_docs.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: matrix.package == 'cli'
+        with:
+          name: cross-os-digest-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: cross-os-digest-${{ matrix.platform.os }}-${{ matrix.platform.arch }}.txt
+          if-no-files-found: error
       - name: Checksum the tested archive
         if: matrix.package == 'cli'
         shell: bash
@@ -329,13 +273,20 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - &require-ci
+        name: Require successful Public CI and Windows Full runs on the selected commit
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
+        run: python3 scripts/verify_release_ci.py
       - name: Verify the remote refs, cold build attempt and every artifact digest
         env:
           GH_TOKEN: ${{ github.token }}
           PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: python3 scripts/verify_release_promotion.py
-      # Mirror only build outputs into this run. The native jobs rebuild the three runner bundles.
+      # Mirror all seven tested archives, the digest evidence and the inputs for native checks.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: smoke-osdi-x86_64, path: promoted/smoke-osdi-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -353,13 +304,31 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-x86_64, path: promoted/intermediate-cosim-celox-linux-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-xezim-linux-x86_64, path: promoted/intermediate-cosim-xezim-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-veryl-linux-aarch64, path: promoted/intermediate-cosim-veryl-linux-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-aarch64, path: promoted/intermediate-cosim-celox-linux-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: intermediate-cosim-xezim-linux-aarch64, path: promoted/intermediate-cosim-xezim-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-veryl-windows-x86_64, path: promoted/intermediate-cosim-veryl-windows-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-windows-x86_64, path: promoted/intermediate-cosim-celox-windows-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: cross-os-digest-linux-x86_64, path: promoted/cross-os-digest-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: cross-os-digest-linux-aarch64, path: promoted/cross-os-digest-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: cross-os-digest-windows-x86_64, path: promoted/cross-os-digest-windows-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: cross-os-digest-macos-aarch64, path: promoted/cross-os-digest-macos-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cosim-runners-linux-x86_64, path: promoted/release-cosim-runners-linux-x86_64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cosim-runners-linux-aarch64, path: promoted/release-cosim-runners-linux-aarch64/, if-no-files-found: error}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with: {name: release-cosim-runners-windows-x86_64, path: promoted/release-cosim-runners-windows-x86_64/, if-no-files-found: error}
 
   package-cosim-runners:
     name: package-cosim-runners (${{ matrix.platform.os }}-${{ matrix.platform.arch }})
@@ -400,13 +369,29 @@ jobs:
         with:
           name: intermediate-cosim-celox-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: intermediate/cosim-celox
-      - name: Verify both checksums and provenance before extracting runners
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: matrix.platform.os == 'linux'
+        with:
+          name: intermediate-cosim-xezim-linux-${{ matrix.platform.arch }}
+          path: intermediate/cosim-xezim
+      - name: Verify runner checksums and provenance before extraction
         shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           "$PYTHON" scripts/cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            chmod +x runners/zams-xezim
+          fi
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: inputs.promote_dry_run_id != ''
+        with:
+          name: release-cosim-runners-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: dist
       - name: Package and test the archived companion runners
+        env:
+          PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -424,15 +409,36 @@ jobs:
             mkdir -p bundle/LICENSES/xezim
             cp runners/xezim-LICENSE bundle/LICENSES/xezim/LICENSE
             asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
-            (cd bundle && tar -czf "../dist/$asset" -- *)
+            if [[ -z "$PROMOTE_DRY_RUN_ID" ]]; then
+              (cd bundle && tar -czf "../dist/$asset" -- *)
+            fi
             tar -xzf "dist/$asset" -C unpacked
-            cmp runners/xezim-LICENSE unpacked/LICENSES/xezim/LICENSE
-            banner=$(unpacked/zams-xezim -V)
-            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
           else
             asset="zams-cosim-runners-$tag-windows-$ARCH.zip"
-            python -m zipfile -c "dist/$asset" bundle/*
+            if [[ -z "$PROMOTE_DRY_RUN_ID" ]]; then
+              python -m zipfile -c "dist/$asset" bundle/*
+            fi
             python -m zipfile -e "dist/$asset" unpacked
+          fi
+          # Compare the extracted binaries and licenses against the verified inputs in both modes.
+          diff -r bundle unpacked
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            banner=$(unpacked/zams-xezim -V)
+            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
+            if [[ "$ARCH" == "x86_64" ]]; then
+              cat > inverter.sv <<'SV'
+          module inverter;
+            logic a;
+            wire y = ~a;
+            initial begin
+              a = 0; #1 $display("%b -> %b", a, y);
+              a = 1; #1 $display("%b -> %b", a, y);
+            end
+          endmodule
+          SV
+              unpacked/zams-xezim -s inverter inverter.sv | grep ' -> ' > transitions.txt
+              printf '0 -> 1\n1 -> 0\n' | diff -u - transitions.txt
+            fi
           fi
           printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
           for runner in veryl celox; do
@@ -460,8 +466,10 @@ jobs:
           done
       - name: Checksum the tested archive
         shell: bash
+        if: inputs.promote_dry_run_id == ''
         run: *checksum-archive
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: inputs.promote_dry_run_id == ''
         with:
           name: release-cosim-runners-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist/
@@ -518,10 +526,44 @@ jobs:
       needs.package-cosim-runners.result == 'success' && needs.linux-smoke.result == 'success'
     permissions:
       contents: read
+      actions: read
     runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - *require-ci
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: cross-os-digest-*
+          path: digests
+      - name: Compare all four cross-OS digests
+        run: |
+          python3 -I - <<'PY'
+          import re
+          from pathlib import Path
+
+          targets = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64")
+          root = Path("digests")
+          expected = {root / f"cross-os-digest-{target}": target for target in targets}
+          artifacts = set(root.iterdir())
+          if len(artifacts) != 4 or artifacts != expected.keys():
+              raise SystemExit("Expected exactly four CLI digest artifacts")
+          hashes = set()
+          for directory, target in expected.items():
+              path = directory / f"{directory.name}.txt"
+              if list(directory.iterdir()) != [path]:
+                  raise SystemExit(f"Expected only {path}")
+              line = path.read_bytes()
+              if not re.fullmatch(rb"[0-9a-f]{64}  " + target.encode() + rb"\n", line):
+                  raise SystemExit(f"Malformed digest for {target}")
+              print(line.decode(), end="")
+              hashes.add(line.split()[0])
+          if len(hashes) != 1:
+              raise SystemExit("Cross-OS divider digests differ")
+          PY
       - &download-archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -597,8 +639,7 @@ jobs:
   publish:
     if: >-
       !cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&
-      ((github.event_name == 'push' && github.ref_type == 'tag') ||
-       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''))
+      github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''
     needs: [preflight, verify]
     concurrency:
       group: release-publish-${{ needs.preflight.outputs.release_tag }}
@@ -608,12 +649,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - *download-archives
       - *verify-archives
+      - *require-ci
       - name: Sign checksums when a release key is pinned
         if: hashFiles('keys/zams-release.asc') != ''
         working-directory: dist
@@ -631,9 +674,6 @@ jobs:
         run: |
           set -euo pipefail
           VER=${RELEASE_TAG#v}
-          VER=${VER%%-*}
-          flags=()
-          if [[ "$RELEASE_TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           mapfile -t assets < <(awk '{print "dist/" $2}' dist/SHA256SUMS)
           assets+=(dist/SHA256SUMS)
           expected=8
@@ -643,13 +683,11 @@ jobs:
             expected=9
           fi
           check_promotion_refs() {
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-              python3 scripts/verify_release_promotion.py --check-refs
-            fi
+            python3 scripts/verify_release_promotion.py --check-refs
           }
           check_promotion_refs
           gh release create "$RELEASE_TAG" --title "Zams $RELEASE_TAG" \
-            --draft --verify-tag --notes-file .github/release-notes/v${VER}.md "${flags[@]}" "${assets[@]}"
+            --draft --verify-tag --notes-file .github/release-notes/v${VER}.md "${assets[@]}"
           downloaded=$(mktemp -d)
           gh release download "$RELEASE_TAG" --dir "$downloaded"
           test "$(find "$downloaded" -type f | wc -l)" -eq "$expected"

@@ -6,7 +6,7 @@ use crate::{
     json::{self, Json},
 };
 use std::{fs, process::Output};
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 const DECK: &str = "V1 z 0 1\nV2 a 0 -2\nR1 z 0 1k\nR2 a 0 1k\n.tran 1n 4n";
 const SOA: &[&str] = &["sim", "--soa", "--netlist", "case.sp"];

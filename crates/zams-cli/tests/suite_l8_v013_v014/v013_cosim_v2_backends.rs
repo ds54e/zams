@@ -9,7 +9,7 @@ mod verilator;
 mod xezim;
 
 use std::{fs, path::PathBuf, process::Command};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 struct Dir(PathBuf);
 impl Drop for Dir {

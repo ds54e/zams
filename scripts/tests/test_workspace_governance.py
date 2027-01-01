@@ -517,7 +517,7 @@ class MigrationLedger(GateTest):
     def test_deduplicated_include_allows_only_in_place_body_edits(self):
         main = "crates/zams-api/src/main.rs"
         self.write(main, "mod tests;")
-        self.write(API, '#[cfg(feature = "embedded")] include!("main.rs");')
+        self.write(API, '#[cfg(feature = "extra")] include!("main.rs");')
         self.write(TESTS, CASE)
         self.base = self.commit()
 

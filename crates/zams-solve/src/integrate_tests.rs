@@ -1755,6 +1755,39 @@ fn step_lands_on_adjacent_binary64_stops_without_a_tail() -> Result<()> {
 }
 
 #[test]
+fn canonical_mos_stage_replays_after_the_linear_cache_is_cleared() -> Result<()> {
+    // At 661 ns the drain offset and the linear residual differ by a
+    // rounding bit if the small MOS stage scatters in device order.
+    let deck = crate::parse_spice_str(
+        "MOS1 ramp
+V1 in 0 PWL(0 0 1u 1)
+V2 vdd 0 1
+R1 vdd out 1k
+C1 out 0 100p
+M1 out in 0 0 nf w=10u l=1u m=2
+.model nf nmos(level=1 vto=0.4 kp=100u)
+.tran 1u 1u 0 1n",
+        None,
+    )?;
+    let circuit = deck.builtin_builder()?.build()?;
+    let mut sim = Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
+    while sim.time < 659.5e-9 {
+        sim.step(1e-6)?;
+    }
+    let mark = sim.snapshot()?;
+    let (warm, _) = sim.step(1e-6)?;
+    let digest = sim.trajectory_hash;
+    sim.restore(&mark)?;
+    let (cold, _) = sim.step(1e-6)?;
+    assert_eq!(cold.end, warm.end);
+    let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&cold.stage), bits(&warm.stage));
+    assert_eq!(bits(&cold.last), bits(&warm.last));
+    assert_eq!(sim.trajectory_hash, digest);
+    Ok(())
+}
+
+#[test]
 fn small_pivot_recovery_replays_from_snapshot_and_checkpoint() -> Result<()> {
     use crate::{CircuitBuilder, Source, GROUND};
     let mut b = CircuitBuilder::new();

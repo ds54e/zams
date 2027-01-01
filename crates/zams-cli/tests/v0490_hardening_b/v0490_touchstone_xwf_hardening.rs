@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, Cursor, Read, Seek, SeekFrom},
 };
-use zams_cli::xwf2::{Reader, Writer};
+use zams_cli::zwf::{Reader, Writer};
 use zams_solve::{fnv1a, FNV_OFFSET};
 
 const V2: &str = "[Version] 2.1

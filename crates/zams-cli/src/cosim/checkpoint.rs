@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zams_api::{PhysTime, SvTick};
-use zams_cli::xwf2;
+use zams_cli::zwf;
 use zams_solve::{
     fnv1a, incremental_cache::DigitalCheckpointEnvelope, BridgeCheckpoint, Logic, FNV_OFFSET,
 };
@@ -447,7 +447,7 @@ impl Circuit<'_> {
 }
 
 pub(super) struct Recordings<'a> {
-    pub wave: &'a mut xwf2::Writer<File>,
+    pub wave: &'a mut zwf::Writer<File>,
     pub log: &'a mut EventLog,
     pub wave_path: &'a Path,
     pub event_path: &'a Path,
@@ -760,7 +760,7 @@ impl Replay {
         circuit: &mut Circuit,
         tick: u64,
         uniform: Option<(u64, SvTick)>,
-        wave: &mut xwf2::Writer<File>,
+        wave: &mut zwf::Writer<File>,
         log: &mut EventLog,
     ) -> Result<bool> {
         // Only reached after verifying the last postponed DRIVE of the prefix.
@@ -795,7 +795,7 @@ impl Replay {
             &mut part(&mut self.image, self.wave.clone())?,
             &mut File::create_new(&path)?,
         )?;
-        let mut reader = xwf2::Reader::open(File::open(path)?)?;
+        let mut reader = zwf::Reader::open(File::open(path)?)?;
         // --no-wave permits a different voltage probe list. Time and the
         // digital/RNM columns still describe the same sealed circuit.
         let schema = circuit.schema();
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn oversized_save_fails_before_copying_either_recording() -> Result<()> {
         let dir = Scratch::new()?;
-        let mut wave = xwf2::Writer::new(File::create(dir.0.join("live"))?, &["time_s".into()])?;
+        let mut wave = zwf::Writer::new(File::create(dir.0.join("live"))?, &["time_s".into()])?;
         wave.row(&[0.])?;
         let event_path = dir.0.join("events");
         let events = File::create(&event_path)?;

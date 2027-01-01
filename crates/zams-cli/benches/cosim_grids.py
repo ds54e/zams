@@ -14,7 +14,7 @@ def measure(zams, bundle, work, name):
     models = bundle / "decks/ihp_sg13g2_lv_flat.mod"
     deck = deck.replace("@MODELS@", str(models)).replace("@DEVICES@", str(tests / "silicon_corpus/devices.inc"))
     (work / "dut.sp").write_text(deck)
-    common = [zams, "cosim", "--mode", "event", "--sv-backend", "icarus", "--profile",
+    common = [zams, "cosim", "--mode", "event", "--digital-backend", "icarus", "--profile",
               "--netlist", "dut.sp", "--osdi", bundle / "osdi/psp103.osdi", "--top", name,
               "--sv", fixtures / f"{name}.sv", "--connect", fixtures / f"{name}.json"]
     reference = None
@@ -24,8 +24,8 @@ def measure(zams, bundle, work, name):
             timing = {}
             for grid in (["uniform", "adaptive"] if pair % 2 else ["adaptive", "uniform"]):
                 tag = f"{name}-{threads}-{pair}-{grid}"
-                wave, log = work / (tag + ".xwf2"), work / (tag + ".events")
-                cmd = common + ["--threads", threads, "--wave-grid", grid, "--wave", wave, "--event-log", log]
+                wave, log = work / (tag + ".zwf"), work / (tag + ".events")
+                cmd = common + ["--threads", threads, "--wave-grid", grid, "--wave-out", wave, "--event-log", log]
                 start = perf_counter()
                 result = check_output(cmd, cwd=work, text=True)
                 wall = perf_counter() - start

@@ -4,7 +4,7 @@ use crate::wave_a::{json, Bench};
 use std::{fs, io::Cursor, ops::Range, process::Output};
 use zams_cli::{
     pdk_install::{hex, sha256_bytes},
-    xwf2,
+    zwf,
 };
 
 fn digest(bytes: &[u8]) -> String {
@@ -446,7 +446,7 @@ fn valid_xwf2_with_wrong_schema_or_samples_fails_even_without_output() {
     let b = fixture();
     let original = save_image(&b, "0");
     let wave = sections(&original)[2].clone();
-    let mut reader = xwf2::Reader::open(Cursor::new(&original[wave.clone()])).unwrap();
+    let mut reader = zwf::Reader::open(Cursor::new(&original[wave.clone()])).unwrap();
     assert_eq!(reader.rows(), 1);
     let labels = reader.labels().to_vec();
     let row: Vec<_> = (0..labels.len())
@@ -467,7 +467,7 @@ fn valid_xwf2_with_wrong_schema_or_samples_fails_even_without_output() {
             names[index] = "d(wrong_pin)".into();
         }
         let mut bytes = vec![];
-        let mut writer = xwf2::Writer::new(&mut bytes, &names).unwrap();
+        let mut writer = zwf::Writer::new(&mut bytes, &names).unwrap();
         writer.row(&samples).unwrap();
         writer.finish().unwrap();
         let mut image = original.clone();

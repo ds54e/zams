@@ -129,7 +129,7 @@ def matrix():
     for keys, code in [
         ("CACHE_DIR DIGITAL_BIN OPENVAF_BIN OSDI_DIR SKY130_MODELS", 0),
         ("BIN BUILD_SHA REQUIRE_PDK_BUNDLES TEST_CLI VPI_SOCK ZIP", 0),
-        ("LIB", 0), ("OSDI_BATCH", 2), ("TEST_ISOLATED", 2), ("REQUIRE_UNLISTED", 2),
+        ("LIB", 2), ("OSDI_BATCH", 2), ("TEST_ISOLATED", 2), ("REQUIRE_UNLISTED", 2),
         ("OSDI_DIR OSDI_DIR_EXTRA", 2),
     ]:
         run("--version", code, keys.split())

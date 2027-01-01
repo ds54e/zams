@@ -6,7 +6,7 @@
 mod test_dir;
 
 use std::{fs, io::Cursor, path::PathBuf, process::Command};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 struct Dir(PathBuf);
 

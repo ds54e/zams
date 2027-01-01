@@ -108,7 +108,7 @@ def check(cli, bundle, xezim):
     lib = bundle / "osdi/psp103.osdi"
     Path("psp103.osdi").symlink_to(lib)
     def run(tag, threads, backend, gain):
-        opts = ["--sv-backend", backend] + (["--sv-bin", xezim] if backend == "xezim" else [])
+        opts = ["--digital-backend", backend] + (["--digital-bin", xezim] if backend == "xezim" else [])
         # Scale only the pump island, preserving the same cell grid on the quiet run.
         pump.write_text(source.replace("seed=83", f"seed=83 scale={gain}"))
         proc = subprocess.run(

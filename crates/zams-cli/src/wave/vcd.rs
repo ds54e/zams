@@ -10,7 +10,7 @@ use std::{
 use zams_api::{PhysTime, SvTick, HALF_TICK, ONE_TICK};
 use zams_cli::{
     fst::{Decl, Kind, Writer},
-    xwf2::Reader,
+    zwf::Reader,
 };
 
 pub(crate) fn pulse_limit(s: &str, quantum: Tick) -> Result<PhysTime> {

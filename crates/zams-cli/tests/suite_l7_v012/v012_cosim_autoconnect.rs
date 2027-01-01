@@ -234,7 +234,7 @@ fn real_outputs_inherit_domain_resistance_and_check_mode() {
 
 #[test]
 fn released_outputs_are_open_or_form_a_finite_divider() {
-    use zams_cli::xwf2::Reader;
+    use zams_cli::zwf::Reader;
 
     let d = Design::new("output wire p, q", "R1 dd p 1k\nR2 dd q 1k");
     fs::write(

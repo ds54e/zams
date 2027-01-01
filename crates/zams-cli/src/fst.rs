@@ -1,6 +1,6 @@
 //! Streaming GTKWave FST with nested modules and a 1 fs time base.
 //! Fixed-width integers are big endian. Doubles use the header probe's endian.
-use crate::xwf2::lz4;
+use crate::zwf::lz4;
 use std::io::{Error, Result, Seek, SeekFrom, Write};
 
 const CHUNK: usize = 8 << 20;

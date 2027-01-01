@@ -10,10 +10,10 @@ members = [
     "crates/zams-vams",
     "crates/zams-cli",
 ]
-exclude = ["xezim", "xezim-core-patch", "tools/zams-capi"]
+exclude = ["xezim", "xezim-core-patch"]
 
 [workspace.package]
-version = "0.77.1"
+version = "0.78.0"
 repository = "https://github.com/ds54e/zams"
 
 [profile.dev]

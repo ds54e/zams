@@ -471,15 +471,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(conflict) = c.ideal_constraint_conflict(0., analysis) {
             // An inconsistent set of constraints has no unique bias. Never
             // grade the last source in the deck as if it were authoritative.
-            for term in &conflict.terms {
-                if let Some(p) = parts.iter().find(|p| p.name == term.origin) {
+            // The solver lists terms in assembly order. Locate the warning
+            // on the last conflicting declaration in the original deck.
+            let mut last = conflict.terms.last();
+            for p in &parts {
+                if let Some(term) = conflict.terms.iter().find(|term| term.origin == p.name) {
+                    last = Some(term);
                     for &pin in p.pins.iter().filter(|&&n| n != "0") {
                         rails.remove(pin);
                         domains.remove(pin);
                     }
                 }
             }
-            if let Some(term) = conflict.terms.last() {
+            if let Some(term) = last {
                 let loc = Located::new(term.location.as_ref(), &term.origin, Some(0.));
                 report.conflict(loc, &conflict.to_string());
             }

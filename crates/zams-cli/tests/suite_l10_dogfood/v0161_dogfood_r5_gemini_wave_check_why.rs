@@ -134,7 +134,7 @@ C2 q 0 100p
 
     // At a large epoch an absolute ULP allowance alone can exceed a
     // whole sample interval, even for a factor-of-two rate mismatch.
-    let mut trace = zams_cli::xwf2::Writer::new(
+    let mut trace = zams_cli::zwf::Writer::new(
         fs::File::create(c.0.join("late.zwf")).unwrap(),
         &["time_s".into(), "v(a)".into()],
     )

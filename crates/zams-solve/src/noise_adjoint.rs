@@ -1676,7 +1676,7 @@ D1 out 0 det area=2
             let pt = &table.points[0];
             assert!(relative(table.vn_rms, (four_kt * 25. * 100_f64).sqrt()) < 1e-12);
             assert!(relative(pt.nf_db, 10. * 2_f64.log10()) < 1e-12);
-            for (k, (name, sign)) in [("rs", 1.), ("rl", -1.)].into_iter().enumerate() {
+            for (k, (name, sign)) in [("rl", -1.), ("rs", 1.)].into_iter().enumerate() {
                 assert_eq!(&*pt.contributors[k].0, name);
                 let i = table
                     .parameters

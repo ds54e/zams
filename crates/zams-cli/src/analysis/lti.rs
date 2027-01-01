@@ -226,8 +226,9 @@ pub(crate) struct OsdiNoiseNames<'a>(Vec<&'a str>);
 impl<'a> OsdiNoiseNames<'a> {
     pub(crate) fn new(deck: &'a LoadedDeck) -> Self {
         Self(
-            deck.elements()
-                .iter()
+            deck.assembly_order()
+                .into_iter()
+                .map(|(_, e)| e)
                 .filter(|e| crate::deck::osdi_instance(deck, e))
                 .map(|e| deck.display_name(&e.name))
                 .collect(),
@@ -251,8 +252,9 @@ impl<'a> OsdiNoiseNames<'a> {
 // Lossless scalar O lines have a branch current instead of a wave channel.
 // Each remaining channel already combines all its correlated waves.
 fn channel_names(deck: &LoadedDeck, circuit: &Circuit) -> BTreeMap<Arc<str>, Contributor> {
-    deck.elements()
-        .iter()
+    deck.assembly_order()
+        .into_iter()
+        .map(|(_, e)| e)
         .filter(|e| e.kind == 'o' && circuit.branch(&e.name).is_none())
         .map(|e| e.name.as_str())
         .chain(deck.rf.lines.iter().map(|line| line.name.as_str()))
@@ -302,7 +304,7 @@ fn noise_names(
     }
 
     // Bind actual assembly indices before consuming the remaining devices
-    // in deck order. Meyer and junction charge stamps leave gaps in the IDs.
+    // in assembly order. Meyer and junction charge stamps leave gaps in the IDs.
     for (name, device) in circuit.smooth_switch_noise_indices() {
         // Rank the fixed contact and the variable conductance together.
         let owner = Contributor::element(deck.display_name(name).to_owned());
@@ -326,7 +328,7 @@ fn noise_names(
     let mut resistors = resistors.into_iter();
     let mut diode = 0;
     let mut bias = None;
-    for e in deck.elements() {
+    for (_, e) in deck.assembly_order() {
         let element = || Contributor::element(deck.display_name(&e.name).to_owned());
         let count = match e.kind {
             'q' | 'j' => 1,

@@ -109,24 +109,11 @@ impl Drivers {
     }
 
     pub(crate) fn next_break(&self, t: f64) -> Option<f64> {
-        let next = self.first(|v| v > t);
-        #[cfg(feature = "verify-driver-breaks")]
-        {
-            let scan = self
-                .iter()
-                .flat_map(SsL2e::breakpoints)
-                .filter(|&v| v > t)
-                .min_by(f64::total_cmp);
-            assert_eq!(next.map(f64::to_bits), scan.map(f64::to_bits));
-        }
-        next
+        self.first(|v| v > t)
     }
 
     pub(crate) fn is_corner(&self, t: f64) -> bool {
-        let corner = self.first(|v| v >= t) == Some(t);
-        #[cfg(feature = "verify-driver-breaks")]
-        assert_eq!(corner, self.iter().any(|d| d.breakpoints().contains(&t)));
-        corner
+        self.first(|v| v >= t) == Some(t)
     }
 }
 

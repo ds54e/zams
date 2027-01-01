@@ -99,8 +99,7 @@ fn accepted_clock_rows_and_artifacts_match_serial_at_one_and_four_threads() {
     assert_eq!(times.last().copied(), Some(4.25 * period));
 
     // Cross-check every timestamp, including the initial state, in all three writers.
-    let mut wave =
-        zams_cli::xwf2::Reader::open(fs::File::open(b.0.join("w.zwf")).unwrap()).unwrap();
+    let mut wave = zams_cli::zwf::Reader::open(fs::File::open(b.0.join("w.zwf")).unwrap()).unwrap();
     let rows = wave.run_rows(0).unwrap();
     assert_eq!(wave.samples(0, rows).unwrap(), times);
     drop(wave);

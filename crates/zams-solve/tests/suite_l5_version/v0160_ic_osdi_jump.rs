@@ -617,9 +617,9 @@ Ca a 0 5f
 .end\n";
     let run = deterministic(cards, 0.6)?;
     assert!(run.last > 1.15);
-    // Captured before either fallback was introduced (36573f10).
+    // The digest includes all rows in canonical MNA order.
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    assert_eq!(run.digest, 0x5efd_c223_ed84_4d8d);
+    assert_eq!(run.digest, 0xe69c_a22f_1192_8665);
     Ok(())
 }
 

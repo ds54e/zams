@@ -1,4 +1,4 @@
-"""Zero-copy ctypes bindings for libzams ABI 2. Set ZAMS_LIB before import."""
+"""Legacy ABI 2 consumer. Requires a separately installed shared library."""
 
 import ctypes as _ct
 from concurrent import futures as _futures
@@ -104,7 +104,7 @@ def _load():
     default = {"win32": "zams.dll", "darwin": "libzams.dylib"}.get(
         _sys.platform, "libzams.so"
     )
-    lib = _ct.CDLL(_os.environ.get("ZAMS_LIB", default))
+    lib = _ct.CDLL(default)
 
     def bind(name, result, *args):
         f = getattr(lib, "zams_" + name)

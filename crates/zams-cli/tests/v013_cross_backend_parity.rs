@@ -23,7 +23,7 @@ use zams_cli::{
         Kind::{Real, Vector, Wire},
         Writer,
     },
-    xwf2::Reader,
+    zwf::Reader,
 };
 
 const DECK: &str = "Cross-backend parity
@@ -34,7 +34,7 @@ Vin vin 0 PWL(0 1.0000000000000002 1p 1.0000000000000002 2p 0.3750000000000002 4
 Rlo lo 0 4
 Rhi hi 0 4
 Rx unknown 0 4
-Ro vdd released 4
+Ro vdd z_released 4
 Rf vdd finite 8
 Rload load 0 4
 Rbits bits 0 4
@@ -54,7 +54,7 @@ fn mapping(backend: &str, portable: bool) -> String {
     "schema_version":3,"structure":{{ "sample_ps":1, "portable_udn":{portable},
     "settings":{{"vdd":"vdd", "r_on":4, "r_off":8, "tr_ps":0}},"ports":{{
     "a2d":[{{"port":"rx","nodes":["step","vdd","mid"],"x_policy":"x"}}],
-    "d2a":[{{"port":"bus","nodes":["lo","hi","unknown","released"],"rz":"inf"}},
+    "d2a":[{{"port":"bus","nodes":["lo","hi","unknown","z_released"],"rz":"inf"}},
            {{"port":"leak","node":"finite"}}],
     "a2d_real":[{{"port":"sample","node":"vin","delta_abs":0.5}}],
     "d2a_real":[{{"port":"echo","node":"load","r_ohm":4}},
@@ -146,11 +146,11 @@ const ANALOG: &[(&str, f64, f64)] = &[
     ("v(load)", SAMPLE / 2., NEXT / 2.),
     ("v(mid)", 0.5, 0.5),
     ("v(p)", -1., -0.25),
-    ("v(released)", 1., 1.),
     ("v(step)", 0., 1.),
     ("v(unknown)", 1. / 3., 1. / 3.),
     ("v(vdd)", 1., 1.),
     ("v(vin)", SAMPLE, SAMPLE - 0.625),
+    ("v(z_released)", 1., 1.),
     ("r(sample)", SAMPLE, NEXT),
     ("r(pad)", -1., -0.25),
     ("r(echo)", SAMPLE, NEXT),

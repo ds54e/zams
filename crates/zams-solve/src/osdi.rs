@@ -13183,9 +13183,9 @@ mod tests {
         let mut builder = unsafe { deck.circuit_builder()? };
         assert_eq!(builder.arenas.len(), 3);
         for (arena, (l, w, ad)) in builder.arenas.iter_mut().zip([
-            (0.5e-6, 2e-6, 4e-12),
-            (2e-6, 3e-6, 6e-12),
-            (2e-6, 3e-6, 6e-12),
+            (2e-6, 3e-6, 6e-12),   // Mexact
+            (0.5e-6, 2e-6, 4e-12), // Mlevel
+            (2e-6, 3e-6, 6e-12),   // Mnative
         ]) {
             for (key, expected) in [("l", l), ("w", w), ("ad", ad)] {
                 assert_eq!(
@@ -13987,9 +13987,10 @@ mod tests {
 
     #[test]
     fn worker_rebinds_native_slots_after_switch_rewiring() -> Result<()> {
+        // The two switch positions bracket d in lexical order.
         let build = |terminal: &str| -> Result<Circuit> {
             let mut deck = crate::parse_spice_str(&format!(
-                "worker slots\nRa a 0 1k\nRd d 0 1k\nRb b 0 1k\nVg g 0 1\n.model dut mos4\nM1 d g 0 0 dut\nS1 g {terminal} g 0 sw\n.model sw SW(ron=1 roff=1meg)"
+                "worker slots\nRa a 0 1k\nRd d 0 1k\nRb f 0 1k\nVg g 0 1\n.model dut mos4\nM1 d g 0 0 dut\nS1 g {terminal} g 0 sw\n.model sw SW(ron=1 roff=1meg)"
             ), None)?;
             deck.libraries.push(mock_mos().into());
             unsafe { deck.build_circuit() }
@@ -14004,9 +14005,9 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &slots(&c.worker_clone()?)));
 
         // Rewiring preserves the number of matrix entries but moves their CSC slots.
-        c.switch_mut(0).n = c.node("b").unwrap();
+        c.switch_mut(0).n = c.node("f").unwrap();
         let rebound = slots(&c.worker_clone()?);
-        let reference = slots(&build("b")?);
+        let reference = slots(&build("f")?);
         assert_ne!(original.static_slots, reference.static_slots);
         assert_eq!(rebound.static_slots, reference.static_slots);
         Ok(())
@@ -14230,15 +14231,16 @@ mod tests {
         for i in [2, 3] {
             assert!(!Arc::ptr_eq(&layouts[0].layout, &layouts[i].layout));
         }
-        // Each native internal follows its terminals and precedes the next
-        // voltage source branch. A collapsed drain consumes no additional row.
+        // Ten terminal rows, then Vdd and Vg. Each M1 internal
+        // precedes its Vsense branch unless the drain collapses.
         for (i, cell) in ["xa", "xb", "xc", "xd"].iter().enumerate() {
             let drain = compact.node(&format!("{cell}.drain")).unwrap();
             let di = compact.osdi_node(i, "di").unwrap();
-            assert_eq!(di.0, drain.0 + usize::from(i != 2));
+            assert_eq!(drain.0, 2 + 2 * i);
+            assert_eq!(di.0, [12, 14, drain.0, 17][i]);
             assert_eq!(Some(di), flat.osdi_node(i, "di"));
             let branch = format!("{cell}.vsense");
-            assert_eq!(compact.branch(&branch), Some(Node(di.0 + 2)));
+            assert_eq!(compact.branch(&branch), Some(Node([13, 15, 16, 18][i])));
             assert_eq!(compact.branch(&branch), flat.branch(&branch));
         }
         let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -14310,7 +14312,7 @@ mod tests {
             .iter()
             .map(|(r, _)| r.tnom_c)
             .collect();
-        assert_eq!(nominal, [50., 50., 50., 10., 10., 10., 30.].map(Some));
+        assert_eq!(nominal, [30., 10., 10., 10., 50., 50., 50.].map(Some));
         let c = builder.build()?;
         let run = |c: Circuit, workers| -> Result<_> {
             c.set_osdi_workers(workers);
@@ -15009,23 +15011,23 @@ mod tests {
 
     #[test]
     fn condense_osdi_chains_and_chord() -> Result<()> {
-        super::super::condense::tests::compare(delayed_resistor("tnom")?, true, false)
+        super::super::schur::tests::compare(delayed_resistor("tnom")?, true, false)
     }
 
     #[test]
     fn condense_osdi_private_rows_chords_and_tral() -> Result<()> {
-        super::super::condense::tests::devices(delayed_resistor("series2")?, 256, 0)
+        super::super::schur::tests::devices(delayed_resistor("series2")?, 256, 0)
     }
 
     #[test]
     fn condense_osdi_few_devices_and_300_chains() -> Result<()> {
-        super::super::condense::tests::devices(delayed_resistor("series2")?, 8, 600)
+        super::super::schur::tests::devices(delayed_resistor("series2")?, 8, 600)
     }
 
     #[test]
     fn condense_osdi_whole_device_limits_and_ic() -> Result<()> {
-        super::super::condense::tests::enrollment(delayed_resistor("series7")?, 7)?;
-        super::super::condense::tests::enrollment(delayed_resistor("series9")?, 9)
+        super::super::schur::tests::enrollment(delayed_resistor("series7")?, 7)?;
+        super::super::schur::tests::enrollment(delayed_resistor("series9")?, 9)
     }
 
     #[test]
@@ -20785,7 +20787,7 @@ mod tests {
         for circuit in [&c, &c.worker_clone()?] {
             let w = circuit.workspace.lock().unwrap();
             let pool = w.native.as_ref().unwrap().pool.lock().unwrap();
-            assert!(matches!(pool.strict.as_slice(), [None]));
+            assert!(pool.strict.is_empty());
             assert!(pool.strict_revoked.is_none());
         }
         Ok(())

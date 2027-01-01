@@ -1670,7 +1670,7 @@ fn check_rc_startup(
             ],
         ));
         let file = std::fs::File::open(deck.0.join(path)).unwrap();
-        let mut reader = zams_cli::xwf2::Reader::open(file).unwrap();
+        let mut reader = zams_cli::zwf::Reader::open(file).unwrap();
         let rows = reader.run_rows(0).unwrap();
         let times = reader.samples(0, rows.clone()).unwrap();
         let out = reader.samples(1, rows.clone()).unwrap();

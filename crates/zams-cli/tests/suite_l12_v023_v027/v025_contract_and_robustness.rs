@@ -55,7 +55,7 @@ mod robustness {
     use zams_cli::{
         campaign::*,
         pdk_install::{Engine, OsdiBundleManifest},
-        xwf2,
+        zwf,
     };
 
     use mutations::{reject, Rng};
@@ -66,7 +66,7 @@ mod robustness {
     }
     fn waveform() -> Vec<u8> {
         let mut bytes = Vec::new();
-        let mut w = xwf2::Writer::new(&mut bytes, &["time_s".into(), "v(out)".into()]).unwrap();
+        let mut w = zwf::Writer::new(&mut bytes, &["time_s".into(), "v(out)".into()]).unwrap();
         for i in 0..64 {
             w.row(&[i as f64, -(i as f64) / 10.]).unwrap();
         }
@@ -79,7 +79,7 @@ mod robustness {
         let bytes = waveform();
         assert_eq!(&bytes[..8], b"ZAMSWF2\0");
         assert_eq!(&bytes[bytes.len() - 8..], b"XWF2MET!");
-        let mut reader = xwf2::Reader::open(Cursor::new(bytes)).unwrap();
+        let mut reader = zwf::Reader::open(Cursor::new(bytes)).unwrap();
         assert_eq!(reader.labels(), ["time_s", "v(out)"]);
         assert_eq!(reader.run_rows(0).unwrap(), 0..64);
         assert_eq!(reader.rows(), 64);
@@ -120,7 +120,7 @@ mod robustness {
                 }
             }
             reject(i as usize, &data, || {
-                let mut reader = xwf2::Reader::open(Cursor::new(&data))?;
+                let mut reader = zwf::Reader::open(Cursor::new(&data))?;
                 for col in 0..2 {
                     reader.samples(col, 0..reader.rows())?;
                 }
@@ -164,19 +164,19 @@ mod robustness {
                 let mut data = wave.clone();
                 data[at..at + 4].copy_from_slice(&n.to_le_bytes());
                 repair_meta(&mut data);
-                assert!(xwf2::Reader::open(Cursor::new(data)).is_err(), "{at}: {n}");
+                assert!(zwf::Reader::open(Cursor::new(data)).is_err(), "{at}: {n}");
             }
             for at in [footer, footer + 8, footer + 16] {
                 let mut data = wave.clone();
                 data[at..at + 8].copy_from_slice(&u64::from(n).to_le_bytes());
                 repair_meta(&mut data);
-                assert!(xwf2::Reader::open(Cursor::new(data)).is_err(), "{at}: {n}");
+                assert!(zwf::Reader::open(Cursor::new(data)).is_err(), "{at}: {n}");
             }
         }
         // Valid metadata checksum, invalid first run. Must reach run_rows.
         data[run] = 1;
         repair_meta(&mut data);
-        let mut reader = xwf2::Reader::open(Cursor::new(data)).unwrap();
+        let mut reader = zwf::Reader::open(Cursor::new(data)).unwrap();
         assert!(reader.run_rows(0).is_err());
 
         let repair = |data: &mut [u8], start, end| {
@@ -192,7 +192,7 @@ mod robustness {
             repair(&mut data, block, end - 8);
             assert_eq!(data, wave);
             let reject_block = |data| {
-                let mut reader = xwf2::Reader::open(Cursor::new(data)).unwrap();
+                let mut reader = zwf::Reader::open(Cursor::new(data)).unwrap();
                 assert!(reader.samples(col, 0..64).is_err());
             };
             for n in [0, 1, 8, 1_000_000_000, u32::MAX] {
@@ -210,7 +210,7 @@ mod robustness {
             let mut short = wave.clone();
             short[footer + 8..footer + 16].copy_from_slice(&63_u64.to_le_bytes());
             repair_meta(&mut short);
-            let mut reader = xwf2::Reader::open(Cursor::new(short)).unwrap();
+            let mut reader = zwf::Reader::open(Cursor::new(short)).unwrap();
             assert!(reader.samples(col, 0..63).is_err());
 
             // XOR mode, zero literals and an impossible first LZ4 match.
@@ -236,7 +236,7 @@ mod robustness {
         let wave = waveform();
         for end in 0..wave.len() {
             assert!(
-                xwf2::Reader::open(Cursor::new(&wave[..end])).is_err(),
+                zwf::Reader::open(Cursor::new(&wave[..end])).is_err(),
                 "{end}"
             );
         }

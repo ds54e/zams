@@ -26,20 +26,24 @@ case "$1" in
     ;;
   cosim-veryl)
     install_rust 1.100.0
-    dnf -y install jq
     cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
     scripts/check_glibc_max.py tools/zams-cosim-veryl/target/release/veryl-cosim
-
-    export RUNNER_TEMP=/tmp
+    ;;
+  cosim-xezim)
+    install_rust 1.100.0
+    dnf -y install jq
+    export CARGO_PROFILE_RELEASE_DEBUG=0
+    RUNNER_TEMP=$(mktemp -d)
+    export RUNNER_TEMP
     tools/zams-cosim-xezim/build.sh
-    scripts/check_glibc_max.py /tmp/zams-xezim
-    install -Dm755 /tmp/zams-xezim target/release/zams-xezim
-    install -Dm644 /tmp/xezim-src/LICENSE target/release/xezim-LICENSE
+    scripts/check_glibc_max.py "$RUNNER_TEMP/zams-xezim"
+    install -Dm755 "$RUNNER_TEMP/zams-xezim" target/release/zams-xezim
+    install -Dm644 "$RUNNER_TEMP/xezim-src/LICENSE" target/release/xezim-LICENSE
     ;;
   cosim-celox)
     install_rust 1.100.1
     cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
     scripts/check_glibc_max.py tools/zams-cosim-celox/target/release/celox-cosim
     ;;
-  *) echo "Expected cli, cosim-veryl or cosim-celox" >&2; exit 2 ;;
+  *) echo "Expected cli, cosim-veryl, cosim-celox or cosim-xezim" >&2; exit 2 ;;
 esac

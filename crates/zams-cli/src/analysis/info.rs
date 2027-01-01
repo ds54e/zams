@@ -113,12 +113,15 @@ fn rows(
     let (mut native, mut bipolar, mut jfet) = (0, 0, 0);
     // CircuitBuilder stamps Spectre MOS1 extras after ordinary elements.
     let mut mos1 = c.mos1_points(x);
-    let ordinary = deck
-        .elements()
+    let cards = deck.assembly_order();
+    let ordinary = cards
         .iter()
-        .map(|e| (e.name.as_str(), e.kind, Some(e)));
-    let extras = deck.spectre_mos1_names().map(|name| (name, 'm', None));
-    for (order, (name, letter, element)) in ordinary.chain(extras).enumerate() {
+        .map(|&(i, e)| (i, e.name.as_str(), e.kind, Some(e)));
+    let extras = deck
+        .spectre_mos1_names()
+        .enumerate()
+        .map(|(i, name)| (cards.len() + i, name, 'm', None));
+    for (order, name, letter, element) in ordinary.chain(extras) {
         let path = deck.probe_name(name).to_owned();
         let mut ft = None;
         let (kind, region, reversed, vov, headroom, headroom_kind, gm, gds, caps) = if let Some(e) =
@@ -289,6 +292,8 @@ fn rows(
             volts,
         });
     }
+    // The device cursors follow assembly order. Reports retain card order.
+    out.sort_unstable_by_key(|row| row.order);
     // Keep useful rows in a mixed deck, but never report an empty success
     // when every device failed reduction.
     if out.is_empty() {
@@ -330,10 +335,10 @@ fn rows(
                 }
             }
         };
-        for (i, e) in deck.elements().iter().filter(|e| e.kind == 'd').enumerate() {
+        for (i, (_, e)) in cards.iter().filter(|(_, e)| e.kind == 'd').enumerate() {
             add(&e.name, c.diode_caps(i, x));
         }
-        for (i, e) in deck.elements().iter().filter(|e| e.kind == 'j').enumerate() {
+        for (i, (_, e)) in cards.iter().filter(|(_, e)| e.kind == 'j').enumerate() {
             add(&e.name, c.jfet_caps(i, x));
         }
         for (name, caps) in c.charge_caps(x, time.unwrap_or(0.)) {

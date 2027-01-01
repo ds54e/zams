@@ -85,7 +85,7 @@ fn wave_fft_accepts_uniform_steps_far_from_time_zero() {
     let write = |shortening: f64| {
         let file = fs::File::create(case.0.join("trace.zwf")).unwrap();
         let mut trace =
-            zams_cli::xwf2::Writer::new(file, &["time_s".into(), "v(x)".into()]).unwrap();
+            zams_cli::zwf::Writer::new(file, &["time_s".into(), "v(x)".into()]).unwrap();
         for i in 0..256 {
             let step = f64::from(i) - if i == 255 { shortening } else { 0. };
             trace.row(&[9.9e-3 + step * 1e-10, f64::from(i)]).unwrap();

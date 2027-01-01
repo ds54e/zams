@@ -352,7 +352,7 @@ M1 d g s b nm w=10u l=1u
     );
     let samples = |name| {
         let mut reader =
-            zams_cli::xwf2::Reader::open(fs::File::open(b.0.join(name)).unwrap()).unwrap();
+            zams_cli::zwf::Reader::open(fs::File::open(b.0.join(name)).unwrap()).unwrap();
         let n = reader.rows();
         assert_eq!(reader.labels().len(), 9);
         (0..9)

@@ -86,6 +86,8 @@ impl Workspace {
             other_nonlinear: self.other_nonlinear,
             frozen_linear: vec![(0, 0.); self.frozen_linear.len()],
             rhs: vec![0.; self.matrix.dim()],
+            flow: self.flow.clone(),
+            source_values: vec![0.; self.source_values.len()],
             injection_tails: InjectionTails(vec![0.; self.injection_tails.0.len()]),
             switches: Vec::new(),
             drivers: Vec::new(),

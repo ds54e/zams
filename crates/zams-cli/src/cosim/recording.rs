@@ -104,7 +104,7 @@ impl Circuit<'_> {
     // An idle exchange can sample a step before a subsequent DRIVE shortens
     // it. Resample only the replaced part of that island's mesh. The digital
     // latches and the other islands already have their final values.
-    pub(super) fn revise_uniform(&self, wave: &mut xwf2::Writer<File>, period: u64) -> Result<()> {
+    pub(super) fn revise_uniform(&self, wave: &mut zwf::Writer<File>, period: u64) -> Result<()> {
         let mut result = Ok(());
         let solver = self.bridge.solver();
         solver.visit_replaced_prefix(|group, segment| {
@@ -146,7 +146,7 @@ impl Circuit<'_> {
         tick: SvTick,
         events: &[AmsBoundaryEvent],
         mut row: Vec<f64>,
-        wave: Option<&mut xwf2::Writer<File>>,
+        wave: Option<&mut zwf::Writer<File>>,
         uniform: Option<u64>,
     ) -> Result<Option<Vec<f64>>> {
         let quantum = self.quantum;

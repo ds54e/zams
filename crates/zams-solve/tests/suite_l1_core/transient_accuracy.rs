@@ -1143,13 +1143,15 @@ Vbias bias 0 0.2
 Vg g 0 PWL(0 0.2 20p 0.2005 40p 0.201 60p 0.2005)
 ",
     );
+    // Keep the switching lanes at bit 63 and in the partial final batch
+    // after sorting instance names for assembly.
     for i in 0..1281 {
         let gate = if i % 64 == 63 || i == 1280 {
             "g"
         } else {
             "bias"
         };
-        writeln!(src, "M{i} d {gate} 0 0 dut w=1u l=0.5u").unwrap();
+        writeln!(src, "M{i:04} d {gate} 0 0 dut w=1u l=0.5u").unwrap();
     }
     // Force a Schur solve on the same Newton passes as the limiter probes.
     for i in 0..512 {
@@ -2692,17 +2694,17 @@ C4 0 out 4p",
     b.rf_port(input, GROUND, 50., 0.)?;
     b.rf_port(out, ret, 50., 0.)?;
     let c = b.build()?;
-    // The schema v1 lattice reference depends on the original sparse
-    // ordering. Extra structural zeros in the KCL row change these bits.
+    // The lattice reference uses canonical row order. Extra structural
+    // zeros in the KCL row still change these bits.
     for workers in [1, 20] {
         let p = c.port_sweep_with_workers(&[1e6], workers, &linear::Backend::Auto)?;
         assert_eq!(
             p[0].s[0][0],
-            Complex64::new(-5.551115123125783e-17, -1.8399521000200489e-19)
+            Complex64::new(-2.220446049250313e-16, -1.2266347333466993e-19)
         );
         assert_eq!(
             p[0].s[1][0],
-            Complex64::new(0.6666648389641523, -0.001745327338028732)
+            Complex64::new(0.6666648389641521, -0.0017453273380287316)
         );
     }
     Ok(())

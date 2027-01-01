@@ -923,10 +923,10 @@ Dclamp out 0 dlim
 
     #[test]
     fn v44_forward_hash_and_worker_determinism() -> Result<()> {
-        // Recorded by plain Simulator::step on glibc at 3bf47f1b (last V44
-        // solver). Other math libraries may round device laws differently.
+        // V44 case rebaselined on glibc with canonical row numbering.
+        // Other math libraries may round device laws differently.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        const V44: u64 = 0x74ab3532593cf5ba;
+        const V44: u64 = 0x3b18d869ef211fc1;
         let (one, reference) = solve(1, Storage::Direct)?;
         let expected = one.trajectory_digest();
         assert!(expected.is_some());

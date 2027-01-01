@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::time::Instant;
-use zams_cli::xwf2::{Reader, Writer};
+use zams_cli::zwf::{Reader, Writer};
 
 #[test]
 fn ranges_runs_and_ieee_payloads() {

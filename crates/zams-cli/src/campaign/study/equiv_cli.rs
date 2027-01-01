@@ -12,7 +12,7 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 use zams_cli::{cosim_config::reader::Json, quote_json};
 
 const HELP: &str = "Usage: zams study equiv (--a FILE.zwf --b FILE.zwf | --pvt MANIFEST.json)

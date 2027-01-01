@@ -124,8 +124,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
             return Err("bin probe requires the same temperature on both sides".into());
         }
         let (index, device) = deck
-            .elements()
-            .iter()
+            .assembly_order()
+            .into_iter()
+            .map(|(_, e)| e)
             .filter(|e| crate::deck::osdi_instance(&deck, e))
             .enumerate()
             .find(|(_, e)| e.name.eq_ignore_ascii_case(instance))

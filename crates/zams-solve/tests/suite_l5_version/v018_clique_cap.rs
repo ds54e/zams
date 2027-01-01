@@ -54,34 +54,33 @@ fn assert_tracks_unreduced(sim: &mut Simulator, body: &str, stop: f64, h: f64) -
 
 #[test]
 fn pex_baselines() -> Result<()> {
-    // b5910187, fixed print steps. The digest includes the accepted time
+    // Canonical MNA order, fixed print steps. The digest includes the accepted time
     // and every MNA value, including unprobed interior rows, as raw bits.
     // a68ada35 tightened the row-wise chord current budget. On b2ff7abc
     // the chain's largest difference from the unreduced run was 9.87e-12
     // across all 10,060 values, within the unchanged 2e-11 limit.
-    // The DAC hash is from 44381e2c, which moved interiors of more than two
-    // rows from LU to the symmetric LDL factor. Forcing LU restores b5910187.
+    // The DAC still uses symmetric LDL for interiors of more than two rows.
     for (deck, h, stop, rows, hash) in [
         (
             include_str!("../../../../tests/real_circuits/pex_chain/circuit.sp"),
             5e-12,
             5e-9,
             3,
-            0x92d0_3050_0a3c_d004,
+            0xf1a8_dba8_db15_68a7,
         ),
         (
             include_str!("../../../../tests/real_circuits/pex_hold/circuit.sp"),
             1e-11,
             16e-9,
             0,
-            0xf27d_eafb_e698_a2aa,
+            0x5ca0_bfbc_4917_710f,
         ),
         (
             include_str!("../../../../tests/real_circuits/pex_dac/circuit.sp"),
             5e-11,
             62e-9,
             4,
-            0x335b_8a36_cf80_e410,
+            0x3faf_fd1e_7753_b18c,
         ),
     ] {
         let (_, body) = deck.split_once('\n').unwrap();
@@ -134,8 +133,8 @@ fn at_cap() -> Result<()> {
     assert_eq!(sim.circuit.newton_timing().condensed_rows, 256);
     assert_eq!(sim.stats.last_linear.structural_nnz, 66_053);
     // The 256-row interior uses the symmetric LDL factor since 44381e2c.
-    // Forcing LU restores the hash of b5910187.
-    assert_eq!(sim.trajectory_hash, 0xc529_6812_4a91_bd17);
+    // Hash every row in canonical MNA order.
+    assert_eq!(sim.trajectory_hash, 0x78b9_51e2_0f63_a7b3);
     Ok(())
 }
 

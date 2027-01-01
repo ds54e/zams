@@ -2,6 +2,7 @@
 //! with one independent sinusoid and no simultaneous frequency bins.
 use crate::{
     adjoint::CellError,
+    api::AmsError,
     error,
     floquet::{PeriodicOrbit, Shooting},
     AnalyticWaveform, Complex64 as Z, Method, Node, Simulator, Source, StabilityPoint, GROUND,
@@ -57,11 +58,7 @@ struct Experiment<'a> {
 fn tone_step(sim: &mut Simulator, stop: f64) -> crate::Result<crate::DenseStep> {
     let failure = match sim.step(stop) {
         Ok((step, _)) => return Ok(step),
-        Err(crate::api::AmsError::ProtocolViolation(msg))
-            if sim.event_shooting && msg == "transient landing iteration limit" =>
-        {
-            msg
-        }
+        Err(e @ AmsError::TransientLandingLimit(_)) if sim.event_shooting => e,
         Err(e) => return Err(e),
     };
     let rates = sim.circuit.startup_rates(sim.time, &sim.x)?;
@@ -84,7 +81,7 @@ fn tone_step(sim: &mut Simulator, stop: f64) -> crate::Result<crate::DenseStep> 
         }
     }
     if contacts.is_empty() {
-        return Err(error(failure));
+        return Err(failure);
     }
     // Hold complementary contacts together through the charge projection,
     // then restore their physical hysteresis for the next step.
@@ -169,6 +166,34 @@ impl Experiment<'_> {
     }
 }
 
+// A failed switch landing on the tone mesh may be resolved on a
+// smaller step. Always replay both amplitudes from the same mark.
+fn measure_pair<T>(
+    mut step: f64,
+    min_step: f64,
+    duration: f64,
+    switched: bool,
+    mut measure: impl FnMut(f64, f64) -> Result<T>,
+) -> Result<(T, T)> {
+    let mut pair = |h| -> Result<_> { Ok((measure(h, 1.)?, measure(h, 0.5)?)) };
+    let mut result = pair(step);
+    for _ in 0..2 {
+        step *= 0.5;
+        if !switched
+            || step < min_step
+            || duration / step > 1e7
+            || !matches!(
+                result,
+                Err(CellError::Solver(AmsError::TransientLandingLimit(_)))
+            )
+        {
+            break;
+        }
+        result = pair(step);
+    }
+    result
+}
+
 impl Simulator {
     pub fn fra(
         &self,
@@ -247,7 +272,7 @@ impl Simulator {
                     )
                     .into());
                 }
-                let experiment = Experiment {
+                let mut experiment = Experiment {
                     sim: &sim,
                     mark: &mark,
                     ports: [p, n, b, rp, rn],
@@ -256,8 +281,16 @@ impl Simulator {
                     settle,
                     step: h,
                 };
-                let full = experiment.measure(volts, amps)?;
-                let half = experiment.measure(volts * 0.5, amps * 0.5)?;
+                let (full, half) = measure_pair(
+                    h,
+                    sim.config.min_step,
+                    settle + window,
+                    period.is_some(),
+                    |step, scale| {
+                        experiment.step = step;
+                        experiment.measure(volts * scale, amps * scale)
+                    },
+                )?;
                 let linearity_error = full
                     .iter()
                     .zip(half)
@@ -276,4 +309,38 @@ impl Simulator {
         })?;
         results.into_iter().map(Option::unwrap).collect()
     }
+}
+
+#[test]
+fn switched_fra_retries_only_typed_landing_failures_on_a_common_mesh() {
+    let mut calls = Vec::new();
+    let result = measure_pair(4., 1., 100., true, |step, scale| {
+        calls.push((step, scale));
+        if step > 1. && scale == 0.5 {
+            return Err(AmsError::TransientLandingLimit(" with details".into()).into());
+        }
+        Ok(step * scale)
+    });
+    assert_eq!(result.unwrap(), (1., 0.5));
+    assert_eq!(
+        calls,
+        [
+            (4., 1.),
+            (4., 0.5),
+            (2., 1.),
+            (2., 0.5),
+            (1., 1.),
+            (1., 0.5)
+        ]
+    );
+    let mut attempts = 0;
+    let err = measure_pair(4., 1., 100., true, |_, _| -> Result<()> {
+        attempts += 1;
+        Err(error("transient landing iteration limit").into())
+    });
+    assert!(matches!(
+        err,
+        Err(CellError::Solver(AmsError::ProtocolViolation(_)))
+    ));
+    assert_eq!(attempts, 1);
 }

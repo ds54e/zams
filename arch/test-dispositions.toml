@@ -8,9 +8,9 @@
 # in scripts/check_test_migration_ledger.py for the canonical digest.
 schema = 1
 
-# Rev 3.1 retains each test under its existing name. Removed CLI spellings
-# are exercised as migration errors, and numerical checks use the new syntax.
-# No deletion or move records are needed for this cutover.
+# Rev 3.1 Wave 1 retained each test under its existing name. Removed CLI
+# spellings are exercised as migration errors, and numerical checks use the
+# new syntax. Wave 2 moves are recorded below.
 
 # [[move]]
 # from = "crates/old/tests/regression.rs"
@@ -522,3 +522,851 @@ from = "crates/zams-solve/src/sparse_lu_tests.rs"
 to = "crates/zams-lin/src/sparse_lu/tests.rs"
 name = "refactor_preserves_every_factor_slot_and_diagonal_bit"
 body_sha256 = "4a92704ca9585cef2d00f45cc89bd741ca42071cf97ce5e010ae0f8cf3bc0ac5"
+
+# Wave 2. Preserve solver, waveform and batch regressions at their new paths.
+
+[[move]]
+from = "crates/zams-cli/src/batch_plan/embedded.rs"
+to = "crates/zams-cli/src/batch_plan/snapshot_tests.rs"
+name = "embedded_rejects_malformed_sp_rows"
+body_sha256 = "716538af666f0d86ee4ad2444b8b8e96492ee16e7d56ca28eb65c660050705a8"
+
+[[move]]
+from = "crates/zams-cli/src/batch_plan/embedded.rs"
+to = "crates/zams-cli/src/batch_plan/snapshot_tests.rs"
+name = "embedded_repeated_frequency_adds_zero_noise_power"
+body_sha256 = "856c88de33da967578ecef2c97fc7b078536a23e736de2eff6666bbbc95bf5b5"
+
+[[move]]
+from = "crates/zams-cli/src/batch_plan/embedded.rs"
+to = "crates/zams-cli/src/batch_plan/snapshot_tests.rs"
+name = "embedded_rejects_resolved_external_engines"
+body_sha256 = "296b9d8fb1cb40826ccddbab9504f5638885904e38c13b0c93b189075c94c4ea"
+
+[[move]]
+from = "crates/zams-cli/src/batch_plan/embedded.rs"
+to = "crates/zams-cli/src/batch_plan/snapshot_tests.rs"
+name = "embedded_rf_refuses_external_inputs_before_loading"
+body_sha256 = "a4136d202b48805f5ff227d758a8220ca3fb8a8b4e6c9285f9d0a7006f3ad92a"
+
+[[move]]
+from = "crates/zams-cli/src/batch_plan/embedded.rs"
+to = "crates/zams-cli/src/batch_plan/snapshot_tests.rs"
+name = "embedded_integrates_each_noise_curve_independently"
+body_sha256 = "5e183c91c06f87df209e48fa4ede2d9f3a9ea7e1b9cfa1f30bb3a0d696dfd0e0"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/codec.rs"
+to = "crates/zams-cli/src/zwf/codec.rs"
+name = "decimal_sampling_never_overrides_unsampled_bits"
+body_sha256 = "2065fed87ea8e0e74f8d65a8bd9ac9ddb0f12516f066c0da12ab0f9f6685e147"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/codec.rs"
+to = "crates/zams-cli/src/zwf/codec.rs"
+name = "partial_decode_rejects_invalid_suffix_and_preserves_output"
+body_sha256 = "846900409e46c56288c981e37550060061f8a0e1975a39fd2393e63bd4779ed8"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/lz4.rs"
+to = "crates/zams-cli/src/zwf/lz4.rs"
+name = "overlapping_match_and_literal_tail"
+body_sha256 = "b8545a94dad25979160ab53c42e09efb0fd3a9be6f299962dba63a550f19f9fa"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "four_way_xwf2_and_fst_bytes_and_bits"
+body_sha256 = "57b0180f191fcec9c2f6ee9fa51c9c7f3a481bb9abcb3bc1f13267d2d6d17934"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "four_way_tiled_xwf2_snapshot_bytes_and_sample_bits"
+body_sha256 = "4cb329bcd299422e9d107149bf305bdec2029475b1d53792d22714e014727d19"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "slab_overflow_and_range_reservation_limits"
+body_sha256 = "a478fa4e094b6f2146b00112f05b6b580d3eb7ce9ca2887078aec1076b69af86"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "nonzero_single_run_origin_blocks_data_access"
+body_sha256 = "0141e9e9db0eaf71ca514f538370646b23483e243d65274d63ab140f6d2df6d1"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "single_group_reuse_is_lazy_and_capped_at_two_mib"
+body_sha256 = "a3529c14733649594141f77f83723af8427c5a8d2ba9c182d63dacb439b17da9"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "batched_leaf_reads_authenticate_each_entry_and_payload"
+body_sha256 = "17ce703ee18466003429b492d1b81442b2500ef36e54d1d95700ca173f69f232"
+
+[[move]]
+from = "crates/zams-cli/src/xwf2/regression.rs"
+to = "crates/zams-cli/src/zwf/regression.rs"
+name = "scalar_lz4_match_boundaries_and_reuse"
+body_sha256 = "ccdb4fc1125e98c0da97adce363b26ce4fa0ad0137b15094f5f39372c5b3f4b6"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "ranges_runs_and_ieee_payloads"
+body_sha256 = "2735b13143ce46e2e645c10c9aa97d039e51c617efa703ede0d945d738e91430"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "full_scale_xwf2"
+body_sha256 = "9e672f373c47faf5958237b72e25e47a95e6ee5df5c3a969dcc11905f0623722"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "rejects_length_preserving_corruption_in_constant_and_internal_bounds"
+body_sha256 = "79619eda615334d1976f67280762f5fd4518b5ea05696d61aed05f25dfd7a790"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "reads_original_checksum_free_layout"
+body_sha256 = "861912e3a856897d82622c0e62698672eedf2154fcaaf3c8b39ee441f22ba36e"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "rejects_corrupt_schema_run_boundary_and_footer"
+body_sha256 = "1b1db849d0a94fd2c381c21f11e287a6e9def091e4f11d270775d27fa2367b26"
+
+[[move]]
+from = "crates/zams-cli/tests/suite_l5_core/xwf2.rs"
+to = "crates/zams-cli/tests/suite_l5_core/zwf.rs"
+name = "crossing_search_prunes_an_entire_subtree_without_reading_its_leaves"
+body_sha256 = "de07c8def03faad30cc5957331b5d4fd9a9f8edf221e94baf21740c03c97e918"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "unavailable_star_mesh_keeps_ordinary_condensation"
+body_sha256 = "f47c6c1e8e0c4615afe1ff7f97f4de20f24a1a21438f44f29842260ada458a0a"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "schur_matching_rechecks_edges_and_rematches_after_cancellation"
+body_sha256 = "4177042e2a25e6563e23f808c58c05b06cc9bcb9ed869ea0796e7eb942309760"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "mesh_restamp_drops_open_boundary_and_replays_signed_zero"
+body_sha256 = "95ded00165813e6d3afd9e61a1ed9b4da016f0ba23e27a77dc311247c5172897"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "newton_reuses_unchanged_mesh_rhs_and_matches_fresh_solves_bitwise"
+body_sha256 = "67e6059300aeaef300f4f8df3c5847127f54eb62c0d9551a0b1f0af776197280"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "mesh_cache_replays_exact_factors_and_current_rhs_across_cutbacks"
+body_sha256 = "01499a89ed6321b6ec7add4922106f55e7bbea87c77d2fb36d36dfebf07a0dd8"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "mesh_cache_eviction_and_failed_refill_discard_partial_factors"
+body_sha256 = "7657461762c5fb5fa6a50dee478000f164524218bcf3929d12203149d39025cb"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "fast_mesh_matches_checked_and_uncondensed_bits"
+body_sha256 = "b79baf07e3a15dacaffff5c7bf600b8ad601e9b883dbdac2f88f8db48529fb80"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "parallel_schur_chord_disconnects_and_reconnects_the_tail_block"
+body_sha256 = "1121715afaa8a4a8abc2dd2d1e72d3f37c0fbaf855e3404f9e3662dea079f190"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "cancelled_coupling_and_grounded_islands_stay_condensed"
+body_sha256 = "feb294ec54ffd3ae948dc57d22fe450f19bb6051679880bff6bdc296085c25d6"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "cancelled_row_or_column_cannot_gain_an_off_diagonal_pivot"
+body_sha256 = "10172b456fac3cf6c3273e679bfb224d93038f1f151783e4ec16ebb367056a26"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "floating_hub_cannot_gain_a_schur_pivot"
+body_sha256 = "e14f22ab45c63747971649044a49bab8be37297a8a9a978252da50360ca31345"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "cancelled_hub_with_a_resolved_shunt_uses_the_full_system"
+body_sha256 = "1d54c0abebe18c487992c7c0c388cd6dffb0b5d90e4e4d67727413501f7372ac"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "parallel_expand_is_bit_exact_for_interleaved_interiors"
+body_sha256 = "15ff4653c94d528d4492f11a273a0d49c5709fb3f096644b4c1f3e88de264fa1"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "mesh_expansion_checks_reciprocity_and_preserves_negative_zero"
+body_sha256 = "8dea335f16a8021753c4a7f105b10a49d4072f780babbe05fe42b9b27e92e21f"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "nonlinear_expand_accepts_rounded_correction_but_rejects_nonfinite"
+body_sha256 = "a615699e023c1efad85d8630b3ddc85810e2604688919477b5f8e05034de20d3"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_distinct_permutations"
+body_sha256 = "7c407796ff34427ac94dd09b32d3fad82d12d8e1528ca966ca2a3af03ef681d1"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "direct_two_row_pivots_match_full_rook_bitwise"
+body_sha256 = "103ab67f3425fd5644e85f6e2f4fa8f71b4619923553e7ac0ff774fbbf0213da"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_random_unsymmetric"
+body_sha256 = "b92090642ab4f376315304bccc237740b61e448a6fe2cc0ad4363badd5f9c1cc"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_multi_step_search_rejects_unresolved_last_pivot"
+body_sha256 = "9354e4ab51d9db13675b4f1f95992519f31b022de2bee33b3dd6081cd766552f"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_guards_and_ties"
+body_sha256 = "39e9bbd2f13868780ba90658ebbfda2e1d978d80fa2c9c66f7d088b701a3c50a"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "empty_interior_declines_without_disabling_separator_only_plans"
+body_sha256 = "0cd7a0bc698a9998b0633683fbfd51c7e9b05b14f71266ae332a78a7f4c1006c"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dense_schur_cancellation_cannot_supply_a_pivot"
+body_sha256 = "22f69bca864199ff159cf7277cf11506e9df6afdd3819d3c954d39fcd275e99e"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_trailing_update_carries_cancelled_upper_entry"
+body_sha256 = "a1846cb6a541587a5d5bf7c5cb297ee04cd023c4651d1d32591b4a9743115f7b"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_trailing_update_carries_cancelled_lower_entry"
+body_sha256 = "038000c3ecf8393b218ae0e191937e987902722b77c374ef6870a8a171cf1342"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_partial_cancellation_keeps_resolved_pivots"
+body_sha256 = "903b1017f00463f76c41b09af87428e9a102cec912ee8d771dd530d48d7fd3f8"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dense_overflowing_majorant_cannot_hide_cancellation"
+body_sha256 = "acf23fa86e3683923bb42771f42e8b4c194b2f87239d8f204b33d497bb8c824a"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rook_parallel_permutations_and_chord_preserve_bits"
+body_sha256 = "fdabbd91e23545204ac0748690b9430fccbeba1e57368011bab72c04085861f5"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dense_parallel_reduction_preserves_bits_and_negative_zero"
+body_sha256 = "5917e951235c2a84e358438bb616249b6803127e3920242cf09cb0e8212ea07e"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "reduced_refactor_updates_only_the_changed_column"
+body_sha256 = "5801aaf0e437ead27c15b97ed3ff4dc52c80cc9527f9d763db48369d9e710ee4"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "pivoted_condensed_lu_reuses_only_locked_unchanged_iterations"
+body_sha256 = "7ff5e6e60f5ff584f1a1a167509066a12e823f1d3f46c73515376628a25de318"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dirty_gathers_count_jobs_including_a_partial_tail"
+body_sha256 = "676db8e65e3fe58e50d31f16fe23b6f12b01c8f280f62bebbe7a88c8f9e9b5e0"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "transient_iterations_defer_only_changed_blocks_until_checked"
+body_sha256 = "d0f46c4cd81e0a9d2ddb11bb05810b6a2a7b0c4b5ce27ae298f9bae1aff0020b"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "nonlinear_newton_checks_deferred_bounds_without_strict_rank_rebuild"
+body_sha256 = "f821042b6b122d99335ab72e0cca8c15bfe9705a891ef72cd53a3b846b905d63"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "fast_gather_retains_strict_only_cancellation_across_dirty_refresh"
+body_sha256 = "74ce1ef870e982c609d2d95e07bb4fadc612109fce48cfe5774d2573337bdd63"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "checked_chord_rebuilds_deferred_dense_bounds"
+body_sha256 = "3fa6f48d5b838e81310db94264c32276dbf754b21f01cb516df87faa7181d03a"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "signed_zero_change_in_eliminated_slot_invalidates_reuse"
+body_sha256 = "06e882df373bf04edbd5c5dcb48ce15226237701c2db48f520cffd0db71c1726"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "five_by_five_condensation_and_chord_are_bit_exact"
+body_sha256 = "dfb1a9a17ab02724be6bc63334adc56a56eb9b28dfeb633f0bd306fae8113a97"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "small_private_blocks_match_full_width_on_restamp_and_chord"
+body_sha256 = "8b3ce6cf410ff2d2f01b2aee401a4d4fa5ebd1bca45ea69dfe79b0f36c3fa303"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "five_row_rungs_replay_only_matching_factors_and_always_solve_rhs"
+body_sha256 = "4081143fa8a6bd60425e389b1d6f15d55b57ff071866823debb1bb955b6907ad"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dense_restamp_reuses_only_identical_checked_inputs_bitwise"
+body_sha256 = "efe7aceac9438f8a4cba387d07fa794c8d0ffde78c6603595a699ceee0529542"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "dense_missing_entries_chord_and_signed_zero"
+body_sha256 = "1caf588f408385589a0d5268fe028e0d2dd3e223d6028b9bcd04241184a18ea0"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "diode_chains_and_interior_probe"
+body_sha256 = "20b2d995de2ba5e34c2a657f252da49983dbab192fa6472cd2ac6f7b82a796c8"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "uic_excludes_initial_condition"
+body_sha256 = "3130b5fc5e9895e7b1fab7d1ab6df8e6ac22e06e42094b4f63d4405751516583"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "cutoff_and_dc"
+body_sha256 = "c824abf6d8df87d0b0c85e71bb53e259727b4070697e4ba487eee6cf51db3b91"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "condensed_restamp_reuses_only_a_matching_unlimited_factor"
+body_sha256 = "7c1f3c2af1fbd1970a2443b4bb5a64928ce59bc9da5379d584d88facca9b84ad"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "certified_condensed_chord_solves_the_defect_once"
+body_sha256 = "65100088970e1bdfd0b8cb6d95e6f29a189cdcc2c5146706fcade147357c2182"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "condensed_chord_requires_same_coefficient_and_full_stamp"
+body_sha256 = "3b345405219c59a8dcf0b7f3eca30ff777762c4e1bf3364f21ae396b73df46d4"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "declined_chord_retains_numeric_lu_for_the_next_stamp"
+body_sha256 = "2e3c541f87e7af5678b9767b8d6ad0f5cffccaaa0ad9daf053f2a7ef2c51759c"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "zero_total_falls_back_until_next_newton"
+body_sha256 = "df6cb1bb11beffa18f6002383563df3c3866cd1e65d3b832be4740830ce464f6"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "gear_retry_restores_reduced_factors"
+body_sha256 = "15d40764ee4433d0329ad3afb99e619f0727511a08210acfaa026297f5932771"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "phase_b_cutoffs"
+body_sha256 = "efc8f51ded4c48a3b04901a4752bdadd98d19d5900b19e495d0b6daa2a7fa005"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "pre_step_checkpoint_tracks_config"
+body_sha256 = "54a99f5df6264c88e4eb6e9bd18feae2fe138c6f522883db83c2bfa8e5e54c1f"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "eight_node_ladder_exact_rational_and_signed_zero"
+body_sha256 = "41fc479effbae7aa57a326c5bfa8681de013b13d9e2baf983cf3818834d700bc"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rc_wheel_schur_matches_exact_modes_and_open_spokes_fail"
+body_sha256 = "443da03454aec1e92dcfb8f7f3e96cb067c7313fb2bf2f648f2bb0f594651958"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "rc_runs_stop_at_a_junction_and_replay_negative_zero"
+body_sha256 = "a48e0217a8d7b1691a16f1bdbd5ef3d23a103d0e1a9ccda7e78a73a23879560c"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "partitioned_rc_grid_restamps_and_chords_are_zero_ulp"
+body_sha256 = "35cd8d5d8737d830e72b221aa61ced78f4a98b4959f6808f706a6a397f850bea"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "parallel_elements_and_dense_schur"
+body_sha256 = "ace4cc9bbfb039397cd0cfd41ff0346cf4d54a8a134513b0b3b5d5a5c194cc94"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "large_rc_unbuffered_chain"
+body_sha256 = "3c077ec6f753d360bc03948ef4fe85b31249876f96445006d9cc30b4837f71b2"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "large_rc_pitched_chain"
+body_sha256 = "14445197be68bcb193562457fff0b92ffb39063e7cc3c4eb7d92550074fc13ca"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "large_rc_pdn_with_switched_sinks"
+body_sha256 = "dea76f2ec09d30bbe5b60dfbb33fd58d679264b3a6695221ae01b14f5ce442d5"
+
+[[move]]
+from = "crates/zams-solve/src/condense.rs"
+to = "crates/zams-solve/src/circuit/schur.rs"
+name = "large_rc_binary_clock_h_tree"
+body_sha256 = "47de6b0cf1713e10fd025e02f105df0adad09be6ce3225f402d91f7875643f6b"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "grid_passivity_moments_and_residual_bracket"
+body_sha256 = "10c801edc8b5226303afdf967da2cd82e905de8d8373d7432661c49871fcc555"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "variable_step_history_matches_unreduced_currents"
+body_sha256 = "609d4d43d0f2f6a9300daac40838ca2d31ac8c6d085b1cb19d3c4194e3371155"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "deterministic_workers_and_rejected_state_is_atomic"
+body_sha256 = "4c1da9b45eb996d89f71f9a3cea246f18c4b29e37ef54f7b18c91a4e8cb3c484"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_partial_tiles_match_ordered_products"
+body_sha256 = "847eeba8aff336c68ba8e76ef59239aed95f96ec23d28ce106acdd97fde324b2"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_invalid_interiors_and_rank_breakdown"
+body_sha256 = "3f65a325ae4258dd429ef44b60885c18a51388cbd65ba93d1abc2a762a50fd6e"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "rank_deflation_and_capacitive_only_ports"
+body_sha256 = "50c9a1fa22fca76432bed07e759ee013b8a110b360367705bbbfba78ab5892f7"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "floating_bad_stamps_and_unresolved_tolerance_decline"
+body_sha256 = "a86bc9be99be831b57ef4cda558bcb9c6bdf669a0cee0e1ba315cd587627893e"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "collatz_wielandt_and_density_are_fail_closed"
+body_sha256 = "15f7de97d7c81f74fb1a3d5f283f5e3b894ff1c67ddd3a2e2ed4d4790ab1c19a"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "static_ports_with_no_dynamic_panel"
+body_sha256 = "174938f726e0fb2a1d6dfe8479d1f8af9c050811d4c5694eb59d4491e26e346f"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "imaginary_axis_against_complex_interior_and_explicit_residual"
+body_sha256 = "d41da99ff39e58a45a98a9881835e5bae8761b95e0291c94e7fd2f6f72368cc1"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_projected_multistep_history"
+body_sha256 = "4ca39c30181210b0fd13784f7458bc6b4ad65e4114d511d6c8ddff6ea5943b09"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_cmos_gear_trap_and_euler"
+body_sha256 = "de5615d07c5cde1360bf49b314021b193a3623cab9237def37b7c3ddab4f06b6"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_automatic_lanczos_cmos_mesh_matches_ax"
+body_sha256 = "47c4da353c7a80a67bee140cfd3adf1bec3fbac313519eac30ed64385c7a7f9d"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_trap_port_waveforms_match_ax"
+body_sha256 = "90c76893c2a2bcf8c76a9c67a19b628e94c0d271e436943cf43666e12fd36fca"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_requires_cold_equilibrium_and_unobserved_rows"
+body_sha256 = "dec025b14e58d49bc68e16c5405dc09ba3226fa35efed0b8c8ec268292569086"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_current_monitor_with_direct_handles_protects_the_whole_mesh"
+body_sha256 = "0e0e71deddc11843277a43ff9b9927b58010f7bdb668ddd59cb115a37ecb2603"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_probed_mesh_keeps_physical_rows"
+body_sha256 = "e4d0fc4522632c8499f13a040381c79a22113b5527427e81e1b2606af4e508bd"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_late_sibling_lookup_vetoes_next_step"
+body_sha256 = "2c181684147f3e88d96c39e07953c4ad854fcb987d7df8d5602df5e3f2a4d01d"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_late_probe_vetoes_disk_and_window_install"
+body_sha256 = "4dbacb42e3c5ed0d451e14c340711c27be85756b8e44f5102eeb554d37b087c6"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_sibling_port_lookup_allows_progress_until_full_export"
+body_sha256 = "eb924023f75fa3a1eb92f66453b69217f5d1d247fe7ac92b5b69db00ba8b5e78"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_modal_history_reject_restore_and_disk_restart"
+body_sha256 = "2219252900d91f2f5a58c151880fc55a6f45aec3c25292bec4747713903523d3"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "mx_failed_port_audit_keeps_lanczos_off_across_stages_and_restart"
+body_sha256 = "ecb5eeffe02462cdd667d9ba4d85431750685bae8dc99715be7372e07630c507"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_rejected_steps_and_cold_checkpoint"
+body_sha256 = "ad628ac96961cc20d35a695401292e91cbbbdc2ba7aef457d2d1e55c346086f9"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_build_declines_bad_pencils_and_dense_fronts"
+body_sha256 = "0ab81e7382d9268c028b888005b2db8fa792ce1140574f30ce1157ef30b60aa7"
+
+[[move]]
+from = "crates/zams-solve/src/condense/lanczos3d.rs"
+to = "crates/zams-solve/src/circuit/lanczos3d.rs"
+name = "lanczos_decline_and_energy_retry_reproduce_exact_stage"
+body_sha256 = "8e28cd0045b6674e269c5fe48ce6e2d64c6dd2a5938d82bc28c6b16ef0e5dbfd"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "coupled_pex_congruence_delay_peaks_and_worker_bits"
+body_sha256 = "0ce27a471057da57aa09ecb702404f3c9f40580bb6b13604d781def33823bcd9"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "coupled_pex_keeps_victim_peak_polarity"
+body_sha256 = "e2c77ea084ceb83628c32135679a3bf8d305c7d6908c1c12ea510cb4edc1973e"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "coupled_pex_rejects_bad_parts_ports_and_pencils"
+body_sha256 = "bfe685a5ee7c94b338711614964599f3edd9878180f206fda9ce67dedd3dfb13"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "modal_rom_cert_mesh_is_bit_exact"
+body_sha256 = "a21881f3f89dbe29f8abff4fb1c5170119a0db74cdf45feed5498f798fb3f241"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "modal_rom_cert_rejects_bad_pencils_and_checks_both_limits"
+body_sha256 = "1972e9e7021388cc16e466b6f4c02a8e6f03396118b55e4fc0c46ca4692e85f0"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "non_dyadic_meshes_certify_but_negative_shunts_fail"
+body_sha256 = "84094d8ccdb4e89031289501a70899ac27c3c013d1bf1539e9f00bd80a3003c8"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "floating_two_ports_certify_but_indefinite_ports_fail"
+body_sha256 = "46ea9f35b304b6c403b4ce486aef52cc70968d972c119089cf56869ce822f3cd"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "elliptic_shifts_have_reciprocal_pairs_and_equal_ripple"
+body_sha256 = "07f62c34d2767024fc5c3c374ebb17620109d6811307116d0a7410653d323329"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "modal_chord_reprojects_after_a_failed_trial"
+body_sha256 = "0cdedf0ada15c77b28e92e4744491224d279d9b298a853ccabba95c013580cde"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "congruence_is_passive_for_the_entire_positive_ray_and_histories_match"
+body_sha256 = "014bf7d259c1db416b3cb8bac17c11795352099b9793413c52dd3254cccc9128"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "open_one_port_and_disconnected_capacitors_have_exact_zero_response"
+body_sha256 = "07d405346b556dc1b2f0d17eb051467b277a229e4684ad82f046c66dfe98354d"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "capacitor_only_rows_and_unreferenced_islands_use_a_gauge"
+body_sha256 = "455b882394aec7204ce79ec4200fc902e58f21d0cf82c8075dbfa8350095f1e2"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "port_seed_with_zero_omitted_mass_fails_the_finite_ritz_certificate"
+body_sha256 = "17a11807e26c2ee4414dd1e9c5f625c53a25ee950a41683bad9841054f555af1"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "converged_plate_passes_over_four_decades"
+body_sha256 = "f834e90a2b7effbfa5615725e67da546f3d876ff6cffb52e2bcba0430a4ea7bb"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "eleven_port_layered_plate_gate_zero"
+body_sha256 = "8bef4606a36a70b3533a169f8907399c317783ba9c336639c77dd8565c17c13a"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "exact_history_recovers_omitted_directions_on_a_certified_step"
+body_sha256 = "24e0daea2b5b66b087d4dc65e2298ea0f8d63c9bb84179bfb1584363008ff6a5"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal.rs"
+to = "crates/zams-solve/src/circuit/modal.rs"
+name = "rejects_invalid_stamps_shifts_and_queries"
+body_sha256 = "809c63401da2460b492632029b0c57b5bfded824ac023bbc642240c9ced0247e"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal_transient.rs"
+to = "crates/zams-solve/src/circuit/modal_transient.rs"
+name = "gate_one_modal_cmos_transient"
+body_sha256 = "40679c8c8722be46d5a3ac8ae52d316fd51583bb206ae9f005c9bab30b22dd31"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal_transient.rs"
+to = "crates/zams-solve/src/circuit/modal_transient.rs"
+name = "gate_one_failed_certificate_uses_exact_schur"
+body_sha256 = "4a1884e7eb9801a4a522b7c2cf7277c7772314eba7d6cea2abfb079bb222e802"
+
+[[move]]
+from = "crates/zams-solve/src/condense/modal_transient.rs"
+to = "crates/zams-solve/src/circuit/modal_transient.rs"
+name = "gate_one_omitted_history_retries_the_whole_stage"
+body_sha256 = "e22a8a78d20b1b28c5414628e8e220df5feb349b9ef69ce8b485d770adefd7c5"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "singular_mesh_rejects_zero_rhs_and_invalidates_chord"
+body_sha256 = "60f98cc57a91b6967efaa8767a2959fc7cec72e025a95e3e2a959eb0c246bd1a"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "near_singular_mesh_verifies_rank_on_full_stamp"
+body_sha256 = "98230fcee12861b9268da3b85419e6e1282326a15a4445d839b20e9307362bf1"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "large_mesh_two_stage_solve_and_chord_are_bit_exact"
+body_sha256 = "5f5a3fddeea025cb39976a8ddeabb1f673ddc2a848be9dcd084f59aa76f74795"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "rc_ring_reduces_twice_and_replays_chords"
+body_sha256 = "8cdfe46a640a3dc0a074b5ab7d25d787b5ad56174f9ae0b7cdbd3bd01b5dd813"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "fast_separator_restamp_replays_products_and_rechecks_chord"
+body_sha256 = "0a422c5bc7e807c648abb6b0cf70f711189f7ed90705435a2800182b0d512fff"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "dirty_dense_gathers_and_chunks_match_fresh_reductions_bitwise"
+body_sha256 = "74b21de596b055e5890b4c3e111bf783a44dec20849930981bb2ae97fbcdf404"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "tr_bdf2_alternating_k_updates_only_dirty_schur_entries_and_chunks"
+body_sha256 = "0acfebe5dab538d4b021b178e4eb68791165668c12f011a772decbb23c96f878"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "converged_newton_checks_deferred_separator_rank"
+body_sha256 = "58608b454adf85d08ea28fae6d12e224b419a4f35268f1b7bfeba64bc6edf4ed"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "converged_newton_keeps_full_rank_tangent_with_cancelled_separator_entries"
+body_sha256 = "6382155ad335f61271d2d144116d6854e84297c1442f10b91ac247e5b59deae7"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "deferred_warning_describes_only_the_current_check"
+body_sha256 = "5a03a8db79b4a928548b5f735a7ca4745e6aa7b8bb9cbd5b23d67cbac89203e6"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "cancelled_separator_cannot_supply_a_pivot"
+body_sha256 = "2448ed48c53b1de93ba8b19982889a7bb7c4bb199fd9f3d7b35cee1402e63950"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "rounded_separator_cannot_restore_an_exact_column_dependency"
+body_sha256 = "5c0d007cbce54d7785d6ae78772fb8cafca60e7b66645edd2fd375ad5be32a1f"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "singular_and_ill_conditioned_separators_invalidate_chords"
+body_sha256 = "b4102d0a590dc07ad5f38f3356ed5c92be2e7c46ec068a50dc06abd50aab8fbd"
+
+[[move]]
+from = "crates/zams-solve/src/condense/second.rs"
+to = "crates/zams-solve/src/circuit/schur_second.rs"
+name = "asymmetric_fill_zero_pivot_fallback_and_recovery"
+body_sha256 = "924063b8551aecaf329dda432d4e66a3054382f9c6a10c6a0789e425dcc47d4c"

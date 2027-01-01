@@ -290,11 +290,15 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
             "cargo test",
             "--test v020_cross_os_paths",
             "shasum -a 256",
-            "--version",
-            "zams demo",
-            "pdk doctor --json",
         ] {
             assert!(mac.contains(marker), "{file}: {marker}");
+        }
+        if file == "public-ci.yml" {
+            assert!(mac.contains("scripts/archive_smoke.py --zams target/debug/zams"));
+        } else {
+            for marker in ["--version", "zams demo", "pdk doctor --json"] {
+                assert!(mac.contains(marker), "{file}: {marker}");
+            }
         }
         assert!(gate.contains(&format!("needs.{job}.result")));
     }
@@ -323,12 +327,25 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
         "runner: macos-15",
         "shasum -a 256",
         "scripts/archive_smoke.py --zams",
-        "\"$bin\" demo",
-        "pdk doctor --json",
+        "--expected-sha \"$GITHUB_SHA\"",
+        "--digest-target \"$TARGET_OS-$ARCH\"",
+        "name: cross-os-digest-${{ matrix.platform.os }}-${{ matrix.platform.arch }}",
     ] {
         assert!(build.contains(marker), "{marker}");
     }
+    assert!(verify.contains("pattern: cross-os-digest-*"));
     assert!(checks.contains("sha256sum --check --strict SHA256SUMS"));
+    let windows = fs::read_to_string(workflows.join("windows-full.yml")).unwrap();
+    let (_, gate) = windows.split_once("\n  windows-full-gate:\n").unwrap();
+    assert!(gate.contains("needs: [prior-run, test-windows]"));
+    assert!(gate.contains("if: always()"));
+    for job in ["prior-run", "test-windows"] {
+        assert!(gate.contains(&format!("needs.{job}.result")));
+    }
+    assert!(verify.contains("- *require-ci"));
+    assert!(build.contains("python3 scripts/verify_release_ci.py"));
+    let ci = fs::read_to_string(workflows.join("../../scripts/verify_release_ci.py")).unwrap();
+    assert!(ci.contains("\"windows-full-gate\""));
     let (before_upload, _) = publish.split_once("gh release create").unwrap();
     assert!(before_upload.contains("      - *download-archives\n      - *verify-archives\n"));
     let archive = fs::read_to_string(workflows.join("osdi-archive.yml")).unwrap();
@@ -352,11 +369,14 @@ try:
 except ModuleNotFoundError:
     raise SystemExit(0)
 jobs = {p.stem: yaml.safe_load(p.read_text(encoding="utf-8"))["jobs"] for p in pathlib.Path(".").glob("*.yml")}
+windows = jobs["windows-full"]
+assert set(windows["windows-full-gate"]["needs"]) == set(windows) - {"windows-full-gate"}
 release = jobs["release"]
 matrix = release["build"]["strategy"]["matrix"]
 platforms = release["package-cosim-runners"]["strategy"]["matrix"]["platform"]
 mac = {"os": "macos", "arch": "aarch64", "runner": "macos-15"}
-assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox"]
+assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox", "cosim-xezim"]
+assert matrix["exclude"] == [{"package": "cosim-xezim", "platform": platforms[2]}]
 assert matrix["include"] == [{"package": "cli", "platform": mac}]
 assert platforms == [
     {"os": "linux", "arch": "x86_64", "runner": "ubuntu-24.04"},

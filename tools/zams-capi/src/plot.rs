@@ -1,7 +1,6 @@
-//! ABI 1 numeric plots from the same public sweep and dense-output APIs.
-use crate::{
-    ffi::builtin_builder,
-    invalid,
+//! Reference numeric plots from the same public sweep and dense-output APIs.
+use super::{
+    builtin_builder, invalid,
     session::{AnalysisKind, Columns},
     solve,
     transient::Noise as TransientNoise,

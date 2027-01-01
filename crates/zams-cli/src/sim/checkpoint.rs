@@ -224,6 +224,100 @@ mod tests {
     }
 
     #[test]
+    fn legacy_restart_preserves_nonlexical_mos_currents() -> Result<()> {
+        use crate::solver_options::{resolve_preset, Surface, MODE};
+
+        let dir = Scratch::new()?;
+        let path = dir.0.join("pair.sp");
+        let state = dir.0.join("legacy.ckp");
+        let csv = dir.0.join("samples.csv");
+        crate::native_fixture::compile(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c"),
+            &dir.0.join("pairfet.osdi"),
+            &["-DVX_CHARGE", r#"-DMODEL_NAME="pairfet""#],
+        );
+        for (model, library) in [
+            ("nmos level=54 vth0=.45", ""),
+            ("pairfet", "pre_osdi ./pairfet.osdi"),
+        ] {
+            fs::write(
+                &path,
+                format!(
+                    "Nonlexical MOS pair
+{library}
+.model dut {model}
+Vg g 0 .9
+Vd2 d2 0 1.2
+Vd1 d1 0 .25
+M2 d2 g 0 0 dut l=.18u w=3u
+M1 d1 g 0 0 dut l=.18u w=1u
+.tran 1n 4n
+.end"
+                ),
+            )?;
+
+            // Write a real source-order image with the current policy and
+            // startup identity. The CLI will first bind both probes canonically.
+            let mut flags = Default::default();
+            let solver = resolve_preset(MODE, Surface::Sim, &mut flags)?;
+            let mut deck = crate::deck::load_transient_deck(&path, &flags)?;
+            solver.configure_deck(&mut deck, &flags)?;
+            deck.base = deck.for_legacy_checkpoint();
+            let circuit = deck.circuit()?;
+            assert_eq!(circuit.traits().osdi, !library.is_empty());
+            let mut config = deck.noise_config(&circuit, &flags, deck.tran.unwrap().1)?;
+            solver.configure_analysis(&mut config);
+            let mut writer = Simulator::new(circuit, config, vec![], true)?;
+            let pins = ["@m1[id]", "@m2[id]"].map(|label| {
+                crate::analysis::op::transient_terminal(&deck, &writer.circuit, label).unwrap()
+            });
+            writer.track_terminal_currents(&pins)?;
+            writer.advance(2e-9)?;
+            Pending::new(&deck, Some(&state), None, 0., writer.time)?.save(&writer, &[])?;
+
+            let run = |restart| -> Result<_> {
+                let mut args = vec![
+                    "--netlist".into(),
+                    path.display().to_string(),
+                    "--probe".into(),
+                    "@m1[id],@m2[id],i(vd1),i(vd2)".into(),
+                    "--threads".into(),
+                    "1".into(),
+                ];
+                if restart {
+                    args.extend(["--restart".into(), state.display().to_string()]);
+                }
+                crate::sim::run_with_output(args, || Ok(Box::new(fs::File::create(&csv)?)))?;
+                Ok(fs::read_to_string(&csv)?)
+            };
+            let full = run(false)?;
+            let resumed = run(true)?;
+            assert_eq!(full.lines().count(), 5, "{model}: {full}");
+            assert_eq!(resumed.lines().count(), 3, "{model}: {resumed}");
+            assert_eq!(full.lines().next(), resumed.lines().next());
+            assert!(
+                resumed.lines().skip(1).eq(full.lines().skip(3)),
+                "{model}: {full} vs {resumed}"
+            );
+            for row in resumed.lines().skip(1) {
+                let values: Vec<f64> = row
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()?;
+                let [_, id1, id2, supply1, supply2] = values[..] else {
+                    panic!("unexpected columns: {row}");
+                };
+                assert!(id2 > 2. * id1 && id1 > 1e-6, "{model}: {row}");
+                assert!(
+                    (id1 + supply1).abs() < 1e-12 && (id2 + supply2).abs() < 1e-12,
+                    "{model}: {row}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restart_binds_jfet_ic_to_the_intrinsic_junctions() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("jfet.sp");
@@ -271,7 +365,7 @@ mod tests {
              endmodule",
         )?;
         let flags = [("--typed-vams".into(), model.display().to_string())].into();
-        let deck = crate::deck::load_transient_deck(&path, &flags)?;
+        let mut deck = crate::deck::load_transient_deck(&path, &flags)?;
         // Write with the historical fingerprint and restart with the same bound law.
         let mut builder = deck.base_builder(&deck.base, None)?;
         deck.stamp_typed(&mut builder, false, true)?;

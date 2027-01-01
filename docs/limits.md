@@ -208,8 +208,7 @@ Use [the CLI presets](cli.md#presets-and-accuracy) to select solver behavior.
 At startup, Zams rejects every unlisted `ZAMS_*` variable with exit 2.
 Remove obsolete solver overrides even when their value is zero. Supported
 locators include `ZAMS_CACHE_DIR`, `ZAMS_DIGITAL_BIN`, `ZAMS_OPENVAF_BIN`,
-`ZAMS_OSDI_DIR` and `ZAMS_SKY130_MODELS`. The transitional name `ZAMS_LIB`
-is accepted until v0.78.1.
+`ZAMS_OSDI_DIR` and `ZAMS_SKY130_MODELS`.
 
 ## Batch validation
 

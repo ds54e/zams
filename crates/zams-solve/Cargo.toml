@@ -10,8 +10,6 @@ license = "Apache-2.0 AND ECL-2.0 AND BSD-3-Clause"
 legacy-islands = []
 # Collect solver sub-phases and events inside StageTimings::measure.
 profiling-counters = []
-# Compare every indexed driver breakpoint query with the original linear scan.
-verify-driver-breaks = []
 
 [dependencies]
 zams-api = { path = "../zams-api" }

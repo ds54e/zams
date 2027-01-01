@@ -1135,7 +1135,7 @@ C1 out 0 {cap}"
             };
             let serial = run(1)?;
             if method == Method::TrBdf2 {
-                // Recorded at 03f21441, time then AXES for each objective.
+                // Canonical MNA order, time then AXES for each objective.
                 assert_eq!(
                     serial,
                     [
@@ -1143,14 +1143,14 @@ C1 out 0 {cap}"
                         0xbf0051aa54afb12d,
                         0xc0790394226dcbac,
                         0xbd4c608f17287829,
-                        0x4091251954140e60,
+                        0x4091251954140e58,
                         0x3d43c190cf342a9c,
                         0x3dfb3fe2f56130be,
                         0xbf0051aa54afb12d,
                         0xc0790394226dcbac,
                         0xbd4c608f17287829,
-                        0x4091251954140e60,
-                        0x3d27ffcf0a2230b9,
+                        0x4091251954140e58,
+                        0x3d27ffcf0a2230bb,
                     ]
                 );
             }

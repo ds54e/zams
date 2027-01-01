@@ -24,7 +24,7 @@ TEST = "cargo test --offline --locked --no-fail-fast"
 CLI_LEGS = ("cli-0", "cli-1", "cli-2", "cli-3", "cli-4", "cli-5", "cli-6")
 LINUX_LEGS = ("solve-a", "solve-b", "solve-c", "solve-d", *CLI_LEGS)
 FAST_WINDOWS_LEGS = ("curated", "curated-integration", "static-release-smoke")
-FULL_WINDOWS_LEGS = (*CLI_LEGS, "solve-lib", "solve-int-a", "solve-int-b", "solve-int-c", "workspace")
+FULL_WINDOWS_LEGS = (*CLI_LEGS, "solve-lib-a", "solve-lib-b", "solve-int-a", "solve-int-b", "solve-int-c", "workspace")
 SHARD_RUN = "python scripts/windows_full_shards.py run"
 
 
@@ -37,6 +37,7 @@ def load_script(name):
 
 ci_mirror = load_script("ci_mirror")
 windows_full_shards = load_script("windows_full_shards")
+release_ci = load_script("verify_release_ci")
 
 
 def workflow_jobs(text):
@@ -45,13 +46,24 @@ def workflow_jobs(text):
     return dict(zip(parts[1::2], parts[2::2]))
 
 
-def check_names(jobs):
+def windows_legs(docs):
+    """Read the actual release-push and default outputs in order."""
+    conditional = docs.split('if [[ "$RELEASE_PUSH" == "true" ]]; then\n')[1].split('          fi\n')[0]
+    return [json.loads(re.fullmatch(r'''echo 'windows_legs=(.+)' >> "\$GITHUB_OUTPUT"''', branch.strip())[1])
+            for branch in conditional.split("          else\n")]
+
+
+def check_names(jobs, windows=FAST_WINDOWS_LEGS):
     """Expand one-dimensional matrices into GitHub check names."""
     names = []
     for job, body in jobs.items():
         matrix = re.search(r"^      matrix:\n((?: {8}.*\n)+)", body, re.MULTILINE)
         if not matrix:
             names.append(job)
+            continue
+        if matrix[1].strip() == "leg: ${{ fromJson(needs.docs.outputs.windows_legs) }}":
+            assert job == "test-windows"
+            names += [f"{job} ({leg})" for leg in windows]
             continue
         axis = re.fullmatch(r" {8}\w+: \[(.+)\]\n", matrix[1])
         assert axis, f"unsupported matrix in {job}"
@@ -68,7 +80,7 @@ def cargo_test_commands(script):
 def matrix_commands(script):
     """Count the shard runner like the single cargo test invocation it wraps."""
     runners = re.findall(r"^ +(" + re.escape(SHARD_RUN) + r" .+)$", script, re.MULTILINE)
-    return runners + cargo_test_commands(script)
+    return runners + [cmd for cmd in cargo_test_commands(script) if " -- --list " not in cmd]
 
 
 def leg_commands(job, leg):
@@ -105,6 +117,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("host: aarch64-apple-darwin", release)
         native = release.split("Build native macOS and Windows release binaries")[1].split("      - name:")[0]
         self.assertIn("matrix.platform.os != 'linux' && matrix.package == 'cli'", native)
+        self.assertIn('RELEASE_REQUIRE_GIT_SHA: "1"', native)
         self.assertIn("./target/release/zams-bench --verify", native)
         self.assertNotIn("--test v020_cross_os_paths", native)
         self.assertIn("scripts/archive_smoke.py --zams", release)
@@ -151,7 +164,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
-        self.assertEqual(len(check_names(jobs)), 24)
+        self.assertEqual(len(check_names(jobs)), 25)
         for job, legs in (("test", LINUX_LEGS), ("test-windows", FAST_WINDOWS_LEGS)):
             self.assertEqual(check_names({job: jobs[job]}), [f"{job} ({leg})" for leg in legs])
             self.assertNotIn("continue-on-error", jobs[job])
@@ -178,15 +191,27 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("ci-gate:", ci_text)
         self.assertIn("docs_scope.py", ci_text)
         self.assertIn("docs_only_paths.txt", ci_text)
-        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
+        self.assertIn("group: ${{ github.workflow }}-${{ github.ref }}", ci_text)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' && "
+                      "!startsWith(github.ref, 'refs/heads/release/') }}", ci_text)
         self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
 
-    def test_embedded_library_runs_in_public_ci(self):
-        job = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["embedded"]
-        self.assertIn("needs.docs.outputs.run_code != 'false'", job)
-        self.assertEqual(cargo_test_commands(job), [
-            "cargo test --offline --locked -p zams-cli --lib --features embedded --no-fail-fast",
-        ])
+    def test_windows_legs_only_deduplicate_release_branch_pushes(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        docs = jobs["docs"]
+        self.assertIn("windows_legs: ${{ steps.classify.outputs.windows_legs }}", docs)
+        self.assertIn("RELEASE_PUSH: ${{ github.event_name == 'push' && github.ref_type == 'branch' && "
+                      "startsWith(github.ref, 'refs/heads/release/') }}", docs)
+        self.assertLess(docs.index("echo 'windows_legs="), docs.index("run_code=true"))
+        release, default = windows_legs(docs)
+        self.assertEqual(release, ["static-release-smoke"])
+        self.assertEqual(default, list(FAST_WINDOWS_LEGS))
+        self.assertIn("leg: ${{ fromJson(needs.docs.outputs.windows_legs) }}", jobs["test-windows"])
+
+    def test_cli_library_runs_in_default_public_ci(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        self.assertEqual(cargo_test_commands(jobs["embedded"]), [f"{TEST} -p zams-cli --lib"])
+        self.assertNotIn("-p zams-cli --lib", jobs["test"])
 
     def test_linux_test_dependencies(self):
         body = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test"]
@@ -249,6 +274,13 @@ class PublicWorkflows(unittest.TestCase):
                 cache = body.split(pin)[1].split("\n      - ")[0]
                 self.assertIn("~/.cargo/registry/cache", cache)
                 self.assertIn(target, cache)
+        standalone, root = [step for step in jobs["cosim-runners"].split("\n      - ") if pin in step]
+        self.assertNotIn("crates/", standalone)
+        self.assertNotIn("target/debug/", standalone)
+        self.assertNotIn("tools/", root)
+        self.assertIn("hashFiles('Cargo.lock', 'crates/zams-*/src/**')", root)
+        for path in ("deps", "build", ".fingerprint"):
+            self.assertIn(f"target/debug/{path}\n", root)
         self.assertNotIn("actions/cache", (WORKFLOWS / "release.yml").read_text())
 
     def test_release_build_and_package_matrices(self):
@@ -264,16 +296,19 @@ class PublicWorkflows(unittest.TestCase):
         build = jobs["build"]
         package = jobs["package-cosim-runners"]
         self.assertIn("needs: [preflight, build, promote-fetch]", package)
-        for job, axes in ((build, ["package", "platform", "include"]), (package, ["platform"])):
+        for job, axes in ((build, ["package", "platform", "exclude", "include"]), (package, ["platform"])):
             self.assertIn("runs-on: ${{ matrix.platform.runner }}", job)
             matrix = job.split("      matrix:\n")[1].split("    runs-on:")[0]
             self.assertEqual(re.findall(r"^        ([\w-]+):", matrix, re.MULTILINE), axes)
-            self.assertEqual(matrix.count("          - "), 4 if job == build else 3)
+            self.assertEqual(matrix.count("          - "), 5 if job == build else 3)
         matrix = build.split("      matrix:\n")[1].split("    runs-on:")[0]
         shared, extra = matrix.split("        include:\n")
         packages = re.search(r"package: \[(.+)\]", shared)[1].split(", ")
-        self.assertEqual(packages, ["cli", "cosim-veryl", "cosim-celox"])
-        platforms = re.findall(r"- os: (\w+)\n +arch: (\w+)\n(?: +manylinux_image: \S+\n)? +runner: ([\w.-]+)", shared)
+        self.assertEqual(packages, ["cli", "cosim-veryl", "cosim-celox", "cosim-xezim"])
+        self.assertIn("- &windows\n            os: windows\n", shared)
+        self.assertIn("exclude:\n          - package: cosim-xezim\n            platform: *windows\n", shared)
+        platforms = re.findall(r"- (?:&windows\n +)?os: (\w+)\n +arch: (\w+)\n"
+                               r"(?: +manylinux_image: \S+\n)? +runner: ([\w.-]+)", shared)
         self.assertEqual(platforms, [
             ("linux", "x86_64", "ubuntu-24.04"),
             ("linux", "aarch64", "ubuntu-24.04-arm"),
@@ -282,7 +317,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertEqual(re.findall(r"- {os: (\w+), arch: (\w+), runner: ([\w.-]+)}", package), platforms)
         included = re.findall(r"- package: (\S+)\n +platform:\n +os: (\w+)\n +arch: (\w+)\n +runner: (\S+)", extra)
         self.assertEqual(included, [("cli", "macos", "aarch64", "macos-15")])
-        self.assertEqual(len(packages) * len(platforms) + len(included), 10)
+        self.assertEqual(len(packages) * len(platforms) - 1 + len(included), 12)
 
     def test_release_build_passes_commit_to_linux_container(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
@@ -294,6 +329,35 @@ class PublicWorkflows(unittest.TestCase):
         args = shlex.split(docker)
         options = args[:args.index("$MANYLINUX_IMAGE")]
         self.assertIn(("-e", "ZAMS_BUILD_SHA"), zip(options, options[1:]))
+        self.assertIn(("-e", "RELEASE_REQUIRE_GIT_SHA=1"), zip(options, options[1:]))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("rustc"), "requires rustc and a POSIX git shim")
+    def test_release_build_rejects_missing_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build-script"
+            subprocess.run(["rustc", "--edition=2021", SCRIPTS.parent / "crates/zams-cli/build.rs",
+                            "-o", build], check=True)
+            git = root / "git"
+            git.write_text("#!/bin/sh\nexit 128\n")
+            git.chmod(0o755)
+
+            def run(sha, required="1"):
+                env = dict(os.environ, PATH=tmp, TARGET="x86_64-unknown-linux-gnu",
+                           ZAMS_BUILD_SHA=sha, RELEASE_REQUIRE_GIT_SHA=required)
+                return subprocess.run([build], cwd=tmp, env=env, text=True, capture_output=True)
+
+            for sha in ("", "0" * 40, "a" * 39, "g" * 40, "a" * 41):
+                with self.subTest(sha=sha):
+                    failure = run(sha)
+                    self.assertNotEqual(failure.returncode, 0)
+                    self.assertIn("requires a valid", failure.stderr)
+                    self.assertNotIn("BUILD_GIT_SHA=", failure.stdout)
+            self.assertEqual(run("", "0").returncode, 0)
+            valid = run("a" * 40)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertIn("cargo:rustc-env=BUILD_GIT_SHA=" + "a" * 40, valid.stdout)
+            self.assertIn("cargo:rerun-if-env-changed=RELEASE_REQUIRE_GIT_SHA", valid.stdout)
 
     def test_release_runner_toolchains_are_isolated(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
@@ -323,7 +387,13 @@ class PublicWorkflows(unittest.TestCase):
                 self.assertEqual(re.findall(r"^ +(cargo .*)$", case, re.MULTILINE), [command])
                 self.assertIn(f"scripts/check_glibc_max.py tools/zams-cosim-{backend}/target/release/{backend}-cosim",
                               case)
-                self.assertEqual("tools/zams-cosim-xezim/build.sh" in case, backend == "veryl")
+                self.assertNotIn("xezim", case)
+        case = linux.split("  cosim-xezim)\n")[1].split("    ;;")[0]
+        self.assertIn("install_rust 1.100.0", case)
+        self.assertLess(case.index("export CARGO_PROFILE_RELEASE_DEBUG=0"),
+                        case.index("tools/zams-cosim-xezim/build.sh"))
+        self.assertIn('scripts/check_glibc_max.py "$RUNNER_TEMP/zams-xezim"', case)
+        self.assertIn('target/release/xezim-LICENSE', case)
         xezim = (SCRIPTS.parent / "tools/zams-cosim-xezim/build.sh").read_text()
         self.assertIn("cargo +1.100.0 build --release --bin xezim", xezim)
 
@@ -333,59 +403,80 @@ class PublicWorkflows(unittest.TestCase):
         package = jobs["package-cosim-runners"]
         suffix = "${{ matrix.platform.os }}-${{ matrix.platform.arch }}"
         uploads = [s for s in build.split("\n      - ") if "uses: actions/upload-artifact@" in s]
-        self.assertEqual(len(uploads), 3)
+        self.assertEqual(len(uploads), 4)
+        digest, = [s for s in uploads if f"name: cross-os-digest-{suffix}" in s]
+        self.assertIn("if: matrix.package == 'cli'", digest)
+        self.assertIn(f"path: cross-os-digest-{suffix}.txt", digest)
+        self.assertIn("if-no-files-found: error", digest)
+        self.assertIn('--digest-target "$TARGET_OS-$ARCH"', build)
         cli, = [s for s in uploads if f"name: release-cli-{suffix}" in s]
         self.assertIn("if: matrix.package == 'cli'", cli)
         self.assertIn("path: dist/", cli)
         intermediate, = [s for s in uploads if "name: intermediate-${{ matrix.package }}-" + suffix in s]
         self.assertIn("if: matrix.package != 'cli'", intermediate)
         self.assertIn("path: intermediate/", intermediate)
+        self.assertIn("if-no-files-found: error", intermediate)
         self.assertNotIn("dist/", intermediate)
         self.assertIn('cosim_release.py pack "$PACKAGE" "$TARGET_OS-$ARCH" "$SOURCE_SHA"', build)
         for job in (build, package):
             self.assertIn("SOURCE_SHA: ${{ github.sha }}", job)
         downloads = [s for s in package.split("\n      - ") if "uses: actions/download-artifact@" in s]
-        self.assertEqual(len(downloads), 2)
+        self.assertEqual(len(downloads), 4)
+        promoted, = [s for s in downloads if f"name: release-cosim-runners-{suffix}" in s]
+        self.assertIn("if: inputs.promote_dry_run_id != ''", promoted)
+        self.assertIn("path: dist", promoted)
         for backend in ("veryl", "celox"):
             step, = [s for s in downloads if f"name: intermediate-cosim-{backend}-{suffix}" in s]
             self.assertIn(f"path: intermediate/cosim-{backend}", step)
+        xezim, = [s for s in downloads if "name: intermediate-cosim-xezim-linux-${{ matrix.platform.arch }}" in s]
+        self.assertIn("if: matrix.platform.os == 'linux'", xezim)
+        self.assertIn("path: intermediate/cosim-xezim", xezim)
         self.assertNotIn("pattern:", package)
         self.assertNotIn("cargo ", package)
         upload, = [s for s in package.split("\n      - ") if "uses: actions/upload-artifact@" in s]
         self.assertIn(f"name: release-cosim-runners-{suffix}", upload)
+        self.assertIn("if: inputs.promote_dry_run_id == ''", upload)
         self.assertIn("path: dist/", upload)
         self.assertIn("if-no-files-found: error", upload)
         verify = package.index('cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"')
-        self.assertLess(package.rindex("actions/download-artifact"), verify)
+        self.assertLess(package.index("name: intermediate-cosim-veryl-"), verify)
+        self.assertLess(package.index("name: intermediate-cosim-celox-"), verify)
+        self.assertLess(package.index("name: intermediate-cosim-xezim-"), verify)
+        self.assertLess(verify, package.index("chmod +x runners/zams-xezim"))
         smoke = package[verify:package.index("actions/upload-artifact")]
-        for marker in ("unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
+        for marker in ("diff -r bundle unpacked", "unpacked/zams-xezim -s inverter inverter.sv",
+                       "unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
                        'bin="unpacked/zams-$runner-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
                        "input=digest", "--engine interp", "cmp default.txt interp.txt", "--engine jit",
                        'if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then',
                        "cmp default.txt jit.txt", "run: *checksum-archive"):
             self.assertIn(marker, smoke)
-        self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 1)
+        self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 2)
+        self.assertIn("pattern: cross-os-digest-*\n", jobs["verify"])
         self.assertIn("pattern: release-*\n", jobs["verify"])
         self.assertIn("- *download-archives\n      - *verify-archives", jobs["publish"])
 
     def test_release_dispatch_can_only_verify(self):
         """A dispatch without a source run stays a cold dry run, even on a tag."""
         release = (WORKFLOWS / "release.yml").read_text()
-        self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n    inputs:\n", release)
+        triggers = release.split("\non:\n")[1].split("\n\n")[0]
+        self.assertEqual(re.findall(r"^  (\S+):", triggers, re.M), ["workflow_dispatch"])
+        self.assertEqual(re.findall(r"^      (\w+):", triggers, re.M), ["promote_dry_run_id", "promote_tag"])
+        self.assertNotIn("github.event_name == 'push'", release)
+        self.assertNotIn("GITHUB_REF_NAME", release)
         for field in ("promote_dry_run_id", "promote_tag"):
             self.assertRegex(release, rf"      {field}:\n +description: .*\n +type: string\n"
                                       r" +required: false\n +default: ''")
         jobs = workflow_jobs(release)
         self.assertEqual(release.count("contents: write"), 1)
         publish = jobs["publish"]
-        self.assertIn("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''", jobs["build"])
+        self.assertIn("if: inputs.promote_dry_run_id == ''", jobs["build"])
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''",
                       jobs["promote-fetch"])
         self.assertIn("!cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&",
                       publish)
-        self.assertIn("((github.event_name == 'push' && github.ref_type == 'tag') ||\n"
-                      "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' "
-                      "&& inputs.promote_tag != ''))", publish)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' "
+                      "&& inputs.promote_tag != ''", publish)
         self.assertIn("needs: [preflight, verify]", publish)
         self.assertIn("permissions:\n      contents: write", publish)
         self.assertIn("gh release create", publish)
@@ -413,7 +504,7 @@ class PublicWorkflows(unittest.TestCase):
         for job, body in jobs.items():
             with self.subTest(job=job):
                 expected = "      contents: " + ("write" if job == "publish" else "read") + "\n"
-                if job in ("preflight", "promote-fetch"):
+                if job in ("promote-fetch", "verify", "publish"):
                     expected += "      actions: read\n"
                 self.assertEqual(re.findall(r"^    permissions:\n((?:      .*\n)+)", body, re.M), [expected])
         fetch = jobs["promote-fetch"]
@@ -443,12 +534,13 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("--draft --verify-tag", publish)
 
     @unittest.skipUnless(shutil.which("bash"), "tag check requires Bash")
-    def test_release_tag_uses_workspace_for_dispatch_and_validates_pushes(self):
+    def test_release_tag_uses_workspace_for_dispatch_and_validates_promotion(self):
         preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
         script = textwrap.dedent(preflight.split("        id: tag\n        run: |\n")[1].split("\n      - ")[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+            (root / "VERSION").write_bytes(b"1.2.3")
             output = root / "output"
             for event, ref, run_id, tag, expected in (
                 ("workflow_dispatch", "main", "", "", "v1.2.3-rc.0"),
@@ -459,10 +551,7 @@ class PublicWorkflows(unittest.TestCase):
                 ("workflow_dispatch", "main", "42", "v1.2.3-rc.0", None),
                 ("workflow_dispatch", "main", "42", "v1.2.4", None),
                 ("workflow_dispatch", "main", "42", "v1.2.3\nx=1", None),
-                ("push", "v1.2.3", "", "", "v1.2.3"),
-                ("push", "v1.2.3-rc.2", "", "", "v1.2.3-rc.2"),
-                ("push", "v1.2.4-rc.0", "", "", None),
-                ("push", "v1.2.3-beta", "", "", None),
+                ("workflow_dispatch", "v1.2.3", "42", "v1.2.3-beta", None),
             ):
                 with self.subTest(event=event, ref=ref, run_id=run_id, tag=tag):
                     output.write_text("")
@@ -472,10 +561,39 @@ class PublicWorkflows(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
                     self.assertEqual(output.read_text(), f"release_tag={expected}\n" if expected else "")
 
+    @unittest.skipUnless(shutil.which("bash"), "digest verification needs Bash")
+    def test_digest_fan_in_requires_four_matching_target_files(self):
+        verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
+        step = verify.split("Compare all four cross-OS digests\n")[1].split("\n      - ")[0]
+        script = textwrap.dedent(step.split("run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            def check(ok):
+                result = subprocess.run(["bash", "-ec", script], cwd=tmp, capture_output=True)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+            root = Path(tmp) / "digests"
+            root.mkdir()
+            check(False)
+            for target in ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64"):
+                directory = root / f"cross-os-digest-{target}"
+                directory.mkdir()
+                path = directory / (directory.name + ".txt")
+                path.write_bytes(("a" * 64 + "  " + target + "\n").encode())
+                check(target == "windows-x86_64")
+            valid = path.read_bytes()
+            for bad in (b"", valid.replace(b"a" * 64, b"b" * 64), b"g" * 64 + valid[64:],
+                        valid.replace(b"windows", b"linux"), valid + valid):
+                with self.subTest(bad=bad):
+                    path.write_bytes(bad)
+                    check(False)
+            path.write_bytes(valid)
+            (root / "cross-os-digest-extra").mkdir()
+            check(False)
+
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "verification needs Bash and sha256sum")
     def test_dispatch_verifies_exactly_seven_archives_and_their_checksums(self):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
-        script = textwrap.dedent(verify.split("        run: |\n")[1])
+        script = textwrap.dedent(verify.split("      - &verify-archives")[1].split("        run: |\n")[1])
         tag = "v1.2.3-rc.0"
         with tempfile.TemporaryDirectory() as tmp:
             # Archive verification must ignore modules on the caller's Python path.
@@ -560,99 +678,148 @@ class PublicWorkflows(unittest.TestCase):
             runner.unlink()
             check(False)
 
-    def test_release_preflight_requires_every_public_ci_job(self):
-        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
-        needs = re.search(r"needs: \[(.+)\]", jobs["ci-gate"])[1].split(", ")
-        self.assertCountEqual(needs, set(jobs) - {"ci-gate"})
-        release = workflow_jobs((WORKFLOWS / "release.yml").read_text())
+    def test_release_verifies_complete_runs_after_build(self):
+        public = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        needs = re.search(r"needs: \[(.+)\]", public["ci-gate"])[1].split(", ")
+        self.assertCountEqual(needs, set(public) - {"ci-gate"})
+        release_legs, _ = windows_legs(public["docs"])
+        windows = workflow_jobs((WORKFLOWS / "windows-full.yml").read_text())
+        self.assertEqual(release_ci.REQUIRED, {
+            "public-ci.yml": set(check_names(public, release_legs)),
+            "windows-full.yml": set(check_names(windows)) - {"prior-run"},
+        })
+
+        text = (WORKFLOWS / "release.yml").read_text()
+        self.assertIn("concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n"
+                      "  cancel-in-progress: false\n", text)
+        release = workflow_jobs(text)
         self.assertIn("needs: preflight", release["build"])
-        preflight = release["preflight"].replace("\\\n", " ")
-        calls = [shlex.split(line) for line in preflight.splitlines() if line.strip().startswith("require_run ")]
-        # ci-gate already rejects a failed docs or lint job.
-        expected = {
-            "public-ci.yml": [name for name in check_names(jobs) if name not in ("docs", "lint")],
-            "windows-full.yml": check_names(workflow_jobs((WORKFLOWS / "windows-full.yml").read_text())),
-        }
-        self.assertCountEqual([call[1] for call in calls], expected)
-        for _, workflow, endpoint, *checks in calls:
-            self.assertEqual(endpoint, f"$repo/actions/workflows/{workflow}/runs"
-                                       "?head_sha=$sha&status=success&per_page=100")
-            self.assertCountEqual(checks, expected[workflow])
+        self.assertNotIn("gh api", release["preflight"])
+        self.assertNotIn("require-ci", release["preflight"])
+        self.assertIn("python3 scripts/workspace_lock.py", release["preflight"])
+        fetch = release["promote-fetch"]
+        gate = fetch.split("- &require-ci\n")[1].split("\n      - ")[0]
+        self.assertIn("timeout-minutes: 25", gate)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", gate)
+        self.assertIn("PROMOTE_DRY_RUN_ID: ${{ inputs.promote_dry_run_id }}", gate)
+        self.assertIn("run: python3 scripts/verify_release_ci.py", gate)
+        self.assertLess(fetch.index("&require-ci"), fetch.index("verify_release_promotion.py"))
+        for job in ("verify", "publish"):
+            self.assertLess(release[job].index("persist-credentials: false"), release[job].index("- *require-ci"))
+        self.assertLess(release["publish"].index("- *require-ci"), release["publish"].index("sign_osdi_manifest.sh"))
 
-    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "preflight requires Bash and jq")
-    def test_release_preflight_checks_the_tag_and_each_run(self):
-        preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
-        script = textwrap.dedent(preflight.rsplit("        run: |\n", 1)[1])
-        # Exercise the actual pipeline, including tag resolution, without GitHub access.
-        stub = r'''
-        gh() {
-          case "$*" in
-            "api repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA --jq .sha") echo "$TAG_SHA" ;;
-            *"/workflows/public-ci.yml/runs?head_sha=$TAG_SHA&"*) echo "$PUBLIC_RUNS" ;;
-            *"/workflows/windows-full.yml/runs?head_sha=$TAG_SHA&"*) echo "$FULL_RUNS" ;;
-            *"/runs/1/jobs?filter=latest&"*) echo "$PUBLIC_JOBS" ;;
-            *"/runs/2/jobs?filter=latest&"*) echo "$FULL_JOBS" ;;
-            *) return 1 ;;
-          esac
-        }
-        '''
+    def test_release_checks_each_run_and_all_job_pages(self):
         sha = "a" * 40
-        repo = "ds54e/zams"
-        public = dict(id=1, head_sha=sha, head_repository={"full_name": repo}, head_branch="main",
-                      status="completed", conclusion="success", event="push")
-        full = dict(public, id=2, event="schedule")
+        public = dict(id=1, head_sha=sha, head_repository={"full_name": "ds54e/zams"}, head_branch="main",
+                      status="completed", conclusion="success", event="push", path=".github/workflows/public-ci.yml")
+        full = dict(public, id=2, event="schedule", path=".github/workflows/windows-full.yml")
 
-        def results(workflow, skipped=None):
-            names = check_names(workflow_jobs((WORKFLOWS / workflow).read_text()))
-            return json.dumps({"jobs": [{"name": name, "conclusion": "skipped" if name == skipped else "success"}
-                                        for name in names]})
+        def check(workflow, runs, results, passed):
+            responses = {f"workflows/{workflow}/runs?head_sha={sha}": [{"workflow_runs": [run]} for run in runs]}
+            for run_id, jobs in results.items():
+                responses[f"runs/{run_id}/jobs?filter=latest"] = [{"jobs": jobs[:2]}, {"jobs": jobs[2:]}]
 
-        def check(success, public_run=public, full_run=full, skip_public=None, skip_full=None):
-            env = dict(os.environ, GITHUB_REPOSITORY=repo, GITHUB_SHA="b" * 40, TAG_SHA=sha,
-                       PUBLIC_RUNS=json.dumps({"workflow_runs": [public_run]}),
-                       FULL_RUNS=json.dumps({"workflow_runs": [full_run]}),
-                       PUBLIC_JOBS=results("public-ci.yml", skip_public),
-                       FULL_JOBS=results("windows-full.yml", skip_full))
-            result = subprocess.run(["bash", "-c", stub + script], env=env, text=True, capture_output=True)
-            self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+            def gh(command):
+                self.assertEqual(command[:-1], ["gh", "api", "--paginate", "--slurp"])
+                prefix = "repos/ds54e/zams/actions/"
+                self.assertTrue(command[-1].startswith(prefix) and command[-1].endswith("&per_page=100"))
+                return json.dumps(responses[command[-1].removeprefix(prefix).removesuffix("&per_page=100")])
 
-        check(True)
-        check(True, dict(public, head_branch="release/v1"), dict(full, event="workflow_dispatch"))
-        check(True, full_run=dict(full, event="push", head_branch="release/v0.74.0"))
-        for branch in ("feature/random", "main", "release-candidate", None):
-            with self.subTest(branch=branch):
-                check(False, full_run=dict(full, event="push", head_branch=branch))
-        check(False, full_run=dict(full, head_branch="release/v0.74.0"))
-        check(False, full_run=dict(full, event="pull_request", head_branch="release/v0.74.0"))
-        check(True, public_run=dict(public, event="workflow_dispatch"))
-        check(False, public_run=dict(public, head_branch="topic"))
-        check(False, public_run=dict(public, head_sha="c" * 40))
-        check(False, full_run=dict(full, head_sha="c" * 40))
-        check(False, full_run=dict(full, status="in_progress"))
-        check(False, full_run=dict(full, conclusion="failure"))
-        check(False, full_run=dict(full, head_repository={"full_name": "other/zams"}))
-        for job in ("ci-gate", "embedded", "check-windows-cross",
-                    *(f"test-windows ({leg})" for leg in FAST_WINDOWS_LEGS)):
-            with self.subTest(job=job):
-                check(False, skip_public=job)
-        for leg in LINUX_LEGS:
-            with self.subTest(leg=leg):
-                check(False, skip_public=f"test ({leg})")
-        check(False, skip_full="prior-run")
-        for leg in FULL_WINDOWS_LEGS:
-            with self.subTest(leg=leg):
-                check(False, skip_full=f"test-windows ({leg})")
+            with mock.patch.object(subprocess, "check_output", gh), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(release_ci.check_run(workflow, sha)[0], passed)
+
+        for workflow, run in (("public-ci.yml", public), ("windows-full.yml", full)):
+            jobs = [dict(name=name, conclusion="success") for name in sorted(release_ci.REQUIRED[workflow])]
+            results = {run["id"]: jobs}
+            check(workflow, [run], results, True)
+            check(workflow, [dict(run, event="workflow_dispatch")], results, True)
+            for change in (dict(head_sha="b" * 40), dict(head_branch="topic"), dict(head_branch=None),
+                           dict(head_repository={"full_name": "other/zams"}), dict(head_repository=None),
+                           dict(path=".github/workflows/other.yml"), dict(event="pull_request"),
+                           dict(status="in_progress"), dict(conclusion="failure"), dict(conclusion="skipped")):
+                with self.subTest(workflow=workflow, change=change):
+                    check(workflow, [dict(run, **change)], {}, False)
+            for job in jobs:
+                with self.subTest(workflow=workflow, job=job["name"]), mock.patch.dict(job, conclusion="skipped"):
+                    check(workflow, [run], results, False)
+            # Successes split between two runs at the same SHA cannot satisfy the gate.
+            runs = [dict(run, id=3), run]
+            check(workflow, runs, {3: jobs[:2], run["id"]: jobs[2:]}, False)
+            check(workflow, runs, {3: jobs[:2], **results}, True)
+
+        for event in ("push", "workflow_dispatch"):
+            run = dict(public, event=event, head_branch="release/v1")
+            self.assertTrue(release_ci.matches(run, "public-ci.yml", sha))
+        for event in ("push", "schedule", "workflow_dispatch"):
+            run = dict(full, event=event, head_branch="release/v1")
+            self.assertTrue(release_ci.matches(run, "windows-full.yml", sha))
+        self.assertTrue(release_ci.matches(dict(full, event="push"), "windows-full.yml", sha))
+        self.assertFalse(release_ci.matches(dict(full, event="push", head_branch="topic"), "windows-full.yml", sha))
+        self.assertFalse(release_ci.matches(dict(full, event="pull_request", head_branch="release/v1"), "windows-full.yml", sha))
+
+    def test_release_ci_polling_has_one_deadline_and_no_promotion_wait(self):
+        sha = "a" * 40
+        passed, active, failed, missing = (True, 0, 0), (False, 1, 0), (False, 0, 1), (False, 0, 0)
+
+        def exercise(public, full, seconds, error=None, wait=True):
+            clock = 0
+
+            def sleep(delay):
+                nonlocal clock
+                self.assertEqual(delay, 30)
+                clock += delay
+                self.assertLessEqual(clock, 1500)
+
+            def status(workflow, commit):
+                self.assertEqual(commit, sha)
+                return (public if workflow == "public-ci.yml" else full)(clock)
+
+            with mock.patch.object(release_ci, "check_run", status), mock.patch.object(release_ci, "time") as timer, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                timer.monotonic.side_effect = lambda: clock
+                timer.sleep.side_effect = sleep
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        release_ci.verify(sha, wait)
+                else:
+                    release_ci.verify(sha, wait)
+                self.assertEqual(clock, seconds)
+
+        exercise(lambda t: passed, lambda t: passed, 0, wait=False)
+        for incomplete in (missing, active, failed):
+            exercise(lambda t: passed, lambda t: incomplete, 0, "windows-full", wait=False)
+        exercise(lambda t: failed, lambda t: active, 0, "public-ci")
+        exercise(lambda t: active, lambda t: missing, 120, "startup grace")
+        exercise(lambda t: missing if t < 120 else passed, lambda t: (False, 1, 2) if t < 180 else passed, 180)
+        exercise(lambda t: active if t < 1440 else passed, lambda t: active, 1500, "Timed out")
+
+        def transient(t):
+            if t == 0:
+                raise subprocess.CalledProcessError(1, "gh api")
+            return passed
+
+        exercise(transient, lambda t: passed, 30)
+        with self.assertRaises(subprocess.CalledProcessError):
+            exercise(transient, lambda t: passed, 0, wait=False)
 
     def test_windows_full_runs_all_legs_without_inputs(self):
         text = (WORKFLOWS / "windows-full.yml").read_text()
         self.assertIn("  push:\n    branches: ['release/**']\n", text)
-        self.assertIn("concurrency:\n  group: windows-full-${{ github.sha }}\n  cancel-in-progress: false\n", text)
+        self.assertIn("concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n"
+                      "  cancel-in-progress: false\n", text)
         self.assertIn("  workflow_dispatch:\n", text)
         self.assertIn("  schedule:\n    - cron: '0 18 * * *'", text)
         self.assertNotIn("inputs:", text)
         self.assertNotIn("continue-on-error", text)
         jobs = workflow_jobs(text)
-        self.assertEqual(check_names(jobs), ["prior-run", *(f"test-windows ({leg})" for leg in FULL_WINDOWS_LEGS)])
+        self.assertEqual(check_names(jobs), ["prior-run", *(f"test-windows ({leg})" for leg in FULL_WINDOWS_LEGS),
+                                             "windows-full-gate"])
+        gate = jobs["windows-full-gate"]
+        self.assertIn("if: always()", gate)
+        needs = re.search(r"needs: \[(.+)\]", gate)[1].split(", ")
+        self.assertCountEqual(needs, set(jobs) - {"windows-full-gate"})
+        for job in needs:
+            self.assertIn("needs." + job + ".result", gate)
         full = jobs["test-windows"]
         self.assertIn("needs: prior-run\n    if: needs.prior-run.outputs.duplicate != 'true'", full)
         self.assertIn("runs-on: windows-latest", full)
@@ -662,6 +829,18 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink", full)
         for workflow in (text, public, (WORKFLOWS / "release.yml").read_text()):
             self.assertNotIn("lld-link", workflow)
+
+    @unittest.skipUnless(shutil.which("bash"), "gate requires Bash")
+    def test_windows_gate_rejects_all_non_success_results(self):
+        gate = workflow_jobs((WORKFLOWS / "windows-full.yml").read_text())["windows-full-gate"]
+        script = textwrap.dedent(gate.split("run: |\n")[1])
+        for job in ("PRIOR_RUN", "TEST_WINDOWS"):
+            for status in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job=job, status=status):
+                    env = dict(os.environ, PRIOR_RUN="success", TEST_WINDOWS="success")
+                    env[job] = status
+                    result = subprocess.run(["bash", "-ec", script], env=env)
+                    self.assertEqual(result.returncode == 0, status == "success")
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "prior-run requires Bash and jq")
     def test_windows_full_only_skips_successful_push_dispatch_duplicates(self):
@@ -682,18 +861,19 @@ class PublicWorkflows(unittest.TestCase):
                     head_repository={"full_name": repo}, status="completed", conclusion="success")
         jobs = [dict(name=f"test-windows ({leg})", conclusion="success") for leg in FULL_WINDOWS_LEGS]
 
-        def duplicate(event, prior, results=jobs):
+        def duplicate(event, prior, results=jobs, ref="refs/heads/release/v0.74.0"):
             with tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "output"
                 output.touch()
                 env = dict(os.environ, GITHUB_REPOSITORY=repo, GITHUB_SHA=sha, GITHUB_OUTPUT=str(output),
-                           GITHUB_EVENT_NAME=event, RUNS=json.dumps({"workflow_runs": [prior]}),
+                           GITHUB_EVENT_NAME=event, GITHUB_REF=ref, RUNS=json.dumps({"workflow_runs": [prior]}),
                            JOBS=json.dumps({"jobs": results}))
                 subprocess.run(["bash", "-c", stub + script], env=env, capture_output=True, check=True)
                 return output.read_text() == "duplicate=true\n"
 
         dispatch = dict(push, event="workflow_dispatch")
         self.assertTrue(duplicate("workflow_dispatch", push))
+        self.assertFalse(duplicate("workflow_dispatch", push, ref="refs/heads/main"))
         self.assertTrue(duplicate("push", dispatch))
         self.assertFalse(duplicate("schedule", push))
         self.assertFalse(duplicate("workflow_dispatch", dispatch))
@@ -717,8 +897,10 @@ class PublicWorkflows(unittest.TestCase):
         self.assertCountEqual(all_commands, [cmd for group in commands.values() for cmd in group])
         if job == "test-windows":
             threads = " --test-threads=4"
+            # Fetch, each guarded listing and each single-command shard exit immediately on failure.
+            single = sum(len(group) == 1 for group in commands.values())
             self.assertEqual(body.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"),
-                             1 + sum(len(group) == 1 for group in commands.values()))  # includes cargo fetch
+                             1 + body.count("--list --format terse") + single)
             for leg, group in commands.items():
                 for cmd in group:
                     self.assertIn(" -- ", cmd)
@@ -770,14 +952,25 @@ class PublicWorkflows(unittest.TestCase):
 
     def test_windows_solver_compile_modes_and_workspace(self):
         windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
-        self.assertEqual(windows["solve-lib"], [f"{TEST} -p zams-solve --lib"])
+        first, = windows["solve-lib-a"]
+        second, = windows["solve-lib-b"]
+        self.assert_split(first, second, "-p zams-solve --lib", ("circuit", "netlist"))
         workspace = f"{TEST} --workspace --exclude zams-solve --exclude zams-cli"
         self.assertEqual(windows["workspace"], [f"{workspace} --lib --tests", f"{workspace} --doc"])
         self.assertEqual(windows["solve-int-b"][1:], [f"{TEST} -p zams-solve --doc"])
         full = (WORKFLOWS / "windows-full.yml").read_text()
         self.assertNotIn("python3", full)
+        steps = workflow_jobs(full)["test-windows"].split("\n      - ")
+        for leg in ("solve-lib-a", "solve-lib-b"):
+            step, = [s for s in steps if f"if: matrix.leg == '{leg}'" in s]
+            command, = windows[leg]
+            listing = command.replace(" -- ", " -- --list --format terse ")
+            self.assertEqual(cargo_test_commands(step), [listing, command + " --test-threads=4"])
+            self.assertIn(f"$tests = {listing}\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}", step)
+            self.assertIn("$count = @($tests | Where-Object { $_ -match ': test$' }).Count", step)
+            self.assertLess(step.index("if ($count -lt 100) { throw"), step.index(command + " --test-threads=4"))
         for leg in ("solve-int-b", "workspace"):
-            step, = [s for s in full.split("\n      - ") if f"if: matrix.leg == '{leg}'" in s]
+            step, = [s for s in steps if f"if: matrix.leg == '{leg}'" in s]
             self.assertIn("shell: pwsh", step)
             script = re.sub(r" `\n\s*", " ", step.split("run: |\n")[1])
             lines = textwrap.dedent(script).strip().splitlines()
@@ -794,43 +987,47 @@ class PublicWorkflows(unittest.TestCase):
         groups = [self.explicit_targets(cmd, "-p zams-solve") for cmd in (a, b, c)]
         self.assertIn("suite_l1_core", groups[0])
         self.assertIn("suite_l3_speed", groups[1])
+        self.assertIn("suite_l4_solver_core", groups[1])
         self.assertLessEqual(max(map(len, groups)), 20)
+        selected = [t for group in groups for t in group]
+        self.assertCountEqual(selected, auto_targets("zams-solve"))
         # Expand the original two metadata-driven shards. Count occurrences so
         # a repeated target or a future unassigned Cargo target fails CI.
         original = windows_full_shards.shards()
-        self.assertCountEqual([t for group in groups for t in group],
-                              [t for group in original.values() for t in group])
+        self.assertCountEqual(selected, [t for group in original.values() for t in group])
 
     def test_cli_legs_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
         windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
-        self.assert_split(linux["cli-1"][0], linux["cli-2"][0], "-p zams-cli --test suite_l5_core",
-                          ("front", "m45_info_captab", "m46_study", "m47_crystal_resonator"))
-        # The two complementary commands above account for one complete integration target.
-        selected = ["suite_l5_core"]
-        for leg in CLI_LEGS:
-            with self.subTest(leg=leg):
-                self.assertEqual(linux[leg], windows[leg])
-                commands = linux[leg]
-                flags = "-p zams-cli"
-                harnesses = 0
-                if leg == "cli-0":
-                    command, docs = commands
-                    self.assertEqual(docs, f"{TEST} -p zams-cli --doc")
-                    commands = [command]
-                    flags += " --lib --bins"
-                    selected.extend(("--lib", "--bins", "--doc"))
-                    harnesses = cli_unit_executables()
-                elif leg in ("cli-1", "cli-2"):
-                    commands = commands[1:]  # Already checked the filtered harness above.
-                    harnesses = 1
-                for command in commands:
-                    targets = self.explicit_targets(command, flags)
-                    selected.extend(targets)
-                    harnesses += len(targets)
-                self.assertGreater(harnesses, 0)
-                self.assertLessEqual(harnesses, 18)
-        self.assertCountEqual(selected, auto_targets("zams-cli") | {"--lib", "--bins", "--doc"})
+        self.assertEqual(len(windows["cli-1"]), 1)
+        self.assertEqual(len(windows["cli-5"]), 2)
+        self.assertCountEqual(self.explicit_targets(windows["cli-5"][1], "-p zams-cli"), [
+            "suite_l10_dogfood", "v0490_hardening_b", "suite_l7_v012", "bjt_osdi_adjoint_cli", "v0440_shared_tape_mc",
+            "v0440_rom_export", "determinism_cert_cli", "ac_recycling", "saltation_swcap_cli",
+        ])
+        for platform, shards in (("linux", linux), ("windows", windows)):
+            self.assert_split(shards["cli-1"][0], shards["cli-2"][0], "-p zams-cli --test suite_l5_core",
+                              ("front", "m45_info_captab", "m46_study", "m47_crystal_resonator"))
+            # The two complementary commands above account for one complete integration target.
+            selected = ["suite_l5_core"]
+            for leg in CLI_LEGS:
+                with self.subTest(platform=platform, leg=leg):
+                    commands = shards[leg]
+                    self.assertTrue(commands)
+                    flags = "-p zams-cli"
+                    if leg == "cli-0":
+                        command, docs = commands
+                        self.assertEqual(docs, f"{TEST} -p zams-cli --doc")
+                        commands = [command]
+                        flags += " --lib --bins" if platform == "windows" else " --bins"
+                    elif leg in ("cli-1", "cli-2"):
+                        commands = commands[1:]  # Already checked the filtered harness above.
+                    for command in commands:
+                        targets = self.explicit_targets(command, flags)
+                        selected.extend(targets)
+                        harnesses = cli_unit_executables() if leg == "cli-0" else 0
+                        self.assertLessEqual(harnesses + len(targets), 18)
+            self.assertCountEqual(selected, auto_targets("zams-cli"))
 
     def test_linux_solver_and_remaining_workspace_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
@@ -854,18 +1051,26 @@ class PublicWorkflows(unittest.TestCase):
 
     def test_macos_runs_hb_and_native_bsim4(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
-        commands = cargo_test_commands(jobs["test-macos"])
-        required = {
-            "zams-solve": ("v0460_hb_turbo", "v0460_native_bsim4_soa", "v0470_pss_turbo"),
-            "zams-cli": ("v0440_sim_windows", "v0460_cli_native_bsim4"),
-        }
-        for crate, targets in required.items():
-            with self.subTest(crate=crate):
-                prefix = f"{TEST} -p {crate} "
-                args = " ".join(cmd.split(" -- ")[0] for cmd in commands if cmd.startswith(prefix))
-                selected = re.findall(r"--test (\w+)", args)
-                for target in targets:
-                    self.assertEqual(selected.count(target), 1, target)
+        mac = jobs["test-macos"]
+        self.assertNotIn("\n\n", mac.strip())
+        self.assertIn("leg: [int, lib]", mac)
+        commands = self.matrix_tests("public-ci.yml", "test-macos", ("int", "lib"))
+        self.assertEqual(commands["lib"], [f"{TEST} -p zams-cli --lib"])
+        cli, solve = commands["int"]
+        self.assertCountEqual(self.explicit_targets(cli, "-p zams-cli"), [
+            "v020_cross_os_paths", "v020_pdk_install_doctor", "v014_pdk_install", "v032_finfet_gan_osdi",
+            "v0440_rom_export", "v0440_sim_windows", "v0460_cli_native_bsim4",
+        ])
+        self.assertCountEqual(self.explicit_targets(solve, "-p zams-solve"), [
+            "v0460_hb_turbo", "v0460_native_bsim4_soa", "v0470_pss_turbo",
+        ])
+        self.assertIn("brew install icarus-verilog", mac.split("if: matrix.leg")[0])
+        binary, = [step for step in mac.split("\n      - ") if "cargo build" in step]
+        self.assertIn("if: matrix.leg == 'int'", binary)
+        self.assertLess(mac.index("--test v0470_pss_turbo"),
+                        mac.index("cargo build --offline --locked -p zams-cli --bin zams"))
+        self.assertIn("shasum -a 256", binary)
+        self.assertIn("scripts/archive_smoke.py --zams target/debug/zams", binary)
 
     def test_archive_smoke_expects_the_current_result_schema(self):
         smoke = (SCRIPTS / "archive_smoke.py").read_text()
@@ -900,7 +1105,8 @@ class ReleasePromotion(unittest.TestCase):
         self.git("config", "commit.gpgsign", "false")
         self.git("commit", "--allow-empty", "-qm", "Previous version")
         self.old = self.git("rev-parse", "HEAD")
-        for path in self.legal + ("tools/zams-cosim-veryl/Cargo.lock", "tools/zams-cosim-celox/Cargo.lock"):
+        for path in self.legal + ("tools/zams-cosim-veryl/Cargo.lock", "tools/zams-cosim-celox/Cargo.lock",
+                                  "tools/zams-cosim-xezim/PIN.json"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(b"fixture")
         (self.root / self.workflow).parent.mkdir(parents=True)
@@ -926,7 +1132,7 @@ class ReleasePromotion(unittest.TestCase):
         self.blob = {"sha": self.git("rev-parse", "HEAD:" + self.workflow)}
         self.artifacts = []
         self.jobs = []
-        self.cli_bytes = {}
+        self.archive_bytes = {}
         self.add_job("verify")
         self.add_job("promote-fetch", "skipped")
         self.add_job("publish", "skipped")
@@ -966,8 +1172,9 @@ class ReleasePromotion(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         outer = {asset: data, asset + ".sha256": f"{digest}  {asset}\n".encode()}
         if metadata:
+            pin = "pin_sha256" if metadata["package"] == "cosim-xezim" else "cargo_lock_sha256"
             metadata.update({"github.sha": self.sha, "source_tree": self.tree, "archive_sha256": digest,
-                             "cargo_lock_sha256": hashlib.sha256(b"fixture").hexdigest()})
+                             pin: hashlib.sha256(b"fixture").hexdigest()})
             outer["provenance.json"] = json.dumps(metadata).encode()
         self.upload(name, outer)
         return data
@@ -979,8 +1186,10 @@ class ReleasePromotion(unittest.TestCase):
         legal = dict.fromkeys(self.legal, b"fixture")
         cli = b'#!/bin/sh\ncase "$1" in --version) echo zams 0.75.0;; demo) exit 0;; pdk) echo resistor_2;; esac\n'
         self.add_job(f"build (cli, {target})")
-        self.cli_bytes[f"zams-{self.tag}-{suffix}"] = self.bundle(
+        self.archive_bytes[f"zams-{self.tag}-{suffix}"] = self.bundle(
             f"release-cli-{target}", f"zams-{self.tag}-rc.0-{suffix}", {**legal, "zams" + exe: cli})
+        name = f"cross-os-digest-{target}"
+        self.upload(name, {name + ".txt": ("a" * 64 + "  " + target + "\n").encode()})
         if linux:
             self.upload("smoke-osdi-" + target.split("-")[1], {"resistor.osdi": b"resistor"})
         if target not in self.shared:
@@ -1002,14 +1211,24 @@ esac
 '''
             inputs = {binary: runner}
             runners["zams-" + binary] = inputs[binary]
-            if linux and backend == "veryl":
-                inputs.update({"zams-xezim": b"#!/bin/sh\necho xezim version 0.11.8\n", "xezim-LICENSE": b"L"})
-                runners.update({"zams-xezim": inputs["zams-xezim"], "LICENSES/xezim/LICENSE": b"L",
-                                "xezim-cache-key": b"key"})
             self.bundle(f"intermediate-{package}-{target}", f"{package}-{target}.tar.gz", inputs,
                         package=package, target=target, rustc=f"host: {host}\nrelease: {version}\n")
+        if linux:
+            self.add_job(f"build (cosim-xezim, {target})")
+            xezim = b"""#!/bin/sh
+case "$*" in
+  -V) echo xezim version 0.11.8 ;;
+  "-s inverter inverter.sv") test -s inverter.sv && printf '0 -> 1\\n1 -> 0\\n' ;;
+  *) exit 1 ;;
+esac
+"""
+            runners.update({"zams-xezim": xezim, "LICENSES/xezim/LICENSE": b"L", "xezim-cache-key": b"key\n"})
+            self.bundle(f"intermediate-cosim-xezim-{target}", f"cosim-xezim-{target}.tar.gz",
+                        {"zams-xezim": xezim, "xezim-LICENSE": b"L"}, package="cosim-xezim", target=target,
+                        rustc=f"host: {host}\nrelease: 1.100.0\n")
         self.add_job(f"package-cosim-runners ({target})")
-        self.bundle(f"release-cosim-runners-{target}", f"zams-cosim-runners-{self.tag}-rc.0-{suffix}", runners)
+        self.archive_bytes[f"zams-cosim-runners-{self.tag}-{suffix}"] = self.bundle(
+            f"release-cosim-runners-{target}", f"zams-cosim-runners-{self.tag}-rc.0-{suffix}", runners)
 
     def promote(self, error=None, **env):
         responses = {
@@ -1042,15 +1261,16 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         self.assertIn(error, result.stderr)
         self.assertFalse((self.root / "promoted").exists())
 
-    def test_promotes_only_build_outputs_and_preserves_cli_bytes(self):
+    def test_promotes_exact_inventory_and_preserves_all_seven_archives(self):
         outputs = self.promote()
         jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
         mirrored = re.findall(r"with: {name: ([\w-]+), path: promoted/\1/, if-no-files-found: error}",
                               jobs["promote-fetch"])
-        self.assertEqual(len(mirrored), 12)
+        self.assertEqual(len(mirrored), 21)
         self.assertCountEqual([p.name for p in outputs.iterdir()], mirrored)
-        for asset, data in self.cli_bytes.items():
-            path, = outputs.glob(f"release-cli-*/{asset}")
+        self.assertEqual(len(self.archive_bytes), 7)
+        for asset, data in self.archive_bytes.items():
+            path, = outputs.glob(f"release-*/{asset}")
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(path.with_name(asset + ".sha256").read_text(),
                              f"{hashlib.sha256(data).hexdigest()}  {asset}\n")
@@ -1078,6 +1298,10 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         for path in outputs.glob("release-cli-*/*"):
             shutil.copy(path, dist)
 
+        for path in outputs.glob("cross-os-digest-*"):
+            shutil.copytree(path, self.root / "digests" / path.name)
+        self.workflow_step("verify", "Compare all four cross-OS digests", self.root)
+
         # Execute the workflow's shell with fixture binaries and a local stand-in for Docker.
         for arch in ("x86_64", "aarch64"):
             smoke = outputs / f"release-cli-linux-{arch}"
@@ -1089,7 +1313,8 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         for target in self.shared:
             work = self.root / target
             work.mkdir()
-            for backend in ("veryl", "celox"):
+            backends = ("veryl", "celox", "xezim") if target.startswith("linux-") else ("veryl", "celox")
+            for backend in backends:
                 package = "cosim-" + backend
                 shutil.copytree(outputs / f"intermediate-{package}-{target}", work / "intermediate" / package)
             for path in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -1097,12 +1322,11 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
             for path in ("scripts", "tools", "LICENSES", "crates"):
                 shutil.copytree(self.root / path, work / path)
             key = work / "tools/zams-cosim-xezim/cache.sh"
-            key.parent.mkdir()
             key.write_text("#!/bin/sh\necho key\n")
             key.chmod(0o755)
             system, arch = target.split("-")
             env = dict(TARGET_OS=system, ARCH=arch, PYTHON=sys.executable, SOURCE_SHA=self.sha)
-            self.workflow_step("package-cosim-runners", "Verify both checksums", work, **env)
+            self.workflow_step("package-cosim-runners", "Verify runner checksums", work, **env)
             # On POSIX, the Windows ZIP extractor needs to restore executable bits for the stubs.
             shim = r'''
             python() {
@@ -1110,14 +1334,23 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
               if [[ "$3" == -e ]]; then chmod +x unpacked/*.exe; fi
             }
             '''
-            self.workflow_step("package-cosim-runners", "Package and test the archived companion", work,
-                               stub=shim, **env)
+            # Exercise cold packaging, then replace its output with the downloaded dry-run bytes.
+            step = "Package and test the archived companion"
+            self.workflow_step("package-cosim-runners", step, work, stub=shim, PROMOTE_DRY_RUN_ID="",
+                               RELEASE_TAG=self.tag + "-rc.0", **env)
             checksum = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
             script = textwrap.dedent(checksum.split("run: &checksum-archive |\n")[1].split("\n      - ")[0])
             subprocess.run(["bash", "-ec", script], cwd=work, env={**self.env, **env}, check=True)
+            (work / "dist").rename(work / "cold")
+            (work / "unpacked").rename(work / "cold-unpacked")
+            (work / "bundle").rename(work / "cold-bundle")
+            shutil.copytree(outputs / f"release-cosim-runners-{target}", work / "dist")
+            self.workflow_step("package-cosim-runners", step, work, stub=shim, **env)
             for path in (work / "dist").iterdir():
                 shutil.copy(path, dist)
 
+        for asset, data in self.archive_bytes.items():
+            self.assertEqual((dist / asset).read_bytes(), data)
         self.workflow_step("verify", "Verify the seven archives", dist)
         self.assertEqual(len((dist / "SHA256SUMS").read_text().splitlines()), 7)
         self.draft(8)
@@ -1174,7 +1407,7 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         for tag in ("", "v0.74.0", "v0.75.0-rc.0", "v0.75.0\n", "v0.75.0^{commit}"):
             with self.subTest(tag=tag):
                 self.promote("VERSION", RELEASE_TAG=tag)
-        for version in (b"0.75.0\n", b"1.2.3", b"10.75.0"):
+        for version in (b"0.75.0\n", b"01.2.3", b"10.075.0"):
             with self.subTest(version=version):
                 (self.root / "VERSION").write_bytes(version)
                 self.promote("VERSION", RELEASE_TAG="v" + version.decode().strip())
@@ -1279,7 +1512,7 @@ class CosimRelease(unittest.TestCase):
 
     @contextlib.contextmanager
     def artifacts(self, target):
-        # Descend from the checkout so git resolves the same tree in all three directories.
+        # Descend from the checkout so git resolves the same tree in all build directories.
         with tempfile.TemporaryDirectory(dir=SCRIPTS.parent) as tmp:
             root = Path(tmp)
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
@@ -1287,20 +1520,25 @@ class CosimRelease(unittest.TestCase):
                     "windows-x86_64": "x86_64-pc-windows-msvc"}[target]
             command = [sys.executable, SCRIPTS / "cosim_release.py"]
             (root / "intermediate").mkdir()
-            for backend, version in (("veryl", "1.100.0"), ("celox", "1.100.1")):
+            versions = {"veryl": "1.100.0", "celox": "1.100.1"}
+            if target.startswith("linux-"):
+                versions["xezim"] = "1.100.0"
+            for backend, version in versions.items():
                 package = "cosim-" + backend
                 build = root / package
                 tool = Path("tools") / ("zams-" + package)
-                (build / tool / "target/release").mkdir(parents=True)
-                (root / tool).mkdir(parents=True)
+                pin = "PIN.json" if backend == "xezim" else "Cargo.lock"
                 for checkout in (root, build):
-                    (checkout / tool / "Cargo.lock").write_bytes(package.encode())
-                binary = backend + "-cosim" + (".exe" if target.startswith("windows") else "")
-                (build / tool / "target/release" / binary).write_bytes(binary.encode())
-                if backend == "veryl" and target.startswith("linux"):
+                    (checkout / tool).mkdir(parents=True)
+                    (checkout / tool / pin).write_bytes(package.encode())
+                if backend == "xezim":
                     (build / "target/release").mkdir(parents=True)
                     for name in ("zams-xezim", "xezim-LICENSE"):
                         (build / "target/release" / name).write_bytes(name.encode())
+                else:
+                    (build / tool / "target/release").mkdir(parents=True)
+                    binary = backend + "-cosim" + (".exe" if target.startswith("windows") else "")
+                    (build / tool / "target/release" / binary).write_bytes(binary.encode())
                 rustc = f"rustc {version}\nhost: {host}\nrelease: {version}\n"
                 (build / "rustc-version.txt").write_text(rustc)
                 subprocess.run([*command, "pack", package, target, sha], cwd=build, check=True)
@@ -1313,7 +1551,8 @@ class CosimRelease(unittest.TestCase):
                 record = json.loads((download / "provenance.json").read_text())
                 self.assertEqual(record["github.sha"], sha)
                 self.assertEqual(record["rustc"], rustc)
-                self.assertEqual(record["cargo_lock_sha256"], hashlib.sha256(package.encode()).hexdigest())
+                field = "pin_sha256" if backend == "xezim" else "cargo_lock_sha256"
+                self.assertEqual(record[field], hashlib.sha256(package.encode()).hexdigest())
             yield root, [*command, "unpack", target, sha]
 
     def test_intermediate_round_trip_preserves_executables(self):
@@ -1331,9 +1570,38 @@ class CosimRelease(unittest.TestCase):
                     if os.name != "nt":
                         self.assertEqual(os.access(path, os.X_OK), path.name != "xezim-LICENSE")
 
-    def test_both_intermediates_must_verify_before_extraction(self):
+    def test_xezim_intermediate_is_required_only_on_linux(self):
+        for target in ("linux-x86_64", "linux-aarch64", "windows-x86_64"):
+            with self.subTest(target=target), self.artifacts(target) as (root, command):
+                xezim = root / "intermediate/cosim-xezim"
+                if target.startswith("linux-"):
+                    xezim.rename(root / "missing")
+                else:
+                    xezim.mkdir()
+                result = subprocess.run(command, cwd=root, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"unexpected or missing intermediates", result.stderr)
+                self.assertFalse((root / "runners").exists())
+
+    def test_linux_rejects_a_validly_sealed_xezim_archive_without_the_binary(self):
         with self.artifacts("linux-x86_64") as (root, command):
-            for package in ("cosim-veryl", "cosim-celox"):
+            directory = root / "intermediate/cosim-xezim"
+            archive = directory / "cosim-xezim-linux-x86_64.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.addfile(tarfile.TarInfo("xezim-LICENSE"))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            (directory / (archive.name + ".sha256")).write_bytes(f"{digest}  {archive.name}\n".encode())
+            metadata = directory / "provenance.json"
+            metadata.write_text(json.dumps({**json.loads(metadata.read_text()), "archive_sha256": digest}))
+            result = subprocess.run(command, cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"unexpected members", result.stderr)
+            self.assertFalse((root / "runners/zams-xezim").exists())
+
+    def test_all_intermediates_must_verify_before_extraction(self):
+        with self.artifacts("linux-x86_64") as (root, command):
+            for package in ("cosim-veryl", "cosim-celox", "cosim-xezim"):
+                pin = "PIN.json" if package == "cosim-xezim" else "Cargo.lock"
                 download = root / "intermediate" / package
                 archive = download / f"{package}-linux-x86_64.tar.gz"
                 metadata = download / "provenance.json"
@@ -1346,7 +1614,7 @@ class CosimRelease(unittest.TestCase):
                     (metadata, wrong_sha, b"github.sha mismatch"),
                     (metadata, b"{}", b"github.sha mismatch"),
                     (metadata, wrong_host, b"unexpected compiler"),
-                    (root / f"tools/zams-{package}/Cargo.lock", b"other inputs", b"provenance mismatch"),
+                    (root / f"tools/zams-{package}/{pin}", b"other inputs", b"provenance mismatch"),
                 ):
                     with self.subTest(package=package, path=path.name, error=error):
                         original = path.read_bytes()

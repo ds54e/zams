@@ -2,7 +2,7 @@
 
 use crate::wave_a::{json, Bench};
 use std::fs::{self, File};
-use zams_cli::xwf2::{Reader, Writer};
+use zams_cli::zwf::{Reader, Writer};
 
 const HEADER: &str = "Title: XWF2 run 0\nPlotname: Transient Analysis\nFlags: real\n\
     No. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\n";

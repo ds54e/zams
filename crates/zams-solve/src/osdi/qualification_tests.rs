@@ -1053,7 +1053,16 @@ fn psp103_pelgrom_build_speedup() -> Result<()> {
     assert_eq!(nominal.core.recipes.len(), 1000);
     // Compare both polarities with full K5 at both ends of the audited
     // threshold range. Larger offsets still require individual qualification.
-    for (base, _) in nominal.core.recipes.iter().take(2) {
+    // Canonical order groups like polarities. Reusing the same polarity
+    // twice would turn the second out-of-range probe into an exact cache hit.
+    let cards = deck.assembly_order();
+    for name in ["nmp0", "nmn0"] {
+        let slot = cards
+            .iter()
+            .filter(|(_, e)| e.kind == 'n')
+            .position(|(_, e)| e.name == name)
+            .unwrap();
+        let base = &nominal.core.recipes[slot].0;
         for offset in [-0.05, 0.05, 0.051] {
             let mut recipe = base.clone();
             let (_, v) = recipe

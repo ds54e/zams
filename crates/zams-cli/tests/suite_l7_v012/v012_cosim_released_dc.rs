@@ -1,6 +1,6 @@
 //! Released logic pins must supply their own DC path before the first HDL drive.
 use std::{fs, io::Cursor, process::Command};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 #[path = "../support/test_dir.rs"]
 mod test_dir;

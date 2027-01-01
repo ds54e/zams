@@ -1,20 +1,32 @@
-# libzams and pyzams
+# Legacy libzams ABI 2 and pyzams
 
-Run SPICE analyses in the calling process. This standalone Cargo workspace
-uses the solver libraries and compiles the CLI batch planner as the local
-`zams-batch` library for decks with `.sp`, `.noise`, assertions or measurements.
-Sessions retain parsed input and rebuild a circuit for each point. Snapshot
-branches share one accepted transient prefix. All these operations run in memory.
+This checkout no longer builds or ships `libzams`. For new integrations,
+use the [Zams CLI](../../docs/cli.md). The [C99 header](include/zams.h),
+[Python wrapper](../../python/pyzams.py) and examples below are for users
+who already have a compatible ABI 2 shared library.
 
-## Build on Linux
+## Run the Rust regressions
 
-Run these commands from the repository root with the workspace dependencies
-already cached. The companion lockfile pins the same three external crates.
+The CLI unit test harness compiles the session fixtures in `src/` and
+`tests/rust/`. The two files under `ffi/` contain Rust tests and helpers
+for diagnostics, session isolation and layout rejection. They export no
+C functions. Run these checks from the repository root without a shared
+library or extra Cargo features.
 
 ```sh
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/tools/zams-capi/target}"
-cargo build --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
-export ZAMS_LIB="$CARGO_TARGET_DIR/release-fast/libzams.so"
+cargo test --offline --locked -p zams-cli --lib session_tests::
+cargo test --offline --locked -p zams-cli --lib batch_plan::snapshot_tests::
+```
+
+## Use an existing library on Linux
+
+Set `libdir` to the absolute directory containing your external
+`libzams.so`. Python loads it by name through the system loader. From the
+repository root, run the following in the shell you use for the examples.
+
+```sh
+libdir=/absolute/path/to/library
+export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -382,13 +394,12 @@ The [C99 smoke test](tests/smoke.c) checks borrow lifetimes. The
 The [Python certification tests](../../python/test_batch_sens.py) compare
 every output bit across 64 points and the 1×4, 2×2 and 4×1 worker splits on
 hosts with four CPUs. They check MOS1 derivatives against central differences
-with relative step `1e-5` and relative error limit `1e-6`. Run the tests from
-the root with the environment above. Only reference comparisons use the CLI.
+with relative step `1e-5` and relative error limit `1e-6`. Run the following
+from the repository root with the external library configured as above.
+The C checks take its absolute path and verify the exported symbols.
+The Python comparisons also need a built `zams` executable on `PATH`.
 
 ```sh
-cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
-cargo test --offline --locked -p zams-cli --lib --features embedded batch_plan::embedded::
-cargo build --locked --offline --release -p zams-cli --bin zams
-tools/zams-capi/tests/check.sh
-ZAMS_BIN="$CARGO_TARGET_DIR/release/zams" python3 -m unittest discover -s python -p 'test_*.py' -v
+tools/zams-capi/tests/check.sh "$libdir/libzams.so"
+ZAMS_BIN="$(command -v zams)" python3 -m unittest discover -s python -p 'test_*.py' -v
 ```

@@ -917,6 +917,23 @@ fn write_mfmc(
     Ok(())
 }
 
+// LoadedDeck::validate_models and the solver expose these two descriptor
+// diagnostics as text, either bare or qualified by a SourceLine. Strip the
+// rightmost "path:line: " first, even when the path itself starts with a
+// diagnostic. Only the leading diagnostic can invalidate the whole campaign.
+// Other setup errors, including numerical failures, belong to the trial.
+fn missing_descriptor(message: &str) -> bool {
+    let diagnostic = message
+        .rmatch_indices(": ")
+        .find_map(|(i, _)| {
+            let (path, line) = message[..i].rsplit_once(':')?;
+            (!path.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+                .then_some(&message[i + 2..])
+        })
+        .unwrap_or(message);
+    diagnostic.starts_with("unknown OSDI model ") || diagnostic.starts_with("MODEL_UNAVAILABLE: ")
+}
+
 pub(super) fn run(
     plan: &DeckPlan,
     point: usize,
@@ -1176,8 +1193,11 @@ pub(super) fn run(
                         }
                         result
                     }
-                    // Circuit construction includes numerical device initialization.
-                    // Only input elaboration and binding are invalid draws.
+                    // A missing model invalidates the run before publication.
+                    // Numerical device initialization failures remain per trial.
+                    Err(e) if missing_descriptor(&e.to_string()) => {
+                        return Err(crate::outcome::input(e));
+                    }
                     Err(e) => Err(e),
                 };
                 batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
@@ -1452,6 +1472,249 @@ R1 out 0 1k
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn missing_descriptor_only_matches_the_primary_diagnostic() {
+        for (message, missing) in [
+            ("unknown OSDI model psp103va", true),
+            ("cell.sp:27: unknown OSDI model psp103va", true),
+            ("MODEL_UNAVAILABLE: missing bsim3v32.osdi", true),
+            (
+                "lib:tt/cell.sp:4: MODEL_UNAVAILABLE: missing bsim3v32.osdi",
+                true,
+            ),
+            ("unknown OSDI model data/cell.sp:8: invalid bias", false),
+            ("MODEL_UNAVAILABLE: archive/cell.sp:8: invalid bias", false),
+            (
+                "lib:2: unknown OSDI model data/cell.sp:8: invalid bias",
+                false,
+            ),
+            ("cell.sp:+4: unknown OSDI model psp103va", false),
+            (
+                "cell.sp:7: OSDI initialization failed: non-finite drain current",
+                false,
+            ),
+            ("OSDI initialization failed: non-finite conductance", false),
+        ] {
+            assert_eq!(missing_descriptor(message), missing, "{message}");
+        }
+    }
+
+    #[test]
+    fn tost_10000_correlated_divider_and_rc() -> Result<()> {
+        use crate::front::DrawKey;
+        use crate::spectre::statistics::{Trial, Variation};
+
+        const N: usize = 10_000;
+        let mut cards = crate::cards::Cards::default();
+        crate::spectre::Template::read(
+            "statistics {
+               process { vary x dist=gauss std=.2 vary y dist=lnorm std=.1 }
+               correlate param=[x y] cc=.6
+             }
+             simulator lang=spice
+             .end",
+            Path::new("divider.scs"),
+            Path::new("."),
+            &mut cards,
+        )?;
+        let stats = cards.statistics.as_ref().unwrap();
+        let sample = |first: usize, runs: usize, workers| -> Result<_> {
+            // Capture both the raw binary64 samples and the actual MC summary in one pass.
+            let flags = Flags::from([
+                ("--firstrun".into(), (first + 1).to_string()),
+                ("--runs".into(), runs.to_string()),
+                ("--report".into(), "summary".into()),
+                ("--raw-out".into(), "unused.raw".into()),
+            ]);
+            let spool = Spool::new(workers, &flags)?;
+            let mut table = Table::default();
+            let mut labels = vec!["out".into(), "tau".into()];
+            let batch = spool.batches(
+                0,
+                mc_range(&flags)?,
+                &mut table,
+                &mut labels,
+                false,
+                |range, writer| {
+                    for run in range {
+                        let trial = Trial::new(stats, Variation::All);
+                        let key = DrawKey::new(42, run);
+                        let draw = |name, nominal| {
+                            let law = stats.laws(name).unwrap().process.as_ref().unwrap();
+                            trial.draw(name, None, law, nominal, key, &mut |s| Ok(s.parse()?))
+                        };
+                        // Equal resistors halve X volts. Y kohm times 1 nF gives tau in us.
+                        let out = draw("x", 1.)? * 0.5;
+                        let tau = draw("y", 2.)?;
+                        writer.scalar_row(run, None, Ok(vec![Some(out), Some(tau)]), None)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            spool.status()?;
+            assert_eq!(batch.samples.len(), runs * 2);
+            let (pairs, _) = batch.samples.as_chunks::<2>();
+            let rows = pairs
+                .iter()
+                .map(|row| {
+                    let [raw::Sample::Real(x), raw::Sample::Real(y)] = row else {
+                        panic!("expected real samples")
+                    };
+                    assert!(x.is_finite() && y.is_finite() && *y > 0.);
+                    [x.to_bits(), y.to_bits()]
+                })
+                .collect::<Vec<_>>();
+            Ok((rows, table.rows))
+        };
+
+        // The CLI reports through p95. Also compare the type 7 p99 in bits.
+        let p99 = |rows: &[[u64; 2]]| {
+            [0, 1].map(|column| {
+                let mut values: Vec<_> = rows.iter().map(|r| f64::from_bits(r[column])).collect();
+                values.sort_unstable_by(f64::total_cmp);
+                let rank = (values.len() - 1) * 99;
+                let i = rank / 100;
+                (values[i] + (rank % 100) as f64 / 100. * (values[i + 1] - values[i])).to_bits()
+            })
+        };
+        let (reference, report) = sample(0, N, 1)?;
+        let tail = p99(&reference);
+        let compare = |rows: &[[u64; 2]]| {
+            assert_eq!(rows.len(), N);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(*row, reference[i], "trial {i}");
+            }
+            assert_eq!(p99(rows), tail);
+        };
+        for workers in [4, 8] {
+            let (rows, summary) = sample(0, N, workers)?;
+            compare(&rows);
+            assert_eq!(summary, report);
+        }
+
+        // Reassemble independent --firstrun ranges in global trial order. Quantiles
+        // and compensated sums require the samples, not averages of shard summaries.
+        let mut merged = summary::Samples::new(2, &[], false);
+        let mut rows = Vec::new();
+        for shard in 0..4 {
+            let (part, _) = sample(shard * (N / 4), N / 4, 4)?;
+            let mut chunk = summary::Samples::new(2, &[], false);
+            for pair in &part {
+                chunk.record(None, &pair.map(|x| Some(f64::from_bits(x))), false);
+            }
+            merged.append(chunk);
+            rows.extend(part);
+        }
+        compare(&rows);
+        let mut table = Table::default();
+        merged.write(&mut table, &["out".into(), "tau".into()], N as u64, 0, None)?;
+        assert_eq!(table.rows, report);
+
+        assert_divider_rc_equivalence(&reference, &table, tail.map(f64::from_bits));
+        Ok(())
+    }
+
+    fn assert_divider_rc_equivalence(reference: &[[u64; 2]], table: &Table, p99: [f64; 2]) {
+        use crate::spectre::statistics::normal::survival;
+        use zams_solve::high_sigma::chi_survival;
+
+        // Both one-sided boundary tests must reject at alpha=.001.
+        // Ordinary independent MC only. Scrambled nets and antithetic pairs
+        // would require a different sampling distribution.
+        let tost = |name: &str, value: f64, lower: f64, upper: f64| {
+            eprintln!("{name} estimate={value} p_lower={lower:e} p_upper={upper:e}");
+            assert!(
+                (0.0..0.001).contains(&lower) && (0.0..0.001).contains(&upper),
+                "{name}: {lower}, {upper}"
+            );
+        };
+        let n = reference.len() as f64;
+        let x: Vec<_> = reference.iter().map(|r| f64::from_bits(r[0])).collect();
+        let y: Vec<_> = reference.iter().map(|r| f64::from_bits(r[1])).collect();
+        let log_y: Vec<_> = y.iter().map(|v| (v / 2.).ln()).collect();
+        let gaussian = |name, values: &[f64], center: f64| {
+            let [mean, sd, ..] = summary::statistics(&mut values.to_vec()).map(Option::unwrap);
+            // Both Gaussian coordinates have sigma=.1. Margins are .05 sigma
+            // on location and 3% on scale. MC uses population variance (divisor N).
+            let z = (mean - center) / 0.1;
+            tost(
+                &format!("{name}.mean"),
+                mean,
+                survival((0.05 + z) * n.sqrt()),
+                survival((0.05 - z) * n.sqrt()),
+            );
+            let tail = |sigma| chi_survival(reference.len() - 1, n.sqrt() * sd / sigma);
+            tost(&format!("{name}.std"), sd, tail(0.097), 1. - tail(0.103));
+            (mean, sd)
+        };
+        let (mx, sx) = gaussian("out", &x, 0.5);
+        let (my, sy) = gaussian("log_tau", &log_y, 0.);
+        // Spectre cc is defined before exponentiation. Fisher's z has asymptotic
+        // standard error 1/sqrt(N-3). Transform each endpoint of .6 +/- .035.
+        let rho = x
+            .iter()
+            .zip(&log_y)
+            .map(|(a, b)| (a - mx) * (b - my))
+            .sum::<f64>()
+            / (n * sx * sy);
+        let z = |bound: f64| (rho.atanh() - bound.atanh()) * (n - 3.).sqrt();
+        tost("rho", rho, survival(z(0.565)), survival(-z(0.635)));
+
+        // Check the physical log-normal moments too. The delta-method SE of
+        // the sample SD is sigma * sqrt((kurtosis - 1)/(4N)).
+        let k = 0.01_f64.exp();
+        let mu = 2. * k.sqrt();
+        let sigma = mu * (k - 1.).sqrt();
+        let kurtosis = k.powi(4) + 2. * k.powi(3) + 3. * k.powi(2) - 3.;
+        let [mean, sd, ..] = summary::statistics(&mut y.clone()).map(Option::unwrap);
+        for (name, value, target, margin, se) in [
+            ("tau.mean", mean, mu, 0.05, 1.),
+            ("tau.std", sd, sigma, 0.03, ((kurtosis - 1.) / 4.).sqrt()),
+        ] {
+            let d = (value - target) / sigma;
+            tost(
+                name,
+                value,
+                survival((margin + d) * n.sqrt() / se),
+                survival((margin - d) * n.sqrt() / se),
+            );
+        }
+        // Type 7 p95 and p99. In normal coordinates, four asymptotic standard
+        // errors (sqrt(p(1-p)/N) / density(z_p)) are .085 and .149.
+        let fields: std::collections::BTreeMap<_, _> = table
+            .columns
+            .iter()
+            .zip(
+                table
+                    .rows
+                    .trim()
+                    .split(',')
+                    .map(|s| s.parse::<f64>().unwrap()),
+            )
+            .collect();
+        for ((name, mut values), p99) in [("out", x), ("tau", y)].into_iter().zip(p99) {
+            let stats = summary::statistics(&mut values).map(Option::unwrap);
+            assert_eq!(fields[&format!("{name}_count")], n);
+            for (suffix, expected) in ["mean", "std", "p05", "p50", "p95"].into_iter().zip(stats) {
+                let key = format!("{name}_{suffix}");
+                assert_eq!(fields[&key].to_bits(), expected.to_bits(), "{key}");
+            }
+            let p95 = stats[4];
+            eprintln!("{name} p95={p95} p99={p99}");
+            for (q, target, tolerance) in [
+                (p95, 1.6448536269514722, 0.09),
+                (p99, 2.3263478740408408, 0.15),
+            ] {
+                let z = if name == "out" {
+                    (q - 0.5) / 0.1
+                } else {
+                    (q / 2.).ln() / 0.1
+                };
+                assert!((z - target).abs() < tolerance, "{name} quantile {q}, z={z}");
+            }
+        }
     }
 
     #[test]

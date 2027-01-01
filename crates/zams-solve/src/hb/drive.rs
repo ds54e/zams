@@ -217,6 +217,7 @@ impl Circuit {
         core.native_stamps.take();
         // Mutual flux lives in q.lin. Appending preserves all device indices.
         core.devices.extend(centered);
+        core.g.plan = None;
         core.traits.nl_charge = true;
         core.only_diode_charges = false;
         core.pure_osdi_transient = false;
@@ -335,7 +336,7 @@ impl Circuit {
                 flux += g * seed[j];
             }
             self.trapped_flux.push((row, flux));
-            core.g.replace_row(i, terms);
+            core.g.edit().replace_row(i, terms);
             core.q.lin.replace_row(i, vec![]);
             core.q.pat.replace_row(i, vec![]);
             core.q.kind[i] = StorageKind::Linear;
@@ -919,6 +920,12 @@ impl Circuit {
     // disqualifies the leaf. Both resistor representations use the pin
     // exactly twice, once in KCL and once in the voltage difference.
     pub(super) fn separate_open_resistors(&mut self) -> Result<OpenResistors> {
+        // The HB operator replays linear branches independently of the
+        // device spectrum. Use this same split on both sides of an
+        // open-stub comparison, even if the replay removes no branches.
+        if self.core.g.plan.is_some() {
+            Arc::make_mut(&mut self.core).g.plan = None;
+        }
         let core = &self.core;
         let mut open = OpenResistors::default();
         if !core.shorts.is_empty()
@@ -1029,7 +1036,7 @@ impl Circuit {
             .iter()
             .flat_map(|&(p, n, c, d, g)| crate::CircuitBuilder::quad(p, n, c, d, g))
             .collect();
-        core.g = assemble_linear::<false>(dim, entries)?;
+        *core.g.edit() = assemble_linear::<false>(dim, entries)?;
         core.retire_plans();
         let workers = self.workspace.lock().unwrap().workers;
         self.workspace = self.fresh_workspace();

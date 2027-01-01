@@ -24,12 +24,12 @@ type Columns = Vec<Vec<f64>>;
 type Products = Vec<(f64, f64)>;
 
 fn dot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len());
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
 fn axpy(dst: &mut [f64], scale: f64, src: &[f64]) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     for (a, b) in dst.iter_mut().zip(src) {
         *a += scale * b;
     }
@@ -1040,6 +1040,8 @@ mod tests {
     // coupling C, with asymmetric face contacts and capacitive cross-taps.
     // The exported and simulated matrices come from the very same cards.
     fn mesh(p: usize) -> Result<(String, Matrix, Matrix)> {
+        // PassiveSchur requires the ports in rows 0..p in pin order.
+        // Give the interior fixed-width names after all the port names.
         let mut deck = String::new();
         for k in 1..=p {
             writeln!(deck, "Rterm{k} p{k} 0 10k\nCterm{k} p{k} 0 3f").unwrap();
@@ -1047,7 +1049,7 @@ mod tests {
         for i in 0..N {
             writeln!(
                 deck,
-                "Rs{i} a{i} 0 5000\nCs{i} a{i} 0 {}e-18",
+                "Rs{i} z{i:04} 0 5000\nCs{i} z{i:04} 0 {}e-18",
                 260 + 2 * (i % 37)
             )
             .unwrap();
@@ -1060,7 +1062,7 @@ mod tests {
                     let j = i - stride;
                     writeln!(
                         deck,
-                        "R{i}_{j} a{i} a{j} {ohm}\nC{i}_{j} a{i} a{j} {af}e-18"
+                        "R{i}_{j} z{i:04} z{j:04} {ohm}\nC{i}_{j} z{i:04} z{j:04} {af}e-18"
                     )
                     .unwrap();
                 }
@@ -1070,7 +1072,7 @@ mod tests {
             let i = k * (N / p) + (k % 8) * 4 + 32;
             writeln!(
                 deck,
-                "Rt{k} p{} a{i} 50\nCt{k} p{} a{} 0.6f",
+                "Rt{k} p{} z{i:04} 50\nCt{k} p{} z{:04} 0.6f",
                 k + 1,
                 k + 1,
                 i + 3
@@ -1078,10 +1080,23 @@ mod tests {
             .unwrap();
         }
         let circuit = parse_netlist(&deck)?;
+        let mut ports = vec![0; p];
         for k in 0..p {
-            assert_eq!(circuit.node(&format!("p{}", k + 1)).unwrap().0, k);
+            ports[circuit.node(&format!("p{}", k + 1)).unwrap().0] = k;
         }
+        let pin_order = |matrix: Matrix| {
+            let pin = |i: usize| ports.get(i).copied().unwrap_or(i);
+            let mut out = Matrix::new(matrix.dim());
+            for i in 0..matrix.dim() {
+                for &(j, value) in matrix.row(i) {
+                    out.add(pin(i), pin(j), value);
+                }
+            }
+            out.freeze();
+            out
+        };
         let (g, c) = circuit.jacobians(0., &circuit.initial())?;
+        let (g, c) = (pin_order(g), pin_order(c));
         assert_eq!(g.dim(), N + p);
         Ok((deck, g, c))
     }
@@ -1458,7 +1473,7 @@ Mp p1 in dd dd p w=24u l=0.15u
 
     #[test]
     fn open_dc_port_preserves_the_origin() -> Result<()> {
-        let circuit = parse_netlist("R1 p1 a 64\nC1 a 0 0.4p")?;
+        let circuit = parse_netlist("R1 p1 ya 64\nC1 ya 0 0.4p")?;
         let (g, c) = circuit.jacobians(0., &circuit.initial())?;
         let rom = PassiveSchur::export_rc(&g, &c, 1, HIGH, 1e-8, 1, 1)?;
         for f in [0., 1., 1e9, HIGH] {
@@ -1480,7 +1495,7 @@ Mp p1 in dd dd p w=24u l=0.15u
 
     #[test]
     fn shunt_free_resistive_tee_stays_open_for_both_rounding_signs() -> Result<()> {
-        let circuit = parse_netlist("R1 p1 x 330\nR2 x a 180\nR3 x b 110\nC1 b 0 40f")?;
+        let circuit = parse_netlist("R1 p1 x 330\nR2 x ya 180\nR3 x yb 110\nC1 yb 0 40f")?;
         let (mut g, c) = circuit.jacobians(0., &circuit.initial())?;
         let x = circuit.node("x").unwrap().0;
         let diag = g.get(x, x);
@@ -1512,7 +1527,7 @@ Mp p1 in dd dd p w=24u l=0.15u
         let circuit = parse_netlist(&deck)?;
         let (g, c) = circuit.jacobians(0., &circuit.initial())?;
         assert_eq!(g.dim(), 2056);
-        assert_eq!(row_sums(&g).iter().filter(|&&s| s < 0.).count(), 1150);
+        assert_eq!(row_sums(&g).iter().filter(|&&s| s < 0.).count(), 1154);
         let hz = [0., 1e9, HIGH];
         let rom = PassiveSchur::export_rc(&g, &c, 8, HIGH, 1e-4, 6, 1)?;
         for (point, exact) in rom
@@ -1552,10 +1567,10 @@ Mp p1 in dd dd p w=24u l=0.15u
 
     #[test]
     fn clamped_conductance_cannot_ground_a_port_or_certify_a_floating_interior() -> Result<()> {
-        let circuit = parse_netlist("R1 p1 0 1\nR2 p2 x 1\nR3 a b 1")?;
+        let circuit = parse_netlist("R1 p1 0 1\nR2 p2 x 1\nR3 ya yb 1")?;
         let (mut g, c) = circuit.jacobians(0., &circuit.initial())?;
         let slack = 64. * f64::EPSILON;
-        let a = circuit.node("a").unwrap().0;
+        let a = circuit.node("ya").unwrap().0;
         g.add(a, a, slack);
         let x = circuit.node("x").unwrap().0;
         g.add(x, x, slack);
@@ -1590,7 +1605,8 @@ Mp p1 in dd dd p w=24u l=0.15u
 
     #[test]
     fn export_fails_closed() -> Result<()> {
-        let circuit = parse_netlist("R1 p1 a 64\nR2 a b 64\nR3 b 0 64\nC1 a 0 50f\nC2 b 0 100f")?;
+        let circuit =
+            parse_netlist("R1 p1 ya 64\nR2 ya yb 64\nR3 yb 0 64\nC1 ya 0 50f\nC2 yb 0 100f")?;
         let (g, c) = circuit.jacobians(0., &circuit.initial())?;
         let export = |g: &Matrix, c: &Matrix, blocks| {
             PassiveSchur::export_rc(g, c, 1, HIGH, 1e-9, blocks, 1)

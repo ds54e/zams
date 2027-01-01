@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: zams contributors
-"""Authenticate a cold release run and stage only its build outputs for promotion."""
+"""Authenticate a cold release run and stage its tested archives and inputs for promotion."""
 from datetime import datetime
 import hashlib
 import json
@@ -27,9 +27,10 @@ def git(*args):
 
 def check_refs(tag, sha):
     version = Path("VERSION").read_bytes()
-    if (not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
-            or len(version) != 6 or b"v" + version != tag.encode()):
-        raise ValueError("expected a final tag matching the exact six bytes of VERSION")
+    number = r"(?:0|[1-9][0-9]*)"
+    if (not re.fullmatch(rf"v{number}\.{number}\.{number}", tag)
+            or version != tag.removeprefix("v").encode("ascii")):
+        raise ValueError("expected a final vX.Y.Z tag matching VERSION exactly")
     ref = f"refs/tags/{tag}"
     branch = f"refs/heads/release/{tag}"
     remote = git("ls-remote", "--refs", "origin", ref, branch)
@@ -77,6 +78,7 @@ def inventory(tag):
         suffix = f"{tag}-rc.0-{target}" + (".zip" if exe else ".tar.gz")
         job = f"build (cli, {target})"
         yield f"release-cli-{target}", (job, f"zams-{suffix}", legal | {"zams" + exe})
+        yield f"cross-os-digest-{target}", (job, f"cross-os-digest-{target}.txt", None)
         if linux:
             yield "smoke-osdi-" + target.split("-")[1], (job, "resistor.osdi", None)
         if target.startswith("macos-"):
@@ -84,10 +86,10 @@ def inventory(tag):
         for backend in ("veryl", "celox"):
             job = f"build (cosim-{backend}, {target})"
             name = f"cosim-{backend}-{target}"
-            members = {backend + "-cosim" + exe}
-            if linux and backend == "veryl":
-                members.update(("zams-xezim", "xezim-LICENSE"))
-            yield f"intermediate-{name}", (job, name + ".tar.gz", members)
+            yield f"intermediate-{name}", (job, name + ".tar.gz", {backend + "-cosim" + exe})
+        if linux:
+            yield f"intermediate-cosim-xezim-{target}", (
+                f"build (cosim-xezim, {target})", f"cosim-xezim-{target}.tar.gz", {"zams-xezim", "xezim-LICENSE"})
         members = legal | {"zams-veryl-cosim" + exe, "zams-celox-cosim" + exe}
         if linux:
             members.update(("zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"))
@@ -197,8 +199,8 @@ def stage(path, directory, asset, members):
         raise ValueError(f"checksum mismatch: {asset}")
     with (zipfile.ZipFile(archive) if asset.endswith(".zip") else tarfile.open(archive, "r:gz")) as inner:
         check_members(inner, members)
-    if directory.name.startswith("release-cli-"):
-        # The CLI archive contains no tag. Preserve every tested byte and retitle its sidecar.
+    if directory.name.startswith("release-"):
+        # Keep each tested CLI and runner archive byte-identical. Only the sidecar names the tag.
         final = asset.replace("-rc.0-", "-")
         archive.rename(directory / final)
         checksum.unlink()
@@ -221,8 +223,7 @@ def main():
         outputs = root / "build"
         outputs.mkdir()
         for name, (_, asset, members) in expected.items():
-            parent = root if name.startswith("release-cosim-runners-") else outputs
-            stage(root / (name + ".zip"), parent / name, asset, members)
+            stage(root / (name + ".zip"), outputs / name, asset, members)
         outputs.rename("promoted")
 
 

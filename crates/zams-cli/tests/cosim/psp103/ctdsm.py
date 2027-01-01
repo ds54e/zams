@@ -226,7 +226,7 @@ def signoff(zams, example, bundle, xezim):
                               ("restore", ["--restart", checkpoint])]:
             name = f"{backend}-{mode}"
             wave, log = Path(name + ".zwf"), Path(name + ".events")
-            proc = subprocess.run([*args, "--sv-backend", backend, "--sv-bin", binary,
+            proc = subprocess.run([*args, "--digital-backend", backend, "--digital-bin", binary,
                                    "--wave-out", wave, "--event-log", log, *options],
                                   text=True, capture_output=True)
             assert proc.returncode == 0, f"{name}\n{proc.stdout}\n{proc.stderr}"

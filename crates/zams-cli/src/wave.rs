@@ -75,7 +75,7 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use zams_cli::xwf2::{Reader, Writer};
+    use zams_cli::zwf::{Reader, Writer};
 
     #[test]
     fn column_layout_and_partial_group() {

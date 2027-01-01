@@ -3,9 +3,11 @@
 
 use super::lanczos3d::{Band, LanczosSchur, ModalPencil};
 use super::{
-    finite_solution, gather_slots, take_prefix, DirtySlots, Kind, PhaseTimer, Plan,
-    ReducePhaseStats, Refresh, Rook, RESIDUAL_TAU, VALUE_JOB,
+    finite_solution, gather_slots, take_prefix, DirtySlots, PhaseTimer, ReducePhaseStats, Refresh,
+    Rook, RESIDUAL_TAU, VALUE_JOB,
 };
+#[cfg(test)]
+use super::{Kind, Plan};
 use crate::circuit::circuit_components::Components;
 use crate::linear::ldl_railless::{self, LdlWorkspace};
 use crate::linear::{all_finite, parallel_jobs, Matrix, PlanSlot, ReducedPlan, SparseFactor};
@@ -14,8 +16,9 @@ use crate::{error, Result};
 use std::ops::Range;
 use std::sync::Arc;
 
-#[path = "modal.rs"]
+#[path = "../circuit/modal.rs"]
 pub(in crate::circuit) mod modal;
+#[path = "rom_export.rs"]
 pub(crate) mod rom_export;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
@@ -418,7 +421,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 
     // Set up the voltage coordinates once, before the first numeric build.
     pub(in crate::circuit) fn prepare_endpoint_origins(&mut self) {
-        debug_assert!(self.cache.is_empty());
+        assert!(self.cache.is_empty());
         for block in &mut self.blocks {
             if let Some(compiled) = &mut block.sparse {
                 if compiled.spd.is_some() {
@@ -1056,6 +1059,7 @@ pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     // RHS-only calls can move the passive LRU without changing this overlay.
     assembled_k: Option<u64>,
     values: Vec<f64>,
+    #[cfg(test)]
     rhs: Vec<f64>,
     full_dim: usize,
     kept: Vec<usize>,
@@ -1228,7 +1232,6 @@ fn project_passive(h: &Matrix, pattern: &CscPattern) -> Result<Vec<f64>> {
     Ok(base)
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     /// Use the passive partition's boundary-first ordering for endpoints.
     pub fn new(passive: PassiveSchur<TIMED>, reduced: &ReducedPlan) -> Result<Self> {
@@ -1255,6 +1258,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             },
             assembled_k: None,
             values: vec![0.; nnz],
+            #[cfg(test)]
             rhs: vec![0.; n],
         })
     }
@@ -1262,7 +1266,8 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     /// Bind the original circuit numbering once. Passive interiors follow
     /// increasing full row number after the kept prefix in G, C and b_i.
     /// Private device interiors belong to the Class B back-substitution.
-    pub(in crate::circuit) fn from_plan(passive: PassiveSchur<TIMED>, plan: &Plan) -> Result<Self> {
+    #[cfg(test)]
+    fn from_plan(passive: PassiveSchur<TIMED>, plan: &Plan) -> Result<Self> {
         let mut rows: Vec<_> = plan
             .blocks
             .iter()
@@ -1300,6 +1305,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     /// Return (CSC values, RHS) in the supplied ReducedPlan's order. Both
     /// active lists contain additive (row, column, value) triplets. Include
     /// the private Schur source transfers in b_red_active.
+    #[cfg(test)]
     pub fn assemble_reduced(
         &mut self,
         k: f64,
@@ -1445,7 +1451,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         pencils: &[Arc<ModalPencil>],
     ) -> Result<Vec<usize>> {
         let s = &mut self.passive;
-        debug_assert!(s.cache.is_empty());
+        assert!(s.cache.is_empty());
         let mut selected = pencils.iter().peekable();
         let mut rows = Vec::new();
         for block in &mut s.blocks {
@@ -1568,7 +1574,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     ) {
         self.full_dim = full_dim;
         self.kept.copy_from_slice(kept);
-        debug_assert_eq!(rows.len(), self.interior.len());
+        assert_eq!(rows.len(), self.interior.len());
         for (dst, &i) in self.interior.iter_mut().zip(&self.passive.order) {
             *dst = rows[i];
         }
@@ -1611,6 +1617,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     }
 
     /// Replay only sources. A chord never reads or writes the Jacobian.
+    #[cfg(test)]
     pub fn assemble_reduced_rhs_only(
         &mut self,
         k: f64,
@@ -1671,7 +1678,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     /// passive solve overwrites every x. Preserve original row order for the
     /// predictor's RMS reduction even when blocks interleave.
     pub(in crate::circuit) fn take_expanded_interior(&mut self, history: &mut Vec<f64>) {
-        debug_assert_eq!(history.len(), self.passive.x.len());
+        assert_eq!(history.len(), self.passive.x.len());
         if self.passive.ordered_interior {
             std::mem::swap(history, &mut self.passive.x);
         } else {
@@ -1681,6 +1688,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
 
     /// Scatter kept and reconstructed passive rows for acceptance or LTE.
     /// Leave any independently recovered private device rows intact.
+    #[cfg(test)]
     pub fn expand_accepted_endpoint(
         &mut self,
         k: f64,
@@ -2808,7 +2816,7 @@ impl InteriorFactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::condense::{Block as CondenseBlock, Refresh, State};
+    use crate::circuit::schur::{Block as CondenseBlock, Refresh, State};
     use crate::circuit::{CircuitBuilder, GROUND};
     use crate::linear::{solve, Backend, NewtonPlan, RankPolicy};
     use std::sync::Arc;
@@ -4058,7 +4066,7 @@ mod tests {
         let mut reduced = plan.matrix.clone();
         let mut trace = Vec::new();
         for (step, k) in [0., 1.25, 1.25, 4., 0.].into_iter().enumerate() {
-            let mut matrix = g.clone();
+            let mut matrix = Matrix::clone(g);
             matrix.add_scaled(c, k);
             let mut rhs: Vec<_> = (0..a.dim()).map(|i| (i % 5) as f64 * 0.03).collect();
             let mut diode = |i, j: Option<usize>, v: f64| {

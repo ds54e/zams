@@ -26,7 +26,7 @@ pub(super) fn validate(flags: &Flags, save: bool) -> Result<()> {
 pub(super) fn advance(
     session: &Session,
     c: &mut Circuit,
-    mut wave: Option<&mut xwf2::Writer<File>>,
+    mut wave: Option<&mut zwf::Writer<File>>,
     log: &mut EventLog,
 ) -> Result<()> {
     let uniform = (!session.adaptive).then_some(session.period);

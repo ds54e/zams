@@ -71,7 +71,7 @@ use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
     oscillation::MAX_DELTAS,
     phase_counters::PhaseCounters,
-    xwf2,
+    zwf,
 };
 use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
@@ -1654,7 +1654,7 @@ impl<'a> Circuit<'a> {
 
     fn record(
         &self,
-        wave: &mut xwf2::Writer<File>,
+        wave: &mut zwf::Writer<File>,
         session: &Session,
         before: Option<Vec<f64>>,
     ) -> Result<()> {
@@ -3395,7 +3395,7 @@ fn exchange(
                 .write(true)
                 .read(true)
                 .open(p)?;
-            xwf2::Writer::new(file, &circuit.schema())
+            zwf::Writer::new(file, &circuit.schema())
         })
         .transpose()?;
     let mut log = EventLog {
@@ -3810,7 +3810,7 @@ fn exchange(
                     } else {
                         "/dev/null"
                     })?;
-                    let mut sink = xwf2::Writer::new(null.try_clone()?, &circuit.schema())?;
+                    let mut sink = zwf::Writer::new(null.try_clone()?, &circuit.schema())?;
                     log.out = Some(BufWriter::new(null));
                     let deliver = prefix.install(&mut circuit, tick, grid, &mut sink, &mut log)?;
                     log.out = None;

@@ -1,5 +1,5 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
-use super::condense::reduced::rom_export::RcRom;
+use super::reduced::rom_export::RcRom;
 use super::{terminal_bias, AcPoint, Analysis, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
@@ -2011,7 +2011,7 @@ impl PortLift {
         p: usize,
         order: usize,
     ) -> Result<Vec<Self>> {
-        use super::condense::lanczos3d::Border;
+        use super::schur::lanczos3d::Border;
         use crate::linear::ldl_railless::{LdlWorkspace, Plan};
         let (g, gb) = Border::split(g, p)?;
         let (c, cb) = Border::split(c, p)?;
@@ -2597,6 +2597,21 @@ impl Circuit {
             }
             if n != GROUND {
                 rhs[n.0] -= ONE;
+            }
+            return Ok(rhs);
+        }
+        if self.core.netlist {
+            // The name map visits canonical hierarchical paths. Project
+            // both pins before adding, even when they collapse to one row.
+            let mut rhs = vec![Z::default(); self.core.init.len()];
+            for drive in self.core.named_sources.values() {
+                let (p, n) = self.source_rows(drive.index);
+                if p != GROUND {
+                    rhs[p.0] += drive.ac;
+                }
+                if n != GROUND {
+                    rhs[n.0] -= drive.ac;
+                }
             }
             return Ok(rhs);
         }
@@ -3873,7 +3888,7 @@ impl Circuit {
                     } else {
                         Injection::Tian
                     };
-                    StabilityPoint::inject(ports, kind, hz, rhs, factors)
+                    StabilityPoint::inject(ports, kind, hz, rhs, factors, &matrix)
                 },
             )
         })
@@ -3929,7 +3944,14 @@ impl Circuit {
         let scratch = || vec![Z::default(); state.len()];
         let sweep = PlannedSweep::new(&matrix, frequencies);
         let sample = |rhs: &mut Vec<Z>, hz, factors: Factors<'_>| {
-            StabilityPoint::inject((branch, p, n), Injection::FrozenTian, hz, rhs, factors)
+            StabilityPoint::inject(
+                (branch, p, n),
+                Injection::FrozenTian,
+                hz,
+                rhs,
+                factors,
+                &matrix,
+            )
         };
         let points = sweep.run(frequencies, workers, || Ok(scratch()), sample)?;
         if points
@@ -3961,26 +3983,54 @@ impl StabilityPoint {
         hz: f64,
         rhs: &mut [Z],
         mut factors: Factors<'_>,
+        matrix: &FrozenMatrix,
     ) -> Result<Self> {
         // Each lane reuses one RHS for all injections and frequencies.
-        let mut solve = |row: Node| {
+        let mut stamp = Vec::new();
+        let mut solve = |row: Node, refine: bool| {
             rhs.fill(Z::default());
             rhs[row.0] = ONE;
             factors.solve(rhs);
+            if refine {
+                // In a nearly unilateral two-port, permutation-dependent
+                // cancellation can swamp a tiny reverse transadmittance.
+                // Recover the low words before taking the Tian quotient.
+                if stamp.is_empty() {
+                    stamp.resize(matrix.conductance.len(), Z::default());
+                    matrix.stamp_at(hz, &mut stamp, &mut Vec::new())?;
+                }
+                let mut residual = vec![ComplexSum::default(); rhs.len()];
+                residual[row.0].add(ONE);
+                for (j, col) in matrix.pattern.col_ptr.windows(2).enumerate() {
+                    for k in col[0]..col[1] {
+                        residual[matrix.pattern.row_idx[k]].add_product(stamp[k] * -1., rhs[j]);
+                    }
+                }
+                let mut correction: Vec<_> = residual.iter().map(|z| z.value()).collect();
+                factors.solve(&mut correction);
+                for (v, d) in rhs.iter_mut().zip(correction) {
+                    *v += d;
+                }
+            }
             if matches!(kind, Injection::FrozenTian) && rhs.iter().any(|z| !z.is_finite()) {
                 return Err(error(format!("non-finite STB injection at {hz} Hz")));
             }
             Ok([rhs[p.0], rhs[n.0], rhs[branch.0]])
         };
         // A unit voltage across the probe, then 1 A into p with it shorted.
-        let [vp, vn, iv] = solve(branch)?;
-        let [_, _, ib] = solve(p)?;
+        let [vp, vn, iv] = solve(branch, false)?;
+        let [_, _, ib] = solve(p, false)?;
         // S = sum(Y) for the opened two-port. The experiments give
         // Vp=(Y12+Y22)/S, Vn=-(Y11+Y21)/S, Ib=(Y21+Y22)/S.
         // Read Vn directly so the directed denominator never needs 1-k.
         let return_ratio = if matches!(kind, Injection::Directed) {
             let numerator = vp - ib;
-            let ratio = numerator / (ib - vn);
+            let mut ratio = numerator / (ib - vn);
+            if ratio.abs() * f64::EPSILON.sqrt() > 1. {
+                let [vp, vn, _] = solve(branch, true)?;
+                let [_, _, ib] = solve(p, true)?;
+                ratio = (vp - ib) / (ib - vn);
+            }
             // A DC open can leave a few ulps of cancellation error
             // that would seed phase unwrapping at -180 degrees.
             // Require both a negligible ratio and cancellation in
@@ -3997,8 +4047,14 @@ impl StabilityPoint {
         } else {
             // Bidirectional Tian ratio. A current injection at n gives the
             // complementary branch response -(Y11+Y12)/S directly.
-            let [_, vs, ineg] = solve(n)?;
-            let (ratio, diagonal) = Self::tian_parts([vp, vn, iv], [ib, ineg, vs]);
+            let [_, vs, ineg] = solve(n, false)?;
+            let (mut ratio, diagonal) = Self::tian_parts([vp, vn, iv], [ib, ineg, vs]);
+            if matches!(kind, Injection::Tian) && ratio.abs() * f64::EPSILON.sqrt() > 1. {
+                let first = solve(branch, true)?;
+                let [_, _, ib] = solve(p, true)?;
+                let [_, vs, ineg] = solve(n, true)?;
+                ratio = Self::tian_parts(first, [ib, ineg, vs]).0;
+            }
             if matches!(kind, Injection::FrozenTian) {
                 // Both unit constraints must survive the solves. A cancellation
                 // in Y11 + Y22 can otherwise turn a singular port into a huge
@@ -6711,6 +6767,30 @@ R3 z 0 1k";
             error.contains("unsupported noise model") && error.contains("Opaque"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn high_gain_refinement_resolves_directed_and_tian_denominators() -> Result<()> {
+        // Y12 = 1, Y21 = 1e-13 and Y11 + Y22 = 2e-12. The reverse
+        // transadmittance enters the directed denominator twice.
+        let circuit = parse_netlist(
+            "Gforward p 0 n 0 1
+             Greverse n 0 p 0 1e-13
+             Rp p 0 1t
+             Rn n 0 1t
+             Vprobe p n 0",
+        )?;
+        let directed = circuit.directed_stb_sweep(&[1.], "Vprobe", &Backend::Auto)?;
+        let tian = circuit.stb_sweep(&[1.], "Vprobe", &Backend::Auto)?;
+        for (points, expected) in [
+            (directed, (1. - 1e-13) / 2.2e-12),
+            (tian, (1. + 1e-13) / 2e-12),
+        ] {
+            let ratio = points[0].return_ratio;
+            assert!((ratio.re / expected - 1.).abs() < 1e-10, "{ratio:?}");
+            assert_eq!(ratio.im, 0.);
+        }
         Ok(())
     }
 

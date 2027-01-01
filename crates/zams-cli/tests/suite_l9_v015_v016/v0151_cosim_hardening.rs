@@ -16,7 +16,7 @@ use std::{
     process::{Command, Output},
     time::{Duration, Instant},
 };
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 const DUT: &str = "module Top(input logic clk, output logic q);
     always_ff @(negedge clk) q <= 1'b1;

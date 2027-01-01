@@ -436,7 +436,7 @@ Rbot out 0 2k
 fn spike() -> Fixture {
     let f = Fixture::new("");
     let file = std::fs::File::create(f.0.join("spike.zwf")).unwrap();
-    let mut wave = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "v(x)".into()]).unwrap();
+    let mut wave = zams_cli::zwf::Writer::new(file, &["time_s".into(), "v(x)".into()]).unwrap();
     // Recording a femtosecond tick count rounds one ulp above decimal 7 ns.
     for row in [[0., 0.], [7_000_000. * 1e-15, 9.], [8e-9, 0.]] {
         wave.row(&row).unwrap();

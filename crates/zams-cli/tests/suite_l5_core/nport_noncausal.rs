@@ -32,7 +32,7 @@ fn nport_transient(dir: &std::path::Path, deck: &str, expected: f64) -> Vec<u8> 
             .unwrap();
         assert!((level - expected).abs() < 1e-6, "{deck}\n{log}");
         let wave = fs::read(dir.join("out.zwf")).unwrap();
-        let reader = zams_cli::xwf2::Reader::open(std::io::Cursor::new(&wave)).unwrap();
+        let reader = zams_cli::zwf::Reader::open(std::io::Cursor::new(&wave)).unwrap();
         assert!(
             reader.rows() < 10_000,
             "{} samples for {deck}",

@@ -328,7 +328,7 @@ pub(crate) fn load(
         .map(|(name, law)| (name.to_owned(), law))
         .collect();
     let mut switch_index = 0;
-    for e in deck.elements() {
+    for (_, e) in deck.assembly_order() {
         let resistor_pins = || -> Result<_> {
             let [p, n] = e.nodes.as_slice() else {
                 return Err(format!("{}: expected two resistor terminals", e.name).into());

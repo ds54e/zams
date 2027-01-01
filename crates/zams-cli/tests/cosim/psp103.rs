@@ -64,7 +64,7 @@ impl<'a> Fixture<'a> {
         success(
             self.b.run(&[
                 "cosim",
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
                 "--mode",
                 mode,
@@ -194,7 +194,7 @@ fn proof(name: &str, stop: usize) {
     print!("{}", success(result));
 }
 
-fn check_pfd(log: &[u8], wave: &mut zams_cli::xwf2::Reader<fs::File>) {
+fn check_pfd(log: &[u8], wave: &mut zams_cli::zwf::Reader<fs::File>) {
     // Each VCO rising edge must clock DOWN, and each reference edge must
     // clock UP. Both stay asserted until the trailing edge plus reset delay.
     let rises: Vec<_> = edges(log, "feedback")

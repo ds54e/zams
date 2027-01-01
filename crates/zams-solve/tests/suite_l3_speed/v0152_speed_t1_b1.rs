@@ -349,7 +349,7 @@ fn cx_extracted_inverter_chain() -> Result<()> {
 
 #[test]
 fn tank_and_switch_kick_preserve_trajectory() -> Result<()> {
-    // Baseline trajectory digests cover every accepted state and time.
+    // Canonical MNA trajectory digests cover every accepted state and time.
     for (deck, digest, limit) in [
         (
             "* lc
@@ -372,7 +372,7 @@ S1 out 0 g 0 sw
 .model sw sw(ron=10 roff=1e9 vt=0.5 vh=0.1)
 .tran 1p 1n
 .end",
-            0xe67ae8e2007f5117,
+            0xd353afe6dcfd3b6a,
             0.00062,
         ),
     ] {

@@ -10,7 +10,7 @@ use std::{
 use zams_cli::{
     fst::{Decl, Kind, Writer},
     vams::{bind_driver, DriverEvents},
-    xwf2,
+    zwf,
 };
 use zams_solve::CircuitBuilder;
 
@@ -53,7 +53,7 @@ fn four_rejects_bad_frequencies_and_short_windows_at_the_card() {
 #[test]
 fn recorded_four_rejects_bad_rates_short_windows_and_nonfinite_samples() {
     let b = Bench::new();
-    let mut w = xwf2::Writer::new(
+    let mut w = zwf::Writer::new(
         fs::File::create(b.0.join("samples.zwf")).unwrap(),
         &["time_s".into(), "v(a)".into()],
     )
@@ -198,7 +198,7 @@ fn malformed_recordings_and_empty_selections_preserve_destinations() {
     let dst = b.0.join("saved.fst");
     let labels = ["time_s".to_owned(), "d(q)".to_owned()];
     let mut wave = Vec::new();
-    let mut writer = xwf2::Writer::new(&mut wave, &labels).unwrap();
+    let mut writer = zwf::Writer::new(&mut wave, &labels).unwrap();
     writer.row(&[0., 0.]).unwrap();
     writer.row(&[1e-12, 1.]).unwrap();
     writer.finish().unwrap();
@@ -240,7 +240,7 @@ fn malformed_recordings_and_empty_selections_preserve_destinations() {
         fs::write(&src, bad).unwrap();
         reject(&[], if at == 0 { "waveform header" } else { "XWF2" });
     }
-    let mut writer = xwf2::Writer::new(fs::File::create(&src).unwrap(), &labels).unwrap();
+    let mut writer = zwf::Writer::new(fs::File::create(&src).unwrap(), &labels).unwrap();
     writer.row(&[0., 1.]).unwrap();
     writer.row(&[1e-12, f64::NAN]).unwrap();
     writer.finish().unwrap();

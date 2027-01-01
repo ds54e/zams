@@ -118,22 +118,21 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
 root_pins = external_pins(check_lock_versions("Cargo.lock", packages))
 external = sorted(pin[:2] for pin in root_pins.elements())
 
-for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
-             "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
+for path in ("tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
              "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
     check_lock_versions(path)
 
 # Each external pin may occur at most as often as it does in the root lock.
-capi_lock = Path("tools/zams-capi/Cargo.lock")
-extra = external_pins(check_lock_versions(capi_lock)) - root_pins
+bridge_lock = Path("tests_icarus_vpi/solver_bridge/Cargo.lock")
+extra = external_pins(check_lock_versions(bridge_lock)) - root_pins
 if extra:
     names = sorted({pin[0] for pin in extra})
-    fail(f"{capi_lock}: unexpected external crates {names} (duplicate or mismatched Cargo.lock pin)")
+    fail(f"{bridge_lock}: unexpected external crates {names} (duplicate or mismatched Cargo.lock pin)")
 
-capi_manifest = capi_lock.with_name("Cargo.toml")
-for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items():
+bridge_manifest = bridge_lock.with_name("Cargo.toml")
+for crate, dep in parse_toml(read(bridge_manifest)).get("dependencies", {}).items():
     if not isinstance(dep, dict) or "path" not in dep:
-        fail(f"{capi_manifest}: expected a path dependency for {crate}")
+        fail(f"{bridge_manifest}: expected a path dependency for {crate}")
 
 # Apply the benchmark policy before the stable release pins, including for RCs.
 notes = f".github/release-notes/v{ver}.md"
@@ -166,18 +165,22 @@ public_ci_path = ".github/workflows/public-ci.yml"
 if os.path.exists(public_ci_path):
     public_ci = open(public_ci_path, encoding="utf-8").read()
     expected_ver_check = f'"zams {ver}"'
-    if public_ci.count(expected_ver_check) < 4:
-        fail(f"{public_ci_path} must verify {expected_ver_check} across Linux and Windows release smoke checks")
+    if expected_ver_check not in public_ci:
+        fail(f"{public_ci_path} must verify {expected_ver_check} in the runner job")
+    for binary in ("target/debug/zams", "target/release/zams", '"$(cygpath -m "$unpack/zams.exe")"'):
+        if f'scripts/archive_smoke.py --zams {binary} --expected-sha "$GITHUB_SHA"' not in public_ci:
+            fail(f"{public_ci_path} must check {binary} against VERSION and the build commit")
     stale_ver_checks = [m for m in re.findall(r'"zams ([0-9]+\.[0-9]+\.[0-9]+)"', public_ci) if m != ver]
     if stale_ver_checks:
         fail(f"{public_ci_path} contains stale version checks: {stale_ver_checks}")
 
+# The release workflow derives its tag from the workspace instead of pinning a version.
+if """printf '%s' "$workspace" | cmp - VERSION""" not in read(".github/workflows/release.yml"):
+    fail("release.yml must compare the workspace version to VERSION")
 # Match each release pin exactly, including both examples and defaults.
 pins = {
     "scripts/check_release.sh": (r"^[ \t]*version=(.*)$", [ver]),
     ".github/actions/setup-zams/action.yml": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 2),
-    ".github/workflows/release.yml": (r'Expected a release tag such as (\S+) or (\S+)"',
-                                      [(f"v{ver}", f"v{ver}-rc.1")]),
     ".github/workflows/osdi-archive.yml": (r"^ +default: (v\S+)$", [f"v{ver}"]),
     "scripts/build_osdi_archive.py": (r'--version(?: |", default=")([^"\s]+)', [f"v{ver}"] * 2),
     "scripts/tests/test_build_osdi_archive.py": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 4),
@@ -227,9 +230,6 @@ for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
         celox_rust = tool_rust
     elif tool_rust != rust:
         fail(f"{manifest}: expected Rust {rust}")
-    # C-ABI paths and pins were checked against the root lock above.
-    if manifest == capi_manifest:
-        continue
     locked = parse_toml(read(manifest.with_name("Cargo.lock")))["package"]
     for crate, dep in tool.get("dependencies", {}).items():
         if isinstance(dep, dict) and "path" in dep:
@@ -277,7 +277,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.77.1 0.77.0 0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
+0.78.0 0.77.1 0.77.0 0.76.0 0.75.0 0.74.0 0.73.0 0.72.0 0.71.0 0.70.0 0.69.0 0.68.1 0.68.0 0.67.0 0.66.0 0.65.0 0.64.0 0.63.0 0.62.0 0.61.0 0.60.0 0.59.0 0.58.1 0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())

@@ -33,13 +33,21 @@ impl Locations {
 
     pub(super) fn record(&mut self, row: Node, source: SourceLine) {
         if let Some(map) = self.map.get_mut() {
-            map.entry(row).or_insert(source);
+            let entry = map.entry(row).or_insert_with(|| source.clone());
+            if entry.file == source.file && source.line < entry.line {
+                *entry = source;
+            }
             return;
         }
         if self.rows.len() <= row.0 {
             self.rows.resize(row.0 + 1, None);
         }
-        if self.rows[row.0].is_some() {
+        // The first physical reference still owns the diagnostic
+        // even when a later card sorts before it numerically.
+        if let Some((file, line)) = self.rows[row.0] {
+            if self.files[file as usize] == source.file && source.line < line as usize {
+                self.rows[row.0] = Some((file, source.line as u32));
+            }
             return;
         }
         let Ok(line) = u32::try_from(source.line) else {

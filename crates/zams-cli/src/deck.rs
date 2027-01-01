@@ -1074,7 +1074,7 @@ impl LoadedDeck {
     }
 
     pub fn restart(
-        &self,
+        &mut self,
         circuit: Circuit,
         mut config: zams_solve::Config,
         path: &Path,
@@ -1096,28 +1096,49 @@ impl LoadedDeck {
                 config.osdi_workers = saved as usize;
             }
         }
-        let (mut sim, context) =
-            match Simulator::from_analog_checkpoint(circuit, config.clone(), !self.uic, &mut image)
+        let mut result =
+            Simulator::from_analog_checkpoint(circuit, config.clone(), !self.uic, &mut image);
+        let mut legacy = None;
+        // The row layout and typed-law fingerprint changed independently.
+        // Retry only identity mismatches, validating the intact image each time.
+        for (source_order, old_laws) in [(true, false), (false, true), (true, true)] {
+            if (old_laws && self.typed.is_empty())
+                || !matches!(&result, Err(zams_api::AmsError::ProtocolViolation(msg))
+                    if msg == "analog checkpoint circuit or configuration mismatch")
             {
-                Err(zams_api::AmsError::ProtocolViolation(msg))
-                    if !self.typed.is_empty()
-                        && msg == "analog checkpoint circuit or configuration mismatch" =>
-                {
-                    image.rewind()?;
-                    let mut builder = self.base_builder(&self.base, None)?;
-                    self.stamp_typed(&mut builder, false, true)?;
-                    Simulator::from_analog_checkpoint(
-                        self.finish_circuit(builder)?,
-                        config,
-                        !self.uic,
-                        image,
-                    )?
-                }
-                result => result?,
+                break;
+            }
+            image.rewind()?;
+            let base = if source_order {
+                legacy.get_or_insert_with(|| self.base.for_legacy_checkpoint())
+            } else {
+                &self.base
             };
+            let mut builder = self.base_builder(base, None)?;
+            self.stamp_typed(&mut builder, false, old_laws)?;
+            result = Simulator::from_analog_checkpoint(
+                self.finish_circuit(builder)?,
+                config.clone(),
+                !self.uic,
+                &mut image,
+            );
+            if result.is_ok() && !source_order {
+                legacy = None;
+            }
+        }
+        let (mut sim, context) = result?;
         sim.config.osdi_workers = workers;
         sim.circuit.set_osdi_workers(workers);
         let context = self.restore_startup(&sim.circuit, context)?;
+        if let Some(base) = legacy {
+            // Output validation may already have cached canonical device slots.
+            // Rebind both terminal rows and device indices in the writer's order.
+            self.base = base;
+            self.device_index.take();
+            if !sim.config.noise_names.is_empty() {
+                sim.config.noise_names = self.osdi_noise_names();
+            }
+        }
         Ok((sim, context))
     }
 
@@ -1192,8 +1213,10 @@ impl LoadedDeck {
                 format!("{}: unknown MOS model {model}", e.name),
             )
         })?;
+        // Callers supply and read [D, G, S, B] arrays. Keep those four
+        // independent terminals in that order after lexical binding.
         let line = format!(
-            "MOS probe\n.model dut nmos level=1\nM1 d g s b dut {}\n.end",
+            "MOS probe\n.model dut nmos level=1\nM1 d g s substrate dut {}\n.end",
             args.join(" ")
         );
         let mut base = zams_solve::parse_spice_str(&line, None)?;
@@ -1536,8 +1559,8 @@ pub(super) fn single_point(
 
 pub struct DeckPlan<'a> {
     hspice: bool,
-    #[cfg(feature = "embedded")]
-    embedded: bool,
+    #[cfg(test)]
+    snapshot: bool,
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
@@ -1902,8 +1925,8 @@ impl SpiceText {
 fn check_spice_text(cards: &crate::cards::Cards) -> Result<bool> {
     // The session has already checked its UTF-8 snapshot and disallows
     // deferred includes. Never reopen the original path during an edit.
-    #[cfg(feature = "embedded")]
-    if cards.embedded {
+    #[cfg(test)]
+    if cards.snapshot {
         return Ok(false);
     }
     if !cards.spectre.is_empty() {
@@ -2086,8 +2109,8 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
-            #[cfg(feature = "embedded")]
-            embedded: cards.embedded,
+            #[cfg(test)]
+            snapshot: cards.snapshot,
             hspice: cards.preloaded.hspice(),
             stitched: &cards.stitched,
             deferred_sources,
@@ -2466,9 +2489,9 @@ impl<'a> DeckPlan<'a> {
         }
         let spectre = sampled.as_ref().or(spectre);
         let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
-        #[cfg(feature = "embedded")]
-        if self.embedded {
-            crate::embedded::check_dependencies(&deck, &rf)?;
+        #[cfg(test)]
+        if self.snapshot {
+            crate::batch_plan::snapshot::check_dependencies(&deck, &rf)?;
         }
         let ahdl = spectre.filter(|s| !s.ahdl.is_empty());
         if ahdl.is_some() && (!deck.libraries.is_empty() || self.artifact.is_some()) {

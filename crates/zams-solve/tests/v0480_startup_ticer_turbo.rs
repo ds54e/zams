@@ -125,8 +125,8 @@ fn reduce(ground: usize, edges: &[Edge], ports: &[u32], threads: usize) -> ticer
     .unwrap()
 }
 
-// Captured with this driver linked against 8f8bfa2fa9c6. Hash IEEE bits,
-// including signed zeros, and traverse the actual MNA row and stamp order.
+// Hash IEEE bits, including signed zeros, in canonical MNA and stamp order.
+// Row numbers also break ties in the elimination and block schedules.
 #[test]
 fn hierarchical_pex_matches_release_bits() {
     // Even the small case exceeds the packed-card threshold.
@@ -150,7 +150,7 @@ fn hierarchical_pex_matches_release_bits() {
             ),
             (288, 156, 12)
         );
-        assert_eq!(circuit_hash(&c, &edges), 0x26ee_676e_3567_af27);
+        assert_eq!(circuit_hash(&c, &edges), 0xea6d_ed0d_3933_e7e4);
         let reduced = reduce(ground, &edges, &ports, threads);
         assert_eq!(
             (
@@ -161,8 +161,8 @@ fn hierarchical_pex_matches_release_bits() {
             (84, 84, 121)
         );
         assert_eq!(reduced.verification, ticer::Verification::Exact);
-        assert_eq!(work(reduced.original), (120, 904, 9));
-        assert_eq!(work(reduced.reduced), (36, 400, 9));
+        assert_eq!(work(reduced.original), (120, 896, 9));
+        assert_eq!(work(reduced.reduced), (36, 392, 9));
         let reduction = reduction_hash(&reduced);
         config.osdi_workers = threads;
         let mut sim = Simulator::new(c, config.clone(), vec![], true).unwrap();
@@ -179,13 +179,13 @@ fn hierarchical_pex_matches_release_bits() {
     // replays of the probe factors. No time limits are imposed here.
     let c = parse_netlist(&pex(52, 10)).unwrap();
     let (ground, edges, ports) = rc(&c);
-    assert_eq!(circuit_hash(&c, &edges), 0xf7e6_5260_ddf4_1247);
+    assert_eq!(circuit_hash(&c, &edges), 0x66d4_ab04_2310_5a08);
     let [sampled_1t, sampled_4t, sampled_8t] = [1, 4, 8].map(|threads| {
         let r = reduce(ground, &edges, &ports, threads);
         assert_eq!(r.verification, ticer::Verification::Sampled16);
         assert_eq!(
             (r.eliminated, r.block_eliminated, r.edges.len()),
-            (3640, 3636, 5201)
+            (3640, 3634, 5201)
         );
         assert_eq!(work(r.original), (5200, 28808, 2));
         assert_eq!(work(r.reduced), (1560, 12168, 2));

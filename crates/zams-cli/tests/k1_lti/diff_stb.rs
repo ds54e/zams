@@ -317,15 +317,25 @@ fn diff_stb_rejects_invalid_probe_pairs() {
 
 fn reference_margins(trace: &[Z]) -> Vec<f64> {
     let mut expected = Vec::new();
+    let mut entered = trace[0].abs() > 1.;
     let mut phase = trace[0].im.atan2(trace[0].re).to_degrees();
     for z in trace.windows(2) {
         let step = z[1] / z[0];
         let delta = step.im.atan2(step.re).to_degrees();
         if (z[0].abs() > 1.) != (z[1].abs() > 1.) {
             let weight = -z[0].abs().ln() / (z[1].abs() / z[0].abs()).ln();
-            // Orient the margin using the reference gain's crossing direction.
+            // The first AC-coupled entry is outward. On re-entry after a
+            // gap, measure the angle to the nearer negative-real ray.
             let margin = 180. + phase + weight * delta;
-            expected.push(if z[1].abs() > 1. { -margin } else { margin });
+            expected.push(if z[1].abs() <= 1. {
+                margin
+            } else if entered {
+                let angle = margin.rem_euclid(360.);
+                angle.min(360. - angle)
+            } else {
+                -margin
+            });
+            entered = true;
         }
         phase += delta;
     }
@@ -396,7 +406,9 @@ Cn rn 0 2p",
         corner.display()
     );
     let closed = format!("{ota}\n{PROBES}");
-    let grid = "dec 60 1k 10G";
+    // Resolve the two nearby differential-mode unity crossings before
+    // interpolating ngspice phase on the logarithmic grid.
+    let grid = "dec 240 1k 10G";
     let rows = bench.cli(
         &format!("{closed}\n.stb Vp {grid}"),
         "stb",
