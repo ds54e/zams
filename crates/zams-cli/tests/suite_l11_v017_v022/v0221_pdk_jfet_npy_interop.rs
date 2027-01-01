@@ -601,7 +601,11 @@ fn ngspice_stdin_and_null_log_preserve_results_and_exit_status() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        // A rejected invocation can exit before reading stdin.
+        match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => (),
+            result => result.unwrap(),
+        }
         child.wait_with_output().unwrap()
     };
     for args in [

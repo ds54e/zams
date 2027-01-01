@@ -96,14 +96,19 @@ fn case_variants_cannot_overwrite_input_or_another_output() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     fs::remove_file(dir.join("input.raw")).unwrap();
 
-    let run = simulate(&dir, &["-o", "out.json", "--save-state", "OUT.JSON"]);
-    let err = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        !run.status.success() && err.contains("overwrite input"),
-        "{err}"
-    );
-    assert_eq!(fs::read_to_string(dir.join("input.sp")).unwrap(), DECK);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    for args in [
+        ["-o", "out.csv", "--wave-out", "OUT.CSV"],
+        ["-o", "out.json", "--save-state", "OUT.JSON"],
+    ] {
+        let run = simulate(&dir, &args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && err.contains("overwrite input"),
+            "{args:?} {err}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("input.sp")).unwrap(), DECK);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
