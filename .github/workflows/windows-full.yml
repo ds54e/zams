@@ -160,6 +160,7 @@ jobs:
             --test suite_l13_v028_v034 --test v014_real_corpus_osdi --test suite_l9_v015_v016 `
             --test v025_complexity --test v0430_deck_center --test suite_l6_pdk `
             --test card_quantities --test dc_root_gate `
+            --test analysis_regressions --test deck_regressions --test jump_convergence --test solver_regressions `
             --test char_power --test degenerate_topology_gate --test tost_mc_gate --test rpm_metamorphic --test g_inv_1 --test option_matrix_84 `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
