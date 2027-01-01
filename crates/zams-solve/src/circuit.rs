@@ -6199,6 +6199,7 @@ pub(crate) struct ModalLayout {
     active: Vec<std::ops::Range<usize>>,
     active_rows: Vec<usize>,
     padding_factors: Vec<u64>,
+    prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     charge: ChargeModel,
     flow: FlowRows,
     electrical_charge_rows: std::sync::OnceLock<Box<[usize]>>,
@@ -6359,6 +6360,7 @@ impl ModalLayout {
             active,
             active_rows,
             padding_factors,
+            prescribed_plates: Default::default(),
             charge,
             electrical_charge_rows: Default::default(),
             storage,
@@ -13260,7 +13262,8 @@ impl Workspace {
             dc_leaves,
             dc_contacts,
             dc_reduced: false,
-            flow: core.g
+            flow: core
+                .g
                 .plan
                 .as_ref()
                 .map(|plan| plan.resolve(&pattern, core.diodes.len())),
@@ -19561,7 +19564,21 @@ impl Circuit {
     // that error into Trap makes it alternate forever. Where all plates
     // have prescribed slopes, KCL recovers the instantaneous source current
     // without perturbing any voltage or the charge used by the LTE stencil.
-    fn prescribed_plates(&self) -> Vec<PrescribedPlate> {
+    fn prescribed_plates(&self) -> &[PrescribedPlate] {
+        // A modal port stores charge against both drives and free modes.
+        // Its KCL can only be reconstructed when *all* live columns are
+        // prescribed. The physical core is shared across probe layouts.
+        let cache = self
+            .evolution
+            .as_ref()
+            .map_or(&self.core.plans.prescribed_plates, |layout| {
+                &layout.prescribed_plates
+            });
+        cache.get_or_init(|| self.bind_prescribed_plates())
+    }
+
+    fn bind_prescribed_plates(&self) -> Vec<PrescribedPlate> {
+        let lin = &self.transient_charge().lin;
         let mut plates = Vec::new();
         let mut drives = BTreeMap::new();
         for kvl in &self.core.kvl {
@@ -19591,11 +19608,11 @@ impl Circuit {
             } else if linear(p) && linear(n) {
                 // A floating source also prescribes the charge across
                 // parallel capacitors regardless of their common mode.
-                let cap = self.core.q.lin.get(p.0, p.0);
+                let cap = lin.get(p.0, p.0);
                 if [p, n].into_iter().all(|i| {
-                    let row = self.core.q.lin.row(i.0);
-                    row.len() == 2 && self.core.q.lin.get(i.0, i.0) == cap
-                }) && self.core.q.lin.get(p.0, n.0) == -cap
+                    let row = lin.row(i.0);
+                    row.len() == 2 && lin.get(i.0, i.0) == cap
+                }) && lin.get(p.0, n.0) == -cap
                 {
                     plates.push(PrescribedPlate {
                         row: p.0,
@@ -19608,10 +19625,7 @@ impl Circuit {
             }
         }
         plates.extend(drives.iter().filter_map(|(&row, &(branch, sign, _))| {
-            let terms = self
-                .core
-                .q
-                .lin
+            let terms = lin
                 .row(row)
                 .iter()
                 .map(|&(j, c)| {
@@ -19641,12 +19655,7 @@ impl Circuit {
         if self.core.capacitors.is_empty() {
             return;
         }
-        for plate in self
-            .core
-            .plans
-            .prescribed_plates
-            .get_or_init(|| self.prescribed_plates())
-        {
+        for plate in self.prescribed_plates() {
             // On a linear segment use the start slope, including when
             // the endpoint was rounded just beyond a waveform corner.
             let rate: f64 = plate
@@ -20314,11 +20323,7 @@ impl Circuit {
             // model stores Q on auxiliary rate rows, so trace the physical
             // pins back to their drives as well.
             let mut covered = vec![false; core.init.len()];
-            for plate in core
-                .plans
-                .prescribed_plates
-                .get_or_init(|| self.prescribed_plates())
-            {
+            for plate in self.prescribed_plates() {
                 covered[plate.row] = true;
                 if plate.other != GROUND {
                     covered[plate.other.0] = true;

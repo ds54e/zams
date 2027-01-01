@@ -443,3 +443,51 @@ Vcb cb 0 PULSE(0 1 6n 10p 10p 3n 10n)
         }
     }
 }
+
+#[test]
+fn modal_ladder_preserves_driver_current_and_charge() {
+    for preset in ["mx", "vx"] {
+        for (sections, extra_ff, load) in [
+            (15, 0, None),
+            (16, 0, None),
+            (20, 0, None),
+            (20, 5, None),
+            (32, 3, None),
+            (20, 0, Some(10000.)),
+        ] {
+            let mut deck = String::from("RC ladder\nV1 in 0 pulse(0 1 1n 1n 1n 4n 20n)\n");
+            let mut prev = String::from("in");
+            for i in 1..=sections {
+                deck.push_str(&format!("R{i} {prev} a{i} 20\nC{i} a{i} 0 1f\n"));
+                prev = format!("a{i}");
+            }
+            if extra_ff != 0 {
+                deck.push_str(&format!("Cin in 0 {extra_ff}f\n"));
+            }
+            let g = load.map_or(0., |r| {
+                deck.push_str(&format!("Rload {prev} 0 {r}\n"));
+                1. / (r + 20. * f64::from(sections))
+            });
+            deck.push_str(
+                ".tran 10p 3n\n.meas tran imid find i(v1) at=1.5n\n.meas tran q integ i(v1)\n.end",
+            );
+            let [i, q] = transient_measures(&deck, preset, ["imid", "q"]);
+            // At steady ramp each plate sees its DC divider gain and
+            // that same fraction of its charging current comes from V1.
+            // Remove the DC path at 0.5 V and over the 1.5 V ns area.
+            let cap = 1e-15
+                * (f64::from(extra_ff)
+                    + (1..=sections)
+                        .map(|j| (1. - 20. * f64::from(j) * g).powi(2))
+                        .sum::<f64>());
+            assert!(
+                ((-i - 0.5 * g) / (cap * 1e9) - 1.).abs() < 1e-3,
+                "{preset} {sections} {i}"
+            );
+            assert!(
+                ((-q - 1.5e-9 * g) / cap - 1.).abs() < 0.005,
+                "{preset} {sections} {q}"
+            );
+        }
+    }
+}
