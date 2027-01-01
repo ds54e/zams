@@ -73,3 +73,27 @@ M1 d 0 0 0 mn l=150n w=1u ad=1p pd=3u"
         );
     }
 }
+
+#[test]
+fn pex_ports_counts_rl_voltage_controls_without_shorting_them() {
+    let b = Bench::new();
+    let run = |device: &str, exit| {
+        b.deck(&format!(".subckt vr a b ctl\n{device}\n.ends\nV1 in 0 1\nVc c 0 1\nX1 in o c vr\nR2 o 0 1k\n.op"));
+        let (out, err) = deterministic(
+            &b,
+            &["check", "--erc", "case.sp", "--rules", "pex_ports"],
+            exit,
+        );
+        out + &err
+    };
+    for law in [
+        "R1 a b R='1k*(1+v(ctl))'",
+        "R1 a b '1k*(1+v(ctl))'",
+        "L1 a b L='1u*(1+v(ctl,a))'",
+    ] {
+        let report = run(law, 0);
+        assert!(report.contains("PASS disconnected_port") && report.contains("PASS isolated_rail"));
+    }
+    assert!(run("R1 a b 1k\nC1 ctl b 1p", 1).contains("disconnected_port(vr.ctl)"));
+    assert!(run("R1 a b R='1k*(1+v(ctl,ctl.t2))'\nRtap a a.t1 1", 1).contains("FAIL isolated_rail"));
+}

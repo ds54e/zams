@@ -89,10 +89,10 @@ fn device(text: &str) -> Result<(char, Vec<String>)> {
         }
         return Ok((kind, pins));
     }
-    if matches!(kind, 'b' | 'e' | 'g') {
+    if matches!(kind, 'b' | 'e' | 'g' | 'r' | 'l') {
         let (p, n, tail) = devices::source_pair(cmd, args, "output")?;
         let mut pins = vec![p.to_ascii_lowercase(), n.to_ascii_lowercase()];
-        if kind != 'b' {
+        if matches!(kind, 'e' | 'g') {
             pins.extend(
                 devices::eg_control_pins(cmd, tail)?
                     .into_iter()
@@ -118,7 +118,7 @@ fn device(text: &str) -> Result<(char, Vec<String>)> {
         'q' => pins.len().saturating_sub(1).min(4),
         'n' | 'o' => pins.len().saturating_sub(1),
         'y' if pins.last().is_some_and(|s| s == "nport") => pins.len() - 1,
-        'r' | 'c' | 'l' | 'd' | 'v' | 'i' | 'f' | 'h' | 'p' => 2,
+        'c' | 'd' | 'v' | 'i' | 'f' | 'h' | 'p' => 2,
         // Like an unresolved X, an unknown device can use any positional pin.
         _ => return Ok(('x', pins)),
     };
@@ -250,7 +250,8 @@ impl<'a> Network<'a> {
         }
         match (kind, pins) {
             ('x', _) => self.unresolved.extend(pins.iter().map(String::as_str)),
-            ('r' | 'l' | 'v', [a, b]) => {
+            // Voltage controls count as attached, but only the first pair conducts.
+            ('r' | 'l' | 'v', [a, b, ..]) => {
                 link(&mut self.wires, a, b);
                 if kind != 'v' && a != b {
                     self.rl.push((a, b));
