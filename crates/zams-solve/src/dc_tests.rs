@@ -6409,3 +6409,20 @@ fn issue_2307_milliohm_mesh_first_factor_and_dc_bits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn series_kvl_rejects_a_resolvable_high_voltage_error() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    b.series_branch_mode = SeriesBranchMode::Dc;
+    let a = b.node("a");
+    let load = b.node("b");
+    b.voltage(a, GROUND, Source::Dc(30e3));
+    b.series_resistor(a, load, 1e-3, 300.);
+    b.resistor(load, GROUND, 1e8);
+    let c = b.build()?;
+    let mut x = c.dc(0., &Backend::Auto)?;
+    assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    x[load.0] = x[load.0].next_up().next_up();
+    assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    Ok(())
+}

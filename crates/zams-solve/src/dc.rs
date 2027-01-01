@@ -1104,6 +1104,20 @@ impl Circuit {
         let law = &core.kvl[i];
         let magnitude = if let Some(control) = law.control_term {
             let (_, _, p, n, gain) = core.linear_branches[control];
+            if !law.is_voltage_source && p == law.row && n == GROUND {
+                // A series resistor stamps V(a) - V(b) - R*i. The small
+                // drop cannot resolve the last bit of either stored potential.
+                // Bound only operand rounding, independently of R and gain.
+                let (_, _, a, b, _) = core.linear_branches[law.voltage_term];
+                let half_ulp = |node| {
+                    let v = voltage(x, node).abs();
+                    0.5 * (v.next_up() - v)
+                };
+                let bound = half_ulp(a) + half_ulp(b);
+                return bound
+                    .is_finite()
+                    .then(|| bound.min(core.tolerances[2].min(1e-6)));
+            }
             (gain * voltage(x, p)).abs() + (gain * voltage(x, n)).abs()
         } else if core.has_behavioral_sources && law.source.is_some() {
             // A behavioral voltage law stamps -f into its placeholder

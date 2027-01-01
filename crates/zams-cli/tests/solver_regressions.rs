@@ -179,3 +179,29 @@ fn actimes_distinguishes_trap_rate_ripple_from_a_moving_input() {
         assert!(run("3.5n", 5).contains("ACTIMES_UNSETTLED"));
     }
 }
+
+#[test]
+fn series_kvl_accounts_for_rounded_high_voltage_terminals() {
+    let b = Bench::new();
+    let op = |deck: &str| {
+        b.deck(deck);
+        let (csv, _) = deterministic(&b, &["op", "case.sp"], 0);
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (supply, volts) in [("30k", 30000.), ("20k", 20000.), ("100k", 100000.)] {
+        let v = op(&format!("V1 a 0 {supply}\nRw a b 1m\nRL b 0 100meg\n.op"));
+        let current = volts / (1e8 + 1e-3);
+        assert_eq!(v[0], volts);
+        assert!((v[1] - (volts - current * 1e-3)).abs() <= volts.next_up() - volts);
+        assert!((v[2] + current).abs() < 1e-17);
+    }
+    let v = op("V1 a 0 25k\nRw a b 10m\nD1 b c dm\n.model dm d(is=1e-14)\nRL c 0 1meg\n.op");
+    assert!((v[1] - v[2] - 0.738).abs() < 0.002);
+    assert!((v[0] - v[1] + v[3] * 0.01).abs() <= v[0].next_up() - v[0]);
+    assert!((v[3] + v[2] / 1e6).abs() < 1e-11);
+}
