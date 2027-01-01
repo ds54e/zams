@@ -1,12 +1,13 @@
 //! The sum of currents through the windings incident on an isolated
 //! component is zero. Its time derivative fixes a voltage combination,
-//! when the winding currents are constrained in series.
+//! even if the component has internal junction charge.
 use super::{circuit_components::Components, Backend, Core, Matrix, Node, Switch, GROUND};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub(super) struct Cut {
     pub terms: Vec<(usize, f64)>,
+    pub plate: Option<usize>,
 }
 
 pub(super) fn build(c: &Core, switches: &[Switch]) -> BTreeMap<usize, Cut> {
@@ -83,11 +84,14 @@ pub(super) fn build(c: &Core, switches: &[Switch]) -> BTreeMap<usize, Cut> {
     }) {
         return BTreeMap::new();
     }
-    let plates: BTreeSet<_> = c.groups.iter().map(|g| sets.root(g[0])).collect();
+    let mut plates = BTreeMap::new();
+    for group in &c.groups {
+        plates.entry(sets.root(group[0])).or_insert(group[0]);
+    }
     let mut cuts = BTreeMap::new();
     let mut used = BTreeSet::new();
     for (root, incident) in incidence {
-        if incident.len() < 2 || plates.contains(&root) {
+        if incident.len() < 2 {
             continue;
         }
         // Close only over mutual couplings. Independent transformers do
@@ -141,7 +145,8 @@ pub(super) fn build(c: &Core, switches: &[Switch]) -> BTreeMap<usize, Cut> {
                 }
             }
         }
-        cuts.insert(row, Cut { terms });
+        let plate = plates.get(&root).copied();
+        cuts.insert(row, Cut { terms, plate });
         used.extend(present);
     }
     cuts

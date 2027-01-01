@@ -365,3 +365,68 @@ Vg g 0 PULSE(0 5 1u 50n 50n 3u 10u)
         }
     }
 }
+
+#[test]
+fn issue_2382_ct_and_pp_preserve_winding_constraints() {
+    let ct = "one-switch converter, center-tapped rectifier, output choke
+Vin in 0 24
+L1 in a 200u
+L3 s1 0 800u
+L4 0 s2 800u
+K1 L1 L3 0.995
+K2 L1 L4 0.995
+K3 L3 L4 0.995
+S1 a 0 g1 0 swm
+Vg1 g1 0 PULSE(0 5 1u 20n 20n 4u 10u)
+Rs1 a x1 100
+Cs1 x1 0 1n
+D1 s1 r dm
+D2 s2 r dm
+Lo r out 100u
+Co out 0 47u
+RL out 0 20
+.model swm sw(vt=2.5 vh=0.1 ron=20m roff=1meg)
+.model dm d(is=1e-9 n=1.1 rs=20m cjo=200p)
+.tran 100n 60u
+.meas tran vo FIND v(out) AT=60u
+.end";
+    let pp = "push-pull converter, center-tapped rectifier, output choke
+Vin in 0 24
+L1 in a 200u
+L2 b in 200u
+L3 s1 0 800u
+L4 0 s2 800u
+K1 L1 L2 0.995
+K2 L1 L3 0.995
+K3 L1 L4 0.995
+K4 L2 L3 0.995
+K5 L2 L4 0.995
+K6 L3 L4 0.995
+S1 a 0 g1 0 swm
+S2 b 0 g2 0 swm
+Vg1 g1 0 PULSE(0 5 1u 20n 20n 4u 10u)
+Vg2 g2 0 PULSE(0 5 6u 20n 20n 4u 10u)
+Dz1 0 a dm
+Dz2 0 b dm
+Rs1 a x1 100
+Cs1 x1 0 1n
+Rs2 b x2 100
+Cs2 x2 0 1n
+D1 s1 r dm
+D2 s2 r dm
+Lo r out 100u
+Co out 0 47u
+RL out 0 20
+.model swm sw(vt=2.5 vh=0.1 ron=20m roff=1meg)
+.model dm d(is=1e-9 n=1.1 rs=20m cjo=200p)
+.tran 100n 60u
+.meas tran vo FIND v(out) AT=60u
+.end";
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        for (cards, probe, expected) in [(ct, "v(out),v(r)", 5.77385), (pp, "v(out),v(r)", 9.88529)]
+        {
+            let log = transient(cards, probe, method);
+            check(&log, "vo", expected, 0.02);
+        }
+    }
+}

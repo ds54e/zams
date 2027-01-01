@@ -11713,6 +11713,10 @@ impl Circuit {
             return cuts;
         }
         let n = self.core.init.len();
+        // A floating junction island has no prescribed common-mode
+        // rate. Pin that gauge only in the refined differentiated solve.
+        cuts.plate_rates
+            .extend(self.core.winding_cuts.values().filter_map(|c| c.plate));
         // A winding's KVL contains voltages but no voltage rates. Keep the
         // original plate graph and its pivot reference even after a contact
         // closes. The impulse graph below also includes device controls.
@@ -22823,7 +22827,10 @@ impl Circuit {
                 .all(|&i| self.source_branch(i));
         let (stamp, source_jump) = match eq {
             Equation::Jump(q, current)
-                if q.uic || q.sources.is_some() || w.projection.clamped_winding =>
+                if q.uic
+                    || q.sources.is_some()
+                    || w.projection.clamped_winding
+                    || self.core.winding_cuts.values().any(|c| c.plate.is_some()) =>
             {
                 (Equation::Differentiated(current), Some((q, current)))
             }
