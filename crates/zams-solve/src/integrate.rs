@@ -3382,6 +3382,14 @@ impl Simulator {
             // can select a different operating point in a multistable circuit.
             accepted.startup_dc = Some(self.x.clone());
         }
+        if change == DriveChange::Jump && event.sources.is_some() {
+            self.source_charge.commit_impulse(
+                &circuit,
+                &mut self.scratch.source,
+                &seed.q_minus,
+                &accepted.q,
+            );
+        }
         self.guards = guards;
         self.circuit = circuit;
         self.x = accepted.x.clone();

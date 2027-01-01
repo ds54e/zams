@@ -5917,11 +5917,18 @@ impl Core {
             let [_, abstol, vntol] = self.tolerances;
             let ground = self.init.len();
             let mut paths = circuit_components::Components::new(ground + 1);
+            // Compare stamped conductances so RSHUNT cannot round across equality.
+            let threshold = abstol / vntol;
+            let resistors = self
+                .resistors
+                .iter()
+                .filter(|&&(_, _, r)| r > 0.)
+                .map(|&(p, n, r)| (p, n, r.recip()));
             let shunts = self.linear_branches[self.numerical_shunts.clone()]
                 .iter()
-                .map(|&(p, n, _, _, g)| (p, n, g.recip()));
-            for (p, n, r) in self.resistors.iter().copied().chain(shunts) {
-                if r > 0. && r * abstol < vntol {
+                .map(|&(p, n, _, _, g)| (p, n, g));
+            for (p, n, g) in resistors.chain(shunts) {
+                if g > threshold {
                     paths.join(p.0.min(ground), n.0.min(ground));
                 }
             }
@@ -27055,28 +27062,31 @@ RL out 0 5",
 
     #[test]
     fn issue_2382_floating_plate_rshunt_matches_resistor_cards() -> Result<()> {
-        let run = |numerical, workers| -> Result<_> {
+        let run = |numerical, workers, r, projected| -> Result<_> {
             let mut b = CircuitBuilder::new();
+            b.set_newton_tolerances(1e-4, 1e-12, 1e-7)?;
             let [p, n] = ["p", "n"].map(|name| b.node(name));
             b.diode(p, GROUND, 1e-14, 0.026);
             b.capacitor(p, n, 1e-9);
             b.current(GROUND, p, Source::Dc(1e-3));
             if numerical {
-                b.rshunt = Some(100.);
+                b.rshunt = Some(r);
             } else {
                 for pin in [p, n] {
-                    b.resistor(pin, GROUND, 100.);
+                    b.resistor(pin, GROUND, r);
                 }
             }
             let c = b.build()?;
             c.set_osdi_workers(workers);
-            assert!(!c.projects_floating_kcl());
+            assert_eq!(c.projects_floating_kcl(), projected);
             let (x, _) = c.stage(1e-7, &c.initial(), 1e7, &[], &Backend::Sparse)?;
             Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
         };
-        let cards = run(false, 1)?;
-        for workers in [1, 4, 8] {
-            assert_eq!(cards, run(true, workers)?);
+        for (r, projected) in [(100., false), (100_000., true)] {
+            let cards = run(false, 1, r, projected)?;
+            for workers in [1, 4, 8] {
+                assert_eq!(cards, run(true, workers, r, projected)?);
+            }
         }
         Ok(())
     }

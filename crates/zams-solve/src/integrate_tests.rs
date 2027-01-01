@@ -3959,8 +3959,17 @@ fn switched_buffer(release: bool, osdi_workers: usize) -> Result<(Simulator, Nod
 
 #[test]
 fn issue_2378_jump_after_contact_edit_projects_only_owned_charge() -> Result<()> {
-    let run = |workers| -> Result<_> {
-        let (mut sim, out) = switched_buffer(false, workers)?;
+    let c = crate::parse_netlist(
+        "Vrail rail 0 1\nVgate gate 0 0.5\nS1 rail input gate 0 1 1meg 0.5 0\n\
+         R1 input 0 1k\nVbias bias 0 2\nE1 out bias input 0 1\nC1 out 0 1u",
+    )?;
+    let out = c.node("out").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
         let mut external = sim.jump_seed()?;
         external.q_minus = external.q_minus.to_vec().into();
         sim.circuit.switch_mut(0).on = true;
@@ -3968,8 +3977,14 @@ fn issue_2378_jump_after_contact_edit_projects_only_owned_charge() -> Result<()>
         assert!(!sim.accepted.circuit.switches[0].on);
         sim.jump()?;
         assert!(sim.accepted.circuit.switches[0].on);
-        assert!((sim.voltage(out) - 1000. / 1001.).abs() < 1e-12);
-        Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        assert!((sim.voltage(out) - (2. + 1000. / 1001.)).abs() < 1e-12);
+        let book = sim.source_charge_ledger();
+        assert_eq!(book.steps, 0);
+        let charge = book.get("Vbias").unwrap().charge;
+        assert!((charge - 1e-6 * 999. / 1001.).abs() < 1e-18, "{charge}");
+        assert!((charge - book.stored_change()).abs() < 1e-18);
+        let state = sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        Ok((state, charge.to_bits()))
     };
     let one = run(1)?;
     assert_eq!(one, run(4)?);
