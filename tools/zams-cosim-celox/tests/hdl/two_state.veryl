@@ -1,0 +1,37 @@
+module TwoState (
+    clk: input clock,
+    data: input logic<3>,
+    flag: output logic,
+    count: output logic<3>,
+    word: output logic<32>,
+    mem: output logic<6>,
+    unknown: output logic<3>,
+    converted: output logic<3>,
+    masked: output logic<3>,
+) {
+    var f: bit;
+    var c: bit<3>;
+    var w: u32;
+    var m: bit<3> [2];
+    var x: logic<3>;
+    var b: bit<3>;
+    var d: bit<3>;
+
+    always_ff (clk) {
+        f = ~f;
+        c += 1;
+        w += 1;
+        m[0] += 1;
+        m[1] += 3;
+        x = x;
+    }
+    assign b = x;
+    assign d = data;
+    assign flag = f;
+    assign count = c;
+    assign word = w;
+    assign mem = {m[1], m[0]};
+    assign unknown = x;
+    assign converted = b;
+    assign masked = d;
+}

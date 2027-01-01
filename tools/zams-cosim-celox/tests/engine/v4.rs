@@ -884,3 +884,29 @@ fn issue_1929_pure_function_arm_uses_real_unknown_semantics() {
         ],
     );
 }
+
+#[test]
+fn issue_2168_two_state_counters_start_at_zero_and_discard_unknowns() {
+    // Exercise the reported fourth rise, then wrap the narrow counters.
+    let steps = (0u64..=18)
+        .map(|tick| {
+            let rises = tick.div_ceil(2);
+            // 1XZ, Z1X and a fully known value.
+            let (a, b, converted) = [(6, 3, 4), (3, 5, 2), (7, 0, 7)][tick as usize % 3];
+            (
+                tick,
+                vec![logic(1, tick & 1, 0), logic(3, a, b)],
+                vec![
+                    logic(1, rises & 1, 0),
+                    logic(3, rises & 7, 0),
+                    logic(32, rises, 0),
+                    logic(6, (((3 * rises) & 7) << 3) | (rises & 7), 0),
+                    logic(3, 7, 7),
+                    logic(3, 0, 0),
+                    logic(3, converted, 0),
+                ],
+            )
+        })
+        .collect();
+    exchange("-s TwoState two_state.veryl", FOUR, steps);
+}
