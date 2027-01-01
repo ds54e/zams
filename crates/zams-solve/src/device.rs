@@ -567,6 +567,13 @@ pub trait DeviceEval: Send + Sync {
     fn insulated_gate(&self, _pin: Node) -> bool {
         false
     }
+    /// True if this stamp packs unrelated instances, whose pins must not couple
+    /// in the assembled Jacobian. Its flow and charge derivatives then get
+    /// matrix slots only on resist_entry and charge_entry, which must cover
+    /// every analysis. Other devices keep the full product of their pins.
+    fn packs_instances(&self) -> bool {
+        false
+    }
     /// Structural support of the DC current Jacobian over all biases.
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true

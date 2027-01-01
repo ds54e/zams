@@ -1269,6 +1269,32 @@ impl std::fmt::Debug for Device {
         f.debug_tuple("Device").field(&self.0.nodes()).finish()
     }
 }
+// A tile of unrelated devices reserves only its structural derivatives. A
+// single device keeps all pin pairs, as its declared support can omit a
+// constraint used in one analysis, such as the DC equation of an integrator.
+fn flow_slot(dev: &dyn DeviceEval, row: usize, col: usize) -> bool {
+    !dev.packs_instances() || dev.resist_entry(row, col)
+}
+
+fn charge_slot(dev: &dyn DeviceEval, row: usize, col: usize) -> bool {
+    !dev.packs_instances() || dev.charge_entry(row, col)
+}
+
+impl Device {
+    /// Visit every reserved flow or charge derivative in terminal order, with
+    /// the local slot and the two nodes. Every consumer of the assembled
+    /// pattern must use this same set.
+    fn jacobian_support(&self, mut visit: impl FnMut(usize, Node, Node)) {
+        let nodes = self.0.nodes();
+        for (r, &i) in nodes.iter().enumerate() {
+            for (c, &j) in nodes.iter().enumerate() {
+                if flow_slot(&*self.0, r, c) || charge_slot(&*self.0, r, c) {
+                    visit(r * nodes.len() + c, i, j);
+                }
+            }
+        }
+    }
+}
 #[derive(Clone)]
 struct SmoothCurrent(
     Node,
@@ -8347,11 +8373,8 @@ impl ReducedNewton {
             pair(d.n, d.p);
         }
         for d in &core.devices {
-            for &i in d.0.nodes() {
-                for &j in d.0.nodes() {
-                    pair(i, j);
-                }
-            }
+            // stamp_builtin consumes these slots in the same order.
+            d.jacobian_support(|_, i, j| pair(i, j));
         }
         let builtin_slopes = if needs_builtin_slopes {
             vec![0.; builtin_slots.len()]
@@ -8966,14 +8989,12 @@ impl ReducedNewton {
                 if charge {
                     inject(rhs, r, -k * out.q[i]);
                 }
-                if !jacobian {
-                    continue;
-                }
-                for (j, &col) in nodes.iter().enumerate() {
-                    let slot = i * nodes.len() + j;
+            }
+            if jacobian {
+                dev.jacobian_support(|slot, row, col| {
                     let g = out.jf[slot] + if charge { k * out.jq[slot] } else { 0. };
-                    add(r, col, g);
-                }
+                    add(node(row), col, g);
+                });
             }
         }
         limited
@@ -11958,6 +11979,23 @@ impl PreparedDevice {
     fn evaluate(&mut self, dev: &dyn DeviceEval, t: f64, x: &[f64], mode: EvalMode) {
         dev.clear_stamp(&mut self.out);
         self.flags = evaluate_cleared(dev, t, x, mode, &mut self.local, &mut self.out);
+        // A derivative outside the declared support has no slot and would
+        // silently vanish from the assembled Jacobian.
+        #[cfg(debug_assertions)]
+        if dev.packs_instances() {
+            let n = dev.nodes().len();
+            let inside = |jac: &[f64], support: &dyn Fn(usize, usize) -> bool| {
+                jac.iter()
+                    .enumerate()
+                    .all(|(k, v)| *v == 0. || v.is_nan() || support(k / n, k % n))
+            };
+            assert!(
+                inside(&self.out.jf, &|r, c| dev.resist_entry(r, c))
+                    && inside(&self.out.jq, &|r, c| dev.charge_entry(r, c)),
+                "derivative outside the declared Jacobian support of {:?}",
+                dev.nodes()
+            );
+        }
     }
 
     fn new(
@@ -11984,35 +12022,33 @@ impl PreparedDevice {
         };
         let jump_rows = projected_rows(proj);
         let floating_rows = floating.map(projected_rows);
-        let slots = |rows: &[Node], matrix: &Matrix| {
-            rows.iter()
-                .flat_map(|&i| {
-                    nodes
-                        .iter()
-                        .map(move |&j| (i != GROUND && j != GROUND).then(|| matrix.slot(i.0, j.0)))
-                })
-                .collect()
+        let slots = |rows: &[Node], matrix: &Matrix, support: &dyn Fn(usize, usize) -> bool| {
+            let mut slots = Vec::with_capacity(rows.len() * nodes.len());
+            for (r, &i) in rows.iter().enumerate() {
+                for (c, &j) in nodes.iter().enumerate() {
+                    slots.push(
+                        (i != GROUND && j != GROUND && support(r, c))
+                            .then(|| matrix.slot(i.0, j.0)),
+                    );
+                }
+            }
+            slots
         };
-        let jump_jq = jump_rows
-            .iter()
-            .enumerate()
-            .flat_map(|(r, &i)| {
-                nodes.iter().enumerate().map(move |(c, &j)| {
-                    (i != GROUND && j != GROUND && dev.charge_entry(r, c))
-                        .then(|| proj.matrix.slot(i.0, j.0))
-                })
-            })
-            .collect();
-        // Keep the unmasked rows for pole-zero analysis.
+        let flow = |r, c| flow_slot(dev, r, c);
+        let charge = |r, c| charge_slot(dev, r, c);
+        // A projected jump row holds charge derivatives alone.
+        let jump_jq = slots(&jump_rows, &proj.matrix, &|r, c| dev.charge_entry(r, c));
+        // Pole-zero analysis reads the complete row map, not these slots.
         let jq = slots(
             floating_rows.as_deref().unwrap_or(&rows),
             floating.map_or(a, |p| &p.matrix),
+            &charge,
         );
         Self {
             flags: Default::default(),
             local: Vec::with_capacity(nodes.len()),
             out: LocalStamp::with_capacity(nodes.len()),
-            jf: slots(nodes, a),
+            jf: slots(nodes, a, &flow),
             jq,
             jump_jq,
             rows,
@@ -12994,11 +13030,7 @@ impl Workspace {
         }
         pattern.add_scaled(&core.q.pat, 1.);
         for dev in &core.devices {
-            for &i in dev.0.nodes() {
-                for &j in dev.0.nodes() {
-                    stamp(&mut pattern, i, j, 1.);
-                }
-            }
+            dev.jacobian_support(|_, i, j| stamp(&mut pattern, i, j, 1.));
         }
         core.stamp_short_pattern(&mut pattern);
         // Neither an IC clamp nor a temporary gmin shunt supplies a transient equation.
@@ -27446,6 +27478,9 @@ RL out 0 5",
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
 pub(crate) mod workspace_tests;
+
+#[cfg(test)]
+mod bsim4_tile_tests;
 
 #[cfg(test)]
 #[path = "norton_conservation_tests.rs"]

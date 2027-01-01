@@ -151,8 +151,9 @@ impl Origins {
                 };
                 push(row, GROUND, key, Term::Offset(d, i));
                 for (j, &col) in nodes.iter().enumerate() {
+                    // Ordinals count every local pair, including absent ones.
                     key.ordinal += 1;
-                    if col != GROUND {
+                    if col != GROUND && super::flow_slot(&*dev.0, i, j) {
                         push(row, col, key, Term::Derivative(d, i * nodes.len() + j));
                     }
                 }

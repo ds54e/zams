@@ -253,7 +253,8 @@ pub(in crate::circuit) struct Fused {
 struct DeviceSlots {
     // Ground is discarded at bind time. Keep repeated terminals in order.
     rows: Vec<(usize, usize)>,
-    jac: Vec<(usize, usize)>,
+    flow: Vec<(usize, usize)>,
+    reactive: Vec<(usize, usize)>,
     charge: bool,
 }
 
@@ -283,20 +284,26 @@ impl Fused {
             .map(|(dev, d)| {
                 let nodes = dev.0.nodes();
                 // Only shorts remap charge rows, and they exclude direct CSC.
-                // This one binding covers JF and JQ, even for pure capacitors.
-                debug_assert_eq!(d.jf, d.jq);
+                // JF and JQ agree wherever their supports overlap.
+                let differ = |(f, q): (&Option<usize>, &Option<usize>)| {
+                    f.zip(*q).is_some_and(|(f, q)| f != q)
+                };
+                debug_assert_eq!(d.jf.iter().zip(&d.jq).position(differ), None);
+                let bind = |slots: &[Option<usize>]| {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, s)| s.map(|s| (k, map[s])))
+                        .collect()
+                };
                 DeviceSlots {
                     rows: nodes
                         .iter()
                         .enumerate()
                         .filter_map(|(k, &n)| (n != GROUND).then_some((k, n.0)))
                         .collect(),
-                    jac: d
-                        .jf
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(k, s)| s.map(|s| (k, map[s])))
-                        .collect(),
+                    flow: bind(&d.jf),
+                    reactive: bind(&d.jq),
                     charge: dev.0.has_nonlinear_charge(),
                 }
             })
@@ -309,7 +316,7 @@ impl Fused {
             .chain(
                 devices
                     .iter()
-                    .flat_map(|d| d.jac.iter().map(|&(_, dst)| dst)),
+                    .flat_map(|d| d.flow.iter().chain(&d.reactive).map(|&(_, dst)| dst)),
             )
             .collect();
         if let Some(n) = native {
@@ -398,7 +405,7 @@ impl Workspace {
             for (d, slots) in prepared.iter().zip(&plan.devices) {
                 limited |= d.flags.limited;
                 if JACOBIAN {
-                    for &(src, dst) in &slots.jac {
+                    for &(src, dst) in &slots.flow {
                         values[dst] += d.out.jf[src];
                     }
                 } else if d
@@ -452,7 +459,7 @@ impl Workspace {
             for (d, slots) in prepared.iter().zip(&plan.devices) {
                 if slots.charge {
                     if JACOBIAN {
-                        for &(src, dst) in &slots.jac {
+                        for &(src, dst) in &slots.reactive {
                             values[dst] += k * d.out.jq[src];
                         }
                     }

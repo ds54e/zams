@@ -574,6 +574,11 @@ impl Circuit {
 }
 
 impl Bsim4Device {
+    #[cfg(test)]
+    pub(super) fn lane_nodes(&self) -> impl Iterator<Item = [Node; 9]> + '_ {
+        self.lanes.iter().map(|lane| lane.map(|i| self.nodes[i]))
+    }
+
     // Add each private drain/source KCL to its external terminal once.
     // Ground has no KCL row, so its private node keeps its own residual.
     pub(super) fn sum_access_kcl(&self, residual: &mut [f64]) {
@@ -732,6 +737,9 @@ impl DeviceEval for Bsim4Device {
         true
     }
     fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn packs_instances(&self) -> bool {
         true
     }
     fn resist_entry(&self, row: usize, col: usize) -> bool {
