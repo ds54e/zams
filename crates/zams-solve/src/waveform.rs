@@ -859,7 +859,7 @@ mod tests {
         let step = 1. / 256.;
         let wave = Source::Analytic(AnalyticWaveform::parse("SIN", &[0., 2., 7.], step, 1.)?);
         let weights =
-            std::array::from_fn::<_, 256, _>(|i| 0.5 - 0.5 * (TAU * i as f64 * step).cos());
+            std::array::from_fn::<_, 256, _>(|i| 0.5 - 0.5 * detmath::cos(TAU * i as f64 * step));
         let mut bins = [Complex64::default(); 256];
         wave.prepare_fft_input(0., step, &weights, &mut bins)?;
         let mut scalar = std::array::from_fn::<_, 256, _>(|i| {
@@ -978,22 +978,22 @@ mod tests {
             (
                 "sin",
                 vec![2., 3., 1., 0.125, 2., 45.],
-                2. + 3. * (-0.25_f64).exp(),
+                2. + 3. * detmath::exp(-0.25),
             ),
             (
                 "exp",
                 vec![1., 3., 0.05, 0.1, 0.2, 0.05],
-                1. + 2. * ((-1_f64).exp() - (-2_f64).exp()),
+                1. + 2. * (detmath::exp(-1.) - detmath::exp(-2.)),
             ),
             (
                 "sffm",
                 vec![2., 3., 4., 0.7, 1., 0.125, 45., 30.],
-                2. + 3. * (TAU / 2. + TAU / 12. + 0.7).sin(),
+                2. + 3. * detmath::sin(TAU / 2. + TAU / 12. + 0.7),
             ),
             (
                 "am",
                 vec![2., 3., 0.5, 1., 4., 0.125, 45., 30.],
-                2. + 3.5 * (TAU / 2. + TAU / 12.).sin(),
+                2. + 3.5 * detmath::sin(TAU / 2. + TAU / 12.),
             ),
         ] {
             let wave = AnalyticWaveform::parse(kind, &args, 1e-3, 1.).unwrap();
@@ -1044,7 +1044,7 @@ mod tests {
             (
                 "sffm",
                 [2., 3., 7., 0.5, 2., 0.25, 90., 30.],
-                2. + 3. * (TAU / 12. + 0.5).sin(),
+                2. + 3. * detmath::sin(TAU / 12. + 0.5),
             ),
             ("am", [2., 3., 0.5, 2., 7., 0.25, 90., 30.], 3.75),
         ] {

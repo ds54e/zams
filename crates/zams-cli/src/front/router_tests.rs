@@ -1,4 +1,5 @@
 use super::*;
+use zams_solve::detmath;
 
 #[path = "pdk_mismatch_audit.rs"]
 mod pdk_mismatch_audit;
@@ -2252,9 +2253,9 @@ fn ac_before_signed_waveforms_keeps_the_default_phase() -> Result<()> {
     let scalar = elaborate("V1 x 0 AC 2 sin(0 - 1)\nV2 y 0 2 + sin(0 -1)")?;
     assert_eq!(
         scalar.elements()[1].args[0].parse::<f64>()?,
-        2. + (-1_f64).sin()
+        2. + detmath::sin(-1.)
     );
-    assert_eq!(scalar.ac_polar(0), Some((2., (-1_f64).sin())));
+    assert_eq!(scalar.ac_polar(0), Some((2., detmath::sin(-1.))));
     Ok(())
 }
 
@@ -2281,9 +2282,9 @@ V3 e 0 DC sin(0 -1) AC 1
     let elements = deck.elements();
     assert_eq!(elements[0].args[0], "sin");
     assert_eq!(elements[1].args[0], "exp");
-    assert_eq!(elements[2].args[0].parse::<f64>()?, (-1_f64).sin());
-    assert_eq!(elements[3].args[0].parse::<f64>()?, (-0.001_f64).exp());
-    assert_eq!(elements[4].args[0].parse::<f64>()?, (-1_f64).sin());
+    assert_eq!(elements[2].args[0].parse::<f64>()?, detmath::sin(-1.));
+    assert_eq!(elements[3].args[0].parse::<f64>()?, detmath::exp(-0.001));
+    assert_eq!(elements[4].args[0].parse::<f64>()?, detmath::sin(-1.));
     Ok(())
 }
 
@@ -2406,10 +2407,10 @@ Rf f 0 1
     let node = |name| circuit.node(name).unwrap().0;
     assert_eq!(circuit.dc(0., &Default::default())?[node("f")], 0.);
     let x = circuit.dc(0.25, &Default::default())?;
-    assert_eq!(x[node("s")], 2. + 3. * (-0.25_f64).exp());
-    assert_eq!(x[node("e")], 1. - 2. * (-1_f64).exp_m1());
+    assert_eq!(x[node("s")], 2. + 3. * detmath::exp(-0.25));
+    assert_eq!(x[node("e")], 1. - 2. * detmath::expm1(-1.));
     let phase = std::f64::consts::PI + 30_f64.to_radians() + 0.5;
-    assert_eq!(x[node("f")], 2. + 3. * phase.sin());
+    assert_eq!(x[node("f")], 2. + 3. * detmath::sin(phase));
     Ok(())
 }
 

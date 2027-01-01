@@ -171,7 +171,7 @@ pub(super) fn kernel<const COMPENSATE: bool, const MINUS_ONE: bool>(mut x: f64) 
     scalbn(y, k)
 }
 
-pub(crate) fn expm1(x: f64) -> f64 {
+pub fn expm1(x: f64) -> f64 {
     if x.abs() > 0.5 || !x.is_finite() {
         return kernel::<true, true>(x);
     }

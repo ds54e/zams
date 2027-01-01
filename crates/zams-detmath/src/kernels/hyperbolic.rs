@@ -8,7 +8,7 @@ fn half_exp(a: f64) -> f64 {
     exp(a - f64::from_bits(0x4096_2066_151a_dd8b)) * scale * scale
 }
 
-pub(crate) fn sinh(x: f64) -> f64 {
+pub fn sinh(x: f64) -> f64 {
     let a = x.abs();
     let value = if a >= 709. {
         half_exp(a)
@@ -23,7 +23,7 @@ pub(crate) fn sinh(x: f64) -> f64 {
     value.copysign(x)
 }
 
-pub(crate) fn cosh(x: f64) -> f64 {
+pub fn cosh(x: f64) -> f64 {
     let a = x.abs();
     if a < std::f64::consts::LN_2 {
         let t = expm1(a);
@@ -36,7 +36,7 @@ pub(crate) fn cosh(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn tanh(x: f64) -> f64 {
+pub fn tanh(x: f64) -> f64 {
     let a = x.abs();
     let value = if a > 20. {
         1.
@@ -52,7 +52,7 @@ pub(crate) fn tanh(x: f64) -> f64 {
     value.copysign(x)
 }
 
-pub(crate) fn asinh(x: f64) -> f64 {
+pub fn asinh(x: f64) -> f64 {
     let a = x.abs();
     let value = if a >= 67108864. {
         log(a) + std::f64::consts::LN_2

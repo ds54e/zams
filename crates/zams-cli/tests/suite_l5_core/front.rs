@@ -1580,7 +1580,7 @@ E2 0 neg VALUE={{sin(7e9*time)}}{delay}
     let reference = run("", "1");
     for row in reference.lines().skip(1) {
         let mut fields = row.split(',').map(|x| x.parse::<f64>().unwrap());
-        let expected = (7e9 * fields.next().unwrap()).sin();
+        let expected = zams_solve::detmath::sin(7e9 * fields.next().unwrap());
         assert_eq!(fields.next(), Some(expected));
         assert_eq!(fields.next(), Some(-expected));
     }

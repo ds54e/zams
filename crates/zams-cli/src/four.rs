@@ -3,7 +3,7 @@ use crate::probe_core::{dense_difference, voltage_difference, Signal};
 use crate::Result;
 use std::{f64::consts::TAU, io::Write};
 use zams_solve::{
-    Circuit, Complex64 as Z, Config, DenseStep, Node, Quadratic, SimSnapshot, Simulator,
+    detmath, Circuit, Complex64 as Z, Config, DenseStep, Node, Quadratic, SimSnapshot, Simulator,
 };
 
 pub(super) const HELP: &str = "Analyze the final fundamental period of a .tran deck.
@@ -480,7 +480,9 @@ impl Reading {
         let dense = self.dense.sum * 2.;
         let mut excursion = self.maximum.max(-self.minimum);
         if let Some((sim, initial)) = replay.filter(|(sim, _)| {
-            sim.config.noise_fmax.is_none() && excursion > 0. && dense.abs() <= 1e-6 * excursion
+            sim.config.noise_fmax.is_none()
+                && excursion > 0.
+                && magnitude(dense) <= 1e-6 * excursion
         }) {
             let count = grid_length(
                 &sim.circuit,
@@ -531,12 +533,14 @@ impl Reading {
 fn reliable_replay(coarse: Z, fine: Z, dense: Z, excursion: f64) -> bool {
     // Compare phasors: identical magnitudes can hide a rotating alias.
     let floor = 64. * f64::EPSILON * excursion;
-    let drift = (fine - coarse).abs();
-    let error = (fine - dense).abs();
+    let drift = magnitude(fine - coarse);
+    let error = magnitude(fine - dense);
+    let fine = magnitude(fine);
+    let dense = magnitude(dense);
     // A uniform solve can remove interpolation leakage completely, even
     // for a missing tone. Require agreement to roundoff in that case.
-    (drift <= floor && error <= dense.abs() + floor && fine.abs() <= dense.abs())
-        || (drift <= floor + 1e-4 * fine.abs() && error <= floor + 0.125 * dense.abs())
+    (drift <= floor && error <= dense + floor && fine <= dense)
+        || (drift <= floor + 1e-4 * fine && error <= floor + 0.125 * dense)
 }
 
 fn grid_length(
@@ -622,7 +626,7 @@ impl Spectrum {
         self.require_carrier_above(0.)
     }
     pub(crate) fn require_carrier_above(&self, floor: f64) -> Result<()> {
-        if self.thd.is_nan() || self.bins[1].abs() <= floor {
+        if self.thd.is_nan() || magnitude(self.bins[1]) <= floor {
             let reason = if floor > 0. {
                 "zero fundamental or excessive interpolation error. Try a finer or uniform grid"
             } else {
@@ -643,11 +647,16 @@ impl Spectrum {
         if hz <= 0. || !(hz * (bins.len() - 1) as f64).is_finite() {
             return Err("invalid Fourier frequency range".into());
         }
-        if !excursion.is_finite() || excursion < 0. || bins.iter().any(|z| !z.abs().is_finite()) {
+        if !excursion.is_finite()
+            || excursion < 0.
+            || bins.iter().any(|&z| !magnitude(z).is_finite())
+        {
             return Err("non-finite Fourier result".into());
         }
-        let fundamental = bins[1].abs();
-        let distortion = bins[2..].iter().fold(0_f64, |norm, z| norm.hypot(z.abs()));
+        let fundamental = magnitude(bins[1]);
+        let distortion = bins[2..]
+            .iter()
+            .fold(0_f64, |norm, &z| detmath::hypot(norm, magnitude(z)));
         // A missing carrier leaves THD undefined. Full HB/PSS spectra still
         // have valid bins, including the DC bin of a constant supply.
         let undefined = !Self::resolved_carrier(fundamental, excursion);
@@ -671,7 +680,7 @@ impl Spectrum {
             let (amplitude, phase) = if k == 0 {
                 (z.re, 0.)
             } else {
-                (z.abs(), z.im.atan2(z.re).to_degrees())
+                (magnitude(*z), detmath::atan2(z.im, z.re).to_degrees())
             };
             (k, k as f64 * self.hz, amplitude, phase)
         })
@@ -703,8 +712,14 @@ impl Spectrum {
     }
 }
 
+// Complex64::abs uses the host hypot. Use the same binary64 norm for
+// replay decisions, reported harmonics and the THD reduction.
+fn magnitude(z: Z) -> f64 {
+    detmath::hypot(z.re, z.im)
+}
+
 fn unit(angle: f64) -> Z {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = detmath::sin_cos(angle);
     Z::new(c, s)
 }
 

@@ -435,9 +435,9 @@ fn reduced_charge_growth_is_cubic_and_worker_exact() -> Result<()> {
                     && next < sim.config.max_step
                 {
                     let growth = if reduced_newton {
-                        0.9 / err.cbrt()
+                        0.9 / detmath::cbrt(err)
                     } else {
-                        err.sqrt().recip()
+                        detmath::sqrt(err).recip()
                     };
                     assert_eq!(next.to_bits(), ((step.end - step.start) * growth).to_bits());
                     checked = true;
@@ -1272,8 +1272,8 @@ fn mx_proactive_damping_skips_one_trap_retry_and_replays() -> Result<()> {
         b.ic(p, -1.9006);
         b.smooth_current(crate::GROUND, p, |t| {
             let omega = std::f64::consts::TAU / 3.;
-            let (sin, cos) = (omega * (t - 1.)).sin_cos();
-            let amplitude = 2. / 3_f64.sqrt();
+            let (sin, cos) = detmath::sin_cos(omega * (t - 1.));
+            let amplitude = 2. / detmath::sqrt(3.);
             (0.1 + amplitude * sin, amplitude * omega * cos)
         });
         if corner {

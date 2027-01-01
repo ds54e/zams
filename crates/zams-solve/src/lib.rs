@@ -62,7 +62,8 @@ mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;
 pub mod determinism_cert;
-mod detmath;
+#[doc(hidden)]
+pub mod detmath;
 pub mod device;
 mod disk_io;
 pub(crate) mod dormancy;

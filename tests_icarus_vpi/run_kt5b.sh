@@ -66,7 +66,7 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_sar.vvp +kt5b_mode=bridge +kt5b_case=sar +kt5b_depth=$d +kt5b_samples=1024 +kt5b_driver_net=0)"
   echo "$out"
   check_contains "sar-d$d" "$out" "SV_SAR samples=1024 conversions=1024 first=538 last=485 complete=1"
-  check_contains "sar-d$d" "$out" "traj_hash=f475ec728b714738 event_hash=478e2b6e742504c8 boundary_events=32263"
+  check_contains "sar-d$d" "$out" "traj_hash=6427a017815cca31 event_hash=e7c9aa03d74babe4 boundary_events=32263"
   check_contains "sar-d$d" "$out" "error=0"
 done
 
@@ -79,4 +79,4 @@ for d in 1 8 64; do
   check_contains "pll-d$d" "$out" "error=0"
 done
 
-echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.5.1 REFERENCE HASHES) ==="
+echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.79.0 REFERENCE HASHES) ==="

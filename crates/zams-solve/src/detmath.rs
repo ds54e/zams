@@ -6,10 +6,18 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../../zams-detmath/src/kernels/scale.rs"]
 mod kernels;
+// Share the solver's exact scalar operations with CLI behavioral laws.
+#[allow(unused_imports)]
+pub use kernels::{
+    asinh, atan, compensated_exp as exp, cosh, expm1, log, log1p, pow,
+    scalar::{acos, asin, atan2, cos, hypot, sin, sin_cos, tan},
+    sinh, tanh,
+};
 #[allow(unused_imports)]
 pub(crate) use kernels::{
-    atan, atanh, compensated_exp as exp, cosh, expm1, floor, log, log1p, pow, scalar::*, sinh,
-    sqrt, tanh,
+    atanh, floor,
+    scalar::{cbrt, log10, mul_add, powi},
+    sqrt,
 };
 
 #[test]

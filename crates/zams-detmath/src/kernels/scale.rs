@@ -17,13 +17,15 @@ mod pow;
 
 pub(crate) use bits::{floor, sqrt};
 use bits::{get_high_word, scalbn, with_set_high_word, with_set_low_word};
-pub(crate) use exp::{exp, expm1};
-pub(crate) use hyperbolic::{atanh, cosh, sinh, tanh};
-pub(crate) use {atan::atan, log::log, log1p::log1p, pow::pow};
+pub(crate) use exp::exp;
+pub use exp::expm1;
+pub(crate) use hyperbolic::atanh;
+pub use hyperbolic::{asinh, cosh, sinh, tanh};
+pub use {atan::atan, log::log, log1p::log1p, pow::pow};
 
 // The C wrappers retain their published exponential evaluation order.
 // Device models use compensated range reduction.
-pub(crate) fn compensated_exp(x: f64) -> f64 {
+pub fn compensated_exp(x: f64) -> f64 {
     exp::kernel::<true, false>(x)
 }
 

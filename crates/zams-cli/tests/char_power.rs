@@ -299,14 +299,14 @@ fn report_power(dir: &Case, points: &[StaPoint]) {
 fn characterize_cmos_energy_leakage_and_opensta_report_power() {
     let dir = Case::new();
     let (legacy, _) = dir.run(SPEC, &[]);
-    // Apart from declaring the default temperature, preserve every byte
-    // of the ad40306 library for this fixture.
+    // Pin the legacy-mode Liberty output with deterministic step control.
+    // Check the default temperature separately from the normalized digest.
     let voltage = "  nom_voltage : 1.1;\n";
     let corner = format!("{voltage}  nom_temperature : 27;\n");
     assert!(legacy.contains(&corner));
     assert_eq!(
         digest(&legacy.replacen(&corner, voltage, 1)),
-        "f2abee7be1c0cca0f5a0196d4a363f0fe42e88085f75dd59dd0c57e3d6e14909"
+        "2b5b34d17a425ba6063dc5a221555e3a781caa338a2064edfa69b19f06f14390"
     );
     let (library, report) = dir.run(SPEC, &["--power"]);
     assert!(library.contains("  nom_temperature : 27;"));

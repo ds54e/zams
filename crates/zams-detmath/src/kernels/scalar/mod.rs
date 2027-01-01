@@ -17,7 +17,8 @@ mod log10;
 mod rem_pio2;
 mod rem_pio2_large;
 
-pub(crate) use {acos::acos, asin::asin, atan2::atan2, fused::mul_add, hypot::hypot, log10::log10};
+pub use {acos::acos, asin::asin, atan2::atan2, hypot::hypot};
+pub(crate) use {fused::mul_add, log10::log10};
 use {
     k_cos::k_cos, k_sin::k_sin, k_tan::k_tan, rem_pio2::rem_pio2, rem_pio2_large::rem_pio2_large,
 };
@@ -38,7 +39,7 @@ fn sq(x: f64) -> (f64, f64) {
     (hi, lo)
 }
 
-pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
+pub fn sin_cos(x: f64) -> (f64, f64) {
     if x.abs() < 3.725290298461914e-9 {
         return (x, 1.);
     }
@@ -56,13 +57,13 @@ pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
     }
 }
 
-pub(crate) fn sin(x: f64) -> f64 {
+pub fn sin(x: f64) -> f64 {
     sin_cos(x).0
 }
-pub(crate) fn cos(x: f64) -> f64 {
+pub fn cos(x: f64) -> f64 {
     sin_cos(x).1
 }
-pub(crate) fn tan(x: f64) -> f64 {
+pub fn tan(x: f64) -> f64 {
     if x.abs() < 3.725290298461914e-9 {
         return x;
     }
