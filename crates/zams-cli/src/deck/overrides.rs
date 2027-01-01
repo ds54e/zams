@@ -96,6 +96,27 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
 }
 
 impl Cards {
+    // Retain a single DC coordinate for measurements. If another axis
+    // remains, sweep it normally at the overridden .temp instead.
+    pub(crate) fn override_dc_temperature(text: &mut String, temp: &str) -> Result<()> {
+        let args = split(text).1;
+        let fields = crate::front::comma_fields(args)?;
+        let first = fields
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("temp"));
+        let list = crate::front::dc_list_args(".dc", args).is_some();
+        if !list && fields.len() == 8 {
+            let second = fields[4].eq_ignore_ascii_case("temp");
+            if first != second {
+                let other = if first { &fields[4..] } else { &fields[..4] };
+                *text = format!(".dc {}", other.join(" "));
+            }
+        } else if first && (fields.len() == 4 || (list && fields.len() >= 3)) {
+            *text = format!(".dc temp {temp} {temp} 1");
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_overrides(&mut self) -> Result<()> {
         let Some(overrides) = self.pending_overrides.take() else {
             return Ok(());
@@ -137,6 +158,11 @@ impl Cards {
                                 && !(declared_temp && step.selects_temp_parameter())
                         }))
                 {
+                    continue;
+                }
+                if cmd.eq_ignore_ascii_case(".dc") && self.scalar_temp_override.is_some() {
+                    Self::override_dc_temperature(&mut line.text, &temp)?;
+                    kept.push(line);
                     continue;
                 }
                 if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {

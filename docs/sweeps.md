@@ -20,6 +20,8 @@ Transient analyses reject direct steps like `.step V1` or `.step I1` on `PULSE`,
 
 `.dc R1 1k 3k 1k` sweeps nominal resistance and `.dc temp 27 127 50` sweeps temperature in °C. Zams rebuilds each point to apply temperature coefficients and continues from the previous solution and settled switch states in sweep order. Each outer step or Monte Carlo trial starts a fresh curve. For `mismatch dc`, the nominal circuit and the statistical perturbations use the same point temperature, including expressions that read `temper`. Measurements use the full curve, so `.meas dc mid find v(out) at=77` reads the 77 °C point.
 
+A scalar `--temp 125` replaces a `.dc temp` range with one temperature and preserves any other DC axis. A temperature list conflicts with a DC temperature sweep.
+
 For a SPICE analysis with `data=NAME`, a scalar `--set rr=2k` replaces the `rr` column in every selected row. Likewise, `--temp 125` replaces the `temp` column. The row order and other columns stay unchanged. A list such as `--set rr=2k,5k` or `--temp 125,150` conflicts with the corresponding table axis.
 
 ### Spectre sweeps

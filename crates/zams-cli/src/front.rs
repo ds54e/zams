@@ -470,12 +470,19 @@ fn select_dc(cards: &Cards, key: DrawKey, mut initial: Env) -> Result<Vec<SpiceL
     }
     let [selected, _] = grid.select_declarations(&root, key, initial)?.sections;
     let active = Block::read(&mut selected.iter(), None)?;
-    Ok(active
+    let mut dc: Vec<_> = active
         .lines
         .into_iter()
         .filter(|line| split(&line.text).0.eq_ignore_ascii_case(".dc"))
         .cloned()
-        .collect())
+        .collect();
+    // Includes can introduce cards after finish_overrides.
+    if let Some(temp) = cards.scalar_temp_override {
+        for line in &mut dc {
+            Cards::override_dc_temperature(&mut line.text, &temp.to_string())?;
+        }
+    }
+    Ok(dc)
 }
 
 pub(super) struct DcRow<'a> {

@@ -384,6 +384,7 @@ pub(super) struct Flat {
 pub(super) struct CliOverrides {
     sets: BTreeMap<String, OnceLock<()>>,
     temperature: bool,
+    scalar_temp: Option<String>,
 }
 
 impl CliOverrides {
@@ -445,6 +446,17 @@ impl CliOverrides {
     }
 
     fn filter(self: &Arc<Self>, lines: &mut Vec<Line>, deferred: bool) -> Result<Vec<usize>> {
+        if let Some(temp) = &self.scalar_temp {
+            let mut scope = super::sweep::ScopeDepth::default();
+            for line in &mut *lines {
+                if scope.top_level(line)
+                    && line.spice
+                    && super::split(&line.text).0.eq_ignore_ascii_case(".dc")
+                {
+                    crate::cards::Cards::override_dc_temperature(&mut line.text, temp)?;
+                }
+            }
+        }
         if self.sets.values().any(|m| m.get().is_none()) {
             let defaults = super::sweep::top_defaults(lines)?;
             for (name, matched) in &self.sets {
@@ -518,6 +530,7 @@ impl Flat {
                 .map(|s| (s.name.clone(), OnceLock::new()))
                 .collect(),
             temperature: overrides.temp.is_some(),
+            scalar_temp: overrides.temp.clone().filter(|s| !s.contains(' ')),
         });
         let deferred = self
             .lines
