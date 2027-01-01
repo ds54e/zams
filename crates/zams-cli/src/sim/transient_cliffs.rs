@@ -354,6 +354,18 @@ C1 b 0 C='100p+1n*exp(-v(b)/50)'
     let control = pulse.replace("C='100p+1n*exp(-v(b)/50)'", "Q='100p*x+50n*(1-exp(-x/50))'");
     let reference = transient(&control, "v(b),i(V1)", 1100)?;
     let value = transient(pulse, "v(b),i(V1)", 1100)?;
+    // Direct branch integration includes Trap's dense current curvature.
+    assert!((reference + 8.998513093601653e-8).abs() < 1e-18);
+    assert!((value - reference).abs() < 1e-18, "{value} vs {reference}");
+
+    // An identity PAR samples the same current at accepted endpoints.
+    // Retain the original chord integral as a separate regression.
+    let chords = |deck: &str| {
+        let deck = deck.replace("integ i(V1)", "integ par('i(V1)')");
+        transient(&deck, "v(b),i(V1)", 1100)
+    };
+    let reference = chords(&control)?;
+    let value = chords(pulse)?;
     assert!((reference + 8.998370219359893e-8).abs() < 1e-18);
     assert!((value - reference).abs() < 1e-18, "{value} vs {reference}");
     Ok(())
