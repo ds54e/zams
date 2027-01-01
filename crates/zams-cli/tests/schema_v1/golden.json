@@ -392,7 +392,7 @@
         "schema_version": 1,
         "columns": ["frequency_hz", "real(T)", "imag(T)", "magnitude", "phase_deg", "unity_gain_hz", "phase_margin_deg", "phase_crossing_hz", "gain_margin_db"],
         "rows": [
-          [1, 0.04924519978130565, -0.30941671571502294, 0.31331101746566786, -80.95693892096232, null, null, null, null]
+          [1, 0.04924519978130561, -0.309416715715023, 0.3133110174656679, -80.95693892096233, null, null, null, null]
         ]
       }
     },

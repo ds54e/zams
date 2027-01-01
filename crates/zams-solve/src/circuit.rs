@@ -1580,6 +1580,7 @@ pub struct CircuitBuilder {
     pub(crate) lumped_channels: Vec<crate::passive::Channel>,
     pub(crate) lumped_states: usize,
     controlled_sources: usize,
+    nonreciprocal_control: bool,
     pub(crate) event_bindings: Vec<crate::vams::EventBinding>,
     pub(crate) transitions: Vec<crate::vams::Transition>,
     norton_ports: Vec<NortonPort>,
@@ -2975,6 +2976,7 @@ impl CircuitBuilder {
     }
     pub fn vccs(&mut self, p: Node, n: Node, c: Node, d: Node, g: f64) {
         self.controlled_sources += 1;
+        self.nonreciprocal_control |= (p, n) != (c, d) && (p, n) != (d, c);
         self.stamp_vccs(p, n, c, d, g);
     }
     fn stamp_vccs(&mut self, p: Node, n: Node, c: Node, d: Node, g: f64) {
@@ -3009,6 +3011,7 @@ impl CircuitBuilder {
     }
     pub fn vcvs(&mut self, p: Node, n: Node, c: Node, d: Node, gain: f64) -> Node {
         self.controlled_sources += 1;
+        self.nonreciprocal_control = true;
         self.branch_kvl(p, n, Some((c, d, gain)), None)
     }
     /// Complete a voltage law with a controlling voltage or branch current
@@ -4937,14 +4940,16 @@ impl CircuitBuilder {
                 .libraries
                 .allows_dc_prediction(&self.voltage_terminals, &self.arenas);
         // The local ringing screen counts only diagonal magnetic energy.
-        let passive_network = !coupled_windings
+        // A self-controlled VCCS is reciprocal even at negative conductance.
+        let reciprocal_network = !coupled_windings
             && self.tlines.is_empty()
             && self.delay_taps.is_empty()
             && self.channels.is_empty()
-            && self.controlled_sources == 0
+            && !self.nonreciprocal_control
             && !traits.nonlinear()
             && self.devices.is_empty()
             && self.norton_ports.is_empty();
+        let passive_network = reciprocal_network && self.controlled_sources == 0;
         let laws = DeviceLaws {
             // A PWL input need not produce a linear output through a
             // static I(V) law or behavioral source. Preserve the restart
@@ -4986,6 +4991,7 @@ impl CircuitBuilder {
                 .collect(),
             prediction_topology,
             dc_prediction: prediction_topology && osdi::predictable_models(&self.libraries.recipes),
+            reciprocal_rlc: reciprocal_network && self.drivers.is_empty(),
             passive_rlc: passive_network && self.drivers.is_empty(),
             passive_network,
             rf_ports: self.rf_ports,
@@ -5779,6 +5785,7 @@ struct DeviceLaws {
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     discontinuous_sources: Vec<usize>,
     aperiodic_behavioral_sources: Vec<usize>,
+    reciprocal_rlc: bool,
     passive_rlc: bool,
     passive_network: bool,
     prediction_topology: bool,

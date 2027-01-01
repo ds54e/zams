@@ -3903,7 +3903,7 @@ impl Circuit {
     // into an apparent return current. Recover the low words once per
     // sweep, only at coordinates owned entirely by fixed linear stamps.
     fn directed_tails(&self, matrix: &FrozenMatrix) -> Vec<DirectedTail> {
-        if self.core.passive_rlc {
+        if self.core.reciprocal_rlc {
             return Vec::new();
         }
         #[derive(Clone, Copy, Default)]
@@ -4013,7 +4013,7 @@ impl Circuit {
                 |rhs, hz, factors| {
                     // In a reciprocal RLC network Y12 = Y21 identically. Avoid
                     // subtracting two rounded solves and assigning phase to noise.
-                    if directed && self.core.passive_rlc {
+                    if directed && self.core.reciprocal_rlc {
                         return Ok(StabilityPoint {
                             frequency_hz: hz,
                             return_ratio: Z::default(),
