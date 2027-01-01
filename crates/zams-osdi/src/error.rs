@@ -27,6 +27,7 @@ pub enum OsdiError {
     },
     UnknownModel(String),
     UnknownParam(String),
+    StructuralParameter,
     InvalidIntegerParam {
         scope: ParamScope,
         name: String,

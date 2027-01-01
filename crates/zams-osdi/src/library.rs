@@ -528,6 +528,7 @@ pub struct ModelInfo<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Parameter {
+    pub structural: bool,
     pub id: u32,
     pub flags: u32,
     pub len: u32,
@@ -1888,6 +1889,9 @@ impl Model {
                 .enumerate()
             {
                 let par = Parameter {
+                    // zams-vams marks public inputs frozen by loop expansion.
+                    structural: p.flags & PARA_KIND_MASK == PARA_KIND_MODEL
+                        && name(p.description).as_deref() == Ok("zams:structural-loop-bound"),
                     id: i as u32,
                     flags: p.flags,
                     len: p.len,

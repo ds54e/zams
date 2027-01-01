@@ -366,6 +366,7 @@ mod tests {
         let mut params = std::collections::HashMap::new();
         assert!(lookup_input(&params, "hicumL2va", "m").is_none());
         let par = Parameter {
+            structural: false,
             id: 1,
             flags: 0,
             len: 0,

@@ -107,7 +107,7 @@ impl Structure {
         }
     }
 
-    pub(super) fn finish(mut self) -> Vec<String> {
+    pub(super) fn finish(mut self, osdi: bool) -> Vec<String> {
         for index in (0..self.declarations.len()).rev() {
             let (earlier, rest) = self.declarations.split_at_mut(index);
             let decl = &rest[0];
@@ -120,7 +120,11 @@ impl Structure {
         self.declarations
             .into_iter()
             .map(|decl| {
-                let keyword = if decl.public && !decl.structural {
+                // OpenVAF exposes even localparams as writable model inputs.
+                // Keep the reason for freezing public inputs in the DSO itself.
+                let keyword = if osdi && decl.public && decl.structural {
+                    r#"(* desc="zams:structural-loop-bound" *) localparam"#
+                } else if decl.public && !decl.structural {
                     "parameter"
                 } else {
                     "localparam"
@@ -290,6 +294,26 @@ mod tests {
             expected
         );
         ir
+    }
+
+    #[test]
+    fn osdi_marks_public_loop_dependencies_only() {
+        let src = "module top(inout electrical p);
+            parameter integer M=1, N=2*M;
+            parameter real gu=1m;
+            integer i;
+            analog for(i=0; i<N; i=i+1) I(p) <+ gu*V(p);
+        endmodule";
+        let ir = crate::compile_vams_for_osdi(src, &Default::default())
+            .unwrap()
+            .analog_ir;
+        let va = ir.emit_openvaf_va();
+        let marker = r#"(* desc="zams:structural-loop-bound" *) localparam integer"#;
+        assert_eq!(va.matches(marker).count(), 2, "{va}");
+        for name in ["M", "N"] {
+            assert!(va.contains(&format!("{marker} {name} = ")), "{va}");
+        }
+        assert!(va.contains("parameter real gu = "), "{va}");
     }
 
     #[test]

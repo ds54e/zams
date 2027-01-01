@@ -1617,6 +1617,9 @@ impl InstanceBuilder {
         })
     }
     fn apply(&mut self, setting: Setting) -> Result<()> {
+        if setting.param.structural {
+            return Err(OsdiError::StructuralParameter);
+        }
         if setting.scope == ParamScope::Model {
             self.0.private_builder_model()?;
         }
@@ -5033,6 +5036,7 @@ fn normalized_model_key_reuses_capacity_without_stale_or_rounded_values() {
     let real = |id, v: f64| Setting {
         scope: ParamScope::Model,
         param: Parameter {
+            structural: false,
             id,
             flags: PARA_TY_REAL,
             len: 0,

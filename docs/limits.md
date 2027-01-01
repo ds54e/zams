@@ -25,6 +25,14 @@ Use `-- -weird.json` for a leading dash. Projected actions must fit
 domain, two per isolation port and one per POR port. Only `--out` builds
 a timeline, limited to 500,000 entries and 64 MiB. Exceeding a limit exits 3.
 
+## Compiled Verilog-AMS
+
+`sim --vams` and `pdk compile` expand analog and generate loops at compile
+time. A `.model` assignment to a parameter that determines the start, limit
+or step, even through another default, fails with `VAMS_STRUCTURAL_PARAMETER`
+(exit 3). Change the source default and recompile. Rebuild older libraries
+to include this check when loading them with `--osdi`.
+
 ## Typed Verilog-AMS
 
 `--typed-vams` needs discrete `transition` inputs, constant `idt` ICs

@@ -3237,7 +3237,14 @@ fn run_with_stats(
         let exit = crate::outcome::classify(e.as_ref());
         // A point may still fail while finalizing its plots or error bars.
         reports.truncate(current_point);
-        if axes.is_empty() {
+        // Preserve structured model diagnostics across the output phase.
+        if e.is::<crate::outcome::CodedError>() {
+            if axes.is_empty() {
+                e
+            } else {
+                crate::outcome::context(format!("sweep {current_point} {{{coordinate_json}}}"), e)
+            }
+        } else if axes.is_empty() {
             exit.error(e)
         } else {
             exit.error(format!("sweep {current_point} {{{coordinate_json}}}: {e}"))

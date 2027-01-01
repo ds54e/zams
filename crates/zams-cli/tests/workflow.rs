@@ -9958,3 +9958,62 @@ m10 out g 0 0 nm w={{dw}} l=1u
         assert_eq!(&csv, baseline.get_or_insert_with(|| csv.clone()));
     }
 }
+
+#[test]
+fn structural_loop_overrides_fail_for_vams_and_compiled_osdi() {
+    let Ok(compiler) = std::env::var("ZAMS_OPENVAF_BIN") else {
+        return;
+    };
+    let f = Fixture::new();
+    let compiler = ["--openvaf-bin", compiler.as_str()];
+    for body in [
+        "integer i; analog for(i=0; i<N; i=i+1) I(a,b) <+ gu*V(a,b);",
+        "for(genvar i=0; i<N; i=i+1) begin:lane analog I(a,b) <+ gu*V(a,b); end",
+    ] {
+        let src = format!(
+            "module load(inout electrical a, inout electrical b);
+            parameter integer M=1, N=2*M;
+            parameter real gu=1m;
+            {body}
+        endmodule"
+        );
+        fs::write(f.0.join("load.vams"), src).unwrap();
+        let lib = f.success(&[&["pdk", "compile", "load.vams"][..], &compiler].concat());
+        for flags in [
+            vec!["--osdi", lib.trim()],
+            [&["--vams", "load.vams"][..], &compiler].concat(),
+        ] {
+            let args = [SIM, &flags].concat();
+            for key in ["N=4", "m=2"] {
+                fs::write(
+                    f.0.join("bench.sp"),
+                    DECK.replace("load_analog", &format!("load_analog {key}")),
+                )
+                .unwrap();
+                let out = f.run(&[&args[..], &["--json"]].concat());
+                let json = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(out.status.code(), Some(3), "{json}");
+                assert!(
+                    json.contains(r#""code":"VAMS_STRUCTURAL_PARAMETER""#),
+                    "{json}"
+                );
+            }
+            fs::write(
+                f.0.join("bench.sp"),
+                DECK.replace("load_analog", "load_analog gu=2m"),
+            )
+            .unwrap();
+            let csv = f.success(&args);
+            let current: f64 = csv
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((current + 0.003).abs() < 1e-14, "{csv}");
+        }
+    }
+}

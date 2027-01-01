@@ -10075,6 +10075,7 @@ impl ModelRouter {
                 .ok_or_else(|| format!("missing routed model {name}"))?;
             let origin = routed
                 .source
+                .as_ref()
                 .map(|loc| format!("{loc}: "))
                 .unwrap_or_default();
             if let Some(descriptor) = crate::pdk::descriptor_alias(card, libraries) {
@@ -10201,6 +10202,18 @@ impl ModelRouter {
                             "warning: {origin}ignoring unrecognized BSIM4 minr as in ngspice"
                         );
                         Ok(false)
+                    }
+                    Err(OsdiError::StructuralParameter) => {
+                        let source = routed.source.as_ref();
+                        Err(Box::new(crate::outcome::CodedError {
+                            exit: crate::outcome::Exit::Input,
+                            code: "VAMS_STRUCTURAL_PARAMETER",
+                            file: source.map_or_else(String::new, |s| s.file.display().to_string()),
+                            line: source.map_or(0, |s| s.line),
+                            object: format!("{name}.{key}"),
+                            message: format!(".model {name} {descriptor} cannot override {key}, which determines a loop bound fixed at compile time"),
+                            hint: "Change the parameter default in the Verilog-A source and recompile",
+                        }))
                     }
                     Err(OsdiError::UnknownParam(_)) if spice_metadata(key) => Ok(false),
                     Err(e) => Err(format!("{origin}model {name}, parameter {key}: {e}").into()),

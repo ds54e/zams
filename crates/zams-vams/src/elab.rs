@@ -515,7 +515,7 @@ pub(crate) fn elaborate_inner(
         ir.finish_nodes(ctx.typed_nodes);
     }
 
-    let parameters = ctx.structure.finish();
+    let parameters = ctx.structure.finish(ctx.osdi.is_some());
     analog_ir.parameter_declarations = integers.declarations();
     analog_ir.parameter_declarations.extend(parameters);
 
