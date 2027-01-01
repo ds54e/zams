@@ -333,3 +333,74 @@ C2 b 0 50p
         }
     }
 }
+
+#[test]
+fn spectre_first_terminal_saves_follow_device_orientation() {
+    fn save(deck: &str, selectors: &str) -> String {
+        let f = Fixture::new("");
+        std::fs::write(f.0.join("s.scs"), format!("{deck}save {selectors}\n")).unwrap();
+        stable(|n| {
+            f.run(&["s.scs", "-o", "o.csv", "--threads", n], 0);
+            String::from_utf8(f.bytes("o.csv")).unwrap()
+        })
+    }
+    let base = "simulator lang=spectre
+i1 (0 a) isource dc=1m
+r1 (a b) resistor r=1k
+v1 (b c) vsource dc=0
+l1 (c e) inductor l=1n
+d1 (e 0) dm
+c1 (a 0) capacitor c=1p
+x1 (a 0) cell
+model dm diode is=1e-14
+subckt cell (p q)
+  ra (p q) resistor r=1M
+ends cell
+op1 dc\n";
+    for selector in ["i1:p", "i1:1", "i1:p i1:1"] {
+        assert_eq!(save(base, selector), "i(i1)\n0.001\n");
+    }
+    assert_eq!(save(base, "v1:p"), save(base, "v1:1"));
+    assert_eq!(save(base, "r1:1"), save(base, "@r1[i]"));
+    assert_eq!(save(base, "d1:1"), save(base, "@d1[id]"));
+    assert_eq!(save(base, "c1:1"), "i(c1)\n0\n");
+    // Compare current unknowns on equivalent circuits. Recomputing V/R
+    // from a separately rounded OP is a different floating-point operation.
+    let metered = base.replace("x1 (a 0)", "x1 (meter 0)") + "vsense (a meter) vsource dc=0\n";
+    assert_eq!(
+        save(base, "x1:1"),
+        save(&metered, "vsense:p").replace("vsense", "x1")
+    );
+    assert_eq!(save(base, "l1:1"), save(base, "v1:p").replace("v1", "l1"));
+    let sibling = "simulator lang=spectre
+Feed (out 0) isource dc=-1m m=2
+Load (out 0) resistor r=500
+op1 dc\n";
+    assert_eq!(
+        save(sibling, "Feed:p Load:1"),
+        "i(feed),i(@load[i])\n-0.002,0.002\n"
+    );
+    assert_eq!(save(sibling, "* Feed:1"), "v(out),i(feed)\n1,-0.002\n");
+    let shunt = sibling.replace(
+        "op1 dc",
+        "simulator lang=spice\n.option rshunt=500\nsimulator lang=spectre\nop1 dc",
+    );
+    assert_eq!(save(&shunt, "* Feed:1"), "v(out),i(feed)\n0.5,-0.002\n");
+
+    let transient = "simulator lang=spectre
+drive (0 a) isource type=pulse val0=0 val1=1m rise=1n fall=1n delay=1n width=2n period=6n
+load (a 0) resistor r=1k
+store (a 0) capacitor c=1p
+tr tran stop=3n step=1n\n";
+    let measured = transient
+        .replace("drive (0 a)", "drive (p a)")
+        .replace("store (a 0)", "store (q 0)")
+        + "supply (0 p) vsource dc=0\nsense (a q) vsource dc=0\n";
+    let waveform = save(transient, "drive:p store:1 load:1");
+    assert_eq!(
+        waveform,
+        save(&measured, "supply:p sense:1 @load[i]")
+            .replace("supply", "drive")
+            .replace("sense", "store")
+    );
+}

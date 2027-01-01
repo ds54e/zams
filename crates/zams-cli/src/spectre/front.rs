@@ -293,6 +293,69 @@ pub(super) fn device_header<'a, 's>(
     Some(DeviceHeader { pins, master, args })
 }
 
+// A current source and a capacitor have no branch row. A cell pin can
+// combine many device currents and disappears during flattening. For an
+// explicit terminal save, put an ideal series meter on that pin while the
+// caller's net and the instance boundary are both still available.
+pub(super) fn meter_terminals(
+    lines: &mut Vec<Line>,
+    requested: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut depth = super::sweep::ScopeDepth::default();
+    let cells = lines
+        .iter()
+        .filter(|l| depth.top_level(l) && l.opens_cell())
+        .map(|l| crate::front::subckt_name(split(&l.text).1).to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut prefix = "vzams_terminal_".to_owned();
+    while lines
+        .iter()
+        .any(|l| l.text.to_ascii_lowercase().contains(&prefix))
+    {
+        prefix.push('_');
+    }
+    let mut meters = BTreeMap::new();
+    let mut probes = Vec::new();
+    let mut depth = super::sweep::ScopeDepth::default();
+    for line in lines.iter_mut() {
+        if !depth.top_level(line) || line.spice {
+            continue;
+        }
+        let name = line.name().to_ascii_lowercase();
+        if !requested.contains(&name) {
+            continue;
+        }
+        let words = tokens(&line.text)?;
+        let Some(header) = device_header(&words, &cells) else {
+            continue;
+        };
+        let current_law =
+            header.master == "bsource" && assignment_keys(header.args).any(|(_, k)| k == "i");
+        if !cells.contains(&header.master.to_ascii_lowercase())
+            && !matches!(
+                header.master,
+                "isource" | "capacitor" | "vccs" | "cccs" | "svccs"
+            )
+            && !current_law
+        {
+            continue;
+        }
+        let Some(&pin) = header.pins.first() else {
+            continue;
+        };
+        let meter = format!("{prefix}{}", meters.len());
+        let start = pin.as_ptr() as usize - line.text.as_ptr() as usize;
+        probes.push(Line::directive(
+            format!("{meter} {pin} {meter} 0"),
+            line.origin.clone(),
+        ));
+        line.text.replace_range(start..start + pin.len(), &meter);
+        meters.insert(name, meter);
+    }
+    lines.extend(probes);
+    Ok(meters)
+}
+
 // A source sweep can be local to a cell. Resolve its device in that cell
 // after collecting forward declarations, including cells named vsource.
 pub(super) struct SweepSources {

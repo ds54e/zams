@@ -26,7 +26,12 @@ The carrier and transfer analysis can share an orbit. Periodic noise
 uses its own readout circuit. The report counts solves in `orbit_solves`.
 
 Spectre `save *` selects node voltages. Use `save drive:p` or `save drive:1`
-for a source current. Both `options save=all` and `options save=allpub`
+for current into the first terminal of a voltage or current source.
+The same selectors work for resistors, capacitors, inductors, diodes and
+top-level subcircuit instances. For example, `save load:1` on a resistor
+selects `@load[i]`. For a top-level current source, capacitor or cell,
+Zams inserts an ideal series current meter at the selected pin.
+Both `options save=all` and `options save=allpub`
 include the default node voltages and source currents. Use `currents=none`
 with either mode to omit implicit currents. Other options include
 `save=selected`, `currents=all` and geometry `scale`. Positive, finite `pivrel` and

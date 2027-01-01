@@ -46,7 +46,9 @@ impl Probe {
                 None => name,
             }),
             Self::Current(name) => match deck {
-                Some(d) => circuit.branch(d.element_name(name)?),
+                Some(d) => circuit
+                    .branch(d.element_name(name)?)
+                    .or_else(|| circuit.branch(d.saves.terminal_meters.get(name)?)),
                 None => circuit.branch(name),
             },
         }
@@ -242,23 +244,42 @@ impl Signal {
     }
 
     pub(crate) fn device_label(&self, deck: &LoadedDeck, c: &Circuit) -> Option<Cow<'_, str>> {
-        use crate::analysis::op::{DeviceIndex, DeviceSlot};
         let name = match &self.probe {
             Probe::Device(label) => return Some(Cow::Borrowed(label)),
-            // Prefer a real branch over a derived device current.
-            Probe::Current(name) if c.branch(name).is_none() => name,
+            Probe::Current(name) => name,
             _ => return None,
         };
-        let param = match DeviceIndex::get(deck, c, name)? {
-            DeviceSlot::Element(i, _) => match deck.elements()[i].kind {
-                'r' => "i",
-                'm' => "id",
-                _ => return None,
-            },
-            DeviceSlot::Junction(_, pins) => pins[0],
-            DeviceSlot::SpectreMos1(_) | DeviceSlot::BuiltinBsim4(_) => "id",
-        };
+        let (_, param) = first_current(deck, c, name)?;
         Some(Cow::Owned(format!("@{name}[{param}]")))
+    }
+}
+
+// Measurements and Spectre first-pin saves prefer an actual branch row.
+pub(crate) fn first_current(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    name: &str,
+) -> Option<(char, &'static str)> {
+    use crate::analysis::op::{DeviceIndex, DeviceSlot};
+    if c.branch(name).is_some() {
+        return None;
+    }
+    match DeviceIndex::get(deck, c, name)? {
+        DeviceSlot::Element(i, _) => match deck.elements()[i].kind {
+            'r' => Some(('r', "i")),
+            'm' => Some(('m', "id")),
+            _ => None,
+        },
+        DeviceSlot::Junction(device, pins) => {
+            use zams_solve::TerminalDevice;
+            let kind = match device {
+                TerminalDevice::Bjt(_) => 'q',
+                TerminalDevice::Jfet(_) => 'j',
+                _ => 'd',
+            };
+            Some((kind, pins[0]))
+        }
+        DeviceSlot::SpectreMos1(_) | DeviceSlot::BuiltinBsim4(_) => Some(('m', "id")),
     }
 }
 

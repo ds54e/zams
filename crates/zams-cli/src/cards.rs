@@ -650,9 +650,9 @@ pub(crate) struct SaveSet {
     no_sub: bool,
     pub origins: BTreeMap<String, String>,
     pub control_labels: HashSet<String>,
-    // :1 can select either a voltage branch or a MOS drain. Keep the
-    // selector until the elaborated deck supplies the device and raw name.
-    spectre_terminals: BTreeMap<String, (String, String)>,
+    // Resolve terminal selectors after device binding and alias expansion.
+    pub(crate) terminal_meters: BTreeMap<String, String>,
+    spectre_terminals: BTreeMap<String, (String, Option<String>)>,
 }
 
 impl SaveSet {
@@ -777,10 +777,10 @@ impl SaveSet {
 
     pub(super) fn spectre_terminal(&mut self, device: &str, pin: &str, site: &SourceLine) {
         let device = device.to_ascii_lowercase();
-        let (label, param) = if pin == "1" {
-            (format!("i({device})"), "id".to_owned())
+        let (label, param) = if matches!(pin, "1" | "p") {
+            (format!("i({device})"), None)
         } else {
-            (format!("@{device}[i{pin}]"), format!("i{pin}"))
+            (format!("@{device}[i{pin}]"), Some(format!("i{pin}")))
         };
         self.control_save(&label, site);
         self.spectre_terminals.insert(label, (device, param));
@@ -807,6 +807,7 @@ impl SaveSet {
         device_currents: bool,
     ) -> Vec<String> {
         use crate::deck::Probe;
+        let meters: HashSet<_> = self.terminal_meters.values().collect();
         let mut labels = Vec::new();
         let mut seen = HashSet::new();
         let mut add = |label: String| {
@@ -822,7 +823,10 @@ impl SaveSet {
                     Probe::Current(name) => (name, self.all_currents),
                     Probe::Device(_) => continue,
                 };
-                if (defaults || selected) && !(self.no_sub && name.contains('.')) {
+                if (defaults || selected)
+                    && !meters.contains(name)
+                    && !(self.no_sub && name.contains('.'))
+                {
                     add(probe.to_string());
                 }
             }
@@ -833,13 +837,19 @@ impl SaveSet {
                 .get(label)
                 .and_then(|(device, param)| {
                     let name = deck.element_name(device).ok()?;
-                    c.mos1_instance(name)?;
-                    let name = crate::analysis::op::raw_device_name(deck, name, 'm');
+                    let (kind, param) = match param {
+                        Some(pin) => ('m', pin.as_str()),
+                        None => crate::probe_core::first_current(deck, c, name)?,
+                    };
+                    let name = crate::analysis::op::raw_device_name(deck, name, kind);
                     Some(format!("@{name}[{param}]"))
                 });
             add(current.unwrap_or_else(|| label.clone()));
         }
         for (probe, _) in deck.saved_currents(c) {
+            if matches!(&probe, Probe::Current(name) if meters.contains(name)) {
+                continue;
+            }
             if device_currents || !matches!(probe, Probe::Device(_)) {
                 add(probe.to_string());
             }

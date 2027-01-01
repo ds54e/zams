@@ -1716,6 +1716,7 @@ impl Template {
         let mut saved = lower_spice(&mut lines, &mut cards.inputs)?;
         let mut depth = sweep::ScopeDepth::default();
         let mut save_all = None;
+        let mut first_pins = BTreeSet::new();
         let mut include_currents = true;
         for line in &mut lines {
             let top = depth.top_level(line);
@@ -1803,7 +1804,12 @@ impl Template {
             }
             for node in args.split_whitespace() {
                 let analyses = ["dc", "op", "ac", "tran", "hb", "pss"];
-                if let Some((device, pin @ ("1" | "d" | "g" | "s" | "b"))) = node.rsplit_once(':') {
+                if let Some((device, pin @ ("1" | "p" | "d" | "g" | "s" | "b"))) =
+                    node.rsplit_once(':')
+                {
+                    if matches!(pin, "1" | "p") {
+                        first_pins.insert(device.to_ascii_lowercase());
+                    }
                     for analysis in analyses {
                         cards
                             .saves
@@ -1813,9 +1819,7 @@ impl Template {
                     }
                     continue;
                 }
-                let signal = if let Some(branch) = node.strip_suffix(":p") {
-                    format!("i({branch})")
-                } else if node == "*" {
+                let signal = if node == "*" {
                     "allv".into()
                 } else if node.contains([':', '=', '*', '(', ')', ',']) {
                     return Err(format!("{}: unsupported save selector {node}", line.origin).into());
@@ -2034,6 +2038,12 @@ impl Template {
             if let Some(text) = replacement.map_err(|e| located(Some(&line.origin), e))? {
                 line.text = text;
                 changed = true;
+            }
+        }
+        if !first_pins.is_empty() {
+            let meters = front::meter_terminals(&mut lines, &first_pins)?;
+            for saves in cards.saves.values_mut() {
+                saves.terminal_meters.clone_from(&meters);
             }
         }
         let mut line_meters = BTreeSet::new();

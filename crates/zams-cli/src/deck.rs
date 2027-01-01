@@ -1408,6 +1408,13 @@ impl LoadedDeck {
         if isolated_primitive {
             return Ok(b);
         }
+        // A series meter splits an existing net. Keep any user RSHUNT
+        // and CSHUNT on the original node only.
+        for meter in self.saves.terminal_meters.values() {
+            if let Some(node) = b.existing_node(meter) {
+                b.exclude_from_shunts(node);
+            }
+        }
         self.rf.stamp(&mut b, observer.as_mut())?;
         // Assertions run their own transient even for a frequency-domain
         // analysis. Keep the requested analysis on its original line model.
