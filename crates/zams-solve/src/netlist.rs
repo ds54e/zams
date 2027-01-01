@@ -1329,6 +1329,7 @@ pub struct SpiceComments {
     quote: Option<char>,
     pending_path: bool,
     directive_dollar: bool,
+    pins_left: usize,
     global: bool,
 }
 
@@ -1390,6 +1391,14 @@ impl SpiceComments {
         } else {
             self.quote = None;
             let (cmd, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+            self.pins_left = if [".subckt", ".macro", ".global", ".connect"]
+                .iter()
+                .any(|k| cmd.eq_ignore_ascii_case(k))
+            {
+                usize::MAX
+            } else {
+                hierarchy::pin_limit(cmd.as_bytes()[0].to_ascii_lowercase())
+            };
             self.pending_path = cmd.eq_ignore_ascii_case("include")
                 || cmd.eq_ignore_ascii_case(".include")
                 || cmd.eq_ignore_ascii_case(".inc")
@@ -1433,7 +1442,15 @@ impl SpiceComments {
                 }
             }
         }
-        self.trim_spice_comment(raw, path_end, dollar_comment)
+        let start = raw.len() - args.len();
+        let card = self.trim_card(raw, path_end, start, dollar_comment);
+        if self.pins_left != 0 {
+            let fields = card.get(start..).unwrap_or_default().split_whitespace();
+            self.pins_left = self
+                .pins_left
+                .saturating_sub(fields.take(self.pins_left).count());
+        }
+        card
     }
 
     /// Keep doubled separators through path_end (the whole line for DSPF).
@@ -1441,6 +1458,16 @@ impl SpiceComments {
         &mut self,
         raw: &'a str,
         path_end: usize,
+        dollar_comment: impl Fn(usize) -> bool,
+    ) -> &'a str {
+        self.trim_card(raw, path_end, 0, dollar_comment)
+    }
+
+    fn trim_card<'a>(
+        &mut self,
+        raw: &'a str,
+        path_end: usize,
+        args_start: usize,
         dollar_comment: impl Fn(usize) -> bool,
     ) -> &'a str {
         if !raw.contains(['\'', '"', ';', '$']) && !raw.contains("//") {
@@ -1452,7 +1479,17 @@ impl SpiceComments {
             if i == 0 || raw[..i].ends_with(char::is_whitespace) {
                 return dollar_comment(i);
             }
+            // The same literal can be a pin name or a device value.
+            // Named parameter values can follow variable-length X pins.
+            let prefix = &raw[..i];
             i >= path_end
+                && i >= args_start
+                && (self.pins_left == 0
+                    || prefix[args_start..].contains('=')
+                    || prefix[args_start..]
+                        .split_whitespace()
+                        .nth(self.pins_left)
+                        .is_some())
                 && raw[..i]
                     .rsplit(|c: char| c.is_whitespace() || c == '=')
                     .next()

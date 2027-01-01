@@ -225,3 +225,26 @@ Rb b 0 1k
     assert_eq!(reading(&out, "ac_b"), 12.);
     assert_eq!(reading(&out, "ac_p"), 12.);
 }
+
+#[test]
+fn numeric_dollar_nodes_survive_source_and_subcircuit_binding() {
+    let c = Case::new();
+    for node in ["1$b", "10n$b", "n1$b", "1#b"] {
+        c.write(
+            "d.sp",
+            &format!("two stacked sources\nV1 0 {node} -1\nV2 n1 {node} 1.5\nR1 n1 0 1k\n.end"),
+        );
+        let out = c.run(&["op", "d.sp"], 0);
+        assert!(
+            out.contains(&format!("v({node})")) && out.contains("2.5"),
+            "{out}"
+        );
+        c.write("d.sp",&format!("divider\nV1 in 0 1\nR1 in {node} 1k$load\n.subckt load p\nR2 p 0 1k\n.ends\nX1 {node} load\n.end"));
+        for (probe, value) in [(format!("v({node})"), "0.5"), ("v(in)".into(), "1")] {
+            assert_eq!(
+                c.run(&["dc", "d.sp", "--probe", &probe], 0),
+                format!("{probe}\n{value}\n")
+            );
+        }
+    }
+}

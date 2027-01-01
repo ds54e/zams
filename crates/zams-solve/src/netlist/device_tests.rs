@@ -1582,3 +1582,22 @@ fn res2dw_counts_only_dl_and_dw_per_side_and_rejects_invalid_flags() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn dollar_suffix_depends_on_pin_position_across_continuations() -> Result<()> {
+    for name in ["1$b", "10n$b", "n1$b"] {
+        let deck = format!("* divider\nV1 in 0 1\nR1 in\n+ {name} 1k$load\nR2 {name} 0 1k");
+        // The compact reader accepts a single physical resistor line.
+        // The full SPICE reader also folds the continued pin list.
+        for c in [
+            parse_netlist(&deck.replace("\n+ ", " "))?,
+            crate::parse_spice_str(&deck, None)?
+                .builtin_builder()?
+                .build()?,
+        ] {
+            let x = c.dc(0., &Backend::Auto)?;
+            assert_eq!(x[c.node(name).unwrap().0], 0.5);
+        }
+    }
+    Ok(())
+}
