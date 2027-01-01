@@ -30,9 +30,9 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     if (m->scale == 2 && v[0] > 30.) i->f[0] = NAN;
 #elif defined(JUNCTION)
     double x = v[0]-v[1];
-    if (m->scale == 6) {
+    if (m->scale == 6 || m->scale == 7) {
         x -= 0.05;
-        double t = x / 2e-5;
+        double t = x / (m->scale == 6 ? 2e-5 : 3e-6);
         i->f[0] = 1. + 1e-8*x*exp(-t*t);
         i->f[1] = -i->f[0];
         memset(i->g, 0, sizeof(i->g));
@@ -754,6 +754,15 @@ fn wide_secants_cannot_hide_a_local_current_derivative() -> Result<()> {
     let mut b = reactive_fixture("-DJUNCTION")?;
     let p = b.node("p");
     let err = add_reactive(&mut b, p, 6.).unwrap_err();
+    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn gaussian_curvature_is_not_roundoff_at_twice_the_span() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    let err = add_reactive(&mut b, p, 7.).unwrap_err();
     assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
     Ok(())
 }

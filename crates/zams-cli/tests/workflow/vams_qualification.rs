@@ -444,17 +444,27 @@ endmodule"#
 
 #[test]
 fn issue_2373_tied_coupled_shunts_match_three_picofarads() {
+    check_tied_shunts("a,b", "", "N1 x x mm", "C1 x 0 3p");
+}
+
+#[test]
+fn issue_2373_tied_diagonal_and_coupled_shunts_match_four_picofarads() {
+    check_tied_shunts("a,b,c", "I(c) <+ 1p*ddt(V(c));", "N1 x x x mm", "C1 x 0 4p");
+}
+
+fn check_tied_shunts(ports: &str, diagonal: &str, instance: &str, reference: &str) {
     let f = Fixture::new();
     for extra in ["", "I(a) <+ 0.1p*ddt(V(b));"] {
         if !f.compile_osdi(
             "dut",
             &format!(
                 r#"`include "disciplines.vams"
-module caps(a,b); inout a,b; electrical a,b;
+module caps({ports}); inout {ports}; electrical {ports};
 analog begin
   I(a) <+ 1.5p*ddt(V(a));
   I(b) <+ 1.5p*ddt(V(b));
   I(a,b) <+ 0.5p*ddt(V(a,b));
+  {diagonal}
   {extra}
 end
 endmodule"#
@@ -469,7 +479,7 @@ endmodule"#
             )
             .unwrap()
         };
-        write("N1 x x mm\n.model mm caps");
+        write(&format!("{instance}\n.model mm caps"));
         let args = ["ac", "bench.sp", "--probe", "v(x)", "--osdi", "dut.osdi"];
         if !extra.is_empty() {
             let run = f.run(&args);
@@ -481,7 +491,7 @@ endmodule"#
             continue;
         }
         let (actual, _) = f.identical_traces(&args);
-        write("C1 x 0 3p");
+        write(reference);
         let expected = f.success(&args[..4]);
         let fields = |s: &str| {
             s.lines()

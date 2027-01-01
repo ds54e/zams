@@ -976,10 +976,30 @@ impl OsdiArena {
                         // with the original absolute and relative tolerances.
                         let psp_terminal = psp_transfer.is_some()
                             && self.scatter().slot_class.get(row) == Some(&SlotClass::Terminal);
-                        if kind == 0 && fd.is_finite() && (step < limit || nqs_row || psp_terminal)
+                        // Curvature alone can reduce the slope error at 2h.
+                        // Require a flat stencil or a current difference error
+                        // near the row's noise floor. Allow four times the
+                        // usual 16 epsilon for summed currents.
+                        let cancelled_current = step < limit
+                            && (flat || (fd - expected).abs() * step <= 64. * f64::EPSILON * scale);
+                        if kind == 0
+                            && fd.is_finite()
+                            && (cancelled_current || nqs_row || psp_terminal)
                         {
                             let retry = (psp_terminal && step >= limit).then_some(limit);
-                            cancelled.push((row, expected, retry, fd - expected, false));
+                            // Quantized currents can give identical slopes at h
+                            // and 2h. If one side repeats the center, check if
+                            // the other sample also repeats at the next span.
+                            let plateau = if !cancelled_current || expected == 0. {
+                                None
+                            } else if plus == nominal[kind][row] {
+                                Some(minus)
+                            } else if minus == nominal[kind][row] {
+                                Some(plus)
+                            } else {
+                                None
+                            };
+                            cancelled.push((row, expected, retry, fd - expected, plateau, false));
                         } else {
                             min_step = Some(min_step.unwrap_or(0.).max(limit));
                         }
@@ -999,18 +1019,21 @@ impl OsdiArena {
                     let lower = self.residual_with_ground(false);
                     let mut resolved = true;
                     cancelled.retain_mut(
-                        |&mut (row, expected, retry, initial, ref mut previous)| {
+                        |&mut (row, expected, retry, initial, plateau, ref mut previous)| {
                             let (u, v) = (upper[row], lower[row]);
                             let fd = (u - v) / (hi - lo);
                             if factor == 2. {
                                 // Roundoff in the current difference contributes
-                                // half as much slope error at twice the span. Require
-                                // at least half that improvement or a sign reversal.
+                                // half as much slope error at twice the span. Unless
+                                // samples repeat, require at least half that
+                                // improvement or a sign reversal.
                                 // A coherent local slope must survive even if the
                                 // response vanishes farther from the bias.
                                 let error = fd - expected;
                                 if error.is_finite()
-                                    && (error.signum() != initial.signum()
+                                    && (plateau == Some(u)
+                                        || plateau == Some(v)
+                                        || error.signum() != initial.signum()
                                         || error.abs() <= 0.75 * initial.abs())
                                 {
                                     return true;

@@ -167,9 +167,6 @@ fn shunt_charge(
         .iter()
         .filter(|s| scatter.jacobian[s.diagonal].0 == col)
     {
-        if s.coupling.is_empty() {
-            return None;
-        }
         let mut c = jq[s.diagonal];
         predicted += c * v;
         norm += (c * v).abs();
@@ -189,7 +186,12 @@ fn shunt_charge(
         if c < 0. {
             return None;
         }
-        storage += c;
+        // Isolated diagonals contribute to the shared residual above.
+        // Their ground return is already excluded from both the column
+        // excess and the electrical charge sum.
+        if !s.coupling.is_empty() {
+            storage += c;
+        }
     }
     (storage > 0.
         && (storage - excess).abs() <= 1e-18 + 1e-9 * storage
