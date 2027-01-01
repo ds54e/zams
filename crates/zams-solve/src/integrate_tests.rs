@@ -7484,3 +7484,100 @@ fn diode_clamp_rebaseline_and_worker_identity() -> Result<()> {
     assert!(max_shift_ps <= 0.05);
     Ok(())
 }
+
+fn convergence_run(deck: &str, method: Method, workers: usize) -> Result<(Simulator, f64)> {
+    let deck = crate::parse_spice_str(deck, None)?;
+    let c = deck.builtin_builder()?.build()?;
+    let config = Config {
+        method,
+        osdi_workers: workers,
+        ..deck.transient_config()?
+    };
+    Ok((
+        Simulator::new(c, config, vec![], true)?,
+        deck.tran.unwrap().1,
+    ))
+}
+
+#[test]
+fn issue_2242_stationary_series_diffusion_charge() -> Result<()> {
+    for count in [10, 40] {
+        let mut deck = format!("{count} diodes in series, constant 1 A\nI1 0 out 1\n");
+        let mut prev = "0".to_string();
+        for k in 1..=count {
+            let pin = if k == count {
+                "out".into()
+            } else {
+                format!("n{k}")
+            };
+            deck.push_str(&format!("D{k} {pin} {prev} dm\n"));
+            prev = pin;
+        }
+        if count == 10 {
+            deck.push_str("C1 out 0 1u\n");
+        }
+        deck.push_str(".model dm d(is=1e-14 cjo=1p tt=1n)\n.tran 1u 50u\n.end");
+        for method in [Method::SpiceTrap, Method::Gear2, Method::TrBdf2] {
+            let run = |workers| -> Result<_> {
+                let (mut sim, stop) = convergence_run(&deck, method, workers)?;
+                let out = sim.circuit.node("out").unwrap();
+                let dc = sim.voltage(out);
+                assert!((dc / count as f64 - 0.833787).abs() < 1e-6, "{dc}");
+                while sim.time < stop {
+                    sim.step(stop)?;
+                    assert!((sim.voltage(out) - dc).abs() < 1e-9);
+                    assert!(sim.stats.accepted <= 64, "{count} {method:?}");
+                }
+                Ok((
+                    sim.trajectory_hash,
+                    sim.stats.accepted,
+                    sim.voltage(out).to_bits(),
+                ))
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2242_stationary_pv_bypass_junctions() -> Result<()> {
+    let mut deck = String::from("60 photovoltaic cells with bypass diodes\n");
+    let mut prev = "0".to_string();
+    for i in 0..60 {
+        let next = format!("n{}", i + 1);
+        deck.push_str(&format!(
+            "I{i} {prev} a{i} 8\nD{i} a{i} {prev} cell\nRsh{i} a{i} {prev} 500\nRs{i} a{i} {next} 5m\n"
+        ));
+        prev = next;
+    }
+    deck.push_str(
+        "Db1 0 n20 bypass
+Db2 n20 n40 bypass
+Db3 n40 n60 bypass
+Rload n60 0 0.05
+C1 n60 0 100u
+.model cell d(is=1e-10 n=1.1)
+.model bypass d(is=1e-14 rs=10m cjo=1p tt=1n)
+.tran 1u 50u
+.end",
+    );
+    let run = |workers| -> Result<_> {
+        let (mut sim, stop) = convergence_run(&deck, Method::SpiceTrap, workers)?;
+        let out = sim.circuit.node("n60").unwrap();
+        let dc = sim.voltage(out);
+        assert!((dc - 0.39999533).abs() < 1e-8);
+        while sim.time < stop {
+            sim.step(stop)?;
+            assert!((sim.voltage(out) - dc).abs() < 1e-9);
+            assert!(sim.stats.accepted <= 64);
+        }
+        Ok((
+            sim.trajectory_hash,
+            sim.stats.accepted,
+            sim.voltage(out).to_bits(),
+        ))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}

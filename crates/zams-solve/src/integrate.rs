@@ -7310,7 +7310,7 @@ impl Simulator {
                         && !self.current_driven_bias();
                     let score_row = |i: usize, tol: &HistoryTolerance, d| {
                         let roundoff = c
-                            .diode_charge_roundoff(i, &first)
+                            .diode_charge_floor(i, &first, h, self.config.atol)
                             .max(c.linear_charge_roundoff(i, &first, &last));
                         // Keep the tight current check through recovery.
                         let reverse = check_depletion

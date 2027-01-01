@@ -690,6 +690,12 @@ enum DiodeInstance {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+struct DiodePlates {
+    linear: Vec<usize>,
+    junctions: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 struct Diode {
     charge_device: Option<usize>,
@@ -5575,7 +5581,7 @@ struct NumericalPlans {
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     rail_feeds: std::sync::OnceLock<WireDrops>,
     shooting_wires: WireDrops,
-    diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
+    diode_plates: std::sync::OnceLock<BTreeMap<usize, DiodePlates>>,
     native_switches: std::sync::OnceLock<Vec<osdi::VoltageSwitch>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -18802,8 +18808,8 @@ impl Circuit {
     // A diode's intrinsic KCL includes the current through its own RS.
     // Rounding at the external anode can therefore reach both junction
     // plates, including private bottom and sidewall nodes.
-    fn diode_plates(&self) -> BTreeMap<usize, Vec<usize>> {
-        let mut plates = BTreeMap::<usize, Vec<usize>>::new();
+    fn diode_plates(&self) -> BTreeMap<usize, DiodePlates> {
+        let mut plates = BTreeMap::<usize, DiodePlates>::new();
         let linear = |pin| {
             let pin = self.residual_row(pin);
             (pin != GROUND
@@ -18821,9 +18827,11 @@ impl Circuit {
                 let row = self.residual_row(pin);
                 if row != GROUND {
                     let rows = plates.entry(row.0).or_default();
-                    rows.extend(dev.nodes().iter().copied().filter_map(linear));
+                    rows.junctions.push(device);
+                    rows.linear
+                        .extend(dev.nodes().iter().copied().filter_map(linear));
                     if self.diffusion_row(row.0) {
-                        rows.extend(linear(anode));
+                        rows.linear.extend(linear(anode));
                     }
                 }
             }
@@ -18868,7 +18876,7 @@ impl Circuit {
                         let row = self.residual_row(pin);
                         if row != GROUND && self.diffusion_row(row.0) {
                             if let Some(rows) = plates.get_mut(&row.0) {
-                                rows.extend(coupled.clone().filter_map(linear));
+                                rows.linear.extend(coupled.clone().filter_map(linear));
                             }
                         }
                     }
@@ -18876,8 +18884,9 @@ impl Circuit {
             }
         }
         for rows in plates.values_mut() {
-            rows.sort_unstable();
-            rows.dedup();
+            rows.linear.sort_unstable();
+            rows.linear.dedup();
+            rows.junctions.dedup();
         }
         plates
     }
@@ -18902,6 +18911,10 @@ impl Circuit {
     // cancel, even when both plates sit at almost the same DC potential.
     #[inline]
     pub(crate) fn diode_charge_roundoff(&self, i: usize, x: &[f64]) -> f64 {
+        self.diode_charge_floor(i, x, 0., 0.)
+    }
+
+    pub(crate) fn diode_charge_floor(&self, i: usize, x: &[f64], h: f64, atol: f64) -> f64 {
         if self.core.diode_instances.is_empty()
             || self.core.q.kind.get(i) != Some(&StorageKind::Device)
             || self.core.thermal[i]
@@ -18917,9 +18930,35 @@ impl Circuit {
         let Some(rows) = plates.get(&i) else {
             return 0.;
         };
-        rows.iter()
+        let linear = rows
+            .linear
+            .iter()
             .map(|&row| self.charge_scale(None, row, x, x, 0., 64. * f64::EPSILON))
-            .fold(0., f64::max)
+            .fold(0., f64::max);
+        // The linear diagonal can be just TT * GMIN. It cannot resolve
+        // changes in the nonlinear charge to that same tiny scale. Bound
+        // the ambiguity by both the KCL and junction voltage tolerances.
+        let current_floor = h * self.flow_atol(i);
+        if rows.junctions.len() < 2 && current_floor <= linear {
+            return linear;
+        }
+        // Series junctions can have zero net Q at a large forward current.
+        // Propagate terminal voltage rounding through each dQ/dV (including
+        // TT * gd) before the opposing plate charges cancel in KCL.
+        let mut local = Vec::new();
+        let mut stamp = LocalStamp::default();
+        let mut scale = 0.;
+        let mut capacitance = 0.;
+        for &device in &rows.junctions {
+            let dev = &*self.core.devices[device].0;
+            evaluate(dev, 0., x, EvalMode::SAMPLE, &mut local, &mut stamp);
+            let cap = stamp.jq[0].abs();
+            scale += cap * (local[0].abs() + local[1].abs());
+            capacitance += cap;
+        }
+        linear
+            .max(64. * f64::EPSILON * scale)
+            .max(current_floor.min(atol * capacitance))
     }
 
     // A negative-VH switch has no discrete state. Resolve its finite
