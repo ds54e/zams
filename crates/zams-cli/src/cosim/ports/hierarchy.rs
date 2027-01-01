@@ -520,6 +520,46 @@ pub(super) fn host_types<'a>(words: Words<'a>, top: &str) -> Result<Types<'a>> {
     Ok(types)
 }
 
+// A generate region has no scope of its own. Each begin/end block can
+// hide a port in the entire block, including nested blocks. Keep the
+// delimiters so an adjacent instance still has its original context.
+pub(super) fn visible_to_port<'a>(body: &[&'a str], name: &str) -> Vec<&'a str> {
+    let mut visible: Vec<&str> = Vec::with_capacity(body.len());
+    let mut blocks = Vec::new();
+    for &word in body {
+        if word == "begin" {
+            blocks.push(visible.len() + 1);
+        } else if word == "end" {
+            if let Some(start) = blocks.pop() {
+                let block = match &visible[start..] {
+                    [":", _, rest @ ..] => rest,
+                    rest => rest,
+                };
+                if declares_signal(block, name) {
+                    visible.truncate(start);
+                }
+            }
+        }
+        visible.push(word);
+    }
+    visible
+}
+
+fn declares_signal(block: Words<'_>, name: &str) -> bool {
+    let mut types = Types::new();
+    add_types(declarations(block), &mut types);
+    declarations(block).any(|item| {
+        if let [kind, rest @ ..] = item {
+            // A net may have an arbitrary user-defined element type.
+            if super::net_delay_prefix(&[kind]) {
+                return super::sky130::fields(rest)
+                    .any(|decl| super::declared_name(decl) == Some(name));
+            }
+        }
+        signals(item, &types).any(|(signal, _)| signal == name)
+    })
+}
+
 fn named_block<'a>(body: Words<'a>, name: &str) -> Result<Option<Words<'a>>> {
     let mut matches = scope_tokens(body, Scope::Observe)
         .filter(|&i| body[i..].starts_with(&["begin", ":", name]));

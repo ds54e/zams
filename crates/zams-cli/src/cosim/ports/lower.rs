@@ -108,6 +108,7 @@ pub(super) fn wire<'a>(
             return Err(format!("COSIM-INOUT: generated port {pin} already exists").into());
         }
     }
+    let body = super::hierarchy::visible_to_port(body, name);
     if body
         .split(|w| *w == ";")
         .any(|item| connects_pad(item, name))
@@ -317,6 +318,41 @@ endmodule"#;
         assert_eq!(text.matches("assign p__out =").count(), 2);
         assert!(text.contains("assign seen = p;"));
         assert!(text.contains(r#"$display("assign p = 0;")"#));
+        Ok(())
+    }
+
+    #[test]
+    fn inout_shadowing_is_lexical_and_specific_to_each_pad() -> Result<()> {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io":[
+            {"port":"pad","node":"p"},{"port":"q","node":"q"}]}}}"#;
+        for decl in [r"wire sense = f(q, pad), \pad ;", "tri pad;", "logic pad;"] {
+            let src = format!(
+                "module dut(inout wire pad, q);
+                generate for (genvar i=0; i<1; i++) begin : outer
+                    {decl}
+                    if (1) begin
+                        assign pad = a;
+                        assign q = pad;
+                        child u(.p(pad));
+                    end
+                end : outer
+                if (1) begin : sibling
+                    wire sense = pad;
+                    assign pad = b;
+                end endgenerate
+                assign pad = c;
+                endmodule"
+            );
+            let text = lower(&src, map)?;
+            for expected in [
+                "assign pad = a;",
+                "assign q__out = pad;",
+                "assign pad__out = b;",
+                "assign pad__out = c;",
+            ] {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
         Ok(())
     }
 

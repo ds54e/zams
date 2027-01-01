@@ -1027,3 +1027,43 @@ fn incomplete_or_ambiguous_split_declarations_fail_before_peer_launch() {
         assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.zwf").exists());
     }
 }
+
+#[test]
+fn issue_2174_generate_local_wire_never_drives_the_inout() {
+    let b = Bench::new();
+    b.put("dut.sp", "pad loads\nVdd vdd 0 1.2\nVa a 0 1.2\nVb b 0 0\nRp pad 0 1k\nRy y 0 1k\n.tran 1p 50p\n.end");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"a","node":"a"},{"port":"b","node":"b"}],
+        "d2a":[{"port":"y","node":"y"}],"io":[{"port":"pad","node":"pad"}]}}}"#,
+    );
+    let high = 1.2 * 1000. / 1050.;
+    for (drive, invert, expected) in [("b ? 1'b1 : 1'bz", "", 0.), ("a", "~", high)] {
+        for local in ["inner", "pad"] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1ps
+module sar(input logic a, b, inout wire pad, output wire y);
+  assign pad = {drive};
+  if (1) begin : g
+    wire {local};
+    assign {local} = {invert}a;
+    assign y = {invert}{local};
+  end
+endmodule"
+                ),
+            );
+            b.deterministic_recording(&[]);
+            let mut wave = b.wave("cosim.zwf");
+            for (label, want) in [("v(pad)", expected), ("v(y)", high)] {
+                let got = *column(&mut wave, label).last().unwrap();
+                assert!(
+                    (got - want).abs() < 1e-8,
+                    "{drive}, {local}: {label} = {got}, expected {want}"
+                );
+            }
+        }
+    }
+}
