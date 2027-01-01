@@ -409,6 +409,22 @@ impl Circuit {
                 rails.push((rail.0, law.row.0));
             }
         }
+        // Treat each isolated return as a local ground for quadrature
+        // only. A source from that return to a directly loaded pin must
+        // still get the same current check as in the grounded circuit.
+        let references = self.local_references(&rails);
+        if !references.is_empty() {
+            rails.retain(|&(i, _)| !references.contains(&Node(i)));
+            for (law, _) in self.startup_voltage_sources() {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                for (pin, other) in [(p, n), (n, p)] {
+                    if pin != GROUND && references.contains(&other) {
+                        clamped[pin.0] = true;
+                        rails.push((pin.0, law.row.0));
+                    }
+                }
+            }
+        }
         for (_, p, n) in self.ideal_jumpers() {
             dc.join(p.0.min(ground), n.0.min(ground));
         }
@@ -658,4 +674,23 @@ impl Circuit {
         }
         end
     }
+}
+
+#[test]
+fn issue_2273_quadrature_follows_the_loaded_source() -> crate::Result<()> {
+    for (extra, pin, branch) in [
+        ("", "drive", "vin"),
+        ("Rload ref 0 1k", "ref", "vss"),
+        ("Ibias 0 ref 1m", "ref", "vss"),
+    ] {
+        let c = crate::parse_netlist(&format!(
+            "Vss 0 ref 5\nVin drive ref 0.6\nD1 drive ref dm\n.model dm d\n{extra}"
+        ))?;
+        assert_eq!(
+            c.prescribed_current_rows(),
+            [(c.node(pin).unwrap().0, c.branch(branch).unwrap().0)],
+            "{extra}"
+        );
+    }
+    Ok(())
 }

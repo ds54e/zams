@@ -440,6 +440,69 @@ impl Circuit {
             .collect()
     }
 
+    // The local KCL chord sees every nonlinear load on a return rail.
+    // If its source is the component's only ground tie, those currents
+    // cancel in the component sum. They cannot bend the source current.
+    pub(super) fn local_references(&self, rails: &[(usize, usize)]) -> BTreeSet<Node> {
+        let c = &self.core;
+        // Only use the cut for known, current-conserving terminal stamps.
+        if rails.is_empty()
+            || self.has_storage()
+            || self.traits().osdi
+            || c.devices.len() != c.bjts.len() + c.mos1_group.len()
+            || c.controlled_sources != 0
+            || !c.numerical_shunts.is_empty()
+        {
+            return BTreeSet::new();
+        }
+        let ground = c.init.len();
+        let mut sets = Components::new(ground + 1);
+        let mut candidate = vec![false; ground];
+        for &(_, j) in rails {
+            candidate[j] = true;
+        }
+        // Use physical resistors to identify additional return paths.
+        // In particular a BJT's unused substrate can have a GMIN stamp
+        // to ground. It remains in the solve but is affine on the chord.
+        for &(p, n, _) in &c.resistors {
+            sets.join(p.0.min(ground), n.0.min(ground));
+        }
+        for law in &c.kvl {
+            if !candidate[law.row.0] {
+                let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+        }
+        self.visit_connections(|stamp, pins| {
+            let mut first = None;
+            for (row, &pin) in pins.iter().enumerate() {
+                match stamp {
+                    Stamp::Linear(_) => return,
+                    Stamp::Device(i)
+                        if !(0..pins.len()).any(|j| c.devices[i].0.resist_entry(row, j)) =>
+                    {
+                        continue
+                    }
+                    _ => {}
+                }
+                let index = pin.0.min(ground);
+                sets.join(*first.get_or_insert(index), index);
+            }
+        });
+        let mut ties = vec![0; ground + 1];
+        for &(i, _) in rails {
+            ties[sets.root(i)] += 1;
+        }
+        let reference = sets.root(ground);
+        rails
+            .iter()
+            .filter_map(|&(i, _)| {
+                let root = sets.root(i);
+                (root != reference && ties[root] == 1).then_some(Node(i))
+            })
+            .collect()
+    }
+
     // A branch with an otherwise resistive KCL row can follow the
     // interpolated voltages after a restart. A resistor may lead to a
     // switched or reactive load, so propagate vetoes through resistors
