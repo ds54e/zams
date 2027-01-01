@@ -817,12 +817,13 @@ impl ControlBlock {
                 return Ok(());
             }
             if invocation.sequential {
-                // Use the ordinary RAW destination checks and staging for the
-                // ngspice default, including any explicit CLI override.
+                // Keep a bare write in the executable program. Its destination
+                // depends on rawfile at execution time. The static schedule
+                // still needs a write marker for guarded output checks.
+                block.program.push((origin.clone(), command.clone()));
                 if command.eq_ignore_ascii_case("write") {
                     command.push_str(" rawspice.raw");
                 }
-                block.program.push((origin.clone(), command.clone()));
                 let (cmd, args) = split(&command);
                 match lowercase(cmd).as_ref() {
                     "let" | "unlet" | "echo" | "print" | "setplot" | "destroy" | "alter"
@@ -1221,6 +1222,12 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
                 if set && matches!(lowercase(v).as_ref(), "degrees" | "radians") =>
             {
                 settings.push((key.into_owned(), Some((*v).to_owned())));
+            }
+            ("nfreqs", [_, "=", value]) if set && invocation.sequential => {
+                if !value.contains('$') {
+                    crate::four::control_harmonics(value)?;
+                }
+                settings.push((key.into_owned(), Some((*value).to_owned())));
             }
             ("num_threads", [_, "=", v]) if set => {
                 // The batch VM validates this setting when it executes. Single-analysis

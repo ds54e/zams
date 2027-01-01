@@ -16,6 +16,25 @@ four integrates each dense step with Hermite quadrature. fft samples dense outpu
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";
 pub(super) const DEFAULT_HARMONICS: usize = 9;
+const MAX_HARMONICS: usize = 1024;
+
+/// ngspice counts DC as one frequency. The projection takes the highest index.
+pub(crate) fn control_harmonics(value: &str) -> Result<usize> {
+    value
+        .trim_matches(['\'', '"'])
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (2..=MAX_HARMONICS + 1).contains(&n))
+        .map(|n| n - 1)
+        .ok_or_else(|| {
+            format!(
+                "nfreqs requires an integer from 2 through {}",
+                MAX_HARMONICS + 1
+            )
+            .into()
+        })
+}
+
 // A 2^24-point complex buffer occupies 256 MiB. Check the size before
 // allocation even on systems that overcommit virtual memory.
 pub(crate) const MAX_FFT_SAMPLES: usize = 1 << 24;
@@ -81,7 +100,7 @@ impl Request {
     }
 
     fn check_harmonics(&self, harmonics: usize) -> Result<()> {
-        if !(1..=1024).contains(&harmonics) {
+        if !(1..=MAX_HARMONICS).contains(&harmonics) {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
         if !(self.hz * harmonics as f64).is_finite() {
@@ -197,19 +216,20 @@ impl Trace {
     pub fn reading(
         &self,
         request: &Request,
+        harmonics: usize,
         start: f64,
         stop: f64,
         min_step: f64,
     ) -> Result<Reading> {
-        request.check_harmonics(DEFAULT_HARMONICS)?;
+        request.check_harmonics(harmonics)?;
         let start = request.window_start(start, stop)?;
-        let dt = request.resolution(DEFAULT_HARMONICS, 0., stop, min_step)?;
+        let dt = request.resolution(harmonics, 0., stop, min_step)?;
         let mut reading = Reading::new(
             request,
-            DEFAULT_HARMONICS,
+            harmonics,
             (start, self.label.clone(), self.nodes),
             stop,
-            Projection::Hermite(vec![Z::default(); DEFAULT_HARMONICS + 1]),
+            Projection::Hermite(vec![Z::default(); harmonics + 1]),
         );
         let first = self
             .segments

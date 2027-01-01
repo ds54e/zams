@@ -581,6 +581,15 @@ impl State {
                         .or_default()
                         .extend(values.into_iter().map(str::to_ascii_lowercase));
                 }
+            } else if cmd == "unset"
+                && args
+                    .split_whitespace()
+                    .any(|k| k.eq_ignore_ascii_case("nfreqs"))
+            {
+                probe_choices
+                    .entry("nfreqs".into())
+                    .or_default()
+                    .insert((crate::four::DEFAULT_HARMONICS + 1).to_string());
             } else if cmd == "set" {
                 if let Ok(fields) = crate::front::comma_fields(args) {
                     for assignment in fields.windows(3) {
@@ -1329,6 +1338,9 @@ impl State {
                 }
                 _ if !value.is_empty() => {
                     // Preserve list and scalar delimiters until substitution.
+                    if k.eq_ignore_ascii_case("nfreqs") {
+                        crate::four::control_harmonics(value)?;
+                    }
                     self.budget.reserve(0, 0, k.len() + value.len())?;
                     self.strings.insert(k.to_ascii_lowercase(), value.into());
                 }
@@ -1970,7 +1982,13 @@ impl Session<'_> {
                 )
             };
             let mut plot = empty();
-            source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
+            source.record_fourier(
+                &expanded,
+                vm.harmonics()?,
+                &mut run,
+                &mut plot,
+                &mut self.plan.failure,
+            )?;
             let point = source.point;
             let mut data = Data {
                 point,

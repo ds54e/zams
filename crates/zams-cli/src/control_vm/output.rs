@@ -487,7 +487,16 @@ impl State {
         plots: &mut Vec<Plot>,
         destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
-        let (file, rest) = cards::file_arg(args)?;
+        let (file, rest) = if cmd == "write" && args.is_empty() {
+            (
+                self.strings
+                    .get("rawfile")
+                    .map_or("rawspice.raw", |path| unquote_word(path)),
+                "",
+            )
+        } else {
+            cards::file_arg(args)?
+        };
         // Without appendwrite, replace each destination once per command.
         let mut append = |path: &Path| self.append || !destinations.insert(path.to_owned());
         if cmd == "write" {

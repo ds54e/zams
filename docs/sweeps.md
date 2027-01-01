@@ -60,6 +60,8 @@ For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.cont
 .endc
 ```
 
+`set nfreqs=30` requests DC and harmonics 1 through 29 for `fourier`. The count includes DC and must be an integer from 2 through 1025. `unset nfreqs` restores the default of 10. A bare `write` uses the current `rawfile` setting, for example `set rawfile=ripple.raw`. The default after `unset rawfile` is `rawspice.raw`. An explicit `write FILE` takes precedence.
+
 The `fourier` command uses the last complete period of the selected transient. After `tran`, you can select probes with literal `set` or `foreach` values. If `meas tran` returns a period in `per`, use `let f0 = 1/per` followed by `fourier $&f0 v(out)` to analyze each plot at its measured frequency. Later edits, temperature changes and `reset` leave the waveform intact. The transient stays current for subsequent commands.
 
 Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `print p` and `echo "result = $&p"` report each plot in run order, including when redirected with `>` or `>>`. A literal message or a list of explicitly named vectors such as `print op1.p op2.p` prints once. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot. A nested `dc` keeps all curves in one plot, including resistor and temperature sweeps. The vector `outer_value` gives the outer coordinate of each sample.

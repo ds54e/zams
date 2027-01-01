@@ -1,7 +1,7 @@
 //! Bind probes while each circuit is live. A known frequency only needs
 //! an accumulator. A late frequency needs the probe's committed dense steps.
 use super::*;
-use crate::four::{Reading, Request, Spectrum, Trace, DEFAULT_HARMONICS};
+use crate::four::{control_harmonics, Reading, Request, Spectrum, Trace, DEFAULT_HARMONICS};
 use std::collections::btree_map::Entry;
 
 // Use the bound frequency and one probe per entry. A loop can select a
@@ -23,6 +23,12 @@ fn request(hz: f64, probe: &str) -> Result<Request> {
 }
 
 impl State {
+    pub(super) fn harmonics(&self) -> Result<usize> {
+        self.strings
+            .get("nfreqs")
+            .map_or(Ok(DEFAULT_HARMONICS), |v| control_harmonics(v))
+    }
+
     pub(in crate::batch_plan) fn projections(
         &mut self,
         deck: &LoadedDeck,
@@ -32,6 +38,14 @@ impl State {
         let (_, stop) = deck.tran.ok_or("missing .tran")?;
         let mut projections = Projections::new();
         let mut traces = BTreeMap::new();
+        let harmonics = self.harmonics()?;
+        // A later set, unset or loop can select a different count on this
+        // same plot. Retain dense steps just as for a late fundamental.
+        let late_count = self.probe_choices.get("nfreqs").is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|v| control_harmonics(v).ok() != Some(harmonics))
+        });
         for text in &self.four_commands {
             // Skip malformed commands here. Report errors only if the
             // command executes and actually selects this transient.
@@ -41,7 +55,7 @@ impl State {
             let Some((freq, probes)) = fields.split_first() else {
                 continue;
             };
-            let hz = if freq.contains('$') {
+            let hz = if late_count || freq.contains('$') {
                 None
             } else if let Ok(hz) = crate::front::bound_value(freq, &deck.parameters) {
                 Some(hz)
@@ -68,10 +82,9 @@ impl State {
                         continue;
                     };
                     let probe = &slot.key().1;
-                    self.budget
-                        .reserve(0, 2 * (DEFAULT_HARMONICS + 1), probe.len())?;
+                    self.budget.reserve(0, 2 * (harmonics + 1), probe.len())?;
                     let reading = request(hz, probe).and_then(|r| {
-                        Reading::start(&r, DEFAULT_HARMONICS, false, deck, stop, circuit, config)
+                        Reading::start(&r, harmonics, false, deck, stop, circuit, config)
                     });
                     slot.insert(reading);
                 }
@@ -128,6 +141,7 @@ impl Data {
     pub(super) fn record_fourier(
         &self,
         args: &str,
+        harmonics: usize,
         run: &mut Run,
         plot: &mut Plot,
         failure: &mut Exit,
@@ -159,6 +173,7 @@ impl Data {
                     .map_err(|e| e.to_string())?;
                 let reading = trace.reading(
                     &request,
+                    harmonics,
                     self.accepted.start,
                     fourier.stop,
                     fourier.min_step,
