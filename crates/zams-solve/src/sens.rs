@@ -1517,6 +1517,8 @@ impl Circuit {
         ac: bool,
         devices: impl Iterator<Item = &'a (String, Device)>,
     ) -> Result<Partials> {
+        #[cfg(test)]
+        crate::profiling::count(|c| &mut c.partial_collections);
         let mut parts = Partials::default();
         let ground = (GROUND, GROUND);
         let mut inductors = std::collections::BTreeMap::new();

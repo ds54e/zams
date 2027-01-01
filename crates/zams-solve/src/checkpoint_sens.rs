@@ -302,6 +302,54 @@ pub struct CheckpointSensitivity {
 }
 
 impl CheckpointSensitivity {
+    pub(super) fn storage(sim: &Simulator, buffered: usize, peak: usize) -> (Self, usize) {
+        let state_bytes = size_of_val(sim.x.as_ref());
+        // At most two implicit samples per step and one outstanding anchor
+        // per device per saved boundary. A certified sample also retains the
+        // stage's two solve weights separately from native history.
+        let mut stage_bytes = 0;
+        let mut anchor_bytes = 0;
+        if let Some(config) = sim.circuit.tral {
+            for layout in sim.circuit.core.layouts.iter() {
+                let rows = layout.rows().len();
+                stage_bytes += size_of::<Latent>()
+                    + 2 * rows * size_of::<f64>()
+                    + layout.entries().count() * size_of::<AffineTerm>();
+                anchor_bytes += size_of::<usize>() + rows * size_of::<(usize, f64)>();
+            }
+            if config.certify {
+                stage_bytes += 2 * state_bytes;
+            }
+        }
+        let result = Self {
+            voltage: 0.,
+            gradients: Vec::new(),
+            forward_steps: 0,
+            configured_method: sim.config.method,
+            tral: sim.circuit.tral,
+            adaptive: sim.config.adaptive,
+            grid: Vec::new(),
+            reverse_stages: 0,
+            replayed_steps: 0,
+            peak_checkpoints: peak,
+            // Later windows never exceed the first window. A frame holds up
+            // to four states (older, left, stage, end). Each of two samples can
+            // hold its state plus two weights per unknown.
+            peak_buffered_steps: buffered,
+            peak_replay_window: 0,
+            window_bytes: buffered
+                * (size_of::<Frame>() + 2 * (size_of::<Sample>() + stage_bytes) + 10 * state_bytes),
+            checkpoint_bytes: peak
+                * (size_of::<SimSnapshot>()
+                    + state_bytes
+                    + size_of_val(sim.accepted_charge())
+                    + size_of_val(sim.accepted_qdot())),
+            peak_boundaries: 0,
+            boundary_bytes: 0,
+        };
+        (result, anchor_bytes)
+    }
+
     /// Evaluate a perturbed circuit on the recorded mesh. TRAL replay
     /// requests the recorded steps through the ordinary controller and
     /// rejects changes to the mesh, stencil or affine device path.
@@ -949,7 +997,7 @@ impl Tape {
 
 // Move the dense stage directly out of its frame. Converting its Vec
 // to an Arc would allocate and copy the state at every TR-BDF2 midpoint.
-enum SampleState {
+pub(super) enum SampleState {
     Dc(Arc<[f64]>),
     Endpoint(Arc<[f64]>),
     Stage(Vec<f64>),
@@ -966,13 +1014,13 @@ impl std::ops::Deref for SampleState {
     }
 }
 
-struct Sample {
-    tral: TralStage,
-    affine: Option<Vec<(f64, f64)>>,
-    t: f64,
-    x: SampleState,
-    ramp_start: Option<f64>,
-    weights: Vec<(f64, f64)>,
+pub(super) struct Sample {
+    pub(super) tral: TralStage,
+    pub(super) affine: Option<Vec<(f64, f64)>>,
+    pub(super) t: f64,
+    pub(super) x: SampleState,
+    pub(super) ramp_start: Option<f64>,
+    pub(super) weights: Vec<(f64, f64)>,
 }
 
 impl Sample {
@@ -1816,14 +1864,25 @@ struct Sweep<'a> {
     stop: f64,
     budget: usize,
     objective: Measurement,
-    single_stamps: bool,
-    columns: Vec<Column>,
+    columns: Columns,
     result: CheckpointSensitivity,
 }
 
-impl Sweep<'_> {
-    fn contract(&mut self, samples: &[Sample]) -> Result<()> {
-        let workers = self.sim.config.osdi_workers;
+// Both replay schedules keep the same running sums across window boundaries.
+pub(super) struct Columns {
+    single_stamps: bool,
+    columns: Vec<Column>,
+}
+
+impl Columns {
+    pub(super) fn gradients(self) -> Vec<DcMismatchDerivative> {
+        self.columns
+            .into_iter()
+            .map(|column| column.value)
+            .collect()
+    }
+
+    pub(super) fn contract(&mut self, samples: &[Sample], workers: usize) -> Result<()> {
         // A single linear stamp is just a few scalar operations. Budget
         // lanes by sample visits, keeping expensive device columns independent.
         let grain = if self.single_stamps {
@@ -1841,6 +1900,12 @@ impl Sweep<'_> {
             Ok(())
         })?;
         Ok(())
+    }
+}
+
+impl Sweep<'_> {
+    fn contract(&mut self, samples: &[Sample]) -> Result<()> {
+        self.columns.contract(samples, self.sim.config.osdi_workers)
     }
 
     fn initial(&mut self, t: f64, x: Arc<[f64]>, mut initial: Pullback, dc: bool) -> Result<()> {
@@ -2184,13 +2249,24 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     schedule: CheckpointSchedule,
     mos1: &BTreeMap<String, Mos1Instance>,
 ) -> Result<CheckpointSensitivity> {
+    let (objective, columns) = prepare(sim, stop, objective, params, mos1)?;
+    solve_grid(sim, stop, objective, schedule, columns)
+}
+
+pub(super) fn prepare(
+    sim: &Simulator,
+    stop: f64,
+    objective: TransientObjective,
+    params: &[TransientParameter],
+    mos1: &BTreeMap<String, Mos1Instance>,
+) -> Result<(Measurement, Columns)> {
     let n = sim.x.len();
     if !sim.time.is_finite() || !stop.is_finite() || stop <= sim.time {
         return Err(error(
             "invalid checkpointed interval: expected finite start < stop",
         ));
     }
-    let mut objective = Measurement::new(objective, sim.time, stop, n)?;
+    let objective = Measurement::new(objective, sim.time, stop, n)?;
     if sim.config.osdi_workers == 0 {
         return Err(error("invalid checkpointed output or worker count"));
     }
@@ -2218,7 +2294,24 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         .iter()
         .map(|p| Column::prepare(&sim.circuit, &catalog, p, mos1))
         .collect::<Result<Vec<_>>>()?;
-    drop(catalog);
+    Ok((
+        objective,
+        Columns {
+            single_stamps: columns.iter().all(|c| c.single_stamp),
+            columns,
+        },
+    ))
+}
+
+pub(super) fn solve_grid(
+    sim: &mut Simulator,
+    stop: f64,
+    mut objective: Measurement,
+    schedule: CheckpointSchedule,
+    columns: Columns,
+) -> Result<CheckpointSensitivity> {
+    let n = sim.x.len();
+    let dc = sim.at_initial_dc();
     let mut trace = TralTrace::new(sim)?;
     if !sim.circuit.tral_enabled() && sim.config.tral.is_none() {
         sim.prepare_adjoint_replay()?;
@@ -2238,51 +2331,12 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     if marks.is_empty() {
         return Err(error("missing initial checkpoint for transient adjoint"));
     }
-    let state_bytes = size_of_val(sim.x.as_ref());
-    // At most two implicit samples per step and one outstanding anchor
-    // per device per saved boundary. A certified sample also retains the
-    // stage's two solve weights separately from native history.
-    let mut stage_bytes = 0;
-    let mut anchor_bytes = 0;
-    if let Some(config) = sim.circuit.tral {
-        for layout in sim.circuit.core.layouts.iter() {
-            let rows = layout.rows().len();
-            stage_bytes += size_of::<Latent>()
-                + 2 * rows * size_of::<f64>()
-                + layout.entries().count() * size_of::<AffineTerm>();
-            anchor_bytes += size_of::<usize>() + rows * size_of::<(usize, f64)>();
-        }
-        if config.certify {
-            stage_bytes += 2 * state_bytes;
-        }
-    }
     let budget = schedule.max_checkpoints;
-    let result = CheckpointSensitivity {
-        voltage: objective.value()?,
-        gradients: Vec::new(),
-        forward_steps: steps,
-        configured_method: sim.config.method,
-        tral: sim.circuit.tral,
-        adaptive: sim.config.adaptive,
-        grid,
-        reverse_stages: 0,
-        replayed_steps: 0,
-        peak_checkpoints: peak,
-        // Later windows never exceed the first window. A frame holds up
-        // to four states (older, left, stage, end). Each of two samples can
-        // hold its state plus two weights per unknown.
-        peak_buffered_steps: steps.min(budget),
-        peak_replay_window: 0,
-        window_bytes: steps.min(budget)
-            * (size_of::<Frame>() + 2 * (size_of::<Sample>() + stage_bytes) + 10 * state_bytes),
-        checkpoint_bytes: peak
-            * (size_of::<SimSnapshot>()
-                + state_bytes
-                + size_of_val(sim.accepted_charge())
-                + size_of_val(sim.accepted_qdot())),
-        peak_boundaries: 0,
-        boundary_bytes: 0,
-    };
+    let (mut result, anchor_bytes) = CheckpointSensitivity::storage(sim, steps.min(budget), peak);
+    result.voltage = objective.value()?;
+    result.forward_steps = steps;
+    result.grid = grid;
+    let state_bytes = size_of_val(sim.x.as_ref());
     // Keep the accepted caller state in place. The reverse workspace
     // starts from the entry mark and uses the same B snapshot slots.
     let mut replay;
@@ -2305,7 +2359,6 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         stop,
         budget,
         objective,
-        single_stamps: columns.iter().all(|c| c.single_stamp),
         columns,
         result,
     };
@@ -2364,11 +2417,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         sweep.contract(&tape.samples)?;
     }
     sweep.result.boundary_bytes = sweep.result.peak_boundaries * (6 * state_bytes + anchor_bytes);
-    sweep.result.gradients = sweep
-        .columns
-        .into_iter()
-        .map(|column| column.value)
-        .collect();
+    sweep.result.gradients = sweep.columns.gradients();
     Ok(sweep.result)
 }
 

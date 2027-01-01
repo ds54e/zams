@@ -2,10 +2,13 @@
 //! digest. No accepted-step record has to survive its replay window.
 use super::*;
 use crate::adjoint::{AdjointPool, TransientParameter};
-use crate::checkpoint_sens::{AnchorAdjoints, NativeColumn, TralStage, TralStep, TralTrace};
+use crate::checkpoint_sens::{
+    self, AnchorAdjoints, Columns, Sample, SampleState, TralStage, TralStep, TralTrace,
+    TransientObjective,
+};
 use crate::{
-    checkpointed_transient_sensitivity, fnv1a, hash_state, CheckpointSchedule,
-    CheckpointSensitivity, DenseStep, Method, SimSnapshot, Simulator, FNV_OFFSET, GAMMA,
+    fnv1a, hash_state, CheckpointSchedule, CheckpointSensitivity, DenseStep, Method, SimSnapshot,
+    Simulator, FNV_OFFSET, GAMMA,
 };
 use std::sync::Arc;
 
@@ -228,17 +231,7 @@ struct Boundary {
     anchors: AnchorAdjoints,
 }
 
-struct Sample {
-    time: f64,
-    x: Arc<[f64]>,
-    flags: u32,
-    weights: Vec<(f64, f64)>,
-    tral: TralStage,
-    affine: Option<Vec<(f64, f64)>>,
-    ramp_start: Option<f64>,
-}
-
-struct Sweep<'a> {
+struct Sweep {
     replay: Replay,
     circuit: Circuit,
     pool: AdjointPool,
@@ -246,12 +239,12 @@ struct Sweep<'a> {
     last_alpha: Option<f64>,
     reverse_order: bool,
     work: Vec<f64>,
-    params: &'a [TransientParameter],
+    columns: Columns,
     result: CheckpointSensitivity,
     dc: bool,
 }
 
-impl Sweep<'_> {
+impl Sweep {
     fn solve_stage(
         &mut self,
         pull: &mut Pullback,
@@ -345,13 +338,15 @@ impl Sweep<'_> {
             )?;
             if contract {
                 samples.push(Sample {
-                    time: step.end,
-                    x: step.last,
-                    flags: abi::ANALYSIS_TRAN,
+                    t: step.end,
+                    x: SampleState::Endpoint(step.last),
                     weights: end.weights,
                     tral: tral.end,
                     affine,
-                    ramp_start: Some(step.start),
+                    ramp_start: (self.replay.sim.config.method == Method::BackwardEuler
+                        && self.replay.sim.config.adaptive
+                        && self.replay.sim.config.noise_seed().is_none())
+                    .then_some(step.start),
                 });
             }
             let left = jacobians(step.start, &step.first)?;
@@ -375,9 +370,8 @@ impl Sweep<'_> {
                     seed.current.history(&left, &mid.rhs, alpha, 1.);
                     if contract {
                         samples.push(Sample {
-                            time,
-                            x: step.stage.into(),
-                            flags: abi::ANALYSIS_TRAN,
+                            t: time,
+                            x: SampleState::Stage(step.stage),
                             weights: mid.weights,
                             tral: tral.middle,
                             affine,
@@ -426,11 +420,10 @@ impl Sweep<'_> {
             return Err(error("non-finite checkpointed adjoint at entry"));
         }
         let mut samples = Vec::new();
-        let mut add = |weights, flags| {
+        let mut add = |weights, x| {
             samples.push(Sample {
-                time: entry.time,
-                x: entry.x.clone(),
-                flags,
+                t: entry.time,
+                x,
                 weights,
                 tral: TralStage::default(),
                 affine: None,
@@ -444,68 +437,19 @@ impl Sweep<'_> {
                 .solve_transpose(&mut seed.current.rhs, &mut self.work)?;
             add(
                 seed.current.rhs.iter().map(|l| (-l, 0.)).collect(),
-                abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
+                SampleState::Dc(entry.x.clone()),
             );
         }
         add(
             std::mem::take(&mut seed.current.weights),
-            abi::ANALYSIS_TRAN,
+            SampleState::Endpoint(entry.x.clone()),
         );
         self.contract(&samples)
     }
 
     fn contract(&mut self, samples: &[Sample]) -> Result<()> {
-        let c = &self.circuit;
-        let params = self.params;
-        let cfg = &self.replay.sim.config;
-        crate::linear::parallel(&mut self.result.gradients, cfg.osdi_workers, 1, |i, g| {
-            let param = &params[i];
-            if let TransientParameter::Osdi(spec) = param {
-                let mut column = NativeColumn::new(c, spec)?;
-                for s in samples {
-                    column.add(
-                        &s.x,
-                        s.time,
-                        s.flags,
-                        &s.weights,
-                        Some((&s.tral, s.affine.as_deref())),
-                        &mut g.derivative,
-                    )?;
-                }
-            } else if let Some((unit, p, n)) = pulse_axis(c, param) {
-                let ramp = cfg.method == Method::BackwardEuler
-                    && cfg.adaptive
-                    && cfg.noise_seed().is_none()
-                    && c.euler_ramp_plate(p, n);
-                for s in samples {
-                    let weight = |node: Node| {
-                        if node == GROUND {
-                            (0., 0.)
-                        } else {
-                            s.weights[node.0]
-                        }
-                    };
-                    let (fp, qp) = weight(c.residual_row(p));
-                    let (fn_, qn) = weight(c.residual_row(n));
-                    let pair = |df| (fp - fn_) * df + (qp - qn) * 0.;
-                    let correction = s
-                        .ramp_start
-                        .filter(|_| ramp)
-                        .map_or(0., |t| -0.5 * unit.slope(t) * (s.time - t));
-                    g.derivative += pair(-unit.value(s.time)) - pair(correction);
-                }
-            } else {
-                let points = samples
-                    .iter()
-                    .map(|s| (s.time, s.x.as_ref(), s.flags, s.weights.as_slice()));
-                *g = c.accumulate_transient::<true>(param, points, g.derivative)?;
-            }
-            if !g.derivative.is_finite() {
-                return Err(error("non-finite transient parameter gradient"));
-            }
-            Ok(())
-        })?;
-        Ok(())
+        self.columns
+            .contract(samples, self.replay.sim.config.osdi_workers)
     }
 
     // Fixed grids sum in chronological order. Retain at most two seeds per
@@ -544,23 +488,6 @@ impl Sweep<'_> {
     }
 }
 
-fn pulse_axis(c: &Circuit, param: &TransientParameter) -> Option<(Source, Node, Node)> {
-    let TransientParameter::Primitive(name) = param else {
-        return None;
-    };
-    let key = name.to_ascii_lowercase();
-    let (base, axis @ ("lo" | "hi")) = key.rsplit_once('.')? else {
-        return None;
-    };
-    let (p, n, Source::Pulse(mut unit)) = c.core.sources[c.core.named_sources.get(base)?.index]
-    else {
-        return None;
-    };
-    unit.lo = f64::from(axis == "lo");
-    unit.hi = 1. - unit.lo;
-    Some((Source::Pulse(unit), p, n))
-}
-
 pub(super) fn solve(
     sim: &mut Simulator,
     stop: f64,
@@ -569,29 +496,15 @@ pub(super) fn solve(
     width: usize,
 ) -> Result<CheckpointSensitivity> {
     let schedule = CheckpointSchedule::new(width)?;
-    if !sim.time.is_finite() || !stop.is_finite() || stop <= sim.time {
-        return Err(error(
-            "invalid checkpointed interval: expected finite start < stop",
-        ));
-    }
-    crate::adjoint::check_adjoint_start(sim)?;
-    sim.circuit.check_checkpointed_adjoint()?;
-    if sim.config.white_noise_seed.is_some() {
-        return Err(error("checkpointed adjoint does not support noise"));
-    }
-    if sim.config.osdi_workers == 0 || output.0 >= sim.x.len() {
-        return Err(error("invalid checkpointed output or worker count"));
-    }
-    // Check the terminal contraction path before even the lookahead.
-    // The grid API below prepares its own parameter columns.
-    for param in params {
-        if let TransientParameter::Osdi(spec) = param {
-            NativeColumn::new(&sim.circuit, spec)?;
-        } else if pulse_axis(&sim.circuit, param).is_none() {
-            sim.circuit
-                .accumulate_transient::<true>(param, std::iter::empty(), 0.)?;
-        }
-    }
+    // Resolve each parameter before lookahead. Both schedules reuse the
+    // routed stamps, including every row of coupled winding derivatives.
+    let (objective, columns) = checkpoint_sens::prepare(
+        sim,
+        stop,
+        TransientObjective::Terminal(output),
+        params,
+        &Default::default(),
+    )?;
     if !sim.circuit.tral_enabled() && sim.config.tral.is_none() {
         sim.prepare_adjoint_replay()?;
     }
@@ -599,8 +512,7 @@ pub(super) fn solve(
     // its complete frozen grid. The caller follows its normal forward path.
     let entry = sim.snapshot()?;
     let mut probe = sim.replay(&entry)?;
-    let first = probe.step(stop)?.0.end;
-    for _ in 1..width {
+    for _ in 0..width {
         if probe.time == stop {
             break;
         }
@@ -608,25 +520,11 @@ pub(super) fn solve(
         probe.recycle_step(step);
     }
     if probe.time == stop {
-        return checkpointed_transient_sensitivity(sim, stop, output, params, schedule);
+        return checkpoint_sens::solve_grid(sim, stop, objective, schedule, columns);
     }
-    // Get nominal values, integration fields and per-step byte counts
-    // from the grid API on the first accepted interval. No state or
-    // partial derivative from this probe enters the terminal sweep.
-    probe.restore(&entry)?;
-    let mut result = checkpointed_transient_sensitivity(
-        &mut probe,
-        first,
-        output,
-        params,
-        CheckpointSchedule::new(1)?,
-    )?;
     drop(probe);
-    result.grid = Vec::new();
-    result.reverse_stages = 0;
-    for g in &mut result.gradients {
-        g.derivative = 0.;
-    }
+    // Start with per-frame storage and scale by the measured high-water marks.
+    let (mut result, _) = CheckpointSensitivity::storage(sim, 1, 1);
     let dc = sim.at_initial_dc();
     let reverse_order = sim.config.adaptive
         || ((sim.circuit.tral_enabled() || sim.config.tral.is_some()) && sim.needs_window_replay());
@@ -656,7 +554,7 @@ pub(super) fn solve(
         last_alpha: None,
         reverse_order,
         work: vec![0.; n],
-        params,
+        columns,
         result,
         dc,
     };
@@ -671,6 +569,7 @@ pub(super) fn solve(
     sweep.result.peak_buffered_steps = sweep.result.peak_replay_window;
     sweep.result.window_bytes *= sweep.result.peak_buffered_steps;
     sweep.result.checkpoint_bytes *= sweep.result.peak_checkpoints;
+    sweep.result.gradients = sweep.columns.gradients();
     Ok(sweep.result)
 }
 

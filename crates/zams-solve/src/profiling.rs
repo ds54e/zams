@@ -355,6 +355,8 @@ mod counters {
         pub watchdog_backtracks: u64,
         /// Full residual samples during SCC initialization and line searches.
         pub scc_evals: u64,
+        #[cfg(test)]
+        pub(crate) partial_collections: u64,
         pub eval_ns: u64,
         pub scatter_ns: u64,
         /// Includes numeric refactorization.
@@ -406,6 +408,10 @@ mod counters {
                 .watchdog_backtracks
                 .saturating_add(other.watchdog_backtracks);
             self.scc_evals = self.scc_evals.saturating_add(other.scc_evals);
+            #[cfg(test)]
+            {
+                self.partial_collections += other.partial_collections;
+            }
             self.eval_ns = self.eval_ns.saturating_add(other.eval_ns);
             self.scatter_ns = self.scatter_ns.saturating_add(other.scatter_ns);
             self.lu_factor_ns = self.lu_factor_ns.saturating_add(other.lu_factor_ns);

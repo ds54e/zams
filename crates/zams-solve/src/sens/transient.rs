@@ -636,6 +636,46 @@ J1 out in 0 nj
     }
 
     #[test]
+    fn rc_ladder_collects_partials_once_across_terminal_windows() -> Result<()> {
+        let mut deck = String::from("V1 n0 0 sin(1 0.1 1meg)\n");
+        let mut params = Vec::new();
+        for i in 0..128 {
+            let j = i + 1;
+            deck.push_str(&format!("R{i} n{i} n{j} 1\nC{i} n{j} 0 1f\n"));
+            for name in [format!("r{i}"), format!("c{i}")] {
+                params.push(DcMismatchParameter::Primitive(name));
+            }
+        }
+        let c = crate::parse_netlist(&(deck + "Rl n128 0 1k"))?;
+        let out = c.node("n1").unwrap();
+        let h = 2_f64.powi(-26);
+        let stop = 24. * h;
+        let start = |threads| Simulator::new(c.clone(), fixed_steps(h, threads), vec![], true);
+        let reference = checkpointed_transient_sensitivity(
+            &mut start(1)?,
+            stop,
+            out,
+            &params,
+            CheckpointSchedule::new(64)?,
+        )?;
+        for threads in [1, 4] {
+            for width in [4, 64] {
+                let mut sim = start(threads)?;
+                let mut timings = crate::profiling::StageTimings::default();
+                let run =
+                    timings.measure(|| terminal::solve(&mut sim, stop, out, &params, width))?;
+                // Count real full-vector preparations, including preflight.
+                assert_eq!(timings.counters.partial_collections, 1);
+                if width == 4 {
+                    assert_bounded(&run, width);
+                }
+                assert_same(&run, &reference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn two_and_three_checkpoints_fill_the_local_budget() -> Result<()> {
         let c = crate::parse_netlist("V1 in 0 PWL(0 0 1n 1)\nR1 in out 1k\nC1 out 0 1p")?;
         let out = c.node("out").unwrap();

@@ -797,6 +797,40 @@ C2 out 0 0.6p
 }
 
 #[test]
+fn rc_ladder_terminal_csv_matches_explicit_checkpoints() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("rc.sp");
+    let mut deck = String::from("RC ladder\nV1 n0 0 sin(1 0.1 1meg)\n");
+    for i in 0..64 {
+        let j = i + 1;
+        deck.push_str(&format!("R{i} n{i} n{j} 1\nC{i} n{j} 0 1f\n"));
+    }
+    std::fs::write(&path, deck + "Rl n64 0 1k\n.tran 20n 2u\n.end")?;
+    let csv = |workers, checkpoints: Option<&str>| -> Result<Vec<u8>> {
+        let mut flags = Flags::from([
+            ("--analysis".into(), "tran".into()),
+            ("--probe".into(), "v(n1)".into()),
+        ]);
+        if let Some(budget) = checkpoints {
+            flags.insert("--checkpoints".into(), budget.into());
+        }
+        let mut deck = crate::deck::load_transient_deck(&path, &flags)?;
+        let mut table = Table::for_flags(&flags)?;
+        run(&mut deck, &flags, &mut table, workers)?;
+        let mut output = Vec::new();
+        table.write(&mut output)?;
+        Ok(output)
+    };
+    let expected = csv(1, Some("64"))?;
+    assert_eq!(std::str::from_utf8(&expected)?.lines().count(), 131);
+    for workers in [1, 4] {
+        assert_eq!(csv(workers, None)?, expected);
+        assert_eq!(csv(workers, Some("2"))?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn checkpoint_flags_select_the_terminal_adjoint() -> Result<()> {
     let mut flags = Flags::from([("--probe".into(), "v(out)".into())]);
     assert!(transient_request(&flags)?.is_none());
