@@ -164,10 +164,17 @@ impl AcOutput {
         label: &str,
         source: Option<&str>,
     ) -> Result<Self> {
-        let Some(name) = deck.saves.first_terminal(label) else {
+        let Some((name, pin)) = deck.saves.terminal(label) else {
             return super::bind_ac_output(deck, c, label).map(Self::Signal);
         };
-        if c.branch(deck.element_name(name)?).is_some() {
+        let key = deck.element_name(name)?;
+        if pin.is_some()
+            || crate::probe_core::first_current(deck, c, key).is_some_and(|(kind, _)| kind != 'r')
+        {
+            let pin = pin.and_then(|p| p.strip_prefix('i')).unwrap_or("1");
+            return Err(format!("unsupported device current {name}:{pin} in AC").into());
+        }
+        if c.branch(key).is_some() {
             return raw::bind_ac(deck, c, label).map(Self::Signal);
         }
         let mut drive = Complex64::default();

@@ -2563,7 +2563,14 @@ fn run_with_stats(
                 let include_initial =
                     (accepted_grid || recording_wave || csv_initial) && deck.tran_start == 0.;
                 if accepted_grid || include_initial {
-                    endpoint(&mut actual.row, sim.time, &sim.x, Some(&sim.circuit), false)?;
+                    // Initialization precedes a vertical PWL edge at zero.
+                    endpoint(
+                        &mut actual.row,
+                        sim.time,
+                        &sim.x,
+                        Some(&sim.circuit),
+                        sim.time == 0.,
+                    )?;
                     if include_initial && actual.last_sample.is_none() {
                         emit(&mut rows, &actual.row, SampleKind::OffGrid)?;
                     }

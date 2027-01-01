@@ -787,6 +787,8 @@ impl SaveSet {
         let device = device.to_ascii_lowercase();
         let (label, param) = if matches!(pin, "1" | "p") {
             (format!("i({device})"), None)
+        } else if self.ac_terminals {
+            (format!("i({device}:{pin})"), Some(format!("i{pin}")))
         } else {
             (format!("@{device}[i{pin}]"), Some(format!("i{pin}")))
         };
@@ -794,8 +796,13 @@ impl SaveSet {
         self.spectre_terminals.insert(label, (device, param));
     }
 
-    pub(crate) fn first_terminal(&self, label: &str) -> Option<&str> {
+    pub(crate) fn terminal(&self, label: &str) -> Option<(&str, Option<&str>)> {
         let (device, pin) = self.spectre_terminals.get(label)?;
+        Some((device, pin.as_deref()))
+    }
+
+    pub(crate) fn first_terminal(&self, label: &str) -> Option<&str> {
+        let (device, pin) = self.terminal(label)?;
         pin.is_none().then_some(device)
     }
 
@@ -850,9 +857,9 @@ impl SaveSet {
                         Some(pin) => ('m', pin.as_str()),
                         None => crate::probe_core::first_current(deck, c, name)?,
                     };
-                    // Preserve the terminal selector for AC validation. @d[id]
-                    // explicitly requests a real operating-point value.
-                    if self.ac_terminals && kind == 'd' {
+                    // Only a resistor's device current is also a linear AC
+                    // signal. Keep other pins distinct from explicit bias saves.
+                    if self.ac_terminals && kind != 'r' {
                         return None;
                     }
                     let name = crate::analysis::op::raw_device_name(deck, name, kind);

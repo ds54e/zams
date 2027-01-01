@@ -6849,12 +6849,17 @@ impl<'a> Block<'a> {
         // count as evidence that the deck declares the parameter.
         let sets = &cards.sets;
         let axes = Self::merge(self.grid_lines.clone(), self.grid_changes.clone());
-        let plan = GridPlan::from_lines(&self.params.defs, axes, seed)?;
-        let initial: Env = sets
+        let mut plan = GridPlan::from_lines(&self.params.defs, axes, seed)?;
+        let mut initial: Env = sets
             .iter()
             .filter(|s| !(s.fallback && self.params.defs.contains_key(&s.name)))
             .map(|s| (s.name.clone(), s.initial))
             .collect();
+        // A temp coordinate sets physical temper. Keep the proposed parameter
+        // in the guard defaults without giving it a declaration origin.
+        if let Some(temp) = initial.remove("temp") {
+            plan.defs.to_mut().insert("temp".into(), temp.to_string());
+        }
         let mut known = BTreeSet::new();
         let mut sources = BTreeSet::new();
         let mut inspect = |coordinates| -> Result<bool> {

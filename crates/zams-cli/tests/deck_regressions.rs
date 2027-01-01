@@ -743,3 +743,112 @@ op
         );
     });
 }
+
+#[test]
+fn spectre_initial_vertical_pwl_uses_first_knot_for_source_and_port() {
+    let f = Fixture::new(
+        "simulator lang=spectre
+subckt cell (p q)
+  i1 (q p) isource type=pwl wave=[0 0 0 1m 2n 1m]
+ends cell
+x1 (a 0) cell
+r1 (a 0) resistor r=1k
+tr tran stop=2n step=1n
+save a x1.i1:1 x1:1\n",
+    );
+    let csv = stable(|n| {
+        f.run(
+            &[
+                "sim",
+                "--netlist",
+                "test.sp",
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                "wave.zwf",
+                "--threads",
+                n,
+                "-o",
+                "wave.csv",
+            ],
+            0,
+        );
+        String::from_utf8(f.bytes("wave.csv")).unwrap()
+    });
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("time_s,v(a),i(x1.i1),i(x1)"));
+    let mut samples = rows.map(|row| {
+        row.split(',')
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(samples.next().unwrap(), [0., 0., 0., 0.]);
+    assert_eq!(samples.next().unwrap(), [0., 1., 0.001, -0.001]);
+}
+
+#[test]
+fn spectre_ac_rejects_transistor_terminal_saves() {
+    for (selector, device) in [
+        ("q1:1", "q1 a a 0 qm\n.model qm npn"),
+        ("j1:1", "j1 a 0 0 jm\n.model jm njf"),
+        ("m1:1", "m1 a a 0 0 nm\n.model nm nmos"),
+        ("m1:d", "m1 a a 0 0 nm\n.model nm nmos"),
+    ] {
+        let f = Fixture::new(&format!(
+            "simulator lang=spice
+v1 a 0 dc 0.6 ac 1
+{device}
+simulator lang=spectre
+ac1 ac freq=1M
+save {selector}\n"
+        ));
+        stable(|n| {
+            let json = f.run(&["ac", "--netlist", "test.sp", "--threads", n, "--json"], 3);
+            let report = support::json::parse(&json);
+            assert_eq!(report["total_rows"].number(), 0.);
+            let [diagnostic] = report["diagnostics"].array() else {
+                panic!("{json}")
+            };
+            assert_eq!(diagnostic["line"].number(), 7.);
+            assert!(
+                diagnostic["message"]
+                    .string()
+                    .ends_with(&format!("unsupported device current {selector} in AC")),
+                "{json}"
+            );
+        });
+    }
+}
+
+#[test]
+fn alterparam_temp_checks_declarations_at_the_physical_temperature() {
+    let deck = |guard| {
+        Fixture::new(&format!(
+            "physical temperature guard
+.temp 42
+.if temper == {guard}
+.param temp=3
+.endif
+i1 0 a 1
+r1 a 0 {{temp+temper}}
+.control
+alterparam temp=5
+reset
+op
+print v(a)
+.endc
+.end\n"
+        ))
+    };
+    let active = deck(42);
+    let output = stable(|n| active.run(&["test.sp", "--threads", n], 0));
+    assert_eq!(output, "v(a) = 4.7000000000000000e1\nop  1 point\n");
+    let inactive = deck(5);
+    stable(|n| {
+        let report = inactive.run(&["test.sp", "--threads", n, "--json"], 3);
+        assert!(
+            report.contains("alterparam temp requires a top-level .param temp declaration"),
+            "{report}"
+        );
+    });
+}
