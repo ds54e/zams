@@ -53,3 +53,67 @@ fn spectre_measurements_are_directives_in_every_analysis() {
         }
     }
 }
+
+#[test]
+fn altermod_replaces_aliases_in_both_directions() {
+    let mos = "mobility
+V1 a 0 5
+R1 a c 10k
+VG b 0 2
+M1 c b 0 0 nm w=2u l=1u
+.model nm nmos(level=1 vto=1 CARD=600 tox=20n)
+.control
+op
+print v(c)
+altermod nm EDIT=1200
+op
+print v(c)
+.endc
+.end";
+    let diode = "diode
+V1 a 0 DC -2 AC 1
+R1 a c 1k
+D1 c 0 dm pj=1
+.model dm d(is=1e-14 cjo=100p PARAMS)
+.control
+altermod dm EDIT=VALUE
+ac lin 1 1meg 1meg
+print vm(c)
+.endc
+.end";
+    for (deck, a, b, expected) in [
+        (mos.to_owned(), "uo", "u0", 2.92811369),
+        (
+            diode
+                .replace("PARAMS", "CARD=0.3 cjsw=1p")
+                .replace("VALUE", "0.5"),
+            "mj",
+            "m",
+            0.93873494,
+        ),
+        (
+            diode
+                .replace("PARAMS", "mj=0.3 CARD=1p")
+                .replace("VALUE", "50p"),
+            "cjsw",
+            "cjp",
+            0.83056782,
+        ),
+    ] {
+        for (card, edit) in [(a, b), (b, a)] {
+            let deck = deck.replace("CARD", card);
+            let simulate = |key| direct("a.sp", &deck.replace("EDIT", key), &[], 0);
+            let output = simulate(edit);
+            assert_eq!(output, simulate(card));
+            let value: f64 = output
+                .lines()
+                .filter_map(|line| line.split_once(" = "))
+                .next_back()
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            assert!((value - expected).abs() < 1e-8, "{output}");
+        }
+    }
+}

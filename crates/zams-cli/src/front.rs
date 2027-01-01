@@ -9172,6 +9172,12 @@ pub(super) fn replace_model_value(card: &str, param: &str, value: &str) -> Resul
     // is not diode VJ, and PMOS VTH uses a different sign convention.
     let aliases: &[&str] = match (kind.to_ascii_lowercase().as_str(), param) {
         ("nmos" | "pmos" | "njf" | "pjf", "vto" | "vt0") => &["vto", "vt0"],
+        ("nmos" | "pmos", "uo" | "u0") => &["uo", "u0"],
+        ("d" | "diode", "mj" | "m") => &["mj", "m"],
+        ("d" | "diode", "cjsw" | "cjp") => &["cjsw", "cjp"],
+        ("d" | "diode", "ikf" | "ik") => &["ikf", "ik"],
+        ("d" | "diode", "trs1" | "trs") => &["trs1", "trs"],
+        ("d" | "diode", "tbv1" | "tcv") => &["tbv1", "tcv"],
         ("d" | "diode", "cj0" | "cjo" | "cj") => &["cj0", "cjo", "cj"],
         ("d" | "diode", "vj" | "pb") => &["vj", "pb"],
         _ => &[param],
