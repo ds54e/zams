@@ -284,6 +284,9 @@ fn residual_and_restart() -> Result<()> {
 #[test]
 fn fail_closed() -> Result<()> {
     for (selector, value, input) in [
+        ("igcmod", 1, "aigc=0.43 ntox=1"),
+        ("igcmod", 2, "aigsd=0.43 poxedge=1"),
+        ("igbmod", 1, "aigbacc=1 nigbinv=3"),
         ("diomod", 0, "bvs=11.9"),
         ("diomod", 2, "bvs=12.8 xjbvs=7 ijthsrev=0.25"),
         ("capmod", 0, "vfbcv=-0.1446893"),
@@ -403,6 +406,10 @@ fn switched_off_inputs_preserve_native_bsim4_waveforms() -> Result<()> {
         ("", ""),
         ("bvs=11.9", "bvs=12.8 vfbcv=-0.1446893"),
         (
+            "igcmod=0 igbmod=0 aigc=0.43 aigbacc=1 ntox=1 bvs=12.636",
+            "igcmod=0 igbmod=0 aigc=0.43 aigbacc=0.43 poxedge=1 bvs=12.69 vfbcv=-0.1446893",
+        ),
+        (
             "diomod=1 bvs=-7 xjbvs=23 ijthsrev=4.2 vfbcv=0.125",
             "capmod=2 bvs=33 xjbvs=-5 ijthsrev=-3 vfbcv=4.5",
         ),
@@ -440,6 +447,54 @@ Cout out 0 4f"
             }
         }
     }
+    Ok(())
+}
+
+fn native_bias(c: &Circuit, workers: usize, devices: usize) -> Result<Vec<f64>> {
+    let c = c.worker_clone()?;
+    c.set_osdi_workers(workers);
+    let mut x = c.dc(0., &Backend::Sparse)?;
+    let currents: Vec<_> = c.builtin_bsim4_currents(&x)?.collect();
+    assert_eq!(currents.len(), devices);
+    x.extend(c.charges_at(0., &x)?);
+    x.extend(currents.into_iter().flatten());
+    assert!(x.iter().all(|v| v.is_finite()));
+    Ok(x)
+}
+
+#[test]
+fn sky130_hv_tt_dac_geometry_at_five_volts_if_present() -> Result<()> {
+    let Some(root) = std::env::var_os("ZAMS_SKY130_MODELS").map(std::path::PathBuf::from) else {
+        eprintln!("Set ZAMS_SKY130_MODELS to exercise the 5 V TT cards");
+        return Ok(());
+    };
+    // Exercise the bin boundary at 0.5 um with explicit diffusion geometry.
+    let mut deck = String::from("* 5 V bias\n.options scale=1u\nVd d 0 5\nVg g 0 2.5\n.include \"models/parameters/lod.spice\"\n");
+    for (kind, pins) in [("n", "d g 0 0"), ("p", "0 g d d")] {
+        let cell = format!("{kind}fet_g5v0d10v5");
+        for suffix in ["tt", "mismatch"] {
+            deck.push_str(&format!(
+                ".include \"cells/{cell}/sky130_fd_pr__{cell}__{suffix}.corner.spice\"\n"
+            ));
+        }
+        deck.push_str(&format!("X{kind} {pins} sky130_fd_pr__{cell} w=8 l=0.5 ad=1.6 as=1.8 pd=9 ps=10 nrd=0.1 nrs=0.1\n"));
+    }
+    let mut flat = zams_solve::parse_spice_str(&deck, Some(&root))?;
+    for m in flat.elements().iter().filter(|e| e.kind == 'm') {
+        assert!(m.args[0].ends_with("%2e31"), "{}", m.args[0]);
+    }
+    let c = flat.builtin_builder()?.build()?;
+    let one = native_bias(&c, 1, 2)?;
+    assert!(one[c.branch("vd").unwrap().0] < -1e-6);
+    for workers in [4, 8] {
+        exact(&one, &native_bias(&c, workers, 2)?);
+    }
+    for card in flat.models.values_mut() {
+        card.numeric.retain(|(key, _)| {
+            !matches!(key.as_str(), "aigc" | "aigbacc" | "ntox" | "bvs" | "vfbcv")
+        });
+    }
+    exact(&one, &native_bias(&flat.builtin_builder()?.build()?, 1, 2)?);
     Ok(())
 }
 
@@ -503,17 +558,7 @@ Vg g 0 {}\n",
             let calls = b.track_native_bsim4();
             let c = b.build()?;
             assert!(c.osdi_model_info(0).is_none());
-            let solve = |c: &Circuit, workers| -> Result<_> {
-                let c = c.worker_clone()?;
-                c.set_osdi_workers(workers);
-                let mut x = c.dc(0., &Backend::Sparse)?;
-                let currents: Vec<_> = c.builtin_bsim4_currents(&x)?.collect();
-                assert_eq!(currents.len(), bins);
-                x.extend(c.charges_at(0., &x)?);
-                x.extend(currents.into_iter().flatten());
-                assert!(x.iter().all(|v| v.is_finite()));
-                Ok(x)
-            };
+            let solve = |c: &Circuit, workers| native_bias(c, workers, bins);
             let one = solve(&c, 1)?;
             for workers in [4, 8] {
                 exact(&one, &solve(&c, workers)?);

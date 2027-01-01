@@ -40,6 +40,14 @@ must be nonnegative. The reference oxide thickness `toxref` must be positive,
 and `lintnoi` must not exceed half the effective channel length.
 Setting `paramchk=0` leaves fatal checks active.
 
+The SKY130 `nfet_g5v0d10v5` and `pfet_g5v0d10v5` TT cards use
+`igcmod=0` and `igbmod=0`. The built-in engine accepts the cards' inactive
+gate tunneling coefficients and uses the electrical and physical oxide
+thicknesses in setup. Active channel or body tunneling (`igcmod=1`,
+`igcmod=2` or `igbmod=1`) requires `bsim4_ecl.osdi`. With `diomod=1`,
+`bvs`, `xjbvs` and `ijthsrev` have no effect. With `capmod=2` the evaluator
+derives the flat-band voltage independently of `vfbcv`.
+
 ## Passive RC export
 
 Use `zams pdk rc --subckt-out` to turn a flat RC SPICE deck, DSPF or SPEF into a passive reduced-order model. List 1 to 64 distinct signal ports in pin order. Each internal node needs a DC path to a port or ground. Ports may be open at DC.

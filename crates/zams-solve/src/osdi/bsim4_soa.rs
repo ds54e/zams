@@ -541,46 +541,40 @@ pub(super) fn checked_params(
             };
             card.insert(name, value);
         }
-        let val = |name, default| card.get(name, default);
-        for (selector, expected) in [
-            ("mobmod", 0.),
-            ("capmod", 2.),
-            ("rdsmod", 0.),
-            ("rgatemod", 0.),
-            ("diomod", 1.),
-            ("igcmod", 0.),
-            ("igbmod", 0.),
-            ("trnqsmod", 0.),
-            ("acnqsmod", 0.),
-            ("mtrlmod", 0.),
+        // The first value in each list is the default.
+        for (selector, supported) in [
+            ("mobmod", &[0.][..]),
+            ("capmod", &[2.]),
+            ("rdsmod", &[0.]),
+            ("rgatemod", &[0.]),
+            ("diomod", &[1.]),
+            ("igcmod", &[0.]),
+            ("igbmod", &[0.]),
+            ("trnqsmod", &[0.]),
+            ("acnqsmod", &[0.]),
+            ("mtrlmod", &[0.]),
+            ("rbodymod", &[0., 1.]),
+            ("level", &[54., 14.]),
+            ("type", &[1., -1.]),
+            ("min", &[0., 1.]),
+            ("permod", &[1., 0.]),
+            ("tempmod", &[0., 1., 2., 3.]),
+            ("gidlmod", &[0., 1.]),
+            ("tnoimod", &[0., 1., 2.]),
+            ("fnoimod", &[1., 0.]),
         ] {
-            if val(selector, expected) != expected {
+            if !supported.contains(&card.get(selector, supported[0])) {
                 return Err(CardError::UnsupportedInput(selector.into()));
             }
-        }
-        if !matches!(val("rbodymod", 0.), 0. | 1.)
-            || !matches!(val("level", 54.), 14. | 54.)
-            || !matches!(val("type", 1.), 1. | -1.)
-            || !matches!(val("min", 0.), 0. | 1.)
-            || !matches!(val("permod", 1.), 0. | 1.)
-            || !matches!(val("tempmod", 0.), 0. | 1. | 2. | 3.)
-            || !matches!(val("gidlmod", 0.), 0. | 1.)
-            || !matches!(val("tnoimod", 0.), 0. | 1. | 2.)
-            || !matches!(val("fnoimod", 1.), 0. | 1.)
-        {
-            return Err(CardError::Unsupported);
         }
     }
     card.nf = card.get("nf", 1.);
     card.temp = temp_c + 273.15 + card.z("dtemp");
     card.tnom = card.get("tnom", tnom_c.unwrap_or(27.)) + 273.15;
-    if !(1. ..=i32::MAX as f64).contains(&card.nf)
-        || card.nf.fract() != 0.
-        || !card.temp.is_finite()
-        || !card.tnom.is_finite()
-        || card.temp <= 0.
-        || card.tnom <= 0.
-    {
+    if !(1. ..=i32::MAX as f64).contains(&card.nf) || card.nf.fract() != 0. {
+        return Err(CardError::Invalid("nf", card.nf));
+    }
+    if !card.temp.is_finite() || !card.tnom.is_finite() || card.temp <= 0. || card.tnom <= 0. {
         return Err(CardError::Unsupported);
     }
     let sa = card.z("sa");
@@ -615,21 +609,6 @@ fn inactive_sky130_input(key: &str, value: f64, card: &Card) -> bool {
         "kf" => value == 0.,
         "af" | "ef" | "em" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
         | "rnoib" => value >= 0.,
-        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT values.
-        "aigbacc" => matches!(value, 0.43 | 1.),
-        "bigbacc" => matches!(value, 0. | 0.054),
-        "cigbacc" => matches!(value, 0. | 0.075),
-        "nigbacc" | "nigc" => matches!(value, 0. | 1.),
-        "aigbinv" => value == 0.35,
-        "bigbinv" => value == 0.03,
-        "cigbinv" => value == 0.006,
-        "eigbinv" => value == 1.1,
-        "nigbinv" => matches!(value, 0. | 3.),
-        "aigc" | "aigsd" => value == 0.43,
-        "bigc" | "bigsd" => value == 0.054,
-        "cigc" | "cigsd" => value == 0.075,
-        "dlcig" | "vfbsdoff" | "tvfbsdoff" => value == 0.,
-        "ntox" | "pigcd" | "poxedge" => value == 1.,
         // RGATEMOD=TRNQSMOD=ACNQSMOD=RDSMOD=0. Accept the TT defaults.
         "xgl" | "xgw" | "rdw" | "rdwmin" | "rsw" | "rswmin" => value == 0.,
         "ngcon" | "xrcrg2" => value == 1.,
@@ -649,6 +628,26 @@ fn inactive_sky130_input(key: &str, value: f64, card: &Card) -> bool {
         "wlod" | "kvth0" | "lkvth0" | "wkvth0" | "pkvth0" | "llodvth" | "wlodvth" | "stk2"
         | "lodk2" | "lodeta0" | "ku0" | "lku0" | "wku0" | "pku0" | "llodku0" | "wlodku0"
         | "kvsat" | "steta0" | "tku0" => card.stress.is_none(),
+        // Both 5 V cards specify gate tunneling coefficients. Keep the
+        // measured values behind both switches, including the shared oxide
+        // factors. TOXE, TOXP, TOXM and TOXREF still go through setup.
+        _ if card.z("igcmod") == 0. && card.z("igbmod") == 0. => match key {
+            "aigbacc" => matches!(value, 0.43 | 1.),
+            "bigbacc" => matches!(value, 0. | 0.054),
+            "cigbacc" => matches!(value, 0. | 0.075),
+            "nigbacc" | "nigc" => matches!(value, 0. | 1.),
+            "aigbinv" => value == 0.35,
+            "bigbinv" => value == 0.03,
+            "cigbinv" => value == 0.006,
+            "eigbinv" => value == 1.1,
+            "nigbinv" => matches!(value, 0. | 3.),
+            "aigc" | "aigsd" => value == 0.43,
+            "bigc" | "bigsd" => value == 0.054,
+            "cigc" | "cigsd" => value == 0.075,
+            "dlcig" | "vfbsdoff" | "tvfbsdoff" => value == 0.,
+            "ntox" | "pigcd" | "poxedge" => value == 1.,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -728,7 +727,7 @@ impl Card {
         self.get(k, 0.)
     }
 
-    fn dimensions(&self) -> Option<Size> {
+    fn dimensions(&self) -> Result<Size, CardError> {
         let l = self.get("l", 5e-6) + self.z("xl");
         let w = self.get("w", 5e-6) / self.nf + self.z("xw");
         let trim = |axis: &str, cv: bool| {
@@ -751,15 +750,23 @@ impl Card {
         let wc = w - 2. * (dwc + wc);
         let l = l - 2. * (self.z("lint") + trim("l", false));
         let w = w - 2. * (self.z("wint") + trim("w", false));
-        if [l, w, lc, wc, wj].iter().any(|&v| v <= 0.) {
-            return None;
+        for (key, value) in [
+            ("leff", l),
+            ("weff", w),
+            ("leffcv", lc),
+            ("weffcv", wc),
+            ("weffcj", wj),
+        ] {
+            if !value.is_finite() || value <= 0. {
+                return Err(CardError::Invalid(key, value));
+            }
         }
         let inverse = if self.get("binunit", 1.) == 1. {
             [1e-6 / l, 1e-6 / w, 1e-12 / (l * w)]
         } else {
             [1. / l, 1. / w, 1. / (l * w)]
         };
-        Some(Size {
+        Ok(Size {
             l,
             w,
             lc,
@@ -790,7 +797,7 @@ impl Card {
     }
 
     fn setup(&self, sign: f64, body: f64) -> Result<Params<f64>, CardError> {
-        let s = self.dimensions().ok_or(CardError::Unsupported)?;
+        let s = self.dimensions()?;
         let Size {
             l, w, lc, wc, wj, ..
         } = s;
@@ -4325,6 +4332,60 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 let model = [(key.into(), 17.5), (selector.into(), mode)];
                 assert_eq!(checked_params(&model, &[], 27., None).is_ok(), mode == off);
             }
+        }
+    }
+
+    #[test]
+    fn hv_gate_tunneling_requires_both_switches_off_and_valid_oxide() {
+        let geometry = parse("w=8e-6 l=5e-7");
+        let inputs =
+            parse("aigc=0.43 aigsd=0.43 aigbacc=1 aigbinv=0.35 nigbinv=3 ntox=1 poxedge=1");
+        for (selector, mode) in [("igcmod", 1.), ("igcmod", 2.), ("igbmod", 1.)] {
+            let mut card = Card::default();
+            card.insert(selector.into(), mode);
+            for (key, value) in &inputs {
+                assert!(inactive_sky130_input(key, *value, &Card::default()));
+                assert!(!inactive_sky130_input(key, *value, &card));
+            }
+            let mut model = inputs.clone();
+            model.push((selector.into(), mode));
+            assert!(matches!(
+                checked_params(&model, &geometry, 27., None),
+                Err(CardError::UnsupportedInput(key)) if key == selector
+            ));
+        }
+        let thin = qualify_bsim4_soa(&inputs, &geometry, 27., None).unwrap();
+        for tox in [1.16e-8, 1.175e-8] {
+            let mut model = inputs.clone();
+            model.extend(parse(&format!(
+                "igcmod=0 igbmod=0 toxe={tox} toxm={tox} toxref={tox}"
+            )));
+            let thick = qualify_bsim4_soa(&model, &geometry, 27., None).unwrap();
+            assert!(thick.coxe < thin.coxe && thick.coxwl < thin.coxwl);
+            for key in ["toxe", "toxp", "toxm", "toxref"] {
+                model.push((key.into(), 0.));
+                assert!(matches!(
+                    checked_params(&model, &geometry, 27., None),
+                    Err(CardError::Invalid(name, 0.)) if name == key
+                ));
+                model.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn native_admission_names_invalid_pex_geometry_and_selectors() {
+        for (instance, key) in [("nf=1.5", "nf"), ("l=0", "leff"), ("w=1e-7 nf=2", "weff")] {
+            assert!(matches!(
+                checked_params(&parse("wint=3e-8"), &parse(instance), 27., None),
+                Err(CardError::Invalid(name, _)) if name == key
+            ));
+        }
+        for key in ["rbodymod", "permod", "tnoimod", "tempmod", "gidlmod"] {
+            assert!(matches!(
+                checked_params(&[(key.into(), 4.)], &[], 27., None),
+                Err(CardError::UnsupportedInput(name)) if name == key
+            ));
         }
     }
 
