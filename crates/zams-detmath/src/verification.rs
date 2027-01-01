@@ -459,6 +459,15 @@ fn osdi_extended_imports_cover_signs_domains_and_range_edges() {
 }
 
 #[test]
+fn gear2_charge_pump_step_rounds_to_nearest() {
+    // One ULP lower here changes the accepted Gear2 mesh. The exact input
+    // lies between the cubes of the two rounding midpoints around this root.
+    let error = f64::from_bits(0x3fe4_e231_bb5d_6fa8);
+    let root = super::kernels::scalar::cbrt(error);
+    assert_eq!(root.to_bits(), 0x3feb_c1b8_cfe5_c2bd);
+}
+
+#[test]
 fn scalar_kernels_cover_full_binary64_exponent_range() {
     use super::kernels::scalar::*;
     // A seeded flicker-noise draw in the v0.77 checkpoint. The cosine of

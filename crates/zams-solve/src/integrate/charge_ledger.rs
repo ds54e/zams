@@ -990,19 +990,14 @@ Rload out 0 100k",
             }
             Ok(hash)
         };
-        // Gear2 rounds differently with the Windows CRT. Keep both
-        // release fingerprints and check observation on the same host.
-        let gear = if cfg!(all(windows, target_env = "msvc")) {
-            0x90266542768dfae0
-        } else {
-            0xc2a0129ffece5d1e
-        };
+        // The shared cube root removes the Windows CRT rounding difference
+        // in Gear2 step growth. Require one fingerprint per method on every host.
         for (method, baseline) in [
             (BackwardEuler, 0x6c52c5afe96b9502),
             (Trapezoidal, 0xa4d552a406af917a),
             (SpiceTrap, 0x27e029791bf3209d),
             (TrBdf2, 0x6c79c3e052ca7a64),
-            (Gear2, gear),
+            (Gear2, 0xc2a0129ffece5d1e),
         ] {
             let mut plain = pump(method, 1)?;
             plain.source_charge.sources = Arc::from([]);

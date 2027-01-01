@@ -29,10 +29,11 @@ fn trace(sim: &mut Simulator, steps: usize) -> Result<Vec<u64>> {
 
 #[test]
 fn small_decks_are_bit_exact_1_to_20_threads() -> Result<()> {
-    // Freeze the complete serial trace in canonical MNA order.
+    // Freeze the complete serial trace in canonical MNA order. The shared
+    // power kernel changes adaptive step sizes on both RC chains.
     for (deck, frozen) in [
-        (decks::chain(48, false), 0xd5721d1790f92967u64),
-        (decks::chain(48, true), 0x8d90a19d7483d634),
+        (decks::chain(48, false), 0x7da01b1ca06438a3u64),
+        (decks::chain(48, true), 0xb905d8a21cef6517),
         (decks::RING.into(), 0xf843f8e82ed428d2),
     ] {
         let c = parse_netlist(&deck)?;
