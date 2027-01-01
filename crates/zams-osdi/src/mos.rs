@@ -91,6 +91,14 @@ pub fn is_psp103(name: &str) -> bool {
         .any(|s| name.eq_ignore_ascii_case(s))
 }
 
+/// Known descriptors whose native quantities exclude simulator copies.
+pub fn per_copy_opvars(name: &str) -> bool {
+    is_psp103(name)
+        || ["bsimbulk", "bsimcmg_va", "bsimsoi_va"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s))
+}
+
 /// Remove both temperature inputs before setup, keeping the last value of each.
 pub fn take_bsim_temperature_inputs(params: &mut Vec<(String, f64)>) -> (Option<f64>, f64) {
     let mut temp = None;

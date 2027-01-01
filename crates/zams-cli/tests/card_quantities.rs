@@ -168,3 +168,98 @@ Xtop x outer m=3
         }
     }
 }
+
+#[test]
+fn psp_saved_quantities_match_native_parallel_model() {
+    let Some(dir) = std::env::var_os("ZAMS_OSDI_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Some(lib) = [dir.join("osdi/psp103.osdi"), dir.join("psp103.osdi")]
+        .into_iter()
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+    let measure = |local: &str, inherited: usize| {
+        let keys = "id ids ide is ise gm gds cgg rout sid sfl sig beff vgs vth leff";
+        let save = keys
+            .split_whitespace()
+            .map(|k| format!("@m.x1.m1[{k}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let csv = run(
+            &format!(
+                "PSP copies
+.model np psp103va type=1
+.subckt cell d g
+M1 d g 0 0 np w=10u l=1u {local}
+.ends
+Vd d 0 1.2
+Vg g 0 0.8
+X1 d g cell m={inherited}
+.save i(Vd) {save}
+.op
+.end"
+            ),
+            &["op", "case.sp", "--osdi", lib.to_str().unwrap()],
+        );
+        csv.lines()
+            .last()
+            .unwrap()
+            .split(',')
+            .map(|x| x.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let reference = measure("mult=3", 1);
+    for values in [measure("m=3", 1), measure("", 3), measure("mult=1.5", 2)] {
+        close(values[1], -values[0], 1e-8);
+        close(values[7] * values[9], 1., 1e-8);
+        for (&got, &expected) in values.iter().zip(&reference) {
+            close(got, expected, 1e-8);
+        }
+    }
+}
+
+#[test]
+fn native_mos_current_charge_and_derivatives_follow_copy_count() {
+    let Some(dir) = std::env::var_os("ZAMS_OSDI_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    for (library, model) in [
+        ("bsimbulk", "bsimbulk"),
+        ("bsimcmg", "bsimcmg_va"),
+        ("bsimsoi", "bsimsoi_va"),
+    ] {
+        let path = format!("{library}.osdi");
+        let Some(lib) = [dir.join("osdi").join(&path), dir.join(&path)]
+            .into_iter()
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+        let measure = |copies| {
+            let csv = run(
+                &format!(
+                    "native
+.model np {model}
+Vd d 0 1.2
+Vg g 0 0.8
+M1 d g 0 0 np m={copies}
+.save i(Vd) @m1[ids] @m1[cgg] @m1[qg] @m1[gm] @m1[gds]
+.op
+.end"
+                ),
+                &["op", "case.sp", "--osdi", lib.to_str().unwrap()],
+            );
+            csv.lines()
+                .last()
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        for (total, single) in measure(3).into_iter().zip(measure(1)) {
+            close(total, 3. * single, 1e-10);
+        }
+    }
+}

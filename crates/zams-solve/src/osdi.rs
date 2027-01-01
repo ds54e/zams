@@ -3461,10 +3461,7 @@ impl Circuit {
     pub fn osdi_use_mos_stamp(&self, instance: usize, scale: f64) -> Result<bool> {
         let model = self.op_model(instance)?;
         Ok(scale != 1.
-            && !zams_osdi::mos::is_psp103(model)
-            && !["bsimbulk", "bsimcmg_va", "bsimsoi_va"]
-                .iter()
-                .any(|name| model.eq_ignore_ascii_case(name))
+            && !zams_osdi::mos::per_copy_opvars(model)
             && self.osdi_mos_terminals(instance).is_some())
     }
 

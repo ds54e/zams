@@ -136,21 +136,35 @@ impl DeviceOutput {
         observable: &Observable,
         name: &str,
     ) -> Result<Self> {
-        // PSP already includes MULT in its outputs. Only small-signal
-        // derivatives still need the simulator copy count at save time.
-        let psp = ModelFamily::classify(info.name) == ModelFamily::Psp103;
-        let scale = if psp
-            && (matches!(
-                observable.kind(),
-                raw::RawType::Conductance | raw::RawType::Capacitance
-            ) || info.opvars.iter().any(|op| {
-                op.name == name
-                    && name.starts_with(['c', 'C', 'g', 'G'])
-                    && matches!(op.units.as_deref(), Some("S" | "F"))
-            })) {
-            c.osdi_opvar_scale(index)?
-        } else {
+        // A synthesized pin alias already carries the terminal total.
+        // PSP's physical opvars include MULT, but not simulator copies.
+        // Exclude local model parameters even when they have units of F.
+        let units = info
+            .opvars
+            .iter()
+            .find(|op| op.name == name)
+            .and_then(|op| op.units.as_deref());
+        let scale = if !zams_osdi::mos::per_copy_opvars(info.name)
+            || matches!(name, "id" | "is" | "ib" | "ig")
+            || name.starts_with("lp_")
+        {
             1.
+        } else {
+            match units {
+                Some("Ohm") => c.osdi_opvar_scale(index)?.recip(),
+                Some(
+                    "A" | "A^2/Hz" | "A/V^2" | "S" | "F" | "C" | "W" | "mho" | "A/V" | "A*V"
+                    | "A*V/K" | "A/K" | "C/K",
+                ) => c.osdi_opvar_scale(index)?,
+                None if matches!(
+                    observable.kind(),
+                    raw::RawType::Conductance | raw::RawType::Capacitance
+                ) =>
+                {
+                    c.osdi_opvar_scale(index)?
+                }
+                _ => 1.,
+            }
         };
         Ok(Self::Native(name.to_owned(), scale))
     }
