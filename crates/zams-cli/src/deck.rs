@@ -2571,6 +2571,16 @@ impl<'a> DeckPlan<'a> {
             self.transient || periodic_stb,
             self.deferred_analysis || self.requested == "scope",
         )?;
+        // A declared sweep has its own startup policy. With no DC or OP
+        // request, a bare dc command would instead initialize a UIC deck.
+        if self.requested == "dc"
+            && !deck.op
+            && deck.dc.is_none()
+            && dc_list.is_none()
+            && !self.flags.contains_key("--step")
+        {
+            startup.check_dc_fallback()?;
+        }
         if self.transient && deck.has_tline_ic() {
             // The CLI strips UIC from the window and resolves it with --uic.
             // The line builder needs that choice before stamping the ports.

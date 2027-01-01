@@ -140,6 +140,17 @@ impl Startup {
             .trim_end_matches(separator))
     }
 
+    pub fn check_dc_fallback(&self) -> Result<()> {
+        if let Some((Mode::Uic, source)) = &self.option {
+            return Err(located_at(
+                source.as_ref(),
+                "implicit DC initialization conflicts with .tran UIC or Spectre skipdc=yes",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn resolve(
         &self,
         flags: &BTreeMap<String, String>,
