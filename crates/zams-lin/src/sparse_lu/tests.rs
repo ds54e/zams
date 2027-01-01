@@ -643,3 +643,39 @@ fn pivoted_real_transpose_carries_both_complex_components() -> Result<()> {
     assert_eq!(lu.stats.factor_calls, 1);
     Ok(())
 }
+
+#[test]
+fn branch_pivots_follow_terminal_scales_and_reject_singular_dc() -> Result<()> {
+    // MNA for two grounded conductances joined by a short. Matching
+    // interchanges the first KCL and the voltage constraint.
+    let a = CscPattern {
+        n: 3,
+        col_ptr: vec![0, 2, 4, 6],
+        row_idx: vec![0, 2, 0, 1, 1, 2],
+    };
+    let mut lu = GpLu::analyze(&a)?;
+    let mut v = [1., 1000., -1., 2000., -1., 1.];
+    stage(&mut lu, 0, &v)?;
+    assert_eq!(lu.row_perm[0], 0);
+    assert_eq!(lu.u_diag[0], 1.);
+    assert_eq!(lu.pivot_scale.scale, [512., 1., 1.]);
+    let mut x = [0., 3000., 0.];
+    lu.solve(&mut x, &mut [0.; 3]);
+    assert_eq!(x, [1., 1., -1000.]);
+    let mut y = [1000., 2000., 0.];
+    lu.solve_transpose(&mut y, &mut [0.; 3]);
+    assert_eq!(y, [0., 1., 1.]);
+
+    // Changing only the second column changes the first pivot test.
+    for g in [1., 2000.] {
+        v[3] = g;
+        stage(&mut lu, 0, &v)?;
+        assert_fresh(&lu, &a, &v);
+        assert_eq!(lu.row_perm[0], if g == 1. { 2 } else { 0 });
+    }
+    v[3] = -1000.;
+    let err = lu.refactor(&v).unwrap_err();
+    assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+    assert!(!lu.valid);
+    Ok(())
+}

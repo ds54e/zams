@@ -6227,3 +6227,77 @@ fn issue_2354_inverter_ring_first_factor_and_dc_bits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_2307_milliohm_mesh_first_factor_and_dc_bits() -> Result<()> {
+    use std::fmt::Write;
+    // Corner resistance of the unit grid from its separable Laplacian:
+    // sum (phi(0,0) - phi(n-1,n-1))^2 / lambda over nonconstant
+    // normalized cosine modes. At DC each series branch is a short.
+    for (n, grid_r, r, kind) in [
+        (20, 3.89226554090401, 0.001, "L"),
+        (30, 4.408152874811061, 0.001, "L"),
+        (30, 4.408152874811061, 0.001, "V"),
+        (30, 4.408152874811061, 0.05, "L"),
+        (30, 4.408152874811061, 0.1, "L"),
+        (40, 4.774312176047022, 0.001, "L"),
+    ] {
+        let last = n - 1;
+        let mut deck = String::from("* series mesh\nV1 s 0 1\nRs s a0_0 1m\n");
+        let value = if kind == "L" { "0.15n" } else { "0" };
+        for i in 0..n {
+            for j in 0..n {
+                for (d, x, y) in [('x', i + 1, j), ('y', i, j + 1)] {
+                    if x < n && y < n {
+                        let e = format!("{d}{i}_{j}");
+                        writeln!(
+                            deck,
+                            "R{e} a{i}_{j} b{e} {r}\n{kind}{e} b{e} a{x}_{y} {value}"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        let load = format!("a{last}_{last}");
+        writeln!(deck, "Rt {load} 0 1\n.op\n.end").unwrap();
+        let run = |workers| -> Result<_> {
+            let c = crate::parse_spice_str(&deck, None)?
+                .builtin_builder()?
+                .build()?;
+            c.set_osdi_workers(workers);
+            let bias = c.dc(0., &Backend::Auto)?;
+            let source = c.branch("v1").unwrap().0;
+            let (a, _) = c.jacobians(0., &bias)?;
+            let mut rhs = vec![0.; a.dim()];
+            rhs[source] = 1.;
+            let x = check_dc_factor(&a, &rhs, workers, 20)?;
+            // The 1 mΩ reproducer refines to the correctly rounded
+            // 1000 / (1001 + grid_r) in both volts and amperes.
+            if n == 30 && r == 0.001 {
+                let exact = 0.9946209379152663;
+                assert_eq!(bias[c.node(&load).unwrap().0], exact);
+                assert_eq!(bias[source], -exact);
+            }
+            let current = 1. / (1.001 + grid_r * r);
+            for z in [&bias, &x] {
+                assert!(a.backward_error(z, &rhs) <= crate::linear::BACKWARD_LIMIT);
+                assert!(c.dc_residual(0., z)?.iter().all(|v| v.abs() < 1e-9));
+                assert!((z[c.node(&load).unwrap().0] - current).abs() < 1e-11);
+                assert!((z[source] + current).abs() < 2e-10);
+                // The two edges out of the drive corner split equally.
+                for d in ['x', 'y'] {
+                    let branch = c.branch(&format!("{kind}{d}0_0")).unwrap();
+                    assert!((z[branch.0] - 0.5 * current).abs() < 2e-10);
+                }
+            }
+            Ok(bias
+                .into_iter()
+                .chain(x)
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}

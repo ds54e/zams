@@ -449,6 +449,8 @@ mod scalar {
         Copy + Default + Send + Div<Output = Self> + Mul<Output = Self> + SubAssign
     {
         const BLOCK_AMD: bool;
+        const EQUILIBRATE: bool = false;
+        fn refresh_scales<P: super::FactorProfile>(_lu: &mut super::GilbertPeierls<Self, P>) {}
         fn abs(self) -> f64;
         fn is_finite(self) -> bool;
         fn same_bits(self, other: Self) -> bool;
@@ -464,6 +466,11 @@ mod scalar {
     }
 
     impl Scalar for f64 {
+        const EQUILIBRATE: bool = true;
+        fn refresh_scales<P: super::FactorProfile>(lu: &mut super::GilbertPeierls<Self, P>) {
+            lu.pivot_scale
+                .refresh(&lu.symbolic.ordered, |s| lu.values[s]);
+        }
         const BLOCK_AMD: bool = true;
 
         fn abs(self) -> f64 {
@@ -595,6 +602,7 @@ pub struct StoredLu<P = ()>(pub GilbertPeierls<f64, P>);
 impl<P: FactorProfile> GilbertPeierls<f64, P> {
     pub fn into_stored(mut self) -> StoredLu<P> {
         self.values = Vec::new();
+        self.pivot_scale = PivotScaling::default();
         self.pivot_ratio = Vec::new();
         self.check_pivot = Vec::new();
         self.lower_changed = Vec::new();
@@ -650,6 +658,74 @@ pub struct GpSymbolic {
     u_capacity: usize,
 }
 
+// A matched MNA can already have permuted its equations. Recognize
+// v(p) - v(q) = b from the two signed incidence entries in the row,
+// independent of its position or a reserved zero companion diagonal.
+#[derive(Clone, Copy)]
+enum Incidence {
+    Empty,
+    One(bool, f64),
+    Pair(f64),
+    Other,
+}
+
+#[derive(Clone, Default)]
+struct PivotScaling {
+    rows: Vec<Incidence>,
+    scale: Vec<f64>,
+    active: bool,
+}
+
+impl PivotScaling {
+    fn refresh(&mut self, a: &CscPattern, value: impl Fn(usize) -> f64) -> bool {
+        self.rows.fill(Incidence::Empty);
+        for j in 0..a.n {
+            let peak = max_abs(0., a.column(j).map(&value));
+            for s in a.column(j) {
+                let v = value(s);
+                if v == 0. {
+                    continue;
+                }
+                let row = &mut self.rows[a.row_idx[s]];
+                *row = match *row {
+                    Incidence::Empty if v.abs() == 1. => Incidence::One(v.is_sign_negative(), peak),
+                    Incidence::One(negative, g)
+                        if v.abs() == 1. && v.is_sign_negative() != negative =>
+                    {
+                        Incidence::Pair(g.min(peak))
+                    }
+                    _ => Incidence::Other,
+                };
+            }
+        }
+        let mut changed = false;
+        self.active = false;
+        for (row, old) in self.rows.iter().zip(&mut self.scale) {
+            // Compare KVL with KCL at the smaller terminal conductance.
+            // A power of two preserves significands. Only pivot magnitudes
+            // see this row multiplier. Factors, RHS, rank and residual
+            // checks all stay in the original units.
+            let scale = match *row {
+                Incidence::Pair(g) if g > 1. && g.is_finite() => crate::linear::row_divisor(g),
+                _ => 1.,
+            };
+            self.active |= scale != 1.;
+            changed |= *old != scale;
+            *old = scale;
+        }
+        changed
+    }
+
+    #[inline]
+    fn magnitude<T: Scalar>(&self, i: usize, v: T) -> f64 {
+        if T::EQUILIBRATE && self.active {
+            v.abs() * self.scale[i]
+        } else {
+            v.abs()
+        }
+    }
+}
+
 /// A clone can solve immediately. The ordered CSC and factor offsets are
 /// shared, while numeric entries, pivot choices and scratch are private.
 #[derive(Clone)]
@@ -675,6 +751,7 @@ pub struct GilbertPeierls<T, P = ()> {
     pub u: Columns<T>, // entries in pivot coordinates, in DFS triangular-solve order
     #[doc(hidden)]
     pub u_diag: Vec<T>,
+    pivot_scale: PivotScaling,
     pivot_ratio: Vec<f64>,
     // Revisit locked off-diagonals at stage entry and recovered shunt
     // pivots on every update, including within a Newton stage.
@@ -795,6 +872,7 @@ impl<P: FactorProfile> GilbertPeierls<f64, P> {
         if !self.valid {
             return self.factor_loaded();
         }
+        f64::refresh_scales(self);
         // Recompute every column, certifying the fresh pivot (including
         // ties). While the prefix agrees, U already holds the exact DFS
         // elimination order and L holds all remaining candidates.
@@ -857,13 +935,17 @@ impl<P: FactorProfile> GilbertPeierls<f64, P> {
     fn update_fixed(&mut self, iter: usize, value: impl Fn(usize) -> f64) -> Result<()> {
         let mut ratio = 1_f64;
         let mut updated = 0;
+        // A terminal in a later column can change an earlier pivot's
+        // comparison even when all of the earlier inputs are unchanged.
+        let scales_changed = self.pivot_scale.refresh(&self.symbolic.ordered, &value);
         let mut any_lower_changed = false;
         for k in 0..self.symbolic.ordered.n {
             // Compare the fully assembled matrix, so integration coefficient
             // changes, wakeups, and speculative branches are all visible.
             // A recovered diagonal depends on the original shunts even
             // when an intervening L multiplier rounded to the same value.
-            let mut dirty = self.check_pivot[k] && (iter == 0 || self.row_perm[k] == k);
+            let mut dirty =
+                scales_changed || (self.check_pivot[k] && (iter == 0 || self.row_perm[k] == k));
             let range = self.symbolic.ordered.column(k);
             let start = range.start;
             for (offset, old) in self.values[range].iter_mut().enumerate() {
@@ -929,6 +1011,13 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
 
     pub fn factor_with_pivots<const REQUIRE_MAX: bool>(&mut self) -> Result<()> {
         let _stage = P::enter_factor();
+        // Growth recovery explicitly requests the raw column maximum.
+        if REQUIRE_MAX {
+            self.pivot_scale.scale.fill(1.);
+            self.pivot_scale.active = false;
+        } else {
+            T::refresh_scales(self);
+        }
         self.factor_suffix::<REQUIRE_MAX>(0, 1.)
     }
 
@@ -1132,7 +1221,7 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
                 update(&mut self.x, self.l.column(p), v);
                 self.x[i] = T::default();
             } else {
-                let magnitude = v.abs();
+                let magnitude = self.pivot_scale.magnitude(i, v);
                 if best == NONE
                     || magnitude > max
                     || (magnitude == max
@@ -1143,18 +1232,21 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
                 }
             }
         }
+        if !max.is_finite() {
+            return Err("non-finite sparse pivot magnitude");
+        }
         if max == 0. && best == k {
             if let Some(diag) = T::shunt_pivot(self, k) {
                 self.x[k] = diag;
                 self.check_pivot[k] = true;
-                max = diag.abs();
+                max = self.pivot_scale.magnitude(k, diag);
             }
         }
         if max == 0. {
             return Err("singular sparse pivot");
         }
         let pivot = if self.inv_row_perm[k] == NONE
-            && healthy(self.x[k], max)
+            && healthy(self.pivot_scale.magnitude(k, self.x[k]), max)
             && (!REQUIRE_MAX || self.x[k].abs() == max)
         {
             k
@@ -1175,7 +1267,7 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
         }
         self.l.finish(k);
         self.u.finish(k);
-        Ok(diag.abs() / max)
+        Ok(self.pivot_scale.magnitude(pivot, diag) / max)
     }
 
     fn fixed_column<const PARTIAL: bool>(&mut self, k: usize, stage_entry: bool) -> Option<f64> {
@@ -1193,14 +1285,19 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
         let pivot = self.row_perm[k];
         let diag = std::mem::take(&mut self.x[pivot]);
         let lower = self.l.column_mut(k);
-        let (max, ratio) = diag.fixed_pivot(lower.iter().map(|&(i, _)| self.x[i]))?;
+        let mag = |i, v| self.pivot_scale.magnitude(i, v);
+        let (max, ratio) = if !T::EQUILIBRATE || !self.pivot_scale.active {
+            diag.fixed_pivot(lower.iter().map(|&(i, _)| self.x[i]))?
+        } else {
+            mag(pivot, diag).fixed_pivot(lower.iter().map(|&(i, _)| mag(i, self.x[i])))?
+        };
         if stage_entry && pivot != k {
             // Fresh factor prefers an available, healthy matched diagonal.
             // Otherwise it takes the largest candidate, ties by original row.
-            if (self.inv_row_perm[k] > k && healthy(self.x[k], max))
-                || diag.abs() != max
+            if (self.inv_row_perm[k] > k && healthy(mag(k, self.x[k]), max))
+                || mag(pivot, diag) != max
                 || lower.iter().any(|&(i, _)| {
-                    self.x[i].abs() == max
+                    mag(i, self.x[i]) == max
                         && self.symbolic.original_row[i] < self.symbolic.original_row[pivot]
                 })
             {
@@ -1637,6 +1734,15 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
             values: vec![T::default(); symbolic.scatter.len()],
             l: Columns::new(n, symbolic.l_capacity)?,
             u: Columns::new(n, symbolic.u_capacity)?,
+            pivot_scale: if T::EQUILIBRATE {
+                PivotScaling {
+                    rows: vec![Incidence::Empty; n],
+                    scale: vec![1.; n],
+                    active: false,
+                }
+            } else {
+                PivotScaling::default()
+            },
             symbolic,
             row_perm: vec![NONE; n],
             inv_row_perm: vec![NONE; n],
@@ -1750,6 +1856,7 @@ impl<T: Scalar, P: FactorProfile> SparseLuBackend<T> for GilbertPeierls<T, P> {
             return Err(error("refactor requires a successful factorization"));
         }
         self.load(values)?;
+        T::refresh_scales(self);
         let mut ratio = 1_f64;
         for k in 0..self.symbolic.ordered.n {
             let Some(r) = self.fixed_column::<false>(k, false) else {
