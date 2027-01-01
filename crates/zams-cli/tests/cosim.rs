@@ -4532,6 +4532,71 @@ Rq q 0 1k
 }
 
 #[test]
+fn delayed_trace_replays_boundary_history_and_checks_early_pulses() {
+    let b = Bench::new();
+    b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg q); initial begin q=0; #1 q=1; #1 q=0; #3 q=1; #5 q=0; end endmodule");
+    b.put(
+        "dut.sp",
+        "late\nVdd vdd 0 1\nRq q 0 1k\n.tran 1p 15p 6.5p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    success(b.cosim(
+        "dut.sp",
+        &[
+            "--digital-backend",
+            "icarus",
+            "-o",
+            "late.vcd",
+            "-o",
+            "late.fst",
+            "--min-pulse-ps",
+            "1",
+        ],
+    ));
+    let export = [
+        "wave",
+        "export",
+        "cosim.zwf",
+        "--format",
+        "vcd",
+        "--events",
+        "cosim.events",
+    ];
+    let live = b.bytes("late.vcd");
+    assert_eq!(live, success(b.run(&export)).as_bytes());
+    assert_eq!(
+        u64::from_be_bytes(b.bytes("late.fst")[9..17].try_into().unwrap()),
+        6500
+    );
+    for (vcd, start) in [
+        (String::from_utf8(live).unwrap(), "#6500"),
+        (
+            success(b.run(&[&export[..], &["--start", "8p"]].concat())),
+            "#8000",
+        ),
+    ] {
+        let mut lines = vcd.lines().skip_while(|line| !line.starts_with('#'));
+        assert_eq!(lines.next(), Some(start), "{vcd}");
+        assert!(
+            lines
+                .take_while(|line| !line.starts_with('#'))
+                .any(|line| line.starts_with("1s")),
+            "{vcd}"
+        );
+        assert!(vcd.contains("#10000"), "{vcd}");
+    }
+    let out = b.run(&[&export[..], &["--min-pulse-ps", "2"]].concat());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pulse below --min-pulse-ps from 1 to 2"),
+        "{out:?}"
+    );
+    expect_code(out, 1);
+}
+
+#[test]
 fn issue_1984_replay_before_and_after_a_fractional_wave_start() {
     let b = Bench::new();
     b.put(

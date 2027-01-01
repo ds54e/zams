@@ -856,10 +856,16 @@ pub(super) fn export_with_layout(
         for (i, &sec) in batch[0][..(end - first) as usize].iter().enumerate() {
             let at = sample_time(sec, quantum)?;
             let before_edge = batch[0].get(i + 1) == Some(&sec);
-            if (!after_edge && previous.map_or(at != PhysTime(0), |p| at <= p))
+            if (!after_edge && previous.is_some_and(|p| at <= p))
                 || (before_edge && (after_edge || at.0 == 0))
             {
-                return Err("cosim row times must start at zero and increase except for paired jump samples".into());
+                return Err("cosim row times must increase except for paired jump samples".into());
+            }
+            // TSTART clips the recording, but the boundary log still starts
+            // at zero. Replay that prefix for initial values and pulse widths
+            // without publishing changes before the first voltage sample.
+            if let (None, Some(t)) = (previous, trace.as_mut()) {
+                t.start = t.start.max(at);
             }
             after_edge = before_edge;
             // Before consuming intervening edges, anchor the last flat voltage
