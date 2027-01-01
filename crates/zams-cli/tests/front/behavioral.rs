@@ -2217,6 +2217,46 @@ Co o 0 0.1u
 }
 
 #[test]
+fn issue_2371_gear_noise_clock_preserves_tank_ringdown() {
+    for clock in ["", ".trannoise fmax=4g seed=1 scale=1e-9"] {
+        let deck = Deck::new(&format!(
+            "100 MHz parallel tank, Q=50
+L1 a 0 253.303n
+C1 a 0 10p
+R1 a 0 7957.75
+.ic v(a)=20u
+{clock}
+.tran 0.1n 300n 0 0.125n uic
+.options method=gear
+.meas tran pk MAX v(a) FROM=295n TO=300n
+.end"
+        ));
+        let (_, log) = deterministic_transient(&deck, &["--probe", "v(a)"]);
+        // The envelope is 20 uV * exp(-t/(2RC)). Allow the ordinary
+        // Gear phase and amplitude error over thirty cycles.
+        close(measurement(&log, "pk"), 3.08e-6, 0.25e-6);
+    }
+}
+
+#[test]
+fn issue_2371_high_q_gear_tank_reaches_thermal_equilibrium() {
+    let deck = Deck::new(
+        "100 MHz parallel tank, Q=200
+L1 a 0 253.303n
+C1 a 0 10p
+R1 a 0 31831
+.tran 1.3n 40u
+.trannoise fmax=4g seed=1
+.options method=gear
+.meas tran vrms RMS v(a) FROM=2u TO=40u
+.end",
+    );
+    let (_, log) = deterministic_transient(&deck, &["--probe", "v(a)"]);
+    // sqrt(kT/C) at 27 C, with 20% allowance for finite sampling.
+    close(measurement(&log, "vrms"), 20.36e-6, 4e-6);
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(

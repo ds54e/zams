@@ -83,6 +83,31 @@ fn noise_cell_limited_steps_count_only_accepted_boundaries() -> Result<()> {
 }
 
 #[test]
+fn gear_resumes_after_one_second_order_noise_restart_on_a_fixed_grid() -> Result<()> {
+    let h = 2_f64.powi(-32);
+    let config = Config {
+        method: Method::Gear2,
+        white_noise_seed: Some(1),
+        noise_fmax: Some(0.25 / h),
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        ..Default::default()
+    };
+    let circuit = crate::parse_netlist("R1 out 0 1k\nC1 out 0 100p")?;
+    let mut sim = Simulator::new(circuit, config, vec![], true)?;
+    let stop = 6. * h;
+    assert_eq!(sim.step(stop)?.0.method, Method::BackwardEuler);
+    assert_eq!(sim.step(stop)?.0.method, Method::Gear2);
+    for _ in 0..2 {
+        assert_eq!(sim.step(stop)?.0.method, Method::TrBdf2);
+        assert_eq!(sim.step(stop)?.0.method, Method::Gear2);
+    }
+    assert_eq!(sim.stats.cell_limited_steps, 3);
+    Ok(())
+}
+
+#[test]
 fn uic_escape_preserves_held_noise_and_cell_boundary() -> Result<()> {
     let h = 2_f64.powi(-30);
     let config = Config {

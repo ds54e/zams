@@ -8316,12 +8316,13 @@ impl Simulator {
             Method::SpiceTrap if damping > 0 && self.config.noise_seed().is_none() => Method::Gear2,
             // Form one self-starting second-order interval entirely on
             // the outgoing side. Its left charge and endpoint then supply
-            // both samples of the next one-stage Gear stencil.
+            // both samples of the next one-stage Gear stencil. At a noise
+            // boundary both stages use the new held draw. Repeating an
+            // Euler restart every cell would dissipate tank energy.
             Method::Gear2
-                if reduced
-                    && self.controller.previous.is_none()
+                if self.controller.previous.is_none()
                     && self.time > 0.
-                    && self.circuit.is_corner(self.time) =>
+                    && (freezing || (reduced && self.circuit.is_corner(self.time))) =>
             {
                 Method::TrBdf2
             }
@@ -8622,6 +8623,7 @@ impl Simulator {
                     // singular independently of h. Euler needs no outgoing
                     // slope, so try it once before cutting the interval.
                     let retry_euler = method == Method::TrBdf2
+                        && !freezing
                         && self.config.method == Method::Gear2
                         && !retry_bias;
                     let retry_end = cutback();
@@ -9624,6 +9626,7 @@ impl Simulator {
             }
             let jumped = post.is_some();
             let keep_previous = matches!(method, Method::SpiceTrap | Method::Gear2)
+                || (method == Method::TrBdf2 && self.config.method == Method::Gear2)
                 || charge_control
                 || self.bdf_predictor()
                 || (self.config.adaptive && self.circuit.tap_histories().next().is_some());
