@@ -37,13 +37,19 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
         branch(i->f, i->g, 0, 1, (66. + 4e-9*(x - 0.05)) - 64., 4e-9);
         return 0;
     }
-    if (m->scale >= 6 && m->scale <= 8) {
+    if ((m->scale >= 6 && m->scale <= 8) || m->scale == 10) {
         x -= 0.05;
         double t = x / (m->scale == 6 ? 2e-5 : 3e-6);
-        double standing = m->scale == 8 ? m->r : 1.;
+        double standing = m->scale == 10 ? 2. : m->scale == 8 ? m->r : 1.;
         i->f[0] = standing + 1e-8*x*exp(-t*t);
         i->f[1] = -i->f[0];
         memset(i->g, 0, sizeof(i->g));
+        if (m->scale == 10) {
+            // Only the second row needs a wider span. Stop at 50 mV + 2h.
+            if (fabs(x - 2.1e-6) < 1e-12) return EVAL_RET_FLAG_STOP;
+            i->f[1] = (66. + 4e-9*x) - 64.;
+            i->g[N] = 4e-9;
+        }
         return 0;
     }
     if (m->scale == 4 || m->scale == 5) {
@@ -762,7 +768,10 @@ fn wide_secants_cannot_hide_a_local_current_derivative() -> Result<()> {
     let mut b = reactive_fixture("-DJUNCTION")?;
     let p = b.node("p");
     let err = add_reactive(&mut b, p, 6.).unwrap_err();
-    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
+    assert!(
+        err.to_string().contains("dF/dV row 0 col 0: stamped 0"),
+        "{err}"
+    );
     Ok(())
 }
 
@@ -771,7 +780,10 @@ fn gaussian_curvature_is_not_roundoff_at_twice_the_span() -> Result<()> {
     let mut b = reactive_fixture("-DJUNCTION")?;
     let p = b.node("p");
     let err = add_reactive(&mut b, p, 7.).unwrap_err();
-    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
+    assert!(
+        err.to_string().contains("dF/dV row 0 col 0: stamped 0"),
+        "{err}"
+    );
     Ok(())
 }
 
@@ -801,11 +813,26 @@ fn narrow_gaussian_on_two_amps_cannot_disappear_in_a_wider_retry() -> Result<()>
 }
 
 #[test]
+fn stopped_wider_probe_preserves_the_gaussian_zero_stamp_mismatch() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    let err = add_reactive(&mut b, p, 10.).unwrap_err();
+    assert!(
+        err.to_string().contains("dF/dV row 0 col 0: stamped 0"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn coupled_shunts_still_check_the_static_newton_stamp() -> Result<()> {
     let mut b = reactive_fixture("-DCOUPLED")?;
     let p = b.node("p");
     let err = add_reactive(&mut b, p, 4.).unwrap_err();
-    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 2e-3"), "{err}");
+    assert!(
+        err.to_string().contains("dF/dV row 0 col 0: stamped 2e-3"),
+        "{err}"
+    );
     Ok(())
 }
 

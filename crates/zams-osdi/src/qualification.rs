@@ -4,6 +4,7 @@ use crate::abi::{
     JACOBIAN_ENTRY_REACT_CONST, JACOBIAN_ENTRY_RESIST, JACOBIAN_ENTRY_RESIST_CONST,
 };
 use crate::library::{FlowResidual, invalid};
+use crate::purity::outside_probe_domain;
 use crate::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
 
@@ -999,7 +1000,9 @@ impl OsdiArena {
                         if !residual_fd || !expected.is_finite() {
                             return Err(error());
                         }
-                        mismatch.get_or_insert_with(error);
+                        if mismatch.as_ref().is_none_or(outside_probe_domain) {
+                            mismatch = Some(error());
+                        }
                         // Stop shrinking before rounding can hide the original
                         // discrepancy. An overflow off bias needs a smaller step.
                         let limit = if fd.is_finite() {
@@ -1052,6 +1055,17 @@ impl OsdiArena {
                     }
                 }
             }
+            // A guard on a secondary probe cannot erase a finite mismatch
+            // at this bias. Fatal and replay errors still take precedence.
+            let preserve_mismatch = |err| {
+                if outside_probe_domain(&err)
+                    && let Some(original) = &mismatch
+                {
+                    original.clone()
+                } else {
+                    err
+                }
+            };
             if !cancelled.is_empty() {
                 // Internal current cancellation can exceed the roundoff
                 // estimated from the net row even at 16h. For unresolved
@@ -1059,9 +1073,9 @@ impl OsdiArena {
                 // using the original tolerances at each actual span.
                 for factor in [2., 16., 64., 256., 1024.] {
                     let (hi, lo) = (bias[col] + factor * h, bias[col] - factor * h);
-                    sample(self, hi)?;
+                    sample(self, hi).map_err(preserve_mismatch)?;
                     let upper = self.residual_with_ground(false).to_vec();
-                    sample(self, lo)?;
+                    sample(self, lo).map_err(preserve_mismatch)?;
                     let lower = self.residual_with_ground(false);
                     let mut resolved = true;
                     cancelled.retain_mut(
@@ -1135,7 +1149,7 @@ impl OsdiArena {
                     .any(|&node| self.scatter().node_mapping[node] as usize == col);
             if min_step.is_some() || confirm {
                 match refine_column(bias[col], h, min_step, &nominal[..kinds], &jac, |x| {
-                    sample(self, x)?;
+                    sample(self, x).map_err(preserve_mismatch)?;
                     Ok([false, true].map(|reactive| self.residual_with_ground(reactive).to_vec()))
                 })? {
                     Refinement::Matched => (),

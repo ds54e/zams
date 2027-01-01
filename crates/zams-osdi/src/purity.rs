@@ -9,10 +9,10 @@ use crate::{InstanceEvalOutput, OsdiArena, OsdiError, OsdiStateSnapshot, Result,
 // terminate evaluation before the stamp is complete. Retry the whole
 // probe from its entry image, never consume a stopped stamp or mask a
 // fatal flag, finite disagreement or replay fault.
-fn outside_probe_domain<T>(result: &Result<T>) -> bool {
-    match result {
-        Err(OsdiError::NonFiniteStamp { .. }) => true,
-        Err(OsdiError::EvalFailed { flags }) => {
+pub(crate) fn outside_probe_domain(error: &OsdiError) -> bool {
+    match error {
+        OsdiError::NonFiniteStamp { .. } => true,
+        OsdiError::EvalFailed { flags } => {
             let stop = EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP;
             flags & stop != 0 && flags & !(stop | EVAL_RET_FLAG_LIM) == 0
         }
@@ -24,7 +24,7 @@ pub(crate) fn retry_probe<T>(
     original: Result<T>,
     mut retry: impl FnMut(f64) -> Result<T>,
 ) -> Result<T> {
-    if outside_probe_domain(&original) {
+    if original.as_ref().is_err_and(outside_probe_domain) {
         // Try the opposite polarity, then both signs at smaller and
         // larger magnitudes. Limit extrapolation to two volts.
         // Preserve the usual probe order, then halve down to 2^-16
@@ -38,7 +38,7 @@ pub(crate) fn retry_probe<T>(
             .chain(smaller)
         {
             let result = retry(factor);
-            if !outside_probe_domain(&result) {
+            if !result.as_ref().is_err_and(outside_probe_domain) {
                 return result;
             }
         }
@@ -274,7 +274,7 @@ fn diagonal_error(
         arena.restore(start)?;
         let c = arena.eval(bias, time, flags)?.jq[s.diagonal];
         let h = 1e-6 * (1. + v.abs());
-        let (hi, lo) = (v + h, v - h);
+        let original_span = (v + h) - (v - h);
         let mut sample = |x| -> Result<f64> {
             trial[col] = x;
             arena.restore(start)?;
@@ -282,17 +282,31 @@ fn diagonal_error(
             arena.check_probe_stamp()?;
             Ok(arena.isolated_charge(s.diagonal))
         };
-        let (plus, minus) = (sample(hi)?, sample(lo)?);
+        // Reduce curvature without enlarging the roundoff allowance or
+        // shrinking past the last resolvable charge difference.
+        let mut min_span = 0.;
+        let mut error = 0.;
+        for step in [h, h / 2., h / 4., h / 8.] {
+            let (hi, lo) = (v + step, v - step);
+            let span = hi - lo;
+            if span <= min_span {
+                break;
+            }
+            let (plus, minus) = (sample(hi)?, sample(lo)?);
+            let fd = (plus - minus) / span;
+            let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs());
+            error = (fd - c).abs();
+            if !error.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            if error <= 1e-18 + rel_tol * fd.abs().max(c.abs()) + roundoff / original_span {
+                error = 0.;
+                break;
+            }
+            min_span = roundoff / error;
+        }
         trial[col] = v;
-        let fd = (plus - minus) / (hi - lo);
-        let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs()) / (hi - lo);
-        let error = (fd - c).abs();
-        if !error.is_finite() {
-            return Ok(f64::INFINITY);
-        }
-        if error > 1e-18 + rel_tol * fd.abs().max(c.abs()) + roundoff {
-            worst = worst.max(error);
-        }
+        worst = worst.max(error);
     }
     Ok(worst)
 }

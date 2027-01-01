@@ -14,8 +14,14 @@ static uint32_t storage(void *h, void *inst, void *model, OsdiSimInfo *s) {
     i->q[1] = 1.5e-12*b;
     i->c[0] = i->c[N+1] = 1.5e-12;
     branch(i->q, i->c, 0, 1, 0.5e-12*(a-b), 0.5e-12);
+#ifdef SMOOTH_STEP
+    double t = tanh((v - 0.05) / 0.005);
+    i->q[2] = 1e-9*(v + 0.005*t);
+    i->c[2*N+2] = (2 - m->scale)*1e-9*(2 - t*t);
+#else
     i->q[2] = 1e-12*(v + v*v*v);
     i->c[2*N+2] = (2 - m->scale)*1e-12*(1 + 3*v*v);
+#endif
     return 0;
 }
 

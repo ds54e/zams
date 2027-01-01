@@ -5368,6 +5368,21 @@ mod setup_tests {
     }
 
     #[test]
+    fn smooth_diagonal_charge_needs_a_smaller_centered_step() -> Result<()> {
+        let lib = compile_fixture("mock_storage.c", &["-DSMOOTH_STEP"])?;
+        for scale in [1, 2, 3] {
+            let mut builder = lib.instance("storage")?;
+            builder.set_int_param(ParamScope::Model, "scale", scale)?;
+            let mut arena =
+                builder.setup_native(300., &[GROUND, GROUND, 0, GROUND], 1, 300.15, 1e-12)?;
+            let report = PurityReport::probe_at(&mut arena, &[0.05], &[0.75], 1e-9)?;
+            assert_eq!(report.charge_conserved, scale == 1, "{report:?}");
+            assert_eq!(arena.qualify().is_ok(), scale == 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_or_reversed_diagonal_capacitance_fails_purity_and_qualification() -> Result<()> {
         let lib = compile_fixture("mock_storage.c", &[])?;
         for pins in [[0, 0, 0, GROUND], [GROUND, GROUND, 0, GROUND]] {
