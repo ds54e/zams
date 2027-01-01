@@ -65,7 +65,9 @@ fn settings_and_mid_cell_resume_are_bit_exact() {
     }
 }
 
-fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
+// Return the fewest LTE rejections witnessed after restart across worker counts.
+fn replay(bench: &Bench, deck: &str, flags: &[&str]) -> usize {
+    let mut min_rejections = usize::MAX;
     let run = |args: &[&str]| bench.output(deck, "sim", &[flags, args].concat());
     let mut reference = None;
     for workers in ["1", "4", "20"] {
@@ -103,7 +105,16 @@ fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
             assert_eq!((&trace, &hash), (prior_trace, prior_hash));
         }
         let warm = run(&["--threads", workers, "--profile", "--restart", "state"]);
-        assert!(String::from_utf8_lossy(&warm.stderr).contains(&format!("trajectory_hash={hash}")));
+        let log = String::from_utf8_lossy(&warm.stderr);
+        assert_ne!(hash, "unavailable");
+        assert!(log.contains(&format!("trajectory_hash={hash}")), "{log}");
+        let rejected = log
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("lte_rejected="))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        min_rejections = min_rejections.min(rejected);
         let suffix = success(warm);
         let expected = trace
             .lines()
@@ -112,6 +123,7 @@ fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
         assert!(suffix.lines().skip(1).eq(expected));
         reference = Some((trace, hash));
     }
+    min_rejections
 }
 
 #[test]
@@ -981,4 +993,97 @@ C1 out 0 200f
             assert_eq!(wave, run(seed, "1", "4").0);
         }
     }
+}
+
+#[test]
+fn psp103_clocked_noise_replays_across_multiple_tiles() {
+    let library = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !library.is_file() {
+        return;
+    }
+    let bench = Bench::new("psp103-noise-tiles");
+    let mut deck =
+        String::from("Parallel PSP103\n.model mn PSP103VA swign=1\nVd d 0 0.3\nVg g 0 1.2\n");
+    // Two full eight-device noise tiles. Distinct widths make a permutation
+    // of the draws observable in the summed drain and gate currents.
+    for i in 1..=16 {
+        deck.push_str(&format!("N{i} d g 0 0 mn w={i}u l=0.13u\n"));
+    }
+    deck.push_str(".tran 0.1n 8n 0 0.1n\n.trannoise fmax=500meg seed=5461 flicker=yes\n.print tran i(vd) i(vg)");
+    let flags = ["--osdi", library.to_str().unwrap()];
+    replay(&bench, &deck, &flags);
+    let wave = |body| success(bench.output(body, "sim", &flags));
+    assert_ne!(wave(&deck), wave(&deck.replace("5461", "5462")));
+}
+
+#[test]
+fn psp103_switch_replays_rejected_steps_with_held_noise() {
+    let root = osdi_dir::osdi_dir();
+    let library = root.join("osdi/psp103.osdi");
+    let models = root.join("ihp_sg13g2/models/cornerMOSlv.lib");
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && (!library.is_file() || !models.is_file()) {
+        return;
+    }
+    let bench = Bench::new("psp103-noise-retry");
+    // The checkpoint falls inside a 1 ns cell, just before a 20 ps falling
+    // edge. Let the solver attempt 100 ps steps and require actual retries.
+    let deck = format!(
+        "SG13G2 switch
+.lib \"{}\" mos_tt
+Vin in 0 0.3
+Vck ck 0 pulse(0 1.2 0.3n 20p 20p 2.37n 5n)
+X1 in ck out 0 sg13_lv_nmos w=10u l=0.13u ng=2 rfmode=0
+C1 out 0 200f
+.tran 10p 8n 0 0.1n
+.trannoise fmax=500meg seed=5461 flicker=yes
+.print tran i(vck) v(out)",
+        models.display()
+    );
+    let retries = replay(&bench, &deck, &["--osdi", library.to_str().unwrap()]);
+    assert!(retries > 0, "expected LTE rejection after restart");
+}
+
+#[test]
+fn rejected_newton_step_reuses_the_held_draw() -> zams_solve::Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, RES);
+    // On the second full step Gear's 1.5 C/h cancels the VCCS exactly.
+    // The initial Euler step and a shorter Gear retry both have pivots.
+    let x = b.node("x");
+    b.vccs(x, GROUND, x, GROUND, -1.5);
+    b.capacitor(x, GROUND, CELL);
+    let mut sim = Simulator::new(
+        b.build()?,
+        Config {
+            initial_step: CELL,
+            max_step: CELL,
+            method: Method::Gear2,
+            white_noise_seed: Some(5461),
+            noise_fmax: Some(0.25 / CELL),
+            ..Config::default()
+        },
+        vec![],
+        true,
+    )?;
+    sim.step(CELL)?;
+    assert_eq!(sim.time, CELL);
+    let held = sim.voltage(out).to_bits();
+    let before = sim.snapshot()?;
+    sim.step(2. * CELL)?;
+    assert_eq!(sim.stats.rejection_reasons.newton, 1);
+    let retry = sim.time;
+    assert!(retry > CELL && retry < 2. * CELL);
+    assert_eq!(sim.voltage(out).to_bits(), held);
+    sim.advance(2.5 * CELL)?;
+    let next = sim.voltage(out).to_bits();
+    assert_ne!(next, held);
+    // Land directly at the retry endpoint, bypassing the failed trial.
+    sim.restore(&before)?;
+    sim.step(retry)?;
+    assert_eq!(sim.stats.rejection_reasons.newton, 0);
+    assert_eq!(sim.voltage(out).to_bits(), held);
+    sim.advance(2.5 * CELL)?;
+    assert_eq!(sim.voltage(out).to_bits(), next);
+    Ok(())
 }

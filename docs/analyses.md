@@ -107,7 +107,12 @@ start with zero noise variance. Comparator input gain requires DC initialization
 For PSP103 induced gate noise, `sim` with `.trannoise` holds one normalized
 random draw per noise cell. The internal gate-noise conductance and the
 correlated drain and source currents follow the instantaneous bias, even
-during switching edges shorter than a cell.
+during switching edges shorter than a cell. The pinned OpenVAF model
+exports the drain/source correlation gain without its voltage derivatives.
+Zams approximates the normalized gain with a piecewise quadratic on a fixed
+`2^-18` V bias grid. Newton uses the same polynomial for the current and
+its derivatives. The gate-noise conductance and its derivatives come
+directly from the model.
 
 ## Integer-N PLL noise
 

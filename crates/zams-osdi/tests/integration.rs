@@ -4177,3 +4177,122 @@ fn psp103_clocked_gate_draw_tracks_inversion_charge() -> zams_osdi::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn psp103_clocked_gate_jacobian_matches_transient_residual() -> zams_osdi::Result<()> {
+    let Some(lib) = live_library("psp103") else {
+        return Ok(());
+    };
+    let mut builder = lib.instance("PSP103VA")?;
+    builder.set_int_param(Model, "swign", 1)?;
+    let mut arena = builder.setup(300.15, &[0, 1, 2, 3], 4)?;
+    arena.enable_clocked_gate_noise();
+    let names = arena.active_node_names();
+    let flow = names.iter().position(|name| name == "flow(NOII)").unwrap();
+    let noi = names.iter().position(|name| name == "NOI").unwrap();
+    let mut bias = vec![0.; names.len()];
+    bias[0] = 0.3;
+    bias[1] = 1.2;
+    for (draw, voltage) in [(0., 0.), (0.01, 0.), (-0.01, 0.02)] {
+        bias[flow] = draw;
+        bias[noi] = voltage;
+        let stamp = arena.eval_transient_stamp(&bias, 1e-12, ANALYSIS_TRAN, 0., 1e12)?;
+        let mut jac = vec![vec![0.; bias.len()]; bias.len()];
+        for k in stamp.scatter.active_jacobian_indices() {
+            let (r, c) = stamp.scatter.jacobian[k];
+            jac[r as usize][c as usize] += stamp.jr[k];
+        }
+        let f = stamp.f.to_vec();
+        let mut residual = |v: &[f64]| -> zams_osdi::Result<_> {
+            Ok(arena
+                .eval_residuals_with_gmin(v, 1e-12, ANALYSIS_TRAN, 0.)?
+                .f
+                .to_vec())
+        };
+        assert_eq!(f, residual(&bias)?);
+        // Amplify the draw to resolve the correlated channel derivative
+        // above the ordinary drain current. Difference every active column.
+        let mut max_error = 0.0_f64;
+        for col in 0..bias.len() {
+            let h = 2e-6;
+            let mut probe = bias.clone();
+            probe[col] += h;
+            let plus = residual(&probe)?;
+            probe[col] = bias[col] - h;
+            let minus = residual(&probe)?;
+            for row in 0..bias.len() {
+                let fd = (plus[row] - minus[row]) / (2. * h);
+                let exact = jac[row][col];
+                max_error = max_error.max((fd - exact).abs());
+                assert!(
+                    (fd - exact).abs() <= 2e-12 + 1e-7 * fd.abs(),
+                    "draw={draw}, dF({})/d{}: stamp={exact:e}, FD={fd:e}",
+                    names[row],
+                    names[col]
+                );
+            }
+        }
+        eprintln!(
+            "draw={draw}, dF_NOI/dflow={:.12e}, max absolute FD error={max_error:e}",
+            jac[noi][flow]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn psp103_clocked_transfer_follows_native_gain() -> zams_osdi::Result<()> {
+    let Some(lib) = live_library("psp103") else {
+        return Ok(());
+    };
+    let device = || -> zams_osdi::Result<_> {
+        let mut builder = lib.instance("PSP103VA")?;
+        builder.set_int_param(Model, "swign", 1)?;
+        builder.setup(300.15, &[0, 1, 2, 3], 4)
+    };
+    let mut native = device()?;
+    let mut clocked = device()?;
+    clocked.enable_clocked_gate_noise();
+    let names = native.active_node_names();
+    let flow = names.iter().position(|name| name == "flow(NOII)").unwrap();
+    let noi = names.iter().position(|name| name == "NOI").unwrap();
+    let mut v = vec![0.; names.len()];
+    // Check cutoff, reversal and inversion independently of the residual FD.
+    // A unit normalized draw should reproduce the native projection to
+    // 1e-12 absolute gain, including the near-zero off-state transfers.
+    for drain in [-0.3, 0., 0.3, 1.2] {
+        v[0] = drain;
+        // The extra point straddles the native cutoff at reverse Vds.
+        // Mixing raw on-state gains with the off-state G gives a false pulse.
+        let sweep = (-50..=120).map(|i| (i as f64 / 100., 0.));
+        for (gate, body) in sweep.chain([(-0.997298, 1e-6)]) {
+            v[1] = gate;
+            v[3] = body;
+            let raw = native.eval_with_gmin(&v, 0., ANALYSIS_TRAN, 0.)?;
+            let norm = clocked.eval_with_gmin(&v, 0., ANALYSIS_TRAN, 0.)?;
+            let conductance: f64 = raw
+                .scatter
+                .jacobian
+                .iter()
+                .zip(raw.jr)
+                .filter(|&(&(r, c), _)| r as usize == noi && c == r)
+                .map(|(_, x)| *x)
+                .sum();
+            for k in raw.scatter.active_jacobian_indices() {
+                let (r, c) = raw.scatter.jacobian[k];
+                if c as usize != flow || r == c {
+                    continue;
+                }
+                let target = raw.jr[k] * conductance.sqrt();
+                let delta = (norm.jr[k] - target).abs();
+                assert!(
+                    delta <= 1e-12,
+                    "Vds={drain} Vgs={} {}: target={target:e} delta={delta:e}",
+                    v[1],
+                    names[r as usize]
+                );
+            }
+        }
+    }
+    Ok(())
+}

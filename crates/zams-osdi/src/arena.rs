@@ -1,6 +1,7 @@
 #[path = "bsim4.rs"]
 mod bsim4;
 mod events;
+mod induced;
 pub(crate) mod opvars;
 
 #[path = "certification.rs"]
@@ -4642,6 +4643,13 @@ impl OsdiArena {
     ) -> Result<InstanceEvalOutput<'_>> {
         let bias = bias.into();
         let gmin = bias.gmin;
+        let induced = (self.psp_stamp == PspStamp::Clocked
+            && flags & ANALYSIS_TRAN != 0
+            && mode != EvalMode::NoiseSources)
+            .then(|| self.psp_noise_branch())
+            .flatten()
+            .map(|(noi, flow)| self.induced_transfer(noi, flow, abstime, flags, bias))
+            .transpose()?;
         let (inst, model) = self.data();
         let mut dt = 0.;
         if let Transient::Osdi05(runtime) = &mut self.transient {
@@ -4668,12 +4676,6 @@ impl OsdiArena {
                 self.scatter.slot_class.get(col) == Some(&crate::SlotClass::SmallSignal)
                     && self.storage.values(self.input())[col] != 0.
             });
-        let induced = (self.psp_stamp == PspStamp::Clocked
-            && flags & ANALYSIS_TRAN != 0
-            && mode != EvalMode::NoiseSources)
-            .then(|| self.psp_noise_branch())
-            .flatten()
-            .filter(|&(_, flow)| self.storage.values(self.input())[flow] != 0.);
         let load = if (noise || induced.is_some()) && mode.residual_only() {
             EvalMode::Newton
         } else {
@@ -4735,8 +4737,8 @@ impl OsdiArena {
         if noise {
             self.add_noise_residuals();
         }
-        if let Some((noi, flow)) = induced {
-            self.stamp_induced_noise(noi, flow)?;
+        if let Some(transfer) = induced {
+            self.stamp_induced_noise(transfer)?;
         }
         let events = self.has_events();
         if (self.has_accept() || events)
@@ -4798,28 +4800,6 @@ impl OsdiArena {
                 "invalid PSP103 NOI conductance {g}"
             )))
         }
-    }
-
-    // Undo normalization at the current Newton bias. The flow diagonal
-    // stays algebraic, while all three transfers share one realization.
-    // OpenVAF includes the flow in F_NOI but only supplies the correlated
-    // drain/source terms in the Jacobian. Rebuild F_NOI without cancellation.
-    fn stamp_induced_noise(&mut self, noi: usize, flow: usize) -> Result<()> {
-        let g = self.noi_conductance(noi)?;
-        let scale = g.sqrt();
-        let solve = self.prev_solve();
-        let draw = self.storage.values(solve)[flow];
-        let layout = &self.lib.models[self.id as usize].layout;
-        self.storage.values_mut(layout.residual[0])[noi] = g * self.storage.values(solve)[noi];
-        for (k, &(row, col)) in self.scatter.jacobian.iter().enumerate() {
-            if col as usize != flow || row == GROUND || row == col {
-                continue;
-            }
-            let transfer = self.storage.values(layout.jac[0])[k] * scale;
-            self.storage.values_mut(layout.jac[0])[k] = transfer;
-            self.storage.values_mut(layout.residual[0])[row as usize] += transfer * draw;
-        }
-        Ok(())
     }
 
     // Include the internal equation and all its transfer paths, in

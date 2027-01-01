@@ -68,41 +68,57 @@ impl Structure {
     }
 
     pub(super) fn mark_bounds(&mut self, module: &ModuleDecl, bindings: &Bindings<'_>) {
-        let mut pending: Vec<_> = module
-            .analog_blocks
-            .iter()
-            .chain(module.generate_loops.iter().flat_map(|g| &g.analog_blocks))
-            .map(|block| &block.body)
-            .collect();
-        while let Some(stmt) = pending.pop() {
+        for block in &module.analog_blocks {
+            self.mark_analog_bounds(&block.body, bindings, None);
+        }
+        // Include zero-trip loops. A changed bound could make them nonempty.
+        for block in &module.generate_loops {
+            for expr in [&block.start, &block.limit, &block.step] {
+                for index in dependencies(expr, bindings, &[]) {
+                    self.declarations[index].structural = true;
+                }
+            }
+            for analog in &block.analog_blocks {
+                self.mark_analog_bounds(&analog.body, bindings, Some(&block.genvar));
+            }
+        }
+    }
+
+    fn mark_analog_bounds<'a>(
+        &mut self,
+        body: &'a AnalogStmt,
+        bindings: &Bindings<'_>,
+        genvar: Option<&'a str>,
+    ) {
+        // Bounds see the enclosing indices. The new index is in scope only
+        // inside its body, so restore the enclosing depth at each sibling.
+        let mut indices: Vec<_> = genvar.into_iter().collect();
+        let mut pending = vec![(body, indices.len())];
+        while let Some((stmt, depth)) = pending.pop() {
+            indices.truncate(depth);
             match stmt {
                 AnalogStmt::For(header) => {
                     for expr in [&header.start, &header.limit, &header.step] {
-                        for index in dependencies(expr, bindings, None) {
+                        for index in dependencies(expr, bindings, &indices) {
                             self.declarations[index].structural = true;
                         }
                     }
-                    pending.push(&header.body);
+                    indices.push(&header.index);
+                    pending.push((&header.body, indices.len()));
                 }
-                AnalogStmt::Block { stmts, .. } => pending.extend(stmts),
+                AnalogStmt::Block { stmts, .. } => pending.extend(stmts.iter().map(|s| (s, depth))),
                 AnalogStmt::If {
                     then_branch,
                     else_branch,
                     ..
                 } => {
-                    pending.push(then_branch);
-                    pending.extend(else_branch.as_deref());
+                    pending.push((then_branch, depth));
+                    if let Some(otherwise) = else_branch {
+                        pending.push((otherwise, depth));
+                    }
                 }
-                AnalogStmt::Event { body, .. } => pending.push(body),
+                AnalogStmt::Event { body, .. } => pending.push((body, depth)),
                 _ => {}
-            }
-        }
-        // Include zero-trip loops. A changed bound could make them nonempty.
-        for block in &module.generate_loops {
-            for expr in [&block.start, &block.limit, &block.step] {
-                for index in dependencies(expr, bindings, None) {
-                    self.declarations[index].structural = true;
-                }
             }
         }
     }
@@ -137,11 +153,7 @@ impl Structure {
 
 pub(super) type Bindings<'a> = BTreeMap<&'a str, usize>;
 
-pub(super) fn dependencies(
-    expr: &Expr,
-    bindings: &Bindings<'_>,
-    genvar: Option<&str>,
-) -> Vec<usize> {
+pub(super) fn dependencies(expr: &Expr, bindings: &Bindings<'_>, indices: &[&str]) -> Vec<usize> {
     let mut result = Vec::new();
     if bindings.is_empty() {
         return result;
@@ -149,7 +161,7 @@ pub(super) fn dependencies(
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         match expr {
-            Expr::Ident(id, _) if genvar != Some(id) => {
+            Expr::Ident(id, _) if !indices.contains(&id.as_str()) => {
                 if let Some(&index) = bindings.get(id.as_str()) {
                     result.push(index);
                 }
@@ -314,6 +326,32 @@ mod tests {
             assert!(va.contains(&format!("{marker} {name} = ")), "{va}");
         }
         assert!(va.contains("parameter real gu = "), "{va}");
+    }
+
+    #[test]
+    fn generated_analog_bounds_respect_shadowed_indices() {
+        let src = "module top(inout electrical p);
+            parameter integer k=10, j=9, base=1, n=base+1, stride=1;
+            for (genvar k=1; k<=2; k++) begin : lane
+                analog begin
+                    for (genvar j=0; j<k; j++)
+                        for (genvar i=0; i<j; i++) I(p) <+ 1;
+                    for (genvar j=0; j<n; j+=stride) I(p) <+ 2;
+                end
+            end
+        endmodule";
+        let va = crate::compile_vams_for_osdi(src, &Default::default())
+            .unwrap()
+            .analog_ir
+            .emit_openvaf_va();
+        assert!(va.contains("parameter integer k = 10;"), "{va}");
+        assert!(va.contains("parameter integer j = 9;"), "{va}");
+        for name in ["base", "n", "stride"] {
+            assert!(
+                va.contains(&format!("localparam integer {name} = ")),
+                "{va}"
+            );
+        }
     }
 
     #[test]

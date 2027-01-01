@@ -920,7 +920,7 @@ impl<'a> ElabContext<'a> {
                     Some(o) => (Ok(o.expression), o.dependencies),
                     None => (
                         scope.constant_operand(&p.default),
-                        generate::dependencies(&p.default, &param_bindings, None),
+                        generate::dependencies(&p.default, &param_bindings, &[]),
                     ),
                 };
                 match default.and_then(|expr| {
@@ -1417,7 +1417,11 @@ impl<'a> ElabContext<'a> {
                     value: v,
                     expression: rendered,
                     span: expr.span(),
-                    dependencies: generate::dependencies(expr, &param_bindings, scope.genvar),
+                    dependencies: generate::dependencies(
+                        expr,
+                        &param_bindings,
+                        scope.genvar.as_slice(),
+                    ),
                 };
                 if overrides.insert(name.clone(), actual).is_some() {
                     self.diagnostics.push(Diagnostic::error(
