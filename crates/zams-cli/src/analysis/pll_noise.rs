@@ -191,8 +191,23 @@ impl Spec {
                 return Err(Exit::Inconclusive
                     .error(format!("Kvco mismatch: HB {}, shooting {slope}", self.kvco)));
             }
+            // The nominal circuit and orbit share the original control bias.
+            // Reuse the linearization, but solve the bias response at each offset.
+            let response = c.shooting_phase_response(&orbit)?;
+            let mut warnings = Table::default();
+            warnings.warn_phase_band(
+                orbit.period.recip(),
+                orbit.transverse_radius()?,
+                &self.grid,
+                None,
+            );
+            warnings.emit_phase_warning()?;
             for &f in &self.grid {
-                self.vco.push(orbit.phase_noise_at(f)?.phase_psd);
+                let point = match &response {
+                    Some(r) => r.phase_noise_at(f, false)?.0,
+                    None => orbit.phase_noise_at(f)?,
+                };
+                self.vco.push(point.phase_psd);
             }
             outcome::phase(Exit::Input);
         }
@@ -356,4 +371,58 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     )?)?;
     spec.decks(path.parent().unwrap_or(Path::new(".")), &flags)?;
     spec.report()
+}
+
+#[test]
+fn pll_vco_spectrum_tracks_tuning_line_at_each_offset() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    // Independent autonomous PSS and HB references, rounded to 0.01 dB.
+    // The RC suppresses tuning noise, while the damped choke boosts it.
+    for (line, reference) in [
+        ("Rx t x 100k\nCx x 0 10n", [-126.60, -154.21, -174.42]),
+        (
+            "Lx t x 100m\nRz x y 10k\nCz y 0 100n\nCx x 0 1n",
+            [-133.76, -145.75, -173.34],
+        ),
+        ("Rx t x 1", [-134.06, -154.06, -174.06]),
+    ] {
+        std::fs::write(
+            dir.0.join("vco.sp"),
+            format!(
+                "VCO
+L1 a 0 1u
+R1 a 0 1k
+B1 a 0 I=-8e-3*v(a)+3e-3*v(a)**3
+C1 a 0 0.7n
+D1 a x dv
+.model dv d(is=1e-15 cjo=600p vj=0.8 m=0.5)
+Vctrl t 0 DC 3
+{line}
+Rk a k 100
+Ck k 0 1p
+.ic v(k)=0.5
+.tran 0.5n 20u
+.end"
+            ),
+        )?;
+        let mut baseline = None;
+        for workers in ["1", "4"] {
+            let flags = Flags::from([("--threads".into(), workers.into())]);
+            let mut spec = Spec::parse(
+                r#"{"n":1,"fref_hz":5.08e6,"icp_a":1e-3,
+                "vco_deck":"vco.sp","vco_probe":"v(a)","control_source":"Vctrl",
+                "offsets_hz":[10,1e3,1e4,1e5],"z_ohm":[[10,0],[1,0],[1,0],[1,0]],
+                "s_icp":[0,0,0,0],"s_vf":[0,0,0,0]}"#,
+            )?;
+            spec.decks(&dir.0, &flags)?;
+            assert_eq!(spec.vco.len(), 4);
+            for (&power, db) in spec.vco[1..].iter().zip(reference) {
+                let actual = 10. * (power / 2.).log10();
+                assert!((actual - db).abs() < 0.05, "{line}: {actual} vs {db}");
+            }
+            let bits: Vec<_> = spec.vco.iter().map(|p| p.to_bits()).collect();
+            assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+        }
+    }
+    Ok(())
 }
