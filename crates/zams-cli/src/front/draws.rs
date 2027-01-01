@@ -148,6 +148,10 @@ impl<'a> DrawKey<'a> {
         self.1.is_some_and(DrawLedger::injected)
     }
 
+    pub(crate) fn nominal(self) -> bool {
+        self.1.is_none() && self.2.is_none()
+    }
+
     pub(crate) fn strict_widths(self) -> bool {
         self.1.is_some_and(|l| l.strict_widths)
     }

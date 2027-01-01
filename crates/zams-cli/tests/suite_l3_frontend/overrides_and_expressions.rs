@@ -277,3 +277,57 @@ fn spectre_insensitive_controls_net_master_and_model_lookup() {
         "i(v1)\n-0.000001\n"
     );
 }
+
+#[test]
+fn nominal_agauss_honors_the_scoped_switch_and_validates_widths() {
+    let c = Case::new();
+    let deck = "* mismatch switched off
+.param sw_stat_mismatch=0 top=1k
+V1 in 0 {agauss(3,0.1,1)}
+R1 in out {top}
+R2 out 0 1k
+.op
+.end";
+    c.write("d.sp", deck);
+    let nominal = c.run(&["op", "d.sp"], 0);
+    assert!(nominal.contains("\n3,1.5,"), "{nominal}");
+    let active = c.run(&["op", "d.sp", "--set", "sw_stat_mismatch=1"], 0);
+    assert_ne!(nominal, active);
+    let trials = c.run(&["mc", "d.sp", "--runs", "3", "--probe", "v(in)"], 0);
+    let samples: Vec<_> = trials
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap().1)
+        .collect();
+    assert_eq!(samples.len(), 3);
+    assert_ne!(samples[0], samples[1]);
+    assert!(active.contains(samples[0]));
+    c.write("d.sp", &deck.replace("sw_stat_mismatch=0 ", ""));
+    assert_eq!(active, c.run(&["op", "d.sp"], 0));
+    for args in ["-0.1,1", "0.1,0", "0,-1"] {
+        c.write("d.sp", &deck.replace("0.1,1", args));
+        c.run(&["op", "d.sp"], 3);
+    }
+    c.write(
+        "d.sp",
+        &deck
+            .replace(
+                "sw_stat_mismatch=0",
+                "supply={agauss(3,0.1,1)} sw_stat_mismatch=0",
+            )
+            .replace("V1 in 0 {agauss(3,0.1,1)}", "V1 in 0 {supply}"),
+    );
+    assert_eq!(nominal, c.run(&["op", "d.sp"], 0));
+    c.write("mixed.scs","simulator lang=spice\n.param sw_stat_mismatch=0\nV1 in 0 {agauss(3,0.1,1)}\nR1 in 0 1k\nsimulator lang=spectre\nop1 dc");
+    assert!(c.run(&["op", "mixed.scs"], 0).contains("\n3,"));
+    c.write("t.sp", &deck.replace(".op", "C1 out 0 1p\n.tran 0.1n 10n"));
+    let sim = |n| c.run(&["sim", "t.sp", "--probe", "v(in)", "--threads", n], 0);
+    let out = sim("1");
+    assert_eq!(out, sim("4"));
+    assert!(
+        out.lines()
+            .skip(1)
+            .all(|s| s.split_once(',').unwrap().1.parse::<f64>().unwrap() == 3.),
+        "{out}"
+    );
+}

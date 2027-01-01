@@ -4537,16 +4537,19 @@ impl<'a> Template<'a> {
         index: usize,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<ParsedDeck> {
-        self.elaborate_run(index, 0, inputs)
+        self.elaborate_sample(index, self.draw_key(0), inputs, None, None)
+            .map(|(deck, _)| deck)
     }
 
+    #[cfg(test)]
     pub(crate) fn elaborate_run(
         &self,
         index: usize,
         run: u64,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<ParsedDeck> {
-        self.elaborate_sample(index, self.draw_key(run), inputs, None, None)
+        let key = self.draw_key(run).with_variation(Some(Variation::All));
+        self.elaborate_sample(index, key, inputs, None, None)
             .map(|(deck, _)| deck)
     }
 

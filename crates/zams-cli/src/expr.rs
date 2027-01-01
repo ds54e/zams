@@ -472,7 +472,17 @@ impl Expr {
                 x.independent(allow_time)
             }
             Self::Op(_, x, y) => x.independent(allow_time) && y.independent(allow_time),
-            Self::Call(_, args) => args.iter().all(|x| x.independent(allow_time)),
+            Self::Call(name, args) => {
+                // In a constant expression without a scope the implicit
+                // mismatch switch is absent, so the fixed draw stands.
+                let operands = match args.as_slice() {
+                    [operands @ .., Self::Name(_)] if name == "agauss" && args.len() == 5 => {
+                        operands
+                    }
+                    _ => args,
+                };
+                operands.iter().all(|x| x.independent(allow_time))
+            }
             _ => false,
         }
     }
@@ -618,8 +628,14 @@ impl Expr {
                 a.bind(resolve)?;
                 b.bind(resolve)?;
             }
-            Self::Call(_, args) => {
-                for a in args {
+            Self::Call(name, args) => {
+                // Only AGAUSS's implicit switch is optional. Expose it to
+                // parameter dependency discovery, including forward references.
+                if name == "agauss" && args.len() == 5 && matches!(args[4], Self::Name(_)) {
+                    args[4] = resolve(&args[4]).unwrap_or(Self::Number(1.));
+                }
+                let count = if name == "agauss" { 4 } else { args.len() };
+                for a in args.iter_mut().take(count) {
                     a.bind(resolve)?;
                 }
             }
@@ -1021,6 +1037,9 @@ impl Expr {
                     "gauss" | "agauss" | "strict_gauss" | "strict_agauss" => {
                         let (variation, dv) = eval(&args[1])?;
                         let (sigma, ds) = eval(&args[2])?;
+                        if matches!(args.get(4), Some(Self::Number(0.))) {
+                            return (variation >= 0. && sigma > 0.).then_some((a, d));
+                        }
                         if sigma <= 0. || variation <= 0. {
                             if name.starts_with("strict_") {
                                 return None;
@@ -1469,6 +1488,11 @@ impl Parser<'_> {
                 .ok_or("statistical draws require a parameter expression")?;
             args.push(Expr::Number(seed.gaussian(self.draw)));
             self.draw += 1;
+            // Explicit trials own their draw sites even with a nominal
+            // switch in the deck. An absent switch keeps ordinary SPICE draws.
+            if name == "agauss" && seed.nominal() {
+                args.push(Expr::Name("sw_stat_mismatch".into()));
+            }
             // Width and sigma can refer to names resolved only after parsing.
             // Ordinary MC retains SPICE's disabled-draw convention.
             if seed.strict_widths() {
