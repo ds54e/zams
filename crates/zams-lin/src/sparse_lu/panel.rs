@@ -629,8 +629,17 @@ impl PanelPattern {
         });
     }
 
-    /// Estimate work from the first WIDTH ready pivots of each dirty column.
-    /// A cached run is indivisible, even when its first pivots are ready.
+    // U is ordered by pivot, not by level. Stop at the first unresolved
+    // pivot even if a later one is already available.
+    fn ready_prefix(&self, c: &Header, levels: usize, position: &[(usize, usize)]) -> usize {
+        self.rows[c.start..c.start + c.diagonal]
+            .iter()
+            .take_while(|&&j| position[j].0 < levels)
+            .count()
+    }
+
+    /// Count complete cached runs in the ready prefix of each dirty column.
+    /// For ordinary scatter, estimate work from the first WIDTH pivots.
     pub fn staging_flops(
         &self,
         previous: &[Vec<Panel>],
@@ -643,10 +652,25 @@ impl PanelPattern {
                 continue;
             }
             if c.runs != NONE {
-                let last = self.rows[c.start + self.scatter[c.runs] as usize - 1];
-                if position[last].0 >= previous.len() {
+                let end = self.ready_prefix(c, previous.len(), position);
+                if end < WIDTH {
                     continue;
                 }
+                let mut offset = c.runs;
+                let mut pivots = 0;
+                while pivots < end {
+                    let width = self.scatter[offset] as usize;
+                    let tail = self.scatter[offset + 1] as usize;
+                    if pivots + width > end {
+                        break;
+                    }
+                    // Each pivot updates the common tail and every later
+                    // pivot in this run, with two flops per update.
+                    flops += width * (2 * tail + width - 1);
+                    pivots += width;
+                    offset += 2 + 3 * width + tail;
+                }
+                continue;
             }
             let mut products = 0;
             for &j in &self.rows[c.start..c.start + WIDTH] {
@@ -987,12 +1011,7 @@ impl Scatter {
                 continue;
             }
             let rows = &pattern.rows[c.start..c.end];
-            // U is ordered by pivot, not by level. Stop at the first
-            // unresolved pivot even if a later one is already available.
-            let end = rows[..c.diagonal]
-                .iter()
-                .take_while(|&&j| position[j].0 < previous.len())
-                .count();
+            let end = pattern.ready_prefix(c, previous.len(), position);
             if end < WIDTH
                 || changed.is_some_and(|flags| {
                     !flags[c.original] && !lower_changed(&rows[..end], previous, position)

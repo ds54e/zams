@@ -4969,10 +4969,11 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
 
     #[test]
     fn poisoned_jacobians_match_fresh_tiles_and_dense_scatter_bit_for_bit() {
-        // Exercise all eight combinations of private D, S and body nodes,
-        // including tiles where a node is collapsed in only some lanes.
-        let cases: Vec<_> = (0..8)
-            .map(|i| sky(if i % 2 == 0 { 1. } else { -1. }, i & 4 != 0, i))
+        // Cross both polarities with every private D, S and body mask.
+        // The middle tile mixes polarities and all eight masks.
+        let cases: Vec<_> = [1., -1.]
+            .into_iter()
+            .flat_map(|sign| (0..8).map(move |mask| sky(sign, mask & 4 != 0, mask)))
             .collect();
         let mut cards: Vec<_> = cases.iter().map(Case::params).collect();
         for (i, card) in cards.iter_mut().enumerate() {
@@ -4980,10 +4981,11 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 end.conductance = if i & (1 << j) == 0 { 0. } else { 0.375 };
             }
         }
-        for range in [0..1, 7..8, 0..4, 2..7, 0..8] {
+        for range in [0..1, 7..8, 0..4, 2..7, 0..8, 4..12, 8..16] {
             let mut inputs: Vec<_> = cases[range.clone()].iter().map(|c| c.input).collect();
             let cards = &cards[range];
             let mut tile = Tile::<Lane8>::new(cards);
+            let mut poisoned = Tile::<Lane8>::new(cards);
             for (reverse, limited) in [(false, false), (false, true), (true, false)] {
                 for input in &mut inputs {
                     input.init = limited;
@@ -4994,28 +4996,36 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                         input.v.swap(DB, SB);
                     }
                 }
-                for (matrix, pre, clear) in [
-                    (
-                        &mut tile.g,
-                        JacobianPlan::G_PRE.as_slice(),
-                        &tile.jacobian.g_clear,
-                    ),
-                    (
-                        &mut tile.c,
-                        JacobianPlan::C_PRE.as_slice(),
-                        &tile.jacobian.c_clear,
-                    ),
-                ] {
-                    for &(r, c) in pre {
-                        matrix[r][c] = Lane8::splat(f64::NAN);
-                    }
-                    for &(r, c) in clear {
-                        matrix[r as usize][c as usize] = Lane8::splat(f64::NAN);
-                    }
-                }
+                let poison = Lane8::splat(f64::NAN);
+                // Probe every cell, including structural zeros, without
+                // consulting the plan that selects the scatter entries.
+                poisoned.g = [[poison; N]; N];
+                poisoned.c = [[poison; N]; N];
+                poisoned.eval_batch(&inputs);
+
+                // The limiter multiplies dense rows, including structural
+                // zeros. Check its corrections on a separate reused tile.
+                tile.v.fill(poison);
+                tile.current.fill(poison);
+                tile.charge.fill(poison);
+                tile.next.fill(poison);
+                tile.lr.fill(poison);
+                tile.lq.fill(poison);
+                tile.lr_dirty = true;
                 tile.eval_batch(&inputs);
                 let mut fresh = Tile::<Lane8>::new(cards);
                 fresh.eval_batch(&inputs);
+                // Check padded lanes too. A cell with any nonzero bits in
+                // the fresh tile must be fully defined in every lane.
+                for (matrix, reference) in [(&poisoned.g, &fresh.g), (&poisoned.c, &fresh.c)] {
+                    for (cell, expected) in matrix.iter().flatten().zip(reference.iter().flatten())
+                    {
+                        let bits = expected.0.map(f64::to_bits);
+                        if bits != [0; Lane8::WIDTH] {
+                            assert_eq!(cell.0.map(f64::to_bits), bits);
+                        }
+                    }
+                }
                 for i in 0..Lane8::WIDTH {
                     for (slot, (x, y)) in values(&tile, i)
                         .into_iter()
@@ -5072,6 +5082,11 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 assert_eq!(q.map(f64::to_bits), dq.map(f64::to_bits));
                 assert_eq!(g.map(f64::to_bits), dg.map(f64::to_bits));
                 assert_eq!(c.map(f64::to_bits), dc.map(f64::to_bits));
+
+                let (mut pg, mut pc) = ([0.; N * N], [0.; N * N]);
+                poisoned.scatter(&lanes, &mut [0.; N], &mut [0.; N], &mut pg, &mut pc);
+                assert_eq!(pg.map(f64::to_bits), dg.map(f64::to_bits));
+                assert_eq!(pc.map(f64::to_bits), dc.map(f64::to_bits));
             }
         }
     }

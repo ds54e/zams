@@ -3571,6 +3571,65 @@ mod tests {
     }
 
     #[test]
+    fn narrow_staging_stops_at_an_unresolved_interior_run_pivot() -> Result<()> {
+        // Pivot 33 is ready before pivot 32. Of four heavy panels starting
+        // at level 33, only the first can stage any work.
+        let rows: Vec<_> = (0..256).collect();
+        let local: Vec<u16> = (0..256).collect();
+        let mut position: Vec<_> = rows.iter().map(|&j| (j, 0)).collect();
+        position.swap(32, 33);
+        let mut patterns = Vec::new();
+        for j in (0..32).chain([33, 32]).chain(34..37) {
+            let mut pattern = PanelPattern::default();
+            let chain = if j < 34 { j + 1 } else { 1 };
+            let start = if j == 33 { j } else { 0 };
+            pattern.push(&rows[start..], j - start, j, &rows, rows.len(), None, chain);
+            if j >= 34 {
+                pattern
+                    .cache_runs(&patterns, &position, &local, 1024)
+                    .unwrap();
+            }
+            patterns.push(vec![pattern]);
+        }
+        let levels: Vec<Vec<Panel>> = patterns
+            .into_iter()
+            .map(|level| {
+                level
+                    .into_iter()
+                    .map(|p| Panel::new(&Arc::new(p)))
+                    .collect()
+            })
+            .collect();
+        let narrow = Narrow {
+            position: &position,
+            input: &[0.; 256],
+            workers: 4,
+            batch_len: 4,
+        };
+        let mut batch = Vec::new();
+        let target = &levels[34][0].pattern;
+        assert_eq!(target.staging_flops(&levels[..33], &position, None), 0);
+        assert!(narrow
+            .stage(&levels, 33, None, None, &mut batch)?
+            .is_empty());
+        assert!(batch.is_empty());
+
+        // Once all 34 pivots are ready, count the entire first run and
+        // stop before the next, still pending, run in later panels.
+        let work = 2 * (1..=34).map(|j| rows.len() - j).sum::<usize>();
+        for level in &levels[34..] {
+            assert_eq!(
+                level[0]
+                    .pattern
+                    .staging_flops(&levels[..34], &position, None),
+                work
+            );
+        }
+        assert_eq!(narrow.stage(&levels, 34, None, None, &mut batch)?, 0..3);
+        Ok(())
+    }
+
+    #[test]
     fn narrow_level_sweep_resumes_cached_runs_at_the_target_level() -> Result<()> {
         // Two supernodes. The second can stage the whole first run while
         // the current run still depends on uncommitted levels.

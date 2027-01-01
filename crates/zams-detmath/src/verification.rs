@@ -549,6 +549,11 @@ fn scalar_kernels_cover_full_binary64_exponent_range() {
         }
         assert_eq!(
             mul_add(x, y, z).to_bits(),
+            x.mul_add(y, z).to_bits(),
+            "{x} {y} {z}"
+        );
+        assert_eq!(
+            mul_add(x, y, z).to_bits(),
             mul_add_slow(x, y, z).to_bits(),
             "{x} {y} {z}"
         );
@@ -579,6 +584,7 @@ fn scalar_kernels_cover_full_binary64_exponent_range() {
         (f64::from_bits(1), 0.5, f64::from_bits(1)),
         (1., 1., -1.),
     ] {
+        assert_eq!(mul_add(x, y, z).to_bits(), x.mul_add(y, z).to_bits());
         assert_eq!(mul_add(x, y, z).to_bits(), mul_add_slow(x, y, z).to_bits());
     }
     assert_eq!(powi(2., -1074).to_bits(), 1);
