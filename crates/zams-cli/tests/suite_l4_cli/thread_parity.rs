@@ -91,17 +91,40 @@ write op.raw v(in) v(out)
             "current.sp",
             &format!("{rc}.control\nop\nwrite current.raw i(v1)*2 v(out)\n.endc\n.end"),
         );
+        case.put(
+            "density.sp",
+            "* current input noise
+I1 in 0 dc 0 ac 1
+R1 in out 1k
+R2 out 0 1k
+.control
+noise v(out) I1 lin 2 1k 2k
+setplot noise1
+write amps.raw
+set sqrnoise
+noise v(out) I1 lin 2 1k 2k
+write total.raw
+setplot noise3
+write squared.raw
+write input.raw inoise_spectrum
+.endc
+.end",
+        );
+        case.run(&["density.sp"], 0);
         case.run(&["rc.sp"], 0);
         case.run(&["noise", "noise.sp", "--raw-out", "noise.raw"], 0);
         case.run(&["current.sp"], 0);
         let mut plots = Vec::new();
-        for name in ["tran", "ac", "noise", "op", "diff", "ratio", "current"] {
+        for name in [
+            "tran", "ac", "noise", "op", "diff", "ratio", "current", "amps", "squared", "input",
+            "total",
+        ] {
             let path = format!("{name}.raw");
             case.run(&["wave", "import", &path, "--out", "a.zwf"], 0);
             let args = ["wave", "export", "a.zwf", "--format", "raw"];
             let raw = case.run(&args, 0).stdout;
             assert_eq!(plot(&raw), plot(&case.read(&path)), "{name}");
-            if name == "op" || name == "noise" {
+            if matches!(name, "op" | "noise" | "amps" | "squared") {
                 let probe = if name == "op" {
                     "v(out)"
                 } else {
@@ -112,6 +135,12 @@ write op.raw v(in) v(out)
                     .stdout;
                 let (header, bytes) = plot(&selected);
                 assert!(header.last().unwrap().contains(probe));
+                assert!(header.last().unwrap().ends_with(match name {
+                    "amps" => "current-density",
+                    "squared" => "current^2-density",
+                    "noise" => "voltage-density",
+                    _ => "voltage",
+                }));
                 let payload = plot(&raw).1;
                 if name == "op" {
                     assert_eq!(bytes, &payload[8..]);
@@ -186,6 +215,52 @@ R2 out 0 {rl}
             assert!(log.contains("solved_chunks=0 reused_chunks=1"), "{log}");
             ledgers.push(case.read(&format!("{dir}/trials.zlg")));
         }
+        let deck = DECK
+            .replace("rl", "alter")
+            .replace(".end", ".alter\nV1 in 0 2\n.end");
+        case.put("d.sp", &deck);
+        run("ordinal", &["--set", "alter=1k"], 0);
+        let before = case.read("ordinal/report.json");
+        let resume = ["--resume", "--set", "alter=2k"];
+        let log = run("ordinal", &resume, 0);
+        assert!(
+            log.contains("solved_chunks=2 reused_chunks=0")
+                && log.contains("invalidated_points=[0, 1]"),
+            "{log}"
+        );
+        run("ordinal_cold", &resume[1..], 0);
+        let after = case.read("ordinal/report.json");
+        assert_ne!(before, after);
+        assert_eq!(after, case.read("ordinal_cold/report.json"));
+        let log = run("ordinal", &resume, 0);
+        assert!(log.contains("solved_chunks=0 reused_chunks=2"), "{log}");
+        // The ledger appends complete chunks in worker completion order.
+        // Compare every byte, including the point digest and trial words.
+        let chunks = |bytes: &[u8]| {
+            let mut frames = Vec::new();
+            let mut rest = &bytes[40..];
+            while !rest.is_empty() {
+                let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                assert!(len >= 46);
+                let (frame, tail) = rest.split_at(len);
+                frames.push(frame.to_vec());
+                rest = tail;
+            }
+            frames.sort();
+            frames
+        };
+        let ledger = case.read("ordinal/trials.zlg");
+        let cold = case.read("ordinal_cold/trials.zlg");
+        let mut frames = chunks(&ledger);
+        assert_eq!(frames.len(), 4);
+        let fresh = chunks(&cold);
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|chunk| frames.contains(chunk)));
+        ledgers.push(ledger[..40].to_vec());
+        ledgers.append(&mut frames);
+        ledgers.push(after);
+
+        case.put("d.sp", DECK);
         let error = run("source", &["--resume", "--preset", "ax"], 3);
         assert!(error.contains("settings.solver_policy"), "{error}");
         ledgers
@@ -306,6 +381,35 @@ fn issue_2304_control_measurement_names_are_literal_plot_keys() {
             ),
             ("meas tran t-50 when v(a)=0.5", vec![("t-50", 5e-7)]),
             (
+                "meas tran v(a) max v(a)
+meas tran t-50 when v(a)=0.5
+meas tran tt_0.1 when v(a)=0.1
+meas tran copy1 param='t-50'
+meas tran copy2 param='tt_0.1'
+meas tran tran1.delay when v(a)=0.5
+meas tran copy3 param='tran1.delay'
+meas tran qualified param='tran1.t-50'
+let t=52
+meas tran diff param='t-51'
+meas tran spaced param='t - 50'
+meas tran first param='tran1.v(a)[0]'
+meas tran sub param='$&t-50'",
+                vec![
+                    ("v(a)", 1.),
+                    ("t-50", 5e-7),
+                    ("tt_0.1", 1e-7),
+                    ("copy1", 5e-7),
+                    ("copy2", 1e-7),
+                    ("tran1.delay", 5e-7),
+                    ("copy3", 5e-7),
+                    ("qualified", 5e-7),
+                    ("diff", 1.),
+                    ("spaced", 2.),
+                    ("first", 0.),
+                    ("sub", 5e-7),
+                ],
+            ),
+            (
                 "meas tran t+50 when v(a)=0.5
 meas tran t:50 when v(a)=0.5
 meas tran t@50 when v(a)=0.5
@@ -346,6 +450,23 @@ echo script finished
                 results.push(bits);
             }
         }
+        case.put(
+            "missing.sp",
+            "an unresolved result must also preserve the trace
+V1 a 0 PWL(0 0 1u 1)
+R1 a 0 1k
+.control
+tran 10n 2u
+meas tran v(a) when v(a)=5
+print v(a)[0]
+.endc
+.end",
+        );
+        let out = case.run(&["missing.sp"], 5);
+        assert!(
+            out.stdout.starts_with(b"v(a)[0] = 0.0000000000000000e0"),
+            "{out:?}"
+        );
         results
     });
 }
@@ -360,6 +481,7 @@ fn issue_2305_ac_captures_implicit_device_vectors_for_each_consumer() {
                 "let q=@m1[gm]\nprint q",
                 "wrdata o.txt @m1[gm]",
                 "print @m1[gm]",
+                "settype conductance @m1[gm]",
             ] {
                 case.put(
                     "gm.sp",
@@ -390,6 +512,8 @@ echo script finished
                     assert_eq!(metric["name"].string(), "y");
                     words.push(metric["value"].number().to_bits());
                     assert_eq!(words, [gm.to_bits()]);
+                } else if command.starts_with("settype") {
+                    assert!(console.is_empty());
                 } else if command.starts_with("wrdata") {
                     let text = String::from_utf8(case.read("o.txt")).unwrap();
                     for row in text.lines() {
@@ -412,6 +536,43 @@ echo script finished
                 results.push(words);
             }
         }
+        case.put(
+            "floating.sp",
+            "positive frequency with a floating capacitive divider
+V1 g 0 dc 1 ac 1
+V2 d 0 dc 2
+C1 g pad 1p
+C2 pad 0 1p
+M1 d g 0 0 nm w=10u l=1u
+.model nm nmos(vto=0.3 kp=1e-4)
+.control
+ac lin 2 1k 2k
+print @m1[gm] v(pad)
+.endc
+.end",
+        );
+        let out = case.run(&["floating.sp", "--json"], 0);
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            log.contains("passive charge closure at pad") && log.contains("artificial shunt 0.0 S"),
+            "{log}"
+        );
+        let doc = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let words: Vec<_> = doc["summary"]["console"]
+            .string()
+            .lines()
+            .map(|line| {
+                let (_, z) = line.split_once(" = ").unwrap();
+                z.split_once(',')
+                    .unwrap()
+                    .0
+                    .parse::<f64>()
+                    .unwrap()
+                    .to_bits()
+            })
+            .collect();
+        assert_eq!(words, [7e-4_f64, 7e-4, 0.5, 0.5].map(f64::to_bits));
+        results.push(words);
         results
     });
 }

@@ -798,6 +798,14 @@ impl RawAnalysis {
         }
     }
 
+    pub(crate) fn integrated_noise_name(squared: bool) -> &'static str {
+        if squared {
+            "Integrated Noise - V^2 or A^2"
+        } else {
+            "Integrated Noise"
+        }
+    }
+
     /// Output noise is always voltage. Only input-referred noise can be current.
     pub(crate) fn noise_types(self, integrated: bool) -> Option<(RawType, RawType)> {
         let Self::Noise {

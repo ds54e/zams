@@ -341,12 +341,12 @@ Qualification covers extracted SPICE cases from Magic and KLayout and a Zams DSP
 
 ### XWF2 file layout
 
-The [ZWF writer](../crates/zams-cli/src/zwf.rs) stores multibyte fields in little-endian order.
+The [ZWF writer](../crates/zams-cli/src/zwf.rs) uses little-endian fields.
 
-1. The header starts with `ZAMSWF2\0`, two u32 values for column count and group capacity, then length-prefixed UTF-8 labels.
-2. Each row group stores one block per column. The first byte selects raw binary64 (0), a repeated value (1), XOR deltas (2) or decimal integer deltas (3). Both delta encodings use LZ4.
-3. Each column has a min/max segment tree with `2 × groups − 1` entries. Each entry holds a u64 offset, a u32 byte count and two binary64 bounds. Blocks and tree entries each end with a u64 FNV-1a checksum.
-4. The run directory stores a u64 first-row index per run. A u64 metadata checksum precedes the footer, which stores the tree offset, row count and run count as u64 values followed by `XWF2MET!`.
+1. `ZAMSWF2\0` precedes u32 column count, u32 group capacity and length-prefixed UTF-8 labels. Bits 31, 30 and 29 of capacity flag current input, squared units and integrated values for RAW noise. Clear those bits to read group size. Older readers reject flagged files.
+2. Each group has one block per column. The first byte selects binary64 (0), constant (1), XOR deltas (2) or decimal integer deltas (3). Both delta modes use LZ4.
+3. Each column's min/max tree has `2 × groups − 1` entries (u64 offset, u32 size, two binary64 bounds). Blocks and entries end in a u64 FNV-1a checksum.
+4. Each run's first row index, the metadata checksum, tree offset, row count and run count are u64. The footer ends in `XWF2MET!`.
 
 ## Incremental AMS
 

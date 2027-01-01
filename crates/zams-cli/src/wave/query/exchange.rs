@@ -2,7 +2,7 @@
 //! validating the whole stream, including plots after the selected one.
 use super::*;
 use std::io::Read;
-use zams_cli::zwf::Writer as Wave;
+use zams_cli::zwf::{NoiseUnits, Writer as Wave};
 
 const CAP: usize = 256 << 20;
 const MAX_FIELDS: usize = 65535;
@@ -80,14 +80,15 @@ fn line<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
     *input = b;
     Ok(std::str::from_utf8(a)?.trim())
 }
-fn writer(path: Option<&Path>, labels: &[String]) -> Result<Option<Wave<File>>> {
+fn writer(path: Option<&Path>, labels: &[String], units: NoiseUnits) -> Result<Option<Wave<File>>> {
     if labels.is_empty() || labels.iter().collect::<BTreeSet<_>>().len() != labels.len() {
         return Err("empty or duplicate waveform columns".into());
     }
     path.map(|p| {
-        Ok(Wave::new(
+        Ok(Wave::with_noise_units(
             File::create(p).map_err(crate::outcome::output)?,
             labels,
+            units,
         )?)
     })
     .transpose()
@@ -102,6 +103,37 @@ fn label(labels: &mut Vec<String>, name: &str, complex: bool) {
         labels.push(name.into())
     }
 }
+// A projected plot can contain just the input or just the output.
+// Infer the units from whichever noise variables actually survived.
+fn noise_column(name: &str, kind: &str, units: &mut Option<NoiseUnits>) -> Result<()> {
+    let input = matches!(name, "inoise_spectrum" | "inoise_total");
+    if !input && !name.starts_with("onoise_") {
+        return Ok(());
+    }
+    let (base, integrated) = match kind.strip_suffix("-density") {
+        Some(base) => (base, false),
+        None if matches!(name, "onoise_total" | "inoise_total") => (kind, true),
+        None => return Ok(()),
+    };
+    let current = match base {
+        "voltage" | "voltage^2" => false,
+        "current" | "current^2" if input => true,
+        "current" | "current^2" => return Err("expected voltage output noise".into()),
+        _ => return Ok(()),
+    };
+    let squared = base.ends_with("^2");
+    let stored = units.get_or_insert(NoiseUnits {
+        current_input: current,
+        squared,
+        integrated,
+    });
+    if stored.squared != squared || stored.integrated != integrated {
+        return Err("inconsistent RAW noise units".into());
+    }
+    stored.current_input |= current;
+    Ok(())
+}
+
 fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut headers = BTreeMap::new();
     loop {
@@ -137,13 +169,21 @@ fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
         .filter(|&v| v > 0 && v <= CAP / 8 && width <= MAX_FIELDS)
         .ok_or("invalid RAW size or exceeds 256 MiB")?;
     let mut labels = Vec::new();
+    let mut noise = headers
+        .get("Plotname")
+        .is_some_and(|title| title.starts_with("Integrated Noise"));
+    let mut units = None;
     for i in 0..width {
         let mut fields = line(b)?.split_whitespace();
         if fields.next().ok_or("missing variable")?.parse::<usize>()? != i {
             return Err("bad RAW variable index".into());
         }
         let name = fields.next().ok_or("missing RAW variable name")?;
-        fields.next().ok_or("missing RAW variable type")?;
+        let kind = fields.next().ok_or("missing RAW variable type")?;
+        noise |= i == 0 && frequency_axis(name);
+        if !complex && noise {
+            noise_column(name, kind, &mut units)?;
+        }
         if i == 0 && complex {
             let axis = name.to_ascii_lowercase();
             if axis == "time" || frequency_axis(&axis) {
@@ -155,7 +195,7 @@ fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
         label(&mut labels, name, complex)
     }
     let mut row = vec![0.; width * stride];
-    let mut wave = writer(path, &labels)?;
+    let mut wave = writer(path, &labels, units.unwrap_or_default())?;
     match line(b)? {
         "Binary:" => {
             let (block, tail) = b
@@ -310,7 +350,7 @@ fn psf(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     if remaining != 0 {
         return Err("short PSF GROUP".into());
     }
-    let mut wave = writer(path, &labels)?;
+    let mut wave = writer(path, &labels, NoiseUnits::default())?;
     let mut row = Vec::new();
     let mut points = 0;
     let mut i = 0;

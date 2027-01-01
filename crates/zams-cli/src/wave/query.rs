@@ -487,6 +487,14 @@ fn export(
     let probes = flags.get("--probe");
     let (mut cols, plot) = if raw {
         let (cols, plot) = raw_projection(r, probes, run)?;
+        if plot.analysis == RawAnalysis::Op || r.noise_units().integrated {
+            for run in runs.clone() {
+                let rows = r.run_rows(run)?;
+                if rows.end - rows.start != 1 {
+                    return Err("unrecognized RAW sweep axis".into());
+                }
+            }
+        }
         (cols, Some(plot))
     } else {
         (columns(r, probes)?, None)
@@ -985,16 +993,17 @@ fn raw_projection(
         }
         (cols, RawAnalysis::Ac)
     } else {
-        let (analysis, axes) = if frequency_axis(&labels[0]) {
-            add(&labels[0], "frequency")?;
-            // XWF2 has no source or squared-density metadata. Use the
-            // standard voltage-input noise layout for a real frequency axis.
+        let units = r.noise_units();
+        let (analysis, axes) = if units.integrated || frequency_axis(&labels[0]) {
+            if !units.integrated {
+                add(&labels[0], "frequency")?;
+            }
             (
                 RawAnalysis::Noise {
-                    current_input: false,
-                    squared: false,
+                    current_input: units.current_input,
+                    squared: units.squared,
                 },
-                1,
+                usize::from(!units.integrated),
             )
         } else if let Some((inner, outer)) = dc_axes(r, run)? {
             let labels = r.labels();
@@ -1006,19 +1015,21 @@ fn raw_projection(
                 RawAnalysis::Dc(inner, outer),
                 1 + usize::from(outer.is_some()),
             )
-        } else if r.rows() == 1 {
-            (RawAnalysis::Op, 0)
         } else {
-            return Err("unrecognized RAW sweep axis".into());
+            (RawAnalysis::Op, 0)
         };
         let labels = r.labels();
         let mut cols = columns(r, probes)?;
         cols.retain(|&col| col >= axes);
         for &col in &cols {
             let label = &labels[col];
-            let unit = match analysis.noise_types(false) {
+            let unit = match analysis.noise_types(units.integrated) {
                 Some((output, _)) if label.starts_with("onoise_") => output.as_str(),
-                Some((_, input)) if label == "inoise_spectrum" => input.as_str(),
+                Some((_, input))
+                    if matches!(label.as_str(), "inoise_spectrum" | "inoise_total") =>
+                {
+                    input.as_str()
+                }
                 _ => raw_probe_unit(label)?,
             };
             add(label, unit)?;
@@ -1042,20 +1053,31 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     } else if label.starts_with("i(") {
         "current"
     } else {
-        return Ok("notype");
+        "notype"
     };
-    if Observable::parse(label).is_ok() {
+    if unit != "notype" && Observable::parse(label).is_ok() {
         return Ok(unit);
     }
-    // Control write also stores evaluated expressions. Require a complete
-    // leading probe and check the expression syntax without evaluating it.
-    let compound = label
-        .find(')')
-        .is_some_and(|end| end + 1 < label.len() && Observable::parse(&label[..=end]).is_ok());
-    if compound && crate::batch_plan::check_expression(label, |_| Ok(())).is_ok() {
-        return Ok("notype");
+    // Leave arbitrary labels alone. In expressions, inspect every probe
+    // before the VM can reinterpret a failed differential lookup as a-b.
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("v(") || lower.contains("i(") {
+        let invalid = std::cell::Cell::new(false);
+        let syntax = crate::batch_plan::check_expression(label, |key| {
+            if let Some((head, _)) = key.split_once('(') {
+                let probe = head.rsplit('.').next().unwrap();
+                if matches!(probe, "v" | "i") && Observable::parse(&key[head.len() - 1..]).is_err()
+                {
+                    invalid.set(true);
+                }
+            }
+            Ok(())
+        });
+        if syntax.is_err() || invalid.get() {
+            return Err(format!("invalid RAW {unit} probe {label:?}").into());
+        }
     }
-    Err(format!("invalid RAW {unit} probe {label:?}").into())
+    Ok("notype")
 }
 
 fn raw_variables(r: &Recording, cols: &[usize]) -> Result<RawPlot> {
@@ -1132,7 +1154,7 @@ fn raw_header(
     } else if window.start.is_none() && window.end.is_none() {
         r.run_rows(run)?
     } else {
-        if plot.analysis == RawAnalysis::Op {
+        if plot.analysis == RawAnalysis::Op || r.noise_units().integrated {
             return Err("operating point has no sweep axis".into());
         }
         summary::sweep_window(r, run, 0, window)?
@@ -1146,7 +1168,11 @@ fn raw_header(
     writeln!(
         w,
         "Title: XWF2 run {run}\nPlotname: {}\nFlags: {flags}",
-        plot.analysis.names().0
+        match plot.analysis {
+            RawAnalysis::Noise { squared, .. } if r.noise_units().integrated =>
+                RawAnalysis::integrated_noise_name(squared),
+            _ => plot.analysis.names().0,
+        }
     )?;
     writeln!(
         w,
@@ -1927,6 +1953,55 @@ mod tests {
     }
 
     #[test]
+    fn raw_operating_points_validate_only_selected_runs() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("points.zwf");
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &["v(out)".into()])?;
+        for value in [1., 2.] {
+            writer.start_run();
+            writer.row(&[value])?;
+        }
+        writer.finish()?;
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let mut flags = Flags::from([("--format".into(), "raw".into())]);
+        let window = Window {
+            start: None,
+            end: None,
+        };
+        let mut all = Vec::new();
+        export(&mut all, &mut reader, &flags, &window, 0, "export", &path)?;
+        let mut selected = Vec::new();
+        for run in 0..2 {
+            flags.insert("--run".into(), run.to_string());
+            export(
+                &mut selected,
+                &mut reader,
+                &flags,
+                &window,
+                run,
+                "export",
+                &path,
+            )?;
+            assert!(selected.ends_with(&(run as f64 + 1.).to_le_bytes()));
+        }
+        assert_eq!(all, selected);
+
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &["v(out)".into()])?;
+        writer.row(&[1.])?;
+        writer.row(&[2.])?;
+        writer.start_run();
+        writer.row(&[3.])?;
+        writer.finish()?;
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let mut out = Vec::new();
+        export(&mut out, &mut reader, &flags, &window, 1, "export", &path)?;
+        assert!(out.ends_with(&3_f64.to_le_bytes()));
+        flags.remove("--run");
+        assert!(export(&mut out, &mut reader, &flags, &window, 0, "export", &path).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn raw_rejects_invalid_time_and_probe_metadata() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("input.zwf");
@@ -1939,6 +2014,10 @@ mod tests {
             "v(a)\nBinary:",
             "v()*2",
             "i(src)+",
+            "v(a)+v()",
+            "v(a)+i(x,y)",
+            "2*v(a)+i()",
+            "abs(v(a)+v(,b))",
         ]
         .map(String::from);
         zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;

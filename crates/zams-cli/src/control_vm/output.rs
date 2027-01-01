@@ -839,11 +839,7 @@ impl RawSchema {
                 plot.analysis.names().0
             }
             RawAnalysis::Noise { squared, .. } if self.axes == 0 => {
-                if squared {
-                    "Integrated Noise - V^2 or A^2"
-                } else {
-                    "Integrated Noise"
-                }
+                RawAnalysis::integrated_noise_name(squared)
             }
             RawAnalysis::Op
             | RawAnalysis::Tran

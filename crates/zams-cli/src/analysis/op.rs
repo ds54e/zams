@@ -643,8 +643,7 @@ impl Signals {
                 labels = vec![label];
             }
             let signals = Self::bind(deck, c, &[], &labels)?;
-            let mut worker = c.worker_clone()?;
-            let x = super::dc_bias(deck, &mut worker, &mut None)?;
+            let x = deck.resistances(c)?.implicit_bias(c)?;
             let mut values = vec![0.; signals.names.len()];
             signals.sample(c, &x, &mut values)?;
             let values = signals.names.into_iter().zip(values).collect();

@@ -3937,6 +3937,10 @@ impl<'a> Template<'a> {
         }))
     }
 
+    pub(crate) fn has_alter_ordinal(&self) -> bool {
+        matches!(self.body, Body::Alter { .. }) || self.plot_point(0).0.is_some()
+    }
+
     fn plot_point(&self, index: usize) -> (Option<usize>, usize) {
         if let Body::Spectre(template) = self.body {
             return (

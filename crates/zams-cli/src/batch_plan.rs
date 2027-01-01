@@ -1770,6 +1770,16 @@ impl BatchPlan {
                         Vec::new(),
                     )
                 });
+                // AC output binding can solve and cache the bias, including
+                // for implicit device reads in the control plot.
+                let writes = || step.writes.iter().map(|w| &w.request);
+                if kind == Analysis::Ac {
+                    if self.options.validate {
+                        deck.bind_float_policy(&mut circuit, kind, &self.flags, writes())?;
+                    } else {
+                        deck.plan_floats(&mut circuit, kind, &self.flags, writes())?;
+                    }
+                }
                 if step.writes.is_empty()
                     && deck.saves.requested()
                     && matches!(
@@ -1851,12 +1861,9 @@ impl BatchPlan {
                     }
                 }
                 *failure = Exit::Exec;
-                deck.plan_floats(
-                    &mut circuit,
-                    kind,
-                    &self.flags,
-                    step.writes.iter().map(|w| &w.request),
-                )?;
+                if kind != Analysis::Ac {
+                    deck.plan_floats(&mut circuit, kind, &self.flags, writes())?;
+                }
                 let readings = solve(
                     &deck,
                     circuit,

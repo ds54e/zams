@@ -627,7 +627,14 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
                 .collect();
             for (key, value) in &deck.coordinates {
                 if key != "temp" && !curve.as_ref().is_some_and(|(axis, _)| key == axis) {
-                    overrides.insert(key.clone(), value.to_string());
+                    // A synthetic ordinal is independent of --set alter=...
+                    // The leading dot cannot occur in a parameter identifier.
+                    let axis = if key == "alter" && plan.template.has_alter_ordinal() {
+                        ".alter"
+                    } else {
+                        key
+                    };
+                    overrides.insert(axis.to_owned(), value.to_string());
                 }
             }
             let mut request = ScalarRequest::new(&analysis, &deck, &corner.flags)?;

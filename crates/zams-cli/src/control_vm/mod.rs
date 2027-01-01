@@ -46,6 +46,8 @@ struct Data {
     // report and any staged outputs survive the plot.
     samples: usize,
     vars: BTreeMap<String, Vector>,
+    // Literal result names can also be the names of captured traces.
+    measurements: BTreeMap<String, Vector>,
     // Key by the whole command body. Repeated names can request different
     // thresholds or windows, even on the same plot.
     tran_measures: BTreeMap<String, MeasOutcome>,
@@ -335,10 +337,15 @@ pub(super) struct State {
 }
 
 impl Data {
-    fn store_variable(&mut self, key: &str, value: Vector) {
-        self.samples += value.data.len();
-        self.unresolved.remove(key);
-        self.vars.insert(key.into(), value);
+    fn vector(&self, key: &str) -> Option<&Vector> {
+        self.vars.get(key).or_else(|| self.measurements.get(key))
+    }
+
+    fn clear_result(&mut self, key: &str) {
+        self.measurements.remove(key);
+        if self.let_names.remove(key) {
+            self.vars.remove(key);
+        }
     }
 
     // setscale also creates RAW metadata for user plots. Only a solved
@@ -490,7 +497,7 @@ impl Data {
     ) {
         let kind = run.analysis;
         for (name, x) in run.measurements.resolved() {
-            self.vars.insert(name.into(), Vector::scalar(x));
+            self.measurements.insert(name.into(), Vector::scalar(x));
         }
         self.params = deck.parameters.clone();
         self.saved = if kind == "noise" {
@@ -514,6 +521,7 @@ impl Data {
             tran_measures: BTreeMap::new(),
             accepted: Accepted::default(),
             unresolved: BTreeSet::new(),
+            measurements: BTreeMap::new(),
             restricted_saves: false,
             point: self.point,
             run: self.run,
@@ -553,7 +561,7 @@ fn substitution_name(text: &str, vector: bool) -> &str {
     let len = text
         .bytes()
         .take_while(|c| {
-            c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#'))
+            c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#' | b'@'))
         })
         .count();
     &text[..len]
@@ -1071,7 +1079,7 @@ impl State {
     // a shared variable, but an implicit branch-current alias does not.
     fn uses_const(&self, plot: &str, key: &str) -> bool {
         self.plots["const"].vars.contains_key(key)
-            && expr::direct_vector(key, |name| self.plots[plot].vars.get(name)).is_none()
+            && expr::direct_vector(key, |name| self.plots[plot].vector(name)).is_none()
     }
 
     fn let_binding(&mut self, args: &str) -> Result<()> {
@@ -1158,7 +1166,11 @@ impl State {
             .get_mut(plot)
             .ok_or_else(|| format!("unknown plot {plot}"))?;
         if let Some(i) = index {
-            let target = p.vars.get_mut(key).ok_or("unknown indexed vector")?;
+            let target = p
+                .vars
+                .get_mut(key)
+                .or_else(|| p.measurements.get_mut(key))
+                .ok_or("unknown indexed vector")?;
             let [value] = v.data.as_slice() else {
                 return Err("expected scalar for indexed assignment".into());
             };
@@ -1166,8 +1178,11 @@ impl State {
             target.complex |= v.complex;
             target.open_resistance |= v.open_resistance;
         } else {
+            p.samples += v.data.len();
+            p.unresolved.remove(key);
+            p.measurements.remove(key);
             p.let_names.insert(key.into());
-            p.store_variable(key, v);
+            p.vars.insert(key.into(), v);
         }
         Ok(())
     }
@@ -1177,8 +1192,10 @@ impl State {
     fn store_measurement(&mut self, plot: &str, key: &str, value: Vector) -> Result<()> {
         self.budget.reserve(0, value.data.len(), 0)?;
         let p = self.plots.get_mut(plot).unwrap();
-        p.let_names.remove(key);
-        p.store_variable(key, value);
+        p.samples += value.data.len();
+        p.unresolved.remove(key);
+        p.clear_result(key);
+        p.measurements.insert(key.into(), value);
         Ok(())
     }
 
@@ -1222,7 +1239,10 @@ impl State {
         while let Some((before, tail)) = rest.split_once('$') {
             let vector = tail.starts_with('&');
             let name = tail.strip_prefix('&').unwrap_or(tail);
-            let base = substitution_name(name, vector);
+            let mut base = substitution_name(name, vector);
+            if vector {
+                base = &name[..self.measurement_end(name, base.len())];
+            }
             let mut end = base.len();
             // Keep the whole probe and any following sample index. Stop at
             // the matching delimiter so surrounding expression syntax stays intact.
@@ -1524,7 +1544,7 @@ impl State {
             // Never expose a stale or partially populated result vector.
             for name in [self.current.as_str(), active] {
                 let plot = self.plots.get_mut(name).unwrap();
-                plot.vars.remove(&spec.name);
+                plot.clear_result(&spec.name);
                 plot.unresolved.insert(spec.name.clone());
             }
             if !swept {
@@ -1754,7 +1774,7 @@ impl State {
                     let p = self.plots.get_mut(&plot).unwrap();
                     for key in names.split_whitespace() {
                         p.vars.remove(key);
-                        p.let_names.remove(key);
+                        p.clear_result(key);
                         p.saved.retain(|name| !name.eq_ignore_ascii_case(key));
                     }
                 }

@@ -114,6 +114,20 @@ fn transpose_tile<'a>(
     tile.chunks_exact(stride).map(move |col| &col[..rows])
 }
 
+// Group capacities never exceed 8192. The high bits of the checksummed
+// capacity word preserve RAW noise units without changing column names.
+const CURRENT_INPUT: u32 = 1 << 31;
+const SQUARED: u32 = 1 << 30;
+const INTEGRATED: u32 = 1 << 29;
+const NOISE_FLAGS: u32 = CURRENT_INPUT | SQUARED | INTEGRATED;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NoiseUnits {
+    pub current_input: bool,
+    pub squared: bool,
+    pub integrated: bool,
+}
+
 pub struct Writer<W: Write> {
     out: BufWriter<W>,
     write_failed: bool,
@@ -134,6 +148,10 @@ pub struct Writer<W: Write> {
 
 impl<W: Write> Writer<W> {
     pub fn new(out: W, labels: &[String]) -> Result<Self> {
+        Self::with_noise_units(out, labels, NoiseUnits::default())
+    }
+
+    pub(crate) fn with_noise_units(out: W, labels: &[String], units: NoiseUnits) -> Result<Self> {
         let count = labels.len();
         if !(1..=MAX_COLUMNS).contains(&count) {
             return Err(invalid());
@@ -146,11 +164,17 @@ impl<W: Write> Writer<W> {
         let group_words = group_words(count, group_size)?;
         let mut header = MAGIC.to_vec();
         header.extend(u32::try_from(count).map_err(|_| invalid())?.to_le_bytes());
-        header.extend(
-            u32::try_from(group_size)
-                .map_err(|_| invalid())?
-                .to_le_bytes(),
-        );
+        let mut capacity = u32::try_from(group_size).map_err(|_| invalid())?;
+        if units.current_input {
+            capacity |= CURRENT_INPUT;
+        }
+        if units.squared {
+            capacity |= SQUARED;
+        }
+        if units.integrated {
+            capacity |= INTEGRATED;
+        }
+        header.extend(capacity.to_le_bytes());
         for label in labels {
             header.extend(
                 u32::try_from(label.len())
@@ -488,6 +512,7 @@ pub struct Reader<R> {
     block: Vec<u8>,
     planes: Vec<u8>,
     labels: Vec<String>,
+    noise_units: NoiseUnits,
     time_column: Option<usize>,
     physical_columns: Option<Vec<usize>>,
     group_size: u64,
@@ -542,8 +567,8 @@ impl<R: Read + Seek> Reader<R> {
         }
         let columns =
             usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;
-        let group_size =
-            usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;
+        let capacity = u32::from_le_bytes(bytes(&mut input)?);
+        let group_size = usize::try_from(capacity & !NOISE_FLAGS).map_err(|_| invalid())?;
         if !(1..=MAX_COLUMNS).contains(&columns) || !(1..=MAX_ROWS).contains(&group_size) {
             return Err(invalid());
         }
@@ -559,6 +584,9 @@ impl<R: Read + Seek> Reader<R> {
         let runs = u64::from_le_bytes(bytes(&mut input)?);
         let marker = bytes::<8>(&mut input)?;
         let metadata = &marker == END;
+        if !metadata && capacity & NOISE_FLAGS != 0 {
+            return Err(invalid());
+        }
         let checksum_size = match &marker {
             marker if marker == END || marker == BLOCK_END => CHECKSUM,
             marker if marker == LEGACY_END => 0,
@@ -674,6 +702,11 @@ impl<R: Read + Seek> Reader<R> {
             planes: Vec::new(),
             time_column: labels.iter().rposition(|s| s == "time_s"),
             labels,
+            noise_units: NoiseUnits {
+                current_input: capacity & CURRENT_INPUT != 0,
+                squared: capacity & SQUARED != 0,
+                integrated: capacity & INTEGRATED != 0,
+            },
             physical_columns,
             group_size,
             rows,
@@ -684,6 +717,9 @@ impl<R: Read + Seek> Reader<R> {
             checksum_size,
             runs,
         })
+    }
+    pub(crate) fn noise_units(&self) -> NoiseUnits {
+        self.noise_units
     }
     pub fn labels(&self) -> &[String] {
         &self.labels

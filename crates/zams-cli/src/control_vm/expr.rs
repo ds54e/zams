@@ -366,6 +366,31 @@ fn probe_argument(arg: &str) -> &str {
 }
 
 impl State {
+    // A minus sign belongs to a name only for a known literal result.
+    // Ordinary a-b, and explicitly spaced a - b, remain arithmetic.
+    pub(super) fn measurement_end(&self, text: &str, end: usize) -> usize {
+        if !text[end..].starts_with('-') {
+            return end;
+        }
+        let length = end
+            + text[end..]
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
+                .count();
+        let name = text[..length].to_ascii_lowercase();
+        if self.plots[&self.current].measurements.contains_key(&name)
+            || name.split_once('.').is_some_and(|(plot, key)| {
+                self.plots
+                    .get(plot)
+                    .is_some_and(|p| p.measurements.contains_key(key))
+            })
+        {
+            length
+        } else {
+            end
+        }
+    }
+
     pub(super) fn lookup(&self, name: &str) -> Result<Vector> {
         let (plot, key) = name
             .split_once('.')
@@ -376,8 +401,9 @@ impl State {
         // must not hide a supply variable. op1.vin still selects the plot.
         let constant = self.plots["const"].vars.get(key);
         let variable = constant.filter(|_| name == key);
-        if let Some(v) =
-            saved_vector_or_variable(key, |name| p.vars.get(name), variable).or(constant)
+        if let Some(v) = saved_vector_or_variable(key, |name| p.vector(name), variable)
+            .or_else(|| self.plots[&self.current].measurements.get(name))
+            .or(constant)
         {
             return Ok(v.clone());
         }
@@ -453,8 +479,7 @@ impl State {
     fn lookup_limit(&self, name: &str) -> Result<Vector> {
         let p = &self.plots[&self.current];
         if let Some(v) = p
-            .vars
-            .get(name)
+            .vector(name)
             .or_else(|| self.plots["const"].vars.get(name))
         {
             return Ok(v.clone());
@@ -721,6 +746,11 @@ impl Parser<'_> {
             .count();
         if end == 0 {
             return Err(format!("expected expression near {s:?}").into());
+        }
+        if let Context::Plot(state) | Context::AcOperand(state) | Context::Limit(state) =
+            self.context
+        {
+            end = state.measurement_end(s, end);
         }
         self.s = &s[end..];
         if s[..end].contains('@') && self.s.starts_with('[') {

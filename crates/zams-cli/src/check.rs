@@ -1128,6 +1128,34 @@ struct Measurements {
     values: BTreeMap<String, Vec<f64>>,
 }
 
+// Match analysis::sweep_location in full. A measurement named sweep
+// uses the ordinary "NAME = VALUE" record instead.
+fn sweep_header(line: &str) -> bool {
+    let Some((index, coordinates)) = line.strip_prefix("sweep ").and_then(|s| s.split_once(' '))
+    else {
+        return false;
+    };
+    if index.parse::<usize>().is_err() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut json = Json::new(coordinates, "sweep coordinates");
+    json.object(|_, value| value.finite().map(drop)).is_ok() && json.rest().is_empty()
+}
+
+#[test]
+fn indexed_sweep_headers_require_complete_numeric_coordinates() {
+    assert!(sweep_header(r#"sweep 7 {"temp":-4e1,"gain":1.5e+2}"#));
+    for line in [
+        "sweep 7 {garbage}",
+        r#"sweep 7 {"temp":"cold"}"#,
+        r#"sweep 7 {"temp":1} trailing"#,
+        r#"sweep x {"temp":1}"#,
+        "sweep = 1.00000000000000000e0",
+    ] {
+        assert!(!sweep_header(line), "{line}");
+    }
+}
+
 impl Measurements {
     fn record(&mut self, name: &str, value: f64) {
         self.values.entry(name.to_owned()).or_default().push(value);
@@ -1157,15 +1185,7 @@ impl Measurements {
     fn sweep(&mut self, diagnostics: &[u8], analysis: Analysis) -> Result<()> {
         let mut outer = 0;
         for line in std::str::from_utf8(diagnostics)?.lines() {
-            // analysis::sweep writes "sweep INDEX {coordinates}". A result
-            // named sweep uses the ordinary "NAME = VALUE" record below.
-            if line
-                .strip_prefix("sweep ")
-                .and_then(|s| s.split_once(" {"))
-                .is_some_and(|(index, coords)| {
-                    index.parse::<usize>().is_ok() && coords.ends_with('}')
-                })
-            {
+            if sweep_header(line) {
                 self.points += 1;
             } else if let Some((name, _)) = line
                 .strip_prefix("measurement ")

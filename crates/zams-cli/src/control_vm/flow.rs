@@ -34,6 +34,11 @@ impl Frame {
     }
 }
 
+fn mentions_temperature(args: &str) -> bool {
+    args.split([' ', '\t', '=', ','])
+        .any(|s| s.eq_ignore_ascii_case("temp"))
+}
+
 impl Flow {
     pub fn compile(program: &[(SourceLine, String)]) -> Result<Self> {
         let mut target = vec![0; program.len()];
@@ -68,18 +73,13 @@ impl Flow {
                 }
                 // A leading save configures an implicit solve, but a later
                 // save must not move that solve past its first consumer.
-                "print" | "write" | "wrdata" | "meas" | "measure" | "setplot" => plot_used = true,
+                "print" | "write" | "wrdata" | "meas" | "measure" | "setplot" | "settype"
+                | "setscale" => plot_used = true,
                 "save" if !plot_used => edited = true,
                 "alter" | "alterparam" | "altermod" | "reset" | "option" | "options" => {
                     edited = true
                 }
-                "set" | "unset"
-                    if args
-                        .split([' ', '\t', '=', ','])
-                        .any(|s| s.eq_ignore_ascii_case("temp")) =>
-                {
-                    edited = true
-                }
+                "set" | "unset" if mentions_temperature(args) => edited = true,
                 _ => {}
             }
             // Never insert the implicit solve inside a branch or loop.
@@ -109,16 +109,18 @@ impl Flow {
                 "foreach" => {
                     let (name, list) = cards::split(args);
                     loops.push((self.target[pc], name, list));
-                    continue;
+                    list
                 }
                 "end" if loops.last().is_some_and(|&(end, ..)| end == pc) => {
                     loops.pop();
                     continue;
                 }
                 "print" | "let" | "wrdata" | "write" | "meas" | "measure" | "if" | "while"
-                | "dowhile" => args,
+                | "dowhile" | "settype" | "setscale" | "four" | "fourier" => args,
+                "set" if mentions_temperature(args) => args,
                 // An edit target such as @{$n}[w] is not a device read.
                 "alter" | "altermod" | "alterparam" => split_alter(args).1,
+                _ if args.contains("$&") => args,
                 _ => continue,
             };
             for part in reads.split('@').skip(1) {

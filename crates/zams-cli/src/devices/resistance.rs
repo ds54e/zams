@@ -380,18 +380,26 @@ impl Resistances {
         result.map_err(|e| self.dc_failure(e, circuit, 0., None, false))
     }
 
+    // Use the same bias law as the small-signal sweep for device outputs
+    // and for validation of state-dependent resistances.
+    pub fn implicit_bias(&self, circuit: &Circuit) -> Result<Vec<f64>> {
+        let mut worker = circuit.worker_clone()?;
+        if circuit.charge_closure_note().is_some() {
+            let x = worker
+                .ac_bias(&Backend::Auto)
+                .map_err(crate::outcome::execution)?;
+            self.check(0., &x)?;
+            Ok(x)
+        } else {
+            self.operating_point(&mut worker, 0., None, None)
+                .map_err(crate::outcome::execution)
+        }
+    }
+
     /// Some small-signal APIs solve the DC bias internally.
     pub fn check_implicit_dc(&self, circuit: &Circuit) -> Result<()> {
         if !self.laws.is_empty() {
-            if circuit.charge_closure_note().is_some() {
-                let x = circuit
-                    .worker_clone()?
-                    .ac_bias(&Backend::Auto)
-                    .map_err(crate::outcome::execution)?;
-                return self.check(0., &x);
-            }
-            self.operating_point(&mut circuit.worker_clone()?, 0., None, None)
-                .map_err(crate::outcome::execution)?;
+            self.implicit_bias(circuit)?;
         }
         Ok(())
     }
