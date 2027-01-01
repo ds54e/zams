@@ -6045,6 +6045,32 @@ fn solve_constraints(
     } else {
         // Keep the original pivot order and its exact bits whenever it succeeds.
         let first_solve = eliminate(original.clone(), col_rows, required.clone(), false);
+        // A forward-biased junction can put a huge conductance in the
+        // same KCL row as a femtofarad rate coefficient. Pivoting there
+        // can lose a state constraint, even on a nominally full-rank
+        // tangent. Retry with state-only laws ahead of mixed rows.
+        // Leave genuine free states and incompatible rows to the usual
+        // checks, including during the final unlimited restamp.
+        let lost_state = || match &first_solve {
+            Err(_) => true,
+            Ok(x) => original.iter().any(|row| {
+                row.0.last().is_some_and(|&(j, _)| j < required.end)
+                    && constraint_error(std::slice::from_ref(row), x) > 0.
+            }),
+        };
+        if jump_kcl.is_some() && lost_state() {
+            if let Ok(y) = ordered_solution(
+                original.clone(),
+                incidence(),
+                required.clone(),
+                false,
+                required.end,
+            ) {
+                if constraint_error(&original, &y) == 0. {
+                    return Ok(y);
+                }
+            }
+        }
         let scaled =
             first_solve.is_err() && jump_kcl.is_some() && columns > ORDERED_CONSTRAINT_LIMIT;
         let mut x = if scaled {
@@ -6425,7 +6451,7 @@ fn reduce_cutsets(
         }
         row.sort_unstable_by_key(|&(j, _)| j);
     }
-    let pivots = ordered_pivots(&mut laws, columns, false, &mut internal, |_| {})?;
+    let pivots = ordered_pivots(&mut laws, columns, false, 0, &mut internal, |_| {})?;
     let mut cuts = Vec::new();
     for (id, j, _) in pivots {
         if j >= first {
@@ -6440,13 +6466,23 @@ fn reduce_cutsets(
 }
 
 fn eliminate_ordered(
-    mut rows: Vec<ConstraintRow>,
+    rows: Vec<ConstraintRow>,
     col_rows: Vec<Vec<usize>>,
     required: std::ops::Range<usize>,
     retry: bool,
 ) -> Result<Vec<f64>> {
+    ordered_solution(rows, col_rows, required, retry, 0)
+}
+
+fn ordered_solution(
+    mut rows: Vec<ConstraintRow>,
+    col_rows: Vec<Vec<usize>>,
+    required: std::ops::Range<usize>,
+    retry: bool,
+    state_end: usize,
+) -> Result<Vec<f64>> {
     let mut free = vec![Vec::new(); col_rows.len()];
-    let pivots = ordered_pivots(&mut rows, col_rows, retry, &mut [], |j| {
+    let pivots = ordered_pivots(&mut rows, col_rows, retry, state_end, &mut [], |j| {
         free[j].push((j, 1.))
     })?;
     constraint_back_substitution(&rows, &pivots, free)?.unique(required)
@@ -6505,6 +6541,7 @@ fn ordered_pivots(
     rows: &mut [ConstraintRow],
     mut col_rows: Vec<Vec<usize>>,
     retry: bool,
+    state_end: usize,
     internal: &mut [CutsetColumn],
     mut free: impl FnMut(usize),
 ) -> Result<Vec<ConstraintPivot>> {
@@ -6548,7 +6585,11 @@ fn ordered_pivots(
                 let r = &rows[id].0;
                 let singleton =
                     r.len() == 1 && orig_singleton.as_ref().is_none_or(|initial| initial[id]);
-                (id, (kcl == Some(id), singleton), r[0].1.abs())
+                (
+                    id,
+                    (kcl == Some(id), singleton, r.last().unwrap().0 < state_end),
+                    r[0].1.abs(),
+                )
             })
             .max_by(|a, b| {
                 a.1.cmp(&b.1)

@@ -10,6 +10,8 @@ mod sparse_lu_tests;
 pub(crate) mod summary;
 #[cfg(test)]
 mod transient_cliffs;
+#[cfg(test)]
+mod transient_events;
 mod windows;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::measure::{Peaks, Projection};
