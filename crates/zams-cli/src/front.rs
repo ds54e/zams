@@ -5444,10 +5444,9 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
         ".tran" | ".ac" | ".options" | ".option" => args,
         ".dc" => crate::cards::positional(args).1,
         _ if bindings => args,
-        _ if cmd.starts_with(['v', 'i', 'l']) => {
+        _ if cmd.starts_with(['v', 'i', 'l', 'r', 'c']) => {
             sources::prefix(args).map_err(|e| located(line, e))?.1
         }
-        _ if cmd.starts_with(['r', 'c']) => split(split(args).1).1,
         _ => args.split_once('=').map_or("", |(_, tail)| tail),
     };
     if !values.is_empty() {
