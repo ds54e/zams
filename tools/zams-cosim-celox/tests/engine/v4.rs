@@ -910,3 +910,29 @@ fn issue_2168_two_state_counters_start_at_zero_and_discard_unknowns() {
         .collect();
     exchange("-s TwoState two_state.veryl", FOUR, steps);
 }
+
+#[test]
+fn issue_2172_unsigned_preserves_signed_operations_before_widening() {
+    // -112 gives 0xc8 and 0x00c8. Negative odd values also distinguish
+    // arithmetic shift (round down) from division (truncate toward zero).
+    let wide = [-(1i64 << 32), -3, -1, 0, 1, (1 << 32) - 1];
+    let bits33 = |v: i64| (v as u64) & 0x1_ffff_ffff;
+    let steps = [i8::MIN, -112, -111, -3, -2, -1, 0, 1, 2, 3, 126, i8::MAX]
+        .into_iter()
+        .enumerate()
+        .map(|(tick, s)| {
+            let w = wide[tick % wide.len()];
+            (
+                tick as u64,
+                vec![logic(8, s as u8 as u64, 0), logic(33, bits33(w), 0)],
+                vec![
+                    logic(8, (s >> 1) as u8 as u64, 0),
+                    logic(16, (s / 2) as u8 as u64, 0),
+                    logic(33, bits33(w >> 1), 0),
+                    logic(64, bits33(w / 2), 0),
+                ],
+            )
+        })
+        .collect();
+    exchange("-s UnsignedCast unsigned.veryl", FOUR, steps);
+}

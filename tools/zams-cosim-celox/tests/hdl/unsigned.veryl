@@ -1,0 +1,19 @@
+module UnsignedCast (
+    data: input logic<8>,
+    data33: input logic<33>,
+    shifted: output logic<8>,
+    widened: output logic<16>,
+    shifted33: output logic<33>,
+    widened64: output logic<64>,
+) {
+    var s: signed logic<8>;
+    var t: signed logic<8>;
+    var s33: signed logic<33>;
+    assign s = data;
+    assign t = 8'sd2;
+    assign s33 = data33;
+    assign shifted = $unsigned(s >>> 1);
+    assign widened = $unsigned(s / t) + 16'd0;
+    assign shifted33 = $unsigned(s33 >>> 1);
+    assign widened64 = $unsigned(s33 / 33'sd2) + 64'd0;
+}
