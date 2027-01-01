@@ -3795,6 +3795,15 @@ fn coupled_charge_skips_linear_plates_but_tracks_device_motion() -> Result<()> {
 
 #[test]
 fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
+    check_flat_knee_lte(Method::BackwardEuler)
+}
+
+#[test]
+fn trap_restart_at_flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
+    check_flat_knee_lte(Method::SpiceTrap)
+}
+
+fn check_flat_knee_lte(method: Method) -> Result<()> {
     use crate::{CircuitBuilder, NonlinearCapacitor, Source, TabulatedPassive, GROUND};
     let run = |osdi_workers| -> Result<_> {
         // The entire trial fits inside the isolation window. Its tiny
@@ -3803,7 +3812,19 @@ fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
         let h = 1e-9;
         let mut b = CircuitBuilder::new();
         let a = b.node("plate");
-        b.voltage(a, GROUND, Source::Pwl(vec![(0., 0.), (2. * h, 2.)]));
+        let corner = 1e-13;
+        let drive = if method == Method::SpiceTrap {
+            // Restart just below the knee. The outgoing ramp is long
+            // enough that its duration does not cap the trial below h.
+            vec![
+                (0., 0.49975),
+                (corner, 0.49975),
+                (corner + 2000. * h, 1.49975),
+            ]
+        } else {
+            vec![(0., 0.), (2. * h, 2.)]
+        };
+        b.voltage(a, GROUND, Source::Pwl(drive));
         b.device(Box::new(TabulatedPassive::capacitor(
             [a, GROUND],
             300.,
@@ -3817,7 +3838,7 @@ fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
         b.nonlinear_capacitor(NonlinearCapacitor::new(x, GROUND, 1e-12, 1e-12));
         b.ic(x, 1.);
         let config = Config {
-            method: Method::BackwardEuler,
+            method,
             initial_step: h,
             min_step: 1e-18,
             max_step: 2e-3,
@@ -3827,17 +3848,29 @@ fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
             ..Default::default()
         };
         let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+        if method == Method::SpiceTrap {
+            while sim.time < corner {
+                sim.step(corner)?;
+            }
+            assert!(sim.circuit.is_corner(sim.time));
+            sim.restart_step_proposal();
+        }
+        let start = sim.voltage(x);
+        let end = sim.time + h;
         let mut integrated = 0.;
-        while sim.time < h {
-            let step = sim.step(h)?.0;
+        while sim.time < end {
+            let step = sim.step(end)?.0;
             let i = |u| step.node_at(x, u) / 1e3;
             integrated += (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.;
         }
         let v = sim.voltage(x);
-        let released = 1e-12 * (2. - v - v.powi(3));
+        let released = 1e-12 * (start + start.powi(3) - v - v.powi(3));
         // Integrate the resistor current independently of the endpoint
         // charge. First-order Euler at rtol=1e-6 should agree to 0.1%.
-        assert!((integrated - released).abs() < 1e-3 * released);
+        assert!(
+            (integrated - released).abs() < 1e-3 * released,
+            "{integrated:e} vs {released:e}"
+        );
         Ok((
             sim.trajectory_hash,
             integrated.to_bits(),

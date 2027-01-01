@@ -8976,7 +8976,10 @@ impl Simulator {
                 && c.unresolved_switch_band(&first, &last);
             if impulse || isolate || refine_switch {
                 let resolution = self.behavioral_step_resolution();
-                if h > resolution || !euler {
+                // A Trap restart is tagged Euler but uses startup LTE, which
+                // can omit independent nonlinear storage. At a flat knee
+                // require the embedded Euler quadrature before accepting.
+                if h > resolution || !euler || (isolate && method == Method::SpiceTrap) {
                     if h > resolution {
                         end = self.time.midpoint(end);
                     }

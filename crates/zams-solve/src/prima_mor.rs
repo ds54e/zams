@@ -634,20 +634,24 @@ struct AcPencil {
 }
 
 impl Mna {
-    // Each resistively connected wire has its own common voltage, even
+    // Each floating wire has its own common voltage, even
     // when coupled by capacitors. Make those rows/columns of G exactly
     // zero: low-frequency Z amplifies a last-bit shunt as 1/omega².
-    fn relative_voltages(&self) -> Self {
+    fn relative_voltages(&self) -> Option<Self> {
+        let shunts = self.shunts.as_ref()?;
         let n = self.states();
         let mut root = vec![n; n];
+        let mut floating_root = vec![false; n];
         let mut pending = Vec::new();
         for r in 0..n {
             if root[r] != n {
                 continue;
             }
             root[r] = r;
+            floating_root[r] = true;
             pending.push(r);
             while let Some(i) = pending.pop() {
+                floating_root[r] &= shunts[i] == 0.;
                 for &(j, x) in self.g.row(i) {
                     if x != 0. && root[j] == n {
                         root[j] = r;
@@ -657,17 +661,25 @@ impl Mna {
             }
         }
 
-        // x = T y, where x_i = y_root + y_i for non-root nodes. Tᵀ G T
-        // retains the non-root principal minor. Apply Tᵀ C T and Tᵀ B
-        // sparsely, reflecting one triangle to preserve exact symmetry.
-        let coordinates = |i: usize| std::iter::once(root[i]).chain((root[i] != i).then_some(i));
+        if !floating_root.contains(&true) {
+            return None;
+        }
+        // Only floating wires use x_i = y_root + y_i for non-root nodes.
+        // Grounded wires retain their nodal coordinates and all of G.
+        // Apply Tᵀ C T and Tᵀ B sparsely, including inter-wire capacitors.
+        let coordinates = |i: usize| {
+            floating_root[root[i]]
+                .then_some(root[i])
+                .into_iter()
+                .chain((!floating_root[i]).then_some(i))
+        };
         let mut g = Matrix::new(n);
         let mut c = Matrix::new(n);
         let mut b = vec![vec![0.; n]; self.ports()];
         for i in 0..n {
-            if i != root[i] {
+            if !floating_root[i] {
                 for &(j, x) in self.g.row(i) {
-                    if j != root[j] {
+                    if !floating_root[j] {
                         g.add(i, j, x);
                     }
                 }
@@ -688,12 +700,12 @@ impl Mna {
                 }
             }
         }
-        Self {
+        Some(Self {
             g,
             c,
             b,
             shunts: None,
-        }
+        })
     }
 
     fn ac_pencil(&self, response: Response) -> Result<AcPencil> {
@@ -757,15 +769,11 @@ impl Mna {
             pattern,
             stamps,
             probes,
-        } = if self
-            .shunts
+        } = self
+            .relative_voltages()
             .as_ref()
-            .is_some_and(|s| s.iter().all(|&x| x == 0.))
-        {
-            self.relative_voltages().ac_pencil(response)?
-        } else {
-            self.ac_pencil(response)?
-        };
+            .unwrap_or(self)
+            .ac_pencil(response)?;
         let cache = ComplexSymbolicCache::default();
         let p = self.ports();
         BranchPool::map_sweep(
@@ -1056,6 +1064,34 @@ mod tests {
                 assert_eq!(common.get(0, 0).to_bits(), loss.to_bits());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grounded_wire_does_not_add_dc_loss_to_a_floating_wire() -> Result<()> {
+        let mut devices = vec![(Node(0), Node(1), Element::Resistor(16.))];
+        devices.extend([(Node(0), Node(2), Element::Resistor(448.)); 8]);
+        devices.extend([
+            (Node(3), Node(4), Element::Resistor(8.)),
+            (Node(4), GROUND, Element::Resistor(8.)),
+            (Node(2), Node(3), Element::Capacitor(1e-12)),
+        ]);
+        let ports = [(Node(0), GROUND), (Node(3), GROUND)];
+        let full = Mna::from_rlc(5, &devices, &[], &ports)?;
+        let omega = [0., 1., 1e3, 1e6, 1e7, 1e8, 1e9, 1e10];
+        let run = |workers| -> Result<_> {
+            let y = full.sweep(&omega, Response::Admittance, 0., workers)?;
+            assert_eq!(y[0].matrix[0].re.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(y[0].matrix[3].re, 1. / 16.);
+            assert!(y[7].matrix[1].im < 0.);
+            Ok(y.iter()
+                .flat_map(|s| &s.matrix)
+                .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                .collect::<Vec<_>>())
+        };
+        let one = run(1)?;
+        assert_eq!(one, run(4)?);
+        assert_eq!(one, run(8)?);
         Ok(())
     }
 

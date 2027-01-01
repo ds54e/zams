@@ -1119,9 +1119,16 @@ impl Expr {
                         let (lo, dl) = eval(&args[1])?;
                         let (hi, dh) = eval(&args[2])?;
                         let side = mode.direction().unwrap_or(0.);
-                        let slope = if a < lo || (a == lo && side * (d - dl) < 0.) {
+                        let delta = |i: usize, bound: f64, slope: f64| {
+                            if a == bound || mode.at_knee(&args[0], &args[i]) {
+                                side * (d - slope)
+                            } else {
+                                a - bound
+                            }
+                        };
+                        let slope = if delta(1, lo, dl) < 0. {
                             dl
-                        } else if a > hi || (a == hi && side * (d - dh) > 0.) {
+                        } else if delta(2, hi, dh) > 0. {
                             dh
                         } else {
                             d
@@ -1756,6 +1763,8 @@ fn charge_guards_choose_both_sides_of_a_rounded_knee() -> Result<()> {
     assert!(49. * knee < 1.);
     for (law, expected) in [
         ("min(49*v(a),1)", [49., 0.]),
+        ("limit(49*v(a),0,1)", [49., 0.]),
+        ("limit(49*v(a),1,2)", [0., 49.]),
         ("max(1,49*v(a))", [0., 49.]),
         ("pwl(49*v(a),0,0,1,1,2,1)", [49., 0.]),
         ("pwl(-49*v(a),-2,1,-1,1,0,0)", [49., 0.]),
