@@ -3031,6 +3031,10 @@ enum CscCandidate<'a> {
 }
 
 impl SparseFactor {
+    pub(crate) fn dim(&self) -> usize {
+        self.map.plan.pattern.n
+    }
+
     pub fn analyze(a: &Matrix) -> Result<Self> {
         Self::analyze_limited(a, 1, usize::MAX)
     }

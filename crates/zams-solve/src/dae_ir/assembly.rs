@@ -135,6 +135,7 @@ pub struct Builder<A> {
     dim: usize,
     params: usize,
     next: usize,
+    affine: bool,
     workers: Vec<(Worker<A>, Vec<Input>)>,
 }
 
@@ -145,6 +146,7 @@ impl<A: Assembler> Builder<A> {
             dim,
             params,
             next: 0,
+            affine: true,
             workers: (0..threads)
                 .map(|_| (Worker::default(), Vec::new()))
                 .collect(),
@@ -164,6 +166,7 @@ impl<A: Assembler> Builder<A> {
     where
         A: Register<D>,
     {
+        self.affine &= device.is_affine();
         let path = self.next;
         self.next += 1;
         let worker = path % self.workers.len();
@@ -226,6 +229,13 @@ impl<A: Assembler> Builder<A> {
                 .collect();
             let map = SlotMap::bind(active, |i| inputs[i].unwrap()).expect("unique stamp keys");
             let output = Assembly {
+                dim: self.dim,
+                params: self.params,
+                mode: if noise {
+                    EvalMode::Noise
+                } else {
+                    EvalMode::CleanAudit
+                },
                 entries: map.groups().map(|(key, _)| (key, 0.0)).collect(),
                 limited: false,
             };
@@ -251,6 +261,7 @@ impl<A: Assembler> Builder<A> {
         }
         Circuit {
             paths,
+            affine: self.affine,
             dim: self.dim,
             params: self.params,
             workers,
@@ -265,6 +276,9 @@ impl<A: Assembler> Builder<A> {
 }
 
 pub struct Assembly {
+    pub(super) dim: usize,
+    pub(super) params: usize,
+    pub(super) mode: EvalMode,
     entries: Vec<(Entry, f64)>,
     pub limited: bool,
 }
@@ -316,9 +330,10 @@ impl Snapshot {
 
 /// Frozen device bindings and trial state, independent of [`crate::Circuit`].
 pub struct Circuit<A> {
+    pub(super) affine: bool,
     paths: BTreeMap<usize, Vec<usize>>,
     dim: usize,
-    params: usize,
+    pub(super) params: usize,
     workers: Vec<Worker<A>>,
     assembly_threads: usize,
     dae: (SlotMap<Entry>, Assembly),
@@ -397,6 +412,7 @@ impl<A: Assembler> Circuit<A> {
         for ((_, value), (entry, indices)) in output.entries.iter_mut().zip(map.groups()) {
             *value = reduce(entry, indices, &self.terms);
         }
+        output.mode = at.mode();
         output.limited = at.enable_lim()
             && self
                 .workers

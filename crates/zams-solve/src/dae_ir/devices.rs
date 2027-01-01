@@ -21,6 +21,10 @@ impl Resistor {
 impl DeviceIr for Resistor {
     type Slots = (Branch<2, 2>, Slot);
 
+    fn is_affine(&self) -> bool {
+        true
+    }
+
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let flow = b.branch(
             Law::Flow,
@@ -66,6 +70,10 @@ fn plate(out: &mut Stamp<'_>, slot: Branch<2, 1>, v: f64, c: f64, scale: f64, cu
 
 impl DeviceIr for Capacitor {
     type Slots = Branch<2, 1>;
+
+    fn is_affine(&self) -> bool {
+        self.cubic == 0.
+    }
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Charge, self.pins, self.pins, [self.capacitance])
@@ -205,6 +213,10 @@ pub struct VoltageSource {
 impl DeviceIr for VoltageSource {
     type Slots = (Branch<1, 0>, Branch<2, 1>);
 
+    fn is_affine(&self) -> bool {
+        true
+    }
+
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let row = [self.branch, super::GROUND];
         (
@@ -235,6 +247,10 @@ pub struct Inductor {
 impl DeviceIr for Inductor {
     type Slots = (Branch<1, 0>, Branch<2, 0>, Branch<1, 1>);
 
+    fn is_affine(&self) -> bool {
+        true
+    }
+
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let row = [self.branch, super::GROUND];
         (
@@ -264,6 +280,10 @@ pub struct Vccs {
 impl DeviceIr for Vccs {
     type Slots = Branch<2, 1>;
 
+    fn is_affine(&self) -> bool {
+        true
+    }
+
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, self.control, [self.gain])
     }
@@ -286,6 +306,10 @@ pub struct Vcvs {
 
 impl DeviceIr for Vcvs {
     type Slots = (Branch<1, 0>, Branch<4, 1>);
+
+    fn is_affine(&self) -> bool {
+        true
+    }
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let row = [self.branch, super::GROUND];

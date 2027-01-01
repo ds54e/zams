@@ -1,4 +1,4 @@
-# F1 Device/DAE IR · Stage 3 Phase 1
+# F1 Device/DAE IR · Stage 3 Phase 3
 
 The [core IR](../../crates/zams-solve/src/dae_ir/mod.rs) lives in
 `zams_solve::dae_ir`. This harness re-exports it and retains the fixtures,
@@ -7,7 +7,8 @@ shipped `zams_solve::Circuit` still uses its existing assembly path.
 [Unit tests](../../crates/zams-solve/src/dae_ir/tests.rs) check trial state,
 noise, parameter derivatives and actual assembly threads.
 [Integration tests](../../crates/zams-solve/tests/dae_ir_contract.rs) compare
-the stamps and derivatives of a three-node cell against the shipped solver.
+physical stamps, spectra and parameter derivatives against the shipped solver
+and independent sensitivity calculations.
 Set `ZAMS_OSDI_DIR` as below to include the pinned Berkeley BSIM4 model.
 
 The [same-binary gate](src/bin/overhead/main.rs) runs the shipped
@@ -16,6 +17,43 @@ The [same-binary gate](src/bin/overhead/main.rs) runs the shipped
 operating point all 3,739 F, Q, J and C comparisons are bit-exact.
 Independent solves meet the numerical limits below. No shipped path is
 enabled by this experiment. The measurements below are from Stage 2.
+
+## Stage 3 lowering and adjoints
+
+Run the contract tests from the repository root with the pinned BSIM4
+adapter described under [Reproduce](#reproduce).
+
+```sh
+cargo test --offline --locked -p zams-solve --test dae_ir_contract -- --nocapture
+```
+
+[Lowering](../../crates/zams-solve/src/dae_ir/lower.rs) freezes the source
+sample time and preserves MNA branch indices. Voltage sources and VCVSs
+own KVL rows. A VCCS uses its two control voltages directly. An uncoupled
+inductor stores −LI on its KVL row, so its fixed-state partial is −I.
+Use an empty parameter slice for a frozen circuit. The mixed cell compares
+every F, Q, J and C bit at 1, 4 and 8 active workers, including signed zeros.
+It checks both input-referred and output noise at every decade from 10 Hz
+to 1 GHz. Independent sources sharing a terminal pair are summed before
+projection. The test allows 1e-12 relative error against the shipped sweep.
+Use `try_noise` to check availability on a built-in BSIM4 circuit.
+
+[The adjoint drivers](../../crates/zams-solve/src/dae_ir/adjoint.rs) borrow
+the factored primal matrix. DC contracts the sparse Fp entries with one
+transpose solution. Instance-local partials can use that same solution.
+Linear AC holds the excitation fixed and uses the ordinary transpose for
+the complex objective cᵀx. It rejects nonlinear bias dependence. The AC
+test compares 100 complex sensitivities with forward solves and independently
+refactored central differences.
+
+The DC timing test uses a 96 × 96 resistive mesh with one-way coupling and
+100 shared parameters. It compares all gradients across 1, 4 and 8 assembly
+workers. Timing uses the assembled 1T case and the same numeric LU for
+both arms. Each arm performs eight calls per sample. The test alternates
+the order over 21 pairs and requires a median ratio of at most 2.0 for the
+transpose solve plus all gradient contractions versus one primal backsolve.
+Assembly and factorization are outside both timers. The release benchmark
+below measures a separate mixed-device trace.
 
 ## Stage 2 earn-gate evidence
 

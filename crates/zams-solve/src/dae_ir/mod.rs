@@ -8,6 +8,7 @@
 //! This module is separate from the shipped [`crate::Circuit`] solver.
 #![forbid(unsafe_code)]
 
+pub mod adjoint;
 mod assembly;
 mod compact;
 mod devices;
@@ -147,6 +148,12 @@ pub trait DeviceIr: Send + Sync + 'static {
     type Slots: Send + Sync;
     fn bind(&self, binder: &mut Binder<'_>) -> Self::Slots;
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>);
+
+    /// True only when both F and Q are affine in x at every parameter
+    /// value. The fixed-bias linear AC driver checks this at binding time.
+    fn is_affine(&self) -> bool {
+        false
+    }
 
     /// Unlimited fixed-state derivative. Branch devices already emit analytic
     /// Fp/Qp slots in eval. An instance-local parameter instead uses the

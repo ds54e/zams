@@ -58,6 +58,18 @@ impl LoweredCircuit {
             .assemble_dp(At::new(EvalMode::CleanAudit, at.x, &self.inductances), id)
     }
 
+    /// Sensitivities to the frozen winding inductances, in registration
+    /// order, for a linear circuit with fixed AC excitation.
+    pub fn ac_adjoint(
+        &mut self,
+        lu: &crate::linear::SparseFactor,
+        hz: f64,
+        x: &[crate::Complex64],
+        c: &[crate::Complex64],
+    ) -> Result<ir::adjoint::Adjoint<crate::Complex64>> {
+        ir::adjoint::ac(lu, &mut self.ir, &self.inductances, hz, x, c)
+    }
+
     /// Check noise capability before evaluating any sources. Like the shipped
     /// solver, the built-in BSIM4 tile supports DAE probes only.
     pub fn try_noise(&mut self, x: &[f64], hz: f64) -> Result<&ir::Assembly> {
@@ -131,6 +143,9 @@ struct Link {
 
 impl DeviceIr for Link {
     type Slots = Branch<0, 0>;
+    fn is_affine(&self) -> bool {
+        true
+    }
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, [], [])
     }
@@ -148,6 +163,9 @@ struct Drive {
 
 impl DeviceIr for Drive {
     type Slots = Branch<0, 0>;
+    fn is_affine(&self) -> bool {
+        true
+    }
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         b.branch(Law::Flow, self.pins, [], [])
     }
@@ -173,6 +191,9 @@ struct ResistorSpectrum {
 
 impl DeviceIr for ResistorSpectrum {
     type Slots = Slot;
+    fn is_affine(&self) -> bool {
+        true
+    }
     fn bind(&self, b: &mut Binder<'_>) -> Slot {
         b.noise(self.pins)
     }
@@ -234,6 +255,9 @@ struct Linear {
 
 impl DeviceIr for Linear {
     type Slots = (Vec<Slot>, Vec<Slot>, Vec<Slot>);
+    fn is_affine(&self) -> bool {
+        true
+    }
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         (
             (0..self.q.lin.dim())

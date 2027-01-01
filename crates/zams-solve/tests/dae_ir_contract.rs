@@ -5,8 +5,8 @@ mod osdi_dir;
 
 use std::path::Path;
 use zams_solve::dae_ir::{
-    Assembly, Bsim4, Builder, Capacitor, Circuit, DaeEvalContract as At, Diode, Entry, EvalMode,
-    GenericAssembler, LevelOne, Mos1Param, ParamId, Resistor, GROUND, PERMANENT_SHUNT_S,
+    adjoint, Assembly, Bsim4, Builder, Capacitor, Circuit, DaeEvalContract as At, Diode, Entry,
+    EvalMode, GenericAssembler, LevelOne, Mos1Param, ParamId, Resistor, GROUND, PERMANENT_SHUNT_S,
 };
 use zams_solve::linear::{Backend, Matrix, SparseFactor};
 use zams_solve::Complex64 as Z;
@@ -507,11 +507,18 @@ fn duality(reference: &z::Circuit) -> Result<()> {
     let c = [0.75, -0.125, -0.5];
     let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(u, v)| u * v).sum::<f64>();
     let mut dx: Vec<_> = df.iter().map(|d| -d).collect();
-    let mut lambda = c;
     lu.solve(&mut dx, &mut [0.; 3]);
-    lu.solve_transpose(&mut lambda, &mut [0.; 3]);
     let forward = dot(&c, &dx);
-    let adjoint = -dot(&lambda, &df);
+    let dual = adjoint::dc(&lu, ir.assemble(at), &c)?;
+    let adjoint = dual.project(&df)?;
+    assert!(dual.project(&df[..2]).is_err());
+    let ac = ir.assemble(At::new(EvalMode::Ac, &x, &P));
+    let ac_lu = factor(&adjoint::ac_matrix(ac, 10.)?)?;
+    let zero = [Z::default(); 3];
+    let Err(e) = adjoint::ac(&ac_lu, &mut ir, &P, 10., &zero, &zero) else {
+        panic!("accepted nonlinear AC bias dependence");
+    };
+    assert!(e.to_string().contains("affine"));
     assert!(forward.abs() > 0.01 && (forward - adjoint).abs() <= 1e-10);
     // Rebuild and converge from zero at each endpoint, keeping drive fixed.
     let objective = |delta| -> Result<f64> {
@@ -834,28 +841,10 @@ fn mna_cell(native: Option<&Path>) -> Result<z::Circuit> {
     b.build()
 }
 
-fn noise_transfer(a: &Assembly, n: usize, hz: f64, output: usize) -> Result<Vec<Z>> {
-    let omega = std::f64::consts::TAU * hz;
-    let mut block = Matrix::new(2 * n);
-    for &(key, value) in a.entries() {
-        match key {
-            Entry::J(i, j) => {
-                block.add(i, j, value);
-                block.add(i + n, j + n, value);
-            }
-            Entry::C(i, j) => {
-                block.add(i, j + n, -omega * value);
-                block.add(i + n, j, omega * value);
-            }
-            _ => {}
-        }
-    }
-    let mut lu = SparseFactor::analyze(&block)?;
-    lu.factor(&block)?;
-    let mut rhs = vec![0.; 2 * n];
-    rhs[output] = 1.;
-    lu.solve_transpose(&mut rhs, &mut vec![0.; 2 * n]);
-    Ok((0..n).map(|i| Z::new(rhs[i], -rhs[i + n])).collect())
+fn factor(matrix: &Matrix) -> Result<SparseFactor> {
+    let mut lu = SparseFactor::analyze(matrix)?;
+    lu.factor(matrix)?;
+    Ok(lu)
 }
 
 fn check_mna_cell(native: Option<&Path>) -> Result<()> {
@@ -884,7 +873,10 @@ fn check_mna_cell(native: Option<&Path>) -> Result<()> {
         let mut words = Vec::new();
         let mut peak = 0_f64;
         for (&hz, expected) in grid.iter().zip(&reference) {
-            let h = noise_transfer(ir.assemble(at), x.len(), hz, 2)?;
+            let lu = factor(&adjoint::ac_matrix(ir.assemble(at), hz)?)?;
+            let mut selector = vec![Z::default(); x.len()];
+            selector[2].re = 1.;
+            let h = adjoint::ac_transpose(&lu, &selector)?;
             let noise = ir.assemble(At::noise(x, &[], hz));
             let psd = noise.output_psd(|i| h[i]);
             // Circuit projects each source individually, whereas the IR
@@ -947,5 +939,334 @@ D1 mid 0 1p 0.027",
             input - drive
         );
     }
+    Ok(())
+}
+
+fn jacobian(a: &Assembly, n: usize) -> Matrix {
+    let mut j = Matrix::new(n);
+    for &(key, value) in a.entries() {
+        if let Entry::J(i, k) = key {
+            j.add(i, k, value);
+        }
+    }
+    j
+}
+
+const PARAMS: usize = 100;
+
+// Use a connected mesh with distributed drive and readout. Every shared
+// parameter affects many rows, including the common temperature and the
+// gain of a one-way coupling. The mesh is large enough to time a backsolve.
+fn dc_mesh(workers: usize, side: usize) -> Ir {
+    let mut b = Builder::new(side * side, PARAMS, workers);
+    for i in 0..side * side {
+        let link = |j, k| Resistor {
+            pins: [i, j],
+            resistance: (3 * i + k) % 98,
+            kelvin: 98,
+        };
+        b.push(link(GROUND, 0));
+        if i % side != 0 {
+            b.push(link(i - 1, 1));
+        }
+        if i >= side {
+            b.push(link(i - side, 2));
+            b.push(z::dae_ir::Vccs {
+                pins: [i, GROUND],
+                control: [i - side, GROUND],
+                gain: 99,
+            });
+        }
+    }
+    b.build()
+}
+
+// Compare paired wall times on the same numeric LU. The primal is just
+// one backsolve, excluding assembly and factorization on both sides.
+fn time_dc(lu: &SparseFactor, a: &Assembly, c: &[f64]) -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+    const REPS: usize = 8;
+    let primal = || {
+        let start = Instant::now();
+        for _ in 0..REPS {
+            let mut rhs = black_box(c).to_vec();
+            lu.solve(&mut rhs, &mut vec![0.; c.len()]);
+            black_box(rhs);
+        }
+        start.elapsed().as_secs_f64()
+    };
+    let dual = || -> Result<f64> {
+        let start = Instant::now();
+        for _ in 0..REPS {
+            black_box(adjoint::dc(lu, a, black_box(c))?);
+        }
+        Ok(start.elapsed().as_secs_f64())
+    };
+    primal();
+    dual()?;
+    let mut times = Vec::new();
+    for i in 0..21 {
+        let (p, d) = if i % 2 == 0 {
+            (primal(), dual()?)
+        } else {
+            let d = dual()?;
+            (primal(), d)
+        };
+        times.push((d / p, p, d));
+    }
+    times.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (ratio, p, d) = times[times.len() / 2];
+    let us = 1e6 / REPS as f64;
+    eprintln!(
+        "P=100 DC paired median {ratio:.4}x (primal {:.2} us, adjoint {:.2} us)",
+        p * us,
+        d * us
+    );
+    assert!(ratio <= 2., "adjoint/primal {ratio}");
+    Ok(())
+}
+
+#[test]
+fn hundred_parameter_dc_one_transpose_matches_all_forward_solves() -> Result<()> {
+    // A 96x96 mesh keeps each single solve above timer noise even with
+    // both factors and the sparse Fp columns resident in cache.
+    let side = 96;
+    let n = side * side;
+    let mut p: [f64; PARAMS] = std::array::from_fn(|i| 1.2 + 0.01 * i as f64);
+    p[98] = 317.;
+    p[99] = 0.037;
+    let drive: Vec<_> = (0..n).map(|i| 0.1 + (i * 37 % 113) as f64 / 113.).collect();
+    let c: Vec<_> = (0..n)
+        .map(|i| (1. + (i * 23 % 53) as f64) / (53. * n as f64))
+        .collect();
+    let mut baseline = None;
+    for workers in [1, 4, 8] {
+        let mut ir = dc_mesh(workers, side);
+        assert_eq!(ir.assembly_threads(), workers);
+        let zero = vec![0.; n];
+        let a = ir.assemble(At::new(EvalMode::CleanAudit, &zero, &p));
+        let lu = factor(&jacobian(a, n))?;
+        let mut x = drive.clone();
+        let mut work = vec![0.; n];
+        lu.solve(&mut x, &mut work);
+        let a = ir.assemble(At::new(EvalMode::CleanAudit, &x, &p));
+        for (i, &v) in drive.iter().enumerate() {
+            assert!((a.get(Entry::F(i)) - v).abs() < 1e-12);
+        }
+        let dual = adjoint::dc(&lu, a, &c)?;
+        assert_eq!(dual.gradient.len(), PARAMS);
+        let mut peak = 0_f64;
+        let mut dx = vec![0.; n];
+        for (k, &s) in dual.gradient.iter().enumerate() {
+            dx.fill(0.);
+            for &(key, v) in a.entries() {
+                if let Entry::Fp(row, col) = key {
+                    if col == k {
+                        dx[row] = -v;
+                    }
+                }
+            }
+            lu.solve(&mut dx, &mut work);
+            let fwd: f64 = dx.iter().zip(&c).map(|(v, w)| v * w).sum();
+            assert!(
+                s.abs() > 1e-12 && (s - fwd).abs() <= 1e-10,
+                "p{k} {s} vs {fwd}"
+            );
+            peak = peak.max((s - fwd).abs());
+        }
+        let bits: Vec<_> = dual.gradient.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+        eprintln!("{workers}T P=100 DC peak duality error {peak:e}");
+        if workers == 1 {
+            time_dc(&lu, a, &c)?;
+        }
+        assert_eq!(lu.stats().factor_calls, 1);
+    }
+    Ok(())
+}
+
+// A complex drive and readout on a nonsymmetric MNA system exercise both
+// conjugations of the real-block transpose. The first six parameters are
+// DC voltage, L, transconductance, voltage gain, C and temperature.
+const AC_HZ: f64 = 0.41;
+const COPIES: usize = 88;
+const READOUT: [Z; 6] = [
+    Z::new(0., 0.),
+    Z::new(0.7, -0.5),
+    Z::new(-0.2, 0.3),
+    Z::new(0., 0.),
+    Z::new(0.1, 0.21),
+    Z::new(-0.3, 0.1),
+];
+
+fn ac_cell(workers: usize) -> Ir {
+    use z::dae_ir::{Inductor, Vccs, Vcvs, VoltageSource};
+    let mut b = Builder::new(6, PARAMS, workers);
+    b.push(VoltageSource {
+        pins: [0, GROUND],
+        branch: 3,
+        voltage: 0,
+    });
+    b.push(Inductor {
+        pins: [0, 1],
+        branch: 4,
+        inductance: 1,
+    });
+    b.push(Vccs {
+        pins: [1, GROUND],
+        control: [2, GROUND],
+        gain: 2,
+    });
+    b.push(Vcvs {
+        pins: [2, GROUND],
+        control: [1, 0],
+        gain: 3,
+        branch: 5,
+    });
+    b.push(Capacitor {
+        pins: [1, GROUND],
+        capacitance: 4,
+        cubic: 0.,
+    });
+    for _ in 0..COPIES {
+        for resistance in 6..PARAMS {
+            b.push(Resistor {
+                pins: [1, 2],
+                resistance,
+                kelvin: 5,
+            });
+        }
+    }
+    b.build()
+}
+
+fn ac_solve(lu: &SparseFactor, rhs: [Z; 6]) -> [Z; 6] {
+    let mut v = [0.; 12];
+    for (i, z) in rhs.iter().enumerate() {
+        v[i] = z.re;
+        v[i + 6] = z.im;
+    }
+    lu.solve(&mut v, &mut [0.; 12]);
+    std::array::from_fn(|i| Z::new(v[i], v[i + 6]))
+}
+
+fn ac_primal(ir: &mut Ir, p: &[f64]) -> Result<(SparseFactor, [Z; 6])> {
+    let a = ir.assemble(At::new(EvalMode::Ac, &[0.; 6], p));
+    let lu = factor(&adjoint::ac_matrix(a, AC_HZ)?)?;
+    let mut rhs = [Z::default(); 6];
+    rhs[3] = Z::new(0.7, -0.49);
+    let x = ac_solve(&lu, rhs);
+    Ok((lu, x))
+}
+
+fn readout(v: [Z; 6]) -> Z {
+    v.iter()
+        .zip(READOUT)
+        .fold(Z::default(), |sum, (&x, c)| sum + c * x)
+}
+
+// Independent forward RHS -A_p x from the branch equations. Changing the
+// DC voltage leaves the small-signal drive fixed, so parameter 0 is silent.
+fn ac_rhs(k: usize, p: &[f64], x: &[Z; 6]) -> [Z; 6] {
+    let jw = Z::new(0., std::f64::consts::TAU * AC_HZ);
+    let mut rhs = [Z::default(); 6];
+    match k {
+        0 => {}
+        1 => rhs[4] = jw * x[4],
+        2 => rhs[1] -= x[2],
+        3 => rhs[5] = x[1] - x[0],
+        4 => rhs[1] -= jw * x[1],
+        _ => {
+            let t = 1. + 0.0039 * (p[5] - 300.);
+            let slope = if k == 5 {
+                p[6..].iter().map(|r| 0.0039 / (t * t * r)).sum()
+            } else {
+                1. / (t * p[k] * p[k])
+            };
+            let current = (x[1] - x[2]) * (COPIES as f64 * slope);
+            rhs[1] += current;
+            rhs[2] -= current;
+        }
+    }
+    rhs
+}
+
+#[test]
+fn hundred_parameter_ac_matches_forward_and_resolved_differences() -> Result<()> {
+    let mut p: [f64; PARAMS] = std::array::from_fn(|i| 7800. + 13. * i as f64);
+    p[..6].copy_from_slice(&[0.78, 0.35, 0.12, -0.33, 0.17, 314.]);
+    let mut baseline = None;
+    for workers in [1, 4, 8] {
+        let mut ir = ac_cell(workers);
+        assert_eq!(ir.assembly_threads(), workers);
+        let (lu, x) = ac_primal(&mut ir, &p)?;
+        let dual = adjoint::ac(&lu, &mut ir, &p, AC_HZ, &x, &READOUT)?;
+        assert_eq!(dual.gradient.len(), PARAMS);
+        let mut peak = 0_f64;
+        let mut fd_peak = 0_f64;
+        for (k, &s) in dual.gradient.iter().enumerate() {
+            let fwd = readout(ac_solve(&lu, ac_rhs(k, &p, &x)));
+            let err = (s - fwd).abs();
+            assert!(err <= 1e-10, "{k}: {s:?} vs {fwd:?}");
+            peak = peak.max(err);
+            if k == 0 {
+                assert_eq!(s.abs(), 0.);
+            } else {
+                assert!(s.abs() > 1e-9);
+            }
+            if workers == 1 {
+                let mut sample = |delta: f64| -> Result<Z> {
+                    let mut probe = p;
+                    probe[k] += delta;
+                    Ok(readout(ac_primal(&mut ir, &probe)?.1))
+                };
+                let h = 1e-5 * p[k].abs();
+                let fd = (sample(h)? - sample(-h)?) * (0.5 / h);
+                let error = (fd - s).abs();
+                assert!(error <= 1e-6 * s.abs().min(1.), "p{k} {fd:?} vs {s:?}");
+                fd_peak = fd_peak.max(error);
+            }
+        }
+        let bits: Vec<_> = dual
+            .gradient
+            .iter()
+            .flat_map(|v| [v.re.to_bits(), v.im.to_bits()])
+            .collect();
+        assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+        eprintln!("{workers}T P=100 AC peak duality error {peak:e}");
+        if workers == 1 {
+            eprintln!("P=100 AC peak central difference error {fd_peak:e}");
+        }
+        assert_eq!(lu.stats().factor_calls, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn lowered_rl_adjoint_matches_complex_divider() -> Result<()> {
+    let (r, l) = (3., 0.27);
+    let mut b = z::CircuitBuilder::new();
+    let input = b.node("in");
+    let output = b.node("out");
+    let v = b.voltage(input, z::GROUND, z::Source::Dc(0.6));
+    b.inductor(input, output, l);
+    b.resistor(output, z::GROUND, r);
+    let circuit = b.build()?;
+    let mut ir = z::dae_ir::lower::try_lower_circuit(&circuit, 1)?;
+    let a = ir.assemble(At::new(EvalMode::Ac, &[0.; 4], &[]));
+    assert!(adjoint::ac_matrix(a, 0.).is_err());
+    let lu = factor(&adjoint::ac_matrix(a, AC_HZ)?)?;
+    let mut rhs = [0.; 8];
+    rhs[v.0] = 1.;
+    lu.solve(&mut rhs, &mut [0.; 8]);
+    let x: [Z; 4] = std::array::from_fn(|i| Z::new(rhs[i], rhs[i + 4]));
+    let mut c = [Z::default(); 4];
+    c[output.0].re = 1.;
+    let dual = ir.ac_adjoint(&lu, AC_HZ, &x, &c)?;
+    let w = std::f64::consts::TAU * AC_HZ;
+    let z = Z::new(r, w * l);
+    let expected = Z::new(0., -w * r) / (z * z);
+    assert_eq!(dual.gradient.len(), 1);
+    assert!((dual.gradient[0] - expected).abs() < 1e-12);
     Ok(())
 }
