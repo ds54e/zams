@@ -1,5 +1,5 @@
-//! Pair delimiters once, before running any analysis. Loop frames are local
-//! to the program, including nested foreach bindings.
+//! Pair delimiters once, before running any analysis. Loop frames track
+//! iteration, while foreach assigns global script variables.
 use super::*;
 
 pub(super) struct Flow {
@@ -12,7 +12,6 @@ struct Frame {
     start: usize,
     name: String,
     values: std::vec::IntoIter<String>,
-    previous: Option<String>,
 }
 impl Flow {
     pub fn compile(program: &[(SourceLine, String)]) -> Result<Self> {
@@ -161,14 +160,6 @@ impl Flow {
         Ok(sites)
     }
 
-    fn leave_foreach(&mut self, vm: &mut State) {
-        let frame = self.stack.pop().unwrap();
-        vm.strings.remove(&frame.name);
-        if let Some(value) = frame.previous {
-            vm.strings.insert(frame.name, value);
-        }
-    }
-
     // Compat binds the flat analysis cards before walking the dispatch
     // table. Expand only those cards, using one representative binding per
     // foreach. Never run a loop, solve a plot or process an output command.
@@ -202,7 +193,12 @@ impl Flow {
                         .last()
                         .is_some_and(|f| f.start == flow.target[pc]) =>
                 {
-                    flow.leave_foreach(&mut vm);
+                    // Compat visited the body only once. Subsequent analysis
+                    // cards see the final binding, as after a real loop.
+                    let mut frame = flow.stack.pop().unwrap();
+                    if let Some(last) = frame.values.next_back() {
+                        vm.strings.insert(frame.name, last);
+                    }
                 }
                 // Plot-dependent expressions can be unknown in the dry run.
                 // Require a value only when expanding an analysis that uses it.
@@ -263,12 +259,11 @@ impl Flow {
                     .collect::<Vec<_>>()
                     .into_iter();
                 let value = values.next().ok_or("foreach requires values")?;
-                let previous = vm.strings.insert(name.clone(), value);
+                vm.strings.insert(name.clone(), value);
                 self.stack.push(Frame {
                     start: pc,
                     name,
                     values,
-                    previous,
                 });
                 pc + 1
             }
@@ -283,7 +278,7 @@ impl Flow {
                             vm.strings.insert(frame.name.clone(), value);
                             frame.start + 1
                         } else {
-                            self.leave_foreach(vm);
+                            self.stack.pop();
                             pc + 1
                         }
                     }

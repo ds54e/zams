@@ -66,6 +66,8 @@ The `fourier` command uses the last complete period of the selected transient. A
 
 Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `print p` and `echo "result = $&p"` report each plot in run order, including when redirected with `>` or `>>`. A literal message or a list of explicitly named vectors such as `print op1.p op2.p` prints once. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot. A nested `dc` keeps all curves in one plot, including resistor and temperature sweeps. The vector `outer_value` gives the outer coordinate of each sample.
 
+`foreach` assigns a global script variable on each pass. After `end`, the last assignment remains available, even if the variable already existed before the loop. A nested loop using the same name updates the same variable.
+
 A sweep shares one control flow and one set of circuit edits. After an analysis, `if`, `while` and `dowhile` evaluate the condition on every active plot. If the truth values differ, the script stops before taking a branch or continuing a loop. The same check applies to `foreach` lists and to the targets and values of `alter`, `alterparam` and `altermod`. Use `setplot op1` to decide from one plot, or run the points separately for independent decisions.
 
 Substitutions in `set` and writes to shared `const` variables must also agree across plots. For example, `let count=count+1` increments a shared counter once. If any plot has its own vector or measurement named `count`, an unqualified `let count=...` writes a local value on every plot and leaves `const.count` unchanged.
