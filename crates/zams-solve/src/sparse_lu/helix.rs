@@ -151,6 +151,10 @@ impl DirtyColumns {
         *bits |= 1 << (k % 64);
     }
 
+    fn contains(&self, k: usize) -> bool {
+        self.words[k / 64] & (1 << (k % 64)) != 0
+    }
+
     fn pop(&mut self) -> Option<usize> {
         while self.first < self.end {
             let mask = &mut self.groups[self.first];
@@ -168,6 +172,63 @@ impl DirtyColumns {
             return Some(k);
         }
         None
+    }
+}
+
+/// Stage only contiguous narrow levels with work on completed predecessors.
+/// Each lane owns one panel. Publication still follows the ordinary pivot order.
+struct Narrow<'a> {
+    position: &'a [(usize, usize)],
+    input: &'a [f64],
+    workers: usize,
+    batch_len: usize,
+}
+
+impl Narrow<'_> {
+    fn stage(
+        &self,
+        levels: &[Vec<Panel>],
+        first: usize,
+        sparse: Option<(&DirtyColumns, usize)>,
+        changed: Option<&[bool]>,
+        batch: &mut Vec<Scatter>,
+    ) -> Result<std::ops::Range<usize>> {
+        let (prev, next) = levels.split_at(first);
+        let mut run_len = 0;
+        let mut flops = 0usize;
+        for level in next.iter().take(self.batch_len) {
+            let [panel] = level.as_slice() else { break };
+            if let Some((dirty, start)) = sparse {
+                // The first pivot was just popped. A clean gap must be
+                // revisited after propagation from the preceding commits.
+                let k = start + run_len;
+                if panel.pattern.len() != 1
+                    || self.position.get(k) != Some(&(first + run_len, 0))
+                    || (run_len != 0 && !dirty.contains(k))
+                {
+                    break;
+                }
+            }
+            let work = panel.pattern.staging_flops(prev, self.position, changed);
+            if work == 0 {
+                break;
+            }
+            flops = flops.saturating_add(work);
+            run_len += 1;
+        }
+        // Charge at least 4096 multiply/subtract pairs per active worker.
+        let lanes = workers_for(self.workers.min(run_len), flops, 8192);
+        if lanes <= 1 {
+            return Ok(0..0);
+        }
+        // Retain scratch across shorter runs, bounded by the worker budget.
+        batch.resize_with(batch.len().clamp(run_len, self.batch_len), Scatter::default);
+        let jobs = batch[..run_len].iter_mut().zip(&next[..run_len]);
+        crate::linear::parallel_jobs(jobs, lanes, |(work, level)| {
+            work.prepare(&level[0], prev, self.position, self.input, changed);
+            Ok(())
+        })?;
+        Ok(0..run_len)
     }
 }
 
@@ -1719,7 +1780,14 @@ impl HelixLu {
         self.same_static_input = partial && (self.has_unscaled_input() || inverse_norm.is_some());
         self.valid = false;
         if probe_static
-            && (self.try_static(&value, partial, factor, columns, csc)?
+            && (self
+                .try_static(&value, partial, factor, columns, csc)
+                .inspect_err(|_| {
+                    // A worker error can leave both factor panels and
+                    // unpublished prefixes from a partial update.
+                    self.batch.clear();
+                    self.invalidate_numeric();
+                })?
                 || (self.retry_reduced && self.retry_weighted()?))
         {
             if let Some((lu, _)) = self.pivoted.take() {
@@ -2110,6 +2178,18 @@ impl HelixLu {
                 }
             }
         }
+        let workers = self.panel_workers();
+        let batch_len = (MAX_SCATTER_CACHE_ENTRIES / n.max(1))
+            .min(workers.saturating_mul(4))
+            .clamp(1, WIDTH);
+        let parallel = workers > 1 && (blocked || root.len() >= 64) && batch_len > 1;
+        let narrow = Narrow {
+            position: &self.symbolic.position,
+            input: &self.input,
+            workers,
+            batch_len,
+        };
+        let mut staged = 0..0;
         if let Some(plan) = &mut self.compact {
             (self.ratios[1], updated, self.last_failed_col) = plan.numeric(
                 &self.input,
@@ -2125,6 +2205,21 @@ impl HelixLu {
             // ancestors, in the same dependency order as the level schedule.
             while let Some(k) = self.dirty.pop() {
                 let (l, p) = self.symbolic.position[k];
+                if parallel && staged.is_empty() {
+                    staged = narrow.stage(
+                        &self.levels,
+                        l,
+                        Some((&self.dirty, k)),
+                        None,
+                        &mut self.batch,
+                    )?;
+                }
+                // Consecutive dirty pivots remain next in the bitset even
+                // when an earlier commit marks additional successors.
+                let work = match staged.next() {
+                    Some(lane) => &mut self.batch[lane],
+                    None => &mut self.scatter,
+                };
                 let (prev, cur) = self.levels.split_at_mut(l);
                 let panel = &mut cur[0][p / WIDTH];
                 panel.numeric::<true>(
@@ -2133,7 +2228,7 @@ impl HelixLu {
                     &self.symbolic.position,
                     &self.input,
                     true,
-                    Some(&mut self.scatter),
+                    Some(work),
                 );
                 panel.minimum();
                 if panel.ratio == 0. {
@@ -2165,7 +2260,6 @@ impl HelixLu {
             // an L change. Use the same panel pass as a fresh factor.
             let changed = (partial && self.scaled_input_changed.contains(&false))
                 .then_some(self.scaled_input_changed.as_slice());
-            let workers = self.panel_workers();
             let mut trunk = 0;
             if let Some(branches) = &self.symbolic.branches {
                 let mut rest = &mut self.levels[..];
@@ -2198,37 +2292,14 @@ impl HelixLu {
                     root_updated += panel.root_updated;
                 }
             }
-            // Stage at most WIDTH narrow levels. Limit the total number
-            // of row-map slots as the matrix dimension grows.
-            let batch_len = (MAX_SCATTER_CACHE_ENTRIES / n.max(1)).clamp(1, WIDTH);
-            let parallel = workers > 1 && blocked && batch_len > 1;
-            if parallel {
-                self.batch.resize_with(batch_len, Scatter::default);
-            }
             for l in trunk..self.levels.len() {
                 if !ok {
                     break;
                 }
-                let (prev, cur) = self.levels.split_at_mut(l);
-                let lane = (l - trunk) % batch_len;
-                // All jobs read only completed levels. Commit in the old
-                // order so pivot checks and changes to L are visible to
-                // every dependent column, including inside this batch.
-                if parallel && lane == 0 {
-                    let jobs = self.batch.iter_mut().zip(cur.iter());
-                    crate::linear::parallel_jobs(jobs, workers, |(work, level)| {
-                        if let [panel] = level.as_slice() {
-                            work.prepare(
-                                panel,
-                                prev,
-                                &self.symbolic.position,
-                                &self.input,
-                                changed,
-                            );
-                        }
-                        Ok(())
-                    })?;
+                if parallel && staged.is_empty() {
+                    staged = narrow.stage(&self.levels, l, None, changed, &mut self.batch)?;
                 }
+                let (prev, cur) = self.levels.split_at_mut(l);
                 let update = |panel: &mut Panel, slots: Option<&mut Scatter>| {
                     panel.update(
                         prev,
@@ -2241,7 +2312,7 @@ impl HelixLu {
                 };
                 // Share the map only on narrow levels. Parallel panels
                 // retain their independent, bounded scatter storage.
-                if parallel && cur[0].len() == 1 {
+                if let Some(lane) = staged.next() {
                     update(&mut cur[0][0], Some(&mut self.batch[lane]));
                 } else if cur[0].len() < 4 {
                     for panel in &mut cur[0] {
@@ -2280,6 +2351,8 @@ impl HelixLu {
             }
             Ok(true)
         } else {
+            // Discard every unconsumed prefix before retrying a failed pivot.
+            self.batch.clear();
             if !ok && self.compact.is_none() && !sparse_update {
                 if let Some(panel) = self.levels.iter().flatten().find(|p| p.ratio == 0.) {
                     self.last_failed_col = (0..panel.pattern.len())
@@ -3368,6 +3441,186 @@ mod tests {
             a.n += width;
         }
         a
+    }
+
+    #[test]
+    fn narrow_dirty_runs_split_at_clean_columns_and_recover_after_abort() -> Result<()> {
+        // Ordinary cached offsets near the front and uncached dense columns
+        // near the root. Unit scaling keeps unchanged lower entries exact.
+        let n = 257;
+        let a = dense_blocks([n].into_iter());
+        let identity: Vec<_> = (0..n).collect();
+        let mut plan = Symbolic::build_panels(
+            &a,
+            &identity,
+            hard_limit(&a),
+            (identity.clone(), vec![n]),
+            false,
+        )?;
+        plan.compact = None;
+        let plan = Arc::new(plan);
+        let mut values = vec![0.; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                values[j * n + i] = if j == i {
+                    8.
+                } else if i < j || j < WIDTH && i < WIDTH {
+                    ((17 * i + j) % 23) as f64 / 1024.
+                } else {
+                    0.
+                };
+            }
+        }
+        let mut lus = [1, 4, 8].map(|w| HelixLu::from_newton_plan(plan.clone(), w));
+        for lu in &mut lus {
+            lu.factor(&values)?;
+            assert_eq!(lu.panel_workers(), lu.workers);
+            assert_eq!(lu.batch.is_empty(), lu.workers == 1);
+        }
+        let solve = |lu: &HelixLu| {
+            let mut x: Vec<_> = (0..n).map(|i| (i % 7) as f64 - 2.).collect();
+            lu.solve(&mut x, &mut vec![0.; n]);
+            x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        for (start, len, gap) in [
+            (WIDTH, 1, None),
+            (WIDTH, 2, None),
+            (128, WIDTH, None),
+            (160, WIDTH + 1, None),
+            (192, 6, Some(194)),
+        ] {
+            let columns: Vec<_> = (start..start + len).filter(|&k| Some(k) != gap).collect();
+            for &k in &columns {
+                values[k * (n + 1)] += 0.25;
+            }
+            for lu in &mut lus {
+                lu.batch.clear();
+                let before = lu.stats.updated_columns;
+                lu.update(1, Some(&columns), |i| values[i])?;
+                assert_eq!(lu.stats.updated_columns - before, columns.len() as u64);
+                let expected = if lu.workers == 1 || len == 1 {
+                    0
+                } else if gap.is_some() {
+                    3
+                } else {
+                    len.min(WIDTH).min(4 * lu.workers)
+                };
+                assert_eq!(lu.batch.len(), expected);
+                assert!(lu.batch.iter().all(|work| work.slots.is_empty()));
+            }
+            for lu in &lus[1..] {
+                assert_eq!(factors(lu), factors(&lus[0]));
+                assert_eq!(lu.ratios, lus[0].ratios);
+                assert_eq!(solve(lu), solve(&lus[0]));
+            }
+        }
+
+        let mut bad = values.clone();
+        let columns = [200, 201, 202, 203];
+        for k in columns {
+            bad[k * (n + 1)] += 1.;
+        }
+        bad[a.column(201)].fill(0.);
+        let expected = factors(&lus[0]);
+        for lu in &mut lus {
+            assert!(lu.update(1, Some(&columns), |i| bad[i]).is_err());
+            assert_eq!(lu.last_failed_col, Some(201));
+            assert!(!lu.is_valid());
+            assert!(lu.batch.is_empty());
+            lu.factor(&values)?;
+            assert_eq!(factors(lu), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_staging_skips_short_prefixes_and_light_work() -> Result<()> {
+        // Each level has one column, but two WIDTH-long prefixes in this
+        // small block cannot supply two workers with a full grain each.
+        let n = 64;
+        let a = dense_blocks([n].into_iter());
+        let identity: Vec<_> = (0..n).collect();
+        let mut plan = Symbolic::build_panels(
+            &a,
+            &identity,
+            hard_limit(&a),
+            (identity.clone(), vec![n]),
+            false,
+        )?;
+        plan.compact = None;
+        let mut lu = HelixLu::from_newton_plan(Arc::new(plan), 8);
+        let narrow = Narrow {
+            position: &lu.symbolic.position,
+            input: &lu.input,
+            workers: 8,
+            batch_len: WIDTH,
+        };
+        for first in [0, WIDTH] {
+            lu.dirty.mark(first + 1);
+            let run = narrow.stage(
+                &lu.levels,
+                first,
+                Some((&lu.dirty, first)),
+                None,
+                &mut lu.batch,
+            )?;
+            assert!(run.is_empty());
+            assert!(lu.batch.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_level_sweep_resumes_cached_runs_at_the_target_level() -> Result<()> {
+        // Two supernodes. The second can stage the whole first run while
+        // the current run still depends on uncommitted levels.
+        let n = 260;
+        let mut a = dense_blocks([n].into_iter());
+        a.row_idx.clear();
+        for j in 0..n {
+            a.row_idx.extend(0..n - usize::from(j < 64));
+            a.col_ptr[j + 1] = a.row_idx.len();
+        }
+        let identity: Vec<_> = (0..n).collect();
+        let mut plan = Symbolic::build_panels(
+            &a,
+            &identity,
+            hard_limit(&a),
+            (identity.clone(), vec![n]),
+            true,
+        )?;
+        plan.compact = None;
+        let plan = Arc::new(plan);
+        let mut values = vec![0.; a.row_idx.len()];
+        for j in 0..n {
+            for s in a.column(j) {
+                values[s] = if a.row_idx[s] == j {
+                    16.
+                } else {
+                    ((s % 19) as f64 - 8.) / 2048.
+                };
+            }
+        }
+        let mut reference = HelixLu::from_newton_plan(plan.clone(), 1);
+        reference.factor(&values)?;
+        let mut changed = values.clone();
+        for j in (64..n).filter(|j| j % 4 != 0) {
+            changed[a.col_ptr[j] + j] += 0.125;
+        }
+        for workers in [4, 8] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            lu.factor(&values)?;
+            assert!(!lu.batch.is_empty());
+            assert_eq!(factors(&lu), factors(&reference));
+            lu.batch.clear();
+            assert_eq!(lu.refactor(&changed)?, RefactorStatus::Reused);
+            assert_eq!(lu.batch.len(), 3);
+            let mut cold = HelixLu::from_newton_plan(plan.clone(), 1);
+            cold.factor(&changed)?;
+            assert_eq!(factors(&lu), factors(&cold));
+            assert_eq!(lu.ratios, cold.ratios);
+        }
+        Ok(())
     }
 
     #[test]

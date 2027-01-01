@@ -629,6 +629,39 @@ impl PanelPattern {
         });
     }
 
+    /// Estimate work from the first WIDTH ready pivots of each dirty column.
+    /// A cached run is indivisible, even when its first pivots are ready.
+    pub fn staging_flops(
+        &self,
+        previous: &[Vec<Panel>],
+        position: &[(usize, usize)],
+        changed: Option<&[bool]>,
+    ) -> usize {
+        let mut flops = 0;
+        'column: for c in &self.cols {
+            if c.diagonal < WIDTH || changed.is_some_and(|flags| !flags[c.original]) {
+                continue;
+            }
+            if c.runs != NONE {
+                let last = self.rows[c.start + self.scatter[c.runs] as usize - 1];
+                if position[last].0 >= previous.len() {
+                    continue;
+                }
+            }
+            let mut products = 0;
+            for &j in &self.rows[c.start..c.start + WIDTH] {
+                let (l, i) = position[j];
+                if l >= previous.len() {
+                    continue 'column;
+                }
+                let pred = &previous[l][i / WIDTH].pattern.cols[i % WIDTH];
+                products += pred.end - pred.start - pred.diagonal - 1;
+            }
+            flops += 2 * products;
+        }
+        flops
+    }
+
     /// A run stores one destination list for a whole chain of L columns.
     /// Bound both the gather workspace and the u16 addresses. Longer
     /// columns can still use the row map without storing per-product slots.
@@ -950,7 +983,7 @@ impl Scatter {
         self.prefix.clear();
         self.prefix.resize(pattern.len(), Prefix::default());
         for (p, c) in pattern.cols.iter().enumerate() {
-            if c.scatter != NONE || c.diagonal < WIDTH {
+            if c.diagonal < WIDTH {
                 continue;
             }
             let rows = &pattern.rows[c.start..c.end];
@@ -999,11 +1032,18 @@ impl Scatter {
         if pivots.is_empty() {
             return;
         }
-        // Every predecessor's L rows are present, so stale slots are harmless.
-        slots.resize(position.len(), 0);
-        for (slot, &row) in rows.iter().enumerate() {
-            slots[row] = slot;
-        }
+        // Later predecessors can only write into the remaining suffix.
+        // Dense columns never allocate or populate the map.
+        let mut mapped = false;
+        let mut map_suffix = |slots: &mut Vec<usize>, start: usize| {
+            if !mapped {
+                slots.resize(position.len(), 0);
+                for (i, &row) in rows.iter().enumerate().skip(start) {
+                    slots[row] = i;
+                }
+                mapped = true;
+            }
+        };
         let predecessor = |j: usize| {
             let (l, i) = position[j];
             let panel = &previous[l][i / WIDTH];
@@ -1034,6 +1074,7 @@ impl Scatter {
                     if tail.len() == dst.len() {
                         tile::update(dst, cols, *u);
                     } else {
+                        map_suffix(slots, i + 4);
                         let values = *u;
                         scatter_tile(x, |r| slots[tail[r]], cols, values);
                     }
@@ -1048,6 +1089,7 @@ impl Scatter {
                     *y -= m * u;
                 }
             } else {
+                map_suffix(slots, i + 1);
                 scatter_column(x, |r| slots[tail[r]], mult, u);
             }
             i += 1;
@@ -1119,39 +1161,41 @@ impl Panel {
         let x = &mut self.values[c.start..c.end];
         let unchanged =
             PARTIAL.then(|| lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch));
-        let upper_max =
-            if c.runs != NONE || (slots.is_some() && c.scatter == NONE && c.diagonal >= 8) {
-                let mut prefix = Prefix {
-                    pivots: 0,
-                    offset: c.runs,
-                };
-                if let Some(work) = slots.as_deref() {
-                    if let Some(&prepared) = work.prefix.get(p).filter(|v| v.pivots != 0) {
-                        prefix = prepared;
-                        x.copy_from_slice(&work.values[c.start..c.end]);
-                    }
-                }
-                if prefix.pivots == 0 {
-                    self.pattern.load(p, input, x);
-                }
-                if c.runs != NONE {
-                    self.pattern
-                        .apply_runs(x, previous, previous.len(), prefix, c.diagonal);
-                } else {
-                    Scatter::apply(
-                        &mut slots.unwrap().slots,
-                        x,
-                        rows,
-                        prefix.pivots..c.diagonal,
-                        previous,
-                        position,
-                    );
-                }
-                super::max_abs(0., x[..c.diagonal].iter().copied())
-            } else {
+        let mut slots = slots;
+        let mut prefix = slots
+            .as_deref_mut()
+            .and_then(|work| work.prefix.get_mut(p))
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let upper_max = if prefix.pivots != 0
+            || c.runs != NONE
+            || (slots.is_some() && c.scatter == NONE && c.diagonal >= 8)
+        {
+            if prefix.pivots == 0 {
+                prefix.offset = c.runs;
                 self.pattern.load(p, input, x);
-                Self::scalar_updates(&self.pattern, p, x, previous, position)
-            };
+            } else {
+                x.copy_from_slice(&slots.as_ref().unwrap().values[c.start..c.end]);
+            }
+            if c.runs != NONE {
+                let level = position[rows[c.diagonal]].0;
+                self.pattern
+                    .apply_runs(x, previous, level, prefix, c.diagonal);
+            } else {
+                Scatter::apply(
+                    &mut slots.unwrap().slots,
+                    x,
+                    rows,
+                    prefix.pivots..c.diagonal,
+                    previous,
+                    position,
+                );
+            }
+            super::max_abs(0., x[..c.diagonal].iter().copied())
+        } else {
+            self.pattern.load(p, input, x);
+            Self::scalar_updates(&self.pattern, p, x, previous, position)
+        };
         // Use the same columnwise growth budget as GP's PTC check.
         // On failure HELIX discards the static factors and repivots.
         if !upper_max.is_finite()
