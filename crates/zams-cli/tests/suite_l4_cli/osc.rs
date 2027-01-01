@@ -732,6 +732,116 @@ Ik d 0 PWL(0 0 10p 1m 200p 1m 210p 0)
     }
 }
 
+impl Deck {
+    fn repeatable_sens(&self, probe: &str, args: &[&str]) -> Json {
+        let run = |workers| {
+            self.run(
+                &[
+                    &[
+                        "osc",
+                        "osc.sp",
+                        "--probe",
+                        probe,
+                        "--threads",
+                        workers,
+                        "--json",
+                    ][..],
+                    args,
+                ]
+                .concat(),
+                true,
+            )
+            .stdout
+        };
+        let bytes = run("1");
+        for workers in ["4", "8"] {
+            assert_eq!(bytes, run(workers));
+        }
+        parse(std::str::from_utf8(&bytes).unwrap())
+    }
+}
+
+fn meyer_ring(n: usize) -> String {
+    let mut ring = format!(
+        "{n}-stage CMOS inverter ring
+.model n nmos level=1 vto=0.4 kp=300u lambda=0.1 cgso=3e-10 cgdo=3e-10 tox=2.5n
+.model p pmos level=1 vto=-0.4 kp=100u lambda=0.1 cgso=3e-10 cgdo=3e-10 tox=2.5n
+.subckt inv i o v
+Mn o i 0 0 n w=1u l=0.13u
+Mp o i v v p w=3u l=0.13u
+Cl o 0 5f
+.ends
+Vdd vdd 0 1.2
+"
+    );
+    for i in 0..n {
+        ring.push_str(&format!("X{i} n{i} n{} vdd inv\n", (i + 1) % n));
+    }
+    ring.push_str(
+        "Ik n0 0 PWL(0 0 10p 200u 50p 200u 60p 0)
+.tran 1p 10n
+.end",
+    );
+    ring
+}
+
+#[test]
+fn osc_2250_refines_both_stage_newton_and_unresolved_ring_meshes() {
+    for (n, hz, pushing) in [(7, 2.699844e9, 4.64408e9), (9, 2.099746e9, 3.61144e9)] {
+        let ring = meyer_ring(n);
+        let deck = Deck::new(&ring);
+        let fixed = deck.run(
+            &[
+                "osc",
+                "osc.sp",
+                "--probe",
+                "v(n0)",
+                "--sens",
+                "vdd",
+                "--intervals",
+                "128",
+            ],
+            false,
+        );
+        assert!(fixed.stdout.is_empty());
+        let doc = deck.repeatable_sens("v(n0)", &["--sens", "vdd"]);
+        let result = &doc["summary"];
+        assert!((result["f0_hz"].number() / hz - 1.).abs() < 1e-4);
+        assert!((result["certificate"]["phase_multiplier"].number() - 1.).abs() <= 1e-6);
+        assert!((parameter(result, "vdd")["df0_dp"].number() / pushing - 1.).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn osc_2278_negligible_supply_pushing_keeps_the_full_ranking() {
+    let text = "NMOS cross-coupled LC oscillator with an ideal tail current
+Vdd vdd 0 1.8
+L1 vdd a 2n
+L2 vdd b 2n
+R1 vdd a 1.5k
+R2 vdd b 1.5k
+C1 a b 0.6p
+M1 a b t 0 n w=20u l=0.2u
+M2 b a t 0 n w=20u l=0.2u
+Ct t 0 50f
+It t 0 1m
+Ik a 0 PULSE(0 1m 0 10p 10p 100p)
+.model n nmos(level=1 vto=0.4 kp=200u lambda=0.1)
+.tran 2p 20n
+.end";
+    for tail in ["1m", "0.5m", "2m"] {
+        let deck = Deck::new(&text.replace("It t 0 1m", &format!("It t 0 {tail}")));
+        let doc = deck.repeatable_sens("v(a)", &["--start", "15n", "--sens"]);
+        let result = &doc["summary"];
+        assert!(parameter(result, "vdd")["normalized"].number().abs() < 1e-6);
+        if tail == "1m" {
+            for (name, expected) in [("c1", -0.49499), ("l1", -0.25006), ("r1", -0.00323)] {
+                assert!((parameter(result, name)["normalized"].number() - expected).abs() < 1e-4);
+            }
+        }
+    }
+}
+
 #[test]
 fn osc_2285_meyer_buffer_resolves_the_transverse_mode() {
     for text in [

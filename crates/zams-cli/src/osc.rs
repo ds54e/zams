@@ -22,8 +22,8 @@ close on a nonzero rising-crossing orbit.
                      Derivatives use native units and a fixed phase section.
   --frequency DF,... Add nominal white SSB phase noise in dBc/Hz at offsets in Hz.
   --intervals N      With --sens, fix the two grids at N and 2N phase intervals.
-                     By default N starts at 128 and doubles up to 4096 for
-                     orbit or adjoint disagreement or an unresolved phase mode.
+                     By default N starts at 128 and doubles up to 8192 for
+                     Newton failures, mesh disagreement or unresolved modes.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
   --json             Print the analysis as zams.result/3.
@@ -101,7 +101,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     }
     options.intervals = Some(intervals);
     if !flags.contains_key("--intervals") {
-        options.refine_to = 4096;
+        options.refine_to = 8192;
     }
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("osc --sens requires a voltage probe".into());
@@ -181,6 +181,12 @@ fn differentiate(
         match PpvAdjoint::from_orbit_checked(&sim, cfg, &orbit, axes) {
             Ok((result, error)) => return Ok((orbit, result, error)),
             Err(zams_api::AmsError::FloquetUnresolved(_)) if intervals < options.refine_to => (),
+            Err(zams_api::AmsError::FloquetUnresolved(message)) => {
+                return Err(zams_api::AmsError::FloquetUnresolved(format!(
+                    "{message}, try a finer mesh with --intervals"
+                ))
+                .into());
+            }
             Err(e) => return Err(e.into()),
         }
         // The waveform can converge before the neutral mode, sensitivity

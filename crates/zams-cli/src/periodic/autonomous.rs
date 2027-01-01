@@ -69,7 +69,9 @@ impl Options {
 
     pub fn shoot(&self, deck: &LoadedDeck) -> Result<(AutonomousOrbit, Node)> {
         let (orbit, probe) = self.shoot_circuit(deck, deck.circuit()?, false)?;
-        orbit.require_stable()?;
+        if self.refine_to == 0 {
+            orbit.require_stable()?;
+        }
         Ok((orbit, probe))
     }
 
@@ -219,29 +221,52 @@ impl Options {
                 cfg.shooting.rtol = rtol;
                 result = solve(cfg);
             }
-            // Both solves closed but disagreed. Keep the same startup
-            // state and section and repeat both grids at tighter closure.
-            match result {
-                Err(zams_api::AmsError::ProtocolViolation(ref msg))
-                    if msg.starts_with("autonomous N/2N mesh disagreement:")
-                        && self.refine_to > 0 =>
-                {
-                    if cfg.intervals >= self.refine_to {
-                        return Err(zams_api::AmsError::ProtocolViolation(format!(
-                            "{msg}, try a finer mesh with --intervals"
-                        )));
-                    }
-                    cfg = self.section(
-                        2 * cfg.intervals,
-                        cfg.shooting.period,
-                        cfg.probe,
-                        cfg.v_cross,
-                        cfg.min_swing,
-                    );
-                }
-                _ => return result,
+            // The first mesh may be too coarse even for the stage Newton
+            // solves. Keep retries inside the same startup and phase section.
+            // A fixed --intervals pair and a resolved unstable cycle remain
+            // terminal. Every new pair must pass the transverse check.
+            if self.refine_to == 0 {
+                return result;
             }
+            let result = result.and_then(|orbit| {
+                orbit.require_stable()?;
+                Ok(orbit)
+            });
+            if !result.as_ref().is_err_and(mesh_limited) {
+                return result;
+            }
+            if cfg.intervals >= self.refine_to {
+                return result.map_err(|e| {
+                    zams_api::AmsError::FloquetUnresolved(format!(
+                        "{e}, try a finer mesh with --intervals"
+                    ))
+                });
+            }
+            cfg = self.section(
+                2 * cfg.intervals,
+                cfg.shooting.period,
+                cfg.probe,
+                cfg.v_cross,
+                cfg.min_swing,
+            );
         }
+    }
+}
+
+fn mesh_limited(e: &zams_api::AmsError) -> bool {
+    use zams_api::AmsError;
+    match e {
+        AmsError::FloquetUnresolved(_) => true,
+        AmsError::ProtocolViolation(message) => {
+            message.starts_with("autonomous N/2N mesh disagreement:")
+                || message.starts_with("autonomous shooting did not close")
+                || matches!(
+                    message.lines().next(),
+                    Some("Newton iteration limit" | "autonomous Newton line search failed")
+                )
+                || gmres_stalled(e)
+        }
+        _ => false,
     }
 }
 

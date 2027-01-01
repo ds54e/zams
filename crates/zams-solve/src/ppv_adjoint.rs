@@ -769,7 +769,11 @@ impl PpvAdjoint {
             // roundoff in the dimensionless elasticity, using one native unit
             // as the perturbation scale for a zero-valued source.
             let scale = if b.nominal == 0. { 1. } else { b.nominal.abs() };
-            let floor = 64. * f64::EPSILON * self.ppv.len() as f64 / scale;
+            // Cancellation in a phase-pinned solve is limited by orbit
+            // accuracy as well as arithmetic. Use a small absolute budget
+            // in normalized units, independent of the other requested axes.
+            let roundoff = 64. * f64::EPSILON * self.ppv.len() as f64;
+            let floor = roundoff.max(f64::EPSILON.sqrt().min(rtol * rtol)) / scale;
             check(
                 &format!("df0_dp({name})"),
                 a.df_dp,
