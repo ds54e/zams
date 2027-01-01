@@ -9322,6 +9322,11 @@ impl Simulator {
                 if let Some((p, n)) = sw.discrete_control() {
                     let level = sw.threshold + if sw.on { -sw.hysteresis } else { sw.hysteresis };
                     let g = |u| s.node_at(p, u) - s.node_at(n, u) - level;
+                    // A comparator already has a bracketed Euler landing. Its
+                    // two levels do not define a continuous threshold crossing.
+                    if voltage_step && self.circuit.stepped_control(p, n) {
+                        continue;
+                    }
                     let poly = Quadratic::through(g(0.), g(s.middle), g(1.), s.middle);
                     if charge_control && end < cap && bracket.is_none() && h >= 2. * floor {
                         let slope = 2. * poly.a + poly.b;

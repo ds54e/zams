@@ -18786,6 +18786,13 @@ impl Circuit {
         })
     }
 
+    pub(crate) fn stepped_control(&self, p: Node, n: Node) -> bool {
+        self.core
+            .stepped_voltages
+            .iter()
+            .any(|&(_, a, b)| (p == a && n == b) || (p == b && n == a))
+    }
+
     pub(crate) fn stepped_voltage_pins(&self) -> &[Node] {
         if self.core.stepped_voltages.is_empty() {
             return &[];

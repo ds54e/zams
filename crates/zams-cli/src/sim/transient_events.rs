@@ -240,3 +240,55 @@ Cz z 0 50f
     }
     Ok(())
 }
+
+#[test]
+fn shunt_comparator_switch_landing() -> Result<()> {
+    let pk = r#"peak-current-mode buck, 10 mohm high-side current sense
+Vin in 0 12
+Rsns in in2 10m
+S1 in2 sw g 0 smod
+D1 0 sw dd
+L1 sw o 22u
+Vo o 0 5
+* the clock sets the gate node, the comparator resets it
+Vck ck 0 PULSE(0 1 0 10n 10n 100n 2u)
+S2 vdd g ck 0 slx
+S3 g 0 cr 0 slx
+Cg g 0 10p
+Bcmp cr 0 V='v(in,in2)*100>1.5 ? 1 : 0'
+Vdd vdd 0 5
+.model slx sw(vt=0.5 vh=0 ron=100 roff=1g)
+.model smod sw(vt=2.5 vh=0.5 ron=0.05 roff=1meg)
+.model dd d(is=1e-9 rs=0.02 cjo=100p)
+.tran 20n 60u
+.meas tran pk max i(L1) from=40u
+.end
+"#;
+    let low = r#"peak-current-mode buck, 10 mohm high-side current sense
+Vin in gs 12
+Rsns gs 0 10m
+Rw in in2 1m
+S1 in2 sw g 0 smod
+D1 0 sw dd
+L1 sw o 22u
+Vo o 0 5
+* the clock sets the gate node, the comparator resets it
+Vck ck 0 PULSE(0 1 0 10n 10n 100n 2u)
+S2 vdd g ck 0 slx
+S3 g 0 cr 0 slx
+Cg g 0 10p
+Bcmp cr 0 V='(-v(gs))*100>1.8 ? 1 : 0'
+Vdd vdd 0 5
+.model slx sw(vt=0.5 vh=0 ron=100 roff=1g)
+.model smod sw(vt=2.5 vh=0.5 ron=0.05 roff=1meg)
+.model dd d(is=1e-9 rs=0.02 cjo=100p)
+.tran 20n 60u
+.meas tran pk max i(L1) from=40u
+.end
+"#;
+    for (deck, expected) in [(pk, 1.5003), (low, 1.8003)] {
+        let peak = simulate(deck, "v(cr),v(g),i(l1)", "")?["pk"];
+        assert!((peak - expected).abs() < 0.0002, "{peak}");
+    }
+    Ok(())
+}
