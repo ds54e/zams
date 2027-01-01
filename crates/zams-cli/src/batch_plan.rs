@@ -1787,7 +1787,7 @@ impl BatchPlan {
                         )?;
                     } else {
                         for label in labels {
-                            crate::analysis::op::bind_ac_output(&deck, &circuit, &label)
+                            crate::analysis::op::AcOutput::bind(&deck, &circuit, &label, None)
                                 .map_err(|e| deck.saves.error(&label, e))?;
                         }
                     }
@@ -2434,7 +2434,7 @@ fn solve<'a>(
                     if let Some(point) = point {
                         signals = crate::analysis::op::Signals::bind(point, c, &[], &selected)?;
                     }
-                    signals.sample(c, x, &mut values)?;
+                    signals.sample_dc(c, x, axes, &mut values)?;
                     // Measurements and RAW use the fast axis first. Tables
                     // list coordinates from the outer to the inner sweep.
                     run.table.sample(axes.iter().rev().chain(&values).copied());
@@ -2445,7 +2445,7 @@ fn solve<'a>(
                         // MOS thresholds and resistor laws belong to this temperature.
                         signals.rebind(point, c)?;
                     }
-                    signals.sample(c, x, &mut plot.values)?;
+                    signals.sample_dc(c, x, axes, &mut plot.values)?;
                     plot.samples
                         .extend(axes.iter().chain(&plot.values).copied().map(Sample::Real));
                 }
@@ -2620,15 +2620,16 @@ fn solve<'a>(
             };
             let mut nodes = Vec::with_capacity(labels.len());
             for label in &mut labels {
-                nodes.push(crate::analysis::op::bind_ac_output(deck, &circuit, label)?);
+                nodes.push(crate::analysis::op::AcOutput::bind(
+                    deck, &circuit, label, None,
+                )?);
                 *label = raw::Observable::parse(label)?.canonical_name();
             }
             run.table.columns(crate::analysis::ac_columns(&labels))?;
             for point in points {
-                let read = |n| crate::probe_core::ac_value(&point, n);
                 run.table.sample(
                     std::iter::once(point.frequency_hz).chain(nodes.iter().flat_map(|n| {
-                        crate::analysis::phasor_row(point.frequency_hz, n.phasor(read))
+                        crate::analysis::phasor_row(point.frequency_hz, n.sample(&point))
                             .into_iter()
                             .skip(1)
                     })),
@@ -2638,8 +2639,8 @@ fn solve<'a>(
                 }
                 for plot in &mut *plots {
                     plot.samples.push(Sample::Real(point.frequency_hz));
-                    plot.samples.extend(plot.nodes.iter().map(|signal| {
-                        let z = signal.phasor(read);
+                    plot.samples.extend(plot.ac.iter().map(|signal| {
+                        let z = signal.sample(&point);
                         Sample::Complex(z.re, z.im)
                     }));
                 }
@@ -2660,6 +2661,7 @@ struct Plot {
     encoding: Encoding,
     labels: Vec<String>,
     nodes: Vec<raw::BoundSignal>,
+    ac: Vec<crate::analysis::op::AcOutput>,
     bias: Option<crate::analysis::op::Signals>,
     values: Vec<f64>,
     coordinates: BTreeMap<String, f64>,
@@ -2681,6 +2683,7 @@ impl Plot {
             encoding: Encoding::Binary,
             labels: vec![],
             nodes: vec![],
+            ac: vec![],
             bias: None,
             values: vec![],
             coordinates,
@@ -2854,10 +2857,14 @@ impl Plot {
             return Err("no signals selected for waveform output".into());
         }
         let mut nodes = Vec::new();
+        let mut ac = Vec::new();
         let mut bias = None;
         let mut values = Vec::new();
         if matches!(kind, Analysis::Op | Analysis::Dc)
-            || (kind == Analysis::Tran && labels.iter().any(|s| s.contains('@')))
+            || (kind == Analysis::Tran
+                && labels
+                    .iter()
+                    .any(|s| s.contains('@') || deck.saves.first_terminal(s).is_some()))
         {
             let signals = crate::analysis::op::Signals::bind(
                 deck,
@@ -2870,13 +2877,17 @@ impl Plot {
             bias = Some(signals);
         } else if matches!(kind, Analysis::Tran | Analysis::Ac) {
             for label in &mut labels {
-                let bind = if kind == Analysis::Ac {
-                    crate::analysis::op::bind_ac_output
+                if kind == Analysis::Ac {
+                    ac.push(
+                        crate::analysis::op::AcOutput::bind(deck, circuit, label, None)
+                            .map_err(|e| deck.saves.error(label, e))?,
+                    );
                 } else {
-                    raw::bind_signal
-                };
-                let binding = bind(deck, circuit, label).map_err(|e| deck.saves.error(label, e))?;
-                nodes.push(binding);
+                    nodes.push(
+                        raw::bind_signal(deck, circuit, label)
+                            .map_err(|e| deck.saves.error(label, e))?,
+                    );
+                }
                 *label = raw::Observable::parse(label)?.canonical_name();
             }
         }
@@ -2904,6 +2915,7 @@ impl Plot {
             },
             labels,
             nodes,
+            ac,
             bias,
             values,
             coordinates,

@@ -927,8 +927,10 @@ impl State {
         if let Some(signals) = &mut plot.bias {
             signals.use_card_units(deck, c)?;
         } else if kind == Analysis::Ac {
-            for (label, signal) in plot.labels.iter().zip(&mut plot.nodes) {
-                crate::analysis::op::use_card_units(deck, c, label, signal)?;
+            for (label, binding) in plot.labels.iter().zip(&mut plot.ac) {
+                if let crate::analysis::op::AcOutput::Signal(signal) = binding {
+                    crate::analysis::op::use_card_units(deck, c, label, signal)?;
+                }
             }
         }
         Ok(plot)

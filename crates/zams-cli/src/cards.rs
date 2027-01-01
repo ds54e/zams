@@ -651,7 +651,7 @@ pub(crate) struct SaveSet {
     pub origins: BTreeMap<String, String>,
     pub control_labels: HashSet<String>,
     // Resolve terminal selectors after device binding and alias expansion.
-    pub(crate) terminal_meters: BTreeMap<String, String>,
+    pub(crate) port_currents: BTreeMap<String, Vec<(String, usize)>>,
     spectre_terminals: BTreeMap<String, (String, Option<String>)>,
 }
 
@@ -786,6 +786,11 @@ impl SaveSet {
         self.spectre_terminals.insert(label, (device, param));
     }
 
+    pub(crate) fn first_terminal(&self, label: &str) -> Option<&str> {
+        let (device, pin) = self.spectre_terminals.get(label)?;
+        pin.is_none().then_some(device)
+    }
+
     pub fn selected(&self, deck: &crate::deck::LoadedDeck, c: &zams_solve::Circuit) -> Vec<String> {
         self.select(deck, c, true)
     }
@@ -807,7 +812,6 @@ impl SaveSet {
         device_currents: bool,
     ) -> Vec<String> {
         use crate::deck::Probe;
-        let meters: HashSet<_> = self.terminal_meters.values().collect();
         let mut labels = Vec::new();
         let mut seen = HashSet::new();
         let mut add = |label: String| {
@@ -823,10 +827,7 @@ impl SaveSet {
                     Probe::Current(name) => (name, self.all_currents),
                     Probe::Device(_) => continue,
                 };
-                if (defaults || selected)
-                    && !meters.contains(name)
-                    && !(self.no_sub && name.contains('.'))
-                {
+                if (defaults || selected) && !(self.no_sub && name.contains('.')) {
                     add(probe.to_string());
                 }
             }
@@ -847,9 +848,6 @@ impl SaveSet {
             add(current.unwrap_or_else(|| label.clone()));
         }
         for (probe, _) in deck.saved_currents(c) {
-            if matches!(&probe, Probe::Current(name) if meters.contains(name)) {
-                continue;
-            }
             if device_currents || !matches!(probe, Probe::Device(_)) {
                 add(probe.to_string());
             }

@@ -227,9 +227,12 @@ fn load(plan: &DeckPlan<'_>, id: usize) -> Result<LoadedDeck> {
         || !d.rf.lines.is_empty()
         || !d.measures.is_empty()
         || !d.soa.is_empty()
-        || d.elements()
-            .iter()
-            .any(|e| matches!(e.kind, 's' | 'w' | 't' | 'o') || crate::deck::osdi_instance(&d, e))
+        || d.elements().iter().any(|e| {
+            // The OP reader already selected any explicit DC bias.
+            matches!(e.kind, 's' | 'w' | 't' | 'o')
+                || matches!(e.kind, 'v' | 'i') && dc_source_value(&e.args).is_none()
+                || crate::deck::osdi_instance(&d, e)
+        })
     {
         return Err("study sim OP requires a static built-in SPICE deck without other analyses or measurements".into());
     }
@@ -250,7 +253,8 @@ fn sweep(
             .map_err(|e| zams_api::AmsError::ProtocolViolation(format!("OP point {id}: {e}")))
     };
     let Some(safety) = safety else {
-        outcome::phase(Exit::Exec);
+        // Keep point construction and probe binding in the input phase.
+        // Return solve failures separately in declaration order.
         let values = BranchPool::map_sweep(
             points.len(),
             workers,
@@ -259,11 +263,13 @@ fn sweep(
                 let mut c = build(id)?;
                 c.set_osdi_workers(1);
                 let (p, n) = spec.output.resolve(&c)?;
-                let bias = c.operating_point(None, None, &Backend::Auto)?;
-                Ok(voltage(&bias, p) - voltage(&bias, n))
+                Ok(c.operating_point(None, None, &Backend::Auto)
+                    .map(|bias| voltage(&bias, p) - voltage(&bias, n)))
             },
         )?;
+        outcome::phase(Exit::Exec);
         for (point, v) in points.iter_mut().zip(values) {
+            let v = v?;
             if !v.is_finite() {
                 return Err("non-finite corner value".into());
             }

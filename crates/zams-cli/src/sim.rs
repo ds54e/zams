@@ -1885,10 +1885,9 @@ fn run_with_stats(
             }
             probes = signals;
             let bind_outputs = |deck: &LoadedDeck, circuit: &zams_solve::Circuit| -> Result<_> {
-                let live_pins = probes.iter().any(|probe| {
-                    matches!(probe, Probe::Device(label)
-                        if crate::analysis::op::transient_terminal(deck, circuit, label).is_some())
-                });
+                let live_pins = probes
+                    .iter()
+                    .any(|probe| crate::analysis::op::live_current(deck, circuit, probe));
                 let mut devices = crate::analysis::op::Signals::default();
                 let mut device_columns = Vec::new();
                 let mut transforms = Vec::with_capacity(probes.len());
@@ -1897,7 +1896,8 @@ fn run_with_stats(
                     .map(|probe| {
                         let label = probe.to_string();
                         if live_pins
-                            && matches!(probe, Probe::Device(_))
+                            && (matches!(probe, Probe::Device(_))
+                                || deck.saves.first_terminal(&label).is_some())
                             && raw::bind_static(deck, circuit, &label).is_err()
                         {
                             devices
@@ -2728,7 +2728,7 @@ fn run_with_stats(
                             }
                         }
                         if live_pins {
-                            let state = if devices.terminals().count() == device_columns.len() {
+                            let state = if devices.only_tracked_pins() {
                                 Vec::new()
                             } else {
                                 (0..sim.x.len())

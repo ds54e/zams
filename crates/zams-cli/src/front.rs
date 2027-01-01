@@ -6861,6 +6861,15 @@ impl<'a> Block<'a> {
             active.overlay(Block::read(&mut changes.iter(), None)?);
             for set in sets {
                 let name = set.name.as_str();
+                // Only alterparam can override temp. References may instead
+                // read the built-in temperature, so require a selected definition.
+                if name == "temp" && !selected.declares_temp {
+                    return Err(located(
+                        &set.card,
+                        "alterparam temp requires a top-level .param temp declaration",
+                    )
+                    .into());
+                }
                 let source = name.starts_with(['v', 'i'])
                     && sources::step_target(&active, name) == sources::StepTarget::Source;
                 if source {
@@ -6890,7 +6899,9 @@ impl<'a> Block<'a> {
             // A known parameter can still share its name with a later source.
             Ok(known.len() == sets.len()
                 && sets.iter().all(|set| {
-                    !set.name.starts_with(['v', 'i']) || sources.contains(set.name.as_str())
+                    set.name != "temp"
+                        && (!set.name.starts_with(['v', 'i'])
+                            || sources.contains(set.name.as_str()))
                 }))
         };
         if self.has_deferred_parameters()
@@ -8052,6 +8063,7 @@ impl StepGrid {
 }
 
 struct GridDeclarations {
+    declares_temp: bool,
     defs: Defs,
     functions: Functions,
     guards: GridGuards,
@@ -8260,6 +8272,8 @@ impl<'a> GridPlan<'a> {
             &mut state,
         )?;
         Ok(GridDeclarations {
+            // Temperature aliases in defs have no .param declaration.
+            declares_temp: params.origins.contains_key("temp"),
             defs: params.defs,
             functions: state.functions,
             guards: state.grid.unwrap(),

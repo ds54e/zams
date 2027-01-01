@@ -887,6 +887,11 @@ pub(super) fn run(
     if command == "tranmatch" && deck.uic {
         return Err("tranmatch requires DC initialization and does not support UIC".into());
     }
+    // Timing always records a tape, including for paired perturbations.
+    // Diagnose lines before changes() or the draw worker erases the site.
+    if command == "tranmatch" && (flags.contains_key("--threshold") || !deck.rf.lines.is_empty()) {
+        deck.check_transient_adjoint(command)?;
+    }
     let point = table.run;
     let inputs = waveform_analysis(deck, command)
         .map(|kind| -> Result<_> {
@@ -1526,9 +1531,6 @@ fn transient_measure(
 ) -> Result<(f64, Option<zams_solve::DcMismatchProjection>)> {
     let flags = readout.flags;
     let draws = draws.filter(|d| !d.parameters.is_empty());
-    if draws.is_some() {
-        deck.check_transient_adjoint("tranmatch")?;
-    }
     if flags.contains_key("--threshold") {
         let params = draws.map_or(&[][..], |d| d.parameters.as_slice());
         let t = mesh.measure(deck, c, readout, params, workers)?;
@@ -1544,6 +1546,9 @@ fn transient_measure(
         .any(|k| k.starts_with("--trigger") || matches!(k.as_str(), "--direction" | "--occurrence"))
     {
         return Err("crossing options require --threshold".into());
+    }
+    if draws.is_some() {
+        deck.check_transient_adjoint("tranmatch")?;
     }
     let target = deck.resolve_pair(readout.probe, &c)?;
     sens::check_terminal_current(deck, &c, target.0)?;

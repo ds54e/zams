@@ -44,6 +44,7 @@ impl crate::Terminal {
             Diode(i) => (3, i),
             Bsim4(i) => (4, i),
             Osdi(i) => (5, i),
+            Capacitor(i) => (6, i),
         };
         w.word(kind);
         w.word(index as u64);
@@ -104,6 +105,7 @@ impl TerminalHistory {
                 3 => Diode(i),
                 4 => Bsim4(i),
                 5 => Osdi(i),
+                6 => Capacitor(i),
                 _ => return Err(invalid()),
             };
             let pin = r.size()?;

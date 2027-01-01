@@ -19,6 +19,7 @@ fn embedded_rejects_malformed_sp_rows() {
         encoding: super::Encoding::Binary,
         labels: vec!["s_1_1".into()],
         nodes: vec![],
+        ac: vec![],
         bias: None,
         values: vec![],
         coordinates: BTreeMap::new(),

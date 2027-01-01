@@ -11,10 +11,11 @@ pub enum TerminalDevice {
     Diode(usize),
     Bsim4(usize),
     Osdi(usize),
+    Capacitor(usize),
 }
 
 /// A physical terminal, positive into the device. Pin order is D/G/S/B,
-/// C/B/E/substrate, D/G/S, anode/cathode, or OSDI descriptor order.
+/// C/B/E/substrate, D/G/S, anode/cathode, OSDI descriptor order, or P/N.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Terminal {
     pub device: TerminalDevice,
@@ -22,6 +23,19 @@ pub struct Terminal {
 }
 
 impl Circuit {
+    /// Index the actual stamped capacitor, including any inherited scaling.
+    pub fn capacitor_terminals(&self, name: &str) -> Option<TerminalDevice> {
+        self.core
+            .sens_devices
+            .iter()
+            .find_map(|(key, device)| match device {
+                sens::Device::Capacitor(i) if key.eq_ignore_ascii_case(name) => {
+                    Some(TerminalDevice::Capacitor(*i))
+                }
+                _ => None,
+            })
+    }
+
     pub fn mos1_terminals(&self, name: &str) -> Option<TerminalDevice> {
         self.core
             .sens_devices
@@ -53,6 +67,7 @@ impl Circuit {
             Diode(i) => core.diode_instances.get(i).map(|_| 2),
             Bsim4(i) => (i < self.bsim4_terminal_count()).then_some(4),
             Osdi(i) => self.osdi_pin_count(i),
+            Capacitor(i) => core.capacitors.get(i).map(|_| 2),
         }
     }
 
@@ -105,6 +120,13 @@ impl Circuit {
                 .map_or_else(|| (voltage(x, p) - voltage(x, n)) / r, |row| x[row.0])
         };
         let pins = match device {
+            Capacitor(i) => {
+                let (p, n, cap) = core.capacitors[i];
+                let charge = |state: &[f64]| cap * (voltage(state, p) - voltage(state, n));
+                let q = charge(x);
+                let rate = rates.map_or(0., charge);
+                vec![[0., q, rate], [0., -q, -rate]]
+            }
             Mos1(i) => {
                 let sens::Device::Mos1(m, gate, parts) = &core.sens_devices.non_passives()[i].1
                 else {

@@ -1957,25 +1957,19 @@ impl Table {
         analysis: raw::Analysis<'_>,
     ) -> Result<(Vec<Probe>, Vec<raw::BoundSignal>)> {
         let probes = self.waveform_selection(deck, c, flags, analysis)?;
-        Self::bind_probes(deck, c, analysis, probes)
+        Self::bind_probes(deck, c, probes)
     }
 
     fn bind_probes(
         deck: &LoadedDeck,
         c: &Circuit,
-        analysis: raw::Analysis<'_>,
         probes: Vec<Probe>,
     ) -> Result<(Vec<Probe>, Vec<raw::BoundSignal>)> {
-        let bind = if matches!(analysis, raw::Analysis::Ac) {
-            op::bind_ac_output
-        } else {
-            raw::bind_signal
-        };
         let nodes = probes
             .iter()
             .map(|probe| {
                 let label = probe.to_string();
-                bind(deck, c, &label).map_err(|e| deck.saves.error(&label, e))
+                raw::bind_signal(deck, c, &label).map_err(|e| deck.saves.error(&label, e))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((probes, nodes))
@@ -2941,7 +2935,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
         |table, circuit, x, coordinates| {
             let (prefix, values) = row.split_at_mut(coordinates.len());
             prefix.copy_from_slice(coordinates);
-            signals.sample(circuit, x, values)?;
+            signals.sample_table(circuit, x, coordinates, values)?;
             table.numeric_row(row.iter().copied().map(Some));
             if let Some(plot) = &mut table.raw {
                 // RAW puts the fast axis first. CSV lists the outer bias first.

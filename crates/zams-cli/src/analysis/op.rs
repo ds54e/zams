@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod current;
 use super::{Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
 use crate::deck::{osdi_instance, Probe};
 use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
+pub(crate) use current::AcOutput;
+use current::Current;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -175,6 +178,7 @@ pub(crate) struct Signals {
     uic: bool,
     card_units: bool,
     pub names: Vec<String>,
+    currents: Vec<(usize, Vec<(f64, Current)>)>,
     terminals: Vec<(usize, zams_solve::Terminal, f64)>,
     bias_pins: BTreeMap<TerminalDevice, Vec<(usize, usize)>>,
     nodes: Vec<(usize, raw::BoundSignal)>,
@@ -514,6 +518,19 @@ impl DeviceIndex {
     }
 }
 
+pub(crate) fn live_current(deck: &LoadedDeck, c: &Circuit, probe: &Probe) -> bool {
+    match probe {
+        Probe::Device(label) => transient_terminal(deck, c, label).is_some(),
+        Probe::Current(name) => {
+            deck.saves.first_terminal(&probe.to_string()).is_some()
+                && deck
+                    .element_name(name)
+                    .is_ok_and(|key| c.branch(key).is_none())
+        }
+        Probe::Voltage(_) => false,
+    }
+}
+
 /// Keep intrinsic operating variables (for example PSP ids) on the bias
 /// path. Only physical pin aliases require the accepted transient stencil.
 pub(crate) fn transient_terminal(
@@ -736,6 +753,13 @@ impl Signals {
         self.uic = deck.uic;
         let observable = Observable::parse(label)?;
         let column = self.names.len();
+        if let Some(name) = deck.saves.first_terminal(label) {
+            if c.branch(deck.element_name(name)?).is_none() {
+                self.currents.push((column, Current::first(deck, c, name)?));
+                self.names.push(observable.canonical_name());
+                return Ok(());
+            }
+        }
         if let Observable::Device { device, param } = &observable {
             if deck.transient_probes.is_some() {
                 if let Some(terminal) = transient_terminal(deck, c, label) {
@@ -878,8 +902,18 @@ impl Signals {
         self.names.push(observable.canonical_name());
     }
 
+    pub(crate) fn only_tracked_pins(&self) -> bool {
+        self.terminals.len() == self.names.len()
+    }
+
     pub(crate) fn terminals(&self) -> impl Iterator<Item = zams_solve::Terminal> + '_ {
-        self.terminals.iter().map(|&(_, p, _)| p)
+        let pins = self.currents.iter().flat_map(|(_, terms)| {
+            terms.iter().filter_map(|(_, term)| match term {
+                Current::Terminal(t) => Some(*t),
+                _ => None,
+            })
+        });
+        self.terminals.iter().map(|&(_, p, _)| p).chain(pins)
     }
 
     /// Sample a transient print point using the batch solver's node reader.
@@ -899,7 +933,52 @@ impl Signals {
     }
 
     pub(crate) fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
+        self.sample_dc(c, x, &[], values)
+    }
+
+    // CSV coordinates are outermost first. Batch and RAW use the fast
+    // axis first, as does the source binding.
+    pub(super) fn sample_table(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        coordinates: &[f64],
+        values: &mut [f64],
+    ) -> Result<()> {
+        if let &[outer, inner] = coordinates {
+            return self.sample_dc(c, x, &[inner, outer], values);
+        }
+        self.sample_dc(c, x, coordinates, values)
+    }
+
+    pub(crate) fn sample_dc(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        axes: &[f64],
+        values: &mut [f64],
+    ) -> Result<()> {
+        self.sample_currents(c, x, axes, None, false, values)?;
         self.sample_bias(c, x, SavedBias::Dc, values)
+    }
+
+    fn sample_currents(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        axes: &[f64],
+        time: Option<f64>,
+        incoming: bool,
+        values: &mut [f64],
+    ) -> Result<()> {
+        for (column, terms) in &self.currents {
+            let mut total = 0.;
+            for (sign, current) in terms {
+                total += sign * current.sample(c, x, axes, time, incoming)?;
+            }
+            values[*column] = total;
+        }
+        Ok(())
     }
 
     pub(crate) fn sample_at(
@@ -920,6 +999,7 @@ impl Signals {
         incoming: bool,
         values: &mut [f64],
     ) -> Result<()> {
+        self.sample_currents(c, x, &[], Some(time), incoming, values)?;
         for &(column, terminal, sign) in &self.terminals {
             values[column] = sign * c.terminal_sample(terminal, time, incoming)?;
         }
@@ -1170,7 +1250,7 @@ impl StreamOpvars {
         {
             return Err("RAW operating point differs from the solved DC bias".into());
         }
-        self.signals.sample(c, x, values)
+        self.signals.sample_dc(c, x, axes, values)
     }
 }
 
@@ -1242,7 +1322,7 @@ pub fn write_raw(
     let mut samples = Vec::new();
     let sweep = Bias::Solve(sweep);
     biases(&deck, c, specs, sweep, table, |table, c, x, coordinates| {
-        signals.sample(c, x, &mut values)?;
+        signals.sample_table(c, x, coordinates, &mut values)?;
         table.numeric_row(coordinates.iter().chain(&values).copied().map(Some));
         // RAW puts the fast axis first. Keep the original f64s for both axes.
         samples.extend(
@@ -1325,7 +1405,7 @@ pub(super) fn table(
         prepare_probe_rows(table, deck, command);
         let mut values = vec![0.; signals.names.len()];
         return biases(deck, c, specs, bias, table, |table, c, x, coordinates| {
-            signals.sample(c, x, &mut values)?;
+            signals.sample_table(c, x, coordinates, &mut values)?;
             table.numeric_row(coordinates.iter().chain(&values).copied().map(Some));
             Ok(())
         });

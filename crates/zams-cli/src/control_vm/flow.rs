@@ -426,15 +426,6 @@ impl Edits {
 
     pub fn apply(&self, cards: &mut Cards) -> Result<()> {
         if !self.params.is_empty() {
-            if let Some(edit) = self.params.get("temp") {
-                if !cards.declares_temp_parameter() {
-                    return Err(crate::front::located(
-                        &edit.card,
-                        "alterparam temp requires a top-level .param temp declaration",
-                    )
-                    .into());
-                }
-            }
             cards.sets.retain(|p| !self.params.contains_key(&p.name));
             cards.pending_overrides = Some(Box::new(crate::deck::Overrides {
                 sets: self.params.values().cloned().collect(),

@@ -46,9 +46,7 @@ impl Probe {
                 None => name,
             }),
             Self::Current(name) => match deck {
-                Some(d) => circuit
-                    .branch(d.element_name(name)?)
-                    .or_else(|| circuit.branch(d.saves.terminal_meters.get(name)?)),
+                Some(d) => circuit.branch(d.element_name(name)?),
                 None => circuit.branch(name),
             },
         }

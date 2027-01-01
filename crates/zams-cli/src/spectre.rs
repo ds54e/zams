@@ -2041,9 +2041,9 @@ impl Template {
             }
         }
         if !first_pins.is_empty() {
-            let meters = front::meter_terminals(&mut lines, &first_pins)?;
+            let ports = front::port_currents(&lines, &first_pins)?;
             for saves in cards.saves.values_mut() {
-                saves.terminal_meters.clone_from(&meters);
+                saves.port_currents.clone_from(&ports);
             }
         }
         let mut line_meters = BTreeSet::new();

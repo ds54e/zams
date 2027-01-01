@@ -233,6 +233,8 @@ impl Mesh {
         parameters: &[zams_solve::DcMismatchParameter],
         workers: usize,
     ) -> Result<TimingSensitivity> {
+        // Even a paired timing measurement records the nominal trajectory.
+        deck.check_transient_adjoint("tranmatch")?;
         let (target, trigger) = crossings(deck, &c, readout.probe, readout.flags)?;
         let (mut sim, resistances, stop) = self.start(deck, c, workers)?;
         let tape = resistances.record(&mut sim, stop)?;

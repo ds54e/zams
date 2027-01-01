@@ -118,7 +118,7 @@ impl Cards {
         Ok(())
     }
 
-    pub(crate) fn declares_temp_parameter(&self) -> bool {
+    fn declares_temp_parameter(&self) -> bool {
         // A forward declaration can make .step param temp independent of --temp.
         let mut depth = crate::cards::SpiceDepth::default();
         self.lines.iter().any(|line| {

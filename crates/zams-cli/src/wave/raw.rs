@@ -1761,10 +1761,11 @@ impl<W: Write + Seek> Plots<W> {
         }) {
             // The live simulator owns the charge history. Keep its columns
             // in the shared stream instead of projecting a frozen bias.
-            if layout.probes.iter().any(|p| {
-                matches!(p, Probe::Device(s)
-                if crate::analysis::op::transient_terminal(deck, circuit, s).is_some())
-            }) {
+            if layout
+                .probes
+                .iter()
+                .any(|p| crate::analysis::op::live_current(deck, circuit, p))
+            {
                 return Ok((plots, layout.probes));
             }
             let names = layout

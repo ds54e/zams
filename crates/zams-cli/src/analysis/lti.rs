@@ -4,7 +4,6 @@ mod recycle;
 use super::*;
 use crate::deck::{Contributor, TypedNoise};
 use crate::devices::NoiseStamp;
-use crate::probe_core::ac_value;
 use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::noise_adjoint::{NoiseAdjointOptions, NoiseQuadrature, SourceResistance};
@@ -506,14 +505,22 @@ pub(super) fn run(
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     match command {
         "ac" => {
-            let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
+            let probes = table.waveform_selection(deck, &c, flags, raw::Analysis::Ac)?;
+            let nodes = probes
+                .iter()
+                .map(|probe| {
+                    let label = probe.to_string();
+                    op::AcOutput::bind(deck, &c, &label, source)
+                        .map_err(|e| deck.saves.error(&label, e))
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut measures = crate::measure::start_deck(deck, "ac", &c)?;
             let project = |point: zams_solve::AcPoint| {
                 (
-                    phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
+                    phasor_row(point.frequency_hz, nodes[0].sample(&point)),
                     nodes[1..]
                         .iter()
-                        .map(|signal| signal.phasor(|n| ac_value(&point, n)))
+                        .map(|signal| signal.sample(&point))
                         .collect::<Vec<_>>(),
                     crate::measure::ac_readings(&point, &measures),
                 )
@@ -521,7 +528,7 @@ pub(super) fn run(
             let points = if let Some(excitation) = excitation {
                 let readouts: Vec<_> = nodes
                     .iter()
-                    .map(|p| [p.0, p.1])
+                    .flat_map(|p| p.pairs())
                     .chain(measures.iter().flat_map(|m| m.probe_pairs()))
                     .flatten()
                     .filter(|&n| n != GROUND)

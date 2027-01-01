@@ -29,8 +29,11 @@ Spectre `save *` selects node voltages. Use `save drive:p` or `save drive:1`
 for current into the first terminal of a voltage or current source.
 The same selectors work for resistors, capacitors, inductors, diodes and
 top-level subcircuit instances. For example, `save load:1` on a resistor
-selects `@load[i]`. For a top-level current source, capacitor or cell,
-Zams inserts an ideal series current meter at the selected pin.
+selects `@load[i]`. In DC and transient runs, Zams samples the source
+or device directly. Capacitor current uses the accepted charge history.
+For a cell, Zams sums the currents into child terminals connected to the
+first port and reports an error if a required current is unavailable.
+These saves leave the circuit topology unchanged.
 Both `options save=all` and `options save=allpub`
 include the default node voltages and source currents. Use `currents=none`
 with either mode to omit implicit currents. Other options include

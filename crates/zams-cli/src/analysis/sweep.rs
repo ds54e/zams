@@ -75,7 +75,7 @@ impl DcRaw {
         } else {
             None
         };
-        let (probes, nodes) = Table::bind_probes(&deck, &c, analysis, probes)?;
+        let (probes, nodes) = Table::bind_probes(&deck, &c, probes)?;
         table.columns(probes.iter().map(ToString::to_string))?;
         let x = super::table_dc_bias(&deck, &mut c, table)?;
         super::measure_dc_bias(&deck, &deck.measures, &c, &x, table)?;

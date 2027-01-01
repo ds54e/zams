@@ -130,6 +130,17 @@ print v(a)
     assert_eq!(voltages, [18., 48., 20., 50.].map(f64::to_bits));
     let undeclared = Fixture::new(&deck.replace(".param temp=3", ".temp 3"));
     undeclared.run(&["test.sp"], 3);
+    let guarded = deck.replace(
+        ".param temp=3",
+        ".param enabled=0\n.if enabled\n.param temp=3\n.endif\n.temp 42",
+    );
+    let inactive = Fixture::new(&guarded);
+    let report = inactive.run(&["test.sp", "--json"], 3);
+    assert!(
+        report.contains("alterparam temp requires a top-level .param temp"),
+        "{report}"
+    );
+    assert_eq!(run(&guarded.replace("enabled=0", "enabled=1")), expected);
 }
 
 #[test]
@@ -137,6 +148,7 @@ fn study_static_devices_match_cold_op_at_every_temperature() {
     use support::json::{parse, Json};
     for device in [
         "q1 a x 0 qn\n.model qn npn",
+        "i2 x 0 dc 0.1m pulse(0 1m 1n 1n 1n 2n 6n)",
         "j1 a 0 x jn\n.model jn njf",
         "l1 x y 1n\nr3 y 0 1k",
         "e1 y 0 a 0 2\nr3 y 0 1k",
@@ -221,29 +233,35 @@ fn study_screening_keeps_switches_and_dynamic_sources_out() {
         "g1 x 0 a 0 1m td=9n",
         "b1 x 0 i='0.1m*time'",
         "b1 x 0 i='1p*ddt(v(x))'",
+        "i2 x 0 pulse(0 1m 1n 1n 1n 2n 6n)",
+        "v2 y 0 sin(0 1 1k)",
     ] {
         let f = Fixture::new(&format!(
             "divider\nv1 a 0 1\nr1 a x 1k\nr2 x 0 1k\n{device}\n.end\n"
         ));
-        let report = f.run(
-            &[
+        for prune in [false, true] {
+            let mut args = vec![
                 "study",
                 "sim",
+                "--analysis",
+                "op",
                 "--corner",
                 "TT=test.sp",
                 "--probe",
                 "v(x)",
                 "--temp",
                 "0,27,54",
-                "--prune",
                 "--json",
-            ],
-            3,
-        );
-        assert!(
-            report.contains("requires a static built-in SPICE deck"),
-            "{report}"
-        );
+            ];
+            if prune {
+                args.push("--prune");
+            }
+            let report = f.run(&args, 3);
+            assert!(
+                report.contains("requires a static built-in SPICE deck"),
+                "{report}"
+            );
+        }
     }
 }
 
@@ -305,9 +323,19 @@ C2 b 0 50p
             ),
             (&["sens", "test.sp"], "tran(v(b),checkpoints=3)"),
             (&["mismatch", "tran", "test.sp"], "v(b)"),
+            (
+                &["mismatch", "tran", "test.sp", "--threshold", "0.5"],
+                "v(b)",
+            ),
         ] {
             let mismatch = command[0] == "mismatch";
-            let f = Fixture::new(&if mismatch {
+            let f = Fixture::new(&if command.contains(&"--threshold") {
+                // Coupled inductors force paired perturbations without adjoint axes.
+                text.replace(
+                    "0 300",
+                    "0 {agauss(300,1,1)}\nL1 a c 1u\nL2 b d 1u\nK1 L1 L2 0.5",
+                )
+            } else if mismatch {
                 text.replace("0 300", "0 {agauss(300,1,1)}")
             } else {
                 text.clone()
@@ -334,16 +362,17 @@ C2 b 0 50p
     }
 }
 
+fn save(deck: &str, selectors: &str) -> String {
+    let f = Fixture::new("");
+    std::fs::write(f.0.join("s.scs"), format!("{deck}save {selectors}\n")).unwrap();
+    stable(|n| {
+        f.run(&["s.scs", "-o", "o.csv", "--threads", n], 0);
+        String::from_utf8(f.bytes("o.csv")).unwrap()
+    })
+}
+
 #[test]
 fn spectre_first_terminal_saves_follow_device_orientation() {
-    fn save(deck: &str, selectors: &str) -> String {
-        let f = Fixture::new("");
-        std::fs::write(f.0.join("s.scs"), format!("{deck}save {selectors}\n")).unwrap();
-        stable(|n| {
-            f.run(&["s.scs", "-o", "o.csv", "--threads", n], 0);
-            String::from_utf8(f.bytes("o.csv")).unwrap()
-        })
-    }
     let base = "simulator lang=spectre
 i1 (0 a) isource dc=1m
 r1 (a b) resistor r=1k
@@ -364,12 +393,10 @@ op1 dc\n";
     assert_eq!(save(base, "r1:1"), save(base, "@r1[i]"));
     assert_eq!(save(base, "d1:1"), save(base, "@d1[id]"));
     assert_eq!(save(base, "c1:1"), "i(c1)\n0\n");
-    // Compare current unknowns on equivalent circuits. Recomputing V/R
-    // from a separately rounded OP is a different floating-point operation.
-    let metered = base.replace("x1 (a 0)", "x1 (meter 0)") + "vsense (a meter) vsource dc=0\n";
+    // A one-resistor cell must return exactly the child's own observable.
     assert_eq!(
         save(base, "x1:1"),
-        save(&metered, "vsense:p").replace("vsense", "x1")
+        save(base, "x1.ra:1").replace("i(@x1.ra[i])", "i(x1)")
     );
     assert_eq!(save(base, "l1:1"), save(base, "v1:p").replace("v1", "l1"));
     let sibling = "simulator lang=spectre
@@ -392,15 +419,195 @@ drive (0 a) isource type=pulse val0=0 val1=1m rise=1n fall=1n delay=1n width=2n 
 load (a 0) resistor r=1k
 store (a 0) capacitor c=1p
 tr tran stop=3n step=1n\n";
-    let measured = transient
-        .replace("drive (0 a)", "drive (p a)")
-        .replace("store (a 0)", "store (q 0)")
-        + "supply (0 p) vsource dc=0\nsense (a q) vsource dc=0\n";
     let waveform = save(transient, "drive:p store:1 load:1");
     assert_eq!(
-        waveform,
-        save(&measured, "supply:p sense:1 @load[i]")
-            .replace("supply", "drive")
-            .replace("sense", "store")
+        waveform.lines().next(),
+        Some("time_s,i(drive),i(store),i(@load[i])")
     );
+    let reference = save(transient, "load:1");
+    for (sample, load) in waveform.lines().skip(1).zip(reference.lines().skip(1)) {
+        let row: Vec<f64> = sample.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(row[1], if row[0] < 2e-9 { 0. } else { 1e-3 });
+        assert_eq!(sample.rsplit(',').next(), load.rsplit(',').next());
+        // The accepted charge stencil closes KCL to roundoff on this mesh.
+        assert!((row[1] - row[2] - row[3]).abs() < 1e-16, "{sample}");
+    }
+    assert_eq!(waveform.lines().count(), 5);
+}
+
+#[test]
+fn spectre_capacitor_save_preserves_passive_charge_closure() {
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=1
+c1 (mid in) capacitor c=2p
+c2 (mid 0) capacitor c=1p
+tr tran stop=3n step=1n\n";
+    let reference = save(deck, "mid");
+    let observed = save(deck, "mid c1:1");
+    assert_eq!(observed.lines().next(), Some("time_s,v(mid),i(c1)"));
+    let voltages = |csv: &str| {
+        csv.lines()
+            .skip(1)
+            .map(|row| {
+                let v = row.split(',').nth(1).unwrap().parse::<f64>().unwrap();
+                assert!((v - 2. / 3.).abs() < 1e-14);
+                v.to_bits()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = voltages(&reference);
+    assert!(!expected.is_empty());
+    assert_eq!(voltages(&observed), expected);
+    let shunted = deck.replace(
+        "tr tran",
+        "simulator lang=spice\n.option rshunt=1Meg cshunt=1p\nsimulator lang=spectre\ntr tran",
+    );
+    let plain = save(&shunted, "*");
+    let with_current = save(&shunted, "* c1:1");
+    assert!(plain.lines().eq(with_current
+        .lines()
+        .map(|line| line.rsplit_once(',').unwrap().0)));
+}
+
+#[test]
+fn spectre_port_save_preserves_parallel_winding_dc_solution() {
+    let deck = "simulator lang=spectre
+i1 (0 a) isource dc=3m
+l1 (a 0) inductor l=1n
+x1 (a 0) cell
+subckt cell (p q)
+  l2 (q p) inductor l=2n
+  i2 (p q) isource dc=1m
+ends cell
+op1 dc\n";
+    let reference = save(deck, "a l1:1 x1.l2:1");
+    let observed = save(deck, "a l1:1 x1.l2:1 x1:1");
+    let row = observed.lines().nth(1).unwrap();
+    let (unchanged, port) = row.rsplit_once(',').unwrap();
+    assert_eq!(Some(unchanged), reference.lines().nth(1));
+    let winding = unchanged
+        .rsplit(',')
+        .next()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert_eq!(
+        port.parse::<f64>().unwrap().to_bits(),
+        (0.001 - winding).to_bits()
+    );
+}
+
+#[test]
+fn spectre_saves_leave_sensitivity_axes_unchanged() {
+    let base = "simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k
+i1 (out 0) isource dc=1u
+c1 (out 0) capacitor c=1p
+x1 (out 0) load
+subckt load (p q)
+  r2 (p q) resistor r=2k
+ends load
+";
+    let run = |saves: &str| {
+        let f = Fixture::new("");
+        std::fs::write(f.0.join("s.scs"), format!("{base}{saves}")).unwrap();
+        stable(|n| {
+            f.run(
+                &[
+                    "sens",
+                    "--netlist",
+                    "s.scs",
+                    "--probe",
+                    "v(out)",
+                    "--threads",
+                    n,
+                ],
+                0,
+            )
+        })
+    };
+    let reference = run("");
+    assert!(reference.contains("\"r1\",1000,"));
+    assert_eq!(run("save i1:p c1:1 x1:1\n"), reference);
+}
+
+#[test]
+fn tranmatch_names_native_rf_line_before_draw_comparison() {
+    let f = Fixture::new(
+        "simulator lang=spectre
+wire (a b 0 0) mtline len=0.1 l=[250n] c=[100p]
+simulator lang=spice
+V1 a 0 1
+R1 b 0 {agauss(100,1,1)}
+.tran 1n 20n
+.end\n",
+    );
+    let report = f.run(
+        &["mismatch", "tran", "test.sp", "--probe", "v(b)", "--json"],
+        3,
+    );
+    let diagnostics = support::json::parse(&report);
+    let d = &diagnostics["diagnostics"].array()[0];
+    assert_eq!(d["code"].string(), "TLINE_UNSUPPORTED", "{report}");
+    assert_eq!(d["object"].string(), "wire");
+    assert_eq!(d["line"].number(), 2.);
+}
+
+#[test]
+fn spectre_port_save_rejects_unobservable_child() {
+    let f = Fixture::new("");
+    std::fs::write(
+        f.0.join("s.scs"),
+        "simulator lang=spectre
+v1 (a 0) vsource dc=1
+x1 (a 0) cell
+subckt cell (p q)
+  b1 (p q) bsource i=v(p)*1m
+ends cell
+save x1:1
+op1 dc\n",
+    )
+    .unwrap();
+    let report = f.run(&["s.scs", "--json"], 3);
+    assert!(
+        report.contains("unsupported subcircuit terminal current x1:1") && report.contains("x1.b1"),
+        "{report}"
+    );
+}
+
+#[test]
+fn spectre_port_and_source_saves_follow_dc_and_ac_drives() {
+    let deck = "simulator lang=spectre
+i1 (0 a) isource dc=1m mag=1m m=2
+subckt cell (p q)
+  r1 (p q) resistor r=1k
+  c1 (q p) capacitor c=1n
+ends cell
+x1 (a 0) cell
+";
+    let dc = format!("{deck}dc1 dc dev=i1 param=dc values=[1m 2m 3m]\n");
+    assert_eq!(
+        save(&dc, "i1:1 x1:1"),
+        "source_value,i(i1),i(x1)\n0.001,0.002,0.002\n0.002,0.004,0.004\n0.003,0.006,0.006\n"
+    );
+    let ac = save(
+        &format!("{deck}ac1 ac freq=1M\n"),
+        "i1:p x1:1 x1.c1:1 x1.r1:1",
+    );
+    let row: Vec<f64> = ac
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(&row[1..3], &[0.002, 0.]);
+    for part in 0..2 {
+        assert_eq!(
+            row[3 + part].to_bits(),
+            (row[7 + part] - row[5 + part]).to_bits()
+        );
+        assert!((row[3 + part] - row[1 + part]).abs() < 1e-17);
+    }
 }

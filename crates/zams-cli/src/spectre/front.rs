@@ -293,31 +293,30 @@ pub(super) fn device_header<'a, 's>(
     Some(DeviceHeader { pins, master, args })
 }
 
-// A current source and a capacitor have no branch row. A cell pin can
-// combine many device currents and disappears during flattening. For an
-// explicit terminal save, put an ideal series meter on that pin while the
-// caller's net and the instance boundary are both still available.
-pub(super) fn meter_terminals(
-    lines: &mut Vec<Line>,
+// Keep incidence on the formal pin. After flattening, two ports may
+// share the same actual net, or the actual may be global ground.
+pub(super) fn port_currents(
+    lines: &[Line],
     requested: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, Vec<(String, usize)>>> {
     let mut depth = super::sweep::ScopeDepth::default();
     let cells = lines
         .iter()
-        .filter(|l| depth.top_level(l) && l.opens_cell())
-        .map(|l| crate::front::subckt_name(split(&l.text).1).to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    let mut prefix = "vzams_terminal_".to_owned();
-    while lines
-        .iter()
-        .any(|l| l.text.to_ascii_lowercase().contains(&prefix))
-    {
-        prefix.push('_');
+        .enumerate()
+        .filter(|(_, l)| depth.top_level(l) && l.opens_cell())
+        .map(|(i, l)| {
+            (
+                crate::front::subckt_name(split(&l.text).1).to_ascii_lowercase(),
+                i,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut ports = BTreeMap::new();
+    if cells.is_empty() {
+        return Ok(ports);
     }
-    let mut meters = BTreeMap::new();
-    let mut probes = Vec::new();
     let mut depth = super::sweep::ScopeDepth::default();
-    for line in lines.iter_mut() {
+    for line in lines {
         if !depth.top_level(line) || line.spice {
             continue;
         }
@@ -326,34 +325,64 @@ pub(super) fn meter_terminals(
             continue;
         }
         let words = tokens(&line.text)?;
-        let Some(header) = device_header(&words, &cells) else {
+        let Some((_, master, _)) = instance_parts(&words[1..]) else {
             continue;
         };
-        let current_law =
-            header.master == "bsource" && assignment_keys(header.args).any(|(_, k)| k == "i");
-        if !cells.contains(&header.master.to_ascii_lowercase())
-            && !matches!(
-                header.master,
-                "isource" | "capacitor" | "vccs" | "cccs" | "svccs"
-            )
-            && !current_law
-        {
+        let Some(&start) = cells.get(&master.to_ascii_lowercase()) else {
             continue;
+        };
+        let header = tokens(&lines[start].text)?;
+        let Some(formal) = header
+            .get(2)
+            .and_then(|s| crate::front::terminal_fields(s).next())
+        else {
+            continue;
+        };
+        let mut incident = Vec::new();
+        let path = zams_solve::escape_spice_name(&name);
+        let mut body = super::sweep::ScopeDepth::default();
+        for child in &lines[start + 1..] {
+            if !body.top_level(child) || child.opens_cell() {
+                continue;
+            }
+            if child.closes_cell() {
+                break;
+            }
+            let fields = tokens(&child.text)?;
+            let Some((&leaf, tail)) = fields.split_first() else {
+                continue;
+            };
+            if matches!(leaf, "parameters" | "model" | "global") {
+                continue;
+            }
+            // Conditional bodies and mixed-language statements can have
+            // different pin grammars. Never publish a partial sum.
+            let Some((pins, _, _)) = instance_parts(tail).filter(|_| !child.spice && leaf != "if")
+            else {
+                return Err(format!(
+                    "{}: unsupported subcircuit terminal current {name}:1 at {}",
+                    child.origin,
+                    child.name()
+                )
+                .into());
+            };
+            for (pin, node) in pins
+                .iter()
+                .flat_map(|s| crate::front::terminal_fields(s))
+                .enumerate()
+            {
+                if node == formal {
+                    let leaf = leaf.to_ascii_lowercase();
+                    incident.push((
+                        format!("{path}.{}", zams_solve::escape_spice_name(&leaf)),
+                        pin,
+                    ));
+                }
+            }
         }
-        let Some(&pin) = header.pins.first() else {
-            continue;
-        };
-        let meter = format!("{prefix}{}", meters.len());
-        let start = pin.as_ptr() as usize - line.text.as_ptr() as usize;
-        probes.push(Line::directive(
-            format!("{meter} {pin} {meter} 0"),
-            line.origin.clone(),
-        ));
-        line.text.replace_range(start..start + pin.len(), &meter);
-        meters.insert(name, meter);
+        ports.insert(name, incident);
     }
-    lines.extend(probes);
-    Ok(meters)
+    Ok(ports)
 }
 
 // A source sweep can be local to a cell. Resolve its device in that cell
