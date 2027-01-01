@@ -14,7 +14,6 @@ package zams_norton_pkg;
     return {ones, ~(ones ^ zeros)};
   endfunction
 
-`ifndef VERILATOR
   function automatic [127:0] logic_planes(input [63:0] value);
     reg [63:0] aval, bval;
     integer k;
@@ -34,7 +33,6 @@ package zams_norton_pkg;
       value = {bval[k] ? (aval[k] ? 1'bx : 1'bz) : aval[k], value[63:1]};
     return value;
   endfunction
-`endif
 
   // Real and wreal ports share binary64 transport, including signed zero.
   function automatic [63:0] real_bits(input real value);

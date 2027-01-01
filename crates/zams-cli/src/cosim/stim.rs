@@ -324,6 +324,7 @@ pub(super) fn include_rom(inputs: &mut BTreeSet<PathBuf>, call: &[&str]) -> Resu
 // Relative HDL output names are private to the worker. Reject paths that
 // escape its cwd and dynamic names that cannot be checked in advance.
 pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+    reject_retired_backend(flags)?;
     let includes: Vec<_> = ["-I", "--include-dir", "--sv-include"]
         .iter()
         .filter_map(|k| flags.get(*k).map(PathBuf::from))
@@ -376,6 +377,17 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_backend_precedes_hdl_inventory() {
+        let flags = Flags::from([
+            ("--digital-backend".into(), "verilator".into()),
+            ("-f".into(), "missing.f".into()),
+        ]);
+        let error = study_files(&flags).unwrap_err();
+        assert_eq!(crate::outcome::classify(error.as_ref()), crate::Exit::Input);
+        assert_eq!(error.to_string(), backend::verilator_removed().to_string());
+    }
 
     #[test]
     fn host_bounds_distinguish_typedefs_from_unknown_ranges() -> Result<()> {

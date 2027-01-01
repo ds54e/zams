@@ -37,10 +37,6 @@ impl IeOverrides {
         [self.low, self.high]
     }
 
-    pub fn sets_rz(&self) -> bool {
-        self.rz.is_some()
-    }
-
     // Test presence before inheritance, including overrides equal to a default.
     pub fn driver_setting(&self) -> Option<&'static str> {
         self.rhi

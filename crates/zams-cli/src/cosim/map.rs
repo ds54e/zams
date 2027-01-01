@@ -207,7 +207,6 @@ impl Parameters {
                 e.ie.model.rz = r;
             }
         }
-        e.explicit_rz |= self.ie.sets_rz();
         e.ie = self.ie.apply(e.ie)?;
         e.ie.rise = self.rise.unwrap_or(e.ie.rise);
         e.ie.fall = self.fall.unwrap_or(e.ie.fall);
@@ -227,7 +226,6 @@ pub(super) struct Electrical {
     // An explicit "vdd" or "0" must survive auto inference just like any other name.
     mapped: [bool; 2],
     pub ie: IeParams,
-    explicit_rz: bool,
     pub strict_thresholds: bool,
     pub mixed_thresholds: bool,
     pub transfer: Transfer,
@@ -249,7 +247,6 @@ impl Default for Electrical {
             bit_domains: Vec::new(),
             mapped: [false; 2],
             ie: IeParams::default(),
-            explicit_rz: false,
             strict_thresholds: false,
             mixed_thresholds: false,
             transfer: Transfer::default(),

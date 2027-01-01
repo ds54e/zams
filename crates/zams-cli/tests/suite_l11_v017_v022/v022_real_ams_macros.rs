@@ -111,8 +111,9 @@ impl Wave {
         let vpi = run(name, "icarus", "vpi", args);
         let pipe = run(name, "icarus", "sv", args);
         vpi.check(&pipe, name);
-        if xezim::binary().is_some() {
-            vpi.check(&run(name, "xezim", "sv", args), name);
+        if let Some(bin) = xezim::binary() {
+            let args = [args, &["--digital-bin", bin.to_str().unwrap()]].concat();
+            vpi.check(&run(name, "xezim", "sv", &args), name);
         }
         let reader = Reader::open(Cursor::new(vpi.wave)).unwrap();
         assert_eq!(reader.rows(), rows);

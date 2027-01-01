@@ -229,8 +229,8 @@ All three backends carry native X and Z, so `rz`, `r_off` and
 ### Compile your own top with sv-cmd
 
 An `sv-cmd` wrapper normally compiles the generated `cosim.sv`. In event mode,
-Zams also writes `zams_dpi.sv` and `zams_dpi.cpp` to the wrapper's working
-directory, unless the map has native Norton ports. A wrapper can ignore them
+Zams also writes `zams_dpi.sv` and `zams_dpi.cpp` alongside `cosim.sv` in the
+scratch directory, unless the map has native Norton ports. A wrapper can ignore them
 or compile them with its own SV top. That top calls the `zams_dpi` functions
 and schedules the exchanges. The wrapper chooses and builds the simulator.
 

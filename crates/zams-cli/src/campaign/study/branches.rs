@@ -185,6 +185,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         &crate::source_text::read_input_text(&manifest, crate::source_text::MAX_CONFIG_BYTES)?,
         base,
     )?;
+    crate::cosim::reject_retired_backend(&options)?;
     let snapshot = stim::Image::load(image.to_str().ok_or("invalid checkpoint path")?)?;
     // Older named-island images store workers per island. Their identity
     // also binds the original total, which the manifest can supply.

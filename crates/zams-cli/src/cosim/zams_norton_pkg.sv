@@ -2,8 +2,6 @@
 // The CLI stages the selected implementation directly in its build directory.
 `ifdef __ICARUS__
 `include "portable_norton.sv"
-`elsif VERILATOR
-`include "portable_norton.sv"
 `else
 // Scalar electrical net. Positive current flows into the mapped node.
 package zams_norton_pkg;

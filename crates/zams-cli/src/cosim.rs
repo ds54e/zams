@@ -2205,7 +2205,24 @@ fn input_role(arg: &str) -> Result<&'static str> {
     }
 }
 
+pub(crate) fn reject_retired_backend(flags: &Flags) -> Result<()> {
+    if flags
+        .get("--digital-backend")
+        .is_some_and(|b| b == "verilator")
+    {
+        return Err(backend::verilator_removed());
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    // Check before report dispatch and checkpoint parsing can touch any files.
+    if args
+        .windows(2)
+        .any(|pair| pair == ["--digital-backend", "verilator"])
+    {
+        return Err(backend::verilator_removed());
+    }
     let mut args: Vec<_> = args
         .into_iter()
         .flat_map(|arg| {

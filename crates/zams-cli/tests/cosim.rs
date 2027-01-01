@@ -6058,6 +6058,34 @@ fn verilator_deprecation_warns_once_on_stderr_and_preserves_json() {
 }
 
 #[test]
+fn retired_backend_precedes_held_drive_and_checkpoint_checks() {
+    let b = Bench::new();
+    for options in [
+        &["--held-drive"][..],
+        &["--save-at", "1ps"],
+        &["--save-state", "missing/parent.ckp"],
+        &["--restart", "missing.ckp", "--branch-stim", "missing.dtl"],
+    ] {
+        let args = [&["cosim", "--digital-backend", "verilator"], options].concat();
+        retired::check(&b.run(&args));
+    }
+}
+
+#[test]
+fn retired_branch_backend_precedes_missing_checkpoint_and_hdl() {
+    let b = Bench::new();
+    b.put(
+        "branches.json",
+        r#"{"schema":"zams.branches/1","checkpoint":"missing.ckp",
+            "cosim":{"--digital-backend":"verilator","--sv":"missing.sv","--top":"sar",
+                     "--netlist":"missing.sp","--connect":"missing.json"},
+            "branches":[{"name":"a","stim":"missing.dtl"}]}"#,
+    );
+    retired::check(&b.run(&["study", "branches", "branches.json", "--out", "runs"]));
+    assert!(!b.0.join("runs").exists());
+}
+
+#[test]
 fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     let b = Bench::new();
     b.put("sar.cir", include_str!("cosim/sar.cir"));
@@ -6066,10 +6094,35 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     for (backend, bin) in sv_compilers() {
         let output = b.recording("sar.cir", "sar", backend, &native(backend, &bin, &[]));
         assert!(output.contains("SAR code 101"), "{output}");
-        for ext in ["events", "zwf"] {
+        // The three trial changes interrupt analog work at 10 ps intervals.
+        // The final comparison at 40 ps leaves the low bit unchanged.
+        for expected in ["exchanges_digital=3", "rollback_count=3"] {
             assert!(
-                b.bytes(&format!("{backend}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
-                "{backend} {ext}"
+                output.lines().any(|line| line == expected),
+                "{backend}: {output}"
+            );
+        }
+        let events = b.bytes(&format!("{backend}.events"));
+        let drives: Vec<_> = std::str::from_utf8(&events)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("\td2a\t") && !line.starts_with("0."))
+            .collect();
+        assert_eq!(
+            drives,
+            [
+                "10.0000000000000000\td2a\ttrial[2]\t1",
+                "20.0000000000000000\td2a\ttrial[1]\t1",
+                "30.0000000000000000\td2a\ttrial[0]\t1",
+                "30.0000000000000000\td2a\ttrial[1]\t0",
+            ],
+            "{backend}"
+        );
+        if backend != "icarus" {
+            assert_eq!(events, b.bytes("icarus.events"), "{backend} events");
+            assert!(
+                b.bytes(&format!("{backend}.zwf")) == b.bytes("icarus.zwf"),
+                "{backend} zwf"
             );
         }
     }
@@ -7100,6 +7153,7 @@ test "$2" = zams_cosim_harness
 test "${3##*/}" = dut.sv
 test "${4##*/}" = cosim.sv
 test -f "${4%/*}/zams_dpi.sv"
+test -f "${4%/*}/zams_dpi.cpp"
 iverilog -g2012 -o image "$@"
 exec vvp -n image
 "#,

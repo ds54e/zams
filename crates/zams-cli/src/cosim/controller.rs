@@ -118,12 +118,7 @@ fn binary_batch(flags: &Flags) -> Result<bool> {
 }
 
 pub(super) fn validate(flags: &Flags) -> Result<()> {
-    if flags
-        .get("--digital-backend")
-        .is_some_and(|b| b == "verilator")
-    {
-        return Err(super::backend::verilator_removed());
-    }
+    super::reject_retired_backend(flags)?;
     if flags.get("--digital-backend").is_some_and(|b| b == "veryl") {
         return Err(crate::outcome::input(
             "--digital-backend veryl was removed. Use --digital-backend celox (the default for --veryl).",

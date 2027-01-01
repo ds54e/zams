@@ -431,7 +431,8 @@ jobs:
           version=$(jq -er .version tools/zams-cosim-xezim/PIN.json)
           banner=$("$XEZIM_BIN" -V)
           test "${banner%%$'\n'*}" = "xezim version $version"
-          cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim -- long_mixed_timescale_xezim xezim_rtl::
+          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --test cosim -- \
+            cosim::dpi::tests:: dpi_preempts_deadlines_in_dut_time_units long_mixed_timescale_xezim xezim_rtl::
           cp target/debug/zams "$RUNNER_TEMP/zams"
           "$RUNNER_TEMP/zams" cosim --digital-backend auto --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar --connect crates/zams-cli/tests/cosim/map.json \
