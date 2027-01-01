@@ -6,6 +6,11 @@ use crate::sparse_lu::{CscPattern, GpLu, RefactorStatus, SparseLuBackend};
 const MAX_ITERATIONS: usize = 1024;
 const MAX_FACTORS: u64 = 768;
 const PSEUDO: f64 = 1e-12;
+const MAX_STEPS: usize = 160;
+const MIN_STEP: f64 = 1e-22;
+// Each pass contracts the backward error by the quality of the factor.
+// A factor that needs more passes than this is not worth keeping.
+const MAX_REFINEMENTS: usize = 5;
 
 #[derive(Default)]
 struct Work {
@@ -39,9 +44,12 @@ impl Cache {
 }
 
 impl Work {
-    fn exhausted(&self) -> bool {
+    fn exhausted(&self) -> Option<&'static str> {
+        if self.iterations >= MAX_ITERATIONS {
+            return Some("iteration budget exhausted");
+        }
         // Reserve both the attempted update and a possible automatic repivot.
-        self.iterations >= MAX_ITERATIONS || self.factors + self.updates + 2 > MAX_FACTORS
+        (self.factors + self.updates + 2 > MAX_FACTORS).then_some("factorization budget exhausted")
     }
 
     fn audit<T>(
@@ -88,25 +96,42 @@ impl Work {
         }
         let mut dx = rhs.to_vec();
         a.lu.solve(&mut dx, &mut a.work);
-        // A sparse solve of a PEX network can lose the last bits of
-        // a small branch drop. Refine against the original matrix with
-        // the same LU. Never accept a trial above the backward-error cap.
-        let mut eta = j.backward_error(&dx, rhs);
-        if eta.is_finite() && eta > crate::linear::BACKWARD_LIMIT {
-            let mut residual = vec![0.; rhs.len()];
-            j.compensated_residual(&dx, rhs, &mut residual);
-            a.lu.solve(&mut residual, &mut a.work);
-            for (x, correction) in dx.iter_mut().zip(residual) {
-                *x += correction;
-            }
-            eta = j.backward_error(&dx, rhs);
-        }
-        if !eta.is_finite() || eta > crate::linear::BACKWARD_LIMIT {
-            return Err(error("PTC linear residual exceeds tolerance"));
-        }
+        refine(j, rhs, &mut dx, |r| a.lu.solve(r, &mut a.work))?;
         a.valid = true;
         Ok(dx)
     }
+}
+
+// A sparse solve of a PEX network can lose the last bits of a small
+// branch drop, or most of a femtofarad charge row next to milliohm
+// contacts. Refine against the original matrix with the same LU while
+// each pass still helps. Never accept a trial above the backward-error
+// cap. Return the number of passes.
+fn refine(
+    j: &Matrix,
+    rhs: &[f64],
+    dx: &mut [f64],
+    mut solve: impl FnMut(&mut [f64]),
+) -> Result<usize> {
+    let mut eta = j.backward_error(dx, rhs);
+    let mut passes = 0;
+    let mut residual = vec![0.; rhs.len()];
+    while eta.is_finite() && eta > crate::linear::BACKWARD_LIMIT && passes < MAX_REFINEMENTS {
+        j.compensated_residual(dx, rhs, &mut residual);
+        solve(&mut residual);
+        for (x, correction) in dx.iter_mut().zip(&residual) {
+            *x += correction;
+        }
+        passes += 1;
+        let previous = std::mem::replace(&mut eta, j.backward_error(dx, rhs));
+        if eta > 0.5 * previous {
+            break;
+        }
+    }
+    if !eta.is_finite() || eta > crate::linear::BACKWARD_LIMIT {
+        return Err(error("PTC linear residual exceeds tolerance"));
+    }
+    Ok(passes)
 }
 
 impl DcSearch<'_> {
@@ -211,7 +236,7 @@ impl DcSearch<'_> {
             .all(|pair| pair[0].index() < pair[1].index()));
         let mut x = old.to_vec();
         for iter in 0..16 {
-            if work.exhausted() {
+            if work.exhausted().is_some() {
                 break;
             }
             work.iterations += 1;
@@ -250,10 +275,15 @@ impl DcSearch<'_> {
             // The incident plate charge can be much smaller than the
             // gate tangent used by Mode::stamp. Finish that correction
             // here before advancing history or probing the DC endpoint.
-            if balanced && c.check_island_charge(&x, &q).is_ok() {
+            let balanced = balanced && c.check_island_charge(&x, &q).is_ok();
+            let dx = work.solve(&j, &f)?;
+            // A node fed only by leakage far below ABSTOL balances at any
+            // voltage. Without this test it would be accepted unmoved at
+            // every h, and pseudo-time would pass without integrating it.
+            if balanced && c.ptc_settled(&x, &dx) {
                 return Ok((x, q, iter));
             }
-            apply(c, &mut x, work.solve(&j, &f)?);
+            apply(c, &mut x, dx);
         }
         Err(error("implicit PTC Newton limit"))
     }
@@ -272,10 +302,18 @@ impl DcSearch<'_> {
         let mut modes = passive(c);
         let mut q0 = c.charges_at(self.t, &old)?;
         let mut h = 1e-10_f64;
-        for _ in 0..160 {
-            if work.exhausted() || h < 1e-22 {
-                break;
+        let mut steps = 0;
+        let cause = loop {
+            if let Some(cause) = work.exhausted() {
+                break cause;
             }
+            if h < MIN_STEP {
+                break "step-size floor reached";
+            }
+            if steps == MAX_STEPS {
+                break "step limit reached";
+            }
+            steps += 1;
             let (mut x, q, iter) = match self.step(work, &old, &q0, h, &modes) {
                 Ok(step) => step,
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
@@ -300,7 +338,7 @@ impl DcSearch<'_> {
             // Never use a partial polish as the next time step's history.
             // Strongly coupled storage can still be moving below ABSTOL.
             for _ in 0..8 {
-                if work.exhausted() {
+                if work.exhausted().is_some() {
                     break;
                 }
                 work.iterations += 1;
@@ -343,12 +381,25 @@ impl DcSearch<'_> {
                 }
                 return Ok(x);
             }
-        }
+        };
         Err(error(format!(
-            "implicit PTC budget exhausted ({} iterations, {} factorizations)",
+            "implicit PTC {cause} ({steps} steps, h={h:e}, {} iterations, {} factorizations)",
             work.iterations,
             work.factors + work.updates
         )))
+    }
+}
+
+impl Circuit {
+    // The Newton correction at a balanced point must also be within the
+    // deck's voltage tolerance. The relative term is dc_candidate's
+    // allowance for rounding. Branch currents follow from their own KCL.
+    fn ptc_settled(&self, x: &[f64], dx: &[f64]) -> bool {
+        let vntol = self.core.tolerances[2];
+        x.iter().zip(dx).enumerate().all(|(i, (x, dx))| {
+            !(self.core.is_dc_voltage_row(i) || self.core.thermal[i])
+                || dx.abs() <= self.state_atol(i, vntol) + 1e-10 * x.abs()
+        })
     }
 }
 
@@ -377,5 +428,100 @@ fn apply(c: &Circuit, x: &mut [f64], dx: Vec<f64>) {
     let damping = 1. / excursion.max(1.);
     for (v, d) in x.iter_mut().zip(dx) {
         *v = corrected(*v, damping * d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Three nodes joined by contacts, with a transconductance that cancels
+    // the static load at b, and a floating gate coupled to a and c. The gate
+    // row holds femtofarads where the others hold siemens.
+    fn gate_system(h: f64, gm: f64) -> Matrix {
+        let [a, b, c, gate] = [0, 1, 2, 3];
+        let mut j = Matrix::new(4);
+        for (i, leak, cap) in [(a, 1e-9, 1e-15), (b, 0., 2e-15), (c, 1e-11, 3e-15)] {
+            j.add(i, i, leak + cap / h);
+        }
+        for (p, n, g) in [(a, b, 1.), (a, c, 10.)] {
+            j.add(p, p, g);
+            j.add(n, n, g);
+            j.add(p, n, -g);
+            j.add(n, p, -g);
+        }
+        j.add(c, b, gm);
+        j.add(b, b, -gm);
+        j.add(gate, a, -1e-15);
+        j.add(gate, c, -1e-15);
+        j.add(gate, gate, 3e-15);
+        j
+    }
+
+    #[test]
+    fn floating_gate_charge_row_needs_repeated_refinement() -> Result<()> {
+        let rhs = [-3e-7, 1e-9, 1e-9, 1e-16];
+        let run = || -> Result<_> {
+            // A later pseudo-time step keeps the pivots of an earlier one.
+            let mut work = Work::default();
+            work.solve(&gate_system(1e-5, 1e-3), &rhs)?;
+            let j = gate_system(100., 1.);
+            let dx = work.solve(&j, &rhs)?;
+            assert!(j.backward_error(&dx, &rhs) <= crate::linear::BACKWARD_LIMIT);
+
+            // Repeat the solve on its final factor to count the passes.
+            let a = work.cache.as_mut().unwrap();
+            let mut x = rhs.to_vec();
+            a.lu.solve(&mut x, &mut a.work);
+            assert!(j.backward_error(&x, &rhs) > crate::linear::BACKWARD_LIMIT);
+            let mut once = vec![0.; 4];
+            j.compensated_residual(&x, &rhs, &mut once);
+            a.lu.solve(&mut once, &mut a.work);
+            for (v, x) in once.iter_mut().zip(&x) {
+                *v += x;
+            }
+            assert!(j.backward_error(&once, &rhs) > crate::linear::BACKWARD_LIMIT);
+            let passes = refine(&j, &rhs, &mut x, |r| a.lu.solve(r, &mut a.work))?;
+            assert!((2..=MAX_REFINEMENTS).contains(&passes), "{passes}");
+            assert_eq!(x, dx);
+            Ok(dx.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run()?, run()?);
+        Ok(())
+    }
+
+    #[test]
+    fn refinement_stops_when_a_pass_no_longer_helps() {
+        let diagonal = [1., 1e3, 1e-12, 3e-15];
+        let mut j = Matrix::new(4);
+        for (i, &g) in diagonal.iter().enumerate() {
+            j.add(i, i, g);
+        }
+        let rhs = [-3e-7, 1e-9, 1e-9, 1e-16];
+        for (gain, passes) in [(0., 1), (0.3, 1), (0.9, MAX_REFINEMENTS)] {
+            // The error contracts by 1 - gain on each pass.
+            let mut dx = vec![0.; 4];
+            let mut calls = 0;
+            let e = refine(&j, &rhs, &mut dx, |r| {
+                calls += 1;
+                for (r, g) in r.iter_mut().zip(&diagonal) {
+                    *r *= gain / g;
+                }
+            })
+            .unwrap_err();
+            assert_eq!(e, error("PTC linear residual exceeds tolerance"));
+            assert_eq!(calls, passes, "{gain}");
+        }
+    }
+
+    #[test]
+    fn exhaustion_names_the_budget_that_ran_out() {
+        let mut work = Work::default();
+        assert_eq!(work.exhausted(), None);
+        work.factors = MAX_FACTORS - 1;
+        assert_eq!(work.exhausted(), Some("factorization budget exhausted"));
+        work.factors = 0;
+        work.iterations = MAX_ITERATIONS;
+        assert_eq!(work.exhausted(), Some("iteration budget exhausted"));
     }
 }

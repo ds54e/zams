@@ -1757,6 +1757,46 @@ mod tests {
         Ok(())
     }
 
+    // A reverse junction feeds 10 fA into a storage node returned through
+    // a much weaker junction. Every voltage below 0.35 V balances within
+    // ABSTOL, so only the Newton correction shows that the node must move.
+    #[test]
+    fn ptc_integrates_a_leakage_fed_node_below_abstol() -> Result<()> {
+        let c = parse_netlist(
+            "V1 rail 0 1.8
+R1 rail far 1m
+D1 leak far feed
+R2 leak tap 1m
+D2 tap 0 return
+C1 leak 0 1p
+.model feed d(is=1e-14)
+.model return d(is=1e-18)
+.options gmin=0",
+        )?;
+        let [leak, tap] = ["leak", "tap"].map(|name| c.node(name).unwrap().0);
+        // Cold storage at its start passes the residual test on its own.
+        let mut still = c.initial();
+        for name in ["rail", "far"] {
+            still[c.node(name).unwrap().0] = 1.8;
+        }
+        assert!(c.dc_balanced(0., &still, DcTerms::CLEAN)?);
+        assert!(c.accept_dc_root(0., &still, DcTerms::CLEAN).is_err());
+        // The built-in diode uses VT = 25.85 mV unless the card sets it.
+        let expected = 0.02585 * f64::ln(1. + 1e4);
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            c.set_osdi_workers(workers);
+            // The helper repeats the clean audit with a literal 0.0 S shunt.
+            let x = ptc(&c, &c.initial(), DcTerms::CLEAN)?;
+            for i in [leak, tap] {
+                assert!((x[i] - expected).abs() < 1e-6, "{} {expected}", x[i]);
+            }
+            let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(*reference.get_or_insert_with(|| bits.clone()), bits);
+        }
+        Ok(())
+    }
+
     #[test]
     fn ptc_cutoff_pex_drain_has_a_neutral_storage_mode() -> Result<()> {
         let mut b = CircuitBuilder::new();
@@ -2324,7 +2364,7 @@ C2 b 0 1p";
         for (count, injection, reason) in [
             (1, 1e-18, "external current"),
             (65, 0., "64 deficient"),
-            (1, 1e-3, "budget exhausted"),
+            (1, 1e-3, "factorization budget exhausted"),
         ] {
             let mut b = CircuitBuilder::new();
             let rail = b.node("rail");
