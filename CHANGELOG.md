@@ -2,6 +2,20 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.78.0] - 2027-01-01
+
+### Solver and Checkpoints
+- Made modified nodal analysis (MNA) assembly independent of device declaration order with `SlotMap`. Electrical rule checks retain source locations in declaration order.
+- Restored the original device order for validated source-order checkpoints and rebound built-in and OSDI drain-current probes without relaxing `SOLVPOL2` checks.
+- Refined high-gain loop probes and made switched frequency-response retries use the same time grid for both amplitudes.
+
+### Offline Startup and Monte Carlo Studies
+- Added cold and warm startup checks for built-in BSIM4 with 1, 4 and 8 threads. The Linux runner blocks network access and uses an absolute `TMPDIR` across directory changes.
+- Added 10,000 seeded, correlated Monte Carlo trials to check statistical equivalence, tail quantiles and deterministic results across worker counts and shard merges.
+- Restricted campaign-wide missing-descriptor errors to the primary diagnostic so numerical initialization failures affect only the individual trial.
+
+For public benchmarks, see `oss-spice-bench` via [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.77.1] - 2027-01-01
 
 ### Fixed
