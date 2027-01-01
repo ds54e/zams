@@ -87,6 +87,13 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     }
     let va = out.analog_ir.emit_openvaf_va();
     let lifecycle = zams_osdi::Lifecycle::checked_ir(&va);
+    // A cached artifact has the same lifecycle restrictions as a fresh
+    // build. An empty crossing still requests breakpoint scheduling.
+    if lifecycle.event {
+        return Err(format!(
+            "{src}: OSDI cannot load a stateful event (cross or above). For a continuous law use a single contribution with a ?: expression [VAMS-OSDI002]"
+        ).into());
+    }
     let bin = compiler(flags)?;
     let metadata = bin.metadata()?;
     let compiler_id = format!(

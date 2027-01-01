@@ -1016,8 +1016,14 @@ fn lint_analog_stmt(
         } => {
             let test = scope.check_operand(cond, Some("analog condition"), diags);
             if test == Dependency::Continuous && !in_event_guard {
-                let msg = "unguarded if/else discontinuity on continuous signal inside analog block; \
-                           add an explicit @(cross(...)) or @(above(...)) event guard (threshold crossings require explicit guards)";
+                let msg = if scope.terminal_code == "VAMS-TYPE001" {
+                    "unguarded if/else discontinuity on continuous signal inside analog block. \
+                     Use an explicit @(cross(...)) or @(above(...)) event guard"
+                } else {
+                    "unguarded if/else on continuous signal inside analog block. \
+                     For a continuous law use a single contribution with a ?: expression. \
+                     OSDI compilation does not support crossing events"
+                };
                 let diag = if cfg.strict_discontinuity {
                     Diagnostic::error("VAMS-L001", *span, msg)
                 } else {

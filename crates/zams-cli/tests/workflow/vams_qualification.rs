@@ -195,3 +195,50 @@ endmodule"#
         );
     }
 }
+
+#[test]
+fn issue_2396_compile_advice_leads_to_a_loadable_clamp() {
+    let f = Fixture::new();
+    let write = |body: &str| {
+        fs::write(
+            f.0.join("load.vams"),
+            format!(
+                "module clamp(inout electrical a,o); parameter real vt=1, g=1m;
+         analog begin {body} end endmodule"
+            ),
+        )
+        .unwrap()
+    };
+    let args = ["compile", "load.vams"];
+    for guard in ["", "@(cross(V(a,o)-vt,0)) ;", "@(above(V(a,o)-vt)) ;"] {
+        write(&format!(
+            "{guard} if (V(a,o)>vt) I(a,o) <+ g*(V(a,o)-vt); else I(a,o) <+ 0;"
+        ));
+        let run = f.run(&args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.stdout.is_empty() && !run.status.success(), "{run:?}");
+        assert!(
+            err.contains("?:")
+                && err.contains(if guard.is_empty() {
+                    "VAMS-L001"
+                } else {
+                    "VAMS-OSDI002"
+                }),
+            "{err}"
+        );
+    }
+    let Some(bin) = super::openvaf_compiler() else {
+        return;
+    };
+    write("I(a,o) <+ (V(a,o)>vt) ? g*(V(a,o)-vt) : 0;");
+    let lib = f.success(&[
+        "compile",
+        "load.vams",
+        "--openvaf-bin",
+        bin.to_str().unwrap(),
+    ]);
+    fs::write(f.0.join("bench.sp"),"clamp\nV1 a 0 3\nN1 a o mm\nR1 o 0 1k\n.model mm clamp_analog\n.tran 1n 10n\n.meas tran vo find v(o) at=10n\n.end").unwrap();
+    let (_, report) =
+        f.identical_traces(&["sim", "bench.sp", "--probe", "v(o)", "--osdi", lib.trim()]);
+    assert_eq!(log_field(&report, "vo = ").parse::<f64>().unwrap(), 1.);
+}
