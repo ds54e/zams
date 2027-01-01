@@ -1985,6 +1985,13 @@ fn voltage_impulse_rows(
             edges[pin.0].push(branch);
         }
     }
+    // A launch segment straddling a comparator edge cannot match the
+    // preceding slope. Keep the error check on unrelated delay taps.
+    for (input, launch) in c.delay_launch_inputs() {
+        if first[input.0] != last[input.0] && first[launch.0] != last[launch.0] {
+            edges[input.0].push(launch);
+        }
+    }
     // dQ_i/dV_j also reaches private rate rows, e.g. a Meyer gate.
     for i in 0..cap.dim() {
         for &(j, value) in cap.row(i) {

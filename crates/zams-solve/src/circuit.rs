@@ -19344,6 +19344,16 @@ impl Circuit {
             .get_or_init(|| self.resistive_step_outputs())
     }
 
+    // A linear delay tap copies a voltage difference onto a private
+    // launch row. Its arrival row belongs to a later interval.
+    pub(crate) fn delay_launch_inputs(&self) -> impl Iterator<Item = (Node, Node)> + '_ {
+        self.tap_histories().flat_map(|(tap, _)| {
+            self.core.g.row(tap.a.0).iter().filter_map(move |&(j, g)| {
+                (j != tap.a.0 && g != 0.).then_some((Node(j), tap.a))
+            })
+        })
+    }
+
     pub(crate) fn voltage_steps<'a>(
         &'a self,
         first: &'a [f64],
