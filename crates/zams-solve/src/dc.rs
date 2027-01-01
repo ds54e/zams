@@ -2719,6 +2719,42 @@ impl Circuit {
         if !self.traits().nonlinear() {
             return Err(self.diagnose_dc_failure(t, terms, cause));
         }
+        let can_polish = seeded
+            && terms.clean()
+            && !self.traits().osdi
+            && self.dc_blocks()?.len() == guess.len();
+        // In a triangular MOS1 cascade, full Newton propagates an upstream
+        // rounding correction through every gain. Check each scalar tangent
+        // at its rounded inputs and verify the full clean residual before
+        // perturbing the bias with homotopy. Keep the seed for stall replay.
+        let early_polish = can_polish
+            && !failures.stalled
+            && !self.core.mos1_group.is_empty()
+            && self.core.devices.len() == self.core.mos1_group.len()
+            && self.core.controlled_sources == 0;
+        if early_polish {
+            // The final sweep recovery starts cold. A warm block seed can
+            // round the first stage differently and move the last by volts.
+            // Recreate that seed before polishing, keeping the ordinary
+            // warm portfolio available if the cold blocks fail.
+            let trial = if last_attempt {
+                search.polish_blocks(&mut scratch.block)
+            } else {
+                let cold = DcTerms {
+                    cold_init: true,
+                    ..terms
+                };
+                let retry = DcSearch::new(self, t, backend, cold, stop);
+                let initial = self.cold_dc_seed(t, &self.core.init, cold)?;
+                let pass = BlockPass::Seed(initial.as_deref().unwrap_or(&self.core.init));
+                retry
+                    .scc_into(pass, &mut scratch.block, true)
+                    .and_then(|()| retry.polish_blocks(&mut scratch.block))
+            };
+            if let Ok(root) = trial {
+                return Ok(root);
+            }
+        }
         // A grounded Gmin ladder can erase the state selected by a clock
         // pulse. First hold the sources at their final values and let the
         // transient charge relax. Verify the clean DC equations on release.
@@ -3035,24 +3071,9 @@ impl Circuit {
                         _ => (),
                     }
                 }
-                // In a triangular cascade, propagating an upstream roundoff
-                // correction through every gain can move the last node by
-                // volts. Preserve existing root selection by retrying the
-                // rounded block solution only after all full solves fail.
-                if seeded
-                    && terms.clean()
-                    && !self.traits().osdi
-                    && self.dc_blocks()?.len() == guess.len()
-                {
-                    if let Ok(root) = self.record_stage("scc", || {
-                        search.scc_into(
-                            BlockPass::Polish,
-                            &mut scratch.block,
-                            search.terms.cold_init,
-                        )?;
-                        Ok(scratch.block.x.clone())
-                    }) {
-                        self.workspace.lock().unwrap().dc_stats.stage = 5;
+                // Keep the portfolio's root preference for other device laws.
+                if can_polish && !early_polish {
+                    if let Ok(root) = search.polish_blocks(&mut scratch.block) {
                         return Ok(root);
                     }
                 }
@@ -4588,6 +4609,15 @@ impl<'a> DcSearch<'a> {
             }
         }
         Err(error("no stable differential latch root"))
+    }
+
+    fn polish_blocks(&self, scratch: &mut BlockScratch) -> Result<Vec<f64>> {
+        self.circuit.record_stage("scc", || {
+            self.scc_into(BlockPass::Polish, scratch, self.terms.cold_init)?;
+            Ok(())
+        })?;
+        self.circuit.workspace.lock().unwrap().dc_stats.stage = 5;
+        Ok(scratch.x.clone())
     }
 
     fn scc(&self, seed: &[f64], cold_init: bool) -> Result<Vec<f64>> {

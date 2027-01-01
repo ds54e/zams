@@ -2285,22 +2285,72 @@ fn local_scc_behavioral_source_with_resistor_matches_full_stamp_bits() -> Result
     Ok(())
 }
 
+fn matched_inverters(count: usize, supply: f64, lambda: f64) -> Result<Circuit> {
+    let mut deck = format!(
+        ".model n nmos(level=1 vto=0.5 kp=100u lambda={lambda})\n\
+         .model p pmos(level=1 vto=-0.5 kp=40u lambda={lambda})\n\
+         Vd d 0 {supply}\nVi n0 0 {}\n",
+        supply / 2.
+    );
+    for i in 0..count {
+        let j = i + 1;
+        deck.push_str(&format!(
+            "M{i}n n{j} n{i} 0 0 n w=2u l=1u\nM{i}p n{j} n{i} d d p w=5u l=1u\n"
+        ));
+    }
+    crate::parse_netlist(&deck)
+}
+
+#[test]
+fn midrail_cascade_polishes_before_homotopy() -> Result<()> {
+    // The original final SCC recovery rounds each stage before driving
+    // the next. Freeze those voltages and supply currents at full precision.
+    let nodes: [f64; 11] = [
+        1.,
+        1.0000000000000044,
+        0.9999999999990961,
+        1.0000000001844134,
+        0.999999962379754,
+        1.0000076745148472,
+        0.9984344021027407,
+        1.3193782009769817,
+        0.020955196493883103,
+        1.999999993205074,
+        6.699999977049398e-9,
+    ];
+    for (count, current) in [
+        (6, -0.00015300000604197677_f64),
+        (8, -0.00018189081208809367),
+        (10, -0.00018189081610809363),
+    ] {
+        let run = |workers| -> Result<_> {
+            let c = matched_inverters(count, 2., 0.02)?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            let stats = c.dc_stats();
+            // Failed speculative workers aren't included in iterations.
+            assert_eq!(stats.stage, 5);
+            assert!(stats.candidates.iter().all(|lane| lane.attempts == 0));
+            assert!(stats.iterations <= 10 * count);
+            assert_eq!(x[c.node("d").unwrap().0].to_bits(), 2_f64.to_bits());
+            for (i, v) in nodes[..=count].iter().enumerate() {
+                let row = c.node(&format!("n{i}")).unwrap().0;
+                assert_eq!(x[row].to_bits(), v.to_bits(), "n{i}");
+            }
+            assert_eq!(x[c.branch("vd").unwrap().0].to_bits(), current.to_bits());
+            assert_eq!(x[c.branch("vi").unwrap().0].to_bits(), 0_f64.to_bits());
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn matched_inverter_chain_at_midrail() -> Result<()> {
     for (count, supply, lambda) in [(6, 2., 0.02), (8, 1.5, 0.01), (10, 2., 0.02)] {
-        let mut deck = format!(
-            ".model n nmos(level=1 vto=0.5 kp=100u lambda={lambda})\n\
-             .model p pmos(level=1 vto=-0.5 kp=40u lambda={lambda})\n\
-             Vd d 0 {supply}\nVi n0 0 {}\n",
-            supply / 2.
-        );
-        for i in 0..count {
-            let j = i + 1;
-            deck.push_str(&format!(
-                "M{i}n n{j} n{i} 0 0 n w=2u l=1u\nM{i}p n{j} n{i} d d p w=5u l=1u\n"
-            ));
-        }
-        let c = crate::parse_netlist(&deck)?;
+        let c = matched_inverters(count, supply, lambda)?;
         let run = |workers| -> Result<_> {
             c.set_osdi_workers(workers);
             let x = c.dc(0., &Backend::Auto)?;
@@ -2313,6 +2363,8 @@ fn matched_inverter_chain_at_midrail() -> Result<()> {
                 let values = (0..=40).map(|i| i as f64 * 0.05).collect::<Vec<_>>();
                 let points = c.dc_sweep_values("vi", &values, &Backend::Auto)?;
                 assert_eq!(points.len(), values.len());
+                let midrail: Vec<_> = points[20].x.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(midrail, bits);
                 let source = c.sweep_source("vi")?;
                 for (point, v) in points.iter().zip(values) {
                     let terms = DcTerms {
