@@ -809,7 +809,12 @@ impl Workspace {
         };
         let mut y = self.newton_scratch.take_iterate();
         self.sparse.full_direct_solved = false;
-        if let Some(seed) = stale.seed_k.filter(|&seed| lu.same_coefficient(seed)) {
+        // The band only admits a trial. The LU still belongs to the exact
+        // coefficient of the last successful direct solve, even after a hit.
+        let frozen = stale.seed_k.filter(|&seed| lu.same_coefficient(seed));
+        let band = circuit.stale_lu_band;
+        if let Some(seed) = frozen.filter(|&seed| band.is_none_or(|w| (k - seed).abs() / seed <= w))
+        {
             let start = Instant::now();
             let _solve = crate::profiling::Stage::Solve.enter();
             let trial = stale
@@ -834,8 +839,18 @@ impl Workspace {
         stale.seed_k = None;
         let before = lu.stats();
         let start = Instant::now();
-        let result = lu.factor_csc(values);
-        self.timing.lu_factor_time += start.elapsed();
+        let result = if band.is_some() && frozen.is_some() {
+            // Stage entry compares the live CSC, including k-dependent
+            // slots, and lets HELIX propagate changes or repivot as needed.
+            let _stage = crate::profiling::Stage::Refactor.enter();
+            let result = lu.update_jacobian(k, values, 0);
+            self.timing.lu_refactor_time += start.elapsed();
+            result
+        } else {
+            let result = lu.factor_csc(values);
+            self.timing.lu_factor_time += start.elapsed();
+            result
+        };
         if result.is_err() {
             // Let solve_iteration retry the original stamp with normal dispatch.
             self.newton_scratch.recycle(y);
@@ -1289,6 +1304,70 @@ mod tests {
             s.spawn(|| run(&c, choice.amd_nnz));
             s.spawn(|| run(&worker, choice.nd_nnz));
         });
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_band_stays_centered_until_partial_refactor() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        for i in 0..32 {
+            let p = b.node(&format!("p{i}"));
+            b.resistor(p, GROUND, 1.);
+            if i == 0 {
+                b.capacitor(p, GROUND, 1.);
+            }
+        }
+        let mut c = b.build()?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        c.set_stale_lu_coefficient_band(Some(0.125))?;
+        for (k, seed) in [(1., 1.), (0.875, 1.), (1.125, 1.), (1.25, 1.25)] {
+            let (x, _) = c.stage(1., &[0.; 32], k, &[1.; 32], &Backend::Sparse)?;
+            assert!((x[0] * (1. + k) - 1.).abs() < 1e-12);
+            let mut w = c.workspace.lock().unwrap();
+            assert_eq!(w.sparse.stale.as_ref().unwrap().seed_k, Some(seed));
+            let lu = w.sparse[0]
+                .as_mut()
+                .unwrap()
+                .factorization
+                .sparse_numeric()
+                .unwrap();
+            assert!(lu.same_coefficient(seed));
+            assert_eq!(lu.same_coefficient(k), k == seed);
+        }
+        let stats = c.sparse_lu_stats();
+        assert_eq!(
+            (
+                stats.gmres_hits,
+                stats.refactor_partial,
+                stats.updated_columns
+            ),
+            (2, 1, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_band_singular_fallback_retires_seed() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 a 0 1\nR2 b 0 1\nR3 a b 1")?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        c.set_stale_lu_coefficient_band(Some(0.))?;
+        c.stage(1., &[0.; 2], 1., &[2.; 2], &Backend::Sparse)?;
+        {
+            let mut w = c.workspace.lock().unwrap();
+            for entry in w.matrix.entries_mut() {
+                entry.1 = 1.;
+            }
+            w.rhs.fill(2.);
+            let eq = Equation::Transient(1., &[2.; 2]);
+            assert!(w.try_spd(&c, eq, &Backend::Sparse).is_none());
+            assert!(w.sparse.stale.as_ref().unwrap().seed_k.is_none());
+            assert!(w.sparse[0].is_none());
+            assert!(w
+                .solve_iteration(eq, &Backend::Sparse, 0, false, c.sparse_lu_mode, &mut None)
+                .is_err());
+        }
+        let stats = c.sparse_lu_stats();
+        assert_eq!((stats.gmres_hits, stats.gmres_fallbacks), (0, 1));
         Ok(())
     }
 
