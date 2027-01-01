@@ -5221,6 +5221,83 @@ Ri b 0 1k
     }
 
     #[test]
+    fn issue_2255_algebraic_mos_folds() -> Result<()> {
+        let schmitt = "CMOS Schmitt trigger, 10 us ramps
+.model nm nmos (vto=1 kp=50u lambda=0.02)
+.model pm pmos (vto=-1 kp=20u lambda=0.02)
+vdd vdd 0 5
+vi a 0 pulse(0 5 1u 10u 10u 5u 30u)
+m1 n1 a 0 0 nm w=10u l=1u
+m2 o a n1 0 nm w=10u l=1u
+m3 vdd o n1 0 nm w=10u l=1u
+m4 p1 a vdd vdd pm w=25u l=1u
+m5 o a p1 vdd pm w=25u l=1u
+m6 0 o p1 vdd pm w=25u l=1u
+.tran 10n 60u
+.meas tran tfall when v(o)=2.5 fall=1
+.meas tran trise when v(o)=2.5 rise=1
+.end";
+        let sram = "6T SRAM cell, write 0, then write 1
+.model nm nmos (vto=0.4 kp=200u lambda=0.05)
+.model pm pmos (vto=-0.4 kp=80u lambda=0.05)
+vdd vdd 0 1.2
+vw wl 0 pulse(0 1.2 1n 50p 50p 1n 4n)
+vb bl 0 pwl(0 0 3n 0 3.1n 1.2)
+vbb blb 0 pwl(0 1.2 3n 1.2 3.1n 0)
+mpu1 q qb vdd vdd pm w=0.2u l=0.1u
+mpd1 q qb 0 0 nm w=0.4u l=0.1u
+mpu2 qb q vdd vdd pm w=0.2u l=0.1u
+mpd2 qb q 0 0 nm w=0.4u l=0.1u
+max1 bl wl q 0 nm w=0.3u l=0.1u
+max2 blb wl qb 0 nm w=0.3u l=0.1u
+.nodeset v(q)=1.2 v(qb)=0
+.tran 10p 8n
+.meas tran q3 find v(q) at=3n
+.meas tran q7 find v(q) at=7.5n
+.end";
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            // The same trip voltages must track a change in ramp slope.
+            for (deck, ramp) in [
+                (schmitt.to_string(), 10e-6),
+                (schmitt.replace("10u 10u", "5u 5u"), 5e-6),
+            ] {
+                let bytes = convergence_waveform(&deck, "v(o)", method)?;
+                let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
+                let times = wave.samples(0, 0..wave.rows())?;
+                let volts = wave.samples(1, 0..wave.rows())?;
+                let edges: Vec<_> = times
+                    .windows(2)
+                    .zip(volts.windows(2))
+                    .filter(|(_, v)| (v[0] > 2.5) != (v[1] > 2.5))
+                    .map(|(t, v)| {
+                        crate::probe_core::crossing_coordinate(t[0], t[1], v[0], v[1], 2.5)
+                    })
+                    .collect();
+                assert_eq!(edges.len(), 4, "{method} {edges:?}");
+                // The unloaded fold is 3.14032 V into each 5 V ramp.
+                let fall = 1e-6 + ramp * (3.14032 / 5.);
+                let rise = fall + ramp + 5e-6;
+                for (&time, expected) in edges.iter().zip([fall, rise, fall + 30e-6, rise + 30e-6])
+                {
+                    assert!((time - expected).abs() < 2e-9, "{method} {edges:?}");
+                }
+            }
+
+            let bytes = convergence_waveform(sram, "v(q),v(qb)", method)?;
+            let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
+            let times = wave.samples(0, 0..wave.rows())?;
+            let q = wave.samples(1, 0..wave.rows())?;
+            let qb = wave.samples(2, 0..wave.rows())?;
+            for (time, value) in [(0., 1.2), (3e-9, 0.), (7.5e-9, 1.2)] {
+                let i = times.partition_point(|&t| t < time);
+                assert!((q[i] - value).abs() < 3e-8, "{method} {time} {}", q[i]);
+                assert!((qb[i] - (1.2 - value)).abs() < 3e-8);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vx_honors_tmax_and_tracks_tight_reference_edges() -> Result<()> {
         use crate::probe_core::crossing_coordinate;
         use zams_cli::zwf::Reader;

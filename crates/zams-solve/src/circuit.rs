@@ -17356,6 +17356,17 @@ impl Circuit {
             })
     }
 
+    pub(crate) fn algebraic_mos(&self) -> bool {
+        !self.core.mos1_group.is_empty()
+            && self.core.mos1_group.len() == self.core.devices.len()
+            && !self.core.traits.osdi
+            && !self.core.traits.nl_charge
+            && self.core.mos1_group.iter().any(|(_, m)| {
+                let drain = m.terminals[0];
+                drain != GROUND && !self.has_charge_storage(drain.0)
+            })
+    }
+
     pub(crate) fn has_meyer_gates(&self) -> bool {
         self.meyer_gates().next().is_some()
     }

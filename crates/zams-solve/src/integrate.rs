@@ -6018,6 +6018,7 @@ impl Simulator {
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
         let sample = self.current_sample()?;
+        let mut recovered_fold = false;
         let mut stage = |role,
                          time,
                          base: &[f64],
@@ -6113,6 +6114,27 @@ impl Simulator {
                 );
             let (mut state, mut report) = circuit
                 .factored_stage(time, guess, k, history, &self.config.backend, factors)
+                .or_else(|failure| {
+                    // Once the edge is isolated, a memoryless MOS branch can
+                    // end at a fold. A shorter step cannot extend that branch.
+                    // Freeze the drives at this stage for a new Newton seed.
+                    // Re-solve with the original history, including any load
+                    // charge, before exposing a candidate to the LTE tests.
+                    if !self.adaptive_analog()
+                        || h > self.behavioral_step_resolution()
+                        || !circuit.algebraic_mos()
+                        || !matches!(&failure.cause, crate::api::AmsError::ProtocolViolation(msg) if msg == "Newton iteration limit")
+                    {
+                        return Err(failure);
+                    }
+                    let Ok((_, Some(seed))) = circuit.frozen_dc_recapture(time, base, &self.config.backend) else {
+                        return Err(failure);
+                    };
+                    *factors = None;
+                    let solution = circuit.factored_stage(time, &seed, k, history, &self.config.backend, factors)?;
+                    recovered_fold = true;
+                    Ok(solution)
+                })
                 .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))?;
             if shifted {
                 for (value, old) in state.iter_mut().zip(self.x.iter()) {
@@ -7152,9 +7174,10 @@ impl Simulator {
                 }
             };
             let stage = probe_mid.as_ref().unwrap_or(mid);
-            let jump = (isolated_stage || probe_diode)
-                && c.has_behavioral_sources()
-                && c.behavioral_jump([(t, &first), (t + m * h, stage), (end, &last)]);
+            let jump = recovered_fold
+                || (isolated_stage || probe_diode)
+                    && c.has_behavioral_sources()
+                    && c.behavioral_jump([(t, &first), (t + m * h, stage), (end, &last)]);
             let junctions = self
                 .control_diode_current()
                 .then(|| {
