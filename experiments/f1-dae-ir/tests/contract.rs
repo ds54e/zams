@@ -206,6 +206,49 @@ fn path_order_survives_round_robin_partition_and_batching() {
 }
 
 #[test]
+fn small_partitions_stay_on_caller_and_large_ones_run_in_parallel() {
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        thread::{self, ThreadId},
+    };
+
+    struct Probe(Arc<Mutex<HashSet<ThreadId>>>);
+    impl DaeDevice for Probe {
+        type Slots = ();
+        fn bind(&self, _: &mut Binder<'_>) {}
+        fn eval(&self, _: &(), _: DaeEvalContract<'_>, _: &mut Stamp<'_>) {
+            self.0.lock().unwrap().insert(thread::current().id());
+        }
+    }
+
+    for partitions in [1, 4, 8] {
+        for (devices, active) in [(1044, 1), (8192, partitions)] {
+            let seen = Arc::new(Mutex::new(HashSet::new()));
+            let mut b = Builder::<GenericAssembler>::new(1, 1, partitions);
+            for _ in 0..8 {
+                b.push(Probe(seen.clone()));
+            }
+            // Cancellation and rounding expose worker-order or partial sums.
+            b.push(Flux(1e20));
+            b.push(Flux(-1e20));
+            let mut expected = 0.0_f64;
+            for _ in 10..devices {
+                b.push(Flux(0.1));
+                expected += 0.1;
+            }
+            let mut c = b.build();
+            assert_eq!(c.assembly_threads(), active);
+            let a = c.assemble(DaeEvalContract::new(EvalMode::Dc, &[2.0], &[0.5]));
+            assert_eq!(a.get(Entry::Q(0)).to_bits(), expected.to_bits());
+            let ids = seen.lock().unwrap();
+            assert!(ids.contains(&thread::current().id()));
+            assert_eq!(ids.len(), active);
+        }
+    }
+}
+
+#[test]
 fn johnson_noise_and_differential_projection() {
     // Two independent Norton sources between the same pins in opposite
     // orientations. Neither an ideal plate nor a common-mode gain adds noise.

@@ -27,8 +27,8 @@ frequency. The tests reject non-finite results.
 | Directional finite differences | 47 local checks plus F and Q on the entire array | **49/49** |
 | Generic device-type branches | Bind by type, dispatch once per batch per worker | **0** |
 | Clean audit | Full drive, limiting off, no permanent shunt | **+0.0 S** |
-| Paired assembly overhead vs local match | ≤ +2.0% at 1T and 4T | **-5.5813%** at 1T, **-0.3898%** at 4T |
-| Paired full trace vs shipped | ≤ +2.0% at 1T and 4T | **-39.3053%** at 1T, **-29.7983%** at 4T |
+| Paired assembly overhead vs local match | ≤ +2.0% at 1T and 4T | **-4.8445%** at 1T, **-1.6874%** at 4T |
+| Paired full trace vs shipped | ≤ +2.0% at 1T and 4T | **-39.1627%** at 1T, **-37.9023%** at 4T |
 
 ### What each solver runs
 
@@ -116,22 +116,46 @@ quadratic criterion to simultaneous drain, gate and source perturbations
 at 3e-3, 3e-4 and 3e-5. Final relative infinity-norm errors are
 1.570542e-10 for F and 9.750589e-11 for Q.
 
+## Stage 2b · Assembly scheduling
+
+Previously `Circuit::assemble` started and joined three scoped threads on
+every 4T call. Both local engines paid that cost, so the assembly comparison
+could pass while the full trace regressed. On the i7-12700 reference host
+the reported F1 trace rose from 9.62 ms at 1T to 17.62 ms at 4T.
+
+On the i5-13500, tracing the benchmark's main thread with
+`strace -e trace=clone,clone3,write` showed 8,277 thread starts across the
+4T trace warmup and 30 pairs. That is 267 per F1 trace (89 assemblies).
+The assembly warmup and 30 pairs started 190,464 threads across both arms.
+After the change both counts were zero. Timing runs omit tracing.
+
+At bind time both engines now require at least 1,024 devices per partition
+to start scoped threads. This is a conservative estimate of the work needed
+to amortize startup. The 1,044-device deck has only 261 devices per partition
+at 4T. The caller evaluates all four partitions in sequence, retaining their
+scratch slices, limiter histories and the same ordered reduction. The same
+rule covers 8T. Worker labels give the requested partition count, and the
+benchmark prints the active assembly thread count separately. The shipped
+solver still receives the requested worker count. A [regression test](tests/contract.rs)
+checks actual thread IDs and cancellation-sensitive sums on both this size
+and an 8,192-device case that runs in parallel at 4T and 8T.
+
 ## Release timing
 
 Each comparison warms both arms, then alternates order over 30 pairs.
 The overhead is 100 × (median of paired F1/baseline times − 1).
-The two time columns are separate medians. CPU 4 runs 1T and CPUs
-2, 4, 6, 8 run 4T. Both comparisons fail the binary above +2%.
+The two time columns are separate medians. Stage 2b uses the default CPU
+affinity on the i5-13500. The binary fails if either comparison exceeds +2%.
 
-| Timed work | Workers | Generic (ns) | Baseline (ns) | Paired overhead |
+| Timed work | Requested workers | Generic (ns) | Baseline (ns) | Paired overhead |
 | --- | ---: | ---: | ---: | ---: |
-| Assembly vs local match | 1T | 41,935.194 | 44,325.664 | -5.5813% |
-| Assembly vs local match | 4T | 50,714.487 | 50,852.604 | -0.3898% |
-| Full trace vs shipped | 1T | 9,091,739.000 | 14,971,462.000 | -39.3053% |
-| Full trace vs shipped | 4T | 10,756,397.000 | 15,333,153.500 | -29.7983% |
+| Assembly vs local match | 1T | 41,295.091 | 43,393.662 | -4.8445% |
+| Assembly vs local match | 4T | 41,782.678 | 42,504.289 | -1.6874% |
+| Full trace vs shipped | 1T | 8,938,590.000 | 14,684,238.500 | -39.1627% |
+| Full trace vs shipped | 4T | 9,012,507.000 | 14,505,374.000 | -37.9023% |
 
 Assembly measures 256 cycles of DC, AC, TRAN and noise per arm, or
-1,024 evaluations including worker startup and ordered reduction. It
+1,024 evaluations including dispatch and ordered reduction. It
 compares identical device laws with different dispatch. The full trace
 measures one complete set of analyses per arm, excluding deck binding,
 snapshot reset and result comparisons. F1 reuses one DC bias across
@@ -164,8 +188,7 @@ cargo fmt --all -- --check
 cargo clippy --offline --locked --all-targets -- -D warnings
 cargo test --offline --locked -- --nocapture
 cargo test --release --offline --locked
-taskset -c 4 cargo run --release --offline --locked --bin overhead -- 1
-taskset -c 2,4,6,8 cargo run --release --offline --locked --bin overhead -- 4
+cargo run --offline --locked --release --bin overhead
 ```
 
 ## Proposed v0.81.0 migration

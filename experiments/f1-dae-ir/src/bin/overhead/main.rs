@@ -130,6 +130,11 @@ fn compare_stamps(
 fn benchmark(deck: &Deck, expected: &solve::Trace, workers: usize) -> Result<()> {
     let mut generic = deck.bind::<GenericAssembler>(workers)?;
     let mut legacy = deck.bind::<LegacyMatchAssembler>(workers)?;
+    assert_eq!(generic.assembly_threads(), legacy.assembly_threads());
+    println!(
+        "{workers}T local engines, partitions={workers}, active assembly threads={}",
+        generic.assembly_threads()
+    );
     let start = generic.snapshot();
     let x = &expected.dc;
     compare_stamps(&mut generic, &mut legacy, x);

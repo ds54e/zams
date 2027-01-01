@@ -98,6 +98,10 @@ struct Worker<A> {
     count: usize,
 }
 
+// A few hundred devices per partition take less time to evaluate than
+// starting and joining scoped threads. Use the same grain for both engines.
+const MIN_DEVICES_PER_THREAD: usize = 1024;
+
 /// Add instances in lexical path order, as in LinearStamps. The partition
 /// only changes scratch addresses, never a StampKey.
 pub struct Builder<A> {
@@ -183,10 +187,18 @@ impl<A: Assembler> Builder<A> {
             };
             (map, output)
         };
+        // Round-robin binding gives the smallest partition floor(n / workers)
+        // devices. Keep every partition and its scratch layout in either case.
+        let assembly_threads = if self.next / workers.len() >= MIN_DEVICES_PER_THREAD {
+            workers.len()
+        } else {
+            1
+        };
         Circuit {
             dim: self.dim,
             params: self.params,
             workers,
+            assembly_threads,
             dae: bind(false),
             noise: bind(true),
             terms: vec![0.0; inputs.len()],
@@ -250,6 +262,7 @@ pub struct Circuit<A> {
     dim: usize,
     params: usize,
     workers: Vec<Worker<A>>,
+    assembly_threads: usize,
     dae: (SlotMap<Entry>, Assembly),
     noise: (SlotMap<Entry>, Assembly),
     terms: Vec<f64>,
@@ -269,10 +282,20 @@ impl<A: Assembler> Worker<A> {
 }
 
 impl<A: Assembler> Circuit<A> {
+    /// Actual assembly concurrency, including the caller.
+    pub fn assembly_threads(&self) -> usize {
+        self.assembly_threads
+    }
+
     pub fn assemble(&mut self, at: DaeEvalContract<'_>) -> &Assembly {
         assert_eq!((at.x.len(), at.p.len()), (self.dim, self.params));
-        if self.workers.len() == 1 {
-            self.workers[0].run(at, &mut self.terms);
+        if self.assembly_threads == 1 {
+            let mut tail = self.terms.as_mut_slice();
+            for worker in &mut self.workers {
+                let (part, rest) = tail.split_at_mut(worker.count);
+                worker.run(at, part);
+                tail = rest;
+            }
         } else {
             thread::scope(|scope| {
                 let (first, rest) = self.workers.split_first_mut().unwrap();
