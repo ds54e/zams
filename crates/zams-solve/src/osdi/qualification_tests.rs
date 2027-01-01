@@ -30,6 +30,14 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     if (m->scale == 2 && v[0] > 30.) i->f[0] = NAN;
 #elif defined(JUNCTION)
     double x = v[0]-v[1];
+    if (m->scale == 6) {
+        x -= 0.05;
+        double t = x / 2e-5;
+        i->f[0] = 1. + 1e-8*x*exp(-t*t);
+        i->f[1] = -i->f[0];
+        memset(i->g, 0, sizeof(i->g));
+        return 0;
+    }
     if (m->scale == 4 || m->scale == 5) {
         double f = m->scale == 4 ? -sqrt(-x) : log(x-0.2);
         double g = m->scale == 4 ? 0.5/sqrt(-x) : 1./(x-0.2);
@@ -61,6 +69,10 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     i->q[0] = 50e-12*v[0]; i->c[0] = m->scale*50e-12;
 #ifdef COUPLED
     branch(i->q, i->c, 0, 2, 2e-12*(v[0]-v[2]), 2e-12);
+    if (m->scale == 4) {
+        i->c[0] = 52e-12;
+        i->g[0] = (s->flags & CALC_REACT_JACOBIAN) ? 1e-3 : 2e-3;
+    }
     if (m->scale == 3) {
         // A one-sided transfer with an exact derivative still loses charge.
         i->c[0] = 52e-12;
@@ -734,6 +746,24 @@ fn terminal_shunt_keeps_charge_across_source_steps() -> Result<()> {
         Ok(sim.trajectory_hash)
     };
     assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn wide_secants_cannot_hide_a_local_current_derivative() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    let err = add_reactive(&mut b, p, 6.).unwrap_err();
+    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 0"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn coupled_shunts_still_check_the_static_newton_stamp() -> Result<()> {
+    let mut b = reactive_fixture("-DCOUPLED")?;
+    let p = b.node("p");
+    let err = add_reactive(&mut b, p, 4.).unwrap_err();
+    assert!(err.to_string().contains("dF/dV row 0 col 0: stamped 2e-3"), "{err}");
     Ok(())
 }
 

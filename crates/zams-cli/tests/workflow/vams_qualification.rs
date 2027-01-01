@@ -149,10 +149,11 @@ fn issue_2267_typed_domains_use_the_same_rails_at_validation_and_newton() {
 #[test]
 fn issue_2348_only_synthetic_stop_requests_can_retry() {
     let f = Fixture::new();
-    for (task, guard, limit) in [
-        ("$finish", "V(p,n)", 0.9),
-        ("$stop", "V(p,n)", 0.4),
-        ("$finish", "abs(V(p,n))", 0.4),
+    for (task, guard, limit, drive, expected) in [
+        ("$finish", "V(p,n)", 0.9, 0.3, "0.3,-0.0003"),
+        ("$stop", "V(p,n)", 0.4, 0.3, "0.3,-0.0003"),
+        ("$finish", "abs(V(p,n))", 0.4, 0.3, "0.3,-0.0003"),
+        ("$finish", "abs(V(p,n))", 0.01, 0.001, "0.001,-0.000001"),
     ] {
         if !f.compile_osdi(
             "dut",
@@ -184,10 +185,10 @@ endmodule"#
             )
             .unwrap()
         };
-        deck(0.3);
+        deck(drive);
         let (csv, _) = f.identical_traces(&args);
-        assert_eq!(csv.lines().nth(1), Some("0.3,-0.0003"));
-        deck(0.95);
+        assert_eq!(csv.lines().nth(1), Some(expected));
+        deck(if limit == 0.01 { 0.011 } else { 0.95 });
         let run = f.run(&args);
         assert!(
             !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("EvalFailed"),
@@ -436,6 +437,127 @@ endmodule"#
                 (psd - thermal - extra).abs() < 1e-9 * (thermal + extra),
                 "{law} {psd:e} vs {:e}",
                 thermal + extra
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_2373_tied_coupled_shunts_match_three_picofarads() {
+    let f = Fixture::new();
+    for extra in ["", "I(a) <+ 0.1p*ddt(V(b));"] {
+        if !f.compile_osdi(
+            "dut",
+            &format!(
+                r#"`include "disciplines.vams"
+module caps(a,b); inout a,b; electrical a,b;
+analog begin
+  I(a) <+ 1.5p*ddt(V(a));
+  I(b) <+ 1.5p*ddt(V(b));
+  I(a,b) <+ 0.5p*ddt(V(a,b));
+  {extra}
+end
+endmodule"#
+            ),
+        ) {
+            return;
+        }
+        let write = |load: &str| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!("tied pins\nV1 p 0 ac 1\nR1 p x 1k\n{load}\n.ac lin 1 100meg 100meg\n.end"),
+            )
+            .unwrap()
+        };
+        write("N1 x x mm\n.model mm caps");
+        let args = ["ac", "bench.sp", "--probe", "v(x)", "--osdi", "dut.osdi"];
+        if !extra.is_empty() {
+            let run = f.run(&args);
+            assert!(
+                !run.status.success()
+                    && String::from_utf8_lossy(&run.stderr).contains("ChargeNotConserved"),
+                "{run:?}"
+            );
+            continue;
+        }
+        let (actual, _) = f.identical_traces(&args);
+        write("C1 x 0 3p");
+        let expected = f.success(&args[..4]);
+        let fields = |s: &str| {
+            s.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        for (x, y) in fields(&actual).iter().zip(fields(&expected)) {
+            assert!((x - y).abs() < 1e-12, "{actual} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn issue_2249_inactive_noise_drives_have_zero_power() {
+    let Some(bin) = super::openvaf_compiler() else {
+        return;
+    };
+    let f = Fixture::new();
+    for (law, parameter_guard) in [
+        (
+            r#"I(d) <+ (V(g)>0) ? V(g)*white_noise(1e-18*V(g),"n") : 0;"#,
+            false,
+        ),
+        (
+            r#"if (enabled) begin w=white_noise(1e-18*V(g),"n"); I(d) <+ V(g)*w; end"#,
+            true,
+        ),
+    ] {
+        fs::write(
+            f.0.join("dut.va"),
+            format!(
+                r#"
+module amp(inout electrical g,d);
+parameter integer enabled=0;
+real w;
+analog begin
+  I(d) <+ V(d)/1k + V(g)/1k;
+  {law}
+end
+endmodule"#
+            ),
+        )
+        .unwrap();
+        let lib = f.success(&["compile", "dut.va", "--openvaf-bin", bin.to_str().unwrap()]);
+        for (drive, enabled) in [(-0.1, 0), (0.1, 0), (0.1, 1)] {
+            fs::write(f.0.join("bench.sp"),format!(
+                "noise\n.model mm amp_analog enabled={enabled}\nV1 g 0 DC {drive} AC 1\nN1 g d mm\nRd d 0 1k\n.noise v(d) V1 lin 1 1k 1k\n.end"
+            )).unwrap();
+            let (csv, _) = f.identical_traces(&["noise", "bench.sp", "--osdi", lib.trim()]);
+            let psd = csv
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            let thermal = 4. * 1.380649e-23 * 300.15 / 1000.;
+            let active = if parameter_guard {
+                enabled == 1
+            } else {
+                drive > 0.
+            };
+            let source = if active {
+                1e-18 * drive * drive * drive
+            } else {
+                0.
+            };
+            let expected = 500. * 500. * (thermal + source);
+            assert!(
+                (psd - expected).abs() < 1e-9 * expected,
+                "{law} {drive} {psd:e} vs {expected:e}"
             );
         }
     }

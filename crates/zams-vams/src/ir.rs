@@ -417,6 +417,7 @@ pub(crate) struct NoiseDrives {
     prefix: String,
     next: std::cell::Cell<usize>,
     pending: std::cell::RefCell<Vec<(String, String)>>,
+    guards: std::cell::RefCell<Vec<(String, bool)>>,
 }
 
 impl NoiseDrives {
@@ -427,25 +428,58 @@ impl NoiseDrives {
         }
     }
 
-    fn bind(&self, call: String) -> String {
+    fn name(&self, index: usize) -> String {
+        format!("{}_$noise{index}", self.prefix)
+    }
+
+    fn bind(&self, function: &str, mut args: Vec<String>) -> String {
+        // A private injection sits outside the expression selecting it.
+        // Guard numeric inputs from the inside out, leaving labels literal.
+        let count = if function == "flicker_noise" { 2 } else { 1 };
+        for (test, when) in self.guards.borrow().iter().rev() {
+            for arg in &mut args[..count] {
+                *arg = if *when {
+                    format!("({test} ? {arg} : 0.0)")
+                } else {
+                    format!("({test} ? 0.0 : {arg})")
+                };
+            }
+        }
+        let call = format!("{function}({})", args.join(", "));
         let index = self.next.get();
         self.next.set(index + 1);
-        let name = format!("{}_$noise{index}", self.prefix);
+        let name = self.name(index);
         self.pending.borrow_mut().push((name.clone(), call));
         format!("V({name})")
+    }
+
+    fn equation(name: String, rhs: String) -> AnalogElement {
+        AnalogElement::BehavioralContrib {
+            instance: name.clone(),
+            kind: AccessKind::Current,
+            branch: None,
+            p: name,
+            n: "0".into(),
+            rhs,
+        }
     }
 
     fn emit(&self, nodes: &mut BTreeSet<String>, elements: &mut Vec<AnalogElement>) {
         for (name, call) in self.pending.borrow_mut().drain(..) {
             nodes.insert(name.clone());
-            elements.push(AnalogElement::BehavioralContrib {
-                instance: name.clone(),
-                kind: AccessKind::Current,
-                branch: None,
-                rhs: format!("V({name}) - {call}"),
-                p: name,
-                n: "0".into(),
-            });
+            let rhs = format!("V({name}) - {call}");
+            elements.push(Self::equation(name, rhs));
+        }
+    }
+
+    // Keep power evaluation at the assignment site, even when earlier
+    // statements in this arm have changed variables used by the source.
+    // In the opposite arm the same private voltage is constrained to zero.
+    fn silence(&self, indices: std::ops::Range<usize>, arm: &mut Vec<AnalogElement>) {
+        for index in indices {
+            let name = self.name(index);
+            let rhs = format!("V({name})");
+            arm.push(Self::equation(name, rhs));
         }
     }
 }
@@ -458,8 +492,6 @@ pub(crate) fn lower_stmt(
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
     let (inst_prefix, params) = (scope.instance, scope.params);
-    // Keep injected equations at the original evaluation site. A node
-    // stamped in only one arm of a conditional could float in the other.
     let plain = EmitScope {
         noise: None,
         ..scope
@@ -541,8 +573,12 @@ pub(crate) fn lower_stmt(
             else_branch,
             ..
         } => {
-            let scope = plain;
             let condition = render_expr(cond, &mut node, scope)?.text;
+            if let Some(noise) = scope.noise {
+                noise.emit(nodes, elements);
+            }
+            let next_drive = || scope.noise.map_or(0, |noise| noise.next.get());
+            let first = next_drive();
             let mut yes = Vec::new();
             let mut no = Vec::new();
             lower_stmt(
@@ -552,6 +588,7 @@ pub(crate) fn lower_stmt(
                 nodes,
                 &mut yes,
             )?;
+            let middle = next_drive();
             if let Some(branch) = else_branch {
                 lower_stmt(
                     scope.guarded_by(cond, false),
@@ -560,6 +597,10 @@ pub(crate) fn lower_stmt(
                     nodes,
                     &mut no,
                 )?;
+            }
+            if let Some(noise) = scope.noise {
+                noise.silence(first..middle, &mut no);
+                noise.silence(middle..next_drive(), &mut yes);
             }
             elements.push(AnalogElement::Conditional {
                 condition,
@@ -1206,6 +1247,22 @@ fn render_operand(
     Ok(value)
 }
 
+fn render_guarded_operand(
+    expr: &Expr,
+    node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
+    scope: EmitScope<'_>,
+    test: &str,
+    when: bool,
+) -> Result<Operand, Diagnostic> {
+    let Some(noise) = scope.noise else {
+        return render_operand(expr, node, scope);
+    };
+    noise.guards.borrow_mut().push((test.to_owned(), when));
+    let result = render_operand(expr, node, scope);
+    noise.guards.borrow_mut().pop();
+    result
+}
+
 fn render_expr(
     expr: &Expr,
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
@@ -1358,13 +1415,18 @@ fn render_expr(
                     }
                 })
                 .collect::<Result<_, _>>()?;
-            let call = format!("{name}({})", rendered.join(", "));
             if let Some(noise) = scope
                 .noise
                 .filter(|_| matches!(name.as_str(), "white_noise" | "flicker_noise"))
             {
-                noise.bind(call)
-            } else if name == "analysis" {
+                return Ok(Operand {
+                    text: noise.bind(name, rendered),
+                    kind: NumericKind::Real,
+                    wide: false,
+                });
+            }
+            let call = format!("{name}({})", rendered.join(", "));
+            if name == "analysis" {
                 kind = NumericKind::Integer;
                 call
             } else {
@@ -1464,7 +1526,12 @@ fn render_expr(
                 },
                 _ => scope,
             };
-            let right = render_operand(rhs, node, rhs_scope)?;
+            let right = match op {
+                BinaryOp::And | BinaryOp::Or => {
+                    render_guarded_operand(rhs, node, rhs_scope, &left.text, *op == BinaryOp::And)?
+                }
+                _ => render_operand(rhs, node, rhs_scope)?,
+            };
             if scope.active
                 && matches!(
                     op,
@@ -1537,8 +1604,15 @@ fn render_expr(
             crate::typed::constant::check_ternary(then_expr, else_expr)
                 .map_err(|msg| Diagnostic::error("VAMS-ELAB007", *span, msg))?;
             let test = render_expr(cond, node, scope)?.text;
-            let yes = render_operand(then_expr, node, scope.guarded_by(cond, true))?;
-            let no = render_operand(else_expr, node, scope.guarded_by(cond, false))?;
+            let yes =
+                render_guarded_operand(then_expr, node, scope.guarded_by(cond, true), &test, true)?;
+            let no = render_guarded_operand(
+                else_expr,
+                node,
+                scope.guarded_by(cond, false),
+                &test,
+                false,
+            )?;
             kind = yes.kind.promote(no.kind);
             wide = kind == NumericKind::Integer && (yes.wide || no.wide);
             format!("({test} ? {} : {})", yes.text, no.text)
@@ -1550,6 +1624,34 @@ fn render_expr(
 #[cfg(test)]
 mod tests {
     use crate::{compile_typed_vams, compile_vams, AnalogElement};
+
+    #[test]
+    fn private_noise_guards_cover_both_flicker_arguments_and_the_idle_branch() {
+        let source = r#"module amp(inout electrical g,d);
+            parameter integer enabled=0;
+            real w;
+            analog begin
+                if (enabled) begin
+                    w = V(g)>0 ? 0 : flicker_noise(-V(g), 1/V(g), "f");
+                    I(d) <+ w;
+                    I(g) <+ w;
+                end
+            end
+        endmodule"#;
+        let ir = crate::compile_vams_for_osdi(source, &Default::default())
+            .unwrap()
+            .analog_ir;
+        let va = ir.emit_openvaf_va();
+        assert_eq!(ir.internal_nodes.len(), 1);
+        let node = &ir.internal_nodes[0];
+        let injection = va
+            .lines()
+            .find(|line| line.contains("flicker_noise("))
+            .unwrap();
+        assert_eq!(injection.matches("(V(g) > 0) ? 0.0 :").count(), 2, "{va}");
+        assert_eq!(va.matches("flicker_noise(").count(), 1);
+        assert!(va.contains(&format!("I({node}) <+ V({node});")), "{va}");
+    }
 
     #[test]
     fn unnamed_branches_are_shared_within_an_instance_and_private_between_instances() {

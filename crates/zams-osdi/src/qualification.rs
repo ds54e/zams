@@ -833,15 +833,24 @@ impl OsdiArena {
         let n = bias.len();
         // The last row accumulates current and charge returned to circuit ground.
         let row_of = |r: u32| if r == GROUND { n } else { r as usize };
-        // The static solver omits C but the ABI can still return Q. Load
-        // both together when reconstructing an implicit ground return.
-        let out = if self.scatter().shunts.is_empty() {
-            self.eval_dae_with_gmin(bias, 0., analysis, self.gmin, true)?
+        // Static Newton requests G and Q but omits C. Recover only C
+        // from a separate evaluation, then check the actual solver stamp
+        // (including its Q) from the same native history.
+        let dynamic = analysis & ANALYSIS_STATIC == 0;
+        let reactive = if !dynamic && !self.scatter().shunts.is_empty() {
+            let jq = self
+                .eval_newton_with_gmin(bias, 0., analysis, self.gmin)?
+                .jq
+                .to_vec();
+            self.restore(start)?;
+            Some(jq)
         } else {
-            self.eval_newton_with_gmin(bias, 0., analysis, self.gmin)?
+            None
         };
+        let out = self.eval_dae_with_gmin(bias, 0., analysis, self.gmin, true)?;
+        let jq = reactive.as_deref().unwrap_or(out.jq);
         let mut columns = vec![Vec::new(); n];
-        for ((&(r, c), &g), &cap) in out.scatter.jacobian.iter().zip(out.jr).zip(out.jq) {
+        for ((&(r, c), &g), &cap) in out.scatter.jacobian.iter().zip(out.jr).zip(jq) {
             if !g.is_finite() || !cap.is_finite() {
                 return Err(self.nonfinite_stamp(format!("nonfinite Jacobian slot ({r}, {c})")));
             }
@@ -850,7 +859,7 @@ impl OsdiArena {
             }
         }
         let (conserved, max, ground) =
-            crate::purity::charge_balance(out.scatter, out.jq, bias, out.q, 1e-9);
+            crate::purity::charge_balance(out.scatter, jq, bias, out.q, 1e-9);
         if !conserved {
             return Err(invalid(format!(
                 "nonconserving charge Jacobian column, max sum {max:e}"
@@ -860,7 +869,6 @@ impl OsdiArena {
         if mvsg && analysis & ANALYSIS_STATIC != 0 {
             self.check_mvsg_traps(&columns)?;
         }
-        let dynamic = analysis & ANALYSIS_STATIC == 0;
         let noise_rhs = self.noise_rhs_columns(dynamic);
         let nominal = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
@@ -971,7 +979,7 @@ impl OsdiArena {
                         if kind == 0 && fd.is_finite() && (step < limit || nqs_row || psp_terminal)
                         {
                             let retry = (psp_terminal && step >= limit).then_some(limit);
-                            cancelled.push((row, expected, retry, false));
+                            cancelled.push((row, expected, retry, fd - expected, false));
                         } else {
                             min_step = Some(min_step.unwrap_or(0.).max(limit));
                         }
@@ -983,32 +991,59 @@ impl OsdiArena {
                 // estimated from the net row even at 16h. For unresolved
                 // rows require agreement at two consecutive wider spans,
                 // using the original tolerances at each actual span.
-                for factor in [16., 64., 256., 1024.] {
+                for factor in [2., 16., 64., 256., 1024.] {
                     let (hi, lo) = (bias[col] + factor * h, bias[col] - factor * h);
                     sample(self, hi)?;
                     let upper = self.residual_with_ground(false).to_vec();
                     sample(self, lo)?;
                     let lower = self.residual_with_ground(false);
-                    cancelled.retain_mut(|&mut (row, expected, retry, ref mut previous)| {
-                        let (u, v) = (upper[row], lower[row]);
-                        let matched = derivative_matches(
-                            (u - v) / (hi - lo),
-                            expected,
-                            FLOORS[0],
-                            u.abs().max(v.abs()),
-                            hi - lo,
-                        );
-                        let last = std::mem::replace(previous, matched);
-                        if matched && (factor == 16. || last) {
-                            return false;
-                        }
-                        if let Some(limit) = retry {
-                            // Shrinking remains viable for curved PSP laws.
-                            min_step = Some(min_step.unwrap_or(0.).max(limit));
-                            return false;
-                        }
-                        true
-                    });
+                    let mut resolved = true;
+                    cancelled.retain_mut(
+                        |&mut (row, expected, retry, initial, ref mut previous)| {
+                            let (u, v) = (upper[row], lower[row]);
+                            let fd = (u - v) / (hi - lo);
+                            if factor == 2. {
+                                // Roundoff in the current difference contributes
+                                // half as much slope error at twice the span. Require
+                                // at least half that improvement or a sign reversal.
+                                // A coherent local slope must survive even if the
+                                // response vanishes farther from the bias.
+                                let error = fd - expected;
+                                if error.is_finite()
+                                    && (error.signum() != initial.signum()
+                                        || error.abs() <= 0.75 * initial.abs())
+                                {
+                                    return true;
+                                }
+                                if let Some(limit) = retry {
+                                    min_step = Some(min_step.unwrap_or(0.).max(limit));
+                                } else {
+                                    resolved = false;
+                                }
+                                return false;
+                            }
+                            let matched = derivative_matches(
+                                fd,
+                                expected,
+                                FLOORS[0],
+                                u.abs().max(v.abs()),
+                                hi - lo,
+                            );
+                            let last = std::mem::replace(previous, matched);
+                            if matched && (factor == 16. || last) {
+                                return false;
+                            }
+                            if let Some(limit) = retry {
+                                // Shrinking remains viable for curved PSP laws.
+                                min_step = Some(min_step.unwrap_or(0.).max(limit));
+                                return false;
+                            }
+                            true
+                        },
+                    );
+                    if !resolved {
+                        return Err(mismatch.unwrap());
+                    }
                     if cancelled.is_empty() {
                         break;
                     }

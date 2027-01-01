@@ -27,7 +27,16 @@ pub(crate) fn retry_probe<T>(
     if outside_probe_domain(&original) {
         // Try the opposite polarity, then both signs at smaller and
         // larger magnitudes. Limit extrapolation to two volts.
-        for factor in [-1., 0.5, -0.5, 0.0625, -0.0625, 16., -16., 32., -32.] {
+        // Preserve the usual probe order, then halve down to 2^-16
+        // for narrow domains. Both replay biases remain distinct.
+        let smaller = (5..=16).flat_map(|shift| {
+            let factor = 1. / f64::from(1 << shift);
+            [factor, -factor]
+        });
+        for factor in [-1., 0.5, -0.5, 0.0625, -0.0625, 16., -16., 32., -32.]
+            .into_iter()
+            .chain(smaller)
+        {
             let result = retry(factor);
             if !outside_probe_domain(&result) {
                 return result;
@@ -148,34 +157,44 @@ fn shunt_charge(
     excess: f64,
 ) -> Option<f64> {
     let v = *bias.get(col as usize)?;
-    let mut shunts = scatter
+    // Tied terminals share one loaded residual. Verify reciprocity and
+    // diagonal excess per descriptor before summing their predictions.
+    let mut storage = 0.;
+    let mut predicted = 0.;
+    let mut norm = 0.;
+    for s in scatter
         .shunts
         .iter()
-        .filter(|s| scatter.jacobian[s.diagonal].0 == col);
-    let s = shunts.next()?;
-    if shunts.next().is_some() || s.coupling.is_empty() {
-        return None;
-    }
-    let mut c = jq[s.diagonal];
-    let mut predicted = c * v;
-    let mut norm = predicted.abs();
-    for &(k, reverse) in &s.coupling {
-        if jq[k] >= 0. || jq[k] != jq[reverse] {
+        .filter(|s| scatter.jacobian[s.diagonal].0 == col)
+    {
+        if s.coupling.is_empty() {
             return None;
         }
-        c += jq[k];
-        let term = jq[k]
-            * bias
-                .get(scatter.jacobian[k].1 as usize)
-                .copied()
-                .unwrap_or(0.);
-        predicted += term;
-        norm += term.abs();
+        let mut c = jq[s.diagonal];
+        predicted += c * v;
+        norm += (c * v).abs();
+        for &(k, reverse) in &s.coupling {
+            if jq[k] >= 0. || jq[k] != jq[reverse] {
+                return None;
+            }
+            c += jq[k];
+            let term = jq[k]
+                * bias
+                    .get(scatter.jacobian[k].1 as usize)
+                    .copied()
+                    .unwrap_or(0.);
+            predicted += term;
+            norm += term.abs();
+        }
+        if c < 0. {
+            return None;
+        }
+        storage += c;
     }
-    (c > 0.
-        && (c - excess).abs() <= 1e-18 + 1e-9 * c
+    (storage > 0.
+        && (storage - excess).abs() <= 1e-18 + 1e-9 * storage
         && (predicted - q[col as usize]).abs() <= 1e-18 + 1e-9 * norm)
-        .then_some(c * v)
+        .then_some(storage * v)
 }
 
 pub(crate) fn charge_balance(
