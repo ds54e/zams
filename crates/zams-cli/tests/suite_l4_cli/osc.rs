@@ -731,3 +731,62 @@ Ik d 0 PWL(0 0 10p 1m 200p 1m 210p 0)
         assert!((df / expected - 1.).abs() < 0.002, "{df} vs {expected}");
     }
 }
+
+#[test]
+fn osc_2285_meyer_buffer_resolves_the_transverse_mode() {
+    for text in [
+        "LC oscillator and MOS output buffer
+L1 t 0 100n
+C1 t 0 100p
+R1 t 0 1k
+B1 t 0 I={-3m*v(t)+1m*v(t)**3}
+Ik 0 t PWL(0 0 1n 1m 10n 1m 11n 0)
+Vdd vdd 0 3
+Vb g1 t 1
+Rg g1 g 50
+M1 d g 0 0 nn w=20u l=0.3u
+Lc vdd d 1u
+Cb d out 100p
+Rl out 0 50
+.model nn nmos level=1 vto=0.6 kp=200u lambda=0.05 tox=10n cgso=0.3n cgdo=0.3n
+.tran 0.1n 2u
+.end",
+        "LC oscillator and MOS output buffer
+L1 t 0 100n
+C1 t 0 100p
+R1 t 0 1k
+B1 t 0 I={-3m*v(t)+1m*v(t)**3}
+Ik 0 t PWL(0 0 1n 1m 10n 1m 11n 0)
+Vdd vdd 0 3
+Vb g1 t 1
+Rg g1 g 50
+M1 d g 0 0 nn w=20u l=0.3u
+Rc vdd d 2k
+Cb d out 100p
+Rl out 0 1k
+.model nn nmos level=1 vto=0.6 kp=200u lambda=0.05 tox=10n cgso=0.3n cgdo=0.3n
+.tran 0.1n 2u
+.end",
+    ] {
+        let deck = Deck::new(text);
+        let waveform = deck.pss("v(t)");
+        for workers in ["1", "4", "8"] {
+            let out = deck.run(
+                &["osc", "osc.sp", "--probe", "v(t)", "--threads", workers],
+                true,
+            );
+            assert_eq!(waveform.stdout, out.stdout);
+            let log = String::from_utf8(out.stderr).unwrap();
+            let freq: f64 = log
+                .split("f0_hz=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((freq / 50.31e6 - 1.).abs() < 0.001);
+        }
+    }
+}

@@ -712,3 +712,138 @@ Rload out 0 3
         }
     }
 }
+
+fn shooting_swing(text: &str, period: &str, probe: &str, flags: &[&str]) -> f64 {
+    let (_, orbit) = rows(repeatable_pss(text, period, probe, flags));
+    let (lo, hi) = orbit
+        .iter()
+        .map(|row| row[1])
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        });
+    0.5 * (hi - lo)
+}
+
+#[test]
+fn pss_2347_nqs_stage_and_pair_decay_without_added_capacitance() {
+    let Some((models, libs)) = shooting_psp(true) else {
+        return;
+    };
+    let stage = format!(
+        "* common-source stage with source degeneration
+.lib {models} mos_tt
+Vdd vdd 0 1.2
+Rd vdd out 500
+Vg in 0 dc 0.6 sin(0.6 1m 1g)
+X1 out in s 0 sg13_lv_nmos w=10u l=0.13u ng=4 rfmode=1
+Rs s 0 50
+.tran 2p 1n
+.end"
+    );
+    let pair = format!(
+        "* differential pair with an ideal tail current
+.lib {models} mos_tt
+Vdd vdd 0 1.2
+R1 vdd o1 500
+R2 vdd out 500
+Vp p 0 dc 0.8 sin(0.8 1m 1g)
+Vn n 0 0.8
+X1 o1 p s 0 sg13_lv_nmos w=10u l=0.13u ng=4 rfmode=1
+X2 out n s 0 sg13_lv_nmos w=10u l=0.13u ng=4 rfmode=1
+It s 0 1m
+.tran 2p 1n
+.end"
+    );
+    // SG13G2 rfmode=1 with the small-signal reference amplitudes.
+    for (text, reference) in [(stage, 0.97349e-3), (pair, 0.85252e-3)] {
+        let amplitude = shooting_swing(&text, "1n", "v(out)", &["--osdi", &libs]);
+        assert!((amplitude / reference - 1.).abs() < 0.002, "{amplitude}");
+    }
+}
+
+#[test]
+fn pss_2376_all_inductive_pin_cutsets_keep_only_finite_modes() {
+    let amp = "MOS stage, bond wires Lin, Ldd, Lgnd and Lout
+Vdd vdd 0 3
+Vin s 0 DC 0 AC 1 SIN(0 20m 1g)
+Rs s i0 50
+Cin i0 i1 10p
+Lin i1 b 0.8n
+Ldd vdd vc 1n
+Lgnd ge 0 0.5n
+Lout o o1 0.9n
+Rb1 vc b 20k
+Rb2 b ge 8k
+M1 c b e ge nm W=40u L=0.18u
+Re e ge 50
+Rc vc c 300
+Cd vc ge 10p
+Co c o 5p
+Ro o ge 10k
+Co2 o1 out 10p
+Rl out 0 50
+.model nm NMOS(level=1 vto=0.4 kp=200u cgso=0.3n cgdo=0.3n)
+.tran 2p 100n
+.meas tran vmax max v(out) from=98n to=100n
+.meas tran vmin min v(out) from=98n to=100n
+.end";
+    // Half of the settled peak-to-peak swing from the independent
+    // trapezoidal transient over 98–100 ns for each ground inductance.
+    for (lg, reference) in [
+        ("0.2n", 7.13806e-3),
+        ("0.5n", 7.12377e-3),
+        ("1n", 6.98906e-3),
+        ("2n", 6.67283e-3),
+    ] {
+        let deck = amp.replace("Lgnd ge 0 0.5n", &format!("Lgnd ge 0 {lg}"));
+        let amplitude = shooting_swing(&deck, "1n", "v(out)", &[]);
+        assert!((amplitude / reference - 1.).abs() < 0.001, "{amplitude}");
+    }
+    for (text, reference) in [
+        (
+            "passive: four R||C arms, every corner on an inductor
+V1 in 0 SIN(0 1 100meg) AC 1
+Rs in s1a 50
+Lp s1a s1 200n
+Ls2 s2 0 200n
+C1 s1 o1 .2p
+R1 s1 o1 100
+C2 s2 o1 .2p
+R2 s2 o1 100
+C3 s2 o2 .2p
+R3 s2 o2 100
+C4 s1 o2 .2p
+R4 s1 o2 100
+Lr1 o1 if 200n
+Lr2 if o2 200n
+Rif if 0 50
+.tran 20p 10n
+.end",
+            0.150172,
+        ),
+        (
+            "passive: two series branches L - (R||C) - L
+V1 in 0 SIN(0 1 100meg) AC 1
+Rs in if 50
+L1 if a 200n
+R1 a b 100
+C1 a b 0.2p
+L2 b if2 200n
+L3 if2 c 200n
+R2 c d 100
+C2 c d 0.2p
+L4 d 0 200n
+Rl if2 0 50
+.tran 20p 10n
+.end",
+            0.914766,
+        ),
+    ] {
+        let amplitude = shooting_swing(text, "10n", "v(if)", &[]);
+        assert!((amplitude / reference - 1.).abs() < 0.001, "{amplitude}");
+        // Even a mode disconnected from the readout must block publication.
+        let growing = text.replace(".end", "Cx x 0 1p\nGx 0 x x 0 1\n.end");
+        let out = repeatable_pss(&growing, "10n", "v(if)", &[]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+}

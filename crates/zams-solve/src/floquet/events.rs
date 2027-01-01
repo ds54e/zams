@@ -209,8 +209,28 @@ pub(super) fn mesh_damping<'a>(
                 omega
             }
             _ => {
-                let Some(omega) = c.resolved_growth_frequency(end, &state, h)? else {
-                    return Ok(None);
+                let omega = if let Some(omega) = c.resolved_growth_frequency(end, &state, h)? {
+                    omega
+                } else {
+                    // A redundant charge direction can split into a false
+                    // growing pole in a shifted inverse. Recheck the finite
+                    // pencil, retaining the same growth and damping tests.
+                    let (g, q) = c.transient_jacobians(end, &state)?;
+                    let Some(poles) =
+                        super::dynamic::finite_poles(&g, &q, c.floating_charge_groups())
+                    else {
+                        return Ok(None);
+                    };
+                    let mut omega = 0_f64;
+                    for pole in poles {
+                        if !pole.is_finite() || pole.re * h >= 0.5 {
+                            return Ok(None);
+                        }
+                        if pole.re >= -64. * f64::EPSILON * pole.abs() {
+                            omega = omega.max(pole.im.abs());
+                        }
+                    }
+                    omega
                 };
                 previous = Some((c as *const _, h, omega));
                 omega
