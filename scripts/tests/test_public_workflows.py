@@ -396,6 +396,39 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn('target/release/xezim-LICENSE', case)
         xezim = (SCRIPTS.parent / "tools/zams-cosim-xezim/build.sh").read_text()
         self.assertIn("cargo +1.100.0 build --release --bin xezim", xezim)
+        for target in ("X86_64", "AARCH64"):
+            self.assertIn(f"export CARGO_TARGET_{target}_UNKNOWN_LINUX_GNU_LINKER=cc", xezim)
+        self.assertIn('git apply --index "$tools"/*.patch', xezim)
+        self.assertIn('"$tools/check-rtl.sh" "$RUNNER_TEMP/zams-xezim"', xezim)
+
+    def test_xezim_smokes_use_the_pin(self):
+        for workflow in ("public-ci.yml", "release.yml"):
+            text = (WORKFLOWS / workflow).read_text()
+            self.assertIn("version=$(jq -er .version tools/zams-cosim-xezim/PIN.json)", text)
+            self.assertIn('"xezim version $version"', text)
+            self.assertNotRegex(text, r"(?:xezim version|auto-selected xezim) [0-9]+\.")
+        public = (WORKFLOWS / "public-ci.yml").read_text()
+        self.assertIn("xezim_rtl::", public)
+        self.assertIn('grep -Fx "zams: auto-selected xezim $version"', public)
+
+    @unittest.skipUnless(all(map(shutil.which, ("bash", "jq", "sha256sum"))), "requires Bash, jq and sha256sum")
+    def test_xezim_cache_tracks_every_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp) / "tools/zams-cosim-xezim"
+            shutil.copytree(SCRIPTS.parent / "tools/zams-cosim-xezim", tools)
+
+            def key():
+                return subprocess.check_output(["bash", tools / "cache.sh", "--key"], cwd=tmp,
+                                               env=dict(os.environ, RUNNER_OS="Linux", RUNNER_ARCH="ARM64"))
+
+            original = key()
+            extra = tools / "another fix.patch"
+            extra.write_text("first")
+            added = key()
+            extra.write_text("second")
+            self.assertEqual(len({original, added, key()}), 3)
+            extra.unlink()
+            self.assertEqual(key(), original)
 
     def test_release_intermediate_artifact_isolation_and_smoke(self):
         jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
@@ -445,7 +478,8 @@ class PublicWorkflows(unittest.TestCase):
         self.assertLess(verify, package.index("chmod +x runners/zams-xezim"))
         smoke = package[verify:package.index("actions/upload-artifact")]
         for marker in ("diff -r bundle unpacked", "unpacked/zams-xezim -s inverter inverter.sv",
-                       "unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
+                       "unpacked/zams-xezim -V", "tools/zams-cosim-xezim/check-rtl.sh unpacked/zams-xezim",
+                       "for runner in veryl celox",
                        'bin="unpacked/zams-$runner-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
                        "input=digest", "--engine interp", "cmp default.txt interp.txt", "--engine jit",
                        'if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then',
@@ -1109,6 +1143,8 @@ class ReleasePromotion(unittest.TestCase):
                                   "tools/zams-cosim-xezim/PIN.json"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(b"fixture")
+        self.xezim_pin = json.dumps({"version": "9.8.7"}).encode()
+        (self.root / "tools/zams-cosim-xezim/PIN.json").write_bytes(self.xezim_pin)
         (self.root / self.workflow).parent.mkdir(parents=True)
         shutil.copy(WORKFLOWS / "release.yml", self.root / self.workflow)
         (self.root / "VERSION").write_bytes(b"0.75.0")
@@ -1174,7 +1210,7 @@ class ReleasePromotion(unittest.TestCase):
         if metadata:
             pin = "pin_sha256" if metadata["package"] == "cosim-xezim" else "cargo_lock_sha256"
             metadata.update({"github.sha": self.sha, "source_tree": self.tree, "archive_sha256": digest,
-                             pin: hashlib.sha256(b"fixture").hexdigest()})
+                             pin: hashlib.sha256(self.xezim_pin if pin == "pin_sha256" else b"fixture").hexdigest()})
             outer["provenance.json"] = json.dumps(metadata).encode()
         self.upload(name, outer)
         return data
@@ -1217,7 +1253,8 @@ esac
             self.add_job(f"build (cosim-xezim, {target})")
             xezim = b"""#!/bin/sh
 case "$*" in
-  -V) echo xezim version 0.11.8 ;;
+  -V) echo xezim version 9.8.7 ;;
+  "--no-cache -s zams_rtl_probe "*) test -s "$4" && echo 'zams-rtl fc 08 04 f0' ;;
   "-s inverter inverter.sv") test -s inverter.sv && printf '0 -> 1\\n1 -> 0\\n' ;;
   *) exit 1 ;;
 esac
@@ -1322,6 +1359,10 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
             for path in ("scripts", "tools", "LICENSES", "crates"):
                 shutil.copytree(self.root / path, work / path)
             key = work / "tools/zams-cosim-xezim/cache.sh"
+            shutil.copy(SCRIPTS.parent / "tools/zams-cosim-xezim/check-rtl.sh", key.parent)
+            probe = Path("crates/zams-cli/src/digital/xezim_probe.sv")
+            (work / probe).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(SCRIPTS.parent / probe, work / probe)
             key.write_text("#!/bin/sh\necho key\n")
             key.chmod(0o755)
             system, arch = target.split("-")

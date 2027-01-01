@@ -304,9 +304,6 @@ impl RunnerV4 {
             let mut line = Vec::new();
             std::io::Read::take(&mut *input, expected.len() as u64 + 2)
                 .read_until(b'\n', &mut line)?;
-            if line.starts_with(b"ZAMS_COSIM_RUNNER_V3") {
-                return Err("COSIM-RUNNER-UPGRADE: digital peer speaks ZAMS_COSIM_RUNNER_V3 (Zams < 0.24), this host requires V4. Rebuild the runner.".into());
-            }
             if line.pop() != Some(b'\n') || line != expected.as_bytes() {
                 if expected == &self.offer && self.multi_island() {
                     return Err("runner protocol mismatch: multi-island requires a v0.24+ V4 runner (capability 0x10)".into());

@@ -30,9 +30,9 @@ fn diagnostic(dir: &Path) -> String {
         [
             "--top",
             "dut",
-            "--sv-backend",
+            "--digital-backend",
             "icarus",
-            "--sv-bin",
+            "--digital-bin",
             "iverilog",
         ]
         .map(String::from),

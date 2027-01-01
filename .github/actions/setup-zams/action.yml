@@ -91,18 +91,13 @@ runs:
         expected_ver="${TAG#v}"
         expected_ver="${expected_ver%%-*}"
         test "$("bin/$bin" --version | tr -d '\r')" = "zams $expected_ver"
-        IFS=. read -r major minor patch <<< "$expected_ver"
-        expected=ZAMS_COSIM_RUNNER_V3
-        if (( 10#$major > 0 || 10#$minor >= 24 )); then
-          expected=ZAMS_COSIM_RUNNER_V4
-        fi
         if [[ "$COSIM_RUNNERS" == "true" ]]; then
           for runner in zams-veryl-cosim zams-celox-cosim; do
             entry="$runner${bin#zams}"
             extract_binary "$companion" "$entry"
             proto=$("bin/$entry" --protocol) || exit 1
             case "$proto" in
-              "$expected") ;;
+              ZAMS_COSIM_RUNNER_V4) ;;
               *) echo "Unexpected runner protocol from $entry: $proto" >&2; exit 1 ;;
             esac
           done

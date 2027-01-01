@@ -1,9 +1,9 @@
 {
   "repository": "aionhw/xezim",
-  "version": "0.11.8",
-  "commit": "535e2ee81fd1dc5cd2fd7abe6e623cc8d768b46e",
+  "version": "0.12.0",
+  "commit": "aeb82d387db102c84e773d4bbd67c9bff5adea1a",
   "xezim-core": {
     "repository": "aionhw/xezim-core",
-    "commit": "9d31bd6085c4c74d5871dba2fa4d18c3a1ccfb99"
+    "commit": "337e0900b4c80b9f66928fad98300a70ba8b5362"
   }
 }

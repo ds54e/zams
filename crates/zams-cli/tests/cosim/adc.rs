@@ -174,9 +174,9 @@ fn vpi_postponed_adc_with_no_electrical_ports() {
                 run(&[
                     "--sync",
                     "vpi",
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
-                    "--sv-bin",
+                    "--digital-bin",
                     bin.to_str().unwrap(),
                     "--threads",
                     threads,
@@ -362,7 +362,12 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
             let out = b.cosim_top(
                 "dut.sp",
                 "dut",
-                &["--sv-backend", backend, "--sv-bin", bin.to_str().unwrap()],
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--digital-bin",
+                    bin.to_str().unwrap(),
+                ],
             );
             assert!(!out.status.success(), "{backend} accepted {error}");
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -431,7 +436,7 @@ fn sampled_adc_is_rejected_before_compilation() {
     let out = b.cosim_top(
         "dut.sp",
         "dut",
-        &["--mode", "sampled", "--sv-bin", "./absent"],
+        &["--mode", "sampled", "--digital-bin", "./absent"],
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("adc_spectrum requires --mode event"));
@@ -591,9 +596,9 @@ end endmodule",
                     &[
                         "--threads",
                         threads,
-                        "--sv-backend",
+                        "--digital-backend",
                         backend,
-                        "--sv-bin",
+                        "--digital-bin",
                         bin.to_str().unwrap(),
                         "--wave-out",
                         &format!("{backend}-{threads}-{osr}.zwf"),

@@ -58,7 +58,10 @@ fn step_times_paramset_matches_standalone_and_compiles_sv_once() {
             "echo build >> builds\nexec iverilog \"$@\"".to_owned()
         } else {
             std::os::unix::fs::symlink(bin, b.0.join("xezim")).unwrap();
-            "if [ \"$1\" = --compile ]; then echo build >> builds; fi\nexec ./xezim \"$@\"".into()
+            // The RTL probe runs in its own scratch directory.
+            r#"if [ "$1" = --compile ]; then echo build >> builds; fi
+exec "$(dirname "$0")/xezim" "$@""#
+                .into()
         };
         b.put("compiler", &format!("#!/bin/sh\nset -eu\n{script}\n"));
         fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
@@ -68,9 +71,9 @@ fn step_times_paramset_matches_standalone_and_compiles_sv_once() {
                 &[
                     "--mode",
                     mode,
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
-                    "--sv-bin",
+                    "--digital-bin",
                     "./compiler",
                 ],
             ]
@@ -195,7 +198,7 @@ fn scalar_only_options_and_overflow_fail_before_compilation() {
         "map.json",
         &format!(r#"{{"schema_version":3,"structure":{{"islands":{{{islands}}},"ports":{{"a2d_real":[{{"node":"i0.p","port":"sense"}}]}}}}}}"#),
     );
-    let overflow = b.run(&[FLAGS, &["--sweep", "--sv-bin", "./missing-compiler"]].concat());
+    let overflow = b.run(&[FLAGS, &["--sweep", "--digital-bin", "./missing-compiler"]].concat());
     assert!(!overflow.status.success() && overflow.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&overflow.stderr).contains("cosim sweep point count overflow"),

@@ -151,9 +151,9 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
             &[
                 &flags[..],
                 &[
-                    "--sv-backend",
+                    "--digital-backend",
                     "xezim",
-                    "--sv-bin",
+                    "--digital-bin",
                     binary.to_str().unwrap(),
                     "--threads",
                     "20",
@@ -170,7 +170,7 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
     );
     equal_run(&b, "card", &["--threads", "20"], &cold);
     dummy_timer(&b, 37_000);
-    let peer = ["--sv-backend", "cmd", "--sv-bin", "./wake"];
+    let peer = ["--digital-backend", "sv-cmd", "--digital-bin", "./wake"];
     // This second cut has no drive change. The saved resistor current was
     // frozen at the preceding drive, when the ramp was at a different bias.
     let capture = run(
@@ -238,7 +238,7 @@ C1 out 0 10p
     // The timer wakes on a sample tick just after the first 8192 rows
     // flush. The drive at 8300 ps shortens the step covering both blocks.
     dummy_timer(&b, 8_191_000);
-    let peer = ["--sv-backend", "cmd", "--sv-bin", "./wake"];
+    let peer = ["--digital-backend", "sv-cmd", "--digital-bin", "./wake"];
     let saved = equal_run(
         &b,
         "saved",
@@ -506,7 +506,11 @@ quit
             let wakes = success(run(
                 &b,
                 "clock-wakes",
-                &[&trial[..], &["--sv-backend", "cmd", "--sv-bin", "./wake"]].concat(),
+                &[
+                    &trial[..],
+                    &["--digital-backend", "sv-cmd", "--digital-bin", "./wake"],
+                ]
+                .concat(),
             ));
             assert!(
                 metric(&wakes, "ipc_exchanges=").parse::<usize>().unwrap()

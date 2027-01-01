@@ -1038,9 +1038,9 @@ mod tests {
             ("--digital-backend", "celox"),
             ("--digital-engine", "jit"),
             ("--digital-bin", "/other/runner"),
-            ("--sv-backend", "xezim"),
-            ("--sv-bin", "iverilog"),
-            ("--veryl-runner", "custom"),
+            ("--digital-backend", "xezim"),
+            ("--digital-bin", "iverilog"),
+            ("--digital-bin", "custom"),
         ] {
             let overrides = BTreeMap::from([(option.into(), value.into())]);
             assert_eq!(

@@ -1,4 +1,5 @@
 //! Prepare a digital design once and start a fresh simulation for each execution.
+mod xezim_probe;
 use std::io::Write as _;
 #[cfg(unix)]
 pub(crate) mod vpi;
@@ -110,28 +111,14 @@ pub(super) enum DigitalBackend {
     Cmd(PathBuf),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PinProtocol {
-    Rerun,
-    Forall,
-}
-
-pub(super) enum BoundaryRun {
-    /// The DUT initiates exchanges.
-    DutDriven {
-        width: usize,
-        stop: SvTick,
-        protocol: PinProtocol,
-    },
-    /// The generated cosim harness owns exchanges and calls $finish after its last reply.
-    Harness {
-        stop_fs: u64,
-        /// Xezim preprocessing can strip effective time units. Check these modules
-        /// against the diagnostics from compiling the shared harness image.
-        check_timescales: Vec<String>,
-        include_args: Vec<OsString>,
-        vpi: Option<(PathBuf, VpiSchema)>,
-    },
+/// The generated harness owns exchanges and finishes after its last reply.
+pub(super) struct BoundaryRun {
+    pub stop_fs: u64,
+    /// Xezim preprocessing can strip effective time units. Check these modules
+    /// against the diagnostics from compiling the shared harness image.
+    pub check_timescales: Vec<String>,
+    pub include_args: Vec<OsString>,
+    pub vpi: Option<(PathBuf, VpiSchema)>,
 }
 
 pub(super) const SV_FLAGS: &[&str] = &[
@@ -140,31 +127,7 @@ pub(super) const SV_FLAGS: &[&str] = &[
     "--digital-bin",
     "--runner-a2d",
     "--runner-d2a",
-    "--sv-backend",
-    "--sv-bin",
-    "--xezim-bin",
 ];
-
-pub(super) fn unified(flags: &BTreeMap<String, String>) -> Result<bool> {
-    let Some(new) = ["--digital-backend", "--digital-bin", "--digital-engine"]
-        .into_iter()
-        .find(|k| flags.contains_key(*k))
-    else {
-        return Ok(false);
-    };
-    if let Some(old) = ["--sv-backend", "--sv-bin", "--xezim-bin", "--veryl-runner"]
-        .into_iter()
-        .find(|k| flags.contains_key(*k))
-    {
-        return Err(format!("{new} conflicts with legacy {old}").into());
-    }
-    if let Some(engine) = flags.get("--digital-engine") {
-        if !matches!(engine.as_str(), "interp" | "jit" | "auto") {
-            return Err("--digital-engine requires interp, jit or auto".into());
-        }
-    }
-    Ok(true)
-}
 
 pub(super) const ENGINE_BACKENDS: &str =
     "--digital-engine requires the veryl, celox or cmd backend";
@@ -176,36 +139,20 @@ pub(super) fn engine_args(flags: &BTreeMap<String, String>, args: &mut Vec<OsStr
 }
 
 // An explicit executable always wins, even when it cannot be started.
-pub(super) fn program_override(
-    flags: &BTreeMap<String, String>,
-    legacy_env: Option<OsString>,
-) -> Option<PathBuf> {
-    ["--digital-bin", "--veryl-runner", "--sv-bin", "--xezim-bin"]
-        .iter()
-        .find_map(|key| flags.get(*key).map(PathBuf::from))
-        .or_else(|| {
-            env_compat::DIGITAL_BIN
-                .get()
-                .or(legacy_env)
-                .map(PathBuf::from)
-        })
+pub(super) fn program_override(flags: &BTreeMap<String, String>) -> Option<PathBuf> {
+    flags
+        .get("--digital-bin")
+        .map(PathBuf::from)
+        .or_else(|| env_compat::DIGITAL_BIN.get().map(PathBuf::from))
 }
 
-pub(super) fn program(
-    flags: &BTreeMap<String, String>,
-    legacy_env: Option<OsString>,
-    default: Option<&str>,
-) -> Result<PathBuf> {
-    if let Some(path) = program_override(flags, legacy_env) {
+pub(super) fn program(flags: &BTreeMap<String, String>, default: Option<&str>) -> Result<PathBuf> {
+    if let Some(path) = program_override(flags) {
         return Ok(path);
     }
-    let name = default.ok_or_else(|| {
-        if flags.contains_key("--sv-backend") {
-            "COSIM-RUNNER-MISSING: cmd backend requires --sv-bin or ZAMS_DIGITAL_BIN"
-        } else {
-            "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN"
-        }
-    })?;
+    let name = default.ok_or(
+        "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN",
+    )?;
     Ok(sibling(name)
         .or_else(|| companion(name).and_then(on_path))
         .unwrap_or_else(|| env_compat::executable_path(name)))
@@ -259,19 +206,37 @@ pub(crate) fn vvp_sibling(compiler: &Path) -> Option<PathBuf> {
         .filter(|path| executable(path))
 }
 
-/// Both older and current Xezim releases support `-V`.
-fn xezim_version(bin: &Path) -> Option<(u32, u32, u32)> {
+const XEZIM_MIN: (u32, u32, u32) = (0, 12, 0);
+
+// Probe the executable we will actually use, including explicit overrides.
+// Discovery may skip a rejected candidate. An explicit selection must fail.
+fn xezim_version(bin: &Path) -> Result<(u32, u32, u32)> {
     let output = crate::env_compat::child_command(bin)
         .arg("-V")
         .output()
-        .ok()?;
+        .map_err(|e| start_error(bin, e))?;
+    let reject = |reason: &str| {
+        let (major, minor, patch) = XEZIM_MIN;
+        crate::outcome::input(format!(
+            "COSIM-XEZIM-VERSION: {} -V: {reason}. Require Xezim >= {major}.{minor}.{patch}",
+            bin.display()
+        ))
+    };
     if !output.status.success() {
-        return None;
+        return Err(reject(&output.status.to_string()));
     }
-    parse_xezim_version(std::str::from_utf8(&output.stdout).ok()?)
+    let version = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(parse_xezim_version)
+        .ok_or_else(|| reject("unparseable version banner"))?;
+    if version < XEZIM_MIN {
+        let (major, minor, patch) = version;
+        return Err(reject(&format!("found {major}.{minor}.{patch}")));
+    }
+    Ok(version)
 }
 
-fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
+pub(super) fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
     let version = banner.lines().next()?.strip_prefix("xezim version ")?;
     if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
@@ -293,33 +258,6 @@ fn report_selection(flags: &BTreeMap<String, String>, selection: &str) -> std::i
     Ok(())
 }
 
-pub(super) fn upgrade(path: &str) -> Box<dyn std::error::Error> {
-    let runner = if path.contains("veryl") {
-        "veryl"
-    } else {
-        "celox"
-    };
-    crate::outcome::input(format!("COSIM-RUNNER-UPGRADE: {path} speaks ZAMS_COSIM_RUNNER_V3 (Zams < 0.24), this host requires V4. Rebuild with cargo install --locked --path tools/zams-cosim-{runner}"))
-}
-pub(super) fn runner_probe(program: &Path) -> Result<()> {
-    let out = crate::env_compat::child_command(program)
-        .arg("--protocol")
-        .output()
-        .map_err(|e| start_error(program, e))?;
-    if out.stdout.starts_with(b"ZAMS_COSIM_RUNNER_V3") {
-        return Err(upgrade(&program.display().to_string()));
-    }
-    if !out.status.success() || out.stdout != b"ZAMS_COSIM_RUNNER_V4\n" {
-        return Err(format!(
-            "runner protocol mismatch: {} --protocol expected ZAMS_COSIM_RUNNER_V4, got {:?} ({})",
-            program.display(),
-            String::from_utf8_lossy(&out.stdout),
-            out.status
-        )
-        .into());
-    }
-    Ok(())
-}
 pub(super) fn auto_controller(
     flags: &BTreeMap<String, String>,
     backend: &str,
@@ -336,20 +274,21 @@ pub(super) fn auto_controller(
     Ok(program)
 }
 
-fn discover_xezim() -> Option<(DigitalBackend, String)> {
+fn discover_xezim() -> Result<Option<(DigitalBackend, String)>> {
     for bin in sibling("xezim")
         .into_iter()
         .chain(on_path("zams-xezim"))
         .chain(on_path("xezim"))
     {
-        if let Some((major, minor, patch)) = xezim_version(&bin).filter(|v| *v >= (0, 11, 8)) {
-            return Some((
+        if let Ok((major, minor, patch)) = xezim_version(&bin) {
+            xezim_probe::check(&bin)?;
+            return Ok(Some((
                 DigitalBackend::Xezim(bin),
                 format!("xezim {major}.{minor}.{patch}"),
-            ));
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 fn discover_icarus() -> Option<(DigitalBackend, String)> {
@@ -375,41 +314,34 @@ fn discover_icarus() -> Option<(DigitalBackend, String)> {
     ))
 }
 
-// A CLI invocation has one design. Clock, port inference, sweeps and compilation
-// must all use the same choice, including after a tool has failed.
 pub(super) fn auto_sv(
     flags: &BTreeMap<String, String>,
-    legacy_env: Option<OsString>,
     needs_portable: impl FnOnce() -> Result<bool>,
 ) -> Result<DigitalBackend> {
     // A bare compiler override historically means Icarus.
-    if let Some(bin) = program_override(flags, legacy_env) {
+    if let Some(bin) = program_override(flags) {
         return Ok(DigitalBackend::Icarus(bin));
     }
-    static SELECTED: std::sync::OnceLock<std::result::Result<DigitalBackend, String>> =
-        std::sync::OnceLock::new();
-    let selected = SELECTED.get_or_init(|| {
-        let portable = needs_portable().map_err(|e| e.to_string())?;
-        let xezim = if portable { None } else { discover_xezim() };
-        if let Some((bin, selection)) = xezim.or_else(discover_icarus) {
-            report_selection(flags, &selection).map_err(|e| e.to_string())?;
-            return Ok(bin);
-        }
-        let install = match std::env::consts::OS {
-            "linux" if portable => "run sudo apt install iverilog on Debian/Ubuntu",
-            "linux" => "install zams-xezim beside zams from the Linux companion archive or run sudo apt install iverilog on Debian/Ubuntu",
-            "macos" => "run brew install icarus-verilog",
-            "windows" => "install Icarus Verilog for Windows and add its bin directory to PATH",
-            _ => "install the Icarus Verilog package for your platform",
-        };
-        let requirement = if portable {
-            "at --tick 1fs, set portable_udn to true for Xezim or install Icarus (iverilog + vvp) for norton_net"
-        } else {
-            "need xezim >= 0.11.8 on PATH or Icarus (iverilog + vvp)"
-        };
-        Err(format!("COSIM-BACKEND-MISSING: {requirement}. {install}"))
-    });
-    selected.clone().map_err(Into::into)
+    let portable = needs_portable()?;
+    let xezim = if portable { None } else { discover_xezim()? };
+    if let Some((bin, selection)) = xezim.or_else(discover_icarus) {
+        report_selection(flags, &selection)?;
+        return Ok(bin);
+    }
+    let install = match std::env::consts::OS {
+        "linux" if portable => "run sudo apt install iverilog on Debian/Ubuntu",
+        "linux" => "install zams-xezim beside zams from the Linux companion archive or run sudo apt install iverilog on Debian/Ubuntu",
+        "macos" => "run brew install icarus-verilog",
+        "windows" => "install Icarus Verilog for Windows and add its bin directory to PATH",
+        _ => "install the Icarus Verilog package for your platform",
+    };
+    let (major, minor, patch) = XEZIM_MIN;
+    let requirement = if portable {
+        "at --tick 1fs, set portable_udn to true for Xezim or install Icarus (iverilog + vvp) for norton_net".to_owned()
+    } else {
+        format!("need xezim >= {major}.{minor}.{patch} on PATH or Icarus (iverilog + vvp)")
+    };
+    Err(format!("COSIM-BACKEND-MISSING: {requirement}. {install}").into())
 }
 
 pub(super) fn start_error(program: &Path, error: std::io::Error) -> String {
@@ -434,54 +366,19 @@ pub(super) fn sv_path(path: &Path, icarus: bool) -> OsString {
 }
 
 impl DigitalBackend {
-    pub(super) fn from_flags(
-        flags: &BTreeMap<String, String>,
-        icarus_only: Option<&str>,
-    ) -> Result<Self> {
-        unified(flags)?;
-        let legacy = flags.get("--xezim-bin");
-        let explicit = flags
-            .get("--digital-backend")
-            .or_else(|| flags.get("--sv-backend"))
-            .map(String::as_str);
-        if legacy.is_some()
-            && (flags.contains_key("--sv-bin") || explicit.is_some_and(|s| s != "xezim"))
-        {
-            return Err(
-                "--xezim-bin selects xezim and conflicts with the supplied SV options".into(),
-            );
-        }
-        let backend = match (explicit, legacy) {
-            (Some(name), _) => name,
-            (_, Some(_)) => "xezim",
-            _ if icarus_only.is_some() => "icarus",
-            _ => "auto",
+    pub(super) fn xezim(bin: PathBuf) -> Result<Self> {
+        // Resolve once so the version, content hash and scratch-directory
+        // simulation all use the same executable, including bare PATH names.
+        let bin = if bin.components().count() == 1 {
+            bin.to_str()
+                .and_then(on_path)
+                .ok_or_else(|| start_error(&bin, std::io::ErrorKind::NotFound.into()))?
+        } else {
+            std::path::absolute(env_compat::executable_path(bin))?
         };
-        if flags.contains_key("--digital-engine") && backend != "cmd" {
-            return Err(ENGINE_BACKENDS.into());
-        }
-        if backend == "auto" && icarus_only.is_none() && !flags.contains_key("--sv-backend") {
-            return auto_sv(flags, None, || Ok(false));
-        }
-        if !matches!(backend, "icarus" | "xezim" | "cmd") {
-            return Err(format!(
-                "unsupported SV backend {backend:?} (expected icarus, xezim or cmd)"
-            )
-            .into());
-        }
-        if let Some(command) = icarus_only {
-            if backend != "icarus" {
-                return Err(format!(
-                    "{command} supports only the icarus SV backend (requested {backend})"
-                )
-                .into());
-            }
-        }
-        Ok(match backend {
-            "icarus" => Self::Icarus(program(flags, None, Some("iverilog"))?),
-            "xezim" => Self::Xezim(program(flags, None, Some("xezim"))?),
-            _ => Self::Cmd(program(flags, None, None)?),
-        })
+        xezim_version(&bin)?;
+        xezim_probe::check(&bin)?;
+        Ok(Self::Xezim(bin))
     }
 
     /// Share the include search order across port validation and compilation.
@@ -507,69 +404,34 @@ impl DigitalBackend {
         boundary: Option<BoundaryRun>,
     ) -> Result<PreparedSv> {
         let mut args: Vec<OsString> = vec!["-s".into(), top.into()];
-        let vpi = match &boundary {
-            Some(BoundaryRun::Harness {
-                vpi, include_args, ..
-            }) => {
-                if matches!(self, Self::Icarus(_)) {
-                    // Icarus otherwise parses specify paths but drops their delays.
-                    args.push("-gspecify".into());
-                }
-                args.extend_from_slice(include_args);
-                vpi.as_ref()
-            }
-            _ => None,
-        };
-        let mut harness_modules = None;
-        let harness_stop_fs = match (self, &boundary) {
-            (Self::Icarus(_) | Self::Xezim(_), Some(BoundaryRun::Harness { stop_fs, .. })) => {
-                Some(*stop_fs)
-            }
-            _ => None,
-        };
-        match (self, boundary.as_ref()) {
-            (Self::Xezim(_), Some(run)) => {
-                let max_ns = match run {
-                    BoundaryRun::DutDriven { stop, protocol, .. } => match protocol {
-                        PinProtocol::Rerun => stop.0.div_ceil(1000),
-                        // Xezim exits successfully at --max-time even with pending checks.
-                        // Cover the entire 64-bit femtosecond clock for forall.
-                        PinProtocol::Forall => u64::MAX.div_ceil(1_000_000),
-                    },
-                    // Include the final NBA updates and the harness's 1 fs exit delay.
-                    BoundaryRun::Harness {
-                        stop_fs,
-                        check_timescales,
-                        ..
-                    } => {
-                        harness_modules = Some(check_timescales);
-                        stop_fs / 1_000_000 + 1
-                    }
-                };
-                let runtime = [
-                    "--error-exit".into(),
-                    "--max-time".into(),
-                    format!("{max_ns}ns").into(),
-                ];
-                args.splice(0..0, runtime);
-                args.extend(XEZIM_HARNESS_DEFINES.iter().map(OsString::from));
-                if let BoundaryRun::DutDriven { width, .. } = run {
-                    args.extend(["-D".into(), format!("AMS_WIDTH={width}").into()]);
-                }
-            }
-            (_, Some(BoundaryRun::DutDriven { width, stop, .. })) => {
-                args.extend([
-                    "-s".into(),
-                    "ams_deadline".into(),
-                    format!("-DAMS_WIDTH={width}").into(),
-                    format!("-DAMS_STOP_PS={}", stop.0).into(),
-                ]);
-            }
-            _ => {}
-        }
         let is_icarus = matches!(self, Self::Icarus(_));
+        let vpi = boundary.as_ref().and_then(|run| run.vpi.as_ref());
+        let harness_stop_fs = boundary
+            .as_ref()
+            .filter(|_| !matches!(self, Self::Cmd(_)))
+            .map(|run| run.stop_fs);
+        if let Some(run) = &boundary {
+            if is_icarus {
+                // Icarus otherwise parses specify paths but drops their delays.
+                args.push("-gspecify".into());
+            }
+            args.extend_from_slice(&run.include_args);
+            if matches!(self, Self::Xezim(_)) {
+                // Include the final NBA updates and the harness's 1 fs exit delay.
+                let max_ns = run.stop_fs / 1_000_000 + 1;
+                args.splice(
+                    0..0,
+                    [
+                        "--error-exit".into(),
+                        "--max-time".into(),
+                        format!("{max_ns}ns").into(),
+                    ],
+                );
+                args.extend(XEZIM_HARNESS_DEFINES.iter().map(OsString::from));
+            }
+        }
         args.extend(sources.iter().map(|path| sv_path(path, is_icarus)));
-        let program = match (self, harness_modules) {
+        let program = match (self, &boundary) {
             (Self::Icarus(compiler), _) => {
                 let image = crate::compile::tool_path(&dir.0.join("sim.vvp")).into_owned();
                 let build = crate::env_compat::child_command(compiler)
@@ -591,7 +453,7 @@ impl DigitalBackend {
                 }
                 vvp_sibling(compiler).unwrap_or_else(|| "vvp".into())
             }
-            (Self::Xezim(bin), Some(modules)) => {
+            (Self::Xezim(bin), Some(run)) => {
                 let image = dir.0.join("cosim.xezbc");
                 let mut libraries = Vec::new();
                 if let Some((lib, _)) = vpi {
@@ -603,6 +465,7 @@ impl DigitalBackend {
                     .args(&libraries)
                     .args(&args)
                     .env("XEZIM_COV_DB", dir.0.join("compile-coverage.json"))
+                    .env("XEZIM_CACHE_DIR", dir.0.join("cache"))
                     .output()
                     .map_err(|e| start_error(bin, e))?;
                 if !build.status.success() {
@@ -613,7 +476,7 @@ impl DigitalBackend {
                     .into());
                 }
                 let diagnostics = String::from_utf8_lossy(&build.stderr);
-                for module in modules {
+                for module in &run.check_timescales {
                     if diagnostics
                         .contains(&format!("module '{module}' has no timescale directive"))
                     {

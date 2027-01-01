@@ -63,7 +63,12 @@ fn one_pole_crossings_rollback_and_restore() {
     for (backend, bin) in backends {
         let args = [
             FLAGS,
-            &["--sv-backend", backend, "--sv-bin", bin.to_str().unwrap()],
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                bin.to_str().unwrap(),
+            ],
         ]
         .concat();
         let state = format!("{backend}.ckpt");
@@ -139,7 +144,7 @@ fn checkpoint_rejects_edited_sources_and_unsupported_laws_before_sv_startup() {
     let fail = |args: &[&str], message: &str| {
         let out = run(&[
             &[
-                "--sv-bin",
+                "--digital-bin",
                 "missing-simulator",
                 "--wave-out",
                 "failed.zwf",
@@ -189,7 +194,7 @@ fn vams_map_rejects_conditional_branches_before_loading_islands() {
             ),
         );
         fs::remove_file(b.0.join("models/island.sp")).unwrap();
-        let out = b.run(&[&["cosim"], FLAGS, &["--sv-bin", "missing"]].concat());
+        let out = b.run(&[&["cosim"], FLAGS, &["--digital-bin", "missing"]].concat());
         assert!(!out.status.success());
         let err = String::from_utf8(out.stderr).unwrap();
         let norm = err.replace('\\', "/");

@@ -54,8 +54,8 @@ impl Bench {
             "--fst-out",
             &format!("{name}.fst"),
         ]);
-        if !extra.contains(&"--sv-backend") {
-            cmd.args(["--sv-backend", "icarus"]);
+        if !extra.contains(&"--digital-backend") {
+            cmd.args(["--digital-backend", "icarus"]);
         }
         cmd.args(extra).output().unwrap()
     }

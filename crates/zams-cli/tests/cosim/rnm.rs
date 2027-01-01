@@ -33,9 +33,9 @@ endmodule"#,
                 mode,
                 "--wave-grid",
                 "uniform",
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 exe,
                 "--wave-out",
                 &wave,
@@ -92,7 +92,7 @@ fn hex64_icarus_and_cmd() {
     );
     let wrapper = b.0.join("peer");
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    roundtrip("cmd", wrapper.to_str().unwrap());
+    roundtrip("sv-cmd", wrapper.to_str().unwrap());
 }
 
 #[test]
@@ -202,7 +202,10 @@ fn malformed_or_nonfinite_words_fail_before_publication() {
             "#!/bin/sh\nprintf 'ZAMS_COSIM 0\\n'\nread -r sense\nprintf 'ZAMS_COSIM 0 0 {words} 0000000000000000\\n'\n"
         )));
         fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
-        let out = b.cosim("pad.sp", &["--sv-backend", "cmd", "--sv-bin", "./peer"]);
+        let out = b.cosim(
+            "pad.sp",
+            &["--digital-backend", "sv-cmd", "--digital-bin", "./peer"],
+        );
         assert!(!out.status.success(), "{words}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(error), "{words}: {stderr}");
@@ -350,9 +353,9 @@ endmodule"#,
             &[
                 "--wave-grid",
                 "uniform",
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
                 "--wave-out",
                 backend,
@@ -480,9 +483,9 @@ endmodule"#,
                         threads,
                         "--wave-grid",
                         "uniform",
-                        "--sv-backend",
+                        "--digital-backend",
                         backend,
-                        "--sv-bin",
+                        "--digital-bin",
                         exe.to_str().unwrap(),
                         "--wave-out",
                         &wave,
@@ -596,9 +599,9 @@ endmodule
                 "map.json",
                 "-f",
                 "project.f",
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
                 "--mode",
                 mode,

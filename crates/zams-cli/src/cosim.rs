@@ -78,6 +78,7 @@ use zams_vams::connect::RailDrive;
 
 const STEP_BUDGET: usize = 256;
 const SV_TAG: &str = "ZAMS_COSIM";
+const RUNNER_PREFIX: &str = "ZAMS_COSIM_RUNNER_";
 
 #[derive(Debug)]
 pub(crate) struct PeerStartError(String);
@@ -320,8 +321,7 @@ fn harness(
     map.connect_host(&mut connections, &mut checks);
     let a = map.input_width();
     let mut decl = String::new();
-    // Xezim 0.11.6 stops scanning %b at X/Z and leaves the rest of the
-    // word in the pipe. Decode the four-state token before publishing it.
+    // Validate every four-state power token before publishing it.
     let sense_read = if a != 0
         && template.contains("@SENSE_READ@")
         && map.power_domains.iter().any(|d| d.requires_four_state())
@@ -873,7 +873,7 @@ impl<'a> Circuit<'a> {
             guard.min_span = e.min_span;
             groups[group].guards.push(guard);
         }
-        let host = stim::Host::new(&map.host, &mut labels);
+        let host = stim::Host::new(map, &mut labels);
         let mut power = power::Monitor::bind(map, &groups, &labels, &pads, |s| parameters[s].1)
             .map_err(crate::outcome::input)?;
         let mut scalars = ScalarSink {
@@ -2260,7 +2260,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--netlist",
         "--sv",
         "--veryl",
-        "--veryl-runner",
         "-f",
         "--top",
         "--connect",
@@ -2495,7 +2494,7 @@ impl Clock {
         controller::validate(flags)?;
         let quantum = Tick::parse(flags.get("--tick").map_or("1ps", String::as_str))?;
         // V4 controllers have their own framed transport, with no SV ACK
-        // delay. Legacy --sv-backend cmd wrappers still run the SV harness.
+        // delay. SV command wrappers still run the generated harness.
         let framed = controller::requested(flags);
         let default_sync = if quantum == Tick::Fs1
             && !framed
@@ -2515,12 +2514,13 @@ impl Clock {
             sync @ ("auto" | "vpi") => {
                 let controller = !flags.contains_key("--sv")
                     && !flags.contains_key("-f")
-                    && !flags.contains_key("--sv-backend")
                     && !flags.contains_key("--digital-backend");
+                // Both candidates for automatic SV selection support VPI.
+                // Discovery belongs to the project, after parsing its map.
                 let pipe_only = controller
                     || matches!(
-                        Backend::select(flags)?,
-                        Backend::Sv(DigitalBackend::Cmd(_)) | Backend::Verilator(_)
+                        flags.get("--digital-backend").map(String::as_str),
+                        Some("sv-cmd" | "verilator")
                     );
                 if sync == "vpi" {
                     if pipe_only {
@@ -2591,12 +2591,12 @@ impl Session {
             vpi = false;
         }
         if map.udn != 0 && map.controller.is_none() {
-            let backend = Backend::select(flags)?;
+            let backend = map.sv_backend(flags)?;
             map.portable_udn |= matches!(
                 backend,
                 Backend::Sv(DigitalBackend::Icarus(_)) | Backend::Verilator(_)
             );
-            // Native UDNs can still read as zero over VPI in Xezim 0.11.8.
+            // Native UDNs can still read as zero over VPI in Xezim 0.12.0.
             if !map.portable_udn
                 && flags.get("--sync").is_some_and(|s| s == "auto")
                 && quantum != Tick::Fs1
@@ -2731,7 +2731,7 @@ impl Session {
         if let Some(design) = self.map.design.get() {
             return Ok(design);
         }
-        let backend = Backend::select(flags)?;
+        let backend = self.map.sv_backend(flags)?;
         let top = flags.get("--top").ok_or("missing --top")?;
         map::identifier(top)?;
         let (project, include_args) = sv_project(flags, include_dirs, &backend)?;
@@ -2814,7 +2814,7 @@ impl Session {
             reads(&words, top)?;
             ctrl.program.clone()
         } else {
-            let backend = Backend::select(flags)?;
+            let backend = self.map.sv_backend(flags)?;
             let (project, args) = sv_project(flags, &[], &backend)?;
             ports::inspect_sources(&project, &backend, args, |_, words, _| {
                 reads(words, top)?;
@@ -2860,7 +2860,7 @@ impl Session {
         if let Some(controller) = &map.controller {
             return controller.prepare(self);
         }
-        let backend = Backend::select(flags)?;
+        let backend = self.map.sv_backend(flags)?;
         let top = required("--top")?;
         let design = self.inspect_sv(flags, include_dirs)?;
         let include_args = design.include_args.clone();
@@ -2962,7 +2962,7 @@ impl Session {
             dir,
             harness_top,
             &sources,
-            Some(BoundaryRun::Harness {
+            Some(BoundaryRun {
                 stop_fs: self.stop_fs(),
                 check_timescales: check_timescales.clone(),
                 include_args,
@@ -3574,9 +3574,6 @@ fn exchange(
         } else {
             raw.len() - line.len()
         };
-        if line.starts_with("ZAMS_COSIM_RUNNER_V3") {
-            return Err(crate::digital::upgrade("SV peer"));
-        }
         if let Some(obs) = line.strip_prefix("ZAMS_COSIM_OBS ") {
             pending_blank = b"";
             observations.frame(obs, quantum.fs())?;
@@ -3588,7 +3585,8 @@ fn exchange(
         if awaiting_cut_obs {
             return Err("missing final OBS frame".into());
         }
-        if line.starts_with("ZAMS_COSIM_RUNNER_") {
+        if line.starts_with(RUNNER_PREFIX) {
+            controller::check_protocol(line.as_bytes())?;
             if handshake == 0 && line == offer {
                 let pipe = reply.as_mut().ok_or("cosim handshake pipe closed")?;
                 writeln!(pipe, "{digest}")?;
@@ -4634,7 +4632,7 @@ mod tests {
     fn auto_uses_sv_and_explicit_vpi_reports_unsupported() -> Result<()> {
         let mut flags = Flags::from([
             ("--sync".into(), "auto".into()),
-            ("--sv-backend".into(), "icarus".into()),
+            ("--digital-backend".into(), "icarus".into()),
         ]);
         assert!(!Clock::from_flags(&flags)?.vpi);
         flags.insert("--sync".into(), "vpi".into());
@@ -4652,7 +4650,7 @@ mod tests {
         let file = dir.0.join("image");
         let flags = Flags::from([
             ("--sync".into(), "auto".into()),
-            ("--sv-backend".into(), "icarus".into()),
+            ("--digital-backend".into(), "icarus".into()),
             ("--restart".into(), file.to_string_lossy().into_owned()),
         ]);
         fs::write(&file, b"ZAMSCOSIMCKP4abcdef123sync=vpi\n")?;

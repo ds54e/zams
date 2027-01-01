@@ -12,7 +12,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=Path)
 bundle = os.environ.get("ZAMS_OSDI_DIR")
 parser.add_argument("--bundle", default=bundle, required=not bundle)
-parser.add_argument("--xezim-bin")
+parser.add_argument("--digital-bin", default=os.environ.get("XEZIM_BIN"))
 parser.add_argument("--conversions", type=int, default=64)
 cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
 parser.add_argument("--jobs", type=int, default=min(10, cpus),
@@ -60,7 +60,7 @@ edits = [
     ("tail_delta", "clk = 0;\n                exchange;", f"clk = 0;\n                if ({tail}) begin trial = 0; exchange; trial = code; end\n                exchange;"),
 ]
 # Explicit backend selection determines whether SVA edits are supported.
-if args.xezim_bin or os.environ.get("XEZIM_BIN"):
+if args.digital_bin:
     for index, predicate in enumerate(["!sample", "trial != 0", "!$isunknown(trial)"], start=2):
         edits[index] = (f"property_{index}", "    initial begin",
                         f"    assert property (@(posedge clk) {predicate}) else $fatal;\n    initial begin")
@@ -80,8 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
     cli = [str(args.binary.resolve()), "rerun", "--netlist", str(work / "sar.sp"),
            "--rail", "digital_vdd", "--inputs", "sample,clk," + ",".join(f"b{i}" for i in range(10)),
            "--initial", "000000000001", "--output", "cmp", "--threshold", "0.6", "--verify-cold", str(work / "base.sv")]
-    if args.xezim_bin:
-        cli[2:2] = ["--xezim-bin", str(Path(args.xezim_bin).resolve())]
+    if args.digital_bin:
+        cli[2:2] = ["--digital-backend", "xezim", "--digital-bin", str(Path(args.digital_bin).resolve())]
 
     def check_group(indices):
         with tempfile.TemporaryFile(mode="w+") as stdout:

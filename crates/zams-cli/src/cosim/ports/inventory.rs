@@ -51,7 +51,7 @@ impl Inventory {
         name: &str,
         direction: &str,
         ty: &[&str],
-        tail: &[&str],
+        unpacked: &[&str],
         ranges: &Ranges<'_>,
     ) -> Result<()> {
         let dir = match direction {
@@ -73,7 +73,6 @@ impl Inventory {
             Some(&"real" | &"realtime") => Kind::Real,
             _ => Kind::Logic,
         };
-        let unpacked = &tail[..boundary(tail, &["="])];
         let bounds = match (packed, unpacked) {
             ([], []) => None,
             (dim, []) | ([], dim) => Some(ranges.bounds(dim).ok_or_else(|| {
@@ -339,11 +338,14 @@ mod tests {
         )?;
         let mut flags = Flags::from([
             ("--sv".into(), path.display().to_string()),
-            ("--sv-backend".into(), "icarus".into()),
-            ("--sv-bin".into(), "iverilog".into()),
+            ("--digital-backend".into(), "icarus".into()),
+            ("--digital-bin".into(), "iverilog".into()),
         ]);
+        let map = super::super::Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+        )?;
         let crossing = |flags: &Flags| -> Result<_> {
-            Ok(infer(flags, &[], None, std::iter::once(("q", 1)))?["q"])
+            Ok(infer(flags, &[], &map, std::iter::once(("q", 1)))?["q"])
         };
         assert_eq!(crossing(&flags)?, Crossing::L2E);
         flags.insert("--top".into(), "leaf".into());

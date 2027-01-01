@@ -30,14 +30,8 @@ for name in ("xezim-core", "sv-parser"):
         sys.exit(f"Unexpected {name} pin")
 PY
 
-# Keep the patched elaborator private to this build, including its parser.
-core="$RUNNER_TEMP/xezim-core"
-checkout_pin "$core" xezim-core "$(jq -er '."xezim-core".commit' "$pin")"
-git -C "$core" apply --index "$tools/xezim-core.patch"
-git apply --index "$tools/xezim.patch"
-# Keep both the flat and multidimensional memory readers on the same lexer.
-git apply --index "$tools/readmem-comments.patch"
-scripts/use-local-core.sh "$core"
+export LC_ALL=C
+git apply --index "$tools"/*.patch
 
 # Suppress upstream's optional UVM checkout for its integration tests.
 export XEZIM_UVM_DIR
@@ -45,23 +39,18 @@ XEZIM_UVM_DIR=$(mktemp -d "$RUNNER_TEMP/empty-uvm.XXXXXXXX")
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$src/target}"
 # Upstream .cargo/config.toml sets CC=clang, AR=llvm-ar, and clang-linker.sh.
 # Fall back to standard system cc/c++/ar/ranlib when llvm-ar or clang is absent.
-cargo_args=()
 if ! command -v llvm-ar >/dev/null 2>&1 \
   || ! command -v llvm-ranlib >/dev/null 2>&1 \
-  || ! command -v clang >/dev/null 2>&1; then
+  || ! command -v clang >/dev/null 2>&1 \
+  || ! command -v clang++ >/dev/null 2>&1; then
   export CC=cc
   export CXX=c++
   export AR=ar
   export RANLIB=ranlib
-  cargo_args+=(
-    --config 'env.CC="cc"'
-    --config 'env.CXX="c++"'
-    --config 'env.AR="ar"'
-    --config 'env.RANLIB="ranlib"'
-    --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
-  )
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc
 fi
-cargo +1.100.0 build --release --bin xezim "${cargo_args[@]}"
+cargo +1.100.0 build --release --bin xezim
 strip -o "$RUNNER_TEMP/zams-xezim" "$CARGO_TARGET_DIR/release/xezim"
 banner=$("$RUNNER_TEMP/zams-xezim" -V)
 test "${banner%%$'\n'*}" = "xezim version $version"
@@ -69,6 +58,7 @@ test "${banner%%$'\n'*}" = "xezim version $version"
 # Check the actual companion. Comments separate adjacent data words and
 # addresses in a comment must not redirect the next write.
 cd "$(mktemp -d "$RUNNER_TEMP/readmem.XXXXXXXX")"
+"$tools/check-rtl.sh" "$RUNNER_TEMP/zams-xezim"
 printf '/* 00 //\n @1 ff */@0 05/* @0 0 */07 // /*\n' > trim.hex
 cat > readmem.sv <<'SV'
 module readmem;

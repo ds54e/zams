@@ -1,17 +1,8 @@
 //! Host latches are digital only. No guard slots or analog pads are allocated.
-use super::{
-    dtl::{HostPort, HostStim},
-    ports::host::host_bounds,
-    *,
-};
-use std::sync::{Arc, OnceLock};
+use super::{dtl::HostStim, ports::host::host_bounds, *};
+use std::sync::Arc;
 
-// One CLI invocation selects one design, including all sweep points and
-// replays. Resolve its host labels lazily, after checkpoint validation and
-// before scalar probes bind. The host bus itself always stays LSB first.
 type Bounds = BTreeMap<String, (i128, i128)>;
-static SV_INPUTS: OnceLock<Flags> = OnceLock::new();
-static HOST_BOUNDS: OnceLock<std::result::Result<Bounds, String>> = OnceLock::new();
 
 fn declares_top(words: &[&str], top: &str) -> bool {
     words.iter().enumerate().any(|(i, word)| {
@@ -48,38 +39,19 @@ pub(super) fn veryl_top(flags: &Flags, top: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn load_host_bounds(host: &[HostPort]) -> Result<Bounds> {
-    // Include directories are consumed separately by the command parser.
-    // MC bypasses standalone stimulus validation and takes named SV inputs.
-    let args = crate::env_compat::arguments()?;
-    let flags = SV_INPUTS.get_or_init(|| {
-        args.windows(2)
-            .filter(|pair| {
-                let key = pair[0].as_str();
-                SV_FLAGS.contains(&key)
-                    || matches!(
-                        key,
-                        "--sv" | "-f" | "--top" | "--veryl" | "--tick" | "--connect"
-                    )
-            })
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
-            .collect()
-    });
-    if !flags.contains_key("--sv") && !flags.contains_key("-f") {
+// Host labels belong to this map, just like the simulator and SV sources.
+// Resolve them once so sweeps and replays share the same declared ranges.
+pub(super) fn load_host_bounds(map: &Map, flags: &Flags, includes: &[PathBuf]) -> Result<Bounds> {
+    let host = &map.host;
+    if !host.iter().any(|port| port.init.len() > 1)
+        || !(flags.contains_key("--sv") || flags.contains_key("-f"))
+    {
         return Ok(Bounds::new());
     }
-    let includes = args
-        .iter()
-        .enumerate()
-        .filter_map(|(i, arg)| match arg.as_str() {
-            "-I" | "--include-dir" | "--sv-include" => args.get(i + 1).map(PathBuf::from),
-            other => other.strip_prefix("-I").map(PathBuf::from),
-        })
-        .collect::<Vec<_>>();
     let top = flags.get("--top").map(String::as_str);
-    if controller::requested(flags) {
+    if map.controller.is_some() {
         // The controller interface carries widths only.
-        let inputs = sv_files(flags, &includes)?
+        let inputs = sv_files(flags, includes)?
             .sources
             .iter()
             .map(|p| read_sv(p))
@@ -95,11 +67,7 @@ fn load_host_bounds(host: &[HostPort]) -> Result<Bounds> {
         }
         host_bounds(host, &words, top)
     } else {
-        let backend = Backend::select(flags)?;
-        let (project, args) = sv_project(flags, &includes, &backend)?;
-        ports::inspect_sources(&project, &backend, args, |_, words, _| {
-            host_bounds(host, words, top)
-        })
+        ports::inspect_project(flags, includes, map, |words| host_bounds(host, words, top))
     }
 }
 
@@ -134,20 +102,12 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub fn new(ports: &[HostPort], labels: &mut Vec<String>) -> Self {
-        let ranges = if ports.iter().any(|p| p.init.len() > 1) {
-            HOST_BOUNDS
-                .get_or_init(|| load_host_bounds(ports).map_err(|e| e.to_string()))
-                .as_ref()
-                .ok()
-        } else {
-            None
-        };
+    pub fn new(map: &Map, labels: &mut Vec<String>) -> Self {
         let mut names = vec![];
         let mut bits = vec![];
-        for p in ports {
+        for p in &map.host {
             bits.extend_from_slice(&p.init);
-            let bounds = ranges.and_then(|m| m.get(&p.name));
+            let bounds = map.fallback_ranges.get(&p.name);
             for i in 0..p.init.len() {
                 names.push(if p.init.len() == 1 {
                     p.name.clone()
@@ -226,9 +186,6 @@ pub(super) fn validate(flags: &Flags, save: bool) -> Result<()> {
             "--branch-stim conflicts with --save-at, --sweep, --incremental and --held-drive",
         ));
     }
-    if flags.contains_key("--sv") || flags.contains_key("-f") {
-        let _ = SV_INPUTS.set(flags.clone());
-    }
     Ok(())
 }
 
@@ -243,13 +200,8 @@ pub(super) fn bind(
     if path.is_none() && c.host.bits.is_empty() {
         return Ok(());
     }
-    // Host::new builds names before scalar binding and has no error channel.
-    // Never launch the peer with a failed declaration lookup.
-    if let Some(Err(e)) = HOST_BOUNDS.get() {
-        return Err(crate::outcome::input(e));
-    }
     let binary = session.map.controller.is_none()
-        && matches!(Backend::select(flags)?, Backend::Verilator(_));
+        && matches!(session.map.sv_backend(flags)?, Backend::Verilator(_));
     if binary && !dtl::two_state(&c.host.bits) {
         return Err("X/Z host init on two-state backend".into());
     }
@@ -430,7 +382,7 @@ mod tests {
 
     #[test]
     fn host_bounds_distinguish_typedefs_from_unknown_ranges() -> Result<()> {
-        let host = [HostPort {
+        let host = [dtl::HostPort {
             name: "sel".into(),
             init: vec![Logic::Low, Logic::High],
         }];

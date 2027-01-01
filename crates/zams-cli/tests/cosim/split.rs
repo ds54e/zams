@@ -12,7 +12,10 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
         "#!/bin/sh\nset -eu\niverilog -g2012 -o \"$0.vvp\" \"$@\"\nexec vvp -n \"$0.vvp\"\n",
     );
     fs::set_permissions(b.0.join("cmd"), fs::Permissions::from_mode(0o700)).unwrap();
-    let mut backends = vec![("icarus", "iverilog".to_owned()), ("cmd", "./cmd".into())];
+    let mut backends = vec![
+        ("icarus", "iverilog".to_owned()),
+        ("sv-cmd", "./cmd".into()),
+    ];
     if let Some(bin) = super::xezim::binary() {
         backends.push(("xezim", bin.to_str().unwrap().into()));
     }
@@ -27,9 +30,9 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
                 &[
                     "--wave-grid",
                     "uniform",
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
-                    "--sv-bin",
+                    "--digital-bin",
                     &bin,
                     "--threads",
                     threads,
@@ -199,7 +202,12 @@ fn raw_inout_maps_fail_before_launch() {
         b.put("map.json", raw);
         let out = b.cosim(
             "pad.sp",
-            &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+            &[
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
+                "missing-peer",
+            ],
         );
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("COSIM-INOUT")
@@ -227,11 +235,16 @@ fn physical_inout_in_one_legacy_direction_fails_before_launch() {
                 &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{direction}":[{{"port":"p","node":"p"}}]}}}}}}"#),
             );
             let out = if declaration.starts_with('`') {
-                b.cosim("pad.sp", &["--sv-backend", "icarus"])
+                b.cosim("pad.sp", &["--digital-backend", "icarus"])
             } else {
                 b.cosim(
                     "pad.sp",
-                    &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+                    &[
+                        "--digital-backend",
+                        "sv-cmd",
+                        "--digital-bin",
+                        "missing-peer",
+                    ],
                 )
             };
             let err = String::from_utf8_lossy(&out.stderr);
@@ -256,6 +269,8 @@ fn directive_validation_uses_the_selected_backend() {
     b.put(
         "xezim",
         r#"#!/bin/sh
+if [ "$1" = -V ]; then echo "xezim version 0.12.0"; exit 0; fi
+if [ "$1" = --no-cache ]; then echo "zams-rtl fc 08 04 f0"; exit 0; fi
 [ "$1" = "--preprocess" ] && [ "$2 $3 $4 $5" = "-D AMS_XEZIM=1 -D AMS_STDIN_FOPEN=1" ] || exit 2
 [ "$6" = "-I" ] && [ "$7" = "$(dirname "$8")" ] || exit 2
 [ -f "$8" ] && [ "$#" = 8 ] || exit 2
@@ -266,9 +281,12 @@ echo 'module sar(inout p); endmodule'
     fs::set_permissions(b.0.join("xezim"), fs::Permissions::from_mode(0o700)).unwrap();
     for (backend, bin, message) in [
         ("xezim", "./xezim", "COSIM-INOUT"),
-        ("cmd", "missing-peer", "requires preprocessed --sv input"),
+        ("sv-cmd", "missing-peer", "requires preprocessed --sv input"),
     ] {
-        let out = b.cosim("pad.sp", &["--sv-backend", backend, "--sv-bin", bin]);
+        let out = b.cosim(
+            "pad.sp",
+            &["--digital-backend", backend, "--digital-bin", bin],
+        );
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(message),
             "{out:?}"
@@ -378,11 +396,16 @@ fn mapped_directions_are_checked_before_launch() {
     let reject = |module: &str, name: &str, mapping: &str, actual: &str, expected: &str| {
         b.put("dut.sv", module);
         let out = if module.starts_with('`') {
-            b.cosim("pad.sp", &["--sv-backend", "icarus"])
+            b.cosim("pad.sp", &["--digital-backend", "icarus"])
         } else {
             b.cosim(
                 "pad.sp",
-                &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+                &[
+                    "--digital-backend",
+                    "sv-cmd",
+                    "--digital-bin",
+                    "missing-peer",
+                ],
             )
         };
         let err = String::from_utf8_lossy(&out.stderr);
@@ -437,7 +460,12 @@ fn mapped_directions_are_checked_before_launch() {
     );
     let out = b.cosim(
         "pad.sp",
-        &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+        &[
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
+            "missing-peer",
+        ],
     );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("starting missing-peer"),
@@ -547,7 +575,7 @@ endmodule"#,
             "sar",
             threads,
             &[
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
                 "--mode",
                 "event",
@@ -808,7 +836,15 @@ Rr ret 0 1k
         ),
     ] {
         map(node, declaration);
-        let out = b.cosim("a.sp", &["--sv-backend", "cmd", "--sv-bin", "missing-peer"]);
+        let out = b.cosim(
+            "a.sp",
+            &[
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
+                "missing-peer",
+            ],
+        );
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(diagnostic),
             "{node} {out:?}"
@@ -908,7 +944,7 @@ Rpull pin[2] vdd_in {rp}
             let id = format!("{style}-{threads}");
             b.recording("link.sp", "sar", &id, &[
                 "--parasitics", "route.pex", "--mode", "event", "--wave-grid", "uniform",
-                "--threads", threads, "--sv-backend", "icarus",
+                "--threads", threads, "--digital-backend", "icarus",
             ]);
             let file = format!("{id}.zwf");
             let mut wave = b.wave(&file);
@@ -973,7 +1009,12 @@ fn incomplete_or_ambiguous_split_declarations_fail_before_peer_launch() {
         b.put("dut.sv", &format!("module sar{ports} endmodule"));
         let out = b.cosim(
             "pad.sp",
-            &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+            &[
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
+                "missing-peer",
+            ],
         );
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(

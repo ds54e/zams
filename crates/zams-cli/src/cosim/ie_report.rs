@@ -35,9 +35,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 });
             }
             "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl"
-            | "--digital-backend" | "--digital-engine" | "--digital-bin" | "--veryl-runner"
-            | "-f" | "--sv-backend" | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir"
-            | "--sv-include" | "-D" | "--define" => {
+            | "--digital-backend" | "--digital-engine" | "--digital-bin" | "-f" | "-I"
+            | "--include-dir" | "--sv-include" | "-D" | "--define" => {
                 let value = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.starts_with('-'))
@@ -57,7 +56,11 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             {
                 config_path = Some(path);
             }
-            _ => return Err(format!("unexpected --ie-report argument {key}").into()),
+            _ => {
+                return Err(
+                    crate::Exit::Usage.error(format!("unexpected --ie-report argument {key}"))
+                )
+            }
         }
     }
     super::add_defines(&mut flags, definitions)?;
@@ -88,8 +91,10 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 read_map(&flags, &includes, |_, _, _| Ok(Default::default()))
                     .map_err(|e| format!("--connect: {e}"))?
             };
-            if map.controller.is_none() && (map.has_logic_bus() || !flags.contains_key("--netlist"))
-            {
+            if flags.get("--digital-backend").is_some_and(|b| b == "xezim") {
+                map.sv_backend(&flags)?;
+            }
+            if map.controller.is_none() {
                 map.fallback_ranges = super::ports::check_report(&map, &flags, &includes)?;
             }
             // Explicit io_udn mappings bypass ACMI inference. When a DUT is
@@ -99,7 +104,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 && (flags.contains_key("--sv") || flags.contains_key("-f"))
             {
                 let pins = map.udn_shapes.iter().map(|(name, &n)| (name.as_str(), n));
-                super::ports::infer(&flags, &includes, map.controller.as_ref(), pins)?;
+                super::ports::infer(&flags, &includes, &map, pins)?;
             }
             check_bindings(&map)?;
             let plan = boundary_table(&map);

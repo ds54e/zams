@@ -14,7 +14,14 @@ fn bench() -> Bench {
 fn dac_64_legs_match_io_real_and_restore_bit_for_bit() {
     let Some(bin) = xezim::binary() else { return };
     let b = bench();
-    let args = ["--xezim-bin", bin.to_str().unwrap(), "--sync", "auto"];
+    let args = [
+        "--digital-backend",
+        "xezim",
+        "--digital-bin",
+        bin.to_str().unwrap(),
+        "--sync",
+        "auto",
+    ];
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
@@ -60,7 +67,7 @@ module sar(input [63:0] pad, output [63:0] pad__g, pad__j);
     assign pad__j=$realtobits(g);
 endmodule"#,
     );
-    b.recording("dut.sp", "sar", "packed", &args[..2]);
+    b.recording("dut.sp", "sar", "packed", &args[..4]);
     for ext in ["zwf", "events"] {
         let oracle = b.bytes(&format!("packed.{ext}"));
         for name in ["cold", "saved", "resume"] {
@@ -94,7 +101,14 @@ fn all_driver_permutations_preserve_picoamp_residual() {
             "dut.sp",
             "sar",
             "dac",
-            &["--xezim-bin", bin.to_str().unwrap(), "--mode", "sampled"],
+            &[
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                bin.to_str().unwrap(),
+                "--mode",
+                "sampled",
+            ],
         );
         let mut wave = b.wave("dac.zwf");
         for (label, expected) in [("r(pad__j)", 1e-12_f64), ("r(pad__g)", 0.375)] {
@@ -129,7 +143,15 @@ fn malformed_drivers_cannot_publish() {
                 "import zams_norton_pkg::*; module sar(inout norton_net pad); assign pad={drive}; endmodule"
             ),
         );
-        let out = b.cosim("dut.sp", &["--xezim-bin", bin.to_str().unwrap()]);
+        let out = b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                bin.to_str().unwrap(),
+            ],
+        );
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && err.contains("COSIM-UDN-DRIVER"),
@@ -141,25 +163,7 @@ fn malformed_drivers_cannot_publish() {
     }
 }
 
-// Determine the expected behavior independently of the CLI's validation.
-fn supports_struct_ternaries(bin: &std::path::Path) -> bool {
-    let out = std::process::Command::new(bin).arg("-V").output().unwrap();
-    let banner = String::from_utf8_lossy(&out.stdout);
-    let Some(version) = banner
-        .lines()
-        .next()
-        .and_then(|s| s.strip_prefix("xezim version "))
-    else {
-        return false;
-    };
-    let parts = version
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>();
-    out.status.success() && matches!(parts.as_deref(), Ok([a, b, c]) if (*a, *b, *c) >= (0, 11, 8))
-}
-
-fn reject_ternary(bin: &str, map: &str) {
+fn reject_ternary(bin: &str, map: &str, expected: &str) {
     let b = bench();
     b.put("map.json", map);
     b.put(
@@ -169,10 +173,13 @@ module sar(inout norton_net pad);
     assign pad = 1 ? norton_thv(1,1.0,4.0) : norton_isrc(0,0.0);
 endmodule"#,
     );
-    let out = b.cosim("dut.sp", &["--xezim-bin", bin]);
+    let out = b.cosim(
+        "dut.sp",
+        &["--digital-backend", "xezim", "--digital-bin", bin],
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success() && err.contains("COSIM-UDN-TERNARY"),
+        out.status.code() == Some(3) && err.contains(expected),
         "{err}"
     );
     assert!(!b.0.join("cosim.zwf").exists() && !b.0.join("cosim.events").exists());
@@ -180,15 +187,13 @@ endmodule"#,
 
 #[test]
 fn struct_ternary_requires_known_native_xezim() {
-    reject_ternary("./absent", MAP);
+    reject_ternary("./absent", MAP, "COSIM-RUNNER-MISSING");
     let Some(bin) = xezim::binary() else { return };
     reject_ternary(
         bin.to_str().unwrap(),
         r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
+        "COSIM-UDN-TERNARY",
     );
-    if !supports_struct_ternaries(&bin) {
-        reject_ternary(bin.to_str().unwrap(), MAP);
-    }
 }
 
 #[cfg(unix)]
@@ -196,15 +201,21 @@ fn struct_ternary_requires_known_native_xezim() {
 fn struct_ternary_rejects_old_unknown_and_failed_version_probes() {
     let b = bench();
     let bin = b.0.join("xezim");
-    for (version, status) in [("0.11.7", 0), ("unknown", 0), ("0.11.8", 1)] {
+    for (version, status) in [
+        ("0.11.7", 0),
+        ("0.11.99", 0),
+        ("unknown", 0),
+        ("0.12.0-rc1", 0),
+        ("0.12.0", 1),
+    ] {
         super::executable::write(
             &bin,
             &format!(
-                "#!/bin/sh\necho 'xezim version {version}'\necho 'tag 0.11.8'\nexit {status}\n"
+                "#!/bin/sh\necho 'xezim version {version}'\necho 'tag 0.12.0'\nexit {status}\n"
             ),
         )
         .unwrap();
-        reject_ternary(bin.to_str().unwrap(), MAP);
+        reject_ternary(bin.to_str().unwrap(), MAP, "COSIM-XEZIM-VERSION");
     }
 }
 
@@ -228,13 +239,11 @@ fn ternary_source_selection_matches_complementary_enables() {
 
 fn check_ternary_parity(ternary: &str, enabled: &str, low_voltage: f64) {
     let Some(bin) = xezim::binary() else { return };
-    if !supports_struct_ternaries(&bin) {
-        eprintln!("Struct ternary parity requires native Xezim 0.11.8 or newer");
-        return;
-    }
     let b = bench();
     let args = [
-        "--xezim-bin",
+        "--digital-backend",
+        "xezim",
+        "--digital-bin",
         bin.to_str().unwrap(),
         "--sync",
         "auto",
@@ -271,7 +280,15 @@ endmodule"#
 fn scalar_port_and_backend_guards_precede_launch() {
     let b = bench();
     let reject = |backend, diag: &str| {
-        let out = b.cosim("dut.sp", &["--sv-backend", backend, "--sv-bin", "./absent"]);
+        let bin = if backend == "xezim" {
+            b.version_only_xezim()
+        } else {
+            "./absent"
+        };
+        let out = b.cosim(
+            "dut.sp",
+            &["--digital-backend", backend, "--digital-bin", bin],
+        );
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(diag), "{err}");
     };
@@ -315,7 +332,10 @@ fn command_peer_without_runtime_canary_is_rejected() {
     );
     b.put("peer", "#!/bin/sh\necho 'ZAMS_COSIM 0'\n");
     fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
-    let out = b.cosim("dut.sp", &["--sv-backend", "cmd", "--sv-bin", "./peer"]);
+    let out = b.cosim(
+        "dut.sp",
+        &["--digital-backend", "sv-cmd", "--digital-bin", "./peer"],
+    );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-UDN-BACKEND"));
     assert!(!b.0.join("cosim.zwf").exists());
@@ -353,7 +373,12 @@ endmodule"#,
         "dut.sp",
         "sar",
         "mixed",
-        &["--xezim-bin", bin.to_str().unwrap()],
+        &[
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            bin.to_str().unwrap(),
+        ],
     );
     assert!(
         stdout.contains("mixed 4000000000000001 3fe0000000000000 3fc0000000000000"),
@@ -367,7 +392,15 @@ fn array_guards_before_launch() {
     let reject = |port: &str, map: &str| {
         b.put("map.json", map);
         b.put("dut.sv", &format!("module sar({port}); endmodule"));
-        let out = b.cosim("dut.sp", &["--xezim-bin", "./absent"]);
+        let out = b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                b.version_only_xezim(),
+            ],
+        );
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && err.contains("COSIM-UDN-PORT"),
@@ -456,7 +489,14 @@ endmodule"#,
         "dut.sp",
         "sar",
         "array",
-        &["--xezim-bin", bin.to_str().unwrap(), "--mode", "sampled"],
+        &[
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            bin.to_str().unwrap(),
+            "--mode",
+            "sampled",
+        ],
     );
     assert!(stdout.contains("read 0.5 128 -1"), "{stdout}");
     let mut wave = b.wave("array.zwf");
@@ -484,7 +524,15 @@ module sar(inout norton_net p[0:1]);
     assign p[1]=norton_thv(1,1.0,-1.0);
 endmodule"#,
     );
-    let out = b.cosim("dut.sp", &["--xezim-bin", bin.to_str().unwrap()]);
+    let out = b.cosim(
+        "dut.sp",
+        &[
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            bin.to_str().unwrap(),
+        ],
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && err.contains("COSIM-UDN-DRIVER: p[1]"),
@@ -532,7 +580,9 @@ fn dual_ldo(cmos: bool) {
             .replace("@MODELS@", model.to_str().unwrap())
     };
     let mut args = vec![
-        "--xezim-bin",
+        "--digital-backend",
+        "xezim",
+        "--digital-bin",
         bin.to_str().unwrap(),
         "--wave-grid",
         "uniform",

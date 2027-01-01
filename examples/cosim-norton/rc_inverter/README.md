@@ -1,6 +1,6 @@
 # RC inverter with a Norton output
 
-Put `zams` and a SystemVerilog simulator on your PATH. Use Xezim (0.11.8
+Put `zams` and a SystemVerilog simulator on your PATH. Use Xezim (0.12.0
 or later) or Icarus Verilog (`iverilog` and `vvp`). Run this command from
 the `rc_inverter` directory.
 
@@ -9,7 +9,7 @@ zams cosim plant.sp ctrl.sv --top rc_inverter --connect map.json --wave-grid uni
 ```
 
 Open `cosim.fst` in GTKWave or Surfer and plot `v(vin)` and `v(out)`.
-The command also writes the sampled waveform to `cosim.xwf2` and the
+The command also writes the sampled waveform to `cosim.zwf` and the
 boundary transitions to `cosim.events`.
 
 The input starts released. With `"rz": "inf"`, the logic driver draws no

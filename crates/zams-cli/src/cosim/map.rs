@@ -820,6 +820,7 @@ pub(super) struct Capture {
 pub(crate) struct Map {
     // Controllers and IE reports have no compiled SV harness.
     pub(super) fallback_ranges: BTreeMap<String, (i128, i128)>,
+    pub(super) backend: std::sync::OnceLock<super::Backend>,
     pub(super) design: std::sync::OnceLock<super::SvDesign>,
     pub(super) capture: Option<Capture>,
     pub(super) rtl: Vec<(String, String)>,
@@ -1037,6 +1038,7 @@ impl Map {
         let mut report_only = false;
         let mut map = Self {
             fallback_ranges: BTreeMap::new(),
+            backend: Default::default(),
             design: Default::default(),
             capture: None,
             rtl: vec![],
@@ -1334,7 +1336,7 @@ impl Map {
             extended_ie: map.extended_ie,
         };
         if auto_connect {
-            let mut ports = acmi::discover(flags, includes, map.controller.as_ref())?;
+            let mut ports = acmi::discover(flags, includes, &map)?;
             // Exclude every explicit formal before checking for collisions.
             for name in map
                 .d2a
@@ -1395,7 +1397,7 @@ impl Map {
         }
         if !automatic.is_empty() {
             let pins = automatic.iter().flat_map(acmi::Pin::ports);
-            let inferred = super::ports::infer(flags, includes, map.controller.as_ref(), pins)?;
+            let inferred = super::ports::infer(flags, includes, &map, pins)?;
             for pin in automatic {
                 pin.insert(&inferred, &mut split, &cards, &mut map, &mut udn_pairs)?;
             }
@@ -1440,9 +1442,6 @@ impl Map {
                     return Err(format!("COSIM-UDN-PORT: duplicate {name}").into());
                 }
             }
-        }
-        if map.controller.is_some() && (flags.contains_key("--sv") || flags.contains_key("-f")) {
-            map.fallback_ranges = super::ports::controller_ranges(&map, flags, includes)?;
         }
         if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {
@@ -1548,6 +1547,11 @@ impl Map {
             map.a2d.push(scalar(pin.input, Load::default()));
             map.io.push(pin.model);
         }
+        if map.controller.is_some() && (flags.contains_key("--sv") || flags.contains_key("-f")) {
+            map.fallback_ranges = super::ports::controller_ranges(&map, flags, includes)?;
+        }
+        let host_bounds = super::stim::load_host_bounds(&map, flags, includes)?;
+        map.fallback_ranges.extend(host_bounds);
         for (port, sense) in map
             .d2a
             .iter_mut()
@@ -2220,7 +2224,7 @@ mod tests {
         let flags = super::super::Flags::from([
             ("--top".into(), "dut".into()),
             ("--veryl".into(), core.to_string_lossy().into_owned()),
-            ("--veryl-runner".into(), "unused".into()),
+            ("--digital-bin".into(), "unused".into()),
         ]);
         for width in [0, 64, 65] {
             let nodes = vec![r#""n""#; width].join(",");

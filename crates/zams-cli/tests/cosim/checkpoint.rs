@@ -44,7 +44,7 @@ fn backends(b: &Bench) -> Vec<(&'static str, std::path::PathBuf)> {
         "#!/bin/sh\nset -eu\niverilog -g2012 -o \"$0.vvp\" \"$@\"\nexec vvp -n \"$0.vvp\"\n",
     );
     fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
-    let mut backends = vec![("icarus", "iverilog".into()), ("cmd", "./peer".into())];
+    let mut backends = vec![("icarus", "iverilog".into()), ("sv-cmd", "./peer".into())];
     backends.extend(super::xezim::binary().map(|exe| ("xezim", exe)));
     backends
 }
@@ -81,9 +81,9 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
             let flags = [
                 "--restart",
                 &state,
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 exe.to_str().unwrap(),
                 "--threads",
                 threads,
@@ -253,9 +253,9 @@ fn divergences_fail_closed_and_suffix_can_branch() {
         reject(&[
             "--restart",
             "image",
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             exe.to_str().unwrap(),
         ]);
     }
@@ -355,9 +355,9 @@ fn recheckpoint_a_verified_prefix_on_another_backend() {
             "30ps",
             "--save-state",
             &state,
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             exe.to_str().unwrap(),
         ];
         parity(&b, backend, &success(run(&b, backend, &flags)), &cold);
@@ -394,9 +394,9 @@ fn exact_wire_spelling_order_and_line_endings() {
             &b,
             "rejected",
             &[
-                "--sv-backend",
-                "cmd",
-                "--sv-bin",
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
                 "./peer",
                 "--restart",
                 "image",
@@ -638,9 +638,9 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
         let legacy = execute(
             "legacy",
             &[
-                "--sv-backend",
-                "cmd",
-                "--sv-bin",
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
                 "./legacy",
                 "--save-at",
                 "20ps",
@@ -765,9 +765,9 @@ endmodule"#,
             let flags = [
                 "--threads",
                 threads,
-                "--sv-backend",
+                "--digital-backend",
                 writer,
-                "--sv-bin",
+                "--digital-bin",
                 exe.to_str().unwrap(),
                 "--save-at",
                 "6ps",
@@ -788,9 +788,9 @@ endmodule"#,
             let flags = [
                 "--threads",
                 threads,
-                "--sv-backend",
+                "--digital-backend",
                 reader,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
                 "--restart",
                 &image,

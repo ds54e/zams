@@ -4,6 +4,7 @@ use crate::digital;
 use std::{ffi::OsString, path::PathBuf};
 use zams_cli::cosim_config::reader::Json;
 
+#[derive(Clone)]
 pub(super) enum Backend {
     Sv(DigitalBackend),
     Verilator(PathBuf),
@@ -58,26 +59,31 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     Ok(false)
 }
 
+impl super::Map {
+    // All phases of one design must use the same validated executable.
+    // Other maps (including later invocations) discover their own backend.
+    pub(super) fn sv_backend(&self, flags: &Flags) -> Result<Backend> {
+        if let Some(selected) = self.backend.get() {
+            return Ok(selected.clone());
+        }
+        let selected = Backend::select(flags)?;
+        Ok(self.backend.get_or_init(|| selected).clone())
+    }
+}
+
 impl Backend {
     pub(super) fn select(flags: &Flags) -> Result<Self> {
-        digital::unified(flags)?;
-        let request = flags
-            .get("--digital-backend")
-            .or_else(|| flags.get("--sv-backend"))
-            .map(String::as_str)
-            .or_else(|| flags.contains_key("--xezim-bin").then_some("xezim"));
-        match request {
-            None | Some("auto") if !flags.contains_key("--sv-backend") => {
-                return digital::auto_sv(flags, None, || needs_portable(flags)).map(Self::Sv);
+        let backend = match flags.get("--digital-backend").map(String::as_str) {
+            None | Some("auto") => digital::auto_sv(flags, || needs_portable(flags))?,
+            Some("verilator") => {
+                return Ok(Self::Verilator(digital::program(flags, Some("verilator"))?))
             }
-            Some("verilator") => (),
-            _ => return DigitalBackend::from_flags(flags, None).map(Self::Sv),
-        }
-        if flags.contains_key("--xezim-bin") {
-            return Err("--xezim-bin conflicts with --sv-backend verilator".into());
-        }
-        let bin = digital::program(flags, None, Some("verilator"))?;
-        Ok(Self::Verilator(bin))
+            Some("icarus") => DigitalBackend::Icarus(digital::program(flags, Some("iverilog"))?),
+            Some("xezim") => DigitalBackend::xezim(digital::program(flags, Some("xezim"))?)?,
+            Some("sv-cmd") => DigitalBackend::Cmd(digital::program(flags, None)?),
+            Some(name) => return Err(format!("unsupported SV backend {name:?}").into()),
+        };
+        Ok(Self::Sv(backend))
     }
 
     pub(super) fn include_args(&self, dirs: &[PathBuf]) -> Result<Vec<OsString>> {
@@ -108,7 +114,7 @@ pub(super) fn peer(
         dir,
         top,
         &[],
-        Some(BoundaryRun::Harness {
+        Some(BoundaryRun {
             stop_fs,
             check_timescales: Vec::new(),
             include_args: args,
@@ -123,18 +129,24 @@ mod tests {
 
     #[test]
     fn verilator_alias_selects_the_same_dpi_compiler() -> Result<()> {
-        for (backend, bin) in [
-            ("--digital-backend", "--digital-bin"),
-            ("--sv-backend", "--sv-bin"),
-        ] {
-            let flags = Flags::from([
-                (backend.into(), "verilator".into()),
-                (bin.into(), "custom-verilator".into()),
-            ]);
-            let Backend::Verilator(compiler) = Backend::select(&flags)? else {
-                panic!("{backend} did not select Verilator DPI");
-            };
-            assert_eq!(compiler, PathBuf::from("custom-verilator"));
+        let flags = Flags::from([
+            ("--digital-backend".into(), "verilator".into()),
+            ("--digital-bin".into(), "custom-verilator".into()),
+        ]);
+        let Backend::Verilator(compiler) = Backend::select(&flags)? else {
+            panic!("expected Verilator DPI");
+        };
+        assert_eq!(compiler, PathBuf::from("custom-verilator"));
+
+        // An unsuccessful discovery must not poison a later invocation.
+        let auto = Flags::new();
+        if digital::program_override(&auto).is_none() {
+            for reason in ["first design", "second design"] {
+                let err = digital::auto_sv(&auto, || Err(reason.into()))
+                    .err()
+                    .unwrap();
+                assert_eq!(err.to_string(), reason);
+            }
         }
         Ok(())
     }

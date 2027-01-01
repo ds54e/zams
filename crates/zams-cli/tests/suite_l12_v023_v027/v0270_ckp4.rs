@@ -166,7 +166,12 @@ fn unknown_drive_is_preserved_in_the_prefix() {
         .contains("\td2a\ttrial[0]\tx"));
     assert_eq!(b.bytes("saved.fst"), b.bytes("resumed.fst"));
     if let Some(exe) = xezim::binary() {
-        let backend = ["--sv-backend", "xezim", "--sv-bin", exe.to_str().unwrap()];
+        let backend = [
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            exe.to_str().unwrap(),
+        ];
         b.ok(
             "xsave",
             &[

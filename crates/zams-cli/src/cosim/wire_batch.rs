@@ -350,7 +350,7 @@ mod tests {
             "--digital-backend xezim",
             "--digital-backend verilator",
             "--digital-backend auto",
-            "--sv-backend cmd",
+            "--digital-backend sv-cmd",
             "--digital-backend cmd --sync vpi",
             "",
         ] {

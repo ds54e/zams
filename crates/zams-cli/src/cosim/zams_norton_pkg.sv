@@ -31,7 +31,7 @@ package zams_norton_pkg;
   function automatic [63:0] logic_unpack(input [63:0] aval, bval);
     reg [63:0] value;
     integer k;
-    // Xezim 0.11.8 turns Z into X on indexed writes to a local vector.
+    // Shift one four-state bit into the high end on each iteration.
     value = '0;
     for (k = 0; k < 64; k = k + 1)
       value = {bval[k] ? (aval[k] ? 1'bx : 1'bz) : aval[k], value[63:1]};
@@ -54,8 +54,7 @@ package zams_norton_pkg;
     real G, J, up, down, C; // resolved DUT Norton pair, excluding the host
   } norton_t;
 
-  // Keep enable inside the function. Xezim 0.11.7 can silently zero a
-  // conditional expression with unpacked struct operands.
+  // The explicit enable also works with portable driver lowering.
   function automatic norton_t norton_thv(input logic en, input real v, r);
     if (en === 1'b0) return '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0,0.0,0.0,0.0};
     if (en !== 1'b1) return '{0.0,0.0,0.0,NORTON_INVALID,0.0,0.0,0.0,0.0,0.0};

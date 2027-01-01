@@ -634,9 +634,9 @@ if reader.readline():(base/"sense").touch()
                 "vpi" => cmd.args([
                     "--sync",
                     "vpi",
-                    "--sv-backend",
+                    "--digital-backend",
                     "icarus",
-                    "--sv-bin",
+                    "--digital-bin",
                     "./compiler",
                 ]),
                 "dpi" => cmd.args(["--digital-backend", "verilator", "--digital-bin", "./dpi"]),

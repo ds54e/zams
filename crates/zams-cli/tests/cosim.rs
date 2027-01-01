@@ -29,6 +29,26 @@ impl Bench {
     fn new() -> Self {
         Self(test_dir::create("zams cosim"))
     }
+    // Satisfy discovery for tests that stop before compilation.
+    fn version_only_xezim(&self) -> &'static str {
+        #[cfg(unix)]
+        {
+            executable::write(
+                &self.0.join("version-only"),
+                include_str!("support/xezim_discovery.sh"),
+            )
+            .unwrap();
+            "./version-only"
+        }
+        #[cfg(windows)]
+        {
+            self.put(
+                "version-only.cmd",
+                "@if %1==--no-cache (echo zams-rtl fc 08 04 f0& exit /b 0)\r\n@if not %1==-V exit /b 42\r\n@echo xezim version 0.12.0\r\n",
+            );
+            "./version-only.cmd"
+        }
+    }
     fn put(&self, name: &str, text: &str) {
         fs::write(self.0.join(name), text).unwrap()
     }
@@ -40,7 +60,7 @@ impl Bench {
         cmd.current_dir(&self.0).args(args);
         if args
             .windows(2)
-            .any(|pair| matches!(pair, ["--sv-backend" | "--digital-backend", "verilator"]))
+            .any(|pair| matches!(pair, ["--digital-backend", "verilator"]))
         {
             verilator::configure(&mut cmd);
         }
@@ -227,7 +247,11 @@ mod boundary {
 
     fn reject(b: &Bench, args: &[&str], reason: &str) {
         for n in ["1", "4", "8"] {
-            let out = b.cosim("dut.sp", &[args, &["--threads", n]].concat());
+            let mut options = [args, &["--threads", n]].concat();
+            if args == ["--digital-backend", "xezim"] {
+                options.extend(["--digital-bin", b.version_only_xezim()]);
+            }
+            let out = b.cosim("dut.sp", &options);
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.code() == Some(3) && err.contains(reason),
@@ -2814,7 +2838,7 @@ fn sar_matches_pure_analog_decisions_and_crossings_and_replays_bit_exactly() {
             let out = success(b.cosim(
                 "sar.cir",
                 &[
-                    "--sv-backend",
+                    "--digital-backend",
                     "icarus",
                     "--threads",
                     threads,
@@ -2966,10 +2990,10 @@ fn rejects_bad_maps_unsupported_backends_and_incomplete_sessions() {
         assert!(!b.cosim("sar.cir", &[]).status.success());
     }
     b.put("map.json", map);
-    for backend in ["auto", "unknown"] {
-        let out = b.cosim("sar.cir", &["--sv-backend", backend]);
+    for backend in ["unknown", "unsupported"] {
+        let out = b.cosim("sar.cir", &["--digital-backend", backend]);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported SV backend"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported digital backend"));
     }
     b.put(
         "dut.sv",
@@ -2980,6 +3004,44 @@ fn rejects_bad_maps_unsupported_backends_and_incomplete_sessions() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("before exchange"));
     assert!(!b.0.join("cosim.zwf").exists());
     assert!(!b.0.join("cosim.events").exists());
+
+    // Drive the opposite of the declared default. An omitted pin with a
+    // default must fail before any backend can treat it as an open wire.
+    b.put(
+        "default.sp",
+        "input default\nVdd vdd 0 1\nVa a 0 0\nRq q 0 1k\n.tran 1p 5p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let mut backends = vec![vec!["--digital-backend", "icarus"]];
+    let xe = xezim::binary();
+    if let Some(bin) = &xe {
+        backends.push(vec![
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            bin.to_str().unwrap(),
+        ]);
+    }
+    for mut args in backends {
+        args.extend(["--probe", "d(q)", "--no-wave"]);
+        let dut = "`timescale 1ps/1ps\nmodule sar(input logic a=1'b1, output wire q); assign q=a; endmodule";
+        b.put(
+            "dut.sv",
+            &dut.replace("output", "input logic rst=1'b1, output"),
+        );
+        let out = b.cosim("default.sp", &args);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("COSIM-INPUT-DEFAULT-UNMAPPED"),
+            "{out:?}"
+        );
+        b.put("dut.sv", dut);
+        let out = success(b.cosim("default.sp", &args));
+        assert_eq!(boundary::scalar(&out, "d(q)"), 0.);
+    }
 }
 
 fn inverter(b: &Bench) {
@@ -3095,7 +3157,7 @@ fn closed_reply_pipe_reports_the_unfinished_exchange() {
         fs::set_permissions(b.0.join("backend"), fs::Permissions::from_mode(0o700)).unwrap();
         let out = b.cosim(
             "inverter.cir",
-            &["--sv-backend", "cmd", "--sv-bin", "./backend"],
+            &["--digital-backend", "sv-cmd", "--digital-bin", "./backend"],
         );
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
@@ -3124,7 +3186,7 @@ endmodule",
             "sar",
             id,
             &[
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
                 "--sync",
                 "vpi",
@@ -3373,9 +3435,9 @@ fn initial_low_sense_does_not_trigger_a_falling_edge() {
                         sync,
                         "--wave-grid",
                         "uniform",
-                        "--sv-backend",
+                        "--digital-backend",
                         backend,
-                        "--sv-bin",
+                        "--digital-bin",
                         bin.to_str().unwrap(),
                     ],
                 );
@@ -3538,7 +3600,10 @@ endmodule"#,
     );
     b.put("rom.hex", "1\n");
     for flag in ["--wave-out", "--event-log"] {
-        let out = b.cosim("inverter.cir", &["--sv-backend", "icarus", flag, "rom.hex"]);
+        let out = b.cosim(
+            "inverter.cir",
+            &["--digital-backend", "icarus", flag, "rom.hex"],
+        );
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"));
         assert_eq!(b.bytes("rom.hex"), b"1\n");
@@ -3592,9 +3657,9 @@ fn cosim_resolves_source_relative_and_explicit_sv_includes() {
             "shared headers",
             "--include-dir",
             "common",
-            "--sv-backend",
+            "--digital-backend",
             "xezim",
-            "--sv-bin",
+            "--digital-bin",
             bin.to_str().unwrap(),
         ]);
     }
@@ -3864,9 +3929,9 @@ if test -f fail-wave; then mkdir cosim.zwf; fi
             &[
                 "--mode",
                 "sampled",
-                "--sv-backend",
-                "cmd",
-                "--sv-bin",
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
                 "./backend",
             ],
         )
@@ -3952,14 +4017,14 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
     let source = b.bytes("dut.sv");
     fs::write(b.0.join("logic.inc"), &source).unwrap();
     b.put("dut.sv", "`include \"logic.inc\"");
-    for backend in ["cmd", "xezim"] {
+    for backend in ["sv-cmd", "xezim"] {
         for flag in ["--wave-out", "--event-log"] {
             let out = b.cosim(
                 "inverter.cir",
                 &[
-                    "--sv-bin",
+                    "--digital-bin",
                     "/bin/false",
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
                     flag,
                     "logic.inc",
@@ -3999,9 +4064,9 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
             "dut.sv",
             "--top",
             "sar",
-            "--sv-backend",
+            "--digital-backend",
             "icarus",
-            "--sv-bin",
+            "--digital-bin",
             "compiler",
             "--wave-out",
             "alias",
@@ -4016,7 +4081,10 @@ fn opaque_backends_preserve_include_files_and_icarus_preserves_its_compiler() {
     );
     assert_eq!(b.bytes("compiler"), wrapper.as_bytes());
     for flag in ["--wave-out", "--event-log"] {
-        let out = b.cosim("inverter.cir", &["--sv-bin", "./compiler", flag, "alias"]);
+        let out = b.cosim(
+            "inverter.cir",
+            &["--digital-bin", "./compiler", flag, "alias"],
+        );
         assert!(!out.status.success());
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("conflicting"),
@@ -4165,9 +4233,9 @@ endmodule",
                 "sar",
                 &id,
                 &[
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
-                    "--sv-bin",
+                    "--digital-bin",
                     bin.to_str().unwrap(),
                     "--mode",
                     mode,
@@ -4301,9 +4369,9 @@ test "$rc" = 1
         &[
             "--wave-grid",
             "uniform",
-            "--sv-backend",
-            "cmd",
-            "--sv-bin",
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
             "./peer",
         ],
     ));
@@ -4733,9 +4801,9 @@ fn icarus_native_real_acmi_closed_loop() {
             "controller",
             mode,
             &[
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
-                "--sv-bin",
+                "--digital-bin",
                 "iverilog",
                 "--mode",
                 mode,
@@ -4939,9 +5007,9 @@ endmodule"#,
             &[
                 "--mode",
                 mode,
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 exe,
                 "--wave-out",
                 &wave,
@@ -5006,7 +5074,7 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
             b.put("scaled.svh", "`timescale 1ps/1fs\n`define DELAY 2\n");
             b.put("dut.sv",source);
             let wave = format!("{backend}{i}.zwf");
-            let out = b.cosim("pad.sp",&["--sv-backend",backend,"--sv-bin",bin.to_str().unwrap(),"--wave-out",&wave,"--event-log",&format!("{backend}{i}.events")]);
+            let out = b.cosim("pad.sp",&["--digital-backend",backend,"--digital-bin",bin.to_str().unwrap(),"--wave-out",&wave,"--event-log",&format!("{backend}{i}.events")]);
             if reject {
                 assert_eq!(out.status.code(), Some(3), "{backend} {i}: {out:?}");
                 assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-UNTIMED-DELAY"), "{backend} {i}: {out:?}");
@@ -5800,9 +5868,9 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
             let id = format!("{backend}-{threads}");
             let state = format!("{id}.ckpt");
             let common = [
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
                 "--threads",
                 threads,
@@ -5915,7 +5983,7 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     b.put("map.json", include_str!("cosim/map.json"));
     b.put("dut.sv", include_str!("cosim/sar.sv"));
     for backend in ["icarus", "verilator"] {
-        let output = b.recording("sar.cir", "sar", backend, &["--sv-backend", backend]);
+        let output = b.recording("sar.cir", "sar", backend, &["--digital-backend", backend]);
         assert!(output.contains("SAR code 101"), "{output}");
     }
     assert_eq!(b.bytes("verilator.events"), b.bytes("icarus.events"));
@@ -6060,7 +6128,12 @@ fn active_low_reset_and_always_star_at_time_zero() {
         check_startup_wave(&b, mode);
         if let Some(bin) = &xezim {
             let id = format!("xezim-{mode}");
-            let backend = ["--sv-backend", "xezim", "--sv-bin", bin.to_str().unwrap()];
+            let backend = [
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                bin.to_str().unwrap(),
+            ];
             b.recording("startup.cir", "startup", &id, &[options, backend].concat());
             check_startup_wave(&b, &id);
         }
@@ -6616,7 +6689,6 @@ fn check_sar_peers(
         let common = |peer: &str| {
             let image = b.bytes(&format!("{peer}.ckp"));
             let backend = match peer {
-                "legacy-cmd" => "cmd",
                 name if name.starts_with("celox") => "celox",
                 name => name,
             };
@@ -6645,7 +6717,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
     if verilator::available() {
         peers.push("verilator");
     }
-    peers.extend(["veryl", "celox", "legacy-cmd"]);
+    peers.extend(["veryl", "celox", "cmd"]);
     let empty = b.0.join("empty");
     fs::create_dir(&empty).unwrap();
     check_sar_peers(&b, "event", &peers, |cmd, name, restoring| {
@@ -6672,10 +6744,16 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                     .args(["--sv", "sar.sv", "--digital-backend", name, "--digital-bin"])
                     .arg(&mock);
             }
-            "legacy-cmd" => {
+            "cmd" => {
                 cmd.env("PATH", &empty)
                     .env("MOCK_LANGUAGE", "veryl")
-                    .args(["--veryl", "sar.veryl", "--sv-backend", "cmd", "--sv-bin"])
+                    .args([
+                        "--veryl",
+                        "sar.veryl",
+                        "--digital-backend",
+                        "cmd",
+                        "--digital-bin",
+                    ])
                     .arg(&mock);
             }
             "verilator" => {
@@ -6683,9 +6761,9 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                 cmd.args([
                     "--sv",
                     "sar.sv",
-                    "--sv-backend",
+                    "--digital-backend",
                     name,
-                    "--sv-bin",
+                    "--digital-bin",
                     "verilator",
                 ]);
             }
@@ -6706,7 +6784,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
             _ => unreachable!(),
         }
     });
-    // The legacy flag also works without a view or SV declarations.
+    // The common override also works without a view or SV declarations.
     {
         let bin = &mock;
         success(
@@ -6720,7 +6798,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                 "sar",
                 "--connect",
                 "map.json",
-                "--veryl-runner",
+                "--digital-bin",
             ])
             .arg(bin)
             .env_remove("ZAMS_VERYL_RUNNER")
@@ -6776,13 +6854,17 @@ fn digital_options_validate_before_loading_the_deck() {
     assert!(help.contains("--digital-bin PATH"));
     for old in ["--sv-backend", "--sv-bin", "--veryl-runner", "--xezim-bin"] {
         assert!(!help.contains(old));
-        for new in ["--digital-backend", "--digital-bin"] {
-            let out = b.run(&["cosim", old, "cmd", new, "cmd"]);
+        for args in [
+            vec!["cosim", old, "cmd"],
+            vec!["cosim", old, "cmd", "--digital-bin", "cmd"],
+            vec!["cosim", "--digital-backend", "cmd", old, "cmd"],
+            vec!["cosim", "--ie-report", "--connect", "missing", old, "cmd"],
+            vec!["mc", "--analysis", "cosim", old, "cmd"],
+        ] {
+            let out = b.run(&args);
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                !out.status.success() && err.contains(old) && err.contains(new),
-                "{err}"
-            );
+            assert_eq!(out.status.code(), Some(2), "{args:?} {err}");
+            assert!(err.contains(old), "{args:?} {err}");
         }
     }
     for (source, backend) in [
@@ -6839,18 +6921,21 @@ fn external_runner_precedence_and_missing_diagnostic() {
             .env("XEZIM_BIN", "bad-xezim");
         cmd
     };
-    for flag in ["--digital-bin", "--veryl-runner"] {
-        success(
-            report()
-                .arg(flag)
-                .arg(mock)
-                .env("ZAMS_DIGITAL_BIN", "bad-bin")
-                .output()
-                .unwrap(),
-        );
-    }
+    success(
+        report()
+            .arg("--digital-bin")
+            .arg(mock)
+            .env("ZAMS_DIGITAL_BIN", "bad-bin")
+            .output()
+            .unwrap(),
+    );
     success(report().env("ZAMS_DIGITAL_BIN", mock).output().unwrap());
-    for key in ["ZAMS_VERYL_RUNNER", "ZAMS_SV_BIN"] {
+    for key in [
+        "ZAMS_VERYL_RUNNER",
+        "ZAMS_SV_BIN",
+        "ZAMS_SV_BACKEND",
+        "ZAMS_COSIM_RUNNER_V3",
+    ] {
         let retired = report().env(key, mock).output().unwrap();
         assert_eq!(retired.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&retired.stderr)
@@ -6858,15 +6943,18 @@ fn external_runner_precedence_and_missing_diagnostic() {
     }
     success(
         report()
-            .args(["--sv-backend", "cmd", "--sv-bin"])
+            .args(["--digital-backend", "cmd", "--digital-bin"])
             .arg(mock)
             .env("MOCK_LANGUAGE", "veryl")
             .output()
             .unwrap(),
     );
-    let missing = report().args(["--sv-backend", "cmd"]).output().unwrap();
+    let missing = report()
+        .args(["--digital-backend", "cmd"])
+        .output()
+        .unwrap();
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("cmd backend requires --sv-bin"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cmd backend requires --digital-bin"));
     let missing = report()
         .args(["--digital-backend", "celox"])
         .output()
@@ -6950,7 +7038,7 @@ exec vvp -n image
                 "--event-log",
                 &format!("{}.events", source[1]),
             ])
-            .args(["--sv-backend", "cmd", "--sv-bin", "./wrapper"])
+            .args(["--digital-backend", "sv-cmd", "--digital-bin", "./wrapper"])
             .env("ZAMS_DIGITAL_BIN", "bad-bin")
             .output()
             .unwrap();
@@ -7631,9 +7719,9 @@ done
         let report = ["-o", "run.json"];
         success(b.cosim(
             "inverter.cir",
-            &["--sv-backend", "icarus", "-o", "run.json"],
+            &["--digital-backend", "icarus", "-o", "run.json"],
         ));
-        let peer = ["--sv-backend", "cmd", "--sv-bin", "./peer"];
+        let peer = ["--digital-backend", "sv-cmd", "--digital-bin", "./peer"];
         let out = b.cosim("inverter.cir", &[&peer[..], &report, options].concat());
         assert_eq!(out.status.code(), Some(4), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("SV stopped before exchange at 2 ps"));

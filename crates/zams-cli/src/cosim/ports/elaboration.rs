@@ -70,7 +70,8 @@ pub(super) fn check(
                 &scratch.0.join("check.xezbc"),
                 false,
             ))
-            .env("XEZIM_COV_DB", scratch.0.join("compile-coverage.json"));
+            .env("XEZIM_COV_DB", scratch.0.join("compile-coverage.json"))
+            .env("XEZIM_CACHE_DIR", scratch.0.join("cache"));
     }
     let output = compiler
         .arg(crate::digital::sv_path(&file, is_icarus))

@@ -729,7 +729,6 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--sv",
                 "-f",
                 "--veryl",
-                "--veryl-runner",
                 "--top",
                 "--connect",
                 "--config",

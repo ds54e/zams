@@ -58,9 +58,9 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
     }
     for (backend, bin) in backends {
         let opts = [
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             bin.to_str().unwrap(),
             "--config",
             "views.json",
@@ -303,7 +303,7 @@ module sar #(parameter N=2)(inout norton_net pad[0:N-1]);
     assign pad[1] = norton_thv(1, 2.0, 4.0);
 endmodule"#,
     );
-    b.recording("a.scs", "sar", "icarus", &["--sv-backend", "icarus"]);
+    b.recording("a.scs", "sar", "icarus", &["--digital-backend", "icarus"]);
     let mut wave = b.wave("icarus.zwf");
     assert!((column(&mut wave, "v(aux.p)")[0] - 0.5).abs() < 1e-9);
     assert!((column(&mut wave, "v(p)")[0] - 1.).abs() < 1e-9);
@@ -312,7 +312,12 @@ endmodule"#,
             "a.scs",
             "sar",
             "xezim",
-            &["--xezim-bin", bin.to_str().unwrap()],
+            &[
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                bin.to_str().unwrap(),
+            ],
         );
         for ext in ["zwf", "events"] {
             assert!(

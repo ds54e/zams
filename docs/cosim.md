@@ -146,16 +146,33 @@ Manual `a2d` and `d2a` maps require literal packed bounds. Replace
 `[W:1]` or `[0:W-1]` with the actual indices to avoid `COSIM-WIDTH`.
 A hidden typedef range assumes `[width-1:0]`.
 
+Map each top-level input that declares a default, even when the default
+matches the desired value. The connected driver supplies the value.
+Zams reports `COSIM-INPUT-DEFAULT-UNMAPPED` for an omitted input with a
+default. A disconnected harness pin can read as high impedance.
+
 ## Choose a digital backend
 
 For SV, `--digital-backend auto` tries `zams-xezim` beside the CLI,
-then `zams-xezim` and `xezim` on `PATH` (≥0.11.8), then Icarus.
+then `zams-xezim` and `xezim` on `PATH`, then Icarus. Discovery skips
+candidates whose `-V` probe fails or does not report Xezim 0.12.0 or later.
+Explicit `--digital-backend xezim` checks the same minimum and reports
+`COSIM-XEZIM-VERSION` on a failed or incompatible banner.
+
+Both modes check four RTL results before using Xezim. Stock 0.12.0
+returns incorrect bytes and stops the run with `COSIM-XEZIM-RTL`.
+Install the [patched companion](../tools/zams-cosim-xezim/README.md)
+or a fixed upstream release. Zams caches results by executable SHA-256.
+
 Compile or simulation errors stop the run. Pin Icarus with
 `--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
 and selects Icarus for native Norton ports. See the
 [Xezim guide](../tools/zams-cosim-xezim/README.md) for portable mode.
 Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 `--sync`. Packaged `zams-` runner names take priority on `PATH`.
+For a wrapper that runs the generated SV harness, use
+`--digital-backend sv-cmd --digital-bin PATH`. The wrapper receives
+`-s TOP` followed by the compiler arguments, sources and harness.
 
 | Controller | Options for `zams cosim` | Executable |
 | --- | --- | --- |
@@ -310,7 +327,7 @@ Use `zams_norton_pkg::norton_net` for pads without fixed C. Each enabled
 Thevenin driver requires R > 0. Pass enable directly to `norton_thv` or
 `norton_isrc`. The host supplies the voltage. See the [divider](#do-this-first).
 
-Xezim 0.11.8 still has two limitations. VPI can leave native UDNs at
+Xezim 0.12.0 still has two limitations. VPI can leave native UDNs at
 zero, so `--sync auto` uses SV for these ports unless the tick is 1 fs.
 Unpacked `norton_net` inout arrays can return NaNs in the child module, so
 Zams resolves them locally and passes in the host voltage bits.
@@ -366,7 +383,7 @@ to the filelist that contains them. Zams expands nested lists in place,
 then appends the explicit `--sv` file. For a custom mixed runner use
 `--digital-backend cmd --digital-bin PATH` with a source-only filelist. It
 receives `--lang mixed`, one `--sv-source PATH` per SV file, then the Veryl
-path. Mixed mode rejects legacy runner flags.
+path.
 
 For SystemVerilog, `zams cosim` applies filelist definitions before
 command-line definitions. The last definition of each case-sensitive name

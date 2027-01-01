@@ -29,7 +29,7 @@ impl Peer {
             }
             controller.backend.as_str()
         } else {
-            let backend = Backend::select(flags)?;
+            let backend = session.map.sv_backend(flags)?;
             let (kind, exe) = match &backend {
                 Backend::Sv(DigitalBackend::Icarus(p)) => ("icarus", p),
                 Backend::Sv(DigitalBackend::Cmd(p)) => ("cmd", p),

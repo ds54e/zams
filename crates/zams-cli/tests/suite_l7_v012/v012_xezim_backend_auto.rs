@@ -47,6 +47,7 @@ impl Install {
             &format!(
                 r#"
 if [ "$1" = -V ]; then echo 'xezim version {version}'; exit 0; fi
+if [ "$1" = --no-cache ]; then echo "zams-rtl fc 08 04 f0"; exit 0; fi
 echo 'compile sentinel' >&2"#
             ),
         );
@@ -66,6 +67,8 @@ if [ "$1" = -V ]; then echo 'Icarus Verilog version 12.0 (stable)'; exit 0; fi"#
         let out = Command::new(self.0.join("zams"))
             .current_dir(&self.0)
             .env_clear()
+            .env("TMPDIR", &self.0)
+            .env("XEZIM_CACHE_DIR", self.0.join("xezim-cache"))
             .env("PATH", self.0.join("bin"))
             .args([
                 "cosim",
@@ -112,15 +115,15 @@ fn profile_reports_the_selected_backend_once_and_keeps_stderr_for_diagnostics() 
     };
     i.icarus();
     check("icarus 12.0");
-    i.xezim("zams-xezim", "0.11.8");
-    check("xezim 0.11.8");
+    i.xezim("zams-xezim", "0.12.0");
+    check("xezim 0.12.0");
 }
 
 #[test]
 fn companion_beats_path_and_icarus_and_compile_failure_is_final() {
     let i = Install::new();
-    i.xezim("zams-xezim", "0.11.8");
-    i.xezim("bin/xezim", "0.12.0");
+    i.xezim("zams-xezim", "0.12.0");
+    i.xezim("bin/xezim", "0.13.0");
     i.icarus();
     fs::copy(i.0.join("sar.sv"), i.0.join("sar.v")).unwrap();
     for args in [
@@ -131,7 +134,7 @@ fn companion_beats_path_and_icarus_and_compile_failure_is_final() {
         let error = i.run(args);
         assert!(error.contains("compile sentinel"), "{error}");
         assert_eq!(
-            error.matches("auto-selected xezim 0.11.8").count(),
+            error.matches("auto-selected xezim 0.12.0").count(),
             1,
             "{error}"
         );
@@ -147,14 +150,20 @@ fn verified_path_version_and_runtime_failure_do_not_trigger_retry() {
         "bin/xezim",
         r#"
 case "$1" in
-  -V) echo 'xezim version 0.11.10'; exit 0 ;;
-  --compile) exit 0 ;;
+  -V) echo 'xezim version 0.12.10'; exit 0 ;;
+  --no-cache) echo 'zams-rtl fc 08 04 f0'; exit 0 ;;
+  --compile)
+    [ "$XEZIM_CACHE_DIR" = "${3%/*}/cache" ] || exit 43
+    echo "$XEZIM_CACHE_DIR" > compile-cache
+    exit 0 ;;
 esac
+read -r compile_cache < compile-cache
+[ -n "$XEZIM_CACHE_DIR" ] && [ "$XEZIM_CACHE_DIR" != "$compile_cache" ] || exit 44
 echo 'runtime sentinel' >&2"#,
     );
     i.icarus();
     let error = i.run(&["--sv", "sar.sv"]);
-    assert!(error.contains("auto-selected xezim 0.11.10"), "{error}");
+    assert!(error.contains("auto-selected xezim 0.12.10"), "{error}");
     for detail in ["runtime sentinel", "unexpected EOF", "exited with", "42"] {
         assert!(error.contains(detail), "{error}");
     }
@@ -168,9 +177,21 @@ echo 'runtime sentinel' >&2"#,
 fn absent_old_and_unparseable_xezim_fall_back_to_icarus() {
     let i = Install::new();
     i.icarus();
-    for version in [None, Some("0.11.7"), Some("0.11.8-rc1"), Some("unknown")] {
+    for version in [
+        None,
+        Some("0.11.7"),
+        Some("0.11.99"),
+        Some("0.12.0-rc1"),
+        Some("unknown"),
+    ] {
         if let Some(v) = version {
             i.xezim("bin/xezim", v);
+            let error = i.run(&["--sv", "sar.sv", "--digital-backend", "xezim"]);
+            assert!(
+                error.contains("COSIM-XEZIM-VERSION") && error.contains("0.12.0"),
+                "{error}"
+            );
+            assert_eq!(i.calls(), "bin/xezim -V\n");
         }
         let error = i.run(&["--sv", "sar.sv"]);
         assert!(error.contains("auto-selected icarus 12.0"), "{error}");
@@ -192,7 +213,7 @@ fn incomplete_icarus_and_explicit_only_tools_cannot_satisfy_auto() {
         let error = i.run(&["--sv", "sar.sv"]);
         for text in [
             "COSIM-BACKEND-MISSING",
-            "0.11.8",
+            "0.12.0",
             "iverilog",
             "vvp",
             "install",
@@ -222,7 +243,7 @@ fn incomplete_icarus_and_explicit_only_tools_cannot_satisfy_auto() {
 #[test]
 fn explicit_sv_choices_bypass_discovery() {
     let i = Install::new();
-    i.xezim("zams-xezim", "0.11.8");
+    i.xezim("zams-xezim", "0.12.0");
     i.icarus();
     i.tool("bin/verilator", "");
     i.tool("zams-celox-cosim", "");
@@ -230,7 +251,7 @@ fn explicit_sv_choices_bypass_discovery() {
         ("icarus", "bin/iverilog -g2012"),
         ("verilator", "bin/verilator --cc"),
         ("celox", "zams-celox-cosim --protocol"),
-        ("xezim", "zams-xezim --compile"),
+        ("xezim", "zams-xezim -V\nzams-xezim --compile"),
     ] {
         let error = i.run(&["--sv", "sar.sv", "--digital-backend", backend]);
         assert!(!error.contains("auto-selected"), "{error}");
@@ -241,7 +262,7 @@ fn explicit_sv_choices_bypass_discovery() {
 #[test]
 fn veryl_and_mixed_use_only_their_controller() {
     let i = Install::new();
-    i.xezim("zams-xezim", "0.11.8");
+    i.xezim("zams-xezim", "0.12.0");
     i.icarus();
     for (name, args) in [
         ("veryl", &["--veryl", "core.veryl"][..]),
@@ -279,7 +300,7 @@ fn veryl_and_mixed_use_only_their_controller() {
 #[test]
 fn one_fs_uses_portable_norton_ports_before_vpi_launch() {
     let i = Install::new();
-    i.xezim("zams-xezim", "0.11.8");
+    i.xezim("zams-xezim", "0.12.0");
     fs::write(i.0.join("sar.cir"), "pad\nRp pad 0 4\n.tran 1p 12p\n.end\n").unwrap();
     fs::write(
         i.0.join("map.json"),
@@ -330,4 +351,97 @@ endmodule"#,
     let error = i.run(&["-f", "rtl.f", "--tick", "1fs", "--sync", "vpi"]);
     assert!(error.contains("COSIM-UDN-TERNARY"), "{error}");
     assert_eq!(i.calls(), "zams-xezim -V\n");
+}
+
+#[test]
+fn rtl_probe_caches_by_binary_content_and_rejects_stock_before_compile() {
+    let i = Install::new();
+    i.icarus();
+    let install = |bytes: &str| {
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  -V) echo 'xezim version 0.12.0' ;;
+  --no-cache)
+    [ "$2 $3" = "-s zams_rtl_probe" ] && [ -s "$4" ] || exit 43
+    echo probe >> "${{0%/*}}/probes"
+    echo 'zams-rtl {bytes}' ;;
+  *) echo 'compile sentinel' >&2; exit 42 ;;
+esac
+"#
+        );
+        executable::write(&i.0.join("zams-xezim"), &script).unwrap();
+    };
+    let probes = || fs::read_to_string(i.0.join("probes")).unwrap();
+    let auto = ["--sv", "sar.sv"];
+    let explicit = [
+        "--sv",
+        "sar.sv",
+        "--digital-backend",
+        "xezim",
+        "--digital-bin",
+        "./zams-xezim",
+    ];
+    install("fc 08 04 f0");
+    for args in [&auto[..], &explicit] {
+        let error = i.run(args);
+        assert!(error.contains("compile sentinel"), "{error}");
+    }
+    assert_eq!(probes(), "probe\n");
+
+    // Same path, size and version. Neither auto nor explicit selection may
+    // use the previous pass, compile the design or fall through to Icarus.
+    install("7c 04 10 10");
+    for args in [&explicit[..], &auto] {
+        let error = i.run(args);
+        for want in [
+            "COSIM-XEZIM-RTL",
+            "logical shift width",
+            "function array query scope",
+            "packed member dimensions",
+            "nonblocking packed lane write",
+            "tools/zams-cosim-xezim/build.sh",
+            "fixed upstream",
+        ] {
+            assert!(error.contains(want), "{error}");
+        }
+        assert!(!error.contains("compile sentinel"), "{error}");
+        assert!(i.calls().is_empty());
+    }
+    assert_eq!(probes(), "probe\nprobe\n");
+
+    // Restoring identical contents reuses the first digest across inodes.
+    install("fc 08 04 f0");
+    assert!(i.run(&auto).contains("compile sentinel"));
+    assert_eq!(probes(), "probe\nprobe\n");
+    install("fc 08 04 10");
+    let error = i.run(&auto);
+    assert!(
+        error.contains("nonblocking packed lane write (got 10, expected f0)"),
+        "{error}"
+    );
+    assert!(!error.contains("logical shift width"), "{error}");
+}
+
+#[test]
+fn rtl_probe_requires_one_complete_result_and_successful_exit() {
+    let i = Install::new();
+    for body in [
+        "exit 0",
+        "echo 'zams-rtl fc 08 04 xx'; exit 0",
+        "echo 'zams-rtl fc 08 04 f0'; exit 1",
+        "echo 'zams-rtl 7c 04 10 10'; echo 'zams-rtl fc 08 04 f0'; exit 0",
+    ] {
+        i.tool(
+            "bin/xezim",
+            &format!(
+                r#"
+if [ "$1" = -V ]; then echo 'xezim version 0.12.1'; exit 0; fi
+{body}"#
+            ),
+        );
+        let error = i.run(&["--sv", "sar.sv", "--digital-backend", "xezim"]);
+        assert!(error.contains("COSIM-XEZIM-RTL"), "{error}");
+        assert_eq!(i.calls(), "bin/xezim -V\n");
+    }
 }

@@ -35,8 +35,8 @@ impl Bench {
             "--fst-out",
             &format!("{name}.fst"),
         ]);
-        if !extra.contains(&"--sv-backend") {
-            cmd.args(["--sv-backend", "icarus"]);
+        if !extra.contains(&"--digital-backend") {
+            cmd.args(["--digital-backend", "icarus"]);
         }
         if self.0.join("dut.sp").exists() {
             cmd.args(["--netlist", "dut.sp"]);

@@ -32,7 +32,7 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
         dir,
         "zams_cosim_harness",
         &[&fixtures.join("event_dut.sv"), &wrapper],
-        Some(BoundaryRun::Harness {
+        Some(BoundaryRun {
             stop_fs: stop.0 * 1000,
             check_timescales: Vec::new(),
             include_args: Vec::new(),
@@ -66,7 +66,7 @@ fn scripted_host_icarus_and_cmd() -> Result<()> {
 #[test]
 fn scripted_host_xezim() -> Result<()> {
     if let Some(exe) = xezim::binary() {
-        scripted_host(DigitalBackend::Xezim(exe))?;
+        scripted_host(DigitalBackend::xezim(exe)?)?;
     }
     Ok(())
 }
@@ -144,8 +144,8 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
             ("--sync".into(), "vpi".into()),
             ("--top".into(), "dut".into()),
             ("--sv".into(), source.to_str().unwrap().into()),
-            ("--sv-backend".into(), backend.into()),
-            ("--sv-bin".into(), exe.to_str().unwrap().into()),
+            ("--digital-backend".into(), backend.into()),
+            ("--digital-bin".into(), exe.to_str().unwrap().into()),
         ]);
         let map = Map::parse(
             r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}}}"#,
@@ -375,21 +375,21 @@ fn scalar_trials_share_the_compiled_harness_and_start_with_fresh_latches() -> Re
     let flags = BTreeMap::from([
         ("--sv".into(), source.to_str().unwrap().into()),
         ("--top".into(), "dut".into()),
-        ("--sv-backend".into(), "icarus".into()),
+        ("--digital-backend".into(), "icarus".into()),
         ("--probe".into(), "d(q),v(pad)".into()),
     ]);
-    let map = Map::parse(
-        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
-    )?;
-    let session = Session::new(&flags, map, 4e-12, Clock::from_flags(&flags)?)?;
     let mut backends = vec![flags];
     if let Some(bin) = xezim::binary() {
         let mut xe = backends[0].clone();
-        xe.insert("--sv-backend".into(), "xezim".into());
-        xe.insert("--sv-bin".into(), bin.to_str().unwrap().into());
+        xe.insert("--digital-backend".into(), "xezim".into());
+        xe.insert("--digital-bin".into(), bin.to_str().unwrap().into());
         backends.push(xe);
     }
     for flags in backends {
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+        )?;
+        let session = Session::new(&flags, map, 4e-12, Clock::from_flags(&flags)?)?;
         fs::write(
             &source,
             "`timescale 1ps/1fs
@@ -556,10 +556,18 @@ fn socket_trials(script: &str, map: &str, mode: &str) -> Result<impl Fn() -> Res
     let dir = Scratch::new()?;
     let path = dir.0.join("pad.sp");
     fs::write(&path, "pad\nVdd vdd 0 1\nR1 p 0 1k\n.tran 1p 128p\n.end\n")?;
+    // The test supplies its own socket peer. Only discovery of the native
+    // UDN backend needs a simulator executable.
+    let probe = dir.0.join("version");
+    executable::write(
+        &probe,
+        include_str!("../../tests/support/xezim_discovery.sh"),
+    )?;
     let flags = Flags::from([
         ("--sync".into(), "vpi".into()),
         ("--mode".into(), mode.into()),
-        ("--sv-backend".into(), "xezim".into()),
+        ("--digital-backend".into(), "xezim".into()),
+        ("--digital-bin".into(), probe.to_str().unwrap().into()),
         ("--max-step".into(), "1p".into()),
     ]);
     let decks = [(String::new(), load_deck(&path, &flags)?)];
@@ -613,7 +621,7 @@ def request(body):
         dir,
         "dut",
         &[],
-        Some(BoundaryRun::Harness {
+        Some(BoundaryRun {
             stop_fs: session.stop_fs(),
             check_timescales: vec![],
             include_args: vec![],
@@ -969,8 +977,8 @@ fn vpi_v1_shim_rejects_short_or_whitespace_padded_real_replies() -> Result<()> {
         ("--mode".into(), "sampled".into()),
         ("--top".into(), "dut".into()),
         ("--sv".into(), source.to_str().unwrap().into()),
-        ("--sv-backend".into(), "icarus".into()),
-        ("--sv-bin".into(), "iverilog".into()),
+        ("--digital-backend".into(), "icarus".into()),
+        ("--digital-bin".into(), "iverilog".into()),
     ]);
     let map = Map::parse(
         r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d_real":[{"port":"sense","node":"p"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
@@ -1144,7 +1152,7 @@ else:
 fn vpi_v1_replay_rejects_bad_grants_before_writing_any_bytes() -> Result<()> {
     let flags = Flags::from([
         ("--sync".into(), "vpi".into()),
-        ("--sv-backend".into(), "icarus".into()),
+        ("--digital-backend".into(), "icarus".into()),
     ]);
     let map = Map::parse(
         r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#,

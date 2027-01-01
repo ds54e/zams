@@ -105,9 +105,9 @@ fn floating_dac_and_pump_restore_mid_ramp() {
             &b,
             backend,
             &[
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 exe.to_str().unwrap(),
                 "--restart",
                 "mid.ckpt",

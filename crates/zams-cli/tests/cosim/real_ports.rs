@@ -160,9 +160,9 @@ endmodule"#
                     "sar",
                     &id,
                     &[
-                        "--sv-backend",
+                        "--digital-backend",
                         backend,
-                        "--sv-bin",
+                        "--digital-bin",
                         bin,
                         "--mode",
                         mode,

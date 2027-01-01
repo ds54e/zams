@@ -196,7 +196,7 @@ impl Design {
             &[
                 "--config",
                 "views.json",
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
                 "--ie-report",
                 "--json",
@@ -433,9 +433,9 @@ fn matrix(design: Design, checkpoint: bool) {
                 "liberal",
                 "--threads",
                 threads,
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 bin,
             ];
             let stdout = b.recording("dut.sp", "peer", id, &[&options[..], extra].concat());

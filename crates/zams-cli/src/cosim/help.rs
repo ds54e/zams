@@ -12,8 +12,9 @@ Inputs (mix positional files and flags, one per role)
   --config CONFIG             JSON, amsd or IEEE view and interface-element settings
 
 Digital simulation
-  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
+  --digital-backend icarus|xezim|verilator|veryl|celox|cmd|sv-cmd
                               Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
+                              Xezim requires 0.12.0+. Use sv-cmd for an SV harness wrapper
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --wire-format hex|binary-batch     Default hex. Binary batches require V4 stdio

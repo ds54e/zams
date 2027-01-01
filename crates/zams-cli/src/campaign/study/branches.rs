@@ -42,15 +42,13 @@ impl Plan {
                     }
                     let value = match key {
                         "--netlist" | "--connect" | "--config" | "--sv" | "--veryl" | "-f"
-                        | "--digital-bin" | "--sv-bin" | "--xezim-bin" | "--veryl-runner"
-                        | "--parasitics" | "--sv-include" | "--include-dir" | "-I" => {
-                            super::path(base, &value)?
-                        }
+                        | "--digital-bin" | "--parasitics" | "--sv-include" | "--include-dir"
+                        | "-I" => super::path(base, &value)?,
                         "--threads" | "--top" | "--mode" | "--tick" | "--sync"
-                        | "--digital-backend" | "--sv-backend" | "--digital-engine"
-                        | "--max-step" | "--errpreset" | "--wave-grid" | "--noise-seed"
-                        | "--noise-fmax" | "--noise-fmin" | "--noise-flicker" | "--noise-scale"
-                        | "--probe" | "--min-pulse-ps" | "--define" | "-D" | "--set" | "--temp"
+                        | "--digital-backend" | "--digital-engine" | "--max-step"
+                        | "--errpreset" | "--wave-grid" | "--noise-seed" | "--noise-fmax"
+                        | "--noise-fmin" | "--noise-flicker" | "--noise-scale" | "--probe"
+                        | "--min-pulse-ps" | "--define" | "-D" | "--set" | "--temp"
                         | "--variation" | "--param-seed" | "--runner-a2d" | "--runner-d2a" => value,
                         _ => return Err(format!("unsupported branch option {key}").into()),
                     };

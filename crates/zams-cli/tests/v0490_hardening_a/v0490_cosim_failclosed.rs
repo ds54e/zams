@@ -133,7 +133,7 @@ fn run(b: &Bench, fault: &str, extra: &[&str], reason: &str) -> json::Json {
     b.put("fault", fault);
     b.put("pids", "");
     let backend = if fault.starts_with("sv_") {
-        ["--sv-backend", "cmd", "--sv-bin"]
+        ["--digital-backend", "sv-cmd", "--digital-bin"]
     } else {
         ["--digital-backend", "cmd", "--digital-bin"]
     };

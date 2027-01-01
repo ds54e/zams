@@ -500,7 +500,14 @@ fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
     let mut baseline = None;
     for (backend, bin) in backends() {
         let flags = [
-            &["--sv-backend", backend, "--sv-bin", &bin, "--probe", PROBES][..],
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                &bin,
+                "--probe",
+                PROBES,
+            ][..],
             NOISE,
         ]
         .concat();
@@ -688,7 +695,11 @@ fn fatal_dies_keep_their_row_and_schema_errors_leave_stdout_empty() {
     ];
     let mut baseline = None;
     for (backend, bin) in backends() {
-        let flags = [&flags[..], &["--sv-backend", backend, "--sv-bin", &bin]].concat();
+        let flags = [
+            &flags[..],
+            &["--digital-backend", backend, "--digital-bin", &bin],
+        ]
+        .concat();
         let out = mc(&b, "24", "20", &flags);
         let errors = String::from_utf8_lossy(&out.stderr).into_owned();
         let json = success(out);
@@ -772,9 +783,9 @@ fn vpi_peer_exit_before_banner_aborts_the_entire_mc_job() {
         &[
             "--sync",
             "vpi",
-            "--sv-backend",
+            "--digital-backend",
             "icarus",
-            "--sv-bin",
+            "--digital-bin",
             "./compiler",
         ],
     );
@@ -796,7 +807,7 @@ fn one_compile_and_bounded_parent_rss_through_256_isolated_trials() {
 
     for (backend, bin) in backends() {
         let b = bench();
-        // Every invocation records its parent zams process's high-water RSS.
+        // Only trial launches count toward the parent RSS samples.
         // A wrapper delegates to the real compiled simulator for all 256 dies.
         let compile = r#"echo compile >> "$here/builds""#;
         let sample = r#"awk -v dir="$TMPDIR" '/^VmHWM:/ {print $2, dir}' "/proc/$PPID/status" >> "$here/starts""#;
@@ -812,13 +823,23 @@ fn one_compile_and_bounded_parent_rss_through_256_isolated_trials() {
             script("vvp", &format!("{sample}\nexec vvp \"$@\""));
         } else {
             symlink(bin, b.0.join("xezim")).unwrap();
-            script("compiler", &format!("if [ \"$1\" = --compile ]; then {compile}; else {sample}; fi\nexec \"$here/xezim\" \"$@\""));
+            script(
+                "compiler",
+                &format!(
+                    r#"case "$1" in
+  -V|--no-cache) ;;
+  --compile) {compile} ;;
+  *) {sample} ;;
+esac
+exec "$here/xezim" "$@""#
+                ),
+            );
         }
         let flags = [
             &[
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 "./compiler",
                 "--probe",
                 PROBES,
@@ -1188,7 +1209,7 @@ fn qualified_source_checks_hierarchical_and_island_owners() {
 fn final_voltage_probes_preserve_case_and_differential_columns() {
     let b = bench();
     let flags = [
-        "--sv-backend",
+        "--digital-backend",
         "icarus",
         "--probe",
         "V(VDD),v(die),v(VDD,die),d(drive)",

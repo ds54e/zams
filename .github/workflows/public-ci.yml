@@ -412,14 +412,15 @@ jobs:
           ZAMS_REQUIRE_XEZIM: "1"
         run: |
           set -euo pipefail
+          version=$(jq -er .version tools/zams-cosim-xezim/PIN.json)
           banner=$("$XEZIM_BIN" -V)
-          test "${banner%%$'\n'*}" = "xezim version 0.11.8"
+          test "${banner%%$'\n'*}" = "xezim version $version"
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim -- long_mixed_timescale_xezim xezim_rtl::
           cp target/debug/zams "$RUNNER_TEMP/zams"
           "$RUNNER_TEMP/zams" cosim --digital-backend auto --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar --connect crates/zams-cli/tests/cosim/map.json \
             --wave-out "$RUNNER_TEMP/sar.zwf" --event-log "$RUNNER_TEMP/sar.events" 2>&1 | tee "$RUNNER_TEMP/sar.log"
-          grep -Fx 'zams: auto-selected xezim 0.11.8' "$RUNNER_TEMP/sar.log"
+          grep -Fx "zams: auto-selected xezim $version" "$RUNNER_TEMP/sar.log"
           grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
 
   test-macos:

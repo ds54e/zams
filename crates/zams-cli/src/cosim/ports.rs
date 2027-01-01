@@ -89,7 +89,7 @@ pub(crate) fn tokens(mut src: &str) -> Vec<&str> {
 }
 
 // Find a delimiter outside dimensions, parameter expressions and concatenations.
-fn boundary(words: &[&str], stops: &[&str]) -> usize {
+pub(super) fn boundary(words: &[&str], stops: &[&str]) -> usize {
     let mut depth = 0usize;
     words
         .iter()
@@ -547,7 +547,7 @@ fn matches_shape(dim: &[&str], size: usize, header: &[&str]) -> bool {
     }
 }
 
-// Xezim 0.11.8 still resolves unpacked norton_net inouts in the parent but
+// Xezim 0.12.0 still resolves unpacked norton_net inouts in the parent but
 // returns NaNs on child reads. Resolve locally and pass host voltage bits.
 fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) -> Result<String> {
     use std::fmt::Write;
@@ -576,18 +576,18 @@ fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) ->
     Ok(inputs)
 }
 
-struct PortRef<'a> {
+struct PortRef<'w, 'a> {
     external: &'a str,
-    select: &'a [&'a str],
+    select: &'w [&'a str],
     single: bool,
 }
 
 // A non-ANSI .external({a[bit], b}) refers to a and b. Keep selects
 // with their net, without treating identifiers inside them as ports.
-fn record_port_refs<'a>(
-    internal: &mut BTreeMap<&'a str, Vec<PortRef<'a>>>,
+fn record_port_refs<'w, 'a>(
+    internal: &mut BTreeMap<&'a str, Vec<PortRef<'w, 'a>>>,
     name: &'a str,
-    port: &'a [&'a str],
+    port: &'w [&'a str],
 ) -> bool {
     let expression = match port {
         [".", _, "(", expression @ .., ")"] => expression,
@@ -657,7 +657,7 @@ fn check_labels((left, right): (i128, i128), width: usize) -> Result<()> {
     Ok(())
 }
 
-impl PortRef<'_> {
+impl PortRef<'_, '_> {
     // Check resolved selects against the declaration, including ascending
     // and shifted buses. Leave unresolved expressions to SV elaboration.
     fn check_select(
@@ -781,10 +781,38 @@ pub(super) enum Crossing {
 
 #[derive(Default, Debug)]
 struct Checked<'a> {
+    input_defaults: BTreeSet<&'a str>,
+    initializers: Vec<&'a str>,
+    body_defaults: bool,
     inferred: BTreeMap<String, Crossing>,
     ranges: BTreeMap<String, (i128, i128)>,
     lower: Vec<(&'a str, String)>,
     real: BTreeSet<String>,
+}
+
+// ACMI inference, host label lookup and pad lowering use partial maps.
+// Check defaults only once all connections to the selected top are known.
+impl Checked<'_> {
+    fn check_defaults(
+        &self,
+        top: &str,
+        mapped: &Mappings<'_>,
+        bindings: Option<&str>,
+    ) -> Result<()> {
+        for &name in &self.input_defaults {
+            let bound = match bindings {
+                Some(specs) => specs.split_ascii_whitespace().any(|spec| {
+                    spec.split_once(':')
+                        .is_some_and(|(pins, _)| pins.split(',').any(|pin| pin == name))
+                }),
+                None => mapped.get(name).is_some_and(|entry| entry.1 == "input"),
+            };
+            if !bound {
+                return Err(format!("COSIM-INPUT-DEFAULT-UNMAPPED: explicitly map input {top}.{name} with a default value").into());
+            }
+        }
+        Ok(())
+    }
 }
 
 type Mappings<'a> = BTreeMap<&'a str, (&'a str, &'a str, usize)>;
@@ -950,6 +978,7 @@ fn inspect_module<'a>(
         };
 
         let mut internal = BTreeMap::new();
+        let mut unbound = BTreeMap::new();
         let mut declared = BTreeSet::new();
         if let Some(header) = rest.strip_prefix(&["("]) {
             let end = boundary(header, &[")"]);
@@ -997,12 +1026,18 @@ fn inspect_module<'a>(
                         return Err(format!("COSIM-DIRECTION: empty alias {top}.{name}").into());
                     }
                     if !ansi {
-                        if (inventory.is_some()
+                        if inventory.is_some()
                             || mapped.contains_key(name)
-                            || udn.contains_key(name))
-                            && !record_port_refs(&mut internal, name, port)
+                            || udn.contains_key(name)
                         {
-                            return Err(format!("COSIM-DIRECTION: empty alias {top}.{name}").into());
+                            if !record_port_refs(&mut internal, name, port) {
+                                return Err(
+                                    format!("COSIM-DIRECTION: empty alias {top}.{name}").into()
+                                );
+                            }
+                        } else {
+                            // Even an unused alias can refer to an input with a default.
+                            record_port_refs(&mut unbound, name, port);
                         }
                         continue;
                     }
@@ -1026,7 +1061,12 @@ fn inspect_module<'a>(
                         lowered = false;
                     }
                     let ic = kind.first() == Some(&"interconnect");
-                    let dimension = tail.get(pos + 1..).unwrap_or_default();
+                    let suffix = &tail[pos + 1..];
+                    let (dimension, initializer) = suffix.split_at(boundary(suffix, &["="]));
+                    if direction == "input" && !initializer.is_empty() && leaf.is_none() {
+                        checked.input_defaults.insert(name);
+                        checked.initializers.extend_from_slice(initializer);
+                    }
                     if let Some(ports) = &mut inventory {
                         ports.record(name, direction, kind, dimension, &ranges)?;
                         continue;
@@ -1157,7 +1197,11 @@ fn inspect_module<'a>(
         // may reuse a DUT port's name with a different direction.
         // Non-ANSI ports can split the direction and data declarations
         // (output y; real y;). Resolve both before choosing the adapter.
-        let mut rest = if internal.is_empty() { &[][..] } else { rest };
+        let mut rest = if internal.is_empty() && unbound.is_empty() {
+            &[][..]
+        } else {
+            rest
+        };
         let mut ranges = Ranges::new(words, top, parameters, rest);
         let mut directions = BTreeMap::new();
         let mut real_data = BTreeSet::new();
@@ -1211,6 +1255,14 @@ fn inspect_module<'a>(
                             // not part of the type inherited by the next port.
                             if pos > 0 {
                                 kind = &decl[..pos];
+                            }
+                            if word == "input" && decl.get(pos + 1) == Some(&"=") {
+                                let pins = internal.get(name).into_iter().chain(unbound.get(name));
+                                for pin in pins.flatten() {
+                                    checked.input_defaults.insert(pin.external);
+                                }
+                                checked.initializers.extend_from_slice(&decl[pos + 1..]);
+                                checked.body_defaults = true;
                             }
                             if let Some(externals) = internal.get(name) {
                                 for pin in externals {
@@ -1393,29 +1445,6 @@ fn contains_driver(branch: &[&str], names: &BTreeSet<&str>) -> bool {
     })
 }
 
-/// Both older and current Xezim releases support `-V`.
-fn xezim_version(bin: &Path) -> Option<(u32, u32, u32)> {
-    let output = crate::env_compat::child_command(bin)
-        .arg("-V")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_xezim_version(std::str::from_utf8(&output.stdout).ok()?)
-}
-
-fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
-    let version = banner.lines().next()?.strip_prefix("xezim version ")?;
-    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
-    }
-    let mut parts = version.split('.');
-    let mut number = || parts.next()?.parse().ok();
-    let version = (number()?, number()?, number()?);
-    parts.next().is_none().then_some(version)
-}
-
 // Native UDN elaboration can discard extra positional arguments. Count
 // top-level arguments on the preprocessed tokens before backend dispatch.
 fn check_norton_calls(words: &[&str]) -> Result<()> {
@@ -1452,9 +1481,8 @@ fn check_norton_calls(words: &[&str]) -> Result<()> {
     Ok(())
 }
 
-// Before Xezim 0.11.8 (#1861), a struct conditional could silently
-// collapse to all-zero (a legal HIZ). Portable lowering needs direct calls.
-fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Result<()> {
+// Portable lowering can only decompose direct driver calls.
+fn reject_struct_conditionals(words: &[&str]) -> Result<()> {
     if !words.contains(&"?") {
         return Ok(());
     }
@@ -1467,13 +1495,6 @@ fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Re
         let (yes, rest) = tail.split_at(branch_end(tail));
         let no = rest.strip_prefix(&[":"]).unwrap_or_default();
         if contains_driver(yes, &names) || contains_driver(&no[..branch_end(no)], &names) {
-            // Probe the selected executable only for a struct-valued conditional.
-            if native_xezim
-                .and_then(xezim_version)
-                .is_some_and(|version| version >= (0, 11, 8))
-            {
-                return Ok(());
-            }
             return Err("COSIM-UDN-TERNARY: pass enable to norton_thv or norton_isrc instead of selecting struct drivers with ?:".into());
         }
     }
@@ -1589,11 +1610,12 @@ fn preprocess(
         }
         Backend::Sv(DigitalBackend::Xezim(bin)) => {
             let mut cmd = crate::env_compat::child_command(bin);
-            cmd.arg("--preprocess");
+            cmd.arg("--preprocess")
+                .env("XEZIM_CACHE_DIR", dir.join("cache"));
             cmd
         }
         Backend::Sv(DigitalBackend::Cmd(_)) => {
-            return Err("SV port validation under --digital-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
+            return Err("SV port validation under --digital-backend sv-cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
         }
     };
     zams_cli::env_compat::set_child_temp_dir(&mut cpp, crate::compile::tool_path(dir).as_ref());
@@ -1685,9 +1707,10 @@ pub(super) fn inspect_sources<T>(
 pub(super) fn inspect_project<T>(
     flags: &super::Flags,
     includes: &[PathBuf],
+    map: &Map,
     inspect: impl FnOnce(&[&str]) -> Result<T>,
 ) -> Result<T> {
-    let backend = Backend::select(flags)?;
+    let backend = map.sv_backend(flags)?;
     let (project, args) = super::sv_project(flags, includes, &backend)?;
     inspect_sources(&project, &backend, args, |_, words, _| inspect(words))
 }
@@ -1705,7 +1728,7 @@ pub(super) fn top_port_list<'a>(words: &'a [&'a str], top: &str) -> Result<Optio
 pub(super) fn infer<'a>(
     flags: &super::Flags,
     includes: &[PathBuf],
-    controller: Option<&super::controller::Controller>,
+    map: &Map,
     names: impl Iterator<Item = (&'a str, usize)>,
 ) -> Result<BTreeMap<String, Crossing>> {
     let mut mapped = Mappings::new();
@@ -1729,14 +1752,14 @@ pub(super) fn infer<'a>(
         };
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
     };
-    if let Some(controller) = controller {
+    if let Some(controller) = &map.controller {
         if controller.companion && mapped.keys().any(|name| name.contains('.')) {
             let path = controller.celox_source().ok_or("COSIM-ACMI-BACKEND: Celox and Veryl runners require top-level ports or a direct Celox SV stub in one file")?;
             return infer(&tokens(&read_sv(path)?));
         }
         return infer(&tokens(&controller.interface()?));
     }
-    inspect_project(flags, includes, infer)
+    inspect_project(flags, includes, map, infer)
 }
 
 pub(super) fn validate(
@@ -1752,14 +1775,10 @@ pub(super) fn validate(
         include_args,
         |source, words, confirm_scales| {
             if !map.udn_shapes.is_empty() {
-                let native_xezim = match backend {
-                    Backend::Sv(DigitalBackend::Xezim(bin)) if !map.portable_udn => {
-                        Some(bin.as_path())
-                    }
-                    _ => None,
-                };
                 check_norton_calls(words)?;
-                reject_struct_conditionals(words, native_xezim)?;
+                if map.portable_udn {
+                    reject_struct_conditionals(words)?;
+                }
             }
             let mut validated =
                 validate_ports(source.inputs, words, confirm_scales, top, map, backend)?;
@@ -1865,6 +1884,19 @@ fn mappings(map: &Map) -> Mappings<'_> {
     mapped
 }
 
+// Scalar controller and report paths otherwise skip declaration checks.
+// Also recognize non-ANSI declarations in the selected module body.
+fn may_have_defaults(words: &[&str], top: &str) -> Result<bool> {
+    let Some(Some(decl)) = hierarchy::modules(words).get(top).copied() else {
+        return Ok(false);
+    };
+    let (_, ports, body) = hierarchy::module_parts(decl)?;
+    Ok(ports.contains(&"=")
+        || body
+            .split(|w| *w == ";")
+            .any(|item| item.starts_with(&["input"]) && item.contains(&"=")))
+}
+
 // V4 only carries widths. Validate the mapped SV buses using the same
 // declaration walk as a native harness, ignoring unrelated port shapes.
 pub(super) fn controller_ranges(
@@ -1872,7 +1904,8 @@ pub(super) fn controller_ranges(
     flags: &super::Flags,
     includes: &[PathBuf],
 ) -> Result<BTreeMap<String, (i128, i128)>> {
-    let mut buses = mappings(map);
+    let mapped = mappings(map);
+    let mut buses = mapped.clone();
     buses.retain(|name, (kind, _, width)| {
         let option = match *kind {
             "a2d" => "--runner-a2d",
@@ -1889,40 +1922,56 @@ pub(super) fn controller_ranges(
             })
     });
     let top = &flags["--top"];
-    if buses.is_empty() || super::stim::veryl_top(flags, top)? {
+    if super::stim::veryl_top(flags, top)? {
         return Ok(BTreeMap::new());
     }
     let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
     let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    Ok(check_ports(&words, top, &buses, &BTreeMap::new(), false)?.ranges)
+    // External V4 controllers may consume a non-SV project (e.g. VHDL).
+    if buses.is_empty() && !may_have_defaults(&words, top)? {
+        return Ok(BTreeMap::new());
+    }
+    let checked = check_ports(&words, top, &buses, &BTreeMap::new(), false)?;
+    checked.check_defaults(top, &mapped, flags.get("--runner-a2d").map(String::as_str))?;
+    Ok(checked.ranges)
 }
 
-// A dry run has no later harness validation. Keep literal declarations
-// inspectable offline, and expand macros only when needed to label a bus.
+// A dry run has no later harness validation. Inspect literal declarations
+// offline and expand directives before choosing the active top.
 pub(super) fn check_report(
     map: &Map,
     flags: &super::Flags,
     includes: &[PathBuf],
 ) -> Result<BTreeMap<String, (i128, i128)>> {
+    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
+    if inputs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    let expand = needs_preprocessing(&words);
     let check = |words: &[&str]| -> Result<_> {
         let top = match flags.get("--top") {
             Some(top) => top.as_str(),
             None => inventory::infer_single_top(words)?,
         };
-        Ok(check_ports(words, top, &mappings(map), &map.udn_shapes, false)?.ranges)
+        // Scalar reports with a deck or inferred top can use a hierarchical
+        // scope. Only require a module here when it declares a default.
+        if !map.has_logic_bus()
+            && (flags.contains_key("--netlist") || !flags.contains_key("--top") || expand)
+            && !may_have_defaults(words, top)?
+        {
+            return Ok(BTreeMap::new());
+        }
+        let mapped = mappings(map);
+        let checked = check_ports(words, top, &mapped, &map.udn_shapes, false)?;
+        checked.check_defaults(top, &mapped, None)?;
+        Ok(checked.ranges)
     };
-    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
-    if inputs.is_empty() || (!flags.contains_key("--top") && !map.has_logic_bus()) {
-        return Ok(BTreeMap::new());
+    if expand {
+        inspect_project(flags, includes, map, check)
+    } else {
+        check(&words)
     }
-    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    if !needs_preprocessing(&words) {
-        return check(&words);
-    }
-    if !map.has_logic_bus() {
-        return Ok(BTreeMap::new());
-    }
-    inspect_project(flags, includes, check)
 }
 
 fn validate_ports(
@@ -1935,26 +1984,51 @@ fn validate_ports(
 ) -> Result<Validated> {
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
+    let checked = check_ports(words, top, &mapped, udn, map.portable_udn)?;
+    checked.check_defaults(top, &mapped, None)?;
     let Checked {
         lower,
         real,
         ranges,
+        input_defaults,
+        body_defaults,
         ..
-    } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
+    } = checked;
+    // Verilator rejects input defaults and Icarus rejects them in non-ANSI
+    // declarations. Remove only mapped initializers in the scratch copy.
+    let strip_defaults = !input_defaults.is_empty()
+        && match backend {
+            Backend::Verilator(_) => true,
+            Backend::Sv(DigitalBackend::Icarus(_)) => body_defaults,
+            _ => false,
+        };
     // Lower mapped drivers in a scratch copy of the selected top.
     // Keep original directives (preprocessing consumes timescales).
     let mut lowered = BTreeMap::new();
-    if !lower.is_empty() {
+    if !lower.is_empty() || strip_defaults {
         // Only locate edits here. Directions were checked after preprocessing.
         mapped.retain(|_, entry| entry.0 == "inout");
         let (index, original) = inputs
             .iter()
             .enumerate()
             .find_map(|(index, src)| {
-                let original = check_ports(&tokens(src), top, &mapped, udn, map.portable_udn).ok()?.lower;
-                (original == lower).then_some((index, original))
+                let original = check_ports(&tokens(src), top, &mapped, udn, map.portable_udn).ok()?;
+                if original.lower != lower {
+                    return None;
+                }
+                let mut edits = original.lower;
+                if strip_defaults {
+                    if original.input_defaults != input_defaults {
+                        return None;
+                    }
+                    lower::replace(&mut edits, &original.initializers, String::new());
+                }
+                Some((index, edits))
             })
             .ok_or_else(|| {
+                if strip_defaults && lower.is_empty() {
+                    return "input default lowering requires literal declarations in the top source".to_owned();
+                }
                 let code = if mapped.is_empty() { "COSIM-UDN-PORT" } else { "COSIM-INOUT" };
                 format!("{code}: lowering requires literal pad declarations and drivers in the top source")
             })?;
@@ -2249,6 +2323,45 @@ mod tests {
                 "d2a_real":[{"port":"y","r_ohm":10,"node":"b"}]
             }}}"#,
         )?;
+        let defaulted =
+            "module model(input [63:0] x = {32'd2,32'd3}, output [63:0] y = 0); endmodule";
+        let backend = Backend::Verilator("verilator".into());
+        let ports = validate_ports(
+            &[defaulted.into()],
+            &tokens(defaulted),
+            false,
+            "model",
+            &map,
+            &backend,
+        )?;
+        assert_eq!(
+            tokens(&ports.lowered[&0]),
+            tokens("module model(input [63:0] x, output [63:0] y = 0); endmodule")
+        );
+        let non_ansi = "module model(x,y); input [63:0] x=0; output [63:0] y; endmodule";
+        let ports = validate_ports(
+            &[non_ansi.into()],
+            &tokens(non_ansi),
+            false,
+            "model",
+            &map,
+            &backend,
+        )?;
+        assert_eq!(
+            tokens(&ports.lowered[&0]),
+            tokens(&non_ansi.replace("x=0", "x"))
+        );
+        for extra in ["rst = 1", "input logic rst = 1'b0", "input real rst = 1.0"] {
+            let src = format!("module model(input [63:0] x, {extra}, output [63:0] y); endmodule");
+            let err = validate_ports(&[], &tokens(&src), false, "model", &map, &backend)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("COSIM-INPUT-DEFAULT-UNMAPPED: explicitly map input model.rst"),
+                "{err}"
+            );
+        }
         let src = "module model(input [63:0] x, output [63:0] y); endmodule";
         let backend = Backend::Verilator("verilator".into());
         let ports = validate_ports(&[], &tokens(src), false, "model", &map, &backend)?;
@@ -2269,13 +2382,14 @@ mod tests {
 
     #[test]
     fn xezim_release_requires_a_complete_numeric_banner() {
+        use crate::digital::parse_xezim_version;
         assert_eq!(
-            parse_xezim_version("xezim version 0.11.8\ngit 535e2ee\ntag 0.11.8\n"),
-            Some((0, 11, 8))
+            parse_xezim_version("xezim version 0.12.0\ngit aeb82d3\ntag 0.12.0\n"),
+            Some((0, 12, 0))
         );
         assert_eq!(
-            parse_xezim_version("xezim version 0.11.10"),
-            Some((0, 11, 10))
+            parse_xezim_version("xezim version 0.12.10"),
+            Some((0, 12, 10))
         );
         assert_eq!(
             parse_xezim_version("xezim version 0.11.7"),
@@ -2284,10 +2398,10 @@ mod tests {
         for banner in [
             "",
             "other version 1.0.0",
-            "xezim version unknown\ntag 0.11.8",
+            "xezim version unknown\ntag 0.12.0",
             "xezim version 0.12",
-            "xezim version 0.11.8-rc1",
-            "xezim version 0.11.8.1",
+            "xezim version 0.12.0-rc1",
+            "xezim version 0.12.0.1",
         ] {
             assert_eq!(parse_xezim_version(banner), None, "{banner}");
         }
@@ -2306,7 +2420,7 @@ mod tests {
             "assign p = sel ? a ? b : c : zams_norton_pkg::norton_isrc(1, i);",
             "assign p = f(3, a ? b[7:0] : (en ? norton_host(v) : c), 4);",
         ] {
-            let err = reject_struct_conditionals(&tokens(src), None).unwrap_err();
+            let err = reject_struct_conditionals(&tokens(src)).unwrap_err();
             assert!(err.to_string().contains("COSIM-UDN-TERNARY"), "{src}");
         }
         for src in [
@@ -2315,7 +2429,7 @@ mod tests {
             "norton_net p[0:1]; assign p[0] = norton_host(sel ? p[1].V : f(a, b));",
             "assign p = f(a ? b : c, norton_thv(1,v,r));",
         ] {
-            reject_struct_conditionals(&tokens(src), None).unwrap();
+            reject_struct_conditionals(&tokens(src)).unwrap();
         }
     }
 

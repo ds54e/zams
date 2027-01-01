@@ -70,20 +70,16 @@ fn run(b: &Bench, backend: &str, mode: &str, flags: &[&str], code: i32) -> Strin
         mode,
         "--json",
     ]);
-    if backend == "legacy" {
-        cmd.args(["--sv-backend", "cmd", "--sv-bin", "./must-not-run"]);
-    } else {
-        cmd.args(["--digital-backend", backend]);
-        match backend {
-            "xezim" => {
-                cmd.arg("--digital-bin").arg(xezim::binary().unwrap());
-            }
-            "cmd" => {
-                cmd.args(["--digital-bin", "./must-not-run"]);
-            }
-            "verilator" => verilator::configure(&mut cmd),
-            _ => {}
+    cmd.args(["--digital-backend", backend]);
+    match backend {
+        "xezim" => {
+            cmd.arg("--digital-bin").arg(xezim::binary().unwrap());
         }
+        "sv-cmd" | "cmd" => {
+            cmd.args(["--digital-bin", "./must-not-run"]);
+        }
+        "verilator" => verilator::configure(&mut cmd),
+        _ => {}
     }
     let out = cmd.args(flags).output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
@@ -468,7 +464,7 @@ fn floating_controls_and_uninitialized_latches_never_pass() {
 #[test]
 fn masked_and_opaque_peers_must_prove_the_requested_slots() {
     let b = bench();
-    for backend in ["legacy", "cmd"] {
+    for backend in ["sv-cmd", "cmd"] {
         let doc = run(&b, backend, "sampled", &[], 3);
         assert!(doc.contains("BACKEND_LACKS_4STATE_POWER"), "{doc}");
         assert!(!b.0.join("cosim.zwf").exists());

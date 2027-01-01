@@ -444,9 +444,6 @@ pub(super) fn source_inputs(
         "--restart",
         "--veryl",
         "--digital-bin",
-        "--sv-bin",
-        "--xezim-bin",
-        "--veryl-runner",
         "--parasitics",
         "--dspf",
     ] {

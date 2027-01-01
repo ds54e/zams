@@ -357,7 +357,12 @@ fn top_ports(words: &[&str], top: &str) -> Result<Option<BTreeMap<String, usize>
     };
     let mut ports = BTreeMap::new();
     let mut packed = 0;
-    for declaration in declarations.split(|w| *w == ",") {
+    let mut rest = declarations;
+    while !rest.is_empty() {
+        let comma = ports::boundary(rest, &[","]);
+        let declaration = &rest[..comma];
+        rest = rest.get(comma + 1..).unwrap_or_default();
+        let declaration = &declaration[..ports::boundary(declaration, &["="])];
         let range = |n: &str| -> Result<usize> {
             n.parse::<usize>()
                 .ok()
@@ -397,11 +402,11 @@ fn top_ports(words: &[&str], top: &str) -> Result<Option<BTreeMap<String, usize>
 pub(super) fn discover(
     flags: &crate::cosim::Flags,
     includes: &[std::path::PathBuf],
-    controller: Option<&crate::cosim::controller::Controller>,
+    map: &super::Map,
 ) -> Result<BTreeMap<String, usize>> {
     let top = flags.get("--top").ok_or("auto_connect requires --top")?;
-    let Some(controller) = controller else {
-        return ports::inspect_project(flags, includes, |words| {
+    let Some(controller) = &map.controller else {
+        return ports::inspect_project(flags, includes, map, |words| {
             top_ports(words, top)?.ok_or_else(|| {
                 format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into()
             })

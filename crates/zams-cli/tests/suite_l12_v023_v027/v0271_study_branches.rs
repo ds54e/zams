@@ -51,7 +51,7 @@ fn manifest(names: &[usize]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        r#"{{"schema":"zams.branches/1","checkpoint":"image","cosim":{{"--netlist":"dut.sp","--sv":"dut.sv","--connect":"map.json","--top":"sar","--sv-backend":"icarus"}},"branches":[{branches}]}}"#
+        r#"{{"schema":"zams.branches/1","checkpoint":"image","cosim":{{"--netlist":"dut.sp","--sv":"dut.sv","--connect":"map.json","--top":"sar","--digital-backend":"icarus"}},"branches":[{branches}]}}"#
     )
 }
 fn run(b: &Bench, names: &[usize], out: &str, threads: &str, code: i32) -> String {

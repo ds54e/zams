@@ -23,7 +23,12 @@ fn split_real(mode: &str) {
         let b = mixed_fixture();
         let options = ["--mode", mode, "--tick", tick];
         for (writer, bin) in &peers {
-            let backend = ["--sv-backend", writer, "--sv-bin", bin.to_str().unwrap()];
+            let backend = [
+                "--digital-backend",
+                writer,
+                "--digital-bin",
+                bin.to_str().unwrap(),
+            ];
             for sync in ["sv", "vpi"] {
                 let id = format!("{writer}-{sync}");
                 let flags = ["--sync", sync, "--save-at", "6ps", "--save-state", &id];
@@ -48,9 +53,9 @@ fn split_real(mode: &str) {
             let flags = [
                 "--sync",
                 "auto",
-                "--sv-backend",
+                "--digital-backend",
                 reader,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
                 "--restart",
                 &format!("{writer}-vpi"),
@@ -105,9 +110,9 @@ endmodule"
                     mode,
                     "--sync",
                     "vpi",
-                    "--sv-backend",
+                    "--digital-backend",
                     backend,
-                    "--sv-bin",
+                    "--digital-bin",
                     bin.to_str().unwrap(),
                     "--wave-out",
                     &format!("w{count}"),
@@ -170,9 +175,9 @@ endmodule"#,
         let flags = [
             "--sync",
             "vpi",
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             bin.to_str().unwrap(),
         ];
         b.recording("pad.sp", "sar", backend, &[&args[..], &flags].concat());
@@ -194,9 +199,9 @@ fn unsupported_sync_and_missing_or_broken_compiler_fail_closed() {
                 "sampled",
                 "--sync",
                 "vpi",
-                "--sv-backend",
-                "cmd",
-                "--sv-bin",
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
                 "/bin/true",
             ],
             "cmd",
@@ -215,7 +220,7 @@ fn unsupported_sync_and_missing_or_broken_compiler_fail_closed() {
                 .split_whitespace(),
         )
         .args(["--mode", "sampled", "--sync", "vpi"])
-        .args(["--sv-backend", "icarus", "--sv-bin", "iverilog"]);
+        .args(["--digital-backend", "icarus", "--digital-bin", "iverilog"]);
     let out = cmd.env("PATH", &b.0).output().unwrap();
     assert!(
         !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cc"),
@@ -276,9 +281,9 @@ endmodule"#,
             "vpi",
             "--tick",
             "10fs",
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             bin.to_str().unwrap(),
         ];
         let report = b.recording("pad.sp", "sar", backend, &options);
@@ -302,9 +307,9 @@ fn event_oscillation_before_open_and_split_feedback_fail_closed() {
         let options = [
             "--sync",
             "vpi",
-            "--sv-backend",
+            "--digital-backend",
             backend,
-            "--sv-bin",
+            "--digital-bin",
             bin.to_str().unwrap(),
         ];
         let b = Bench::new();
@@ -372,9 +377,9 @@ endmodule"#,
             let args = [
                 "--mode",
                 mode,
-                "--sv-backend",
+                "--digital-backend",
                 backend,
-                "--sv-bin",
+                "--digital-bin",
                 bin.to_str().unwrap(),
             ];
             let save = ["--sync", "vpi", "--save-at", "1ps", "--save-state", "image"];
@@ -414,9 +419,9 @@ fn sampled_sv_unsettled_before_open_is_an_oscillation() {
         &[
             "--mode",
             "sampled",
-            "--sv-backend",
-            "cmd",
-            "--sv-bin",
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
             "./peer",
         ],
     );
@@ -487,9 +492,9 @@ def reply():
             "event",
             "--sync",
             "vpi",
-            "--sv-backend",
+            "--digital-backend",
             "icarus",
-            "--sv-bin",
+            "--digital-bin",
             "./compiler",
             "--max-step",
             "1p",
@@ -607,7 +612,7 @@ fn delta_case(dut: &str, expected: Option<&str>) {
     b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"en","node":"en"}],"d2a":[{"port":"qb","node":"qb"},{"port":"q","node":"q"}]}}}"#);
     b.put("dut.sv", dut);
     for sync in ["sv", "vpi"] {
-        let out = b.cosim("delta.sp", &["--sync", sync, "--sv-backend", "icarus"]);
+        let out = b.cosim("delta.sp", &["--sync", sync, "--digital-backend", "icarus"]);
         let err = String::from_utf8_lossy(&out.stderr);
         if let Some(pins) = expected {
             assert_eq!(out.status.code(), Some(4), "{out:?}");
@@ -670,9 +675,9 @@ exec iverilog "$@"
         &[
             "--sync",
             "vpi",
-            "--sv-backend",
+            "--digital-backend",
             "icarus",
-            "--sv-bin",
+            "--digital-bin",
             "./compiler",
         ],
     );

@@ -237,9 +237,9 @@ fn bad_stimulus_is_rejected_before_launching_the_peer() {
     let args = [
         COSIM,
         &[
-            "--sv-backend",
-            "cmd",
-            "--sv-bin",
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
             "./unused",
             "--branch-stim",
             "drive.dtl",
@@ -298,7 +298,11 @@ fn binary_vector_stimulus_rejects_nonfinite_drive_levels_and_bad_times() {
 #[test]
 fn receiver_thresholds_must_be_finite_and_ordered() {
     let b = Bench::new();
-    let args = [COSIM, &["--sv-backend", "cmd", "--sv-bin", "./unused"]].concat();
+    let args = [
+        COSIM,
+        &["--digital-backend", "sv-cmd", "--digital-bin", "./unused"],
+    ]
+    .concat();
     for (fields, reason) in [
         (
             r#""low_ratio":0.5,"high_ratio":0.5"#,
@@ -341,7 +345,13 @@ fn live_peer_checks_unsigned_ticks_drive_width_and_pin_values() {
     b.put("map.json", HOST);
     let args = [
         COSIM,
-        &["--sv-backend", "cmd", "--sv-bin", "./peer", "--no-wave"],
+        &[
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
+            "./peer",
+            "--no-wave",
+        ],
     ]
     .concat();
     let version = layout::VERSION;

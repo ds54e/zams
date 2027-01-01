@@ -20,7 +20,20 @@ use std::{
 };
 use zams_vams::VerylProject;
 
-const LEGACY: &str = "ZAMS_COSIM_RUNNER_V3";
+// Reject incompatible runner generations before sending the first Sense.
+pub(super) fn check_protocol(line: &[u8]) -> Result<()> {
+    let version = line
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .unwrap_or_default();
+    if version.starts_with(super::RUNNER_PREFIX.as_bytes()) && version != PROTOCOL_V4.as_bytes() {
+        return Err(crate::outcome::input(format!(
+            "COSIM-RUNNER-UPGRADE: runner protocol mismatch, expected {PROTOCOL_V4}, got {}",
+            String::from_utf8_lossy(version)
+        )));
+    }
+    Ok(())
+}
 
 pub(super) struct Controller {
     pub(super) backend: String,
@@ -104,7 +117,11 @@ fn binary_batch(flags: &Flags) -> Result<bool> {
 }
 
 pub(super) fn validate(flags: &Flags) -> Result<()> {
-    digital::unified(flags)?;
+    if let Some(engine) = flags.get("--digital-engine") {
+        if !matches!(engine.as_str(), "interp" | "jit" | "auto") {
+            return Err("--digital-engine requires interp, jit or auto".into());
+        }
+    }
     if binary_batch(flags)?
         && (flags.get("--sync").is_some_and(|s| s == "vpi")
             || (!requested(flags) && (sv(flags) || flags.contains_key("--digital-backend"))))
@@ -119,19 +136,8 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
     if flags.contains_key("--digital-engine") {
         let backend = flags.get("--digital-backend").map(String::as_str);
         let automatic_sv = matches!(backend, None | Some("auto")) && sv(flags) && !mixed(flags);
-        if automatic_sv || matches!(backend, Some("icarus" | "xezim" | "verilator")) {
+        if automatic_sv || matches!(backend, Some("icarus" | "xezim" | "verilator" | "sv-cmd")) {
             return Err(digital::ENGINE_BACKENDS.into());
-        }
-    }
-    if mixed(flags) {
-        if let Some(old) = ["--veryl-runner", "--sv-backend", "--sv-bin", "--xezim-bin"]
-            .into_iter()
-            .find(|key| flags.contains_key(*key))
-        {
-            return Err(format!(
-                "mixed Veryl/SV conflicts with legacy {old}, use --digital-backend celox or cmd"
-            )
-            .into());
         }
     }
     if let Some(name) = flags.get("--digital-backend") {
@@ -139,12 +145,12 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
             "veryl" if sv(flags) => {
                 return Err("--digital-backend veryl conflicts with --sv/-f".into())
             }
-            "icarus" | "xezim" | "verilator" if flags.contains_key("--veryl") => {
+            "icarus" | "xezim" | "verilator" | "sv-cmd" if flags.contains_key("--veryl") => {
                 return Err(format!("--digital-backend {name} conflicts with --veryl").into())
             }
-            "auto" | "icarus" | "xezim" | "verilator" | "veryl" | "celox" | "cmd" => (),
+            "auto" | "icarus" | "xezim" | "verilator" | "sv-cmd" | "veryl" | "celox" | "cmd" => (),
             _ => {
-                let choices = "auto, icarus, xezim, verilator, veryl, celox or cmd";
+                let choices = "auto, icarus, xezim, verilator, sv-cmd, veryl, celox or cmd";
                 return Err(
                     format!("unsupported digital backend {name:?} (expected {choices})").into(),
                 );
@@ -156,13 +162,11 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
 
 pub(super) fn requested(flags: &Flags) -> bool {
     flags.contains_key("--veryl")
-        || flags.get("--digital-backend").is_some_and(|b| b=="cmd")
         // Clock selection precedes discovery of the deck's Veryl project.
         || (!sv(flags) && flags.get("--digital-backend").is_some_and(|b| b == "auto"))
-        || flags.contains_key("--veryl-runner")
         || flags
             .get("--digital-backend")
-            .is_some_and(|b| matches!(b.as_str(), "veryl" | "celox"))
+            .is_some_and(|b| matches!(b.as_str(), "veryl" | "celox" | "cmd"))
 }
 
 pub(super) fn resolve<'a>(
@@ -172,7 +176,7 @@ pub(super) fn resolve<'a>(
 ) -> Result<Option<Controller>> {
     let projects: BTreeSet<_> = projects.collect();
     let binary_batch = binary_batch(flags)?;
-    // SV cmd wrappers take the original "-s TOP SOURCES... cosim.sv" argv.
+    // SV harness wrappers use the compiler argument list, without V4 stdio.
     if !requested(flags) && (projects.is_empty() || sv(flags)) {
         if binary_batch {
             return Err(BINARY_REQUIRES.into());
@@ -181,16 +185,8 @@ pub(super) fn resolve<'a>(
     }
     let top = flags.get("--top").ok_or("controller requires --top")?;
     super::map::identifier(top)?;
-    if flags.contains_key("--xezim-bin")
-        || flags.get("--sv-backend").is_some_and(|v| v != "cmd")
-        || flags.contains_key("--sv-bin")
-            && (flags.contains_key("--veryl-runner") || !flags.contains_key("--sv-backend"))
-    {
-        return Err("Veryl conflicts with SV simulator options".into());
-    }
     let backend = flags
         .get("--digital-backend")
-        .or_else(|| flags.get("--sv-backend"))
         .map_or("auto", String::as_str);
     let automatic = backend == "auto";
     let backend = match backend {
@@ -198,10 +194,10 @@ pub(super) fn resolve<'a>(
         "auto" => "veryl",
         name => name,
     };
-    let (default, legacy_env) = match backend {
-        "veryl" => (Some("veryl-cosim"), None),
-        "celox" => (Some("celox-cosim"), None),
-        "cmd" => (None, None),
+    let default = match backend {
+        "veryl" => Some("veryl-cosim"),
+        "celox" => Some("celox-cosim"),
+        "cmd" => None,
         _ => {
             return Err(
                 format!("--digital-backend {backend} conflicts with the Veryl project").into(),
@@ -210,9 +206,9 @@ pub(super) fn resolve<'a>(
     };
     let (source_args, check_processes) = source_args(flags, backend, includes, &projects)?;
     let program = match (automatic, default) {
-        (true, Some(name)) => digital::program_override(flags, legacy_env)
+        (true, Some(name)) => digital::program_override(flags)
             .map_or_else(|| digital::auto_controller(flags, backend, name), Ok)?,
-        _ => digital::program(flags, legacy_env, default)?,
+        _ => digital::program(flags, default)?,
     };
     Ok(Some(Controller {
         backend: backend.to_owned(),
@@ -348,15 +344,11 @@ impl Controller {
             return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
-        if declaration.contains(&format!("// {LEGACY}")) {
-            return Err(digital::upgrade(&self.program.display().to_string()));
-        }
-        if declaration
+        for line in declaration
             .lines()
-            .filter_map(|l| l.strip_prefix("// ZAMS_COSIM_RUNNER_"))
-            .any(|v| v != "V4")
+            .filter_map(|line| line.strip_prefix("// "))
         {
-            return Err("controller interface protocol mismatch".into());
+            check_protocol(line.as_bytes())?;
         }
         Ok(declaration)
     }
@@ -375,9 +367,7 @@ impl Controller {
             256,
             pipe::CONTROL,
         )?;
-        if out.stdout.starts_with(LEGACY.as_bytes()) {
-            return Err(digital::upgrade(&self.program.display().to_string()));
-        }
+        check_protocol(&out.stdout)?;
         if !out.status.success() || out.stdout != format!("{PROTOCOL_V4}\n").as_bytes() {
             return Err(format!(
                 "runner protocol mismatch: {} --protocol expected {PROTOCOL_V4}, got {:?} ({})",
@@ -810,12 +800,7 @@ mod tests {
             base.join("core.veryl").into(),
         ];
         assert_eq!(automatic.source_args, expected);
-        for old in ["--veryl-runner", "--sv-backend", "--sv-bin", "--xezim-bin"] {
-            flags.insert(old.into(), "cmd".into());
-            assert!(validate(&flags).unwrap_err().to_string().contains(old));
-            flags.remove(old);
-        }
-        for backend in ["veryl", "icarus", "xezim", "verilator"] {
+        for backend in ["veryl", "icarus", "xezim", "verilator", "sv-cmd"] {
             flags.insert("--digital-backend".into(), backend.into());
             assert!(validate(&flags).unwrap_err().to_string().contains(backend));
         }

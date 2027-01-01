@@ -1,222 +1,21 @@
-diff --git a/src/compiler/bytecode.rs b/src/compiler/bytecode.rs
-index 085dad2..2192496 100644
---- a/src/compiler/bytecode.rs
-+++ b/src/compiler/bytecode.rs
-@@ -742,6 +742,11 @@ pub struct BytecodeCompiler<'a> {
-     /// failing compilation. Safe for edge blocks where the AST interpreter's
-     /// statement path is the same one used by the non-compiled fallback.
-     pub allow_ast_fallback: bool,
-+    /// First surviving interpreter update per root. Recording its instruction
-+    /// index lets a speculative rollback discard exactly the affected roots.
-+    fallback_nba_roots: HashMap<String, usize>,
-+    /// First fast store per root in the outer loop, including inlined tasks.
-+    loop_fast_nba_roots: Option<HashMap<String, usize>>,
-     /// Named blocks enclosing the statement being compiled, outermost first.
-     /// A fallback that can print its scope runs inside them (`emit_fallback`).
-     m_labels: Vec<crate::ast::Identifier>,
-@@ -1386,6 +1391,8 @@ impl<'a> BytecodeCompiler<'a> {
-             widths,
-             bail_reason: None,
-             allow_ast_fallback: false,
-+            fallback_nba_roots: HashMap::default(),
-+            loop_fast_nba_roots: None,
-             m_labels: Vec::new(),
-             assert_wrap_label: None,
-             scope_hint: None,
-@@ -1906,6 +1913,9 @@ impl<'a> BytecodeCompiler<'a> {
-     }
-
-     pub(crate) fn emit(&mut self, insn: Insn) {
-+        if matches!(insn, Insn::StmtFallback(..) | Insn::EvalExprFallback(..)) {
-+            self.note_fallback_nbas(&insn);
-+        }
-         self.insns.push(insn);
-     }
-
-@@ -1914,6 +1924,10 @@ impl<'a> BytecodeCompiler<'a> {
-     /// not patch discarded code when an enclosing function or loop finishes.
-     fn truncate_insns(&mut self, len: usize) {
-         self.insns.truncate(len);
-+        self.fallback_nba_roots.retain(|_, pc| *pc < len);
-+        if let Some(fast) = &mut self.loop_fast_nba_roots {
-+            fast.retain(|_, pc| *pc < len);
-+        }
-         self.inline_ret_jumps.retain(|&pc| pc < len);
-         self.method_ret_jumps.retain(|&pc| pc < len);
-         for patches in &mut self.loop_break_patches {
-@@ -2037,6 +2051,7 @@ impl<'a> BytecodeCompiler<'a> {
-         // c910, that slack stacks into double-digit MB; one
-         // `shrink_to_fit` per finish reclaims it.
-         self.insns.shrink_to_fit();
-+        self.fallback_nba_roots.clear();
-         // A dynamic element store runs the interpreter's store: as opaque to
-         // the signal-level analyses as a statement fallback. #1920: so is a
-         // lowered immediate assertion — its tally and report read the
 diff --git a/src/compiler/bytecode/expressions.rs b/src/compiler/bytecode/expressions.rs
-index df53212..d91e44d 100644
+index 104fd70..0f67ab8 100644
 --- a/src/compiler/bytecode/expressions.rs
 +++ b/src/compiler/bytecode/expressions.rs
-@@ -2029,10 +2029,7 @@ impl<'a> BytecodeCompiler<'a> {
-                         // the labels count ELEMENTS of the next dimension
-                         // (`a[0][5:0]` on `logic [3:0][5:0][7:0] a` is 48
-                         // bits), so the mapped slots scale by their width.
--                        let elem = match &expr.kind {
--                            ExprKind::Ident(_) => None,
--                            _ => self.part_select_elem(expr),
--                        };
-+                        let elem = self.part_select_elem(expr);
-                         let (mut phys_l, mut phys_r) = (l as i64, r as i64);
-                         if let Some(d) = elem.map(|(d, _)| d).or_else(|| self.sel_base_dim(expr)) {
-                             phys_l = Self::label_to_phys(d, phys_l);
-diff --git a/src/compiler/bytecode/fallbacks.rs b/src/compiler/bytecode/fallbacks.rs
-index a9f3896..6e9eb2a 100644
---- a/src/compiler/bytecode/fallbacks.rs
-+++ b/src/compiler/bytecode/fallbacks.rs
-@@ -3,6 +3,62 @@
- use super::*;
-
- impl<'a> BytecodeCompiler<'a> {
-+    /// A task that could not inline can be either a statement or an
-+    /// expression fallback. Its queued writes still precede the caller's.
-+    pub(super) fn note_fallback_nbas(&mut self, insn: &Insn) {
-+        use crate::compiler::Simulator;
-+        let mut roots = HashSet::default();
-+        if let Insn::StmtFallback(p) = insn {
-+            Simulator::collect_nba_roots(&p.0, &mut roots);
-+        }
-+        if let Some(tasks) = self.tasks.filter(|t| !t.is_empty()) {
-+            let mut calls = Vec::new();
-+            let enqueue = |e: &Expression, calls: &mut Vec<String>| {
-+                let func = match &e.kind {
-+                    ExprKind::Call { func, .. } => func.as_ref(),
-+                    _ => e, // bare task enable
-+                };
-+                if let ExprKind::Ident(h) = &func.kind {
-+                    let name = Self::hier_raw_cow(h);
-+                    if let Some(scope) = &self.scope_hint
-+                        && !name.contains('.')
-+                    {
-+                        let scoped = format!("{scope}.{name}");
-+                        if tasks.contains_key(&scoped) {
-+                            calls.push(scoped);
-+                        }
-+                    }
-+                    if tasks.contains_key(name.as_ref()) {
-+                        calls.push(name.into_owned());
-+                    }
-+                }
-+            };
-+            let scan = |stmt: &Statement, calls: &mut Vec<String>| {
-+                elaborate::for_each_stmt_expr(stmt, &mut |e| enqueue(e, calls));
-+            };
-+            match insn {
-+                Insn::StmtFallback(p) => scan(&p.0, &mut calls),
-+                Insn::EvalExprFallback(p, ..) => enqueue(&p.0, &mut calls),
-+                _ => return,
-+            }
-+            let mut seen = HashSet::default();
-+            while let Some(name) = calls.pop() {
-+                if !seen.insert(name.clone()) {
-+                    continue;
-+                }
-+                let task = &tasks[&name];
-+                let body = self.materialize_deferred_task(&name, task);
-+                for stmt in body.as_ref().unwrap_or(&task.items) {
-+                    Simulator::collect_nba_roots(stmt, &mut roots);
-+                    scan(stmt, &mut calls);
-+                }
-+            }
-+        }
-+        for root in roots {
-+            self.fallback_nba_roots.entry(root).or_insert(self.insns.len());
-+        }
-+    }
-+
-     /// Can `stmt` print a scope name anywhere (`stmt_names_scope`, ignoring
-     /// the `disable` that makes that one give up)?
-     pub(super) fn stmt_prints_scope(stmt: &Statement) -> bool {
-diff --git a/src/compiler/bytecode/packed_members.rs b/src/compiler/bytecode/packed_members.rs
-index 9869f0c..1067cbf 100644
---- a/src/compiler/bytecode/packed_members.rs
-+++ b/src/compiler/bytecode/packed_members.rs
-@@ -614,7 +614,7 @@ impl<'a> BytecodeCompiler<'a> {
-     }
-
-     /// The names a packed struct member's metadata may be registered under.
--    fn packed_member_keys(
-+    pub(super) fn packed_member_keys(
-         &self,
-         root_key: &str,
-         hier: &HierarchicalIdentifier,
-diff --git a/src/compiler/bytecode/peephole.rs b/src/compiler/bytecode/peephole.rs
-index 4076f71..488b5a4 100644
---- a/src/compiler/bytecode/peephole.rs
-+++ b/src/compiler/bytecode/peephole.rs
-@@ -2454,9 +2454,8 @@ impl<'a> BytecodeCompiler<'a> {
-     /// `Value` method each executor calls:
-     ///
-     /// * compares / case-compares / logical ops -> 1-bit unsigned
--    /// * `bitwise_and/or/xor`, `range_select`, `bit_select`, `concat_refs`
--    ///   -> `is_signed: false` unconditionally
--    /// * `add/sub/mul` -> signed only when BOTH operands signed
-+    /// * `range_select`, `bit_select`, `concat_refs` -> always unsigned
-+    /// * arithmetic and bitwise binary ops -> signed only when BOTH operands signed
-     /// * `shift_left/right`, `bitwise_not`, replicate, `Move`/`MoveResize`
-     ///   -> preserve/propagate the source flag
-     /// * `Resize` extends by the value's own flag and keeps it — no change
-@@ -2502,16 +2501,16 @@ impl<'a> BytecodeCompiler<'a> {
-                 | Insn::LogOr(d, _, _)
-                 | Insn::LogNot(d, _) => set_to = Some((*d, true)),
-                 // -- unconditionally unsigned constructors --
--                Insn::BitAnd(d, _, _)
--                | Insn::BitOr(d, _, _)
--                | Insn::BitXor(d, _, _)
--                | Insn::LoadSignalBit(d, _, _)
-+                Insn::LoadSignalBit(d, _, _)
-                 | Insn::LoadSignalRange(d, _, _, _)
-                 | Insn::Concat(d, _) => set_to = Some((*d, true)),
-                 // -- signed only when BOTH operands are --
--                Insn::Add(d, l, r) | Insn::Sub(d, l, r) | Insn::Mul(d, l, r) => {
--                    set_to = Some((*d, clean.contains(l) || clean.contains(r)))
--                }
-+                Insn::BitAnd(d, l, r)
-+                | Insn::BitOr(d, l, r)
-+                | Insn::BitXor(d, l, r)
-+                | Insn::Add(d, l, r)
-+                | Insn::Sub(d, l, r)
-+                | Insn::Mul(d, l, r) => set_to = Some((*d, clean.contains(l) || clean.contains(r))),
-                 // -- flag preserved / propagated from the source --
-                 Insn::BitNot(d, sr)
-                 | Insn::Shl(d, sr, _)
-@@ -2525,17 +2524,13 @@ impl<'a> BytecodeCompiler<'a> {
-                 Insn::LoadSignalSigned(d, _) => set_to = Some((*d, false)),
-                 Insn::BinOpConst(d, sr, k, kind) => {
-                     let c = match kind {
--                        // `bitwise_and/or/xor` clear the flag unconditionally
--                        // (the register-form rule above); losing that for
--                        // the fused forms kept 14k scrubs on a C910 SoC.
--                        BinOpConstKind::Eq
--                        | BinOpConstKind::CaseEq
--                        | BinOpConstKind::Xor
-+                        BinOpConstKind::Eq | BinOpConstKind::CaseEq => true,
-+                        BinOpConstKind::Xor
-                         | BinOpConstKind::And
--                        | BinOpConstKind::Or => true,
--                        BinOpConstKind::Add | BinOpConstKind::Mul | BinOpConstKind::Sub => {
--                            clean.contains(sr) || !k.is_signed
--                        }
-+                        | BinOpConstKind::Or
-+                        | BinOpConstKind::Add
-+                        | BinOpConstKind::Mul
-+                        | BinOpConstKind::Sub => clean.contains(sr) || !k.is_signed,
-                     };
-                     set_to = Some((*d, c));
-                 }
+@@ -4128,7 +4128,7 @@ impl<'a> BytecodeCompiler<'a> {
+                 let width = self.infer_lhs_width(lvalue);
+                 let start = self.insns.len();
+                 let start_reg = self.next_reg;
+-                let rctx = self.assign_rhs_ctx(lvalue, width);
++                let rctx = self.assign_rhs_ctx(lvalue, rvalue, width);
+                 let lowered = (|| {
+                     let val_reg = self.compile_expr(rvalue, rctx)?;
+                     let store_reg = self.alloc_reg();
 diff --git a/src/compiler/bytecode/reals.rs b/src/compiler/bytecode/reals.rs
-index 7ec3504..25b1b40 100644
+index 6c0644c..dfdd022 100644
 --- a/src/compiler/bytecode/reals.rs
 +++ b/src/compiler/bytecode/reals.rs
-@@ -94,9 +94,18 @@ impl<'a> BytecodeCompiler<'a> {
+@@ -126,9 +126,18 @@ impl<'a> BytecodeCompiler<'a> {
      /// side. A REAL target has no bit width to lend: an integral RHS is
      /// evaluated self-determined and then converted (`r = u - 2` with
      /// `int unsigned u = 1` is 4294967295.0, `r = x + 1` wraps at 32 bits).
@@ -236,276 +35,46 @@ index 7ec3504..25b1b40 100644
          } else {
              width
          }
-diff --git a/src/compiler/bytecode/selects.rs b/src/compiler/bytecode/selects.rs
-index 993a0e1..af10a96 100644
---- a/src/compiler/bytecode/selects.rs
-+++ b/src/compiler/bytecode/selects.rs
-@@ -677,9 +677,39 @@ impl<'a> BytecodeCompiler<'a> {
-             cur = inner;
-             layers += 1;
-         }
-+        // A selected struct still uses the layout of its declaration.
-+        // Look up the field without evaluating the array index.
-+        if let ExprKind::MemberAccess { expr, member } = &cur.kind {
-+            let mut root = expr.as_ref();
-+            while let ExprKind::Index { expr, .. } = &root.kind {
-+                root = expr;
-+            }
-+            let ExprKind::Ident(h) = &root.kind else {
-+                return None;
-+            };
-+            if self.frame_bound_target(root) {
-+                return None;
-+            }
-+            let (key, layout) = self.packed_struct_layout_for_hier(h)?;
-+            layout.get(&member.name)?;
-+            let dims = self.packed_full_dims?;
-+            return self.packed_member_keys(&key, h, &member.name)
-+                .iter()
-+                .find_map(|k| dims.get(k.as_str()))
-+                .and_then(|d| Self::packed_slice_stride(d, layers));
-+        }
-         let ExprKind::Ident(h) = &cur.kind else {
-             return None;
-         };
-+        if let Some((reg, _)) = self.local_var_reg_of(h) {
-+            let dt = self.local_packed_types.get(&reg)?;
-+            let dims = crate::compiler::elaborate::packed_full_dims_chained(
-+                dt,
-+                self.params?,
-+                self.typedef_types?,
-+            )?;
-+            return Self::packed_slice_stride(&dims, layers);
-+        }
-         if self.formal_struct_member(cur).is_some()
-             || self.frame_bound_target(base)
-             || self.is_assoc_target(h)
-@@ -718,15 +748,20 @@ impl<'a> BytecodeCompiler<'a> {
-         if !labelled && layers > 0 {
-             return None;
-         }
--        let counts: Vec<u64> = dims
--            .iter()
--            .map(|&(l, r)| (l.max(r) - l.min(r) + 1) as u64)
--            .collect();
--        if dims.len() <= level + 1 || counts.iter().product::<u64>() != u64::from(total) {
-+        if dims.iter().try_fold(1u64, |w, &(l, r)| w.checked_mul(l.abs_diff(r).checked_add(1)?))?
-+            != u64::from(total)
-+        {
-             return None;
-         }
--        let stride = u32::try_from(counts[level + 1..].iter().product::<u64>()).ok()?;
--        (stride > 1).then_some((dims[level], stride))
-+        Self::packed_slice_stride(&dims, level)
-+    }
-+
-+    fn packed_slice_stride(dims: &[(i64, i64)], level: usize) -> Option<((i64, i64), u32)> {
-+        let dim = *dims.get(level)?;
-+        let stride = dims[level + 1..].iter().try_fold(1u32, |w, &(l, r)| {
-+            w.checked_mul(u32::try_from(l.abs_diff(r).checked_add(1)?).ok()?)
-+        })?;
-+        (stride > 1).then_some((dim, stride))
-     }
-
-     /// Did a select base compile to nothing but an interpreter call?
 diff --git a/src/compiler/bytecode/statements.rs b/src/compiler/bytecode/statements.rs
-index ec1a5ae..fc48435 100644
+index 7d5cfde..7db0586 100644
 --- a/src/compiler/bytecode/statements.rs
 +++ b/src/compiler/bytecode/statements.rs
-@@ -89,7 +89,42 @@ impl<'a> BytecodeCompiler<'a> {
-         );
-         self.bail_reason = None;
-         self.register_overflow = false;
--        let strict_ok = self.compile_stmt_strict(stmt);
-+        // §4.6: a loop back edge can run an earlier fast store after a
-+        // queued partial write. Compile normally, then roll back just the
-+        // enclosing loop if both paths actually target the same root.
-+        let outer_loop = self.allow_ast_fallback
-+            && self.loop_fast_nba_roots.is_none()
-+            && matches!(
-+                stmt.kind,
-+                StatementKind::For { .. }
-+                    | StatementKind::Foreach { .. }
-+                    | StatementKind::While { .. }
-+                    | StatementKind::DoWhile { .. }
-+                    | StatementKind::Repeat { .. }
-+                    | StatementKind::Forever { .. }
-+            );
-+        if outer_loop {
-+            self.loop_fast_nba_roots = Some(HashMap::default());
-+        }
-+        let mut strict_ok = self.compile_stmt_strict(stmt);
-+        if outer_loop {
-+            let fast = self.loop_fast_nba_roots.take().unwrap();
-+            if fast.keys().any(|r| self.fallback_nba_roots.contains_key(r)) {
-+                self.bail("loop_nba_order");
-+                strict_ok = false;
-+            }
-+        } else if strict_ok
-+            && let Some(fast) = &mut self.loop_fast_nba_roots
-+            && matches!(stmt.kind, StatementKind::NonblockingAssign { .. })
-+            && self.insns.len() > start
-+            && !matches!(self.insns.last(), Some(Insn::StmtFallback(..)))
-+        {
-+            let mut roots = HashSet::default();
-+            crate::compiler::Simulator::collect_nba_roots(stmt, &mut roots);
-+            for root in roots {
-+                fast.entry(root).or_insert(self.insns.len() - 1);
-+            }
-+        }
-         if strict_ok && !self.register_overflow {
-             self.bail_reason = saved_reason;
-             self.register_overflow = saved_overflow;
-@@ -663,6 +698,19 @@ impl<'a> BytecodeCompiler<'a> {
-             self.bail("dollar_lvalue");
-             return false;
-         }
-+        // §4.6: fast stores commit before queued partial writes. Keep
-+        // subsequent updates to the same root on the interpreter path,
-+        // where nba_behind_queued_partial checks the actual element id.
-+        if !self.fallback_nba_roots.is_empty()
-+            && matches!(stmt.kind, StatementKind::NonblockingAssign { .. })
-+        {
-+            let mut roots = HashSet::default();
-+            crate::compiler::Simulator::collect_nba_roots(stmt, &mut roots);
-+            if roots.iter().any(|r| self.fallback_nba_roots.contains_key(r)) {
-+                self.bail("nba_after_fallback");
-+                return false;
-+            }
-+        }
-         if let Some(done) = self.compile_unpacked_struct_copy(stmt) {
-             if !done {
-                 self.bail("Stmt_unpacked_struct_whole");
-@@ -997,7 +1045,7 @@ impl<'a> BytecodeCompiler<'a> {
+@@ -1225,7 +1225,7 @@ impl<'a> BytecodeCompiler<'a> {
                  let width = self.infer_lhs_width(lvalue);
                  let start = self.insns.len();
                  let start_reg = self.next_reg;
 -                let rctx = self.assign_rhs_ctx(lvalue, width);
 +                let rctx = self.assign_rhs_ctx(lvalue, rvalue, width);
                  self.pattern_ctx = self.lvalue_pattern_ctx(lvalue, rvalue);
-                 let compiled = self.compile_expr(rvalue, rctx);
+                 let compiled = self.compile_assign_rhs(rvalue, rctx);
                  self.pattern_ctx = None;
-@@ -1099,7 +1147,7 @@ impl<'a> BytecodeCompiler<'a> {
+@@ -1550,7 +1550,7 @@ impl<'a> BytecodeCompiler<'a> {
                  let compiled = if let Some(cls) = new_cls {
                      self.compile_new_construct(rvalue, &cls)
                  } else {
 -                    let rctx = self.assign_rhs_ctx(lvalue, width);
 +                    let rctx = self.assign_rhs_ctx(lvalue, rvalue, width);
                      self.pattern_ctx = self.lvalue_pattern_ctx(lvalue, rvalue);
-                     self.compile_expr(rvalue, rctx)
-                 };
-diff --git a/src/compiler/bytecode/widths.rs b/src/compiler/bytecode/widths.rs
-index ed3a937..c7eb995 100644
---- a/src/compiler/bytecode/widths.rs
-+++ b/src/compiler/bytecode/widths.rs
-@@ -422,6 +422,9 @@ impl<'a> BytecodeCompiler<'a> {
-                 system_function_result(name).map(|(_, signed)| signed)
-             }
-             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-+                if let Some(v) = self.unrolled_local(h) {
-+                    return Some(v.is_signed);
-+                }
-                 // A register-backed local of a known integral type carries its
-                 // declared signedness (`emit_local_fit` stamps it on every
-                 // write); an untyped one stays unknown.
-@@ -851,6 +854,15 @@ impl<'a> BytecodeCompiler<'a> {
-         }
-     }
-
-+    // An unrolled loop variable shadows even a same-named module signal.
-+    // Use the typed binding that compile_expr loads for each iteration.
-+    fn unrolled_local(&self, h: &HierarchicalIdentifier) -> Option<&Value> {
-+        if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
-+            return self.local_const_vars.get(&h.path[0].name.name);
-+        }
-+        None
-+    }
-+
-     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
-         if let Some(q) = self.own_pkg_qualified(expr) {
-             return self.expr_max_width(&q);
-@@ -865,8 +877,9 @@ impl<'a> BytecodeCompiler<'a> {
-         }
-         match &expr.kind {
-             ExprKind::Ident(hier) => self
--                .lookup_signal_id(hier)
--                .map(|id| self.signal_widths[id])
-+                .unrolled_local(hier)
-+                .map(|v| v.width)
-+                .or_else(|| self.lookup_signal_id(hier).map(|id| self.signal_widths[id]))
-                 // A packed-struct MEMBER read (`req.addr`) is not a signal of
-                 // its own, so the lookup above misses and the old fallback of
-                 // 0 made every SELF-DETERMINED use of it 1 bit wide: inside a
-@@ -1066,11 +1079,13 @@ impl<'a> BytecodeCompiler<'a> {
-                 ExprKind::Ident(hier) => self
-                     .local_coll_elem_of(hier)
-                     .map(|(w, _)| w)
--                    .or_else(|| self.packed_elem_width_of(hier))
-+                    // The unpacked index consumes a whole word before
-+                    // any packed dimension of that word can be selected.
-                     .or_else(|| {
-                         self.lookup_array_name(hier)
-                             .and_then(|n| self.arrays.get(&n).map(|&(_, _, w)| w))
-                     })
-+                    .or_else(|| self.packed_elem_width_of(hier))
-                     .or_else(|| {
-                         self.lookup_array_name(hier)
-                             .and_then(|n| self.assoc_elem_widths.and_then(|m| m.get(&n).copied()))
-@@ -1131,7 +1146,7 @@ impl<'a> BytecodeCompiler<'a> {
-             // member width as the dotted-Ident form above.
-             ExprKind::MemberAccess { expr: base, member } => {
-                 let ExprKind::Ident(bh) = &base.kind else {
--                    return 0;
-+                    return self.packed_elem_member_width(expr).unwrap_or(0);
-                 };
-                 let mut h = bh.clone();
-                 h.path.push(crate::ast::expr::HierPathSegment {
+                     let saved_impure = std::mem::replace(
+                         &mut self.impure_inline_ok,
+diff --git a/src/compiler/bytecode/targets.rs b/src/compiler/bytecode/targets.rs
+index 962e705..b015a95 100644
+--- a/src/compiler/bytecode/targets.rs
++++ b/src/compiler/bytecode/targets.rs
+@@ -4015,7 +4015,7 @@ impl<'a> BytecodeCompiler<'a> {
+             return rollback(self);
+         };
+         let width = self.infer_lhs_width(lvalue);
+-        let rctx = self.assign_rhs_ctx(lvalue, width);
++        let rctx = self.assign_rhs_ctx(lvalue, rhs, width);
+         let Some(val_reg) = self.compile_expr(rhs, rctx) else {
+             return rollback(self);
+         };
 diff --git a/src/compiler/simulator/aggregate_expressions.rs b/src/compiler/simulator/aggregate_expressions.rs
-index 35e1f09..73771d6 100644
+index 8772d6c..facd578 100644
 --- a/src/compiler/simulator/aggregate_expressions.rs
 +++ b/src/compiler/simulator/aggregate_expressions.rs
-@@ -2245,29 +2245,20 @@ impl Simulator {
-                 // `par[i].a` (1-bit first member) read and wrote bit `i` of
-                 // the array (#816). Size the declaration in its own scope.
-                 let mut unpacked_struct: Option<crate::ast::types::StructUnionType> = None;
--                let (element_type, mut dimensions, mut width) = match (
--                    &scope,
--                    is_assoc,
--                    self.resolve_dt_ref(dt),
--                ) {
--                    (Some(scope), _, _) => {
--                        match self.declared_packed_type_in(dt, &self.decl_scope_params(scope)) {
--                            Some(r) => r,
--                            None if is_assoc => match self.resolve_dt_ref(dt) {
--                                DataType::Struct(su) if !su.packed => {
--                                    unpacked_struct = Some(su.clone());
--                                    (DataType::Struct(su.clone()), Vec::new(), 0)
--                                }
--                                _ => return None,
--                            },
--                            None => return None,
--                        }
--                    }
--                    (None, true, DataType::Struct(su)) if !su.packed => {
-+                // §7.2: an unpacked struct array stores each packed
-+                // member under the indexed element name. Carry its type
-+                // through the unpacked indices to the member step.
-+                let (element_type, mut dimensions, mut width) = match self.resolve_dt_ref(dt) {
-+                    DataType::Struct(su)
-+                        if !su.packed && (is_assoc || self.has_fixed_array_dims(&name)) =>
-+                    {
-                         unpacked_struct = Some(su.clone());
-                         (DataType::Struct(su.clone()), Vec::new(), 0)
-                     }
--                    (None, _, _) => self.declared_packed_type(dt)?,
-+                    _ => match &scope {
-+                        Some(scope) => self.declared_packed_type_in(dt, &self.decl_scope_params(scope))?,
-+                        None => self.declared_packed_type(dt)?,
-+                    },
-                 };
-                 // Elaboration recorded a vector's dimensions per instance;
-                 // prefer them (a `[N-1:0]` of an unresolvable `N` is width 0).
-@@ -6613,6 +6604,9 @@ impl Simulator {
+@@ -7417,6 +7417,9 @@ impl Simulator {
      ) -> Option<std::borrow::Cow<'e, str>> {
          let mut aname: Option<std::borrow::Cow<'e, str>> = None;
          if let ExprKind::Ident(hier) = &arg.kind {
@@ -515,61 +84,28 @@ index 35e1f09..73771d6 100644
              let mut n = self.resolve_hier_name(hier);
              if !self.has_fixed_array_dims(&n) && self.coll_shape_of(&n).is_none() {
                  if let Some(scoped) = self.instance_assoc_member(&n)
-@@ -7164,10 +7158,13 @@ impl Simulator {
-                 .map(|(_, _, w)| w)
-                 .or_else(|| self.array_2d_opt(aname).map(|(_, _, w)| w))
+@@ -8019,6 +8022,9 @@ impl Simulator {
                  .or_else(|| self.array_nd_opt(aname).map(|(_, w)| w));
-+            // §23.9: a normalized vector has no packed_full_dims entry.
-+            // Its innermost binding still takes precedence over a module
-+            // signal, including in an interpreter fallback from bytecode.
              let packed_w = if let Some(w) = elem_w {
                  w
--            } else if let Some(&id) = self.signal_name_to_id.get(aname) {
--                self.signal_widths[id]
 +            } else if let Some(v) = self.local_stack.last().and_then(|frame| frame.get(aname)) {
++                // A formal or local shadows a module signal with the same name.
 +                v.width
+             } else if let Some(&id) = self.signal_name_to_id.get(aname) {
+                 self.signal_widths[id]
              } else if let Some(w) = self.lookup_signal_width(aname) {
-                 w
-             } else {
-diff --git a/src/compiler/simulator/initialization.rs b/src/compiler/simulator/initialization.rs
-index 8bd82c6..eb52cdc 100644
---- a/src/compiler/simulator/initialization.rs
-+++ b/src/compiler/simulator/initialization.rs
-@@ -4050,6 +4050,7 @@ impl Simulator {
-                 ("static_signals", signal_table.len()),
-             ],
-         );
-+        let first_array_id = signal_table.len();
-         signal_table.reserve(array_elem_count);
-         signal_widths_vec.reserve(array_elem_count);
-         signal_signed_vec.reserve(array_elem_count);
-@@ -4720,6 +4721,14 @@ impl Simulator {
-                 }
-             }
-         }
-+        // §7.4: in-place two-state stores replace only the bits. Stamp
-+        // signed cells after zero/Z initialization and parameter restoration
-+        // so four-state loads also see the declared element type.
-+        for id in first_array_id..signal_table.len() {
-+            if signal_signed_vec[id] && !signal_real_vec[id] {
-+                signal_table[id].is_signed = true;
-+            }
-+        }
-         let arrays_other_ms = phase_arrays_other.elapsed().as_secs_f64() * 1000.0;
-         crate::rss_trace("sim::new arrays 2d/nd");
-         // num_signals = total signal_id count. id_to_name may be SHORTER
 diff --git a/src/compiler/simulator/method_types.rs b/src/compiler/simulator/method_types.rs
-index f0aeaf7..148c5e7 100644
+index 75458d3..5d53f31 100644
 --- a/src/compiler/simulator/method_types.rs
 +++ b/src/compiler/simulator/method_types.rs
-@@ -711,6 +711,17 @@ impl Simulator {
+@@ -1182,6 +1182,17 @@ impl Simulator {
                          }
                      }
                  }
 +                // Size the queued RHS from the same packed member
 +                // declaration used for the store. No index evaluation is
 +                // needed to consume the packed dimensions.
-+                if matches!(cur.kind, ExprKind::MemberAccess { .. })
++                if matches!(cur.kind, ExprKind::MemberAccess(_))
 +                    && let Some((dt, udims)) = self.operand_decl_walk(cur)
 +                    && udims.is_empty()
 +                    && let Some((_, dims, width)) = self.declared_packed_type(&dt)
@@ -580,36 +116,23 @@ index f0aeaf7..148c5e7 100644
                  // §7.4.1: an element of a multi-dimensional packed member
                  // (`sa[i].f0[j][k]`, `s.f0[j][k]` on an array of packed
                  // structs): the width of the slice the store resolves to.
-diff --git a/src/compiler/simulator/process_scopes.rs b/src/compiler/simulator/process_scopes.rs
-index 4022b5c..ad39455 100644
---- a/src/compiler/simulator/process_scopes.rs
-+++ b/src/compiler/simulator/process_scopes.rs
-@@ -747,7 +747,7 @@ impl Simulator {
-     /// `static`, which gives it the subroutine's persistent store; the
-     /// others behave the same either way and stay as they are, so their
-     /// subroutine still compiles and inlines.
--    pub(super) fn collect_nba_roots(stmt: &Statement, names: &mut HashSet<String>) {
-+    pub(crate) fn collect_nba_roots(stmt: &Statement, names: &mut HashSet<String>) {
-         fn root(e: &Expression, names: &mut HashSet<String>) {
-             match &e.kind {
-                 ExprKind::Index { expr, .. }
 diff --git a/src/compiler/simulator/type_metadata.rs b/src/compiler/simulator/type_metadata.rs
-index 1841361..26e2a40 100644
+index 26562ec..daf6af3 100644
 --- a/src/compiler/simulator/type_metadata.rs
 +++ b/src/compiler/simulator/type_metadata.rs
-@@ -2714,6 +2714,24 @@ impl Simulator {
+@@ -2857,6 +2857,24 @@ impl Simulator {
          &self,
          arg: &Expression,
      ) -> Option<super::elaborate::TypeQueryDims> {
 +        // Packed struct elements share their root's member declarations.
 +        // No value or index needs to be evaluated for an array query.
-+        if let ExprKind::MemberAccess { expr, member } = &arg.kind
-+            && let ExprKind::Index { expr: root, .. } = &expr.kind
++        if let ExprKind::MemberAccess(field) = &arg.kind
++            && let ExprKind::Index { expr: root, .. } = &field.expr.kind
 +            && let ExprKind::Ident(h) = &root.kind
 +            && self.frame_bound_bare_name(h).is_none()
 +        {
 +            let name = self.resolve_hier_name(h);
-+            let key = format!("{}.{}", name, member.name);
++            let key = format!("{}.{}", name, field.member.name);
 +            if let Some(dims) = self.module.packed_full_dims.get(&key) {
 +                return Some(super::elaborate::TypeQueryDims {
 +                    dims: dims.to_vec(),
@@ -623,14 +146,14 @@ index 1841361..26e2a40 100644
          let inner = super::elaborate::type_query_dims_of(
              &dt,
 diff --git a/src/lib.rs b/src/lib.rs
-index 7f2e00d..960c03f 100644
+index d4b41b1..37da277 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -230,6 +230,7 @@ fn design_cache_key_for(
+@@ -232,6 +232,7 @@ fn design_cache_key_for(
  ) {
      let mut hash = CacheHash::new();
      hash.bytes(XEZIM_BYTECODE_MAGIC);
-+    hash.text("tran-strength-and-integral-expression-sizing-v8");
++    hash.text("zams-0.12.0-expression-and-member-widths-v1");
+     // Re-elaborate cached port defaults, switch terminals and timed expect statements.
+     hash.text("port-defaults-switch-slices-expect-ranges-v2");
      // §23.9, §27.4: generated continuous assignments retain the bound delay operands.
-     hash.text("generate-continuous-delay-binding-v1");
-     // §7.4.1, §23.3.3: an input port whose actual presents a different

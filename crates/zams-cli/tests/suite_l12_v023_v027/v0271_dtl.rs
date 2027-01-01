@@ -133,7 +133,7 @@ fn four_state_noop_and_sample_grid() {
     assert_eq!(
         b.run(
             "bad",
-            &["--sv-backend", "verilator", "--branch-stim", "steps"]
+            &["--digital-backend", "verilator", "--branch-stim", "steps"]
         )
         .status
         .code(),
@@ -156,7 +156,7 @@ fn verilator_binary_replay() {
     if crate::oracle::verilator().is_none() {
         return;
     }
-    parity(&fixture(), &["--sv-backend", "verilator"]);
+    parity(&fixture(), &["--digital-backend", "verilator"]);
 }
 
 #[test]

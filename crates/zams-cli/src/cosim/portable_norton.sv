@@ -28,7 +28,7 @@ package zams_norton_pkg;
   function automatic [63:0] logic_unpack(input [63:0] aval, bval);
     reg [63:0] value;
     integer k;
-    // Xezim 0.11.8 turns Z into X on indexed writes to a local vector.
+    // Shift one four-state bit into the high end on each iteration.
     value = '0;
     for (k = 0; k < 64; k = k + 1)
       value = {bval[k] ? (aval[k] ? 1'bx : 1'bz) : aval[k], value[63:1]};
@@ -97,7 +97,7 @@ module __zams_ee_resolve #(parameter integer N = 1)
     (input wire [320*N-1:0] drivers, output wire [63:0] up, down, g, j, c);
   // Match NortonNet::resolve independently for G and J. Sort by descending
   // magnitude, negative first on ties, then use Neumaier compensation.
-  // Xezim 0.11.7 ignores $abs. Keep the comparison in real arithmetic.
+  // Xezim 0.12.0 returns zero for real $abs. Keep the comparison in real arithmetic.
   function automatic real magnitude(input real x);
     return x < 0.0 ? -x : x;
   endfunction

@@ -181,7 +181,7 @@ fn changed_live_peer_rejects_matching_files_and_restarts_cold() {
     let peer = |extra: &str| {
         run(b
             .command()
-            .args(["--sv-backend", "cmd", "--sv-bin", "./peer"])
+            .args(["--digital-backend", "sv-cmd", "--digital-bin", "./peer"])
             .args(INC)
             .env("EXTRA", extra))
     };
@@ -245,7 +245,7 @@ exec vvp -n "$0.vvp" +EDIT
     );
     let peer = |args: &[&str]| {
         b.command()
-            .args(["--sv-backend", "cmd", "--sv-bin", "./peer"])
+            .args(["--digital-backend", "sv-cmd", "--digital-bin", "./peer"])
             .args(args)
             .output()
             .unwrap()

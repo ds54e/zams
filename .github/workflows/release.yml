@@ -423,8 +423,10 @@ jobs:
           # Compare the extracted binaries and licenses against the verified inputs in both modes.
           diff -r bundle unpacked
           if [[ "$TARGET_OS" == "linux" ]]; then
+            version=$(jq -er .version tools/zams-cosim-xezim/PIN.json)
             banner=$(unpacked/zams-xezim -V)
-            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
+            test "${banner%%$'\n'*}" = "xezim version $version"
+            tools/zams-cosim-xezim/check-rtl.sh unpacked/zams-xezim
             if [[ "$ARCH" == "x86_64" ]]; then
               cat > inverter.sv <<'SV'
           module inverter;
