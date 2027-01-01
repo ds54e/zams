@@ -565,6 +565,10 @@ impl Network {
         }
         Ok(start..b.resistor_count())
     }
+    pub(crate) fn has_sens_labels(&self) -> bool {
+        self.labels.is_some()
+    }
+
     pub(crate) fn take_sens_branches(&mut self) -> Option<impl Iterator<Item = SensBranch<'_>>> {
         let labels = self.labels.take()?;
         let names = self.ordered_names();
@@ -582,7 +586,14 @@ impl Network {
             let spice = names[id as usize];
             let path = aliases.get(&id).map_or(spice, String::as_str);
             SensTerminal {
-                spice,
+                // Flat aliases, including partial taps bound to zero, are
+                // the primitive's actual terminals. Keep a distinct literal
+                // for hierarchical ties and encoded SPICE names.
+                spice: if path.contains(['.', '%']) {
+                    spice
+                } else {
+                    path
+                },
                 hierarchical_path: path.contains('.').then_some(path),
             }
         };
@@ -1113,7 +1124,10 @@ impl Network {
             spef_state.merge_shorts(&mut net);
             net.resolve_aliases(true);
         }
-        if !matches!(import, Import::Wire | Import::Island | Import::Parasitics) {
+        if !matches!(
+            import,
+            Import::Wire | Import::Island | Import::Parasitics | Import::Sensitivity
+        ) {
             net.defined = DefinedNets::default();
         }
         // Without a divider, only explicit ports and taps establish literal
@@ -1166,7 +1180,7 @@ impl Network {
     pub(crate) fn bind_ground(
         &mut self,
         path: &Path,
-        cards: &mut crate::cards::Cards,
+        cards: &crate::cards::Cards,
         flags: &BTreeMap<String, String>,
     ) -> Result<()> {
         let import = || {
@@ -1189,16 +1203,23 @@ impl Network {
             {
                 driven.insert(ground, zams_solve::escape_spice_name(ground));
             }
-        } else if !self.spef_grounds.is_empty() {
+        }
+        let taps = self.partial_taps();
+        let mut targets = BTreeMap::new();
+        if !self.spef_grounds.is_empty() || !taps.is_empty() {
             // Even a passive host terminal (e.g. a resistive return to
             // ground) takes precedence. Model and parameter names do not.
             let template = crate::front::Template::new(cards, 0)?;
             let divider = self.divider.unwrap_or('/');
             let mut variants = BTreeMap::new();
-            for (ordinal, case) in template.cases() {
+            for (index, (ordinal, case)) in template.cases().enumerate() {
                 let host = case.elaborate(0, &mut BTreeSet::new())?.0;
                 let nodes = host.terminal_names()?;
-                let mut returns = HostReturns::new();
+                let mut returns = if self.dspf_ground.is_some() {
+                    driven.clone()
+                } else {
+                    HostReturns::new()
+                };
                 for name in &self.spef_grounds {
                     let path = pins::hierarchy_path(name, divider);
                     let flat = zams_solve::escape_spice_name(name);
@@ -1208,22 +1229,25 @@ impl Network {
                         returns.insert(name, flat);
                     }
                 }
-                if ordinal == 0 {
+                let endpoints = self.tap_targets(path, &taps, &nodes)?;
+                if index == 0 {
                     driven = returns;
-                } else if returns != driven {
+                    targets = endpoints;
+                } else if returns != driven || endpoints != targets {
                     variants
-                        .entry(returns)
+                        .entry((returns, endpoints))
                         .or_insert_with(Vec::new)
                         .push(ordinal);
                 }
             }
             // A union would leave a floating plate in cases without the
             // terminal. Share the prepared import only within each group.
-            for (returns, ordinals) in variants {
+            for ((returns, endpoints), ordinals) in variants {
                 let mut net = Self::read_with_returns(path, import(), &returns)?;
                 net.island.clone_from(&self.island);
-                net.alter_sens_rc = crate::deck::SensRc::from_network(path, &mut net).map(Arc::new);
+                net.bind_partial_taps(endpoints)?;
                 net.prepare_import(path, flags, cards)?;
+                net.alter_sens_rc = crate::deck::SensRc::from_network(path, &mut net).map(Arc::new);
                 let net = Arc::new(net);
                 for ordinal in ordinals {
                     alternates.insert(ordinal, net.clone());
@@ -1234,10 +1258,8 @@ impl Network {
             let mut rebound = Self::read_with_returns(path, import(), &driven)?;
             rebound.island = self.island.take();
             *self = rebound;
-            if cards.sens_rc.is_some() {
-                cards.sens_rc = crate::deck::SensRc::from_network(path, self).map(Into::into);
-            }
         }
+        self.bind_partial_taps(targets)?;
         self.alter_returns = alternates;
         Ok(())
     }

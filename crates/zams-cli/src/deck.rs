@@ -1600,6 +1600,14 @@ pub fn load_inputs(
     load_inputs_with(path, flags, meters, analysis, InputMode::Standard)
 }
 
+pub(super) fn load_transient_sens_inputs(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    meters: bool,
+) -> Result<Inputs> {
+    load_inputs_with(path, flags, meters, Some("tran"), InputMode::TransientSens)
+}
+
 pub(super) fn load_waveform_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
@@ -1653,6 +1661,7 @@ pub(crate) fn load_cosim_inputs(
 
 enum InputMode<'a> {
     Standard,
+    TransientSens,
     Wire,
     Sources(SourceMode),
     Cosim {
@@ -1693,13 +1702,14 @@ fn load_inputs_with(
     let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
         let path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), Box::new(e)))?;
-        let mut rc = if let Some(name) = island {
+        let rc = if let Some(name) = island {
             crate::rc::Network::load_island(&path, name)
         } else if flags.contains_key("--spef")
             || flags.contains_key("--erc") && !flags.contains_key("--collapse-shorts")
         {
             crate::rc::Network::load_wires(&path)
-        } else if matches!(analysis, Some("sens" | "ac-sens"))
+        } else if matches!(mode, InputMode::TransientSens)
+            || matches!(analysis, Some("sens" | "ac-sens"))
             || matches!(analysis, Some("noise" | "hb")) && flags.contains_key("--sens")
         {
             crate::rc::Network::load_for_sens(&path)
@@ -1707,12 +1717,14 @@ fn load_inputs_with(
             crate::rc::Network::load(&path)
         }
         .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
-        let sens_rc = SensRc::from_network(&path, &mut rc);
-        (Some(rc), Some(path), sens_rc.map(Arc::new))
+        // Reserve sensitivity mode without introducing extraction nodes
+        // into the host namespace used to resolve returns and partial taps.
+        let sens_rc = rc.has_sens_labels().then(Arc::default);
+        (Some(rc), Some(path), sens_rc)
     } else {
         (None, None, None)
     };
-    let load = || {
+    let load = |sens_rc: Option<Arc<SensRc>>| -> Result<_> {
         let pending_overrides = Overrides::parse(flags)?;
         if flags.contains_key("--campaign") {
             let mut cards = crate::cards::Cards::load_campaign(
@@ -1777,24 +1789,41 @@ fn load_inputs_with(
         }
         Ok(cards)
     };
-    let mut cards = if let Some(file) = flags.get("--config") {
-        let config_path = zams_api::clean_canonicalize(Path::new(file))
+    let read_host = |sens_rc| -> Result<_> {
+        let load = || load(sens_rc);
+        let mut cards = if let Some(file) = flags.get("--config") {
+            let config_path = zams_api::clean_canonicalize(Path::new(file))
+                .map_err(|e| format!("--config {file}: {e}"))?;
+            let src = crate::source_text::read_bounded_regular_string(
+                &config_path,
+                crate::source_text::MAX_CONFIG_BYTES,
+            )
             .map_err(|e| format!("--config {file}: {e}"))?;
-        let src = crate::source_text::read_bounded_regular_string(
-            &config_path,
-            crate::source_text::MAX_CONFIG_BYTES,
-        )
-        .map_err(|e| format!("--config {file}: {e}"))?;
-        let config = crate::front::views::parse_file(&src, &config_path)
-            .map_err(|e| format!("--config {file}: {e}"))?;
-        let mut cards = crate::spectre::load_with_config(config, load)?;
-        cards.inputs.insert(config_path);
-        cards
-    } else {
-        load()?
+            let config = crate::front::views::parse_file(&src, &config_path)
+                .map_err(|e| format!("--config {file}: {e}"))?;
+            let mut cards = crate::spectre::load_with_config(config, load)?;
+            cards.inputs.insert(config_path);
+            cards
+        } else {
+            load()?
+        };
+        crate::rc::stitch::substitute(&mut cards, flags)?;
+        cards.finish_overrides()?;
+        Ok(cards)
     };
-    crate::rc::stitch::substitute(&mut cards, flags)?;
-    cards.finish_overrides()?;
+    let mut cards = read_host(sens_rc)?;
+    if let (Some(rc), Some(file)) = (&mut network, &extraction) {
+        rc.bind_ground(file, &cards, flags)?;
+        rc.prepare_import(file, flags, &cards)?;
+        if let Some(bound) = SensRc::from_network(file, rc).map(Arc::new) {
+            if cards.spectre.is_empty() {
+                cards.sens_rc = Some(bound);
+            } else {
+                // Spectre embeds the primitives during source compilation.
+                cards = read_host(Some(bound))?;
+            }
+        }
+    }
     cards.hb_spectrum = analysis == Some("hb")
         && !flags.contains_key("--resonator")
         && ![
@@ -1812,10 +1841,6 @@ fn load_inputs_with(
         cards.meter_native_lines &= flags.contains_key("--top-k")
             || flags.contains_key("--group-by")
             || flags.contains_key("--sideband");
-    }
-    if let (Some(rc), Some(path)) = (&mut network, &extraction) {
-        rc.bind_ground(path, &mut cards, flags)?;
-        rc.prepare_import(path, flags, &cards)?;
     }
     let network = network.map(Arc::new);
     if let Some(rc) = network.as_ref().filter(|rc| rc.needs_binding()) {

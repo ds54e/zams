@@ -1173,50 +1173,28 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     };
     crate::outcome::phase(crate::Exit::Input);
     let meters = possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k"));
-    let (mut cards, parasitics) =
-        if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
-            // The ordinary tran loader stamps anonymous RCs. Keep the extracted
-            // branches as sensitivity parameters while elaborating transient drives.
-            let extraction = zams_api::clean_canonicalize(Path::new(file)).map_err(|error| {
-                crate::outcome::context(format!("--parasitics {file}"), Box::new(error))
-            })?;
-            let mut rc = crate::rc::Network::load_for_sens(&extraction)
-                .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
-            let sens_rc = crate::deck::SensRc::from_network(&extraction, &mut rc).map(Into::into);
-            let mut cards = crate::cards::Cards {
-                sens_rc,
-                ..Default::default()
-            }
-            .load_with_options(path, meters, analysis, None, &[], false)?;
-            crate::rc::stitch::substitute(&mut cards, &flags)?;
-            rc.bind_ground(&extraction, &mut cards, &flags)?;
-            rc.prepare_import(&extraction, &flags, &cards)?;
-            if rc.needs_binding() {
-                cards.spice_lines()?;
-            }
-            crate::deck::apply_overrides(&mut cards, &flags)?;
-            cards.inputs.insert(extraction);
-            (cards, Some(rc.into()))
+    let (mut cards, parasitics) = if transient_sens && flags.contains_key("--parasitics") {
+        crate::deck::load_transient_sens_inputs(path, &flags, meters)?
+    } else {
+        let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
+        if matches!(command, "dc" | "gm-id")
+            && dc_override(&flags)
+            && inputs
+                .0
+                .spectre
+                .iter()
+                .any(|t| t.rows.as_ref().is_some_and(|r| r.dc_parameter))
+        {
+            // A source override replaces the entire inline scan. Bind
+            // structural guards at the nominal parameter value, which
+            // need not occur anywhere in the requested sweep.
+            let (mut nominal, rc) = crate::deck::load_inputs(path, &flags, meters, Some("op"))?;
+            nominal.analysis = Some("dc".into());
+            (nominal, rc)
         } else {
-            let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
-            if matches!(command, "dc" | "gm-id")
-                && dc_override(&flags)
-                && inputs
-                    .0
-                    .spectre
-                    .iter()
-                    .any(|t| t.rows.as_ref().is_some_and(|r| r.dc_parameter))
-            {
-                // A source override replaces the entire inline scan. Bind
-                // structural guards at the nominal parameter value, which
-                // need not occur anywhere in the requested sweep.
-                let (mut nominal, rc) = crate::deck::load_inputs(path, &flags, meters, Some("op"))?;
-                nominal.analysis = Some("dc".into());
-                (nominal, rc)
-            } else {
-                inputs
-            }
-        };
+            inputs
+        }
+    };
     options.loaded();
     cards.invocation.command = match command {
         "dc" => Some("dc"),

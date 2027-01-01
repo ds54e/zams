@@ -336,11 +336,7 @@ impl Network {
 
     // Only numeric, capacitor-only taps of omitted nets can be collapsed.
     // Wait for late blocks, pins, shorts and resistors before deciding.
-    pub(super) fn bind_partial_taps(
-        &mut self,
-        path: &std::path::Path,
-        cards: &crate::cards::Cards,
-    ) -> Result<()> {
+    pub(super) fn partial_taps(&self) -> BTreeMap<u32, &str> {
         let mut taps = BTreeMap::new();
         for &(a, b, value) in &self.capacitors {
             if a == b || value == 0. {
@@ -363,7 +359,7 @@ impl Network {
             }
         }
         if taps.is_empty() {
-            return Ok(());
+            return taps;
         }
         for (a, b) in self
             .resistors
@@ -377,13 +373,16 @@ impl Network {
         for &id in self.aliases.values() {
             taps.remove(&id);
         }
-        if taps.is_empty() {
-            return Ok(());
-        }
-        let host = crate::front::Template::new(cards, 0)?
-            .elaborate(0, &mut BTreeSet::new())?
-            .0;
-        let nodes = host.terminal_names()?;
+        taps
+    }
+
+    pub(super) fn tap_targets(
+        &self,
+        path: &std::path::Path,
+        taps: &BTreeMap<u32, &str>,
+        nodes: &zams_solve::NameArena,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut targets = BTreeMap::new();
         let divider = self.divider.unwrap_or('/');
         let terminal = |name: &str| {
             let flat = component(name, divider);
@@ -396,21 +395,19 @@ impl Network {
             nodes.contains_key(&flat).then(|| flat.into_owned())
         };
         let mut missing = Vec::new();
-        for (id, root) in taps {
+        for (&id, &root) in taps {
             let name = self.names.name(id);
             let target = if let Some(exact) = terminal(name) {
                 exact
-            } else if self.ground_net(root) {
-                "0".into()
             } else if let Some(node) = terminal(root) {
                 node
+            } else if self.ground_net(root) {
+                "0".into()
             } else {
                 missing.push((id, root));
                 continue;
             };
-            // Preserve physical tap IDs for provenance. Stamping and RC
-            // export both consume these canonical circuit names.
-            self.circuit_aliases.insert(id, target);
+            targets.insert(name.to_owned(), target);
         }
         if !missing.is_empty() {
             let grounds = Self::tap_grounds(path, &missing)?;
@@ -418,8 +415,21 @@ impl Network {
                 if !grounds.contains(root) {
                     return Err(format!("unbound extraction net {}", self.names.name(id)).into());
                 }
-                self.circuit_aliases.insert(id, "0".into());
+                targets.insert(self.names.name(id).to_owned(), "0".into());
             }
+        }
+        Ok(targets)
+    }
+
+    // Re-importing a driven return can change node IDs. Apply the case's
+    // endpoints by spelling, retaining physical IDs for wire provenance.
+    pub(super) fn bind_partial_taps(&mut self, targets: BTreeMap<String, String>) -> Result<()> {
+        for (name, target) in targets {
+            let id = self
+                .names
+                .get(&name)
+                .ok_or("extraction tap changed during import")?;
+            self.circuit_aliases.insert(*id, target);
         }
         Ok(())
     }
@@ -1278,6 +1288,38 @@ mod tests {
                 (gain - 1. / 1.001_f64.hypot(std::f64::consts::TAU)).abs() < 1e-13,
                 "{text}: {gain}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_return_taps_follow_alter_before_sensitivity_lowering() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("return.sp");
+        let path = dir.0.join("partial.spef");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        std::fs::write(&host,
+            "* return\nV1 a 0 ac 1\n.alter add return\nRret VSS 0 1k\n.alter exact tap\nRtap VSS:3 0 2k\n.end")?;
+        std::fs::write(
+            &path,
+            "*C_UNIT 1 PF\n*GROUND_NETS VSS\n*D_NET a 1\n*CAP\n1 a VSS:3 1\n*END",
+        )?;
+        for analysis in ["ac", "ac-sens"] {
+            let (cards, network) = crate::deck::load_inputs(&host, &flags, false, Some(analysis))?;
+            let plan = crate::deck::DeckPlan::new(&cards, &flags, network)?;
+            for (i, expected) in ["0", "vss", "vss:3"].into_iter().enumerate() {
+                let deck = plan.point(i, &Default::default())?;
+                if analysis == "ac-sens" {
+                    let cap = deck.elements().iter().find(|e| e.kind == 'c').unwrap();
+                    assert_eq!(cap.nodes, ["a", expected]);
+                } else {
+                    let caps = deck.parasitics.as_ref().unwrap().capacitances();
+                    assert!(caps.eq([("a", expected, 1e-12)]));
+                }
+                let circuit = deck.circuit()?;
+                assert_eq!(circuit.node("vss:3").is_some(), expected == "vss:3");
+                circuit.dc(0., &zams_solve::linear::Backend::Auto)?;
+            }
         }
         Ok(())
     }
