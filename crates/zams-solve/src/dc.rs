@@ -2357,8 +2357,10 @@ impl Circuit {
     }
 
     fn large_dc_recovery(&self) -> bool {
+        // Built-in BSIM4 instances occupy batch lanes instead of OSDI layouts.
         self.core.init.len() >= LARGE_DC_ROWS
-            || self.core.layouts.len().max(self.core.recipes.len()) >= 256
+            || self.core.layouts.len().max(self.core.recipes.len()) + self.bsim4_terminal_count()
+                >= 256
     }
 
     // The first Gmin search after a cold stall can borrow the direct LU.
@@ -2646,17 +2648,20 @@ impl Circuit {
                 && matches!(terms.pass, DcPass::Standard);
             let rank_failure =
                 |e: &AmsError| matches!(e, AmsError::ProtocolViolation(s) if dc_rank_failure(s));
+            let builtin_bsim4 = !self.core.bsim4_batches.is_empty();
+            let large = self.large_dc_recovery();
             let early_ptc = cold
-                && self.traits().osdi
-                && self.large_dc_recovery()
+                && large
                 && (rank_failure(&cause) || terms.physical_ic_count.is_some())
                 && !self.latch_scc
                 && self.nodeset_clamps().is_empty()
-                && self
-                    .core
-                    .recipes
-                    .iter()
-                    .any(|(r, _)| dc_root::native_mos(&r.model));
+                && (builtin_bsim4
+                    || (self.traits().osdi
+                        && self
+                            .core
+                            .recipes
+                            .iter()
+                            .any(|(r, _)| dc_root::native_mos(&r.model))));
             let mut ptc_failure = String::new();
             if early_ptc {
                 // A failed backward-error check after factorization need
@@ -2890,9 +2895,9 @@ impl Circuit {
                 // seeds. Keep its diagnostic without spending a second budget.
                 let automatic = cold
                     && (self.traits().osdi
+                        || (large && builtin_bsim4)
                         || (rank_failure(&cause)
-                            && (!self.core.mos1_group.is_empty()
-                                || !self.core.bsim4_batches.is_empty())));
+                            && (!self.core.mos1_group.is_empty() || builtin_bsim4)));
                 if !early_ptc && (self.implicit_ptc || automatic) {
                     if let Some(root) = search.try_ptc(guess, automatic, &mut ptc_failure)? {
                         return Ok(root);
@@ -2901,7 +2906,7 @@ impl Circuit {
                 // Keep the original root and rounding of every successful
                 // portfolio lane. Only a failed clean solve needs a second
                 // merit test for the built-in BSIM4 access resistors.
-                if terms.clean() && !self.traits().osdi && !self.core.bsim4_batches.is_empty() {
+                if terms.clean() && !self.traits().osdi && builtin_bsim4 {
                     let retry = DcTerms {
                         watchdog: Watchdog::AccessKcl,
                         ..search.terms
@@ -4679,6 +4684,45 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn large_builtin_bsim4_passive_closure_precedes_static_recovery() -> Result<()> {
+        // Limit direct Newton so the passive hold, not a singular solve,
+        // qualifies this cold bias for PTC. No floating MOS gate can
+        // bypass the recovery order through coupled charge closure.
+        let mut deck = String::from(
+            ".options itl1=1\nV1 rail 0 1.8\nR1 rail bias 1k\n\
+             C1 rail island 1p\nC2 island 0 1p\n.model n nmos level=54 vth0=0.45\n",
+        );
+        for i in 0..256 {
+            deck.push_str(&format!("M{i} bias bias 0 0 n w=1u l=0.18u\n"));
+        }
+        let c = crate::parse_netlist(&deck)?;
+        assert!(!c.traits().osdi);
+        assert_eq!(c.bsim4_terminal_count(), 256);
+        let island = c.node("island").unwrap().0;
+        let run = |workers| -> Result<_> {
+            let mut worker = c.worker_clone()?;
+            worker.set_osdi_workers(workers);
+            worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(!worker.charge_closure.as_ref().unwrap().coupled());
+            let x = worker.initial_dc(&worker.initial(), true, &Backend::Sparse)?;
+            let stats = worker.dc_stats();
+            assert_eq!(stats.stage, 7);
+            assert!(stats.candidates.iter().all(|lane| lane.attempts == 0));
+            assert!(worker.dc_clamps().is_empty());
+            assert_eq!(DcTerms::FROZEN.g.to_bits(), 0.0_f64.to_bits());
+            let report = worker.accept_dc_root(0., &x, DcTerms::FROZEN).unwrap();
+            assert_eq!(report.open, 1);
+            assert!(!report.index_two);
+            assert!((x[island] - 0.9).abs() < 1e-12);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let reference = run(1)?;
+        assert_eq!(reference, run(4)?);
+        assert_eq!(reference, run(8)?);
+        Ok(())
+    }
 
     #[test]
     fn forensics_isolates_direct_newton_from_probes_and_recovery() -> Result<()> {
