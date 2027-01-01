@@ -136,3 +136,51 @@ fn foreach_expands_list_fields_and_preserves_quoted_scalars() {
     assert_eq!(out, direct("a.sp", &literal, &[], 0));
     assert_eq!(out.matches("v(b)").count(), 3);
 }
+
+#[test]
+fn shared_spice_syntax_cannot_short_ground() {
+    let dir = super::scratch("dialect");
+    for extra in [
+        ".param icur=1m",
+        ".param vvol=2m",
+        ".param q='1'",
+        ".param tt={temper}",
+        ".option probe",
+        "Ex y 0 poly(1) vin 0 0 1\nRy y 0 1k",
+    ] {
+        let deck = format!("* bounce\n{extra}\n.param k={{pow(4,0.5)}}\nV1 vin 0 5\nI1 vin ground 100m\nRgnd ground 0 1\n.tran 1n 2n\n.meas tran vmax max v(ground)\n.assert v(ground) max=50m\n.end");
+        fs::write(dir.join("a.sp"), deck).unwrap();
+        assert!(run(&dir, &["compat", "a.sp"], 0).contains("Dialect spice"));
+        let out = run(&dir, &["a.sp"], 1);
+        assert!(out.contains("v(ground)"), "{extra} {out}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dialect_follows_logical_cards_across_nested_includes() {
+    let dir = super::scratch("dialect");
+    fs::write(dir.join("inner.inc"), ".include opts.inc\n").unwrap();
+    for marker in [
+        ".option post",
+        ".param wn='1u*2'",
+        "E1 y 0 VOL = 'V(in)'",
+        "G1 y 0 CUR = 'V(in)'\nRy y 0 1k",
+    ] {
+        fs::write(dir.join("opts.inc"), marker).unwrap();
+        for body in [marker, ".include inner.inc"] {
+            let deck = format!("* divider\n.global vdd! gnd!\nV1 in 0 1\nR1 in out 1k\nR2 out gnd! 1k\n{body}\n.tran 1n 2n\n.meas tran vo max v(out)\n.end");
+            fs::write(dir.join("a.sp"), deck).unwrap();
+            assert!(
+                run(&dir, &["compat", "a.sp"], 0).contains("Dialect hspice"),
+                "{body}"
+            );
+            let report = super::json::parse(&run(&dir, &["a.sp", "--json"], 0));
+            assert_eq!(
+                report["runs"].array()[0]["measurements"]["vo"].number(),
+                0.5
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

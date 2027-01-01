@@ -2087,6 +2087,8 @@ impl Cards {
             )?;
         }
         let read = cards.read_root(&path, &target, &mut cache);
+        // Keep the decision visible to compat even if lowering fails.
+        cards.preloaded.dialect = cache.dialect;
         if corner.is_some() && !cards.spectre.is_empty() {
             return Err("--corner requires a SPICE root deck".into());
         }
@@ -2464,7 +2466,7 @@ impl Cards {
                     // Keep each card visible when a terminal needs dialect lowering.
                     if self.stream_rc
                         && end - start >= 256
-                        && !(cache.dialect == "hspice"
+                        && !(matches!(cache.dialect, "" | "hspice")
                             && src[*start..*end]
                                 .split_whitespace()
                                 .any(commercial::hspice_ground))
@@ -2839,6 +2841,7 @@ impl Cards {
                 self.sens_rc = None;
             }
             if mixed? {
+                cache.dialect = "spectre";
                 // The mixed-language reader returns an already compiled
                 // template. Retain the locations of its SPICE option cards
                 // for diagnostics after selection.
@@ -2868,7 +2871,6 @@ impl Cards {
         if first == "simulator" && header.is_none() {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
-        cache.dialect = crate::compat::dialect(path, src);
         // Only the root deck has a title. Keep file directives visible
         // so an encrypted block is diagnosed at its opening marker.
         if header.is_some() || !is_root_directive(&first) {
@@ -2884,6 +2886,7 @@ impl Cards {
         } else {
             self.append(&parsed, &mut vec![(target.to_owned(), None)], cache, None)?;
         }
+        cache.dialect = crate::compat::dialect(path, &self.title, &self.lines);
         result?;
         // Card-indexed rewrites and guarded sections need the complete
         // mutable sequence before any preprocessing or control replay.
@@ -3055,6 +3058,10 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
+    pub(crate) fn dialect(&self) -> &'static str {
+        self.dialect
+    }
+
     pub(crate) fn hspice(&self) -> bool {
         self.dialect == "hspice"
     }

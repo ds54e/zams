@@ -52,74 +52,76 @@ fn source_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
     src.lines().enumerate().skip(usize::from(title))
 }
 
-pub(crate) fn dialect(path: &Path, src: &str) -> &'static str {
+// Infer the dialect once, from the reader's logical cards. The reader has
+// already selected library sections, folded continuations and expanded
+// unconditional includes. Do not open deferred files just to guess a dialect.
+pub(crate) fn dialect(path: &Path, title: &str, lines: &[SpiceLine]) -> &'static str {
     let ext = path
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    let mut lt = matches!(ext.as_str(), "net" | "asc" | "ltspice")
-        || src
-            .lines()
-            .next()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("ltspice"));
-    let mut hs = matches!(ext.as_str(), "hsp" | "hspice")
-        || src
-            .lines()
-            .next()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("hspice"));
-    let mut previous = "";
-    let mut in_control = false;
-    for (_, raw) in source_lines(src) {
-        let card = physical_card(raw, None);
-        if card.is_empty() || card.starts_with('*') {
+    let title = title.to_ascii_lowercase();
+    let mut lt = matches!(ext.as_str(), "net" | "asc" | "ltspice") || title.contains("ltspice");
+    let mut hs = matches!(ext.as_str(), "hsp" | "hspice") || title.contains("hspice");
+    let mut quoted_param = false;
+    let mut global_gnd = false;
+    let mut guarded = 0usize;
+    for line in lines {
+        let (cmd, args) = split(&line.text);
+        let cmd = crate::cards::lowercase(cmd);
+        match cmd.as_ref() {
+            ".if" => guarded += 1,
+            ".endif" => guarded = guarded.saturating_sub(1),
+            _ => (),
+        }
+        if guarded != 0 {
             continue;
         }
-        let command = split(card).0;
-        if in_control {
-            in_control = !zams_solve::SpiceTemplate::is_control_end(command);
-            continue;
+        match cmd.as_ref() {
+            ".option" | ".options" => {
+                for word in args.split(|c: char| c.is_whitespace() || c == ',') {
+                    let key = word.split('=').next().unwrap_or_default();
+                    hs |= matches!(
+                        crate::cards::lowercase(key).as_ref(),
+                        "post" | "accurate" | "ingold"
+                    );
+                    lt |= key.eq_ignore_ascii_case("plotwinsize");
+                }
+            }
+            ".alter" | ".protect" | ".prot" | ".unprotect" => hs = true,
+            ".param" => quoted_param |= args.contains('\''),
+            ".global" => {
+                global_gnd |= args
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .any(|pin| pin.eq_ignore_ascii_case("gnd!"))
+            }
+            _ if cmd.starts_with(['e', 'g']) && args.contains('=') => {
+                let keyword = if cmd.starts_with('e') { "vol" } else { "cur" };
+                hs |= front::source_prefix(args).is_ok_and(|(_, law)| {
+                    law.split_once('=')
+                        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(keyword))
+                });
+            }
+            _ if cmd.starts_with(['v', 'c', 'l']) && args.contains('=') => {
+                let text = line.text.to_ascii_lowercase();
+                lt |= crate::cards::parasitics::candidate(&text)
+                    || cmd.starts_with('l')
+                        && text
+                            .split_whitespace()
+                            .collect::<String>()
+                            .contains("flux=");
+            }
+            _ => (),
         }
-        if command.eq_ignore_ascii_case(".control") {
-            in_control = true;
-            previous = "";
-            continue;
-        }
-        // Continuations inherit the card that owns the assignment.
-        let line = if let Some(tail) = card.strip_prefix('+') {
-            format!("{previous} {tail}").to_ascii_lowercase()
-        } else {
-            previous = command;
-            card.to_ascii_lowercase()
-        };
-        let (cmd, args) = split(&line);
-        if cmd == ".end" {
-            break;
-        }
-        let compact = args.split_whitespace().collect::<String>();
-        if cmd == "simulator" && compact == "lang=spectre" {
-            return "spectre";
-        }
-        // Instance names, .step param and capacitor Q= laws are ordinary SPICE.
-        lt |= crate::cards::parasitics::candidate(&line)
-            || matches!(cmd, ".option" | ".options") && compact.contains("plotwinsize=")
-            || cmd.starts_with('l') && compact.contains("flux=");
-        hs |= matches!(cmd, ".protect" | ".unprotect" | ".alter" | ".prot")
-            || uses_temper(&line)
-            || (cmd == ".param" && args.contains('\''))
-            || compact.contains("vol=")
-            || compact.contains("cur=")
-            || args.contains("poly(")
-            || (cmd.starts_with(".option")
-                && ["post", "accurate", "ingold", "probe"]
-                    .iter()
-                    .any(|k| args.contains(k)));
     }
+    // Quoted expressions are shared syntax. Treat them as corroboration
+    // only when the deck also explicitly declares the global GND! rail.
     if ext == "scs" {
         "spectre"
     } else if lt {
         "ltspice"
-    } else if hs {
+    } else if hs || (quoted_param && global_gnd) {
         "hspice"
     } else {
         "spice"
@@ -571,7 +573,7 @@ impl ControlProgram {
 fn evaluate(
     path: &Path,
     src: &str,
-    dialect: &str,
+    detected: &mut &'static str,
     report: &mut Inventory,
     flags: &BTreeMap<String, String>,
     frequency: Option<f64>,
@@ -608,6 +610,10 @@ fn evaluate(
     cards.invocation.command = Some("compat");
     cards.invocation.sequential = batch;
     let read = crate::cards::Cards::load_root(&mut cards, path, analysis, None);
+    if !cards.preloaded.dialect().is_empty() {
+        *detected = cards.preloaded.dialect();
+    }
+    let dialect = *detected;
     for line in &cards.lines {
         if let Some(origin) = &line.source {
             sites.insert((origin.file.clone(), origin.line));
@@ -1325,9 +1331,9 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
         Ok(input) => input,
         Err(e) => return crate::input_error("compat", format!("{file}: {e}").into(), json),
     };
-    let dialect = dialect(&path, &src);
+    let mut dialect = dialect(&path, src.lines().next().unwrap_or_default(), &[]);
     let mut report = Inventory::default();
-    let result = evaluate(&path, &src, dialect, &mut report, &flags, frequency);
+    let result = evaluate(&path, &src, &mut dialect, &mut report, &flags, frequency);
     let Inventory {
         mut entries,
         mut sites,
