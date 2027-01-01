@@ -195,6 +195,50 @@ fn sensitivity_row(csv: &str, key: &str) -> Vec<f64> {
 }
 
 #[test]
+fn dae_ir_mixed_dc_sens_matches_design_and_preserves_csv_bits() {
+    use zams_solve::{linear::Backend, GROUND};
+    let mut deck = String::from(
+        "* Mixed DC sensitivity
+Vdd supply 0 0.6
+Vg gate 0 0.75
+L1 supply rail 1u
+R1 rail out 1k
+C1 out 0 1p
+D1 out 0 1e-14 0.026
+M1 out gate 0 0 nch w=2u l=1u
+.model nch NMOS(level=1 vto=0.4 kp=100u lambda=0.02)
+",
+    );
+    for i in 0..4100 {
+        deck.push_str(&format!("Rload{i} out 0 1e8\n"));
+    }
+    // dc_design retains the original multi-output solve and card stamps.
+    let circuit = parse_netlist(&deck).unwrap();
+    let out = circuit.node("out").unwrap();
+    let legacy = circuit.dc_design(&[(out, GROUND)], &Backend::Auto).unwrap();
+    deck.push_str(".sens V(out)\n.end");
+    let csv = success(&deck, &["--threads", "1"]);
+    for threads in ["4", "8"] {
+        assert_eq!(csv, success(&deck, &["--threads", threads]));
+    }
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("parameter,value,derivative"));
+    assert_eq!(rows.clone().count(), legacy.parameters.len());
+    for (row, ((name, _), expected)) in
+        rows.zip(legacy.parameters.iter().zip(&legacy.points[0].derivatives))
+    {
+        let (key, fields) = row.split_once(',').unwrap();
+        assert_eq!(key.trim_matches('"'), name);
+        let got: f64 = fields.split_once(',').unwrap().1.parse().unwrap();
+        assert!(
+            (got - expected.re).abs() <= 1e-10 * expected.re.abs().max(1.),
+            "{row} vs {expected:?}"
+        );
+    }
+    assert_ne!(sensitivity_row(&csv, "m1.kp")[1], 0.);
+}
+
+#[test]
 fn multiplied_current_sensitivity_matches_four_parallel_cards() {
     let solve = |sources: &str, args: &[&str], threads: &str| {
         let src =

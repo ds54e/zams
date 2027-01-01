@@ -135,6 +135,32 @@ impl AdjointLu {
         Ok((lu, condition, rank_warning))
     }
 
+    // Transfer the primal factors, including pivoted retries. The DAE
+    // transpose must pass exactly the same residual checks as apply().
+    pub(crate) fn solve_dae_transpose(
+        self,
+        matrix: &Matrix,
+        values: Vec<f64>,
+        assembly: &crate::dae_ir::Assembly,
+        rhs: &mut [f64],
+        work: &mut Vec<f64>,
+    ) -> Result<()> {
+        let factor = crate::linear::SparseFactor::from_equilibrated(
+            matrix,
+            &self.pattern,
+            self.helix,
+            values,
+        )?;
+        Self::apply_with::<true>(
+            &self.pattern,
+            factor.equilibrated_values(),
+            self.verify,
+            rhs,
+            work,
+            |x, scratch| crate::dae_ir::adjoint::dc_transpose(&factor, assembly, x, scratch),
+        )
+    }
+
     pub(crate) fn plan_metadata(&self) -> crate::sparse_lu::LuPlanMetadata {
         self.helix.plan_metadata()
     }
@@ -196,27 +222,44 @@ impl AdjointLu {
     }
 
     fn apply<const TRANSPOSE: bool>(&self, rhs: &mut [f64], work: &mut Vec<f64>) -> Result<()> {
-        let n = self.pattern.n;
+        Self::apply_with::<TRANSPOSE>(
+            &self.pattern,
+            self.values(),
+            self.verify,
+            rhs,
+            work,
+            |x, scratch| {
+                if TRANSPOSE {
+                    self.helix.solve_transpose(x, scratch);
+                } else {
+                    self.helix.solve(x, scratch);
+                }
+                if !all_finite(x) {
+                    return Err(error("non-finite adjoint solve"));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn apply_with<const TRANSPOSE: bool>(
+        pattern: &CscPattern,
+        values: &[f64],
+        verify: bool,
+        rhs: &mut [f64],
+        work: &mut Vec<f64>,
+        solve: impl Fn(&mut [f64], &mut [f64]) -> Result<()>,
+    ) -> Result<()> {
+        let n = pattern.n;
         if rhs.len() != n || !all_finite(rhs) {
             return Err(error("invalid adjoint right hand side"));
         }
-        let solve = |x: &mut [f64], scratch: &mut [f64]| {
-            if TRANSPOSE {
-                self.helix.solve_transpose(x, scratch);
-            } else {
-                self.helix.solve(x, scratch);
-            }
-            if !all_finite(x) {
-                return Err(error("non-finite adjoint solve"));
-            }
-            Ok(())
-        };
-        let len = if self.verify { 5 * n } else { n };
+        let len = if verify { 5 * n } else { n };
         if work.len() < len {
             work.resize(len, 0.);
         }
         let (scratch, extra) = work[..len].split_at_mut(n);
-        if !self.verify {
+        if !verify {
             return solve(rhs, scratch);
         }
         let (b, extra) = extra.split_at_mut(n);
@@ -226,7 +269,6 @@ impl AdjointLu {
         solve(rhs, scratch)?;
         // Check componentwise backward error in original coordinates. The
         // triangular scratch doubles as the low part of each residual sum.
-        let values = self.values();
         let cutoff = 1000. * n as f64 * f64::EPSILON;
         for attempt in 0..=2 {
             let x_max = rhs.iter().map(|x| x.abs()).fold(0., f64::max);
@@ -236,9 +278,9 @@ impl AdjointLu {
             for (d, &v) in scale.iter_mut().zip(b.iter()) {
                 *d = v.abs();
             }
-            for (j, col) in self.pattern.col_ptr.windows(2).enumerate() {
+            for (j, col) in pattern.col_ptr.windows(2).enumerate() {
                 for s in col[0]..col[1] {
-                    let i = self.pattern.row_idx[s];
+                    let i = pattern.row_idx[s];
                     let (row, x) = if TRANSPOSE { (j, rhs[i]) } else { (i, rhs[j]) };
                     let a = -values[s];
                     let term = a * x;

@@ -36,23 +36,87 @@ fn partials(a: &Assembly) -> &[(Entry, f64)] {
     &entries[entries.partition_point(|&(key, _)| key < Entry::Fp(0, 0))..]
 }
 
-/// Solve Jᵀ λ = c once. At the unlimited DC operating point the derivative
-/// of cᵀx is -λᵀFp. No dense rows-by-parameters workspace is needed.
-pub fn dc(lu: &SparseFactor, a: &Assembly, c: &[f64]) -> Result<Adjoint<f64>> {
+/// A signed branch contribution to -Fp in card units. Preserve the
+/// divisor until contraction, including when 1/R² would underflow.
+#[derive(Clone, Copy)]
+pub(crate) struct DcRhs {
+    numerator: f64,
+    pub(crate) divisor: f64,
+}
+
+impl DcRhs {
+    pub(crate) fn new(numerator: f64, divisor: f64) -> Self {
+        Self { numerator, divisor }
+    }
+
+    // A nonzero resistance derivative can underflow before contraction.
+    pub(crate) fn is_zero(self) -> bool {
+        self.numerator == 0.
+    }
+
+    pub(crate) fn value(self) -> f64 {
+        self.numerator / self.divisor
+    }
+
+    pub(crate) fn weighted(self, weight: f64) -> f64 {
+        if self.numerator == 0. || weight == 0. {
+            return 0.;
+        }
+        (weight / self.divisor) * self.numerator
+    }
+}
+
+/// Contract the named device columns in stamp order. Keeping a two-row
+/// branch together preserves cancellation at tied or nearly equal nodes.
+/// Columns with only charge terms have zero DC derivative.
+pub(crate) fn project_branches<T>(
+    lambda: &[f64],
+    stamps: impl Iterator<Item = (usize, [usize; 2], DcRhs)>,
+    gradient: &mut [T],
+    real: fn(&mut T) -> &mut f64,
+) {
+    let get = |i| if i == super::GROUND { 0. } else { lambda[i] };
+    for (param, [p, n], rhs) in stamps {
+        *real(&mut gradient[param]) += rhs.weighted(get(p) - get(n));
+    }
+}
+
+/// Shared transpose kernel. Equilibrated consumers scale the selector
+/// before entry and restore physical row units before contracting Fp.
+pub(crate) fn dc_transpose(
+    lu: &SparseFactor,
+    a: &Assembly,
+    selector: &mut [f64],
+    work: &mut [f64],
+) -> Result<()> {
     if !matches!(a.mode, EvalMode::Dc | EvalMode::CleanAudit) || a.limited {
         return Err(error("DC adjoint requires an unlimited DC assembly"));
     }
-    if c.len() != a.dim || lu.dim() != a.dim || c.iter().any(|v| !v.is_finite()) {
+    if selector.len() != a.dim
+        || work.len() != a.dim
+        || lu.dim() != a.dim
+        || selector.iter().any(|v| !v.is_finite())
+    {
         return Err(error("invalid DC adjoint dimensions or objective"));
     }
+    lu.solve_transpose(selector, work);
+    if selector.iter().any(|v| !v.is_finite()) {
+        return Err(error("non-finite DC adjoint"));
+    }
+    Ok(())
+}
+
+/// Solve Jᵀ λ = c once. At the unlimited DC operating point the derivative
+/// of cᵀx is -λᵀFp. No dense rows-by-parameters workspace is needed.
+pub fn dc(lu: &SparseFactor, a: &Assembly, c: &[f64]) -> Result<Adjoint<f64>> {
     let mut lambda = c.to_vec();
-    lu.solve_transpose(&mut lambda, &mut vec![0.; a.dim]);
+    dc_transpose(lu, a, &mut lambda, &mut vec![0.; a.dim])?;
     let mut gradient = vec![0.; a.params];
     for &(key, value) in partials(a) {
         let Entry::Fp(row, p) = key else { break };
         gradient[p] -= lambda[row] * value;
     }
-    if lambda.iter().chain(&gradient).any(|v| !v.is_finite()) {
+    if gradient.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite DC adjoint"));
     }
     Ok(Adjoint { lambda, gradient })

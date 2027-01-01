@@ -297,6 +297,22 @@ impl Assembly {
         &self.entries
     }
 
+    // Match both sparse supports, ignoring structural zeros. A clamp,
+    // row projection or additional live stamp must never reuse this LU.
+    pub(crate) fn matches_dc_jacobian(&self, matrix: &crate::linear::Matrix) -> bool {
+        let actual = self.entries.iter().filter_map(|&(key, v)| match key {
+            Entry::J(i, j) if v != 0. => Some((i, j, v)),
+            _ => None,
+        });
+        let expected = (0..matrix.dim()).flat_map(|i| {
+            matrix
+                .row(i)
+                .iter()
+                .filter_map(move |&(j, v)| (v != 0.).then_some((i, j, v)))
+        });
+        self.dim == matrix.dim() && !self.limited && actual.eq(expected)
+    }
+
     /// Project each independent source through a complex transpose solve.
     /// Both terminals see the same realization with opposite signs.
     pub fn output_psd(&self, adjoint: impl Fn(usize) -> Complex64) -> f64 {

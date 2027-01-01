@@ -2,6 +2,9 @@
 //! Each direction has independent flow and charge verdicts. In particular,
 //! a volt-scale KVL row must never normalize away a small junction charge.
 use super::{voltage, Backend, Circuit, EvalMode, Matrix, Result};
+use crate::dae_ir::{
+    adjoint, lower::try_lower_circuit, DaeEvalContract as At, Entry, EvalMode as IrMode,
+};
 use crate::{integrate::NativeImage, parse_spice_str, Config, Simulator};
 use std::sync::Arc;
 
@@ -223,6 +226,35 @@ impl State {
                     knots.iter().any(|k| crosses(drop(a) - k, drop(b) - k))
                 })
             })
+    }
+
+    // Replay the IR tangent against the independent, history-preserving
+    // residual samples used by F0. Never re-solve at a displaced state.
+    fn dae_ir_probe(&self, v: &[f64], objective: &[f64]) -> Result<([Report; 2], Vec<f64>)> {
+        assert!(matches!(self.origin, Origin::Dc { .. }));
+        let mut ir = try_lower_circuit(&self.circuit, 1)?;
+        let at = At::new(IrMode::CleanAudit, &self.x, &[]);
+        let a = ir.assemble(at);
+        let mut j = Matrix::new(self.x.len());
+        let mut c = Matrix::new(self.x.len());
+        for &(entry, value) in a.entries() {
+            match entry {
+                Entry::J(i, k) => j.add(i, k, value),
+                Entry::C(i, k) => c.add(i, k, value),
+                _ => {}
+            }
+        }
+        let reports = self.compare(v, [&j, &c])?;
+        let mut lu = crate::linear::SparseFactor::analyze(&j)?;
+        lu.factor(&j)?;
+        let adj = adjoint::dc(&lu, a, objective)?;
+        let jv = j.product(v);
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        let expected = dot(objective, v);
+        assert!(
+            expected != 0. && (dot(&adj.lambda, &jv) - expected).abs() <= 1e-10 * expected.abs()
+        );
+        Ok((reports, adj.gradient))
     }
 
     fn probe(&self, v: &[f64]) -> [Report; 2] {
@@ -495,6 +527,19 @@ fn resolved_kcl_row_cannot_mask_an_omitted_stamp() -> Result<()> {
         let report = probe.finish();
         assert_eq!(report.verdict, Verdict::Unknown, "slope={slope} {report:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn dae_ir_dc_replay_checks_both_tangents_and_transpose() -> Result<()> {
+    let state = State::dc(fixture(RLC)?)?;
+    let v = state.direction(&[("r", -0.5), ("out", 1.), ("l1", 0.25)]);
+    let selector = state.direction(&[("out", 1.)]);
+    let (reports, gradient) = state.dae_ir_probe(&v, &selector)?;
+    for report in reports {
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    }
+    assert_eq!(gradient, [0.]); // the winding changes Q only
     Ok(())
 }
 

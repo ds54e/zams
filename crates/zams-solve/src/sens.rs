@@ -2,6 +2,8 @@
 use super::lti::SWEEP_CHUNKS;
 use super::osdi::{ArenaRecipe, InstanceBinding};
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
+use crate::dae_ir::adjoint::{self as dae_adjoint, DcRhs};
+use crate::dae_ir::lower::{try_lower_circuit, LoweredCircuit};
 use crate::device::{DiodeCapacitance, TransistorSensitivity};
 use crate::linear::{row_divisor, Backend, Csc, Matrix};
 use crate::sparse_lu::{CscPattern, SparseLuBackend};
@@ -472,39 +474,6 @@ impl CircuitBuilder {
     }
 }
 
-// Keep the numerator private even to the sensitivity submodules. Resistance
-// stamps defer division by the card value until contraction with the adjoint.
-mod dc_rhs {
-    #[derive(Clone, Copy)]
-    pub(super) struct DcRhs {
-        numerator: f64,
-        pub(super) divisor: f64,
-    }
-
-    impl DcRhs {
-        pub(super) fn new(numerator: f64, divisor: f64) -> Self {
-            Self { numerator, divisor }
-        }
-
-        // A nonzero resistance derivative can underflow before contraction.
-        pub(super) fn is_zero(self) -> bool {
-            self.numerator == 0.
-        }
-
-        pub(super) fn value(self) -> f64 {
-            self.numerator / self.divisor
-        }
-
-        pub(super) fn weighted(self, weight: f64) -> f64 {
-            if self.numerator == 0. || weight == 0. {
-                return 0.;
-            }
-            (weight / self.divisor) * self.numerator
-        }
-    }
-}
-use dc_rhs::DcRhs;
-
 // One local derivative stamp. The DC RHS is -∂F/∂p at the operating point.
 // The AC RHS is ∂b/∂p - (∂G/∂p + jω ∂C/∂p) x_ac.
 #[derive(Default)]
@@ -587,10 +556,15 @@ impl Partials {
         real: fn(&mut T) -> &mut f64,
     ) -> Result<Vec<T>> {
         let mut derivatives = vec![T::default(); self.labels.len()];
-        for s in &self.stamps {
-            let weight = voltage(lambda, s.rows.0) - voltage(lambda, s.rows.1);
-            *real(&mut derivatives[s.param]) += s.dc.weighted(weight);
-        }
+        dae_adjoint::project_branches(
+            lambda,
+            self.stamps.iter().map(|s| {
+                let (p, n) = s.rows;
+                (s.param, [p.0, n.0], s.dc)
+            }),
+            &mut derivatives,
+            real,
+        );
         for ((label, value), d) in self.labels.iter().zip(&mut derivatives) {
             let d = real(d);
             // Ideal isolation has limiting d(1/R)/dR = 0 in either state.
@@ -1027,19 +1001,15 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DAE_DC_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // The perturbations change the residual at fixed bias. Every parameter
 // uses this same Jacobian, even when the nominal RHS is identically zero.
 // Check its rank independently of the RHS after equilibrating the mixed
 // KCL/KVL units. Powers of two keep the scaling exact for normal values.
-fn dc_solve(
-    matrix: &Matrix,
-    rhs: &[f64],
-    bias: Option<Vec<f64>>,
-    lambda: Vec<f64>,
-) -> Result<(Vec<f64>, Vec<f64>)> {
-    dc_solve_many(matrix, rhs, bias, lambda, &mut [], 1)
-}
-
 fn dc_solve_many(
     matrix: &Matrix,
     rhs: &[f64],
@@ -1047,6 +1017,7 @@ fn dc_solve_many(
     mut lambda: Vec<f64>,
     extra: &mut [Vec<f64>],
     workers: usize,
+    ir: Option<&mut LoweredCircuit>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let n = matrix.dim();
     let mut a = Csc::from(matrix);
@@ -1103,6 +1074,25 @@ fn dc_solve_many(
         divide(&mut x, &cols);
         x
     };
+    // The full table has one readout. Retain the original solver for
+    // rank restoration and multi-readout designs.
+    if let Some(ir) = ir.filter(|_| !rank_warning) {
+        check_dc_finite(&x, "operating point")?;
+        let assembly = ir.assemble(crate::dae_ir::DaeEvalContract::new(
+            crate::dae_ir::EvalMode::CleanAudit,
+            &x,
+            &[],
+        ));
+        if assembly.matches_dc_jacobian(matrix) {
+            divide(&mut lambda, &cols);
+            lu.solve_dae_transpose(matrix, a.values, assembly, &mut lambda, &mut work)?;
+            divide(&mut lambda, &rows);
+            check_dc_finite(&lambda, "adjoint")?;
+            #[cfg(test)]
+            DAE_DC_THREADS.set(ir.assembly_threads());
+            return Ok((x, lambda));
+        }
+    }
     let solve = |lambda: &mut [f64], work: &mut Vec<f64>| -> Result<()> {
         divide(lambda, &cols);
         lu.solve_transpose(lambda, work)?;
@@ -1787,11 +1777,16 @@ impl Circuit {
 
     // Factor the unlimited, full-strength DC stamp at the settled switch state.
     // A linear circuit uses these same factors for its forward solve.
-    fn dc_adjoint(&mut self, output: Pair, backend: &Backend) -> Result<(Vec<f64>, Vec<f64>)> {
+    fn dc_adjoint(
+        &mut self,
+        output: Pair,
+        backend: &Backend,
+        ir: Option<&mut LoweredCircuit>,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let workers = self.workspace.lock().unwrap().workers;
         self.dc_adjoint_with(output, backend, |a, rhs, bias, selector| {
             if !crate::linear::partition_candidate(backend, a) {
-                return dc_solve(a, rhs, bias, selector);
+                return dc_solve_many(a, rhs, bias, selector, &mut [], 1, ir);
             }
             let mut lu = crate::linear::LinearLu::factor(a, backend, workers)?;
             let x = match bias {
@@ -1853,6 +1848,37 @@ impl Circuit {
         })
     }
 
+    // A table requests every exposed axis. Only admit devices whose DC
+    // columns are analytic signed branch stamps. In particular a lowered
+    // native model can supply J without supplying geometry derivatives.
+    fn lower_dc_table(&self) -> Option<LoweredCircuit> {
+        if !self.core.recipes.is_empty()
+            || !self.core.bsim4_batches.is_empty()
+            || !self.core.die.nodes.is_empty()
+            || !self.core.die.resistors.is_empty()
+            || !self.core.bjts.is_empty()
+            || !self.core.jfets.is_empty()
+            || !self.core.sens_devices.iter().all(|(_, d)| {
+                matches!(
+                    d,
+                    Device::Resistor(..)
+                        | Device::DiodeSeries(..)
+                        | Device::Capacitor(_)
+                        | Device::Inductor(_)
+                        | Device::Mutual { .. }
+                        | Device::Gain { .. }
+                        | Device::Source { .. }
+                        | Device::Diode { .. }
+                        | Device::Mos1(_, None, _)
+                )
+            })
+        {
+            return None;
+        }
+        let workers = self.workspace.lock().unwrap().workers;
+        try_lower_circuit(self, workers).ok()
+    }
+
     /// Derivatives of named SPICE element values at the settled DC operating
     /// point for a voltage pair or a branch-current row paired with ground.
     /// Inline sources expose the explicit DC bias or, when omitted, the
@@ -1866,7 +1892,8 @@ impl Circuit {
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
         self.check_table_sensitivity(false)?;
         self.with_sweep_state(|c| {
-            let (x, h) = c.dc_adjoint(output, backend)?;
+            let mut ir = c.lower_dc_table();
+            let (x, h) = c.dc_adjoint(output, backend, ir.as_mut())?;
             let parts = c.sens_partials(&x, false)?;
             let derivatives = parts.dc_columns(&h, |z: &mut Z| &mut z.re)?;
             let y = Z::new(voltage(&x, output.0) - voltage(&x, output.1), 0.);
@@ -1926,7 +1953,7 @@ impl Circuit {
                 .collect::<Result<Vec<_>>>()?;
             let (workers, _) = c.sens_workers(outputs.len());
             let (x, h) = c.dc_adjoint_with(first, backend, |a, b, bias, v| {
-                dc_solve_many(a, b, bias, v, &mut extra, workers)
+                dc_solve_many(a, b, bias, v, &mut extra, workers, None)
             })?;
             let parts = c.design_partials(&x, false)?;
             let points = outputs
@@ -2665,6 +2692,113 @@ mod tests {
         assert!(b.sens_devices.bjts.is_empty());
         assert!(b.sens_devices.jfets.is_empty());
         assert!(b.sens_devices.tlines.is_empty());
+    }
+
+    #[test]
+    fn dae_ir_dc_table_matches_legacy_and_forward_on_real_workers() -> Result<()> {
+        let mut deck = String::from(
+            "Vdd supply 0 0.6
+Vg gate 0 0.75
+L1 supply rail 1u
+R1 rail out 1k
+C1 out 0 1p
+D1 out 0 1e-14 0.026
+M1 out gate 0 0 nch w=2u l=1u
+.model nch NMOS(level=1 vto=0.4 kp=100u lambda=0.02)
+",
+        );
+        // Exercise the real parallel gather even at eight workers.
+        for i in 0..4100 {
+            deck.push_str(&format!("Rload{i} out 0 1e8\n"));
+        }
+        let c = parse_netlist(&deck)?;
+        let out = c.node("out").unwrap();
+        let output = (out, GROUND);
+        let backend = &Backend::Auto;
+        let (x, lambda) = c.with_sweep_state(|c| c.dc_adjoint(output, backend, None))?;
+        let parts = c.sens_partials(&x, false)?;
+        let legacy = parts.dc_derivatives(&lambda)?;
+        let (j, _) = c.jacobians(0., &x)?;
+        let mut lu = crate::linear::SparseFactor::analyze(&j)?;
+        lu.factor(&j)?;
+        let mut reference = Vec::new();
+        for workers in [1, 4, 8] {
+            c.set_osdi_workers(workers);
+            DAE_DC_THREADS.set(0);
+            let table = c.dc_sensitivity(output, backend)?;
+            assert_eq!(DAE_DC_THREADS.get(), workers);
+            assert_eq!(table.parameters, parts.labels);
+            let point = &table.points[0];
+            assert_eq!(point.output.re.to_bits(), x[out.0].to_bits());
+            let bits: Vec<_> = point.derivatives.iter().map(|z| z.re.to_bits()).collect();
+            if workers == 1 {
+                reference = bits;
+            } else {
+                assert_eq!(bits, reference);
+            }
+            for (p, ((name, _), value)) in
+                table.parameters.iter().zip(&point.derivatives).enumerate()
+            {
+                assert_eq!(value.re.to_bits(), legacy[p].to_bits(), "{name}");
+                if name.starts_with("rload") {
+                    continue;
+                }
+                let mut rhs = vec![0.; x.len()];
+                for s in parts.stamps.iter().filter(|s| s.param == p) {
+                    for (node, sign) in [(s.rows.0, 1.), (s.rows.1, -1.)] {
+                        if node != GROUND {
+                            rhs[node.0] += sign * s.dc_rhs();
+                        }
+                    }
+                }
+                lu.solve(&mut rhs, &mut vec![0.; x.len()]);
+                let want = rhs[out.0];
+                assert!(
+                    (value.re - want).abs() <= 1e-10 * want.abs().max(1.),
+                    "{name}: {value:?} vs {want}"
+                );
+            }
+            for name in ["r1", "d1.is", "m1.kp", "m1.vth0", "vg.dc"] {
+                let p = parts.labels.iter().position(|(n, _)| n == name).unwrap();
+                assert_ne!(point.derivatives[p].re, 0., "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dae_ir_dc_table_rejects_an_unsupported_device_as_a_whole() -> Result<()> {
+        let c = parse_netlist("V1 a 0 1\nR1 a out 1k\nS1 out 0 a 0 10 1e6 0.5 0")?;
+        let output = (c.node("out").unwrap(), GROUND);
+        DAE_DC_THREADS.set(0);
+        let table = c.dc_sensitivity(output, &Backend::Auto)?;
+        assert_eq!(DAE_DC_THREADS.get(), 0);
+        let legacy = c.dc_design(&[output], &Backend::Auto)?;
+        assert_eq!(table.parameters, legacy.parameters);
+        assert_eq!(table.points[0].derivatives, legacy.points[0].derivatives);
+        Ok(())
+    }
+
+    #[test]
+    fn dae_ir_dc_table_requires_every_axis_even_when_lowering_succeeds() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let tile = b.thermal_node("tile");
+        b.rth(tile, GROUND, 8.)?;
+        let out = b.node("out");
+        b.named_spice_resistor("r1", out, GROUND, 4., None)?;
+        b.current(GROUND, out, Source::Dc(1.));
+        let c = b.build()?;
+        // Thermal power is a separate axis even though its nominal
+        // conductance can be lowered as an ordinary linear link.
+        try_lower_circuit(&c, 1)?;
+        DAE_DC_THREADS.set(0);
+        let table = c.dc_sensitivity((out, tile), &Backend::Auto)?;
+        assert_eq!(DAE_DC_THREADS.get(), 0);
+        assert_eq!(
+            table.points[0].derivatives,
+            [Z::new(1., 0.), Z::default(), Z::new(-8., 0.)]
+        );
+        Ok(())
     }
 
     #[test]

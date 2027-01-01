@@ -134,7 +134,7 @@ impl Circuit {
     ) -> Result<DcMismatchProjection> {
         DcMismatchProjection::project(parameters.len(), draws, correlation, || {
             self.with_sweep_state(|c| {
-                let (bias, lambda) = c.dc_adjoint(output, backend)?;
+                let (bias, lambda) = c.dc_adjoint(output, backend, None)?;
                 let output = voltage(&bias, output.0) - voltage(&bias, output.1);
                 Ok((output, c.mismatch_derivatives(parameters, &bias, &lambda)?))
             })

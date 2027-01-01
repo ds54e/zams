@@ -5,7 +5,8 @@
 //! reduces by stable stamp key. The physical residuals, state and parameter
 //! derivatives, and independent noise spectra share these bindings.
 //!
-//! This module is separate from the shipped [`crate::Circuit`] solver.
+//! [`lower`] binds frozen laws from [`crate::Circuit`]. Covered DC sensitivity
+//! tables reuse the settled primal factor and project named branch columns.
 #![forbid(unsafe_code)]
 
 pub mod adjoint;

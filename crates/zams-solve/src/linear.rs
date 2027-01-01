@@ -3039,6 +3039,25 @@ impl SparseFactor {
         Self::analyze_limited(a, 1, usize::MAX)
     }
 
+    // Adopt the existing numeric LU of the equilibrated DC stamp. Only
+    // the pattern comes from the original matrix, never its unscaled values.
+    pub(crate) fn from_equilibrated(
+        a: &Matrix,
+        pattern: &CscPattern,
+        backend: HelixLu,
+        values: Vec<f64>,
+    ) -> Result<Self> {
+        let slots = SparseSlots::analyze(a, false)?;
+        if slots.pattern.col_ptr != pattern.col_ptr || slots.pattern.row_idx != pattern.row_idx {
+            return Err(error("DC factor pattern mismatch"));
+        }
+        Ok(Self::new(a, slots, backend, 1, values, false))
+    }
+
+    pub(crate) fn equilibrated_values(&self) -> &[f64] {
+        &self.values
+    }
+
     fn analyze_limited(a: &Matrix, workers: usize, limit: usize) -> Result<Self> {
         let slots = SparseSlots::analyze(a, false)?;
         let mut values = vec![0.; slots.csr_to_csc.len()];
