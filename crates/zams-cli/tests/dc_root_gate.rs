@@ -357,7 +357,7 @@ fn coarse_sweeps_stay_off_the_middle_schmitt_branch() {
 fn weak_cells_share_reverse_bias_in_unshunted_pv_strings() {
     use std::fmt::Write;
     for (cells, modules, rs) in [(2, 4, "0.1"), (2, 12, "0.1"), (4, 4, "0.01"), (3, 8, "0.1")] {
-        let mut deck = String::from(".subckt mod n p\n");
+        let mut deck = String::from(".options gmin=0\n.subckt mod n p\n");
         let mut a = "n".to_owned();
         for k in 0..cells {
             let weak = k + 1 == cells;
@@ -400,9 +400,48 @@ fn weak_cells_share_reverse_bias_in_unshunted_pv_strings() {
         };
         let out = voltage("v(out)");
         assert!((out - 7.9 * 0.05).abs() < 1e-9, "{out}");
-        for m in 1..modules {
-            let v = voltage(&format!("v(s{m})"));
-            assert!((v - out * m as f64 / modules as f64).abs() < 1e-6, "{v}");
+        // Reconstruct the physical currents from the printed voltages.
+        // Use kT/q at the CLI default junction temperature of 27 °C.
+        let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+        let mut left = 0.;
+        for m in 0..modules {
+            let right = if m + 1 == modules {
+                out
+            } else {
+                voltage(&format!("v(s{})", m + 1))
+            };
+            assert!(
+                (right - out * (m + 1) as f64 / modules as f64).abs() < 1e-6,
+                "{right}"
+            );
+            // The bypass diode is reverse biased. One substitution of
+            // its series drop resolves its current to well below 1 fA.
+            let bypass =
+                |i: f64| 1e-14 * ((left - right - rs.parse::<f64>().unwrap() * i) / vt).exp_m1();
+            let string = out / 0.05 - bypass(bypass(0.));
+            let mut a = left;
+            for k in 0..cells {
+                let weak = k + 1 == cells;
+                let j = voltage(&format!("v(x{m}.j{k})"));
+                let b = if weak {
+                    right
+                } else {
+                    voltage(&format!("v(x{m}.m{k})"))
+                };
+                let diode = 1e-10 * ((j - a) / (1.1 * vt)).exp_m1();
+                let series = (j - b) / 0.005;
+                let photo = if weak { 7.9 } else { 8. };
+                assert!(
+                    (photo - diode - series).abs() < 1e-12,
+                    "cell {m}.{k}: {diode}, {series}"
+                );
+                assert!(
+                    (series - string).abs() < 1e-12,
+                    "cell {m}.{k}: {series}, {string}"
+                );
+                a = b;
+            }
+            left = right;
         }
     }
 }

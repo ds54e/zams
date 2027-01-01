@@ -7665,6 +7665,16 @@ impl Simulator {
                 } else {
                     &[]
                 };
+                let mut flat_plates = Vec::new();
+                if isolated && method == Method::BackwardEuler && c.has_isolated_charge_knees() {
+                    flat_plates.extend(
+                        c.charge_crossings(&first, &last)
+                            .filter(|(_, k)| k.isolate)
+                            .flat_map(|(_, k)| k.terminals)
+                            .map(|p| c.residual_row(p))
+                            .filter(|&p| p != crate::GROUND),
+                    );
+                }
                 let embedded = |rows: Range<usize>| {
                     rows.map(row).filter_map(|i| {
                         // A device on another row must not introduce a charge
@@ -7762,6 +7772,16 @@ impl Simulator {
                                 let relief = c.derivative_voltage_change(i, &first, mid);
                                 let interval = (mid[i] - last[i]).abs();
                                 defect = defect.min(interval.max(defect - relief));
+                            }
+                            // A current jump has no convergent pointwise
+                            // chord. Bound its area as in supply_current_error,
+                            // only on the supply of a crossing flat plate.
+                            // Storage and port quadrature retain their budgets.
+                            if !flat_plates.is_empty()
+                                && c.source_branch(i)
+                                && c.supplies_knee(i, &flat_plates)
+                            {
+                                defect *= h / self.reference_max_step();
                             }
                             if jump || native_pins.get(i) == Some(&true) {
                                 let plateau =
@@ -8822,7 +8842,11 @@ impl Simulator {
             // smooth drive. Land on it before publishing a multistep current
             // and restart on the outgoing segment as at a source corner.
             let mut knees = Vec::new();
-            let track_knees = charge_control && matches!(method, Method::SpiceTrap | Method::Gear2);
+            let track_knees = charge_control
+                && matches!(
+                    method,
+                    Method::SpiceTrap | Method::Gear2 | Method::BackwardEuler
+                );
             let charge_corner = if track_knees
                 || (self.adaptive_analog() && self.circuit.has_isolated_charge_knees())
             {
@@ -8967,7 +8991,7 @@ impl Simulator {
                 }
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (escaping || impulse || junction_start || isolate) && euler;
+            let waive_lte = (escaping || impulse || junction_start) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 // Save the converged candidate before the retry changes end,
@@ -9007,13 +9031,20 @@ impl Simulator {
                     scratch.recycle_trial(c, &self.config, stage, last);
                     continue;
                 }
+                // DD3 straddles two different charge slopes. Once the
+                // crossing is time-resolved, retry the same interval with
+                // Euler's embedded storage and port quadrature.
+                let retry_knee = charge_corner.is_some()
+                    && matches!(step_method, Method::SpiceTrap | Method::Gear2)
+                    && h <= self.behavioral_step_resolution()
+                    && self.adaptive_analog();
                 // A persistent algebraic error can be independent of h.
                 // Retry this same interval with Euler and recheck all LTEs.
                 let algebraic_trap = step_method == Method::SpiceTrap && algebraic_only;
                 let restart = algebraic_trap
                     && attempt >= 1
                     && last_alg_err.is_some_and(|prev| err >= 0.9 * prev);
-                if (!restart && h <= self.config.min_step) || attempt == 127 {
+                if (!restart && !retry_knee && h <= self.config.min_step) || attempt == 127 {
                     let reason = if h <= self.config.min_step {
                         "LTE tolerance at minimum step"
                     } else {
@@ -9021,7 +9052,9 @@ impl Simulator {
                     };
                     return Err(self.stats.failures.attach(&self.circuit, error(reason)));
                 }
-                if restart {
+                if retry_knee {
+                    method = Method::BackwardEuler;
+                } else if restart {
                     force_restart = true;
                 } else {
                     prev_alg_err = algebraic_trap.then_some(err);

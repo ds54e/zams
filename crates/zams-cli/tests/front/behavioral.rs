@@ -3641,6 +3641,35 @@ fn flat_charge_transitions_restart_on_the_algebraic_segment() {
         assert_eq!(one, simulate("8"));
         json::parse(&one)
     };
+    // Each source supplies only its own capacitor. Starting at Q=0,
+    // compare the independent current integrals with the endpoint laws.
+    // The first branch reaches 1/49 V, then releases to the drive voltage.
+    for law in ["min(49*x,1)", "pwl(49*x,0,0,1,1,2,1)"] {
+        let deck = format!(
+            "Plateau alongside independent smooth charge
+V1 a 0 PWL(0 0 10u 1)
+R1 a b 20
+C1 b 0 Q='1n*{law}'
+V2 src 0 PWL(0 0 10u 2)
+R2 src smooth 1k
+C2 smooth 0 Q='1n*(x+0.1*x^3)'
+.tran 10n 10u
+.meas tran q1 INTEG i(V1) FROM=0 TO=10u
+.meas tran q2 INTEG i(V2) FROM=0 TO=10u
+.meas tran v1end FIND v(b) AT=10u
+.meas tran v2end FIND v(smooth) AT=10u
+.end"
+        );
+        for method in ["trap", "gear", "trbdf2"] {
+            let report = run(&deck, ["--method", method]);
+            let m = &report["runs"].array()[0]["measurements"];
+            let v = m["v2end"].number();
+            close(m["v1end"].number(), 1., 1e-10);
+            close(-m["q1"].number(), 1e-9, 1e-13);
+            close(-m["q2"].number(), 1e-9 * (v + 0.1 * v.powi(3)), 1e-13);
+        }
+    }
+
     let ramp = "1 V/us ramp, 1 kohm, 1 nF up to 5 V and no capacitance above
 V1 a 0 PWL(0 0 10u 10)
 R1 a b 1k

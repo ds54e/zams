@@ -31,10 +31,6 @@ fn pencil(deck: &LoadedDeck, ports: &[&str], request: &Request) -> Result<Mna> {
     if n.saturating_mul(request.order.max(ports.len())) > (256 << 20) / (6 * size_of::<f64>()) {
         return Err("PRIMA basis exceeds memory budget".into());
     }
-    let mut voltage = vec![false; n];
-    for (_, node) in circuit.named_nodes() {
-        voltage[node.0] = true;
-    }
     let mut seen = vec![false; n];
     let mut b = Vec::with_capacity(ports.len());
     for name in ports {
@@ -49,20 +45,7 @@ fn pencil(deck: &LoadedDeck, ports: &[&str], request: &Request) -> Result<Mna> {
         b.push(column);
     }
 
-    // The SPICE KVL rows are v_p - v_n - L i' = 0 (or -R i for a
-    // branch-stamped resistor). Reverse those equations, including mutual
-    // flux terms, to put the *same* MNA pencil in PRIMA's energy convention.
-    let orient = |a: Matrix| {
-        let mut result = Matrix::new(n);
-        for (i, &nodal) in voltage.iter().enumerate() {
-            for &(j, x) in a.row(i) {
-                result.add(i, j, if nodal { x } else { -x });
-            }
-        }
-        result
-    };
-    let (g, c) = circuit.ac_jacobians(0., &initial)?;
-    Ok(Mna::new(orient(g), orient(c), b)?)
+    Ok(circuit.prima_mna(b)?)
 }
 
 fn dense(a: &Matrix) -> String {

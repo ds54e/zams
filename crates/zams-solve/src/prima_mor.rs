@@ -119,21 +119,17 @@ fn component(g: &Matrix, skew: bool) -> Matrix {
 // A diagonally dominant symmetric matrix with nonnegative diagonal is
 // PSD. Bound the row slack downwards so rounding cannot grant this fast
 // path to a borderline row. This avoids fill on large grounded RC meshes.
-// Also recognize a resistor Laplacian, but only after the same PSD tests.
-fn check_psd(a: &Matrix, name: &str) -> Result<Option<Vec<f64>>> {
+fn check_psd(a: &Matrix, name: &str) -> Result<()> {
     let invalid = || error(format!("non-passive PRIMA {name}"));
     let n = a.dim();
     let mut dominant = true;
-    let mut laplacian = true;
-    let mut shunts = vec![0.; n];
     let mut scale = Vec::with_capacity(n);
-    for (i, shunt) in shunts.iter_mut().enumerate() {
+    for i in 0..n {
         let d = a.get(i, i);
         if d < 0. || !d.is_finite() {
             return Err(invalid());
         }
         let mut slack = d;
-        let mut incident = 0.;
         for &(j, x) in a.row(i) {
             if j >= n || !x.is_finite() || a.get(j, i) != x {
                 return Err(invalid());
@@ -145,23 +141,13 @@ fn check_psd(a: &Matrix, name: &str) -> Result<Option<Vec<f64>>> {
                     return Err(invalid());
                 }
                 slack = (slack - x.abs()).next_down();
-                laplacian &= x < 0.;
-                incident -= x;
             }
-        }
-        // The diagonal and the incident conductances can be accumulated
-        // in different orders. Bound their discrepancy locally, so a large
-        // conductance elsewhere cannot hide a real shunt on this row.
-        let surplus = d - incident;
-        if surplus.abs() > a.row(i).len() as f64 * f64::EPSILON * d {
-            laplacian &= surplus > 0.;
-            *shunt = surplus;
         }
         dominant &= slack >= 0.;
         scale.push(d.sqrt());
     }
     if dominant {
-        return Ok(None);
+        return Ok(());
     }
 
     // Sparse LDLᵀ on the equilibrated upper triangle. The diagonal-relative
@@ -184,7 +170,7 @@ fn check_psd(a: &Matrix, name: &str) -> Result<Option<Vec<f64>>> {
     let plan = Plan::build_interior(n, &ptr, &rows).map_err(|_| invalid())?;
     plan.factor_into(&values, &mut LdlWorkspace::new(&plan))
         .map_err(|_| invalid())?;
-    Ok(laplacian.then_some(shunts))
+    Ok(())
 }
 
 impl Mna {
@@ -263,7 +249,29 @@ impl Mna {
                 u[i.0] = sign;
             }
         }
-        Self::new(g, c, b)
+        let mut mna = Self::new(g, c, b)?;
+        if coils == 0 {
+            mna.set_rc_loads(devices.iter().filter_map(|&(p, m, device)| match device {
+                Element::Resistor(r) => Some((p, m, r)),
+                _ => None,
+            }));
+        }
+        Ok(mna)
+    }
+
+    // Only the original nodal resistor stamps distinguish a small load
+    // from rounding in the assembled diagonal. General pencils use the
+    // ordinary congruence without inferring any ground connections.
+    pub(crate) fn set_rc_loads(&mut self, resistors: impl Iterator<Item = (Node, Node, f64)>) {
+        let mut loads = vec![0.; self.states()];
+        for (p, m, r) in resistors {
+            if p == GROUND && m != GROUND {
+                loads[m.0] += r.recip();
+            } else if m == GROUND && p != GROUND {
+                loads[p.0] += r.recip();
+            }
+        }
+        self.shunts = Some(loads);
     }
 
     /// Each column of `b` describes a port current injection and its dual
@@ -283,10 +291,14 @@ impl Mna {
         if (0..n).any(|i| g.row(i).iter().any(|&(j, x)| j >= n || !x.is_finite())) {
             return Err(error("invalid PRIMA conductance entry"));
         }
-        let shunts = check_psd(&component(&g, false), "symmetric part of G")?
-            .filter(|_| (0..n).all(|i| g.row(i).iter().all(|&(j, x)| g.get(j, i) == x)));
+        check_psd(&component(&g, false), "symmetric part of G")?;
         check_psd(&c, "storage C")?;
-        Ok(Self { g, c, b, shunts })
+        Ok(Self {
+            g,
+            c,
+            b,
+            shunts: None,
+        })
     }
 
     pub fn blocks(&self) -> (&Matrix, &Matrix, &[Vec<f64>]) {
@@ -1026,6 +1038,25 @@ mod tests {
             a.add(i, i, x);
         }
         a
+    }
+
+    #[test]
+    fn parallel_resistor_roundoff_is_not_a_ground_load() -> Result<()> {
+        let mut devices = vec![(Node(0), Node(1), Element::Resistor(16.))];
+        devices.extend([(Node(0), Node(2), Element::Resistor(448.)); 8]);
+        for loss in [0., 2_f64.powi(-60)] {
+            if loss > 0. {
+                devices.push((GROUND, Node(0), Element::Resistor(loss.recip())));
+            }
+            let full = Mna::from_rlc(3, &devices, &[], &[(Node(0), GROUND)])?;
+            let loads = full.shunts.as_ref().unwrap();
+            assert_eq!(loads, &[loss, 0., 0.]);
+            for workers in [1, 4, 8] {
+                let common = project_laplacian(&full.g, loads, &[vec![1.; 3]], workers)?;
+                assert_eq!(common.get(0, 0).to_bits(), loss.to_bits());
+            }
+        }
+        Ok(())
     }
 
     #[test]

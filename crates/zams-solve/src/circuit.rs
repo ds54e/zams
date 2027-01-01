@@ -4618,13 +4618,11 @@ impl CircuitBuilder {
                 let mut knots = Vec::new();
                 dev.0.charge_corners(&mut knots);
                 corners.extend(knots.into_iter().map(|(p, n, v)| {
-                    // A voltage chord can miss a flat branch entirely.
-                    // Even with a parallel linear term, a guarded nonlinear
-                    // law need not follow the chord on either side.
-                    let isolate = dev.0.behavioral_source().is_some()
-                        || [false, true]
-                            .into_iter()
-                            .any(|side| dev.0.outgoing_capacitance(v, side) == Some(0.));
+                    // Only a flat side can release the plate voltage at
+                    // constant charge. Other slope changes use normal LTE.
+                    let isolate = [false, true]
+                        .into_iter()
+                        .any(|side| dev.0.outgoing_capacitance(v, side) == Some(0.));
                     (p, n, v, isolate)
                 }));
                 for (r, &i) in nodes.iter().enumerate() {
@@ -17653,6 +17651,34 @@ impl Circuit {
         self.linear_rc() && self.core.kvl.is_empty() && self.core.numerical_shunts.is_empty()
     }
 
+    /// Build the passive interconnect pencil with port injections in
+    /// circuit order. Keep the physical loads on nodal RC networks.
+    pub fn prima_mna(&self, b: Vec<Vec<f64>>) -> Result<crate::prima_mor::Mna> {
+        let n = self.core.init.len();
+        let mut voltage = vec![false; n];
+        for (_, node) in self.named_nodes() {
+            voltage[node.0] = true;
+        }
+        // The SPICE KVL rows are v_p - v_n - L i' = 0 (or -R i for a
+        // branch-stamped resistor). Reverse those equations, including mutual
+        // flux terms, to put the *same* MNA pencil in PRIMA's energy convention.
+        let orient = |a: Matrix| {
+            let mut result = Matrix::new(n);
+            for (i, &nodal) in voltage.iter().enumerate() {
+                for &(j, x) in a.row(i) {
+                    result.add(i, j, if nodal { x } else { -x });
+                }
+            }
+            result
+        };
+        let (g, c) = self.ac_jacobians(0., &self.initial())?;
+        let mut mna = crate::prima_mor::Mna::new(orient(g), orient(c), b)?;
+        if self.emir_nodal_rc() {
+            mna.set_rc_loads(self.core.resistors.iter().copied());
+        }
+        Ok(mna)
+    }
+
     /// Build an opt-in transient EMIR solver for a nodal RC grid with
     /// independent current sources. Supply pads terminate at ground in
     /// rail-relative coordinates. Reject KVL rows and artificial RSHUNT
@@ -18470,6 +18496,18 @@ impl Circuit {
 
     pub(crate) fn has_isolated_charge_knees(&self) -> bool {
         self.core.q.has_isolated_knees
+    }
+
+    // A supply touching a released plate, directly or through a
+    // conductance, can carry a discontinuous algebraic current.
+    pub(crate) fn supplies_knee(&self, i: usize, plates: &[Node]) -> bool {
+        self.voltage_source_pins(i).is_some_and(|pins| {
+            pins.into_iter().filter(|&p| p != GROUND).any(|p| {
+                plates
+                    .iter()
+                    .any(|&q| p == q || self.core.g.get(p.0, q.0) != 0.)
+            })
+        })
     }
 
     // Overshoot relative to the distance from the start to the knee.
@@ -23384,6 +23422,33 @@ impl Circuit {
                         retry_subnormal(w, err)
                     }
                 });
+                // A nearly floating diode group can lose its voltage
+                // division in the linear solve or stall the line search.
+                // Require strict physical balance and a small undamped
+                // correction on the original, unlimited equations.
+                let mut try_cuts =
+                    |terms: DcTerms, w: &mut Workspace| -> Result<Option<Vec<f64>>> {
+                        if refined_cuts
+                            || w.limited
+                            || !terms.clean()
+                            || self.traits().osdi
+                            || self.core.diodes.is_empty()
+                            || !self.dc_converged(t, x, terms, w, dc::ResidualCheck::Strict)
+                        {
+                            return Ok(None);
+                        }
+                        dc::check_stop(stop)?;
+                        refined_cuts = true;
+                        // Refinement restamps the workspace. The plateau probe
+                        // still needs the watchdog's original undamped step.
+                        let step = w.rhs.clone();
+                        let mode = w.mode;
+                        let result = dc::refine_diode_cuts(self, t, x, plan, terms, w);
+                        w.rhs = step;
+                        w.mode = mode;
+                        w.limited = false;
+                        result
+                    };
                 // Check that the conservative DC screen covers every small
                 // rounded update, without using it to select a solve policy.
                 let dc_candidate = cfg!(debug_assertions)
@@ -23436,6 +23501,12 @@ impl Circuit {
                                 Metrics::default(),
                             )
                         }
+                    }
+                    (Err(e), Equation::Dc(terms)) => {
+                        if let Some(root) = try_cuts(terms, w)? {
+                            return Ok(Break((root, Metrics::default())));
+                        }
+                        return Err(e.into());
                     }
                     (Err(e), _) => return Err(w.failed_solve(e, eq, delta, x)),
                 };
@@ -24010,24 +24081,11 @@ impl Circuit {
                         &sample_history,
                         stop,
                     );
-                    // In a nearly floating diode network the absolute
-                    // solve can lose the voltage division even at a balanced
-                    // point. Retry in correction coordinates before abandoning
-                    // a stalled search. Require both a strict physical check
-                    // and a small undamped correction at the refined point.
-                    if !refined_cuts
-                        && check_update
-                        && !w.limited
+                    if check_update
                         && alpha == 1.
-                        && terms.clean()
-                        && !self.traits().osdi
-                        && !self.core.diodes.is_empty()
                         && (search.is_err() || (iter > 0 && y == x) || iter >= 12)
-                        && self.dc_converged(t, x, terms, w, dc::ResidualCheck::Strict)
                     {
-                        dc::check_stop(stop)?;
-                        refined_cuts = true;
-                        if let Some(root) = dc::refine_diode_cuts(self, t, x, plan, terms, w)? {
+                        if let Some(root) = try_cuts(terms, w)? {
                             return Ok(Break((root, metrics)));
                         }
                     }

@@ -3794,6 +3794,63 @@ fn coupled_charge_skips_linear_plates_but_tracks_device_motion() -> Result<()> {
 }
 
 #[test]
+fn flat_charge_knee_keeps_independent_storage_lte() -> Result<()> {
+    use crate::{CircuitBuilder, NonlinearCapacitor, Source, TabulatedPassive, GROUND};
+    let run = |osdi_workers| -> Result<_> {
+        // The entire trial fits inside the isolation window. Its tiny
+        // driven plateau is already resolved, but the independent RC
+        // discharge needs LTE cutbacks even on this first Euler step.
+        let h = 1e-9;
+        let mut b = CircuitBuilder::new();
+        let a = b.node("plate");
+        b.voltage(a, GROUND, Source::Pwl(vec![(0., 0.), (2. * h, 2.)]));
+        b.device(Box::new(TabulatedPassive::capacitor(
+            [a, GROUND],
+            300.,
+            &[0., 0.5, 1.],
+            &[300.],
+            &[0., 1e-24, 1e-24],
+        )?));
+
+        let x = b.node("smooth");
+        b.resistor(x, GROUND, 1e3);
+        b.nonlinear_capacitor(NonlinearCapacitor::new(x, GROUND, 1e-12, 1e-12));
+        b.ic(x, 1.);
+        let config = Config {
+            method: Method::BackwardEuler,
+            initial_step: h,
+            min_step: 1e-18,
+            max_step: 2e-3,
+            rtol: 1e-6,
+            osdi_workers,
+            adaptive: true,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+        let mut integrated = 0.;
+        while sim.time < h {
+            let step = sim.step(h)?.0;
+            let i = |u| step.node_at(x, u) / 1e3;
+            integrated += (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.;
+        }
+        let v = sim.voltage(x);
+        let released = 1e-12 * (2. - v - v.powi(3));
+        // Integrate the resistor current independently of the endpoint
+        // charge. First-order Euler at rtol=1e-6 should agree to 0.1%.
+        assert!((integrated - released).abs() < 1e-3 * released);
+        Ok((
+            sim.trajectory_hash,
+            integrated.to_bits(),
+            released.to_bits(),
+        ))
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
+#[test]
 fn unrelated_storage_does_not_mask_charge_knee() -> Result<()> {
     for method in [Method::SpiceTrap, Method::Gear2] {
         check_charge_knee(method, true)?;

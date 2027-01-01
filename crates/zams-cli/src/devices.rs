@@ -2696,9 +2696,7 @@ impl DeviceEval for Behavior {
         {
             return None;
         }
-        let sign = if rising { 1. } else { -1. };
-        let slope = sign * self.expr.time_path(&[knee, 0.], 0., &[sign, 0.]).1;
-        slope.is_finite().then_some(slope)
+        self.expr.charge_slope(knee, rising)
     }
 
     fn derivative_input(&self, col: usize) -> bool {

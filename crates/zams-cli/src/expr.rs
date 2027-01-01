@@ -346,6 +346,7 @@ enum EvalMode {
     Literal,
     // Zero lets the first tied guard choose the direction.
     Derivative(f64),
+    ChargeKnee { voltage: f64, side: f64 },
     // Inside a checked, nonliteral arm, only the chosen direction is active.
     // A singularity must fall back at the enclosing tie, not at a nested guard.
     Selected(f64),
@@ -355,14 +356,33 @@ enum EvalMode {
 impl EvalMode {
     fn direction(self) -> Option<f64> {
         match self {
-            Self::Derivative(side) | Self::Selected(side) => Some(side),
+            Self::Derivative(side) | Self::Selected(side) | Self::ChargeKnee { side, .. } => {
+                Some(side)
+            }
             Self::Literal | Self::Probe(_) => None,
         }
     }
 
+    // Reproduce the affine guard root used by charge_corners. Evaluating
+    // the two operands there need not reproduce a tie (49 * (1/49) < 1).
+    // Keep ordinary bias and time derivatives at their literal inputs.
+    fn at_knee(self, a: &Expr, b: &Expr) -> bool {
+        let Self::ChargeKnee { voltage, .. } = self else {
+            return false;
+        };
+        if !crate::devices::affine_law(a) || !crate::devices::affine_law(b) {
+            return false;
+        }
+        let (x, dx) = a.eval(&[0., 0.], 0., 0);
+        let (y, dy) = b.eval(&[0., 0.], 0., 0);
+        dx != dy && (y - x) / (dx - dy) == voltage
+    }
+
     fn input(self, value: f64, slope: f64) -> (f64, f64) {
         match self {
-            Self::Literal | Self::Derivative(_) | Self::Selected(_) => (value, slope),
+            Self::Literal | Self::Derivative(_) | Self::Selected(_) | Self::ChargeKnee { .. } => {
+                (value, slope)
+            }
             Self::Probe(side) => {
                 let eps = f64::EPSILON.sqrt() * value.abs().max(1.);
                 (value + side * eps * slope, 0.)
@@ -757,6 +777,18 @@ impl Expr {
         d.is_finite().then_some(d)
     }
 
+    pub(crate) fn charge_slope(&self, voltage: f64, rising: bool) -> Option<f64> {
+        let side = if rising { 1. } else { -1. };
+        let (_, slope) = self.eval_side(
+            &[voltage, 0.],
+            0.,
+            0.,
+            &|i| f64::from(i == 0),
+            EvalMode::ChargeKnee { voltage, side },
+        )?;
+        slope.is_finite().then_some(slope)
+    }
+
     /// Forward time selects the outgoing branch at an exact tie.
     pub(crate) fn time_path(&self, x: &[f64], time: f64, rates: &[f64]) -> (f64, f64) {
         self.eval_side(
@@ -961,7 +993,18 @@ impl Expr {
                 let (y, slope) = table.eval(u);
                 (y, slope * du)
             }
-            Self::Pwl(points, input) => pwl(points, eval(input)?),
+            Self::Pwl(points, input) => {
+                let (u, du) = eval(input)?;
+                let side = mode.direction().unwrap_or(0.);
+                let (left, right) = pwl_segment_by(points, |k| {
+                    if u == k || mode.at_knee(input, &Self::Number(k)) {
+                        side * du >= 0.
+                    } else {
+                        u > k
+                    }
+                });
+                interpolate((u, du), left, right)
+            }
             Self::Time => mode.input(time, dt),
             Self::Input(i) => mode.input(*x.get(*i)?, seed(*i)),
             Self::Neg(a) => {
@@ -1098,20 +1141,42 @@ impl Expr {
                         // coordinates of a knot may be live expressions.
                         let mut left = (eval(&args[1])?, eval(&args[2])?);
                         let mut segment = None;
-                        for pair in args[3..].as_chunks::<2>().0 {
+                        for (i, pair) in args[3..].as_chunks::<2>().0.iter().enumerate() {
                             let right = (eval(&pair[0])?, eval(&pair[1])?);
-                            let ((x0, _), _) = left;
+                            let ((x0, dx0), _) = left;
                             let ((x1, _), _) = right;
                             if x1 <= x0 {
                                 return None;
                             }
-                            if a >= x0 || segment.is_none() {
+                            let above = if a == x0 || mode.at_knee(&args[0], &args[1 + 2 * i]) {
+                                mode.direction().unwrap_or(0.) * (d - dx0) >= 0.
+                            } else {
+                                a > x0
+                            };
+                            if above || segment.is_none() {
                                 segment = Some((left, right));
                             }
                             left = right;
                         }
                         let (left, right) = segment?;
                         interpolate((a, d), left, right)
+                    }
+                    "min" | "max" if matches!(mode, EvalMode::ChargeKnee { .. }) => {
+                        let mut winner = &args[0];
+                        let mut best = (a, d);
+                        for arg in &args[1..] {
+                            let next = eval(arg)?;
+                            let delta = if best.0 == next.0 || mode.at_knee(winner, arg) {
+                                mode.direction()? * (next.1 - best.1)
+                            } else {
+                                next.0 - best.0
+                            };
+                            if (name == "max" && delta > 0.) || (name == "min" && delta < 0.) {
+                                winner = arg;
+                                best = next;
+                            }
+                        }
+                        best
                     }
                     _ if args.len() > 1 => {
                         let mut v = (a, d);
@@ -1175,8 +1240,12 @@ type Knot = ((f64, f64), (f64, f64));
 // At a knot take the segment on its right. Extrapolate with the first
 // and last segments outside the tabulated range.
 fn pwl_segment(points: &[(f64, f64)], x: f64) -> (Knot, Knot) {
+    pwl_segment_by(points, |k| k <= x)
+}
+
+fn pwl_segment_by(points: &[(f64, f64)], above: impl Fn(f64) -> bool) -> (Knot, Knot) {
     let upper = points
-        .partition_point(|p| p.0 <= x)
+        .partition_point(|p| above(p.0))
         .clamp(1, points.len() - 1);
     let knot = |(x, y)| ((x, 0.), (y, 0.));
     (knot(points[upper - 1]), knot(points[upper]))
@@ -1678,6 +1747,32 @@ fn extreme_finite_operands_preserve_live_slopes() -> Result<()> {
     let line = Expr::parse("pwl(time,-1e308,2,1e308,4)")?;
     assert_eq!(line.eval_path(&[], 0., 1e308, &|_| 0.), (3., 1.));
     assert_eq!(line.value(&[], 1e308), 4.);
+    Ok(())
+}
+
+#[test]
+fn charge_guards_choose_both_sides_of_a_rounded_knee() -> Result<()> {
+    let knee = 1. / 49.;
+    assert!(49. * knee < 1.);
+    for (law, expected) in [
+        ("min(49*v(a),1)", [49., 0.]),
+        ("max(1,49*v(a))", [0., 49.]),
+        ("pwl(49*v(a),0,0,1,1,2,1)", [49., 0.]),
+        ("pwl(-49*v(a),-2,1,-1,1,0,0)", [49., 0.]),
+    ] {
+        let mut expr = Expr::parse(law)?;
+        expr.bind(&mut |_| Ok(Expr::Input(0)))?;
+        for compiled in [false, true] {
+            if compiled {
+                expr.compile_pwl();
+            }
+            assert_eq!(
+                [false, true].map(|up| expr.charge_slope(knee, up)),
+                expected.map(Some),
+                "{law}"
+            );
+        }
+    }
     Ok(())
 }
 

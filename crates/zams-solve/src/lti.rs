@@ -4098,7 +4098,7 @@ impl Circuit {
         }
         let mut rhs = scratch();
         let mut lane = sweep.lane();
-        let poles = sweep.rhp_poles(&mut lane)?;
+        let poles = sweep.rhp_poles(&mut lane, self.fixed_capacitors())?;
         // The adaptive sampler has its own pivot history, independent of DC.
         lane.start_chunk();
         let refine = |hz| sample(&mut rhs, hz, sweep.at(&mut lane, hz)?);
@@ -4278,7 +4278,11 @@ impl PlannedSweep<'_> {
     // Nonzero eigenvalues of G^-1 C are -1/s for finite closed-loop
     // poles s. Delete zero columns and the corresponding rows before QR.
     // Reuse the AC stamp, including native charge at this exact bias.
-    fn rhp_poles(&self, lane: &mut PlannedLane) -> Result<Option<usize>> {
+    fn rhp_poles(
+        &self,
+        lane: &mut PlannedLane,
+        capacitors: &[(Node, Node, f64)],
+    ) -> Result<Option<usize>> {
         let matrix = self.matrix;
         if !matrix.line_delays.is_empty()
             || !matrix.channels.is_empty()
@@ -4316,29 +4320,54 @@ impl PlannedSweep<'_> {
                 states.push((j, None));
             }
         }
-        // A floating group has one redundant common voltage, even when
-        // several capacitors share a plate. Join columns touching the same
-        // charge row. Compare the two signs separately so the diagonal
-        // rounds like the sum of its incident caps, without a rank cutoff.
+        // Group the remaining columns by shared charge rows. A common
+        // voltage near the resolution limit may disappear even in QR.
+        // Use the roundoff bound only to flag uncertainty, never as a
+        // certificate that a column can be dropped.
         let mut group = super::circuit_components::Components::new(states.len());
         let mut rows = std::collections::BTreeMap::new();
+        let mut index = std::collections::BTreeMap::new();
         for (k, &(j, other)) in states.iter().enumerate() {
             if other.is_some() {
                 continue;
             }
+            index.insert(Node(j), k);
             for (row, c) in column(j) {
-                let (first, pos, neg) = rows.entry(row).or_insert((k, 0., 0.));
+                let (first, sum, scale) = rows.entry(row).or_insert((k, 0_f64, 0_f64));
                 group.join(k, *first);
-                if c > 0. {
-                    *pos += c;
-                } else {
-                    *neg -= c;
-                }
+                *sum += c;
+                *scale += c.abs();
             }
         }
+        let mut uncertain = vec![true; states.len()];
+        for (k, sum, scale) in rows.into_values() {
+            if sum.abs() > states.len() as f64 * f64::EPSILON * scale {
+                uncertain[group.root(k)] = false;
+            }
+        }
+
+        // Certify a floating group from the original capacitor incidence.
+        // Every branch must stay inside the group, and replaying those
+        // stamps must reproduce each complete frozen column. The physical
+        // matrix is symmetric, so its rows give the expected columns.
         let mut floating = vec![true; states.len()];
-        for (k, pos, neg) in rows.into_values() {
-            floating[group.root(k)] &= pos.is_finite() && pos == neg;
+        let mut entries = Vec::new();
+        for &(p, n, c) in capacitors {
+            let ends = [p, n].map(|pin| index.get(&pin).map(|&k| group.root(k)));
+            if ends[0] != ends[1] {
+                for k in ends.into_iter().flatten() {
+                    floating[k] = false;
+                }
+            }
+            entries.extend(super::CircuitBuilder::quad(p, n, p, n, c));
+        }
+        let physical = super::assemble_linear::<true>(matrix.pattern.n, entries)?;
+        for (Node(j), k) in index {
+            let root = group.root(k);
+            floating[root] &= column(j).eq(physical.row(j).iter().copied().filter(|e| e.1 != 0.));
+            if uncertain[root] && !floating[root] {
+                return Ok(None);
+            }
         }
         // C = U Vᵀ. Drop the last column of each balanced group from
         // U and reference all its voltages to that column in V. QR on
@@ -6555,6 +6584,29 @@ mod tests {
             assert_eq!(report.gain_margin_db, None);
             assert_eq!(report.phase_crossing_hz, None);
         }
+    }
+
+    #[test]
+    fn frozen_stb_does_not_deflate_a_rounded_charge_imbalance() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [a, m, z] = ["a", "m", "z"].map(|name| b.node(name));
+        b.capacitor(a, m, 1.);
+        b.capacitor(m, z, 1.);
+        b.vccs(a, m, a, GROUND, 1.);
+        b.vccs(m, GROUND, z, GROUND, -1.);
+        b.vccs(z, GROUND, m, GROUND, 1.);
+        let circuit = b.build()?;
+        // C = [[1,-1,0],[-1,2,-1],[-delta,-1,1]]. The controlled
+        // term survives in its own slot even though 1 + delta == 1.
+        // det(G + s C) = (1 + s)(1 - delta s²), so +2^24 grows.
+        let matrix = FrozenMatrix::at_with(&circuit, 0., &circuit.initial(), |g, c, _| {
+            g.replace_row(z.0, vec![(a.0, 0.), (m.0, 1.), (z.0, 0.)]);
+            c.add(z.0, a.0, -2_f64.powi(-54));
+        })?;
+        let sweep = PlannedSweep::new(&matrix, &[1.]);
+        let poles = sweep.rhp_poles(&mut sweep.lane(), circuit.fixed_capacitors())?;
+        assert_eq!(poles, None);
+        Ok(())
     }
 
     #[test]
