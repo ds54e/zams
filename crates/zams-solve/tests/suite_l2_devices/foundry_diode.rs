@@ -238,11 +238,12 @@ fn area_and_sidewall_have_independent_temperature_scaled_series_resistances() ->
 fn breakdown_uses_both_calibrated_junctions_with_explicit_rsw() -> Result<()> {
     for (params, reverse_bias, ibv, tol) in [
         ("level=3 is=1e-14 jsw=1e-14 bv=5 ibv=1m", 5., 1e-3, 1e-8),
-        ("level=3 is=1e-14 jsw=1e-14 bv=5 ibv=1m rsw=0", 5., 1e-3, 1e-8),
-        // With only sidewall leakage, all of IBV crosses the 100 ohm resistor.
-        ("level=3 is=0 jsw=2e-14 bv=5 ibv=1m rsw=100", 5.1, 1e-3, 1e-8),
+        // Both leakages set the onset, but only the bottom avalanches.
+        ("level=3 is=1e-14 jsw=1e-14 bv=5 ibv=1m rsw=0", 5., 5e-4, 1e-8),
+        // With no bottom IS the separate sidewall carries only leakage.
+        ("level=3 is=0 jsw=2e-14 bv=5 ibv=1m rsw=1meg", 5.1, 2e-14, 1e-5),
         // IHP dinneredge_mod has separate bottom and sidewall series paths.
-        ("level=3 tnom=27 tlev=2 eg=1.11 ns=1 is=3.89e-20 jsw=7.239e-20 n=1.01 ik=3e-6 ikp=10e-6 xti=1.529 bv=9.7 ibv=1e-12 nbv=.1 tcv=698.557e-6 isr=20e-18 rs=5e4 rsw=12e3", 9.7, 1e-12, 1e-4),
+        ("level=3 tnom=27 tlev=2 eg=1.11 ns=1 is=3.89e-20 jsw=7.239e-20 n=1.01 ik=3e-6 ikp=10e-6 xti=1.529 bv=9.7 ibv=1e-12 nbv=.1 tcv=698.557e-6 isr=20e-18 rs=5e4 rsw=12e3", 9.7, 3.495365889e-13, 1e-4),
     ] {
         let c = spice(&format!("* I(-BV)\nV1 a 0 -{reverse_bias}\nD1 a 0 dm area=1 pj=1\n.model dm D({params})\n.options gmin=1e-30 reltol=1e-10 abstol=1e-22"))?;
         relative(c.dc(0., &Backend::Auto)?[c.branch("v1").unwrap().0], ibv, tol);
@@ -757,6 +758,40 @@ fn local_diode_temperature_is_private_and_checked_before_stamping() -> Result<()
             let err = deck(bad).unwrap_err().to_string();
             assert!(err.contains("temperature"), "{err}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2194_reverse_current_cannot_bypass_bottom_series_resistance() -> Result<()> {
+    // ngspice-47, tightened tolerances to resolve the millivolt onset shift.
+    for (rsw, current, expected, forward) in [
+        ("rsw=12k", "1m", 23.6418952, 3.608443),
+        ("rsw=12k", "100u", 11.13594, 3.608443),
+        ("", "1m", 23.6391764, 14.808723),
+    ] {
+        let c = spice(&format!("* IHP isolbox edge
+D1 0 a dm area=3.6 pj=3.6
+D2 0 b dm area=3.6 pj=0
+D3 c 0 dm area=3.6 pj=3.6
+I1 0 a {current}
+I2 0 b {current}
+I3 0 c 1m
+.model dm d level=3 tnom=27 is=3.89e-20 n=1.01 jsw=7.239e-20 ns=1 bv=9.7 ibv=1e-12 nbv=.1 rs=50k {rsw}
+.options gmin=1e-30 reltol=1e-10 abstol=1e-16"))?;
+        let x = c.dc(0., &Backend::Auto)?;
+        let v = |name| x[c.node(name).unwrap().0];
+        relative(v("a"), expected, 1e-6);
+        relative(
+            v("b"),
+            if current == "1m" {
+                23.6391764
+            } else {
+                11.13322
+            },
+            1e-6,
+        );
+        relative(v("c"), forward, 1e-6);
     }
     Ok(())
 }

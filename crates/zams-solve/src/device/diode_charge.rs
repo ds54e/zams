@@ -995,7 +995,10 @@ impl FoundryDiodeModel {
             } else {
                 0.
             },
-            avalanche: avalanche.filter(|_| jsw > 0.),
+            // The common BV onset uses IS + JSW even for split paths.
+            // An explicit RSW (including zero) gives the sidewall its own
+            // junction, which carries leakage and charge but no avalanche.
+            avalanche: avalanche.filter(|_| jsw > 0. && self.rsw.is_none()),
             cap: side_cap,
             multiplier: self.multiplier,
         };
