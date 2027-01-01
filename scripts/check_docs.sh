@@ -165,18 +165,22 @@ public_ci_path = ".github/workflows/public-ci.yml"
 if os.path.exists(public_ci_path):
     public_ci = open(public_ci_path, encoding="utf-8").read()
     expected_ver_check = f'"zams {ver}"'
-    if public_ci.count(expected_ver_check) < 4:
-        fail(f"{public_ci_path} must verify {expected_ver_check} across Linux and Windows release smoke checks")
+    if expected_ver_check not in public_ci:
+        fail(f"{public_ci_path} must verify {expected_ver_check} in the runner job")
+    for binary in ("target/debug/zams", "target/release/zams", '"$(cygpath -m "$unpack/zams.exe")"'):
+        if f'scripts/archive_smoke.py --zams {binary} --expected-sha "$GITHUB_SHA"' not in public_ci:
+            fail(f"{public_ci_path} must check {binary} against VERSION and the build commit")
     stale_ver_checks = [m for m in re.findall(r'"zams ([0-9]+\.[0-9]+\.[0-9]+)"', public_ci) if m != ver]
     if stale_ver_checks:
         fail(f"{public_ci_path} contains stale version checks: {stale_ver_checks}")
 
+# The release workflow derives its tag from the workspace instead of pinning a version.
+if """printf '%s' "$workspace" | cmp - VERSION""" not in read(".github/workflows/release.yml"):
+    fail("release.yml must compare the workspace version to VERSION")
 # Match each release pin exactly, including both examples and defaults.
 pins = {
     "scripts/check_release.sh": (r"^[ \t]*version=(.*)$", [ver]),
     ".github/actions/setup-zams/action.yml": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 2),
-    ".github/workflows/release.yml": (r'Expected a release tag such as (\S+) or (\S+)"',
-                                      [(f"v{ver}", f"v{ver}-rc.1")]),
     ".github/workflows/osdi-archive.yml": (r"^ +default: (v\S+)$", [f"v{ver}"]),
     "scripts/build_osdi_archive.py": (r'--version(?: |", default=")([^"\s]+)', [f"v{ver}"] * 2),
     "scripts/tests/test_build_osdi_archive.py": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 4),

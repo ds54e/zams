@@ -5857,8 +5857,6 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
     }
 }
 
-const DIVIDER_SMOKE: &str = "dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)'";
-
 #[test]
 fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     let public_ci = include_str!("../../../.github/workflows/public-ci.yml");
@@ -5882,8 +5880,14 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
         public_ci.contains("Add-MpPreference -ExclusionPath"),
         "public-ci.yml must exclude Defender"
     );
-    for binary in ["zams", "zams.exe"] {
-        assert!(public_ci.contains(&format!("./target/release/{binary} {DIVIDER_SMOKE}")));
+    for binary in [
+        "target/debug/zams",
+        "target/release/zams",
+        r#""$(cygpath -m "$unpack/zams.exe")""#,
+    ] {
+        assert!(public_ci.contains(&format!(
+            r#"scripts/archive_smoke.py --zams {binary} --expected-sha "$GITHUB_SHA""#
+        )));
     }
     let py_pos = public_ci
         .find("C:\\hostedtoolcache\\windows\\Python\\3.*\\x64")
@@ -5954,7 +5958,10 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
     let (producers, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
     let (build, promote) = producers.split_once("\n  promote-fetch:\n").unwrap();
-    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
+    assert!(build.contains("on:\n  workflow_dispatch:\n"));
+    assert!(!release.contains("\n  push:") && !release.contains("github.event_name == 'push'"));
+    assert!(build.contains("-e RELEASE_REQUIRE_GIT_SHA=1"));
+    assert!(build.contains("RELEASE_REQUIRE_GIT_SHA: \"1\""));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!before_publish.contains("contents: write"));
     assert!(!before_publish.contains("gh release"));
@@ -6012,31 +6019,21 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             actions.push(action);
         }
     }
-    let mut expected = vec![
-        "actions/checkout",
-        "actions/checkout",
-        "actions/upload-artifact",
-        "actions/upload-artifact",
-        "actions/upload-artifact",
-        "actions/checkout",
-    ];
-    // Promotion mirrors two OSDI smoke fixtures, four CLIs and six runner inputs.
-    expected.extend(["actions/upload-artifact"; 12]);
-    expected.extend([
-        "actions/checkout",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/upload-artifact",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/download-artifact",
-        "actions/checkout",
-    ]);
+    let mut expected = vec!["actions/checkout", "actions/checkout"];
+    expected.extend(["actions/upload-artifact"; 4]);
+    expected.push("actions/checkout");
+    // Promotion mirrors seven archives, four digests, two OSDI fixtures and six runner inputs.
+    expected.extend(["actions/upload-artifact"; 19]);
+    expected.push("actions/checkout");
+    expected.extend(["actions/download-artifact"; 3]);
+    expected.push("actions/upload-artifact");
+    expected.extend(["actions/download-artifact"; 4]);
+    expected.push("actions/checkout");
     assert_eq!(actions, expected);
     assert!(build.contains("needs: preflight"));
     assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
     assert!(build.contains("package: [cli, cosim-veryl, cosim-celox]"));
-    assert!(build.contains("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''"));
+    assert!(build.contains("if: inputs.promote_dry_run_id == ''"));
     assert!(promote.starts_with(concat!(
         "    needs: preflight\n",
         "    if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''\n"
@@ -6060,6 +6057,9 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(package.contains("name: release-cosim-runners-"));
     assert!(package.contains("ZAMS_COSIM_RUNNER_V4"));
     assert!(package.contains("unpacked/zams-xezim -V"));
+    assert!(package.contains("unpacked/zams-xezim -s inverter inverter.sv"));
+    assert!(package.contains("diff -r bundle unpacked"));
+    assert!(download.contains("pattern: cross-os-digest-*"));
     assert!(download.contains("pattern: release-*"));
     assert!(!release.contains("RELEASE_COSIM_RUNNERS"));
     assert!(build.contains("build --release --locked"));
@@ -6070,8 +6070,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(build.contains("zams-$tag-windows-$ARCH.zip"));
     let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
-    assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
-    assert!(checks.contains("scripts/archive_smoke.py --zams"));
+    assert!(
+        checks.contains(r#"scripts/archive_smoke.py --zams "$bin" --expected-sha "$GITHUB_SHA""#)
+    );
+    assert!(checks.contains(r#"--digest-target "$TARGET_OS-$ARCH""#));
+    assert!(!checks.contains("jq ") && !checks.contains("divider.csv"));
     assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
     assert!(smoke.contains("if: *inputs-ready"));
     for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
@@ -6097,8 +6100,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(publish.starts_with(concat!(
         "    if: >-\n",
         "      !cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&\n",
-        "      ((github.event_name == 'push' && github.ref_type == 'tag') ||\n",
-        "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''))\n"
+        "      github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''\n"
     )));
     assert!(publish.contains("needs: [preflight, verify]"));
     assert!(publish.contains("permissions:\n      contents: write"));

@@ -270,3 +270,17 @@ jobs:
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
           exit $rc
+
+  windows-full-gate:
+    needs: [prior-run, test-windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every Windows Full job to succeed
+        env:
+          PRIOR_RUN: ${{ needs.prior-run.result }}
+          TEST_WINDOWS: ${{ needs.test-windows.result }}
+        run: |
+          set -euo pipefail
+          test "$PRIOR_RUN" = success
+          test "$TEST_WINDOWS" = success

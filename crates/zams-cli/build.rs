@@ -3,6 +3,7 @@ fn main() {
     // Shared targets can also move between checkouts with older ref mtimes.
     println!("cargo:rerun-if-env-changed=PWD");
     println!("cargo:rerun-if-env-changed=ZAMS_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=RELEASE_REQUIRE_GIT_SHA");
 
     // A linked worktree may keep HEAD and the branch in different directories.
     let git = |args: &[&str]| {
@@ -51,6 +52,8 @@ fn main() {
                 println!("cargo:rerun-if-changed={path}");
             }
         }
+    } else if std::env::var("RELEASE_REQUIRE_GIT_SHA").as_deref() == Ok("1") {
+        panic!("release build requires a valid 40-digit Git commit SHA from git or ZAMS_BUILD_SHA");
     }
 
     // Include the actual Cargo target in offline Verilog-A cache identities.

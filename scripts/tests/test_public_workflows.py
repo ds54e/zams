@@ -105,6 +105,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("host: aarch64-apple-darwin", release)
         native = release.split("Build native macOS and Windows release binaries")[1].split("      - name:")[0]
         self.assertIn("matrix.platform.os != 'linux' && matrix.package == 'cli'", native)
+        self.assertIn('RELEASE_REQUIRE_GIT_SHA: "1"', native)
         self.assertIn("./target/release/zams-bench --verify", native)
         self.assertNotIn("--test v020_cross_os_paths", native)
         self.assertIn("scripts/archive_smoke.py --zams", release)
@@ -292,6 +293,35 @@ class PublicWorkflows(unittest.TestCase):
         args = shlex.split(docker)
         options = args[:args.index("$MANYLINUX_IMAGE")]
         self.assertIn(("-e", "ZAMS_BUILD_SHA"), zip(options, options[1:]))
+        self.assertIn(("-e", "RELEASE_REQUIRE_GIT_SHA=1"), zip(options, options[1:]))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("rustc"), "requires rustc and a POSIX git shim")
+    def test_release_build_rejects_missing_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build-script"
+            subprocess.run(["rustc", "--edition=2021", SCRIPTS.parent / "crates/zams-cli/build.rs",
+                            "-o", build], check=True)
+            git = root / "git"
+            git.write_text("#!/bin/sh\nexit 128\n")
+            git.chmod(0o755)
+
+            def run(sha, required="1"):
+                env = dict(os.environ, PATH=tmp, TARGET="x86_64-unknown-linux-gnu",
+                           ZAMS_BUILD_SHA=sha, RELEASE_REQUIRE_GIT_SHA=required)
+                return subprocess.run([build], cwd=tmp, env=env, text=True, capture_output=True)
+
+            for sha in ("", "0" * 40, "a" * 39, "g" * 40, "a" * 41):
+                with self.subTest(sha=sha):
+                    failure = run(sha)
+                    self.assertNotEqual(failure.returncode, 0)
+                    self.assertIn("requires a valid", failure.stderr)
+                    self.assertNotIn("BUILD_GIT_SHA=", failure.stdout)
+            self.assertEqual(run("", "0").returncode, 0)
+            valid = run("a" * 40)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertIn("cargo:rustc-env=BUILD_GIT_SHA=" + "a" * 40, valid.stdout)
+            self.assertIn("cargo:rerun-if-env-changed=RELEASE_REQUIRE_GIT_SHA", valid.stdout)
 
     def test_release_runner_toolchains_are_isolated(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
@@ -331,7 +361,12 @@ class PublicWorkflows(unittest.TestCase):
         package = jobs["package-cosim-runners"]
         suffix = "${{ matrix.platform.os }}-${{ matrix.platform.arch }}"
         uploads = [s for s in build.split("\n      - ") if "uses: actions/upload-artifact@" in s]
-        self.assertEqual(len(uploads), 3)
+        self.assertEqual(len(uploads), 4)
+        digest, = [s for s in uploads if f"name: cross-os-digest-{suffix}" in s]
+        self.assertIn("if: matrix.package == 'cli'", digest)
+        self.assertIn(f"path: cross-os-digest-{suffix}.txt", digest)
+        self.assertIn("if-no-files-found: error", digest)
+        self.assertIn('--digest-target "$TARGET_OS-$ARCH"', build)
         cli, = [s for s in uploads if f"name: release-cli-{suffix}" in s]
         self.assertIn("if: matrix.package == 'cli'", cli)
         self.assertIn("path: dist/", cli)
@@ -343,7 +378,10 @@ class PublicWorkflows(unittest.TestCase):
         for job in (build, package):
             self.assertIn("SOURCE_SHA: ${{ github.sha }}", job)
         downloads = [s for s in package.split("\n      - ") if "uses: actions/download-artifact@" in s]
-        self.assertEqual(len(downloads), 2)
+        self.assertEqual(len(downloads), 3)
+        promoted, = [s for s in downloads if f"name: release-cosim-runners-{suffix}" in s]
+        self.assertIn("if: inputs.promote_dry_run_id != ''", promoted)
+        self.assertIn("path: dist", promoted)
         for backend in ("veryl", "celox"):
             step, = [s for s in downloads if f"name: intermediate-cosim-{backend}-{suffix}" in s]
             self.assertIn(f"path: intermediate/cosim-{backend}", step)
@@ -351,39 +389,45 @@ class PublicWorkflows(unittest.TestCase):
         self.assertNotIn("cargo ", package)
         upload, = [s for s in package.split("\n      - ") if "uses: actions/upload-artifact@" in s]
         self.assertIn(f"name: release-cosim-runners-{suffix}", upload)
+        self.assertIn("if: inputs.promote_dry_run_id == ''", upload)
         self.assertIn("path: dist/", upload)
         self.assertIn("if-no-files-found: error", upload)
         verify = package.index('cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"')
-        self.assertLess(package.rindex("actions/download-artifact"), verify)
+        self.assertLess(package.index("name: intermediate-cosim-veryl-"), verify)
+        self.assertLess(package.index("name: intermediate-cosim-celox-"), verify)
         smoke = package[verify:package.index("actions/upload-artifact")]
-        for marker in ("unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
+        for marker in ("diff -r bundle unpacked", "unpacked/zams-xezim -s inverter inverter.sv",
+                       "unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
                        'bin="unpacked/zams-$runner-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
                        "input=digest", "--engine interp", "cmp default.txt interp.txt", "--engine jit",
                        'if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then',
                        "cmp default.txt jit.txt", "run: *checksum-archive"):
             self.assertIn(marker, smoke)
-        self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 1)
+        self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 2)
+        self.assertIn("pattern: cross-os-digest-*\n", jobs["verify"])
         self.assertIn("pattern: release-*\n", jobs["verify"])
         self.assertIn("- *download-archives\n      - *verify-archives", jobs["publish"])
 
     def test_release_dispatch_can_only_verify(self):
         """A dispatch without a source run stays a cold dry run, even on a tag."""
         release = (WORKFLOWS / "release.yml").read_text()
-        self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n    inputs:\n", release)
+        triggers = release.split("\non:\n")[1].split("\n\n")[0]
+        self.assertEqual(re.findall(r"^  (\S+):", triggers, re.M), ["workflow_dispatch"])
+        self.assertNotIn("github.event_name == 'push'", release)
+        self.assertNotIn("GITHUB_REF_NAME", release)
         for field in ("promote_dry_run_id", "promote_tag"):
             self.assertRegex(release, rf"      {field}:\n +description: .*\n +type: string\n"
                                       r" +required: false\n +default: ''")
         jobs = workflow_jobs(release)
         self.assertEqual(release.count("contents: write"), 1)
         publish = jobs["publish"]
-        self.assertIn("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''", jobs["build"])
+        self.assertIn("if: inputs.promote_dry_run_id == ''", jobs["build"])
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''",
                       jobs["promote-fetch"])
         self.assertIn("!cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&",
                       publish)
-        self.assertIn("((github.event_name == 'push' && github.ref_type == 'tag') ||\n"
-                      "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' "
-                      "&& inputs.promote_tag != ''))", publish)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' "
+                      "&& inputs.promote_tag != ''", publish)
         self.assertIn("needs: [preflight, verify]", publish)
         self.assertIn("permissions:\n      contents: write", publish)
         self.assertIn("gh release create", publish)
@@ -441,12 +485,13 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("--draft --verify-tag", publish)
 
     @unittest.skipUnless(shutil.which("bash"), "tag check requires Bash")
-    def test_release_tag_uses_workspace_for_dispatch_and_validates_pushes(self):
+    def test_release_tag_uses_workspace_for_dispatch_and_validates_promotion(self):
         preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
         script = textwrap.dedent(preflight.split("        id: tag\n        run: |\n")[1].split("\n      - ")[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+            (root / "VERSION").write_bytes(b"1.2.3")
             output = root / "output"
             for event, ref, run_id, tag, expected in (
                 ("workflow_dispatch", "main", "", "", "v1.2.3-rc.0"),
@@ -457,10 +502,7 @@ class PublicWorkflows(unittest.TestCase):
                 ("workflow_dispatch", "main", "42", "v1.2.3-rc.0", None),
                 ("workflow_dispatch", "main", "42", "v1.2.4", None),
                 ("workflow_dispatch", "main", "42", "v1.2.3\nx=1", None),
-                ("push", "v1.2.3", "", "", "v1.2.3"),
-                ("push", "v1.2.3-rc.2", "", "", "v1.2.3-rc.2"),
-                ("push", "v1.2.4-rc.0", "", "", None),
-                ("push", "v1.2.3-beta", "", "", None),
+                ("workflow_dispatch", "v1.2.3", "42", "v1.2.3-beta", None),
             ):
                 with self.subTest(event=event, ref=ref, run_id=run_id, tag=tag):
                     output.write_text("")
@@ -470,10 +512,39 @@ class PublicWorkflows(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
                     self.assertEqual(output.read_text(), f"release_tag={expected}\n" if expected else "")
 
+    @unittest.skipUnless(shutil.which("bash"), "digest verification needs Bash")
+    def test_digest_fan_in_requires_four_matching_target_files(self):
+        verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
+        step = verify.split("Compare all four cross-OS digests\n")[1].split("\n      - ")[0]
+        script = textwrap.dedent(step.split("run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            def check(ok):
+                result = subprocess.run(["bash", "-ec", script], cwd=tmp, capture_output=True)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+            root = Path(tmp) / "digests"
+            root.mkdir()
+            check(False)
+            for target in ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64"):
+                directory = root / f"cross-os-digest-{target}"
+                directory.mkdir()
+                path = directory / (directory.name + ".txt")
+                path.write_bytes(("a" * 64 + "  " + target + "\n").encode())
+                check(target == "windows-x86_64")
+            valid = path.read_bytes()
+            for bad in (b"", valid.replace(b"a" * 64, b"b" * 64), b"g" * 64 + valid[64:],
+                        valid.replace(b"windows", b"linux"), valid + valid):
+                with self.subTest(bad=bad):
+                    path.write_bytes(bad)
+                    check(False)
+            path.write_bytes(valid)
+            (root / "cross-os-digest-extra").mkdir()
+            check(False)
+
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "verification needs Bash and sha256sum")
     def test_dispatch_verifies_exactly_seven_archives_and_their_checksums(self):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
-        script = textwrap.dedent(verify.split("        run: |\n")[1])
+        script = textwrap.dedent(verify.split("      - &verify-archives")[1].split("        run: |\n")[1])
         tag = "v1.2.3-rc.0"
         with tempfile.TemporaryDirectory() as tmp:
             # Archive verification must ignore modules on the caller's Python path.
@@ -637,6 +708,7 @@ class PublicWorkflows(unittest.TestCase):
             with self.subTest(leg=leg):
                 check(False, skip_public=f"test ({leg})")
         check(False, skip_full="prior-run")
+        check(False, skip_full="windows-full-gate")
         for leg in FULL_WINDOWS_LEGS:
             with self.subTest(leg=leg):
                 check(False, skip_full=f"test-windows ({leg})")
@@ -650,7 +722,14 @@ class PublicWorkflows(unittest.TestCase):
         self.assertNotIn("inputs:", text)
         self.assertNotIn("continue-on-error", text)
         jobs = workflow_jobs(text)
-        self.assertEqual(check_names(jobs), ["prior-run", *(f"test-windows ({leg})" for leg in FULL_WINDOWS_LEGS)])
+        self.assertEqual(check_names(jobs), ["prior-run", *(f"test-windows ({leg})" for leg in FULL_WINDOWS_LEGS),
+                                             "windows-full-gate"])
+        gate = jobs["windows-full-gate"]
+        self.assertIn("if: always()", gate)
+        needs = re.search(r"needs: \[(.+)\]", gate)[1].split(", ")
+        self.assertCountEqual(needs, set(jobs) - {"windows-full-gate"})
+        for job in needs:
+            self.assertIn("needs." + job + ".result", gate)
         full = jobs["test-windows"]
         self.assertIn("needs: prior-run\n    if: needs.prior-run.outputs.duplicate != 'true'", full)
         self.assertIn("runs-on: windows-latest", full)
@@ -660,6 +739,18 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink", full)
         for workflow in (text, public, (WORKFLOWS / "release.yml").read_text()):
             self.assertNotIn("lld-link", workflow)
+
+    @unittest.skipUnless(shutil.which("bash"), "gate requires Bash")
+    def test_windows_gate_rejects_all_non_success_results(self):
+        gate = workflow_jobs((WORKFLOWS / "windows-full.yml").read_text())["windows-full-gate"]
+        script = textwrap.dedent(gate.split("run: |\n")[1])
+        for job in ("PRIOR_RUN", "TEST_WINDOWS"):
+            for status in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job=job, status=status):
+                    env = dict(os.environ, PRIOR_RUN="success", TEST_WINDOWS="success")
+                    env[job] = status
+                    result = subprocess.run(["bash", "-ec", script], env=env)
+                    self.assertEqual(result.returncode == 0, status == "success")
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "prior-run requires Bash and jq")
     def test_windows_full_only_skips_successful_push_dispatch_duplicates(self):
@@ -774,8 +865,9 @@ class PublicWorkflows(unittest.TestCase):
         self.assertEqual(windows["solve-int-b"][1:], [f"{TEST} -p zams-solve --doc"])
         full = (WORKFLOWS / "windows-full.yml").read_text()
         self.assertNotIn("python3", full)
+        steps = workflow_jobs(full)["test-windows"].split("\n      - ")
         for leg in ("solve-int-b", "workspace"):
-            step, = [s for s in full.split("\n      - ") if f"if: matrix.leg == '{leg}'" in s]
+            step, = [s for s in steps if f"if: matrix.leg == '{leg}'" in s]
             self.assertIn("shell: pwsh", step)
             script = re.sub(r" `\n\s*", " ", step.split("run: |\n")[1])
             lines = textwrap.dedent(script).strip().splitlines()
@@ -924,7 +1016,7 @@ class ReleasePromotion(unittest.TestCase):
         self.blob = {"sha": self.git("rev-parse", "HEAD:" + self.workflow)}
         self.artifacts = []
         self.jobs = []
-        self.cli_bytes = {}
+        self.archive_bytes = {}
         self.add_job("verify")
         self.add_job("promote-fetch", "skipped")
         self.add_job("publish", "skipped")
@@ -977,8 +1069,10 @@ class ReleasePromotion(unittest.TestCase):
         legal = dict.fromkeys(self.legal, b"fixture")
         cli = b'#!/bin/sh\ncase "$1" in --version) echo zams 0.75.0;; demo) exit 0;; pdk) echo resistor_2;; esac\n'
         self.add_job(f"build (cli, {target})")
-        self.cli_bytes[f"zams-{self.tag}-{suffix}"] = self.bundle(
+        self.archive_bytes[f"zams-{self.tag}-{suffix}"] = self.bundle(
             f"release-cli-{target}", f"zams-{self.tag}-rc.0-{suffix}", {**legal, "zams" + exe: cli})
+        name = f"cross-os-digest-{target}"
+        self.upload(name, {name + ".txt": ("a" * 64 + "  " + target + "\n").encode()})
         if linux:
             self.upload("smoke-osdi-" + target.split("-")[1], {"resistor.osdi": b"resistor"})
         if target not in self.shared:
@@ -1001,13 +1095,21 @@ esac
             inputs = {binary: runner}
             runners["zams-" + binary] = inputs[binary]
             if linux and backend == "veryl":
-                inputs.update({"zams-xezim": b"#!/bin/sh\necho xezim version 0.11.8\n", "xezim-LICENSE": b"L"})
+                xezim = b"""#!/bin/sh
+case "$*" in
+  -V) echo xezim version 0.11.8 ;;
+  "-s inverter inverter.sv") test -s inverter.sv && printf '0 -> 1\\n1 -> 0\\n' ;;
+  *) exit 1 ;;
+esac
+"""
+                inputs.update({"zams-xezim": xezim, "xezim-LICENSE": b"L"})
                 runners.update({"zams-xezim": inputs["zams-xezim"], "LICENSES/xezim/LICENSE": b"L",
-                                "xezim-cache-key": b"key"})
+                                "xezim-cache-key": b"key\n"})
             self.bundle(f"intermediate-{package}-{target}", f"{package}-{target}.tar.gz", inputs,
                         package=package, target=target, rustc=f"host: {host}\nrelease: {version}\n")
         self.add_job(f"package-cosim-runners ({target})")
-        self.bundle(f"release-cosim-runners-{target}", f"zams-cosim-runners-{self.tag}-rc.0-{suffix}", runners)
+        self.archive_bytes[f"zams-cosim-runners-{self.tag}-{suffix}"] = self.bundle(
+            f"release-cosim-runners-{target}", f"zams-cosim-runners-{self.tag}-rc.0-{suffix}", runners)
 
     def promote(self, error=None, **env):
         responses = {
@@ -1040,15 +1142,16 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         self.assertIn(error, result.stderr)
         self.assertFalse((self.root / "promoted").exists())
 
-    def test_promotes_only_build_outputs_and_preserves_cli_bytes(self):
+    def test_promotes_exact_inventory_and_preserves_all_seven_archives(self):
         outputs = self.promote()
         jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
         mirrored = re.findall(r"with: {name: ([\w-]+), path: promoted/\1/, if-no-files-found: error}",
                               jobs["promote-fetch"])
-        self.assertEqual(len(mirrored), 12)
+        self.assertEqual(len(mirrored), 19)
         self.assertCountEqual([p.name for p in outputs.iterdir()], mirrored)
-        for asset, data in self.cli_bytes.items():
-            path, = outputs.glob(f"release-cli-*/{asset}")
+        self.assertEqual(len(self.archive_bytes), 7)
+        for asset, data in self.archive_bytes.items():
+            path, = outputs.glob(f"release-*/{asset}")
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(path.with_name(asset + ".sha256").read_text(),
                              f"{hashlib.sha256(data).hexdigest()}  {asset}\n")
@@ -1075,6 +1178,10 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         dist.mkdir()
         for path in outputs.glob("release-cli-*/*"):
             shutil.copy(path, dist)
+
+        for path in outputs.glob("cross-os-digest-*"):
+            shutil.copytree(path, self.root / "digests" / path.name)
+        self.workflow_step("verify", "Compare all four cross-OS digests", self.root)
 
         # Execute the workflow's shell with fixture binaries and a local stand-in for Docker.
         for arch in ("x86_64", "aarch64"):
@@ -1108,14 +1215,23 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
               if [[ "$3" == -e ]]; then chmod +x unpacked/*.exe; fi
             }
             '''
-            self.workflow_step("package-cosim-runners", "Package and test the archived companion", work,
-                               stub=shim, **env)
+            # Exercise cold packaging, then replace its output with the downloaded dry-run bytes.
+            step = "Package and test the archived companion"
+            self.workflow_step("package-cosim-runners", step, work, stub=shim, PROMOTE_DRY_RUN_ID="",
+                               RELEASE_TAG=self.tag + "-rc.0", **env)
             checksum = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
             script = textwrap.dedent(checksum.split("run: &checksum-archive |\n")[1].split("\n      - ")[0])
             subprocess.run(["bash", "-ec", script], cwd=work, env={**self.env, **env}, check=True)
+            (work / "dist").rename(work / "cold")
+            (work / "unpacked").rename(work / "cold-unpacked")
+            (work / "bundle").rename(work / "cold-bundle")
+            shutil.copytree(outputs / f"release-cosim-runners-{target}", work / "dist")
+            self.workflow_step("package-cosim-runners", step, work, stub=shim, **env)
             for path in (work / "dist").iterdir():
                 shutil.copy(path, dist)
 
+        for asset, data in self.archive_bytes.items():
+            self.assertEqual((dist / asset).read_bytes(), data)
         self.workflow_step("verify", "Verify the seven archives", dist)
         self.assertEqual(len((dist / "SHA256SUMS").read_text().splitlines()), 7)
         self.draft(8)
@@ -1172,7 +1288,7 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         for tag in ("", "v0.74.0", "v0.75.0-rc.0", "v0.75.0\n", "v0.75.0^{commit}"):
             with self.subTest(tag=tag):
                 self.promote("VERSION", RELEASE_TAG=tag)
-        for version in (b"0.75.0\n", b"1.2.3", b"10.75.0"):
+        for version in (b"0.75.0\n", b"01.2.3", b"10.075.0"):
             with self.subTest(version=version):
                 (self.root / "VERSION").write_bytes(version)
                 self.promote("VERSION", RELEASE_TAG="v" + version.decode().strip())
