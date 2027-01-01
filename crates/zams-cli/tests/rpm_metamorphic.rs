@@ -54,6 +54,7 @@ struct Run {
     names: Vec<String>,
     rows: Vec<Vec<f64>>,
     hash: Option<String>,
+    saved_at: Option<f64>,
 }
 
 // Default `cx` tolerances. Transient reports must confirm them.
@@ -151,7 +152,16 @@ fn run(b: &Bench, body: &str, probe: &str, extra: &[&str]) -> Run {
         "wave.csv",
     ];
     args.extend(extra);
-    let report = json::parse(&b.ok(&args));
+    let output = b.run(&args, true);
+    let report = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let saved_at = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find_map(|line| {
+            let time = line
+                .strip_prefix("saved analog checkpoint at ")?
+                .strip_suffix(" s")?;
+            Some(time.parse().unwrap())
+        });
     let csv = b.text("wave.csv");
     fs::remove_file(b.0.join("wave.csv")).unwrap();
     let mut lines = csv.lines();
@@ -174,7 +184,12 @@ fn run(b: &Bench, body: &str, probe: &str, extra: &[&str]) -> Run {
         }
         hash = Some(report["determinism"]["trajectory_hash"].string().to_owned());
     }
-    Run { names, rows, hash }
+    Run {
+        names,
+        rows,
+        hash,
+        saved_at,
+    }
 }
 
 fn shunt(report: &json::Json) -> f64 {
@@ -296,23 +311,38 @@ fn multiplicity_matches_explicit_parallel_devices_in_transient() {
     check_multiplicity(TRAN);
 }
 
-/// NF splits one width into fingers and M repeats the device. Confusing them
-/// would change the drive current by a factor near NF.
+/// NF splits one width into fingers, each losing 2 * WINT of effective
+/// width. M repeats the whole device. Disable the K3 threshold shift to
+/// isolate the width loss.
 #[test]
 fn fingers_are_not_parallel_bsim4_devices() {
     let b = Bench::new();
+    let (width_nm, wint_nm) = (3300., 30.);
     let drain = |args: &str| {
         let deck = format!(
-            "{MODELS}\nVd d 0 1.2\nVg g 0 1.2\nM1 d g 0 0 mn l=160n w=3.3u {args}\n.dc Vd 1.2 1.2 1"
+            ".model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186 k3=0 wint={wint_nm}n
+Vd d 0 1.2
+Vg g 0 1.2
+M1 d g 0 0 mn l=160n w={width_nm}n {args}
+.dc Vd 1.2 1.2 1"
         );
         run(&b, &deck, "i(Vd)", &[]).rows[0][1]
     };
-    let single = drain("");
+    let effective_width = |nf: f64| width_nm - 2. * nf * wint_nm;
+    let single = drain("nf=1");
     for k in [2., 3., 7.] {
         let copies = drain(&format!("m={k}")) / single;
         let fingers = drain(&format!("nf={k}")) / single;
         assert!((copies / k - 1.).abs() < MARGIN * RELTOL, "m={k}: {copies}");
-        assert!((0.5..1.5).contains(&fingers), "nf={k}: {fingers}");
+        assert!(
+            1. - fingers > 2. * MARGIN * RELTOL,
+            "VACUOUS nf={k}: {fingers} relative to nf=1"
+        );
+        let expected = effective_width(k) / effective_width(1.);
+        assert!(
+            (fingers / expected - 1.).abs() < MARGIN * RELTOL,
+            "nf={k}: {fingers}, expected {expected}, m={k}: {copies}"
+        );
     }
 }
 
@@ -779,8 +809,8 @@ fn assert_tail(full: &Run, tail: &Run, cut: f64, label: &str) {
     assert!(bits[skipped..] == tail.bits(), "{label}: tail not 0 ULP");
     assert!(tail.rows[0][0] > cut, "{label}: replayed the prefix");
     assert!(
-        full.rows[skipped - 1][0] < cut + 10e-12,
-        "{label}: late cut"
+        full.rows[skipped - 1][0] <= cut,
+        "{label}: skipped a sample after the checkpoint"
     );
     // The hash folds every accepted step, including those before the cut.
     assert_eq!(full.hash, tail.hash, "{label}: trajectory");
@@ -798,6 +828,8 @@ fn check_restart(deck: &str, probe: &str, method: &str, cuts: &[&str]) {
     let parallel = solve(&body, "4", &[]);
     parallel.assert_exact(&full, "1T == 4T");
     assert_eq!(full.hash, parallel.hash);
+    // The print grid can hide several accepted steps between two samples.
+    let endpoints = accepted(&b, &format!(".option method={method}\n{body}"), probe);
     for (i, cut) in cuts.iter().enumerate() {
         // Save and resume at different worker counts, in both directions.
         let (save, resume) = if i % 2 == 0 { ("1", "4") } else { ("4", "1") };
@@ -806,7 +838,9 @@ fn check_restart(deck: &str, probe: &str, method: &str, cuts: &[&str]) {
         saved.assert_exact(&full, "saving changed the trajectory");
         let tail = solve(&body, resume, &["--restart", &image]);
         let time = cut.trim_end_matches('p').parse::<f64>().unwrap() * 1e-12;
-        assert_tail(&full, &tail, time, &format!("{method} {cut}"));
+        let expected = endpoints.iter().find(|row| row[0] >= time).unwrap()[0];
+        assert_eq!(saved.saved_at, Some(expected), "{method} {cut}: checkpoint");
+        assert_tail(&full, &tail, expected, &format!("{method} {cut}"));
     }
 }
 
@@ -846,6 +880,7 @@ fn stopped_run_resumes_to_the_uninterrupted_trajectory() {
         CELL_PROBE,
         &["--save-state", "stop.ckp"],
     );
+    assert_eq!(stopped.saved_at, Some(220e-12), "stopped checkpoint");
     let prefix = stopped.rows.len();
     assert!(full.bits()[..prefix] == stopped.bits(), "prefix not 0 ULP");
     assert_ne!(stopped.hash, full.hash);
