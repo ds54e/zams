@@ -1,5 +1,5 @@
 //! HB and RF analyses share one truncation policy and one roundoff model.
-use super::test_dir;
+use super::{osdi_dir, test_dir};
 
 use std::{
     fs,
@@ -162,6 +162,81 @@ fn rf_power_readouts_do_not_tighten_the_truncation_limit() {
     );
 }
 
+// Issue 2265 for the W element, including its small-signal analyses.
+#[test]
+fn two_tone_hb_solves_a_matched_w_line_with_pac_and_pnoise() {
+    let deck = "50 ohm W line with matched load
+V1 in m dc 0.6 ac 1 SIN(0.6 0.2 1meg)
+V2 m 0 SIN(0 0.2 1.1meg)
+R1 in a 50
+W1 a 0 out 0 N=1 L=1 RLGCMODEL=ww
+R2 out 0 50
+.model ww W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=1
+.end";
+    let args = [
+        "hb",
+        "--tones",
+        "1meg,1.1meg",
+        "--harmonics",
+        "3",
+        "--probe",
+        "v(out)",
+    ];
+    let csv = success(deck, &args);
+    for key in ["1,0,1000000,", "0,1,1100000,"] {
+        let line = csv.lines().find_map(|l| l.split(key).nth(1)).unwrap();
+        let magnitude: f64 = line.split(',').nth(2).unwrap().parse().unwrap();
+        assert!((magnitude - 0.2 * 50. / 101.).abs() < 1e-5, "{csv}");
+    }
+    success(deck, &[&args[..], &["--pac", "10k"]].concat());
+    success(deck, &[&args[..], &["--pnoise", "10k"]].concat());
+}
+
+// Issue 2266 through the RF front end.
+#[test]
+fn rf_envelope_accepts_a_buffered_dc_divider() {
+    let deck = "diode stage biased by a buffered divider
+Vb vdd 0 3
+R1 vdd a 10k
+R2 a 0 10k
+E1 bb 0 a 0 0.3
+R3 bb out 1k
+V1 in 0 SIN(0.1 10m 1meg)
+Rin in out 1k
+C1 out 0 1n
+D1 out 0 dd
+.model dd d is=1e-12
+.end";
+    let flags = [
+        "--probe",
+        "v(out)",
+        "--fund",
+        "1meg",
+        "--harmonics",
+        "9",
+        "--dtau",
+        "2u",
+        "--points",
+        "3",
+    ];
+    let constant = ["--pwl", "0,1;4u,1"];
+    let csv = success(
+        deck,
+        &[&["rf", "--engine", "envlp"], &flags[..], &constant].concat(),
+    );
+    let amplitude: Vec<_> = csv
+        .lines()
+        .filter(|l| l.contains(",1,1000000,"))
+        .map(|l| l.split(',').nth(8).unwrap().parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(amplitude.len(), 3);
+    assert!(amplitude.iter().all(|a| (a - 1.51646e-3).abs() < 1e-7));
+    success(
+        deck,
+        &[&["hb", "--envelope"], &flags[..], &["--am", "0.5,62500"]].concat(),
+    );
+}
+
 // Issue 2252 in every command that starts from the free-running orbit.
 #[test]
 fn autonomous_readouts_follow_the_deck_reltol() {
@@ -222,4 +297,76 @@ Ikick 0 c PWL(0 0 1n 2m 5n 2m 6n 0)
         3,
     );
     assert!(err.contains("RELTOL"), "{err}");
+}
+
+// Issue 2295. The response to a small drive is linear, whatever the width.
+#[test]
+fn psp103_nqs_hb_resolves_microvolt_drives() {
+    let root = osdi_dir::osdi_dir();
+    let root = std::env::current_dir().unwrap().join(root);
+    let model = root.join("pdk_models/ihp-sg13g2-models/models/cornerMOSlv.lib");
+    let libraries = ["psp103.osdi", "psp103_nqs.osdi"].map(|f| root.join("osdi").join(f));
+    if !model.is_file() || !libraries.iter().all(|f| f.is_file()) {
+        eprintln!("SG13G2 test skipped, missing PSP103 or its models");
+        return;
+    }
+    let osdi = libraries.map(|f| f.display().to_string()).join(",");
+    let stage = |source: &str, width: &str| {
+        format!(
+            "SG13G2 RF NMOS, common source
+.lib \"{}\" mos_tt
+Vdd vdd 0 1.2
+Rd vdd out 1k
+Cl out 0 20f
+{source}
+Rg in g 200
+X1 out g 0 0 sg13_lv_nmos w={width} l=0.13u ng=10 rfmode=1
+.end",
+            model.display()
+        )
+    };
+    let gain = |drive: f64, width: &str, harmonics: &str| {
+        let csv = success(
+            &stage(&format!("Vg in 0 dc 0.55 sin(0.55 {drive:e} 1g)"), width),
+            &[
+                "hb",
+                "--fund",
+                "1g",
+                "--harmonics",
+                harmonics,
+                "--probe",
+                "v(out)",
+                "--osdi",
+                &osdi,
+            ],
+        );
+        rows(&csv)[1][4] / drive
+    };
+    for (width, harmonics, expected) in [
+        ("5u", "5", None),
+        ("10u", "3", None),
+        // Small-signal gain from .ac on the same deck.
+        ("20u", "7", Some(2.755376)),
+        ("40u", "5", None),
+    ] {
+        let reference = expected.unwrap_or_else(|| gain(1e-4, width, harmonics));
+        for drive in [1e-6, 1e-5, 1e-4] {
+            let a = gain(drive, width, harmonics);
+            assert!((a / reference - 1.).abs() < 1e-5, "{width} {drive}: {a}");
+        }
+    }
+    success(
+        &stage("Vg in y sin(0.55 10u 1g)\nVy y 0 sin(0 10u 1.1g)", "20u"),
+        &[
+            "hb",
+            "--tones",
+            "1g,1.1g",
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(out)",
+            "--osdi",
+            &osdi,
+        ],
+    );
 }

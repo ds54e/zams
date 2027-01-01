@@ -1,8 +1,8 @@
 //! Two independent source phases on a rectangular collocation torus.
 use super::{
-    add_waves, fft, is_fatal_osdi_error, phase, resize_rows, sample_grid, Blocks, Circuit, DcTerms,
-    HbDevices, HbInputDiagnostic, Jacobian, NewtonSample, PhaseGrid, SampleMode, Simulator,
-    Spectrum, TransformBuffers, WaveTerm, Z,
+    add_waves, fft, is_fatal_osdi_error, phase, policy::AcPeaks, resize_rows, sample_grid, Blocks,
+    Circuit, DcTerms, HbDevices, HbInputDiagnostic, Jacobian, Matrix, NewtonSample, PhaseGrid,
+    SampleMode, Simulator, Spectrum, TransformBuffers, WaveTerm, Z,
 };
 use crate::circuit::{finite_sample, Equation, EvalMode, FlowRequest};
 #[cfg(test)]
@@ -331,11 +331,25 @@ impl Torus {
         states: &[Vec<f64>],
         inputs: &[usize],
         tones: &[(usize, usize)],
+        system: &QpSystem,
     ) -> Result<()> {
         let n2 = self.size[1];
+        // Compare the missed device current with the same bands of each row.
+        // A weak tone can need resolution beside a strong one.
+        let negligible = |row, bands: std::ops::Range<usize>| {
+            let bands = bands.map(|i| (self.omega[i], x[i].as_slice()));
+            system.workers[0]
+                .hb_input_negligible(row, states, bands, |row| {
+                    tones
+                        .iter()
+                        .any(|&(_, i)| system.drive[i][row] != Z::default())
+                })
+                .unwrap_or(false)
+        };
         for &row in inputs {
             if x[1..].iter().any(|band| band[row] != Z::default())
                 && states.iter().all(|s| s[row] == states[0][row])
+                && !negligible(row, 1..x.len())
             {
                 return Err(error(format!(
                     "QP HB retained AC rounds to a constant at nonlinear device input {row}"
@@ -347,6 +361,7 @@ impl Torus {
                         let reference = if axis == 0 { k % n2 } else { k - k % n2 };
                         s[row] == states[reference][row]
                     })
+                    && !negligible(row, i..i + 1)
                 {
                     return Err(error(format!("QP HB retained AC rounds away at nonlinear device input {row} for tone {:?}", self.indices[i])));
                 }
@@ -615,9 +630,21 @@ impl Samples {
                     })
                     .sum::<f64>()
             };
+            let reference = circuit.hb_charge_reference();
             for i in 0..s.len() {
                 self.peak_f[i] = self.peak_f[i].max(magnitude(i, g.row(i), &circuit.core.g));
                 self.peak_q[i] = self.peak_q[i].max(magnitude(i, c.row(i), &circuit.core.q.lin));
+                if reference > 0. {
+                    // One epsilon of the model's internal charge, in units
+                    // of the 32 epsilon that multiply every peak.
+                    let lin = &circuit.core.q.lin;
+                    let norm: f64 = c
+                        .row(i)
+                        .iter()
+                        .map(|&(j, v)| (v - lin.get(i, j)).abs())
+                        .sum();
+                    self.peak_q[i] = self.peak_q[i].max(norm * reference / 32.);
+                }
                 if let Some(ac) = ac {
                     let flow: f64 = g.row(i).iter().map(|&(j, v)| v.abs() * ac[j].0).sum();
                     let charge: f64 = c.row(i).iter().map(|&(j, v)| v.abs() * ac[j].1).sum();
@@ -636,6 +663,7 @@ impl Samples {
 struct SampleScratch {
     batches: Vec<Samples>,
     forcing: Vec<(Z, f64)>,
+    branches: Vec<f64>,
     residual: Spectrum,
 }
 
@@ -723,9 +751,32 @@ impl QpSystem {
         i != 0 && (self.devices.linear_rows[row] || self.drive[i][row] != Z::default())
     }
 
+    // The AC on a DC-only or matched row is rounding of the coupled solve.
+    // The row's own terms cannot set its allowance.
+    fn coupled_norms(&self, x: &[Vec<Z>]) -> Vec<(f64, f64)> {
+        let circuit = &self.workers[0];
+        let peaks = AcPeaks::new(circuit, x[1..].iter());
+        let norm = |m: &Matrix, row| peaks.row_norm(circuit, m.row(row));
+        let (g, c) = &self.dc_jacobian;
+        self.devices
+            .linear_rows
+            .iter()
+            .enumerate()
+            .map(|(row, &linear)| {
+                if linear {
+                    (norm(g, row), norm(c, row))
+                } else {
+                    (0., 0.)
+                }
+            })
+            .collect()
+    }
+
     // A sampled sum of DC and AC may have lost the entire drive to rounding.
     // For a structurally linear row evaluate its local F + jwQ directly.
     // Nonlinear rows must resolve the forced coefficient on the sample grid.
+    // A matched termination cancels its port conductance in the assembled
+    // matrix and leaves only a zero wave, so scale by the branch currents.
     fn ac_balance(
         &self,
         i: usize,
@@ -733,9 +784,12 @@ impl QpSystem {
         x: &[Z],
         local: Z,
         rhs: (Z, f64),
+        branches: f64,
     ) -> Result<(Z, f64)> {
         let (residual, scale) = if self.devices.linear_rows[row] {
-            super::linear_harmonic_balance(&self.dc_jacobian, row, self.grid.omega[i], x, rhs)
+            let (residual, scale) =
+                super::linear_harmonic_balance(&self.dc_jacobian, row, self.grid.omega[i], x, rhs);
+            (residual, scale.max(branches))
         } else {
             (local - rhs.0, rhs.1 + local.abs())
         };
@@ -770,6 +824,15 @@ impl QpSystem {
                 rhs
             })
             .collect();
+        let branches: Vec<_> = x
+            .iter()
+            .map(|block| {
+                let mut scale = vec![0.; block.len()];
+                self.workers[0].add_linear_branch_magnitudes(block, &mut scale);
+                scale
+            })
+            .collect();
+        let coupled = self.coupled_norms(x);
         let mut ac = vec![(0_f64, 0_f64); x[0].len()];
         let mut wave_scale = vec![0_f64; ac.len()];
         let rotations: Vec<_> = fine.indices.iter().map(|&key| fine.rotation(key)).collect();
@@ -834,7 +897,9 @@ impl QpSystem {
             }
             let bins = &spectra[row % lanes].0;
             let (f, q) = (&bins.f, &bins.q);
-            let ac_scale = s.ac_scale[row] + wave_scale[row];
+            // A matched row has no assembled conductance to set its scale.
+            let branch_scale = branches[1..].iter().map(|b| b[row]).fold(0., f64::max);
+            let ac_scale = s.ac_scale[row].max(branch_scale) + wave_scale[row];
             let ac_budget = circuit.hb_ac_truncation_scale(row, ac_scale);
             for (i, &(a, b)) in fine.indices.iter().enumerate() {
                 let slot = fine.slot(a, b);
@@ -848,8 +913,14 @@ impl QpSystem {
                 if !self.check_ac_row(i, row) {
                     continue;
                 }
-                let (r, scale) =
-                    self.ac_balance(i, row, &x[i], local * rotations[i].conj(), forcing[i][row])?;
+                let (r, scale) = self.ac_balance(
+                    i,
+                    row,
+                    &x[i],
+                    local * rotations[i].conj(),
+                    forcing[i][row],
+                    branches[i][row],
+                )?;
                 // Unforced bins can vanish by symmetry. Normalize those
                 // against the same AC row scale as the shifted-grid check.
                 let scale = if self.is_tone(i) || self.drive[i][row] != Z::default() {
@@ -857,7 +928,13 @@ impl QpSystem {
                 } else {
                     ac_scale
                 };
-                let defect = if scale == 0. { 0. } else { r.abs() / scale };
+                let (flow, charge) = coupled[row];
+                let floor = 32. * f64::EPSILON * (flow + self.grid.omega[i].abs() * charge);
+                let defect = if scale == 0. {
+                    0.
+                } else {
+                    (r.abs() - floor).max(0.) / scale
+                };
                 peak = peak.max(defect);
                 if defect > checked_peak {
                     checked_peak = defect;
@@ -880,7 +957,8 @@ impl QpSystem {
                     * if slot == 0 {
                         scale
                     } else {
-                        s.peak_f[row] + w.abs() * s.peak_q[row] + rhs.abs()
+                        (s.peak_f[row] + w.abs() * s.peak_q[row] + rhs.abs())
+                            .max(coupled[row].0 + w.abs() * coupled[row].1)
                     };
                 if !residual.is_finite() || !scale.is_finite() || !floor.is_finite() {
                     return Err(error("non-finite QP HB verification"));
@@ -926,9 +1004,9 @@ impl QpSystem {
                 .collect();
             let inputs = &self.devices.nonlinear_inputs;
             Torus::add_bias(states, &shifted[0]);
-            fine.check_inputs(&shifted, states, inputs, &driven)?;
+            fine.check_inputs(&shifted, states, inputs, &driven, self)?;
             self.grid
-                .check_inputs(x, &self.grid.synthesize(x), inputs, &driven)?;
+                .check_inputs(x, &self.grid.synthesize(x), inputs, &driven, self)?;
         }
         Ok((peak, residual_inf))
     }
@@ -954,6 +1032,8 @@ impl QpSystem {
             &mut residual,
         );
         let mut converged = true;
+        let circuit = &self.workers[0];
+        let coupled = self.coupled_norms(x);
         for (i, block) in residual.iter_mut().enumerate() {
             let gain = match self.grid.indices[i] {
                 (1.., 0) => gain[0],
@@ -962,6 +1042,10 @@ impl QpSystem {
             };
             let rhs = &mut scratch.forcing;
             self.forcing(i, &x[i], gain, rhs);
+            let branches = &mut scratch.branches;
+            branches.clear();
+            branches.resize(block.len(), 0.);
+            circuit.add_linear_branch_magnitudes(&x[i], branches);
             for (row, r) in block.iter_mut().enumerate() {
                 let sample_scale = samples.peak_f[row]
                     + self.grid.omega[i].abs() * samples.peak_q[row]
@@ -969,9 +1053,12 @@ impl QpSystem {
                 if !sample_scale.is_finite() {
                     return Err(error("non-finite QP HB residual scale"));
                 }
-                let roundoff = 32. * f64::EPSILON * sample_scale;
+                let (flow, charge) = coupled[row];
+                let coupled = flow + self.grid.omega[i].abs() * charge;
+                let roundoff = 32. * f64::EPSILON * sample_scale.max(coupled);
                 if self.check_ac_row(i, row) {
-                    let (value, scale) = self.ac_balance(i, row, &x[i], *r, rhs[row])?;
+                    let (value, scale) =
+                        self.ac_balance(i, row, &x[i], *r, rhs[row], branches[row])?;
                     *r = value;
                     // A mixing bin may be zero by symmetry. Keep the row
                     // roundoff floor there and enforce relative accuracy
@@ -979,7 +1066,7 @@ impl QpSystem {
                     let tolerance = if !self.is_tone(i) && self.drive[i][row] == Z::default() {
                         roundoff
                     } else if self.devices.linear_rows[row] {
-                        1e-11 * scale
+                        (1e-11 * scale).max(32. * f64::EPSILON * coupled)
                     } else {
                         (1e-11 * scale + roundoff).min(super::VERIFY_RTOL * scale)
                     };

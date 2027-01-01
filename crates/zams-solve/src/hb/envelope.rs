@@ -141,6 +141,9 @@ impl Step<'_> {
         // An affine flow law may have a constant offset. Evaluate its DC
         // term at X0 alone so no projection of the carrier enters that bin.
         let (flow, _, _) = system.workers[0].terminal_balance(0., dc, DcTerms::CLEAN, true)?;
+        // The signal on a DC-only node is zero. Its computed AC is rounding
+        // of the coupled solve, so its own terms cannot set the allowance.
+        let peaks = AcPeaks::new(&system.workers[0], x[1..].iter());
         for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
             if linear {
                 self.linear_balance(&mut e, row, x, gain, flow[row]);
@@ -181,7 +184,13 @@ impl Step<'_> {
                 .fold(0., f64::max);
             e.scale[x.len()][row] = peak;
             if linear {
-                e.roundoff[row] = (32. * f64::EPSILON * peak, 0.);
+                let (g, c) = &self.driven.jacobian;
+                let norm = |m: &Matrix| peaks.row_norm(&system.workers[0], m.row(row));
+                let (flow, charge) = (norm(g) + self.alpha * norm(c), norm(c));
+                e.roundoff[row] = (
+                    32. * f64::EPSILON * peak.max(flow),
+                    32. * f64::EPSILON * charge,
+                );
             }
             // After turn-off, the source and its termination can both round
             // to zero. A control terminal can be marked nonlinear even if

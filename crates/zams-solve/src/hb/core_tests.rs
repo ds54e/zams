@@ -1295,6 +1295,22 @@ mod policy {
         Ok(serial)
     }
 
+    fn driven(deck: &str, f0: f64, k: usize) -> Result<(Circuit, HarmonicBalance)> {
+        on_workers(
+            deck,
+            |c| c.harmonic_balance(f0, k),
+            |hb| bits(&hb.harmonics),
+        )
+    }
+
+    fn two_tone(deck: &str, f: [f64; 2], order: usize) -> Result<(Circuit, QpHarmonicBalance)> {
+        on_workers(
+            deck,
+            |c| c.harmonic_balance_qp(f[0], f[1], QpLattice::Diamond { order }),
+            |qp| bits(&qp.harmonics),
+        )
+    }
+
     // Peak voltage of one retained band.
     fn peak(c: &Circuit, band: &[Z], node: &str) -> f64 {
         2. * band[c.node(node).unwrap().0].abs()
@@ -1361,6 +1377,179 @@ mod policy {
             err.contains("harmonic truncation") && err.contains("RELTOL"),
             "{err}"
         );
+        Ok(())
+    }
+
+    // Issue 2265. The matched port leaves an assembled diagonal of exactly zero.
+    #[test]
+    fn two_tone_hb_solves_a_line_terminated_in_its_characteristic_resistance() -> Result<()> {
+        let ltra = "V1 in m SIN(0.6 0.2 1meg)
+            V2 m 0 SIN(0 0.2 1.1meg)
+            R1 in a 50
+            O1 a 0 out 0 lt
+            R2 out 0 50
+            .model lt ltra r=1 l=250n c=100p len=1";
+        let seventy_five = ltra
+            .replace("l=250n c=100p", "l=360n c=64p")
+            .replace("R2 out 0 50", "R2 out 0 75");
+        // The low-frequency output is the resistive divider of the 1 ohm line.
+        for (deck, expected) in [
+            (ltra, 0.2 * 50. / 101.),
+            (&ltra.replace("R1 in a 50", "R1 in a 10"), 0.2 * 50. / 61.),
+            (&ltra.replace("r=1 ", "r=100 "), 0.2 * 50. / 200.),
+            (&seventy_five, 0.2 * 75. / 126.),
+        ] {
+            let (c, qp) = two_tone(deck, [1e6, 1.1e6], 3)?;
+            let out = c.node("out").unwrap();
+            for key in [(1, 0), (0, 1)] {
+                let v = 2. * qp.coefficient(key.0, key.1, out).unwrap().abs();
+                assert!((v / expected - 1.).abs() < 1e-3, "{deck}: {v} {expected}");
+            }
+        }
+        // Mixing products of a nonlinear source end reach the matched row.
+        let clipped = |load: &str| {
+            let deck = ltra
+                .replace("0.6 0.2", "0 0.05")
+                .replace("0 0.2 1.1", "0 0.05 1.1")
+                .replace("R2 out 0 50", load);
+            two_tone(
+                &format!("{deck}\nD1 a 0 dd\n.model dd d is=1e-14"),
+                [1e6, 1.1e6],
+                3,
+            )
+        };
+        let (c, matched) = clipped("R2 out 0 50")?;
+        let (_, near) = clipped("R2 out 0 50.001")?;
+        let out = c.node("out").unwrap();
+        for key in [(1, 0), (0, 1)] {
+            let v = |qp: &QpHarmonicBalance| qp.coefficient(key.0, key.1, out).unwrap();
+            assert!((v(&matched) - v(&near)).abs() < 2e-6);
+        }
+        Ok(())
+    }
+
+    const DIVIDER: &str = "Vb vdd 0 3
+        R1 vdd a 10k
+        R2 a 0 10k
+        E1 bb 0 a 0 0.3
+        R3 bb out 1k
+        V1 in 0 SIN(0.1 10m 1meg)
+        Rin in out 1k
+        C1 out 0 1n
+        D1 out 0 dd
+        .model dd d is=1e-12";
+
+    // Issue 2266. The divider carries DC only, so its AC is pure rounding.
+    #[test]
+    fn envelope_and_two_tone_hb_ignore_rounding_on_a_dc_only_divider() -> Result<()> {
+        let envelope = |deck: &str, gains: &[f64]| {
+            on_workers(
+                deck,
+                |c| c.hb_envelope(1e6, 9, 2e-6, gains),
+                |points| points.iter().flat_map(|p| bits(&p.harmonics)).collect(),
+            )
+        };
+        let (c, stationary) = driven(DIVIDER, 1e6, 9)?;
+        let expected = peak(&c, &stationary.harmonics[1], "out");
+        assert!((expected - 1.51646e-3).abs() < 1e-7);
+        for r in ["7k", "10k", "22k", "1meg"] {
+            let (c, points) = envelope(&DIVIDER.replace("10k", r), &[1.; 3])?;
+            for p in &points {
+                assert!((peak(&c, &p.harmonics[1], "out") - expected).abs() < 1e-12);
+            }
+        }
+        envelope(DIVIDER, &[1., 1.35, 1.5, 1.35, 1.])?;
+        let mos = DIVIDER
+            .replace("D1 out 0 dd", "M1 out out 0 0 mm w=10u l=1u")
+            .replace(
+                ".model dd d is=1e-12",
+                ".model mm nmos level=1 vto=0.1 kp=100u",
+            );
+        envelope(&mos, &[1.; 3])?;
+
+        let tones = DIVIDER.replace("V1 in 0", "V2 x 0 SIN(0 10m 1.1meg)\nV1 in x");
+        let (c, qp) = two_tone(&tones, [1e6, 1.1e6], 3)?;
+        let v = qp.coefficient(1, 0, c.node("out").unwrap()).unwrap();
+        assert!((2. * v.abs() / expected - 1.).abs() < 1e-3);
+        Ok(())
+    }
+
+    const SERVO: &str = ".model nm nmos(level=1 vto=0.45 kp=250u lambda=0.1)
+        .model pm pmos(level=1 vto=-0.45 kp=80u lambda=0.1)
+        Vdd vdd 0 1.8
+        Vin g 0 SIN(0.65 10m 100meg)
+        M1 d g 0 0 nm w=20u l=0.18u
+        Mp d pg vdd vdd pm w=40u l=0.18u
+        Cl d 0 200f
+        Rl d 0 100k
+        R1 d f1 10k
+        C1 f1 0 10u
+        R2 f1 pg 10k
+        C2 pg 0 10u";
+
+    // Issue 2398. The ripple left on the filtered gate is below its last digit.
+    #[test]
+    fn filtered_output_bias_may_fall_below_the_bias_ulp() -> Result<()> {
+        let solve = |cap: &str| -> Result<_> {
+            let (c, hb) = driven(&SERVO.replace("10u\n", &format!("{cap}\n")), 1e8, 9)?;
+            Ok(peak(&c, &hb.harmonics[1], "d"))
+        };
+        // Last-period Fourier component of a settled transient.
+        for cap in ["100n", "5u", "10u", "100u"] {
+            assert!((solve(cap)? - 0.2397238).abs() < 1e-5, "{cap}");
+        }
+        let fast = SERVO
+            .replace("100meg", "2.4g")
+            .replace("10u\n", "1u\n")
+            .replace("pg 0 10u", "pg 0 1u");
+        let (c, hb) = driven(&fast, 2.4e9, 9)?;
+        assert!((peak(&c, &hb.harmonics[1], "d") - 0.020378).abs() < 1e-6);
+
+        let tones = SERVO.replace("Vin g 0", "V2 x 0 SIN(0 5m 110meg)\nVin g x");
+        let (c, qp) = two_tone(&tones, [1e8, 1.1e8], 3)?;
+        let v = qp.coefficient(1, 0, c.node("d").unwrap()).unwrap();
+        assert!((2. * v.abs() - 0.2397).abs() < 1e-2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_prescribed_drive_below_the_bias_ulp_is_still_refused() -> Result<()> {
+        // The same servo, but the lost signal is now a source of its own.
+        let deck = SERVO.replace("Vdd vdd 0 1.8", "Vdd vdd 0 SIN(1.8 1e-20 100meg)");
+        let err = crate::parse_netlist(&deck)?
+            .harmonic_balance(1e8, 9)
+            .unwrap_err();
+        assert!(err.to_string().contains("retained AC rounds"), "{err}");
+        Ok(())
+    }
+
+    // Issue 2295 in its arithmetic form. A grounded contact carries no signal, but
+    // its model charge was formed from a potential of about one volt.
+    #[test]
+    fn charge_floor_counts_the_model_reference_on_a_single_column_row() -> Result<()> {
+        let mut g = Matrix::new(2);
+        g.add(0, 0, 0.03);
+        g.add(0, 1, -0.03);
+        g.add(1, 1, 1.);
+        let linear = Matrix::new(2);
+        let mut c = Matrix::new(2);
+        c.add(0, 0, 5e-15);
+        let floor = |reference, linear: &Matrix| -> Result<f64> {
+            let mut sample = PhaseSamples {
+                scale: vec![vec![0.; 2], vec![0.; 2], vec![]],
+                reference,
+                roundoff: vec![(0., 0.); 2],
+                ..Default::default()
+            };
+            sample.scale[2] = vec![0.; 2];
+            sample.update_scales(&[7e-9, 7e-9], TAU * 1e9, &[0.; 2], linear, &g, &c)?;
+            Ok(sample.roundoff[0].1)
+        };
+        assert!(floor(0., &linear)? < 1e-36);
+        let q = floor(1., &linear)?;
+        assert!((q / (f64::EPSILON * 5e-15) - 1.).abs() < 1e-12);
+        // A linear load keeps its exact scale.
+        assert!(floor(1., &c)? < 1e-36);
         Ok(())
     }
 }

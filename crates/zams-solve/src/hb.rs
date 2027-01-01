@@ -20,7 +20,7 @@ pub(super) use drive::pwl_term;
 mod gcro_dr;
 pub use gcro_dr::{GcroDr, GcroError, KrylovWork};
 pub use policy::HB_MAX_TRUNCATION_RTOL;
-use policy::VERIFY_RTOL;
+use policy::{AcPeaks, VERIFY_RTOL};
 #[path = "hb/preconditioner.rs"]
 mod preconditioner;
 use preconditioner::{BandSolves, MeanRows, Operator};
@@ -672,6 +672,10 @@ mod policy {
     pub(super) const VERIFY_RTOL: f64 = 1e-6;
     /// Loosest spectral limit, whatever RELTOL requests.
     pub const HB_MAX_TRUNCATION_RTOL: f64 = 1e-4;
+    // Depletion and channel charges are functions of a voltage shifted by a
+    // built-in or flatband potential of about one volt. This shift does not
+    // appear in any MNA unknown, e.g. on a body tied to a grounded source.
+    const INTERNAL_POTENTIAL: f64 = 1.;
 
     impl Circuit {
         /// Set the relative limit on the omitted harmonic spectrum independently
@@ -742,6 +746,139 @@ mod policy {
                 *scale = self.hb_ac_truncation_scale(row, *scale);
             }
             check.measure(e, omega, self.hb_truncation_rtol())
+        }
+
+        // Matched port and load conductances can cancel in the assembled matrix.
+        // Their individual currents still set the roundoff scale for a harmonic.
+        pub(super) fn add_linear_branch_magnitudes(&self, block: &[Z], scale: &mut [f64]) {
+            let voltage = |node: crate::Node| block.get(node.0).copied().unwrap_or_default();
+            for &(p, n, c, d, g) in &self.core.linear_branches {
+                let magnitude = ((voltage(c) - voltage(d)) * g).abs();
+                for row in [p, n].map(|n| self.residual_row(n)) {
+                    if row != GROUND {
+                        scale[row.0] += magnitude;
+                    }
+                }
+            }
+        }
+
+        // A compact model adds its internal potential to every pin voltage.
+        pub(super) fn hb_charge_reference(&self) -> f64 {
+            if self.core.traits.osdi {
+                INTERNAL_POTENTIAL
+            } else {
+                0.
+            }
+        }
+
+        // Ideal voltage laws pass a source on without attenuation. An input on
+        // such a path carries the user's own stimulus, however small it is. The
+        // same holds for a controlled source that injects a sensed current.
+        fn hb_ideally_driven(&self, input: usize, driven: impl Fn(usize) -> bool) -> bool {
+            let mut seen = vec![false; self.core.init.len()];
+            let mut pending = vec![input];
+            seen[input] = true;
+            while let Some(pin) = pending.pop() {
+                for law in &self.core.kvl {
+                    let row = self.core.g.row(law.row.0);
+                    if !row.iter().any(|&(j, v)| j == pin && v != 0.) {
+                        if pin != law.row.0 && self.core.g.get(pin, law.row.0) != 0. {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if driven(law.row.0) {
+                        return true;
+                    }
+                    for &(j, v) in row {
+                        if v != 0. && !seen[j] {
+                            seen[j] = true;
+                            pending.push(j);
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        // An input whose AC disappears below its DC voltage cannot drive the
+        // sampled device laws. A filtered bias does this when its ripple falls
+        // below the last digit while earlier filter sections still resolve it.
+        // Bound the current that the laws miss by the largest tangent on the
+        // orbit, also at both neighbouring voltages because the sampled one can
+        // be a stationary point. Accept the input only if every affected row
+        // carries an AC current that is larger by the strict spectral limit, and
+        // never if a source prescribes it.
+        pub(super) fn hb_input_negligible<'a>(
+            &self,
+            input: usize,
+            states: &[Vec<f64>],
+            bands: impl Iterator<Item = (f64, &'a [Z])>,
+            driven: impl Fn(usize) -> bool,
+        ) -> Result<bool> {
+            if self.hb_ideally_driven(input, driven) {
+                return Ok(false);
+            }
+            let dim = self.core.init.len();
+            let mut ac = vec![(0., 0.); dim];
+            for (omega, band) in bands {
+                for ((v, rate), z) in ac.iter_mut().zip(band) {
+                    *v += z.abs();
+                    *rate += omega.abs() * z.abs();
+                }
+            }
+            let mut peaks = vec![(0_f64, 0_f64); dim];
+            let neighbours = [f64::next_down, |v| v, f64::next_up];
+            for (state, shift) in states
+                .iter()
+                .flat_map(|state| neighbours.map(|shift: fn(f64) -> f64| (state, shift)))
+            {
+                let mut state = state.clone();
+                state[input] = shift(state[input]);
+                let (g, c) = self.transient_jacobians(0., &state)?;
+                for (row, (unseen, retained)) in peaks.iter_mut().enumerate() {
+                    let nonlinear = |m: &Matrix, linear: &Matrix| {
+                        (m.get(row, input) - linear.get(row, input)).abs()
+                    };
+                    let missed = nonlinear(&g, &self.core.g) * ac[input].0
+                        + nonlinear(&c, &self.core.q.lin) * ac[input].1;
+                    let flow: f64 = g.row(row).iter().map(|&(j, v)| v.abs() * ac[j].0).sum();
+                    let charge: f64 = c.row(row).iter().map(|&(j, v)| v.abs() * ac[j].1).sum();
+                    if !(missed + flow + charge).is_finite() {
+                        return Err(error("non-finite HB input sensitivity"));
+                    }
+                    *unseen = unseen.max(missed);
+                    *retained = retained.max(flow + charge);
+                }
+            }
+            Ok(peaks
+                .iter()
+                .all(|&(unseen, retained)| unseen <= VERIFY_RTOL * retained))
+        }
+    }
+
+    // Largest retained AC voltage and current. They bound the rounding in the
+    // solution of a linear row whose own terms all vanish, such as a resistive
+    // divider that only carries DC.
+    pub(super) struct AcPeaks([f64; 2]);
+
+    impl AcPeaks {
+        pub(super) fn new<'a>(circuit: &Circuit, bands: impl Iterator<Item = &'a Vec<Z>>) -> Self {
+            let mut peaks = [0_f64; 2];
+            for band in bands {
+                for (z, &current) in band.iter().zip(&circuit.core.current_rows) {
+                    let peak = &mut peaks[usize::from(current)];
+                    *peak = peak.max(z.abs());
+                }
+            }
+            Self(peaks)
+        }
+
+        // Never mix a voltage with the unit gain of a current column.
+        pub(super) fn row_norm(&self, circuit: &Circuit, row: &[(usize, f64)]) -> f64 {
+            row.iter()
+                .map(|&(j, v)| v.abs() * self.0[usize::from(circuit.core.current_rows[j])])
+                .sum()
         }
     }
 }
@@ -1544,6 +1681,8 @@ struct PhaseSamples {
     jacobians: Vec<Jacobian>,
     scale: Vec<Vec<f64>>,
     roundoff: Vec<(f64, f64)>,
+    // Smallest voltage behind a nonlinear charge, see hb_charge_reference.
+    reference: f64,
 }
 
 impl PhaseSamples {
@@ -1596,6 +1735,7 @@ impl PhaseSamples {
             circuit.hb_sample_phase(s, flow, charge, &mut self.scale[0])?;
             if mode != SampleMode::LineSearch {
                 let (g, c) = circuit.transient_jacobians(0., s)?;
+                self.reference = circuit.hb_charge_reference();
                 self.update_scales(s, omega, ac_magnitudes, &circuit.core.q.lin, &g, &c)?;
                 for layout in circuit.core.layouts.iter() {
                     self.private_voltage_roundoff(
@@ -1727,9 +1867,11 @@ impl PhaseSamples {
             // zero, sum |Cij Vj| misses the rounding in that subtraction.
             // Allow one epsilon of the nonlinear row norm times the largest
             // voltage on that row. Exclude all linear loads and DC currents.
-            if c.len() > 1 && c != linear.row(i) {
+            // A compact model also rounds against its internal potential,
+            // even if every pin on the row is grounded.
+            if (c.len() > 1 || self.reference > 0.) && c != linear.row(i) {
                 let mut norm = 0.;
-                let mut voltage = 0_f64;
+                let mut voltage = self.reference;
                 for &(j, cap) in c {
                     let nonlinear = cap - linear.get(i, j);
                     if nonlinear != 0. {
@@ -1814,22 +1956,11 @@ impl System {
         add_waves(&self.waves, residual, x);
     }
 
-    // Matched port and load conductances can cancel in the assembled matrix.
-    // Their individual currents still set the roundoff scale for this harmonic.
     fn add_branch_magnitudes(&self, h: usize, block: &[Z], scale: &mut [f64]) {
-        let voltage = |node: super::Node| block.get(node.0).copied().unwrap_or_default();
         if let Some(load) = self.load {
             load.add_scale(h, block, scale);
         }
-        let circuit = &self.workers[0];
-        for &(p, n, c, d, g) in &circuit.core.linear_branches {
-            let magnitude = ((voltage(c) - voltage(d)) * g).abs();
-            for row in [p, n].map(|n| circuit.residual_row(n)) {
-                if row != GROUND {
-                    scale[row.0] += magnitude;
-                }
-            }
-        }
+        self.workers[0].add_linear_branch_magnitudes(block, scale);
     }
 
     fn evaluate(
@@ -1988,6 +2119,7 @@ impl System {
             jacobians,
             mut scale,
             roundoff,
+            ..
         } = samples;
         for (h, (terms, state)) in self.waves.iter().zip(x).enumerate() {
             for &(i, j, gain) in terms {
@@ -2113,12 +2245,33 @@ impl DrivenSystem {
         })
     }
 
+    fn negligible_input(&self, x: &[Vec<Z>], j: usize) -> bool {
+        let system = &self.system;
+        let circuit = &system.workers[0];
+        let states = synthesize(
+            &x.iter()
+                .map(|band| band[..circuit.core.init.len()].to_vec())
+                .collect::<Vec<_>>(),
+            system.n,
+        );
+        let bands = x[1..]
+            .iter()
+            .enumerate()
+            .map(|(h, band)| (system.omega * (h + 1) as f64, band.as_slice()));
+        circuit
+            .hb_input_negligible(j, &states, bands, |row| {
+                system.drive.iter().any(|band| band[row] != Z::default())
+            })
+            .unwrap_or(false)
+    }
+
     fn verify_grid(&self, x: &[Vec<Z>], n: usize, check: &mut Verification) -> Result<()> {
         let mut grid = PhaseGrid::default();
         let samples = self
             .system
             .phase_samples(x, 1., SampleMode::Verify, n, &mut grid)?;
         let states = &grid.states;
+        let quiet = |j| self.quiet_terminal(x, j) || self.negligible_input(x, j);
         // Reuse the fine grid before releasing it. Report a constant input
         // only after the residual and coarse-grid checks, as before.
         let mut inputs = self.devices.nonlinear_inputs.iter().copied().filter(|&j| {
@@ -2128,7 +2281,7 @@ impl DrivenSystem {
         });
         let fine_constant = inputs
             .clone()
-            .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !self.quiet_terminal(x, j));
+            .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !quiet(j));
         grid.states.clear();
         let mut e = self
             .system
@@ -2150,7 +2303,7 @@ impl DrivenSystem {
         let coarse_constant = inputs.find(|&j| {
             bins.resize(self.system.n, Z::default());
             synthesize_row(x, j, &mut bins);
-            bins.iter().all(|s| s.re == bins[0].re) && !self.quiet_terminal(x, j)
+            bins.iter().all(|s| s.re == bins[0].re) && !quiet(j)
         });
         if let Some(j) = coarse_constant.or(fine_constant) {
             return Err(error(format!(
@@ -3065,6 +3218,7 @@ mod tests {
                 jacobians: Vec::new(),
                 scale: vec![vec![0.; state.len()]; k + 2],
                 roundoff: vec![(0., 0.); state.len()],
+                ..Default::default()
             };
             batch.scale[k + 1].resize(state.len() * k, 0.);
             batch.push(
