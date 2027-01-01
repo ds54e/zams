@@ -268,3 +268,58 @@ Cb b out 0.1p
         }
     }
 }
+
+#[test]
+fn issue_2186_collapsing_rail_cannot_clock_a_low_divider() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input wire sense, output reg n);
+  initial n = 0;
+  always @(posedge sense) n <= ~n;
+endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{
+        "vdd":"vdd","vss":"0","low_ratio":0.3,"high_ratio":0.7},
+        "ports":{"a2d":[{"port":"sense","node":"pad"}],"d2a":[{"port":"n","node":"n"}]}}}"#,
+    );
+    let check = |r: &str, ramp: &str, stop: &str| {
+        b.put(
+            "dut.sp",
+            &format!(
+                "low divider
+Vdd vdd 0 PWL(0 1.2 200n 1.2 {ramp})
+Ra vdd pad 10k
+Rb pad 0 {r}
+Rn n 0 1k
+.tran 1n {stop}
+.end"
+            ),
+        );
+        b.deterministic_recording(&[]);
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        let mut wave = b.wave("cosim.zwf");
+        for (binding, pin) in [("\ta2d\tsense\t", "d(sense)"), ("\td2a\tn\t", "d(n)")] {
+            let levels: Vec<_> = log
+                .lines()
+                .filter_map(|s| s.split_once(binding).map(|(_, v)| v))
+                .collect();
+            assert_eq!(levels, ["0"], "{pin}, {r}, {ramp}: {log}");
+            assert!(
+                super::column(&mut wave, pin).iter().all(|&v| v == 0.),
+                "{pin}, {r}, {ramp}: {log}"
+            );
+        }
+    };
+    // All four divider ratios are below VIL for every positive supply.
+    for r in ["1k", "1.11k", "2k", "3k"] {
+        check(r, "210n 0", "1u");
+        check(r, "300n 0", "1u");
+        check(r, "1200n 0", "1.5u");
+    }
+    check("2k", "300n 0 500n 0 600n 1.2", "1u");
+    check("2k", "300n 10m", "1u");
+}

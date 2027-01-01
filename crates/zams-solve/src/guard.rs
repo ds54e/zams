@@ -702,7 +702,15 @@ impl SsE2l {
                 high,
             } => {
                 let s = v(vss);
-                let span = v(vdd) - s;
+                let d = v(vdd);
+                // Once both thresholds coincide at the rail, solver residue
+                // there is a tie. Use the same tie for the dense fit and
+                // instantaneous samples so it cannot create a root just
+                // before collapse. Keep even tiny positive spans live.
+                if self.epsilon_g == 0. && d.is_finite() && at_collapsed_low_rail(p, d, s) {
+                    return [0.; 2];
+                }
+                let span = d - s;
                 (s + low * span, s + high * span)
             }
         };
@@ -1201,6 +1209,13 @@ impl SsE2l {
                 None
             };
             if let Some(target) = target {
+                // Both ratio guards can approach zero from the same side
+                // when the rails meet. Their slope is not a pad crossing.
+                if matches!(self.threshold, Threshold::Ratio { vdd, vss, .. }
+                    if voltage(&s.last, vdd) <= voltage(&s.last, vss) && g == [0.; 2])
+                {
+                    return Ok(out);
+                }
                 // This slope-qualified landing bypasses target(). Arm the
                 // return edge before an assignment can move the threshold
                 // back across the signal at this same instant.
@@ -1432,6 +1447,52 @@ mod tests {
         g.threshold = Threshold::Absolute { low: 0., high: 0. };
         g.initialize(&[0.]);
         assert_eq!(g.state(), Logic::High);
+    }
+
+    #[test]
+    fn collapsed_ratio_holds_low_through_landing_and_leakage() -> Result<()> {
+        for ground in [0., 0.5] {
+            for policy in [GuardPolicy::Snap, GuardPolicy::X] {
+                let mut g = ratio_receiver();
+                g.policy = policy;
+                let sample = |pad, span| [ground + pad, ground + span, ground];
+                let mut step = DenseStep {
+                    start: 0.,
+                    end: 1.,
+                    middle: 0.5,
+                    method: crate::Method::TrBdf2,
+                    first: sample(0.125, 1.).into(),
+                    stage: sample(0.0625, 0.5).into(),
+                    last: sample(0., 0.).into(),
+                };
+                g.initialize(&step.first);
+                assert!(g.observe(&step)?.is_empty());
+                // Roundoff can settle on either side of the common rail.
+                let leak = STARTUP_VNTOL / 4.;
+                step.start = 1.;
+                step.end = 2.;
+                step.first = sample(-leak, 0.).into();
+                step.stage = sample(0., 0.).into();
+                step.last = sample(leak, 0.).into();
+                assert!(g.observe(&step)?.is_empty());
+                assert!(g.jump(2., &step.last).is_none());
+                assert_eq!(g.state(), Logic::Low);
+                assert_eq!(g.jump(3., &sample(1., 1.)).unwrap().value, Logic::High);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_ratio_does_not_mask_live_thresholds_or_pad_overdrive() {
+        let mut g = ratio_receiver();
+        for (pad, supply) in [
+            (STARTUP_VNTOL / 2., STARTUP_VNTOL / 2.),
+            (2. * STARTUP_VNTOL, 0.),
+        ] {
+            g.initialize(&[0., 1., 0.]);
+            assert_eq!(g.jump(1., &[pad, supply, 0.]).unwrap().value, Logic::High);
+        }
     }
 
     #[test]
