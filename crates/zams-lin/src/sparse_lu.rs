@@ -1654,10 +1654,11 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
             stats: LuStats::default(),
         })
     }
-}
 
-impl<T: Scalar, P: FactorProfile> SparseLuBackend<T> for GilbertPeierls<T, P> {
-    fn analyze(pattern: &CscPattern) -> Result<Self> {
+    /// Keep ID ties in blocks with a weak numeric diagonal. The sorted
+    /// keys are minimum original column IDs, independent of BTF order.
+    #[doc(hidden)]
+    pub fn analyze_for_pivots(pattern: &CscPattern, weak_blocks: &[usize]) -> Result<Self> {
         let n = pattern.n;
         check_offsets(n, &pattern.col_ptr, pattern.row_idx.len())?;
         let mut sorted = pattern.clone();
@@ -1669,10 +1670,8 @@ impl<T: Scalar, P: FactorProfile> SparseLuBackend<T> for GilbertPeierls<T, P> {
             }
         }
         let matched = matching(&sorted)?;
-        // Keep the fallback symbolic. A later transient stamp can have
-        // very different magnitudes from the DC matrix on this pattern.
         let (col_perm, ends) = if T::BLOCK_AMD {
-            ordering::btf_amd(&sorted, &matched)
+            ordering::btf_amd_for_pivots(&sorted, &matched, weak_blocks)
         } else {
             (ordering::amd(&sorted, &matched), Vec::new())
         };
@@ -1733,6 +1732,12 @@ impl<T: Scalar, P: FactorProfile> SparseLuBackend<T> for GilbertPeierls<T, P> {
             l_capacity: l,
             u_capacity: u,
         }))
+    }
+}
+
+impl<T: Scalar, P: FactorProfile> SparseLuBackend<T> for GilbertPeierls<T, P> {
+    fn analyze(pattern: &CscPattern) -> Result<Self> {
+        Self::analyze_for_pivots(pattern, &[])
     }
 
     fn factor(&mut self, values: &[T]) -> Result<()> {

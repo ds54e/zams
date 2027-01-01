@@ -6164,3 +6164,66 @@ fn long_wire_needs_a_resolved_dc_return() -> Result<()> {
     assert!((far - 20e6 / (20e6 + 100.)).abs() < 1e-7, "{far}");
     Ok(())
 }
+
+// Measure the first numeric factors directly. A later Newton iteration can
+// return to the static order and hide arbitrarily large pivoted fill.
+fn check_dc_factor(
+    a: &Matrix,
+    rhs: &[f64],
+    workers: usize,
+    slots_per_row: usize,
+) -> Result<Vec<f64>> {
+    let mut f = Factorization::symbolic_sparse(a, workers, &Default::default())?;
+    let lu = f.sparse_numeric().unwrap();
+    let start = std::time::Instant::now();
+    lu.factor(a)?;
+    let elapsed = start.elapsed();
+    let stats = lu.stats();
+    let nnz = stats.nnz_l + stats.nnz_u + stats.nnz_off_block - a.dim();
+    let mut x = rhs.to_vec();
+    lu.solve(&mut x, &mut vec![0.; a.dim()]);
+    let (eta, relative) = a.ldl_residual(&x, rhs, 1);
+    eprintln!(
+        "{workers}T n={} first LU={elapsed:?} nnz={nnz} eta={eta:e} relative={relative:e}",
+        a.dim()
+    );
+    assert!(nnz <= slots_per_row * a.dim());
+    assert!(eta <= crate::linear::BACKWARD_LIMIT && relative <= crate::linear::RELATIVE_LIMIT);
+    Ok(x)
+}
+
+#[test]
+fn issue_2354_inverter_ring_first_factor_and_dc_bits() -> Result<()> {
+    use std::fmt::Write;
+    for n in [2047, 2048] {
+        let mut deck = String::from("CMOS inverter ring\nVd vd 0 1\n.model n nmos level=1 vto=0.3 kp=100u\n.model p pmos level=1 vto=-0.3 kp=50u\n");
+        for i in 0..n {
+            let j = (i + 1) % n;
+            writeln!(deck, "MN{i} s{j} s{i} 0 0 n w=1u l=1u\nMP{i} s{j} s{i} vd vd p w=2u l=1u\nC{i} s{i} 0 1f").unwrap();
+        }
+        deck.push_str(".tran 1p 20p\n.end\n");
+        let run = |workers| -> Result<_> {
+            let c = crate::parse_spice_str(&deck, None)?
+                .builtin_builder()?
+                .build()?;
+            c.set_osdi_workers(workers);
+            let bias = c.dc(0., &Backend::Sparse)?;
+            for i in 0..n {
+                assert!((bias[c.node(&format!("s{i}")).unwrap().0] - 0.5).abs() < 1e-12);
+            }
+            assert!(c.dc_residual(0., &bias)?.iter().all(|v| v.abs() < 1e-12));
+            // In saturation gm dominates gds. Exercise this pivot search
+            // with a nonzero RHS even at the symmetric operating point.
+            let (a, _) = c.jacobians(0., &bias)?;
+            let rhs: Vec<_> = (0..a.dim()).map(|i| (i % 7) as f64 * 1e-6).collect();
+            let x = check_dc_factor(&a, &rhs, workers, 12)?;
+            Ok(bias
+                .into_iter()
+                .chain(x)
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}

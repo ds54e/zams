@@ -128,6 +128,8 @@ fn visit_blocks(a: &CscPattern, matched: &[usize], emit: impl FnMut(&mut Vec<usi
 }
 
 type Priority = (usize, usize);
+#[doc(hidden)]
+pub const WIDE_BLOCK: usize = 2048;
 
 pub struct DenseLinks {
     start: usize,
@@ -209,12 +211,13 @@ impl AmdScratch {
         columns: impl ExactSizeIterator<Item = usize> + Clone,
         matched: &[usize],
         local_row: &[usize],
+        weak_diagonal: bool,
         order: &mut Vec<usize>,
     ) {
         let n = columns.len();
         // A full path in local coordinates peels both ends at every
         // depth. Require every link, even when columns have repeats.
-        if n >= 2048
+        if n >= WIDE_BLOCK
             && columns.clone().enumerate().all(|(k, j)| {
                 let mut linked = k == 0;
                 for &row in &a.row_idx[a.column(j)] {
@@ -238,12 +241,15 @@ impl AmdScratch {
         let graph = rows(&mut self.graph, n);
         let mut off_diagonal = false;
         let mut max_column = 0;
+        let mut directed = 0;
         for (k, j) in columns.enumerate() {
             off_diagonal |= matched[j] != j;
             let start = graph[k].len();
             for &row in &a.row_idx[a.column(j)] {
                 let i = local_row[row];
                 if i != NONE && i != k {
+                    // Count only original, block-local off-diagonal slots.
+                    directed += 1;
                     graph[k].push(i);
                     graph[i].push(k);
                 }
@@ -264,15 +270,23 @@ impl AmdScratch {
             max_degree = max_degree.max(edges.len());
             degree_sum += edges.len();
         }
+        // Each one-way slot adds one missing reverse edge to degree_sum.
+        // When most slots are one-way, independent pivots of A + Aᵀ can
+        // compete for the same rows after numeric pivoting. Keep ID ties
+        // there (a directed ring then peels sequentially), but spread the
+        // work over independent pivots on large reciprocal RC meshes.
+        let one_way = degree_sum.saturating_sub(directed);
+        let wide = n >= WIDE_BLOCK && one_way <= directed / 2 && !weak_diagonal;
+
         // Summing KCL can create dense rows while every column stays sparse.
         // Defer those hubs in quotient AMD just as if the matched rows had
         // been numbered on the diagonal. Keep clique ties for active rails.
         let limit = Self::dense_limit(n);
         let row_hub = max_degree > limit && max_column <= limit;
         if n < 1024 || (off_diagonal && !row_hub && max_degree > 64 && degree_sum >= 6 * n) {
-            self.clique_amd(n, order);
+            self.clique_amd_with_depth(n, order, wide);
         } else {
-            self.quotient_amd(n, order);
+            self.quotient_amd_with_depth(n, order, wide);
         }
     }
 
@@ -322,6 +336,10 @@ impl AmdScratch {
     /// pivot's incident elements. The sum of remaining incident element degrees
     /// bounds the external degree without enumerating fill edges between peers.
     pub fn clique_amd(&mut self, n: usize, order: &mut Vec<usize>) {
+        self.clique_amd_with_depth(n, order, n >= WIDE_BLOCK);
+    }
+
+    fn clique_amd_with_depth(&mut self, n: usize, order: &mut Vec<usize>, wide: bool) {
         let Self {
             graph,
             elements,
@@ -343,10 +361,7 @@ impl AmdScratch {
         priority.reserve(n);
         marked.clear();
         marked.resize(n, NONE);
-        // On large blocks prefer independent pivots at equal degree. Otherwise
-        // sequential node IDs can put an entire RC run on one dependency path.
-        let wide = n >= 2048;
-        if wide {
+        if n >= WIDE_BLOCK {
             visited.clear();
             visited.resize(n, NONE);
         }
@@ -400,7 +415,7 @@ impl AmdScratch {
                 // Overlapping cliques double-count nearby taps. Count distinct
                 // neighbors for sparse rows only, so a global rail is never
                 // rescanned for each of its thousands of attached devices.
-                if wide && rank <= 32 {
+                if n >= WIDE_BLOCK && rank <= 32 {
                     graph[v].retain(|&i| degree[i] != NONE);
                     incident[v].retain(|&e| !elements[e].is_empty());
                     stamp += 1;
@@ -468,6 +483,10 @@ impl AmdScratch {
     /// An element stores the total weight of its live principals, so neither
     /// merging twins nor counting external degrees requires expanding a clique.
     pub fn quotient_amd(&mut self, n: usize, order: &mut Vec<usize>) {
+        self.quotient_amd_with_depth(n, order, n >= WIDE_BLOCK);
+    }
+
+    fn quotient_amd_with_depth(&mut self, n: usize, order: &mut Vec<usize>, wide: bool) {
         let Self {
             graph,
             elements,
@@ -487,9 +506,6 @@ impl AmdScratch {
         let graph = &mut graph[..n];
         weight.clear();
         weight.resize(n, 1);
-        // On large blocks prefer independent pivots at equal degree. Otherwise
-        // sequential node IDs can put an entire RC run on one dependency path.
-        let wide = n >= 2048;
 
         // Remove dense rows from BOTH sides of the graph. Merely assigning
         // a high priority would still rescan a supply rail at every tap.
@@ -504,7 +520,7 @@ impl AmdScratch {
                 edges.clear();
             }
         }
-        if wide && dense.is_empty() && degree_sum == 2 * (n - 1) {
+        if n >= WIDE_BLOCK && dense.is_empty() && degree_sum == 2 * (n - 1) {
             if Self::peel_tree(graph, weight, order) {
                 graph.iter_mut().for_each(Vec::clear);
                 return;
@@ -681,13 +697,21 @@ impl AmdScratch {
 
 pub fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
     let mut order = Vec::with_capacity(a.n);
-    AmdScratch::default().order(a, 0..a.n, matched, &inverse(matched), &mut order);
+    AmdScratch::default().order(a, 0..a.n, matched, &inverse(matched), false, &mut order);
     order
 }
 
 /// Order each diagonal block independently, excluding inter-block couplings
 /// from the AMD degrees. Return the exclusive block ends in pivot order.
 pub fn btf_amd(a: &CscPattern, matched: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    btf_amd_for_pivots(a, matched, &[])
+}
+
+pub(super) fn btf_amd_for_pivots(
+    a: &CscPattern,
+    matched: &[usize],
+    weak_blocks: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
     if let Some(order) = nested_dissection::requested_order(a, matched) {
         return order;
     }
@@ -705,7 +729,15 @@ pub fn btf_amd(a: &CscPattern, matched: &[usize]) -> (Vec<usize>, Vec<usize>) {
                 local_row[matched[j]] = k;
             }
             let start = perm.len();
-            scratch.order(a, block.iter().copied(), matched, &local_row, &mut perm);
+            let weak = weak_blocks.binary_search(&block[0]).is_ok();
+            scratch.order(
+                a,
+                block.iter().copied(),
+                matched,
+                &local_row,
+                weak,
+                &mut perm,
+            );
             for j in &mut perm[start..] {
                 *j = block[*j];
             }
@@ -1044,7 +1076,7 @@ mod tests {
                 a.col_ptr.push(a.row_idx.len());
             }
             let fresh = scratch.elements.is_empty();
-            scratch.order(&a, 0..n, &identity, &identity, &mut order);
+            scratch.order(&a, 0..n, &identity, &identity, false, &mut order);
             // Peeling returns before either AMD algorithm allocates elements.
             assert_eq!(scratch.elements.is_empty(), fresh && !cyclic);
             assert_eq!(order[0], n);
@@ -1115,6 +1147,51 @@ mod tests {
             } else {
                 assert!(scratch.dense.is_empty());
                 assert_eq!(order[0], 201);
+            }
+        }
+    }
+
+    #[test]
+    fn directed_rings_keep_id_ties_in_both_amd_paths() {
+        let taps = 2048;
+        // A matched ring alone uses quotient AMD. Three active rails
+        // exceed both clique cutoffs and force an off-diagonal match.
+        // Reversing every link as well leaves the same undirected graph.
+        for rails in [0, 3] {
+            let n = taps + rails;
+            let mut matched: Vec<_> = (0..n).collect();
+            if rails != 0 {
+                matched.swap(taps, taps + 1);
+            }
+            for reciprocal in [false, true] {
+                let mut a = CscPattern {
+                    n,
+                    col_ptr: vec![0],
+                    row_idx: Vec::new(),
+                };
+                for j in 0..n {
+                    a.row_idx.push(matched[j]);
+                    if j < taps {
+                        a.row_idx.push(matched[(j + 1) % taps]);
+                        if reciprocal {
+                            a.row_idx.push(matched[(j + taps - 1) % taps]);
+                            a.row_idx.extend_from_slice(&matched[taps..]);
+                        }
+                    } else {
+                        a.row_idx.extend_from_slice(&matched[..taps]);
+                    }
+                    a.col_ptr.push(a.row_idx.len());
+                }
+                let order = amd(&a, &matched);
+                let stride = if reciprocal { 2 } else { 1 };
+                assert!(
+                    order[..taps / 2]
+                        .iter()
+                        .copied()
+                        .eq((0..taps / 2).map(|i| i * stride)),
+                    "rails={rails} reciprocal={reciprocal}: {:?}",
+                    &order[..8]
+                );
             }
         }
     }

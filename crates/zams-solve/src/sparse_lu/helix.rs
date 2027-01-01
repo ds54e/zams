@@ -269,6 +269,7 @@ pub struct HelixLu {
     pivoted: Option<(GpLu, Vec<usize>)>,
     pivoted_cost: SymbolicCostModel,
     dc_pivots: Option<Vec<usize>>,
+    weak_blocks: Vec<usize>,
     // The static storage is released during GP solves. Remember which
     // representation to rebuild, including exceptional combined scales.
     static_compact: bool,
@@ -1317,6 +1318,7 @@ impl HelixLu {
             pivoted: None,
             pivoted_cost: SymbolicCostModel::default(),
             dc_pivots: None,
+            weak_blocks: Vec::new(),
             workers: workers.max(1),
             valid: false,
             fallback: false,
@@ -1650,6 +1652,43 @@ impl HelixLu {
                     .any(|&s| s != fill && !super::passes_threshold(pivot, value(s).abs())))
     }
 
+    // A device can reserve both directions but only stamp one (e.g.
+    // insulated MOS gates at DC). Check the original in-block inputs
+    // before GP symmetrizes them. Exclude both fill and BTF couplings.
+    fn weak_diagonal_blocks(&self, value: &impl Fn(usize) -> f64) -> Vec<usize> {
+        let plan = &self.symbolic;
+        let mut weak = Vec::new();
+        let mut first = 0;
+        for &end in &plan.block_ends {
+            let n = end - first;
+            if n >= ordering::WIDE_BLOCK {
+                let rejected = (first..end)
+                    .filter(|&k| {
+                        let sources = self.column_sources(k);
+                        let (l, p) = plan.position[k];
+                        let d = plan.levels[l][p / WIDTH].column(p % WIDTH).diagonal;
+                        let pivot = value(sources[d]).abs();
+                        // Off-block slots were appended in CSC order. Scan
+                        // the input column, even if its factor is dense.
+                        let mut external = plan.off_block[k].iter().peekable();
+                        plan.pattern.column(plan.perm[k]).any(|s| {
+                            if external.next_if(|&&(_, slot)| slot == s).is_some() {
+                                return false;
+                            }
+                            !super::passes_threshold(pivot, value(s).abs())
+                        })
+                    })
+                    .count();
+                if rejected > n / 2 {
+                    weak.push(*plan.perm[first..end].iter().min().unwrap());
+                }
+            }
+            first = end;
+        }
+        weak.sort_unstable();
+        weak
+    }
+
     fn static_still_fails(&self, value: &impl Fn(usize) -> f64) -> bool {
         self.last_failed_col
             .is_some_and(|k| self.pivot_still_fails(k, value))
@@ -1820,8 +1859,23 @@ impl HelixLu {
                 self.static_compact = self.compact.take().is_some();
                 self.levels = Vec::new();
             }
+            // The shared symbolic cache cannot depend on the first worker's
+            // bias. Recheck at stage boundaries and retire permutations
+            // from a different column order, including saved DC pivots.
+            if self.symbolic.pattern.n >= ordering::WIDE_BLOCK
+                && (stage_entry || !self.fallback || factor)
+            {
+                let weak = self.weak_diagonal_blocks(&value);
+                if weak != self.weak_blocks {
+                    self.weak_blocks = weak;
+                    self.pivoted = None;
+                    self.dc_pivots = None;
+                }
+            }
             if self.pivoted.is_none() {
-                let lu = if let Some(gp) = self.symbolic.gp.get() {
+                let lu = if !self.weak_blocks.is_empty() {
+                    GpLu::analyze_for_pivots(&self.symbolic.pattern, &self.weak_blocks)?
+                } else if let Some(gp) = self.symbolic.gp.get() {
                     GpLu::from_symbolic(Arc::clone(gp))?
                 } else {
                     let lu = GpLu::analyze(&self.symbolic.pattern)?;
