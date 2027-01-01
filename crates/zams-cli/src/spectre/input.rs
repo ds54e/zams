@@ -18,6 +18,7 @@ use zams_solve::{SourceLine, SpiceTemplate};
 #[derive(Clone)]
 pub(super) enum Include {
     Deferred {
+        insensitive: bool,
         sources: super::ahdl::Sources,
         depth: usize,
         inherited: bool,
@@ -796,7 +797,45 @@ impl IncludeCache<'_> {
     }
 }
 
+// Normalize names before scope and master lookup. Spectre scale suffixes
+// (notably M and m), units and quoted file names retain their spelling.
+fn fold_names(text: &str) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let (cmd, args) = super::split(text);
+    let include = cmd.eq_ignore_ascii_case("include") || cmd.eq_ignore_ascii_case("ahdl_include");
+    let mut rest = text;
+    if include && !args.starts_with(['"', '\'']) {
+        let (_, tail) = crate::cards::include_file(args, true)?;
+        out.push_str(&cmd.to_ascii_lowercase());
+        out.push_str(&text[cmd.len()..text.len() - tail.len()]);
+        rest = tail;
+    }
+    let mut chars = rest.char_indices();
+    while let Some((start, c)) = chars.next() {
+        if matches!(c, '"' | '\'') {
+            skip_string(&mut chars, c)?;
+            out.push_str(&rest[start..rest.len() - chars.as_str().len()]);
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let word = &rest[start..];
+            let n = zams_solve::expr::identifier_len(word);
+            let word = &word[..n];
+            if c.is_ascii_digit() {
+                out.push_str(word);
+            } else {
+                out.push_str(&word.to_ascii_lowercase());
+            }
+            if n > 1 {
+                chars.nth(n - 2);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 struct Reader<'a> {
+    insensitive: bool,
     // Deferred includes supply cards to an existing schedule. Only the
     // original reader can register control commands in that schedule.
     control_invocation: Option<crate::cards::Invocation>,
@@ -818,6 +857,7 @@ impl<'i> Reader<'i> {
         control_invocation: Option<crate::cards::Invocation>,
     ) -> Self {
         Self {
+            insensitive: false,
             control_invocation,
             inputs,
             cache: IncludeCache {
@@ -838,6 +878,7 @@ impl<'i> Reader<'i> {
 
     fn deferred(&self) -> Arc<Include> {
         Arc::new(Include::Deferred {
+            insensitive: self.insensitive,
             sources: self.flat.conditions.ahdl.clone(),
             depth: self.parent_depth + self.stack.len() - 1,
             inherited: false,
@@ -864,6 +905,7 @@ impl<'i> Reader<'i> {
         section: Option<&str>,
         mut spice: bool,
     ) -> Result<()> {
+        let inherited_mode = self.insensitive;
         let mut previous = None::<usize>;
         let file: Arc<Path> = path.into();
         let mut selection = Selection {
@@ -972,8 +1014,11 @@ impl<'i> Reader<'i> {
                 file: file.clone(),
                 line: start,
             };
-            let (cmd, args) = super::split(&text);
             let at = |e| located(Some(&origin), e);
+            if self.insensitive && !spice {
+                text = Cow::Owned(fold_names(&text).map_err(at)?);
+            }
+            let (cmd, args) = super::split(&text);
             if selection
                 .boundary(cmd, args, &origin, &mut spice)
                 .map_err(at)?
@@ -1121,7 +1166,8 @@ impl<'i> Reader<'i> {
                 "simulator" => {
                     spice = match fields(args).map_err(at)?.as_slice() {
                         ["lang", "=", "spectre"] => false,
-                        ["lang", "=", "spectre", "insensitive", "=", "yes" | "no"] => {
+                        ["lang", "=", "spectre", "insensitive", "=", mode @ ("yes" | "no")] => {
+                            self.insensitive = *mode == "yes";
                             self.flat.translated = true;
                             false
                         }
@@ -1244,6 +1290,7 @@ impl<'i> Reader<'i> {
                 )));
             }
         }
+        self.insensitive = inherited_mode;
         Ok(())
     }
 
@@ -1388,6 +1435,7 @@ pub(super) fn selected_include(
     // depend on instance parameters.
     reader.cells = 1;
     let Some(Include::Deferred {
+        insensitive,
         sources,
         depth,
         inherited,
@@ -1399,6 +1447,7 @@ pub(super) fn selected_include(
         return Err(error("missing deferred Spectre include context"));
     };
     reader.flat.conditions.ahdl = sources.clone();
+    reader.insensitive = *insensitive;
     reader.parent_depth = *depth;
     reader.include(line, path.parent().unwrap())?;
     let mut flat = finish(reader).map_err(|e| located(Some(&line.origin), e))?;

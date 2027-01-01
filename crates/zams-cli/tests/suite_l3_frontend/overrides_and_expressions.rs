@@ -248,3 +248,32 @@ fn numeric_dollar_nodes_survive_source_and_subcircuit_binding() {
         }
     }
 }
+
+#[test]
+fn spectre_insensitive_controls_net_master_and_model_lookup() {
+    let c = Case::new();
+    for (body, current) in [
+        ("v1 (A 0) vsource dc=1\nr1 (a 0) resistor r=1k", -0.001),
+        ("v1 (a 0) vsource dc=1\nr1 (a 0) RESISTOR r=1k", -0.001),
+        ("v1 (a 0) vsource dc=1\nmodel RM resistor r=1k\nsubckt cell (p)\nmodel rm resistor r=2k\nr1 (p 0) RM\nends cell\nx1 (a) cell", -0.0005),
+    ] {
+        for option in ["", " insensitive=no", " insensitive=yes"] {
+            c.write("d.scs",&format!("simulator lang=spectre{option}\n{body}\no1 dc"));
+            let yes = option.ends_with("yes");
+            let out = c.run(&["dc","d.scs","--probe","i(v1)"],if yes {0} else {3});
+            if yes {
+                assert_eq!(out,format!("i(v1)\n{current}\n"));
+                c.run(&["d.scs", "-o", "op.csv", "--threads", "1"], 0);
+                assert_eq!(fs::read_to_string(c.0.join("op.csv")).unwrap(),format!("v(a),i(v1)\n1,{current}\n"));
+            } else {
+                assert!(out.contains("case-distinct") || out.contains("unsupported Spectre master"),"{out}");
+            }
+        }
+    }
+    c.write("Parts.scs", "Rload (OUT 0) RESISTOR r=1M");
+    c.write("d.scs","simulator lang=spectre insensitive=yes\nV1 (out 0) vsource dc=1\ninclude \"Parts.scs\"\no1 dc");
+    assert_eq!(
+        c.run(&["dc", "d.scs", "--probe", "i(v1)"], 0),
+        "i(v1)\n-0.000001\n"
+    );
+}
