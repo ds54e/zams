@@ -112,7 +112,7 @@ fn noise_column(name: &str, kind: &str, units: &mut Option<NoiseUnits>) -> Resul
     }
     let (base, integrated) = match kind.strip_suffix("-density") {
         Some(base) => (base, false),
-        None if matches!(name, "onoise_total" | "inoise_total") => (kind, true),
+        None if input || bare_noise_source(name, "onoise_") => (kind, true),
         None => return Ok(()),
     };
     let current = match base {
@@ -154,6 +154,34 @@ fn raw_input_noise_contributors_round_trip_units() -> Result<()> {
         let mut units = None;
         noise_column(expr, "current-density", &mut units)?;
         assert!(units.is_none(), "{expr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_integrated_noise_contributors_round_trip_units() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("noise.zwf");
+    let flags = Flags::from([("--format".into(), "raw".into())]);
+    let window = Window {
+        start: None,
+        end: None,
+    };
+    for (name, unit) in [("inoise_r1", "current^2"), ("onoise_r1", "voltage^2")] {
+        let mut data = format!(
+            "Title: XWF2 run 0\nPlotname: Integrated Noise - V^2 or A^2\nFlags: real\n\
+             No. Variables: 1\nNo. Points: 1\nVariables:\n\t0\t{name}\t{unit}\nBinary:\n"
+        )
+        .into_bytes();
+        data.extend(2_f64.to_le_bytes());
+        raw(&mut data.as_slice(), Some(&path))?;
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let mut out = Vec::new();
+        super::export(&mut out, &mut reader, &flags, &window, 0, "export", &path)?;
+        assert_eq!(out, data, "{name}");
+        let mut units = None;
+        noise_column(&format!("{name}/2"), unit, &mut units)?;
+        assert!(units.is_none(), "{name}/2");
     }
     Ok(())
 }
