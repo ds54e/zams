@@ -197,3 +197,34 @@ fn singular_load_starts_on_the_conducting_supply_branch() {
         }
     }
 }
+
+#[test]
+fn held_comparator_releases_to_either_clamp() {
+    for gain in [2e3, 5e3, 1e5, 1e6] {
+        for hint in [-5., 0.1, 5.] {
+            let cards = format!(
+                "e1 x 0 p 0 {gain}
+rx x y 1k
+d1 y c d
+vc c 0 9.3
+d2 e y d
+ve e 0 -9.3
+.model d d is=1e-14
+e2 out 0 y 0 1
+r1 out p 10k
+r2 p 0 10k
+.nodeset v(p)={hint}
+.op"
+            );
+            let row = &dc(&cards, "v(out),v(p)")[0];
+            assert!(
+                row[0] * hint > 0. && row[0].abs() > 10. && row[0].abs() < 10.5,
+                "{gain} {hint} {row:?}"
+            );
+            assert!((row[0] - 2. * row[1]).abs() < 1e-9, "{row:?}");
+            if gain == 1e5 {
+                assert!((row[0].abs() - 10.29527923).abs() < 1e-6);
+            }
+        }
+    }
+}

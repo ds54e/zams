@@ -2531,6 +2531,22 @@ impl Circuit {
         if terms.cold_init && self.traits().nonlinear() && !self.nodeset_clamps().is_empty() {
             let seed = cold.as_deref().unwrap_or(guess);
             if let Some(x) = search.nodeset_trial(seed)? {
+                // Releasing a feedback node can require a large motion
+                // of a linear output while its clamped load barely moves.
+                // Try the free equations directly before merit backtracking
+                // or an SCC restart can discard the selected branch.
+                if self.core.controlled_sources != 0 {
+                    let release = DcTerms {
+                        watchdog: Watchdog::Disabled,
+                        ..terms
+                    };
+                    if let Some(root) = search.try_newton(&x, release)? {
+                        let direct = Ok(root);
+                        check_reference(&direct)?;
+                        return direct;
+                    }
+                    search.resume()?;
+                }
                 cold = Some(x);
             }
         }
