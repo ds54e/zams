@@ -37,18 +37,23 @@ Hz per native parameter unit and `normalized` gives the signed fractional
 frequency change per fractional parameter change. Rows are ranked by its
 absolute value. For a nearly ideal LC tank, both L and C score near −0.5.
 
-The perturbation projection vector (PPV) gives nominal white timing
+For white-only models, the perturbation projection vector (PPV) gives timing
 diffusion in `diffusion_s` and one-period RMS jitter in `sigma_dT_s`.
-Use `--frequency` for nominal single-sideband phase noise at offsets in Hz.
-Zero noise yields a null dBc/Hz level in JSON. Only frequency and period
-are differentiated. The certificate reports mesh agreement, orbit closure,
+With non-white noise declarations, `--sens` still reports deterministic
+sensitivities and returns null for both noise fields in JSON.
+Use `--frequency` with white-only models for nominal single-sideband phase
+noise at offsets in Hz. Zero noise yields a null dBc/Hz level in JSON.
+Only frequency and period are differentiated.
+
+The certificate reports mesh agreement, orbit closure,
 the neutral Floquet multiplier, its left eigenvector residual and the PPV
 normalization error. The solver compares grids with N and 2N phase
-intervals. It doubles N from 128 up to 4096 if the grids disagree on
-frequency, waveform, sensitivities or diffusion, or if the isolated phase
-multiplier differs from one by more than 10⁻⁶. Use `--intervals N` to fix
-the grids and reject a disagreement immediately. The orbit solve uses one
-worker. `--threads` controls independent parameter derivatives.
+intervals. It doubles N from 128 up to 8192 on Newton failures, unresolved
+modes or disagreement between grids on frequency, waveform, sensitivities
+or available diffusion. The isolated phase multiplier must be within 10⁻⁶
+of one. Use `--intervals N` to fix the grids and reject a disagreement
+immediately. The orbit solve uses one worker. `--threads` controls
+independent parameter derivatives.
 
 ## Crystal and MEMS resonators
 

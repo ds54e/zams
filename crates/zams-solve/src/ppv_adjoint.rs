@@ -789,12 +789,16 @@ impl PpvAdjoint {
 
     fn check_mesh(&self, coarse: &Self, parameters: &[&str], rtol: f64) -> Result<f64> {
         let mut worst = (self.period / coarse.period - 1.).abs();
-        let mut check = |quantity: &str, a: f64, b: f64, floor: f64| -> Result<()> {
+        let mut check = |quantity: &str, a: f64, b: f64, unit: f64, floor: f64| -> Result<()> {
             let delta = (a - b).abs();
-            if delta <= floor {
-                return Ok(());
-            }
-            let relative = delta / a.abs().max(b.abs());
+            let peak = a.abs().max(b.abs());
+            // Only two negligible derivatives qualify. Report their absolute
+            // elasticity disagreement instead of dividing by rounding noise.
+            let relative = if peak <= unit * floor {
+                delta / unit
+            } else {
+                delta / peak
+            };
             if !relative.is_finite() || relative > rtol {
                 return Err(crate::api::AmsError::FloquetUnresolved(format!(
                     "oscillator N/2N mesh disagreement for {quantity}: {a:e} vs {b:e}, relative error {relative:e} exceeds {rtol:e}, refine the mesh"
@@ -804,7 +808,7 @@ impl PpvAdjoint {
             Ok(())
         };
         if self.has_diffusion {
-            check("diffusion_s", coarse.c, self.c, 0.)?;
+            check("diffusion_s", coarse.c, self.c, 1., 0.)?;
         }
         for ((a, b), name) in coarse.gradients.iter().zip(&self.gradients).zip(parameters) {
             // A symmetry can make the exact derivative zero. Allow accumulated
@@ -815,18 +819,20 @@ impl PpvAdjoint {
             // accuracy as well as arithmetic. Use a small absolute budget
             // in normalized units, independent of the other requested axes.
             let roundoff = 64. * f64::EPSILON * self.ppv.len() as f64;
-            let floor = roundoff.max(f64::EPSILON.sqrt().min(rtol * rtol)) / scale;
+            let floor = roundoff.max(f64::EPSILON.sqrt().min(rtol * rtol));
             check(
                 &format!("df0_dp({name})"),
                 a.df_dp,
                 b.df_dp,
-                self.f0_hz * floor,
+                self.f0_hz / scale,
+                floor,
             )?;
             check(
                 &format!("dt_dp({name})"),
                 a.dt_dp,
                 b.dt_dp,
-                self.period * floor,
+                self.period / scale,
+                floor,
             )?;
         }
         Ok(worst)
@@ -961,6 +967,37 @@ mod tests {
             mesh_rtol: 0.001,
         };
         Ok((sim, cfg))
+    }
+
+    #[test]
+    fn mesh_floor_applies_only_to_two_negligible_elasticities() {
+        let mesh = |f0_hz: f64, nominal, df_dp: f64| PpvAdjoint {
+            period: f0_hz.recip(),
+            f0_hz,
+            has_diffusion: false,
+            c: 0.,
+            sigma_c: 0.,
+            ppv: vec![],
+            normalization_error: 0.,
+            phase_multiplier: 1.,
+            floquet_residual: 0.,
+            gradients: vec![Sensitivity {
+                nominal,
+                df_dp,
+                dt_dp: -df_dp / f0_hz / f0_hz,
+            }],
+            ranking: vec![0],
+            samples: vec![],
+        };
+        let coarse = mesh(1e9, 1., 1000.);
+        let fine = mesh(1e9, 1., 1010.);
+        assert!(fine.check_mesh(&coarse, &["vdd"], 1e-3).is_err());
+        let err = fine.check_mesh(&coarse, &["vdd"], 0.01).unwrap();
+        assert!((err - 10. / 1010.).abs() < 1e-15);
+        let coarse = mesh(3.23e9, 1.8, -14.);
+        let fine = mesh(3.23e9, 1.8, 14.);
+        let err = fine.check_mesh(&coarse, &["vdd"], 1e-3).unwrap();
+        assert!((err - 28. * 1.8 / 3.23e9).abs() < 1e-20);
     }
 
     #[test]
