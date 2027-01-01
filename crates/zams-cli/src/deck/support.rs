@@ -405,7 +405,11 @@ impl super::LoadedDeck {
                 object: name.into(),
                 code: reason.code,
                 message: format!("element={name} analysis={analysis}"),
-                hint: reason.hint,
+                hint: if analysis == "tranmatch" && !self.rf.lines.is_empty() {
+                    "mismatch analysis does not support RF ports or transmission lines"
+                } else {
+                    reason.hint
+                },
             }));
         }
         Ok(())
