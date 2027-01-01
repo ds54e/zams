@@ -15571,7 +15571,9 @@ impl Workspace {
                 return false;
             };
             if !c.core.diodes.iter().any(|d| {
-                d.charge_device.is_none() && (group.contains(&d.p.0) || group.contains(&d.n.0))
+                d.area > 0.
+                    && d.charge_device.is_none()
+                    && (group.contains(&d.p.0) || group.contains(&d.n.0))
             }) {
                 return false;
             }
@@ -17443,17 +17445,9 @@ impl Circuit {
             return None;
         }
         let dim = c.init.len();
-        let independent = self.unobserved_source_currents().ok()?;
-        let mut rails = BTreeMap::new();
-        for law in &c.kvl {
-            if independent[law.row.0] {
-                let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
-                if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
-                    rails.insert(rail, law.row.0);
-                }
-            }
-        }
-        let interior = |i| !rails.contains_key(&Node(i)) && !self.has_charge_storage(i);
+        let independent = self.unobserved_voltage_laws(true).ok()?;
+        let mut rails = self.pinned_supply_branches();
+        let interior = |i| !rails.contains_key(&i) && !self.has_charge_storage(i);
         let mut sets = circuit_components::Components::new(dim);
         self.visit_connections(|_, pins| {
             let mut rows = pins.iter().filter(|p| **p != GROUND && interior(p.0));
@@ -17475,11 +17469,22 @@ impl Circuit {
             return None;
         }
         let mut rows: Vec<_> = (0..dim).filter(|&i| affected(Node(i))).collect();
-        // A supply current can jump with the drain current. The prescribed
-        // voltage itself and supplies of unrelated circuits retain their LTE.
-        self.visit_connections(|_, pins| {
+        // Follow each supply path toward ground once, including series meters.
+        // An insulated MOS1 gate controls the channel but draws no current.
+        self.visit_connections(|stamp, pins| {
             if pins.iter().copied().any(&mut affected) {
-                rows.extend(pins.iter().filter_map(|pin| rails.get(pin)));
+                for (index, mut pin) in pins.iter().copied().enumerate() {
+                    if index == 1 && matches!(stamp, circuit_components::Stamp::Device(_)) {
+                        continue;
+                    }
+                    while let Some((branch, parent)) = rails.remove(&pin.0) {
+                        if !independent[branch] {
+                            break;
+                        }
+                        rows.push(branch);
+                        pin = parent;
+                    }
+                }
             }
         });
         rows.sort_unstable();
@@ -19092,7 +19097,7 @@ impl Circuit {
             {
                 continue;
             }
-            for pin in [other.p, p, j, d.n] {
+            for pin in [p, j] {
                 if let Some(rows) = plates.get_mut(&pin.0) {
                     rows.links.push(rs);
                 }
@@ -19105,6 +19110,53 @@ impl Circuit {
             rows.links.dedup();
         }
         plates
+    }
+
+    fn split_plate_cancels(&self, rs: usize, q: &[f64]) -> bool {
+        let (p, j, _) = self.core.resistors[rs];
+        let (a, b) = (q[p.0], q[j.0]);
+        (a + b).abs() < a.abs().min(b.abs())
+    }
+
+    // Solving a rounded zero KCL can move a weakly anchored series string
+    // and excite its outer plates. Keep the incoming bias only if both the
+    // static flow and transient correction RHS are at roundoff on every row.
+    // The ordinary update check and unlimited restamp still apply.
+    fn stationary_diode_string(&self, t: f64, x: &[f64], eq: Equation, w: &mut Workspace) -> bool {
+        let Equation::Transient(_, history) = eq else {
+            return false;
+        };
+        let c = &self.core;
+        if history.len() != x.len()
+            || !c.only_diode_charges
+            || c.traits.osdi
+            || !self.drivers.is_empty()
+            || !self.switches.is_empty()
+            || !self.autonomous_after(0.)
+        {
+            return false;
+        }
+        let plates = c.plans.diode_plates.get_or_init(|| self.diode_plates());
+        if !plates
+            .values()
+            .flat_map(|row| &row.links)
+            .any(|&rs| self.split_plate_cancels(rs, history))
+        {
+            return false;
+        }
+        let flow = &mut w.newton_scratch.flow;
+        self.physical_flow_into(t, x, DcTerms::CLEAN, true, None, None, flow);
+        let eps = 64. * f64::EPSILON;
+        (0..x.len()).all(|i| {
+            // Include the voltages before subtraction in explicit KVL rows.
+            let scale = c
+                .g
+                .row(i)
+                .iter()
+                .fold(flow.scale[i], |s, &(j, g)| s + (g * x[j]).abs());
+            let total = scale + history[i].abs();
+            total.is_finite() && flow.r[i].abs() <= eps * scale && w.rhs[i].abs() <= eps * total
+        })
     }
 
     // A coupled linear charge can vanish at a nonzero common voltage.
@@ -19178,11 +19230,7 @@ impl Circuit {
         if let Some((h, start, end)) = stencil {
             for &rs in &rows.links {
                 let (p, j, r) = self.core.resistors[rs];
-                let cancels = |q: &[f64]| {
-                    let (a, b) = (q[p.0], q[j.0]);
-                    (a + b).abs() < a.abs().min(b.abs())
-                };
-                if cancels(start) && cancels(end) {
+                if self.split_plate_cancels(rs, start) && self.split_plate_cancels(rs, end) {
                     scale += h * (x[p.0].abs() + x[j.0].abs()) / r;
                 }
             }
@@ -23862,6 +23910,18 @@ impl Circuit {
                     1.
                 };
                 let check_update = !was_limited && sweep_scale == 1.;
+                if transient
+                    && self.has_diffusion()
+                    && delta
+                    && check_update
+                    && !modified
+                    && !w.limited
+                    && x == guess
+                    && self.small_update(x, &y)
+                    && self.stationary_diode_string(t, x, eq, w)
+                {
+                    y.copy_from_slice(x);
+                }
                 let mut corrected = false;
                 if self.traits().osdi && check_update {
                     let [reltol, abstol, vntol] = self.core.tolerances;
@@ -27479,6 +27539,88 @@ RL out 0 5",
             for workers in [1, 4, 8] {
                 assert_eq!(cards, run(true, workers, r, projected)?);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2242_rs_roundoff_stays_on_the_split_plate() -> Result<()> {
+        let c = crate::parse_netlist(
+            "D1 a p top
+D2 p k bottom
+.model top d(cjo=1p)
+.model bottom d(cjo=1p rs=1)",
+        )?;
+        let [a, p, k] = ["a", "p", "k"].map(|name| c.node(name).unwrap().0);
+        let j = c.diode_anode(1).0;
+        let mut x = c.initial();
+        x[a] = 0.75;
+        x[p] = 0.5;
+        x[j] = 0.5;
+        x[k] = 0.25;
+        let q = c.charges(&x)?;
+        assert!(q[j] > 0. && q[p] == -q[j]);
+        let floor = |i, h| c.diode_charge_floor(i, &x, Some((h, &q, &q)));
+        for i in [p, j] {
+            assert!(floor(i, 1e-9) > floor(i, 0.));
+        }
+        for i in [a, k] {
+            assert_eq!(floor(i, 1e-9), floor(i, 0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2244_zero_area_diode_leaves_passive_group_strict() -> Result<()> {
+        let c = crate::parse_netlist(
+            "C1 x y 1n
+R1 x y 1
+R2 x 0 1
+D1 x y dm area=0
+.model dm d",
+        )?;
+        let [x, y] = ["x", "y"].map(|name| c.node(name).unwrap().0);
+        let mut bias = c.initial();
+        bias[y] = 1.;
+        let q = c.charges(&bias)?;
+        let mut w = c.workspace.lock().unwrap();
+        w.stamp(&c, 0., &bias, Equation::Jump(JumpCharge::fixed(&q), &[]));
+        assert!(w.projection.summed[x]);
+        assert!(w.jump_diode_balance(&c, &bias));
+        w.rhs[x] = 5e-16;
+        assert!(!w.jump_diode_balance(&c, &bias));
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2255_metered_supply_separates_latches() -> Result<()> {
+        for supply in ["Vdd raw 0 1.2", "Vdd base 0 1\nVstep raw base 0.2"] {
+            let c = crate::parse_netlist(&format!(
+                "{supply}
+Vmeter raw vdd 0
+Ra vdd a 10k
+Rb vdd b 10k
+Ma a b 0 0 nm
+Mb b a 0 0 nm
+Rx vdd x 10k
+Ry vdd y 10k
+Mx x y 0 0 nm
+My y x 0 0 nm
+.model nm nmos (vto=0.4 kp=1m)",
+            ))?;
+            let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap().0);
+            let failure = StageFailure {
+                cause: error("Newton iteration limit"),
+                evidence: Some(Box::new(NewtonEvidence {
+                    residual: TopFive::from_scores([(a, 1.)].into_iter()),
+                    ..Default::default()
+                })),
+            };
+            let mut expected = vec![a, b];
+            expected.extend(["vmeter", "vdd"].map(|name| c.branch(name).unwrap().0));
+            expected.extend(c.branch("vstep").map(|row| row.0));
+            expected.sort_unstable();
+            assert_eq!(c.fold_rows(&failure).unwrap(), expected);
         }
         Ok(())
     }

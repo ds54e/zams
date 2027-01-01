@@ -606,7 +606,8 @@ impl Circuit {
         driven
     }
 
-    pub(crate) fn pinned_supply_branches(&self) -> BTreeMap<usize, usize> {
+    // Each pinned rail maps to its branch current and the next node toward ground.
+    pub(crate) fn pinned_supply_branches(&self) -> BTreeMap<usize, (usize, Node)> {
         let c = &self.core;
         // Orient each independent voltage tree toward ground. A change at
         // a pinned junction flows into its supply (possibly a zero-volt
@@ -625,7 +626,7 @@ impl Circuit {
         while let Some(node) = pending.pop() {
             for (next, branch) in edges.remove(&node).unwrap_or_default() {
                 if edges.contains_key(&next) {
-                    pinned.insert(next.0, branch);
+                    pinned.insert(next.0, (branch, node));
                     pending.push(next);
                 }
             }
@@ -662,7 +663,7 @@ impl Circuit {
             let mut branches = c.g.row(i).iter().filter_map(|&(j, v)| {
                 (v != 0. && self.source_branch(j) && c.q.pat.row_is_empty(j)).then_some(j)
             });
-            if let Some(&supply) = pinned.get(&i) {
+            if let Some(&(supply, _)) = pinned.get(&i) {
                 for other in branches.filter(|&j| j != supply) {
                     currents.entry(other).or_default().push(supply);
                 }

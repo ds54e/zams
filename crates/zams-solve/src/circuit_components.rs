@@ -227,22 +227,28 @@ impl Circuit {
         self.find_boundaries(probes, Some(&mut veto))
     }
 
-    // A prescribed rail can extend through a chain of zero-volt meters.
-    // Retain every other boundary veto, especially branch-current consumers.
-    pub(crate) fn unobserved_source_currents(&self) -> Result<Vec<bool>> {
+    // The caller checks the path to ground. Retain all other boundary
+    // vetoes, especially branch-current consumers.
+    pub(super) fn unobserved_voltage_laws(&self, allow_stacked_drives: bool) -> Result<Vec<bool>> {
         use BoundaryVetoReason::{NotGroundReferenced, TimeDependentSource};
-        let c = &self.core;
-        let ground = c.init.len();
-        let mut allowed = vec![false; ground];
+        let mut allowed = vec![false; self.core.init.len()];
         for dc in self.dc_boundaries(&[], |law| {
-            allowed[law.branch.0] = matches!(
-                law.reasons.as_slice(),
-                [TimeDependentSource] | [NotGroundReferenced]
-            );
+            allowed[law.branch.0] = match law.reasons.as_slice() {
+                [TimeDependentSource] | [NotGroundReferenced] => true,
+                [NotGroundReferenced, TimeDependentSource] => allow_stacked_drives,
+                _ => false,
+            };
         })? {
             allowed[dc.branch.0] = true;
         }
+        Ok(allowed)
+    }
 
+    // A prescribed rail can extend through a chain of zero-volt meters.
+    pub(crate) fn unobserved_source_currents(&self) -> Result<Vec<bool>> {
+        let c = &self.core;
+        let ground = c.init.len();
+        let mut allowed = self.unobserved_voltage_laws(false)?;
         let mut fixed = Components::new(ground + 1);
         let mut meters = Vec::new();
         for law in &c.kvl {

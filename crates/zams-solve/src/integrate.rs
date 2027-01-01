@@ -2000,7 +2000,7 @@ fn voltage_impulse_rows(
             affected[i] = true;
             // A prescribed rail can ramp, but the step only sends current
             // back through its supply. Its other loads see no voltage jump.
-            if let Some(&branch) = supplies.get(&i) {
+            if let Some(&(branch, _)) = supplies.get(&i) {
                 pending.push(Node(branch));
             } else {
                 pending.append(&mut edges[i]);

@@ -7808,11 +7808,8 @@ Ri b 0 {r}
     Ok(())
 }
 
-#[test]
-fn issue_2255_fold_keeps_independent_algebraic_lte() -> Result<()> {
-    // The Schmitt input crosses the upper fold in the second half of a
-    // resolved interval. A separate divider starts moving after its midpoint.
-    let deck = "Schmitt trigger and independent ramp
+// The Schmitt input crosses the upper fold in the second half of a resolved interval.
+const SCHMITT_FOLD: &str = "Schmitt trigger and independent ramp
 .model nm nmos (vto=1 kp=50u lambda=0.02)
 .model pm pmos (vto=-1 kp=20u lambda=0.02)
 vdd vdd 0 5
@@ -7822,14 +7819,60 @@ m2 o a n1 0 nm w=10u l=1u
 m3 vdd o n1 0 nm w=10u l=1u
 m4 p1 a vdd vdd pm w=25u l=1u
 m5 o a p1 vdd pm w=25u l=1u
-m6 0 o p1 vdd pm w=25u l=1u
+m6 0 o p1 vdd pm w=25u l=1u";
+
+#[test]
+fn issue_2255_fold_keeps_gate_supply_current_lte() -> Result<()> {
+    // The insulated gates draw no current. The entire 1 mA ramp belongs
+    // to the independent load, which starts moving after the midpoint.
+    let deck = format!(
+        "{SCHMITT_FOLD}
+Iload a 0 pwl(0 0 1.0000006u 0 1.000001u 1m)
+.tran 1u 2u
+.end"
+    );
+    let run = |workers| -> Result<_> {
+        let (mut sim, _) = convergence_run(&deck, Method::Trapezoidal, workers)?;
+        sim.advance(1e-6)?;
+        let out = sim.circuit.node("o").unwrap().0;
+        let i = sim.circuit.branch("vi").unwrap().0;
+        sim.config.max_step = 2e-6;
+        let trial = sim
+            .trial(1.000001e-6, Method::Trapezoidal, false, false, &[])
+            .map_err(|e| e.diagnose(&sim.circuit))?;
+        assert!(trial.first[out] > 2.5 && trial.last[out] < 2.5);
+        assert_eq!(trial.stage[i], 0.);
+        assert!((trial.last[i] + 1e-3).abs() < 1e-12);
+        let score = 0.5e-3 / (sim.circuit.current_tolerance() + sim.config.rtol * 1e-3);
+        let algebraic = trial.lte_failure.unwrap()[LteKind::Algebraic as usize];
+        assert!(
+            algebraic
+                .entries
+                .iter()
+                .any(|&(row, value)| row == i && value >= 0.99 * score),
+            "{algebraic:?} vs {score}"
+        );
+        Ok((trial.error.to_bits(), trial.last[i].to_bits()))
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2255_fold_keeps_independent_algebraic_lte() -> Result<()> {
+    // A separate divider starts moving after the midpoint.
+    let deck = format!(
+        "{SCHMITT_FOLD}
 vx x 0 pwl(0 0 1.0000006u 0 1.000001u 1)
 rx x y 1k
 ry y 0 1k
 .tran 1u 2u
-.end";
+.end"
+    );
     let run = |workers| -> Result<_> {
-        let (mut sim, _) = convergence_run(deck, Method::Trapezoidal, workers)?;
+        let (mut sim, _) = convergence_run(&deck, Method::Trapezoidal, workers)?;
         sim.advance(1e-6)?;
         let out = sim.circuit.node("o").unwrap().0;
         let y = sim.circuit.node("y").unwrap().0;
