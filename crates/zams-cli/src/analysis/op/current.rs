@@ -16,24 +16,21 @@ pub(super) enum Current {
 }
 
 impl Current {
-    fn source(deck: &LoadedDeck, key: &str, ac: Complex64) -> Self {
-        // DC sweeps override the RHS without rewriting the source card.
-        // Coordinates are per copy, fast axis first.
-        let inner = deck
-            .dc_list
-            .as_ref()
-            .filter(|l| !l.parameter)
-            .map(|l| &l.source)
-            .or_else(|| deck.dc.as_ref().map(|d| &d.source));
-        let outer = deck.dc2.as_ref().map(|d| &d.source);
-        let sweep = [inner, outer]
-            .iter()
-            .position(|axis| axis.is_some_and(|s| s.eq_ignore_ascii_case(key)))
-            .map(|index| (index, deck.current_multiplier(key).unwrap_or(1.)));
+    fn source(key: &str, ac: Complex64) -> Self {
         Self::Source {
             name: key.to_owned(),
             ac,
-            sweep,
+            sweep: None,
+        }
+    }
+
+    pub(super) fn bind_axes(&mut self, deck: &LoadedDeck, axes: [Option<&str>; 2]) {
+        if let Self::Source { name, sweep, .. } = self {
+            // The RHS override is per copy, fast axis first.
+            *sweep = axes
+                .iter()
+                .position(|axis| axis.is_some_and(|s| s.eq_ignore_ascii_case(name)))
+                .map(|index| (index, deck.current_multiplier(name).unwrap_or(1.)));
         }
     }
 
@@ -53,7 +50,7 @@ impl Current {
         } else if let Some(DeviceSlot::Element(i, None)) = slot {
             let e = &deck.elements()[i];
             match e.kind {
-                'i' => Self::source(deck, key, e.ac.unwrap_or_default()),
+                'i' => Self::source(key, e.ac.unwrap_or_default()),
                 'r' => Self::State(raw::bind_static(deck, c, &format!("@{name}[i]"))?),
                 'c' => {
                     // Zero-farad cards may have been omitted during assembly.
@@ -84,7 +81,7 @@ impl Current {
                         ac,
                         voltage: false,
                         ..
-                    } if name == key => Some(Self::source(deck, key, *ac)),
+                    } if name == key => Some(Self::source(key, *ac)),
                     Extra::Linear {
                         name,
                         voltage: false,
@@ -124,7 +121,16 @@ impl Current {
             Self::State(signal) => signal.voltage(x),
             Self::Source { name, sweep, .. } => sweep
                 .and_then(|(i, m)| axes.get(i).map(|value| value * m))
-                .or_else(|| c.source_bias(name, time.unwrap_or_default(), time.is_some()))
+                .or_else(|| match time {
+                    None => c.source_bias(name, 0., false),
+                    Some(t) => {
+                        // Select the solver's exact incoming knot, even after a ramp.
+                        let left = incoming
+                            .then(|| c.before_source_jump(t.next_down(), t))
+                            .flatten();
+                        left.as_ref().unwrap_or(c).source_bias(name, t, true)
+                    }
+                })
                 .ok_or_else(|| format!("missing current source {name}"))?,
             Self::Controlled(name) => c
                 .controlled_currents(x)

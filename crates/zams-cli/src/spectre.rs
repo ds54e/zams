@@ -1815,7 +1815,7 @@ impl Template {
                             .saves
                             .entry(analysis.into())
                             .or_default()
-                            .spectre_terminal(device, pin, &line.origin);
+                            .spectre_terminal(device, pin, &line.origin, analysis);
                     }
                     continue;
                 }

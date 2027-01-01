@@ -611,3 +611,135 @@ x1 (a 0) cell
         assert!((row[3 + part] - row[1 + part]).abs() < 1e-17);
     }
 }
+
+#[test]
+fn spectre_source_save_follows_cli_only_dc_sweep() {
+    let f = Fixture::new(
+        "simulator lang=spectre
+i1 (0 a) isource dc=7m m=2
+r1 (a 0) resistor r=1k
+save i1:1\n",
+    );
+    let csv = stable(|n| {
+        f.run(
+            &[
+                "dc",
+                "--netlist",
+                "test.sp",
+                "--source",
+                "i1",
+                "--start",
+                "1m",
+                "--stop",
+                "3m",
+                "--step",
+                "1m",
+                "--threads",
+                n,
+            ],
+            0,
+        )
+    });
+    assert_eq!(
+        csv,
+        "source_value,i(i1)\n0.001,0.002\n0.002,0.004\n0.003,0.006\n"
+    );
+}
+
+#[test]
+fn spectre_ac_rejects_diode_terminal_save() {
+    let f = Fixture::new(
+        "simulator lang=spectre
+v1 (a 0) vsource dc=0.6 mag=1
+d1 (a 0) dm
+model dm diode is=1e-14
+ac1 ac freq=1M
+save d1:1\n",
+    );
+    stable(|n| {
+        let json = f.run(&["ac", "--netlist", "test.sp", "--threads", n, "--json"], 3);
+        let report = support::json::parse(&json);
+        assert_eq!(report["total_rows"].number(), 0.);
+        let [diagnostic] = report["diagnostics"].array() else {
+            panic!("{json}")
+        };
+        assert_eq!(diagnostic["line"].number(), 6.);
+        assert!(
+            diagnostic["message"]
+                .string()
+                .ends_with("unsupported device current d1:1 in AC"),
+            "{json}"
+        );
+    });
+}
+
+#[test]
+fn spectre_source_and_port_saves_keep_both_sides_of_vertical_pwl() {
+    let f = Fixture::new(
+        "simulator lang=spectre
+subckt cell (p q)
+  i1 (q p) isource type=pwl wave=[0 0 1n 1m 1n 3m 2n 3m]
+ends cell
+x1 (a 0) cell
+r1 (a 0) resistor r=1k
+tr tran stop=2n step=1n
+save a x1.i1:1 x1:1\n",
+    );
+    let csv = stable(|n| {
+        f.run(
+            &[
+                "sim",
+                "--netlist",
+                "test.sp",
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                "wave.zwf",
+                "--threads",
+                n,
+                "-o",
+                "wave.csv",
+            ],
+            0,
+        );
+        String::from_utf8(f.bytes("wave.csv")).unwrap()
+    });
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("time_s,v(a),i(x1.i1),i(x1)"));
+    let edge: Vec<_> = rows
+        .map(|row| {
+            row.split(',')
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| row[0] == 1e-9)
+        .collect();
+    assert_eq!(edge, [[1e-9, 1., 0.001, -0.001], [1e-9, 3., 0.003, -0.003]]);
+}
+
+#[test]
+fn guarded_temperature_alias_is_not_an_alterparam_target() {
+    let f = Fixture::new(
+        "guarded temperature
+.if 0
+.param temp=3
+.else
+.temp 42
+.endif
+i1 0 a 1
+r1 a 0 {temp}
+.control
+alterparam temp=5
+reset
+op
+.endc
+.end\n",
+    );
+    stable(|n| {
+        let report = f.run(&["test.sp", "--threads", n, "--json"], 3);
+        assert!(
+            report.contains("alterparam temp requires a top-level .param temp declaration"),
+            "{report}"
+        );
+    });
+}

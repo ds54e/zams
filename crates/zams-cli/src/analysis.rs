@@ -2196,6 +2196,19 @@ enum SourceSweep {
 }
 
 impl SourceSweep {
+    // Output bindings follow the effective sweep, including a CLI override.
+    fn sources(sweep: Option<&Self>) -> [Option<&str>; 2] {
+        match sweep {
+            Some(Self::Single {
+                source,
+                parameter: false,
+                ..
+            }) => [Some(source), None],
+            Some(Self::Nested { inner, outer }) => [Some(&inner.source), Some(&outer.source)],
+            _ => [None, None],
+        }
+    }
+
     fn stepped(axis: &DcSweep) -> Result<Self> {
         // A zero divisor would turn the size estimate into a point-limit error.
         if axis.step == 0. {
@@ -2923,7 +2936,8 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
     // just as they do for a deck .save selection.
     let labels: Vec<_> = probes.iter().map(ToString::to_string).collect();
     let names: Vec<_> = labels.iter().map(String::as_str).collect();
-    let signals = op::Signals::bind(&deck, &c, &[], &names)?;
+    let signals =
+        op::Signals::bind_axes(&deck, &c, &[], &names, SourceSweep::sources(sweep.as_ref()))?;
     table.columns(axes.iter().copied().map(str::to_owned).chain(labels))?;
     let mut row = vec![0.; axes.len() + probes.len()];
     op::biases(

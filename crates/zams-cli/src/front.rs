@@ -6570,6 +6570,8 @@ impl<'a> ControlSelection<'a> {
 struct Selection<'a> {
     statistics: Option<&'a Trial<'a>>,
     discovering_alter: bool,
+    // A .temp alias also has a source location, but cannot be altered as a parameter.
+    declares_temp: bool,
     // At a Spectre root an option supplies temp only until a parameter does.
     spectre_temp_alias: bool,
     // On the second pass temp is borrowed from a temper sweep.
@@ -6587,6 +6589,7 @@ struct Selection<'a> {
 impl Selection<'_> {
     fn declare(&mut self, scope: &mut Scope, params: &mut Parameters, mut incoming: Parameters) {
         if incoming.defs.contains_key("temp") {
+            self.declares_temp = true;
             self.spectre_temp_alias = false;
         }
         if let Some(expr) = incoming.defs.get("temper") {
@@ -8260,6 +8263,7 @@ impl<'a> GridPlan<'a> {
         };
         let mut includes = IncludeSites::new();
         let mut state = Selection {
+            declares_temp: root.params.origins.contains_key("temp"),
             temperature: self.temperature.clone(),
             grid: Some(GridGuards::for_prefix(root, &scope.overrides)),
             ..Default::default()
@@ -8272,8 +8276,7 @@ impl<'a> GridPlan<'a> {
             &mut state,
         )?;
         Ok(GridDeclarations {
-            // Temperature aliases in defs have no .param declaration.
-            declares_temp: params.origins.contains_key("temp"),
+            declares_temp: state.declares_temp,
             defs: params.defs,
             functions: state.functions,
             guards: state.grid.unwrap(),

@@ -652,6 +652,7 @@ pub(crate) struct SaveSet {
     pub control_labels: HashSet<String>,
     // Resolve terminal selectors after device binding and alias expansion.
     pub(crate) port_currents: BTreeMap<String, Vec<(String, usize)>>,
+    ac_terminals: bool,
     spectre_terminals: BTreeMap<String, (String, Option<String>)>,
 }
 
@@ -775,7 +776,14 @@ impl SaveSet {
         }
     }
 
-    pub(super) fn spectre_terminal(&mut self, device: &str, pin: &str, site: &SourceLine) {
+    pub(super) fn spectre_terminal(
+        &mut self,
+        device: &str,
+        pin: &str,
+        site: &SourceLine,
+        analysis: &str,
+    ) {
+        self.ac_terminals = analysis == "ac";
         let device = device.to_ascii_lowercase();
         let (label, param) = if matches!(pin, "1" | "p") {
             (format!("i({device})"), None)
@@ -842,6 +850,11 @@ impl SaveSet {
                         Some(pin) => ('m', pin.as_str()),
                         None => crate::probe_core::first_current(deck, c, name)?,
                     };
+                    // Preserve the terminal selector for AC validation. @d[id]
+                    // explicitly requests a real operating-point value.
+                    if self.ac_terminals && kind == 'd' {
+                        return None;
+                    }
                     let name = crate::analysis::op::raw_device_name(deck, name, kind);
                     Some(format!("@{name}[{param}]"))
                 });

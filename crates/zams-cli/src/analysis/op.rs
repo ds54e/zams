@@ -666,6 +666,23 @@ impl Signals {
         defaults: &[Probe],
         labels: &[&str],
     ) -> Result<Self> {
+        let inner = deck
+            .dc_list
+            .as_ref()
+            .filter(|l| !l.parameter)
+            .map(|l| l.source.as_str())
+            .or_else(|| deck.dc.as_ref().map(|d| d.source.as_str()));
+        let outer = deck.dc2.as_ref().map(|d| d.source.as_str());
+        Self::bind_axes(deck, c, defaults, labels, [inner, outer])
+    }
+
+    pub(super) fn bind_axes(
+        deck: &LoadedDeck,
+        c: &Circuit,
+        defaults: &[Probe],
+        labels: &[&str],
+        axes: [Option<&str>; 2],
+    ) -> Result<Self> {
         let mut signals = Self {
             uic: deck.uic,
             ..Self::default()
@@ -679,6 +696,11 @@ impl Signals {
             signals
                 .bind_label(deck, c, label)
                 .map_err(|e| deck.saves.error(label, e))?;
+        }
+        for (_, terms) in &mut signals.currents {
+            for (_, current) in terms {
+                current.bind_axes(deck, axes);
+            }
         }
         Ok(signals)
     }
@@ -1135,7 +1157,11 @@ impl StreamOpvars {
         } else {
             probes
         };
-        let signals = Signals::bind(deck, circuit, defaults, &labels)?;
+        let axes = match analysis {
+            raw::Analysis::Dc(inner, outer) => [Some(inner), outer],
+            _ => [None, None],
+        };
+        let signals = Signals::bind_axes(deck, circuit, defaults, &labels, axes)?;
         if signals.devices.is_empty()
             && signals.mos1.is_empty()
             && signals.bsim4.is_empty()
@@ -1288,7 +1314,13 @@ pub fn write_raw(
     } else {
         Vec::new()
     };
-    let signals = Signals::bind(&deck, &c, &defaults, &labels)?;
+    let signals = Signals::bind_axes(
+        &deck,
+        &c,
+        &defaults,
+        &labels,
+        SourceSweep::sources(sweep.as_ref()),
+    )?;
     super::distinct_probes(flags, &signals.names)?;
     let (axes, analysis): (&[&str], _) = match &sweep {
         None => (&[], RawAnalysis::Op),
@@ -1395,11 +1427,16 @@ pub(super) fn table(
     {
         table.osdi_warnings.extend(deck.osdi_warnings(false));
         let labels = deck.saves.selected(deck, &c);
-        let signals = Signals::bind(
+        let sweep = match &bias {
+            Bias::Solve(sweep) => sweep.as_ref(),
+            Bias::Solved(_) => None,
+        };
+        let signals = Signals::bind_axes(
             deck,
             &c,
             &[],
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            SourceSweep::sources(sweep),
         )?;
         table.columns(axes.chain(signals.names.iter().cloned()))?;
         prepare_probe_rows(table, deck, command);
