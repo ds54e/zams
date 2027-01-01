@@ -460,7 +460,7 @@ fn shoot_grid(
             // Stiff switch ratios can stall a fresh tangent product at roundoff.
             // As in HB, allow an inexact direction only after a four-decade
             // reduction. Replay still checks the path and componentwise closure.
-            let dx = krylov.solve_with_stall_limit(
+            let (dx, accurate) = krylov.shooting_direction(
                 &rhs,
                 8. * f64::EPSILON * trial.orbit.tape.step_count() as f64,
                 1e-9,
@@ -480,7 +480,10 @@ fn shoot_grid(
                     }
                 },
             )?;
-            if trial.orbit.closure_error <= 1. && trial.small_correction(dx, &scale, cfg)? {
+            if accurate
+                && trial.orbit.closure_error <= 1.
+                && trial.small_correction(dx, &scale, cfg)?
+            {
                 let (values, estimate) = trial.map.event_multipliers()?;
                 // T is eliminated by landing on the section in each Newton trial.
                 // Move the seam to an existing interior mesh point so that the
@@ -525,7 +528,7 @@ fn shoot_grid(
                 match replay(next.clone(), Some(trial.orbit.path())) {
                     Ok(t)
                         if t.closed
-                            && (t.orbit.closure_error <= 1.
+                            && (accurate && t.orbit.closure_error <= 1.
                                 || next.iter().zip(t.endpoint.iter()).zip(&scale).all(
                                     |((a, b), s)| (a - b).abs() / s < trial.orbit.closure_error,
                                 )) =>

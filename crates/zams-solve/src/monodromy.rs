@@ -641,6 +641,54 @@ impl GmresWorkspace {
         self.solve_with_stall_limit(b, product_roundoff, rtol, max_restart, 0., apply)
     }
 
+    // A restart that stalled after reducing the true residual supplies
+    // a line-search direction only. On small stiff systems independently
+    // form the scaled I-Phi one column at a time and verify the direct
+    // correction against that matrix, avoiding cancellation in Phi(dx).
+    pub(super) fn shooting_direction(
+        &mut self,
+        b: &[f64],
+        product_roundoff: f64,
+        rtol: f64,
+        max_restart: usize,
+        stall_rtol: f64,
+        mut apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<(&[f64], bool)> {
+        self.solve_with_stall_limit(
+            b,
+            product_roundoff,
+            rtol,
+            max_restart,
+            stall_rtol,
+            &mut apply,
+        )?;
+        let target = rtol * norm(b);
+        if norm(&self.residual) <= target + product_roundoff * norm(&self.x) {
+            return Ok((&self.x, true));
+        }
+        let n = b.len();
+        if n <= 128 {
+            let mut a = Matrix::new(n);
+            let mut unit = vec![0.; n];
+            for j in 0..n {
+                unit[j] = 1.;
+                apply(&unit, &mut self.product);
+                unit[j] = 0.;
+                for (i, &v) in self.product.iter().enumerate() {
+                    a.add(i, j, v);
+                }
+            }
+            let (dx, _) = crate::linear::solve(&a, b, &crate::linear::Backend::Auto)?;
+            let mut residual = a.product(&dx);
+            axpy(&mut residual, -1., b);
+            if norm(&residual) <= target {
+                self.x = dx;
+                return Ok((&self.x, true));
+            }
+        }
+        Ok((&self.x, false))
+    }
+
     // Only an outer Newton iteration with an independent nonlinear residual
     // check may request an inexact direction. Direct solves pass zero.
     pub(crate) fn solve_with_stall_limit(
@@ -1072,9 +1120,9 @@ impl ShootingMesh {
                 *v /= s;
             }
             // A stiff link can lose digits on a fresh tangent product.
-            // As in event shooting, allow an inexact direction only after
-            // a full restart stalls. The nonlinear replay checks closure.
-            let dx = krylov.solve_with_stall_limit(
+            // A stalled direction must reduce the nonlinear mismatch and
+            // can never by itself establish closure.
+            let (dx, accurate) = krylov.shooting_direction(
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
                 NEWTON_RTOL,
@@ -1092,7 +1140,7 @@ impl ShootingMesh {
             )?;
             // Slow modes have arbitrarily small endpoint drift far from the
             // fixed point. Check the scaled state correction on every trial.
-            if orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
+            if accurate && orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
                 // Near a zero crossing a small correction to a DC-biased
                 // inductor current can become the entire voltage swing a
                 // quarter cycle later. Test the propagated correction at
@@ -1119,7 +1167,7 @@ impl ShootingMesh {
             // Near closure the next correction still tests slow modes below
             // the endpoint roundoff floor.
             let improves = |next: &Self| {
-                next.closure_error <= 1.
+                accurate && next.closure_error <= 1.
                     || next
                         .steps
                         .last()
@@ -3348,6 +3396,38 @@ impl ShootingMesh {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
+
+    #[test]
+    fn stalled_nilpotent_shooting_direction_cannot_certify_closure() -> Result<()> {
+        // Phi is strictly lower triangular, so all multipliers vanish.
+        // Forward substitution nevertheless gives dx[32..] = 4096.
+        let mut b = vec![0.; 300];
+        b[0] = 0.5;
+        let mut solver = GmresWorkspace::default();
+        let gain = |i| match i {
+            1 => 2_f64.powi(-18),
+            2..=32 => 2.,
+            _ => 1.,
+        };
+        let mut exact = b.clone();
+        for i in 1..b.len() {
+            exact[i] += gain(i) * exact[i - 1];
+        }
+        assert_eq!(exact[299], 4096.);
+        let (dx, accurate) =
+            solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                out[0] = v[0];
+                for i in 1..v.len() {
+                    out[i] = v[i] - gain(i) * v[i - 1];
+                }
+            })?;
+        assert!(dx.iter().all(|v| v.abs() <= 1.));
+        assert!(!accurate);
+        let defect = norm(&solver.residual);
+        assert!((1.6e-6..1.7e-6).contains(&defect), "{defect}");
+        assert!(defect / norm(&b) < 1e-5);
+        Ok(())
+    }
 
     #[test]
     fn monodromy_differential_noise_keeps_both_dynamic_terminals_coherent() -> Result<()> {
