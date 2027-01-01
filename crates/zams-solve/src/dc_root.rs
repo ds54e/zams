@@ -148,7 +148,7 @@ impl Budget {
 
 type Row = BTreeMap<usize, f64>;
 
-// One scattered work row. Visit columns in the original order, but do
+// One scattered work row. Visit columns in elimination order, but do
 // arithmetic by direct index even when a pivot has considerable fill.
 struct EliminationRow {
     values: Vec<Option<f64>>,
@@ -156,12 +156,17 @@ struct EliminationRow {
 }
 
 impl EliminationRow {
-    fn load(&mut self, entries: &[(usize, f64)]) {
+    fn load(&mut self, entries: &[(usize, f64)], inverse: &[usize]) {
         debug_assert!(self.pending.is_empty());
-        for &(col, v) in entries {
+        for &(j, v) in entries {
             if v != 0. {
-                self.pending.push(Reverse(col));
-                self.values[col] = Some(v);
+                let col = inverse[j];
+                if let Some(old) = &mut self.values[col] {
+                    *old += v;
+                } else {
+                    self.pending.push(Reverse(col));
+                    self.values[col] = Some(v);
+                }
             }
         }
     }
@@ -207,11 +212,57 @@ struct Pivot {
     tail: Vec<(usize, f64)>,
 }
 
+fn elimination_order(a: &Matrix) -> Vec<usize> {
+    let n = a.dim();
+    let identity: Vec<_> = (0..n).collect();
+    // Pivots are positional. Preserve borderline cancellations unless a
+    // wide row can spread fill, using the same hub cutoff as sparse LU.
+    const HUB: usize = 64;
+    if !identity.iter().any(|&i| {
+        let row = a.row(i);
+        row.len() > HUB && row.iter().filter(|&&(j, v)| j != i && v != 0.).count() > HUB
+    }) {
+        return identity;
+    }
+    // AMD symmetrizes and deduplicates edges, so read rows as columns of
+    // the transpose. The diagonal is structural only, even for empty rows.
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    let mut row_idx = Vec::with_capacity(a.nnz() + n);
+    for i in 0..n {
+        col_ptr.push(row_idx.len());
+        row_idx.push(i);
+        for &(j, v) in a.row(i) {
+            if j != i && v != 0. {
+                row_idx.push(j);
+            }
+        }
+    }
+    col_ptr.push(row_idx.len());
+    let pattern = CscPattern {
+        n,
+        col_ptr,
+        row_idx,
+    };
+    crate::sparse_lu::ordering::amd(&pattern, &identity)
+}
+
+fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
+    // The standalone DC deficiency check counts missing pivots directly.
+    // Keep its original arithmetic order even for a wide conductance row.
+    let order = match carry {
+        Some(_) => elimination_order(a),
+        None => (0..a.dim()).collect(),
+    };
+    eliminate_in_order(a, carry, &order)
+}
+
 // The left elimination depends only on C. Record its multipliers instead
 // of propagating J into every pivot row (quadratic even on an RC chain).
 // Only zero C rows and their dependencies need the transformed J.
-fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
+fn eliminate_in_order(a: &Matrix, carry: Option<&Matrix>, order: &[usize]) -> Check<Matrix> {
     let n = a.dim();
+    // Apply the same symmetric permutation to both matrices as rows load.
+    let inverse = zams_pattern::inverse(order);
     let mut pivots: Vec<Option<Pivot>> = (0..n).map(|_| None).collect();
     let mut steps = Vec::new();
     let mut algebraic = Vec::new();
@@ -219,8 +270,8 @@ fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
         values: vec![None; n],
         pending: Default::default(),
     };
-    for i in 0..n {
-        r.load(a.row(i));
+    for (i, &row) in order.iter().enumerate() {
+        r.load(a.row(row), &inverse);
         let mut ops = Vec::new();
         loop {
             let Some((col, v)) = r.pop() else {
@@ -280,7 +331,7 @@ fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
         if uses[i] == 0 {
             continue;
         }
-        r.load(j.row(i));
+        r.load(j.row(order[i]), &inverse);
         for (src, factor) in ops {
             r.subtract(&rows[src], factor);
             uses[src] -= 1;
@@ -308,7 +359,7 @@ fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
 // Conservation exposes explicit zero rows on projected islands.
 // If completing just those rows with unit pivots yields full rank,
 // the remaining rows are independent. Avoid eliminating a whole PEX
-// block in netlist order to rediscover this known deficiency.
+// block to rediscover this known deficiency.
 fn deficiency(g: &Matrix, budget: &mut Budget) -> Check<usize> {
     let empty: Vec<_> = (0..g.dim())
         .map(|i| g.row(i).iter().all(|&(_, v)| v == 0.))
@@ -1536,6 +1587,112 @@ mod tests {
             }
             previous = Some((lu.symbolic.clone(), lu.row_perm.clone()));
         }
+    }
+
+    #[test]
+    fn elimination_keeps_empty_rows_and_combines_repeated_stamps() {
+        for n in [0, 1, 128] {
+            let mut j = Matrix::new(n);
+            let mut c = Matrix::new(n);
+            for i in 0..n {
+                j.add(i, i, 2.);
+                c.add(i, i, 1.);
+                c.add(i, i, -1.);
+            }
+            let aa = eliminate(&c, Some(&j)).unwrap();
+            assert_eq!(aa.dim(), n);
+            for i in 0..n {
+                assert_eq!(aa.row(i), &[(i, 2.)]);
+                c.add(i, i, 1e-30);
+            }
+            assert_eq!(eliminate(&c, Some(&j)).unwrap().dim(), 0);
+        }
+    }
+
+    #[test]
+    fn wide_hub_distinguishes_index_two_from_singular() {
+        // An algebraic branch constrains two leaves of a floating star.
+        // Its difference row vanishes on the common mode of C.
+        let hub = 512;
+        let branch = 1025;
+        let mut c = Matrix::new(branch + 1);
+        let mut j = Matrix::new(branch + 1);
+        for i in (0..branch).filter(|&i| i != hub) {
+            c.add(i, i, 1.);
+            c.add(hub, hub, 1.);
+            c.add(i, hub, -1.);
+            c.add(hub, i, -1.);
+            j.add(i, i, 1.);
+        }
+        for (i, sign) in [(0, 1.), (1, -1.)] {
+            j.add(i, branch, sign);
+            j.add(branch, i, sign);
+        }
+        assert_eq!(elimination_order(&c).last(), Some(&hub));
+        check_descriptor(&j, &c, false, Ok((1, true)), 6);
+        j.replace_row(branch, Vec::new());
+        assert_eq!(
+            descriptor(&j, &c, false).unwrap_err(),
+            "singular projected DC pencil"
+        );
+    }
+
+    #[test]
+    fn floating_capacitor_hub_stays_sparse_and_worker_invariant() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let hub = b.node("hub");
+        for i in 0..640 {
+            let leaf = b.node(&format!("tap{i}"));
+            b.capacitor(hub, leaf, 2_f64.powi(-40));
+            b.resistor(leaf, GROUND, 1024.);
+            if i == 0 {
+                b.current(GROUND, leaf, Source::Pwl(vec![(0., 0.), (1e-9, 1e-3)]));
+            }
+        }
+        let circuit = b.build()?;
+        let (j, c) = circuit.jacobians(0., &circuit.initial())?;
+        assert_eq!((hub.0, c.dim()), (0, 641));
+        // Reference the original pivot order once, including both rate probes.
+        pencil(&j, &c, &mut Budget(2)).unwrap();
+        let natural = (0..c.dim()).collect::<Vec<_>>();
+        let aa = eliminate_in_order(&c, Some(&j), &natural).unwrap();
+        let index_two = !Budget(1).full_rank(&aa).unwrap();
+        assert!(!index_two);
+
+        let run = |workers| -> Result<_> {
+            let mut worker = circuit.worker_clone()?;
+            worker.set_osdi_workers(workers);
+            let (j, c) = worker.jacobians(0., &worker.initial())?;
+            let order = elimination_order(&c);
+            // With at most one leaf left at the hub pivot, the star can
+            // never form a clique. This bounds fill without a wall clock.
+            assert!(order[c.dim() - 2..].contains(&hub.0));
+            let report = descriptor(&j, &c, false).unwrap();
+            assert_eq!((report.open, report.index_two), (1, index_two));
+            let aa = eliminate(&c, Some(&j)).unwrap();
+            assert_eq!(aa.dim(), 1);
+            assert_eq!(aa.get(0, 0), 640. / 1024.);
+
+            worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(worker.is_charge_row(hub.0));
+            let config = Config {
+                osdi_workers: workers,
+                backend: Backend::Sparse,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(worker, config, vec![], true)?;
+            let mut bits = vec![aa.get(0, 0).to_bits()];
+            for t in [0., 5e-10, 1e-9] {
+                if t > 0. {
+                    sim.advance(t)?;
+                }
+                bits.extend(sim.x.iter().map(|x| x.to_bits()));
+            }
+            assert!(sim.voltage(hub) > 0.);
+            Ok((order, bits))
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
     }
 
     #[test]
