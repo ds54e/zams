@@ -20365,6 +20365,26 @@ impl Circuit {
         (corner, Self::exp_limit(edges, t).is_finite())
     }
 
+    pub(crate) fn has_controlled_sources(&self) -> bool {
+        self.core.controlled_sources != 0
+    }
+
+    // Only the output pins of a controlled voltage source impose a
+    // constraint. Keep free LC modes and moving capacitor plates out.
+    pub(crate) fn controlled_charge_clamp(&self, i: usize) -> bool {
+        self.core.q.kind[i] == StorageKind::Linear
+            && !self.core.native_storage[i]
+            && self.core.q.pat.row(i).len() == 1
+            && self.core.kvl.iter().any(|law| {
+                if !law.is_voltage_source || law.control_term.is_none() {
+                    return false;
+                }
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                circuit_components::grounded_rail(p, n)
+                    .is_some_and(|(pin, _)| self.residual_row(pin).0 == i)
+            })
+    }
+
     pub(crate) fn has_behavioral_sources(&self) -> bool {
         self.core.has_behavioral_sources
     }

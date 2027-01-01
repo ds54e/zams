@@ -3909,7 +3909,7 @@ impl Simulator {
         let device_charge = c.traits().nl_charge && self.control_device_current();
         if self.adaptive_analog()
             && method == Method::SpiceTrap
-            && (c.has_behavioral_sources() || device_charge)
+            && (c.has_behavioral_sources() || device_charge || c.has_controlled_sources())
             && (0..c.physical_unknowns()).any(|i| {
                 let (a, b) = (self.accepted.qdot[i], rate(i));
                 if x[i] != self.x[i] || !opposed(a, b) || !c.differential(i) {
@@ -3922,6 +3922,15 @@ impl Simulator {
                 }
                 let change = (q[i] - self.accepted.q[i]).abs();
                 if c.has_behavioral_sources() && change <= floor {
+                    return true;
+                }
+                // An ideal E source can stop at an unscheduled clamp.
+                // Require both secants to be flat to roundoff before
+                // discarding the alternating current on a linear plate.
+                if change <= floor
+                    && (self.accepted.q[i] - old.q[i]).abs() <= floor
+                    && c.controlled_charge_clamp(i)
+                {
                     return true;
                 }
                 let tol = c.flow_atol(i) + self.config.rtol * amplitude;

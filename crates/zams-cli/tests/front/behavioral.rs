@@ -2110,6 +2110,34 @@ C1 out 0 500p
 }
 
 #[test]
+fn issue_2312_controlled_source_settles_after_mos_clamp() {
+    let deck = Deck::new(
+        "Clamped voltage follower
+Vin in 0 PWL(0 0 1u 2)
+Rin in x 1k
+Cin x 0 1p
+Vdd vdd 0 0.5
+M1 o o x 0 nm w=1m l=1u
+Rd vdd o 1k
+Eop y 0 o y 1e5
+CL y 0 1n
+.model nm nmos level=1 vto=0.2 kp=1m
+.tran 10n 1u
+.meas tran plateau FIND v(y) AT=1u
+.meas tran peak MAX i(Eop) FROM=0.5u TO=1u
+.meas tran low MIN i(Eop) FROM=0.5u TO=1u
+.end",
+    );
+    for preset in ["cx", "mx"] {
+        let (_, log) = deterministic_transient(&deck, &["--preset", preset, "--probe", "i(Eop)"]);
+        close(measurement(&log, "plateau"), 0.5 * 1e5 / 100001., 1e-8);
+        for name in ["peak", "low"] {
+            close(measurement(&log, name), 0., 1e-11);
+        }
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(
