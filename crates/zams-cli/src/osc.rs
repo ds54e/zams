@@ -27,8 +27,9 @@ close on a nonzero rising-crossing orbit.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
   --json             Print the analysis as zams.result/3.
-With --sens, report frequency and period gradients, white timing diffusion,
-one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.";
+With --sens, report frequency and period gradients and Floquet and PPV residuals.
+White-only models also report nominal timing diffusion and one-period RMS jitter.
+--frequency requires white-only models.";
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     if args == ["--help"] {
@@ -115,12 +116,21 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let circuit = deck.circuit()?;
     let names = parameters(&deck, &circuit, list.as_deref())?;
     let axes: Vec<_> = names.iter().map(String::as_str).collect();
-    let (orbit, mut result, mesh_error) =
-        differentiate(&deck, circuit.clone(), options, workers, &axes)?;
+    let (orbit, mut result, mesh_error) = differentiate(
+        &deck,
+        circuit.clone(),
+        options,
+        workers,
+        &axes,
+        !offsets.is_empty(),
+    )?;
     let mut table = crate::analysis::Table::default();
     // MOS1 has a native PPV noise projection but is unsupported by the
     // periodic device-noise sampler used for the bias correction.
-    let response = if circuit.transient_mos1_names().next().is_some() {
+    let response = if !result.has_diffusion {
+        table.phase_warning = Some("White timing diffusion and jitter omitted because the model noise declarations are not white-only.".into());
+        None
+    } else if circuit.transient_mos1_names().next().is_some() {
         table.phase_warning = Some("MOS1 phase noise and jitter use zero-offset diffusion. Bias filtering is unavailable and may change both results.".into());
         None
     } else {
@@ -155,6 +165,7 @@ fn differentiate(
     options: periodic::autonomous::Options,
     workers: usize,
     axes: &[&str],
+    require_diffusion: bool,
 ) -> Result<(AutonomousOrbit, PpvAdjoint, f64)> {
     let mut config = deck.transient_config()?;
     config.method = Method::TrBdf2;
@@ -178,7 +189,7 @@ fn differentiate(
         let cross = state[probe.0];
         let cfg = options.section(intervals, orbit.period, probe, cross, swing * 0.5);
         sim.config.osdi_workers = workers;
-        match PpvAdjoint::from_orbit_checked(&sim, cfg, &orbit, axes) {
+        match PpvAdjoint::sensitivities_checked(&sim, cfg, &orbit, axes, require_diffusion) {
             Ok((result, error)) => return Ok((orbit, result, error)),
             Err(zams_api::AmsError::FloquetUnresolved(_)) if intervals < options.refine_to => (),
             Err(zams_api::AmsError::FloquetUnresolved(message)) => {
@@ -258,10 +269,21 @@ fn report(
     let probe_hz = f0_hz * orbit.probe_harmonic as f64;
     let closure = orbit.closure_error;
     let iterations = orbit.newton_iterations;
+    let noise_field = |v: f64| {
+        if result.has_diffusion {
+            format!("{v:e}")
+        } else if json {
+            "null".into()
+        } else {
+            "unavailable".into()
+        }
+    };
+    let c = noise_field(c);
+    let sigma_c = noise_field(sigma_c);
     if json {
         write!(
             out,
-            r#"{{"f0_hz":{f0_hz:e},"period_s":{period:e},"crossings":{crossings},"probe_hz":{probe_hz:e},"diffusion_s":{c:e},"sigma_dT_s":{sigma_c:e},"certificate":{{"converged":true,"ppv_samples":{samples},"newton_iterations":{iterations},"scaled_closure":{closure:e},"mesh_relative_error":{mesh_error:e},"phase_multiplier":{phase_multiplier:e},"floquet_residual":{floquet_residual:e},"normalization_error":{normalization_error:e}}},"phase_noise":["#
+            r#"{{"f0_hz":{f0_hz:e},"period_s":{period:e},"crossings":{crossings},"probe_hz":{probe_hz:e},"diffusion_s":{c},"sigma_dT_s":{sigma_c},"certificate":{{"converged":true,"ppv_samples":{samples},"newton_iterations":{iterations},"scaled_closure":{closure:e},"mesh_relative_error":{mesh_error:e},"phase_multiplier":{phase_multiplier:e},"floquet_residual":{floquet_residual:e},"normalization_error":{normalization_error:e}}},"phase_noise":["#
         )?;
         for (i, &(df, level)) in noise.iter().enumerate() {
             let sep = if i == 0 { "" } else { "," };
@@ -275,7 +297,7 @@ fn report(
     } else {
         writeln!(
             out,
-            "f0_hz={f0_hz:e} period_s={period:e} diffusion_s={c:e} sigma_dT_s={sigma_c:e} crossings={crossings} probe_hz={probe_hz:e}"
+            "f0_hz={f0_hz:e} period_s={period:e} diffusion_s={c} sigma_dT_s={sigma_c} crossings={crossings} probe_hz={probe_hz:e}"
         )?;
         writeln!(out, "PPV converged  samples={samples} newton_iterations={iterations} scaled_closure={closure:e} mesh_relative_error={mesh_error:e}")?;
         writeln!(out, "phase_multiplier={phase_multiplier:e} floquet_residual={floquet_residual:e} normalization_error={normalization_error:e}")?;

@@ -63,6 +63,9 @@ impl Sensitivity {
 pub struct PpvAdjoint {
     pub period: f64,
     pub f0_hz: f64,
+    /// False for a deterministic-only adjoint. In that case c and sigma_c
+    /// are empty accumulators and must not be reported as noise estimates.
+    pub has_diffusion: bool,
     /// Two-sided timing variance per second (s²/s).
     pub c: f64,
     /// RMS timing jitter over one period, in seconds.
@@ -500,7 +503,7 @@ impl Mesh {
     fn project(
         &self,
         sweep: &mut Sweep,
-        circuit: &Circuit,
+        noise: Option<&Circuit>,
         mu: f64,
         mut z: Vec<f64>,
         period: f64,
@@ -525,13 +528,15 @@ impl Mesh {
                 return Err(error("unresolved PPV charge normalization"));
             }
             normalization_error = normalization_error.max(defect);
-            let end = &self.samples[2 * i + 2];
-            // Circuit white PSDs are one-sided. DMR uses two-sided S_j.
-            let power = circuit.phase_noise_power(end.time, &end.state, &v)?;
-            if !(power.is_finite() && power >= 0.) {
-                return Err(error("invalid white-noise phase power"));
+            if let Some(circuit) = noise {
+                let end = &self.samples[2 * i + 2];
+                // Circuit white PSDs are one-sided. DMR uses two-sided S_j.
+                let power = circuit.phase_noise_power(end.time, &end.state, &v)?;
+                if !(power.is_finite() && power >= 0.) {
+                    return Err(error("invalid white-noise phase power"));
+                }
+                variance += 0.5 * h * power;
             }
-            variance += 0.5 * h * power;
             ppv.push(v);
             std::mem::swap(&mut z, &mut sweep.left);
         }
@@ -646,6 +651,17 @@ impl PpvAdjoint {
         orbit: &AutonomousOrbit,
         parameters: &[&str],
     ) -> Result<Self> {
+        Self::validate_orbit(sim, cfg, orbit)?;
+        sim.circuit
+            .require_white_declarations("oscillator PPV", true)?;
+        Self::solve_mesh(sim, cfg, orbit, parameters, false, true)
+    }
+
+    fn validate_orbit(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        orbit: &AutonomousOrbit,
+    ) -> Result<()> {
         let c = &sim.circuit;
         if sim.x.len() != c.initial().len()
             || !c.supports_adjoint()
@@ -664,14 +680,13 @@ impl PpvAdjoint {
             || !(1..=256).contains(&sim.config.osdi_workers)
         {
             return Err(error(
-                "PPV requires a deterministic autonomous smooth TR-BDF2 circuit with white noise",
+                "PPV requires a deterministic autonomous smooth TR-BDF2 circuit",
             ));
         }
-        c.require_white_declarations("oscillator PPV", true)?;
         if cfg.intervals.checked_mul(2) != Some(orbit.samples().skip(1).count()) {
             return Err(error("shooting orbit does not match the fixed period mesh"));
         }
-        Self::solve_mesh(sim, cfg, orbit, parameters, false)
+        Ok(())
     }
 
     /// Require mesh agreement before reporting converged sensitivities and
@@ -683,11 +698,34 @@ impl PpvAdjoint {
         orbit: &AutonomousOrbit,
         parameters: &[&str],
     ) -> Result<(Self, f64)> {
-        let fine = Self::from_orbit(sim, cfg, orbit, parameters)?;
+        Self::sensitivities_checked(sim, cfg, orbit, parameters, true)
+    }
+
+    /// Check the deterministic derivatives on both meshes. When diffusion
+    /// is optional, a non-white declaration disables noise projection only.
+    pub fn sensitivities_checked(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        orbit: &AutonomousOrbit,
+        parameters: &[&str],
+        require_diffusion: bool,
+    ) -> Result<(Self, f64)> {
+        Self::validate_orbit(sim, cfg, orbit)?;
+        let diffusion = match sim
+            .circuit
+            .require_white_declarations("oscillator PPV", true)
+        {
+            Ok(()) => true,
+            Err(e) if require_diffusion || crate::circuit::is_fatal_osdi_error(&e) => {
+                return Err(e)
+            }
+            Err(_) => false,
+        };
+        let fine = Self::solve_mesh(sim, cfg, orbit, parameters, false, diffusion)?;
         // A closed N-grid orbit can still have a frequency derivative
         // dominated by amplitude error. Replay it from its own seam after
         // releasing the fine factorization.
-        let coarse = Self::solve_mesh(sim, cfg, orbit, parameters, true)?;
+        let coarse = Self::solve_mesh(sim, cfg, orbit, parameters, true, diffusion)?;
         let error = fine.check_mesh(&coarse, parameters, cfg.mesh_rtol)?;
         Ok((fine, error))
     }
@@ -698,6 +736,7 @@ impl PpvAdjoint {
         orbit: &AutonomousOrbit,
         parameters: &[&str],
         coarse: bool,
+        diffusion: bool,
     ) -> Result<Self> {
         let mark = sim.snapshot()?;
         sim.with_isolated_replay(&mark, &mut None, |trial| {
@@ -719,7 +758,7 @@ impl PpvAdjoint {
             mesh.contract(&mut sweep, z)?;
             let mode = mesh.border(&mut sweep, cfg.probe.0, mu)?;
             let c = &trial.circuit;
-            let projection = mesh.project(&mut sweep, c, mu, mode, period)?;
+            let projection = mesh.project(&mut sweep, diffusion.then_some(c), mu, mode, period)?;
             let mut gradients = vec![Sensitivity::default(); parameters.len()];
             parallel(&mut gradients, sim.config.osdi_workers, 1, |i, out| {
                 *out = Sensitivity::new(period, derivative(c, parameters[i], &mesh.samples)?)?;
@@ -734,6 +773,7 @@ impl PpvAdjoint {
             Ok(Self {
                 period,
                 f0_hz,
+                has_diffusion: diffusion,
                 c: projection.c,
                 sigma_c: projection.sigma_c,
                 ppv: projection.ppv,
@@ -763,7 +803,9 @@ impl PpvAdjoint {
             worst = worst.max(relative);
             Ok(())
         };
-        check("diffusion_s", coarse.c, self.c, 0.)?;
+        if self.has_diffusion {
+            check("diffusion_s", coarse.c, self.c, 0.)?;
+        }
         for ((a, b), name) in coarse.gradients.iter().zip(&self.gradients).zip(parameters) {
             // A symmetry can make the exact derivative zero. Allow accumulated
             // roundoff in the dimensionless elasticity, using one native unit
@@ -1010,7 +1052,7 @@ mod tests {
                 let (sim, cfg) = stuart_landau(a, eps, 1.)?;
                 let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
                 let adj = PpvAdjoint::from_orbit(&sim, cfg, &orbit, &[])?;
-                let coarse = PpvAdjoint::solve_mesh(&sim, cfg, &orbit, &[], true)?;
+                let coarse = PpvAdjoint::solve_mesh(&sim, cfg, &orbit, &[], true, true)?;
                 let n = 2 * cfg.intervals;
                 assert_eq!(adj.ppv.len(), n);
                 let h = orbit.period / n as f64;

@@ -843,6 +843,64 @@ Ik a 0 PULSE(0 1m 0 10p 10p 100p)
 }
 
 #[test]
+fn osc_2277_flicker_declarations_leave_tuning_available() {
+    let text = "BJT Colpitts oscillator
+Vcc vcc 0 5
+Rb1 vcc b 20k
+Rb2 b 0 10k
+Cb b 0 10n
+L1 vcc c 1u
+Rp vcc c 2k
+C1 c e 15p
+C2 e 0 60p
+Re e 0 2k
+Q1 c b e qn
+.model qn npn(is=1e-15 bf=100 vaf=80 cje=1p cjc=0.5p tf=50p rb=50)
+Ikick 0 c PWL(0 0 1n 2m 5n 2m 6n 0)
+.tran 0.1n 2u
+.end";
+    let deck = Deck::new(text);
+    // Compare like meshes so different noise refinement demands do not
+    // introduce a frequency shift between two identical deterministic laws.
+    let args = ["--sens", "L1,C2,Vcc", "--intervals", "2048"];
+    let white = deck.repeatable_sens("v(c)", &args);
+    deck.write(&text.replace("rb=50)", "rb=50 kf=1e-14 af=1)"));
+    let colored = deck.repeatable_sens("v(c)", &args);
+    for name in ["L1", "C2", "Vcc"] {
+        let df = |doc: &Json| parameter(&doc["summary"], name)["df0_dp"].number();
+        assert_eq!(df(&white).to_bits(), df(&colored).to_bits());
+    }
+    let result = deck.repeatable_sens("v(c)", &["--sens", "L1,C2,Vcc"]);
+    let result = &result["summary"];
+    assert!((parameter(result, "Vcc")["df0_dp"].number() / (-2.480e4) - 1.).abs() < 0.001);
+    assert!(matches!(result["diffusion_s"], Json::Null));
+    assert!(matches!(result["sigma_dT_s"], Json::Null));
+    let fail = deck.run(
+        &[
+            "osc",
+            "osc.sp",
+            "--probe",
+            "v(c)",
+            "--sens",
+            "Vcc",
+            "--frequency",
+            "1k",
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("white noise"));
+}
+
+#[test]
+fn osc_2277_mos_flicker_preserves_ring_pushing() {
+    let text = meyer_ring(3).replace("tox=2.5n", "tox=2.5n kf=1e-26 af=1");
+    let doc = Deck::new(&text).repeatable_sens("v(n0)", &["--sens", "vdd"]);
+    let result = &doc["summary"];
+    assert!(matches!(result["diffusion_s"], Json::Null));
+    assert!((parameter(result, "vdd")["df0_dp"].number() / 1.18614e10 - 1.).abs() < 0.001);
+}
+
+#[test]
 fn osc_2285_meyer_buffer_resolves_the_transverse_mode() {
     for text in [
         "LC oscillator and MOS output buffer

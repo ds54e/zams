@@ -1004,8 +1004,9 @@ close on a nonzero rising-crossing orbit.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
   --json             Print the analysis as zams.result/3.
-With --sens, report frequency and period gradients, white timing diffusion,
-one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.
+With --sens, report frequency and period gradients and Floquet and PPV residuals.
+White-only models also report nominal timing diffusion and one-period RMS jitter.
+--frequency requires white-only models.
 
 === zams hb --help (exit=0) ===
 Usage: zams hb --netlist FILE [OPTIONS]
