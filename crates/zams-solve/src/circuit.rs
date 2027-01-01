@@ -11,14 +11,14 @@ pub(crate) use hb::continue_from;
 #[cfg(test)]
 pub(crate) use hb::fft;
 pub use hb::{
-    qp_zero_drive_iip3, AutoHb, AutoHbDiagnostic, CertifiedQp, EnvelopeOptions, EnvelopeTrace,
-    EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint, HbCrossNoisePoint,
-    HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch, HbMismatchParameter,
-    HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan,
-    HbPacStats, HbPhaseNoisePoint, HbPnoiseAdjoint, HbPnoiseGradient, HbPowerPoint,
-    HbPowerSweepConfig, HbPowerSweepReport, HbRfAdjoint, HbRfGradient, HbSpBand, HbSpFullPoint,
-    HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice,
-    QpOptions, ResonatorPoint, ResonatorReport, HB_MAX_TRUNCATION_RTOL,
+    hb_tangent_unresolved, qp_zero_drive_iip3, AutoHb, AutoHbDiagnostic, CertifiedQp,
+    EnvelopeOptions, EnvelopeTrace, EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint,
+    HbCrossNoisePoint, HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch,
+    HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart,
+    HbNoisePoint, HbPacPlan, HbPacStats, HbPhaseNoisePoint, HbPnoiseAdjoint, HbPnoiseGradient,
+    HbPowerPoint, HbPowerSweepConfig, HbPowerSweepReport, HbRfAdjoint, HbRfGradient, HbSpBand,
+    HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance,
+    QpLattice, QpOptions, ResonatorPoint, ResonatorReport, HB_MAX_TRUNCATION_RTOL,
 };
 #[path = "lti.rs"]
 mod lti;

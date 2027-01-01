@@ -10,6 +10,16 @@ pub(super) fn resolution_hint(needed: usize) -> String {
     }
 }
 
+/// Whether a linearization about a verified HB orbit was refused because the
+/// orbit's order cannot resolve a Jacobian entry, a device crossing or the
+/// small-signal response itself. The orbit remains valid. A port response
+/// may still be measured from finite differences of verified orbits.
+pub fn hb_tangent_unresolved(err: &crate::api::AmsError) -> bool {
+    matches!(err, crate::api::AmsError::ProtocolViolation(s)
+        if s.starts_with("unresolved HB tangent ")
+            || s.starts_with("HB tangent harmonic truncation at "))
+}
+
 pub(super) struct Tangent {
     system: System,
     open: drive::OpenResistors,

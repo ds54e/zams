@@ -1,7 +1,7 @@
 //! Fundamental power waves about a matched, single-tone HB operating point.
 use super::super::hb::{differential, driven_error};
 use super::{fixed_drive, load_pull::reflection, Flags, Result, Sweep, Table, Tone, Z};
-use zams_solve::{AnalyticWaveform, HarmonicBalance, HotPortPoint, Source};
+use zams_solve::{hb_tangent_unresolved, AnalyticWaveform, HarmonicBalance, HotPortPoint, Source};
 
 fn solve(tone: &Tone, sweep: &Sweep<'_>, k: usize) -> Result<HarmonicBalance> {
     tone.circuit.set_osdi_workers(sweep.workers);
@@ -47,7 +47,8 @@ fn probed_waves(
 }
 
 // A compact model can have unresolved harmonics in an individual Jacobian
-// entry even when its fundamental port response is well resolved. Measure that
+// entry, or in the response of an internal node, even when its fundamental port
+// response is well resolved. Measure that
 // response on independently verified HB orbits, checking the probe-size limit.
 fn differenced_ports(sweep: &Sweep<'_>, k: usize, peak: f64, epsilon: f64) -> Result<HotPortPoint> {
     let mut s = vec![vec![Z::default(); 2]; 2];
@@ -146,9 +147,8 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
             .into_iter()
             .next()
             .ok_or("missing fundamental hot ports")?,
-        Err(zams_api::AmsError::ProtocolViolation(msg))
-            if msg.starts_with("unresolved HB tangent ") =>
-        {
+        // Either the Jacobian or the response itself can be unresolved.
+        Err(e) if hb_tangent_unresolved(&e) => {
             differenced_ports(sweep, k, peak, available.sqrt() * 1e-3)
                 .map_err(crate::outcome::execution)?
         }

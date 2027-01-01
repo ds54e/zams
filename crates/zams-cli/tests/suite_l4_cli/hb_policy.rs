@@ -162,6 +162,39 @@ fn rf_power_readouts_do_not_tighten_the_truncation_limit() {
     );
 }
 
+// Issue 2296. Both resolution checks of the HB tangent have a fallback.
+#[test]
+fn hot_s_uses_finite_differences_when_the_tangent_tail_is_unresolved() {
+    let deck = with_card(DRIVER, "Rdc out 0 1meg\n.options reltol=1e-3");
+    let hot = |pin: &str, harmonics: &str| {
+        let csv = success(
+            &deck,
+            &[
+                "rf",
+                "--engine",
+                "hb",
+                "--f1",
+                "1g",
+                "--hot-s",
+                "--pin-dbm",
+                pin,
+                "--harmonics",
+                harmonics,
+            ],
+        );
+        rows(&csv)[0].clone()
+    };
+    for (pin, order) in [("-20", "31"), ("-19", "31"), ("-17", "31"), ("-18", "13")] {
+        hot(pin, order);
+    }
+    // Shooting with the pump amplitude changed by two percent gives
+    // S21 - T21 along the pump, because the 1 GHz source is a sine.
+    let row = hot("-18", "31");
+    let (re, im) = (row[6] - row[14], row[7] - row[15]);
+    assert!((re + 8.4242).abs() < 2e-3, "{re}");
+    assert!((im - 0.7639).abs() < 2e-3, "{im}");
+}
+
 // Issue 2265 for the W element, including its small-signal analyses.
 #[test]
 fn two_tone_hb_solves_a_matched_w_line_with_pac_and_pnoise() {

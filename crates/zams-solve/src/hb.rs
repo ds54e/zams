@@ -75,6 +75,7 @@ pub use pnoise::{
 pub(super) use ppv::AdjointCache;
 pub use qp::{qp_zero_drive_iip3, CertifiedQp, QpHarmonicBalance, QpLattice, QpOptions};
 pub(super) use stability::Certificate;
+pub use tangent::hb_tangent_unresolved;
 
 const MAX_HARMONICS: usize = 31;
 // Private refinement for a refused differential MOS oscillator only.
