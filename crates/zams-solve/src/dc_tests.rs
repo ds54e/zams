@@ -2285,7 +2285,7 @@ fn local_scc_behavioral_source_with_resistor_matches_full_stamp_bits() -> Result
     Ok(())
 }
 
-fn matched_inverters(count: usize, supply: f64, lambda: f64) -> Result<Circuit> {
+fn matched_inverter_deck(count: usize, supply: f64, lambda: f64) -> String {
     let mut deck = format!(
         ".model n nmos(level=1 vto=0.5 kp=100u lambda={lambda})\n\
          .model p pmos(level=1 vto=-0.5 kp=40u lambda={lambda})\n\
@@ -2298,7 +2298,57 @@ fn matched_inverters(count: usize, supply: f64, lambda: f64) -> Result<Circuit> 
             "M{i}n n{j} n{i} 0 0 n w=2u l=1u\nM{i}p n{j} n{i} d d p w=5u l=1u\n"
         ));
     }
-    crate::parse_netlist(&deck)
+    deck
+}
+
+fn matched_inverters(count: usize, supply: f64, lambda: f64) -> Result<Circuit> {
+    crate::parse_netlist(&matched_inverter_deck(count, supply, lambda))
+}
+
+#[test]
+fn midrail_cascade_keeps_warm_negative_resistance_branch() -> Result<()> {
+    let mut deck = matched_inverter_deck(6, 2., 0.02);
+    deck.push_str(
+        ".model qn nmos(level=1 vto=0.5 kp=800u lambda=0 is=0 gmin=0)
+.model qp pmos(level=1 vto=-0.5 kp=800u lambda=0 is=0 gmin=0)
+Mqn q q 0 0 qn w=1u l=1u
+Mqp q q 0 0 qp w=1u l=1u
+Rneg q 0 -5k
+Rin q n0 10k
+Ib q 0 100u
+",
+    );
+    // At Vi = 1 V, Rin and Ib cancel the input offset and leave -100 uS
+    // in parallel with the diode-connected pair. Its stable roots are
+    // +/-1 V, while a cold seed at 0 V satisfies the unstable root.
+    let run = |workers| -> Result<_> {
+        let c = crate::parse_netlist(&deck)?;
+        c.set_osdi_workers(workers);
+        let q = c.node("q").unwrap().0;
+        assert_eq!(c.dc_blocks()?.len(), c.initial().len());
+        let values = [0., 0.95, 1., 2., 1.05, 1.];
+        let points = c.dc_sweep_values("vi", &values, &Backend::Auto)?;
+        assert_eq!(points.len(), values.len());
+        let source = c.sweep_source("vi")?;
+        let mut bits = Vec::new();
+        for (point, bias) in points.iter().zip(values) {
+            let terms = DcTerms {
+                swept: Some(source.swept(bias)?),
+                ..DcTerms::CLEAN
+            };
+            assert!(c.dc_balanced(0., &point.x, terms)?);
+            bits.extend(point.x.iter().map(|v| v.to_bits()));
+        }
+        let (branches, _) = points.as_chunks::<3>();
+        for ([rail, near, midrail], sign) in branches.iter().zip([-1., 1.]) {
+            assert!(sign * rail.x[q] > 1.);
+            assert!(sign * near.x[q] > 1.);
+            assert!((midrail.x[q] - sign).abs() < 1e-9);
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
 }
 
 #[test]
@@ -2394,6 +2444,8 @@ fn block_polish_checks_weak_and_singular_rows_even_below_abstol() -> Result<()> 
         let path = search(&c, &stop);
         let mut block = BlockScratch::new();
         path.scc_into(BlockPass::Seed(&c.initial()), &mut block, true)?;
+        assert_eq!(block.x, [0.]);
+        assert!(path.scc_into(BlockPass::Verify, &mut block, false).is_err());
         assert_eq!(block.x, [0.]);
         let result = path.scc_into(BlockPass::Polish, &mut block, true);
         if singular {

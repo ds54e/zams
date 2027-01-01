@@ -72,6 +72,7 @@ impl DcScratch {
 
 enum BlockPass<'a> {
     Seed(&'a [f64]),
+    Verify,
     Polish,
 }
 
@@ -1657,6 +1658,22 @@ impl Circuit {
         })
     }
 
+    // With upstream pins fixed, nonnegative channel, body and junction
+    // slopes make each scalar MOS1 current monotone in its own voltage.
+    fn monotone_mos1_blocks(&self) -> bool {
+        let c = &self.core;
+        c.diodes.is_empty()
+            && self.switches.is_empty()
+            && c.bsim4_batches.is_empty()
+            && !c.has_behavioral_sources
+            && c.resistors.iter().all(|&(_, _, r)| r.is_finite() && r >= 0.)
+            && c.mos1_group.iter().all(|(_, m)| {
+                [m.kp, m.lambda, m.gamma, m.gmin, m.isat, m.js, m.ad, m.asrc]
+                    .iter()
+                    .all(|&v| v.is_finite() && v >= 0.)
+            })
+    }
+
     fn dc_blocks(&self) -> Result<&Blocks> {
         self.core
             .plans
@@ -2727,18 +2744,21 @@ impl Circuit {
         // rounding correction through every gain. Check each scalar tangent
         // at its rounded inputs and verify the full clean residual before
         // perturbing the bias with homotopy. Keep the seed for stall replay.
-        let early_polish = can_polish
+        let scalar_mos1 = can_polish
             && !failures.stalled
             && !self.core.mos1_group.is_empty()
             && self.core.devices.len() == self.core.mos1_group.len()
             && self.core.controlled_sources == 0;
+        // A negative SPICE resistor stamps a conductance without counting
+        // as a controlled source. Even a single such row can be bistable.
+        let early_polish = scalar_mos1 && self.monotone_mos1_blocks();
         if early_polish {
             // The final sweep recovery starts cold. A warm block seed can
             // round the first stage differently and move the last by volts.
             // Recreate that seed before polishing, keeping the ordinary
             // warm portfolio available if the cold blocks fail.
             let trial = if last_attempt {
-                search.polish_blocks(&mut scratch.block)
+                search.finish_blocks(BlockPass::Polish, &mut scratch.block)
             } else {
                 let cold = DcTerms {
                     cold_init: true,
@@ -2749,9 +2769,15 @@ impl Circuit {
                 let pass = BlockPass::Seed(initial.as_deref().unwrap_or(&self.core.init));
                 retry
                     .scc_into(pass, &mut scratch.block, true)
-                    .and_then(|()| retry.polish_blocks(&mut scratch.block))
+                    .and_then(|()| retry.finish_blocks(BlockPass::Polish, &mut scratch.block))
             };
             if let Ok(root) = trial {
+                return Ok(root);
+            }
+        } else if scalar_mos1 && !last_attempt {
+            // A warm seed may already solve every block on its selected
+            // branch. Verify it in place without taking any Newton steps.
+            if let Ok(root) = search.finish_blocks(BlockPass::Verify, &mut scratch.block) {
                 return Ok(root);
             }
         }
@@ -3071,12 +3097,15 @@ impl Circuit {
                         _ => (),
                     }
                 }
-                // Keep the portfolio's root preference for other device laws.
-                if can_polish && !early_polish {
-                    if let Ok(root) = search.polish_blocks(&mut scratch.block) {
-                        return Ok(root);
-                    }
+            }
+            // Keep the portfolio's root preference. For a potentially bistable
+            // MOS1 cascade, exhaust the warm seed before restarting cold.
+            if can_polish && !early_polish && (last_attempt || scalar_mos1) {
+                if let Ok(root) = search.finish_blocks(BlockPass::Polish, &mut scratch.block) {
+                    return Ok(root);
                 }
+            }
+            if last_attempt {
                 // A failed cold attempt is independent of the portfolio
                 // seeds. Keep its diagnostic without spending a second budget.
                 let automatic = cold
@@ -4611,9 +4640,9 @@ impl<'a> DcSearch<'a> {
         Err(error("no stable differential latch root"))
     }
 
-    fn polish_blocks(&self, scratch: &mut BlockScratch) -> Result<Vec<f64>> {
+    fn finish_blocks(&self, pass: BlockPass<'_>, scratch: &mut BlockScratch) -> Result<Vec<f64>> {
         self.circuit.record_stage("scc", || {
-            self.scc_into(BlockPass::Polish, scratch, self.terms.cold_init)?;
+            self.scc_into(pass, scratch, self.terms.cold_init)?;
             Ok(())
         })?;
         self.circuit.workspace.lock().unwrap().dc_stats.stage = 5;
@@ -4746,7 +4775,7 @@ impl<'a> DcSearch<'a> {
                         .solve_into(a, rhs, std::mem::take(correction))?
                         .0
                 };
-                // On the polish pass even a balanced row needs a nonsingular
+                // For a final root even a balanced row needs a nonsingular
                 // tangent and a small undamped correction. A tiny current
                 // mismatch on a weak node can still require a large step.
                 if balanced
@@ -4756,6 +4785,9 @@ impl<'a> DcSearch<'a> {
                         .all(|(d, &(_, j))| d.abs() < c.state_atol(j, 1e-12) + 1e-10 * x[j].abs())
                 {
                     break;
+                }
+                if matches!(pass, BlockPass::Verify) {
+                    return Err(error("warm DC block needs a correction"));
                 }
                 // Columns outside this block have no correction. Read the
                 // local solve in global index order without expanding it.
@@ -4818,7 +4850,7 @@ impl<'a> DcSearch<'a> {
                 trial[j] = x[j];
             }
         }
-        if matches!(pass, BlockPass::Polish) {
+        if matches!(pass, BlockPass::Verify | BlockPass::Polish) {
             let mut w = c.workspace.lock().unwrap();
             w.mode = DC_MODE;
             w.stamp(c, self.t, x, Equation::Dc(self.terms));
