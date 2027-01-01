@@ -227,6 +227,67 @@ C3 out 0 10n";
     }
 
     #[test]
+    fn frozen_stb_shared_floating_plates_preserve_pole_counts() -> Result<()> {
+        isolated(|| {
+            let buck = "Averaged buck converter with type-II compensation, at rest
+Vref ref 0 1
+Ea comp 0 ref fb 10000
+R2 fb z 6k
+C2 z comp 4.7n
+C4 fb comp 220p
+Emod sw 0 comp 0 10
+Rl sw l 50m
+L1 l out 10u
+C1 out e 220u
+Re e 0 50m
+Rload out 0 1
+Vp out s 0
+R1 s fb 10k
+R0 fb 0 10k
+.tran 1u 200u
+.stb Vp dec 20 10 10meg
+";
+            let separate = "One-pole loop and a separate branch with two floating capacitors
+Vref ref 0 1
+E1 a 0 ref fb 1000
+R1 a out 1k
+C1 out 0 1u
+Vp out fb 0
+V2 p 0 1
+Ra p q 1k
+C2 q r 1n
+C3 r s 1n
+Rr r 0 1k
+Rs s 0 3k
+.tran 1u 200u
+.stb Vp dec 20 10 100meg
+";
+            for (deck, poles) in [
+                (buck.to_owned(), 0),
+                (
+                    buck.replace("220p", "470p")
+                        .replace("Re e 0 50m", "Re e 0 20m"),
+                    2,
+                ),
+                (separate.to_owned(), 0),
+            ] {
+                let one = measure(&deck, "200u", 1)?;
+                assert_eq!(one.exit, if poles == 0 { Exit::Ok } else { Exit::Fail });
+                let fields = &one.fields["stbtimes"];
+                assert!(fields.contains(r#""settled":true"#));
+                assert!(fields.contains(&format!(r#""stable":{},"rhp_poles":{poles}"#, poles == 0)));
+                for workers in [4, 8] {
+                    let other = measure(&deck, "200u", workers)?;
+                    assert_eq!(one.exit, other.exit);
+                    assert_eq!(one.fields, other.fields);
+                    assert_eq!(one.checks, other.checks);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn probe_caps_share_one_voltage_state_in_the_pole_count() -> Result<()> {
         isolated(|| {
             for caps in [

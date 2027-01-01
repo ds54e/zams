@@ -4304,10 +4304,8 @@ impl PlannedSweep<'_> {
         let Ok(mut factors) = self.at(lane, 0.) else {
             return Ok(None);
         };
-        // A floating capacitor can contribute two exactly opposite columns
-        // but only one state. Factor C = U V^T with V_i = e_j - e_k for
-        // such pairs. V^T G^-1 U keeps the nonzero spectrum without asking
-        // QR to distinguish the redundant zero mode from a very fast pole.
+        // A controlled charge can have opposite columns even when
+        // unrelated controls share its row. Deflate those pairs first.
         let mut states: Vec<(usize, Option<usize>)> = Vec::new();
         for j in columns {
             if let Some((_, other)) = states.iter_mut().find(|(i, other)| {
@@ -4318,6 +4316,42 @@ impl PlannedSweep<'_> {
                 states.push((j, None));
             }
         }
+        // A floating group has one redundant common voltage, even when
+        // several capacitors share a plate. Join columns touching the same
+        // charge row. Compare the two signs separately so the diagonal
+        // rounds like the sum of its incident caps, without a rank cutoff.
+        let mut group = super::circuit_components::Components::new(states.len());
+        let mut rows = std::collections::BTreeMap::new();
+        for (k, &(j, other)) in states.iter().enumerate() {
+            if other.is_some() {
+                continue;
+            }
+            for (row, c) in column(j) {
+                let (first, pos, neg) = rows.entry(row).or_insert((k, 0., 0.));
+                group.join(k, *first);
+                if c > 0. {
+                    *pos += c;
+                } else {
+                    *neg -= c;
+                }
+            }
+        }
+        let mut floating = vec![true; states.len()];
+        for (k, pos, neg) in rows.into_values() {
+            floating[group.root(k)] &= pos.is_finite() && pos == neg;
+        }
+        // C = U Vᵀ. Drop the last column of each balanced group from
+        // U and reference all its voltages to that column in V. QR on
+        // Vᵀ G⁻¹ U then sees the finite poles without the redundant modes.
+        let states: Vec<_> = states
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(j, other))| {
+                let k = group.root(i);
+                let reference = other.or_else(|| floating[k].then_some(states[k].0));
+                (reference != Some(j)).then_some((j, reference))
+            })
+            .collect();
         let mut inverse = Vec::with_capacity(states.len());
         let mut rhs = vec![Z::default(); matrix.pattern.n];
         for &(j, _) in &states {
