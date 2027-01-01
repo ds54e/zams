@@ -2,6 +2,18 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.81.1] - 2027-01-01
+
+### 25 S0 correctness fixes
+
+- **Device selection.** Map each netlist card to its assembled device for trial edits, mismatch and sensitivity calculations (#2368, #2369). G-INV-2 checks that reordering or renaming cards preserves each device’s results.
+- **Models and currents.** Report MOS terminal currents as positive into each physical pin (#2310). G-INV-3 checks drain orientation and current balance on each device. Reject overrides of parameters that determine compiled Verilog-A loop bounds (#2364). Track PSP103 induced gate noise at the instantaneous bias and use the same transfer function for the residual and Jacobian (#2370).
+- **Netlists and sweeps.** Apply scalar temperature overrides to DC axes and study corners (#2262). Preserve qualified metal layer names in SPEF and DSPF comments (#2281). Respect case-insensitive Spectre lookup while preserving numeric scales (#2360). Count SPICE pins before trimming dollar comments (#2385). Honor the mismatch switch in nominal `AGAUSS` expressions (#2335). Sweep scaled inline sources through the instance DC parameter (#2393).
+- **Measurements.** Evaluate AC `PAR` arithmetic on complex phasors (#2313) and preserve the sign of live `pwr` expressions in measurements and quoted `WHEN` levels (#2363). Scoped G-INV-4 checks cover override propagation and equivalent probe expressions.
+- **Control scripts and waveforms.** Read `nfreqs` and `rawfile` when commands execute (#2362). Keep both nested DC axes in projected tables (#2390) and differentiate each inner sweep separately (#2394). Preserve global assignments after `foreach` exits (#2395).
+- **Transient integration.** Damp alternating trapezoidal currents on settled voltage-controlled voltage source loads (#2312). Refine diode and transistor reverse-recovery peaks (#2314). Bracket PWM current transitions and resolve smooth switch bands (#2367). Restart Gear at second order across held noise samples (#2371).
+- **RF and reporting.** Evaluate PLL oscillator shooting noise at each offset (#2365). Report the lowest frozen gain margin with its phase crossing (#2366). Include the charge behind each published macro input capacitance (#2334) and flag incomplete flight records after write or flush failures (#2338).
+
 ## [0.81.0] - 2027-01-01
 
 ### Solver and sensitivity
