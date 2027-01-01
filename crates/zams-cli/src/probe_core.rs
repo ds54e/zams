@@ -255,6 +255,7 @@ impl Signal {
                 'm' => "id",
                 _ => return None,
             },
+            DeviceSlot::Junction(_, pins) => pins[0],
             DeviceSlot::SpectreMos1(_) | DeviceSlot::BuiltinBsim4(_) => "id",
         };
         Some(Cow::Owned(format!("@{name}[{param}]")))

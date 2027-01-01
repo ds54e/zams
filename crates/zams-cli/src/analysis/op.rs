@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 use zams_osdi::{ModelInfo, SavedBias};
-use zams_solve::{linear::Backend, voltage, MosOperatingPoint, Node};
+use zams_solve::{linear::Backend, voltage, MosOperatingPoint, Node, TerminalDevice};
 
 const MOS_COLUMNS: [&str; 9] = [
     "instance",
@@ -175,11 +175,11 @@ pub(crate) struct Signals {
     uic: bool,
     pub names: Vec<String>,
     terminals: Vec<(usize, zams_solve::Terminal, f64)>,
+    bias_pins: BTreeMap<TerminalDevice, Vec<(usize, usize)>>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
     mos1: BTreeMap<String, MosProbe>,
     bsim4: BTreeMap<usize, Vec<(usize, usize)>>,
-    jfets: BTreeMap<usize, Vec<(usize, usize)>>,
     polarity: BTreeMap<usize, f64>,
 }
 
@@ -411,7 +411,7 @@ pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
     let name = deck.probe_name(name).to_ascii_lowercase();
     if name.starts_with('x') {
         if let Some((_, leaf)) = name.rsplit_once('.') {
-            if let Some(letter @ ('m' | 'n' | 'q' | 'j')) = leaf.chars().next() {
+            if let Some(letter @ ('m' | 'n' | 'q' | 'j' | 'd')) = leaf.chars().next() {
                 return format!("{letter}.{name}");
             }
         }
@@ -425,7 +425,25 @@ pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
 pub(crate) enum DeviceSlot {
     Element(usize, Option<usize>),
     BuiltinBsim4(usize),
+    Junction(TerminalDevice, &'static [&'static str]),
     SpectreMos1(usize),
+}
+
+pub(crate) fn junction_currents(kind: char) -> Option<&'static [&'static str]> {
+    match kind {
+        'd' => Some(&["id"]),
+        'q' => Some(&["ic", "ib", "ie", "is"]),
+        'j' => Some(&["id", "ig", "is"]),
+        _ => None,
+    }
+}
+
+fn junction_pin(device: TerminalDevice, pins: &[&str], param: &str) -> Option<usize> {
+    match (device, param) {
+        (TerminalDevice::Diode(_), "i" | "ia") => Some(0),
+        (TerminalDevice::Diode(_), "ik") => Some(1),
+        _ => pins.iter().position(|&s| s == param),
+    }
 }
 
 pub(crate) struct DeviceIndex(BTreeMap<String, DeviceSlot>);
@@ -436,6 +454,7 @@ impl DeviceIndex {
             let mut names = BTreeMap::new();
             let mut instances = 0;
             let mut bsim4 = 0;
+            let mut ordinals = BTreeMap::new();
             for (slot, e) in deck.assembly_order() {
                 let entry = if osdi_instance(deck, e) {
                     let entry = DeviceSlot::Element(slot, Some(instances));
@@ -445,13 +464,25 @@ impl DeviceIndex {
                     let entry = DeviceSlot::BuiltinBsim4(bsim4);
                     bsim4 += 1;
                     entry
+                } else if let Some(pins) = junction_currents(e.kind) {
+                    let i = ordinals.entry(e.kind).or_insert(0);
+                    let device = match e.kind {
+                        'd' => TerminalDevice::Diode(*i),
+                        'q' => TerminalDevice::Bjt(*i),
+                        'j' => TerminalDevice::Jfet(*i),
+                        _ => unreachable!(),
+                    };
+                    *i += 1;
+                    DeviceSlot::Junction(device, pins)
                 } else {
                     DeviceSlot::Element(slot, None)
                 };
                 names.insert(e.name.clone(), entry);
                 if matches!(
                     entry,
-                    DeviceSlot::Element(_, Some(_)) | DeviceSlot::BuiltinBsim4(_)
+                    DeviceSlot::Element(_, Some(_))
+                        | DeviceSlot::BuiltinBsim4(_)
+                        | DeviceSlot::Junction(..)
                 ) || e.kind == 'm'
                 {
                     names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
@@ -491,23 +522,8 @@ pub(crate) fn transient_terminal(
         DeviceSlot::Element(_, Some(i)) => (Osdi(i), c.osdi_current_pin(i, &param)?),
         DeviceSlot::BuiltinBsim4(i) => (Bsim4(i), mos()?),
         DeviceSlot::SpectreMos1(i) => (c.mos1_terminals(deck.extra[i].0.mos1_name()?)?, mos()?),
-        DeviceSlot::Element(i, None) => {
-            let e = &deck.elements()[i];
-            let index = || {
-                deck.assembly_order()
-                    .into_iter()
-                    .take_while(|&(slot, _)| slot != i)
-                    .filter(|(_, elem)| elem.kind == e.kind && !osdi_instance(deck, elem))
-                    .count()
-            };
-            match e.kind {
-                'm' => (c.mos1_terminals(&e.name)?, mos()?),
-                'j' => (Jfet(index()), pin(&["id", "ig", "is"])?),
-                'q' => (Bjt(index()), pin(&["ic", "ib", "ie", "is"])?),
-                'd' if param == "i" || param == "id" => (Diode(index()), 0),
-                _ => return None,
-            }
-        }
+        DeviceSlot::Junction(device, pins) => (device, junction_pin(device, pins, &param)?),
+        DeviceSlot::Element(i, None) => (c.mos1_terminals(&deck.elements()[i].name)?, mos()?),
     };
     Some(Terminal { device, pin })
 }
@@ -692,6 +708,17 @@ impl Signals {
             }
             let key = deck.element_name(device)?;
             match DeviceIndex::get(deck, c, key) {
+                Some(DeviceSlot::Junction(device, pins)) => {
+                    let pin = junction_pin(device, pins, param).ok_or_else(|| {
+                        format!("unknown or unsupported device observable {label}")
+                    })?;
+                    self.bias_pins
+                        .entry(device)
+                        .or_default()
+                        .push((column, pin));
+                    self.names.push(observable.canonical_name());
+                    return Ok(());
+                }
                 Some(DeviceSlot::SpectreMos1(i)) => {
                     let name = deck.extra[i].0.mos1_name().ok_or("missing Spectre MOS1")?;
                     return self.bind_mos1(c, name, param, &observable);
@@ -712,17 +739,6 @@ impl Signals {
                     self.bsim4.entry(index).or_default().push((column, pin));
                     self.names.push(observable.canonical_name());
                     return Ok(());
-                }
-                Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'j' => {
-                    if let Some(zams_solve::Terminal {
-                        device: zams_solve::TerminalDevice::Jfet(index),
-                        pin,
-                    }) = transient_terminal(deck, c, label)
-                    {
-                        self.jfets.entry(index).or_default().push((column, pin));
-                        self.names.push(observable.canonical_name());
-                        return Ok(());
-                    }
                 }
                 Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'm' => {
                     return self.bind_mos1(c, &deck.elements()[i].name, param, &observable);
@@ -888,10 +904,12 @@ impl Signals {
         for mos in self.mos1.values() {
             mos.sample(x, values)?;
         }
-        for (&index, fields) in &self.jfets {
-            let pins = c.jfet_bias_currents(index, x)?;
+        // DC sweeps use each accepted state. AC device opvars use the
+        // operating bias, just like MOS. Transients retain the time stencil.
+        for (&device, fields) in &self.bias_pins {
+            let currents = c.junction_bias_currents(device, x)?;
             for &(column, pin) in fields {
-                values[column] = pins[pin];
+                values[column] = currents[pin];
             }
         }
         if !self.bsim4.is_empty() {
@@ -999,7 +1017,7 @@ impl StreamOpvars {
         if signals.devices.is_empty()
             && signals.mos1.is_empty()
             && signals.bsim4.is_empty()
-            && signals.jfets.is_empty()
+            && signals.bias_pins.is_empty()
             && defaults.len() <= probes.len()
             && !labels.iter().any(|v| v.contains('@'))
         {
@@ -1019,7 +1037,7 @@ impl StreamOpvars {
             })
             || (0..x.len()).any(|i| {
                 !nodes.contains(&Node(i))
-                    && (!signals.bsim4.is_empty() || !signals.jfets.is_empty() || circuit.osdi_node_name(i).is_some())
+                    && (!signals.bsim4.is_empty() || !signals.bias_pins.is_empty() || circuit.osdi_node_name(i).is_some())
             });
         let (circuit, state) = if private {
             let mut worker = circuit.worker_clone()?;

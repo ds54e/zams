@@ -446,3 +446,66 @@ fn rpc_transient_card_axes_match_perturbations() {
         );
     }
 }
+
+#[test]
+fn junction_currents_follow_bias_and_savecurrents() {
+    let deck = "bias
+Vc c 0 5
+Vb b 0 0.65 ac 1
+Q1 c b 0 qm
+D1 b 0 dm
+J1 c 0 0 jm
+.model qm npn(is=1e-15 bf=100)
+.model dm d(is=1e-15)
+.model jm njf(vto=-1)
+.options savecurrents";
+    for (mode, card) in [
+        ("op", ".op"),
+        ("dc", ".dc Vb 0.6 0.65 0.05"),
+        ("ac", ".ac dec 1 1k 1k"),
+    ] {
+        let csv = run(&format!("{deck}\n{card}\n.end"), &[mode, "case.sp"]);
+        let header = csv.lines().next().unwrap().split(',').collect::<Vec<_>>();
+        let row = csv.lines().last().unwrap().split(',').collect::<Vec<_>>();
+        let current = |name| {
+            let i = header
+                .iter()
+                .position(|label| label.contains(name))
+                .unwrap_or_else(|| panic!("missing {name} in {csv}"));
+            row[i].parse::<f64>().unwrap()
+        };
+        let q = ["@q1[ic]", "@q1[ib]", "@q1[ie]", "@q1[is]"].map(current);
+        let j = ["@j1[id]", "@j1[ig]", "@j1[is]"].map(current);
+        close(current("@d1[id]"), 8.204694e-5, 1e-6);
+        close(q[0], 8.204694e-5, 1e-6);
+        close(j[0], 1e-4, 1e-6);
+        assert!(q.iter().sum::<f64>().abs() < 1e-15 && j.iter().sum::<f64>().abs() < 1e-15);
+    }
+    for (probe, expected) in [
+        ("@q1[ic]", 8.204694e-5),
+        ("@d1[id]", 8.204694e-5),
+        ("@j1[id]", 1e-4),
+    ] {
+        for (analysis, measurement) in [
+            (".dc Vb 0.6 0.65 0.05", format!(".meas dc x max {probe}")),
+            (".ac dec 1 1k 1k", format!(".meas ac x find {probe} at=1k")),
+            (".tran 1n 10n", format!(".meas tran x max {probe}")),
+        ] {
+            let text = run(
+                &format!(
+                    "{}\n{analysis}\n{measurement}\n.end",
+                    deck.replace(".options savecurrents", "")
+                ),
+                &["case.sp"],
+            );
+            let value = text
+                .split_once("x = ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            close(value.parse().unwrap(), expected, 1e-6);
+        }
+    }
+}

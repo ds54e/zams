@@ -646,6 +646,7 @@ impl LoadedDeck {
             .map(|(name, node)| (Probe::Current(name), node))
             .collect();
         let mut index = 0;
+        let mos: &[&str] = &["id", "ig", "is", "ib"];
         let ordinary = self.elements().iter().filter_map(|e| {
             if osdi_instance(self, e) {
                 let info = circuit.osdi_model_info(index);
@@ -654,23 +655,25 @@ impl LoadedDeck {
                     return None;
                 }
             } else if !matches!(e.kind, 'm' | 'n') {
-                // The only non-OSDI M/N stamps are MOS1 and built-in BSIM4.
-                return None;
+                return Some((
+                    e.name.as_str(),
+                    crate::analysis::op::junction_currents(e.kind)?,
+                ));
             }
-            Some(e.name.as_str())
+            Some((e.name.as_str(), mos))
         });
-        for name in ordinary.chain(self.spectre_mos1_names()) {
+        for (name, pins) in ordinary.chain(self.spectre_mos1_names().map(|name| (name, mos))) {
             if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
                 if inputs
                     .get_or_init(|| crate::wave::raw::PublicState::new(self, circuit))
                     .is_none()
                 {
-                    let _ = writeln!(std::io::stderr(), "warning: --verify-ngspice omits implicit MOS currents because public probes do not cover private solution nodes");
+                    let _ = writeln!(std::io::stderr(), "warning: --verify-ngspice omits implicit device currents because public probes do not cover private solution nodes");
                     break;
                 }
             }
             let name = crate::analysis::op::raw_device_name(self, name);
-            for param in ["id", "ig", "is", "ib"] {
+            for param in pins {
                 saved.push((
                     Probe::Device(format!("@{name}[{param}]")),
                     zams_solve::GROUND,

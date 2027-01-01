@@ -47,16 +47,6 @@ impl Circuit {
         }
     }
 
-    /// Physical DC currents into the external drain, gate and source.
-    /// Sample the same local flow rows used to seed transient history.
-    pub fn jfet_bias_currents(&self, index: usize, x: &[f64]) -> Result<[f64; 3]> {
-        if index >= self.core.jfets.len() || x.len() != self.core.init.len() {
-            return Err(error("invalid JFET instance or bias state"));
-        }
-        let pins = self.pin_stamp(TerminalDevice::Jfet(index), x, 0., None)?;
-        Ok(std::array::from_fn(|i| pins[i][0]))
-    }
-
     pub(crate) fn pin_count(&self, device: TerminalDevice) -> Option<usize> {
         use TerminalDevice::*;
         let core = &self.core;
@@ -72,6 +62,24 @@ impl Circuit {
             Bsim4(i) => (i < self.bsim4_terminal_count()).then_some(4),
             Osdi(i) => self.osdi_pin_count(i),
         }
+    }
+
+    /// DC currents into a built-in diode, BJT or JFET in physical pin order.
+    /// Use the same local residual as the transient probe without dQ/dt.
+    pub fn junction_bias_currents(&self, device: TerminalDevice, x: &[f64]) -> Result<Vec<f64>> {
+        if !matches!(
+            device,
+            TerminalDevice::Diode(_) | TerminalDevice::Bjt(_) | TerminalDevice::Jfet(_)
+        ) || self.pin_count(device).is_none()
+            || x.len() != self.core.init.len()
+        {
+            return Err(error("invalid junction bias or device"));
+        }
+        Ok(self
+            .pin_stamp(device, x, 0., None)?
+            .into_iter()
+            .map(|row| row[0])
+            .collect())
     }
 
     pub(crate) fn pin_stamp(
