@@ -48,14 +48,15 @@ fn probed_waves(
 
 // A compact model can have unresolved harmonics in an individual Jacobian
 // entry, or in the response of an internal node, even when its fundamental port
-// response is well resolved. Measure that
-// response on independently verified HB orbits, checking the probe-size limit.
+// response is well resolved. Check both the probe step and harmonic order
+// independently. At the public K limit compare with a smaller basis.
 fn differenced_ports(sweep: &Sweep<'_>, k: usize, peak: f64, epsilon: f64) -> Result<HotPortPoint> {
+    let check_k = if k == 31 { 23 } else { (2 * k + 1).min(31) };
     let mut s = vec![vec![Z::default(); 2]; 2];
     let mut t = s.clone();
     let j = Z::new(0., 1.);
     for q in 0..2 {
-        let derivative = |axis: Z, step: f64| -> Result<[Z; 2]> {
+        let derivative = |k, axis: Z, step: f64| -> Result<[Z; 2]> {
             let plus = probed_waves(sweep, k, peak, q, axis * step)?;
             let minus = probed_waves(sweep, k, peak, q, axis * -step)?;
             Ok(std::array::from_fn(|p| {
@@ -63,11 +64,20 @@ fn differenced_ports(sweep: &Sweep<'_>, k: usize, peak: f64, epsilon: f64) -> Re
             }))
         };
         let resolved = |axis| -> Result<[Z; 2]> {
-            let coarse = derivative(axis, epsilon)?;
-            let fine = derivative(axis, epsilon * 0.5)?;
-            for (c, f) in coarse.into_iter().zip(fine) {
-                if !f.is_finite() || !c.is_finite() || (f - c).abs() > 2e-5 + 1e-4 * f.abs() {
-                    return Err(format!("unresolved Hot-S perturbation at port {}", q + 1).into());
+            let fine = derivative(k, axis, epsilon * 0.5)?;
+            for (what, order, step) in [
+                ("perturbation", k, epsilon),
+                ("harmonic order", check_k, epsilon * 0.5),
+            ] {
+                let other = derivative(order, axis, step)?;
+                for (c, f) in other.into_iter().zip(fine) {
+                    if !f.is_finite() || !c.is_finite() || (f - c).abs() > 2e-5 + 1e-4 * f.abs() {
+                        return Err(format!(
+                            "unresolved Hot-S {what} at port {} (K={k}, check K={order})",
+                            q + 1
+                        )
+                        .into());
+                    }
                 }
             }
             Ok(fine)

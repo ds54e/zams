@@ -3,6 +3,17 @@ use crate::{linear::Matrix, AnalyticWaveform, CircuitBuilder, Source, GROUND};
 use std::cell::Cell;
 
 #[test]
+fn loose_orbit_tolerance_cannot_move_the_neutral_multiplier() -> Result<()> {
+    let c = crate::parse_netlist("R1 x 0 1\n.options reltol=1e-3")?;
+    assert_eq!(c.hb_truncation_rtol(), 1e-4);
+    let resolved = |v| phase_resolved(Z::new(v, 0.), 1e-12, 1e-10, 0.90);
+    assert!(resolved(1.));
+    assert!(!resolved(1.0005));
+    assert!(!resolved(1. + 2e-9));
+    Ok(())
+}
+
+#[test]
 fn series_ammeter_preserves_lna_floquet_multipliers() -> Result<()> {
     // The forced CLI reports the orbit but not its multipliers. Compare
     // the same LNA on a common mesh so the integration error cancels.
@@ -996,7 +1007,7 @@ fn driven_lumped_limit_does_not_extend_to_wave_or_autonomous_systems() -> Result
     )
     .unwrap_err();
     assert!(wave.to_string().contains("dense dimension limit"), "{wave}");
-    let auto = check_autonomous(&samples, &[None; 65], 1., false, None, |_| {
+    let auto = check_autonomous(&samples, &[None; 65], 1., false, |_| {
         Err(error("sampled autonomous pencil"))
     })
     .unwrap_err();

@@ -141,9 +141,7 @@ impl Step<'_> {
         // An affine flow law may have a constant offset. Evaluate its DC
         // term at X0 alone so no projection of the carrier enters that bin.
         let (flow, _, _) = system.workers[0].terminal_balance(0., dc, DcTerms::CLEAN, true)?;
-        // The signal on a DC-only node is zero. Its computed AC is rounding
-        // of the coupled solve, so its own terms cannot set the allowance.
-        let peaks = AcPeaks::new(&system.workers[0], x[1..].iter());
+        let peaks = AcPeaks::new(&x[1..]);
         for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
             if linear {
                 self.linear_balance(&mut e, row, x, gain, flow[row]);
@@ -185,7 +183,7 @@ impl Step<'_> {
             e.scale[x.len()][row] = peak;
             if linear {
                 let (g, c) = &self.driven.jacobian;
-                let norm = |m: &Matrix| peaks.row_norm(&system.workers[0], m.row(row));
+                let norm = |m: &Matrix| peaks.row_norm(m.row(row));
                 let (flow, charge) = (norm(g) + self.alpha * norm(c), norm(c));
                 e.roundoff[row] = (
                     32. * f64::EPSILON * peak.max(flow),

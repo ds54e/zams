@@ -235,6 +235,13 @@ impl Sweep<'_> {
         Ok(())
     }
 
+    // Mixing products must resolve their own spectrum even if the deck
+    // permits a larger Newton error or also requests compression.
+    fn ip3_readout(&self, tone: &mut Tone) -> Result<()> {
+        tone.circuit.set_hb_truncation_rtol(1e-6)?;
+        Ok(())
+    }
+
     fn tone(&self, peak: f64, second: Option<(f64, f64)>) -> Result<Tone> {
         self.tone_with_builder(peak, second, self.deck.builder()?)
     }
@@ -302,7 +309,9 @@ impl Sweep<'_> {
     fn measure(&mut self, pin: f64, f2: Option<f64>) -> Result<(f64, Option<f64>)> {
         let peak = self.drive_peak(pin)?;
         let mut tone = self.tone(peak, None)?;
-        if f2.is_none() {
+        if f2.is_some() {
+            self.ip3_readout(&mut tone)?;
+        } else {
             self.power_readout(&mut tone)?;
         }
         // Both engines return two-sided coefficients. Vpeak = 2 |C|, P = 2 |C|² / RL.

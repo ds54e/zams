@@ -89,7 +89,11 @@ band. An unresolved retry counts as a solver failure.
 
 Free-running HB accepts the same omitted spectrum as driven HB, `reltol`/10
 within 1e-6 to 1e-4. It first tries to meet 1e-6 and warns about each
-retained harmonic above that.
+retained harmonic above that. At the public limit of 31 harmonics, a
+spectrum that needs the deck tolerance can use a private 63-harmonic
+solve to resolve the timing adjoint. An excessive probe voltage tail
+still fails verification. The Floquet phase multiplier and pointwise PPV
+normalization must each stay within 1e-6 of unity for any `reltol`.
 
 Free-running HB rejects a detected unstable transverse mode. A plain
 spectrum can carry a `stability unverified` warning when the additional

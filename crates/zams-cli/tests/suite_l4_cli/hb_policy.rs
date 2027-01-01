@@ -195,6 +195,57 @@ fn hot_s_uses_finite_differences_when_the_tangent_tail_is_unresolved() {
     assert!((im - 0.7639).abs() < 2e-3, "{im}");
 }
 
+#[test]
+fn hot_s_rejects_a_step_converged_but_harmonically_truncated_derivative() {
+    // The pump has v(in) == v(out). The linearized output conductance
+    // mixes a perturbation with the pump even though the pump is pure.
+    let deck = "Matched behavioral two-port
+P1 in 0 port=1 z0=125
+P2 out 0 port=2 z0=125
+B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
+.end";
+    let args = [
+        "rf",
+        "--engine",
+        "hb",
+        "--f1",
+        "1meg",
+        "--hot-s",
+        "--pin-dbm",
+        "0",
+        "--harmonics",
+    ];
+    let err = refusal(deck, &[&args[..], &["1"]].concat(), 4);
+    assert!(err.contains("harmonic order"), "{err}");
+    let csv = success(deck, &[&args[..], &["9"]].concat());
+    let row = &rows(&csv)[0];
+    assert!((row[8] + row[16] - 1.00502515735).abs() < 1e-8, "{csv}");
+}
+
+#[test]
+fn a_sub_ulp_current_drive_cannot_hide_a_comparator_transition() {
+    let deck = "Current-driven comparator
+I1 0 input SIN(1 1e-18 1meg)
+Rin input 0 1
+B1 0 out I=if(v(input)>1,1,0)
+Rout out 0 1
+.end";
+    let err = refusal(
+        deck,
+        &[
+            "hb",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(out)",
+        ],
+        4,
+    );
+    assert!(err.contains("retained AC rounds"), "{err}");
+}
+
 // Issue 2297. Later sweep points cannot revoke an intercept that is resolved.
 #[test]
 fn qphb_summary_keeps_intercepts_resolved_before_a_failed_point() {
@@ -343,16 +394,23 @@ Ikick 0 c PWL(0 0 1n 2m 5n 2m 6n 0)
     assert!((field(&csv, 1) + 127.59).abs() < 0.05, "{csv}");
     success(deck, &command(&["pss"], &["--engine", "hb"]));
 
-    // At 1 kohm the defect needs RELTOL=1e-3. The accepted error then hides
-    // the slow bias mode, which the spectrum reports as a warning only.
+    // The 1 kohm orbit passes the loose grid check, but its omitted
+    // probe harmonics exceed the bound on the refined basis.
     let strong = with_card(
         &deck.replace("Re e 0 2k", "Re e 0 1k"),
         ".options reltol=1e-3",
     );
-    let out = run(&strong, &command(&["hb"], &[]));
+    let err = refusal(&strong, &command(&["hb"], &[]), 3);
+    assert!(err.contains("probe voltage tail"), "{err}");
+
+    // With 1.4 kohm the spectrum resolves, but the PPV does not.
+    let marginal = strong.replace("Re e 0 1k", "Re e 0 1400");
+    let out = run(&marginal, &command(&["hb"], &[]));
     assert!(out.status.success(), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("stability unverified"), "{err}");
+    let err = refusal(&marginal, &command(&["hb"], &["--pnoise", "100k"]), 3);
+    assert!(err.contains("PPV normalization"), "{err}");
     let err = refusal(
         &deck.replace("Re e 0 2k", "Re e 0 1k"),
         &command(&["hb"], &[]),
@@ -430,5 +488,66 @@ X1 out g 0 0 sg13_lv_nmos w={width} l=0.13u ng=10 rfmode=1
             "--osdi",
             &osdi,
         ],
+    );
+}
+
+#[test]
+fn qphb_compression_and_ip3_use_separate_spectral_limits() {
+    let deck = "Quintic compression
+P1 in 0 port=1 z0=125
+P2 out 0 port=2 z0=125
+B1 0 out I=0.008*v(in)*(1-v(in)*v(in)+0.001*pow(v(in),4))
+.end";
+    let sweep = [
+        "rf",
+        "--engine",
+        "qphb",
+        "--f1",
+        "1meg",
+        "--rs",
+        "125",
+        "--rl",
+        "125",
+        "--start-dbm",
+        "-16",
+        "--step-db",
+        "2",
+    ];
+    let compression = [
+        &sweep[..],
+        &[
+            "--p1db",
+            "--fund2",
+            "1.01meg",
+            "--harmonics",
+            "3",
+            "--stop-dbm",
+            "-8",
+        ],
+    ]
+    .concat();
+    // The fifth order products exceed 1e-6 only with both tones on.
+    let csv = success(deck, &compression);
+    let output = rows(&csv);
+    let last = output.last().unwrap();
+    assert!((last[4] + 8.386).abs() < 0.002, "{csv}");
+    assert!((last[6] + 13.157).abs() < 0.002, "{csv}");
+    let err = refusal(&with_card(deck, ".options reltol=1e-9"), &compression, 4);
+    assert!(
+        err.contains("QP HB truncation") && err.contains("exceeds 1e-6"),
+        "{err}"
+    );
+
+    // An explicit loose Newton tolerance cannot certify an unresolved IP3.
+    let seventh = deck.replace("0.001*pow(v(in),4)", "pow(v(in),6)");
+    let ip3 = [
+        &sweep[..],
+        &["--ip3", "1.01meg", "--harmonics", "5", "--stop-dbm", "-14"],
+    ]
+    .concat();
+    let err = refusal(&with_card(&seventh, ".options reltol=1e-3"), &ip3, 4);
+    assert!(
+        err.contains("QP HB truncation") && err.contains("exceeds 1e-6"),
+        "{err}"
     );
 }

@@ -530,6 +530,7 @@ struct Samples {
     peak_f: Vec<f64>,
     peak_q: Vec<f64>,
     ac_scale: Vec<f64>,
+    reference: Vec<f64>,
 }
 
 impl Samples {
@@ -630,11 +631,10 @@ impl Samples {
                     })
                     .sum::<f64>()
             };
-            let reference = circuit.hb_charge_reference();
             for i in 0..s.len() {
                 self.peak_f[i] = self.peak_f[i].max(magnitude(i, g.row(i), &circuit.core.g));
                 self.peak_q[i] = self.peak_q[i].max(magnitude(i, c.row(i), &circuit.core.q.lin));
-                if reference > 0. {
+                if let Some(&reference) = self.reference.get(i).filter(|&&v| v > 0.) {
                     // One epsilon of the model's internal charge, in units
                     // of the 32 epsilon that multiply every peak.
                     let lin = &circuit.core.q.lin;
@@ -677,7 +677,9 @@ impl QpSystem {
         batches: &'a mut Vec<Samples>,
     ) -> Result<&'a mut Samples> {
         batches.resize_with(self.workers.len(), Samples::default);
+        let reference = self.workers[0].hb_charge_references();
         for batch in &mut *batches {
+            batch.reference.clone_from(&reference);
             for peaks in [&mut batch.peak_f, &mut batch.peak_q, &mut batch.ac_scale] {
                 peaks.clear();
                 peaks.resize(dc.len(), 0.);
@@ -751,12 +753,10 @@ impl QpSystem {
         i != 0 && (self.devices.linear_rows[row] || self.drive[i][row] != Z::default())
     }
 
-    // The AC on a DC-only or matched row is rounding of the coupled solve.
-    // The row's own terms cannot set its allowance.
+    // Roundoff from other bands in this row's own Jacobian products.
     fn coupled_norms(&self, x: &[Vec<Z>]) -> Vec<(f64, f64)> {
-        let circuit = &self.workers[0];
-        let peaks = AcPeaks::new(circuit, x[1..].iter());
-        let norm = |m: &Matrix, row| peaks.row_norm(circuit, m.row(row));
+        let peaks = AcPeaks::new(&x[1..]);
+        let norm = |m: &Matrix, row| peaks.row_norm(m.row(row));
         let (g, c) = &self.dc_jacobian;
         self.devices
             .linear_rows

@@ -1367,9 +1367,10 @@ mod policy {
         // Autonomous shooting gives 45.464113 MHz.
         assert!((hb.frequency_hz / 45.464113e6 - 1.).abs() < 1e-4);
         assert!((peak(&c, &hb.harmonics[1], "c") - 1.75573).abs() < 1e-3);
-        // Its adjoint and sensitivities carry the accepted orbit error too.
+        // The timing adjoint still needs pointwise normalization.
         let adjoint = c.hb_auto_adjoint(&hb)?;
         assert!((0.99..1.).contains(&adjoint.transverse_radius));
+        assert!(adjoint.normalization_error <= 1e-6);
 
         let tight = crate::parse_netlist(&format!("{COLPITTS}\n.options reltol=1e-5"))?;
         let err = solve(&tight).unwrap_err().to_string();
@@ -1377,6 +1378,23 @@ mod policy {
             err.contains("harmonic truncation") && err.contains("RELTOL"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_truncation_limit_rechecks_the_cached_adjoint() -> Result<()> {
+        let mut c = crate::parse_netlist(COLPITTS)?;
+        let orbit = c.harmonic_balance_auto(AutoHb {
+            probe: (c.node("c").unwrap(), GROUND),
+            frequency_band_hz: (30e6, 70e6),
+            harmonics: 31,
+            initial_amplitude: 0.1,
+        })?;
+        let loose = c.cached_adjoint(&orbit)?;
+        assert!(Arc::ptr_eq(&loose, &c.cached_adjoint(&orbit)?));
+        c.set_hb_truncation_rtol(1e-6)?;
+        let err = c.cached_adjoint(&orbit).unwrap_err();
+        assert!(err.to_string().contains("orbit residual"), "{err}");
         Ok(())
     }
 
@@ -1425,6 +1443,40 @@ mod policy {
             let v = |qp: &QpHarmonicBalance| qp.coefficient(key.0, key.1, out).unwrap();
             assert!((v(&matched) - v(&near)).abs() < 2e-6);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_megavolt_signal_cannot_hide_a_nanovolt_bdf_correction() -> Result<()> {
+        let deck = "Ibig 0 big SIN(0 1 1meg)
+            Rbig big 0 1meg
+            Iweak 0 weak SIN(0 10n 1meg)
+            Rweak weak 0 1
+            Cweak weak 0 100n";
+        let (c, points) = on_workers(
+            deck,
+            |c| c.hb_envelope(1e6, 3, 2e-6, &[1., 2., 2.]),
+            |points| points.iter().flat_map(|p| bits(&p.harmonics)).collect(),
+        )?;
+        // Independent complex BDF2 recurrence, using positive Fourier bins.
+        let y = Z::new(1., TAU * 1e6 * 100e-9);
+        let source = Z::new(0., -5e-9);
+        let a = 100e-9 / (2. * 2e-6);
+        let step =
+            |last: Z, older: Z| (source * 2. + (last * 4. - older) * a) / (y + Z::new(3. * a, 0.));
+        let v0 = source / y;
+        let v1 = step(v0, v0);
+        let v2 = step(v1, v0);
+        let weak = c.node("weak").unwrap().0;
+        assert!((v1 - v2).abs() > 0.037 * v2.abs());
+        assert!((points[2].harmonics[1][weak] - v2).abs() < 1e-18);
+        assert!((2. * v2.abs() - 17.0614e-9).abs() < 5e-14);
+        let (c, qp) = two_tone(&deck.replace("0 1 1meg", "0 1 1.1meg"), [1e6, 1.1e6], 3)?;
+        let weak = c.node("weak").unwrap();
+        assert!((qp.coefficient(1, 0, weak).unwrap() - v0).abs() < 1e-18);
+        let peaks = AcPeaks::new(&qp.harmonics[1..]);
+        assert!((peaks.row_norm(c.core.g.row(weak.0)) - v0.abs()).abs() < 1e-18);
+        assert!((peaks.row_norm(c.core.q.lin.row(weak.0)) - 100e-9 * v0.abs()).abs() < 1e-25);
         Ok(())
     }
 
@@ -1523,6 +1575,33 @@ mod policy {
         Ok(())
     }
 
+    #[test]
+    fn independent_current_is_a_prescribed_kcl_drive() -> Result<()> {
+        let c = crate::parse_netlist("I1 0 input SIN(1 1e-18 1meg)\nRin input 0 1")?;
+        let input = c.node("input").unwrap().0;
+        let (driven, _) = c.driven_hb(1e6, 3, None)?;
+        let prescribed = |row: usize| driven.system.drive.iter().any(|b| b[row] != Z::default());
+        assert!(!c.hb_input_negligible(input, &[], std::iter::empty(), prescribed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn osdi_charge_reference_is_local_to_the_model_rows() -> Result<()> {
+        let path = std::path::Path::new("diode");
+        let mut cache = crate::DeckModelCache::default();
+        cache.register_library(path, &crate::CircuitBuilder::mock_osdi_library("diode")?);
+        let mut b = crate::CircuitBuilder::new();
+        cache.attach_registered(&mut b, path)?;
+        let contact = b.node("contact");
+        let other = b.node("other");
+        b.add_osdi_instance("diode", &[], &[], &[], &[contact, GROUND], 27.)?;
+        b.resistor(other, GROUND, 1.);
+        let reference = b.build()?.hb_charge_references();
+        assert_eq!(reference[contact.0], 1.);
+        assert_eq!(reference[other.0], 0.);
+        Ok(())
+    }
+
     // Issue 2295 in its arithmetic form. A grounded contact carries no signal, but
     // its model charge was formed from a potential of about one volt.
     #[test]
@@ -1537,7 +1616,7 @@ mod policy {
         let floor = |reference, linear: &Matrix| -> Result<f64> {
             let mut sample = PhaseSamples {
                 scale: vec![vec![0.; 2], vec![0.; 2], vec![]],
-                reference,
+                reference: vec![reference, 1.],
                 roundoff: vec![(0., 0.); 2],
                 ..Default::default()
             };

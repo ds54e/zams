@@ -70,6 +70,16 @@ impl HbAdjoint {
     }
 }
 
+fn check_normalization(norm: f64) -> Result<f64> {
+    let deviation = (norm - 1.).abs();
+    if !norm.is_finite() || deviation > 1e-6 {
+        return Err(error(format!(
+            "unresolved autonomous HB PPV normalization {norm:e}"
+        )));
+    }
+    Ok(deviation)
+}
+
 fn bordered_order(k: usize, dim: usize) -> Result<usize> {
     k.checked_mul(2)
         .and_then(|n| n.checked_add(1))
@@ -281,6 +291,7 @@ fn synthesize_odd(x: &[Vec<Z>], samples: &mut [Vec<f64>], roots: &[Z]) {
 #[derive(Debug)]
 pub(in crate::circuit) struct AdjointCache {
     core: std::sync::Weak<crate::circuit::Core>,
+    truncation: Option<f64>,
     orbit: HarmonicBalance,
     refined: Option<Arc<HarmonicBalance>>,
     result: Arc<std::sync::OnceLock<Result<Arc<HbAdjoint>>>>,
@@ -300,6 +311,7 @@ impl Circuit {
         };
         self.workspace.lock().unwrap().hb_adjoint = Some(AdjointCache {
             core: Arc::downgrade(&self.core),
+            truncation: self.hb_truncation,
             orbit: public.clone(),
             refined: Some(Arc::new(orbit)),
             result: Default::default(),
@@ -325,11 +337,12 @@ impl Circuit {
             let mut workspace = self.workspace.lock().unwrap();
             let core = Arc::downgrade(&self.core);
             let cache = &mut workspace.hb_adjoint;
-            if cache
-                .as_ref()
-                .is_none_or(|v| !v.core.ptr_eq(&core) || !stability::same_orbit(&v.orbit, orbit))
-            {
-                // Checking an edited spectrum must not evict the only
+            if cache.as_ref().is_none_or(|v| {
+                !v.core.ptr_eq(&core)
+                    || v.truncation != self.hb_truncation
+                    || !stability::same_orbit(&v.orbit, orbit)
+            }) {
+                // Checking an edited spectrum or another policy must not evict the only
                 // copy of the original orbit's verified cutoff tail.
                 if cache
                     .as_ref()
@@ -340,6 +353,7 @@ impl Circuit {
                 }
                 *cache = Some(AdjointCache {
                     core,
+                    truncation: self.hb_truncation,
                     orbit: orbit.clone(),
                     refined: None,
                     result: Default::default(),
@@ -412,10 +426,6 @@ impl Circuit {
         let samples = system.phase_samples(x, 0., SampleMode::Newton, n, &mut grid)?;
         let mut e = system.balance_samples(x, 0., n / 2, Some(&mut b), samples, &mut grid)?;
         let mut verification = Verification::default();
-        // An orbit accepted only by the deck's truncation limit carries that
-        // error into its phase mode. Strictly verified orbits keep the
-        // original phase tolerances.
-        let mut strict = verification.measure(&e, omega, VERIFY_RTOL) <= 1.;
         if self.hb_truncation_defect(&mut verification, &mut e, omega) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
@@ -435,15 +445,11 @@ impl Circuit {
         };
         let samples = system.phase_samples(x, 0., mode, ncheck, &mut grid)?;
         let mut check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
-        strict &= verification.measure(&check, omega, VERIFY_RTOL) <= 1.;
         if self.hb_truncation_defect(&mut verification, &mut check, omega) > 1. {
             return Err(error(
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
         }
-        // The limit is a tenth of RELTOL. Products of two fields on the orbit
-        // get the whole budget.
-        let orbit_error = (!strict).then(|| 10. * self.hb_truncation_rtol());
         let roots: Vec<_> = (0..ncheck)
             .map(|i| phase(TAU * i as f64 / ncheck as f64))
             .collect();
@@ -476,7 +482,6 @@ impl Circuit {
             &self.capacitor_shunts(),
             orbit.frequency_hz,
             refine_margin,
-            orbit_error,
             |theta| {
                 let mut state = scratch.borrow_mut();
                 for (s, z) in state.iter_mut().zip(&x[0]) {
@@ -506,7 +511,9 @@ impl Circuit {
                 "autonomous transverse Floquet deflation exceeds order limit",
             ));
         }
-        let conversion = if k > MAX_HARMONICS {
+        // Only MOS cutoff requires the split quadrature. A smooth
+        // oscillator uses the same uniform adjoint mesh at every order.
+        let conversion = if k > MAX_HARMONICS && !self.core.mos1_group.is_empty() {
             let plan = pac::PreparedConversion::refined(&system.workers[0], orbit)?;
             plan.resample(&mut e.jacobians);
             Some(Arc::new(plan))
@@ -517,14 +524,13 @@ impl Circuit {
         let solve_assembled = |matrix: &Matrix| -> Result<_> {
             let mut rhs = vec![0.; matrix.dim()];
             *rhs.last_mut().unwrap() = 1.;
-            let (mut w, _) =
-                crate::linear::solve(matrix, &rhs, &Backend::Sparse).map_err(|e| {
-                    if deflate {
-                        error(format!("undecidable transverse Floquet phase border: {e}"))
-                    } else {
-                        e
-                    }
-                })?;
+            let (mut w, _) = crate::linear::solve(matrix, &rhs, &Backend::Sparse).map_err(|e| {
+                if deflate {
+                    error(format!("undecidable transverse Floquet phase border: {e}"))
+                } else {
+                    e
+                }
+            })?;
             let mu = w.pop().unwrap();
             let mut v1 = unpack(&w, dim);
             // Packed transpose weights multiply Re/Im once. Parseval counts each
@@ -567,12 +573,7 @@ impl Circuit {
         let mut normalization_error = 0_f64;
         for (rate, weight) in grid.states.iter().zip(&grid.charge) {
             let norm: f64 = rate.iter().zip(weight).map(|(q, w)| q * w).sum();
-            if !norm.is_finite() || (norm - 1.).abs() > orbit_error.unwrap_or(1e-6) {
-                return Err(error(format!(
-                    "unresolved autonomous HB PPV normalization {norm:e}"
-                )));
-            }
-            normalization_error = normalization_error.max((norm - 1.).abs());
+            normalization_error = normalization_error.max(check_normalization(norm)?);
         }
         let (transverse_radius, transverse_margin) = match mesh {
             stability::AutonomousMesh::Resolved(r) => (r, 1. - r),
@@ -675,6 +676,15 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loose_orbit_tolerance_cannot_relax_ppv_normalization() -> Result<()> {
+        let c = crate::parse_netlist("R1 x 0 1\n.options reltol=1e-3")?;
+        assert_eq!(c.hb_truncation_rtol(), 1e-4);
+        assert_eq!(check_normalization(1.)?, 0.);
+        assert!(check_normalization(1.0005).is_err());
+        Ok(())
+    }
+
     #[test]
     fn coprime_synthesis_matches_full_dft_words() {
         for k in [1, 4, 8, 16, 31] {

@@ -1621,12 +1621,19 @@ pub(super) enum AutonomousMesh {
     UnresolvedPair,
 }
 
+fn phase_resolved(phase: Z, roundoff: f64, phase_error: f64, upper: f64) -> bool {
+    let phase_offset = (phase - Z::new(1., 0.)).abs();
+    phase.im.abs() <= roundoff
+        && phase_offset <= 1e-6
+        && phase_offset <= phase_error + 1e-9
+        && upper + phase_offset + phase_error < 1.
+}
+
 pub(super) fn check_autonomous(
     samples: &[Jacobian],
     shunts: &[Option<f64>],
     f0: f64,
     refine_margin: bool,
-    orbit_error: Option<f64>,
     sample: impl Fn(f64) -> Result<Jacobian>,
 ) -> Result<AutonomousMesh> {
     samples.iter().try_for_each(check_jacobian)?;
@@ -1661,12 +1668,7 @@ pub(super) fn check_autonomous(
         }
         // Resolve a single real +1 multiplier separately from every other
         // multiplier, including a second neutral or nearly neutral mode.
-        let phase_offset = (phase - one).abs();
-        if phase.im.abs() <= roundoff
-            && phase_offset <= orbit_error.unwrap_or(1e-6)
-            && phase_offset <= phase_error + orbit_error.unwrap_or(1e-9)
-            && upper + phase_offset + phase_error < 1.
-        {
+        if phase_resolved(phase, roundoff, phase_error, upper) {
             let radius = transverse.iter().map(|z| z.abs()).fold(0., f64::max);
             // Resolving the sign of a small gap can leave percent-level
             // error in its value. Refine a reported margin further, without
@@ -1699,13 +1701,9 @@ pub(super) fn check_autonomous(
         }
         previous = (phase, transverse);
     }
-    // The error of a merely accepted orbit can merge the phase mode with a
-    // slow bias mode. That says nothing about the spectrum itself.
-    Err(error(if orbit_error.is_some() {
-        "unresolved autonomous HB orbit residual leaves transverse Floquet stability undecidable near the unit circle"
-    } else {
-        "autonomous transverse Floquet stability undecidable near the unit circle"
-    }))
+    Err(error(
+        "autonomous transverse Floquet stability undecidable near the unit circle",
+    ))
 }
 
 #[derive(Debug)]

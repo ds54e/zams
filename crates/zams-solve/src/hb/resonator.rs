@@ -544,9 +544,7 @@ impl Network {
         // Resolve aliasing of the weak harmonics before the independent
         // physical check. Startup and pulling use the adjoint sampling grid.
         self.driven.system.n *= 8;
-        let refined = self.tuned(&root, root.a, None)?;
-        self.check_crossing(&refined)?;
-        Ok(refined)
+        self.tuned(&root, root.a, None)
     }
 
     fn pull(&mut self, x: &Point) -> Result<f64> {
@@ -800,15 +798,21 @@ impl Circuit {
                 break (orbit, defect);
             }
             if !open.core.mos1_group.is_empty() && point.x.len() <= MAX_HARMONICS + 1 {
-                let samples = network.driven.system.n;
-                match network.refine_mos(point.clone()) {
-                    Ok(refined) => point = refined,
+                // Keep the complete coarse network (including its factors and
+                // Newton scratch) intact until the new crossing is certified.
+                let (mut trial, _) = Network::new(open, nodes, arm, options.harmonics)?;
+                match trial.refine_mos(point.clone()) {
+                    Ok(refined) => {
+                        // Even a numerical failure while evaluating the
+                        // determinant leaves this crossing uncertified.
+                        trial.check_crossing(&refined)?;
+                        network = trial;
+                        point = refined;
+                    }
                     Err(e)
-                        if !is_fatal_osdi_error(&e)
+                        if refinement_stalled(&e)
                             && self.resonator_balanced(&orbit, options.harmonics, false)? =>
                     {
-                        network.driven.system.n = samples;
-                        network.driven.system.waves.truncate(point.x.len());
                         break (orbit, defect);
                     }
                     Err(e) => return Err(e),
@@ -948,5 +952,6 @@ fn invalid_tuning_and_no_representable_current_step() -> Result<()> {
     hi.z.re = 0.;
     let err = net.root(lo, hi).err().expect("adjacent current levels");
     assert!(err.to_string().contains("bracket stalled"));
+    assert!(!refinement_stalled(&err));
     Ok(())
 }

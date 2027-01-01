@@ -2,7 +2,7 @@
 //! differs from its bias value. A worker can discover variation late, so
 //! merging also fills the preceding or trailing constant phases.
 use super::super::{
-    continue_from, dc_rails, newton, pack_into, project_zeros, unpack_into, GmresWorkspace, Matrix,
+    continue_from, newton, pack_into, project_zeros, unpack_into, GmresWorkspace, Matrix,
     NewtonGuard, NEWTON_RESTART,
 };
 use super::{Blocks, Jacobian, PhaseGrid, QpSystem, SampleMode, Spectrum};
@@ -225,13 +225,20 @@ impl QpSystem {
     ) -> Result<Spectrum> {
         let mut grid = PhaseGrid::default();
         let mut krylov = GmresWorkspace::default();
-        let rails = dc_rails(&self.workers[0], &self.drive[1..]);
+        let rails = self.devices.fixed_ac_zeros(
+            &self.workers[0],
+            &self.dc_jacobian,
+            &self.drive[1..],
+            &self.preconditioner.waves,
+            |_| false,
+        );
         let open = self.devices.open_currents(
             &self.workers[0],
             &self.dc_jacobian,
             &self.preconditioner.waves,
             |row| self.drive.iter().any(|b| b[row] != super::Z::default()),
         );
+        project_zeros(&mut x[1..], &rails);
         project_zeros(&mut x, &open);
         let dim = x[0].len();
         let mut samples = super::SampleScratch::default();

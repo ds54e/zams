@@ -77,8 +77,21 @@ pub use qp::{qp_zero_drive_iip3, CertifiedQp, QpHarmonicBalance, QpLattice, QpOp
 pub(super) use stability::Certificate;
 pub use tangent::hb_tangent_unresolved;
 
+// Only a failed numerical correction can leave a verified coarse
+// orbit usable. A failed physical or stability check is conclusive.
+fn refinement_stalled(e: &crate::api::AmsError) -> bool {
+    use HbNewtonFailure::*;
+    !is_fatal_osdi_error(e)
+        && HbNewtonDiagnostic::from_error(e).is_some_and(|d| {
+            matches!(
+                d.reason,
+                LinearSolve | LineSearch | Stagnation | IterationLimit
+            )
+        })
+}
+
 const MAX_HARMONICS: usize = 31;
-// Private refinement for a refused differential MOS oscillator only.
+// Maximum private order for autonomous orbit refinement.
 const REFINED_HARMONICS: usize = 255;
 // Even with extra sampling, stay within the largest default K=31 grid.
 const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
@@ -509,6 +522,32 @@ impl HbDevices {
         }
     }
 
+    // Propagate exact zero AC through homogeneous algebraic equations,
+    // including an undriven divider and its voltage buffer. Such rows have
+    // no local carrier against which to measure a relative error.
+    fn fixed_ac_zeros(
+        &self,
+        circuit: &Circuit,
+        (g, c): &Jacobian,
+        drive: &[Vec<Z>],
+        waves: &[Vec<WaveTerm>],
+        loaded: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        implied_zeros(
+            g,
+            0..g.dim(),
+            dc_rails(circuit, drive),
+            |_, _| true,
+            |row| {
+                !self.linear_rows[row]
+                    || loaded(row)
+                    || drive.iter().any(|b| b[row] != Z::default())
+                    || c.row(row).iter().any(|&(_, v)| v != 0.)
+                    || waves.iter().flatten().any(|&(i, ..)| i == row)
+            },
+        )
+    }
+
     // A homogeneous one-term KCL row requires exact zero. A relative
     // test on its lone current cannot accept even a roundoff-sized error.
     fn open_currents(
@@ -703,7 +742,7 @@ mod policy {
         // Name the setting behind a refusal, but never suggest loosening a limit
         // that is already at its ceiling.
         pub(super) fn hb_truncation_hint(&self) -> String {
-            if self.hb_truncation_rtol() >= HB_MAX_TRUNCATION_RTOL {
+            if self.hb_truncation.is_some() || self.hb_truncation_rtol() >= HB_MAX_TRUNCATION_RTOL {
                 return "increase the harmonic order".into();
             }
             format!(
@@ -730,7 +769,9 @@ mod policy {
             // Even a sub-ABSTOL signal must resolve its own spectrum. Bound
             // the combined budget by RELTOL and the existing spectral ceiling.
             let rtol = self.hb_truncation_rtol();
-            let cap = rel.clamp(VERIFY_RTOL, HB_MAX_TRUNCATION_RTOL).max(rtol);
+            let cap = self
+                .hb_truncation
+                .unwrap_or_else(|| rel.clamp(VERIFY_RTOL, HB_MAX_TRUNCATION_RTOL));
             (scale + atol / (10. * rtol)).min(scale * (cap / rtol))
         }
 
@@ -763,13 +804,21 @@ mod policy {
             }
         }
 
-        // A compact model adds its internal potential to every pin voltage.
-        pub(super) fn hb_charge_reference(&self) -> f64 {
-            if self.core.traits.osdi {
-                INTERNAL_POTENTIAL
-            } else {
-                0.
+        // Only reactive OSDI stamps incur rounding against a built-in
+        // potential. Map tied pins to their assembled charge rows.
+        pub(super) fn hb_charge_references(&self) -> Vec<f64> {
+            if self.core.layouts.is_empty() {
+                return Vec::new();
             }
+            let mut reference = vec![0.; self.core.init.len()];
+            for layout in self.core.layouts.iter() {
+                for (row, col, reactive) in layout.entries() {
+                    if reactive && col != GROUND && self.residual_row(row) != GROUND {
+                        reference[self.residual_row(row).0] = INTERNAL_POTENTIAL;
+                    }
+                }
+            }
+            reference
         }
 
         // Ideal voltage laws pass a source on without attenuation. An input on
@@ -780,6 +829,11 @@ mod policy {
             let mut pending = vec![input];
             seen[input] = true;
             while let Some(pin) = pending.pop() {
+                // Norton drives stamp KCL directly, without a KVL branch.
+                let row = self.residual_row(crate::Node(pin));
+                if row != GROUND && driven(row.0) {
+                    return true;
+                }
                 for law in &self.core.kvl {
                     let row = self.core.g.row(law.row.0);
                     if !row.iter().any(|&(j, v)| j == pin && v != 0.) {
@@ -817,7 +871,20 @@ mod policy {
             bands: impl Iterator<Item = (f64, &'a [Z])>,
             driven: impl Fn(usize) -> bool,
         ) -> Result<bool> {
-            if self.hb_ideally_driven(input, driven) {
+            // This estimate is for a continuous MOS gate law. In particular,
+            // a comparator can have zero derivatives on both sides of a jump.
+            let pin = crate::Node(input);
+            if self.hb_ideally_driven(input, driven)
+                || self.core.layouts.iter().any(|l| l.rows().contains(&input))
+                || self.core.devices.iter().enumerate().any(|(i, d)| {
+                    d.0.nodes().contains(&pin)
+                        && self
+                            .core
+                            .mos1_group
+                            .binary_search_by_key(&i, |&(id, _)| id)
+                            .is_err()
+                })
+            {
                 return Ok(false);
             }
             let dim = self.core.init.len();
@@ -858,28 +925,23 @@ mod policy {
         }
     }
 
-    // Largest retained AC voltage and current. They bound the rounding in the
-    // solution of a linear row whose own terms all vanish, such as a resistive
-    // divider that only carries DC.
-    pub(super) struct AcPeaks([f64; 2]);
+    // Bound each Jacobian product using only the signal on its own
+    // column. Even another voltage in the same circuit can be unrelated.
+    pub(super) struct AcPeaks(Vec<f64>);
 
     impl AcPeaks {
-        pub(super) fn new<'a>(circuit: &Circuit, bands: impl Iterator<Item = &'a Vec<Z>>) -> Self {
-            let mut peaks = [0_f64; 2];
+        pub(super) fn new(bands: &[Vec<Z>]) -> Self {
+            let mut peaks = vec![0_f64; bands[0].len()];
             for band in bands {
-                for (z, &current) in band.iter().zip(&circuit.core.current_rows) {
-                    let peak = &mut peaks[usize::from(current)];
+                for (peak, z) in peaks.iter_mut().zip(band) {
                     *peak = peak.max(z.abs());
                 }
             }
             Self(peaks)
         }
 
-        // Never mix a voltage with the unit gain of a current column.
-        pub(super) fn row_norm(&self, circuit: &Circuit, row: &[(usize, f64)]) -> f64 {
-            row.iter()
-                .map(|&(j, v)| v.abs() * self.0[usize::from(circuit.core.current_rows[j])])
-                .sum()
+        pub(super) fn row_norm(&self, row: &[(usize, f64)]) -> f64 {
+            row.iter().map(|&(j, v)| v.abs() * self.0[j]).sum()
         }
     }
 }
@@ -1554,7 +1616,6 @@ impl DrivenSystem {
         let system = &self.system;
         let drive = &system.drive[bin - system.drive_bin];
         harmonic_rhs(drive, &system.waves[bin], tone, amplitude, &mut forcing.rhs);
-        let peak = tone.iter().map(|v| v.abs()).fold(0., f64::max);
         forcing.scales.clear();
         forcing.scales.resize(tone.len(), 0.);
         system.add_branch_magnitudes(bin, tone, &mut forcing.scales);
@@ -1570,18 +1631,14 @@ impl DrivenSystem {
                     let (value, scale) =
                         self.linear_balance(row, system.omega * bin as f64, tone, rhs);
                     *r = value;
-                    // A homogeneous equation can have a zero solution in
-                    // this bin (e.g. a DC supply clamp). Its own terms then
-                    // consist entirely of roundoff. Use the normwise scale
-                    // of this row at this harmonic, never the DC bias.
-                    let scale = if rhs.1 == 0. {
-                        let norm: f64 =
-                            self.jacobian.0.row(row).iter().map(|&(_, g)| g.abs()).sum();
-                        scale.max(norm * peak)
+                    // A DC voltage clamp can only lose a rounding step of
+                    // its own bias. Never apply this to a prescribed AC bin.
+                    let floor = if rhs.1 == 0. && system.workers[0].source_branch(row) {
+                        f64::EPSILON * system.dc_drive[row].abs()
                     } else {
-                        scale
+                        0.
                     };
-                    (scale + extra, rtol)
+                    (scale + extra + floor / rtol, rtol)
                 }
                 None => {
                     // The load branch has only wave terms.
@@ -1682,8 +1739,8 @@ struct PhaseSamples {
     jacobians: Vec<Jacobian>,
     scale: Vec<Vec<f64>>,
     roundoff: Vec<(f64, f64)>,
-    // Smallest voltage behind a nonlinear charge, see hb_charge_reference.
-    reference: f64,
+    // Smallest voltage behind a nonlinear charge, see hb_charge_references.
+    reference: Vec<f64>,
 }
 
 impl PhaseSamples {
@@ -1736,7 +1793,6 @@ impl PhaseSamples {
             circuit.hb_sample_phase(s, flow, charge, &mut self.scale[0])?;
             if mode != SampleMode::LineSearch {
                 let (g, c) = circuit.transient_jacobians(0., s)?;
-                self.reference = circuit.hb_charge_reference();
                 self.update_scales(s, omega, ac_magnitudes, &circuit.core.q.lin, &g, &c)?;
                 for layout in circuit.core.layouts.iter() {
                     self.private_voltage_roundoff(
@@ -1870,9 +1926,10 @@ impl PhaseSamples {
             // voltage on that row. Exclude all linear loads and DC currents.
             // A compact model also rounds against its internal potential,
             // even if every pin on the row is grounded.
-            if (c.len() > 1 || self.reference > 0.) && c != linear.row(i) {
+            let reference = self.reference.get(i).copied().unwrap_or_default();
+            if (c.len() > 1 || reference > 0.) && c != linear.row(i) {
                 let mut norm = 0.;
-                let mut voltage = self.reference;
+                let mut voltage = reference;
                 for &(j, cap) in c {
                     let nonlinear = cap - linear.get(i, j);
                     if nonlinear != 0. {
@@ -2061,8 +2118,10 @@ impl System {
         grid.flow.resize_with(n, Vec::new);
         grid.charge.resize_with(n, Vec::new);
         let (mut f, mut q) = (grid.flow.as_mut_slice(), grid.charge.as_mut_slice());
+        let reference = self.workers[0].hb_charge_references();
         let batches = std::iter::once(&mut samples).chain(&mut grid.batches);
         let jobs = batches.enumerate().map(|(i, batch)| {
+            batch.reference.clone_from(&reference);
             let first = i * n / count;
             let end = (i + 1) * n / count;
             let len = end - first;
@@ -2554,23 +2613,16 @@ impl HbNewton for DrivenSystem {
     type Gain = f64;
 
     fn dc_rails(&self) -> Vec<usize> {
-        let circuit = &self.system.workers[0];
-        let rails = dc_rails(circuit, &self.system.drive);
-        if !circuit.core.kvl.iter().any(|k| k.control_term.is_some()) {
-            return rails;
-        }
-        // A homogeneous linear KVL with just one remaining voltage
-        // unknown fixes it to zero AC as well (e.g. a buffered reference).
-        implied_zeros(
-            &self.jacobian.0,
-            circuit.core.kvl.iter().map(|k| k.row.0),
-            rails,
-            |i, _| !circuit.source_branch(i),
+        let system = &self.system;
+        self.devices.fixed_ac_zeros(
+            &system.workers[0],
+            &self.jacobian,
+            &system.drive,
+            &system.waves,
             |row| {
-                !self.devices.linear_rows[row]
-                    || self.system.drive.iter().any(|b| b[row] != Z::default())
-                    || self.jacobian.1.row(row).iter().any(|&(_, v)| v != 0.)
-                    || self.system.waves.iter().flatten().any(|&(i, ..)| i == row)
+                system
+                    .load
+                    .is_some_and(|load| load.kcl.contains(&crate::Node(row)))
             },
         )
     }
@@ -2824,6 +2876,9 @@ impl Blocks {
         waves: &[Vec<WaveTerm>],
         omega: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
+        if self.factors.len() > waves.len() {
+            return Err(error("HB factor count exceeds wave grid"));
+        }
         self.factor_with(workers, jacobians, omega, |pattern, h, values| {
             for &(row, col, gain) in &waves[h] {
                 values[wave_slot(pattern, row, col)?] += gain;

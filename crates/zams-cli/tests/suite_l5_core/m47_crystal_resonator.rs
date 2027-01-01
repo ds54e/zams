@@ -170,24 +170,24 @@ Cm m2 o 25.33029591f
 .end"
         )
     };
-    let solve = |deck: &str, harmonics: &str, threads: &str| {
-        success(run(
-            deck,
-            &[
-                "--autonomous",
-                "--probe",
-                "v(i,o)",
-                "--fund-band",
-                "9.9meg,10.2meg",
-                "--harmonics",
-                harmonics,
-                "--threads",
-                threads,
-                "--spectrum",
-                ARM[0],
-                ARM[1],
-            ],
-        ))
+    let solve = |deck: &str, harmonics: &str, threads: &str, spectrum: bool| {
+        let mut flags = vec![
+            "--autonomous",
+            "--probe",
+            "v(i,o)",
+            "--fund-band",
+            "9.9meg,10.2meg",
+            "--harmonics",
+            harmonics,
+            "--threads",
+            threads,
+            ARM[0],
+            ARM[1],
+        ];
+        if spectrum {
+            flags.push("--spectrum");
+        }
+        success(run(deck, &flags))
     };
     // Independent free-running HB with the entire motional arm present.
     let strong = pierce("10u", "30u", "300");
@@ -204,7 +204,8 @@ Cm m2 o 25.33029591f
     ];
     let solve = &solve;
     let spectra = std::thread::scope(|s| {
-        let jobs = cases.map(|(deck, k, threads, _)| s.spawn(move || solve(deck, k, threads)));
+        let jobs =
+            cases.map(|(deck, k, threads, _)| s.spawn(move || solve(deck, k, threads, true)));
         jobs.map(|job| job.join().unwrap())
     });
     for (csv, (.., hz)) in spectra.iter().zip(cases) {
@@ -213,6 +214,23 @@ Cm m2 o 25.33029591f
     }
     assert_eq!(spectra[0], spectra[1]);
     assert_eq!(spectra[0], spectra[2]);
+
+    // The table reuses the selected network for pulling and startup.
+    let tables = std::thread::scope(|scope| {
+        let jobs = ["1", "4", "8"].map(|threads| {
+            let strong = &strong;
+            scope.spawn(move || solve(strong, "15", threads, false))
+        });
+        jobs.map(|job| job.join().unwrap())
+    });
+    assert_eq!(tables[0], tables[1]);
+    assert_eq!(tables[0], tables[2]);
+    let csv = &tables[0];
+    assert_eq!(value(csv, "f0_hz"), fundamental(&spectra[0])[0]);
+    assert!((value(csv, "sf") - 5.3876).abs() < 1e-3);
+    assert!((value(csv, "pull_ppm_per_pf") + 122.45).abs() < 0.1);
+    assert!(value(csv, "t_start_s") > 0.);
+    assert!(value(csv, "t_90_s") > value(csv, "t_start_s"));
 }
 
 #[test]

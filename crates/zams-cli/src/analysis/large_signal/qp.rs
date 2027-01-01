@@ -85,6 +85,13 @@ fn centered_bias(deck: &LoadedDeck) -> Result<Option<SpiceDeck>> {
     Ok(base)
 }
 
+#[derive(Clone, Copy)]
+enum Readout {
+    Ip3,
+    Compression,
+    Blocker,
+}
+
 impl Sweep<'_> {
     fn qp_output(
         &self,
@@ -93,10 +100,10 @@ impl Sweep<'_> {
         pin: f64,
         second: Option<f64>,
         lattice: QpLattice,
-        certify: bool,
+        readout: Readout,
     ) -> Result<[Option<f64>; 6]> {
         let second = second.map(|p| self.drive_peak(p)).transpose()?;
-        let tone = self.tone_with_builder(
+        let mut tone = self.tone_with_builder(
             self.drive_peak(pin)?,
             second.map(|peak| (f2, peak)),
             self.deck.builder_from(base)?,
@@ -104,13 +111,17 @@ impl Sweep<'_> {
         tone.circuit.set_osdi_workers(self.workers);
         let [p, n] = tone.output;
         let (certificate, raw);
-        let hb = if certify {
+        let hb = if matches!(readout, Readout::Ip3) {
+            self.ip3_readout(&mut tone)?;
             certificate = tone
                 .circuit
                 .certify_qp_im3(self.f1, f2, lattice, (p, n))
                 .map_err(driven_error)?;
             certificate.orbit()
         } else {
+            if matches!(readout, Readout::Compression) {
+                self.power_readout(&mut tone)?;
+            }
             raw = tone
                 .circuit
                 .harmonic_balance_qp(self.f1, f2, lattice)
@@ -254,7 +265,7 @@ pub(super) fn run(
     let base = centered.as_ref().unwrap_or(&sweep.deck.base);
     let baseline = wanted
         .map(|p| -> Result<f64> {
-            sweep.qp_output(base, f2, p, None, lattice, false)?[0]
+            sweep.qp_output(base, f2, p, None, lattice, Readout::Blocker)?[0]
                 .ok_or_else(|| "unresolved wanted tone".into())
         })
         .transpose()?;
@@ -303,7 +314,7 @@ pub(super) fn run(
         fields.extend([Some(sweep.f1), Some(f2), Some(pin), Some(gain)]);
         if equal {
             let powers = sweep
-                .qp_output(base, f2, pin, Some(pin), lattice, true)
+                .qp_output(base, f2, pin, Some(pin), lattice, Readout::Ip3)
                 .map_err(at_power(pin))?;
             let current = EqualPoint { pin, powers };
             for side in sides {
@@ -333,7 +344,7 @@ pub(super) fn run(
         }
         if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
             let output = sweep
-                .qp_output(base, f2, wanted, Some(pin), lattice, false)
+                .qp_output(base, f2, wanted, Some(pin), lattice, Readout::Blocker)
                 .map_err(at_power(pin))?[0]
                 .ok_or("unresolved wanted tone under blocker")?;
             fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
@@ -346,7 +357,7 @@ pub(super) fn run(
                             return Ok(sweep.measure(p, None).map_err(at_power(p))?.0);
                         }
                         sweep
-                            .qp_output(base, f2, p, Some(p), lattice, false)
+                            .qp_output(base, f2, p, Some(p), lattice, Readout::Compression)
                             .map_err(at_power(p))?[0]
                             .ok_or_else(|| "unresolved compression fundamental".into())
                     };

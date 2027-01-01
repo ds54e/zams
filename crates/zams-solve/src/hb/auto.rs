@@ -836,7 +836,8 @@ impl Oscillator {
         k: usize,
         mut half: f64,
         blocks: &mut Blocks,
-    ) -> Result<HarmonicBalance> {
+        workspace: &mut OscillatorWorkspace,
+    ) -> Result<(Spectrum, Stage)> {
         let p = self.probe.p;
         let mut x = vec![vec![Z::default(); dc.len()]; k + 1];
         for (v, value) in x[0].iter_mut().zip(dc) {
@@ -846,8 +847,7 @@ impl Oscillator {
             *v = shape * half
         }
         x[1][p] = Z::new(self.seed.g, 0.);
-        let mut workspace = OscillatorWorkspace::default();
-        x = self.newton(x, Stage::Ladder { half }, blocks, &mut workspace)?;
+        x = self.newton(x, Stage::Ladder { half }, blocks, workspace)?;
         if x[1][p].re >= 0. {
             return Err(AutoHbDiagnostic::InitialAmplitude.error(
                 "unresolved: initial probe amplitude exceeds the negative-conductance region",
@@ -862,23 +862,22 @@ impl Oscillator {
                     *v = *v * ratio
                 }
             }
-            let upper =
-                match self.newton(trial, Stage::Ladder { half: next }, blocks, &mut workspace) {
-                    Ok(sol) => sol,
-                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                    Err(e) => {
-                        ratio = 1. + (ratio - 1.) * 0.5;
-                        if ratio < 1.001 {
-                            return Err(error(format!(
-                                "amplitude ladder failed near {} V: {e}",
-                                2. * half
-                            )));
-                        }
-                        continue;
+            let upper = match self.newton(trial, Stage::Ladder { half: next }, blocks, workspace) {
+                Ok(sol) => sol,
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(e) => {
+                    ratio = 1. + (ratio - 1.) * 0.5;
+                    if ratio < 1.001 {
+                        return Err(error(format!(
+                            "amplitude ladder failed near {} V: {e}",
+                            2. * half
+                        )));
                     }
-                };
+                    continue;
+                }
+            };
             if upper[1][p].re >= 0. {
-                return self.finish((half, x), (next, upper), blocks, &mut workspace);
+                return self.finish((half, x), (next, upper), blocks, workspace);
             }
             x = upper;
             half = next;
@@ -893,7 +892,7 @@ impl Oscillator {
         mut high: (f64, Spectrum),
         blocks: &mut Blocks,
         workspace: &mut OscillatorWorkspace,
-    ) -> Result<HarmonicBalance> {
+    ) -> Result<(Spectrum, Stage)> {
         let p = self.probe.p;
         // Keep the two fixed-amplitude solutions until the free Newton step
         // succeeds. A curved tuning branch can send its first predictor
@@ -942,62 +941,7 @@ impl Oscillator {
                         };
                         x = self.newton(x, stage, blocks, workspace)?;
                     }
-                    self.check_kurokawa(&x, blocks, workspace)?;
-                    let result = self.verify_orbit(&x, stage, true);
-                    let mos = self.probe.n != GROUND
-                        && !self.system.workers[0].core.mos1_group.is_empty();
-                    // A power-of-two grid may have room for more Fourier
-                    // unknowns at the same oversampling ratio. Resolve a
-                    // small omitted current tail before projecting to K.
-                    let original = self.system.n;
-                    let omega = self.system.omega;
-                    let order = if mos {
-                        REFINED_HARMONICS
-                    } else {
-                        (original / 4).min(MAX_HARMONICS)
-                    };
-                    let coarse = result.as_ref().is_err_and(truncated).then(|| x.clone());
-                    if order > k && coarse.is_some() {
-                        let refined = (|| {
-                            if mos {
-                                // Resolve nonsmooth cutoff on the adjoint
-                                // mesh too, or aliasing shifts the phase pole.
-                                self.system.n = 2 * pac::conversion_grid(order);
-                            }
-                            self.system.waves.resize_with(order + 1, Vec::new);
-                            blocks.extend(order)?;
-                            x.resize(order + 1, vec![Z::default(); x[0].len()]);
-                            let y = self.newton(x, stage, blocks, workspace)?;
-                            if !mos {
-                                // Bound the worst-case omitted probe voltage
-                                // by the sum of its Fourier amplitudes.
-                                let tail: f64 = y[k + 1..]
-                                    .iter()
-                                    .map(|z| {
-                                        (z[p] - z.get(self.probe.n.0).copied().unwrap_or_default())
-                                            .abs()
-                                    })
-                                    .sum();
-                                let rtol = self.system.workers[0].hb_truncation_rtol();
-                                if tail > rtol * self.half(&y, stage) {
-                                    return Err(error("unresolved probe voltage tail"));
-                                }
-                            }
-                            self.check_kurokawa(&y, blocks, workspace)?;
-                            self.verify_orbit(&y, stage, false)
-                        })();
-                        self.system.n = original;
-                        self.system.waves.truncate(k + 1);
-                        if refined.is_ok() || refined.as_ref().is_err_and(is_fatal_osdi_error) {
-                            return refined;
-                        }
-                        // The refinement also moved the oscillation frequency.
-                        self.system.omega = omega;
-                    }
-                    return match coarse {
-                        Some(x) => self.verify_orbit(&x, stage, false),
-                        None => result,
-                    };
+                    return Ok((x, stage));
                 }
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                 Err(e) => {
@@ -1020,6 +964,81 @@ impl Oscillator {
                 }
             }
         }
+    }
+
+    // Retry the amplitude ladder only before certification. Once Newton
+    // has found a branch, every physical and stability check is binding.
+    fn certify(
+        &mut self,
+        x: Spectrum,
+        stage: Stage,
+        blocks: &mut Blocks,
+        workspace: &mut OscillatorWorkspace,
+    ) -> Result<HarmonicBalance> {
+        self.check_kurokawa(&x, blocks, workspace)?;
+        let result = self.verify_orbit(&x, stage, true);
+        if !result.as_ref().is_err_and(truncated) {
+            return result;
+        }
+        let k = x.len() - 1;
+        let mos = !self.system.workers[0].core.mos1_group.is_empty();
+        if mos && self.probe.n == GROUND {
+            // A single-ended spectrum outside the deck limit needs the
+            // differential cutoff solve before attempting projection.
+            self.verify_orbit(&x, stage, false)?;
+        }
+        let differential_mos = mos && self.probe.n != GROUND;
+        let order = if differential_mos {
+            REFINED_HARMONICS
+        } else if k == MAX_HARMONICS {
+            // At the public limit require the requested spectrum to pass
+            // before resolving a private tail for the timing adjoint.
+            if !mos {
+                self.verify_orbit(&x, stage, false)?;
+            }
+            2 * k + 1
+        } else {
+            (self.system.n / 4).min(MAX_HARMONICS)
+        };
+        if order <= k {
+            return self.verify_orbit(&x, stage, false);
+        }
+
+        let (n, omega) = (self.system.n, self.system.omega);
+        if order > MAX_HARMONICS {
+            self.system.n = 2 * pac::conversion_grid(order);
+        }
+        self.system.waves.resize_with(order + 1, Vec::new);
+        blocks.extend(order)?;
+        let mut seed = x.clone();
+        seed.resize(order + 1, vec![Z::default(); x[0].len()]);
+        let y = match self.newton(seed, stage, blocks, workspace) {
+            Ok(y) => y,
+            Err(e) if refinement_stalled(&e) => {
+                self.system.n = n;
+                self.system.omega = omega;
+                self.system.waves.truncate(k + 1);
+                blocks.factors.truncate(k + 1);
+                return self.verify_orbit(&x, stage, false);
+            }
+            Err(e) => return Err(e),
+        };
+        if !differential_mos {
+            // Bound the omitted probe voltage by the sum of its amplitudes.
+            let tail: f64 = y[k + 1..]
+                .iter()
+                .map(|z| {
+                    (z[self.probe.p] - z.get(self.probe.n.0).copied().unwrap_or_default()).abs()
+                })
+                .sum();
+            if tail > self.system.workers[0].hb_truncation_rtol() * self.half(&y, stage) {
+                return Err(error(format!(
+                    "autonomous harmonic truncation at K={k}: unresolved probe voltage tail {tail:e}"
+                )));
+            }
+        }
+        self.check_kurokawa(&y, blocks, workspace)?;
+        self.verify_orbit(&y, stage, false)
     }
 
     // Strict verification uses VERIFY_RTOL. It decides whether a refinement
@@ -1434,17 +1453,22 @@ impl Circuit {
             return Ok((orbit, blocks.linear_solves));
         }
         let half = 0.5 * options.initial_amplitude;
-        let orbit = match oscillator.orbit(dc.clone(), first, half, &mut blocks) {
-            Err(e) if k > 1 && !is_fatal_osdi_error(&e) => {
-                let retry = if first == 1 { k } else { 1 };
-                blocks.factors.truncate(retry + 1);
-                blocks.extend(retry)?;
-                oscillator.orbit(dc, retry, half, &mut blocks)
-            }
-            result => result,
-        };
-        let orbit = match orbit {
-            Err(e) if truncated(&e) => {
+        let mut workspace = OscillatorWorkspace::default();
+        let (x, stage) =
+            match oscillator.orbit(dc.clone(), first, half, &mut blocks, &mut workspace) {
+                Err(e) if k > 1 && !is_fatal_osdi_error(&e) => {
+                    let retry = if first == 1 { k } else { 1 };
+                    blocks.factors.truncate(retry + 1);
+                    blocks.extend(retry)?;
+                    workspace = OscillatorWorkspace::default();
+                    oscillator.orbit(dc, retry, half, &mut blocks, &mut workspace)
+                }
+                result => result,
+            }?;
+        let orbit = match oscillator.certify(x, stage, &mut blocks, &mut workspace) {
+            // Changing the probe cannot certify an excessive tail on
+            // the user's selected output.
+            Err(e) if truncated(&e) && !e.to_string().contains("probe voltage tail") => {
                 return retry_peer(&oscillator.seed.shape, e, blocks.linear_solves)
             }
             other => other?,
@@ -2425,6 +2449,7 @@ mod tests {
             .check_kurokawa(&orbit, &mut blocks, &mut workspace)
             .unwrap_err();
         assert!(err.to_string().contains("susceptance slope"), "{err}");
+        assert!(!refinement_stalled(&err));
         Ok(())
     }
 }
