@@ -117,3 +117,22 @@ print vm(c)
         }
     }
 }
+
+#[test]
+fn foreach_expands_list_fields_and_preserves_quoted_scalars() {
+    for (value, count) in [
+        ("( 1k 2k 3k )", 3),
+        ("(1k,2k,3k)", 3),
+        ("( 1k 2k )", 2),
+        ("\"1k 2k 3k\"", 1),
+    ] {
+        let deck = format!("values\nV1 a 0 1\nR1 a 0 1k\n.control\nset vals = {value}\nforeach z $vals\necho point $z\nend\nop\n.endc\n.end");
+        let text = direct("a.sp", &deck, &[], 0);
+        assert_eq!(text.matches("point ").count(), count, "{text}");
+    }
+    let deck = "values\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n.control\nset vals = ( 1k 2k 3k )\nforeach z $vals\nalter r2 = $z\nop\nprint v(b)\nend\n.endc\n.end";
+    let out = direct("a.sp", deck, &[], 0);
+    let literal = deck.replace("$vals", "1k 2k 3k");
+    assert_eq!(out, direct("a.sp", &literal, &[], 0));
+    assert_eq!(out.matches("v(b)").count(), 3);
+}

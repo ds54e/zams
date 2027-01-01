@@ -536,6 +536,13 @@ impl Data {
     }
 }
 
+fn unquote_word(value: &str) -> &str {
+    match value.chars().next() {
+        Some(q @ ('\'' | '"')) => value[1..].strip_suffix(q).unwrap_or(value),
+        _ => value,
+    }
+}
+
 fn substitution_name(text: &str, vector: bool) -> &str {
     let len = text
         .bytes()
@@ -1174,6 +1181,12 @@ impl State {
 
     // Display commands need to know whether a substitution varies by plot.
     fn expand_output(&self, text: &str) -> Result<(String, bool)> {
+        self.expand_fields(text, false)
+    }
+
+    // Only foreach re-tokenizes substitutions as words. Keep the quotes
+    // around a scalar until that split, including when it contains spaces.
+    fn expand_fields(&self, text: &str, words: bool) -> Result<(String, bool)> {
         let mut local = false;
         let mut out = String::new();
         // Repeated substitutions can grow exponentially in just a few
@@ -1231,7 +1244,11 @@ impl State {
                 .get(&key.to_ascii_lowercase())
                 .filter(|_| !vector)
             {
-                append(value)?
+                if let Some(list) = value.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    append(list)?
+                } else {
+                    append(if words { value } else { unquote_word(value) })?
+                }
             } else if key.is_empty() && vector {
                 return Err("expected vector name after $&".into());
             } else if key.is_empty() {
@@ -1306,12 +1323,7 @@ impl State {
                     self.current = name;
                 }
                 _ if !value.is_empty() => {
-                    // Quotes group a single field, even when its contents
-                    // are empty. Subsequent substitutions use the contents.
-                    let value = match value.chars().next() {
-                        Some(q @ ('\'' | '"')) => value[1..].strip_suffix(q).unwrap_or(value),
-                        _ => value,
-                    };
+                    // Preserve list and scalar delimiters until substitution.
                     self.budget.reserve(0, 0, k.len() + value.len())?;
                     self.strings.insert(k.to_ascii_lowercase(), value.into());
                 }

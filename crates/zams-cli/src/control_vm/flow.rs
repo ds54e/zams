@@ -255,10 +255,11 @@ impl Flow {
             "foreach" => {
                 let (name, list) = cards::split(args);
                 let name = name.to_ascii_lowercase();
-                let list = vm.shared_expansion("foreach list", list)?;
+                let (list, _) =
+                    vm.shared_value("foreach list", |vm| vm.expand_fields(list, true))?;
                 let mut values = crate::front::comma_fields(&list)?
                     .into_iter()
-                    .map(str::to_owned)
+                    .map(|word| unquote_word(word).to_owned())
                     .collect::<Vec<_>>()
                     .into_iter();
                 let value = values.next().ok_or("foreach requires values")?;
