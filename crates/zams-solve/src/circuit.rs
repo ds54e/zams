@@ -24577,6 +24577,9 @@ impl Circuit {
     // eliminates all impulse amplitudes, retaining the weighted charge
     // constraints without mixing impulses into the finite state or rates.
     fn impulse_constraints(
+        &self,
+        x: &[f64],
+        initial_charge: &[f64],
         g: &Matrix,
         sources: &UicSources,
         charge: impl Fn(&[usize]) -> JumpEquation,
@@ -24586,6 +24589,23 @@ impl Circuit {
             for &(j, value) in g.row(i) {
                 if sources.impulse_columns[j] {
                     transpose.add(j, i, value);
+                }
+            }
+        }
+        // Integrate each Meyer rate column over the voltage jump before
+        // eliminating the impulse amplitudes. Keep the two plates paired.
+        for gate in self.meyer_gates() {
+            if !sources.impulse_columns[gate.nodes[4].0] {
+                continue;
+            }
+            let delta = gate.impulse_correction(initial_charge, x);
+            for (k, pin) in [0, 2, 3].into_iter().enumerate() {
+                let rate = gate.nodes[4 + k].0;
+                for (i, coefficient) in [(1, delta[k]), (pin, -delta[k])] {
+                    let node = self.core.representative(gate.nodes[i]);
+                    if node != GROUND {
+                        transpose.add(rate, node.0, coefficient);
+                    }
                 }
             }
         }
@@ -24874,7 +24894,13 @@ impl Circuit {
         };
         if let Some(sources) = target.sources {
             if !sources.impulse_columns.is_empty() {
-                equations.extend(Self::impulse_constraints(g, sources, charge_equation)?);
+                equations.extend(self.impulse_constraints(
+                    x,
+                    target.charge,
+                    g,
+                    sources,
+                    charge_equation,
+                )?);
             }
             for rows in &sources.supernodes {
                 equations.push(charge_equation(rows));

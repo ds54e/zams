@@ -791,11 +791,15 @@ impl Circuit {
                 }
             }
         }
-        // Hold the private Meyer rates at zero while solving the initial
-        // source and switch bias. Their Q targets would clamp Vg - Vpin.
-        for gate in self.meyer_gates() {
-            for &rate in &gate.nodes[4..] {
-                connect(rate, GROUND, true);
+        // Startup defers Meyer history to its first finite interval. At
+        // a voltage jump the rates instead transfer impulse charge between
+        // the physical terminals, including gates without overlap storage.
+        let meyer_jump = matches!(mode, VoltageProjection::VoltageJump) && self.has_meyer_gates();
+        if !meyer_jump {
+            for gate in self.meyer_gates() {
+                for &rate in &gate.nodes[4..] {
+                    connect(rate, GROUND, true);
+                }
             }
         }
         if event_trial {
@@ -813,7 +817,8 @@ impl Circuit {
                 })
             });
         if !event_trial
-            && (private_rate
+            && (meyer_jump
+                || private_rate
                 || ((core.controlled_sources != 0 || self.has_behavioral_sources())
                     && released
                         .iter()
@@ -823,8 +828,7 @@ impl Circuit {
             // A column occurring in Q cannot carry an impulse. A rate
             // row can have storage even though its column does not.
             let mut impulse_columns = vec![true; ground];
-            // Meyer rates stay held through this projection. Their impulse
-            // belongs to the first finite step, even alongside a ddt law.
+            // Startup holds cannot carry impulses.
             for &i in &holds.nodes {
                 impulse_columns[i] = false;
             }

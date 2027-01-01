@@ -676,8 +676,13 @@ impl MeyerGate {
     // them by physical terminal so a reversal cannot exchange the history.
     pub fn at_start(&self, bias: &[f64]) -> Self {
         let mut start = self.clone();
+        let x = self.model.terminals.map(|node| crate::voltage(bias, node));
+        start.initial = Some(self.fractions(x));
+        start
+    }
+
+    fn fractions(&self, x: [f64; 4]) -> [f64; 3] {
         let m = &self.model;
-        let x = m.terminals.map(|node| crate::voltage(bias, node));
         let sign = m.sign();
         let vds = sign * (x[0] - x[2]);
         let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
@@ -686,8 +691,32 @@ impl MeyerGate {
         for (pin, (fraction, ..)) in [d, s, 3].into_iter().zip(m.meyer_partition(u, vds.abs())) {
             initial[Self::rate_row(pin) - 4] = fraction;
         }
-        start.initial = Some(initial);
-        start
+        initial
+    }
+
+    // Only the impulse sees the integral of the partition along the edge.
+    // The finite post-edge KCL still uses the endpoint fractions. The three
+    // private charges store C*(Vpin - Vg), so use Vg as the voltage origin.
+    pub(crate) fn impulse_correction(&self, charge: &[f64], bias: &[f64]) -> [f64; 3] {
+        let m = &self.model;
+        let c = m.cox * m.w * m.l * m.multiplier;
+        let [d, s, b] = [4, 5, 6].map(|i| charge[self.nodes[i].0] / c);
+        let left = [d, 0., s, b];
+        let vg = crate::voltage(bias, self.nodes[1]);
+        let right = m.terminals.map(|node| crate::voltage(bias, node) - vg);
+        let end = self.fractions(right);
+        let mut delta = [0.; 3];
+        // Composite midpoint quadrature resolves cutoff, saturation and
+        // terminal reversal without differentiating a discontinuous slope.
+        const N: usize = 64;
+        for k in 0..N {
+            let t = (k as f64 + 0.5) / N as f64;
+            let f = self.fractions(std::array::from_fn(|i| left[i] + t * (right[i] - left[i])));
+            for i in 0..3 {
+                delta[i] += (f[i] - end[i]) / N as f64;
+            }
+        }
+        delta
     }
 
     // GAMMA changes the Meyer fractions only through overdrive. Reuse

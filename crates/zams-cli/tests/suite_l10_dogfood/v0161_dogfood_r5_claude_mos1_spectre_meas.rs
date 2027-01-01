@@ -1223,3 +1223,87 @@ op1 dc"
         close(column(&deck.run(&["op"]), "v(out)")[0], expected, 1e-7);
     }
 }
+
+#[test]
+fn issue_2184_meyer_charge_survives_voltage_steps() {
+    let rc = Deck::new(
+        "20k driving an inverted MOS1 gate
+.model n nmos level=1 vto=0.5 kp=50u tox=20n
+Vi i 0 pwl(0 1 1n 1 1n 3)
+R1 i g 20k
+M1 0 g 0 0 n w=100u l=1u
+.tran 10p 20n
+.meas tran t50 when v(g)=2 rise=1
+.meas tran v2n find v(g) at=2n
+.meas tran q integ i(Vi) from=1n to=20n
+.end",
+    );
+    // Vds=0 in strong inversion gives a constant Cox W L.
+    let cap = 3.9 * 8.854214871e-12 * 100e-6 * 1e-6 / 20e-9;
+    let tau = 20e3 * cap;
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let sample = |threads| {
+            let doc =
+                json::parse(&rc.run(&["sim", "--method", method, "--threads", threads, "--json"]));
+            let m = &doc["runs"].array()[0]["measurements"];
+            ["t50", "v2n", "q"].map(|k| m[k].number())
+        };
+        let row = sample("1");
+        assert_eq!(row.map(f64::to_bits), sample("4").map(f64::to_bits));
+        close(row[0], 1e-9 + tau * std::f64::consts::LN_2, 6e-12);
+        close(row[1], 3. - 2. * (-1e-9 / tau).exp(), 2e-3);
+        close(row[2], -2. * cap * (1. - (-19e-9 / tau).exp()), 1e-15);
+    }
+}
+
+#[test]
+fn issue_2184_meyer_voltage_step_shares_channel_charge_with_a_hold_capacitor() {
+    let sample = |end| {
+        let deck = Deck::new(&format!(
+            "MOS1 sample and hold
+.model n nmos level=1 vto=0.5 kp=200u tox=4n cgso=0.3n cgdo=0.3n
+Vg g 0 pwl(0 1.8 10n 1.8 {end} 0)
+Vin a 0 0.6
+M1 a g h 0 n w=10u l=0.18u
+Ch h 0 200f
+.tran 0.1n 40n
+.meas tran vh find v(h) at=39n
+.end"
+        ));
+        let doc = json::parse(&deck.run(&["sim", "--json"]));
+        doc["runs"].array()[0]["measurements"]["vh"].number()
+    };
+    let step = sample("10n");
+    // The path through the Meyer partition varies slightly during a
+    // finite ramp. ngspice-47 gives 0.5401 V for the vertical edge.
+    close(step, 0.5401, 0.005);
+    close(step, sample("10.000001n"), 0.005);
+}
+
+#[test]
+fn issue_2184_floating_gate_integrates_meyer_depletion_in_both_polarities() {
+    // At Vds=0 the bulk fraction contributes Vto²/(2 phi) below
+    // threshold and the channel ramp contributes phi/4. Above threshold
+    // the total fraction is unity. Integrate before sharing with the 20 fF.
+    let c = 3.9 * 8.854214871e-12 * 5e-6 * 1e-6 / 5e-9;
+    let offset = 0.5 - 0.5 * 0.5 / (2. * 0.6) - 0.6 / 4.;
+    let expected = (20e-15 * 3. + c * offset) / (20e-15 + c);
+    for (model, sign) in [("nmos", 1.), ("pmos", -1.)] {
+        let deck = Deck::new(&format!(
+            "Floating gate
+.model m {model} level=1 vto={} phi=0.6 kp=200u tox=5n
+Vi i 0 pwl(0 0 1n 0 1n {})
+C1 i g 20f
+M1 0 g 0 0 m w=5u l=1u
+.ic v(g)=0
+.tran 10p 3n uic
+.meas tran v2n find v(g) at=2n
+.end",
+            sign * 0.5,
+            sign * 3.
+        ));
+        let doc = json::parse(&deck.run(&["sim", "--json"]));
+        let v = doc["runs"].array()[0]["measurements"]["v2n"].number();
+        close(v, sign * expected, 2e-4);
+    }
+}
