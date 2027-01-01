@@ -151,6 +151,15 @@ impl CircuitBuilder {
         self.tline_with_copies(spec, 1.)
     }
 
+    /// Connect one lossless mode whose voltage is combined with other
+    /// modes at the physical conductors of a multiconductor line.
+    pub fn modal_tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
+        let line = self.tlines.len();
+        let currents = self.tline(spec)?;
+        self.tlines[line].modal = true;
+        Ok(currents)
+    }
+
     pub(crate) fn tline_with_copies(&mut self, mut spec: Tline, copies: f64) -> Result<[Node; 2]> {
         spec.z0 /= copies;
         let Tline {

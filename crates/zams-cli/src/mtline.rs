@@ -277,7 +277,7 @@ fn modal(b: &mut CircuitBuilder, ports: &[(Node, Node)], d: &RlgcLine) -> Result
             u
         });
         let delay_per_length = Scaled::new(slowness).mul(Scaled::new(lambda[mode].sqrt()));
-        b.tline(Tline {
+        b.modal_tline(Tline {
             p1: ends[0],
             n1: GROUND,
             p2: ends[1],
