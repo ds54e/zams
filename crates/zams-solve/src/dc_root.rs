@@ -17,43 +17,85 @@ pub(super) struct Report {
     pub index_two: bool,
 }
 
+// One DC audit may probe several rates on the same pattern. Keep the
+// matching, BTF/AMD order, scatter and factor storage local to that audit.
+struct RankPlan {
+    offsets: Vec<usize>,
+    columns: Vec<usize>,
+    scatter: Vec<usize>,
+    lu: GpLu,
+}
+
 // Scale both sides of each equation, then equilibrate columns. In
 // particular a femtosiemens diagonal is a unit pivot in its own row.
 // GP factors the actual nonzero pattern, never a dense rank surrogate.
 fn solve(a: &Matrix, rhs: &mut [f64]) -> Check<()> {
-    let n = a.dim();
+    solve_rows(rhs, a.nnz(), |i| a.row(i).iter().copied(), &mut None)
+}
+
+fn solve_rows<I: Iterator<Item = (usize, f64)>>(
+    rhs: &mut [f64],
+    nnz: usize,
+    row: impl Fn(usize) -> I,
+    plan: &mut Option<RankPlan>,
+) -> Check<()> {
+    let n = rhs.len();
     if n == 0 {
         return Ok(());
     }
     let mut col = vec![0_f64; n];
-    let mut values = Vec::with_capacity(a.nnz());
-    let mut columns = Vec::with_capacity(a.nnz());
+    let mut values = Vec::with_capacity(nnz);
+    let mut columns = Vec::with_capacity(nnz);
     let mut offsets = Vec::with_capacity(n + 1);
     offsets.push(0);
     for (i, b) in rhs.iter_mut().enumerate() {
-        let scale = a.row(i).iter().fold(0_f64, |s, &(_, v)| s.max(v.abs()));
-        if !scale.is_finite() || scale == 0. {
-            return Err("deficient DC row");
-        }
-        *b /= scale;
-        for &(j, v) in a.row(i) {
+        let start = values.len();
+        let mut scale = 0_f64;
+        for (j, v) in row(i) {
             if v != 0. {
-                let v = v / scale;
-                col[j] = col[j].max(v.abs());
+                scale = scale.max(v.abs());
                 columns.push(j);
                 values.push(v);
             }
         }
+        if !scale.is_finite() || scale == 0. {
+            return Err("deficient DC row");
+        }
+        *b /= scale;
+        for (&j, v) in columns[start..].iter().zip(&mut values[start..]) {
+            *v /= scale;
+            col[j] = col[j].max(v.abs());
+        }
         offsets.push(values.len());
     }
-    let map = CscPattern::from_csr(n, &offsets, &columns).map_err(|_| "invalid DC pattern")?;
+    // A cancellation can remove a different coordinate at each rate.
+    // Compare the entire unscaled nonzero pattern, even for equal nnz.
+    if plan
+        .as_ref()
+        .is_none_or(|p| p.offsets != offsets || p.columns != columns)
+    {
+        *plan = None;
+        let map = CscPattern::from_csr(n, &offsets, &columns).map_err(|_| "invalid DC pattern")?;
+        let lu = GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
+        *plan = Some(RankPlan {
+            offsets,
+            columns,
+            scatter: map.csr_to_csc,
+            lu,
+        });
+    }
+    let plan = plan.as_mut().unwrap();
     let mut numeric = vec![0.; values.len()];
-    for ((slot, j), v) in map.csr_to_csc.into_iter().zip(columns).zip(values) {
+    for ((&slot, &j), v) in plan.scatter.iter().zip(&plan.columns).zip(values) {
         numeric[slot] = v / col[j];
     }
-    let mut lu = GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
-    lu.factor(&numeric).map_err(|_| "singular DC pivot")?;
-    SparseLuBackend::solve(&lu, rhs, &mut vec![0.; n]);
+    // Reuse DFS reach only while the fresh pivot search (including tie
+    // breaking) agrees. A locked-pivot refactor could change the verdict.
+    plan.lu
+        .load(&numeric)
+        .and_then(|()| plan.lu.factor_fresh_loaded())
+        .map_err(|_| "singular DC pivot")?;
+    SparseLuBackend::solve(&plan.lu, rhs, &mut vec![0.; n]);
     for (d, s) in rhs.iter_mut().zip(col) {
         *d /= s;
         if !d.is_finite() {
@@ -76,85 +118,189 @@ impl Budget {
         Ok(())
     }
 
-    fn full_rank(&mut self, a: &Matrix) -> Check<bool> {
-        // An equilibrated scalar pivot needs no sparse factorization.
-        if a.dim() <= 1 {
-            return Ok(a.dim() == 0 || (a.get(0, 0).is_finite() && a.get(0, 0) != 0.));
+    // Charge a logical rank check even when an identical block was just
+    // checked. Scalar equilibrated pivots never require a factorization.
+    fn reserve_rank(&mut self, dim: usize) -> Check<()> {
+        if dim > 1 {
+            self.reserve()?;
         }
-        self.reserve()?;
-        Ok(solve(a, &mut vec![0.; a.dim()]).is_ok())
+        Ok(())
+    }
+
+    fn full_rank(&mut self, a: &Matrix) -> Check<bool> {
+        self.rank_rows(a.dim(), a.nnz(), |i| a.row(i).iter().copied(), &mut None)
+    }
+
+    fn rank_rows<I: Iterator<Item = (usize, f64)>>(
+        &mut self,
+        n: usize,
+        nnz: usize,
+        row: impl Fn(usize) -> I,
+        plan: &mut Option<RankPlan>,
+    ) -> Check<bool> {
+        self.reserve_rank(n)?;
+        if n <= 1 {
+            return Ok(n == 0 || row(0).any(|(j, v)| j == 0 && v.is_finite() && v != 0.));
+        }
+        Ok(solve_rows(&mut vec![0.; n], nnz, row, plan).is_ok())
     }
 }
 
 type Row = BTreeMap<usize, f64>;
 
-fn row(a: &Matrix, i: usize) -> Row {
-    a.row(i).iter().copied().filter(|&(_, v)| v != 0.).collect()
+// One scattered work row. Visit columns in the original order, but do
+// arithmetic by direct index even when a pivot has considerable fill.
+struct EliminationRow {
+    values: Vec<Option<f64>>,
+    pending: BinaryHeap<Reverse<usize>>,
 }
 
-fn subtract(dst: &mut Row, src: &Row, factor: f64) {
-    for (&j, &v) in src {
-        let old = dst.get(&j).copied().unwrap_or(0.);
-        let next = old - factor * v;
-        if next.abs() <= 32. * f64::EPSILON * old.abs() {
-            dst.remove(&j);
-        } else {
-            dst.insert(j, next);
+impl EliminationRow {
+    fn load(&mut self, entries: &[(usize, f64)]) {
+        debug_assert!(self.pending.is_empty());
+        for &(col, v) in entries {
+            if v != 0. {
+                self.pending.push(Reverse(col));
+                self.values[col] = Some(v);
+            }
         }
+    }
+
+    fn subtract(&mut self, src: &[(usize, f64)], factor: f64) {
+        for &(col, v) in src {
+            let slot = &mut self.values[col];
+            let old = slot.unwrap_or(0.);
+            let next = old - factor * v;
+            if next.abs() <= 32. * f64::EPSILON * old.abs() {
+                // Leave cancelled slots queued in case a later pivot
+                // restores them before the column is visited.
+                if slot.is_some() {
+                    *slot = Some(0.);
+                }
+            } else {
+                if slot.is_none() {
+                    self.pending.push(Reverse(col));
+                }
+                *slot = Some(next);
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<(usize, f64)> {
+        while let Some(Reverse(col)) = self.pending.pop() {
+            let v = self.values[col].take().unwrap();
+            if v != 0. {
+                return Some((col, v));
+            }
+        }
+        None
+    }
+
+    fn drain(&mut self) -> Vec<(usize, f64)> {
+        std::iter::from_fn(|| self.pop()).collect()
     }
 }
 
-// Sparse elimination on a deficient block only. For C, carry J through
-// the same row operations. The J rows left at zero C pivots are the
-// algebraic equations. Reduce their columns modulo the pivot rows of C
-// to obtain J_aa without materializing either nullspace basis.
+struct Pivot {
+    row: usize,
+    diagonal: f64,
+    tail: Vec<(usize, f64)>,
+}
+
+// The left elimination depends only on C. Record its multipliers instead
+// of propagating J into every pivot row (quadratic even on an RC chain).
+// Only zero C rows and their dependencies need the transformed J.
 fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
-    let mut pivots = BTreeMap::<usize, (Row, Row)>::new();
+    let n = a.dim();
+    let mut pivots: Vec<Option<Pivot>> = (0..n).map(|_| None).collect();
+    let mut steps = Vec::new();
     let mut algebraic = Vec::new();
-    for i in 0..a.dim() {
-        let mut r = row(a, i);
-        let mut j = carry.map_or_else(Row::new, |j| row(j, i));
+    let mut r = EliminationRow {
+        values: vec![None; n],
+        pending: Default::default(),
+    };
+    for i in 0..n {
+        r.load(a.row(i));
+        let mut ops = Vec::new();
         loop {
-            let Some((&col, &v)) = r.first_key_value() else {
-                algebraic.push(j);
+            let Some((col, v)) = r.pop() else {
+                algebraic.push(i);
                 if carry.is_none() && algebraic.len() > MAX_OPEN {
                     return Err("more than 64 deficient DC pivots");
                 }
                 break;
             };
-            let Some((p, q)) = pivots.get(&col) else {
-                pivots.insert(col, (r, j));
+            let Some(p) = &pivots[col] else {
+                pivots[col] = Some(Pivot {
+                    row: i,
+                    diagonal: v,
+                    tail: r.drain(),
+                });
                 break;
             };
-            let factor = v / p[&col];
+            let factor = v / p.diagonal;
             if !factor.is_finite() {
                 return Err("invalid sparse elimination pivot");
             }
-            subtract(&mut r, p, factor);
-            r.remove(&col);
-            subtract(&mut j, q, factor);
+            r.subtract(&p.tail, factor);
+            if carry.is_some() {
+                ops.push((p.row, factor));
+            }
+        }
+        if carry.is_some() {
+            steps.push(ops);
         }
     }
     let mut aa = Matrix::new(algebraic.len());
-    if carry.is_some() {
-        let mut next = 0;
-        let mut free = vec![0; a.dim()];
-        for (i, k) in free.iter_mut().enumerate() {
-            if !pivots.contains_key(&i) {
-                *k = next;
-                next += 1;
+    let Some(j) = carry.filter(|_| !algebraic.is_empty()) else {
+        return Ok(aa);
+    };
+
+    // Dependencies point to earlier rows. Count uses backwards, replay
+    // each needed row in the original arithmetic order, and release it
+    // after its last use. No dense nullspace basis is formed.
+    let mut uses = vec![0usize; n];
+    for &i in &algebraic {
+        uses[i] = 1;
+    }
+    for i in (0..n).rev() {
+        if uses[i] != 0 {
+            for &(src, _) in &steps[i] {
+                uses[src] += 1;
             }
         }
-        for (i, mut r) in algebraic.into_iter().enumerate() {
-            while let Some((col, v)) = r.pop_first() {
-                if let Some((p, _)) = pivots.get(&col) {
-                    subtract(&mut r, p, v / p[&col]);
-                    r.remove(&col);
-                } else {
-                    aa.add(i, free[col], v);
-                }
+    }
+    let mut free = vec![0; n];
+    for (k, col) in (0..n).filter(|&col| pivots[col].is_none()).enumerate() {
+        free[col] = k;
+    }
+    let mut rows = vec![Vec::new(); n];
+    let mut out = 0;
+    for (i, ops) in steps.into_iter().enumerate() {
+        if uses[i] == 0 {
+            continue;
+        }
+        r.load(j.row(i));
+        for (src, factor) in ops {
+            r.subtract(&rows[src], factor);
+            uses[src] -= 1;
+            if uses[src] == 0 {
+                rows[src] = Vec::new();
             }
         }
+        if algebraic.get(out) != Some(&i) {
+            rows[i] = r.drain();
+            continue;
+        }
+        // Reduce each algebraic row modulo the pivot rows of C.
+        while let Some((col, v)) = r.pop() {
+            if let Some(p) = &pivots[col] {
+                r.subtract(&p.tail, v / p.diagonal);
+            } else {
+                aa.add(out, free[col], v);
+            }
+        }
+        out += 1;
     }
     Ok(aa)
 }
@@ -165,33 +311,53 @@ fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
 // block in netlist order to rediscover this known deficiency.
 fn deficiency(g: &Matrix, budget: &mut Budget) -> Check<usize> {
     let empty: Vec<_> = (0..g.dim())
-        .filter(|&i| g.row(i).iter().all(|&(_, v)| v == 0.))
+        .map(|i| g.row(i).iter().all(|&(_, v)| v == 0.))
         .collect();
-    if empty.len() > MAX_OPEN {
+    let count = empty.iter().filter(|&&e| e).count();
+    if count > MAX_OPEN {
         return Err("more than 64 deficient DC pivots");
     }
-    if !empty.is_empty() {
-        let mut completed = g.clone();
-        for &i in &empty {
-            completed.replace_row(i, vec![(i, 1.)]);
-        }
-        if budget.full_rank(&completed)? {
-            return Ok(empty.len());
+    if count != 0 {
+        // Stream the unit completions into the private rank probe without
+        // cloning and unpacking the entire projected Jacobian.
+        let completed = |i: usize| g.row(i).iter().copied().chain(empty[i].then_some((i, 1.)));
+        if budget.rank_rows(g.dim(), g.nnz() + count, completed, &mut None)? {
+            return Ok(count);
         }
     }
     Ok(eliminate(g, None)?.dim())
 }
 
-fn pencil(j: &Matrix, c: &Matrix, budget: &mut Budget) -> Check<bool> {
+// Merge the sorted rows once. Each probe stamps J first and adds alpha*C
+// with the same rounding as Matrix::add_scaled, then equilibrates afresh.
+fn pencil(j: &Matrix, c: &Matrix, budget: &mut Budget) -> Check<()> {
+    let mut offsets = Vec::with_capacity(j.dim() + 1);
+    let mut entries = Vec::with_capacity(j.nnz() + c.nnz());
+    offsets.push(0);
+    for i in 0..j.dim() {
+        let mut cap = c.row(i).iter().copied().peekable();
+        for &(k, g) in j.row(i) {
+            while let Some((l, v)) = cap.next_if(|&(l, _)| l < k) {
+                entries.push((l, 0., v));
+            }
+            let v = cap.next_if(|&(l, _)| l == k).map_or(0., |(_, v)| v);
+            entries.push((k, g, v));
+        }
+        entries.extend(cap.map(|(l, v)| (l, 0., v)));
+        offsets.push(entries.len());
+    }
+    let mut plan = None;
     for alpha in PENCIL_RATES {
-        let mut a = Matrix::new(j.dim());
-        a.add_scaled(j, 1.);
-        a.add_scaled(c, alpha);
-        if !budget.full_rank(&a)? {
+        let row = |i: usize| {
+            entries[offsets[i]..offsets[i + 1]]
+                .iter()
+                .map(move |&(k, g, v)| (k, g + alpha * v))
+        };
+        if !budget.rank_rows(j.dim(), entries.len(), row, &mut plan)? {
             return Err("singular projected DC pencil");
         }
     }
-    Ok(!budget.full_rank(&eliminate(c, Some(j))?)?)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,7 +367,8 @@ fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
 
 fn classify(j: &Matrix, c: &Matrix, inductive: bool, budget: &mut Budget) -> Check<Report> {
     let mut report = Report::default();
-    if budget.full_rank(j)? && !inductive {
+    let full_rank = budget.full_rank(j)?;
+    if full_rank && !inductive {
         return Ok(report);
     }
     // A block must be independent in both operators. A capacitor can
@@ -220,6 +387,12 @@ fn classify(j: &Matrix, c: &Matrix, inductive: bool, budget: &mut Budget) -> Che
     for i in 0..j.dim() {
         blocks.entry(sets.root(i)).or_default().push(i);
     }
+    if blocks.len() == 1 {
+        // The block is the original matrix in its original row order.
+        budget.reserve_rank(j.dim())?;
+        classify_block(j, c, full_rank, budget, &mut report)?;
+        return Ok(report);
+    }
     let mut local = vec![usize::MAX; j.dim()];
     for ids in blocks.values() {
         for (k, &i) in ids.iter().enumerate() {
@@ -233,29 +406,48 @@ fn classify(j: &Matrix, c: &Matrix, inductive: bool, budget: &mut Budget) -> Che
             a
         };
         let g = block(j);
-        if !budget.full_rank(&g)? {
-            let k = deficiency(&g, budget)?;
-            report.open += k;
-            if report.open > MAX_OPEN {
-                return Err("more than 64 deficient DC pivots");
-            }
-            if k == 0 {
-                return Err("uncertified DC pivot");
-            }
-            report.index_two |= pencil(&g, &block(c), budget)?;
-        } else if inductive {
-            // An L/I cutset may have a nonsingular DC Jacobian but a
-            // deficient algebraic block. A regular pencil is a warning.
-            let cap = block(c);
-            if !budget.full_rank(&eliminate(&cap, Some(&g))?)? {
-                report.index_two |= pencil(&g, &cap, budget)?;
-            }
+        let full_rank = budget.full_rank(&g)?;
+        if !full_rank || inductive {
+            classify_block(&g, &block(c), full_rank, budget, &mut report)?;
         }
         for &i in ids {
             local[i] = usize::MAX;
         }
     }
     Ok(report)
+}
+
+// Called only for a deficient block or an inductive audit.
+fn classify_block(
+    g: &Matrix,
+    cap: &Matrix,
+    full_rank: bool,
+    budget: &mut Budget,
+    report: &mut Report,
+) -> Check<()> {
+    if !full_rank {
+        let k = deficiency(g, budget)?;
+        report.open += k;
+        if report.open > MAX_OPEN {
+            return Err("more than 64 deficient DC pivots");
+        }
+        if k == 0 {
+            return Err("uncertified DC pivot");
+        }
+        pencil(g, cap, budget)?;
+        report.index_two |= !budget.full_rank(&eliminate(cap, Some(g))?)?;
+    } else {
+        // An L/I cutset may have a nonsingular DC Jacobian but a
+        // deficient algebraic block. A regular pencil is a warning.
+        let aa = eliminate(cap, Some(g))?;
+        if !budget.full_rank(&aa)? {
+            pencil(g, cap, budget)?;
+            // The final algebraic check is identical to the one above.
+            budget.reserve_rank(aa.dim())?;
+            report.index_two = true;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1170,6 +1362,230 @@ mod tests {
         assert_eq!(report.open, 1);
         assert!(!report.index_two);
         assert_eq!(c.dc_stats().clean_open_modes, 1);
+        Ok(())
+    }
+
+    // Keep explicit zero slots, as in a packed projected Jacobian.
+    fn matrix<const N: usize>(rows: [[f64; N]; N]) -> Matrix {
+        let mut a = Matrix::new(N);
+        for (i, row) in rows.into_iter().enumerate() {
+            a.replace_row(i, row.into_iter().enumerate().collect());
+        }
+        a.freeze();
+        a
+    }
+
+    fn check_descriptor(
+        j: &Matrix,
+        c: &Matrix,
+        inductive: bool,
+        expected: Check<(usize, bool)>,
+        cost: u64,
+    ) {
+        for limit in 0..=cost + 1 {
+            let mut budget = Budget(limit);
+            let result = classify(j, c, inductive, &mut budget).map(|r| (r.open, r.index_two));
+            let verdict = if limit < cost {
+                Err("PTC factorization budget exhausted")
+            } else {
+                expected
+            };
+            assert_eq!(result, verdict, "limit={limit}");
+            assert_eq!(budget.0, limit.saturating_sub(cost));
+        }
+    }
+
+    #[test]
+    fn descriptor_ranks_and_logical_probe_costs() {
+        check_descriptor(
+            &matrix([[0.]]),
+            &matrix([[1e-15]]),
+            false,
+            Ok((1, false)),
+            0,
+        );
+        let laplacian = matrix([[1., -1.], [-1., 1.]]);
+        let grounded = matrix([[1., 0.], [0., 0.]]);
+        check_descriptor(
+            &matrix([[1., -1.], [-1., 2.]]),
+            &laplacian,
+            false,
+            Ok((0, false)),
+            1,
+        );
+        // An open gate versus a floating resistor with no explicit empty row.
+        check_descriptor(&grounded, &laplacian, false, Ok((1, false)), 5);
+        check_descriptor(&laplacian, &grounded, false, Ok((1, false)), 4);
+        check_descriptor(
+            &laplacian,
+            &laplacian,
+            false,
+            Err("singular projected DC pencil"),
+            3,
+        );
+
+        // det(J + s C) = -s, but J restricted to ker(C) is zero.
+        let j = matrix([[0., 1., 1.], [1., 0., 0.], [0., 0., 0.]]);
+        let c = matrix([[0., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+        check_descriptor(&j, &c, false, Ok((1, true)), 5);
+
+        // Full-rank inductive J. A conductance on the first algebraic
+        // coordinate removes the cutset and the need for the two rates.
+        let mut j = matrix([[0., 0., 1.], [0., 1., 1.], [1., 0., 0.]]);
+        let c = matrix([[0., 0., 0.], [0., 0., 0.], [0., 0., -1e-6]]);
+        check_descriptor(&j, &c, true, Ok((0, true)), 6);
+        j.add(0, 0, 1.);
+        check_descriptor(&j, &c, true, Ok((0, false)), 3);
+    }
+
+    #[test]
+    fn disconnected_capacitive_islands_and_open_limit() {
+        let islands = matrix([
+            [2., -1., 0., 0.],
+            [-1., 2., 0., 0.],
+            [0., 0., 2., -1.],
+            [0., 0., -1., 2.],
+        ]);
+        check_descriptor(&Matrix::new(4), &islands, false, Ok((4, false)), 9);
+        let mut c = Matrix::new(MAX_OPEN + 1);
+        for i in 0..c.dim() {
+            c.add(i, i, 2.);
+        }
+        let j = Matrix::new(c.dim());
+        let excess = Err("more than 64 deficient DC pivots");
+        check_descriptor(&j, &c, false, excess, 1);
+        for i in 1..c.dim() {
+            c.add(i, i - 1, -1.);
+            c.add(i - 1, i, -1.);
+        }
+        check_descriptor(&j, &c, false, excess, 2);
+    }
+
+    #[test]
+    fn algebraic_rows_replay_shared_pivots_and_restore_cancelled_entries() {
+        let c = matrix([
+            [2., 2., 0., -2., 0.],
+            [2., 4., 0., 0., 2.],
+            [2., 4., 0., 0., 2.],
+            [0., 2., 0., 2., 2.],
+            [0., 0., 0., 0., 0.],
+        ]);
+        // Rows 2 and 3 both use the transformed row 1. Its residual
+        // of 1 in column 3 falls below the relative cancellation cutoff.
+        // In row 2 column 2 cancels at pivot 0 and returns at pivot 1.
+        let j = matrix([
+            [0., 0., 1., 1e15, 0.],
+            [1., 0., 3., 1e15 + 1., 0.],
+            [2., 1., 1., 1e15, 1.],
+            [0., 2., 3., 1., 1.],
+            [0., 0., 0., 1., 0.],
+        ]);
+        let aa = eliminate(&c, Some(&j)).unwrap();
+        assert_eq!(aa.dim(), 3);
+        assert_eq!(aa.row(0), &[(0, -2.), (1, 1.), (2, 1.)]);
+        assert_eq!(aa.row(1), &[(0, 1.), (1, -3.), (2, -2.)]);
+        assert_eq!(aa.row(2), &[(1, 1.)]);
+    }
+
+    #[test]
+    fn pencil_matches_fresh_matrix_probes_at_zero_crossings() {
+        // The first row loses a different column at each rate, with the
+        // same nnz and row offsets. The second probe may become singular.
+        let c = matrix([[1., 1.], [0., 0.]]);
+        for second in [[1., 0.], [0., 1.], [1., 1.]] {
+            let j = matrix([[-1., -1e9], second]);
+            let mut fresh = Budget(2);
+            let expected = PENCIL_RATES.into_iter().try_for_each(|alpha| {
+                let mut a = Matrix::new(2);
+                a.add_scaled(&j, 1.);
+                a.add_scaled(&c, alpha);
+                if fresh.full_rank(&a)? {
+                    Ok(())
+                } else {
+                    Err("singular projected DC pencil")
+                }
+            });
+            let mut reused = Budget(2);
+            assert_eq!(pencil(&j, &c, &mut reused), expected);
+            assert_eq!(reused.0, fresh.0);
+        }
+    }
+
+    #[test]
+    fn reused_ordering_still_selects_fresh_numeric_pivots() {
+        let mut plan = None;
+        let mut previous = None;
+        for alpha in PENCIL_RATES {
+            let v = alpha * 1e-5;
+            let a = matrix([[1., v], [v, 1.]]);
+            let mut expected = [1., -3.];
+            let mut actual = expected;
+            solve(&a, &mut expected).unwrap();
+            solve_rows(
+                &mut actual,
+                a.nnz(),
+                |i| a.row(i).iter().copied(),
+                &mut plan,
+            )
+            .unwrap();
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+            let lu = &plan.as_ref().unwrap().lu;
+            if let Some((symbolic, pivots)) = previous {
+                assert!(Arc::ptr_eq(&symbolic, &lu.symbolic));
+                assert_ne!(pivots, lu.row_perm);
+            }
+            previous = Some((lu.symbolic.clone(), lu.row_perm.clone()));
+        }
+    }
+
+    #[test]
+    fn sparse_pex_pencil_with_two_open_gates_is_worker_invariant() -> Result<()> {
+        use crate::circuit::workspace_tests::ALLOCATIONS;
+
+        let mut b = CircuitBuilder::new();
+        let wire: Vec<_> = (0..2048).map(|i| b.node(&format!("rc{i}"))).collect();
+        b.resistor(wire[0], GROUND, 10.);
+        for (i, &node) in wire.iter().enumerate() {
+            b.capacitor(node, GROUND, 1e-16);
+            if i > 0 {
+                b.resistor(wire[i - 1], node, 2.);
+                b.capacitor(wire[i - 1], node, 1e-15);
+            }
+            if i >= 4 {
+                b.capacitor(wire[i - 4], node, 2e-16);
+            }
+        }
+        for i in [512, 1536] {
+            let gate = b.node(&format!("gate{i}"));
+            b.capacitor(gate, wire[i], 2e-15);
+            b.capacitor(gate, GROUND, 1e-15);
+        }
+        let circuit = b.build()?;
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            circuit.set_osdi_workers(workers);
+            let (j, c) = circuit.jacobians(0., &circuit.initial())?;
+            assert_eq!(j.dim(), 2050);
+            let stamps = [&j, &c].map(|a| {
+                (0..a.dim())
+                    .flat_map(|i| a.row(i).iter().map(move |&(k, v)| (i, k, v.to_bits())))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(reference.get_or_insert_with(|| stamps.clone()), &stamps);
+            let mut budget = Budget(5);
+            let start = std::time::Instant::now();
+            ALLOCATIONS.set(Some(0));
+            let report = classify(&j, &c, false, &mut budget).unwrap();
+            let count = ALLOCATIONS.replace(None).unwrap();
+            eprintln!(
+                "PEX classify {workers}T {:?}, {count} allocations",
+                start.elapsed()
+            );
+            // Guard against the quadratic carried map fill without a
+            // machine-dependent time limit on shared CI runners.
+            assert!(count < 64 * j.dim(), "{count} allocations");
+            assert_eq!((report.open, report.index_two, budget.0), (2, false, 0));
+        }
         Ok(())
     }
 
