@@ -436,19 +436,24 @@ fn collect(
 
 pub(crate) fn transient_config(
     deck: &crate::deck::LoadedDeck,
-    circuit: &zams_solve::Circuit,
+    circuit: &mut zams_solve::Circuit,
     trial: u64,
+    solver: &crate::solver_options::SolverOptions,
 ) -> Result<zams_solve::Config> {
     let (dt, stop) = deck.tran.ok_or("missing .tran")?;
     if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
         return Err("expected a positive finite .tran interval and stop time".into());
     }
-    let (mut config, _) = crate::solver_options::Surface::BatchPlan.measurement_config(
-        deck,
-        circuit,
+    let mut config = deck.noise_config(circuit, &Default::default(), stop)?;
+    circuit.set_adapter_mode(solver.preset.adapter_mode())?;
+    config.policy_inputs = super::deck_policy_inputs(deck)?;
+    solver.configure_analysis(&mut config);
+    circuit.set_reduced_preset(solver.preset.configure_steps(
+        &mut config,
+        deck.tran_max_step(),
         &Default::default(),
-        stop,
-    )?;
+    ));
+    super::configure_measurements(deck, circuit, stop, &mut config)?;
     config.observe_trajectory_hash = crate::outcome::json();
     super::noise::seed_trial(&mut config, trial);
     Ok(config)

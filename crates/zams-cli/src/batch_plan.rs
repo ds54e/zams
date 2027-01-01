@@ -6,6 +6,7 @@ use crate::{
     measure, outcome, output_path,
     result_envelope::{Report, Run},
     sim::control,
+    solver_options::{self, SolverOptions, Surface},
     wave::raw::{self, Encoding, Format, RawAnalysis, RawPlot, Request, Sample, Target},
     Exit, Result, Scratch,
 };
@@ -62,6 +63,7 @@ struct Options {
     output: Vec<(FileKind, PathBuf)>,
     ascii: bool,
     overrides: BTreeMap<String, String>,
+    transient: BTreeMap<String, String>,
 }
 
 impl Options {
@@ -94,6 +96,15 @@ impl Options {
                     }
                 }
                 "--raw-ascii" => self.ascii = true,
+                flag if solver_options::positional_sim_option(solver_options::MODE, flag) => {
+                    let value = args
+                        .next()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| format!("missing value for {flag}"))?;
+                    if self.transient.insert(flag.into(), value.into()).is_some() {
+                        return Err(format!("duplicate {flag}").into());
+                    }
+                }
                 "--temp" | "--set" | "--osdi" => {
                     let value = args
                         .next()
@@ -518,6 +529,7 @@ struct ControlCase {
 }
 
 struct BatchPlan {
+    solver: SolverOptions,
     search: Option<bisection::Search>,
     control_checks: Option<crate::compat::ControlChecks>,
     // Elaboration is deferred until each analysis and sweep point executes.
@@ -754,6 +766,8 @@ impl BatchPlan {
     }
 
     fn build(mut cards: Cards, opts: &Options) -> Result<Self> {
+        // Resolve once for all points, even if this deck has no transient.
+        let solver = Surface::BatchPlan.resolve(&opts.transient)?;
         let mut schedule = select_analyses(&mut cards)?;
         let search = bisection::Search::take(&mut cards)?;
         let mut steps: Vec<AnalysisPlan> = vec![];
@@ -1133,6 +1147,7 @@ impl BatchPlan {
             }
         }
         Ok(Self {
+            solver,
             failure: Exit::Input,
             options: opts.clone(),
             text: Default::default(),
@@ -1641,10 +1656,11 @@ impl BatchPlan {
                     }
                 }
                 if matches!(kind, Analysis::Tran | Analysis::Four) {
-                    let flags = Default::default();
-                    crate::solver_options::Surface::BatchPlan
-                        .resolve(&flags)?
-                        .configure_deck(&mut deck, &flags)?;
+                    if self.solver.preset == solver_options::Preset::Vx {
+                        crate::sim::noise::reject_unsupported(&deck, "--preset vx")?;
+                    }
+                    self.solver
+                        .configure_deck(&mut deck, &self.options.transient)?;
                 }
                 deck.retain_zero_capacitance =
                     kind == Analysis::Sens && deck.sens.as_ref().and_then(|s| s.sweep).is_some();
@@ -1850,6 +1866,7 @@ impl BatchPlan {
                     &mut run,
                     SolveContext {
                         plan: &plan,
+                        solver: &self.solver,
                         four: (&mut self.four, step.index, point),
                         json_file,
                         orbits: &mut self.orbits,
@@ -2138,6 +2155,7 @@ fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
 }
 
 struct SolveContext<'a> {
+    solver: &'a SolverOptions,
     json_file: bool,
     four: (&'a mut FourierBatch, usize, usize),
     orbits: &'a mut zams_solve::OrbitCache,
@@ -2191,6 +2209,7 @@ fn solve<'a>(
     run: &mut Run,
     SolveContext {
         plan,
+        solver,
         four: (four, index, point),
         json_file,
         workers,
@@ -2290,7 +2309,8 @@ fn solve<'a>(
             };
             let mut state = (table.is_some() || plots.iter().any(|p| p.bias.is_some()))
                 .then(|| circuit.initial());
-            let mut config = control::transient_config(deck, &circuit, trial.unwrap_or(0))?;
+            let mut config =
+                control::transient_config(deck, &mut circuit, trial.unwrap_or(0), solver)?;
             config.osdi_workers = workers;
             let mut projections = vm
                 .as_mut()
@@ -3088,6 +3108,13 @@ fn publish(
                 w.flush()?;
             }
             FileKind::Csv => {
+                // A standalone transient with solver flags has the sim CSV
+                // contract (print grid after t=0, full scientific precision).
+                // Preserve it without changing which analyses execute.
+                let sim_grid = group.len() == 1
+                    && group[0].analysis == RawAnalysis::Tran
+                    && report.runs.len() == 1
+                    && !opts.transient.is_empty();
                 // Form the union once. A mixed deck may change both axes and
                 // signal names between analyses and .alter cases.
                 let coordinates = group
@@ -3130,6 +3157,9 @@ fn publish(
                         *field = plot.coordinates.get(k).copied();
                     }
                     plot.numeric_rows(|row| {
+                        if sim_grid && row.first() == Some(&0.) {
+                            return Ok(());
+                        }
                         for (&i, &v) in positions.iter().zip(row) {
                             fields[i] = Some(v);
                         }
@@ -3138,7 +3168,11 @@ fn publish(
                                 write!(out, ",")?;
                             }
                             if let Some(x) = value {
-                                write!(out, "{x}")?;
+                                if sim_grid {
+                                    write!(out, "{x:.17e}")?;
+                                } else {
+                                    write!(out, "{x}")?;
+                                }
                             }
                         }
                         writeln!(out)?;

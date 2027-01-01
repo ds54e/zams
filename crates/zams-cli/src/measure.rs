@@ -2856,11 +2856,12 @@ R1 x 0 1k
             ),
         )?;
         let deck = crate::deck::load_deck(&file, &Default::default())?;
-        let circuit = deck.circuit()?;
+        let mut circuit = deck.circuit()?;
         let x = circuit.node("x").unwrap();
         let mut readings = start(&deck.measures, "tran", &circuit)?;
         let mut resets = Vec::new();
-        let config = crate::sim::control::transient_config(&deck, &circuit, 0)?;
+        let solver = crate::solver_options::Surface::BatchPlan.resolve(&Default::default())?;
+        let config = crate::sim::control::transient_config(&deck, &mut circuit, 0, &solver)?;
         crate::sim::control::transient(
             &deck,
             circuit,

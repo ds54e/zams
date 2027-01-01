@@ -141,21 +141,6 @@ use zams_solve::SpiceDeck;
 #[path = "../../../tools/zams-capi/src/lib.rs"]
 mod session_tests;
 
-// A positional deck with a transient solver option uses the same
-// parser, output validation and publication rules as sim --netlist.
-fn transient_preset_alias(args: &mut Vec<String>) {
-    let Some(i) = args.iter().position(|a| a != "--json") else {
-        return;
-    };
-    if batch_plan::deck_name(&args[i])
-        && args[i + 1..]
-            .iter()
-            .any(|a| solver_options::positional_sim_option(solver_options::MODE, a))
-    {
-        args.splice(i..i, ["sim".into(), "--netlist".into()]);
-    }
-}
-
 fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -209,7 +194,6 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
         det_cert::run(args)?;
         return Ok(ExitCode::SUCCESS);
     }
-    transient_preset_alias(&mut args);
     machine::prepare(&mut args)?;
     if let [cmd, path, digest, options @ ..] = args.as_slice() {
         if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {
@@ -530,11 +514,10 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     CLI_PROCESS
         .set(redirect_stdout)
         .expect("one CLI invocation per process");
-    let mut args: Vec<_> = env::args_os()
+    let args: Vec<_> = env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    transient_preset_alias(&mut args);
     let json = args.iter().any(|arg| arg == "--json");
     let (files, reports) = if analysis::passive_step::handles(&args) || det_cert::handles(&args) {
         (false, Vec::new())

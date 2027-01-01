@@ -273,3 +273,68 @@ fn passive_ratings_require_explicit_arithmetic() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn positional_solver_options_preserve_the_analysis_schedule() {
+    let source = "mixed\nV1 in 0 dc 1 ac 1 pulse(0 1 0 1n 1n 50n 100n)\nR1 in a 1k\nC1 a 0 10p";
+    let ac = ".ac dec 10 1meg 1g\n.meas ac bw when vdb(a)=-3 fall=1";
+    let mixed = format!("{source}\n.op\n.dc V1 0 1 1\n{ac}\n.noise v(a) V1 dec 1 1k 10k\n.tran 1n 100n\n.meas tran t50 when v(a)=0.5 rise=1\n.end");
+    let controls = format!("{source}\n.control\nforeach rv 1k 2k\nalter r1 = $rv\ntran 0.1n 50n\nmeas tran t50 when v(a)=0.5 rise=1\nend\n.endc\n.end");
+    for (deck, count) in [
+        (&mixed, 5),
+        (&format!("{source}\n{ac}\n.end"), 1),
+        (&controls, 2),
+    ] {
+        let baseline = super::json::parse(&direct("a.sp", deck, &["--json"], 0));
+        let reference = baseline["runs"].array();
+        assert_eq!(reference.len(), count);
+        for (flag, value) in [
+            ("--preset", "cx"),
+            ("--reltol", "1e-5"),
+            ("--method", "gear"),
+        ] {
+            let actual = super::json::parse(&direct("a.sp", deck, &[flag, value, "--json"], 0));
+            let runs = actual["runs"].array();
+            assert_eq!(runs.len(), count);
+            for (run, previous) in runs.iter().zip(reference) {
+                assert_eq!(run["analysis"].string(), previous["analysis"].string());
+                if run["analysis"].string() == "ac" {
+                    assert_eq!(
+                        run["measurements"]["bw"].number(),
+                        previous["measurements"]["bw"].number()
+                    );
+                } else if run["analysis"].string() == "tran" {
+                    let delay = run["measurements"]["t50"].number();
+                    assert!(delay > 7e-9 && delay < 15e-9);
+                    if flag == "--preset" {
+                        assert_eq!(delay, previous["measurements"]["t50"].number());
+                    }
+                    if flag == "--reltol" {
+                        assert_ne!(delay, previous["measurements"]["t50"].number());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn positional_preset_is_bit_identical_across_thread_counts() {
+    let dir = super::scratch("threads");
+    fs::write(dir.join("a.sp"),"deck\nV1 in 0 1 ac 1\nR1 in x 1k\nC1 x 0 1p\n.ac dec 2 1k 1meg\n.tran 1n 10n\n.meas tran vx max v(x)\n.end").unwrap();
+    let simulate = |threads| {
+        let out = run(
+            &dir,
+            &["a.sp", "--preset", "cx", "--threads", threads, "--json"],
+            0,
+        );
+        let doc = super::json::parse(&out);
+        assert_eq!(
+            doc["resolved_policy"]["permanent_shunt_siemens"].number(),
+            0.
+        );
+        super::result::serial_provenance(&out)
+    };
+    assert_eq!(simulate("1"), simulate("4"));
+    fs::remove_dir_all(dir).unwrap();
+}

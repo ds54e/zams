@@ -1966,12 +1966,7 @@ fn run_with_stats(
                 return Err(crate::Exit::Usage.error("missing --probe"));
             }
             let mut config = deck.noise_config(&circuit, &flags, stop)?;
-            circuit.set_adapter_mode(match preset {
-                Preset::Cx => zams_api::AdapterMode::Off,
-                Preset::Ax => zams_api::AdapterMode::Ax,
-                Preset::Mx => zams_api::AdapterMode::Mx,
-                Preset::Vx => zams_api::AdapterMode::Vx,
-            })?;
+            circuit.set_adapter_mode(preset.adapter_mode())?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
             solver.configure_policy(&mut config);
             config.policy_inputs = zams_solve::PolicyInputs {

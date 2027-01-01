@@ -30,8 +30,8 @@ pub(crate) enum Surface {
 use Surface::*;
 
 impl Surface {
-    // A positional deck with a preset is dispatched through sim. Study sim
-    // also forwards the full grammar. MC --method selects a sampling scheme.
+    // Positional decks and study sim accept the full transient grammar.
+    // MC --method selects a sampling scheme.
     fn full(self) -> bool {
         matches!(self, Sim | Study | BatchPlan)
     }
@@ -146,6 +146,15 @@ fn expanded_reltol(preset: ErrPreset) -> f64 {
 }
 
 impl Preset {
+    pub(crate) fn adapter_mode(self) -> zams_api::AdapterMode {
+        match self {
+            Self::Cx => zams_api::AdapterMode::Off,
+            Self::Ax => zams_api::AdapterMode::Ax,
+            Self::Mx => zams_api::AdapterMode::Mx,
+            Self::Vx => zams_api::AdapterMode::Vx,
+        }
+    }
+
     pub(crate) fn parse(
         mode: ResolutionMode,
         surface: Surface,
