@@ -191,3 +191,61 @@ R2 out 0 {rl}
         ledgers
     });
 }
+
+#[test]
+fn issue_2301_fork_restamps_numeric_fields_and_preserves_startup() {
+    const RC: &str = "RC at 1 V, the capacitance changes at 1 us
+.param c=1n
+V1 in 0 1
+R1 in out 1k
+C1 out 0 {c}
+.tran 10n 3u
+.end";
+    parity(|case| {
+        let args = [
+            "fork",
+            "campaign",
+            "rc.sp",
+            "--at",
+            "1u",
+            "--branch",
+            "c=2n",
+            "--probe",
+            "v(out)",
+            "--verify-cold",
+            "--json",
+        ];
+        let solve = |deck: &str| {
+            case.put("rc.sp", deck);
+            let out = case.run(&args, 0);
+            let doc = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(doc["status"].string(), "PASS");
+            let run = &doc["runs"].array()[0];
+            (
+                run["final_v"].number().to_bits(),
+                run["waveform_sha256"].string().to_owned(),
+            )
+        };
+        let plain = solve(RC);
+        // Charge conservation halves the voltage, followed by one RC time constant.
+        let expected = 1. - 0.5 * (-1_f64).exp();
+        assert!((f64::from_bits(plain.0) - expected).abs() < 1e-6);
+        for value in ["{c} ic=0.1", "{c} tc1=0", "c={c}", "c={c} ic=0.1 tc1=0"] {
+            assert_eq!(solve(&RC.replace("{c}", value)), plain, "{value}");
+        }
+        let diode = solve(&RC.replace(
+            "C1 out 0 {c}",
+            "C1 out 0 1n\n.model dm d(is=1e-14)\nD1 out 0 dm {c*1e9}",
+        ));
+        let sheet = solve(&RC.replace(
+            "R1 in out 1k\nC1 out 0 {c}",
+            ".model rm r(rsh=100)\nR1 in out rm l={c*1e4} w=1u\nR2 out 0 1k\nC1 out 0 1n",
+        ));
+        assert!((0.33..0.36).contains(&f64::from_bits(sheet.0)));
+        assert!((0.5..0.7).contains(&f64::from_bits(diode.0)));
+        case.put("rc.sp", &RC.replace("{c}", "1n ic={c*1e8}"));
+        let rejected = case.run(&args, 3);
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("startup conditions"));
+        (plain, diode, sheet)
+    });
+}

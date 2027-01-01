@@ -113,26 +113,51 @@ impl SpiceDeck {
                     && a.nodes == b.nodes
                     && match a.kind {
                         'v' | 'i' => true,
-                        'r' if a.args.len() == b.args.len() => {
-                            // A positional value or model can precede the
-                            // instance pairs. Only the resistance may change.
-                            a.args.iter().zip(&b.args).enumerate().all(|(i, (x, y))| {
-                                x == y
-                                    || (!(a.args.len() - i).is_multiple_of(2)
-                                        && (i == 0 || a.args[i - 1] == "r")
-                                        && crate::expr::stamp_number(x).is_ok()
-                                        && crate::expr::stamp_number(y).is_ok())
-                            })
-                        }
-                        'c' if a.args.len() == 1 && b.args.len() == 1 => {
-                            a.args == b.args
-                                || [a, b]
-                                    .iter()
-                                    .all(|e| crate::expr::stamp_number(&e.args[0]).is_ok())
-                        }
+                        'r' | 'c' | 'd' => self.same_instance_layout(a.kind, &a.args, &b.args),
                         'm' | 'n' => a.args.first() == b.args.first(),
                         _ => a.args == b.args,
                     }
+            })
+    }
+
+    // Resolved R/C cards have an optional positional value or model,
+    // followed by key/value pairs. Model diodes normalize area to a pair.
+    // Keep selectors and startup fields (notably IC and OFF) identical.
+    fn same_instance_layout(&self, kind: char, a: &[String], b: &[String]) -> bool {
+        if a == b {
+            return true;
+        }
+        if a.len() != b.len() {
+            return false;
+        }
+        let numeric = |x: &str, y: &str| {
+            crate::expr::stamp_number(x).is_ok() && crate::expr::stamp_number(y).is_ok()
+        };
+        let (head, fields) = a.split_at(a.len() % 2);
+        let (other, edits) = b.split_at(head.len());
+        if let ([x], [y]) = (head, other) {
+            if x != y
+                && (kind == 'd'
+                    || self.models.contains_key(x)
+                    || self.models.contains_key(y)
+                    || !numeric(x, y))
+            {
+                return false;
+            }
+        }
+        let editable = |key: &str| {
+            matches!(
+                (kind, key),
+                ('r', "r" | "l" | "w") | ('c', "c" | "cap" | "l" | "w") | ('d', "area")
+            )
+        };
+        fields
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(edits.as_chunks::<2>().0)
+            .all(|([key, value], [other_key, edit])| {
+                key == other_key && (value == edit || (editable(key) && numeric(value, edit)))
             })
     }
 
