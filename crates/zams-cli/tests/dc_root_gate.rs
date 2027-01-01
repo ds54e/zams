@@ -220,6 +220,42 @@ fn singular_load_starts_on_the_conducting_supply_branch() {
 }
 
 #[test]
+fn series_junctions_seed_an_isolated_midpoint_and_singular_load() {
+    // Zero device GMIN isolates mid. With default GMIN and no bleeder
+    // the unloaded solve instead puts both junctions at zero drop.
+    for (options, bleeder, conductance) in [
+        (".option gmin=0", "R1 b 0 1k", 1e-3),
+        (".option gmin=0", "", 0.),
+        ("", "", 0.),
+    ] {
+        let rows = dc(
+            &format!(
+                "{options}
+V1 a 0 10
+D1 a mid dm
+D2 mid b dm
+{bleeder}
+B1 b 0 I=10/v(b)
+.model dm d
+.dc V1 8 12 1"
+            ),
+            "v(mid),v(b),i(v1)",
+        );
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let (supply, mid, b, current) = (row[0], row[1], row[2], row[3]);
+            // Equal drops on the conducting branch and full-load KCL.
+            assert!((0.8..0.9).contains(&(supply - mid)), "{row:?}");
+            assert!((supply - mid - (mid - b)).abs() < 1e-8, "{row:?}");
+            assert!(
+                (current + b * conductance + 10. / b).abs() < 1e-8,
+                "{row:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn held_comparator_releases_to_either_clamp() {
     for gain in [2e3, 5e3, 1e5, 1e6] {
         for hint in [-5., 0.1, 5.] {

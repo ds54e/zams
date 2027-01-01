@@ -2113,6 +2113,15 @@ impl Circuit {
         }
     }
 
+    fn visit_dc_junctions(&self, mut visit: impl FnMut(Node, Node, f64, f64)) {
+        for d in &self.core.diodes {
+            visit(d.p, d.n, d.unit_isat, d.vt);
+        }
+        for device in &self.core.devices {
+            device.0.dc_junctions(&mut visit);
+        }
+    }
+
     // Newton's pnjlim needs a previous iterate. Before even the first
     // residual sample, bound forward bias at the junction's critical voltage.
     // Move only offending terminals toward zero. In particular, a bad hint
@@ -2120,7 +2129,7 @@ impl Circuit {
     fn limit_dc_seed(&self, x: &mut [f64]) {
         loop {
             let mut changed = false;
-            let mut limit = |p, n, isat: f64, vt: f64| {
+            self.visit_dc_junctions(|p, n, isat, vt| {
                 let a = voltage(x, p);
                 let b = voltage(x, n);
                 if a <= b || isat <= 0. {
@@ -2150,13 +2159,7 @@ impl Circuit {
                     x[n.0] = low;
                     changed = true;
                 }
-            };
-            for d in &self.core.diodes {
-                limit(d.p, d.n, d.unit_isat, d.vt);
-            }
-            for device in &self.core.devices {
-                device.0.dc_junctions(&mut limit);
-            }
+            });
             // A changed cathode can expose another junction in a stack.
             if !changed {
                 break;
@@ -2188,6 +2191,54 @@ impl Circuit {
             }
             hints
         })
+    }
+
+    fn junction_bias_matrix(
+        &self,
+        rhs: &[f64],
+        controls: &[bool],
+        singular: bool,
+    ) -> Option<Matrix> {
+        // Without a bleeder the load may be tied to the supply solely
+        // through junction GMIN. That gives the unloaded solve zero drop
+        // across the entire string, even when it is invertible.
+        let gmin = self.core.diode_gmin;
+        let mut open_loads = Vec::new();
+        self.visit_dc_junctions(|p, n, _, _| {
+            for (node, other) in [(p, n), (n, p)] {
+                let i = node.0;
+                if node != GROUND
+                    && controls[i]
+                    && rhs[i] == 0.
+                    && self.core.g.row(i).iter().all(|&(j, g)| {
+                        g == 0. || (j == i && g == gmin) || (j == other.0 && g == -gmin)
+                    })
+                {
+                    open_loads.push(i);
+                }
+            }
+        });
+        if !singular && open_loads.is_empty() {
+            return None;
+        }
+        // Opening a diode string can isolate its interior nodes.
+        // Use weak junction contacts (1 nA at each critical drop)
+        // to divide the available voltage in proportion to the drops.
+        // This trial only selects junctions for the fresh solve below.
+        let mut trial = None;
+        self.visit_dc_junctions(|p, n, isat, vt| {
+            let drop = crate::device::junction_critical(isat, vt);
+            if drop > 0. && drop.is_finite() {
+                let matrix = trial.get_or_insert_with(|| Matrix::clone(&self.core.g));
+                contact(matrix, p, n, 1e-9 / drop, true);
+            }
+        });
+        let mut trial = trial?;
+        // Hold the open load at its initial zero for this estimate only.
+        for i in open_loads {
+            trial.replace_row(i, vec![(i, 1.)]);
+        }
+        Some(trial)
     }
 
     // At zero bias even a finite current (e.g. sqrt(V)) can have a
@@ -2234,8 +2285,11 @@ impl Circuit {
         let mut w = self.workspace.lock().unwrap();
         w.mode = DC_MODE;
         w.stamp_sources(self, t, Equation::Dc(terms));
-        let Some((bias, _)) = dc_linear_solve(&self.core.g, &w.rhs, &Backend::Auto, w.workers)
-        else {
+        let unloaded = dc_linear_solve(&self.core.g, &w.rhs, &Backend::Auto, w.workers);
+        let trial = self
+            .junction_bias_matrix(&w.rhs, &controls, unloaded.is_none())
+            .and_then(|matrix| dc_linear_solve(&matrix, &w.rhs, &Backend::Auto, w.workers));
+        let Some((bias, _)) = trial.as_ref().or(unloaded.as_ref()) else {
             return;
         };
         // An open junction can hide the supply from the unloaded
@@ -2244,9 +2298,9 @@ impl Circuit {
         // also propagates through series access resistors on either side.
         let mut path = None;
         let mut terminals = vec![];
-        let mut forward = |p, n, isat: f64, vt: f64| {
+        self.visit_dc_junctions(|p, n, isat, vt| {
             let drop = crate::device::junction_critical(isat, vt);
-            if drop > 0. && voltage(&bias, p) - voltage(&bias, n) > drop {
+            if drop > 0. && voltage(bias, p) - voltage(bias, n) > drop {
                 terminals.extend([p, n]);
                 let (matrix, rhs) =
                     path.get_or_insert_with(|| (Matrix::clone(&self.core.g), w.rhs.clone()));
@@ -2256,13 +2310,7 @@ impl Circuit {
                 inject(rhs, p, g * drop);
                 inject(rhs, n, -g * drop);
             }
-        };
-        for d in &self.core.diodes {
-            forward(d.p, d.n, d.unit_isat, d.vt);
-        }
-        for d in &self.core.devices {
-            d.0.dc_junctions(&mut forward);
-        }
+        });
         let bias = if let Some((loaded, _)) =
             path.and_then(|(matrix, rhs)| dc_linear_solve(&matrix, &rhs, &Backend::Auto, w.workers))
         {
@@ -2277,8 +2325,10 @@ impl Circuit {
                 }
             }
             loaded
-        } else {
+        } else if let Some((bias, _)) = unloaded {
             bias
+        } else {
+            return;
         };
         drop(w);
         for &i in &self.core.dc_voltage_rows {
