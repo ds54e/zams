@@ -696,6 +696,32 @@ fn issue_2273_quadrature_follows_the_loaded_source() -> crate::Result<()> {
 }
 
 #[test]
+fn issue_2273_substrate_leakage_keeps_the_return_current_check() -> crate::Result<()> {
+    for (gmin, substrate, extra, grounded) in [
+        ("1u", "0", "", true),
+        ("0", "0", "", false),
+        ("1u", "vee", "", false),
+        ("1u", "sub", "Rsub sub 0 1k", true),
+    ] {
+        let c = crate::parse_netlist(&format!(
+            ".options gmin={gmin}
+             Vss vee 0 -5
+             Vcc vcc vee 5
+             Vin i vee pulse(0 3 1u 0.1u 0.1u 2u 5u)
+             Rb i b 1k
+             Rc vcc c 1k
+             Q1 c b vee {substrate} q
+             .model q npn(iss=0 cjs=0)
+             {extra}"
+        ))?;
+        let rows = c.prescribed_current_rows();
+        let ret = (c.node("vee").unwrap().0, c.branch("vss").unwrap().0);
+        assert_eq!(rows.contains(&ret), grounded, "gmin={gmin} sub={substrate}");
+    }
+    Ok(())
+}
+
+#[test]
 fn issue_2308_only_floating_storage_cancels_in_the_return() -> crate::Result<()> {
     for (plate, grounded) in [("ref", false), ("0", true)] {
         let c = crate::parse_netlist(&format!(

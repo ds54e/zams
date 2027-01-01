@@ -1,5 +1,5 @@
 //! Single-state charge and flux. Only the upper limit is a circuit input.
-use super::{is_comparison, knots, Bounds, Expr};
+use super::{detmath, is_comparison, knots, Bounds, Expr};
 use crate::devices::affine_law;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -29,7 +29,6 @@ pub struct Integral {
     guards: Vec<Expr>,
     rounding: Vec<Expr>,
     cubic: bool,
-    monotone: bool,
     cells: OnceLock<Mutex<Cells>>,
     prefixes: OnceLock<Mutex<Prefixes>>,
     #[cfg(test)]
@@ -82,24 +81,43 @@ fn piecewise_cubic(expr: &Expr) -> bool {
     }
 }
 
-// A single path from the state through monotone functions cannot
-// hide an interior peak. An affine absolute value is split at its
-// zero by the knot plan. Reciprocals require a finite enclosure.
-fn monotone_segments(expr: &Expr) -> bool {
-    match expr {
-        Expr::Number(_) | Expr::Input(_) => true,
-        Expr::Neg(x) => monotone_segments(x),
-        Expr::Op(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
-            (a.independent(false) && monotone_segments(b))
-                || (b.independent(false) && monotone_segments(a))
+// Bound the variation of an analytic extension on |z - x| <= radius.
+// Return (f(x), upper bound on |f(z) - f(x)|). A pole, branch cut or
+// unsupported operation leaves the tail on the fixed dyadic grid.
+fn analytic_disk(expr: &Expr, x: f64, radius: f64) -> Option<(f64, f64)> {
+    let disk = |e| analytic_disk(e, x, radius);
+    let (value, variation) = match expr {
+        Expr::Number(v) => (*v, 0.),
+        Expr::Input(_) => (x, radius),
+        Expr::Neg(e) => {
+            let (v, r) = disk(e)?;
+            (-v, r)
         }
-        Expr::Call(f, args) => match f.as_str() {
-            "abs" => affine_law(&args[0]),
-            "exp" | "sqrt" | "tanh" => monotone_segments(&args[0]),
-            _ => false,
-        },
-        _ => false,
-    }
+        Expr::Op(op, left, right) => {
+            let (a, r) = disk(left)?;
+            let (b, s) = disk(right)?;
+            match op.as_str() {
+                "+" => (a + b, r + s),
+                "-" => (a - b, r + s),
+                "*" => (a * b, r * (b.abs() + s) + a.abs() * s),
+                "/" if b.abs() > s => (a / b, (r + (a / b).abs() * s) / (b.abs() - s)),
+                _ => return None,
+            }
+        }
+        Expr::Call(f, args) => {
+            let (a, r) = disk(args.first()?)?;
+            match f.as_str() {
+                "abs" if a.abs() > r => (a.abs(), r),
+                "sqrt" if a > r => (a.sqrt(), r / a.sqrt()),
+                "exp" => (detmath::exp(a), r * detmath::exp(a + r)),
+                // |cosh(z)| >= cos(0.5) throughout this strip.
+                "tanh" if r <= 0.5 => (detmath::tanh(a), 2. * r),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (value.is_finite() && variation.is_finite()).then_some((value, variation))
 }
 
 impl Integral {
@@ -124,14 +142,12 @@ impl Integral {
         });
         knots::sort_unique(&mut knots);
         let cubic = piecewise_cubic(&coefficient);
-        let monotone = !cubic && monotone_segments(&coefficient);
         Self {
             coefficient,
             knots,
             guards,
             rounding,
             cubic,
-            monotone,
             cells: OnceLock::new(),
             prefixes: OnceLock::new(),
             #[cfg(test)]
@@ -220,33 +236,41 @@ impl Integral {
             while a >= 32. * width {
                 width *= 2.;
             }
-            let mut b = (a + width).min(f64::MAX);
-            let full = b <= end;
-            if !full
-                && self.monotone
-                && self
-                    .coefficient
-                    .bounds(&|_| Bounds::hull(sign * a, sign * end), Bounds::point(0.))
-                    .is_some_and(|r| r.lo.is_finite() && r.hi.is_finite())
-            {
-                // Integrate the remaining interval once with the same
-                // adaptive error and enclosure checks as a full cell.
-                b = end;
-            } else {
-                // Keep fixed dyadic samples for general laws. Moving
-                // the nodes can miss a localized feature on a slope.
-                while b > end {
-                    b = a.midpoint(b);
-                }
+            let b = (a + width).min(f64::MAX);
+            if b > end {
+                break;
             }
             sum = self.cell(sign * a, sign * b, sum, budget)?;
-            if full {
-                let mut cache = prefixes.lock().unwrap();
-                if cache.borders.len() < 512 {
-                    cache.borders.insert(key(b), (sum, *budget));
-                }
+            let mut cache = prefixes.lock().unwrap();
+            if cache.borders.len() < 512 {
+                cache.borders.insert(key(b), (sum, *budget));
             }
             a = b;
+        }
+        if a < end {
+            // The 7-point rule is exact through degree 11. On a disk
+            // 32 times the panel radius, Cauchy's estimate bounds the
+            // Taylor remainder by variation * 32^-12 / (1 - 1/32).
+            // Both the integral and the positive-weight rule applied to
+            // that remainder must fit well below the prefix tolerance.
+            let length = end - a;
+            if sum != 0.
+                && analytic_disk(&self.coefficient, sign * a.midpoint(end), 16. * length)
+                    .is_some_and(|(_, variation)| length * variation <= sum.abs())
+            {
+                sum = self.cell(sign * a, sign * end, sum, budget)?;
+            } else {
+                // Monotonicity alone cannot exclude a steep transition
+                // between samples. Keep every remaining panel dyadic.
+                while a < end {
+                    let mut b = (a + width).min(f64::MAX);
+                    while b > end {
+                        b = a.midpoint(b);
+                    }
+                    sum = self.cell(sign * a, sign * b, sum, budget)?;
+                    a = b;
+                }
+            }
         }
         let mut cache = prefixes.lock().unwrap();
         if cache.recent.len() == 8 {
@@ -385,7 +409,6 @@ fn crossings(
 
 #[test]
 fn issue_1406_smooth_laws_have_bounds_and_integrate_within_budget() -> crate::Result<()> {
-    use super::detmath;
     let v = 0.75_f64;
     let log_area = (1. + v) * detmath::log1p(v) - v;
     let asin_area = v * detmath::asin(v) + (1. - v * v).sqrt() - 1.;
@@ -484,6 +507,27 @@ fn fixed_panels_preserve_narrow_peaks_and_endpoint_slopes() -> crate::Result<()>
 }
 
 #[test]
+fn issue_2389_steep_capacitance_preserves_charge_across_the_tail() -> crate::Result<()> {
+    let mut coefficient = Expr::parse("1n*sqrt(1/(1+3*exp(8000*(x-0.0859375))))")?;
+    coefficient.bind(&mut |_| Ok(Expr::Input(0)))?;
+    let law = Integral::new(coefficient);
+    // The transition falls on the midpoint of the partial cell. Both
+    // quadrature rules can agree on the wrong area by symmetry.
+    let v = 0.109375;
+    let primitive = |x: f64| {
+        -1e-9 / 4000. * detmath::asinh(detmath::exp(4000. * (0.0859375 - x)) / 3_f64.sqrt())
+    };
+    let charge = law.integrate(v)?;
+    for x in [v, v - 1e-10, v + 1e-10] {
+        let expected = primitive(x) - primitive(0.);
+        let q = law.integrate(x)?;
+        assert!((q - expected).abs() < 1e-23, "Q({x}) = {q} vs {expected}");
+        assert!((q - charge).abs() < 1e-23, "Q({x}) = {q} vs {charge}");
+    }
+    Ok(())
+}
+
+#[test]
 fn issue_2389_sweeps_reuse_borders_with_the_cold_sum_and_budget() -> crate::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -520,7 +564,7 @@ fn issue_2389_sweeps_reuse_borders_with_the_cold_sum_and_budget() -> crate::Resu
             law.integrate(x)?;
         }
         assert_eq!(law.panels.load(Relaxed), count);
-        // A short monotone tail just beyond a cached border needs
+        // A short, well-resolved tail just beyond a cached border needs
         // one adaptive panel, regardless of the endpoint's bit pattern.
         law.integrate(400.21)?;
         assert_eq!(law.panels.load(Relaxed), count + 1, "{expr}");

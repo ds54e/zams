@@ -463,12 +463,6 @@ impl Circuit {
         for &(_, j) in rails {
             candidate[j] = true;
         }
-        // Use physical resistors to identify additional return paths.
-        // In particular a BJT's unused substrate can have a GMIN stamp
-        // to ground. It remains in the solve but is affine on the chord.
-        for &(p, n, _) in &c.resistors {
-            sets.join(p.0.min(ground), n.0.min(ground));
-        }
         for law in &c.kvl {
             if !candidate[law.row.0] {
                 let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
@@ -479,7 +473,14 @@ impl Circuit {
         // Include both plates, even for device charge with no DC path.
         // A plate at ground is a real return and vetoes the cut.
         self.visit_connections(|stamp, pins| {
-            if matches!(stamp, Stamp::Linear(_)) {
+            if let Stamp::Linear(i) = stamp {
+                // Include every two-terminal conductance. Even with ISS
+                // and CJS zero, substrate GMIN can carry a nonlinear
+                // collector waveform to ground. KVL is handled above.
+                let (p, n, a, b, g) = c.linear_branches[i];
+                if g != 0. && (p, n) == (a, b) {
+                    sets.join(p.0.min(ground), n.0.min(ground));
+                }
                 return;
             }
             let mut first = None;

@@ -41,16 +41,20 @@ fn transient(deck: &str, probes: &str, max_steps: u64) -> Result<f64> {
 
 #[test]
 fn issue_2273_local_rails_match_grounded_stages() -> Result<()> {
-    for (stage, expected) in [
-        (
-            "V1 vcc vee 5
+    // A three-terminal BJT defaults its substrate to global ground.
+    // Keep the stage isolated by returning the substrate to vee or
+    // disabling the junction conductances.
+    let bjt = "V1 vcc vee 5
 V2 i vee pulse(0 3 1u 0.1u 0.1u 2u 5u)
 Rb i b 1k
 Q1 c b vee q
 Rc vcc c 1k
-.model q npn",
-            2.5871249905693774,
-        ),
+.model q npn";
+    let local_substrate = bjt.replace("vee q", "vee vee q");
+    let zero_gmin = format!("{bjt}\n.options gmin=0");
+    for (stage, expected) in [
+        (local_substrate.as_str(), 2.5871249905693774),
+        (zero_gmin.as_str(), 2.587124995781999),
         (
             "V1 vcc vee 5
 V2 g vee pulse(0 3 1u 0.1u 0.1u 2u 5u)
