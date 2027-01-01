@@ -7588,8 +7588,7 @@ C1 n60 0 100u
 
 #[test]
 fn issue_2242_stationary_string_allows_independent_rc_discharge() -> Result<()> {
-    let c = crate::parse_netlist(
-        "Istring 0 top 1
+    let deck = "Istring 0 top 1
 D1 top mid upper
 Ctop top 0 1p
 .model upper d(is=1e-14 cjo=1p tt=1n)
@@ -7599,8 +7598,14 @@ Vref ref 0 1048576
 I1 ref out 8
 I2 out ref 8
 R1 out ref 1073741824
-C1 out ref 9.094947017729282e-13",
-    )?;
+C1 out ref 9.094947017729282e-13";
+    check_independent_rc_discharge(deck)?;
+    // A shorted junction adds device storage to the row without changing Q.
+    check_independent_rc_discharge(&format!("{deck}\nDaux out out aux\n.model aux d(cjo=1p)"))
+}
+
+fn check_independent_rc_discharge(deck: &str) -> Result<()> {
+    let c = crate::parse_netlist(deck)?;
     let out = c.node("out").unwrap().0;
     let reference = c.node("ref").unwrap().0;
     let run = |workers| -> Result<_> {
@@ -7887,14 +7892,19 @@ Iload a 0 pwl(0 0 1.0000006u 0 1.000001u 1m)
 #[test]
 fn issue_2255_fold_keeps_resistively_driven_gate_current_lte() -> Result<()> {
     let trigger = SCHMITT_FOLD.replace("vi a 0", "vi drive 0");
-    let deck = format!(
-        "{trigger}
+    // The switch senses a but draws current only between o and ground.
+    for guard in ["", "Sguard o 0 a 0 sw\n.model sw sw(ron=1 roff=1e15 vt=10)"] {
+        let deck = format!(
+            "{trigger}
 Rg drive a 1k
 Iload drive 0 pwl(0 0 1.0000006u 0 1.000001u 1m)
+{guard}
 .tran 1u 2u
 .end"
-    );
-    check_gate_supply_current_lte(&deck)
+        );
+        check_gate_supply_current_lte(&deck)?;
+    }
+    Ok(())
 }
 
 fn check_gate_supply_current_lte(deck: &str) -> Result<()> {

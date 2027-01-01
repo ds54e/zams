@@ -17433,11 +17433,11 @@ impl Circuit {
     }
 
     // Both the component walk and the supply walk must use current paths.
-    // MOS1 gates and linear controls only sense voltage or current. Explicit
-    // KVL currents belong to the output pair, including for dependent laws.
+    // Exclude sensing pins, MOS1 gates and linear controls. Explicit KVL
+    // currents belong to the output pair, including for dependent laws.
     fn visit_fold_paths(&self, mut visit: impl FnMut(&[Node])) {
         use circuit_components::Stamp;
-        self.visit_connections(|stamp, pins| match (stamp, pins) {
+        self.visit_stamps(false, |stamp, pins| match (stamp, pins) {
             (Stamp::Device(_), &[d, _, s, b]) => visit(&[d, s, b]),
             (Stamp::Linear(_), _) => visit(&pins[..2]),
             _ => visit(pins),
@@ -19202,13 +19202,21 @@ impl Circuit {
         {
             return false;
         }
+        // A DC predictor can carry a different capacitor history, even on
+        // a junction row. Bound each capacitor's correction by roundoff in
+        // its own voltage, independent of common mode and TT * GMIN charge.
+        let eps = 64. * f64::EPSILON;
+        if c.capacitors.iter().any(|&(p, n, cap)| {
+            let (vp, vn) = (voltage(x, p), voltage(x, n));
+            let delta = (voltage(y, p) - vp) - (voltage(y, n) - vn);
+            cap != 0. && delta.abs() > eps * (vp - vn).abs()
+        }) {
+            return false;
+        }
         let flow = &mut w.newton_scratch.flow;
         self.physical_flow_into(t, x, DcTerms::CLEAN, true, None, None, flow);
-        let eps = 64. * f64::EPSILON;
         (0..x.len()).all(|i| {
-            // Even a predictor equal to DC can carry a different charge
-            // history. Keep every correction to independent storage.
-            if self.has_charge_storage(i) && !self.device_storage(i) && x[i] != y[i] {
+            if x[i] != y[i] && self.has_charge_storage(i) && !self.diffusion_row(i) {
                 return false;
             }
             // Include the voltages before subtraction in explicit KVL rows.

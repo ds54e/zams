@@ -658,7 +658,11 @@ impl Circuit {
 
     // Include controls, history and private rows even where an instantaneous
     // Jacobian has a zero entry (an open switch or the far end of a line).
-    pub(super) fn visit_connections(&self, mut visit: impl FnMut(Stamp, &[Node])) {
+    pub(super) fn visit_connections(&self, visit: impl FnMut(Stamp, &[Node])) {
+        self.visit_stamps(true, visit);
+    }
+
+    pub(super) fn visit_stamps(&self, include_sensors: bool, mut visit: impl FnMut(Stamp, &[Node])) {
         let c = &self.core;
         for (i, &(p, n, a, b, _)) in c.linear_branches.iter().enumerate() {
             visit(Stamp::Linear(i), &[p, n, a, b]);
@@ -689,17 +693,18 @@ impl Circuit {
             element(&[p, n]);
         }
         for (i, s) in self.switches.iter().enumerate() {
-            let (a, b) = s.control.unwrap_or((GROUND, GROUND));
-            element(&[
-                s.p,
-                s.n,
-                a,
-                b,
-                c.switch_branches.get(&i).copied().unwrap_or(GROUND),
-            ]);
+            let branch = c.switch_branches.get(&i).copied().unwrap_or(GROUND);
+            if include_sensors {
+                let (a, b) = s.control.unwrap_or((GROUND, GROUND));
+                element(&[s.p, s.n, a, b, branch]);
+            } else {
+                element(&[s.p, s.n, branch]);
+            }
         }
         for d in self.drivers.iter() {
-            element(&[d.vdd, d.pad, d.vss]);
+            if include_sensors || d.coupling != super::Coupling::Sense {
+                element(&[d.vdd, d.pad, d.vss]);
+            }
         }
         for port in &c.ports {
             element(&[port.dd, port.currents[0]]);
@@ -713,14 +718,20 @@ impl Circuit {
             let s = line.spec;
             element(&[s.p1, s.n1, s.p2, s.n2, line.currents[0], line.currents[1]]);
         }
-        for tap in &c.delay_taps {
-            element(&[tap.a, tap.y]);
+        if include_sensors {
+            for tap in &c.delay_taps {
+                element(&[tap.a, tap.y]);
+            }
         }
         for waves in &c.wave_rows {
             element(waves);
         }
         for port in &c.norton_ports {
-            element(&[port.node, port.return_node, port.ref_node]);
+            if include_sensors {
+                element(&[port.node, port.return_node, port.ref_node]);
+            } else {
+                element(&[port.node, port.return_node]);
+            }
         }
     }
 }
