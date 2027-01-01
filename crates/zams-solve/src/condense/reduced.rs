@@ -16,7 +16,7 @@ use crate::{error, Result};
 use std::ops::Range;
 use std::sync::Arc;
 
-#[path = "modal.rs"]
+#[path = "../circuit/modal.rs"]
 pub(in crate::circuit) mod modal;
 #[path = "rom_export.rs"]
 pub(crate) mod rom_export;

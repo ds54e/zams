@@ -502,15 +502,16 @@ impl ShootingMesh {
                 pool.stamp(hz, &mut ws.values);
                 ws.lu.factor(&ws.values)?;
             }
+            let mut apply = |pencil: &ConstantPencil, rhs: &mut [Z]| match &mut workspace {
+                Some((_, ws)) => ws.solve(rhs),
+                None => pencil.solve(hz, rhs),
+            };
             let mut solve = |pin: Node, probes: &[Node], x: &mut [Z]| -> Result<()> {
                 x.fill(Z::default());
                 if let Some(pencil) = pencil {
                     // Match PAC's residual mapping, including shorted nodes.
                     super::seed_readout(x, (self.residual_rows[pin.0], crate::GROUND), one);
-                    if let Some((_, ws)) = &mut workspace {
-                        return ws.solve(x);
-                    }
-                    return pencil.solve(hz, x);
+                    return apply(pencil, x);
                 }
                 x[pin.0] = one;
                 let values = self.pac_readouts(hz, x, probes, 0)?;
@@ -540,6 +541,36 @@ impl ShootingMesh {
                 (port_current, ib)
             };
             point.return_ratio = StabilityPoint::tian_ratio([vp, vn, iv], [ib_p, ib_n, vshort]);
+            // As in DC-biased STB, cancellation in the voltage experiment
+            // can dominate a tiny Tian denominator even with an accurate
+            // branch current. Refine all three injections on the same LU.
+            if let Some(pencil) =
+                pencil.filter(|_| point.return_ratio.abs() * f64::EPSILON.sqrt() > 1.)
+            {
+                let mut correction = vec![Z::default(); x.len()];
+                let mut refined = |pin: Node| -> Result<[Z; 3]> {
+                    let drive = (self.residual_rows[pin.0], crate::GROUND);
+                    x.fill(Z::default());
+                    super::seed_readout(&mut x, drive, one);
+                    apply(pencil, &mut x)?;
+                    correction.fill(Z::default());
+                    super::seed_readout(&mut correction, drive, one);
+                    for (i, r) in correction.iter_mut().enumerate() {
+                        let mut sum = ComplexSum::from(*r);
+                        for &(j, g) in pencil.g.row(i) {
+                            let a = Z::new(g, pencil.c.get(i, j) * hz * TAU);
+                            sum.add_product(a * -1., x[j]);
+                        }
+                        *r = sum.value();
+                    }
+                    apply(pencil, &mut correction)?;
+                    Ok([p, n, branch].map(|i| x[i.0] + correction[i.0]))
+                };
+                let voltage = refined(branch)?;
+                let [_, _, ib] = refined(p)?;
+                let [_, vs, ineg] = refined(n)?;
+                point.return_ratio = StabilityPoint::tian_ratio(voltage, [ib, ineg, vs]);
+            }
             if !point.return_ratio.is_finite() {
                 return Err(error(format!("undefined PSTB return ratio at {hz} Hz")));
             }

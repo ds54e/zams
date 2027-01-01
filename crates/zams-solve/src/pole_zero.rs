@@ -167,17 +167,19 @@ impl Circuit {
             charge.remove(&mut rows);
             deflated = true;
         }
-        let solve = |rows| self.solve_pencils(rows, &matrix, excitation.as_ref(), workers);
+        let solve = |rows, system_only: &[ReverseCharge]| {
+            self.solve_pencils(rows, &matrix, excitation.as_ref(), workers, system_only)
+        };
         // Even tiny Cbc can set an in-band zero at low bias. Conversely,
         // constraints can expose a cancellation missed by the storage test.
         // Either pencil can fail before XF. Retry both together on any
         // error, verifying each candidate against the original stamps.
-        let mut result = solve(rows);
+        let mut result = solve(rows, &charges);
         if result.is_ok() || excitation.is_none() {
             return result;
         }
-        if deflated {
-            result = solve(pencil(&matrix)?);
+        if deflated || charges.iter().any(|q| q.lost_diagonals) {
+            result = solve(pencil(&matrix)?, &[]);
         }
         if result.is_err() && charges.iter().any(|q| !q.floating) {
             let mut rows = pencil(&matrix)?;
@@ -185,17 +187,18 @@ impl Circuit {
                 charge.remove(&mut rows);
             }
             // Keep the full pencil's diagnostic if deflation also fails.
-            return solve(rows).or(result);
+            return solve(rows, &[]).or(result);
         }
         result
     }
 
     fn solve_pencils(
         &self,
-        rows: Vec<Row>,
+        mut rows: Vec<Row>,
         matrix: &FrozenMatrix,
         excitation: Option<&Transfer>,
         workers: usize,
+        charges: &[ReverseCharge],
     ) -> Result<PoleZero> {
         let bordered = excitation.map(|transfer| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
@@ -239,6 +242,13 @@ impl Circuit {
             bordered.push(last);
             (bordered, transfer)
         });
+        // If neither diagonal retained Cbc, the two surviving off-diagonals
+        // can manufacture a pivot proportional to Cbc² after a constraint
+        // cancels the emitter bypass. They can still set a real feedforward
+        // zero, so keep them in the bordered pencil and verify against XF.
+        for charge in charges.iter().filter(|q| !q.floating && q.lost_diagonals) {
+            charge.remove(&mut rows);
+        }
         let (mut poles, denominator) = spectrum(rows, workers, Pencil::System)?;
         if self.core.passive_rlc {
             check_passive_poles(&mut poles)?;
@@ -967,6 +977,7 @@ fn floating_base(
 
 struct ReverseCharge {
     floating: bool,
+    lost_diagonals: bool,
     changes: [(Node, Node, f64); 4],
 }
 
@@ -1011,6 +1022,11 @@ fn reverse_charges(
         let links = links.get_or_insert_with(|| storage_links(circuit));
         charges.push(ReverseCharge {
             floating: floating_base(circuit, rows, links, base, b),
+            lost_diagonals: stored == 0.
+                && rows[collector.0]
+                    .c
+                    .get(&c.0)
+                    .is_some_and(|v| v.value - cbc == v.value),
             changes: [
                 (collector, c, -cbc),
                 (collector, b, cbc),

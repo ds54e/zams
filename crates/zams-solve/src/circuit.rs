@@ -11888,6 +11888,18 @@ impl PreparedDevice {
     fn transient_rows(&self) -> &[Node] {
         self.floating_rows.as_deref().unwrap_or(&self.rows)
     }
+    fn prepare_resist(&mut self, mos: &Mos1, x: &[f64]) {
+        let bias = mos.terminals.map(|node| voltage(x, node));
+        let (f, jf) = mos.resist_only(&bias);
+        self.flags = Default::default();
+        self.local.clear();
+        self.local.extend_from_slice(&bias);
+        self.out.f.clear();
+        self.out.f.extend_from_slice(&f);
+        self.out.jf.clear();
+        self.out.jf.extend_from_slice(&jf);
+    }
+
     // A small bank of purely resistive MOS devices can scatter each
     // fixed-size stamp immediately. Retain the terminal currents for
     // the physical flow sample at the unlimited endpoint.
@@ -13609,14 +13621,7 @@ impl Workspace {
             // Independent evaluations, followed by the usual ordered CSC scatter.
             if let Err(e) =
                 crate::linear::parallel(&mut self.prepared, self.workers, DEVICE_GRAIN, |i, d| {
-                    let m = &mos[i].1;
-                    let bias = m.terminals.map(|node| voltage(x, node));
-                    let (f, jf) = m.resist_only(&bias);
-                    d.flags = Default::default();
-                    d.out.f.clear();
-                    d.out.f.extend_from_slice(&f);
-                    d.out.jf.clear();
-                    d.out.jf.extend_from_slice(&jf);
+                    d.prepare_resist(&mos[i].1, x);
                     Ok(())
                 })
             {
@@ -21968,6 +21973,13 @@ impl Circuit {
         w.stamp_sources(self, t, Equation::Transient(k, history));
         let mut source = [0.; 8];
         source[..n].copy_from_slice(&w.rhs);
+        // A restore invalidates frozen_linear and sends the first stage
+        // through stamp_system. Use its contributor order here too, including
+        // the device offsets *before* subtracting the linear residual.
+        let flow =
+            core.g.plan.as_ref().filter(|_| {
+                core.bound_sources == core.sources.len() && self.trapped_flux.is_empty()
+            });
         let mut current = [0.; 8];
         let x = &mut current[..n];
         x.copy_from_slice(guess);
@@ -21980,6 +21992,19 @@ impl Circuit {
                 w.rhs.copy_from_slice(&source[..n]);
                 let entries = w.matrix.entries_mut();
                 entries.copy_from_slice(&w.frozen_linear);
+                if let Some(plan) = flow {
+                    for ((_, mos), prepared) in core.mos1_group.iter().zip(&mut w.prepared) {
+                        prepared.prepare_resist(mos, bias);
+                    }
+                    plan.offsets(
+                        w.flow.as_mut().unwrap(),
+                        (&core.diodes, &w.prepared),
+                        &w.source_values,
+                        bias,
+                        delta,
+                        &mut w.rhs,
+                    );
+                }
                 if delta {
                     if let Some(rows) = &w.linear_rows {
                         rows.subtract(entries, bias, &mut w.rhs);
@@ -21989,8 +22014,12 @@ impl Circuit {
                         }
                     }
                 }
-                for ((_, mos), prepared) in core.mos1_group.iter().zip(&mut w.prepared) {
-                    prepared.stamp_resist(mos, bias, delta, entries, &mut w.rhs);
+                if let Some(plan) = flow {
+                    plan.jacobian(w.flow.as_ref().unwrap(), &w.prepared, entries);
+                } else {
+                    for ((_, mos), prepared) in core.mos1_group.iter().zip(&mut w.prepared) {
+                        prepared.stamp_resist(mos, bias, delta, entries, &mut w.rhs);
+                    }
                 }
                 for (slot, c) in w.rc.capacitance() {
                     entries[slot].1 += k * c;

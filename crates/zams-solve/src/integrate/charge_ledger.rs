@@ -971,32 +971,46 @@ Rload out 0 100k",
     fn active_observer_keeps_release_candidate_waveform_bits_across_workers() -> Result<()> {
         // Canonical row order on the rc/v0.73.0 case. Include every
         // dense stage, time, method, solution and charge across jumps.
+        let waveform = |sim: &mut Simulator| -> Result<u64> {
+            assert_eq!(sim.x.len(), 6);
+            let mut hash = FNV_OFFSET;
+            while sim.time < 20e-9 {
+                let (s, _) = sim.step(20e-9)?;
+                for v in [s.start, s.middle, s.end, s.method as usize as f64]
+                    .iter()
+                    .chain(s.first.iter())
+                    .chain(s.stage.iter())
+                    .chain(s.last.iter())
+                    .chain(sim.x.iter())
+                    .chain(sim.accepted_charge())
+                {
+                    hash = fnv1a(hash, &v.to_le_bytes());
+                }
+            }
+            Ok(hash)
+        };
+        // Gear2 rounds differently with the Windows CRT. Keep both
+        // release fingerprints and check observation on the same host.
+        let gear = if cfg!(all(windows, target_env = "msvc")) {
+            0x90266542768dfae0
+        } else {
+            0xc2a0129ffece5d1e
+        };
         for (method, baseline) in [
             (BackwardEuler, 0x6c52c5afe96b9502),
             (Trapezoidal, 0x85a1a5b24f02832f),
             (SpiceTrap, 0x27e029791bf3209d),
             (TrBdf2, 0x6c79c3e052ca7a64),
-            (Gear2, 0xc2a0129ffece5d1e),
+            (Gear2, gear),
         ] {
+            let mut plain = pump(method, 1)?;
+            plain.source_charge.sources = Arc::from([]);
+            let expected = waveform(&mut plain)?;
+            assert_eq!(expected, baseline, "{method:?} without source observers");
             let mut reference = None;
             for workers in [1, 4, 8] {
                 let mut sim = pump(method, workers)?;
-                assert_eq!(sim.x.len(), 6);
-                let mut hash = FNV_OFFSET;
-                while sim.time < 20e-9 {
-                    let (s, _) = sim.step(20e-9)?;
-                    for v in [s.start, s.middle, s.end, s.method as usize as f64]
-                        .iter()
-                        .chain(s.first.iter())
-                        .chain(s.stage.iter())
-                        .chain(s.last.iter())
-                        .chain(sim.x.iter())
-                        .chain(sim.accepted_charge())
-                    {
-                        hash = fnv1a(hash, &v.to_le_bytes());
-                    }
-                }
-                assert_eq!(hash, baseline, "{method:?} {workers}T");
+                assert_eq!(waveform(&mut sim)?, expected, "{method:?} {workers}T");
                 let book = sim.source_charge_ledger();
                 assert_eq!(book.steps, sim.stats.accepted);
                 assert_eq!(book.sources.len(), 2);

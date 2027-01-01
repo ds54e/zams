@@ -257,7 +257,7 @@ fn diode_model_aliases_and_extreme_depletion_parameters() -> Result<()> {
 
 // Use enough frequencies to exercise every worker. Compare the complete MNA
 // solutions bit for bit, then return the driving-point conductance and capacitance.
-fn junction_ac(c: &Circuit) -> Result<(f64, f64)> {
+fn junction_ac(c: &Circuit, branch: Node) -> Result<(f64, f64)> {
     let frequencies: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
     let run = |threads| c.map_ac_frequencies(&frequencies, None, threads, &Backend::Auto, |p| p.x);
     let serial = run(1)?;
@@ -266,7 +266,7 @@ fn junction_ac(c: &Circuit) -> Result<(f64, f64)> {
     for (a, b) in serial.iter().zip(&parallel) {
         assert!(a.iter().map(bits).eq(b.iter().map(bits)));
     }
-    let y = serial[0][c.branch("v1").unwrap().0];
+    let y = serial[0][branch.0];
     Ok((-y.re, -y.im / (TAU * frequencies[0])))
 }
 
@@ -284,7 +284,7 @@ fn basic_and_level_one_depletion_track_ngspice47_across_temperature() -> Result<
                 let c = build(&format!(
                     "* depletion\n.temp {temp}\n.options tnom=11\nV1 a 0 {bias} ac 1\nD1 a 0 dm\n.model dm d({level} tnom=40 is=1f n=1.2 cjo=2p vj=.7 m=.4 fc=.5)"
                 ))?;
-                let (_, cap) = junction_ac(&c)?;
+                let (_, cap) = junction_ac(&c, c.branch("v1").unwrap())?;
                 close(cap, expected, 1e-4);
                 let mut x = c.initial();
                 let a = c.node("a").unwrap().0;
@@ -310,7 +310,7 @@ fn breakdown_tt_matches_ngspice47_and_differentiated_charge() -> Result<()> {
                 let c = build(&format!(
                     "* breakdown\nV1 a 0 {bias} ac 1\nD1 a 0 dm\n.model dm d({level} is=1f bv=5.6 ibv=1m tt=10n)"
                 ))?;
-                let (g, cap) = junction_ac(&c)?;
+                let (g, cap) = junction_ac(&c, c.branch("v1").unwrap())?;
                 close(g, gd, 1e-4);
                 close(cap, cd, 1e-4);
                 let mut x = c.initial();
@@ -401,8 +401,13 @@ fn heated_depletion_sensitivities_use_nominal_card_values() -> Result<()> {
 #[test]
 fn implicit_and_formal_m_match_a_single_multiplied_diode() -> Result<()> {
     let sample = |instance: &str| -> Result<_> {
+        // Sort the source after both d1 and x1.d1. This keeps the private
+        // series node and the branch in identical slots for the bit comparison.
         let c = spice(&format!(
-            "* multiplier\n.temp 85\nV1 a 0 .35 ac 1\n{instance}
+            "* multiplier\n.temp 85\nXsrc a drive\n{instance}
+             .subckt drive p
+             V1 p 0 .35 ac 1
+             .ends
              .model dm d(is=1f cjo=2p vj=.7 m=.4 tt=1n rs=10)
              .subckt plain p
              D1 p 0 dm
@@ -412,12 +417,9 @@ fn implicit_and_formal_m_match_a_single_multiplied_diode() -> Result<()> {
              .ends"
         ))?;
         let dc = c.dc(0., &Backend::Auto)?;
-        let (g, cap) = junction_ac(&c)?;
-        Ok((
-            dc[c.branch("v1").unwrap().0].to_bits(),
-            g.to_bits(),
-            cap.to_bits(),
-        ))
+        let branch = c.branch("xsrc.v1").unwrap();
+        let (g, cap) = junction_ac(&c, branch)?;
+        Ok((dc[branch.0].to_bits(), g.to_bits(), cap.to_bits()))
     };
     let expected = sample("D1 a 0 dm m=4")?;
     assert_eq!(sample("X1 a plain m=4")?, expected);

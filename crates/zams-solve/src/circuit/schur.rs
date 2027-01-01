@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod lanczos3d;
+#[path = "../condense/reduced.rs"]
 pub(super) mod reduced;
 #[path = "schur_second.rs"]
 mod second;

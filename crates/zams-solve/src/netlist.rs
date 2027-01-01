@@ -1705,7 +1705,8 @@ fn apply_solver_options(
 }
 
 // Adjacent ladder cards commonly reuse the preceding non-ground pin.
-// node_at has already recorded its first physical use.
+// Cards arrive in assembly order, so a cache hit can still be the
+// earliest physical use of the terminal.
 fn terminal<'a>(
     b: &mut CircuitBuilder,
     name: &'a str,
@@ -1717,6 +1718,8 @@ fn terminal<'a>(
     }
     if last.0 != name {
         *last = (name, b.node_at(name, Some(loc)));
+    } else {
+        b.record_source_line(last.1, loc.clone());
     }
     last.1
 }
