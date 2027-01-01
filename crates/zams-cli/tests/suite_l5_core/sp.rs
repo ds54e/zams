@@ -7148,3 +7148,99 @@ endmodule",
         );
     }
 }
+
+#[test]
+fn matched_touchstone_flights_follow_each_line_and_the_exported_pulse() {
+    use std::fmt::Write;
+    let bench = Bench::new();
+    let mut data = String::from("# Hz S RI R 50\n");
+    for k in 1..=400 {
+        let hz = f64::from(k) * 50e6;
+        write!(data, "{hz}").unwrap();
+        for i in 0..4 {
+            let delay = [0.3e-9, 0.35e-9][i / 2];
+            let (im, re) = (-std::f64::consts::TAU * hz * delay).sin_cos();
+            for j in 0..4 {
+                if j == (i ^ 1) {
+                    write!(data, " {re:.14e} {im:.14e}").unwrap();
+                } else {
+                    data.push_str(" 0 0");
+                }
+            }
+            data.push('\n');
+        }
+    }
+    fs::write(bench.0.join("lines.s4p"), data).unwrap();
+    let deck = r#"two independent lines
+Y1 p1 0 p2 0 p3 0 p4 0 nport file="lines.s4p"
+V1 s 0 sin(0 1 1g)
+Rs s p1 50
+Rt s p4 50
+RL p2 0 200
+RR p3 0 200
+.tran 100p 20n
+.print tran v(p2) v(p3)
+.end"#;
+    let run = |deck, method, threads| {
+        success(bench.analysis(
+            "sim",
+            "run.sp",
+            deck,
+            &["--method", method, "--threads", threads],
+        ))
+    };
+    for method in ["trap", "gear", "trbdf2"] {
+        let series = run(deck, method, "1");
+        assert_eq!(series, run(deck, method, "4"));
+        let rows = csv(&series);
+        assert_eq!(rows.len(), 200);
+        for row in rows {
+            for (v, td) in [(row[1], 0.3e-9), (row[2], 0.35e-9)] {
+                let expected = 0.8 * (std::f64::consts::TAU * 1e9 * (row[0] - td).max(0.)).sin();
+                assert!(
+                    (v - expected).abs() < 1e-3,
+                    "{method} {row:?} expected {expected}"
+                );
+            }
+        }
+    }
+    // The exporter can leave roundoff-sized S11 and S22 at a matched port.
+    success(bench.run(
+        "line.sp",
+        "matched
+T1 p1 0 p2 0 z0=50 td=0.3n
+P1 p1 0 port=1 z0=50
+P2 p2 0 port=2 z0=50
+.sp lin 400 50meg 20g
+.end",
+        &["--touchstone", "export.s2p"],
+    ));
+    let pulse = r#"exported line
+Y1 p1 0 p2 0 nport file="export.s2p"
+V1 s 0 pulse(0 1 1n 0.3n 0.3n 4n 10n)
+Rs s p1 50
+RL p2 0 200
+.tran 20p 2n
+.meas tran v144 find v(p2) at=1.44n
+.print tran v(p2)
+.end"#;
+    let result = bench.analysis("sim", "run.sp", pulse, &["--method", "trbdf2"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let measure: f64 = stderr
+        .split_once("v144 = ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rows = csv(&success(result));
+    assert_eq!(rows.len(), 100);
+    assert!((measure - 0.8 * 0.14 / 0.3).abs() < 1e-8);
+    assert!((rows[71][1] - measure).abs() < 1e-8);
+    for row in rows {
+        let ramp = ((row[0] - 1.3e-9) / 0.3e-9).clamp(0., 1.);
+        assert!((row[1] - 0.8 * ramp).abs() < 1e-8, "{row:?}");
+    }
+}

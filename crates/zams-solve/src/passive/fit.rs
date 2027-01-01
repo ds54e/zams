@@ -515,6 +515,19 @@ fn fit_core(
     };
     let mut responses = vec![vec![0.; 2 * count]; n * n];
     for (k, response) in responses.iter_mut().enumerate() {
+        // A matched line exported through a network solve can retain
+        // roundoff in Sii. Require the entire measured reflection to be
+        // at the numerical floor before treating the path as absent.
+        if order == 0
+            && k / n == k % n
+            && delays.iter().any(|&d| d > 0.)
+            && data[k..]
+                .iter()
+                .step_by(n * n)
+                .all(|z| z.abs() <= 64. * f64::EPSILON * peak)
+        {
+            continue;
+        }
         let delay = if through.is_some() && k / n == k % n {
             0.
         } else {

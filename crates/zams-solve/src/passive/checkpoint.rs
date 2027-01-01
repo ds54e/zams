@@ -120,7 +120,7 @@ impl Channel {
             params.bytes(b"dispersive RLGC through delay");
             params.numbers(&[line.td, line.mismatch, line.dc]);
         }
-        if self.state.filtered_flight() {
+        if self.state.flights.is_some() {
             params.bytes(b"linear launches before rational nport");
         } else if m.delayed_nport() {
             // Older histories held point samples on both delay planes.

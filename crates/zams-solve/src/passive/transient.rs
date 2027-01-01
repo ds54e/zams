@@ -466,15 +466,15 @@ impl PassiveModel {
             .then_some(2. * td)
     }
 
-    // Each input drives one state per pole, shared across output rows.
-    // Move the entire flight before that filter if every active path from
-    // this input has the same delay. Keep the projected energy and ringing
-    // treatment for reflections. Isolated ports impose no constraint.
+    // Interpolate each launch at its full path delay, including for a
+    // pole-free core. Each input feeds all output rows (and one shared
+    // state per pole), so every active path from it must agree. Retain
+    // projected waves for unequal reflection paths.
     fn interpolated_flights(&self) -> Option<Arc<[f64]>> {
         if let Some(td) = self.static_flight() {
             return Some(vec![td; self.ports()].into());
         }
-        if self.modes.is_empty() || !self.delayed_nport() {
+        if !self.delayed_nport() {
             return None;
         }
         let mut flights = vec![0.; self.ports()];
@@ -928,10 +928,6 @@ impl WaveState {
             self.last_input.as_ref()
         };
         (start, left, right)
-    }
-
-    fn filtered_flight(&self) -> bool {
-        self.flights.is_some() && !self.model.modes.is_empty()
     }
 
     fn flight_trial(&self, end: f64, flights: &[f64]) -> Trial {
@@ -1640,7 +1636,7 @@ impl Channel {
     // the chord of the full trial instead. Only correct prescribed waves:
     // keep the actual stamp for feedthrough and resolved changes in forcing.
     pub(crate) fn correct_ringing_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
-        if self.arrivals.is_empty() || self.steady || self.state.filtered_flight() {
+        if self.arrivals.is_empty() || self.steady || self.state.flights.is_some() {
             return;
         }
         let full = self.at(end);
@@ -1671,7 +1667,7 @@ impl Channel {
             || self.steady
             || mid <= state.time
             || mid >= end
-            || state.filtered_flight()
+            || state.flights.is_some()
         {
             return false;
         }
@@ -1739,9 +1735,18 @@ impl Channel {
     // is (p*h)^3/12. Limit the common step at the fastest driven pole.
     pub(crate) fn modal_step_limit(&self, drive_hz: f64, jump: bool, reltol: f64) -> f64 {
         let model = &self.state.model;
+        // With no pole, a smooth source can traverse a whole launch
+        // cell without a charge LTE signal. Bound the linear interpolation
+        // error by h² max|u''| / 8 for a unit tone at the drive bandwidth.
+        if model.modes.is_empty()
+            && (self.state.flights.is_some() || model.delay_tap.is_some())
+            && drive_hz > 0.
+        {
+            return detmath::sqrt(8. * reltol) / (std::f64::consts::TAU * drive_hz);
+        }
         // A lone resonant pair already uses its own prewarped clock.
         if matches!(&model.modes[..], [m] if m.pole.im != 0.)
-            && (model.local_resonator() || self.state.filtered_flight())
+            && (model.local_resonator() || self.state.flights.is_some())
         {
             return f64::INFINITY;
         }
@@ -1862,7 +1867,7 @@ impl Channel {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             let changed = u.as_slice() != self.state.last_input.as_ref();
             if changed
-                || ((model.through.is_some() || self.state.filtered_flight())
+                || ((model.through.is_some() || self.state.flights.is_some())
                     && self.jump_arrives(self.state.time))
             {
                 let mut y = Vec::new();
@@ -2569,6 +2574,41 @@ mod tests {
         assert_eq!(step.last[rx.0], 0.);
         assert!((sim.voltage(rx) - 0.5).abs() < 1e-12);
         assert!((sim.passive_channel_energy(id) / delay - 1.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn pole_free_paths_keep_independent_ramps_and_jump_limits_after_restart() -> Result<()> {
+        use crate::disk_io::{Decoder, Encoder};
+        // Cross the port order and leave one port disconnected. The two
+        // reference-plane sums are 1 and 1.5, with no common plane delay.
+        let mut direct = vec![0.; 25];
+        direct[10] = 0.5;
+        direct[16] = -0.25;
+        let delays = vec![0.25, 0.5, 0.75, 1., 0.];
+        let mut c = delayed_channel(delays.clone(), direct.clone(), vec![])?;
+        c.accept_jump(&[1., 2., 0., 0., 0.]);
+        let input = |t| [1. + t, 2. - t, 0., 0., 0.];
+        accept_waves(&mut c, 0.75, &input(0.75))?;
+        let mut w = Encoder(Vec::new());
+        c.encode(&mut w);
+        c.reset(false);
+        c.decode(&mut Decoder(&w.0), 0.75, true)?;
+        for (t, row, limit) in [(1., 2, 0.5), (1.5, 3, -0.5)] {
+            accept_waves(&mut c, t, &input(t))?;
+            assert!(c.jump_arrives(t));
+            assert_eq!(c.state.last_output[row], 0.);
+            c.accept_jump(&input(t));
+            assert_eq!(c.state.last_output[row], limit);
+        }
+        accept_waves(&mut c, 1.625, &input(1.625))?;
+        assert_eq!(c.state.last_output[2], 0.5 * 1.625);
+        assert_eq!(c.state.last_output[3], -0.25 * 1.875);
+
+        // A second flight from the same input still needs cell projection.
+        direct[15] = 0.125;
+        let split = delayed_channel(delays, direct, vec![])?;
+        assert!(split.state.flights.is_none());
         Ok(())
     }
 
@@ -3373,12 +3413,14 @@ mod tests {
     #[test]
     fn midpoint_keeps_a_short_bipolar_excursion_on_one_active_path() -> Result<()> {
         const CELL: f64 = 1. / 16.;
-        // Only S21 is active. The other ports merely add distinct delays.
+        // S21 carries the signal. Reflect the silent second input to
+        // exercise projected cells even when the through is pole-free.
         for n in [2, 5] {
             let mut delays: Vec<_> = (0..n).map(|k| 0.3 * k as f64).collect();
             delays[1] = 1.;
             let mut direct = vec![0.; n * n];
             direct[n] = 0.5;
+            direct[n + 1] = 0.25;
             let mut channel = delayed_channel(delays, direct, vec![])?;
             for k in 1..=23 {
                 let level = match k {
@@ -3416,7 +3458,7 @@ mod tests {
     #[test]
     fn midpoint_keeps_opposing_launches_within_a_step_of_a_few_ulps() -> Result<()> {
         const U: f64 = f64::EPSILON;
-        let mut channel = delayed_channel(vec![0., 1.], vec![0., 0., 0.5, 0.], vec![])?;
+        let mut channel = delayed_channel(vec![0., 1.], vec![0., 0., 0.5, 0.25], vec![])?;
         // Opposite levels start at 0.5 and 0.5 + 4 ulps and arrive at 1.5.
         for (end, level) in [
             (0.5, 0.),
@@ -3478,7 +3520,7 @@ mod tests {
     fn midpoint_survives_collapsed_shifted_endpoints() -> Result<()> {
         // Shifting by half an ulp ties, so a one-ulp step can round to zero.
         let delay = 0.25 + 0.5 * f64::EPSILON;
-        let mut channel = delayed_channel(vec![0.1, delay], vec![0., 0., 0.5, 0.], vec![])?;
+        let mut channel = delayed_channel(vec![0.1, delay], vec![0., 0., 0.5, 0.25], vec![])?;
         for k in 1..=24 {
             launch(&mut channel, f64::from(k) / 16., &[f64::from(k % 3), 0.])?;
         }
