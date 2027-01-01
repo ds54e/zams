@@ -11408,6 +11408,37 @@ impl LimitedNrTelemetry {
     }
 }
 
+struct RailCurrent {
+    row: usize,
+    branch: usize,
+    sign: f64,
+}
+
+impl RailCurrent {
+    // The LU solves for real-valued increments. Once x + dx rounds to
+    // representable voltages, back-substitute those actual increments in
+    // the KCL row. Only this row contains the unit branch-current column.
+    fn back_substitute(&self, w: &Workspace, x: &[f64], y: &mut [f64]) {
+        let mut rhs = w.rhs[self.row];
+        for (&(j, value), slot) in w
+            .matrix
+            .row(self.row)
+            .iter()
+            .zip(w.matrix.row_slots(self.row))
+        {
+            if j != self.branch {
+                let g = if w.direct_csc {
+                    w.native.as_ref().unwrap().jacobian_at_csr_slot(slot)
+                } else {
+                    value
+                };
+                rhs -= g * (y[j] - x[j]);
+            }
+        }
+        y[self.branch] = x[self.branch] + self.sign * rhs;
+    }
+}
+
 // Lazily sized, private to a Newton workspace. The accepted continuation
 // seed stays live until its replacement has passed all convergence checks.
 #[derive(Default, Debug)]
@@ -14346,6 +14377,59 @@ impl Workspace {
                 ..Default::default()
             })),
         }
+    }
+
+    // Trace an oscillating control backwards through the actual stage
+    // Jacobian. A monitor can alternate just as persistently, but its
+    // output rows cannot drive the oscillating input. For voltage laws
+    // the second terminal is the KVL row, even on an unloaded output.
+    #[cold]
+    fn comparator_feedback(
+        &mut self,
+        eq: Equation,
+        dev: &dyn DeviceEval,
+        states: [&[f64]; 4],
+    ) -> Option<usize> {
+        let pins = dev.nodes();
+        let mut pending = Vec::new();
+        let mut seen = vec![false; states[0].len()];
+        let mut visit = |row: Node, control: usize, pending: &mut Vec<_>| {
+            if row != GROUND && !seen[row.0] {
+                seen[row.0] = true;
+                if NewtonEvidence::reversal(states, row.0).is_some() {
+                    pending.push((row.0, control));
+                }
+            }
+        };
+        for (j, &node) in pins.iter().enumerate() {
+            if dev.resist_entry(0, j) || dev.resist_entry(1, j) {
+                visit(node, node.0, &mut pending);
+            }
+        }
+        let matrix = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
+        let direct = self.direct_csc.then(|| {
+            (
+                Self::direct_csc_slots(&mut self.sparse, self.condense.as_deref()),
+                Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref()),
+            )
+        });
+        while let Some((row, control)) = pending.pop() {
+            if pins[..2].contains(&Node(row)) {
+                return Some(control);
+            }
+            for (offset, &(col, value)) in matrix.row(row).iter().enumerate() {
+                let gain = direct.map_or(value, |(slots, values)| {
+                    values[slots[matrix.row_slots(row).start + offset]]
+                });
+                if gain != 0. {
+                    if pins[0] == GROUND && pins[1] == Node(col) {
+                        return Some(control);
+                    }
+                    visit(Node(col), control, &mut pending);
+                }
+            }
+        }
+        None
     }
 
     #[cold]
@@ -18230,9 +18314,9 @@ impl Circuit {
 
     // A native access resistance can amplify the rounding of a private
     // voltage beyond ABSTOL. An independent grounded source with no
-    // current consumers has a unit column in just one KCL. Recover its
-    // current at the rounded voltages and let a fresh iteration verify it.
-    fn refine_rail_currents(&self, w: &Workspace, y: &mut [f64], held: &mut Vec<usize>) {
+    // current consumers has a unit column in just one KCL. Select it for
+    // back-substitution on subsequent full Newton solves of this stage.
+    fn refine_rail_currents(&self, w: &Workspace, y: &[f64], rails: &mut Vec<RailCurrent>) {
         if w.floating.is_some() || !self.core.shorts.is_empty() || self.evolution.is_some() {
             return;
         }
@@ -18251,10 +18335,14 @@ impl Circuit {
                 && !self.differential(row)
                 && w.transient_roundoff(row, y, &self.core, None)
                     .is_some_and(|floor| r.abs() <= floor)
+                && !rails.iter().any(|rail| rail.branch == law.row.0)
                 && !self.branch_used_by_other_element(law)
             {
-                y[law.row.0] -= sign * r;
-                held.push(law.row.0);
+                rails.push(RailCurrent {
+                    row,
+                    branch: law.row.0,
+                    sign,
+                });
             }
         }
     }
@@ -18769,29 +18857,36 @@ impl Circuit {
     // steps kQ dominates the backward-error scale and can hide even a full
     // change of level. Compare the law at the same time on successive
     // Newton iterates, never across an actual time step.
-    fn comparator_flip(
-        &self,
+    fn comparator_flip<'a>(
+        &'a self,
         t: f64,
-        x: &[f64],
-        y: &[f64],
-        repeat: Option<[&[f64]; 2]>,
-    ) -> Option<&str> {
+        x: &'a [f64],
+        y: &'a [f64],
+        repeat: Option<[&'a [f64]; 2]>,
+    ) -> impl Iterator<Item = usize> + 'a {
         let mut local = Vec::new();
         let mut stamp = LocalStamp::default();
-        self.core.discontinuous_sources.iter().find_map(|&i| {
-            let dev = &*self.core.devices[i].0;
-            let mut level = |state: &[f64]| {
-                evaluate(dev, t, state, EvalMode::SAMPLE, &mut local, &mut stamp);
-                let value = stamp.f[0];
-                (value.is_finite() && stamp.jf[..local.len()].iter().all(|&d| d == 0.))
-                    .then_some(value)
-            };
-            let (a, b) = (level(x)?, level(y)?);
-            if a == b || repeat.is_some_and(|[u, v]| level(u) != Some(a) || level(v) != Some(b)) {
-                return None;
-            }
-            dev.behavioral_source()
-        })
+        self.core
+            .discontinuous_sources
+            .iter()
+            .copied()
+            .filter(move |&i| {
+                let dev = &*self.core.devices[i].0;
+                let mut level = |state: &[f64]| {
+                    evaluate(dev, t, state, EvalMode::SAMPLE, &mut local, &mut stamp);
+                    let value = stamp.f[0];
+                    (value.is_finite() && stamp.jf[..local.len()].iter().all(|&d| d == 0.))
+                        .then_some(value)
+                };
+                let (Some(a), Some(b)) = (level(x), level(y)) else {
+                    return false;
+                };
+                a != b && repeat.is_none_or(|[u, v]| level(u) == Some(a) && level(v) == Some(b))
+            })
+    }
+
+    pub(crate) fn comparator_name(&self, index: usize) -> &str {
+        self.core.devices[index].0.behavioral_source().unwrap()
     }
 
     // Without a scheduled corner or a known clock, endpoint LTE can miss
@@ -22788,7 +22883,7 @@ impl Circuit {
             let mut refined_dc = false;
             let mut jump_anchor = Vec::new();
             let mut last_delta = None;
-            let mut held_currents = Vec::new();
+            let mut rail_currents = Vec::<RailCurrent>::new();
             let mut iteration = |iter,
                                  x: &[f64],
                                  w: &mut Workspace,
@@ -23186,6 +23281,9 @@ impl Circuit {
                     }
                     (Err(e), _) => return Err(w.failed_solve(e, eq, delta, x)),
                 };
+                for rail in &rail_currents {
+                    rail.back_substitute(w, x, &mut y);
+                }
                 if let Some(capture) = &self.forensics {
                     capture.correction(x, &y);
                 }
@@ -23266,12 +23364,6 @@ impl Circuit {
                 } else {
                     1.
                 };
-                // Keep the recovered currents for one trial only. Their
-                // columns cannot affect any other equation. The ordinary
-                // update, unlimited KCL and rank checks still apply.
-                for i in held_currents.drain(..) {
-                    y[i] = x[i];
-                }
                 let check_update = !was_limited && sweep_scale == 1.;
                 let mut corrected = false;
                 if self.traits().osdi && check_update {
@@ -23306,6 +23398,9 @@ impl Circuit {
                         // cancellation error. Keep the existing k*Q allowance
                         // for reduced Newton and repeated full TRAL iterations.
                         if transient && self.source_branch(i) {
+                            if rail_currents.iter().any(|rail| rail.branch == i) {
+                                return false;
+                            }
                             let allow_charge =
                                 self.reduced_newton || (self.tral.is_some() && iter >= 8);
                             return self
@@ -23335,6 +23430,7 @@ impl Circuit {
                     // a limited device pass at y. The wider radius only
                     // schedules the unlimited balance and defect solve below.
                     let near = !small_update
+                        && rail_currents.is_empty()
                         && w.direct_csc
                         && (iter == 0
                             || (can_modify
@@ -23484,8 +23580,8 @@ impl Circuit {
                             && !used_latent
                             && !used_bypass
                         {
-                            self.refine_rail_currents(w, &mut y, &mut held_currents);
-                            if !held_currents.is_empty() {
+                            self.refine_rail_currents(w, &y, &mut rail_currents);
+                            if !rail_currents.is_empty() {
                                 *next = Tangent::Fresh;
                                 return Ok(Continue(y));
                             }
@@ -23514,6 +23610,14 @@ impl Circuit {
                             return Ok(Continue(y));
                         }
                         if balanced {
+                            if transient
+                                && !self.core.discontinuous_sources.is_empty()
+                                && self.comparator_flip(t, x, &y, None).next().is_some()
+                            {
+                                w.invalidate_displaced_probes();
+                                w.newton_scratch.recycle_balance(balance.take().unwrap());
+                                return Ok(Continue(y));
+                            }
                             if (chord || entry)
                                 && !w.chord_converged(
                                     eq,
@@ -23682,7 +23786,7 @@ impl Circuit {
                     if !w.limited && balanced {
                         if transient
                             && !self.core.discontinuous_sources.is_empty()
-                            && self.comparator_flip(t, x, &y, None).is_some()
+                            && self.comparator_flip(t, x, &y, None).next().is_some()
                         {
                             return Ok(Continue(y));
                         }
@@ -23788,6 +23892,7 @@ impl Circuit {
                         0.01
                     };
                     let seedable = can_modify
+                        && rail_currents.is_empty()
                         && !certified
                         && (!modified || used_now + 1 < chord_depth)
                         && !corrected
@@ -23942,24 +24047,23 @@ impl Circuit {
                 Continue(next) => next,
             };
             self.capture_failure(t, &last, eq);
-            let cause = if let Some(name) = self.comparator_flip(t, &x, &a, Some([&b, &last])) {
-                crate::api::AmsError::ComparatorChatter {
-                    time_bits: t.to_bits(),
-                    source: name.to_owned(),
-                    details: String::new(),
-                }
-            } else {
-                error("Newton iteration limit")
-            };
+            let states = [x.as_ref(), &a, &b, &last];
+            let comparator = self
+                .comparator_flip(t, &x, &a, Some([&b, &last]))
+                .find_map(|i| {
+                    w.comparator_feedback(eq, &*self.core.devices[i].0, states)
+                        .map(|control| (i, control))
+                });
             // Read the last assembled Newton equations without evaluating any
             // device again. A delta solve already stamped -residual at its
             // input. The unlimited small-update check uses an absolute stamp.
             Err(StageFailure {
-                cause,
+                cause: error("Newton iteration limit"),
                 evidence: Some(Box::new(NewtonEvidence {
+                    comparator,
                     residual: last_delta
                         .unwrap_or_else(|| w.residual_ranking(eq, w.mode.limit, &last)),
-                    oscillation: NewtonEvidence::reversals([&x, &a, &b, &last]),
+                    oscillation: NewtonEvidence::reversals(states),
                 })),
             })
         })();
@@ -27021,7 +27125,9 @@ RL out 0 5",
             b.add_osdi_instance("limiter", &[], &[], &[], &[rail, gate], 25.)?;
             b.current(gate, GROUND, Source::Dc(load));
             b.capacitor(gate, GROUND, 1e-15);
-            let c = b.build()?;
+            let mut c = b.build()?;
+            let capture = FailureCapture::default();
+            c.set_failure_capture(&capture);
             let mut x = c.initial();
             x[rail.0] = v;
             x[gate.0] = v - load;
@@ -27034,6 +27140,18 @@ RL out 0 5",
             assert_eq!(y[gate.0], x[gate.0]);
             assert!(c.flow(1e-11, &y)?[rail.0].abs() < 1e-25);
             assert_eq!(y[branch.0], -sign * (v - y[gate.0]));
+            // The first corrected current is outside tolerance. Only a
+            // subsequent solve may accept, with its own small update.
+            let tolerance = 1e-15 + 1e-6 * y[branch.0].abs();
+            assert!((y[branch.0] - x[branch.0]).abs() > tolerance);
+            let report = capture.report();
+            assert!(report.newton_iterations >= 5);
+            let row = report
+                .rows
+                .iter()
+                .find(|r| r.equation_index == branch.0)
+                .unwrap();
+            assert!(row.dx.unwrap().abs() <= tolerance, "{report:?}");
         }
         Ok(())
     }

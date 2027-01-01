@@ -4374,6 +4374,50 @@ B1 c 0 I=v(c)>0.5 ? 1m : 0
     }
 
     #[test]
+    fn comparator_chatter_identifies_feedback_after_feedforward_monitors() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("monitored.sp");
+        fs::write(
+            &path,
+            "regulator with two isolated monitors
+V1 a 0 1
+R1 a c 1k
+C1 c 0 1n
+Bwatch watch 0 V=v(c)>0.5 ? 1 : 0
+Rwatch watch 0 1k
+Bmeter meter 0 I=v(c)>0.5 ? 1m : 0
+Rmeter meter 0 1k
+Bfeedback c 0 I=v(c)>0.5 ? 1m : 0
+.ic v(c)=0
+.tran 10n 1.7u
+.end",
+        )?;
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let flags = [("--method".into(), method.into())].into();
+            let (mut sim, stop) = start_deck(&path, &flags, 1)?;
+            let err = sim.advance(stop).unwrap_err();
+            let zams_api::AmsError::ComparatorChatter {
+                source, details, ..
+            } = err
+            else {
+                panic!("{err}");
+            };
+            assert_eq!(source.rsplit(": ").next(), Some("bfeedback"));
+            assert!(sim.stats.rejection_reasons.newton > 0);
+            for label in [
+                "transient failure postmortem",
+                "Newton t=",
+                "residual Top-5",
+                "Newton sign-flip oscillation",
+                "step rejection histogram",
+            ] {
+                assert!(details.contains(label), "{details}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sg13g2_psp103_dc_cascode_at_one_femtoamp() -> Result<()> {
         let bundle = crate::env_compat::osdi_dir(None)?;
         let psp = bundle.join("osdi/psp103.osdi");

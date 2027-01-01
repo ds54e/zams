@@ -132,7 +132,7 @@ fn monostable_second_half_failure_quarters_the_parent_interval() -> Result<()> {
 
 // Only the ringing midpoints lie inside this window. A finite
 // sign-changing current makes Newton alternate across zero.
-struct MidpointLoad([Node; 2], f64);
+struct MidpointLoad([Node; 2], f64, Option<f64>);
 
 impl DeviceEval for MidpointLoad {
     fn nodes(&self) -> &[Node] {
@@ -144,10 +144,20 @@ impl DeviceEval for MidpointLoad {
     fn has_nonlinear_charge(&self) -> bool {
         false
     }
+    fn behavioral_source(&self) -> Option<&str> {
+        self.2.map(|_| "bload")
+    }
+    fn has_dc_discontinuity(&self) -> bool {
+        self.2.is_some()
+    }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         s.clear(2);
         if p.time > 1.25 && p.time < 1.75 {
-            let i = if p.x[0] > 0. { self.1 } else { -self.1 };
+            let i = if p.x[0] > self.2.unwrap_or(0.) {
+                self.1
+            } else {
+                -self.1
+            };
             s.f.copy_from_slice(&[i, -i]);
         }
         EvalFlags::default()
@@ -155,13 +165,17 @@ impl DeviceEval for MidpointLoad {
 }
 
 fn ringing_discharge(current: f64) -> Result<Simulator> {
+    discharge_with_load(current, None)
+}
+
+fn discharge_with_load(current: f64, threshold: Option<f64>) -> Result<Simulator> {
     let mut b = CircuitBuilder::with_mock_model("limit_history")?;
     b.set_osdi_bypass(false);
     let p = b.node("p");
     b.ic(p, 1.);
     b.resistor(p, GROUND, 0.25);
     b.capacitor(p, GROUND, 1.);
-    b.device(Box::new(MidpointLoad([p, GROUND], current)));
+    b.device(Box::new(MidpointLoad([p, GROUND], current, threshold)));
     // This limiter remembers the incoming voltage of each trial.
     let pin = b.node("pin");
     b.voltage(pin, GROUND, Source::Pwl(vec![(0., 0.125), (4., 0.625)]));
@@ -271,5 +285,54 @@ fn singular_half_step_at_the_floor_reports_the_failed_time() -> Result<()> {
     assert!(err.contains("Newton t=1.5e0 h=1e0"), "{err}");
     assert_eq!(sim.time, 1.);
     assert_eq!(sim.stats.rejected, 0);
+    Ok(())
+}
+
+#[test]
+fn comparator_probe_retries_before_reporting_chatter() -> Result<()> {
+    let mut sim = discharge_with_load(1., Some(0.))?;
+    // Keep the 1 s trial below the explicit time-law sampling resolution
+    // so the ringing midpoint is the first probe to encounter the switch.
+    sim.config.max_step = 16.;
+    let mark = sim.snapshot()?;
+    let mut floor = sim.replay(&mark)?;
+    floor.config.min_step = 0.75;
+    let err = floor.step(2.).unwrap_err();
+    assert!(
+        matches!(&err, crate::api::AmsError::ComparatorChatter { source, .. } if source == "bload"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("Newton t=1.375e0 h=7.5e-1"));
+    assert_eq!(floor.stats.rejected, 1);
+    assert_eq!(floor.time, 1.);
+
+    let step = sim.step(2.)?.0;
+    assert_eq!(step.end, 1.25);
+    assert_eq!(sim.stats.rejection_reasons.newton, 1);
+    let mut direct = sim.replay(&mark)?;
+    direct.step(1.25)?;
+    assert_eq!(sim.trajectory_digest(), direct.trajectory_digest());
+    Ok(())
+}
+
+#[test]
+fn native_balance_cannot_mask_a_comparator_flip() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("limit_history")?;
+    let p = b.node("p");
+    b.capacitor(p, GROUND, 1.);
+    b.device(Box::new(MidpointLoad([p, GROUND], 0.0005, Some(1.))));
+    let pin = b.node("pin");
+    b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
+    let circuit = b.build()?;
+    let mut x = circuit.initial();
+    x[p.0] = 1.;
+    let mut history = vec![0.; x.len()];
+    history[p.0] = 1e12;
+    // The full 1 mA flip fits inside 8 eps * kQ at this bias.
+    let Err(failure) = circuit.factored_stage(1.5, &x, 1e12, &history, &Backend::Auto, &mut None)
+    else {
+        panic!("accepted inconsistent comparator level");
+    };
+    assert!(failure.evidence.unwrap().comparator.is_some());
     Ok(())
 }

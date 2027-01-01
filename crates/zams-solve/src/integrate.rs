@@ -2289,6 +2289,24 @@ impl TrialFailure {
         }
     }
 
+    // Keep an alternating law as Newton evidence through predictor,
+    // cutback and ringing retries. Only classify a terminal failure.
+    fn terminal(self, sim: &Simulator) -> crate::api::AmsError {
+        let circuit = &sim.circuit;
+        let comparator = sim.stats.failures.comparator();
+        let cause = match (self.newton_time, comparator) {
+            (Some(t), Some(index)) if sim.config.adaptive && self.retryable_probe() => {
+                crate::api::AmsError::ComparatorChatter {
+                    time_bits: t.to_bits(),
+                    source: circuit.comparator_name(index).to_owned(),
+                    details: String::new(),
+                }
+            }
+            _ => self.diagnose(circuit),
+        };
+        sim.stats.failures.attach(circuit, cause)
+    }
+
     fn diagnose(self, circuit: &Circuit) -> crate::api::AmsError {
         match self.newton_time {
             Some(t) => circuit.diagnose_transient_failure(t, self.cause),
@@ -7995,7 +8013,7 @@ impl Simulator {
             }
             self.circuit.clear_stage_tangent();
             self.circuit.restore_rejected_trial(&self.accepted.native)?;
-            if self.stats.rejected > prior_rejected {
+            if self.stats.rejected > prior_rejected || matches!(cause, ComparatorChatter { .. }) {
                 if let ProtocolViolation(message)
                 | TransientLandingLimit(message)
                 | ComparatorChatter {
@@ -8715,10 +8733,7 @@ impl Simulator {
                         bracket = None;
                         prediction = Prediction::Off;
                     } else if exhausted || !can_retry(&e) {
-                        return Err(self
-                            .stats
-                            .failures
-                            .attach(&self.circuit, e.diagnose(&self.circuit)));
+                        return Err(e.terminal(self));
                     } else if retry_bias {
                         prediction = Prediction::Off;
                     } else if retry_euler {
@@ -9089,10 +9104,7 @@ impl Simulator {
                         let Some(shorter) =
                             cutback().filter(|_| can_retry(&e) && e.retryable_probe())
                         else {
-                            return Err(self
-                                .stats
-                                .failures
-                                .attach(&self.circuit, e.diagnose(&self.circuit)));
+                            return Err(e.terminal(self));
                         };
                         reject_newton(&mut self.stats);
                         self.stats.rejected += 1;

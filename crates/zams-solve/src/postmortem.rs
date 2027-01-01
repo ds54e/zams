@@ -62,18 +62,24 @@ impl TopFive {
 pub(crate) struct NewtonEvidence {
     pub residual: TopFive,
     pub oscillation: TopFive,
+    // Device index and the oscillating control it drives.
+    pub comparator: Option<(usize, usize)>,
 }
 
 impl NewtonEvidence {
     // Rank persistent reversals by the smallest of three consecutive
     // correction magnitudes. A single turning point is not an oscillation.
+    pub(crate) fn reversal(states: [&[f64]; 4], i: usize) -> Option<f64> {
+        let [a, b, c, d] = states.map(|x| x[i]);
+        let (u, v, w) = (b - a, c - b, d - c);
+        let flips = |a: f64, b: f64| (a > 0. && b < 0.) || (a < 0. && b > 0.);
+        (flips(u, v) && flips(v, w)).then(|| u.abs().min(v.abs()).min(w.abs()))
+    }
+
     pub(crate) fn reversals(states: [&[f64]; 4]) -> TopFive {
-        TopFive::from_scores((0..states[0].len()).filter_map(|i| {
-            let [a, b, c, d] = states.map(|x| x[i]);
-            let (u, v, w) = (b - a, c - b, d - c);
-            let flips = |a: f64, b: f64| (a > 0. && b < 0.) || (a < 0. && b > 0.);
-            (flips(u, v) && flips(v, w)).then(|| (i, u.abs().min(v.abs()).min(w.abs())))
-        }))
+        TopFive::from_scores(
+            (0..states[0].len()).filter_map(|i| Self::reversal(states, i).map(|score| (i, score))),
+        )
     }
 }
 
@@ -138,6 +144,38 @@ impl FailureHistory {
         ring.next = (ring.next + 1) % FAILURE_CAPACITY;
     }
 
+    // At the time-step floor an input can round onto the threshold and
+    // lose the exact two-cycle. Retain the diagnosis only after two
+    // successive cuts with the same feedback path and continued reversal
+    // of that control. A successful step clears the entire history.
+    #[cold]
+    pub(crate) fn comparator(&self) -> Option<usize> {
+        let ring = self.0.as_ref()?;
+        let recent = |back: usize| {
+            let slot = (ring.next + FAILURE_CAPACITY - back) % FAILURE_CAPACITY;
+            let (_, h, Failure::Newton(e)) = ring.slots[slot]? else {
+                return None;
+            };
+            Some((h, e))
+        };
+        let (h, last) = recent(1)?;
+        if let Some((source, _)) = last.comparator {
+            return Some(source);
+        }
+        let (prev_h, prev) = recent(2)?;
+        let (first_h, first) = recent(3)?;
+        let (source, control) = prev.comparator?;
+        (h < prev_h
+            && prev_h < first_h
+            && first.comparator == prev.comparator
+            && last
+                .oscillation
+                .entries
+                .iter()
+                .any(|&(i, magnitude)| i == control && magnitude > 0.))
+        .then_some(source)
+    }
+
     /// Highest observed magnitude per unknown across the retained attempts.
     pub fn postmortem(&self, circuit: &Circuit) -> Option<String> {
         let ring = self.0.as_ref()?;
@@ -186,7 +224,11 @@ impl FailureHistory {
 
     #[cold]
     pub(crate) fn attach(&self, circuit: &Circuit, mut cause: AmsError) -> AmsError {
-        if let AmsError::ProtocolViolation(message) = &mut cause {
+        if let AmsError::ProtocolViolation(message)
+        | AmsError::ComparatorChatter {
+            details: message, ..
+        } = &mut cause
+        {
             if let Some(report) = self.postmortem(circuit) {
                 message.push('\n');
                 message.push_str(&report);
