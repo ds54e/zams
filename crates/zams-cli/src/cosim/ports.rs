@@ -1775,7 +1775,7 @@ pub(super) fn infer<'a>(
     };
     if let Some(controller) = &map.controller {
         if controller.companion && mapped.keys().any(|name| name.contains('.')) {
-            let path = controller.celox_source().ok_or("COSIM-ACMI-BACKEND: Celox and Veryl runners require top-level ports or a direct Celox SV stub in one file")?;
+            let path = controller.celox_source().ok_or("COSIM-ACMI-BACKEND: Celox requires top-level ports or a direct Celox SV stub in one file")?;
             return infer(&tokens(&read_sv(path)?));
         }
         return infer(&tokens(&controller.interface()?));

@@ -514,12 +514,12 @@ endmodule\n";
     assign pad_g = 64'h3f747ae147ae147b;
     assign pad_j = 64'h3f789374bc6a7efa;
 }\n";
-    let run = |backend: &str, bin: &str, entry: &str| {
+    let run = |language: &str, bin: &str, entry: &str| {
         c.write(
             "pins.json",
             &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":5,"ports":{{"io_udn":[{{{entry},"node":"pad"}}]}}}},"observe":{{"probes":["pad"]}}}}"#),
         );
-        let (flag, src) = if backend == "veryl" {
+        let (flag, src) = if language == "veryl" {
             ("--veryl", "dut.veryl")
         } else {
             ("--sv", "dut.sv")
@@ -534,7 +534,7 @@ endmodule\n";
             "--connect",
             "pins.json",
             "--digital-backend",
-            backend,
+            "celox",
             "--digital-bin",
             bin,
             "--probe",
@@ -544,7 +544,7 @@ endmodule\n";
         close(probe(&out, "v(pad)"), 1.);
     };
     if let Some(bin) = runner("celox") {
-        run("celox", &bin, r#""port":"pad""#);
+        run("sv", &bin, r#""port":"pad""#);
         assert_eq!(fs::read_to_string(c.0.join("dut.sv")).unwrap(), sv);
         c.write(
             "dut.sv",
@@ -569,8 +569,6 @@ endmodule\n";
                 && String::from_utf8_lossy(&out.stderr).contains("COSIM-UDN-BACKEND"),
             "{out:?}"
         );
-    }
-    if let Some(bin) = runner("veryl") {
         c.write("dut.veryl", veryl);
         run(
             "veryl",

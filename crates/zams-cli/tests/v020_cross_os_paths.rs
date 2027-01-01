@@ -375,7 +375,7 @@ release = jobs["release"]
 matrix = release["build"]["strategy"]["matrix"]
 platforms = release["package-cosim-runners"]["strategy"]["matrix"]["platform"]
 mac = {"os": "macos", "arch": "aarch64", "runner": "macos-15"}
-assert matrix["package"] == ["cli", "cosim-veryl", "cosim-celox", "cosim-xezim"]
+assert matrix["package"] == ["cli", "cosim-celox", "cosim-xezim"]
 assert matrix["exclude"] == [{"package": "cosim-xezim", "platform": platforms[2]}]
 assert matrix["include"] == [{"package": "cli", "platform": mac}]
 assert platforms == [

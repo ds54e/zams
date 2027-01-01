@@ -1016,10 +1016,8 @@ fn logic() -> Bench {
 fn one_fs_selects_vpi_or_native_framed_transport_827() {
     let b = logic();
     let mut modes = vec![("icarus", "dut.sv"), ("auto", "dut.sv")];
-    if available("zams-veryl-cosim", "--protocol") {
-        modes.push(("veryl", "dut.veryl"));
-    }
     if available("zams-celox-cosim", "--protocol") {
+        modes.push(("celox", "dut.veryl"));
         modes.extend([("celox", "dut.sv"), ("cmd", "dut.sv")]);
     }
     for (backend, src) in modes {
@@ -1043,7 +1041,7 @@ fn one_fs_selects_vpi_or_native_framed_transport_827() {
             args.extend(["--digital-bin", "zams-celox-cosim"]);
         }
         assert_eq!(scalar(&b.run(&args, 0).0, "d(dac[1])"), 1.);
-        if matches!(backend, "veryl" | "celox" | "cmd") {
+        if matches!(backend, "celox" | "cmd") {
             b.run(&[args.as_slice(), &["--sync", "sv"]].concat(), 0);
         }
         for sync in ["auto", "vpi"] {
@@ -1090,7 +1088,7 @@ fn packaged_names_win_on_path_with_unprefixed_fallback_829() {
         .success());
     for (backend, program, source) in [
         ("xezim", "xezim", "dut.sv"),
-        ("veryl", "veryl-cosim", "dut.veryl"),
+        ("auto", "celox-cosim", "dut.veryl"),
         ("celox", "celox-cosim", "dut.sv"),
     ] {
         for name in [program.to_string(), format!("zams-{program}")] {
@@ -1126,5 +1124,6 @@ fn packaged_names_win_on_path_with_unprefixed_fallback_829() {
             assert_eq!(b.read("selected").trim(), name);
             fs::remove_file(b.0.join("selected")).unwrap();
         }
+        fs::remove_file(b.0.join(format!("zams-{program}"))).unwrap();
     }
 }

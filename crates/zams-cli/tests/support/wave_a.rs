@@ -46,10 +46,10 @@ impl Bench {
     }
     pub fn cosim(&self, map: &str, backend: &str, extra: &[&str], code: i32) -> json::Json {
         self.put("map.json", map);
-        let src = if backend == "veryl" {
-            "dut.veryl"
+        let (backend, src) = if backend == "celox-veryl" {
+            ("auto", "dut.veryl")
         } else {
-            "dut.sv"
+            (backend, "dut.sv")
         };
         let args = [
             &[

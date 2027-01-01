@@ -70,7 +70,7 @@ pub(crate) fn synthesize_auto_connect<'a>(
     let mut claimed = BTreeMap::<&str, String>::new();
     for (name, width) in ports {
         let scalar = match_key(name);
-        // Celox and Veryl emit [0:0] for both shapes. Prefer a scalar
+        // Celox emits [0:0] for both shapes. Prefer a scalar
         // match (including an ambiguity) before trying the indexed aliases.
         if width_only && *width == 1 && index.contains_key(&scalar) {
             *width = 0;

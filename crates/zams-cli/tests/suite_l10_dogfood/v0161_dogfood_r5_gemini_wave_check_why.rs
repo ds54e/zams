@@ -525,7 +525,7 @@ R1 q1 0 1k
 .end\n";
     for deck in [clock, reset] {
         c.write("case.sp", deck);
-        compare_four_state_runners(&c, None);
+        compare_four_state_runners(&c);
     }
 }
 
@@ -547,7 +547,7 @@ endmodule\n",
   always_ff (clk) { p = q; }
 }\n",
     );
-    compare_four_state_runners(&c, Some("unsupported X/Z edge on asynchronous reset rst_n: clock clk also drives registers without this reset"));
+    compare_four_state_runners(&c);
 
     // The topology is safe for ordinary two-state reset edges.
     let pins = fs::read_to_string(c.0.join("pins.json")).unwrap();
@@ -555,7 +555,7 @@ endmodule\n",
         "pins.json",
         &pins.replace(r#""x_policy":"x""#, r#""x_policy":"snap""#),
     );
-    compare_four_state_runners(&c, None);
+    compare_four_state_runners(&c);
 }
 
 #[test]
@@ -574,7 +574,7 @@ endmodule\n",
   always_ff (clk, rst_n) { if_reset { q = 0; } else { q = !q; } }
   always_ff (clk2, rst_n) { if_reset { p = 0; } else { p = !p; } }
 }\n");
-    compare_four_state_runners(&c, None);
+    compare_four_state_runners(&c);
 }
 
 fn reset_case(second_clock: bool) -> Case {
@@ -600,7 +600,7 @@ Rp p 0 1k
     c
 }
 
-fn compare_four_state_runners(c: &Case, veryl_error: Option<&str>) {
+fn compare_four_state_runners(c: &Case) {
     let run = |lang: &str, backend: &str, options: &[&str]| {
         c.run(
             &[
@@ -638,46 +638,30 @@ fn compare_four_state_runners(c: &Case, veryl_error: Option<&str>) {
         return;
     }
     let reference = hashes(run("sv", "icarus", &[]));
-    for (backend, setting) in [
-        ("celox", "ZAMS_CELOX_RUNNER"),
-        ("veryl", "ZAMS_VERYL_RUNNER"),
-    ] {
-        let Some(bin) = companion(&format!("{backend}-cosim"), setting) else {
-            continue;
-        };
-        for lang in ["veryl", "sv"] {
-            if backend == "veryl" && lang == "sv" {
+    let Some(bin) = companion("celox-cosim", "ZAMS_CELOX_RUNNER") else {
+        return;
+    };
+    for lang in ["veryl", "sv"] {
+        for engine in ["interp", "jit"] {
+            if engine == "jit"
+                && !cfg!(all(
+                    target_arch = "x86_64",
+                    any(target_os = "linux", target_os = "windows")
+                ))
+            {
                 continue;
             }
-            for engine in ["interp", "jit"] {
-                if engine == "jit"
-                    && !cfg!(all(
-                        target_arch = "x86_64",
-                        any(target_os = "linux", target_os = "windows")
-                    ))
-                {
-                    continue;
-                }
-                let actual = run(
-                    lang,
-                    backend,
-                    &[
-                        "--digital-bin",
-                        bin.to_str().unwrap(),
-                        "--digital-engine",
-                        engine,
-                    ],
-                );
-                if let Some(reason) = veryl_error.filter(|_| backend == "veryl") {
-                    assert!(
-                        !actual.status.success()
-                            && String::from_utf8_lossy(&actual.stderr).contains(reason),
-                        "{actual:?}"
-                    );
-                } else {
-                    assert_eq!(hashes(actual), reference, "{backend} {lang} {engine}");
-                }
-            }
+            let actual = run(
+                lang,
+                "celox",
+                &[
+                    "--digital-bin",
+                    bin.to_str().unwrap(),
+                    "--digital-engine",
+                    engine,
+                ],
+            );
+            assert_eq!(hashes(actual), reference, "celox {lang} {engine}");
         }
     }
 }

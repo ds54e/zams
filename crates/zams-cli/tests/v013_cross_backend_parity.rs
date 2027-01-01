@@ -286,16 +286,14 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
             "uniform",
             "--fst-out",
             "trace.fst",
-            "--digital-backend",
-            backend,
             "--digital-bin",
         ])
         .arg(bin);
-    let source = if backend == "veryl" {
+    let source = if backend == "celox-veryl" {
         cmd.args(["--veryl", "dut.veryl"]);
         "dut.veryl"
     } else {
-        cmd.args(["--sv", "dut.sv"]);
+        cmd.args(["--digital-backend", backend, "--sv", "dut.sv"]);
         "dut.sv"
     };
     let design = match backend {
@@ -304,7 +302,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
             CELOX
         }
         "celox" => CELOX,
-        "veryl" => {
+        "celox-veryl" => {
             cmd.args([
                 "--runner-d2a",
                 "bus:4 leak:1 echo:real raw:real conductance,current:norton_net",
@@ -526,14 +524,14 @@ fn celox_v2_zero_ulp() {
 
 #[test]
 fn veryl_v2_zero_ulp() {
-    if let Some(bin) = runner("veryl") {
-        compare("veryl", &bin, "v3");
+    if let Some(bin) = runner("celox") {
+        compare("celox-veryl", &bin, "v3");
     } else {
         assert_ne!(
-            env::var("ZAMS_REQUIRE_VERYL").as_deref(),
+            env::var("ZAMS_REQUIRE_CELOX").as_deref(),
             Ok("1"),
-            "veryl-cosim is required"
+            "celox-cosim is required"
         );
-        eprintln!("Skipping Veryl V4. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
+        eprintln!("Skipping Veryl V4. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
     }
 }

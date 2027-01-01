@@ -130,8 +130,7 @@ pub(super) const SV_FLAGS: &[&str] = &[
     "--runner-d2a",
 ];
 
-pub(super) const ENGINE_BACKENDS: &str =
-    "--digital-engine requires the veryl, celox or cmd backend";
+pub(super) const ENGINE_BACKENDS: &str = "--digital-engine requires the celox or cmd backend";
 
 pub(super) fn engine_args(flags: &BTreeMap<String, String>, args: &mut Vec<OsString>) {
     if let Some(engine) = flags.get("--digital-engine") {
@@ -175,7 +174,6 @@ fn executable(path: &Path) -> bool {
 
 fn companion(name: &str) -> Option<&'static str> {
     match name {
-        "veryl-cosim" => Some("zams-veryl-cosim"),
         "celox-cosim" => Some("zams-celox-cosim"),
         "xezim" => Some("zams-xezim"),
         _ => None,

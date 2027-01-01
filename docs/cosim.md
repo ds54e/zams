@@ -171,7 +171,7 @@ Compile or simulation errors stop the run. Pin Icarus with
 `--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
 and selects Icarus for native Norton ports. See the
 [Xezim guide](../tools/zams-cosim-xezim/README.md) for portable mode.
-Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
+Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 `--sync`. Packaged `zams-` runner names take priority on `PATH`.
 For a wrapper that runs the generated SV harness, use
 `--digital-backend sv-cmd --digital-bin PATH`. The wrapper receives
@@ -180,17 +180,20 @@ For a wrapper that runs the generated SV harness, use
 | Controller | Options for `zams cosim` | Executable |
 | --- | --- | --- |
 | SystemVerilog | `--sv controller.sv` | `zams-xezim`, `xezim` or Icarus |
-| Veryl | `--veryl controller.veryl` | [veryl-cosim](../tools/zams-cosim-veryl/README.md) |
-| Veryl on Celox | `--veryl controller.veryl --digital-backend celox` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
+| Veryl | `--veryl controller.veryl` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 | SystemVerilog on Celox | `--sv controller.sv --digital-backend celox` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 | SystemVerilog on Verilator | `--sv controller.sv --digital-backend verilator` | `verilator` |
 | Veryl and SystemVerilog | `--veryl core.veryl --sv wrapper.sv` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 
-Veryl also accepts a directory or `Veryl.toml`.
+`--veryl` also accepts a directory or `Veryl.toml`. It selects Celox by default.
+Remove `--digital-backend veryl` or replace it with `--digital-backend celox`.
+The retired option exits with code 3, even if an old runner is installed.
+If Zams cannot find Celox during automatic selection, it stops with
+`COSIM-BACKEND-MISSING` without trying another backend.
 See [controller limits](limits.md#external-digital-controllers).
 
-The Veryl and Celox runners skip test descriptions marked with `#[test(...)]`.
-Both reject inline SV in the RTL, whether written as `embed (inline) sv` or
+Celox skips test descriptions marked with `#[test(...)]`.
+It rejects inline SV in the RTL, whether written as `embed (inline) sv` or
 `include (inline, "checks.sv");`. Celox also rejects Veryl `final` blocks and
 `initial` blocks with statements other than direct `$readmemh` calls. Use
 `$assert` in `always_comb` for parameter checks and in `always_ff` for clocked
@@ -232,7 +235,7 @@ Both peers verify the layout digest before Sense. Multiple decks require a
 v0.24-compatible runner with capability `0x10`.
 
 The default stdio transport is `--wire-format hex`. Use `--wire-format binary-batch`
-with Veryl, Celox or a compatible `cmd` runner. The host forwards the option
+with Celox or a compatible `cmd` runner. The host forwards the option
 to the runner. Both formats use the same layout handshake and checkpoints.
 
 With the default `zams-cli` features, Rust applications can implement
@@ -250,9 +253,9 @@ Protocol probes, writes and final EOF have 5 s deadlines.
 | Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
 | Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
 | Celox | V4 logic vectors | SV real or packed binary64 | V4 conductance and current pair, or one direct scalar SV driver |
-| Veryl | V4 wide logic vectors | Packed 64-bit carriers | V4 pair of packed 64-bit carriers |
+| Veryl on Celox | V4 wide logic vectors | Packed 64-bit carriers | V4 pair of packed 64-bit carriers |
 
-For Celox and Veryl, a scalar `io_udn` entry with `"port":"pad"` binds the
+For Celox, a scalar `io_udn` entry with `"port":"pad"` binds the
 voltage input `pad` and the conductance and current outputs `pad__g` and
 `pad__j`. Use a packed binary64 word for each Veryl port. To choose the output
 names explicitly, use the following map.
@@ -337,15 +340,14 @@ Zams resolves them locally and passes in the host voltage bits.
 
 ## Choose an execution engine
 
-Use `--digital-engine interp|jit|auto` with Veryl, Celox or a compatible
-`cmd` wrapper. Veryl and Celox default to `--engine auto`. Zams forwards
+Use `--digital-engine interp|jit|auto` with Celox or a compatible
+`cmd` wrapper. Celox defaults to `--engine auto`. Zams forwards
 `--engine E` only when you specify `--digital-engine E`, including during
 port discovery. Icarus, Xezim and Verilator reject the option.
 
 | Runner | Linux x86_64 | Linux aarch64 | Windows x86_64 |
 | --- | --- | --- | --- |
 | Celox | Native JIT | Native JIT | Native JIT |
-| Veryl | JIT | Interpreter only | JIT |
 
 `interp` forces interpretation. `jit` requires compilation and fails if
 unavailable. `auto` selects JIT on the supported targets above and
@@ -429,7 +431,7 @@ options retain their original checkpoint identities.
 
 ## Derived clocks and restore
 
-Celox and Veryl start digital input history at `X`. Under the IEEE 1800
+Celox starts digital input history at `X`. Under the IEEE 1800
 four-state edge rules, the first drive to `0` is a falling edge and the
 first drive to `1` is a rising edge. A transition from `Z` to a known
 level follows the same rule. A change from `0` to `X` or `Z` is rising,
@@ -440,13 +442,7 @@ resets on the first sample and subsequent deliveries.
 An active edge into X or Z wakes each block sensitive to that reset.
 The reset condition is unknown, so the block runs its data arm. Celox
 dispatches the reset event across all its clock domains and preserves
-the sampled X or Z. Veryl can only run the data arm through a clock
-event. It checks that every block on each associated clock uses that
-reset. If another register shares a clock without that reset, or the
-design has clocked child instances whose sensitivity the runner cannot
-verify, Veryl stops before the next DRIVE and names the reset. Use
-`--digital-backend celox` for those designs. Ordinary binary reset edges
-do not require this check.
+the sampled X or Z.
 
 Celox delivers coincident top-level edges together. It can also run internal
 clocks that its event plans derive from these edges, such as a register
@@ -483,8 +479,8 @@ with the full tag, including the leading `v`.
 | Windows x86_64 | `zams-cosim-runners-$tag-windows-x86_64.zip` |
 
 Verify both downloads against the release's `SHA256SUMS` before extracting
-them. Place `zams-veryl-cosim` and `zams-celox-cosim` beside `zams` (all
-three have the `.exe` suffix on Windows). Zams discovers them there
+them. Place `zams-celox-cosim` beside `zams` (both have the `.exe`
+suffix on Windows). Zams discovers the runner there
 automatically. On Linux, place the bundled `zams-xezim` there too and
 check its version with `zams-xezim -V`. The companion archive includes
 licenses and third-party notices. Install external simulators such as
@@ -500,18 +496,18 @@ To install companion runners in GitHub Actions, set `cosim-runners`.
 ```
 
 The action defaults to CLI only. With companions it checks both SHA-256
-digests, both runner protocols and `zams-xezim -V` when bundled on Linux.
+digests, the Celox runner protocol and `zams-xezim -V` when bundled on Linux.
 Use `sha256` to pin the CLI archive. For tags without companions, build
 the runners from source.
 
 The [release workflow](../.github/workflows/release.yml) builds the Zams workspace
-and Veryl `0.23.0` runner with Rust 1.100.0. The standalone Celox `0.19.0`
-runner uses Rust 1.100.1. See the [dependency notices](../THIRD_PARTY_NOTICES.md#optional-co-simulation-runners)
+with Rust 1.100.0. The standalone Celox `0.19.0` runner uses Rust 1.100.1
+and Veryl `0.23.0` metadata. See the [dependency notices](../THIRD_PARTY_NOTICES.md#optional-co-simulation-runners)
 for the pinned crates.
 
 ## Build from source
 
-Each runner has its own Cargo workspace and builds the shared
+The Celox runner has its own Cargo workspace and builds the shared
 [runner core](../tools/zams-cosim-runner-core/README.md). On Linux, use
 rustup and a C toolchain. Build from the repository root with a shared
 output directory so Zams finds the runners beside it.
@@ -520,11 +516,9 @@ output directory so Zams finds the runners beside it.
 rustup toolchain install 1.100.0 1.100.1 --profile minimal
 export CARGO_TARGET_DIR="$PWD/target"
 cargo +1.100.0 fetch --locked
-cargo +1.100.0 fetch --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml
 cargo +1.100.1 fetch --locked --manifest-path tools/zams-cosim-celox/Cargo.toml
 
 cargo +1.100.0 build --offline --locked -p zams-cli --bin zams
-cargo +1.100.0 build --offline --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml
 cargo +1.100.1 build --offline --locked --manifest-path tools/zams-cosim-celox/Cargo.toml
 ```
 
@@ -536,10 +530,10 @@ on `PATH` or select one with `--digital-bin PATH`.
 ## Check a closed-loop SAR conversion
 
 Install Icarus Verilog (`iverilog` and `vvp`) for the reference run. From
-the same shell, enable both runners in the [SAR integration test](../crates/zams-cli/tests/cosim.rs).
+the same shell, enable Celox in the [SAR integration test](../crates/zams-cli/tests/cosim.rs).
 
 ```sh
-ZAMS_REQUIRE_VERYL=1 ZAMS_REQUIRE_CELOX=1 \
+ZAMS_REQUIRE_CELOX=1 \
   cargo +1.100.0 test --offline --locked -p zams-cli --test cosim \
   real_runner_sar_parity_and_cross_backend_restore -- --exact
 ```

@@ -322,7 +322,7 @@ settled exchanges, `delta_iterations=0` means no delta limit was reached.
 
 ## RUNNER_V4 wire protocol
 
-External cmd, Veryl and Celox runners must answer `--protocol` with exactly
+Celox and external `cmd` runners must answer `--protocol` with exactly
 `ZAMS_COSIM_RUNNER_V4`, LF and exit status zero. The host invokes `--stdio`
 with `--quantum-fs N` and ordered bindings. Keep logs on stderr and flush
 each handshake line and data frame. All peers use the following canonical ASCII layout offer.
@@ -374,7 +374,7 @@ The first frame includes the baseline. Later frames cover the interval
 after the previous tick through the current tick, ordered by time and index.
 
 At a sealed tick, snapshot request `W` carries a u64 tick. Reply `w` and
-restore request `X` carry the tick, u8 kind (1 native Celox, 2 Veryl replay),
+restore request `X` carry the tick, u8 kind (1 native Celox, 2 journal replay),
 32-byte engine identity, u32 part, u32 parts, u32 byte count, payload and
 its SHA-256 digest. Restore reply `x` carries the tick and a u8 status.
 The host checkpoint command continues to use its sealed journal.

@@ -144,13 +144,10 @@ fn native_and_replay_restore_at_a_sealed_tick() -> Result<()> {
         process::{Command, Stdio},
     };
     let b = wave_a::Bench::new();
-    for (env, kind, src) in [
-        ("ZAMS_CELOX_RUNNER", 1, "dut.sv"),
-        ("ZAMS_VERYL_RUNNER", 2, "dut.veryl"),
-    ] {
-        let Some(bin) = std::env::var_os(env) else {
-            continue;
-        };
+    let Some(bin) = std::env::var_os("ZAMS_CELOX_RUNNER") else {
+        return Ok(());
+    };
+    for src in ["dut.sv", "dut.veryl"] {
         let open = || -> Result<_> {
             let mut child = Command::new(&bin)
                 .current_dir(&b.0)
@@ -204,7 +201,7 @@ fn native_and_replay_restore_at_a_sealed_tick() -> Result<()> {
         let Some(FrameV4::Saved(state)) = peer.receive()? else {
             panic!("missing state")
         };
-        assert_eq!(state.kind, kind);
+        assert_eq!(state.kind, 1);
         peer.send(&sense(2, 1))?;
         let same = peer.receive()?;
         assert!(matches!(&same,Some(FrameV4::ObservedDrive{records,..}) if records.is_empty()));

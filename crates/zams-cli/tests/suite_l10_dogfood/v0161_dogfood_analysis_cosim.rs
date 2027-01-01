@@ -423,7 +423,7 @@ fn check_runner_ports(a: &str, y: &str) {
         "dut.veryl",
         "module dut (a: input logic, y: output logic, data: output logic<2>,) {}",
     );
-    // Match both runners' --emit-ports output without requiring optional binaries.
+    // Match Celox's --emit-ports output without requiring optional binaries.
     let runner = case.0.join("runner");
     executable::write(
         &runner,
@@ -435,7 +435,7 @@ echo 'module dut(input [0:0] a, output [0:0] y, output [1:0] data); endmodule'
     .unwrap();
     for (backend, flag, source) in [
         ("celox", "--sv", "dut.sv"),
-        ("veryl", "--veryl", "dut.veryl"),
+        ("auto", "--veryl", "dut.veryl"),
     ] {
         let report = case.success(&[
             "cosim",

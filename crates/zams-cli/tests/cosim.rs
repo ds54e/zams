@@ -2357,12 +2357,7 @@ R3 n3 0 10k
             let out = repeat_project(
                 &b,
                 &["--veryl", "Veryl.toml"],
-                &[
-                    "--digital-backend",
-                    "celox",
-                    "--probe",
-                    "v(data[2]),v(data[0])",
-                ],
+                &["--probe", "v(data[2]),v(data[0])"],
             );
             assert!((scalar(&out, "v(data[2])") - 1000. / 1050.).abs() < 1e-14);
             assert_eq!(scalar(&out, "v(data[0])"), 0.);
@@ -2610,7 +2605,7 @@ R3 n3 0 10k
             "core.veryl",
             "pub module Core (d: input logic, q: output logic,) { assign q = d; }",
         );
-        let mixed = ["--veryl", "core.veryl", "--digital-backend", "celox"];
+        let mixed = ["--veryl", "core.veryl"];
         reject(&b, &mixed, "COSIM-WIDTH");
         b.put(
             "dut.sv",
@@ -6033,7 +6028,6 @@ fn mock_cosim(b: &Bench) -> PathBuf {
 fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
     let (backend, language, runner) = match name {
         "icarus" => ("icarus", "sv", None),
-        "veryl" => ("veryl", "veryl", Some("ZAMS_VERYL_RUNNER")),
         "celox-sv" => ("celox", "sv", Some("ZAMS_CELOX_RUNNER")),
         "celox-veryl" => ("celox", "veryl", Some("ZAMS_CELOX_RUNNER")),
         "celox-mixed" => ("celox", "mixed", Some("ZAMS_CELOX_RUNNER")),
@@ -6043,8 +6037,10 @@ fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
         // Exercise automatic backend selection and filelist expansion.
         cmd.args(["--veryl", "core.veryl", "-f", "mixed.f"]);
     } else {
-        cmd.args(["--digital-backend", backend])
-            .arg(format!("--{language}"))
+        if language != "veryl" {
+            cmd.args(["--digital-backend", backend]);
+        }
+        cmd.arg(format!("--{language}"))
             .arg(format!("{design}.{language}"));
     }
     // Without an override, exercise actual sibling/PATH discovery.
@@ -6330,9 +6326,6 @@ fn celox_derived_clock_and_data_driven_guard_in_cosim() {
 
 fn real_runners() -> Vec<&'static str> {
     let mut peers = vec!["icarus"];
-    if std::env::var("ZAMS_REQUIRE_VERYL").as_deref() == Ok("1") {
-        peers.push("veryl");
-    }
     if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() == Ok("1") {
         peers.extend(["celox-sv", "celox-veryl", "celox-mixed"]);
     }
@@ -6375,12 +6368,11 @@ fn veryl_unsupported_blocks_never_pass_cosim() {
     let valid = rtl("assign q = c;");
     b.put("checks.sv", r#"initial $error("ignored");"#);
     for peer in real_runners() {
-        if !matches!(peer, "veryl" | "celox-veryl" | "celox-mixed") {
+        if !matches!(peer, "celox-veryl" | "celox-mixed") {
             continue;
         }
-        let process_error = |block| match (peer, block) {
-            ("veryl", _) => "testbench processes",
-            (_, "initial") => "unsupported Veryl initial block",
+        let process_error = |block| match block {
+            "initial" => "unsupported Veryl initial block",
             _ => "unsupported Veryl final block",
         };
         let inline = "unsupported Veryl embed (inline) sv block";
@@ -6737,13 +6729,13 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
     if verilator::available() {
         peers.push("verilator");
     }
-    peers.extend(["veryl", "celox", "cmd"]);
+    peers.extend(["celox-veryl", "celox", "cmd"]);
     let empty = b.0.join("empty");
     fs::create_dir(&empty).unwrap();
     check_sar_peers(&b, "event", &peers, |cmd, name, _| {
         match name {
-            "veryl" => {
-                cmd.env("PATH", &empty);
+            "celox-veryl" => {
+                cmd.env("PATH", &empty).env("MOCK_LANGUAGE", "veryl");
                 // Resolve the same implicit project on save and replay.
                 cmd.env("ZAMS_DIGITAL_BIN", &mock);
             }
@@ -6810,7 +6802,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
                 "--digital-bin",
             ])
             .arg(bin)
-            .env_remove("ZAMS_VERYL_RUNNER")
+            .env("MOCK_LANGUAGE", "veryl")
             .env("PATH", &empty)
             .output()
             .unwrap(),
@@ -6859,7 +6851,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
 fn digital_options_validate_before_loading_the_deck() {
     let b = Bench::new();
     let help = success(b.run(&["cosim", "--help"]));
-    assert!(help.contains("--digital-backend icarus|xezim|verilator|veryl|celox|cmd"));
+    assert!(help.contains("--digital-backend icarus|xezim|verilator|celox|cmd"));
     assert!(help.contains("--digital-bin PATH"));
     for old in ["--sv-backend", "--sv-bin", "--veryl-runner", "--xezim-bin"] {
         assert!(!help.contains(old));
@@ -6877,6 +6869,7 @@ fn digital_options_validate_before_loading_the_deck() {
         }
     }
     for (source, backend) in [
+        ("--veryl", "veryl"),
         ("--sv", "veryl"),
         ("-f", "veryl"),
         ("--veryl", "icarus"),
@@ -6887,6 +6880,13 @@ fn digital_options_validate_before_loading_the_deck() {
         let out = b.run(&["cosim", source, "missing", "--digital-backend", backend]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(backend), "{err}");
+        if backend == "veryl" {
+            assert_eq!(out.status.code(), Some(3), "{err}");
+            assert!(
+                err.contains("--digital-backend celox") && err.contains("default for --veryl"),
+                "{err}"
+            );
+        }
         if backend == "verilator" {
             assert!(
                 err.contains("--digital-backend verilator conflicts with --veryl"),
@@ -6924,6 +6924,7 @@ fn external_runner_precedence_and_missing_diagnostic() {
         let mut cmd = Command::new(&zams);
         cmd.current_dir(&b.0)
             .args(args)
+            .env("MOCK_LANGUAGE", "veryl")
             .env_remove("ZAMS_DIGITAL_BIN")
             .env_remove("ZAMS_VERYL_RUNNER")
             .env("PATH", &b.0)
@@ -6978,7 +6979,19 @@ fn external_runner_precedence_and_missing_diagnostic() {
         "{error}"
     );
 
-    let name = zams_cli::env_compat::executable_path("veryl-cosim");
+    for stale in ["veryl-cosim", "zams-veryl-cosim"] {
+        fs::hard_link(mock, b.0.join(zams_cli::env_compat::executable_path(stale))).unwrap();
+    }
+    let missing = report().output().unwrap();
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        !missing.status.success()
+            && error.contains("COSIM-BACKEND-MISSING")
+            && error.contains("zams-celox-cosim"),
+        "{error}"
+    );
+
+    let name = zams_cli::env_compat::executable_path("celox-cosim");
     fs::hard_link(mock, b.0.join(&name)).unwrap();
     success(report().output().unwrap());
     fs::hard_link(mock, bin.join(&name)).unwrap();
@@ -6986,17 +6999,21 @@ fn external_runner_precedence_and_missing_diagnostic() {
     success(report().output().unwrap());
     fs::rename(
         bin.join(&name),
-        bin.join(zams_cli::env_compat::executable_path("zams-veryl-cosim")),
-    )
-    .unwrap();
-    success(report().output().unwrap());
-    // As with Veryl, link the finished binary so a concurrent fork
-    // cannot inherit a writable descriptor and block exec with ETXTBSY.
-    fs::hard_link(
-        mock,
         bin.join(zams_cli::env_compat::executable_path("zams-celox-cosim")),
     )
     .unwrap();
+    success(report().output().unwrap());
+    // Even with both companions available, a retired selection cannot be aliased.
+    let retired = report()
+        .args(["--digital-backend", "veryl"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&retired.stderr);
+    assert_eq!(retired.status.code(), Some(3), "{error}");
+    assert!(
+        error.contains("--digital-backend celox") && error.contains("default for --veryl"),
+        "{error}"
+    );
     success(
         report()
             .args(["--digital-backend", "celox"])
@@ -7062,12 +7079,28 @@ fn digital_engine_validation_precedes_loading_the_deck() {
     let out = b.run(&["cosim", "--sv", "missing.sv", "--digital-engine", "auto"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr)
-        .contains("--digital-engine requires the veryl, celox or cmd backend"));
+        .contains("--digital-engine requires the celox or cmd backend"));
+    let retired = b.run(&[
+        "cosim",
+        "--digital-backend",
+        "veryl",
+        "--digital-engine",
+        "auto",
+    ]);
+    let error = String::from_utf8_lossy(&retired.stderr);
+    assert_eq!(retired.status.code(), Some(3), "{error}");
+    assert!(
+        error.contains(
+            "--digital-backend veryl was removed. Use --digital-backend celox (the default for --veryl)."
+        ),
+        "{error}"
+    );
     for (backend, engine, reason) in [
-        ("veryl", "native", "interp, jit or auto"),
-        ("icarus", "interp", "the veryl, celox or cmd backend"),
-        ("xezim", "auto", "the veryl, celox or cmd backend"),
-        ("verilator", "jit", "the veryl, celox or cmd backend"),
+        ("celox", "native", "interp, jit or auto"),
+        ("icarus", "interp", "the celox or cmd backend"),
+        ("xezim", "auto", "the celox or cmd backend"),
+        ("verilator", "jit", "the celox or cmd backend"),
+        ("sv-cmd", "auto", "the celox or cmd backend"),
     ] {
         let out = b.run(&[
             "cosim",
@@ -7119,8 +7152,8 @@ exec "$MOCK" "$@"
     )
     .unwrap();
     for (backend, engine) in [
-        ("veryl", ""),
-        ("veryl", "interp"),
+        ("auto", ""),
+        ("auto", "interp"),
         ("celox", "jit"),
         ("cmd", "auto"),
     ] {
@@ -7146,9 +7179,7 @@ exec "$MOCK" "$@"
         if !engine.is_empty() {
             cmd.args(["--digital-engine", engine]);
         }
-        if backend != "veryl" {
-            cmd.env("MOCK_LANGUAGE", "veryl");
-        }
+        cmd.env("MOCK_LANGUAGE", "veryl");
         b.put("argv", "");
         success(
             cmd.env("EXPECTED", engine)

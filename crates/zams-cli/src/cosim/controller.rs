@@ -107,7 +107,7 @@ fn mixed(flags: &Flags) -> bool {
 }
 
 const BINARY_REQUIRES: &str =
-    "--wire-format binary-batch requires a V4 stdio controller (veryl, celox or cmd)";
+    "--wire-format binary-batch requires a V4 stdio controller (celox or cmd)";
 
 fn binary_batch(flags: &Flags) -> Result<bool> {
     match flags.get("--wire-format").map(String::as_str) {
@@ -118,6 +118,11 @@ fn binary_batch(flags: &Flags) -> Result<bool> {
 }
 
 pub(super) fn validate(flags: &Flags) -> Result<()> {
+    if flags.get("--digital-backend").is_some_and(|b| b == "veryl") {
+        return Err(crate::outcome::input(
+            "--digital-backend veryl was removed. Use --digital-backend celox (the default for --veryl).",
+        ));
+    }
     if let Some(engine) = flags.get("--digital-engine") {
         if !matches!(engine.as_str(), "interp" | "jit" | "auto") {
             return Err("--digital-engine requires interp, jit or auto".into());
@@ -143,15 +148,12 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
     }
     if let Some(name) = flags.get("--digital-backend") {
         match name.as_str() {
-            "veryl" if sv(flags) => {
-                return Err("--digital-backend veryl conflicts with --sv/-f".into())
-            }
             "icarus" | "xezim" | "verilator" | "sv-cmd" if flags.contains_key("--veryl") => {
                 return Err(format!("--digital-backend {name} conflicts with --veryl").into())
             }
-            "auto" | "icarus" | "xezim" | "verilator" | "sv-cmd" | "veryl" | "celox" | "cmd" => (),
+            "auto" | "icarus" | "xezim" | "verilator" | "sv-cmd" | "celox" | "cmd" => (),
             _ => {
-                let choices = "auto, icarus, xezim, verilator, sv-cmd, veryl, celox or cmd";
+                let choices = "auto, icarus, xezim, verilator, sv-cmd, celox or cmd";
                 return Err(
                     format!("unsupported digital backend {name:?} (expected {choices})").into(),
                 );
@@ -167,7 +169,7 @@ pub(super) fn requested(flags: &Flags) -> bool {
         || (!sv(flags) && flags.get("--digital-backend").is_some_and(|b| b == "auto"))
         || flags
             .get("--digital-backend")
-            .is_some_and(|b| matches!(b.as_str(), "veryl" | "celox" | "cmd"))
+            .is_some_and(|b| matches!(b.as_str(), "celox" | "cmd"))
 }
 
 pub(super) fn resolve<'a>(
@@ -190,13 +192,8 @@ pub(super) fn resolve<'a>(
         .get("--digital-backend")
         .map_or("auto", String::as_str);
     let automatic = backend == "auto";
-    let backend = match backend {
-        "auto" if mixed(flags) => "celox",
-        "auto" => "veryl",
-        name => name,
-    };
+    let backend = if automatic { "celox" } else { backend };
     let default = match backend {
-        "veryl" => Some("veryl-cosim"),
         "celox" => Some("celox-cosim"),
         "cmd" => None,
         _ => {
@@ -226,7 +223,7 @@ pub(super) fn resolve<'a>(
     };
     Ok(Some(Controller {
         backend: BackendId::controller(backend),
-        companion: matches!(backend, "celox" | "veryl"),
+        companion: backend == "celox",
         binary_batch,
         check_processes,
         single_celox_sv: backend == "celox"
@@ -302,7 +299,7 @@ fn source_args(
         return Err("empty SV filelist".into());
     } else if !project.includes.is_empty() || !project.defines.is_empty() {
         return Err("SV preprocessing options require SV sources".into());
-    } else if backend != "veryl" {
+    } else {
         args.extend(["--lang".into(), "veryl".into()]);
     }
 
@@ -834,7 +831,24 @@ mod tests {
             base.join("last.sv").into(),
             base.join("core.veryl").into(),
         ];
+        assert_eq!(automatic.backend, BackendId::Celox);
         assert_eq!(automatic.source_args, expected);
+
+        let mut pure = flags.clone();
+        pure.remove("--sv");
+        pure.remove("-f");
+        pure.insert("--digital-bin".into(), "custom".into());
+        let runner = controller(&pure)?;
+        assert_eq!(runner.backend, BackendId::Celox);
+        assert!(runner.companion);
+        assert_eq!(
+            runner.source_args,
+            [
+                OsString::from("--lang"),
+                "veryl".into(),
+                base.join("core.veryl").into()
+            ]
+        );
         for backend in ["veryl", "icarus", "xezim", "verilator", "sv-cmd"] {
             flags.insert("--digital-backend".into(), backend.into());
             assert!(validate(&flags).unwrap_err().to_string().contains(backend));

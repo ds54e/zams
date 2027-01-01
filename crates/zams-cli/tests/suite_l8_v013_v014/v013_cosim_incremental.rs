@@ -31,7 +31,7 @@ impl Drop for Dir {
     }
 }
 
-// Exercise the exact shared Veryl/Celox standalone implementation using
+// Exercise the runner core’s standalone implementation using
 // its source-free rising-edge Dff. No installed HDL compiler is required.
 fn build_runner(dir: &Path) -> Result<PathBuf> {
     let manifest =
@@ -50,7 +50,7 @@ fn build_runner(dir: &Path) -> Result<PathBuf> {
         )))
 }
 
-/// Standalone Veryl/Celox wire framing. Only the transport sees hex, the
+/// Standalone runner wire framing. Only the transport sees hex, the
 /// envelope and the controller adapter operate on opaque bytes.
 mod runner_v1 {
     use std::io::{self, BufRead, Read, Write};

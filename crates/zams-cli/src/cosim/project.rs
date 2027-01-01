@@ -145,7 +145,6 @@ pub(super) enum BackendId {
     Xezim,
     Verilator,
     Celox,
-    VerylRunner,
     Cmd,
     SvCmd,
 }
@@ -154,7 +153,6 @@ impl BackendId {
     pub fn controller(name: &str) -> Self {
         match name {
             "celox" => Self::Celox,
-            "veryl" => Self::VerylRunner,
             "cmd" => Self::Cmd,
             _ => unreachable!("validated V4 controller"),
         }
@@ -166,7 +164,6 @@ impl BackendId {
             Self::Xezim => "xezim",
             Self::Verilator => "verilator",
             Self::Celox => "celox",
-            Self::VerylRunner => "veryl",
             Self::Cmd => "cmd",
             Self::SvCmd => "sv-cmd",
         }
@@ -178,7 +175,6 @@ impl BackendId {
             Self::Xezim => &[Sv, Vhdl],
             Self::Icarus | Self::Verilator | Self::SvCmd => &[Sv],
             Self::Celox => &[Sv, Veryl],
-            Self::VerylRunner => &[Veryl],
             // A custom V4 peer supplies its own language adapter.
             Self::Cmd => &[Sv, Veryl, Vhdl],
         }

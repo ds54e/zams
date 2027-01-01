@@ -285,7 +285,6 @@ fn veryl_project_edits_invalidate_incremental_identity() -> Result<()> {
     for input in [&dir.0, &manifest] {
         let flags = Flags::from([
             ("--veryl".into(), input.display().to_string()),
-            ("--digital-backend".into(), "cmd".into()),
             (
                 "--digital-bin".into(),
                 std::env::current_exe()?.display().to_string(),
@@ -293,6 +292,7 @@ fn veryl_project_edits_invalidate_incremental_identity() -> Result<()> {
             ("--top".into(), "counter".into()),
         ]);
         let controller = super::controller::resolve(&flags, &[], std::iter::empty())?.unwrap();
+        assert_eq!(controller.backend, super::BackendId::Celox);
         let key = || {
             digital_identity(
                 String::new(),

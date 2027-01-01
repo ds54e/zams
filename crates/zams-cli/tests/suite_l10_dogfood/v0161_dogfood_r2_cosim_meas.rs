@@ -323,12 +323,12 @@ endmodule\n",
     }
 }
 
-fn check_split_pad(backend: &str, source: &str) {
-    if !available(&format!("{backend}-cosim")) {
+fn check_split_pad(language: &str, source: &str) {
+    if !available("celox-cosim") {
         return;
     }
     let case = Case::new("Split IO\nVdd vdd 0 1.2\nRpu p_io vdd 1k\n.tran 1p 10p\n.end\n");
-    let (flag, filename) = if backend == "veryl" {
+    let (flag, filename) = if language == "veryl" {
         ("--veryl", "pad.veryl")
     } else {
         ("--sv", "pad.sv")
@@ -345,7 +345,7 @@ fn check_split_pad(backend: &str, source: &str) {
         "--connect",
         "pins.json",
         "--digital-backend",
-        backend,
+        "celox",
         "--probe",
         "v(p_io)",
         "--no-wave",
@@ -383,7 +383,7 @@ fn check_split_pad(backend: &str, source: &str) {
 #[test]
 fn celox_split_pad_preserves_unknown_enable() {
     check_split_pad(
-        "celox",
+        "sv",
         "module Pad(output logic o1, oe1, input logic i1);
   assign o1 = 1'b0;
   assign oe1 = 1'bx;

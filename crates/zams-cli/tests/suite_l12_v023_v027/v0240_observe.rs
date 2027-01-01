@@ -63,8 +63,8 @@ fn celox_passive() {
 }
 #[test]
 fn veryl_passive() {
-    matrix("veryl", "ZAMS_VERYL_RUNNER", "veryl-cosim");
-    let binary = std::env::var("ZAMS_VERYL_RUNNER").unwrap_or_else(|_| "veryl-cosim".into());
+    matrix("celox-veryl", "ZAMS_CELOX_RUNNER", "celox-cosim");
+    let binary = std::env::var("ZAMS_CELOX_RUNNER").unwrap_or_else(|_| "celox-cosim".into());
     if !installed(&binary) {
         return;
     }
@@ -80,7 +80,12 @@ fn veryl_passive() {
             }}"
             ),
         );
-        let r = b.cosim(&extended(OBS), "veryl", &["--digital-bin", &binary], 3);
+        let r = b.cosim(
+            &extended(OBS),
+            "celox-veryl",
+            &["--digital-bin", &binary],
+            3,
+        );
         assert!(r["diagnostics"].array()[0]["message"]
             .string()
             .contains("observe.rtl[0]: array"));
@@ -101,7 +106,7 @@ module dut (a: input logic, q: output logic,) {
 ",
     );
     let map = extended(&OBS.replace(r#""path":"state""#, r#""path":"u.state""#));
-    let r = b.cosim(&map, "veryl", &["--digital-bin", &binary], 3);
+    let r = b.cosim(&map, "celox-veryl", &["--digital-bin", &binary], 3);
     assert!(r["diagnostics"].array()[0]["message"]
         .string()
         .contains("observe.rtl[0]: ambiguous"));
@@ -178,7 +183,7 @@ fn celox_contiguous_unpacked_array_is_not_a_packed_word() {
 
 #[test]
 fn veryl_instance_array_is_ambiguous() {
-    let binary = std::env::var("ZAMS_VERYL_RUNNER").unwrap_or_else(|_| "veryl-cosim".into());
+    let binary = std::env::var("ZAMS_CELOX_RUNNER").unwrap_or_else(|_| "celox-cosim".into());
     if !installed(&binary) {
         return;
     }
@@ -194,7 +199,7 @@ fn veryl_instance_array_is_ambiguous() {
     }",
     );
     let map = extended(&OBS.replace(r#""path":"state""#, r#""path":"u.state""#));
-    let r = b.cosim(&map, "veryl", &["--digital-bin", &binary], 3);
+    let r = b.cosim(&map, "celox-veryl", &["--digital-bin", &binary], 3);
     assert!(
         r["diagnostics"].array()[0]["message"]
             .string()

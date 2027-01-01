@@ -787,7 +787,6 @@ fn issue_845_companion_versions_match_cli() {
     for manifest in [
         include_str!("../../../../tools/zams-cosim-runner-core/Cargo.toml"),
         include_str!("../../../../tools/zams-cosim-celox/Cargo.toml"),
-        include_str!("../../../../tools/zams-cosim-veryl/Cargo.toml"),
     ] {
         let declared = manifest
             .lines()

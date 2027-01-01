@@ -347,9 +347,9 @@ name and the file path.
 
 ## External digital controllers
 
-The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and require
-`ZAMS_COSIM_RUNNER_V4`. Both support wide four-state logic, binary64
-carriers and Norton contributions. Celox accepts one direct scalar
+The [Celox runner](cosim.md) executes zero-delay SystemVerilog and Veryl
+RTL and requires `ZAMS_COSIM_RUNNER_V4`. It supports wide four-state logic,
+binary64 carriers and Norton contributions. Celox accepts one direct scalar
 electrical driver per pad. See [EEnet bounds](cosim.md#supply-aware-eenet-pads).
 Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
 features.

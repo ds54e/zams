@@ -63,9 +63,13 @@ impl Bench {
                 "--mode",
                 "sampled",
                 "--digital-backend",
-                backend,
+                if backend == "celox-veryl" {
+                    "auto"
+                } else {
+                    backend
+                },
             ])
-            .args(if backend == "veryl" {
+            .args(if backend == "celox-veryl" {
                 ["--veryl", "top.veryl"]
             } else {
                 ["--sv", "top.sv"]
@@ -263,11 +267,11 @@ fn initial_low_matches_vpi_and_bom_sources_on_both_runner_protocols() {
     }
     b.write("top.sv", format!("\u{feff}{DUT}"));
     b.write("top.veryl", format!("\u{feff}{VERYL}"));
-    for backend in ["celox", "veryl"] {
-        let Some(bin) = runner(backend) else {
-            eprintln!("Skipping unavailable {backend}-cosim");
-            continue;
-        };
+    let Some(bin) = runner("celox") else {
+        eprintln!("Skipping unavailable celox-cosim");
+        return;
+    };
+    for backend in ["celox", "celox-veryl"] {
         success(b.run(
             backend,
             &[

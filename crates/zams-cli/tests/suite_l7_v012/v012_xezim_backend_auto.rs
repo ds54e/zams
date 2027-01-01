@@ -261,13 +261,20 @@ fn explicit_sv_choices_bypass_discovery() {
 
 #[test]
 fn veryl_and_mixed_use_only_their_controller() {
-    let i = Install::new();
-    i.xezim("zams-xezim", "0.12.0");
-    i.icarus();
-    for (name, args) in [
-        ("veryl", &["--veryl", "core.veryl"][..]),
-        ("celox", &["--veryl", "core.veryl", "-f", "rtl.f"]),
+    let name = "celox";
+    for args in [
+        &["--veryl", "core.veryl"][..],
+        &["--veryl", "core.veryl", "-f", "rtl.f"],
     ] {
+        let i = Install::new();
+        i.xezim("zams-xezim", "0.12.0");
+        i.icarus();
+        i.tool("bin/veryl-cosim", "");
+        i.tool("bin/zams-veryl-cosim", "");
+        let out = i.output(&[args, &["--digital-backend", "veryl"]].concat());
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--digital-backend celox"));
+        assert!(i.calls().is_empty());
         let error = i.run(args);
         assert!(
             error.contains("COSIM-BACKEND-MISSING") && error.contains(name),

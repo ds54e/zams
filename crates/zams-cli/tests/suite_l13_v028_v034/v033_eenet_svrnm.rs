@@ -607,7 +607,7 @@ if reader.readline():(base/"sense").touch()
     for file in ["peer", "vvp"] {
         executable::write(&b.0.join(file), script).unwrap();
     }
-    for backend in ["cmd", "celox", "veryl", "vpi", "dpi"] {
+    for backend in ["cmd", "celox", "celox-veryl", "vpi", "dpi"] {
         for fault in ["V1", "V2", "empty", "digest", "cap", "exit"] {
             for name in ["started", "checked"] {
                 let _ = fs::remove_file(b.0.join(name));
@@ -625,12 +625,13 @@ if reader.readline():(base/"sense").touch()
                     "--top",
                     "dut",
                 ]);
-            if backend == "veryl" {
+            if backend == "celox-veryl" {
                 cmd.args(["--veryl", "model.veryl"]);
             } else {
                 cmd.args(["--sv", "model.sv"]);
             }
             match backend {
+                "celox-veryl" => cmd.args(["--digital-bin", "./peer"]),
                 "vpi" => cmd.args([
                     "--sync",
                     "vpi",
