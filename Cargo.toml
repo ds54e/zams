@@ -13,7 +13,7 @@ members = [
 exclude = ["xezim", "xezim-core-patch", "tools/zams-capi"]
 
 [workspace.package]
-version = "0.77.0"
+version = "0.77.1"
 repository = "https://github.com/ds54e/zams"
 
 [profile.dev]

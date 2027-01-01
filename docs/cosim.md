@@ -473,9 +473,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.77.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.77.1
   with:
-    version: v0.77.0
+    version: v0.77.1
     cosim-runners: 'true'
 ```
 

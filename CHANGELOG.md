@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.77.1] - 2027-01-01
+
+### Fixed
+- Container builds now use the release commit SHA when Git cannot read the checkout. This restores the build identity required for `zams check --erc` to report `PASS`.
+- The release workflow checks that each archived CLI reports the expected commit in `zams.result/3` on Linux, macOS and Windows.
+
+See [docs/benchmarks.md](docs/benchmarks.md) for public benchmarks in `oss-spice-bench`.
+
 ## [0.77.0] - 2027-01-01
 
 ### Breaking CLI and Contract Changes (Rev. 3.1)
