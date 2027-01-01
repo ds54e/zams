@@ -53,13 +53,20 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     i->g[2*N] = 1.; i->g[2*N+1] = -10.*m->scale*(1.-y*y);
 #endif
     i->f[3] = v[3]; i->g[3*N+3] = 1.;
-#elif defined(POLE) || defined(TRANSFER)
+#elif defined(POLE) || defined(TRANSFER) || defined(COUPLED)
     branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
     branch(i->f, i->g, 0, 2, 1e-3*(v[0]-v[2]), 1e-3);
     branch(i->f, i->g, 2, 1, 1e-3*(v[2]-v[1]), 1e-3);
     i->q[2] = 1e-9*v[2]; i->c[2*N+2] = 1e-9;
     i->q[0] = 50e-12*v[0]; i->c[0] = m->scale*50e-12;
-#ifdef TRANSFER
+#ifdef COUPLED
+    branch(i->q, i->c, 0, 2, 2e-12*(v[0]-v[2]), 2e-12);
+    if (m->scale == 3) {
+        // A one-sided transfer with an exact derivative still loses charge.
+        i->c[0] = 52e-12;
+        i->q[2] += 1e-12*v[0]; i->c[2*N] += 1e-12;
+    }
+#elif defined(TRANSFER)
     i->q[1] = -i->q[0]; i->c[N] = -50e-12;
 #endif
     i->f[3] = v[3]; i->g[3*N+3] = 1.;
@@ -135,6 +142,8 @@ MOCK_INIT(descriptor_init) {
 #else
 #ifdef JUNCTION
     int entries[] = {0, 1, 2, 3};
+#elif defined(COUPLED)
+    int entries[] = {0, 2, 2*N, 2*N+2};
 #elif defined(POLE)
     int entries[] = {0, 2*N+2};
 #elif defined(TRANSFER)
@@ -725,6 +734,27 @@ fn terminal_shunt_keeps_charge_across_source_steps() -> Result<()> {
         Ok(sim.trajectory_hash)
     };
     assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn coupled_shunts_require_reciprocity_and_an_independent_charge_residual() -> Result<()> {
+    let mut b = reactive_fixture("-DCOUPLED")?;
+    let p = b.node("p");
+    b.voltage(p, GROUND, Source::Dc(1.));
+    for scale in [2., 3.] {
+        let err = add_reactive(&mut b, p, scale).unwrap_err();
+        assert!(err.to_string().contains("ChargeNotConserved"), "{err}");
+    }
+    add_reactive(&mut b, p, 1.)?;
+    let c = b.build()?;
+    let x = c.dc(0., &Backend::Auto)?;
+    let (_, q) = c.ac_jacobians(0., &x)?;
+    let y = c.core.layouts[0].rows()[1];
+    assert_eq!(q.get(p.0, y), -2e-12);
+    assert_eq!(q.get(y, p.0), -2e-12);
+    assert_eq!(q.get(p.0, p.0), 50e-12 + 2e-12);
+    assert_eq!(q.get(y, y), 1e-9 + 2e-12);
     Ok(())
 }
 

@@ -130,7 +130,62 @@ fn write_bits(out: &InstanceEvalOutput<'_>, words: &mut Vec<u64>) {
     words.push(out.bound_step.map_or(u64::MAX, f64::to_bits));
 }
 
+#[cfg(test)]
 pub(crate) fn conservation(scatter: &ScatterMap, jq: &[f64], rel_tol: f64) -> (bool, f64) {
+    let (ok, max, _) = charge_balance(scatter, jq, &[], &[], rel_tol);
+    (ok, max)
+}
+
+// A symmetric negative pair accounts for a two-terminal capacitance.
+// Only its positive diagonal excess can return to implicit ground.
+// Require independent residual evidence for the entire linear row too.
+fn shunt_charge(
+    scatter: &ScatterMap,
+    jq: &[f64],
+    bias: &[f64],
+    q: &[f64],
+    col: u32,
+    excess: f64,
+) -> Option<f64> {
+    let v = *bias.get(col as usize)?;
+    let mut shunts = scatter
+        .shunts
+        .iter()
+        .filter(|s| scatter.jacobian[s.diagonal].0 == col);
+    let s = shunts.next()?;
+    if shunts.next().is_some() || s.coupling.is_empty() {
+        return None;
+    }
+    let mut c = jq[s.diagonal];
+    let mut predicted = c * v;
+    let mut norm = predicted.abs();
+    for &(k, reverse) in &s.coupling {
+        if jq[k] >= 0. || jq[k] != jq[reverse] {
+            return None;
+        }
+        c += jq[k];
+        let term = jq[k]
+            * bias
+                .get(scatter.jacobian[k].1 as usize)
+                .copied()
+                .unwrap_or(0.);
+        predicted += term;
+        norm += term.abs();
+    }
+    (c > 0.
+        && (c - excess).abs() <= 1e-18 + 1e-9 * c
+        && (predicted - q[col as usize]).abs() <= 1e-18 + 1e-9 * norm)
+        .then_some(c * v)
+}
+
+pub(crate) fn charge_balance(
+    scatter: &ScatterMap,
+    jq: &[f64],
+    bias: &[f64],
+    q: &[f64],
+    rel_tol: f64,
+) -> (bool, f64, f64) {
+    let mut ground = 0.;
     let mut ok = true;
     let mut max: f64 = 0.0;
     let entries = &scatter.jacobian;
@@ -145,6 +200,13 @@ pub(crate) fn conservation(scatter: &ScatterMap, jq: &[f64], rel_tol: f64) -> (b
             sum += charge;
             norm += charge.abs();
         }
+        if sum > 1e-18 + rel_tol * norm
+            && sum.is_finite()
+            && let Some(storage) = shunt_charge(scatter, jq, bias, q, entries[column[0]].1, sum)
+        {
+            ground -= storage;
+            continue;
+        }
         ok &= sum.is_finite() && norm.is_finite() && sum.abs() <= 1e-18 + rel_tol * norm;
         max = max.max(if sum.is_finite() {
             sum.abs()
@@ -152,7 +214,7 @@ pub(crate) fn conservation(scatter: &ScatterMap, jq: &[f64], rel_tol: f64) -> (b
             f64::INFINITY
         });
     }
-    (ok, max)
+    (ok, max, ground)
 }
 
 impl PurityReport {
@@ -226,7 +288,7 @@ impl PurityReport {
                               dst: Option<&mut Vec<u64>>|
              -> Result<bool> {
                 let out = arena.eval(v, time, flags)?;
-                let (ok, sum) = conservation(out.scatter, out.jq, rel_tol);
+                let (ok, sum, _) = charge_balance(out.scatter, out.jq, v, out.q, rel_tol);
                 charge_conserved &= ok;
                 max_col_sum = max_col_sum.max(sum);
                 if let Some(dst) = dst {

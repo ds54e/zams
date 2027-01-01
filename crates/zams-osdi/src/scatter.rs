@@ -39,6 +39,7 @@ pub struct ScatterMap {
     /// Electrical reactive entries in active port, internal potential and temperature
     /// columns, grouped by mapped (column, row) in descriptor order within each group.
     pub(crate) charge_entries: Vec<usize>,
+    pub(crate) shunts: std::sync::Arc<[crate::library::Shunt]>,
     pub(crate) terminal_columns: Vec<u32>,
     pub(crate) grounded_terminal: bool,
     pub(crate) pairs: Vec<(u32, u32)>,
@@ -260,6 +261,7 @@ impl ScatterMap {
             has_thermal: m.has_thermal_port(),
             thermal_ground_requests,
             charge_entries,
+            shunts: m.shunts.clone(),
             jacobian,
             terminal_columns,
             grounded_terminal: node_mapping[..m.terminals.max(term.len())].contains(&GROUND),

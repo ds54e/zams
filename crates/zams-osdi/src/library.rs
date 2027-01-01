@@ -564,6 +564,76 @@ impl FlowResidual {
     }
 }
 
+/// Candidate implicit ground storage in a reciprocal capacitor network.
+/// Keep the original descriptor indices, before pins are tied or grounded.
+#[derive(Debug)]
+pub(crate) struct Shunt {
+    pub diagonal: usize,
+    pub coupling: Vec<(usize, usize)>,
+}
+
+fn ground_storage(
+    jac: &[OsdiJacobianEntry],
+    node_class: &[SlotClass],
+    charge_offsets: &[u32],
+    electrical: &mut [bool],
+) -> Vec<Shunt> {
+    let count = electrical.len();
+    // Work in descriptor space. A diagonal-only storage row can
+    // also drive a balanced pair of controlled terminal charges.
+    // Keep those terminal rows in the column sum. A single outgoing
+    // entry could instead be the return of I(n,b) <+ ddt(Q(V(n))).
+    let mut rows = vec![Vec::new(); count];
+    let mut columns = vec![Vec::new(); count];
+    for (k, entry) in jac.iter().enumerate() {
+        if entry.react_ptr_off != u32::MAX {
+            let row = entry.nodes.node_1 as usize;
+            let col = entry.nodes.node_2 as usize;
+            rows[row].push((col, k));
+            columns[col].push((row, k));
+        }
+    }
+    let mut shunts = Vec::new();
+    for i in 0..count {
+        if !electrical[i] || charge_offsets[i] == u32::MAX {
+            continue;
+        }
+        let Some(&(_, diagonal)) = rows[i].iter().find(|&&(j, _)| j == i) else {
+            continue;
+        };
+        if rows[i].len() == 1 {
+            if columns[i].len() == 1
+                || (node_class[i] == SlotClass::Internal
+                    && columns[i].len() >= 3
+                    && columns[i].iter().all(|&(r, _)| electrical[r]))
+            {
+                electrical[i] = false;
+            }
+            continue;
+        }
+        if rows[i].len() != columns[i].len() {
+            continue;
+        }
+        let coupling = rows[i]
+            .iter()
+            .filter(|&&(j, _)| j != i)
+            .map(|&(j, k)| {
+                if !electrical[j] || !rows[j].iter().any(|&(c, _)| c == j) {
+                    return None;
+                }
+                columns[i]
+                    .iter()
+                    .find(|&&(r, _)| r == j)
+                    .map(|&(_, reverse)| (k, reverse))
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(coupling) = coupling {
+            shunts.push(Shunt { diagonal, coupling });
+        }
+    }
+    shunts
+}
+
 pub(crate) struct Model {
     pub layout: crate::arena::Layout,
     pub noise_sources: Vec<(String, OsdiNodePair)>,
@@ -576,6 +646,7 @@ pub(crate) struct Model {
     pub load_noise_params: Option<NoiseParams>,
     pub load_noise03: Option<Noise03>,
     pub electrical: Vec<bool>,
+    pub shunts: Arc<[Shunt]>,
     pub non_voltage_potentials: Vec<usize>,
     pub reference_nodes: Vec<usize>,
     pub implicit_states: Vec<usize>,
@@ -1853,29 +1924,7 @@ impl Model {
             if !electrical.iter().any(|&keep| keep) && !only_non_electrical_terminals {
                 return Err(invalid("no electrical rows for charge conservation"));
             }
-            // I(n) <+ ddt(Q(V(n))) returns through implicit ground, which
-            // has no descriptor row. Require an isolated reactive diagonal
-            // before ties or grounding. Check both row and column since
-            // I(n,b) <+ ddt(Q(V(n))) also has a diagonal-only row at n.
-            // The shunt itself still undergoes derivative qualification.
-            let mut diagonal = vec![false; count];
-            let mut coupled = vec![false; count];
-            for entry in &jac {
-                if entry.react_ptr_off != u32::MAX {
-                    let (row, col) = (entry.nodes.node_1, entry.nodes.node_2);
-                    if row == col {
-                        diagonal[row as usize] = true;
-                    } else {
-                        coupled[row as usize] = true;
-                        coupled[col as usize] = true;
-                    }
-                }
-            }
-            for i in 0..count {
-                if diagonal[i] && !coupled[i] && charge_offsets[i] != u32::MAX {
-                    electrical[i] = false;
-                }
-            }
+            let shunts = ground_storage(&jac, &node_class, &charge_offsets, &mut electrical);
             let total = d
                 .num_params
                 .checked_add(d.num_opvars)
@@ -1978,6 +2027,7 @@ impl Model {
                 load_noise_params: None,
                 load_noise03: None,
                 electrical,
+                shunts: shunts.into(),
                 non_voltage_potentials,
                 reference_nodes,
                 implicit_states,

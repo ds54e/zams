@@ -554,7 +554,8 @@ impl OsdiArena {
         let result = (|| {
             let time = 1e-9;
             let out = self.eval_newton_with_gmin(bias, time, ANALYSIS_TRAN, self.gmin)?;
-            let (ok, max_col_sum) = crate::purity::conservation(out.scatter, out.jq, 1e-9);
+            let (ok, max_col_sum, ground) =
+                crate::purity::charge_balance(out.scatter, out.jq, bias, out.q, 1e-9);
             // The two residuals, limiter scratch and both Jacobians are a
             // single initialized prefix. Check replay in the same bit order,
             // including the discarded ground row and both signed zeros.
@@ -568,7 +569,7 @@ impl OsdiArena {
             if !ok {
                 return Err(OsdiError::ChargeNotConserved { max_col_sum });
             }
-            self.check_total_charge(charge_rows)?;
+            self.check_total_charge(charge_rows, ground)?;
 
             // Replay the evaluated snapshot through the native loaders. This
             // exercises pointer rebinding and the actual stamp with one eval.

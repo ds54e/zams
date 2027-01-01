@@ -281,3 +281,84 @@ fn issue_2247_power_pmos_tracks_parallel_devices_over_temperature() {
         }
     }
 }
+
+#[test]
+fn issue_2373_coupled_shunts_match_explicit_storage() {
+    let f = Fixture::new();
+    let compare = |ports: &str, nodes: &str, law: &str, pins: &str, reference: &str| {
+        if !f.compile_osdi(
+            "dut",
+            &format!(
+                r#"`include "disciplines.vams"
+module ampx({ports}); inout {ports}; electrical {nodes};
+analog begin
+{law}
+end
+endmodule"#
+            ),
+        ) {
+            return None;
+        }
+        let write = |circuit: &str| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+            "coupled storage\nV1 p 0 dc 0 ac 1\n{circuit}\nCL o 0 1p\n.ac lin 1 100meg 100meg\n.end"
+        ),
+            )
+            .unwrap()
+        };
+        write(&format!("N1 {pins} mm\n.model mm ampx"));
+        let args = ["ac", "bench.sp", "--probe", "v(o)"];
+        let (actual, _) = f.identical_traces(&[&args[..], &["--osdi", "dut.osdi"]].concat());
+        write(reference);
+        let expected = f.success(&args);
+        let fields = |s: &str| {
+            s.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let row = fields(&actual);
+        for (x, y) in row.iter().zip(fields(&expected)) {
+            assert!((x - y).abs() < 1e-11, "{actual} vs {expected}");
+        }
+        Some(row[3])
+    };
+    let Some(gain) = compare(
+        "p,n,o",
+        "p,n,o,x",
+        "I(x) <+ 1m*V(p,n) + V(x)/100k + 0.1p*ddt(V(x));
+         I(o) <+ 5m*V(x) + V(o)/10k;
+         I(x,o) <+ 1p*ddt(V(x,o));",
+        "p 0 o",
+        "G1 x 0 p 0 1m\nR1 x 0 100k\nCP x 0 0.1p\nG2 o 0 x 0 5m\nR2 o 0 10k\nCC x o 1p",
+    ) else {
+        return;
+    };
+    assert!((gain - 1.546869211296575).abs() < 1e-12);
+    for capacitors in [
+        "I(a)<+1.5p*ddt(V(a)); I(b)<+1.5p*ddt(V(b)); I(a,b)<+0.5p*ddt(V(a,b));",
+        "I(a)<+2p*ddt(V(a))-0.5p*ddt(V(b)); I(b)<+2p*ddt(V(b))-0.5p*ddt(V(a));",
+    ] {
+        compare(
+            "a,b",
+            "a,b",
+            &format!("I(b)<+V(b)/1k; {capacitors}"),
+            "p o",
+            "Ca p 0 1.5p\nCb o 0 1.5p\nCc p o 0.5p\nRb o 0 1k",
+        )
+        .unwrap();
+    }
+    compare(
+        "g,s",
+        "g,s,q",
+        "I(q)<+ddt(V(q))+(V(q)-V(g,s))/1n;
+       I(g,s)<+ddt(1p*V(q))+V(g,s)/1k;",
+        "p o",
+        "R1 p o 1k\nR2 p x 1k\nC2 x o 1p",
+    )
+    .unwrap();
+}

@@ -579,7 +579,11 @@ impl OsdiArena {
     // A tied/grounded row can also contain heat or an algebraic constraint.
     // In that case recover just its electrical contributions from the ABI's
     // declared reactive residual slots. Ordinary rows use the loaded residual.
-    pub(super) fn check_total_charge(&self, rows: &mut Vec<ChargeRow>) -> Result<()> {
+    pub(super) fn check_total_charge(
+        &self,
+        rows: &mut Vec<ChargeRow>,
+        ground_charge: f64,
+    ) -> Result<()> {
         let n = self.active_nodes();
         rows.clear();
         rows.resize(n + 1, ChargeRow::default());
@@ -617,7 +621,9 @@ impl OsdiArena {
             }
         }
         balance(
-            rows.iter().filter_map(|r| r.electrical.then_some(r.charge)),
+            rows.iter()
+                .filter_map(|r| r.electrical.then_some(r.charge))
+                .chain([ground_charge]),
             "charge",
         )
     }
@@ -827,7 +833,13 @@ impl OsdiArena {
         let n = bias.len();
         // The last row accumulates current and charge returned to circuit ground.
         let row_of = |r: u32| if r == GROUND { n } else { r as usize };
-        let out = self.eval_dae_with_gmin(bias, 0., analysis, self.gmin, true)?;
+        // The static solver omits C but the ABI can still return Q. Load
+        // both together when reconstructing an implicit ground return.
+        let out = if self.scatter().shunts.is_empty() {
+            self.eval_dae_with_gmin(bias, 0., analysis, self.gmin, true)?
+        } else {
+            self.eval_newton_with_gmin(bias, 0., analysis, self.gmin)?
+        };
         let mut columns = vec![Vec::new(); n];
         for ((&(r, c), &g), &cap) in out.scatter.jacobian.iter().zip(out.jr).zip(out.jq) {
             if !g.is_finite() || !cap.is_finite() {
@@ -837,7 +849,8 @@ impl OsdiArena {
                 columns[c as usize].push((row_of(r), [g, cap]));
             }
         }
-        let (conserved, max) = crate::purity::conservation(out.scatter, out.jq, 1e-9);
+        let (conserved, max, ground) =
+            crate::purity::charge_balance(out.scatter, out.jq, bias, out.q, 1e-9);
         if !conserved {
             return Err(invalid(format!(
                 "nonconserving charge Jacobian column, max sum {max:e}"
@@ -853,7 +866,7 @@ impl OsdiArena {
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
             return Err(self.nonfinite_stamp("nonfinite residual at qualification bias"));
         }
-        self.check_total_charge(charge_rows)?;
+        self.check_total_charge(charge_rows, ground)?;
         let nqs = self.model().name == "PSPNQS103VA";
         let kinds = 1 + usize::from(dynamic);
         let mut trial = bias.to_vec();
@@ -1207,7 +1220,7 @@ fn cmg_thermal_currents_and_charge() -> Result<()> {
             assert_eq!(id.unwrap(), -is.unwrap());
             let stamp = arena.eval(&bias, 0., ANALYSIS_TRAN)?;
             assert_eq!(stamp.q[1], 0.7 * (1e-14 * (1. + nqs)));
-            arena.check_total_charge(&mut Vec::new())?;
+            arena.check_total_charge(&mut Vec::new(), 0.)?;
             assert_eq!(arena.active_nodes(), if sh == 0. { 2 } else { 3 });
         }
     }

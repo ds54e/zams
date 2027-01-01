@@ -1,6 +1,4 @@
 //! Exercise the installed CLI boundaries, including separate compiler and solver processes.
-#[path = "workflow/vams_qualification.rs"]
-mod vams_qualification;
 #[path = "support/analysis_command.rs"]
 mod analysis_command;
 #[allow(dead_code)]
@@ -8,6 +6,8 @@ mod analysis_command;
 mod oracle;
 #[path = "support/result.rs"]
 mod result;
+#[path = "workflow/vams_qualification.rs"]
+mod vams_qualification;
 use result::serial_provenance;
 use std::fs;
 use std::path::PathBuf;
