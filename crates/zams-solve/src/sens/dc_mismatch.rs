@@ -488,9 +488,9 @@ fn sums_to_zero(row: &[f64]) -> bool {
 // Carry a low word through the Schur complements. Binary64 alone cannot
 // distinguish an accumulated rounding residual from a one-ulp positive mode.
 #[derive(Clone, Copy)]
-struct Residual {
-    hi: f64,
-    lo: f64,
+pub(super) struct Residual {
+    pub(super) hi: f64,
+    pub(super) lo: f64,
 }
 
 impl Residual {
@@ -499,7 +499,7 @@ impl Residual {
         Self { hi, lo }
     }
 
-    fn minus_product(self, a: Self, b: Self) -> Self {
+    pub(super) fn minus_product(self, a: Self, b: Self) -> Self {
         let product = a.hi * b.hi;
         let (diff, tail) = two_sum(self.hi, -product);
         let product_error = a.hi.mul_add(b.hi, -product);
@@ -507,7 +507,7 @@ impl Residual {
         Self::new(diff, correction)
     }
 
-    fn divided_by(self, pivot: Self) -> Self {
+    pub(super) fn divided_by(self, pivot: Self) -> Self {
         let q = self.hi / pivot.hi;
         let remainder = self.minus_product(Self { hi: q, lo: 0. }, pivot);
         Self::new(q, remainder.hi / pivot.hi)

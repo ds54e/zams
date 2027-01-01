@@ -1091,17 +1091,18 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         let n = group.len();
         // L = diag(sqrt(Li)) K diag(sqrt(Li)). This congruence preserves
         // inertia and avoids a tolerance in henries that loses small windings.
-        let mut matrix = vec![vec![0.; n]; n];
+        let mut couplings = Vec::new();
         for (i, name) in group.iter().enumerate() {
-            matrix[i][i] = 1.;
             for &(other, k) in &neighbors[name] {
-                let j = group.binary_search(&other).map_err(|_| {
-                    format!("unknown coupled inductor {other} in group containing {name}")
-                })?;
-                matrix[i][j] = k;
+                if *name < other {
+                    let j = group.binary_search(&other).map_err(|_| {
+                        format!("unknown coupled inductor {other} in group containing {name}")
+                    })?;
+                    couplings.push((i, j, k));
+                }
             }
         }
-        let rank = passive_rank(matrix).ok_or_else(|| {
+        let rank = CircuitBuilder::winding_rank(n, couplings).ok_or_else(|| {
             let message = format!(
                 "indefinite inductance matrix for K group [{}]",
                 group.join(", ")
@@ -1126,41 +1127,6 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         }
     }
     Ok(inductances)
-}
-
-/// Diagonally pivoted LDLᵀ on the normalized symmetric matrix. Each update
-/// leaves the Schur complement of the positive pivots in the trailing block.
-fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
-    let n = a.len();
-    let tol = 8. * n as f64 * f64::EPSILON;
-    for k in 0..n {
-        if (k..n).any(|i| a[i][i] < -tol) {
-            return None;
-        }
-        let p = (k..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j]))?;
-        let pivot = a[p][p];
-        if pivot <= tol {
-            // A PSD residual obeys |a_ij|² <= a_ii a_jj. Once all its
-            // diagonals vanish, any remaining off-diagonal implies negative energy.
-            return a[k..]
-                .iter()
-                .all(|row| row[k..].iter().all(|x| x.abs() <= tol))
-                .then_some(k);
-        }
-        a.swap(k, p);
-        for row in &mut a {
-            row.swap(k, p);
-        }
-        for i in k + 1..n {
-            let multiplier = a[i][k] / pivot;
-            for j in k + 1..=i {
-                let updated = (-multiplier).mul_add(a[j][k], a[i][j]);
-                a[i][j] = updated;
-                a[j][i] = updated;
-            }
-        }
-    }
-    Some(n)
 }
 
 // At a print time inside a step, a grounded ideal source fixes its node
@@ -2795,7 +2761,7 @@ impl DeviceEval for Behavior {
 
 #[cfg(test)]
 mod tests {
-    use super::passive_rank;
+    use super::CircuitBuilder;
 
     #[test]
     fn pwl_current_rejects_a_single_knot() {
@@ -3158,8 +3124,12 @@ R1 out 0 1k
             // Zero residual diagonals with a nonzero residual cross term.
             (1., 1., -1., None),
         ] {
-            let matrix = vec![vec![1., ab, ac], vec![ab, 1., bc], vec![ac, bc, 1.]];
-            assert_eq!(passive_rank(matrix), rank, "{ab}, {ac}, {bc}");
+            let pairs = [(0, 1, ab), (0, 2, ac), (1, 2, bc)];
+            assert_eq!(
+                CircuitBuilder::winding_rank(3, pairs),
+                rank,
+                "{ab}, {ac}, {bc}"
+            );
         }
     }
 }

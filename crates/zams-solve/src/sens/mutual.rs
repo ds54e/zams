@@ -1,9 +1,104 @@
 //! Validate K cards independently of the front end supplying the flux stamps.
-use super::{dc_mismatch::factor_correlation, CircuitBuilder, Device, Node};
+use super::{dc_mismatch::Residual, CircuitBuilder, Device, Node};
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl CircuitBuilder {
+    /// Numerical rank of a passive unit-diagonal coupling matrix, or None
+    /// for an invalid or indefinite group. Supply each unordered pair once
+    /// as (winding index, winding index, signed coefficient).
+    pub fn winding_rank(
+        n: usize,
+        pairs: impl IntoIterator<Item = (usize, usize, f64)>,
+    ) -> Option<usize> {
+        use std::cmp::Reverse;
+
+        // Store both halves of the off-diagonal. Eliminating a pivot only
+        // couples its current neighbors, so even with fill a chain has at
+        // most two entries per row.
+        let mut rows = vec![BTreeMap::new(); n];
+        for (i, j, k) in pairs {
+            if i >= n || j >= n || i == j || !(-1. ..=1.).contains(&k) {
+                return None;
+            }
+            let entry = Residual { hi: k, lo: 0. };
+            if rows[i].insert(j, entry).is_some() {
+                return None;
+            }
+            rows[j].insert(i, entry);
+        }
+        for row in &mut rows {
+            row.retain(|_, x| x.hi != 0.);
+        }
+
+        // Diagonally pivoted LDLᵀ. Nonnegative finite doubles sort by bits.
+        // Break ties by minimum degree to avoid turning a star into a clique,
+        // then by sorted winding index.
+        let tol = 8. * n as f64 * f64::EPSILON;
+        let mut diagonal = vec![Residual { hi: 1., lo: 0. }; n];
+        let key = |i, d: Residual, degree| (d.hi.max(0.).to_bits(), Reverse(degree), i);
+        let mut pivots: BTreeSet<_> = (0..n).map(|i| key(i, diagonal[i], rows[i].len())).collect();
+        let mut rank = n;
+        for step in 0..n {
+            let (_, _, p) = pivots.pop_last()?;
+            let pivot = diagonal[p];
+            if pivot.hi <= tol {
+                // A PSD residual obeys |a_ij|² <= a_ii a_jj. Check the
+                // entire residual once, then check only changed entries.
+                if rank == n {
+                    rank = step;
+                    if rows
+                        .iter()
+                        .any(|row| row.values().any(|x| x.hi.abs() > tol))
+                    {
+                        return None;
+                    }
+                }
+                // As in the correlation factorization, even a tiny positive
+                // pivot can reveal negative energy in the remaining block.
+                if pivot.hi <= 0. {
+                    break;
+                }
+            }
+
+            let column = std::mem::take(&mut rows[p]);
+            for &i in column.keys() {
+                pivots.remove(&key(i, diagonal[i], rows[i].len()));
+                rows[i].remove(&p);
+            }
+            for (&i, &aip) in &column {
+                let multiplier = aip.divided_by(pivot);
+                let d = diagonal[i].minus_product(multiplier, aip);
+                if !d.hi.is_finite() || d.hi < -tol {
+                    return None;
+                }
+                diagonal[i] = d;
+                for (&j, &ajp) in column.range(..i) {
+                    let old = rows[i]
+                        .get(&j)
+                        .copied()
+                        .unwrap_or(Residual { hi: 0., lo: 0. });
+                    let updated = old.minus_product(multiplier, ajp);
+                    if !updated.hi.is_finite() || (rank < n && updated.hi.abs() > tol) {
+                        return None;
+                    }
+                    // Keep all nonzero fill, including the low word.
+                    if updated.hi == 0. && updated.lo == 0. {
+                        rows[i].remove(&j);
+                        rows[j].remove(&i);
+                    } else {
+                        rows[i].insert(j, updated);
+                        rows[j].insert(i, updated);
+                    }
+                }
+            }
+            for &i in column.keys() {
+                pivots.insert(key(i, diagonal[i], rows[i].len()));
+            }
+        }
+        Some(rank)
+    }
+
     pub(in crate::circuit) fn validate_mutual(&self) -> Result<()> {
         let mut pairs = BTreeMap::new();
         let mut neighbors = BTreeMap::<Node, Vec<(Node, f64)>>::new();
@@ -91,14 +186,15 @@ impl CircuitBuilder {
             // matrix, with omitted pairs zero, so winding scales cannot hide
             // negative energy. Pivoted LDLᵀ accepts singular PSD groups.
             group.sort_unstable();
-            let mut matrix = vec![vec![0.; n]; n];
+            let mut couplings = Vec::new();
             for (i, node) in group.iter().enumerate() {
-                matrix[i][i] = 1.;
                 for &(other, k) in &neighbors[node] {
-                    matrix[i][group.binary_search(&other).unwrap()] = k;
+                    if *node < other {
+                        couplings.push((i, group.binary_search(&other).unwrap(), k));
+                    }
                 }
             }
-            if factor_correlation(&matrix, n).is_err() {
+            if Self::winding_rank(n, couplings).is_none() {
                 let cards: Vec<_> = pairs
                     .iter()
                     .filter(|((a, b), _)| {
@@ -128,6 +224,32 @@ mod tests {
             b.inductor(p, GROUND, 1.)
         });
         (b, rows)
+    }
+
+    #[test]
+    fn issue_2355_sparse_cycle_preserves_fill_at_the_passivity_boundary() {
+        // On an even cycle the alternating mode has eigenvalue 1 - 2k.
+        // Dropping the new edge between a pivot's neighbors loses this mode.
+        const N: usize = 1024;
+        for (k, rank) in [(0.49, Some(N)), (0.5, Some(N - 1)), (0.51, None)] {
+            let pairs = (0..N).map(|i| (i, (i + 1) % N, k));
+            assert_eq!(CircuitBuilder::winding_rank(N, pairs), rank, "k={k}");
+        }
+    }
+
+    #[test]
+    fn issue_2355_builder_validates_a_large_sparse_group_independently() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("w0");
+        let mut prev = b.inductor(p, GROUND, 1.);
+        for i in 1..10_000 {
+            let p = b.node(&format!("w{i}"));
+            let next = b.inductor(p, GROUND, 1.);
+            b.record_sens_mutual(&format!("K{i}"), (prev, next), (1., 1.), 0.1);
+            prev = next;
+        }
+        b.validate_mutual()?;
+        Ok(())
     }
 
     #[test]

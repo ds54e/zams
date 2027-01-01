@@ -1,5 +1,6 @@
-//! Hand-authored decks exercising the text CLI's input (3) and solve (4) failures.
+//! CLI topology checks, including input (3) and solve (4) failures.
 use std::{
+    fmt::Write as _,
     fs,
     path::PathBuf,
     process::{Command, Stdio},
@@ -17,7 +18,7 @@ impl Drop for Scratch {
     }
 }
 
-fn rejects(cards: &str, code: i32, expected: &[&str]) {
+fn run_deck(cards: &str, args: &[&str], code: i32) -> (String, String) {
     // Both invocations must see the same path, including in source locations.
     let dir = Scratch(test_dir::create("degenerate"));
     fs::write(
@@ -31,7 +32,8 @@ fn rejects(cards: &str, code: i32, expected: &[&str]) {
         let stderr = dir.0.join("stderr");
         let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir.0)
-            .args(["case.sp", "--threads", threads])
+            .args(args)
+            .args(["--threads", threads])
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
@@ -51,28 +53,27 @@ fn rejects(cards: &str, code: i32, expected: &[&str]) {
         };
         let err = fs::read_to_string(stderr).unwrap();
         assert_eq!(status.code(), Some(code), "{threads}T {status}: {err}");
-        assert_eq!(fs::metadata(stdout).unwrap().len(), 0, "{threads}T: {err}");
-        assert!(
-            err.contains("zams: "),
-            "{threads}T missing diagnostic: {err}"
-        );
-        assert!(
-            !err.contains("panicked at") && !err.contains("stack backtrace:"),
-            "{err}"
-        );
-        for shunt in err.split("artificial shunt ").skip(1) {
-            assert!(shunt.starts_with("0.0 S"), "{err}");
-        }
-        for &part in expected {
-            assert!(err.contains(part), "{threads}T missing {part:?}: {err}");
-        }
-        err
+        (fs::read_to_string(stdout).unwrap(), err)
     };
-    assert_eq!(
-        run("1"),
-        run("4"),
-        "stderr changed with thread count on\n{cards}"
+    let serial = run("1");
+    assert_eq!(serial, run("4"), "output changed with thread count");
+    serial
+}
+
+fn rejects(cards: &str, code: i32, expected: &[&str]) {
+    let (out, err) = run_deck(cards, &["case.sp"], code);
+    assert!(out.is_empty(), "{err}");
+    assert!(err.contains("zams: "), "missing diagnostic: {err}");
+    assert!(
+        !err.contains("panicked at") && !err.contains("stack backtrace:"),
+        "{err}"
     );
+    for shunt in err.split("artificial shunt ").skip(1) {
+        assert!(shunt.starts_with("0.0 S"), "{err}");
+    }
+    for &part in expected {
+        assert!(err.contains(part), "missing {part:?}: {err}");
+    }
 }
 
 #[test]
@@ -228,6 +229,50 @@ fn mutual_coupling_out_of_range() {
         "L1 p 0 1m\nL2 s 0 1m\nKbad L1 L2 1.1\n.op",
         3,
         &["kbad", "coupling coefficient", "[-1, 1]", "got 1.1"],
+    );
+}
+
+fn winding_chain(n: usize, coupling: impl Fn(usize) -> f64) -> String {
+    let mut cards = String::from("V1 n0 0 PULSE(0 1 0 1p 1p 1n 2n)\n");
+    for i in 0..n {
+        writeln!(cards, "L{i} n0 b{i} 1n\nR{i} b{i} 0 1").unwrap();
+    }
+    for i in 0..n - 1 {
+        writeln!(cards, "K{i} L{i} L{} {}", i + 1, coupling(i)).unwrap();
+    }
+    cards.push_str(".tran 1p 10p");
+    cards
+}
+
+#[test]
+fn issue_2355_sparse_passive_chain_completes_with_identical_waveforms() {
+    // At this size the old dense factorization exceeds the per-run deadline.
+    let cards = winding_chain(4096, |_| 0.1);
+    let (out, err) = run_deck(
+        &cards,
+        &["sim", "--netlist", "case.sp", "--probe", "v(b0)"],
+        0,
+    );
+    assert!(!err.contains("rank"), "{err}");
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("time_s,v(b0)"));
+    let samples: Vec<_> = lines.collect();
+    assert_eq!(samples.len(), 10);
+    let (time, voltage) = samples[9].split_once(',').unwrap();
+    assert_eq!(time.parse::<f64>().unwrap(), 10e-12);
+    assert!((0.008..0.009).contains(&voltage.parse::<f64>().unwrap()));
+}
+
+#[test]
+fn issue_2355_indefinite_sparse_chain_rejected_before_analysis() {
+    // Every pair is legal. For k=0.5 the alternating tent vector with
+    // magnitudes 1,...,1024,1024,...,1 has quadratic form 1024. Raising
+    // just the middle coupling subtracts 0.02 * 1024^2, making it negative.
+    let cards = winding_chain(2048, |i| if i == 1023 { 0.51 } else { 0.5 });
+    rejects(
+        &cards,
+        3,
+        &["case.sp:4099: k0: indefinite inductance matrix for K group [l0, l1, "],
     );
 }
 
