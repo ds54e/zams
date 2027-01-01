@@ -307,6 +307,7 @@ struct Bsim4Instance {
     params: Bsim4Params<f64>,
     rows: [Node; 9],
     fingerprint: u64,
+    insulated_gate: bool,
 }
 
 fn missing_bsim4(descriptor: &str, key: Option<&str>) -> crate::api::AmsError {
@@ -435,11 +436,24 @@ impl CircuitBuilder {
             sb.unwrap_or(b),
             db.unwrap_or(b),
         ];
+        // Classify with the adapter's rule and its instance precedence. Card
+        // admission is a separate policy, which may widen on its own.
+        let insulated_gate =
+            super::charge_closure::insulated_bsim_gate(Bsim::Bsim4, |key| {
+                [&instance[..], model]
+                    .iter()
+                    .find_map(|scope| {
+                        let mut entries = scope.iter().rev();
+                        entries.find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    })
+                    .map_or(0., |(_, v)| *v)
+            });
         self.libraries.native_bsim4.pending.push(Bsim4Instance {
             name: path.unwrap_or(descriptor).to_owned(),
             params,
             rows,
             fingerprint: digest.0,
+            insulated_gate,
         });
         self.libraries.last_instance = Some(InstanceBinding::NativeBsim4(private));
         Ok(())
@@ -481,6 +495,7 @@ impl CircuitBuilder {
 pub(super) struct Bsim4Device {
     nodes: Vec<Node>,
     lanes: Vec<[usize; 9]>,
+    insulated_gates: Vec<bool>,
     sparse_slots: Option<Vec<usize>>,
     resist: Vec<bool>,
     charge: Vec<bool>,
@@ -675,6 +690,7 @@ impl Bsim4Device {
         Self {
             nodes,
             lanes,
+            insulated_gates: group.iter().map(|d| d.insulated_gate).collect(),
             sparse_slots,
             resist,
             charge,
@@ -715,15 +731,20 @@ impl DeviceEval for Bsim4Device {
         &self.nodes
     }
     fn insulated_gate(&self, pin: Node) -> bool {
-        // Native admission excludes gate current, gate resistance and NQS.
         // A shared gate loses insulation if any lane also uses it as D, S,
-        // B or a private row, including aliases within the same transistor.
+        // B or a private row, including aliases within the same transistor,
+        // or if any transistor it drives has gate current, resistance or NQS.
         let mut gate = false;
-        for lane in &self.lanes {
+        for (lane, &insulated) in self.lanes.iter().zip(&self.insulated_gates) {
             if self.nodes[lane[0]] == pin || lane[2..].iter().any(|&i| self.nodes[i] == pin) {
                 return false;
             }
-            gate |= self.nodes[lane[1]] == pin;
+            if self.nodes[lane[1]] == pin {
+                if !insulated {
+                    return false;
+                }
+                gate = true;
+            }
         }
         gate && pin != GROUND
     }
@@ -13023,6 +13044,41 @@ mod tests {
         assert_eq!(bsim4_preset(AdapterMode::Ax), abi::EVAL_BYPASS_AX);
         assert_eq!(bsim4_preset(AdapterMode::Mx), abi::EVAL_BYPASS_MX);
         assert_eq!(bsim4_preset(AdapterMode::Vx), abi::EVAL_BYPASS_MX);
+    }
+
+    #[test]
+    fn native_bsim4_gate_insulation_follows_the_adapter_selectors() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        let [d, a, b] = ["d", "a", "b"].map(|name| builder.node(name));
+        let mut add = |gate, key: &str, value, on_model: bool| {
+            let mut model = vec![("level".to_string(), 54.)];
+            let mut instance = vec![("w".to_string(), 1e-6)];
+            let scope = if on_model { &mut model } else { &mut instance };
+            scope.push((key.into(), value));
+            let pins = [d, gate, GROUND, GROUND];
+            builder.add_osdi_instance("nmos", &model, &[], &instance, &pins, 27.)
+        };
+        for gate in [a, b, a] {
+            add(gate, "TRNQSMOD", 0., false)?;
+        }
+        // No leaky or relaxing gate reaches the native device today.
+        for key in ["igcmod", "igbmod", "rgatemod", "trnqsmod"] {
+            assert!(add(a, key, 1., true).is_err(), "{key}");
+        }
+        for key in ["rgatemod", "trnqsmod"] {
+            assert!(add(a, key, 1., false).is_err(), "{key}");
+        }
+        let group = &mut builder.libraries.native_bsim4.pending;
+        assert_eq!(group.len(), 3);
+        assert!(group.iter().all(|d| d.insulated_gate));
+        let dev = Bsim4Device::new(group, 1e-12, None);
+        assert!(dev.insulated_gate(a) && dev.insulated_gate(b));
+        assert!(!dev.insulated_gate(d) && !dev.insulated_gate(GROUND));
+        // If admission widens, one such lane must veto the shared net only.
+        group[2].insulated_gate = false;
+        let dev = Bsim4Device::new(group, 1e-12, None);
+        assert!(!dev.insulated_gate(a) && dev.insulated_gate(b));
+        Ok(())
     }
 
     #[test]

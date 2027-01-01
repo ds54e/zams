@@ -2027,6 +2027,95 @@ mod tests {
         Ok(())
     }
 
+    // No resistor, capacitor or source touches the net. Only the charge of
+    // the four gates determines its voltage.
+    #[test]
+    fn net_of_only_bsim4_gates_closes_on_gate_charge() -> Result<()> {
+        let path = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        let mut oracle: Option<Vec<f64>> = None;
+        for osdi in [true, false] {
+            let mut b = CircuitBuilder::new();
+            if osdi {
+                if !path.is_file() {
+                    continue;
+                }
+                b.attach_bsim4_fixture(&path)?;
+            }
+            let calls = b.track_native_bsim4();
+            let vdd = b.node("vdd");
+            let gate = b.node("gate");
+            let supply = vec![(0., 1.8), (1e-9, 1.8), (2e-9, 1.5)];
+            b.voltage(vdd, GROUND, Source::Pwl(supply));
+            for i in 0..4 {
+                let drain = b.node(&format!("d{i}"));
+                b.resistor(drain, GROUND, 1e4);
+                b.add_osdi_instance(
+                    "pmos",
+                    &[("level".into(), 54.), ("vth0".into(), -0.45)],
+                    &[],
+                    &[("l".into(), 160e-9), ("w".into(), 1e-6 * f64::from(i + 1))],
+                    &[drain, gate, vdd, vdd],
+                    27.,
+                )?;
+            }
+            let mut c = b.build()?;
+            assert_eq!(c.osdi_model_info(0).is_some(), osdi);
+            assert_eq!(c.unreferenced_nodes(), ["gate"]);
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert_eq!(c.charge_closure.as_ref().unwrap().components.len(), 1);
+            let note = c.charge_closure_note().unwrap();
+            assert!(note.contains("(1 floating component(s)"), "{note}");
+            assert!(note.contains("artificial shunt 0.0 S"), "{note}");
+            let q0 = c.charges_at(0., &c.initial())?[gate.0];
+            let mut reference = None;
+            for workers in [1, 4, 8] {
+                let mut worker = c.worker_clone()?;
+                worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+                worker.set_osdi_workers(workers);
+                let bias = worker.ac_bias(&Backend::Sparse)?;
+                let config = Config {
+                    osdi_workers: workers,
+                    backend: Backend::Sparse,
+                    max_step: 5e-11,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(worker, config, vec![], true)?;
+                assert!(sim.circuit.is_charge_row(gate.0));
+                assert_eq!(sim.circuit.dc_stats().clean_open_modes, 1);
+                assert_eq!(DcTerms::FROZEN.g.to_bits(), 0.0_f64.to_bits());
+                assert!(sim.circuit.dc_clamps().is_empty());
+                let (conductance, _) = sim.circuit.jacobians(0., &sim.x)?;
+                assert!(conductance.row(gate.0).iter().all(|&(_, g)| g == 0.));
+                let mut trace = bias.clone();
+                let mut wave = vec![bias[gate.0]];
+                for t in [0., 1e-9, 1.5e-9, 2e-9, 3e-9] {
+                    if t > 0. {
+                        sim.advance(t)?;
+                    }
+                    let q = sim.circuit.charges_at(t, &sim.x)?;
+                    assert!((q[gate.0] - q0).abs() < 1e-19, "{t}: {}", q[gate.0] - q0);
+                    trace.extend(sim.x.iter().chain(&q));
+                    wave.push(sim.voltage(gate));
+                }
+                // The supply falls by 300 mV and carries the gate with it.
+                assert!((wave[0] - wave[1]).abs() < 1e-9);
+                assert!(wave[2] - wave[5] > 0.05, "{wave:?}");
+                let bits: Vec<_> = trace.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(*reference.get_or_insert_with(|| bits.clone()), bits);
+                eprintln!("osdi={osdi} {workers}T gate={wave:?}");
+                for (a, b) in oracle.get_or_insert_with(|| wave.clone()).iter().zip(&wave) {
+                    assert!((a - b).abs() < 1e-6, "{a} {b}");
+                }
+            }
+            assert_eq!(calls().0 > 0, !osdi);
+
+            // Strict analyses still report the missing conductive reference.
+            c.plan_floats(FloatPolicy::StrictConductive, &[])?;
+            assert!(c.dc(0., &Backend::Sparse).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn builtin_bsim4_gate_roles_are_exclusive_across_lanes() -> Result<()> {
         let deck = ".model n nmos level=54 rbodymod=1 tnoimod=1

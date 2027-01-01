@@ -35,6 +35,8 @@ pub(super) struct Component {
     // supersede this plan and UIC samples its own initial charge.
     pub(super) q_neutral: f64,
     pub(super) has_gate: bool,
+    // Gate capacitance at zero bias, when no capacitor meets this component.
+    storage: f64,
 }
 
 #[derive(Debug)]
@@ -67,7 +69,7 @@ impl Component {
         if self.has_gate {
             let charge = self.charge(q);
             residual += charge;
-            scale += charge.abs();
+            scale += charge.abs() + self.storage * (1. + x[self.nodes[0].0].abs());
         }
         for &(p, n, c) in &self.cuts {
             let (a, b) = (x[p.0], voltage(x, n));
@@ -193,7 +195,7 @@ impl Closure {
 
 // NQS relaxation carries part of the intrinsic gate charge as current.
 // The terminal Q(V) alone cannot close an island in that case.
-fn insulated_bsim_gate(family: Bsim, selector: impl Fn(&str) -> f64) -> bool {
+pub(super) fn insulated_bsim_gate(family: Bsim, selector: impl Fn(&str) -> f64) -> bool {
     let disabled: &[&str] = match family {
         Bsim::Bsim3 => &["nqsmod"],
         Bsim::Bsim4 => &["igcmod", "igbmod", "rgatemod", "trnqsmod"],
@@ -302,6 +304,7 @@ impl Circuit {
                     cuts: vec![],
                     q_neutral: 0.,
                     has_gate: false,
+                    storage: 0.,
                 });
                 components.len() - 1
             });
@@ -419,18 +422,16 @@ impl Circuit {
             for group in components.iter_mut().filter(|g| g.has_gate) {
                 group.q_neutral = group.charge(&q0);
             }
-            // An inter-pin capacitor alone cannot set common mode. If
-            // there is no external plate, test the actual gate storage
+            // An inter-pin capacitor alone cannot set common mode, and a
+            // net joining only gates has no capacitor at all. If there is
+            // no external plate, test the actual gate storage
             // under a common shift of all the floating coordinates. The
             // endpoint audit certifies the full projected C again at bias.
             let reference = graph.root(external);
             if (0..external).any(|i| graph.root(i) != reference) {
                 let cap = sample.capacitance(0., &zero)?;
-                for (i, group) in components.iter().enumerate() {
-                    if !group.has_gate
-                        || group.cuts.is_empty()
-                        || graph.root(i) == graph.root(external)
-                    {
+                for (i, group) in components.iter_mut().enumerate() {
+                    if !group.has_gate || graph.root(i) == graph.root(external) {
                         continue;
                     }
                     let entries = group
@@ -444,6 +445,9 @@ impl Circuit {
                         graph.join(i, external);
                         *rows[i].entry(i).or_default() += storage;
                         incident[i] += storage;
+                        if group.cuts.is_empty() {
+                            group.storage = storage;
+                        }
                     }
                 }
             }

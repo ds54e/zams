@@ -106,7 +106,8 @@ keeps a separate charge constraint for each input. A gate can control a
 conducting channel, so Zams solves the charge constraints and channel
 currents together and checks the resulting DC operating point. An island
 needs a capacitive path to a reference. When only inter-pin capacitors
-are explicit, positive gate capacitance can provide that reference.
+are explicit, or the net joins only gates, positive gate capacitance can
+provide that reference.
 Signed capacitance must give a positive definite projected matrix. The
 solver adds no shunt conductance. Transient steps retain the individual
 resistor drops and capacitor charges.
