@@ -534,7 +534,7 @@ impl OsdiArena {
     }
 
     fn witness(&mut self, scratch: &mut WitnessScratch) -> Result<f64> {
-        crate::purity::retry_nonfinite(self.witness_at(scratch, 0.75), |factor| {
+        crate::purity::retry_probe(self.witness_at(scratch, 0.75), |factor| {
             self.witness_at(scratch, 0.75 * factor)
         })
     }

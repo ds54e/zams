@@ -81,3 +81,53 @@ Rd d 0 1k
         );
     }
 }
+
+#[test]
+fn issue_2348_only_synthetic_stop_requests_can_retry() {
+    let f = Fixture::new();
+    for (task, guard, limit) in [
+        ("$finish", "V(p,n)", 0.9),
+        ("$stop", "V(p,n)", 0.4),
+        ("$finish", "abs(V(p,n))", 0.4),
+    ] {
+        if !f.compile_osdi(
+            "dut",
+            &format!(
+                r#"`include "disciplines.vams"
+module lim(p,n); inout p,n; electrical p,n;
+  parameter real vmax=0.9;
+  analog begin
+    if ({guard} > vmax) {task};
+    I(p,n) <+ V(p,n)/1k;
+  end
+endmodule"#
+            ),
+        ) {
+            return;
+        }
+        let args = [
+            "dc",
+            "bench.sp",
+            "--probe",
+            "v(a),i(v1)",
+            "--osdi",
+            "dut.osdi",
+        ];
+        let deck = |v: f64| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!("guard\nV1 a 0 {v}\nN1 a 0 m\n.model m lim vmax={limit}\n.end"),
+            )
+            .unwrap()
+        };
+        deck(0.3);
+        let (csv, _) = f.identical_traces(&args);
+        assert_eq!(csv.lines().nth(1), Some("0.3,-0.0003"));
+        deck(0.95);
+        let run = f.run(&args);
+        assert!(
+            !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("EvalFailed"),
+            "{run:?}"
+        );
+    }
+}

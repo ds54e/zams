@@ -388,7 +388,7 @@ impl OsdiArena {
                     check(&bias)?;
                     continue;
                 }
-                crate::purity::retry_nonfinite(check(&bias), |factor| {
+                crate::purity::retry_probe(check(&bias), |factor| {
                     let factor = if peak * factor.abs() > 2. {
                         factor.signum() * (2. / peak)
                     } else {

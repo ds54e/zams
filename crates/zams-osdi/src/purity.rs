@@ -1,20 +1,35 @@
-use crate::abi::{ANALYSIS_DC, ANALYSIS_TRAN, ENABLE_LIM, INIT_LIM};
+use crate::abi::{
+    ANALYSIS_DC, ANALYSIS_TRAN, ENABLE_LIM, EVAL_RET_FLAG_FINISH, EVAL_RET_FLAG_LIM,
+    EVAL_RET_FLAG_STOP, INIT_LIM,
+};
 use crate::arena::same_state;
 use crate::{InstanceEvalOutput, OsdiArena, OsdiError, Result, ScatterMap};
 
-// A synthetic voltage can be outside the model's domain. Retry only an
-// undefined stamp, never a finite disagreement, model error or replay fault.
-// Each attempt restores its own entry image, even on failure.
-pub(crate) fn retry_nonfinite<T>(
+// A synthetic voltage can be outside the model's domain. A guard may
+// terminate evaluation before the stamp is complete. Retry the whole
+// probe from its entry image, never consume a stopped stamp or mask a
+// fatal flag, finite disagreement or replay fault.
+fn outside_probe_domain<T>(result: &Result<T>) -> bool {
+    match result {
+        Err(OsdiError::NonFiniteStamp { .. }) => true,
+        Err(OsdiError::EvalFailed { flags }) => {
+            let stop = EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP;
+            flags & stop != 0 && flags & !(stop | EVAL_RET_FLAG_LIM) == 0
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn retry_probe<T>(
     original: Result<T>,
     mut retry: impl FnMut(f64) -> Result<T>,
 ) -> Result<T> {
-    if matches!(original, Err(OsdiError::NonFiniteStamp { .. })) {
+    if outside_probe_domain(&original) {
         // Try the opposite polarity, then both signs at smaller and
         // larger magnitudes. Limit extrapolation to two volts.
         for factor in [-1., 0.5, -0.5, 0.0625, -0.0625, 16., -16., 32., -32.] {
             let result = retry(factor);
-            if !matches!(result, Err(OsdiError::NonFiniteStamp { .. })) {
+            if !outside_probe_domain(&result) {
                 return result;
             }
         }
@@ -166,7 +181,7 @@ impl PurityReport {
             arena.drive_probe(&mut b, factor);
             Self::probe_at(arena, &a, &b, rel_tol)
         };
-        retry_nonfinite(probe(1.), probe)
+        retry_probe(probe(1.), probe)
     }
     /// Probe at caller-selected biases and restore the entry image on every exit.
     pub fn probe_at(arena: &mut OsdiArena, a: &[f64], b: &[f64], rel_tol: f64) -> Result<Self> {
