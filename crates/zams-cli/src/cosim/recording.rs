@@ -63,6 +63,26 @@ pub(super) fn temperatures(
         .collect())
 }
 
+// The event log stores Q64.64 ticks, while XWF2 stores binary64 seconds.
+// Bracket a fractional publication with the nearest samples that the trace
+// reader places on opposite sides. Rounding both to one time can put both
+// rows before (or after) the event when that time does not round-trip.
+fn crossing_samples(at: PhysTime, quantum: Tick) -> Result<[(PhysTime, f64); 2]> {
+    let sample = |t| crate::wave::vcd::sample_time(t, quantum);
+    let mut right = at.diff_sec(PhysTime(0), quantum.seconds());
+    // Near zero, many adjacent seconds can alias a single Q64.64 unit.
+    let mut left = PhysTime(at.0 - 1)
+        .diff_sec(PhysTime(0), quantum.seconds())
+        .min(right.next_down());
+    while sample(left)? >= at {
+        left = left.next_down();
+    }
+    while sample(right)? < at {
+        right = right.next_up();
+    }
+    Ok([(sample(left)?, left), (sample(right)?, right)])
+}
+
 struct Sample {
     at: PhysTime,
     time: f64,
@@ -215,6 +235,16 @@ impl Circuit<'_> {
 
         let start = self.wave_start;
         let mut last_at = PhysTime::at(self.sealed);
+        let mut crossings = events
+            .iter()
+            .filter(|e| {
+                uniform.is_none()
+                    && e.at > start.at
+                    && e.at < end
+                    && !self.power.isolated(e.slot as usize)
+                    && !matches!(e.drive.value, AmsValue::Norton { .. })
+            })
+            .peekable();
         let mut grid = uniform.map(|period| (period, start.rows_through(last_at, period)));
         let mut pending = VecDeque::<Sample>::new();
         // Absolute row numbers prevent rescanning the backlog of a slower island.
@@ -281,6 +311,16 @@ impl Circuit<'_> {
                 if last_at < start.at && start.at <= segment.end && start.at < end {
                     add(start.at, start.time, start.at)?;
                     last_at = start.at;
+                }
+                // Insert the limits on the same dense mesh as voltage
+                // samples. The exchange already handles exact tick edges.
+                while let Some(event) = crossings.next_if(|e| e.at <= segment.end) {
+                    for (at, time) in crossing_samples(event.at, quantum)? {
+                        if last_at < at && at < end && time > start.time {
+                            add(at.min(segment.end), time, at)?;
+                            last_at = at;
+                        }
+                    }
                 }
                 if segment.end == end {
                     // Retain each island's incoming polynomial, including clipped steps.

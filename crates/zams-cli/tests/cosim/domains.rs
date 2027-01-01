@@ -687,3 +687,60 @@ fn issue_1374_falling_supply_stays_locked_out_across_feedback_at_the_tick() {
         assert_eq!(super::boundary::scalar(&out, "d(a)"), 2.);
     }
 }
+
+#[test]
+fn issue_2176_adaptive_pairs_fractional_and_exact_a2d_edges() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule sar(input wire cmp); endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},
+        "ports":{"a2d":[{"port":"cmp","node":"ain"}]}}}"#,
+    );
+    for (duration, step, tick, expected) in [
+        ("1u", "100n", "1ps", 2e-6 / 3.),
+        ("1u", "10n", "100fs", 2e-6 / 3.),
+        ("750n", "100n", "1ps", 500e-9),
+    ] {
+        b.put("dut.sp", &format!("triangle\nVin ain 0 PWL(0 0 {duration} 1 1.1u 1 2.1u 0)\nVdd vdd 0 1\nRin ain 0 1k\n.tran {step} 2.1u\n.end"));
+        b.deterministic_recording(&["--tick", tick, "--vcd-out", "edges.vcd"]);
+        let mut wave = b.wave("cosim.zwf");
+        let time = column(&mut wave, "time_s");
+        let cmp = column(&mut wave, "d(cmp)");
+        let edges: Vec<_> = cmp
+            .windows(2)
+            .enumerate()
+            .filter(|(_, v)| v[0] != v[1])
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(edges.len(), 2);
+        let csv = success(b.run(&[
+            "wave",
+            "find",
+            "cosim.zwf",
+            "--probe",
+            "d(cmp)",
+            "--cross",
+            "0.5",
+        ]));
+        let found: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(found.len(), 2, "{csv}");
+        for ((i, edge), want) in edges
+            .into_iter()
+            .zip(found)
+            .zip([expected, 1.1e-6 + 2e-6 / 3.])
+        {
+            // Fractional events can lie between adjacent binary64 times.
+            assert!(time[i + 1] - time[i] < 1e-20, "{csv}");
+            assert!(time[i] <= edge && edge <= time[i + 1], "{csv}");
+            assert!((edge - want).abs() < 1e-18, "{csv}");
+        }
+    }
+}
