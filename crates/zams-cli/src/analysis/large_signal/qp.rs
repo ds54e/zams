@@ -147,6 +147,11 @@ impl Sweep<'_> {
     }
 }
 
+// Name the input power like the single-tone sweep, keeping the exit class.
+fn at_power(pin: f64) -> impl Fn(Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    move |e| crate::outcome::classify(e.as_ref()).error(format!("RF sweep at {pin} dBm: {e}"))
+}
+
 struct EqualPoint {
     pin: f64,
     powers: [Option<f64>; 6],
@@ -297,7 +302,9 @@ pub(super) fn run(
         fields.clear();
         fields.extend([Some(sweep.f1), Some(f2), Some(pin), Some(gain)]);
         if equal {
-            let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice, true)?;
+            let powers = sweep
+                .qp_output(base, f2, pin, Some(pin), lattice, true)
+                .map_err(at_power(pin))?;
             let current = EqualPoint { pin, powers };
             for side in sides {
                 let result = &mut intercepts[side];
@@ -309,6 +316,10 @@ pub(super) fn run(
             }
             previous = Some(current);
             if summary {
+                // No later power can change the two reported rows.
+                if intercepts.iter().all(Option::is_some) {
+                    break;
+                }
                 continue;
             }
             fields.extend([powers[0], powers[1]]);
@@ -321,7 +332,9 @@ pub(super) fn run(
             }
         }
         if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
-            let output = sweep.qp_output(base, f2, wanted, Some(pin), lattice, false)?[0]
+            let output = sweep
+                .qp_output(base, f2, wanted, Some(pin), lattice, false)
+                .map_err(at_power(pin))?[0]
                 .ok_or("unresolved wanted tone under blocker")?;
             fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
         }
@@ -330,9 +343,11 @@ pub(super) fn run(
                 if crossing.is_none() {
                     let mut output = |p| -> Result<f64> {
                         if i == 0 {
-                            return Ok(sweep.measure(p, None)?.0);
+                            return Ok(sweep.measure(p, None).map_err(at_power(p))?.0);
                         }
-                        sweep.qp_output(base, f2, p, Some(p), lattice, false)?[0]
+                        sweep
+                            .qp_output(base, f2, p, Some(p), lattice, false)
+                            .map_err(at_power(p))?[0]
                             .ok_or_else(|| "unresolved compression fundamental".into())
                     };
                     if output(pin)? <= gain + pin - 1. {

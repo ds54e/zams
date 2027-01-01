@@ -195,6 +195,35 @@ fn hot_s_uses_finite_differences_when_the_tangent_tail_is_unresolved() {
     assert!((im - 0.7639).abs() < 2e-3, "{im}");
 }
 
+// Issue 2297. Later sweep points cannot revoke an intercept that is resolved.
+#[test]
+fn qphb_summary_keeps_intercepts_resolved_before_a_failed_point() {
+    let sweep = |extra: &[&'static str]| {
+        [
+            &[
+                "rf", "--engine", "qphb", "--f1", "1g", "--ip3", "1.01g", "--rs", "50", "--rl",
+                "50",
+            ],
+            extra,
+        ]
+        .concat()
+    };
+    let full = success(DRIVER, &sweep(&["--report", "summary"]));
+    let short = success(
+        DRIVER,
+        &sweep(&["--report", "summary", "--stop-dbm", "-44"]),
+    );
+    assert_eq!(full, short);
+    let rows = rows(&full);
+    assert_eq!(rows.len(), 2);
+    for (row, iip3) in rows.iter().zip([-11.1133, -11.1983]) {
+        assert!((row[5] - iip3).abs() < 1e-3, "{row:?}");
+    }
+    // A full report still needs every point, and names the one that failed.
+    let err = refusal(DRIVER, &sweep(&["--report", "full"]), 4);
+    assert!(err.contains("dBm") && err.contains("truncation"), "{err}");
+}
+
 // Issue 2265 for the W element, including its small-signal analyses.
 #[test]
 fn two_tone_hb_solves_a_matched_w_line_with_pac_and_pnoise() {

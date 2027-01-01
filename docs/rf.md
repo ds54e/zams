@@ -44,7 +44,8 @@ is `reltol`/10 within 1e-6 to 1e-4, for driven, two-tone, envelope and
 free-running HB. P1dB, load-pull and hot-S read power at the fundamental, so
 they use 1e-4 unless the deck sets `reltol`. IP3 mixing products keep the
 strict limit. If HB reports harmonic truncation, increase `--harmonics`.
-Raise `reltol` only if its error is acceptable.
+Raise `reltol` only if its error is acceptable. `rf --engine qphb --ip3
+--report summary` stops once both intercepts are resolved.
 
 ### Port impedance and noise figure
 
