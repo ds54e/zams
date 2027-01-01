@@ -213,3 +213,30 @@ RL p n 1k
     assert!((v - 10.03).abs() < 0.03, "{v}");
     Ok(())
 }
+
+#[test]
+fn rounded_pulse_and_pwl_corners() -> Result<()> {
+    let m = r#"two inverters, the PULSE rise ends where the PWL edge starts
+.model n nmos(vto=0.35 kp=300u tox=3n cgso=2e-10 cgdo=2e-10)
+.model p pmos(vto=-0.35 kp=100u tox=3n cgso=2e-10 cgdo=2e-10)
+Vdd vdd 0 1.2
+Va a0 0 PULSE(0 1.2 1.1n 0.5n 0.1n 2n 5n)
+Ra a0 a 200
+Vb b0 0 PWL(0 0 1.6n 0 1.8n 1.2)
+Rb b0 b 200
+M1 y a 0 0 n w=2u l=0.13u
+M2 y a vdd vdd p w=4u l=0.13u
+M3 z b 0 0 n w=2u l=0.13u
+M4 z b vdd vdd p w=4u l=0.13u
+Cy y 0 50f
+Cz z 0 50f
+.tran 5p 4n
+.meas tran vz find v(z) at=1.7n
+.end
+"#;
+    for (corner, expected) in [("1.6n", 1.1907), ("1.6e-9", 1.1907), ("1.601n", 1.1920)] {
+        let v = simulate(&m.replace("1.6n", corner), "v(y),v(z)", "")?["vz"];
+        assert!((v - expected).abs() < 0.0002, "{corner} {v}");
+    }
+    Ok(())
+}

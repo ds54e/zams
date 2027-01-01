@@ -571,3 +571,43 @@ fn ramp_history_excludes_driven_storage_and_switch_controls_require_replay() -> 
     }
     Ok(())
 }
+
+#[test]
+fn whole_tick_input_reuses_a_rounded_drive_endpoint() -> Result<()> {
+    let run = |osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let vdd = b.node("vdd");
+        let pad = b.node("pad");
+        b.voltage(vdd, GROUND, Source::Dc(1.2));
+        b.capacitor(pad, GROUND, 50e-15);
+        b.resistor(pad, GROUND, 1e6);
+        let mut driver = SsL2e::new(vdd, pad, GROUND, 200., Coupling::Pin4);
+        driver.transition = 50e-12;
+        driver.drive(1.65e-9, crate::Logic::High, 6, 6);
+        let edge = driver.breakpoints()[1];
+        b.l2e(driver);
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 5e-12,
+            max_step: 5e-12,
+            osdi_workers,
+            ..Default::default()
+        };
+        let sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        let mut bridge = AnalogSolverBridge::new(sim, 1e-12, 64)?;
+        let group = &mut bridge.groups[0];
+        let tick = PhysTime::at(SvTick(1700));
+        group.advance(tick)?;
+        let (mut replay, _, _) = group.input_checkpoint(tick, true, &mut None)?;
+        assert_eq!(replay.time, edge);
+        let step = replay.step(2e-9)?.0;
+        assert!(step.end - step.start > 1e-16);
+        Ok((
+            step.end.to_bits(),
+            step.last[pad.0].to_bits(),
+            replay.trajectory_hash,
+        ))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}

@@ -20918,10 +20918,13 @@ impl Circuit {
         let knots = &self.core.breaks;
         let first = knots.partition_point(|&v| v < corner);
         if let Some(&knot) = knots.get(first).filter(|&&t| t <= latest) {
-            // Keep the adjacent-only rule for a single explicit continuous
-            // knot. Two fixed knots can encode an intentional short edge.
+            // A decimal PWL time and a sum of pulse parameters can round
+            // several ulps apart. Share the endpoint window for a single
+            // continuous knot at either end, never an intervening knot or
+            // two explicit points of a short ramp.
             if adaptive
-                && knot.max(end) == corner.next_up()
+                && (knot == corner || knot >= end)
+                && knot.max(end) - corner <= SOURCE_SNAP_REL * corner
                 && knots.get(first + 1).is_none_or(|&t| t > latest)
                 && self
                     .core
@@ -20929,7 +20932,7 @@ impl Circuit {
                     .binary_search_by(|t| t.total_cmp(&knot))
                     .is_err()
             {
-                end = corner.next_up();
+                end = end.max(knot);
             } else if knot <= end {
                 return corner;
             }
@@ -20943,12 +20946,18 @@ impl Circuit {
         end
     }
 
-    // A digital input can clip an adaptive step on either side of a
-    // periodic corner. Only an isolated change of slope may share its
-    // analog endpoint. Preserve jumps, timers and explicit short ramps.
+    // Keep an isolated analog corner at its natural time when replaying
+    // a whole-tick digital input. This also keeps a reflected jump on its
+    // exact arrival. Never cross a second endpoint, timer or source knot.
     pub(crate) fn isolated_clock_corner(&self, t: f64) -> bool {
         let slack = SOURCE_SNAP_REL * t;
         let start = (t - slack).next_down();
+        if self.drivers.is_corner(t) || self.line_history.iter().any(|h| h.corner(t)) {
+            return self.next_break(start) == Some(t)
+                && self.next_break(t).is_none_or(|b| b > t + slack)
+                && self.next_source_break(start).is_none_or(|b| b > t + slack)
+                && self.next_timer(start).is_none_or(|b| b > t + slack);
+        }
         let knots = &self.core.breaks;
         self.next_periodic_break(start) == Some(t)
             && self.next_periodic_break(t).is_none_or(|b| b > t + slack)
