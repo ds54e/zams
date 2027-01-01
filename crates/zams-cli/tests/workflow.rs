@@ -1,4 +1,6 @@
 //! Exercise the installed CLI boundaries, including separate compiler and solver processes.
+#[path = "workflow/vams_qualification.rs"]
+mod vams_qualification;
 #[path = "support/analysis_command.rs"]
 mod analysis_command;
 #[allow(dead_code)]

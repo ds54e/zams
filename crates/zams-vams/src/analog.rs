@@ -56,7 +56,14 @@ pub(crate) fn event_variables<'a>(
                     todo.push((b, event));
                 }
             }
-            AnalogStmt::For(header) => todo.push((&header.body, event)),
+            AnalogStmt::For(header) => {
+                // Expansion writes the failed-test value back to a declared
+                // index, including when the loop executes zero times.
+                if event && !header.local {
+                    names.insert(header.index.clone());
+                }
+                todo.push((&header.body, event));
+            }
             AnalogStmt::Assign { lhs, .. } if event => {
                 names.insert(lhs.clone());
             }
