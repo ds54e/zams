@@ -41,7 +41,7 @@ jobs:
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             base=$(git merge-base HEAD origin/main 2>/dev/null || true)
             if [[ -z "$base" || "$base" == "$(git rev-parse HEAD)" ]]; then
-              base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+              base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo HEAD)
             fi
           fi
           ./scripts/check_invariants.sh --replay-only "$base"
@@ -129,7 +129,7 @@ jobs:
           else
             BASE_SHA=$(git merge-base HEAD origin/main 2>/dev/null || true)
             if [[ -z "$BASE_SHA" || "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
-              BASE_SHA=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-parse HEAD^)
+              BASE_SHA=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo HEAD)
             fi
           fi
           python3 scripts/check_workspace_dag.py --base "$BASE_SHA"
