@@ -1358,6 +1358,37 @@ fn mx_verified_charge_survives_history_rotation_and_midpoint_reuse() -> Result<(
 }
 
 #[test]
+fn seeded_noise_save_preserves_native_rollback_image() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+    let pin = b.node("pin");
+    b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+    b.voltage(pin, GROUND, Source::Dc(0.001));
+    let mut sim = crate::Simulator::new(
+        b.build()?,
+        crate::Config {
+            reduced_newton: true,
+            white_noise_seed: Some(123),
+            noise_fmax: Some(1e6),
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    sim.step(1e-6)?;
+    let c = &sim.circuit;
+    c.native_restore(&c.native_snapshot())?;
+    // Even shared access through WorkspaceNative::deref revokes this token.
+    let restored = || {
+        let w = c.workspace.lock().unwrap();
+        w.native.as_ref().unwrap().restored.load(Ordering::Relaxed)
+    };
+    assert!(restored());
+    sim.save_analog(std::io::sink())?;
+    assert!(restored());
+    Ok(())
+}
+
+#[test]
 fn mx_resident_endpoint_requires_exclusive_uninterrupted_arena() -> Result<()> {
     let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
     let pin = b.node("pin");
@@ -1662,15 +1693,13 @@ fn reduced_newton_snapshot_and_checkpoint_restart_with_fresh_chords() -> Result<
         };
         assert_eq!(carry(&sim), Some(0));
         let mark = sim.snapshot()?;
-        if chord_depth > 1 {
-            assert_eq!(carry(&sim), None);
-        }
+        assert_eq!(carry(&sim), Some(0));
         let checkpoint = sim.checkpoint(b"")?;
         let advance = |sim: &mut Simulator| -> Result<_> {
             let before = sim.circuit.newton_timing().chord_solves;
             sim.step(3. * h)?;
             let timing = sim.circuit.newton_timing();
-            assert_eq!(timing.chord_solves, before);
+            assert_eq!(timing.chord_solves, before + u64::from(chord_depth > 1));
             assert_eq!(timing.condense_fallbacks, 0);
             Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
         };
@@ -1737,20 +1766,15 @@ pub(super) fn check_rail_restart(
             ..Default::default()
         };
         let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
-        // A weighted retry now belongs to one step. Capture at that
-        // endpoint, before the next Gear coefficient can replace it.
-        let mut retried = false;
+        // Save after later Jacobians have reused the first retry's scales.
         for _ in 0..5 {
             sim.step(stop)?;
-            let mut w = sim.circuit.workspace.lock().unwrap();
-            let plan = w.reduced.as_mut().unwrap();
-            let lu = plan.lu.factorization.sparse_numeric().unwrap();
-            retried = lu.used_reduced_retry();
-            if retried {
-                break;
-            }
         }
-        assert_eq!(retried, weak_gate);
+        let mut w = sim.circuit.workspace.lock().unwrap();
+        let plan = w.reduced.as_mut().unwrap();
+        let lu = plan.lu.factorization.sparse_numeric().unwrap();
+        assert_eq!(lu.used_reduced_retry(), weak_gate);
+        drop(w);
         Ok(sim)
     };
     let trace = |sim: &mut Simulator| -> Result<_> {

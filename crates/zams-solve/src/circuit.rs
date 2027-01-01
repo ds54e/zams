@@ -40,6 +40,8 @@ mod sweep;
 pub(crate) use sweep::retryable_prediction_error;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
+mod newton_checkpoint;
+pub(crate) use newton_checkpoint::NewtonReplay;
 mod uic_affine;
 mod vsrc_forest;
 pub use uic_affine::UicStats;
@@ -7841,7 +7843,6 @@ struct ReducedNewton {
     vx_plates: Vec<(usize, f64, f64)>,
     linear_prefix: usize,
     sparse_charge_rows: Option<Vec<usize>>,
-    symbolic: crate::linear::ReducedPlan,
     lu: CachedNewtonLu,
     // Most recent rung plus seven older seeds, oldest first.
     stage: StageSeed,
@@ -8626,7 +8627,6 @@ impl ReducedNewton {
             base: vec![0.; m],
             inputs: Vec::with_capacity(private.len()),
             builtin_slots,
-            symbolic,
             lu,
             stage: StageSeed {
                 k_bits: None,
@@ -8787,25 +8787,6 @@ impl ReducedNewton {
             pattern.replace_row(i, row);
         }
         pattern
-    }
-
-    // A weighted retry can retain the permutation and scales of an earlier
-    // Jacobian. Checkpoints omit both. Rebuild only this numeric factor so
-    // the next step starts with the same matching and retry as a replay.
-    fn clear_reduced_retry(&mut self, workers: usize) {
-        let lu = self.lu.factorization.sparse_numeric().unwrap();
-        if lu.used_reduced_retry() {
-            self.lu.factorization = self
-                .symbolic
-                .factorization(&self.stage.h, workers)
-                .expect("already analyzed reduced plan");
-            self.carry = None;
-            self.linear_key = None;
-            self.healthy_rank.clear();
-            self.factored_current = false;
-            self.dirty_ready = false;
-            self.exact_native_stamp = false;
-        }
     }
 
     fn assemble(&mut self, k: f64, history: &[f64]) -> Result<()> {
@@ -12411,6 +12392,7 @@ impl<T: AsRef<[f64]>> PartialEq<T> for EndpointCharge {
 
 #[derive(Debug)]
 struct StageTangent {
+    replay: Option<Arc<[f64]>>,
     k_bits: u64,
     armed: bool,
     gate: EntryGate,
@@ -12419,7 +12401,7 @@ struct StageTangent {
 // Count only eligible stage entries. A large predictor correction can
 // repeatedly cost a whole native pass before tight_entry rejects it.
 // The gate is local to one step attempt. Only the checked factor may
-// survive into a subsequent step, since replay starts without a tangent.
+// survive into a subsequent step, including after replay.
 #[derive(Clone, Copy, Debug, Default)]
 struct EntryGate {
     declines: u8,
@@ -12899,6 +12881,7 @@ impl Core {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StampForm {
+    LinearOnly,
     Raw,
     Absolute,
     Delta,
@@ -13779,6 +13762,9 @@ impl Workspace {
             if deferred || (linear_frozen && self.frozen_linear.is_empty()) {
                 self.rc.reload_dynamic(entries);
             }
+        }
+        if form == StampForm::LinearOnly {
+            return;
         }
         let devices = &circuit.core.devices;
         // Purely resistive MOS banks need neither charge stamps nor the
@@ -22480,14 +22466,6 @@ impl Circuit {
             return;
         }
         let mut w = self.workspace.lock().unwrap();
-        // Keep weighted matching local to a step, including its retries.
-        // Ordinary structural factors and the symbolic plan remain reusable.
-        if self.reduced_newton {
-            let workers = w.workers;
-            if let Some(plan) = &mut w.reduced {
-                plan.clear_reduced_retry(workers);
-            }
-        }
         if carry_tangent {
             if let Some(tangent) = &mut w.stage_tangent {
                 tangent.gate = EntryGate::default();
@@ -22512,7 +22490,7 @@ impl Circuit {
         let ordered = self.ordering_policy != crate::OrderingPolicy::AmdDefault
             || (self.traits().nonlinear() && w.floating.is_some());
         if (ordered || w.sparse.ordered.is_some()) && w.sparse.select_ordering(self) {
-            w.stage_tangent = None;
+            w.stage_tangent = w.stage_tangent.take().filter(|t| t.replay.is_some());
             *factors = None;
         }
         let auxiliary = ordered && !eq.positive_transient();
@@ -23742,6 +23720,13 @@ impl Circuit {
             // Each solve already returns an owned next iterate. Keep the last
             // three updates alive at the limit without copying or monitoring
             // corrections on convergent iterations.
+            if let (Some(c), Equation::Transient(k, _)) = (&carried, eq) {
+                if can_modify && c.k_bits == k.to_bits() {
+                    if let Some(values) = &c.replay {
+                        w.replay_tangent(self, t, guess, eq, k, values)?;
+                    }
+                }
+            }
             if carried.is_some() && can_modify {
                 // The unlimited built-in balance check uses the row matrix
                 // and clears direct_csc. The saved CSC can still serve a
@@ -23926,6 +23911,7 @@ impl Circuit {
                     gate.record(accepted);
                 }
                 w.stage_tangent = Some(StageTangent {
+                    replay: None,
                     k_bits: k.to_bits(),
                     armed: false,
                     gate,

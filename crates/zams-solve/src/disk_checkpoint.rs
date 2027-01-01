@@ -23,6 +23,9 @@ const REDUCED_FALLBACKS: &[u8; 8] = b"REDFALL1";
 const MX_LANCZOS_DISABLED: &[u8; 8] = b"MXLZOFF1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
+// Required for every solver configuration that can carry a factor.
+// Even an empty history must be distinguishable from a pre-history file.
+const NEWTON_HISTORY: &[u8; 8] = b"NEWTONT1";
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
 
 // The tag occupies the old context-length slot. Its little-endian value
@@ -500,6 +503,10 @@ impl Simulator {
         if cp.reduced_fallbacks.mx_lanczos_disabled {
             w.0.extend_from_slice(MX_LANCZOS_DISABLED);
         }
+        if self.config.chord_depth > 1 || self.config.reduced_newton {
+            w.0.extend_from_slice(NEWTON_HISTORY);
+            w.blob(cp.newton.as_deref().unwrap_or_default());
+        }
         if self.reduced_step_control() {
             w.0.extend_from_slice(REDUCED_STEPS);
             if let Some(crate::ReducedPreset::Mx { reference_max_step }) =
@@ -759,10 +766,17 @@ impl Simulator {
         let mut r = Decoder(payload);
         let layout = r.word()?;
         let params = r.word()?;
-        if layout != cp.layout_hash || r.size()? != self.config.osdi_workers {
+        // A fresh worker reconstructs its own partition and numeric plans.
+        // Rebinding workers after installation would discard the saved LU.
+        // Existing workers and verified prefixes still bind the exact budget.
+        let saved_workers = r.size()?;
+        let prepared = !matches!(restore, Restore::Fresh);
+        if layout != cp.layout_hash
+            || (saved_workers != self.config.osdi_workers
+                && (prepared || !(1..=256).contains(&saved_workers)))
+        {
             return Err(error("analog checkpoint circuit or configuration mismatch"));
         }
-        let prepared = !matches!(restore, Restore::Fresh);
         let (mut circuit, launch_events) = if matches!(restore, Restore::VerifiedPrefix)
             || (params == cp.static_params_hash && (prepared || self.circuit.channels.is_empty()))
         {
@@ -1027,6 +1041,13 @@ impl Simulator {
             } else {
                 false
             };
+        cp.newton = if self.config.chord_depth > 1 || self.config.reduced_newton {
+            r.0 = r.0.strip_prefix(NEWTON_HISTORY).ok_or_else(invalid)?;
+            let bytes = r.blob()?;
+            (!bytes.is_empty()).then(|| Arc::from(bytes))
+        } else {
+            None
+        };
         // A manual Newton override can have the same solver settings as
         // ax but use different LTE cutbacks. Keep legacy images untagged.
         let reduced = r.0.strip_prefix(REDUCED_STEPS);
@@ -1105,6 +1126,7 @@ impl Simulator {
         if state.controller.alternating.iter().any(|&turns| turns > 1) {
             return Err(invalid());
         }
+        let newton = cp.prepare_newton(&circuit, &self.config, &state)?;
         let replay = circuit.replay_probe_biases(cp.time, self.config.condense, &biases)?;
         let native = cp
             .limiter_states
@@ -1119,7 +1141,7 @@ impl Simulator {
                 )
             })
             .transpose()?;
-        self.install_checkpoint(&cp, circuit, state);
+        self.install_checkpoint(&cp, circuit, state, newton);
         // Only the restored layout knows which Q slots are modal. Legacy
         // bytes prove neither the launch charge nor the quadrature history.
         if has_charge {
@@ -1166,6 +1188,27 @@ mod tests {
         let mut bytes = Vec::new();
         sim.save_analog(&mut bytes)?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn missing_newton_history_rejects_stale_checkpoint_before_install() -> Result<()> {
+        for reduced_newton in [false, true] {
+            let mut sim = gear()?;
+            sim.config.reduced_newton = reduced_newton;
+            sim.config.chord_depth = if reduced_newton { 1 } else { 3 };
+            let mut old = save(&sim)?;
+            // Remove even the empty section at t=0 and repair the checksum.
+            let offset = old.windows(8).position(|w| w == NEWTON_HISTORY).unwrap();
+            old.drain(offset..offset + 16);
+            let end = old.len() - 8;
+            let hash = image_hash(FNV_OFFSET, &old[..end]);
+            old[end..].copy_from_slice(&hash.to_le_bytes());
+            sim.step(1e-5)?;
+            let before = save(&sim)?;
+            assert!(sim.restart_analog(&old[..]).is_err());
+            assert_eq!(save(&sim)?, before);
+        }
+        Ok(())
     }
 
     #[test]

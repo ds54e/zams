@@ -214,8 +214,7 @@ pub struct Config {
     pub ordering_policy: crate::OrderingPolicy,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
     /// reuse its first stage's tangent. SpiceTrap, Gear2 and ladder TR-BDF2
-    /// may probe the preceding step's tangent at a matching coefficient
-    /// outside the AX/MX step policy.
+    /// may probe the preceding step's tangent at a matching coefficient.
     pub chord_depth: u8,
     /// Eliminate short passive RC chains and private OSDI rows in direct sparse
     /// transient Newton solves. Large complements also eliminate sparse
@@ -1806,6 +1805,7 @@ pub struct SimSnapshot {
     bypass_bank: Option<Arc<BypassSnapshot>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,
+    newton: Option<Arc<[u8]>>,
     probe_biases: crate::circuit::ProbeBiases,
     line_history: Arc<[crate::LineHistory]>,
     channels: Arc<[crate::passive::Channel]>,
@@ -2543,11 +2543,6 @@ impl Simulator {
         self.circuit
             .check_modal_monitors(&self.guards, &self.current_probes)?;
         let sample = self.current_sample()?;
-        // An in-process rollback mark also synchronizes the workspace of
-        // callers that explicitly carry a tangent between steps.
-        if self.cross_step_chords(self.config.method) {
-            self.circuit.clear_stage_tangent();
-        }
         Ok(self.snapshot_from(&sample, self.saved_controller()))
     }
 
@@ -2562,6 +2557,7 @@ impl Simulator {
             bypass_bank: self.circuit.snapshot_bypass(),
             dense_promoted: self.circuit.dense_promoted(),
             reduced_fallbacks: self.circuit.reduced_fallbacks(),
+            newton: self.newton_history(),
             probe_biases: self.circuit.probe_biases(),
             line_history: self.circuit.line_history.clone(),
             channels: self.circuit.channels.clone(),
@@ -2601,6 +2597,13 @@ impl Simulator {
                 "snapshot belongs to a different simulator or topology",
             ));
         }
+        let newton = self.circuit.prepare_newton_replay(
+            s.newton.as_deref(),
+            &self.config,
+            &s.x,
+            s.reduced_fallbacks,
+            &s.evolution,
+        )?;
         let probes =
             self.circuit
                 .replay_probe_biases(s.time, self.config.condense, &s.probe_biases)?;
@@ -2623,6 +2626,7 @@ impl Simulator {
         }
         self.circuit.reset_replay_caches();
         self.circuit.set_reduced_fallbacks(s.reduced_fallbacks);
+        self.circuit.install_newton_replay(newton);
         if s.bypass_bank.is_some() {
             self.circuit.restore_bypass(s.bypass_bank.as_deref());
         }
@@ -2728,6 +2732,13 @@ impl Simulator {
         mut circuit: Circuit,
         native: Option<NativeImage>,
     ) -> Result<Self> {
+        let newton = circuit.prepare_newton_replay(
+            s.newton.as_deref(),
+            &self.config,
+            &s.x,
+            s.reduced_fallbacks,
+            &s.evolution,
+        )?;
         let probes = circuit.replay_probe_biases(s.time, self.config.condense, &s.probe_biases)?;
         let transaction = circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
@@ -2736,9 +2747,7 @@ impl Simulator {
         circuit.set_reduced_fallbacks(s.reduced_fallbacks);
         circuit.restore_bypass(s.bypass_bank.as_deref());
         circuit.install_probe_replay(self.config.condense, probes);
-        if self.cross_step_chords(self.config.method) {
-            circuit.clear_stage_tangent();
-        }
+        circuit.install_newton_replay(newton);
         Ok(Self {
             tangent_scope: TangentScope::for_circuit(&circuit),
             source_charge: s.source_charge.clone(),
@@ -3490,13 +3499,20 @@ impl Simulator {
         self.config.step_ladder && self.config.method == Method::TrBdf2
     }
     fn cross_step_chords(&self, method: Method) -> bool {
-        // AX/MX checkpoints have no numerical tangent. Keep chords within
-        // a step even when reduction falls back to the full Newton solver.
         self.config.chord_depth > 1
             && self.tangent_scope == TangentScope::Trajectory
-            && !self.reduced_step_control()
             && (matches!(method, Method::SpiceTrap | Method::Gear2) || self.ladder_tr_bdf2())
     }
+    fn newton_history(&self) -> Option<Arc<[u8]>> {
+        let depth = if self.cross_step_chords(self.config.method) {
+            self.config.chord_depth
+        } else {
+            1
+        };
+        self.circuit
+            .newton_history(self.config.reduced_newton, depth)
+    }
+
     fn saved_controller(&self) -> Controller {
         let mut controller = self.controller.clone();
         if self.stale_multistep_history() {

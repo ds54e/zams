@@ -27,6 +27,7 @@ pub struct PortableCheckpoint {
     terminal_history: Option<Arc<TerminalHistory>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,
+    newton: Option<Arc<[u8]>>,
     // Disk and clock-window restarts replay limiters. Portable branches exclude them.
     limiter_states: Option<Arc<[f64]>>,
     bound_step: f64,
@@ -87,6 +88,12 @@ impl PortableCheckpoint {
     }
 
     pub(crate) fn same_window_history(&self, other: &Self) -> bool {
+        self.newton == other.newton && self.same_probe_history(other)
+    }
+
+    // The dithered probe has its own Jacobian and never supplies the
+    // continuation. Only the nominal replay must match Newton history.
+    pub(crate) fn same_probe_history(&self, other: &Self) -> bool {
         fn exact(a: &[f64], b: &[f64]) -> bool {
             a.iter().all(|v| v.is_finite()) && crate::sparse_lu::same_stamp(a, b)
         }
@@ -189,6 +196,7 @@ impl PortableCheckpoint {
         }
         let c = &self.controller;
         size_of::<Self>()
+            + self.newton.as_deref().map_or(0, slice)
             + slice(&self.source_charge.sources)
             + self
                 .source_charge
@@ -305,6 +313,21 @@ impl PortableCheckpoint {
         })
     }
 
+    fn prepare_newton(
+        &self,
+        circuit: &Circuit,
+        config: &Config,
+        state: &CheckedState,
+    ) -> Result<crate::circuit::NewtonReplay> {
+        circuit.prepare_newton_replay(
+            self.newton.as_deref(),
+            config,
+            &self.x,
+            self.reduced_fallbacks,
+            &state.evolution,
+        )
+    }
+
     fn attach(
         &self,
         mut circuit: Circuit,
@@ -312,6 +335,7 @@ impl PortableCheckpoint {
         mut guards: SnapshotData<Vec<SsE2l>>,
         lineage: Arc<()>,
         state: CheckedState,
+        replay: crate::circuit::NewtonReplay,
     ) -> Simulator {
         circuit.evolution = state.evolution;
         circuit.channels = state.channels;
@@ -319,6 +343,7 @@ impl PortableCheckpoint {
         circuit.terminal_history.clone_from(&self.terminal_history);
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
+        circuit.install_newton_replay(replay);
         circuit.transitions = self.transitions.clone();
         // A shared driver array already has a matching breakpoint index.
         circuit.finish_input_edit();
@@ -391,7 +416,13 @@ fn key(
     guards: &[SsE2l],
     launch_events: bool,
 ) -> Result<(u64, u64)> {
-    config.check_noise_declarations(circuit)?;
+    // Declaration checks may query mutable model parameters and bind
+    // clocked charge. Never revoke the live native SAMPLE during capture.
+    if circuit.traits().osdi && config.noise_seed().is_some() {
+        config.check_noise_declarations(&circuit.worker_without_probes(&[])?)?;
+    } else {
+        config.check_noise_declarations(circuit)?;
+    }
     finish_key(
         circuit,
         config,
@@ -591,7 +622,7 @@ impl Simulator {
         Ok(finish_params(&self.circuit, &self.config, params))
     }
 
-    // A public snapshot synchronizes the live solver with a cold replay.
+    // The root preserves the same Newton history as a public snapshot.
     // Speculation may still fail, including before the first clock stop.
     pub(crate) fn window_root(&self) -> Result<Arc<SimSnapshot>> {
         let cp = self.window_checkpoint()?;
@@ -662,6 +693,7 @@ impl Simulator {
             return Err(error("incompatible clock window"));
         }
         let state = cp.checked_state(&self.circuit, &self.guards, None)?;
+        let replay = cp.prepare_newton(&self.circuit, &self.config, &state)?;
         let native = cp
             .limiter_states
             .as_ref()
@@ -676,7 +708,7 @@ impl Simulator {
             self.circuit.reset_replay_caches();
         }
         let warnings = std::mem::take(&mut self.uic_warnings);
-        self.install_checkpoint(cp, self.circuit.clone(), state);
+        self.install_checkpoint(cp, self.circuit.clone(), state, replay);
         self.accepted.native = native;
         self.uic_warnings = warnings;
         Ok(())
@@ -723,7 +755,16 @@ impl Simulator {
         self.circuit
             .check_modal_monitors(&self.guards, &self.current_probes)?;
         let hashes = key(&self.circuit, &self.config, &self.guards, true)?;
-        let a = self.current_sample()?;
+        // An edited bias needs a fresh Q and flow evaluation. Keep its
+        // SAMPLE and any limiter callbacks off the running worker as well.
+        let sampled;
+        let a = if self.matches_accepted() {
+            &self.accepted
+        } else {
+            let worker = self.circuit.worker_without_probes(&[])?;
+            sampled = Accepted::sample(&worker, self.time, self.x.clone())?;
+            &sampled
+        };
         if self.config.reduced_newton && !matches!(self.config.backend, Backend::Schur { .. }) {
             if let Some(image) = &a.native {
                 self.circuit.validate_checkpoint_limiters(
@@ -734,7 +775,7 @@ impl Simulator {
                 )?;
             }
         }
-        let cp = self.checkpoint_values(hashes, path_word, &a, self.saved_controller());
+        let cp = self.checkpoint_values(hashes, path_word, a, self.saved_controller());
         Ok((cp, a.tral.clone()))
     }
 
@@ -764,6 +805,7 @@ impl Simulator {
             terminal_history: self.circuit.terminal_history.clone(),
             dense_promoted: self.circuit.dense_promoted(),
             reduced_fallbacks: self.circuit.reduced_fallbacks(),
+            newton: self.newton_history(),
             // Keep the accepted limiter bits paired with a.tral. A dormant
             // device's last native bias can differ from the circuit endpoint.
             limiter_states: a
@@ -802,7 +844,8 @@ impl Simulator {
     /// A compatibility error leaves the destination unchanged.
     pub fn resume(&mut self, cp: &PortableCheckpoint) -> Result<()> {
         let state = cp.validate(&self.circuit, &self.config, &self.guards)?;
-        self.install_checkpoint(cp, self.circuit.clone(), state);
+        let replay = cp.prepare_newton(&self.circuit, &self.config, &state)?;
+        self.install_checkpoint(cp, self.circuit.clone(), state, replay);
         Ok(())
     }
 
@@ -811,6 +854,7 @@ impl Simulator {
         cp: &PortableCheckpoint,
         circuit: Circuit,
         state: CheckedState,
+        replay: crate::circuit::NewtonReplay,
     ) {
         circuit.prepare_branch(self.config.osdi_workers);
         // This is still the same run. Independent workers start without one.
@@ -824,6 +868,7 @@ impl Simulator {
             self.guards.clone(),
             self.lineage.clone(),
             state,
+            replay,
         );
         // Retain capacity only. Clear the logical lengths so even a
         // changed modal layout sees freshly initialized padding. Derived
@@ -846,15 +891,21 @@ impl Simulator {
     }
 
     /// The pool validates the root once per worker before dispatch.
-    pub(crate) fn start_branch(&self, cp: &PortableCheckpoint, state: CheckedState) -> Self {
+    pub(crate) fn start_branch(
+        &self,
+        cp: &PortableCheckpoint,
+        state: CheckedState,
+    ) -> Result<Self> {
+        let replay = cp.prepare_newton(&self.circuit, &self.config, &state)?;
         self.circuit.prepare_branch(self.config.osdi_workers);
-        cp.attach(
+        Ok(cp.attach(
             self.circuit.clone(),
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
             state,
-        )
+            replay,
+        ))
     }
 
     /// Start an independent worker directly at a branch point without replaying DC.
@@ -862,12 +913,14 @@ impl Simulator {
         let state = cp.validate(&self.circuit, &self.config, &self.guards)?;
         let circuit = self.circuit.worker_clone()?;
         circuit.set_osdi_workers(self.config.osdi_workers);
+        let replay = cp.prepare_newton(&circuit, &self.config, &state)?;
         Ok(cp.attach(
             circuit,
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
             state,
+            replay,
         ))
     }
 }

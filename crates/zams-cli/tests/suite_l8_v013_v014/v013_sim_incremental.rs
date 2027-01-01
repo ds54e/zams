@@ -122,8 +122,8 @@ fn check_resume(output: &Output, time: f64) {
     assert_eq!(field(output, "verify_cold_0_ulp="), "true");
 }
 
-fn check_preset_checkpoints(deck: &str, probes: &str, at: &str) {
-    for preset in ["ax", "mx"] {
+fn check_preset_checkpoints(deck: &str, probes: &str, at: &str, work: [(u64, u64); 2]) {
+    for (preset, expected) in ["ax", "mx"].into_iter().zip(work) {
         let dir = Fixture::new();
         fs::write(dir.0.join("rc.sp"), deck).unwrap();
         let run = |threads, args: &[&str]| {
@@ -138,6 +138,17 @@ fn check_preset_checkpoints(deck: &str, probes: &str, at: &str) {
         // One independent 1T reference for every path, including the 4T runs.
         let plain = run("1", &[]);
         let hash = field(&plain, "trajectory_hash=");
+        // Guard the ordinary path independently of checkpoint parity.
+        // Count fresh searches separately from fixed-order updates.
+        let check_work = |output: &Output| {
+            let count = |key| field(output, key).parse::<u64>().unwrap();
+            assert_eq!(
+                (count("sparse_factors="), count("sparse_refactors=")),
+                expected,
+                "{preset}"
+            );
+        };
+        check_work(&plain);
         for threads in ["1", "4"] {
             let exact = |output: &Output| {
                 assert_eq!(
@@ -148,16 +159,22 @@ fn check_preset_checkpoints(deck: &str, probes: &str, at: &str) {
                 assert_eq!(output.stdout, plain.stdout, "{preset} {threads}T");
             };
             if threads == "4" {
-                exact(&run(threads, &[]));
+                let ordinary = run(threads, &[]);
+                check_work(&ordinary);
+                exact(&ordinary);
             }
-            exact(&run(threads, &["--save-state", "state", "--save-at", at]));
-            let restart = run(threads, &["--restart", "state"]);
-            assert_eq!(field(&restart, "trajectory_hash="), hash);
-            let (_, suffix) = std::str::from_utf8(&restart.stdout)
-                .unwrap()
-                .split_once('\n')
-                .unwrap();
-            assert!(!suffix.is_empty() && plain.stdout.ends_with(suffix.as_bytes()));
+            let saved = run(threads, &["--save-state", "state", "--save-at", at]);
+            check_work(&saved);
+            exact(&saved);
+            for reader in ["1", "4"] {
+                let restart = run(reader, &["--restart", "state"]);
+                assert_eq!(field(&restart, "trajectory_hash="), hash);
+                let (_, suffix) = std::str::from_utf8(&restart.stdout)
+                    .unwrap()
+                    .split_once('\n')
+                    .unwrap();
+                assert!(!suffix.is_empty() && plain.stdout.ends_with(suffix.as_bytes()));
+            }
 
             let cache = format!("cache-{threads}");
             for hit in [false, true] {
@@ -179,6 +196,7 @@ fn rl_checkpoint_and_incremental_match_cold_zero_ulp() {
         include_str!("../../../../tests/fixtures/issues/2294/rl.sp"),
         "v(a),v(b),v(c),i(l2),i(v1)",
         "2.5n",
+        [(1, 124), (1, 97)],
     );
 }
 
@@ -188,7 +206,70 @@ fn inverter_checkpoint_and_incremental_match_cold_zero_ulp() {
         include_str!("../../../../tests/fixtures/issues/2294/inv.sp"),
         "v(a),v(b),v(c),v(d),v(e),v(f),v(vdd),i(v1),i(vdd)",
         "3n",
+        [(189, 1378), (74, 1308)],
     );
+}
+
+#[test]
+fn seeded_noise_clamp_checkpoint_matches_plain_zero_ulp() {
+    let dir = Fixture::new();
+    fs::write(
+        dir.0.join("rc.sp"),
+        include_str!("../../../../tests/fixtures/issues/970/clamp.sp"),
+    )
+    .unwrap();
+    for preset in ["ax", "mx"] {
+        let run = |threads, args: &[&str]| {
+            dir.invoke(
+                "sim",
+                "v(a),v(p),i(vp)",
+                threads,
+                &[
+                    &[
+                        "--profile",
+                        "--preset",
+                        preset,
+                        "--method",
+                        "trbdf2",
+                        "--noise-fmax",
+                        "1meg",
+                        "--noise-seed",
+                        "123",
+                    ][..],
+                    args,
+                ]
+                .concat(),
+                true,
+            )
+        };
+        let plain = run("1", &[]);
+        let hash = field(&plain, "trajectory_hash=");
+        for threads in ["1", "4"] {
+            if threads == "4" {
+                let parallel = run(threads, &[]);
+                assert_eq!(field(&parallel, "trajectory_hash="), hash);
+                assert_eq!(parallel.stdout, plain.stdout);
+            }
+            // The first missing cross-step tangent changes the 54 ns sample.
+            for at in ["52n", "54n"] {
+                let saved = run(threads, &["--save-state", "state", "--save-at", at]);
+                assert_eq!(field(&saved, "trajectory_hash="), hash);
+                assert_eq!(saved.stdout, plain.stdout);
+                let restart = run(threads, &["--restart", "state"]);
+                assert_eq!(
+                    field(&restart, "trajectory_hash="),
+                    hash,
+                    "{preset} {threads}T at {at}"
+                );
+                let (_, suffix) = std::str::from_utf8(&restart.stdout)
+                    .unwrap()
+                    .split_once('\n')
+                    .unwrap();
+                assert!(!suffix.is_empty() && plain.stdout.ends_with(suffix.as_bytes()));
+                fs::remove_file(dir.0.join("state")).unwrap();
+            }
+        }
+    }
 }
 
 #[test]

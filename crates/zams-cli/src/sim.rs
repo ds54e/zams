@@ -2175,10 +2175,6 @@ fn run_with_stats(
                     // Bind the requested labels to the validated state.
                     (nodes, devices, device_columns, transforms, live_pins) =
                         bind_outputs(&deck, &sim.circuit)?;
-                    if sim.config.osdi_workers != solver_workers {
-                        sim.config.osdi_workers = solver_workers;
-                        sim.circuit.set_osdi_workers(solver_workers);
-                    }
                     if let Some(output) = &failure {
                         output.observe(&mut sim.circuit);
                     }

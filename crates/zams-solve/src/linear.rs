@@ -3253,8 +3253,12 @@ impl SparseFactor {
         self.jacobian.same_k(k)
     }
 
+    pub(crate) fn stage_matches(&self, k: f64, values: &[f64], iter: usize) -> bool {
+        self.jacobian.same_k(k) && self.backend.matches_unscaled(values, iter)
+    }
+
     pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
-        let matched = self.jacobian.same_k(k) && self.backend.matches_unscaled(values, iter);
+        let matched = self.stage_matches(k, values, iter);
         self.map.validated.store(
             if matched { values.as_ptr() as usize } else { 0 },
             Ordering::Relaxed,
@@ -3315,6 +3319,14 @@ impl SparseFactor {
 
     pub(crate) fn shape(&self) -> Option<crate::sparse_lu::FactorShape> {
         self.backend.shape()
+    }
+
+    pub(crate) fn save_retry(&self, out: &mut crate::disk_io::Encoder) {
+        self.backend.save_retry(out);
+    }
+
+    pub(crate) fn load_retry(&mut self, input: &mut crate::disk_io::Decoder) -> Result<()> {
+        self.backend.load_retry(input)
     }
 
     pub(crate) fn used_reduced_retry(&self) -> bool {
@@ -5030,6 +5042,14 @@ impl Factorization {
             Factors::Direct(Lu::Dense(f)) => Some(&mut f.refinement),
             Factors::Direct(Lu::Sparse(f)) => Some(&mut f.refinement),
             _ => None,
+        }
+    }
+
+    pub(crate) fn sparse_factor(&self) -> Option<&SparseFactor> {
+        if let Factors::Direct(Lu::Sparse(f)) = &self.factors {
+            Some(f)
+        } else {
+            None
         }
     }
 

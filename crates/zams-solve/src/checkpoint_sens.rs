@@ -597,7 +597,7 @@ pub(crate) struct TralTrace {
     origins: Origins,
     arenas: Vec<zams_osdi::OsdiArena>,
     exclusive_row: Vec<bool>,
-    // An in-process rollback snapshot can clear cross-step chords.
+    // Replay the complete evolution of native anchors and Newton history.
     // For these configurations preserve the live controller and reconstruct
     // each reverse window from the entry checkpoint.
     from_entry: bool,

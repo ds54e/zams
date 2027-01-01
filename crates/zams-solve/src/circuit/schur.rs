@@ -2755,6 +2755,12 @@ impl State {
         Ok(())
     }
 
+    // A successful reduction owns both levels. Checking the live solve
+    // path here would update its pointer-based validation cache.
+    pub(super) fn checkpoint_matches(&self, bits: u64, values: &[f64]) -> bool {
+        self.valid && self.reduction.is_some_and(|(k, _)| k == bits) && self.same_full_stamp(values)
+    }
+
     fn same_full_stamp(&self, values: &[f64]) -> bool {
         crate::sparse_lu::same_stamp(&self.full_values, values)
     }

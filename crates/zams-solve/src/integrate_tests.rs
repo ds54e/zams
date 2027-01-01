@@ -1485,15 +1485,14 @@ fn tr_bdf2_ladder_reuses_stage_one_entry_until_checkpoint() -> Result<()> {
     let checkpoint = live.checkpoint(&[])?;
     let mut cold = make(20)?;
     cold.resume(&checkpoint)?;
-    // Capture leaves both live entries available. Only the resumed worker
-    // starts without a first-stage tangent, with identical solution bits.
-    for entries in [1, 2, 2] {
-        assert_eq!(step(&mut live, 2)?, step(&mut cold, entries)?);
+    // The restored tangent must serve the first stage even on a new worker.
+    for _ in 0..3 {
+        assert_eq!(step(&mut live, 2)?, step(&mut cold, 2)?);
     }
     let snapshot = live.snapshot()?;
-    let expected = step(&mut live, 1)?;
+    let expected = step(&mut live, 2)?;
     live.restore(&snapshot)?;
-    assert_eq!(step(&mut live, 1)?, expected);
+    assert_eq!(step(&mut live, 2)?, expected);
     Ok(())
 }
 

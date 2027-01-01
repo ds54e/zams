@@ -162,7 +162,9 @@ impl BranchPool {
                         let job = jobs.lock().unwrap().next();
                         let Some((index, job)) = job else { break };
                         crate::determinism_cert::fp_control_word_ok();
-                        let result = branch(&mut sim.start_branch(root, tral.clone()), job);
+                        let result = sim
+                            .start_branch(root, tral.clone())
+                            .and_then(|mut worker| branch(&mut worker, job));
                         let failed = result.is_err();
                         if tx.send((index, result)).is_err() || failed {
                             break;

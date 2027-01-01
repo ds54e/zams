@@ -1438,6 +1438,58 @@ impl HelixLu {
         self.symbolic.reduced && !self.retry_reduced
     }
 
+    // A reduced retry is a one-shot decision. Its matching and scaling
+    // can predate the current stamp by many steps. A failed retry still
+    // consumes the decision, leaving the structural unit-scaled plan.
+    pub(crate) fn save_retry(&self, out: &mut crate::disk_io::Encoder) {
+        out.flag(self.unit_scaling);
+        if !self.unit_scaling {
+            let mut rows = vec![0; self.row_scale.len()];
+            for (&j, &i) in self.symbolic.perm.iter().zip(&self.symbolic.row_perm) {
+                rows[j] = i;
+            }
+            for i in rows {
+                out.word(i as u64);
+            }
+            out.floats(&self.row_scale);
+            out.floats(&self.col_scale);
+        }
+    }
+
+    pub(crate) fn load_retry(&mut self, input: &mut crate::disk_io::Decoder) -> Result<()> {
+        use crate::disk_io::invalid;
+        if input.flag()? {
+            self.retry_reduced = false;
+            return Ok(());
+        }
+        let a = &self.symbolic.pattern;
+        let mut rows = Vec::with_capacity(a.n);
+        let mut seen = vec![false; a.n];
+        for j in 0..a.n {
+            let i = input.size()?;
+            if i >= a.n || seen[i] || a.row_idx[a.column(j)].binary_search(&i).is_err() {
+                return Err(invalid());
+            }
+            seen[i] = true;
+            rows.push(i);
+        }
+        let rs = input.finite_floats(a.n)?;
+        let cs = input.finite_floats(a.n)?;
+        if rs.iter().chain(cs.iter()).any(|&v| v <= 0.) {
+            return Err(invalid());
+        }
+        let plan = if self.symbolic.matches_rows(&rows) {
+            self.symbolic.clone()
+        } else {
+            Symbolic::build_reduced(a, &rows)?
+        };
+        *self = Self::from_plan(plan, rs.to_vec(), cs.to_vec(), false, self.workers);
+        if self.is_compact() {
+            self.raw_input = Some(vec![0.; self.input.len()]);
+        }
+        Ok(())
+    }
+
     pub(crate) fn invalidate_numeric(&mut self) {
         self.retire_generation();
         self.valid = false;
@@ -4639,6 +4691,21 @@ mod tests {
         reference.solve(&mut expected, &mut vec![0.; a.n]);
         lu.solve(&mut rhs, &mut vec![0.; a.n]);
         assert!(super::super::same_stamp(&rhs, &expected));
+
+        // A checkpoint after the input changed must retain the original
+        // matching, not recompute the scales from the latest CSC.
+        let mut out = crate::disk_io::Encoder(Vec::new());
+        lu.save_retry(&mut out);
+        let mut replay = HelixLu::from_newton_plan(plan.clone(), 1);
+        replay.load_retry(&mut crate::disk_io::Decoder(&out.0))?;
+        replay.factor(&values)?;
+        assert!(replay.used_reduced_retry());
+        assert_eq!(replay.symbolic.row_perm, lu.symbolic.row_perm);
+        assert_eq!(replay.scale, lu.scale);
+        assert!(replay.matches_unscaled(&values, 1));
+        let mut actual = [0.7, -0.].repeat(321);
+        replay.solve(&mut actual, &mut vec![0.; a.n]);
+        assert!(super::super::same_stamp(&rhs, &actual));
 
         // The opposite matching is now required. The retry was consumed,
         // so GP takes over and the scaled plan can recover on a later stamp.

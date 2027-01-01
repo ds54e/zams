@@ -1153,26 +1153,12 @@ impl LoadedDeck {
     pub fn restart(
         &mut self,
         circuit: Circuit,
-        mut config: zams_solve::Config,
+        config: zams_solve::Config,
         path: &Path,
     ) -> Result<(zams_solve::Simulator, Vec<u8>)> {
-        use std::io::{BufRead, BufReader, Seek};
+        use std::io::{BufReader, Seek};
         use zams_solve::Simulator;
         let mut image = BufReader::new(source_text::open_input_file(path)?);
-        // ZAMSCKP stores the writer's worker count after the two hashes.
-        // Let the solver validate the intact image with that budget before
-        // switching both the integrator and circuit to the reader's budget.
-        let workers = config.osdi_workers;
-        if let Some(word) = image
-            .fill_buf()?
-            .strip_prefix(Simulator::ANALOG_CHECKPOINT_MAGIC)
-            .and_then(|h| h.get(16..24))
-        {
-            let saved = u64::from_le_bytes(word.try_into()?);
-            if (1..=256).contains(&saved) {
-                config.osdi_workers = saved as usize;
-            }
-        }
         let mut result =
             Simulator::from_analog_checkpoint(circuit, config.clone(), !self.uic, &mut image);
         let mut legacy = None;
@@ -1204,8 +1190,6 @@ impl LoadedDeck {
             }
         }
         let (mut sim, context) = result?;
-        sim.config.osdi_workers = workers;
-        sim.circuit.set_osdi_workers(workers);
         let context = self.restore_startup(&sim.circuit, context)?;
         if let Some(base) = legacy {
             // Output validation may already have cached canonical device slots.

@@ -251,7 +251,7 @@ fn verify(
     spent: &[[Budget; 3]],
     next: &mut Ledger,
 ) -> Trial<()> {
-    if !accepted.same_window_history(probe) {
+    if !accepted.same_probe_history(probe) {
         return Err(Rejection::History);
     }
     // Stage the whole debit. Neither a later row failure nor a failed
@@ -1792,9 +1792,8 @@ mod tests {
 
     #[test]
     fn moving_clock_seams_reject_cold_chords_without_cooling_the_prefix() -> Result<()> {
-        // Cut the clock during recovery from the rising edge. At these
-        // offsets the cold and warm starts have identical accepted state
-        // but the active solutions separate, sometimes several steps later.
+        // Cut during recovery from the rising edge. Losing the tangent
+        // here used to separate solutions several steps after the cut.
         for (method, reduced_newton, offset) in [
             (Method::SpiceTrap, true, 44),
             (Method::Gear2, true, 43),
@@ -1814,9 +1813,9 @@ mod tests {
                 sim.advance(f64::from(offset) * PERIOD / 256.)?;
                 Ok(sim)
             };
-            for (dither_v, reason) in [
-                (0.002, Rejection::Nominal),
-                (f64::MIN_POSITIVE, Rejection::Excitation),
+            for (dither_v, expected) in [
+                (0.002, Seam::Certified),
+                (f64::MIN_POSITIVE, Seam::Sequential(Rejection::Excitation)),
             ] {
                 let mut sim = make()?;
                 // Exercise both the commit-time read and preparation of
@@ -1830,7 +1829,7 @@ mod tests {
                     },
                 )?;
                 for w in &windows[1..] {
-                    assert_eq!(w.seam, Seam::Sequential(reason), "{method:?} at {offset}");
+                    assert_eq!(w.seam, expected, "{method:?} at {offset}");
                 }
                 check_reference(&windows, &sim, make()?)?;
             }
@@ -1840,8 +1839,8 @@ mod tests {
 
     #[test]
     fn certified_end_keeps_its_chord_for_a_rejected_successor_or_live_step() -> Result<()> {
-        // The second stop is 44 ticks into a source period. The start of
-        // this window is restartable, but its end is chord-sensitive.
+        // The second stop is 44 ticks into a source period. Its end is
+        // chord-sensitive, so the successor needs the saved tangent too.
         let period = 278. * PERIOD / 256.;
         let make = || {
             clocked_inverter(Config {
@@ -1863,7 +1862,7 @@ mod tests {
             )?;
             assert_eq!(windows[1].seam, Seam::Certified);
             if periods == 3 {
-                assert_eq!(windows[2].seam, Seam::Sequential(Rejection::Nominal));
+                assert_eq!(windows[2].seam, Seam::Certified);
             }
             check_reference(&windows, &sim, make()?)?;
             let mut reference = make()?;
