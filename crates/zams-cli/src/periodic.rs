@@ -729,32 +729,71 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             Some("sampled") => NoiseReadout::Sampled,
             _ => return Err("PNoise readout must be average or sampled".into()),
         };
-        let devices = if noise::use_model_noise(&sim.circuit, flicker) {
+        let mut devices = if noise::use_model_noise(&sim.circuit, flicker) {
             None
         } else {
             Some(noise::load(&deck, &mut sim.circuit, typed_noise)?)
         };
         table.columns(["frequency_hz", "output_psd"].map(String::from))?;
         let grid = noise_grid(&deck, &flags)?;
-        let mut row = |hz: f64, psd: f64| {
+        let mut spectrum =
+            |orbit: &ForcedOrbit, circuit: &Circuit| -> zams_solve::Result<Vec<f64>> {
+                if let Some(devices) = &mut devices {
+                    // Native probes reuse mutable device state in grid order.
+                    grid.iter()
+                        .map(|&hz| {
+                            orbit.pnoise(hz, output, readout, |t, x| {
+                                noise::at(devices, circuit, t, x)
+                            })
+                        })
+                        .collect()
+                } else {
+                    orbit.model_noise_sweep(&grid, output, readout, flicker)
+                }
+            };
+        let mut values = spectrum(&orbit, &sim.circuit)?;
+        // Closure of the driven orbit says nothing about the bandwidth of
+        // its noise. Re-shoot from the same strobe and check every bin before
+        // publishing any. HB channels already check sideband truncation.
+        if orbit.hb_report().is_none() {
+            drop(orbit);
+            // A switched spectrum need not approach its limit monotonically.
+            // Spend one more refinement near the 2% acceptance boundary.
+            for _ in 0..2 {
+                sim.config.max_step *= 0.5;
+                sim.config.initial_step = sim.config.max_step;
+                let refined =
+                    shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
+                refined.require_stable()?;
+                let fine = spectrum(&refined, &sim.circuit)?;
+                let mut change = 0_f64;
+                for ((hz, coarse), psd) in grid.iter().zip(&values).zip(&fine) {
+                    let delta = (coarse - psd).abs();
+                    if delta > 0.02 * psd {
+                        return Err(zams_api::AmsError::NoiseUnresolved(format!(
+                            "PNoise mesh differs by more than 2% at {hz:e} Hz ({coarse:e} vs {psd:e} with half step). Reduce the .tran maximum step"
+                        )).into());
+                    }
+                    if *psd > 0. {
+                        change = change.max(delta / psd);
+                    }
+                }
+                writeln!(
+                    std::io::stderr(),
+                    "pnoise_mesh_step_s={:.8e} max_relative_psd_change={change:.8e}",
+                    sim.config.max_step
+                )?;
+                values = fine;
+                if change <= 0.01 {
+                    break;
+                }
+            }
+        }
+        for (hz, psd) in grid.into_iter().zip(values) {
             if flicker {
                 table.row_fmt(format_args!("{hz},{psd}"));
             } else {
                 table.row_fmt(format_args!("{hz:.15e},{psd:.15e}"));
-            }
-        };
-        if let Some(mut devices) = devices {
-            // The white-noise callback reuses mutable device state in grid order.
-            for hz in grid {
-                let psd = orbit.pnoise(hz, output, readout, |t, x| {
-                    noise::at(&mut devices, &sim.circuit, t, x)
-                })?;
-                row(hz, psd);
-            }
-        } else {
-            let spectrum = orbit.model_noise_sweep(&grid, output, readout, flicker)?;
-            for (hz, psd) in grid.into_iter().zip(spectrum) {
-                row(hz, psd);
             }
         }
     }

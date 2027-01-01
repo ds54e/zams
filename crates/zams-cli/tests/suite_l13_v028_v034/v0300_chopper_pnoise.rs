@@ -132,3 +132,71 @@ fn negative_raw_psd_at_one_phase_fails_pnoise_without_publishing_bins() {
         }
     }
 }
+
+#[test]
+fn driven_pnoise_checks_noise_bandwidth_even_on_a_quiet_orbit() {
+    let b = Bench::new();
+    let run = |resistance: &str, step: &str, readout: &str, threads: &str| {
+        b.write(
+            "sample.sp",
+            &format!(
+                "track and hold
+Vin in 0 dc 0
+Vck ck 0 PULSE(0 1 100n 20n 20n 400n 1u)
+Rsw in out {resistance}
+C1 out 0 1p
+.tran {step} 5u
+.end"
+            ),
+        );
+        std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args([
+                "pss",
+                "--pnoise",
+                "--netlist",
+                "sample.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "v(out)",
+                "--frequency",
+                "10k,20k,30k",
+                "--readout",
+                readout,
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap()
+    };
+    let switch = "r='1/(1e-9+1e-2*v(ck))'";
+    for (r, h, readout) in [
+        (switch, "5n", "sampled"),
+        (switch, "5n", "average"),
+        ("r='1/(1e-9+v(ck))'", "2n", "sampled"),
+        ("1k", "5n", "sampled"),
+    ] {
+        let failed = run(r, h, readout, "1");
+        assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+        assert!(failed.stdout.is_empty());
+        let message = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            message.contains("mesh") && message.contains(".tran"),
+            "{message}"
+        );
+    }
+    // Full thermal settling between samples gives one-sided 2 kT/(C fs).
+    let expected = 2. * 1.380649e-23 * 300.15 / (1e-12 * 1e6);
+    for (r, step) in [(switch, "1n"), (switch, "0.2n"), ("1k", "0.2n")] {
+        let fine = run(r, step, "sampled", "1");
+        assert!(fine.status.success(), "{fine:?}");
+        assert_eq!(fine.stdout, run(r, step, "sampled", "4").stdout);
+        let csv = String::from_utf8(fine.stdout).unwrap();
+        assert_eq!(csv.lines().count(), 4);
+        for row in csv.lines().skip(1) {
+            let psd: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+            assert!((psd / expected - 1.).abs() < 0.02, "{row}");
+        }
+    }
+}
