@@ -1693,3 +1693,6 @@ C1 out 0 1n
 
 #[path = "suite_l4_cli/m49.rs"]
 mod m49;
+
+#[path = "suite_l4_cli/thread_parity.rs"]
+mod thread_parity;

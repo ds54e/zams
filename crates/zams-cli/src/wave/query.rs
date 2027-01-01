@@ -985,20 +985,46 @@ fn raw_projection(
         }
         (cols, RawAnalysis::Ac)
     } else {
-        let (inner, outer) = dc_axes(r, run)?.ok_or("unrecognized RAW sweep axis")?;
+        let (analysis, axes) = if frequency_axis(&labels[0]) {
+            add(&labels[0], "frequency")?;
+            // XWF2 has no source or squared-density metadata. Use the
+            // standard voltage-input noise layout for a real frequency axis.
+            (
+                RawAnalysis::Noise {
+                    current_input: false,
+                    squared: false,
+                },
+                1,
+            )
+        } else if let Some((inner, outer)) = dc_axes(r, run)? {
+            let labels = r.labels();
+            add(&labels[0], inner.axis(false).1.as_str())?;
+            if let Some(axis) = outer {
+                add(&labels[1], axis.axis(true).1.as_str())?;
+            }
+            (
+                RawAnalysis::Dc(inner, outer),
+                1 + usize::from(outer.is_some()),
+            )
+        } else if r.rows() == 1 {
+            (RawAnalysis::Op, 0)
+        } else {
+            return Err("unrecognized RAW sweep axis".into());
+        };
         let labels = r.labels();
-        add(&labels[0], inner.axis(false).1.as_str())?;
-        if let Some(axis) = outer {
-            add(&labels[1], axis.axis(true).1.as_str())?;
-        }
-        let axes = 1 + usize::from(outer.is_some());
         let mut cols = columns(r, probes)?;
         cols.retain(|&col| col >= axes);
         for &col in &cols {
-            add(&labels[col], raw_probe_unit(&labels[col])?)?;
+            let label = &labels[col];
+            let unit = match analysis.noise_types(false) {
+                Some((output, _)) if label.starts_with("onoise_") => output.as_str(),
+                Some((_, input)) if label == "inoise_spectrum" => input.as_str(),
+                _ => raw_probe_unit(label)?,
+            };
+            add(label, unit)?;
         }
         cols.splice(..0, 0..axes);
-        (cols, RawAnalysis::Dc(inner, outer))
+        (cols, analysis)
     };
     Ok((
         cols,
@@ -1010,7 +1036,7 @@ fn raw_projection(
 }
 
 fn raw_probe_unit(label: &str) -> Result<&'static str> {
-    // Keep the original case-sensitive RAW mapping for arbitrary XWF2 labels.
+    use super::raw::Observable;
     let unit = if label.starts_with("v(") {
         "voltage"
     } else if label.starts_with("i(") {
@@ -1018,9 +1044,18 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     } else {
         return Ok("notype");
     };
-    super::raw::Observable::parse(label)
-        .map_err(|_| format!("invalid RAW {unit} probe {label:?}"))?;
-    Ok(unit)
+    if Observable::parse(label).is_ok() {
+        return Ok(unit);
+    }
+    // Control write also stores evaluated expressions. Require a complete
+    // leading probe and check the expression syntax without evaluating it.
+    let compound = label
+        .find(')')
+        .is_some_and(|end| end + 1 < label.len() && Observable::parse(&label[..=end]).is_ok());
+    if compound && crate::batch_plan::check_expression(label, |_| Ok(())).is_ok() {
+        return Ok("notype");
+    }
+    Err(format!("invalid RAW {unit} probe {label:?}").into())
 }
 
 fn raw_variables(r: &Recording, cols: &[usize]) -> Result<RawPlot> {
@@ -1097,6 +1132,9 @@ fn raw_header(
     } else if window.start.is_none() && window.end.is_none() {
         r.run_rows(run)?
     } else {
+        if plot.analysis == RawAnalysis::Op {
+            return Err("operating point has no sweep axis".into());
+        }
         summary::sweep_window(r, run, 0, window)?
     };
     let (flags, stride) = if plot.analysis == RawAnalysis::Ac {
@@ -1892,8 +1930,17 @@ mod tests {
     fn raw_rejects_invalid_time_and_probe_metadata() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("input.zwf");
-        let labels =
-            ["time_s", "v()", "v(a,)", "i(a,b)", "i(src", "v(a)\nBinary:"].map(String::from);
+        let labels = [
+            "time_s",
+            "v()",
+            "v(a,)",
+            "i(a,b)",
+            "i(src",
+            "v(a)\nBinary:",
+            "v()*2",
+            "i(src)+",
+        ]
+        .map(String::from);
         zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
         let mut reader = Reader::open(File::open(path)?)?;
         for cols in [&[][..], &[1, 0], &[0, 0]] {
