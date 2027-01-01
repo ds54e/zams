@@ -384,7 +384,7 @@ impl SelfHeating {
             workers,
         )
         .map_err(|e| crate::Exit::Exec.error(format!("--self-heating: {e}")))?;
-        // The solver only returns a report after steady and transient feedback converge.
+        // Validate finite values even for the no-feedback bounds on runaway wires.
         thermal_maxima(&report.branches, wires.len())?;
         Ok(report)
     }
@@ -1036,6 +1036,10 @@ fn analyze(
                 if let Some(prior) = &thermal {
                     for (i, b) in report.branches.iter().enumerate() {
                         let old = thermal_branch(prior, i)?;
+                        if b.thermal_runaway || old.thermal_runaway {
+                            straddles[i] |= b.thermal_runaway != old.thermal_runaway;
+                            continue;
+                        }
                         // Thermal feedback convergence is independent of the
                         // first-order time integration error. Track both rises.
                         let change = (b.delta_t_k - old.delta_t_k).abs().max(
@@ -1120,14 +1124,17 @@ fn analyze(
     };
     if let (Some(h), Some(report)) = (&heating, &mut thermal) {
         let (steady, peak) = thermal_maxima(&report.branches, records.len())?;
+        let converged = !report.branches.iter().any(|b| b.thermal_runaway);
         report.violators.retain(|&i| {
-            current_verdict(thermal_rise(&report.branches[i]), h.limit, thermal_error[i])
-                == Status::Fail
+            report.branches[i].thermal_runaway
+                || current_verdict(thermal_rise(&report.branches[i]), h.limit, thermal_error[i])
+                    == Status::Fail
         });
         write!(
             out,
-            r#""self_heating":{{"max_delta_t_k":{steady},"peak_transient_delta_t_k":{},"converged":true,"violators":{:?}}},"#,
-            num(peak),
+            r#""self_heating":{{"max_delta_t_k":{},"peak_transient_delta_t_k":{},"converged":{converged},"violators":{:?}}},"#,
+            num(converged.then_some(steady)),
+            num(peak.filter(|_| converged)),
             report.violators
         )?;
     }
@@ -1149,7 +1156,12 @@ fn analyze(
             traces: &traces,
             dc: dc.as_deref(),
         };
-        human = a.report(grid, heating.as_ref().zip(thermal.as_ref()), &mut out)?;
+        // An unbounded maximum has no temperature derivative. Keep
+        // electrical sensitivities and the segment-level failure report.
+        let bounded = thermal
+            .as_ref()
+            .filter(|r| !r.branches.iter().any(|b| b.thermal_runaway));
+        human = a.report(grid, heating.as_ref().zip(bounded), &mut out)?;
     }
     write!(
         out,
@@ -1179,7 +1191,8 @@ fn analyze(
         let one_way = rms
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
-        let dt = branch.map(|b| b.delta_t_k).or(one_way);
+        let runaway = branch.is_some_and(|b| b.thermal_runaway);
+        let dt = branch.map(|b| b.delta_t_k).or(one_way).filter(|_| !runaway);
         if use_amg {
             for value in [avg, rms, peak, drop, dt, one_way].into_iter().flatten() {
                 amg_finite(value, "segment result")?;
@@ -1202,6 +1215,9 @@ fn analyze(
         let rise_error = thermal_error.get(idx).copied().unwrap_or_default();
         if let Some((t, limit)) = rise.zip(thermal_limit) {
             s = combine(s, current_verdict(t, limit, rise_error));
+        }
+        if runaway {
+            s = Status::Fail;
         }
         status = combine(status, s);
         if matches!(s, Status::Unknown | Status::Inconclusive) {
@@ -1290,6 +1306,13 @@ fn analyze(
             location.fields(),
             rc.terminal_locations(seg)
         )?;
+        if runaway {
+            let reason = format!("thermal runaway on {}/{}", seg.net_name, seg.segment_id);
+            write!(out, r#","reason":{}"#, quoted(&reason))?;
+            if !human.is_empty() {
+                writeln!(human, "{reason}")?;
+            }
+        }
         if let (Some(_), Some(estimate)) = (branch, one_way) {
             write!(out, r#","one_way_delta_t_k":{estimate}"#)?;
         }
@@ -1809,9 +1832,13 @@ mod tests {
         assert!(matches!(h["converged"], json::Json::True));
         close(cold / (1. - 0.972), h["max_delta_t_k"].number(), 1e-10);
         flags.insert("--tcr".into(), "0.25".into()); // Gain of two cannot converge.
-        let err = small_run(&flags, "3m").unwrap_err();
-        assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Exec);
-        assert!(err.to_string().contains("--self-heating"));
+        let (s, out) = small_run(&flags, "3m")?;
+        assert_eq!(s, Status::Fail);
+        let report = json::parse(&out);
+        let hot = &report["segments"].array()[1];
+        assert_eq!(hot["status"].string(), "FAIL");
+        assert!(hot["reason"].string().contains("thermal runaway"));
+        assert!(matches!(hot["delta_t_k"], json::Json::Null));
         Ok(())
     }
 

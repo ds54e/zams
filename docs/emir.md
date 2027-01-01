@@ -71,6 +71,13 @@ feedback. If you also supply `--rth-wire`, `one_way_delta_t_k` reports the
 separate estimate using `--tc1`. Only the feedback calculation determines
 the thermal verdict.
 
+With independent wire links to ambient, feedback has no finite equilibrium
+when `I² × R0 × rth_ambient × tcr` reaches one at the initial DC or
+full-window RMS current. The affected segment reports `FAIL`, a thermal
+runaway reason and a null `delta_t_k`. Both summary maxima are null and
+`converged` is false. Current checks and unaffected wire temperatures remain
+available. An unbounded temperature has no sensitivity ranking.
+
 ## Rank wires by hotspot sensitivity
 
 Use the opening example without the one-way heating options.

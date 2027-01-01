@@ -245,3 +245,69 @@ Rg g 0 {tie}
         assert!(crossing || stop == "1meg");
     }
 }
+
+#[test]
+fn self_heating_isolates_runaway_and_preserves_wire_currents() {
+    use json::Json;
+    let b = Bench::new();
+    std::fs::write(b.0.join("grid.spef"), "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd n1 10 W=2u layer=M1\n2 vdd n2 10 W=2u layer=M1\n*END\n").unwrap();
+    std::fs::write(
+        b.0.join("limits.toml"),
+        "[M1]\navg = \"1 mA/um\"\nrms = \"2 mA/um\"\npeak = \"5 mA/um\"\n",
+    )
+    .unwrap();
+    for (loads, hot, runaway) in [
+        (["1m", "200m"], 1, true),
+        (["200m", "1m"], 0, true),
+        (["1m", "150m"], 1, false),
+    ] {
+        b.deck(&format!(
+            "Rpad vdd 0 0.001\nI1 n1 0 {}\nI2 n2 0 {}\n.tran 1n 100n",
+            loads[0], loads[1]
+        ));
+        let (out, _) = deterministic(
+            &b,
+            &[
+                "emir",
+                "case.sp",
+                "--spef",
+                "grid.spef",
+                "--pad",
+                "vdd",
+                "--limits",
+                "limits.toml",
+                "--solver",
+                "amg",
+                "--self-heating",
+                "--rth-ambient",
+                "1000",
+            ],
+            1,
+        );
+        let report = json::parse(&out);
+        assert_eq!(report["status"].string(), "FAIL");
+        let payload = &report["payload"];
+        let heating = &payload["self_heating"];
+        assert_eq!(heating["violators"].array().len(), 1);
+        assert_eq!(heating["violators"].at(0), hot as f64);
+        let segments = payload["segments"].array();
+        let healthy = &segments[1 - hot];
+        assert_eq!(healthy["status"].string(), "PASS");
+        assert!((healthy["delta_t_k"].number() - 0.01 / (1. - 0.0039 * 0.01)).abs() < 1e-14);
+        let bad = &segments[hot];
+        assert_eq!(bad["status"].string(), "FAIL");
+        if runaway {
+            assert!(matches!(heating["converged"], Json::False));
+            assert!(matches!(heating["max_delta_t_k"], Json::Null));
+            assert!(matches!(bad["delta_t_k"], Json::Null));
+            assert_eq!(
+                bad["reason"].string(),
+                format!("thermal runaway on vdd/{}", hot + 1)
+            );
+            assert!((bad["i_rms_a"].number() - 0.2).abs() < 1e-14);
+        } else {
+            assert!(matches!(heating["converged"], Json::True));
+            assert!((bad["delta_t_k"].number() - 225. / (1. - 0.0039 * 225.)).abs() < 1e-9);
+        }
+    }
+}

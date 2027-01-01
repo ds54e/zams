@@ -824,6 +824,9 @@ pub struct EmirBranchReport {
     pub i_peak_a: f64,
     /// Absolute average, RMS and peak densities in A/m².
     pub j_a_per_m2: [f64; 3],
+    /// No finite equilibrium at the initial DC or full-window RMS current.
+    /// In this case thermal quantities are lower bounds without feedback.
+    pub thermal_runaway: bool,
     /// Steady Joule power and rise at the full-window RMS current.
     pub power_w: f64,
     pub delta_t_k: f64,
@@ -834,6 +837,9 @@ pub struct EmirBranchReport {
 
 impl EmirBranchReport {
     pub fn worst_ratio(&self) -> f64 {
+        if self.thermal_runaway {
+            return f64::INFINITY;
+        }
         self.utilization.into_iter().fold(0., f64::max)
     }
 }
@@ -955,6 +961,8 @@ pub fn analyze_emir_self_heating_at_tile(
 /// As in [analyze_emir_self_heating_at_tile], for a trajectory starting
 /// from DC equilibrium. Include the initial Joule rise in the peak and
 /// carry it through the thermal history, including resistance feedback.
+/// For independent ambient links, report runaway per wire. Coupled
+/// thermal networks still require convergence of the complete system.
 pub fn analyze_emir_self_heating_from_dc(
     wires: &[EmirWire],
     samples: &[(f64, Solution)],
@@ -1027,6 +1035,43 @@ fn self_heating(
     let duration = positive(samples[samples.len() - 1].0 - samples[0].0)?;
     // Require a conductive path to ambient in every component even in transient mode.
     let mut grid = SaAmg::build(n, thermal, 0., workers)?;
+    // Independent ambient links have a scalar feedback equation. Solve
+    // it directly, even near unit gain where Picard iteration is slow.
+    // Never infer runaway from a linear solver's iteration budget.
+    let independent = from_dc && grid.fine().a.nnz() == n;
+    let mut runaway = vec![false; n];
+    let mut advance = |alpha: f64, square: &[f64], prev: &[f64]| {
+        if !independent {
+            grid.update_alpha(alpha)?;
+            return heat(&mut grid, wires, square, prev, tile_k);
+        }
+        let mut rise = Vec::with_capacity(n);
+        let mut power = Vec::with_capacity(n);
+        for (i, w) in wires.iter().enumerate() {
+            let pad = grid.pads[i];
+            let history = alpha * pad.c;
+            let cold = square[i] * w.r0_ohm;
+            let feedback = cold * w.alpha_r;
+            if !all_finite(&[history, cold, feedback]) {
+                return Err(NonFinite);
+            }
+            // (G + C/h - I² R0 TCR) T = I² R(tile) + C/h Tprev.
+            // A nonpositive DC pivot proves there is no finite rise.
+            // A failed finite time step alone cannot prove that.
+            runaway[i] |= alpha == 0. && feedback >= pad.g;
+            let slope = if runaway[i] { 0. } else { feedback };
+            let pivot = positive(pad.g + history - slope)?;
+            let base = cold * (1. + w.alpha_r * tile_k);
+            let t = (base + history * prev[i]) / pivot;
+            let p = base + slope * t;
+            if !all_finite(&[t, p]) || (square[i] > 0. && p == 0.) {
+                return Err(NonFinite);
+            }
+            rise.push(t);
+            power.push(p);
+        }
+        Ok((rise, power))
+    };
     let mut prev = vec![0.; n];
     let mut square = vec![0.; n];
     let mut interval = vec![0.; n];
@@ -1034,7 +1079,7 @@ fn self_heating(
         for (q, w) in interval.iter_mut().zip(wires) {
             *q = first.currents[w.branch_id].powi(2);
         }
-        (prev, _) = heat(&mut grid, wires, &interval, &prev, tile_k)?;
+        (prev, _) = advance(0., &interval, &prev)?;
         for (b, &t) in branches.iter_mut().zip(&prev) {
             b.transient_peak_k = Some(tile_k + t);
         }
@@ -1054,8 +1099,7 @@ fn self_heating(
             (square[i], *sq_lo) = two_sum(square[i], weight * interval[i] + *sq_lo);
         }
         if transient {
-            grid.update_alpha(dt.recip())?;
-            (prev, _) = heat(&mut grid, wires, &interval, &prev, tile_k)?;
+            (prev, _) = advance(dt.recip(), &interval, &prev)?;
             for (b, &t) in branches.iter_mut().zip(&prev) {
                 b.transient_peak_k = Some((tile_k + t).max(b.transient_peak_k.unwrap_or(0.)));
             }
@@ -1067,9 +1111,9 @@ fn self_heating(
             *q = q.min(b.i_peak_a * b.i_peak_a);
         }
     }
-    grid.update_alpha(0.)?;
-    let (rise, power) = heat(&mut grid, wires, &square, &prev, tile_k)?;
+    let (rise, power) = advance(0., &square, &prev)?;
     for (i, (b, w)) in branches.iter_mut().zip(wires).enumerate() {
+        b.thermal_runaway = runaway[i];
         b.i_rms_a = square[i].sqrt();
         b.delta_t_k = tile_k + rise[i];
         b.power_w = power[i];
@@ -1430,6 +1474,31 @@ mod heating {
     fn sample(t: f64, i: f64) -> (f64, Solution) {
         let mut s = SaAmg::build(1, &[(0, 1, G); 4], 0., 1).unwrap();
         (t, s.solve(&[4. * i], &[0.], Options::default()).unwrap())
+    }
+
+    #[test]
+    fn independent_feedback_distinguishes_unit_gain_from_slow_convergence() -> Result<()> {
+        // Cold initial current and finite Euler step, but mean square 2 A².
+        let wave = [sample(0., 0.), sample(1., 2.)];
+        let thermal = [(0, 1, Branch { g: 1., c: 4. })];
+        for alpha_r in [0.499, 0.5] {
+            let w = EmirWire { alpha_r, ..W };
+            let run =
+                |workers| analyze_emir_self_heating_from_dc(&[w], &wave, &thermal, 0., workers);
+            let report = run(1)?;
+            assert_eq!(report, run(4)?);
+            assert_eq!(report, run(8)?);
+            let b = &report.branches[0];
+            assert_eq!(b.thermal_runaway, alpha_r == 0.5);
+            let expected = if b.thermal_runaway {
+                2.
+            } else {
+                2. / (1. - 2. * alpha_r)
+            };
+            assert_eq!(b.delta_t_k.to_bits(), expected.to_bits());
+            assert_eq!(report.violators, [0]);
+        }
+        Ok(())
     }
 
     #[test]
