@@ -150,7 +150,7 @@ fn white_feedthrough(
         // a clamped adjoint entry through rounded back substitution.
         crate::circuit::isolate_zero_constraints(&mut equations, count);
     }
-    let h = scaled_adjoint(equations, required)?;
+    let h = scaled_adjoint(equations, required, general)?;
     for injection in injections {
         let mut gain = ComplexSum::default();
         let mut magnitude = 0.;
@@ -173,6 +173,7 @@ fn white_feedthrough(
 fn scaled_adjoint(
     mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     required: usize,
+    general: bool,
 ) -> Result<Vec<f64>> {
     use crate::linear::{constrained_solution, row_divisor};
 
@@ -195,7 +196,11 @@ fn scaled_adjoint(
             *v /= scale[j];
         }
     }
-    let mut h = constrained_solution(equations, count, 0..required, true)?;
+    let mut h = if general {
+        crate::linear::sampled_adjoint(equations, required)?
+    } else {
+        constrained_solution(equations, count, 0..required, true)?
+    };
     for (v, d) in h.iter_mut().zip(scale) {
         *v /= d;
     }
@@ -975,6 +980,69 @@ fn shooting_phase_noise(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config};
+
+    #[test]
+    fn parallel_device_charges_constrain_the_sampled_probe() -> Result<()> {
+        // Two gate rows share a loaded output. Their nonreciprocal C
+        // block has full rank. The fourth row has no storage at all.
+        let mut g = Matrix::new(4);
+        let mut c = Matrix::new(4);
+        g.add(0, 0, 6.51e-4);
+        c.add(0, 0, 207e-15);
+        for j in [1, 2] {
+            g.add(j, j, 0.046);
+            g.add(j, 0, -1.3e-11);
+            g.add(0, j, -2.4e-4);
+            c.add(j, j, 5.35e-15);
+            c.add(j, 0, -3.87e-15);
+            c.add(0, j, -2.84e-15);
+        }
+        g.add(3, 3, 1.);
+        for (probe, direct) in [(0, false), (3, true)] {
+            let mut sources = [0, 1, 2, 3].map(|i| vec![(Node(i), 1.)]);
+            assert_eq!(
+                white_feedthrough(&g, &c, None, &[(Node(probe), 1.)], &mut sources)?,
+                direct
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_follower_has_a_free_supply_charge_multiplier() -> Result<()> {
+        // 0 is clamped by branch 6. The follower and its active load
+        // share output 1, with separate gates and private noise poles.
+        let mut g = Matrix::new(7);
+        let mut c = Matrix::new(7);
+        g.add(0, 6, 1.);
+        g.add(6, 0, 1.);
+        g.add(1, 1, 3.84e-4);
+        c.add(1, 1, 206e-15);
+        c.add(0, 1, 1.21e-15);
+        c.add(0, 2, -2.19e-15);
+        for (gate, pole, gain) in [(2, 4, -3.18e-4), (3, 5, 2.94e-4)] {
+            g.add(gate, gate, 0.046);
+            g.add(1, gate, gain);
+            g.add(pole, pole, 1.6e-3);
+            c.add(gate, gate, 5.77e-15);
+            c.add(gate, 1, -3.14e-15);
+            c.add(1, gate, -2.36e-15);
+            c.add(1, pole, 1.58e-15);
+            c.add(gate, pole, -3.16e-15);
+            c.add(pole, pole, 3.16e-15);
+        }
+        for order in [[0, 1, 2, 3], [1, 3, 2, 0]] {
+            let mut sources = order.map(|i| vec![(Node(i), 1.)]);
+            assert!(!white_feedthrough(
+                &g,
+                &c,
+                None,
+                &[(Node(1), 1.)],
+                &mut sources
+            )?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn sampled_device_charge_uses_both_null_spaces_at_any_scale() -> Result<()> {

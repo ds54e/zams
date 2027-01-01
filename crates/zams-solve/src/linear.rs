@@ -5993,6 +5993,55 @@ pub(crate) fn constrained_solution(
     Ok(x)
 }
 
+// Sampled white feedthrough has two blocks of equal size. A mixed pivot
+// from G^T h + C^T y can leave roundoff in h even when C^T h = 0 fixes
+// it exactly. On failure prefer constraints involving h alone, retaining
+// the rank bounds, free-variable check and verification of every row.
+pub(crate) fn sampled_adjoint(
+    mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    required: usize,
+) -> Result<Vec<f64>> {
+    let columns = equations.len();
+    constrained_solution(equations.clone(), columns, 0..required, true).or_else(|original| {
+        // A voltage clamp fixes h[j] exactly but can leave its charge
+        // multiplier y[j] free. Pivoting on that column first can resolve
+        // a different gate voltage by cancellation. Put these multipliers
+        // last, leaving every equation and the requested h order intact.
+        let dim = columns / 2;
+        let mut clamped = vec![false; dim];
+        for (row, rhs, _) in &equations[..dim] {
+            if *rhs == 0. && row.len() == 1 {
+                let (&j, _) = row.first_key_value().unwrap();
+                if j < dim {
+                    clamped[j] = true;
+                }
+            }
+        }
+        let mut order: Vec<_> = (0..dim).collect();
+        order.sort_by_key(|&j| clamped[j]);
+        let mut y = vec![0; dim];
+        for (i, j) in order.into_iter().enumerate() {
+            y[j] = dim + i;
+        }
+        for (row, _, _) in &mut equations[..dim] {
+            for (j, value) in row.split_off(&dim) {
+                row.insert(y[j - dim], value);
+            }
+        }
+        let mut h = solve_constraints(
+            equations,
+            columns,
+            0..required,
+            true,
+            None,
+            |rows, cols, needed, retry| ordered_solution(rows, cols, needed, retry, dim),
+        )
+        .map_err(|_| original)?;
+        h.truncate(required);
+        Ok(h)
+    })
+}
+
 fn full_constrained_solution(
     equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     columns: usize,

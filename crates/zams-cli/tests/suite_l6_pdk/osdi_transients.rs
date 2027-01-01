@@ -130,3 +130,60 @@ X1 out g 0 0 sg13_lv_nmos w=20u l=0.13u ng=10 rfmode=1
     ]))
     .is_finite());
 }
+
+#[test]
+fn parallel_followers_sample_like_one_doubled_device() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    let sample = |devices: &str| {
+        let deck = format!(
+            "Loaded stage
+.lib $MODELS/cornerMOSlv.lib mos_tt
+Vdd vdd 0 1.2
+Cl o 0 200f
+{devices}
+.tran 20p 20n
+.end"
+        );
+        last_value(&run(
+            &root,
+            &["psp103"],
+            &deck,
+            &[
+                "pss",
+                "--pnoise",
+                "--period",
+                "10n",
+                "--frequency",
+                "1meg",
+                "--probe",
+                "v(o)",
+                "--readout",
+                "sampled",
+            ],
+        ))
+    };
+    let follower = "Vin g 0 sin(0.9 0.05 100meg)
+Rs o 0 10k
+X1 vdd g o 0 sg13_lv_nmos w=2u l=0.3u";
+    let doubled = sample(&format!("{follower} m=2"));
+    let parallel = sample(&format!(
+        "{follower}\nX2 vdd g o 0 sg13_lv_nmos w=2u l=0.3u"
+    ));
+    assert!((doubled / 3.22e-16 - 1.).abs() < 0.01);
+    assert!((parallel / doubled - 1.).abs() < 1e-6);
+    let biased = sample(
+        "Vin g 0 sin(0.9 0.05 100meg)
+Vb b 0 0.5
+X1 vdd g o 0 sg13_lv_nmos w=2u l=0.3u
+X2 o b 0 0 sg13_lv_nmos w=2u l=0.3u",
+    );
+    assert!(biased.is_finite() && biased > 0.);
+    let inv = sample(
+        "Vin g 0 sin(0.55 0.05 100meg)
+X1 o g 0 0 sg13_lv_nmos w=2u l=0.3u
+X2 o g vdd vdd sg13_lv_pmos w=5u l=0.3u",
+    );
+    assert!(inv.is_finite() && inv > 0.);
+}
