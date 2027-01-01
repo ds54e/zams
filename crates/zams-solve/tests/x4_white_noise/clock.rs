@@ -158,16 +158,16 @@ fn stages_follow_one_frozen_current_and_restart_at_cell_boundaries() -> Result<(
                         let fraction = (s.time_at(u) - start) / H;
                         close(state[v.0], edges[m] + fraction * (edges[m + 1] - edges[m]));
                     }
-                    if matches!(method, Method::SpiceTrap | Method::Gear2) {
-                        assert_eq!(
-                            s.method,
-                            if s.start == start {
-                                Method::BackwardEuler
-                            } else {
-                                method
-                            }
-                        );
-                    }
+                    // After startup, Gear rebuilds its history with two
+                    // TR-BDF2 stages driven by the new cell's held current.
+                    let expected = match method {
+                        Method::Gear2 if s.start == start && m > 0 => Method::TrBdf2,
+                        Method::Gear2 | Method::SpiceTrap if s.start == start => {
+                            Method::BackwardEuler
+                        }
+                        _ => method,
+                    };
+                    assert_eq!(s.method, expected, "{method:?} cell {m} at {}", s.start);
                 }
             }
         }

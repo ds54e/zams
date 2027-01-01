@@ -9041,14 +9041,16 @@ C1 out 0 1n
                 valid,
             );
             if !valid {
-                // Both endpoints of the run are valid, only interior samples fail.
-                check(
-                    args,
-                    "PWL(0 0 5u 2 10u 0)",
-                    ".tran 10n 10u",
+                // Both endpoints are valid. A switch into an invalid resistance
+                // must report the device even when it also ends the adjoint tape.
+                let source = "PWL(0 0 5u 2 10u 0)";
+                for switched in [
                     "if(v(in)>1,-2k,2k)",
-                    false,
-                );
+                    "if(v(in)>1,0,2k)",
+                    "if(v(in)>1,sqrt(-1),2k)",
+                ] {
+                    check(args, source, ".tran 10n 10u", switched, false);
+                }
             }
         }
     }

@@ -426,7 +426,17 @@ impl Resistances {
     }
 
     pub fn record(&self, sim: &mut Simulator, stop: f64) -> Result<AdjointTape> {
-        let tape = AdjointTape::record(sim, stop).map_err(crate::outcome::execution)?;
+        let tape = match AdjointTape::record(sim, stop) {
+            Ok(tape) => tape,
+            Err(error) => {
+                // A switch can end recording after the forward step has
+                // landed. Diagnose an invalid resistance at that solution
+                // before reporting that the adjoint interval is not smooth.
+                self.check(sim.time, &sim.x)
+                    .map_err(crate::outcome::execution)?;
+                return Err(crate::outcome::execution(error));
+            }
+        };
         self.check_orbit(tape.samples())
             .map_err(crate::outcome::execution)?;
         Ok(tape)

@@ -158,12 +158,7 @@ fn rejects_conflicting_loads_invalid_parameters_and_unrelated_driven_rails() {
 fn adaptive_checks_interior_validation_grid_and_fractional_source_corners() {
     let b = Bench::new();
     b.put("dut.sv", "module sar(input sense); endmodule");
-    for (law, center_ps, radius_ps) in [
-        ("r='(time/1p-4)^2-0.25'", 4., 0.5),
-        // Positive endpoints and midpoint; the minimum is off the output grid.
-        ("r='(time/1p-4)^2-1e-6'", 4., 0.001),
-        ("r='if(v(ctrl)<-0.999999,-1,1k)'", 4.5, 1e-8),
-    ] {
+    let check = |law: &str, invalid_at_ps: fn(f64) -> bool| {
         b.put(
             "map.json",
             r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}}}"#,
@@ -177,8 +172,18 @@ fn adaptive_checks_interior_validation_grid_and_fractional_source_corners() {
         );
         let (_, time) = err.trim().rsplit_once(" at t=").unwrap();
         let ps = time.parse::<f64>().unwrap() * 1e12;
-        assert!((ps - center_ps).abs() <= radius_ps, "{err}");
-    }
+        assert!(invalid_at_ps(ps), "{law}: {err}");
+    };
+    check("r='(time/1p-4)^2-0.25'", |ps| (ps - 4.).abs() <= 0.5);
+    // Positive endpoints and midpoint. The minimum is off the output grid.
+    check("r='(time/1p-4)^2-1e-6'", |ps| (ps - 4.).abs() <= 0.001);
+    // The continuous law reaches zero only at the fractional PWL corner.
+    check("r='1k*(v(ctrl)+1)'", |ps| (ps - 4.5).abs() <= 1e-8);
+    // The switch can land before the corner. The last 1 uV of the 4.5 ps
+    // fall and the first 1 uV of the 3.5 ps rise are below threshold.
+    check("r='if(v(ctrl)<-0.999999,-1,1k)'", |ps| {
+        4.5 - 4.5 * 0.5e-6 < ps && ps < 4.5 + 3.5 * 0.5e-6
+    });
 }
 
 #[test]
