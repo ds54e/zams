@@ -11434,54 +11434,34 @@ impl<'a> Expansion<'a> {
                 return Ok(());
             }
         }
+        let ac = split(args).0.eq_ignore_ascii_case("ac");
         let parse_par = |body: &str| -> Result<Expr> {
-            let mut expr = Expr::parse_par(body.trim(), number)?;
+            let mut expr = Expr::parse_par(body.trim(), number, ac)?;
             expr.bind(&mut |term| match term {
                 Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
                 _ => Ok(scope.behavior_probe(term, &self.globals)),
             })?;
-            Ok(expr)
-        };
-        // AC needs the small-signal linearization at the bias. DC and
-        // transient PAR operands are observations of solved states.
-        let expanded;
-        let args = if split(args).0.eq_ignore_ascii_case("ac")
-            && args
-                .as_bytes()
-                .windows(4)
-                .any(|p| p.eq_ignore_ascii_case(b"par("))
-        {
-            let mut words = tokens(args)?
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            for (i, word) in words.iter_mut().enumerate().skip(3) {
-                let Some((fun, body)) = word.strip_suffix(')').and_then(|s| s.split_once('('))
-                else {
-                    continue;
-                };
-                if !fun.eq_ignore_ascii_case("par") {
-                    continue;
-                }
-                let expr = parse_par(body)?;
-                let local = format!("__meas_par_{}_{}", self.measures.len(), i);
-                self.extra.push((
-                    Extra::Behavior {
-                        name: scope.name(&format!("b{local}")),
-                        p: scope.probe_node(&local, &self.globals),
-                        n: "0".into(),
-                        kind: crate::devices::BehaviorKind::Measurement,
-                        expr,
-                        td: None,
-                    },
-                    None,
-                ));
-                *word = format!("v({local})");
+            // Signed live pwr is a device transfer law. Observe its incremental
+            // response, but leave arithmetic between phasors in the measurement.
+            if ac {
+                expr.bind_ac_powers(&mut |law| {
+                    let local = format!("__meas_par_{}_{}", self.measures.len(), self.extra.len());
+                    let node = scope.probe_node(&local, &self.globals);
+                    self.extra.push((
+                        Extra::Behavior {
+                            name: scope.name(&format!("b{local}")),
+                            p: node.clone(),
+                            n: "0".into(),
+                            kind: crate::devices::BehaviorKind::Measurement,
+                            expr: law,
+                            td: None,
+                        },
+                        None,
+                    ));
+                    Expr::Voltage(node, "0".into())
+                });
             }
-            expanded = words.join(" ");
-            expanded.as_str()
-        } else {
-            args
+            Ok(expr)
         };
         let declarations = &self.measurement_declarations;
         let measures = &self.measures;

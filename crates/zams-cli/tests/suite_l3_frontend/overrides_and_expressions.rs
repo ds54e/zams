@@ -331,3 +331,82 @@ R2 out 0 1k
         "{out}"
     );
 }
+
+#[test]
+fn ac_par_reads_complex_gain_product_and_impedance_without_dc_division() {
+    let c = Case::new();
+    for (bias, phase, product) in [(2, 0, 0.1875), (0, 0, 0.1875), (0, 90, -0.1875)] {
+        c.write(
+            "g.sp",
+            &format!(
+                "gain
+V1 a 0 DC {bias} AC 0.5 {phase}
+R1 a b 1k
+R2 b 0 3k
+.ac lin 3 1k 3k
+.meas ac gain FIND par('v(b)/v(a)') AT=1k
+.meas ac prod FIND par('v(b)*v(a)') AT=1k
+.meas ac mags FIND par('vm(b)/vm(a)') AT=1k
+.meas ac dbdiff FIND par('vdb(b)-vdb(a)') AT=1k
+.meas ac shift FIND par('vp(b)+180') AT=1k
+.end"
+            ),
+        );
+        let out = c.run(&["g.sp"], 0);
+        for (name, expected) in [
+            ("gain", 0.75),
+            ("prod", product),
+            ("mags", 0.75),
+            ("dbdiff", 20. * 0.75_f64.log10()),
+            ("shift", 180. + phase as f64),
+        ] {
+            assert!((reading(&out, name) - expected).abs() < 1e-7, "{out}");
+        }
+    }
+    c.write(
+        "z.sp",
+        "impedance
+V1 a 0 DC 1 AC 1
+R1 a 0 1k
+.ac lin 3 1k 3k
+.meas ac z FIND par('-v(a)/i(V1)') AT=1k
+.end",
+    );
+    assert_eq!(reading(&c.run(&["z.sp"], 0), "z"), 1000.);
+}
+
+#[test]
+fn ac_par_consumes_source_override_before_complex_arithmetic() {
+    let c = Case::new();
+    c.write(
+        "rc.sp",
+        "low pass
+V1 a 0 DC 0 AC 0.5
+R1 a b 1k
+C1 b 0 1u
+.ac lin 3 1k 3k
+.meas ac ratio find par('v(b)/v(a)') at=1k
+.meas ac product find par('v(b)*v(a)') at=1k
+.end",
+    );
+    let expected = 1. / (1. + std::f64::consts::TAU.powi(2));
+    for (source, scale) in [(&[][..], 0.25), (&["--source", "V1"][..], 1.)] {
+        let run = |n| {
+            c.run(
+                &[
+                    &["ac", "rc.sp", "--probe", "v(b)", "--threads", n][..],
+                    source,
+                ]
+                .concat(),
+                0,
+            )
+        };
+        let out = run("1");
+        assert_eq!(out, run("4"));
+        assert!((reading(&out, "ratio") - expected).abs() < 1e-12, "{out}");
+        assert!(
+            (reading(&out, "product") - scale * expected).abs() < 1e-12,
+            "{out}"
+        );
+    }
+}

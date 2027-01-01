@@ -129,6 +129,8 @@ measurements succeed, `area[0]` and `area[1]` hold the results in sweep order.
 
 Use `.meas tran gain AVG PAR('v(out)/v(in)') FROM=1u TO=5u` to average a voltage ratio after startup. DC and transient measurements evaluate `PAR` on solved samples. A zero denominator leaves the measurement unresolved only when it needs that sample, including for interpolation at a window boundary. Other measurements still run.
 
+In AC measurements, `PAR` arithmetic uses the solved complex phasors and reports the real part of the result. For example, `v(b)/v(a)` divides phasors, while `vm(b)/vm(a)` divides magnitudes. Use `vp` for phase in degrees or `vdb` for decibels. Signed live `pwr` retains its small-signal response at the operating point.
+
 Quote expressions with spaces or comparisons, as in `FIND PAR('v(a) >= 0.5 ? 1 : 0') AT=5n`. You can also use `PAR` on either side of a crossing condition, as in `WHEN PAR('2 * v(a)')=0.5`.
 
 Direct runs, `sim`, `dc` and `ac` accept device observables in `.meas` without a `.save` card. Where no branch current exists, `i(r1)` selects `@r1[i]` and `i(m1)` selects `@m1[id]`. Use `check` without `--incremental` for these device measurements. `compat` validates them against the circuit.

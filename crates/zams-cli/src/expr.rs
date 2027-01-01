@@ -401,9 +401,18 @@ impl Expr {
     }
     // PAR uses signed live power without duplicating its base.
     // Parse it directly so nested bases are counted once in the depth budget.
-    pub(super) fn parse_par(s: &str, number: NumberParser) -> Result<Self> {
+    pub(super) fn parse_par(s: &str, number: NumberParser, ac: bool) -> Result<Self> {
         let s = zams_solve::SpiceTemplate::normalize_micro_suffixes(s)?;
-        Self::parse_law(&s, None, number, Law::Live { allow_ddt: false })
+        Self::parse_law(
+            &s,
+            None,
+            number,
+            if ac {
+                Law::Ac
+            } else {
+                Law::Live { allow_ddt: false }
+            },
+        )
     }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
@@ -1294,6 +1303,7 @@ pub(crate) fn live_prefix(rest: &mut &str, min: u8) -> Option<(&'static str, u8)
 }
 
 enum Law {
+    Ac,
     Syntax,
     Scalar,
     Measurement,
@@ -1333,7 +1343,7 @@ impl Parser<'_> {
     fn expression(&mut self, prec: u8, remaining: usize) -> Result<(Expr, usize)> {
         let child = remaining.checked_sub(1).ok_or(ExpressionTooDeep)?;
         let prefix = match self.law {
-            Law::Live { .. } => live_prefix(&mut self.rest, prec),
+            Law::Ac | Law::Live { .. } => live_prefix(&mut self.rest, prec),
             _ => core::prefix(&mut self.rest, prec),
         };
         let (mut a, mut height) = if let Some((op, min)) = prefix {
@@ -1422,7 +1432,10 @@ impl Parser<'_> {
             };
             return Ok((expr, 1));
         }
-        if name == "v" || name == "i" {
+        let projected = matches!(self.law, Law::Ac)
+            && name.len() > 1
+            && crate::probe_core::Signal::component(&name, "ac").is_some();
+        if name == "v" || name == "i" || projected {
             // The first closing parenthesis may belong to a bus index.
             let (probe, rest) = s.split_at(identifier_or_probe_len(s));
             let raw = probe
@@ -1439,12 +1452,18 @@ impl Parser<'_> {
             {
                 return Err("invalid probe".into());
             }
-            let probe = match (name.as_str(), names.as_slice()) {
+            let probe = match (&name[..1], names.as_slice()) {
                 ("v", [p]) => Expr::Voltage(p.to_ascii_lowercase(), "0".into()),
                 ("v", [p, n]) => Expr::Voltage(p.to_ascii_lowercase(), n.to_ascii_lowercase()),
                 ("i", [i]) => Expr::Current(i.to_ascii_lowercase()),
                 _ => return Err("invalid probe expression".into()),
             };
+            if projected {
+                if child == 0 {
+                    return Err(ExpressionTooDeep.into());
+                }
+                return Ok((Expr::Call(name, vec![probe]), 2));
+            }
             return Ok((probe, 1));
         }
         // A user .func can take any number of arguments, including zero.
@@ -1509,7 +1528,7 @@ impl Parser<'_> {
                 if height > child {
                     return Err(ExpressionTooDeep.into());
                 }
-                if matches!(self.law, Law::Live { .. }) {
+                if matches!(self.law, Law::Live { .. } | Law::Ac) {
                     return Ok((
                         Expr::Op("pwrs".into(), Box::new(base), Box::new(exponent)),
                         height + 1,

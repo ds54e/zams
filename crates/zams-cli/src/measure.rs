@@ -1,4 +1,5 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
+mod ac;
 pub(super) mod checkpoint;
 use crate::probe_core::{
     interpolate, intersection, phase_near, ArcKind, Component, Direction, Reduction, Signal,
@@ -175,7 +176,7 @@ impl WhenRhs {
             }
         }
         let mut signal = None;
-        let mut expr = Expr::parse_par(text, crate::expr::measurement_scalar)?;
+        let mut expr = Expr::parse_par(text, crate::expr::measurement_scalar, false)?;
         expr.bind(&mut |term| {
             let input = match term {
                 Expr::Name(name) => return Ok(Expr::Number(value(name)?)),
@@ -637,14 +638,14 @@ impl Measure {
         s: &str,
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
-        parse_par: impl Fn(&str) -> Result<Expr>,
+        mut parse_par: impl FnMut(&str) -> Result<Expr>,
         bind: impl FnOnce(&str, &str) -> F,
     ) -> Result<Self>
     where
         F: Fn(&str, &str, &str) -> Result<f64>,
     {
         let mut spec = Self::parse_operands(s, bind, |s, analysis| {
-            if analysis != "ac" && par_body(s).is_some() {
+            if par_body(s).is_some() {
                 // Keep the full label for crossing diagnostics. The expression
                 // is bound once the grammar has assigned its operand slot.
                 return Ok(Signal {
@@ -1646,7 +1647,10 @@ impl Reading<'_> {
     }
 
     pub(crate) fn probe_pairs(&self) -> impl Iterator<Item = [Node; 2]> + '_ {
-        self.nodes.iter().map(|&(BoundSignal(p, n, _), _)| [p, n])
+        self.nodes
+            .iter()
+            .map(|&(BoundSignal(p, n, _), _)| [p, n])
+            .chain(self.par_inputs.iter().map(|&(p, n)| [p, n]))
     }
 
     /// The bridge may commit only an interior portion of a speculative step.
@@ -2059,21 +2063,22 @@ impl Reading<'_> {
             .project_operands(t, self.operands(t, read))
     }
     pub fn ac_values(&self, read: impl Fn(Node) -> (f64, f64)) -> [Option<f64>; 2] {
-        [self.nodes[0], self.nodes[1]].map(|(signal, c)| {
-            let zams_solve::Complex64 { re, im } = signal.phasor(|node| {
-                let (re, im) = read(node);
-                zams_solve::Complex64 { re, im }
-            });
-            Some(match c {
-                Component::Phase if !re.is_finite() || !im.is_finite() => f64::NAN,
-                Component::Real => re,
-                Component::Imaginary => im,
-                Component::Magnitude => re.hypot(im),
-                Component::Decibels => 20. * re.hypot(im).log10(),
-                Component::Phase if re == 0. && im == 0. => return None,
-                Component::Phase => im.atan2(re).to_degrees(),
-            })
-        })
+        let phasor = |node| {
+            let (re, im) = read(node);
+            zams_solve::Complex64 { re, im }
+        };
+        let mut values = [self.nodes[0], self.nodes[1]]
+            .map(|(signal, c)| ac::component(c, signal.phasor(phasor)));
+        if let Some(par) = &self.accumulator.spec.par {
+            let input = |i: usize| {
+                let (p, n) = self.par_inputs[i];
+                phasor(p) - phasor(n)
+            };
+            for (slot, expr) in &par.outputs {
+                values[*slot] = ac::evaluate(expr, &input).map(|z| z.re);
+            }
+        }
+        values
     }
     pub fn record_ac(&mut self, t: f64, values: [Option<f64>; 2]) {
         let defined = values.map(|v| v.is_some());

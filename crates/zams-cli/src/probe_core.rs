@@ -107,7 +107,7 @@ pub(crate) enum Component {
     Phase,
 }
 impl Signal {
-    fn component(kind: &str, analysis: &str) -> Option<Component> {
+    pub(crate) fn component(kind: &str, analysis: &str) -> Option<Component> {
         match kind {
             "v" | "i" => Some(Component::Real),
             _ if analysis != "ac" => None,
