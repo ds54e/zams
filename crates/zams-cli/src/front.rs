@@ -9930,6 +9930,8 @@ impl ModelRouter {
         structured: bool,
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         use zams_osdi::OsdiLibrary;
+        #[cfg(all(test, not(target_os = "linux")))]
+        zams_osdi::set_staging_directory(std::env::temp_dir());
         if requests.is_empty() {
             return Ok(Vec::new());
         }
