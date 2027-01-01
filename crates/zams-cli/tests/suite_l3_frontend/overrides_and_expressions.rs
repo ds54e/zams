@@ -150,3 +150,78 @@ fn emir_uses_the_entire_annotated_layer_for_limit_selection() {
         }
     }
 }
+
+fn reading(out: &str, name: &str) -> f64 {
+    out.split_once(&format!("{name} = "))
+        .unwrap_or_else(|| panic!("{name} missing in {out}"))
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn live_power_preserves_negative_samples_and_when_levels() {
+    let c = Case::new();
+    c.write(
+        "p.sp",
+        "signed power
+V1 s 0 SIN(0 2 1meg)
+B1 b 0 v=pwr(v(s),3)
+Rb b 0 1k
+V2 r 0 PWL(0 -10 20u 10)
+V3 n 0 -2
+.tran 1n 20u
+.meas tran b_min min v(b)
+.meas tran p_min min par('pwr(v(s),3)')
+.meas tran p_avg avg par('pwr(v(s),3)') from=1u to=2u
+.meas tran p_find find par('pwr(v(r),3)') at=5u
+.meas tran w_par when v(r)=par('pwr(v(n),3)')
+.meas tran w_quote when v(r)='pwr(v(n),3)'
+.end",
+    );
+    let out = c.run(&["p.sp", "--threads", "1"], 0);
+    assert!((reading(&out, "p_min") + 8.).abs() < 1e-4);
+    assert!((reading(&out, "b_min") - reading(&out, "p_min")).abs() < 1e-4);
+    assert!(reading(&out, "p_avg").abs() < 1e-6);
+    assert!((reading(&out, "p_find") + 125.).abs() < 1e-6);
+    for name in ["w_par", "w_quote"] {
+        assert!((reading(&out, name) - 2e-6).abs() < 1e-12, "{out}");
+    }
+}
+
+#[test]
+fn signed_power_consumes_exponent_override_without_changing_scalar_power() {
+    let c = Case::new();
+    c.write(
+        "p.sp",
+        "signed power
+.param exponent=1
+V1 s 0 -4
+.dc V1 -4 -1 1
+.meas dc live find par('pwr(v(s),exponent)') at=-4
+.meas dc scalar param='pwr(-4,exponent)'
+.end",
+    );
+    for (arg, v) in [("exponent=0.5", 2.), ("exponent=2", 16.)] {
+        let out = c.run(&["dc", "p.sp", "--set", arg, "--probe", "v(s)"], 0);
+        assert_eq!(reading(&out, "live"), -v);
+        assert_eq!(reading(&out, "scalar"), v);
+    }
+    c.write(
+        "p.sp",
+        "small signal
+V1 a 0 dc -2 ac 1
+B1 b 0 v=pwr(v(a),3)
+Rb b 0 1k
+.ac lin 1 1k 1k
+.meas ac ac_b find vr(b) at=1k
+.meas ac ac_p find par('pwr(v(a),3)') at=1k
+.end",
+    );
+    let out = c.run(&["p.sp"], 0);
+    assert_eq!(reading(&out, "ac_b"), 12.);
+    assert_eq!(reading(&out, "ac_p"), 12.);
+}

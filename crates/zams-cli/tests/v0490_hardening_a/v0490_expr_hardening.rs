@@ -127,7 +127,7 @@ fn measured_pwr_counts_the_extra_abs_only_on_the_base() {
     let power = |n| format!("{}-1{}", "pwr(".repeat(n), ",1)".repeat(n));
     let at_limit = dc(&measure(&power(63)));
     assert!(at_limit.status.success(), "{at_limit:?}");
-    assert_eq!(at_limit.stderr, b"avg1 = 1.00000000000000000e0\n");
+    assert_eq!(at_limit.stderr, b"avg1 = -1.00000000000000000e0\n");
     reject(
         &measure(&power(64)),
         "deck.sp:4: expression depth exceeds limit of 128",

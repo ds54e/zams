@@ -399,7 +399,7 @@ impl Expr {
     ) -> Result<Self> {
         Self::parse_law(s, seed, number, Law::Measurement)
     }
-    // PAR uses live exponent grouping, but pwr(x,y) is abs(x)^y.
+    // PAR uses signed live power without duplicating its base.
     // Parse it directly so nested bases are counted once in the depth budget.
     pub(super) fn parse_par(s: &str, number: NumberParser) -> Result<Self> {
         let s = zams_solve::SpiceTemplate::normalize_micro_suffixes(s)?;
@@ -1484,6 +1484,12 @@ impl Parser<'_> {
                 height = height.max(first_height + 1);
                 if height > child {
                     return Err(ExpressionTooDeep.into());
+                }
+                if matches!(self.law, Law::Live { .. }) {
+                    return Ok((
+                        Expr::Op("pwrs".into(), Box::new(base), Box::new(exponent)),
+                        height + 1,
+                    ));
                 }
                 base = Expr::Call("abs".into(), vec![base]);
             }

@@ -175,7 +175,7 @@ impl WhenRhs {
             }
         }
         let mut signal = None;
-        let mut expr = Expr::parse_with_numbers(text, None, crate::expr::measurement_scalar)?;
+        let mut expr = Expr::parse_par(text, crate::expr::measurement_scalar)?;
         expr.bind(&mut |term| {
             let input = match term {
                 Expr::Name(name) => return Ok(Expr::Number(value(name)?)),
