@@ -2561,9 +2561,11 @@ impl<'a> DeckPlan<'a> {
                 crate::limits::transient(step, stop)?;
             }
         }
-        // Periodic STB selects the STB sweep but shoots on the transient
-        // window. Preserve its startup choice for the shooting check.
-        let periodic_stb = self.requested == "stb" && self.flags.contains_key("--periodic");
+        // Periodic STB and FRA select the STB sweep but shoot on the
+        // transient window. Preserve its startup choice for the shooting check.
+        let periodic_stb = self.requested == "stb"
+            && (self.flags.contains_key("--periodic")
+                || self.flags.contains_key("--fra") && self.flags.contains_key("--period"));
         let uic = startup.resolve(
             self.flags,
             self.transient || periodic_stb,

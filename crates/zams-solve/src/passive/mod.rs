@@ -364,10 +364,8 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
         .iter()
         .map(|z| z.abs())
         .fold(1., f64::max);
-    // Test every interior phase. Bound the cost per row by coarsening
-    // only the distant integration panels, retaining the original grid
-    // around the removable singularity and both band endpoints.
-    let stride = (count / 256).max(1);
+    // Keep every panel, even far from the singularity. A fixed stride
+    // can sample the same phase of a causal delay on every panel.
     let last = count - 1;
     for k in 0..n * n {
         let at = |i: usize| raw[i * n * n + k];
@@ -391,23 +389,16 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
             // can cancel almost exactly in a whole-band comparison.
             let mut fine = 0.;
             let mut uncertainty = 0.;
-            let lo = i.saturating_sub(16).max(first);
-            let hi = (i + 16).min(last);
-            let nodes = (first..lo)
-                .step_by(stride)
-                .chain(lo..hi)
-                .chain((hi..last).step_by(stride))
-                .chain(std::iter::once(last));
             let mut left = (x[first], val(first));
             let mut mid = left;
             let mut previous = 0.;
-            for (panel, j) in nodes.enumerate().skip(1) {
-                let right = (x[j], val(j));
+            for (j, &frequency) in x.iter().enumerate().skip(first + 1) {
+                let right = (frequency, val(j));
                 let area = (right.0 - mid.0) * (mid.1 + right.1) * 0.5;
                 fine += area;
                 // An odd final interval shares the preceding interval for
                 // the error estimate only. Count each area exactly once.
-                if panel % 2 == 0 || j == last {
+                if (j - first) % 2 == 0 || j == last {
                     let coarse = (right.0 - left.0) * (left.1 + right.1) * 0.5;
                     uncertainty += (previous + area - coarse).abs();
                 }
@@ -433,6 +424,24 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn isolated_dc_accepts_a_delay_with_a_32_sample_period() {
+    let hz: Vec<_> = std::iter::once(0.)
+        .chain((9..=8200).map(|mhz| f64::from(mhz) * 1e6))
+        .collect();
+    for step in [1, 2] {
+        let grid: Vec<_> = hz.iter().step_by(step).copied().collect();
+        let raw: Vec<_> = grid
+            .iter()
+            .map(|&f| {
+                let (sin, cos) = detmath::sin_cos(-TAU * f * 31.25e-9);
+                C::new(cos, sin) * 0.8
+            })
+            .collect();
+        check_sample_causality(&grid, &raw, 1).unwrap();
+    }
 }
 
 #[test]

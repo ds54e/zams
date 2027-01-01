@@ -9,6 +9,9 @@ pub(super) fn run(
     workers: usize,
     freqs: &[f64],
 ) -> Result<()> {
+    if flags.contains_key("--period") {
+        crate::periodic::require_dc_start(deck, "stb --fra --period")?;
+    }
     let probe = stb_probe(deck, flags)?;
     let period = flags
         .get("--period")

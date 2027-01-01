@@ -170,20 +170,42 @@ run tran step=10n stop=1u skipdc=yes
 
 #[test]
 fn periodic_stb_checks_transient_startup() {
+    check_shooting_startup(
+        "--periodic",
+        "dec 3 10 10k",
+        &["stb", "case.sp"],
+        "floquet_multiplier",
+    );
+}
+
+#[test]
+fn periodic_fra_checks_transient_startup() {
+    check_shooting_startup(
+        "--fra",
+        "lin 1 1k 1k",
+        &["stb", "case.sp", "--fra"],
+        "linearity_error",
+    );
+}
+
+fn check_shooting_startup(mode: &str, sweep: &str, ordinary: &[&str], column: &str) {
     let c = Case::new();
-    let deck = "periodic feedback
+    let deck = format!(
+        "periodic feedback
 Vprobe p n 0
 Rp p 0 1k
 Rn n 0 1k
 G1 p 0 n 0 8m
 C1 p 0 1n
 .tran 1u 100u uic
-.stb Vprobe dec 3 10 10k
+.stb Vprobe {sweep}
 .end
-";
-    let periodic = ["stb", "case.sp", "--periodic", "--period", "100u"];
-    c.deck(deck);
-    let ordinary = c.run(&["stb", "case.sp"]);
+"
+    );
+    let periodic = ["stb", "case.sp", mode, "--period", "100u"];
+    c.deck(&deck);
+    let reference = c.run(ordinary);
+    let command = format!("stb {mode}");
     for threads in ["1", "4", "8"] {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&c.0)
@@ -193,13 +215,13 @@ C1 p 0 1n
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success() && err.contains("stb --periodic") && err.contains("UIC"),
+            !out.status.success() && err.contains(&command) && err.contains("UIC"),
             "{err}"
         );
     }
     c.deck(&deck.replace(" uic", ""));
-    assert_eq!(ordinary, c.run(&["stb", "case.sp"]));
-    assert!(c.run(&periodic).contains("floquet_multiplier"));
+    assert_eq!(reference, c.run(ordinary));
+    assert!(c.run(&periodic).contains(column));
 }
 
 #[test]

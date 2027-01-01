@@ -1554,6 +1554,16 @@ impl Circuit {
         ac: bool,
         devices: impl Iterator<Item = &'a (String, Device)>,
     ) -> Result<Partials> {
+        self.collect_partials_with_diode_filter(bias, ac, devices, |_| true)
+    }
+
+    fn collect_partials_with_diode_filter<'a>(
+        &self,
+        bias: &[f64],
+        ac: bool,
+        devices: impl Iterator<Item = &'a (String, Device)>,
+        wants_foundry_axis: impl Fn(&str) -> bool,
+    ) -> Result<Partials> {
         #[cfg(test)]
         crate::profiling::count(|c| &mut c.partial_collections);
         let mut parts = Partials::default();
@@ -1682,8 +1692,13 @@ impl Circuit {
                 }
                 Device::FoundryDiode(ref d) => {
                     for axis in ["is", "vt"] {
+                        // At zero IS, breakdown can make only the IS derivative undefined.
+                        let label = format!("{name}.{axis}");
+                        if !wants_foundry_axis(&label) {
+                            continue;
+                        }
                         let (value, laws) = d.model.foundry_partials(d.kelvin, axis)?;
-                        let param = parts.label(&format!("{name}.{axis}"), value);
+                        let param = parts.label(&label, value);
                         for (&pins, law) in d.junctions.iter().zip(laws) {
                             let (di, dg, _, dc) = law.evaluate(v(pins.0, pins.1))?;
                             parts.stamp(param, pins, pins, -di, dg, dc);
@@ -3446,6 +3461,33 @@ Q1 out_p b e 0 npn_mod
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_is_breakdown_mismatch_evaluates_only_requested_axes() -> Result<()> {
+        let c = parse_netlist(
+            "V1 d 0 DC -49.99 AC 1
+D1 d 0 dm
+.model dm d(is=0 bv=50 ibv=1m ikf=10m)",
+        )?;
+        let output = (c.branch("v1").unwrap(), GROUND);
+        let draws = [[(0, 1.)]];
+        let dc = |name: &str| {
+            let axes = [DcMismatchParameter::Primitive(name.into())];
+            c.dc_mismatch_projected(output, &axes, &draws, None, &Backend::Auto)
+        };
+        let ac = |name: &str| {
+            let axes = [AcMismatchParameter::Primitive(name.into())];
+            c.ac_mismatch(&[1e3], output, &axes, &draws, None, &Backend::Auto)
+        };
+        let bias = dc("D1.VT")?.parameters[0].derivative;
+        let gain = ac("D1.VT")?.points[0].derivatives[0];
+        assert!(bias.is_finite() && bias > 0.);
+        assert!(gain.is_finite() && gain.re > 0.);
+        for err in [dc("D1.IS").unwrap_err(), ac("D1.IS").unwrap_err()] {
+            assert!(err.to_string().contains("use a positive IS"), "{err}");
         }
         Ok(())
     }

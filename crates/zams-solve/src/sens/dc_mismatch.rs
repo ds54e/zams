@@ -394,7 +394,9 @@ impl Circuit {
                 _ => false,
             }
         });
-        let mut parts = self.collect_partials(bias, false, devices)?;
+        let mut parts = self.collect_partials_with_diode_filter(bias, false, devices, |label| {
+            names.contains_key(&label.to_ascii_lowercase())
+        })?;
         self.transistor_partials(bias, &mut parts, |label| {
             names.contains_key(&label.to_ascii_lowercase())
         })?;

@@ -221,7 +221,9 @@ impl Circuit {
             .into_iter()
             .chain(&sources)
             .chain(dependencies.iter().copied());
-        let primitives = self.collect_partials(bias, true, devices)?;
+        let primitives = self.collect_partials_with_diode_filter(bias, true, devices, |label| {
+            names.contains(&label.to_ascii_lowercase())
+        })?;
         // Each trailing L or K contributes one auxiliary label.
         let labels = &primitives.labels[..primitives.labels.len() - dependencies.len()];
         let mut lookup = HashMap::new();
