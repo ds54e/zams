@@ -290,3 +290,69 @@ Vp o fb 0
         }
     }
 }
+
+#[path = "support/json.rs"]
+mod json;
+
+#[test]
+fn separate_switch_landings_can_bound_the_same_step() {
+    let c = Case::new();
+    let src = "half bridge with break-before-make thresholds, 1 ns gate edges
+Vin vin 0 1
+Vg g 0 pulse(0 1 0 1n 1n 9n 20n)
+S1 vin sw g 0 hi
+S2 sw 0 0 g lo
+Rsw sw 0 10k
+R1 sw out 100
+C1 out 0 10p
+.model hi sw(ron=10 roff=1meg vt=0.55 vh=0)
+.model lo sw(ron=10 roff=1meg vt=-0.40 vh=0)
+.tran 0.2n 30n
+.end
+";
+    for (step, threshold) in [
+        ("0.2n", "0.55"),
+        ("0.4n", "0.55"),
+        ("0.2n", "0.51"),
+        ("0.19n", "0.55"),
+    ] {
+        c.deck(&src.replace("0.2n", step).replace("0.55", threshold));
+        let rows = c.run(&[
+            "swcap",
+            "case.sp",
+            "--objective",
+            "event:2",
+            "--param",
+            "s1.vt,s2.vt",
+            "--json",
+        ]);
+        let report = json::parse(&rows);
+        let summary = &report["summary"];
+        let expected = threshold.parse::<f64>().unwrap() * 1e-9;
+        assert_eq!(summary["event_count"].number(), 6.);
+        assert!((summary["events"].array()[0]["time"].number() - 4e-10).abs() < 1e-21);
+        assert!((summary["nominal"].number() - expected).abs() < 1e-21);
+        let derivatives = summary["sensitivities"].array();
+        assert!((derivatives[0]["derivative"].number() - 1e-9).abs() < 1e-21);
+        assert!(derivatives[1]["derivative"].number().abs() < 1e-21);
+    }
+    c.deck(&src.replace("0.55", "0.40"));
+    for threads in ["1", "4", "8"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args([
+                "swcap",
+                "case.sp",
+                "--objective",
+                "event:2",
+                "--param",
+                "s1.vt",
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous switch event"));
+    }
+}

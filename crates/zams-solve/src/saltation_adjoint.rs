@@ -278,18 +278,18 @@ fn landing(
     sim: &Simulator,
     eps: f64,
 ) -> Result<Option<SwitchEvent>> {
-    landing_at(before, step, sim, &sim.x, eps)
+    landing_at(before, step, sim, &sim.circuit, &sim.x, eps)
 }
 
 fn landing_at(
     before: &Circuit,
     step: &DenseStep,
     sim: &Simulator,
+    after: &Circuit,
     projected: &[f64],
     eps: f64,
 ) -> Result<Option<SwitchEvent>> {
     let mut event = None;
-    let after = &sim.circuit;
     let detached = !Arc::ptr_eq(&before.switches, &after.switches);
     let law = |s: &Switch| {
         let pins = (s.p, s.n, s.control);
@@ -339,7 +339,7 @@ fn landing_at(
             return Err(SaltationError::Chattering);
         }
         if margin <= resolution {
-            let right = sim.circuit.startup_rates(step.end, projected)?;
+            let right = after.startup_rates(step.end, projected)?;
             check_exit(d, control(post, &right), eps)?;
         }
         event = Some(SwitchEvent {
@@ -436,10 +436,11 @@ impl SwitchTape {
             eps: eps_grazing,
         };
         let mut previous = sim.time;
+        let mut left_resets = Vec::new();
         while sim.time < stop {
             let mut mode = tape.events.len();
             let start = sim.x.clone();
-            let (dense, _) = sim.step(stop)?;
+            let dense = sim.step_recording_left(stop, &mut left_resets)?;
             if dense.method == Method::Gear2
                 || dense.end <= dense.start
                 || dense.end != sim.time
@@ -469,42 +470,64 @@ impl SwitchTape {
             finite(&dense.stage)?;
             finite(&dense.last)?;
             finite(&sim.x)?;
-            // A root within roundoff of the left endpoint can be committed
-            // before the outgoing step. Validate it against the incoming
-            // bracket and the actual reset state. Reject a second reset.
-            let at_start = projected && !tape.steps.is_empty();
-            let event = if at_start {
+            // Attach a left reset to the incoming bracket. The outgoing
+            // bracket has its own mode and may end on another isolated root.
+            if left_resets.len() > 1 {
+                return Err(SaltationError::AmbiguousEvent);
+            }
+            let middle = left_resets.pop();
+            if projected && !tape.steps.is_empty() {
                 let prior = tape.steps.last_mut().unwrap();
-                if prior.landing || !Arc::ptr_eq(&dense.last, &sim.x) {
+                if prior.landing {
                     return Err(SaltationError::AmbiguousEvent);
                 }
-                let edge = landing_at(before, &prior.dense, sim, &dense.first, eps_grazing)?
-                    .ok_or(SaltationError::AmbiguousEvent)?;
-                landing(&sim.circuit, &dense, sim, eps_grazing)?;
+                let after = middle.ok_or(SaltationError::AmbiguousEvent)?;
+                let edge =
+                    landing_at(before, &prior.dense, sim, &after, &dense.first, eps_grazing)?
+                        .ok_or(SaltationError::AmbiguousEvent)?;
                 prior.landing = true;
                 mode += 1;
-                Some(edge)
-            } else {
-                landing(before, &dense, sim, eps_grazing)?
-            };
+                tape.record_event(edge, after, &mut previous, sim.config.min_step, stop)?;
+            } else if middle.is_some() {
+                return Err(SaltationError::AmbiguousEvent);
+            }
+            let event = landing(&tape.modes[mode], &dense, sim, eps_grazing)?;
             if let Some(edge) = event {
-                if edge.time - previous <= sim.config.min_step.max(16. * f64::EPSILON * edge.time) {
-                    return Err(SaltationError::Chattering);
-                }
-                if edge.time == stop {
-                    return Err(SaltationError::AmbiguousEvent);
-                }
-                previous = edge.time;
-                tape.events.push(edge);
-                tape.modes.push(sim.circuit.clone());
+                tape.record_event(
+                    edge,
+                    sim.circuit.clone(),
+                    &mut previous,
+                    sim.config.min_step,
+                    stop,
+                )?;
             }
             tape.steps.push(Step {
                 dense,
                 mode,
-                landing: event.is_some() && !at_start,
+                landing: event.is_some(),
             });
         }
         Ok(tape)
+    }
+
+    fn record_event(
+        &mut self,
+        edge: SwitchEvent,
+        after: Circuit,
+        previous: &mut f64,
+        min_step: f64,
+        stop: f64,
+    ) -> Result<()> {
+        if edge.time - *previous <= min_step.max(16. * f64::EPSILON * edge.time) {
+            return Err(SaltationError::Chattering);
+        }
+        if edge.time == stop {
+            return Err(SaltationError::AmbiguousEvent);
+        }
+        *previous = edge.time;
+        self.events.push(edge);
+        self.modes.push(after);
+        Ok(())
     }
 
     pub fn events(&self) -> &[SwitchEvent] {

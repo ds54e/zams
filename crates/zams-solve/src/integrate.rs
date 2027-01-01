@@ -8003,7 +8003,7 @@ impl Simulator {
         self.controller.next_h = end - self.time;
         // Autonomous shooting has verified all prescribed sources stay constant.
         // Flat PWL/PULSE knots are sample requests for an ordinary transient.
-        let (step, _) = self.step_with_break(end, None, CrossingReport::All)?;
+        let (step, _) = self.step_with_break(end, None, CrossingReport::All, None)?;
         if step.end != end || step.method != Method::TrBdf2 {
             return Err(error("could not take the prescribed TR-BDF2 shooting step"));
         }
@@ -8033,7 +8033,20 @@ impl Simulator {
         report: CrossingReport,
     ) -> Result<(DenseStep, Vec<Crossing>)> {
         let next_break = self.next_step_break(limit);
-        self.step_with_break(limit, next_break, report)
+        self.step_with_break(limit, next_break, report, None)
+    }
+
+    // A switch can land at the current time during root isolation. Keep
+    // the mode that actually integrated the step for the saltation tape,
+    // even if the right endpoint also projects onto another mode.
+    pub(crate) fn step_recording_left(
+        &mut self,
+        limit: f64,
+        resets: &mut Vec<Circuit>,
+    ) -> Result<DenseStep> {
+        let next_break = self.next_step_break(limit);
+        self.step_with_break(limit, next_break, CrossingReport::All, Some(resets))
+            .map(|(step, _)| step)
     }
 
     fn next_step_break(&self, limit: f64) -> Option<f64> {
@@ -8050,6 +8063,7 @@ impl Simulator {
         limit: f64,
         next_break: Option<f64>,
         report: CrossingReport,
+        left_resets: Option<&mut Vec<Circuit>>,
     ) -> Result<(DenseStep, Vec<Crossing>)> {
         for channel in self.circuit.channels.iter() {
             channel.require_transient()?;
@@ -8100,7 +8114,7 @@ impl Simulator {
         if self.time == 0. && self.at_initial_dc() && !self.config.uic {
             self.circuit.retry_rail_rows(Some(&self.x));
         }
-        let mut result = self.step_locked(limit, next_break, report, &mut scratch);
+        let mut result = self.step_locked(limit, next_break, report, left_resets, &mut scratch);
         if result.is_err() {
             if let Some(capture) = &self.circuit.forensics {
                 capture.label(&self.circuit);
@@ -8358,6 +8372,7 @@ impl Simulator {
         limit: f64,
         next_break: Option<f64>,
         report: CrossingReport,
+        mut left_resets: Option<&mut Vec<Circuit>>,
         scratch: &mut TrialScratch,
     ) -> Result<(DenseStep, Vec<Crossing>)> {
         let setup = Integrate::TrialSetup.enter();
@@ -9542,6 +9557,9 @@ impl Simulator {
                     &mut initial_events,
                     &mut scratch.source,
                 )?;
+                if let Some(resets) = &mut left_resets {
+                    resets.push(self.circuit.clone());
+                }
                 // A zero-time switch or guard assignment can change the accepted bias.
                 if self.config.noise_seed().is_some() {
                     device_noise = self.prepare_noise(&mut initial_events)?;
