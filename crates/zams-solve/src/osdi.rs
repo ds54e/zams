@@ -831,38 +831,9 @@ impl DeviceEval for Bsim4Device {
         if let Some(counts) = &self.counts {
             counts[0].fetch_add(1, Ordering::Relaxed);
         }
-        let n = self.nodes.len();
-        for (i, rows) in self.lanes.iter().enumerate() {
-            // With gate and intrinsic bulk tied, their large opposite
-            // charges can bury the entire off-state channel charge. Stamp
-            // the other plates against that common terminal, per instance,
-            // before accumulating unrelated devices in the SIMD tile.
-            let common = rows[1];
-            let tied = common == rows[6];
-            for (r, &row) in rows.iter().enumerate() {
-                out.f[row] += tile.current[r].lane(i) - tile.lr[r].lane(i);
-                let return_plate = tied && row == common;
-                if !return_plate {
-                    let q = tile.charge[r].lane(i) - tile.lq[r].lane(i);
-                    out.q[row] += q;
-                    if tied {
-                        out.q[common] -= q;
-                    }
-                }
-                for (c, &col) in rows.iter().enumerate() {
-                    out.jf[row * n + col] += tile.g[r][c].lane(i);
-                    if !return_plate {
-                        let cap = tile.c[r][c].lane(i);
-                        out.jq[row * n + col] += cap;
-                        if tied {
-                            out.jq[common * n + col] -= cap;
-                        }
-                    }
-                }
-            }
-        }
+        let limited = tile.scatter(&self.lanes, &mut out.f, &mut out.q, &mut out.jf, &mut out.jq);
         crate::EvalFlags {
-            limited: Lane8::any(tile.limited),
+            limited,
             bound_step: None,
         }
     }

@@ -347,6 +347,38 @@ fn log_normal<V: SimdF64>(x: V, adjustment: V) -> V {
     h + (l + s * ((p + s * q) + (s * s) * (u + s * v)))
 }
 
+#[inline(never)]
+fn det_exp_3<V: SimdF64>(args: [V; 3]) -> [V; 3] {
+    let lim = V::splat(700.);
+    if !V::any(!args[0].abs().lt(lim) | !args[1].abs().lt(lim) | !args[2].abs().lt(lim)) {
+        let one = V::one();
+        [
+            exp_reduced(args[0], one),
+            exp_reduced(args[1], one),
+            exp_reduced(args[2], one),
+        ]
+    } else {
+        args.map(det_exp)
+    }
+}
+
+#[inline(never)]
+fn det_log_3<V: SimdF64>(args: [V; 3]) -> [V; 3] {
+    if args[0].all_positive_normal()
+        && args[1].all_positive_normal()
+        && args[2].all_positive_normal()
+    {
+        let zero = V::zero();
+        [
+            log_normal(args[0], zero),
+            log_normal(args[1], zero),
+            log_normal(args[2], zero),
+        ]
+    } else {
+        args.map(det_log)
+    }
+}
+
 const MAX_EXP: f64 = 5.834617425e14;
 const MIN_EXP: f64 = 1.713908431e-15;
 const EPS0: f64 = 8.85418e-12;
@@ -2463,11 +2495,11 @@ fn reverse_depletion<V: SimdF64>(p: &Junction<V>, mode: Depletion, v: V) -> (V, 
     let arg = |a: &Component<V>| one - neg / a.phi;
     let (args, powers) = match mode {
         Depletion::Power => {
-            // Expose the three independent reductions before consuming their
-            // results. None of these lanes uses the square-root or MJ=1 law.
+            // Expose the three independent reductions inside one call frame.
+            // None of these lanes uses the square-root or MJ=1 law.
             let args = p.component.each_ref().map(arg);
-            let logs = args.map(SimdF64::lane_log);
-            let powers = from_fn(|i| (-p.component[i].grading * logs[i]).lane_exp());
+            let logs = det_log_3(args);
+            let powers = det_exp_3(from_fn(|i| -p.component[i].grading * logs[i]));
             (args, powers)
         }
         Depletion::SharedSidewall => {
@@ -2588,7 +2620,7 @@ fn junction<V: SimdF64, const P: usize>(
 fn edge_leakage<V: SimdF64, const P: usize>(
     p: &Params<V>,
     j: &Junction<V>,
-    gs: V,
+    gate: D<V, P>,
     ds: V,
     bs: V,
 ) -> D<V, P> {
@@ -2598,7 +2630,6 @@ fn edge_leakage<V: SimdF64, const P: usize>(
     }
     let new = !p.gidlmod.eq(V::zero());
     let ratio = V::select(new, j.r, V::one());
-    let gate = poly_gate(p, D::<V, P>::gate(gs));
     // The implicit source slope sums nearly opposite gate and drain
     // slopes. Round the field and the cubic body factor as in b4ld.c.
     let scale = V::splat(3.) * p.toxe;
@@ -2750,9 +2781,157 @@ pub(crate) struct Input {
     pub(crate) init: bool,
 }
 
+type SlotList = Vec<(u8, u8)>;
+
+/// Precomputed structural nonzeros of `Tile::g` and `Tile::c` derived solely
+/// from the immutable per-lane `(di, si, body)` collapse masks in `Params`.
+struct JacobianPlan {
+    g_slots: SlotList,
+    c_slots: SlotList,
+    g_clear: SlotList,
+    c_clear: SlotList,
+}
+
+impl JacobianPlan {
+    const G_PRE: [(usize, usize); 35] = [
+        (0, 0),
+        (0, DRAIN),
+        (2, 2),
+        (2, SOURCE),
+        (3, 3),
+        (3, BULK),
+        (3, SB),
+        (3, DB),
+        (DRAIN, 0),
+        (DRAIN, GATE),
+        (DRAIN, DRAIN),
+        (DRAIN, SOURCE),
+        (DRAIN, BULK),
+        (DRAIN, DB),
+        (SOURCE, 2),
+        (SOURCE, GATE),
+        (SOURCE, DRAIN),
+        (SOURCE, SOURCE),
+        (SOURCE, BULK),
+        (SOURCE, SB),
+        (BULK, 3),
+        (BULK, GATE),
+        (BULK, DRAIN),
+        (BULK, SOURCE),
+        (BULK, BULK),
+        (BULK, SB),
+        (BULK, DB),
+        (SB, 3),
+        (SB, SOURCE),
+        (SB, BULK),
+        (SB, SB),
+        (DB, 3),
+        (DB, DRAIN),
+        (DB, BULK),
+        (DB, DB),
+    ];
+
+    const C_PRE: [(usize, usize); 22] = [
+        (GATE, GATE),
+        (GATE, DRAIN),
+        (GATE, SOURCE),
+        (GATE, BULK),
+        (DRAIN, GATE),
+        (DRAIN, DRAIN),
+        (DRAIN, SOURCE),
+        (DRAIN, BULK),
+        (DRAIN, DB),
+        (SOURCE, GATE),
+        (SOURCE, DRAIN),
+        (SOURCE, SOURCE),
+        (SOURCE, BULK),
+        (SOURCE, SB),
+        (BULK, GATE),
+        (BULK, DRAIN),
+        (BULK, SOURCE),
+        (BULK, BULK),
+        (SB, SOURCE),
+        (SB, SB),
+        (DB, DRAIN),
+        (DB, DB),
+    ];
+
+    fn build<V: SimdF64>(p: &Params<V>) -> Self {
+        let zero = V::zero();
+        let body = p.body.eq(V::one());
+        let [js, jd] = &p.junction;
+        let di = !jd.conductance.eq(zero);
+        let si = !js.conductance.eq(zero);
+        let modes = [
+            (DRAIN, 0, V::any(di), V::any(!di)),
+            (SOURCE, 2, V::any(si), V::any(!si)),
+            (BULK, 3, V::any(body), V::any(!body)),
+        ];
+        let (g_slots, g_clear) = Self::analyze(&Self::G_PRE, &modes);
+        let (c_slots, c_clear) = Self::analyze(&Self::C_PRE, &modes);
+        Self {
+            g_slots,
+            c_slots,
+            g_clear,
+            c_clear,
+        }
+    }
+
+    fn analyze(
+        pre_entries: &[(usize, usize)],
+        modes: &[(usize, usize, bool, bool); 3],
+    ) -> (SlotList, SlotList) {
+        let mut pre = [[false; N]; N];
+        for &(r, c) in pre_entries {
+            pre[r][c] = true;
+        }
+        let mut live = pre;
+        let mut ever = pre;
+        for &(private, pin, any_active, any_collapsed) in modes {
+            if !any_collapsed {
+                continue;
+            }
+            if !any_active {
+                live[pin] = live[private];
+                live[private] = [false; N];
+                for j in 0..N {
+                    ever[pin][j] |= live[pin][j];
+                }
+                for r in 0..N {
+                    live[r][pin] = live[r][private];
+                    live[r][private] = false;
+                    ever[r][pin] |= live[r][pin];
+                }
+            } else {
+                for j in 0..N {
+                    live[pin][j] |= live[private][j];
+                    ever[pin][j] |= live[pin][j];
+                }
+                for r in 0..N {
+                    live[r][pin] |= live[r][private];
+                    ever[r][pin] |= live[r][pin];
+                }
+            }
+        }
+        let mut slots = Vec::new();
+        let mut clear = Vec::new();
+        for r in 0..N {
+            for c in 0..N {
+                if live[r][c] {
+                    slots.push((r as u8, c as u8));
+                }
+                if ever[r][c] && !pre[r][c] {
+                    clear.push((r as u8, c as u8));
+                }
+            }
+        }
+        (slots, clear)
+    }
+}
+
 #[repr(C, align(64))]
 pub(crate) struct Tile<V: SimdF64 = Lane8> {
-    pub(crate) params: Params<V>,
+    params: Params<V>,
     pub(crate) v: [V; N],
     pub(crate) current: [V; N],
     pub(crate) charge: [V; N],
@@ -2760,11 +2939,76 @@ pub(crate) struct Tile<V: SimdF64 = Lane8> {
     pub(crate) limited: V::Mask,
     pub(crate) count: usize,
     junctions: [JunctionPlan; 2],
+    jacobian: JacobianPlan,
+    lr_dirty: bool,
     // Keep the full linearization out of the residual's working set.
     pub(crate) g: Matrix<V>,
     pub(crate) c: Matrix<V>,
     pub(crate) lr: [V; N],
     pub(crate) lq: [V; N],
+}
+
+impl Tile<Lane8> {
+    /// Accumulate only live entries, retaining row-major order for aliased pins.
+    pub(crate) fn scatter(
+        &self,
+        lanes: &[[usize; N]],
+        f: &mut [f64],
+        q: &mut [f64],
+        jf: &mut [f64],
+        jq: &mut [f64],
+    ) -> bool {
+        let n = f.len();
+        let limited = Lane8::any(self.limited);
+        let g_slots = self.g_slots();
+        let c_slots = self.c_slots();
+        for (i, rows) in lanes.iter().enumerate() {
+            // With gate and intrinsic bulk tied, their large opposite
+            // charges can bury the entire off-state channel charge. Stamp
+            // the other plates against that common terminal, per instance,
+            // before accumulating unrelated devices in the SIMD tile.
+            let common = rows[GATE];
+            let tied = common == rows[BULK];
+            for (r, &row) in rows.iter().enumerate() {
+                let mut current = self.current[r].lane(i);
+                let mut charge = self.charge[r].lane(i);
+                if limited {
+                    current -= self.lr[r].lane(i);
+                    charge -= self.lq[r].lane(i);
+                }
+                f[row] += current;
+                if !(tied && row == common) {
+                    q[row] += charge;
+                    if tied {
+                        q[common] -= charge;
+                    }
+                }
+            }
+            for &(r, c) in g_slots {
+                let row = rows[r as usize];
+                let col = rows[c as usize];
+                jf[row * n + col] += self.g[r as usize][c as usize].lane(i);
+            }
+            if tied {
+                for &(r, c) in c_slots {
+                    let row = rows[r as usize];
+                    if row != common {
+                        let col = rows[c as usize];
+                        let cap = self.c[r as usize][c as usize].lane(i);
+                        jq[row * n + col] += cap;
+                        jq[common * n + col] -= cap;
+                    }
+                }
+            } else {
+                for &(r, c) in c_slots {
+                    let row = rows[r as usize];
+                    let col = rows[c as usize];
+                    jq[row * n + col] += self.c[r as usize][c as usize].lane(i);
+                }
+            }
+        }
+        limited
+    }
 }
 
 impl<V: SimdF64> Tile<V> {
@@ -2775,6 +3019,8 @@ impl<V: SimdF64> Tile<V> {
         let zero = [V::zero(); N];
         Self {
             junctions: params.junction.each_ref().map(JunctionPlan::new),
+            jacobian: JacobianPlan::build(&params),
+            lr_dirty: false,
             params,
             v: zero,
             current: zero,
@@ -2787,6 +3033,16 @@ impl<V: SimdF64> Tile<V> {
             lr: zero,
             lq: zero,
         }
+    }
+
+    #[inline]
+    pub(crate) fn g_slots(&self) -> &[(u8, u8)] {
+        &self.jacobian.g_slots
+    }
+
+    #[inline]
+    pub(crate) fn c_slots(&self) -> &[(u8, u8)] {
+        &self.jacobian.c_slots
     }
 
     pub(crate) fn evaluate(&mut self, inputs: &[Input]) {
@@ -2950,8 +3206,19 @@ impl<V: SimdF64> Tile<V> {
         let vdj = pick(body, dbd, bd);
         let s = junction::<V, P>(js, &self.junctions[0], vsj, gs, p.nf, gmin);
         let d = junction::<V, P>(jd, &self.junctions[1], vdj, gd, p.nf, gmin);
-        let gidl = edge_leakage::<V, P>(p, jd, gs, ds, bs);
-        let gisl = edge_leakage::<V, P>(p, js, gd, -ds, bd);
+        let need_gidl = V::zero().lt(jd.a) & V::zero().lt(jd.b);
+        let need_gisl = V::zero().lt(js.a) & V::zero().lt(js.b);
+        let (gidl, gisl) = if V::any(need_gidl | need_gisl) {
+            let other_poly = poly_gate(p, D::<V, P>::gate(pick(reverse, gs, gd)));
+            let gidl_gate = D::select(reverse, other_poly, core.gs);
+            let gisl_gate = D::select(reverse, core.gs, other_poly);
+            (
+                edge_leakage::<V, P>(p, jd, gidl_gate, ds, bs),
+                edge_leakage::<V, P>(p, js, gisl_gate, -ds, bd),
+            )
+        } else {
+            (D::num(0.), D::num(0.))
+        };
         let mut delta = [zero; N];
         if V::any(limited) {
             let correction = |x: V, node: usize| pick(limited, source + p.sign * x - v[node], zero);
@@ -3021,10 +3288,19 @@ impl<V: SimdF64> Tile<V> {
             return;
         }
 
-        self.g = [[zero; N]; N];
-        self.c = [[zero; N]; N];
-        self.lr = [zero; N];
-        self.lq = [zero; N];
+        // Clear only cells that can hold stale collapsed values and are not
+        // unconditionally overwritten by conductances()/capacitances().
+        for &(r, c) in &self.jacobian.g_clear {
+            self.g[r as usize][c as usize] = zero;
+        }
+        for &(r, c) in &self.jacobian.c_clear {
+            self.c[r as usize][c as usize] = zero;
+        }
+        if self.lr_dirty {
+            self.lr = [zero; N];
+            self.lq = [zero; N];
+            self.lr_dirty = false;
+        }
         conductances(
             &mut self.g,
             p,
@@ -3064,6 +3340,7 @@ impl<V: SimdF64> Tile<V> {
         if !V::any(limited) {
             return;
         }
+        self.lr_dirty = true;
         for r in 0..N {
             for j in 0..N {
                 self.lr[r] = self.lr[r] + self.g[r][j] * delta[j];
@@ -4687,6 +4964,174 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         for n in 1..8 {
             width::<Lane4>(&cases[..n]);
             width::<Lane8>(&cases[..n]);
+        }
+    }
+
+    #[test]
+    fn poisoned_jacobians_match_fresh_tiles_and_dense_scatter_bit_for_bit() {
+        // Exercise all eight combinations of private D, S and body nodes,
+        // including tiles where a node is collapsed in only some lanes.
+        let cases: Vec<_> = (0..8)
+            .map(|i| sky(if i % 2 == 0 { 1. } else { -1. }, i & 4 != 0, i))
+            .collect();
+        let mut cards: Vec<_> = cases.iter().map(Case::params).collect();
+        for (i, card) in cards.iter_mut().enumerate() {
+            for (j, end) in card.junction.iter_mut().enumerate() {
+                end.conductance = if i & (1 << j) == 0 { 0. } else { 0.375 };
+            }
+        }
+        for range in [0..1, 7..8, 0..4, 2..7, 0..8] {
+            let mut inputs: Vec<_> = cases[range.clone()].iter().map(|c| c.input).collect();
+            let cards = &cards[range];
+            let mut tile = Tile::<Lane8>::new(cards);
+            for (reverse, limited) in [(false, false), (false, true), (true, false)] {
+                for input in &mut inputs {
+                    input.init = limited;
+                    input.limit = limited;
+                    if reverse {
+                        input.v.swap(0, 2);
+                        input.v.swap(DRAIN, SOURCE);
+                        input.v.swap(DB, SB);
+                    }
+                }
+                for (matrix, pre, clear) in [
+                    (
+                        &mut tile.g,
+                        JacobianPlan::G_PRE.as_slice(),
+                        &tile.jacobian.g_clear,
+                    ),
+                    (
+                        &mut tile.c,
+                        JacobianPlan::C_PRE.as_slice(),
+                        &tile.jacobian.c_clear,
+                    ),
+                ] {
+                    for &(r, c) in pre {
+                        matrix[r][c] = Lane8::splat(f64::NAN);
+                    }
+                    for &(r, c) in clear {
+                        matrix[r as usize][c as usize] = Lane8::splat(f64::NAN);
+                    }
+                }
+                tile.eval_batch(&inputs);
+                let mut fresh = Tile::<Lane8>::new(cards);
+                fresh.eval_batch(&inputs);
+                for i in 0..Lane8::WIDTH {
+                    for (slot, (x, y)) in values(&tile, i)
+                        .into_iter()
+                        .zip(values(&fresh, i))
+                        .enumerate()
+                    {
+                        assert!(x.is_finite(), "lane {i} slot {slot}");
+                        assert_eq!(x.to_bits(), y.to_bits(), "lane {i} slot {slot}");
+                    }
+                }
+                // Alias terminals within and across devices. The dense oracle
+                // visits every cell in the original row-major stamp order.
+                let lanes: Vec<[usize; N]> = (0..cards.len())
+                    .map(|i| {
+                        let mut rows = from_fn(|r| (i + r) % N);
+                        if i % 2 == 1 {
+                            rows[BULK] = rows[GATE];
+                        }
+                        rows
+                    })
+                    .collect();
+                let (mut f, mut q, mut g, mut c) = ([0.; N], [0.; N], [0.; N * N], [0.; N * N]);
+                let (mut df, mut dq, mut dg, mut dc) = (f, q, g, c);
+                assert_eq!(
+                    tile.scatter(&lanes, &mut f, &mut q, &mut g, &mut c),
+                    limited
+                );
+                for (i, rows) in lanes.iter().enumerate() {
+                    let common = rows[GATE];
+                    let tied = common == rows[BULK];
+                    for (r, &row) in rows.iter().enumerate() {
+                        df[row] += fresh.current[r].lane(i) - fresh.lr[r].lane(i);
+                        let plate = tied && row == common;
+                        if !plate {
+                            let charge = fresh.charge[r].lane(i) - fresh.lq[r].lane(i);
+                            dq[row] += charge;
+                            if tied {
+                                dq[common] -= charge;
+                            }
+                        }
+                        for (j, &col) in rows.iter().enumerate() {
+                            dg[row * N + col] += fresh.g[r][j].lane(i);
+                            if !plate {
+                                let cap = fresh.c[r][j].lane(i);
+                                dc[row * N + col] += cap;
+                                if tied {
+                                    dc[common * N + col] -= cap;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(f.map(f64::to_bits), df.map(f64::to_bits));
+                assert_eq!(q.map(f64::to_bits), dq.map(f64::to_bits));
+                assert_eq!(g.map(f64::to_bits), dg.map(f64::to_bits));
+                assert_eq!(c.map(f64::to_bits), dc.map(f64::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_jacobian_plan_preserves_structural_zeros_and_lr_reset() {
+        for cases in [
+            vec![sky(1., false, 0), sky(-1., false, 0)],
+            vec![sky(1., true, 3), sky(-1., true, 7)],
+            vec![sky(1., false, 6), sky(1., true, 3), sky(-1., true, 7)],
+        ] {
+            let cards: Vec<_> = cases.iter().map(Case::params).collect();
+            let mut tile = Tile::<Lane8>::new(&cards);
+            assert!(tile.g_slots().len() < N * N);
+            assert!(tile.c_slots().len() < N * N);
+            let mut inputs: Vec<_> = cases.iter().map(|c| c.input).collect();
+            let limited_inputs: Vec<_> = inputs
+                .iter()
+                .map(|&x| Input {
+                    init: true,
+                    limit: true,
+                    ..x
+                })
+                .collect();
+            tile.eval_batch(&limited_inputs);
+            assert!(Lane8::any(tile.limited));
+            for pass in 0..2 {
+                tile.eval_batch(&inputs);
+                assert!(!Lane8::any(tile.limited));
+                for r in 0..N {
+                    for i in 0..Lane8::WIDTH {
+                        assert_eq!(tile.lr[r].lane(i).to_bits(), 0, "pass {pass} lr[{r}]");
+                        assert_eq!(tile.lq[r].lane(i).to_bits(), 0, "pass {pass} lq[{r}]");
+                    }
+                    for c in 0..N {
+                        let in_g = tile.g_slots().contains(&(r as u8, c as u8));
+                        let in_c = tile.c_slots().contains(&(r as u8, c as u8));
+                        for i in 0..Lane8::WIDTH {
+                            if !in_g {
+                                assert_eq!(
+                                    tile.g[r][c].lane(i).to_bits(),
+                                    0,
+                                    "pass {pass} g[{r}][{c}] lane {i}"
+                                );
+                            }
+                            if !in_c {
+                                assert_eq!(
+                                    tile.c[r][c].lane(i).to_bits(),
+                                    0,
+                                    "pass {pass} c[{r}][{c}] lane {i}"
+                                );
+                            }
+                        }
+                    }
+                }
+                for inp in &mut inputs {
+                    inp.v.swap(0, 2);
+                    inp.v.swap(DRAIN, SOURCE);
+                }
+            }
         }
     }
 
