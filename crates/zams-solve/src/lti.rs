@@ -3898,6 +3898,42 @@ impl Circuit {
         Ok((branch, p, n))
     }
 
+    // A weak ground tie turns even the rounding of a summed diagonal
+    // into an apparent return current. Recover the low words once per
+    // sweep for static linear stamps. Only use a tail where the rounded
+    // sum reproduces the actual frozen coefficient.
+    fn directed_conductance_tails(&self, matrix: &FrozenMatrix) -> Vec<(usize, usize, f64)> {
+        if !self.has_only_linear_stamps() || self.core.passive_rlc {
+            return Vec::new();
+        }
+        let pattern = &matrix.pattern;
+        let mut sums = vec![(0., 0.); matrix.conductance.len()];
+        for &(p, n, c, d, g) in &self.core.linear_branches {
+            for (row, col, v) in super::CircuitBuilder::quad(p, n, c, d, g) {
+                if row == GROUND || col == GROUND {
+                    continue;
+                }
+                let range = pattern.column(col.0);
+                if let Ok(k) = pattern.row_idx[range.clone()].binary_search(&row.0) {
+                    let (hi, lo) = &mut sums[range.start + k];
+                    let (sum, tail) = two_sum(*hi, v);
+                    *hi = sum;
+                    *lo += tail;
+                }
+            }
+        }
+        let mut tails = Vec::new();
+        for j in 0..pattern.n {
+            for k in pattern.column(j) {
+                let (g, low) = two_sum(sums[k].0, sums[k].1);
+                if low != 0. && g == matrix.conductance[k] {
+                    tails.push((pattern.row_idx[k], j, low));
+                }
+            }
+        }
+        tails
+    }
+
     fn loop_gain(
         &self,
         frequencies: &[f64],
@@ -3908,7 +3944,12 @@ impl Circuit {
     ) -> Result<Vec<StabilityPoint>> {
         self.reject_osdi_delay()?;
         let ports = self.dc_stability_probe(probe)?;
-        self.with_lti(backend, |_, _, matrix| {
+        self.with_lti(backend, |circuit, _, matrix| {
+            let tails = if directed {
+                circuit.directed_conductance_tails(&matrix)
+            } else {
+                Vec::new()
+            };
             PlannedSweep::new(&matrix, frequencies).run(
                 frequencies,
                 workers,
@@ -3923,7 +3964,7 @@ impl Circuit {
                         });
                     }
                     let kind = if directed {
-                        Injection::Directed
+                        Injection::Directed(&tails)
                     } else {
                         Injection::Tian
                     };
@@ -4009,8 +4050,8 @@ impl Circuit {
     }
 }
 
-enum Injection {
-    Directed,
+enum Injection<'a> {
+    Directed(&'a [(usize, usize, f64)]),
     Tian,
     FrozenTian,
 }
@@ -4018,7 +4059,7 @@ enum Injection {
 impl StabilityPoint {
     fn inject(
         (branch, p, n): (Node, Node, Node),
-        kind: Injection,
+        kind: Injection<'_>,
         hz: f64,
         rhs: &mut [Z],
         mut factors: Factors<'_>,
@@ -4045,6 +4086,11 @@ impl StabilityPoint {
                         residual[matrix.pattern.row_idx[k]].add_product(stamp[k] * -1., rhs[j]);
                     }
                 }
+                if let Injection::Directed(tails) = kind {
+                    for &(i, j, low) in tails {
+                        residual[i].add_product(Z::new(-low, 0.), rhs[j]);
+                    }
+                }
                 let mut correction: Vec<_> = residual.iter().map(|z| z.value()).collect();
                 factors.solve(&mut correction);
                 for (v, d) in rhs.iter_mut().zip(correction) {
@@ -4057,19 +4103,19 @@ impl StabilityPoint {
             Ok([rhs[p.0], rhs[n.0], rhs[branch.0]])
         };
         // A unit voltage across the probe, then 1 A into p with it shorted.
-        let [vp, vn, iv] = solve(branch, false)?;
-        let [_, _, ib] = solve(p, false)?;
+        // The current injection can lift the entire circuit by the
+        // impedance of its only ground tie. A small directed gain gives
+        // no bound on this common mode. Refine both responses before
+        // subtracting, including in the stop band.
+        let directed = matches!(kind, Injection::Directed(_));
+        let [vp, vn, iv] = solve(branch, directed)?;
+        let [_, _, ib] = solve(p, directed)?;
         // S = sum(Y) for the opened two-port. The experiments give
         // Vp=(Y12+Y22)/S, Vn=-(Y11+Y21)/S, Ib=(Y21+Y22)/S.
         // Read Vn directly so the directed denominator never needs 1-k.
-        let return_ratio = if matches!(kind, Injection::Directed) {
+        let return_ratio = if directed {
             let numerator = vp - ib;
-            let mut ratio = numerator / (ib - vn);
-            if ratio.abs() * detmath::sqrt(f64::EPSILON) > 1. {
-                let [vp, vn, _] = solve(branch, true)?;
-                let [_, _, ib] = solve(p, true)?;
-                ratio = (vp - ib) / (ib - vn);
-            }
+            let ratio = numerator / (ib - vn);
             // A DC open can leave a few ulps of cancellation error
             // that would seed phase unwrapping at -180 degrees.
             // Require both a negligible ratio and cancellation in

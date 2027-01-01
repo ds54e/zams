@@ -205,3 +205,43 @@ fn series_kvl_accounts_for_rounded_high_voltage_terminals() {
     assert!((v[0] - v[1] + v[3] * 0.01).abs() <= v[0].next_up() - v[0]);
     assert!((v[3] + v[2] / 1e6).abs() < 1e-11);
 }
+
+#[test]
+fn directed_stb_is_invariant_to_a_weak_ground_tie() {
+    let b = Bench::new();
+    for (tie, stop) in [
+        ("1k", "100meg"),
+        ("10meg", "100meg"),
+        ("100meg", "100meg"),
+        ("1g", "100meg"),
+        ("1g", "1meg"),
+    ] {
+        b.deck(&format!(
+            "E1 x g g fb 1e5
+R1 x y 1k
+C1 y g 1.5915494u
+E2 o g y g 1
+Vp o o2 0
+Ra o2 fb 9k
+Rb fb g 1k
+Rg g 0 {tie}
+.stb vp dec 20 1 {stop}"
+        ));
+        let (csv, _) = deterministic(&b, &["stb", "case.sp"], 0);
+        let mut crossing = false;
+        for row in csv.lines().skip(1) {
+            let fields: Vec<_> = row.split(',').collect();
+            let x = fields[0].parse::<f64>().unwrap() * std::f64::consts::TAU * 1.5915494e-3;
+            let mag = fields[3].parse::<f64>().unwrap();
+            let phase = fields[4].parse::<f64>().unwrap();
+            assert!((mag * x.hypot(1.) / 1e4 - 1.).abs() < 1e-8, "{tie} {row}");
+            assert!((phase + x.atan().to_degrees()).abs() < 1e-6, "{tie} {row}");
+            if !fields[5].is_empty() {
+                assert!((fields[5].parse::<f64>().unwrap() - 1e6).abs() < 0.1);
+                assert!((fields[6].parse::<f64>().unwrap() - 90.00572958).abs() < 1e-6);
+                crossing = true;
+            }
+        }
+        assert!(crossing || stop == "1meg");
+    }
+}
