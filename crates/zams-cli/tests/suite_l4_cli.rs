@@ -68,6 +68,8 @@ mod characterization;
 mod comparator;
 #[path = "suite_l4_cli/delta_cli.rs"]
 mod delta_cli;
+#[path = "suite_l4_cli/flight_record.rs"]
+mod flight_record;
 #[path = "suite_l4_cli/four.rs"]
 mod four;
 #[path = "suite_l4_cli/frontend_dispatch.rs"]

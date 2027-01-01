@@ -3191,7 +3191,19 @@ fn run_with_stats(
             })();
             if let Some(path) = flight {
                 sim.finish_flight_record();
-                crate::outcome::artifact(&path, &path, trajectory.is_ok())
+                let warning = sim.flight_record_warning();
+                if let Some(message) = warning.filter(|_| crate::outcome::json()) {
+                    crate::outcome::report().diagnostic_at(
+                        "FLIGHT_RECORD_INCOMPLETE",
+                        "warning",
+                        crate::outcome::Located {
+                            file: Some(&path),
+                            ..Default::default()
+                        },
+                        message,
+                    );
+                }
+                crate::outcome::artifact(&path, &path, trajectory.is_ok() && warning.is_none())
                     .map_err(crate::outcome::output)?;
             }
             if let Some(mut plot) = plot {

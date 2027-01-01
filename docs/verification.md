@@ -18,7 +18,9 @@ A sweep writes one trace per point and inserts the point index before the
 extension: `run.zfr` becomes `run.p0.zfr`, `run.p1.zfr` and so on. A run
 resumed from a checkpoint or the incremental cache records only the steps it
 computes. If the file cannot be written during a run, Zams prints a warning,
-stops recording and completes the simulation unchanged.
+stops recording and completes the simulation unchanged. The JSON report
+marks that trace with `"complete":false` and includes a
+`FLIGHT_RECORD_INCOMPLETE` warning with the affected path.
 
 Compare two recordings with `scripts/flight_diff.py`:
 

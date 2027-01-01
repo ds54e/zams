@@ -7943,9 +7943,16 @@ impl Simulator {
     // or leave the caller without a step the simulator has committed.
     fn check_flight_record(&mut self, written: Result<()>) {
         if let Err(e) = written {
-            eprintln!("warning: {e}; the trace is incomplete and recording has stopped");
+            let warning = format!("{e}; the trace is incomplete and recording has stopped");
+            eprintln!("warning: {warning}");
             self.flight_record.abandon();
+            self.flight_record.warning = Some(warning);
         }
+    }
+
+    /// A failed step write remains visible after the abandoned recorder is flushed.
+    pub fn flight_record_warning(&self) -> Option<&str> {
+        self.flight_record.warning.as_deref()
     }
 
     /// Flush the flight record at the end of a run. A write error is reported

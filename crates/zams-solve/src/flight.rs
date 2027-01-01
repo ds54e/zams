@@ -40,7 +40,9 @@ impl StepEntry {
     }
 }
 
+#[derive(Default)]
 pub struct FlightRecord {
+    pub(crate) warning: Option<String>,
     writer: Option<BufWriter<File>>,
 }
 
@@ -60,11 +62,14 @@ impl FlightRecord {
             )),
             None => None,
         };
-        Ok(Self { writer })
+        Ok(Self {
+            writer,
+            warning: None,
+        })
     }
 
     pub fn disabled() -> Self {
-        Self { writer: None }
+        Self::default()
     }
 
     #[inline(always)]
