@@ -1157,7 +1157,15 @@ impl Measurements {
     fn sweep(&mut self, diagnostics: &[u8], analysis: Analysis) -> Result<()> {
         let mut outer = 0;
         for line in std::str::from_utf8(diagnostics)?.lines() {
-            if line.starts_with("sweep ") {
+            // analysis::sweep writes "sweep INDEX {coordinates}". A result
+            // named sweep uses the ordinary "NAME = VALUE" record below.
+            if line
+                .strip_prefix("sweep ")
+                .and_then(|s| s.split_once(" {"))
+                .is_some_and(|(index, coords)| {
+                    index.parse::<usize>().is_ok() && coords.ends_with('}')
+                })
+            {
                 self.points += 1;
             } else if let Some((name, _)) = line
                 .strip_prefix("measurement ")

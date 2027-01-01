@@ -249,3 +249,48 @@ C1 out 0 {c}
         (plain, diode, sheet)
     });
 }
+
+#[test]
+fn issue_2302_manifest_counts_only_indexed_sweep_headers() {
+    const DC: &str = "* divider, two .alter points
+.param r=1k
+V1 in 0 1
+R1 in out {r}
+R2 out 0 1k
+.dc V1 0 1 0.1
+.meas dc vo find v(out) at=1
+.meas dc sweep find v(out) at=0.5
+.alter
+.param r=3k
+.end";
+    let ac = DC
+        .replace("in 0 1", "in 0 dc 1 ac 1")
+        .replace(".dc V1 0 1 0.1", ".ac lin 2 1k 2k")
+        .replace("meas dc", "meas ac")
+        .replace("at=1", "at=1k")
+        .replace("at=0.5", "at=2k");
+    parity(|case| {
+        let mut results = Vec::new();
+        for (analysis, deck, expected) in [
+            ("dc", DC, [0.5_f64, 0.25, 0.25, 0.125]),
+            ("ac", ac.as_str(), [0.5, 0.5, 0.25, 0.25]),
+        ] {
+            case.put("named.sp", deck);
+            for (name, min) in [("vo", 0.25), ("sweep", 0.125)] {
+                case.put("named.json", &format!(r#"{{"schema_version":2,"cases":[{{"name":"named","netlist":"named.sp","analysis":"{analysis}",
+                    "meas":[{{"name":"{name}","min":{min},"max":0.5}}]}}]}}"#));
+                let out = case.run(&["check", "--manifest", "named.json"], 0);
+                assert!(out.stdout.starts_with(b"PASS named "), "{out:?}");
+                let log = String::from_utf8(out.stderr).unwrap();
+                let words: Vec<_> = log
+                    .lines()
+                    .filter_map(|line| line.split_once(" = "))
+                    .map(|(_, v)| v.parse::<f64>().unwrap().to_bits())
+                    .collect();
+                assert_eq!(words, expected.map(f64::to_bits));
+                results.push(words);
+            }
+        }
+        results
+    });
+}
