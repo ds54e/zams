@@ -2018,6 +2018,38 @@ fn initial_euler_step_resolves_the_fast_active_rc_without_retries() -> Result<()
     Ok(())
 }
 
+#[test]
+fn non_uic_first_step_keeps_the_fast_rc_estimate_with_a_coupled_capacitor() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    for method in [Method::Gear2, Method::SpiceTrap] {
+        let start = |coupled| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [fast, left, right] = ["fast", "left", "right"].map(|name| b.node(name));
+            b.resistor(fast, GROUND, 1e3);
+            b.capacitor(fast, GROUND, 1e-12);
+            b.ic(fast, 1.);
+            // Equal plate voltages give zero net charge but large cancelling terms.
+            b.voltage(left, GROUND, Source::Dc(1.));
+            b.voltage(right, GROUND, Source::Dc(1.));
+            if coupled {
+                b.capacitor(left, right, 1e-12);
+            }
+            let config = Config {
+                method,
+                uic: false,
+                initial_step: 1e-9,
+                ..Default::default()
+            };
+            Simulator::new(b.build()?, config, vec![], false)
+        };
+        let reference = start(false)?.initial_euler_step(1e-9);
+        let coupled = start(true)?;
+        assert!(reference > coupled.config.min_step && reference < coupled.charge_rounding_step());
+        assert_eq!(coupled.initial_euler_step(1e-9), reference, "{method:?}");
+    }
+    Ok(())
+}
+
 // Two supplies hold large opposing charges on a quiet plate. An unrelated
 // contact RC of 1e-18 s must not force steps where the roundoff of those
 // charges, divided by h, exceeds ABSTOL.

@@ -3600,7 +3600,7 @@ impl Simulator {
             let by_current = factor * (cfg.rtol + flow_atol / rate);
             h = h.min(0.9 * by_charge.max(by_current));
         }
-        if h < proposal {
+        if cfg.uic && h < proposal {
             h = h.max(self.charge_rounding_step()).min(proposal);
         }
         h.max(cfg.min_step)
