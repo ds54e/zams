@@ -1066,6 +1066,9 @@ impl Circuit {
         if let Some(failure) = ranks.block_failure.take() {
             return Err(failure);
         }
+        if terms.swept.is_some() && matches!(result, Err("unbalanced clean KCL or KVL")) {
+            return Err(error("DC residual exceeds tolerance"));
+        }
         let mut w = self.workspace.lock().unwrap();
         w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
         w.dc_stats.clean_warning = match &result {
@@ -1195,6 +1198,25 @@ impl Circuit {
                     self.core.tolerances[2].min(1e-12)
                 } else {
                     self.residual_atol(i, abstol)
+                };
+                // On an almost open node even ABSTOL of imbalance can
+                // move the voltage by volts. Limit the absolute KCL
+                // allowance to one VNTOL across its driving conductance.
+                // Keep the relative flow term and roundoff checks for
+                // cancellation, and leave intermediate homotopies alone.
+                let atol = if terms.swept.is_some()
+                    && terms.clean()
+                    && !self.source_branch(i)
+                    && !self.core.thermal[i]
+                {
+                    let g = w.matrix.get(i, i).abs();
+                    if g > 0. {
+                        atol.min(g * self.core.tolerances[2])
+                    } else {
+                        atol
+                    }
+                } else {
+                    atol
                 };
                 let tol = atol + 1e-10 * s;
                 if r.abs() <= tol {

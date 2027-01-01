@@ -81,3 +81,52 @@ fn isolated_supply_rank_is_independent_of_drive_and_other_blocks() {
         }
     }
 }
+
+fn dc(cards: &str, probes: &str) -> Vec<Vec<f64>> {
+    let output = run(cards, &["dc", "case.sp", "--probe", probes], 0);
+    let rows: Vec<_> = output
+        .lines()
+        .skip(1)
+        .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
+        .collect();
+    assert!(!rows.is_empty());
+    rows
+}
+
+#[test]
+fn leakage_supported_state_ends_at_the_current_crossing() {
+    // At a=1.3, b=0.9 the two saturated devices carry equal currents
+    // at 0.58218 V. Below this bias the two off devices pin b to VDD/2.
+    let core = ".model n nmos level=1 vto=0.5 kp=200u gamma=0.4 lambda=0.06 phi=0.7
+.model p pmos level=1 vto=-0.5 kp=70u gamma=0.4 lambda=0.08 phi=0.7
+vdd vdd 0 1.8
+vin in 0 0.6
+vib ib 0 0
+m1 a in 0 0 n w=4u l=0.18u
+m2 b ib 0 0 n w=4u l=0.18u
+m3 a b vdd vdd p w=.5u l=0.18u
+m4 b a vdd vdd p w=.5u l=0.18u
+.nodeset v(a)=1.8 v(b)=0.9";
+    for (extra, probes) in [
+        ("", "v(a),v(b)"),
+        (
+            "mn o b 0 0 n w=1u l=0.18u\nmp o b vdd vdd p w=2u l=0.18u",
+            "v(a),v(b),v(o)",
+        ),
+    ] {
+        for step in ["0.005", "0.001"] {
+            let rows = dc(&format!("{core}\n{extra}\n.dc vin 0.5 0.7 {step}"), probes);
+            for row in rows {
+                if row[0] < 0.5825 {
+                    assert!(row[1] > 1.3 && (row[2] - 0.9).abs() < 1e-6, "{row:?}");
+                } else {
+                    assert!(
+                        row[1].abs() < 1e-6 && (row[2] - 1.8).abs() < 1e-6,
+                        "{row:?}"
+                    );
+                    assert!(row.get(3).is_none_or(|o| o.abs() < 1e-6), "{row:?}");
+                }
+            }
+        }
+    }
+}
