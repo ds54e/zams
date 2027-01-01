@@ -98,3 +98,78 @@ c1 qb 0 10f
     assert!((q - 1.8).abs() < 1e-6, "{q}");
     Ok(())
 }
+
+#[test]
+fn charged_series_diodes_at_switch_events() -> Result<()> {
+    let clamp = r#"inductive switch with a diode clamp to the supply rail
+Vin in 0 100
+Vg g 0 PULSE(0 10 0 30n 30n 2u 5u)
+Lp in d 200u
+Cd d 0 100p
+S1 d 0 g 0 sm
+Dc d cl db
+Ccl cl in 100n
+Rcl cl in 10k
+.model sm sw(ron=0.1 roff=10meg vt=5 vh=0.5)
+.model db d(is=1e-10 rs=20m cjo=50p)
+.ic v(cl)=170
+.tran 20n 30u 0 20n
+.meas tran x max v(d)
+.end
+"#;
+    let flyback = r#"24 V flyback, RCD clamp to the supply rail, no initial conditions
+Vin in 0 24
+Lp in d 50u
+Ls 0 s 12.5u
+K1 Lp Ls 0.98
+S1 d 0 g 0 sm
+Coss d 0 200p
+Dcl d cl df
+Ccl cl in 10n
+Rcl cl in 2.2k
+Do s out ds
+Co out 0 100u
+RL out 0 5
+Vg g 0 PULSE(0 10 0 30n 30n 3.94u 10u)
+.model sm sw(ron=20m roff=1meg vt=5 vh=0.5)
+.model df d(is=1e-10 rs=5m cjo=50p)
+.model ds d(is=1e-7 rs=10m cjo=500p)
+.tran 20n 100u
+.meas tran x avg v(out) from=50u to=100u
+.end
+"#;
+    let hb = r#"400 V full bridge, 20 kHz PWM, 5 mH and 5 ohm load
+vdc p 0 400
+vtri tri 0 pulse(-1 1 0 25u 25u 1n 50.001u)
+va ra 0 sin(0 0.8 50)
+vb rb 0 sin(0 0.8 50 0 0 180)
+.subckt leg r tri p a
+bg g 0 v='v(r)>v(tri) ? 1 : 0'
+bgn gn 0 v='1-v(g)'
+s1 p a g 0 si
+s2 a 0 gn 0 si
+d1 a p dd
+d2 0 a dd
+.ends
+xa ra tri p a leg
+xb rb tri p b leg
+la a x 5m
+r1 x b 5
+.model dd d(is=1e-12 rs=10m cjo=100p)
+.model si sw(vt=0.5 vh=0.2 ron=10m roff=1meg)
+.tran 2u 1m
+.meas tran x rms i(la) from=0 to=1m
+.end
+"#;
+    for (deck, probes, reference, tolerance) in [
+        (clamp, "v(d),v(cl)", 229.2, 0.2),
+        (flyback, "v(out),v(cl)", 4.907, 0.02),
+        (hb, "v(a),v(b),i(la)", 3.4536, 0.005),
+    ] {
+        let x = simulate(deck, probes, "")?["x"];
+        assert!((x - reference).abs() < tolerance, "{x}");
+    }
+    let peak = simulate(&clamp.replace("rs=20m", "rs=1m"), "v(d),v(cl)", "gear")?["x"];
+    assert!((peak - 229.2).abs() < 0.2, "{peak}");
+    Ok(())
+}

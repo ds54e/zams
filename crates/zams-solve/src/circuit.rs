@@ -24393,6 +24393,27 @@ impl Circuit {
         self.small_update_in(x, y, JumpSolve::Strict)
     }
 
+    // A series branch stores I explicitly but its constraint is in volts.
+    // Charge projection rounds the junction voltage on the scale of both
+    // plates. Bound R * delta-I in those units only for a charged diode.
+    // The unlimited restamp and differentiated KCL still have to pass.
+    fn junction_current_roundoff(&self, i: usize, y: &[f64], change: f64) -> bool {
+        self.core.diodes.iter().any(|d| {
+            let Some(rs) = d.series_resistor else {
+                return false;
+            };
+            if d.charge_device.is_none() || self.core.resistor_branches.get(&rs) != Some(&Node(i)) {
+                return false;
+            }
+            let (anode, junction, r) = self.core.resistors[rs];
+            let scale = [anode, junction, d.n]
+                .into_iter()
+                .map(|pin| voltage(y, pin).abs())
+                .fold(0., f64::max);
+            r > 0. && r * change.abs() <= 64. * f64::EPSILON * scale
+        })
+    }
+
     fn small_update_in(&self, x: &[f64], y: &[f64], mode: JumpSolve) -> bool {
         x.iter().zip(y).enumerate().all(|(i, (a, b))| {
             // A floating pair of linear capacitor plates can jitter in
@@ -24407,6 +24428,9 @@ impl Circuit {
                 1e-12
             };
             (a - b).abs() < self.state_atol(i, atol) + 1e-10 * b.abs()
+                || (mode == JumpSolve::Refined
+                    && self.source_branch(i)
+                    && self.junction_current_roundoff(i, y, a-b))
                 // In the refined jump, a rail current includes differentiated
                 // device charge. It may jitter even at identical voltages.
                 // The unlimited restamp and differentiated KCL certify it.
