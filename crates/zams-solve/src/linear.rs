@@ -5873,6 +5873,8 @@ pub(crate) enum JumpSolve {
     Refined,
 }
 
+pub(crate) const JUMP_RATE_SCALE: f64 = (1_u64 << 40) as f64;
+
 /// Rectangular sparse elimination for differentiated constraints at a jump.
 /// State columns precede derivative columns. Derivative gauges can be free;
 /// a free state or an incompatible constraint is an initialization error.
@@ -6239,12 +6241,11 @@ fn equilibrated_jump(
     n: usize,
     retry: bool,
 ) -> Result<Vec<f64>> {
-    const RATE_SCALE: f64 = (1_u64 << 40) as f64;
     for (row, rhs, _) in &mut rows {
         let mut peak = 0_f64;
         for (j, value) in row.iter_mut() {
             if *j >= n {
-                *value *= RATE_SCALE;
+                *value *= JUMP_RATE_SCALE;
             }
             peak = peak.max(value.abs());
         }
@@ -6259,7 +6260,7 @@ fn equilibrated_jump(
     }
     let mut x = eliminate_markowitz(rows, col_rows, 0..n, retry)?;
     for rate in &mut x[n..] {
-        *rate *= RATE_SCALE;
+        *rate *= JUMP_RATE_SCALE;
     }
     if x.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite jump state or rate"));

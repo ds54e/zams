@@ -318,3 +318,50 @@ Rs s 0 20
         }
     }
 }
+
+#[test]
+fn issue_2383_buck_and_flyback_preserve_winding_constraints() {
+    let buck = "half bridge with body diodes drives two inductors in series
+Vin in 0 100
+S1 in a g1 0 swh
+Da a in dh
+Db 0 a dh
+Vg1 g1 0 PULSE(0 5 0 20n 20n 4.9u 10u)
+L1 a p 25u
+L2 p b 20u
+R1 b 0 5
+.model swh sw(vt=2.5 vh=0.1 ron=50m roff=1meg)
+.model dh d(is=1e-9 n=1.5 rs=50m cjo=150p)
+.tran 50n 20u
+.meas tran x FIND i(l1) AT=20u
+.end";
+    let flyback = "24 V flyback, leakage as a separate inductor, RCD clamp
+Vin in 0 24
+Lk in p 1u
+Lm p sw 50u
+Ls 0 s 12.5u
+K1 Lm Ls 0.9999
+S1 sw 0 g 0 swm
+Coss sw 0 200p
+Dc sw cl dm
+Cc cl 0 22n
+Rc cl 0 20k
+D1 s o dm
+C1 o 0 100u
+RL o 0 10
+Vg g 0 PULSE(0 5 1u 50n 50n 3u 10u)
+.model swm sw(vt=2.5 vh=0.1 ron=50m roff=1meg)
+.model dm d(is=1e-9 n=1.1 rs=50m cjo=200p)
+.tran 50n 100u
+.meas tran x FIND v(o) AT=100u
+.end";
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        for (cards, probe, expected) in [
+            (buck, "i(l1),i(l2),v(p)", 6.20483),
+            (flyback, "v(o),v(p),i(lk),i(lm)", 5.5626),
+        ] {
+            let log = transient(cards, probe, method);
+            check(&log, "x", expected, 0.02);
+        }
+    }
+}

@@ -72,6 +72,7 @@ mod circuit_probe;
 mod flow;
 #[path = "circuit/flux.rs"]
 mod flux;
+mod winding_cut;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "circuit/schur.rs"]
 mod schur;
@@ -5129,6 +5130,9 @@ impl CircuitBuilder {
             core.laws = laws;
             core.refresh_row_flags();
             core.prepare_history_caps(&counts);
+            if self.drivers.is_empty() {
+                core.winding_cuts = winding_cut::build(core, &self.switches);
+            }
             circuit.restore_inputs()?;
             circuit.dcop_cache = None;
             circuit.bind_workspace(self.arenas);
@@ -5216,6 +5220,7 @@ impl CircuitBuilder {
         let line_history =
             vec![LineHistory::default(); self.tlines.len() + self.delay_taps.len()].into();
         let mut core = Core {
+            winding_cuts: BTreeMap::new(),
             laws,
             native_stamps: Default::default(),
             plans: Default::default(),
@@ -5298,6 +5303,9 @@ impl CircuitBuilder {
         };
         core.refresh_row_flags();
         core.prepare_history_caps(&counts);
+        if self.drivers.is_empty() {
+            core.winding_cuts = winding_cut::build(&core, &self.switches);
+        }
         // A held VM value can enter Q even when its initial derivative is
         // zero. Use the structural columns, and never seed a physical output.
         if !self.event_bindings.is_empty() && core.q.pat.nnz() != 0 {
@@ -5602,6 +5610,7 @@ impl JunctionRows {
 
 #[derive(Clone, Debug)]
 struct Core {
+    winding_cuts: BTreeMap<usize, winding_cut::Cut>,
     laws: DeviceLaws,
     // Only scatter coordinates and batch schedules. Forks must validate
     // the complete node map and flow pattern before sharing this wiring.
@@ -5860,7 +5869,8 @@ impl Core {
     }
 
     fn projects_transient(&self) -> bool {
-        self.projects_floating_kcl()
+        !self.winding_cuts.is_empty()
+            || self.projects_floating_kcl()
             || (!self.ideal_turns.is_empty()
                 && self.groups.is_empty()
                 && !(self.traits.osdi && self.traits.nl_charge))
@@ -11864,8 +11874,12 @@ impl Projection {
         // KVL before scaling by 1/h. This leaves Vs - n Vp = 0 without
         // exposing a pivot of order h²/(LC) to numerical cancellation.
         let mut turns = Vec::new();
-        if transient && !core.ideal_turns.is_empty() {
-            differential.retain(|&i| !core.ideal_turns.contains_key(&Node(i)));
+        // The differentiated current constraint likewise replaces one
+        // winding equation per independent cut. Neither has a flux history.
+        if transient && (!core.ideal_turns.is_empty() || !core.winding_cuts.is_empty()) {
+            differential.retain(|&i| {
+                !core.ideal_turns.contains_key(&Node(i)) && !core.winding_cuts.contains_key(&i)
+            });
         }
         let pattern = if !transient && core.groups.is_empty() {
             // Without floating components each jump row comes entirely
@@ -11891,6 +11905,12 @@ impl Projection {
                 }
             }
             if transient {
+                for (&row, cut) in &core.winding_cuts {
+                    for &(j, v) in &cut.terms {
+                        pattern.add(row, j, 1.);
+                        turns.push((row, j, v));
+                    }
+                }
                 for (&Node(s), &(Node(p), ratio)) in &core.ideal_turns {
                     for &(j, g) in core.g.row(p) {
                         pattern.add(s, j, 1.);
@@ -11986,7 +12006,12 @@ impl Projection {
     // The turns constraint has no history. Subtracting two rounded,
     // scaled flux histories would inject a false voltage at small steps.
     fn winding_rhs(&self, core: &Core, rhs: &mut [f64], delta: Option<&[f64]>) {
-        for &Node(s) in core.ideal_turns.keys() {
+        for s in core
+            .ideal_turns
+            .keys()
+            .map(|n| n.0)
+            .chain(core.winding_cuts.keys().copied())
+        {
             rhs[s] = delta.map_or(0., |x| -self.matrix.boundary_product(s, x));
         }
     }
@@ -17397,6 +17422,7 @@ impl Circuit {
                 }
             })
             .collect();
+        core.winding_cuts.clear();
         next.workspace = next.fresh_workspace();
         let x = next.jump_with_charge(t, old, &charge, backend)?;
         *self = next;
@@ -25256,6 +25282,14 @@ impl Circuit {
             .projection
             .cuts
             .get_or_init(|| self.inductive_cuts());
+        // Each cut borrows a free voltage-rate column for an integrated
+        // voltage. Undo the rate scaling for these impulse columns only,
+        // or a unit coefficient can bury the winding inductance at pivoting.
+        let impulse_unit = if target.mode == JumpSolve::Refined {
+            crate::linear::JUMP_RATE_SCALE.recip()
+        } else {
+            1.
+        };
         let derivative = |ids: &[usize]| {
             let mut r = BTreeMap::new();
             let rhs = summed_kcl(ids, &db, &tails.0);
@@ -25374,7 +25408,7 @@ impl Circuit {
                         // Differentiated KCL still fixes the finite voltage.
                         for (pin, sign) in [(p, 1.), (neg, -1.)] {
                             if let Some(j) = pin {
-                                charge.0.insert(n + j, sign);
+                                charge.0.insert(n + j, sign * impulse_unit);
                             }
                         }
                     }
@@ -25504,7 +25538,7 @@ impl Circuit {
         if original.is_some() {
             isolate_zero_constraints(&mut equations, 2 * n);
         }
-        let trial = crate::linear::jump_state_and_rates(
+        let mut trial = crate::linear::jump_state_and_rates(
             equations,
             n,
             verify,
@@ -25514,6 +25548,9 @@ impl Circuit {
             target.mode,
         )
         .map_err(|e| original.unwrap_or(e))?;
+        for &j in &cuts.references {
+            trial[n + j] *= impulse_unit;
+        }
         if !recovered_rows.is_empty() {
             workspace.floating_groups = recovered_rows;
         }
