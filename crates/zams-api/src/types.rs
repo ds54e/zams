@@ -20,6 +20,13 @@ pub enum AmsError {
     /// Event landing exhausted its iteration budget. The suffix carries
     /// any storage diagnostics and step rejection histogram.
     TransientLandingLimit(String),
+    /// A behavioral source alternates between two levels at one Newton
+    /// stage. Store the time in seconds as binary64 bits for exact replay.
+    ComparatorChatter {
+        time_bits: u64,
+        source: String,
+        details: String,
+    },
     ProtocolViolation(String),
     /// A speculative analog step failed with the current drives. The host
     /// may yield to the digital peer before `before` and retry after input.
@@ -53,6 +60,10 @@ impl fmt::Display for AmsError {
             Self::TransientLandingLimit(details) => {
                 write!(f, "transient landing iteration limit{details}")
             }
+            Self::ComparatorChatter { time_bits, source, details } => write!(
+                f, "comparator chatter at {source} at t={:e} s, use hysteresis or a continuous transition{details}",
+                f64::from_bits(*time_bits)
+            ),
             Self::ProtocolViolation(msg) => write!(f, "{msg}"),
         }
     }

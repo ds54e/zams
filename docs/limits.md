@@ -14,6 +14,7 @@
 | `checkpointed adjoint requires memoryless OSDI devices` | Native state cannot replay | Remove the checkpoint budget and check full-tape eligibility on the same grid |
 | `incompatible charge and algebraic constraints` | Forced initial conditions conflict with ideal drives | Check for conflicting voltages. If a ring still fails, try the [pulse below](#transient-ic-and-uic-on-foundry-osdi-mos-circuits) |
 | `underdetermined jump state` | Startup leaves unconstrained storage | Check DC paths with `zams why --netlist ring.sp --analysis jump` and remove forced startup |
+| `comparator chatter` | A discontinuous behavioral source alternates between two levels during Newton iteration even after step cutbacks | Check the named source at the reported time. Model hysteresis or a continuous transition such as `tanh` |
 | `Newton iteration limit` | Nonlinear solve failed | Run `zams why --netlist ring.sp --live` and inspect the reported sources |
 
 ## Sampled power domains

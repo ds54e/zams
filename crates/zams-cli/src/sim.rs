@@ -3231,10 +3231,17 @@ fn run_with_stats(
         Ok(())
     })();
     let complete = execution.is_ok();
-    let error = execution.err().map(|e| {
-        let exit = crate::outcome::classify(e.as_ref());
+    let error = execution.err().map(|mut e| {
         // A point may still fail while finalizing its plots or error bars.
         reports.truncate(current_point);
+        // Keep the source and time available to the JSON diagnostic.
+        if let Some(zams_api::AmsError::ComparatorChatter { details, .. }) = e.downcast_mut() {
+            if !axes.is_empty() {
+                write!(details, "\nsweep {current_point} {{{coordinate_json}}}").unwrap();
+            }
+            return e;
+        }
+        let exit = crate::outcome::classify(e.as_ref());
         // Preserve structured model diagnostics across the output phase.
         if e.is::<crate::outcome::CodedError>() {
             if axes.is_empty() {
@@ -4267,6 +4274,104 @@ impl NegativeCapClamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start_deck(
+        path: &Path,
+        flags: &std::collections::BTreeMap<String, String>,
+        workers: usize,
+    ) -> Result<(Simulator, f64)> {
+        let mut deck = crate::deck::load_transient_deck(path, flags)?;
+        let solver = Surface::Sim.resolve(flags)?;
+        solver.configure_deck(&mut deck, flags)?;
+        let mut circuit = deck.circuit()?;
+        let mut config = control::transient_config(&deck, &mut circuit, 0, &solver)?;
+        config.osdi_workers = workers;
+        config.observe_trajectory_hash = true;
+        let resistances = deck.resistances(&circuit)?;
+        let sim = start_transient(&deck, circuit, config, &resistances)?;
+        Ok((sim, deck.tran.unwrap().1))
+    }
+
+    fn record_step(sim: &mut Simulator, stop: f64, trace: &mut Vec<u64>) -> zams_solve::Result<()> {
+        let step = sim.step(stop)?.0;
+        trace.push(step.end.to_bits());
+        trace.extend(
+            step.stage
+                .iter()
+                .chain(step.last.iter())
+                .map(|v| v.to_bits()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ideal_rc_comparator_reports_chatter_at_the_first_crossing() -> Result<()> {
+        use zams_api::AmsError;
+        let dir = Scratch::new()?;
+        let path = dir.0.join("reg.sp");
+        let text = "bang-bang regulator without hysteresis
+V1 a 0 1
+R1 a c 1k
+C1 c 0 1n
+B1 c 0 I=v(c)>0.5 ? 1m : 0
+.ic v(c)=0
+.tran 10n 1.7u
+.meas tran vc find v(c) at=1.6u
+.end";
+        fs::write(&path, text)?;
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let run = |workers| -> Result<_> {
+                let flags = [("--method".into(), method.into())].into();
+                let (mut sim, stop) = start_deck(&path, &flags, workers)?;
+                let node = sim.circuit.node("c").unwrap();
+                let mut trace = Vec::new();
+                loop {
+                    assert!(sim.stats.accepted < 512 && sim.time < stop, "{method}");
+                    let before = sim.time;
+                    if let Err(err) = record_step(&mut sim, stop, &mut trace) {
+                        assert!(matches!(err, AmsError::ComparatorChatter { .. }), "{err}");
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains("comparator chatter")
+                                && msg.contains("b1")
+                                && msg.contains("t="),
+                            "{msg}"
+                        );
+                        assert_eq!(sim.time, before);
+                        assert!((sim.time - 1e-6 * std::f64::consts::LN_2).abs() < 3e-9);
+                        assert!((sim.voltage(node) - 0.5).abs() < 1e-9);
+                        return Ok((trace, msg));
+                    }
+                }
+            };
+            assert_eq!(run(1)?, run(4)?, "{method}");
+        }
+
+        let err = run_with_output(
+            vec![
+                "--netlist".into(),
+                path.display().to_string(),
+                "--probe".into(),
+                "v(c)".into(),
+            ],
+            || Ok(Box::new(io::sink())),
+        )
+        .unwrap_err();
+        let mut report = crate::outcome::Outcome::default();
+        report.record_error(err.as_ref());
+        assert_eq!(report.exit, crate::Exit::Exec);
+        let diagnostic = &report.diagnostics[0];
+        assert!(diagnostic.contains(r#""code":"COMPARATOR_CHATTER""#));
+        assert!(diagnostic.contains(r#""object":"b1""#));
+        assert!(!diagnostic.contains(r#""t_s":null"#));
+
+        // A smaller current leaves the slope positive on both sides.
+        fs::write(&path, text.replace("? 1m", "? 0.1m"))?;
+        let (mut sim, stop) = start_deck(&path, &Default::default(), 1)?;
+        sim.advance(stop)?;
+        assert!(sim.voltage(sim.circuit.node("c").unwrap()) > 0.7);
+        Ok(())
+    }
 
     #[test]
     fn negative_cap_clamp_requires_a_complete_positive_capacitance() {

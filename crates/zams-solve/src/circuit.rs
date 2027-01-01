@@ -4947,6 +4947,14 @@ impl CircuitBuilder {
             has_winding_laws: !winding_laws.is_empty(),
             has_native_flow_storage,
             difference_inputs: self.difference_inputs,
+            discontinuous_sources: behavioral_sources
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let dev = &self.devices[i].0;
+                    dev.has_dc_discontinuity() && !dev.has_nonlinear_charge()
+                })
+                .collect(),
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
                 .copied()
@@ -5740,6 +5748,7 @@ struct DeviceLaws {
     has_winding_laws: bool,
     has_native_flow_storage: bool,
     difference_inputs: BTreeMap<Node, [Node; 2]>,
+    discontinuous_sources: Vec<usize>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
     passive_network: bool,
@@ -18725,6 +18734,35 @@ impl Circuit {
         })
     }
 
+    // A small correction can cross a flat comparator threshold. At short
+    // steps kQ dominates the backward-error scale and can hide even a full
+    // change of level. Compare the law at the same time on successive
+    // Newton iterates, never across an actual time step.
+    fn comparator_flip(
+        &self,
+        t: f64,
+        x: &[f64],
+        y: &[f64],
+        repeat: Option<[&[f64]; 2]>,
+    ) -> Option<&str> {
+        let mut local = Vec::new();
+        let mut stamp = LocalStamp::default();
+        self.core.discontinuous_sources.iter().find_map(|&i| {
+            let dev = &*self.core.devices[i].0;
+            let mut level = |state: &[f64]| {
+                evaluate(dev, t, state, EvalMode::SAMPLE, &mut local, &mut stamp);
+                let value = stamp.f[0];
+                (value.is_finite() && stamp.jf[..local.len()].iter().all(|&d| d == 0.))
+                    .then_some(value)
+            };
+            let (a, b) = (level(x)?, level(y)?);
+            if a == b || repeat.is_some_and(|[u, v]| level(u) != Some(a) || level(v) != Some(b)) {
+                return None;
+            }
+            dev.behavioral_source()
+        })
+    }
+
     // Without a scheduled corner or a known clock, endpoint LTE can miss
     // an entire pulse. Probe the explicit time law at fixed accepted bias.
     // Keep long steps on flat and linear segments. At a bend, let the
@@ -23588,6 +23626,12 @@ impl Circuit {
                     #[cfg(any(test, feature = "profiling-counters"))]
                     drop(residual);
                     if !w.limited && balanced {
+                        if transient
+                            && !self.core.discontinuous_sources.is_empty()
+                            && self.comparator_flip(t, x, &y, None).is_some()
+                        {
+                            return Ok(Continue(y));
+                        }
                         if let Some((q, current)) = differentiated {
                             w.stamp_locked(
                                 self,
@@ -23844,7 +23888,15 @@ impl Circuit {
                 Continue(next) => next,
             };
             self.capture_failure(t, &last, eq);
-            let cause = error("Newton iteration limit");
+            let cause = if let Some(name) = self.comparator_flip(t, &x, &a, Some([&b, &last])) {
+                crate::api::AmsError::ComparatorChatter {
+                    time_bits: t.to_bits(),
+                    source: name.to_owned(),
+                    details: String::new(),
+                }
+            } else {
+                error("Newton iteration limit")
+            };
             // Read the last assembled Newton equations without evaluating any
             // device again. A delta solve already stamped -residual at its
             // input. The unlimited small-update check uses an absolute stamp.

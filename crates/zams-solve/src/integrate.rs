@@ -7976,7 +7976,9 @@ impl Simulator {
         self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
-            use crate::api::AmsError::{ProtocolViolation, TransientLandingLimit};
+            use crate::api::AmsError::{
+                ComparatorChatter, ProtocolViolation, TransientLandingLimit,
+            };
             if !crate::circuit::is_fatal_osdi_error(cause)
                 && !crate::circuit::is_storage_error(cause)
             {
@@ -7994,7 +7996,12 @@ impl Simulator {
             self.circuit.clear_stage_tangent();
             self.circuit.restore_rejected_trial(&self.accepted.native)?;
             if self.stats.rejected > prior_rejected {
-                if let ProtocolViolation(message) | TransientLandingLimit(message) = cause {
+                if let ProtocolViolation(message)
+                | TransientLandingLimit(message)
+                | ComparatorChatter {
+                    details: message, ..
+                } = cause
+                {
                     use std::fmt::Write;
                     write!(
                         message,

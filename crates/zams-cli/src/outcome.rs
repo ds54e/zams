@@ -138,7 +138,9 @@ pub fn transient_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
         {
             execution(e)
         }
-        AmsError::NoiseUnresolved(_) | AmsError::CrossingUnresolved(_) => e.into(),
+        AmsError::NoiseUnresolved(_)
+        | AmsError::CrossingUnresolved(_)
+        | AmsError::ComparatorChatter { .. } => e.into(),
         _ => input(e),
     }
 }
@@ -377,7 +379,20 @@ impl Outcome {
         true
     }
     pub fn record_error(&mut self, e: &(dyn std::error::Error + 'static)) {
-        if let Some(e) = e.downcast_ref::<CodedError>() {
+        if let Some(zams_api::AmsError::ComparatorChatter {
+            time_bits, source, ..
+        }) = e.downcast_ref()
+        {
+            self.exit = self.exit.merge(Exit::Exec);
+            let mut loc = Located::input(source).unwrap_or_default();
+            loc.object = Some(
+                source
+                    .rsplit_once(": ")
+                    .map_or(source.as_str(), |(_, name)| name),
+            );
+            loc.t_s = Some(f64::from_bits(*time_bits));
+            self.diagnostic_at("COMPARATOR_CHATTER", "error", loc, &e.to_string());
+        } else if let Some(e) = e.downcast_ref::<CodedError>() {
             self.exit = self.exit.merge(e.exit);
             self.diagnostics.push(format!(r#"{{"code":{},"severity":"error","file":{},"line":{},"object":{},"t_s":null,"message":{},"hint":{}}}"#,quoted(e.code),quoted(&e.file),e.line,quoted(&e.object),quoted(&e.message),quoted(e.hint)));
         } else {
@@ -454,6 +469,9 @@ fn diagnostic_exit(message: &str) -> Option<Exit> {
 pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
     // Filenames and other operands can contain diagnostic keywords. Only
     // generic execution errors need refinement (e.g. unresolved HB stability).
+    if let Some(zams_api::AmsError::ComparatorChatter { .. }) = e.downcast_ref() {
+        return Exit::Exec;
+    }
     if let Some(e) = e.downcast_ref::<CodedError>() {
         return e.exit;
     }
