@@ -64,11 +64,13 @@ fn repeatable_pss(deck: &str, period: &str, probe: &str, args: &[&str]) -> std::
             .unwrap()
     };
     let one = run("1");
-    let four = run("4");
+    for workers in ["4", "8"] {
+        let other = run(workers);
+        assert_eq!(one.status, other.status);
+        assert_eq!(one.stdout, other.stdout);
+        assert_eq!(one.stderr, other.stderr);
+    }
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(one.status, four.status);
-    assert_eq!(one.stdout, four.stdout);
-    assert_eq!(one.stderr, four.stderr);
     one
 }
 
@@ -549,5 +551,48 @@ Cl q 0 100f
     for (time, rail) in [(0., 1.8), (1e-9, 0.), (2e-9, 1.8)] {
         let row = values.iter().find(|r| (r[0] - time).abs() < 3e-12).unwrap();
         assert!((row[1] - rail).abs() < 1e-6, "{row:?}");
+    }
+}
+
+fn shooting_psp(nqs: bool) -> Option<(String, String)> {
+    let root = super::osdi_dir::osdi_dir();
+    let models = root.join("ihp_sg13g2/models/cornerMOSlv.lib");
+    let psp = root.join("osdi/psp103.osdi");
+    let rf = root.join("osdi/psp103_nqs.osdi");
+    if !models.is_file() || !psp.is_file() || nqs && !rf.is_file() {
+        return None;
+    }
+    let mut libs = psp.display().to_string();
+    if nqs {
+        libs.push_str(&format!(",{}", rf.display()));
+    }
+    Some((models.display().to_string(), libs))
+}
+
+#[test]
+fn pss_2275_native_gate_roundoff_at_small_drive() {
+    let Some((models, libs)) = shooting_psp(false) else {
+        return;
+    };
+    let deck = format!(
+        r#"PMOS common-source amplifier, W=30u, drive 1m, step 2p
+.lib "{models}" mos_tt
+Vdd vdd 0 1.2
+Vg in 0 SIN(0.5 1m 1g)
+Rg in g 50
+X1 out g vdd vdd sg13_lv_pmos w=30u l=0.13u ng=10
+Rd out 0 100
+.tran 2p 1n
+.end"#
+    );
+    for step in ["2p", "1p", "10p"] {
+        let (_, orbit) = rows(repeatable_pss(
+            &deck.replace(".tran 2p", &format!(".tran {step}")),
+            "1n",
+            "v(out)",
+            &["--osdi", &libs],
+        ));
+        // Settled transient and independent event shooting at the seam.
+        assert!((orbit.last().unwrap()[1] - 0.10244163).abs() < 1e-6);
     }
 }

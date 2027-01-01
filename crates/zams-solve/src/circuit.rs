@@ -16213,9 +16213,20 @@ impl Circuit {
                 }
             }
             let core = Arc::make_mut(&mut self.core);
-            for (v, limit) in core.tolerances.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
-                *v = v.min(limit);
-            }
+            // Native charge stages mix access currents and dQ/dt. Match
+            // their voltage resolution across a 1 kΩ reference load to
+            // avoid demanding sub-roundoff KCL. Static native devices
+            // retain the tighter 10 kΩ scale for integrated drift on
+            // external coupling capacitors. Honor tighter deck tolerances.
+            let reference = if core.native_storage.contains(&true) {
+                1e3
+            } else {
+                1e4
+            };
+            let [reltol, abstol, vntol] = &mut core.tolerances;
+            *reltol = reltol.min(1e-8);
+            *vntol = vntol.min(1e-12);
+            *abstol = abstol.min(*vntol / reference);
             // ABSTOL and VNTOL select the transient row pattern. Keep a
             // replay's projection and factors separate if that choice flips.
             let previous = core.plans.weak_floating_return.take();
