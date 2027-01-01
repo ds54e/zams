@@ -10292,3 +10292,112 @@ print v(o)
         [1., 0.5, 0.25]
     );
 }
+
+fn recorded_measure(f: &Fixture, body: &str) -> f64 {
+    let card = format!(".meas tran m {body}");
+    let args = ["wave", "meas", "cosim.zwf", "--meas", &card];
+    let report = f.success(&args);
+    assert_eq!(report, f.success(&[&args[..], &["--no-prune"]].concat()));
+    report
+        .split_once(r#""m":"#)
+        .unwrap()
+        .1
+        .split('}')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn wave_meas_tracks_cosim_pin_jumps_and_analog_crossings() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("ramp.sp"),
+        "ramp into an a2d pin; the threshold (2/3 V) is crossed at 500 ns
+Vin in 0 PWL(0 0 750n 1)
+Vdd vdd 0 1
+R1 in 0 1k
+.tran 100n 1u
+.end
+",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("d.sv"),
+        "`timescale 1ps/1ps\nmodule dut(input wire cmp); endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("p.json"),
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},
+ "ports":{"a2d":[{"port":"cmp","node":"in"}]}}}"#,
+    )
+    .unwrap();
+    let results = ["1", "4", "8"].map(|workers| {
+        f.success(&[
+            "cosim",
+            "ramp.sp",
+            "d.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "p.json",
+            "--probe",
+            "v(in)",
+            "--threads",
+            workers,
+        ]);
+        let values = [
+            ("when d(cmp)=0.5 rise=1", 500e-9),
+            ("avg d(cmp)", 0.5),
+            ("max d(cmp)", 1.),
+            (
+                "trig d(cmp) val=0.5 rise=1 targ v(in) val=0.9 rise=1",
+                175e-9,
+            ),
+            ("find v(in) when d(cmp)=0.5 rise=1", 2. / 3.),
+            ("when v(in)=0.5 rise=1", 375e-9),
+        ]
+        .map(|(card, expected)| {
+            let value = recorded_measure(&f, card);
+            assert!(
+                (value - expected).abs() <= 1e-12 * expected,
+                "{card}: {value}"
+            );
+            value.to_bits()
+        });
+        (values, fs::read(f.0.join("cosim.zwf")).unwrap())
+    });
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+}
+
+#[test]
+fn wave_meas_preserves_digital_bit_case_and_both_limits() {
+    let f = Fixture::new();
+    let mut wave = zams_cli::zwf::Writer::new(
+        fs::File::create(f.0.join("cosim.zwf")).unwrap(),
+        &["time_s".into(), "d(Bus[3])".into(), "v(in)".into()],
+    )
+    .unwrap();
+    for row in [[0., 1., 0.5], [1., 1., 0.5], [1., 0., 0.5], [4., 0., 0.5]] {
+        wave.row(&row).unwrap();
+    }
+    wave.finish().unwrap();
+    assert_eq!(recorded_measure(&f, "avg d(Bus[3])"), 0.25);
+    assert_eq!(recorded_measure(&f, "when D(Bus[3])=0.5 fall=1"), 1.);
+    assert_eq!(recorded_measure(&f, "when v(in)=d(Bus[3]) rise=1"), 1.);
+    assert_eq!(
+        f.run(&[
+            "wave",
+            "meas",
+            "cosim.zwf",
+            "--meas",
+            "tran x max d(bus[3])"
+        ])
+        .status
+        .code(),
+        Some(3)
+    );
+}

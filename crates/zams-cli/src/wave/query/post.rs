@@ -43,6 +43,25 @@ pub(super) fn probe_label(label: &str) -> Option<String> {
         .map(|signal| signal.label())
 }
 
+// A recorded SV pin is a literal, case-sensitive column, including any
+// hierarchy and bit select. It has no corresponding analog circuit unknown.
+fn measurement_probe(text: &str, analysis: &str) -> Result<crate::probe_core::Signal> {
+    if let Some(pin) = text
+        .strip_prefix("d(")
+        .or_else(|| text.strip_prefix("D("))
+        .and_then(|pin| pin.strip_suffix(')'))
+    {
+        let pin = pin.trim();
+        crate::deck::probe::validate_name(pin, "digital pin")?;
+        return Ok(crate::probe_core::Signal {
+            probe: crate::deck::Probe::Device(format!("d({pin})")),
+            negative: None,
+            component: crate::probe_core::Component::Real,
+        });
+    }
+    Measure::probe(text, analysis, &terminal_name, &terminal_name)
+}
+
 fn open_probes(file: File, wanted: &[String]) -> io::Result<Recording> {
     Recording::open_filtered_by(
         file,
@@ -258,14 +277,21 @@ pub(super) fn run(
             env.insert("temp".into(), temp);
             env.insert("temper".into(), temp);
         }
-        let spec = Measure::parse(body, terminal_name, terminal_name, |s| {
-            if matches!(temperature, RunTemperature::Mixed) && references_temperature(s) {
-                return Err(
-                    "temper requires a common operating temperature across cosim islands".into(),
-                );
-            }
-            crate::front::measurement_value(s, &env, None, crate::expr::measurement_scalar)
-        })?;
+        let spec = Measure::parse_operands(
+            body,
+            |_, _| {
+                |_, _, s| {
+                    if matches!(temperature, RunTemperature::Mixed) && references_temperature(s) {
+                        return Err(
+                            "temper requires a common operating temperature across cosim islands"
+                                .into(),
+                        );
+                    }
+                    crate::front::measurement_value(s, &env, None, crate::expr::measurement_scalar)
+                }
+            },
+            measurement_probe,
+        )?;
         if spec.analysis != "tran" {
             return Err("wave meas requires a transient measurement".into());
         }

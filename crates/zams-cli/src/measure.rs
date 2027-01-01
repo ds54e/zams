@@ -166,7 +166,12 @@ impl WhenRhs {
     ) -> Result<Self> {
         // Preserve case-sensitive island names in a direct probe, just as
         // on the left side. General SPICE expressions fold identifiers.
-        if text.starts_with('@') || par_body(text).is_some() || Signal::supports(text, "tran") {
+        if text.starts_with('@')
+            || par_body(text).is_some()
+            || Signal::supports(text, "tran")
+            || text.starts_with("d(")
+            || text.starts_with("D(")
+        {
             if let Ok(signal) = probe(text) {
                 return Ok(Self {
                     signal: Some(signal),
@@ -678,16 +683,7 @@ impl Measure {
                     component: Component::Real,
                 });
             }
-            if s.contains('@') {
-                if let Observable::Device { device, param } = Observable::parse(s)? {
-                    return Ok(Signal {
-                        probe: Probe::Device(format!("@{}[{param}]", branch(&device))),
-                        negative: None,
-                        component: Component::Real,
-                    });
-                }
-            }
-            Signal::parse(s, analysis, &node, &branch)
+            Self::probe(s, analysis, &node, &branch)
         })?;
         let mut par = Expressions::default();
         for (slot, signal) in spec.kind.signals_mut().into_iter().enumerate() {
@@ -774,7 +770,25 @@ impl Measure {
         )
     }
 
-    fn parse_operands<F>(
+    pub(super) fn probe(
+        s: &str,
+        analysis: &str,
+        node: &impl Fn(&str) -> String,
+        branch: &impl Fn(&str) -> String,
+    ) -> Result<Signal> {
+        if s.contains('@') {
+            if let Observable::Device { device, param } = Observable::parse(s)? {
+                return Ok(Signal {
+                    probe: Probe::Device(format!("@{}[{param}]", branch(&device))),
+                    negative: None,
+                    component: Component::Real,
+                });
+            }
+        }
+        Signal::parse(s, analysis, node, branch)
+    }
+
+    pub(super) fn parse_operands<F>(
         s: &str,
         bind: impl FnOnce(&str, &str) -> F,
         operand: impl Fn(&str, &str) -> Result<Signal>,
