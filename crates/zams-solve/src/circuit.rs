@@ -23038,6 +23038,7 @@ impl Circuit {
             let transient = matches!(eq, Equation::Transient(..));
             let mut prev_norm = None;
             let mut refined_dc = false;
+            let mut refined_cuts = false;
             let mut jump_anchor = Vec::new();
             let mut last_delta = None;
             let mut rail_currents = Vec::<RailCurrent>::new();
@@ -24009,6 +24010,27 @@ impl Circuit {
                         &sample_history,
                         stop,
                     );
+                    // In a nearly floating diode network the absolute
+                    // solve can lose the voltage division even at a balanced
+                    // point. Retry in correction coordinates before abandoning
+                    // a stalled search. Require both a strict physical check
+                    // and a small undamped correction at the refined point.
+                    if !refined_cuts
+                        && check_update
+                        && !w.limited
+                        && alpha == 1.
+                        && terms.clean()
+                        && !self.traits().osdi
+                        && !self.core.diodes.is_empty()
+                        && (search.is_err() || (iter > 0 && y == x) || iter >= 12)
+                        && self.dc_converged(t, x, terms, w, dc::ResidualCheck::Strict)
+                    {
+                        dc::check_stop(stop)?;
+                        refined_cuts = true;
+                        if let Some(root) = dc::refine_diode_cuts(self, t, x, plan, terms, w)? {
+                            return Ok(Break((root, metrics)));
+                        }
+                    }
                     // A line search can round back to x or exhaust its
                     // backtracks before the plateau probe. The watchdog
                     // retains the full undamped update in rhs. An unchanged

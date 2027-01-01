@@ -794,6 +794,49 @@ fn corrected(value: f64, delta: f64) -> f64 {
     }
 }
 
+// A weakly coupled group has a well determined internal voltage
+// distribution, but its offset is controlled only by crossing currents.
+// Use the endpoint audit's branch sums for Newton as well. This keeps
+// the small derivative and residual together under row equilibration.
+pub(super) fn refine_diode_cuts(
+    c: &Circuit,
+    t: f64,
+    candidate: &[f64],
+    backend: &Backend,
+    terms: DcTerms,
+    w: &mut Workspace,
+) -> Result<Option<Vec<f64>>> {
+    let Ok(forest) = voltage_forest::VoltageForest::new(c, t, terms) else {
+        return Ok(None);
+    };
+    let mut x = candidate.to_vec();
+    w.mode = DC_MODE;
+    for _ in 0..6 {
+        w.stamp(c, t, &x, Equation::Dc(terms));
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
+        }
+        if w.limited || !c.dc_converged(t, &x, terms, w, ResidualCheck::Strict) {
+            break;
+        }
+        let Some((a, b)) = dc_root::correction_rows(c, t, terms, &x, w, &forest) else {
+            break;
+        };
+        let Some((mut trial, _)) = dc_linear_solve(&a, &b, backend, w.workers) else {
+            break;
+        };
+        for (d, &v) in trial.iter_mut().zip(&x) {
+            *d = corrected(v, *d);
+        }
+        if c.small_update(&x, &trial) && c.dc_converged(t, &trial, terms, w, ResidualCheck::Strict)
+        {
+            return Ok(Some(trial));
+        }
+        x = trial;
+    }
+    Ok(None)
+}
+
 fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |s, &a| detmath::hypot(a, s))
 }

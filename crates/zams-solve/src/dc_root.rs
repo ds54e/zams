@@ -779,6 +779,15 @@ fn cuts(
             sets.join(a.0.min(n), b.0.min(n));
         }
     }
+    // A conducting junction can be internal to the strong group too.
+    // Leave reverse junctions on the boundary even when a branch-form
+    // series resistor contributes no diagonal conductance at its pin.
+    for d in &c.core.diodes {
+        let (v, _, g) = d.operating_point(x);
+        if v > 0. && g > detmath::sqrt(f64::EPSILON) * peak(d.p).max(peak(d.n)) {
+            sets.join(d.p.0.min(n), d.n.0.min(n));
+        }
+    }
     // Preserve general port, merged and delay equations verbatim.
     for &(a, b) in &c.core.shorts {
         sets.join(n, a.0.min(n));
@@ -1000,6 +1009,30 @@ fn cuts(
                     .all(|v| v.abs() <= detmath::sqrt(f64::EPSILON) * scale))
     });
     groups
+}
+
+pub(super) fn correction_rows(
+    c: &Circuit,
+    t: f64,
+    terms: DcTerms,
+    x: &[f64],
+    w: &mut Workspace,
+    forest: &VoltageForest,
+) -> Option<(Matrix, Vec<f64>)> {
+    let mut groups = cuts(c, t, terms, x, w, forest)
+        .into_iter()
+        .filter(|cut| !cut.crossing.tangent.is_empty())
+        .peekable();
+    groups.peek()?;
+    let mut a = w.matrix.clone();
+    let mut b = w.newton_scratch.flow.r.clone();
+    for cut in groups {
+        let i = cut.nodes[0];
+        let row = cut.crossing;
+        a.replace_row(i, row.tangent.into_iter().collect());
+        b[i] = row.external + row.tail;
+    }
+    Some((a, b))
 }
 
 fn charge_row(cap: &Matrix, nodes: &[usize]) -> Row {

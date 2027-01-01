@@ -352,3 +352,57 @@ fn coarse_sweeps_stay_off_the_middle_schmitt_branch() {
         }
     }
 }
+
+#[test]
+fn weak_cells_share_reverse_bias_in_unshunted_pv_strings() {
+    use std::fmt::Write;
+    for (cells, modules, rs) in [(2, 4, "0.1"), (2, 12, "0.1"), (4, 4, "0.01"), (3, 8, "0.1")] {
+        let mut deck = String::from(".subckt mod n p\n");
+        let mut a = "n".to_owned();
+        for k in 0..cells {
+            let weak = k + 1 == cells;
+            let b = if weak {
+                "p".to_owned()
+            } else {
+                format!("m{k}")
+            };
+            let current = if weak { 7.9 } else { 8. };
+            writeln!(
+                deck,
+                "I{k} {a} j{k} {current}\nD{k} j{k} {a} pv\nRS{k} j{k} {b} 5m"
+            )
+            .unwrap();
+            a = b;
+        }
+        deck.push_str("DB n p byp\n.ends\n");
+        let mut left = "0".to_owned();
+        for m in 0..modules {
+            let right = if m + 1 == modules {
+                "out".to_owned()
+            } else {
+                format!("s{}", m + 1)
+            };
+            writeln!(deck, "X{m} {left} {right} mod").unwrap();
+            left = right;
+        }
+        write!(
+            deck,
+            "RL out 0 0.05\n.model pv d is=1e-10 n=1.1\n.model byp d is=1e-14 rs={rs}\n.op"
+        )
+        .unwrap();
+        let csv = run(&deck, &["op", "case.sp"], 0);
+        let mut lines = csv.lines();
+        let names = lines.next().unwrap();
+        let row = lines.next().unwrap();
+        let voltage = |name: &str| {
+            let col = names.split(',').position(|n| n == name).unwrap();
+            row.split(',').nth(col).unwrap().parse::<f64>().unwrap()
+        };
+        let out = voltage("v(out)");
+        assert!((out - 7.9 * 0.05).abs() < 1e-9, "{out}");
+        for m in 1..modules {
+            let v = voltage(&format!("v(s{m})"));
+            assert!((v - out * m as f64 / modules as f64).abs() < 1e-6, "{v}");
+        }
+    }
+}
