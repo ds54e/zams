@@ -42,7 +42,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-**FastLZ `fastlz.c` and `fastlz.h` (MIT)**
+**FastLZ 0.1.0 `fastlz.c` and `fastlz.h` (MIT)**
 
 ```text
 FastLZ - lightning-fast lossless compression library
@@ -70,7 +70,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-**LZ4 `lz4.c` and `lz4.h` (BSD-2-Clause)**
+**LZ4 1.7.1 `lz4.c` and `lz4.h` (BSD-2-Clause)**
 
 ```text
 LZ4 - Fast LZ compression algorithm
