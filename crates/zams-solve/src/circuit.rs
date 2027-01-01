@@ -742,6 +742,7 @@ pub(crate) struct ChargeKnee {
     pub(crate) terminals: [Node; 2],
     voltage: f64,
     rising: bool,
+    pub(crate) isolate: bool,
 }
 
 /// Quantity compared across a discrete predicate in a behavioral law.
@@ -780,7 +781,8 @@ struct ChargeModel {
     switched_diffusion: Vec<Node>,
     diffusion_rows: Vec<bool>,
     diffusion_plates: BTreeMap<usize, Vec<Node>>,
-    corners: Vec<(Node, Node, f64)>,
+    corners: Vec<(Node, Node, f64, bool)>,
+    has_isolated_knees: bool,
     lin: Matrix,
     floating_plate: Vec<bool>,
     delta_newton: bool,
@@ -4613,7 +4615,18 @@ impl CircuitBuilder {
                 validate_initial_stamp(&*dev.0, &self.init)?;
             }
             if dev.0.has_nonlinear_charge() {
-                dev.0.charge_corners(&mut corners);
+                let mut knots = Vec::new();
+                dev.0.charge_corners(&mut knots);
+                corners.extend(knots.into_iter().map(|(p, n, v)| {
+                    // A voltage chord can miss a flat branch entirely.
+                    // Even with a parallel linear term, a guarded nonlinear
+                    // law need not follow the chord on either side.
+                    let isolate = dev.0.behavioral_source().is_some()
+                        || [false, true]
+                            .into_iter()
+                            .any(|side| dev.0.outgoing_capacitance(v, side) == Some(0.));
+                    (p, n, v, isolate)
+                }));
                 for (r, &i) in nodes.iter().enumerate() {
                     // Q(t) contributes to LTE even with no structural dQ/dx.
                     if !dev.0.is_time_invariant() && i != GROUND {
@@ -4638,7 +4651,7 @@ impl CircuitBuilder {
         }
         if corners
             .iter()
-            .any(|&(p, n, v)| !valid(p) || !valid(n) || !v.is_finite())
+            .any(|&(p, n, v, _)| !valid(p) || !valid(n) || !v.is_finite())
         {
             return Err(error("invalid charge corner"));
         }
@@ -4743,6 +4756,7 @@ impl CircuitBuilder {
             switched_diffusion,
             diffusion_rows,
             diffusion_plates,
+            has_isolated_knees: corners.iter().any(|k| k.3),
             corners,
         };
         // Both pins survive until after sorting, including opposite
@@ -14314,6 +14328,19 @@ impl Workspace {
                     #[cfg(any(test, feature = "profiling-counters"))]
                     let _scatter =
                         (!devices.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
+                    if circuit.has_isolated_charge_knees() && self.native.is_none() {
+                        // Cancel k*Q against the history before adding the
+                        // resistive residual. On a plateau there is no k*C
+                        // on the diagonal to attenuate a lost KCL bit.
+                        let charge = &mut self.newton_scratch.charge;
+                        charge.resize(self.rhs.len(), 0.);
+                        charge.fill(0.);
+                        scatter_charge(entries, charge);
+                        for (i, b) in self.rhs.iter_mut().enumerate() {
+                            *b += charge[i] + history.get(i).copied().unwrap_or(0.);
+                        }
+                        return;
+                    }
                     if mos_delta {
                         // Preserve the full charge scatter order, even for
                         // junctions with coincident pins or merged rows.
@@ -18441,6 +18468,10 @@ impl Circuit {
             .any(|&(j, _)| j != i && first[j] != last[j])
     }
 
+    pub(crate) fn has_isolated_charge_knees(&self) -> bool {
+        self.core.q.has_isolated_knees
+    }
+
     // Overshoot relative to the distance from the start to the knee.
     // The largest overshoot corresponds to the first knot on the chord.
     // Ignore roundoff at the start so a landed knot cannot retrigger.
@@ -18451,36 +18482,45 @@ impl Circuit {
     ) -> impl Iterator<Item = (f64, ChargeKnee)> + 'a {
         // The builder records only nonlinear device knees. Check their
         // storage representatives after any ideal-short projection.
-        self.core.q.corners.iter().filter_map(move |&(p, n, knee)| {
-            if ![p, n]
-                .into_iter()
-                .map(|pin| self.residual_row(pin))
-                .any(|row| row != GROUND && self.device_storage(row.0))
-            {
-                return None;
-            }
-            let v0 = voltage(first, p) - voltage(first, n);
-            let v1 = voltage(last, p) - voltage(last, n);
-            let eps = 32. * f64::EPSILON * knee.abs().max(v0.abs()).max(v1.abs());
-            if (v0 - knee).abs() <= eps {
-                return None;
-            }
-            let excess = if (v1 - knee).abs() <= eps {
-                0.
-            } else {
-                let excess = (v1 - knee) / (knee - v0);
-                (excess > 0.).then_some(excess)?
-            };
-            Some((
-                excess,
-                ChargeKnee {
-                    terminals: [p, n],
-                    voltage: knee,
-                    // Continuing across the knee is only the initial guess.
-                    rising: v0 < knee,
-                },
-            ))
-        })
+        self.core
+            .q
+            .corners
+            .iter()
+            .filter_map(move |&(p, n, knee, isolate)| {
+                if ![p, n]
+                    .into_iter()
+                    .map(|pin| self.residual_row(pin))
+                    .any(|row| row != GROUND && self.device_storage(row.0))
+                {
+                    return None;
+                }
+                let v0 = voltage(first, p) - voltage(first, n);
+                let v1 = voltage(last, p) - voltage(last, n);
+                let eps = if isolate {
+                    0.
+                } else {
+                    32. * f64::EPSILON * knee.abs().max(v0.abs()).max(v1.abs())
+                };
+                if (v0 - knee).abs() <= eps {
+                    return None;
+                }
+                let excess = if (v1 - knee).abs() <= eps {
+                    0.
+                } else {
+                    let excess = (v1 - knee) / (knee - v0);
+                    (excess > 0.).then_some(excess)?
+                };
+                Some((
+                    excess,
+                    ChargeKnee {
+                        terminals: [p, n],
+                        voltage: knee,
+                        // Continuing across the knee is only the initial guess.
+                        rising: v0 < knee,
+                        isolate,
+                    },
+                ))
+            })
     }
     #[inline]
     pub(crate) fn has_diffusion(&self) -> bool {

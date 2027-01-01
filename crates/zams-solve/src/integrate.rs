@@ -8752,7 +8752,9 @@ impl Simulator {
                     // slope, so try it once before cutting the interval.
                     let retry_euler = method == Method::TrBdf2
                         && !noise_restart
-                        && self.config.method == Method::Gear2
+                        && (self.config.method == Method::Gear2
+                            || (self.adaptive_analog()
+                                && self.circuit.has_isolated_charge_knees()))
                         && !retry_bias;
                     let retry_end = cutback();
                     // Retry the original interval only after the normal
@@ -8777,7 +8779,11 @@ impl Simulator {
                     } else if retry_bias {
                         prediction = Prediction::Off;
                     } else if retry_euler {
-                        method = Method::Gear2;
+                        method = if self.config.method == Method::Gear2 {
+                            Method::Gear2
+                        } else {
+                            Method::BackwardEuler
+                        };
                         bracket = None;
                     } else {
                         let retry_end = retry_end.unwrap();
@@ -8816,23 +8822,30 @@ impl Simulator {
             // smooth drive. Land on it before publishing a multistep current
             // and restart on the outgoing segment as at a source corner.
             let mut knees = Vec::new();
-            let charge_corner =
-                if charge_control && matches!(method, Method::SpiceTrap | Method::Gear2) {
-                    let _crossings = Integrate::ChargeCrossings.enter();
-                    self.circuit
-                        .charge_crossings(&first, &last)
-                        .inspect(|&(excess, knee)| {
-                            // Only an endpoint at the knot needs an explicit side.
-                            // Past it (e.g. at the step floor), use the actual slope.
-                            if excess == 0. {
-                                knees.push(knee);
-                            }
-                        })
-                        .max_by(|a, b| a.0.total_cmp(&b.0))
-                } else {
-                    None
-                };
-            if let Some((excess, corner)) = charge_corner {
+            let track_knees = charge_control && matches!(method, Method::SpiceTrap | Method::Gear2);
+            let charge_corner = if track_knees
+                || (self.adaptive_analog() && self.circuit.has_isolated_charge_knees())
+            {
+                let _crossings = Integrate::ChargeCrossings.enter();
+                self.circuit
+                    .charge_crossings(&first, &last)
+                    .filter(|(_, k)| track_knees || k.isolate)
+                    .inspect(|&(excess, knee)| {
+                        // Only an endpoint at the knot needs an explicit side.
+                        // Past it (e.g. at the step floor), use the actual slope.
+                        if excess == 0. {
+                            knees.push(knee);
+                        }
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+            } else {
+                None
+            };
+            // On a flat segment the voltage can jump at constant charge.
+            // Isolate the crossing in time and transfer the remaining charge
+            // with a one-step formula, without the incoming current history.
+            let isolate = charge_corner.is_some_and(|(_, k)| k.isolate) && self.adaptive_analog();
+            if let Some((excess, corner)) = charge_corner.filter(|_| !isolate) {
                 // Just short of a knot, another chord can make h so small
                 // that rounding Q alone spoils (Q_new - Q_old) / h. Only
                 // the two plates of the selected knee constrain this retry.
@@ -8874,7 +8887,7 @@ impl Simulator {
                         continue;
                     }
                 }
-            } else if let Some((_, high, excess)) = knee {
+            } else if let Some((_, high, excess)) = knee.filter(|_| !isolate) {
                 // The reintegrated endpoint is still before the first knee.
                 knee_bracket = Some((end, high, excess));
                 end = if high - end <= landing_tol {
@@ -8932,27 +8945,29 @@ impl Simulator {
                     && c.derivative_steps(self.time, &first, end, &last)
                         .next()
                         .is_some());
-            // Resolve a smooth transition on the configured method.
-            // Only a true jump needs the short Euler transfer below.
-            let refine = h > self.behavioral_step_resolution()
-                && (impulse
-                    || (check_steps
-                        && !self.sampled_clock
-                        && c.unresolved_switch_band(&first, &last)));
-            if refine || (impulse && !euler) {
-                if refine {
-                    end = self.time.midpoint(end);
-                } else {
-                    method = Method::BackwardEuler;
+            // Resolve smooth switch transitions on the configured method.
+            let refine_switch = check_steps
+                && !self.sampled_clock
+                && h > self.behavioral_step_resolution()
+                && c.unresolved_switch_band(&first, &last);
+            if impulse || isolate || refine_switch {
+                let resolution = self.behavioral_step_resolution();
+                if h > resolution || !euler {
+                    if h > resolution {
+                        end = self.time.midpoint(end);
+                    }
+                    if isolate || h <= resolution {
+                        method = Method::BackwardEuler;
+                    }
+                    bracket = None;
+                    self.stats.rejected += 1;
+                    self.stats.rejection_reasons.other += 1;
+                    scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                    continue;
                 }
-                bracket = None;
-                self.stats.rejected += 1;
-                self.stats.rejection_reasons.other += 1;
-                scratch.recycle_trial(&self.circuit, &self.config, stage, last);
-                continue;
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (escaping || impulse || junction_start) && euler;
+            let waive_lte = (escaping || impulse || junction_start || isolate) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 // Save the converged candidate before the retry changes end,

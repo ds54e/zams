@@ -2656,6 +2656,51 @@ impl DeviceEval for Behavior {
     fn has_nonlinear_charge(&self) -> bool {
         self.dynamic || !self.derivatives.is_empty()
     }
+    fn charge_corners(&self, corners: &mut Vec<(Node, Node, f64)>) {
+        let &[p, n] = self.nodes.as_slice() else {
+            return;
+        };
+        if !self.dynamic || !self.is_time_invariant() || !self.expr.is_continuous_expr() {
+            return;
+        }
+        // Locate affine guards even inside a nonlinear charge expression.
+        let mut guards = Vec::new();
+        crate::expr::knots::thresholds(&self.expr, &mut guards, &mut Vec::new());
+        for guard in guards.iter().filter(|g| affine_law(g)) {
+            let (offset, gain) = guard.eval(&[0., 0.], 0., 0);
+            if gain == 0. {
+                continue;
+            }
+            let knee = -offset / gain;
+            if knee.is_finite() {
+                let left = self.outgoing_capacitance(knee, false);
+                let right = self.outgoing_capacitance(knee, true);
+                if left.is_some() && right.is_some() && left != right {
+                    corners.push((p, n, knee));
+                }
+            }
+        }
+    }
+
+    fn outgoing_capacitance(&self, knee: f64, rising: bool) -> Option<f64> {
+        let &[p, n] = self.nodes.as_slice() else {
+            return None;
+        };
+        if !self.dynamic || !self.is_time_invariant() || !self.expr.is_continuous_expr() {
+            return None;
+        }
+        // Only a law of the plate voltage has a scalar capacitance.
+        let mut ports = Vec::new();
+        if collect_voltage_ports(&mut self.expr.clone(), &self.nodes, &mut ports).is_none()
+            || ports.iter().any(|&pair| pair != (p, n) && pair != (n, p))
+        {
+            return None;
+        }
+        let sign = if rising { 1. } else { -1. };
+        let slope = sign * self.expr.time_path(&[knee, 0.], 0., &[sign, 0.]).1;
+        slope.is_finite().then_some(slope)
+    }
+
     fn derivative_input(&self, col: usize) -> bool {
         self.derivatives.iter().any(|(_, arg)| arg.reads_input(col))
     }

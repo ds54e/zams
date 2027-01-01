@@ -3626,3 +3626,86 @@ V2 s 0 SIN(1 10m 7meg)
         }
     }
 }
+
+#[test]
+fn flat_charge_transitions_restart_on_the_algebraic_segment() {
+    let run = |deck: &str, [flag, value]: [&str; 2]| {
+        let d = Deck::new(deck);
+        let simulate = |threads| {
+            let text = output(d.run("sim", &[flag, value, "--threads", threads, "--json"]));
+            super::serial_provenance(&text)
+        };
+        // Include the trajectory hash as well as the full-precision measurements.
+        let one = simulate("1");
+        assert_eq!(one, simulate("4"));
+        assert_eq!(one, simulate("8"));
+        json::parse(&one)
+    };
+    let ramp = "1 V/us ramp, 1 kohm, 1 nF up to 5 V and no capacitance above
+V1 a 0 PWL(0 0 10u 10)
+R1 a b 1k
+C1 b 0 Q='1n*min(v(b),5)'
+.tran 100n 10u
+.meas tran v4 find v(b) at=4u
+.meas tran v8 find v(b) at=8u
+.end
+";
+    let falling = ramp
+        .replace("0 0 10u 10", "0 10 10u 0")
+        .replace("min(v(b),5)", "max(x-5,0)");
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        for (deck, fall) in [(ramp, false), (falling.as_str(), true)] {
+            let report = run(deck, ["--method", method]);
+            let m = &report["runs"].array()[0]["measurements"];
+            let v4 = 3. + (-4_f64).exp();
+            let expected = if fall { 10. - v4 } else { v4 };
+            let tol = if method == "be" { 0.003 } else { 0.0003 };
+            assert!((m["v4"].number() - expected).abs() < tol);
+            assert!((m["v8"].number() - if fall { 2. } else { 8. }).abs() < 1e-10);
+        }
+    }
+
+    let bridge = "400 V half bridge, Coss with a guarded square root
+Vin in 0 400
+Vg1 g1 0 PULSE(0 1 1u 10n 10n 3u 10u)
+Vg2 g2 0 PULSE(0 1 5u 10n 10n 4u 10u)
+S1 in sw g1 0 sm
+S2 sw 0 g2 0 sm
+Ca in sw Q='40n*(sqrt(1+max(v(in,sw),0)/5)-1)'
+Cb sw 0 Q='40n*(sqrt(1+max(v(sw),0)/5)-1)'
+Da sw in db
+Db 0 sw db
+L1 sw o 50u
+Co o 0 10u ic=130
+Ro o 0 50
+.model db d(is=1e-12 rs=0.05)
+.model sm sw(vt=0.5 vh=0.1 ron=0.1 roff=10meg)
+.tran 10n 100u uic
+.meas tran vo avg v(o) from=90u to=100u
+.end
+";
+    for method in ["trap", "gear"] {
+        let report = run(bridge, ["--method", method]);
+        let vo = report["runs"].array()[0]["measurements"]["vo"].number();
+        assert!((vo - 160.42).abs() < 0.05, "{method}: {vo}");
+    }
+
+    let linear = bridge
+        .replace("v(in,sw),0)/5)-1)", "v(in,sw),0)/5)-1)+1p*v(in,sw)")
+        .replace("v(sw),0)/5)-1)", "v(sw),0)/5)-1)+1p*v(sw)");
+    let report = run(&linear, ["--method", "gear"]);
+    let vo = report["runs"].array()[0]["measurements"]["vo"].number();
+    assert!((vo - 160.42).abs() < 0.05, "{vo}");
+
+    let sine = "Sinusoidal drive with a charge plateau
+V1 a 0 sin(0 10 100k)
+R1 a b 1k
+C1 b 0 Q='4n*max(v(b),0)'
+.tran 10n 20u
+.meas tran vmin min v(b) from=0 to=20u
+.end
+";
+    let report = run(sine, ["--preset", "mx"]);
+    let min = report["runs"].array()[0]["measurements"]["vmin"].number();
+    assert!((-10.000001..-9.999).contains(&min), "{min}");
+}
