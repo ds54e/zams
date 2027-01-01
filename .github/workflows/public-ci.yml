@@ -452,7 +452,7 @@ jobs:
           ./zams demo
           doctor_out=$(HOME="$(mktemp -d)" ./zams pdk doctor --json || true)
           printf '%s\n' "$doctor_out" |
-            jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
+            jq -e '.schema == "zams.result/3" and .summary.ok == false and .summary.error == "no OSDI engines installed"'
 
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}

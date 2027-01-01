@@ -253,7 +253,7 @@ jobs:
             "$bin" demo
             doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --json || true)
             printf '%s\n' "$doctor_out" |
-              jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
+              jq -e '.schema == "zams.result/3" and .summary.ok == false and .summary.error == "no OSDI engines installed"'
           fi
           "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"
