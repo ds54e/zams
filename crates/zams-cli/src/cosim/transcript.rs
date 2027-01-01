@@ -3,9 +3,7 @@
 //! Noncanonical decimal spellings have an escape so replay is byte-exact.
 use crate::Result;
 
-// Overlong varints never occur in a legacy journal. The versioned journal
-// tags each frame so a control frame cannot be substituted for a public one.
-const FIXED_V4: &[u8] = b"\x80\0F3";
+// A renewal-capable peer tags control and public frames separately.
 const RENEW_V4: &[u8] = b"\x80\0R3";
 const MAX_EXCHANGES: u64 = 1 << 26;
 
@@ -48,8 +46,8 @@ fn varint(mut value: u64, bytes: &mut Vec<u8>) {
 impl Wire {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            pos: if bytes.starts_with(FIXED_V4) || bytes.starts_with(RENEW_V4) {
-                FIXED_V4.len()
+            pos: if bytes.starts_with(RENEW_V4) {
+                RENEW_V4.len()
             } else {
                 0
             },
@@ -69,18 +67,13 @@ impl Wire {
         }
     }
 
-    pub fn enable_renewals(&mut self, fixed_slice: bool) {
+    pub fn enable_renewals(&mut self) {
         debug_assert!(self.bytes.is_empty());
-        self.bytes
-            .extend(if fixed_slice { FIXED_V4 } else { RENEW_V4 });
+        self.bytes.extend(RENEW_V4);
     }
 
     pub fn renewals(&self) -> bool {
-        self.fixed_slice() || self.bytes.starts_with(RENEW_V4)
-    }
-
-    pub fn fixed_slice(&self) -> bool {
-        self.bytes.starts_with(FIXED_V4)
+        self.bytes.starts_with(RENEW_V4)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -374,7 +367,7 @@ mod tests {
     #[test]
     fn renewal_verifies_kind_phase_spelling_and_terminator() -> Result<()> {
         let mut wire = Wire::default();
-        wire.enable_renewals(false);
+        wire.enable_renewals();
         wire.record("015 RENEW", 2, "-31")?;
         for (frame, ending, drive) in [
             ("015", 2, false),
@@ -408,7 +401,7 @@ mod tests {
     #[test]
     fn truncated_and_noncanonical_frames_do_not_supply_replies() -> Result<()> {
         let mut journal = Wire::default();
-        journal.enable_renewals(false);
+        journal.enable_renewals();
         journal.record("00", 1, "10xz")?;
         for n in 0..journal.bytes().len() {
             let mut wire = Wire::from_checkpoint(journal.bytes()[..n].to_vec());
@@ -439,7 +432,7 @@ mod tests {
     fn checkpoint_enforces_grants_and_preserves_four_state_words() -> Result<()> {
         let replay = |frames: &[(&str, &str)]| -> Result<()> {
             let mut journal = Wire::default();
-            journal.enable_renewals(false);
+            journal.enable_renewals();
             for &(frame, reply) in frames {
                 journal.record(frame, 1, reply)?;
             }

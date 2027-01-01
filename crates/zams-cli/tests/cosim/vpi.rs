@@ -39,17 +39,27 @@ fn split_real(mode: &str) {
                     &[&options[..], &backend, &flags].concat(),
                 );
                 if sync == "vpi" {
-                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
+                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP5"));
                 }
                 let other = if sync == "sv" { "vpi" } else { "sv" };
-                let reject = ["--sync", other, "--restart", &id];
-                let out = b.cosim("mixed.sp", &[&options[..], &reject].concat());
-                assert!(!out.status.success());
-                assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-RESTORE-DIVERGED"));
+                let restore = ["--sync", other, "--restart", &id];
+                let restored = format!("{id}-on-{other}");
+                b.recording(
+                    "mixed.sp",
+                    "sar",
+                    &restored,
+                    &[&options[..], &backend, &restore].concat(),
+                );
+                for ext in ["events", "zwf"] {
+                    assert_eq!(
+                        b.bytes(&format!("{id}.{ext}")),
+                        b.bytes(&format!("{restored}.{ext}"))
+                    );
+                }
             }
         }
         for (reader, bin) in &peers {
-            let writer = peers.iter().find(|p| p.0 != *reader).unwrap_or(&peers[0]).0;
+            let writer = reader;
             let flags = [
                 "--sync",
                 "auto",

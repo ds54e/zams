@@ -224,14 +224,7 @@ fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
                     }
                     let name = format!("{mode}-{sync}");
                     let common = ["--mode", mode, "--sync", sync];
-                    let ic = [
-                        "--digital-backend",
-                        "icarus",
-                        "--save-at",
-                        "0ps",
-                        "--save-state",
-                        &name,
-                    ];
+                    let ic = ["--digital-backend", "icarus"];
                     b.recording("dut.sp", "sar", "reference", &[&common[..], &ic].concat());
                     let xe = [
                         "--digital-backend",
@@ -255,6 +248,17 @@ fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
                     assert_eq!(
                         column(&mut wave, "r(vout)")[0].to_bits(),
                         (1.0 - voltage).to_bits()
+                    );
+                    b.recording(
+                        "dut.sp",
+                        "sar",
+                        "saved",
+                        &[
+                            &common[..],
+                            &xe,
+                            &["--save-at", "0ps", "--save-state", &name],
+                        ]
+                        .concat(),
                     );
                     let restore = ["--restart", &name];
                     b.recording(

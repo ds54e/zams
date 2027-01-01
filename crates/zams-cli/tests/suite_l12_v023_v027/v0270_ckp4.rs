@@ -40,7 +40,7 @@ fn files_and_accounting_match_across_worker_counts() {
                     &path,
                 ],
             );
-            assert!(b.bytes(&path).starts_with(b"ZAMSCOSIMCKP4"));
+            assert!(b.bytes(&path).starts_with(b"ZAMSCOSIMCKP5"));
             let resumed = b.ok("resumed", &["--threads", workers, "--restart", &path]);
             for (name, report) in [("saved", saved), ("resumed", resumed)] {
                 for ext in ["events", "fst", "zwf"] {
@@ -87,7 +87,7 @@ fn damaged_images_are_input_errors() {
             String::from_utf8_lossy(&o.stderr)
         );
     };
-    let mut pos = b"ZAMSCOSIMCKP4".len() + 64;
+    let mut pos = b"ZAMSCOSIMCKP5".len() + 64;
     let mut offsets = vec![0, 15, image.len() - 1, image.len() - 128];
     for _ in 0..6 {
         let size = u64::from_le_bytes(image[pos..pos + 8].try_into().unwrap()) as usize;

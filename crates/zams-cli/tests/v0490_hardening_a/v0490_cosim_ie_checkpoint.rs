@@ -1,4 +1,4 @@
-//! Exercise the CLI, actual Icarus exchanges and the portable CKP4 framing.
+//! Exercise the CLI, actual Icarus exchanges and the portable CKP5 framing.
 
 use crate::wave_a::{json, Bench};
 use std::{fs, io::Cursor, ops::Range, process::Output};
@@ -179,7 +179,7 @@ fn invalid_cards_and_crossings_fail_before_writing_a_header() {
 const MAP: &str = include_str!("../cosim/map.json");
 const DECK: &str = include_str!("../cosim/sar.cir");
 const DUT: &str = include_str!("../cosim/sar.sv");
-const MAGIC: &[u8] = b"ZAMSCOSIMCKP4";
+const MAGIC: &[u8] = b"ZAMSCOSIMCKP5";
 
 fn fixture() -> Bench {
     let b = Bench::new();
@@ -302,7 +302,7 @@ fn save_image(b: &Bench, cut: &str) -> Vec<u8> {
     bytes
 }
 
-// The SV fixture uses CKP4 with a 64-byte config key and six framed sections.
+// The SV fixture uses CKP5 with a 64-byte config key and six framed sections.
 fn sections(bytes: &[u8]) -> [Range<usize>; 6] {
     assert!(bytes.starts_with(MAGIC));
     let mut pos = MAGIC.len() + 64;
@@ -404,13 +404,13 @@ fn nested_schemas_and_measurement_lengths_are_checked() {
     );
     let image = save_image(&b, "20");
     let [host, bridge, _, _, wire, branch] = sections(&image);
-    let meas = host.start + 1 + 3 * 8 + 5; // flags, tick/generation/hash, five logic latches
+    let meas = host.start + 1 + 4 * 8 + 5; // flags, tick_fs/tick/generation/hash, five logic latches
     assert!(image[meas + 8..].starts_with(b"ZAMSMEAS"));
     let mut huge = image.clone();
     huge[meas..meas + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     reject_edit(&b, huge, &[], REPLAY, "nested checkpoint length");
     for (offset, phase, reason) in [
-        (MAGIC.len() - 1, INPUT, "CKP4"),
+        (MAGIC.len() - 1, INPUT, "CKP5"),
         (bridge.start + 9, REPLAY, "bridge checkpoint header"),
         (meas + 8, REPLAY, "incompatible checkpoint .meas version"),
         (wire.start, INPUT, "digital checkpoint"),

@@ -436,30 +436,32 @@ pub(super) fn source_inputs(
         inputs.extend(zams_vams::VerylProject::source_files(manifest)?);
         inputs.insert(zams_api::clean_canonicalize(manifest)?);
     }
-    for key in [
-        "--netlist",
-        "-f",
-        "--connect",
-        "--config",
-        "--restart",
-        "--veryl",
-        "--digital-bin",
-        "--parasitics",
-        "--dspf",
-    ] {
-        if let Some(path) = flags
-            .get(key)
-            .and_then(|p| zams_api::clean_canonicalize(Path::new(p)).ok())
-        {
-            inputs.insert(path);
+    if protect_outputs {
+        for key in [
+            "--netlist",
+            "-f",
+            "--connect",
+            "--config",
+            "--restart",
+            "--veryl",
+            "--digital-bin",
+            "--parasitics",
+            "--dspf",
+        ] {
+            if let Some(path) = flags
+                .get(key)
+                .and_then(|p| zams_api::clean_canonicalize(Path::new(p)).ok())
+            {
+                inputs.insert(path);
+            }
         }
-    }
-    {
-        if let Some(path) = env_compat::DIGITAL_BIN
-            .get()
-            .and_then(|p| zams_api::clean_canonicalize(Path::new(&p)).ok())
         {
-            inputs.insert(path);
+            if let Some(path) = env_compat::DIGITAL_BIN
+                .get()
+                .and_then(|p| zams_api::clean_canonicalize(Path::new(&p)).ok())
+            {
+                inputs.insert(path);
+            }
         }
     }
     let project = HdlProject::read(flags, include_dirs)?;

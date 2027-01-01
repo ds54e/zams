@@ -192,12 +192,8 @@ fn psp103_ring_vco_pass_ldo_islands() {
                 &image,
             ];
             let restore = ["--restart", &image];
-            // Opposite directions exercise a fresh SV process across backends.
-            let (writer, reader) = if workers == "1" {
-                (&[][..], &xezim[..])
-            } else {
-                (&xezim[..], &[][..])
-            };
+            let writer = if workers == "1" { &[][..] } else { &xezim[..] };
+            let reader = writer;
             for (phase, args) in [
                 ("save", [writer, &save].concat()),
                 ("restore", [reader, &restore].concat()),

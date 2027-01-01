@@ -740,39 +740,6 @@ fn finish(mut child: Child, result: Result<()>) -> Result<()> {
 }
 
 impl PreparedSv {
-    pub(super) fn checkpoint_command(&self) -> Result<String> {
-        let path = &self.program.path;
-        let resolved = if path.components().count() == 1 {
-            on_path(&path.to_string_lossy()).unwrap_or_else(|| path.clone())
-        } else {
-            path.clone()
-        };
-        let engine = if resolved.is_file() {
-            crate::compile::digest(std::io::BufReader::new(std::fs::File::open(resolved)?))?
-        } else {
-            path.display().to_string()
-        };
-        // Icarus receives a tool path without the Windows verbatim prefix.
-        // Other runners can use the original canonical scratch path.
-        let private = self._dir.0.to_string_lossy();
-        let tool_dir = crate::compile::tool_path(&self._dir.0);
-        let args = self
-            .args
-            .iter()
-            .map(|arg| {
-                let arg = arg.to_string_lossy().replace(private.as_ref(), "<scratch>");
-                if tool_dir.as_ref() != self._dir.0 {
-                    arg.replace(tool_dir.to_string_lossy().as_ref(), "<scratch>")
-                } else {
-                    arg
-                }
-            })
-            .collect::<Vec<_>>();
-        Ok(format!("{engine} {args:?}"))
-    }
-}
-
-impl PreparedSv {
     pub(super) fn is_icarus_harness(&self) -> bool {
         // Only the two compiled SV harnesses take the stop-time plusarg.
         self.harness_stop_fs.is_some() && !self.xezim

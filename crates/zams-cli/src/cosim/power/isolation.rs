@@ -81,7 +81,7 @@ impl Cell {
     }
 
     // Preview the current frame on a copy of the qualification clock.
-    // Only the seal (or its CKP4 replay) can publish history and witnesses.
+    // Only the seal (or its CKP5 replay) can publish history and witnesses.
     fn evaluate(&self, now: u64, state: DomainState, bits: &[Logic]) -> (Filter, Logic, Exit) {
         let mut filter = self.filter;
         let raw = bits[self.offset];

@@ -9,8 +9,8 @@ use zams_cli::zwf::Reader;
 #[path = "support/executable.rs"]
 mod executable;
 
-#[path = "support/ckp4.rs"]
-mod ckp4;
+#[path = "support/ckp5.rs"]
+mod ckp5;
 
 #[path = "support/test_dir.rs"]
 mod test_dir;
@@ -5897,7 +5897,17 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
             );
             run("resume", &["--restart", &state]);
             if *backend == "xezim" {
-                run("cross", &["--restart", &format!("icarus-{threads}.ckpt")]);
+                let cross = b.cosim(
+                    deck,
+                    &[
+                        &common[..],
+                        &["--restart", &format!("icarus-{threads}.ckpt")],
+                    ]
+                    .concat(),
+                );
+                assert_eq!(cross.status.code(), Some(3));
+                assert!(String::from_utf8_lossy(&cross.stderr)
+                    .contains("peer_sha256 mismatch (backend)"));
             }
         }
     }
@@ -6653,6 +6663,12 @@ fn check_sar_peers(
             cmd.args(["--save-at", "20ps", "--save-state", &format!("{name}.ckp")]);
         }
         let output = cmd.output().unwrap();
+        if from.is_some_and(|src| src != name) {
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "{mode} {id}: {err}");
+            assert!(err.contains("COSIM-RESTORE-DIVERGED"), "{mode} {id}: {err}");
+            return Vec::new();
+        }
         if from.is_none() {
             let err = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -6695,14 +6711,15 @@ fn check_sar_peers(
                 name if name.starts_with("celox") => "celox",
                 name => name,
             };
-            ckp4::common(&image, backend).0
+            ckp5::common(&image, backend).0
         };
         assert!(common(name) == common("icarus"), "{name} checkpoint");
     }
     for &name in peers {
         for &src in peers {
-            if src != name {
-                assert_eq!(run(name, Some(src)), reference, "{mode} {src} -> {name}");
+            let result = run(name, Some(src));
+            if src == name {
+                assert_eq!(result, reference, "{mode} {src} -> {name}");
             }
         }
     }
@@ -6723,23 +6740,12 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
     peers.extend(["veryl", "celox", "cmd"]);
     let empty = b.0.join("empty");
     fs::create_dir(&empty).unwrap();
-    check_sar_peers(&b, "event", &peers, |cmd, name, restoring| {
+    check_sar_peers(&b, "event", &peers, |cmd, name, _| {
         match name {
             "veryl" => {
                 cmd.env("PATH", &empty);
-                if restoring {
-                    cmd.args([
-                        "--veryl",
-                        "sar.veryl",
-                        "--digital-backend",
-                        name,
-                        "--digital-bin",
-                    ])
-                    .arg(&mock);
-                } else {
-                    // Infer the project from the deck and use the common runner override.
-                    cmd.env("ZAMS_DIGITAL_BIN", &mock);
-                }
+                // Resolve the same implicit project on save and replay.
+                cmd.env("ZAMS_DIGITAL_BIN", &mock);
             }
             "celox" => {
                 cmd.env("PATH", &empty)
@@ -6843,7 +6849,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
     assert!(
         !mismatch.status.success()
             && error.contains("COSIM-RESTORE-DIVERGED")
-            && error.contains("expected drives"),
+            && error.contains("backend"),
         "{error}"
     );
     assert!(!b.0.join("bad.zwf").exists() && !b.0.join("bad.events").exists());

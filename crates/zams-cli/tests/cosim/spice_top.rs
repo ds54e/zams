@@ -238,7 +238,7 @@ fn matrix(case: Case, cut: u64) {
             );
             (stdout, stderr)
         };
-        for (i, writer) in peers.iter().enumerate() {
+        for writer in &peers {
             let tag = format!("{}-{threads}", writer.0);
             simulate(&format!("cold-{tag}"), writer, &[]);
 
@@ -257,9 +257,9 @@ fn matrix(case: Case, cut: u64) {
                 "{tag}: {stderr}"
             );
             let bytes = b.bytes(&image);
-            assert!(bytes.starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
-            // CKP4 records the producer even for a portable wire journal.
-            let (common, digest) = super::ckp4::common(&bytes, writer.0);
+            assert!(bytes.starts_with(b"ZAMSCOSIMCKP5"));
+            // CKP5 records the producer even for a portable wire journal.
+            let (common, digest) = super::ckp5::common(&bytes, writer.0);
             assert!(saved
                 .lines()
                 .any(|line| line.strip_prefix("branch.peer_sha256=") == Some(digest)));
@@ -269,7 +269,7 @@ fn matrix(case: Case, cut: u64) {
                 checkpoint = Some(common);
             }
 
-            let reader = &peers[(i + 1) % peers.len()];
+            let reader = writer;
             let (resumed, _) = simulate(
                 &format!("restore-{tag}-on-{}", reader.0),
                 reader,

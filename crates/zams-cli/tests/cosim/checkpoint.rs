@@ -74,7 +74,7 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
             &cold,
         );
         let bytes = b.bytes(&state);
-        assert!(bytes.starts_with(b"ZAMSCOSIMCKP4"));
+        assert!(bytes.starts_with(b"ZAMSCOSIMCKP5"));
         assert!(bytes.windows(10).any(|w| w == b"ZAMSBRCKP1"));
         for (backend, exe) in &backends {
             let dest = format!("{backend}-{threads}");
@@ -88,6 +88,22 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
                 "--threads",
                 threads,
             ];
+            let peer_state = format!("{dest}.ckpt");
+            let save = [
+                "--save-at",
+                &format!("{target}ps"),
+                "--save-state",
+                &peer_state,
+            ];
+            let saved = format!("{dest}-saved");
+            parity(
+                b,
+                &saved,
+                &test(&saved, &[&flags[2..], &save].concat()),
+                &cold,
+            );
+            let mut flags = flags;
+            flags[1] = &peer_state;
             parity(b, &dest, &test(&dest, &flags), &cold);
         }
     }
@@ -119,7 +135,7 @@ fn held_drive_drains_observations_through_the_verified_cut() {
             &[&common[..], &["--save-at", "5000ps", "--save-state", image]].concat(),
         ));
     };
-    let held = |backend, image, extra: &[&str]| {
+    let held = |backend: &str, image: &str, extra: &[&str]| {
         let result = b.cosim(
             "dut.sp",
             &[
@@ -156,7 +172,22 @@ fn held_drive_drains_observations_through_the_verified_cut() {
             "--observe-out",
             &path,
         ];
-        assert_eq!(held(backend, "obs.ckp", &extra), expected);
+        let image = format!("{backend}-obs.ckp");
+        success(run(
+            &b,
+            &format!("{backend}-save"),
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                exe.to_str().unwrap(),
+                "--save-at",
+                "5000ps",
+                "--save-state",
+                &image,
+            ],
+        ));
+        assert_eq!(held(backend, &image, &extra), expected);
         let log = String::from_utf8(b.bytes(&path)).unwrap();
         assert_eq!(log.lines().last(), Some("5000000\tn\t0101"));
     }
@@ -270,7 +301,14 @@ fn divergences_fail_closed_and_suffix_can_branch() {
         "dut.sv",
         &sv.replace("#10 trial[0] = cmp;", "#10 trial[0] = ~cmp;"),
     );
-    let branch = success(run(&b, "branch", &["--restart", "image"]));
+    // A changed suffix is a different project even if the prefix agrees.
+    reject(&["--restart", "image"]);
+    success(run(
+        &b,
+        "new",
+        &["--save-at", "20ps", "--save-state", "new-image"],
+    ));
+    let branch = success(run(&b, "branch", &["--restart", "new-image"]));
     let cold = success(run(&b, "cold", &[]));
     parity(&b, "branch", &branch, &cold);
     assert_ne!(b.bytes("branch.events"), b.bytes("save.events"));
@@ -360,12 +398,25 @@ fn recheckpoint_a_verified_prefix_on_another_backend() {
             "--digital-bin",
             exe.to_str().unwrap(),
         ];
+        let first = format!("first-{backend}.ckpt");
+        let save = ["--save-at", "10ps", "--save-state", &first];
+        success(run(
+            &b,
+            &format!("saved-{backend}"),
+            &[&flags[6..], &save].concat(),
+        ));
+        let mut flags = flags;
+        flags[1] = &first;
         parity(&b, backend, &success(run(&b, backend, &flags)), &cold);
         let name = format!("from-{backend}");
         parity(
             &b,
             &name,
-            &success(run(&b, &name, &["--restart", &state])),
+            &success(run(
+                &b,
+                &name,
+                &[&flags[6..], &["--restart", &state]].concat(),
+            )),
             &cold,
         );
     }
@@ -374,10 +425,20 @@ fn recheckpoint_a_verified_prefix_on_another_backend() {
 #[test]
 fn exact_wire_spelling_order_and_line_endings() {
     let b = sar();
+    backends(&b);
     success(run(
         &b,
         "save",
-        &["--save-at", "20ps", "--save-state", "image"],
+        &[
+            "--digital-backend",
+            "sv-cmd",
+            "--digital-bin",
+            "./peer",
+            "--save-at",
+            "20ps",
+            "--save-state",
+            "image",
+        ],
     ));
     for frame in [
         "ZAMS_COSIM 00\n",
@@ -461,7 +522,7 @@ fn sub_ps_deadline_and_crossing_cuts_resume_with_the_same_budget() {
 // Replace one section and re-sign the envelope so restore exercises semantic
 // checks on otherwise well-framed, checksum-valid test images.
 fn section_range(image: &[u8], section: usize) -> std::ops::Range<usize> {
-    let mut offset = b"ZAMSCOSIMCKP4".len() + 64;
+    let mut offset = b"ZAMSCOSIMCKP5".len() + 64;
     for i in 0..=section {
         let size = u64::from_le_bytes(image[offset..offset + 8].try_into().unwrap()) as usize;
         let start = offset + 8;
@@ -549,24 +610,25 @@ fn rejects_inconsistent_host_generation_pad_watch_and_real_latches() {
     let host = &image[section_range(&image, 0)];
     let reject = |host: &[u8], why| reject_section(&b, &image, 0, host, "event", why);
     let mut changed = host.to_vec();
-    changed[9] ^= 1;
+    changed[17] ^= 1;
     reject(&changed, "generation");
     let mut changed = host.to_vec();
-    changed[25] = if host[25] == b'0' { b'1' } else { b'0' };
+    changed[33] = if host[33] == b'0' { b'1' } else { b'0' };
     reject(&changed, "drive latch");
-    // Three header words, two drive bits, one receiver bit.
-    let pad = 1 + 3 * 8 + 3;
-    assert_eq!(host[pad..pad + 2], [0, 0]);
-    for (count, at, level) in [(32, 0u64, b'0'), (0, 1, b'0'), (0, 0, b'x')] {
+    // Four header words, two drive bits, one receiver bit.
+    let pad = 1 + 4 * 8 + 3;
+    assert_eq!(host[pad..pad + 9], [0; 9]);
+    for (count, at, level) in [(32u64, 0u64, b'0'), (0, 1, b'0'), (0, 0, b'x')] {
         let mut changed = host.to_vec();
-        changed[pad..pad + 2].copy_from_slice(&[count, 1]);
+        changed[pad..pad + 8].copy_from_slice(&count.to_le_bytes());
+        changed[pad + 8] = 1;
         changed.splice(
-            pad + 2..pad + 2,
+            pad + 9..pad + 9,
             at.to_le_bytes().into_iter().chain([level]),
         );
         reject(&changed, "pad watch");
     }
-    let words = pad + 2;
+    let words = pad + 9;
     // Sense, g and j wire words, followed by the converted Norton pair.
     assert_eq!(host.len(), words + 5 * 8);
     for (index, value, why) in [
@@ -671,7 +733,17 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
             metric(&baseline, "ipc_exchanges=")
         );
         success(execute("restore", &["--restart", &image]));
-        success(execute("old-restore", &["--restart", &old]));
+        success(execute(
+            "old-restore",
+            &[
+                "--restart",
+                &old,
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
+                "./legacy",
+            ],
+        ));
         for tag in ["save", "restore", "old-restore"] {
             for ext in ["events", "zwf"] {
                 assert!(
@@ -760,7 +832,7 @@ endmodule"#,
         3
     );
     for threads in ["1", "20"] {
-        for (idx, (writer, exe)) in peers.iter().enumerate() {
+        for (writer, exe) in &peers {
             let image = format!("{writer}-{threads}.ckpt");
             let flags = [
                 "--threads",
@@ -783,8 +855,8 @@ endmodule"#,
                 "{saved:?}"
             );
             parity(&b, &tag, &success(saved), &cold);
-            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4"));
-            let (reader, bin) = &peers[(idx + 1) % peers.len()];
+            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP5"));
+            let (reader, bin) = (writer, exe);
             let flags = [
                 "--threads",
                 threads,

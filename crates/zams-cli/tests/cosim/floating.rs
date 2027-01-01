@@ -97,10 +97,25 @@ fn floating_dac_and_pump_restore_mid_ramp() {
     );
     assert!(String::from_utf8_lossy(&save.stderr).contains("saved cosim checkpoint at 5 ps"));
     success(save);
-    assert!(b.bytes("mid.ckpt").starts_with(b"ZAMSCOSIMCKP4"));
+    assert!(b.bytes("mid.ckpt").starts_with(b"ZAMSCOSIMCKP5"));
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(super::xezim::binary().map(|p| ("xezim", p)));
     for (backend, exe) in peers {
+        let image = format!("{backend}.ckpt");
+        success(run(
+            &b,
+            &format!("{backend}-save"),
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                exe.to_str().unwrap(),
+                "--save-at",
+                "5ps",
+                "--save-state",
+                &image,
+            ],
+        ));
         let resumed = success(run(
             &b,
             backend,
@@ -110,7 +125,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
                 "--digital-bin",
                 exe.to_str().unwrap(),
                 "--restart",
-                "mid.ckpt",
+                &image,
             ],
         ));
         for metric in cold

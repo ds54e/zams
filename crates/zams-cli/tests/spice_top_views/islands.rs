@@ -286,8 +286,9 @@ fn indexed_multi_island_dual_ldo_sstl2_sar_adc_pll_view_matrix() {
         let sync = if cfg!(unix) { "vpi" } else { "sv" };
         let flags = [&common[..], &["--threads", "20", "--sync", sync]].concat();
         let image = format!("{mode}.ckpt");
-        let saved = p.record(
+        let saved = p.record_with_backend(
             SOURCES,
+            reader,
             &format!("{mode}-save"),
             &[&flags[..], &["--save-at", "4ps", "--save-state", &image]].concat(),
         );

@@ -39,7 +39,7 @@ fn identity(
     // The portable checkpoint already binds all deck files, the map, VAMS
     // models and the wire clock. Add the build and effective solver policy
     // for each island, and the ordered digital compilation inputs.
-    let mut key = format!("cosim-prefix-1\n{}", trial.key);
+    let mut key = format!("cosim-prefix-5\n{}", trial.key);
     if !flags.contains_key("--no-wave") {
         key.push_str(&session.map.observe_sha256);
     }
@@ -68,6 +68,8 @@ fn digital_identity(
         if !matches!(
             name.as_str(),
             "--json"
+                | "--sync"
+                | "--wire-format"
                 | "-o"
                 | "--out"
                 | "--incremental-dir"
@@ -174,7 +176,7 @@ pub(super) fn run(
     let runner = session.prepare_sv(flags, includes)?;
     trial.key.clone_from(&key);
     if path.is_file() {
-        match Replay::load(&path, session.vpi).and_then(|image| {
+        match Replay::load(&path).and_then(|image| {
             image.check_identity(
                 &key,
                 trial
@@ -182,6 +184,12 @@ pub(super) fn run(
                     .recording
                     .then_some(session.map.observe_sha256.as_str()),
             )?;
+            recording
+                .peer
+                .as_ref()
+                .unwrap()
+                .verify(&image.cut)
+                .map_err(|e| checkpoint::RestoreError::Diverged(e.to_string()))?;
             Ok(image)
         }) {
             Ok(image) => trial.replay = Some(image),

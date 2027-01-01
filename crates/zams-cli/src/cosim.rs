@@ -2426,8 +2426,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let incremental = flags.contains_key("--incremental");
     let saving = recording.save.is_some() || incremental;
     let trial = session.bind_with_steps(&decks, &flags, saving, 0, None, Some(&include_dirs))?;
-    if saving {
-        recording.peer = Some(branch::Peer::new(&session, &flags, &include_dirs)?);
+    if saving || trial.replay.is_some() {
+        let peer = branch::Peer::new(&session, &flags, &include_dirs)?;
+        if let Some(image) = &trial.replay {
+            peer.verify(&image.cut)?;
+        }
+        recording.peer = Some(peer);
     }
     let mut scalars = if incremental {
         incremental::run(&session, trial, &flags, &include_dirs, recording)?
@@ -2553,12 +2557,7 @@ impl Clock {
                         return Err("--sync vpi requires Unix".into());
                     }
                 }
-                let supported = cfg!(unix) && !pipe_only;
-                if let ("auto", Some(path)) = (sync, flags.get("--restart")) {
-                    supported && checkpoint::uses_vpi(path).map_err(crate::outcome::input)?
-                } else {
-                    supported
-                }
+                cfg!(unix) && !pipe_only
             }
             _ => return Err("--sync requires sv, vpi or auto".into()),
         };
@@ -2585,6 +2584,13 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    fn backend_id(&self, flags: &Flags) -> Result<BackendId> {
+        match &self.map.controller {
+            Some(ctrl) => Ok(ctrl.backend),
+            None => Ok(self.map.sv_backend(flags)?.id()),
+        }
+    }
+
     fn project(&self, flags: &Flags, includes: &[PathBuf]) -> Result<(&HdlProject, BackendId)> {
         if let Some(ctrl) = &self.map.controller {
             Ok((&ctrl.project, ctrl.backend))
@@ -3245,10 +3251,9 @@ impl Session {
         }
         let replay = flags
             .get("--restart")
-            .map(|path| checkpoint::Replay::load(Path::new(path), self.vpi))
+            .map(|path| checkpoint::Replay::load(Path::new(path)))
             .transpose()?;
-        let named_islands =
-            !map.islands.is_empty() && replay.as_ref().is_none_or(|p| p.named_islands);
+        let named_islands = !map.islands.is_empty();
         let mut inputs = Vec::new();
         let mut keys = Vec::new();
         for (name, deck) in decks {
@@ -3310,16 +3315,13 @@ impl Session {
             1 => keys.pop().unwrap(),
             _ => crate::compile::digest(keys.concat().as_bytes())?,
         };
-        let mut key = key;
-        if self.vpi && !key.is_empty() {
-            key = crate::compile::digest(format!("sync=vpi\n{key}").as_bytes())?;
-        }
         let key = jitter::checkpoint_key(key, map.jitter.is_some(), replay.as_ref())?;
         if let Some(prefix) = &replay {
             prefix.check_identity(
                 &key,
                 (!flags.contains_key("--no-wave")).then_some(map.observe_sha256.as_str()),
             )?;
+            prefix.cut.check_backend(self.backend_id(flags)?)?;
         }
         // Vector inspection may invoke the SV preprocessor. Validate the checkpoint
         // first, but resolve packed ranges before Circuit::new builds bit labels.
@@ -3493,8 +3495,6 @@ fn exchange(
     let mut ipc_exchanges = 0_u64;
     let mut pending_blank: &[u8] = b"";
     let mut advertised = false;
-    // R1 checkpoints witnessed the ACK for a fixed 16-step slice.
-    let fixed_slice = replay.as_ref().is_some_and(|p| p.wire.fixed_slice());
     // A zero-delay controller cannot preempt a grant. Its explicit event
     // protocol accepts only public deadlines, so service private renewals
     // locally through the same checked journal path as an SV peer.
@@ -3503,7 +3503,7 @@ fn exchange(
     let mut renewable = zero_delay && replay.as_ref().is_none_or(|p| p.wire.renewals());
     if renewable {
         if let Some(save) = &mut save {
-            save.wire.enable_renewals(fixed_slice);
+            save.wire.enable_renewals();
         }
     }
     let pending_renewal = std::cell::Cell::new(None);
@@ -3671,7 +3671,7 @@ fn exchange(
             renewable = replay.as_ref().is_none_or(|p| p.wire.renewals());
             if renewable && !zero_delay {
                 if let Some(save) = &mut save {
-                    save.wire.enable_renewals(fixed_slice);
+                    save.wire.enable_renewals();
                 }
             }
             pending_blank = b"";
@@ -3788,9 +3788,7 @@ fn exchange(
                 return Err(format!("unexpected private renewal at tick {tick}").into());
             }
             profile.switch(Phase::AnalogReserve);
-            if !fixed_slice {
-                slice = (slice * 2).min(STEP_BUDGET);
-            }
+            slice = (slice * 2).min(STEP_BUDGET);
             grant = circuit.reserve(stop, Cause::Stop, Some((tick, slice)))?;
             profile.switch(Phase::SvWaitIo);
             grant = circuit.host.clamp(tick, grant);
@@ -3890,17 +3888,10 @@ fn exchange(
                             .as_ref()
                             .and_then(|r| r.peer.as_ref())
                             .ok_or("missing checkpoint peer")?
-                            .cut(runner, s.target, &circuit)?,
+                            .cut(s.target, &circuit)?,
                     );
-                    checkpoint::Staged::capture(
-                        &s.path,
-                        &key,
-                        session.vpi,
-                        &circuit,
-                        deliver_next,
-                        log.hash,
-                    )
-                    .map_err(crate::outcome::output)
+                    checkpoint::Staged::capture(&s.path, &key, &circuit, deliver_next, log.hash)
+                        .map_err(crate::outcome::output)
                 })
                 .transpose()?;
             let deadline = match mode {
@@ -3927,9 +3918,7 @@ fn exchange(
                     // to preempt. Each uninterrupted renewal doubles that window.
                     // A sealed checkpoint contains the rollback counter, so the
                     // first grant after restore uses exactly the cold-run budget.
-                    slice = if fixed_slice {
-                        16
-                    } else if circuit.bridge.solver().metrics().rollback_count > 0 {
+                    slice = if circuit.bridge.solver().metrics().rollback_count > 0 {
                         8
                     } else {
                         STEP_BUDGET
@@ -4687,9 +4676,10 @@ mod tests {
             ("--digital-backend".into(), "icarus".into()),
             ("--restart".into(), file.to_string_lossy().into_owned()),
         ]);
-        fs::write(&file, b"ZAMSCOSIMCKP4abcdef123sync=vpi\n")?;
-        assert!(!Clock::from_flags(&flags)?.vpi);
-        fs::write(&file, b"ZAMSCOSIMCKP4sync=vpi\n")?;
+        // CKP5 never selects a transport. Auto depends only on the current session.
+        fs::write(&file, b"ZAMSCOSIMCKP5")?;
+        assert!(Clock::from_flags(&flags)?.vpi);
+        fs::write(&file, b"ZAMSCOSIMCKP5sync=sv\n")?;
         assert!(Clock::from_flags(&flags)?.vpi);
         Ok(())
     }

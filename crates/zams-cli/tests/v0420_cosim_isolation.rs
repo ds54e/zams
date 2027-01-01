@@ -566,7 +566,7 @@ fn ckp4_replays_partial_enable_clamped_latch_and_sticky_x_on_one_and_four_thread
                 };
                 let cold = trial(&["--save-at", "2ps", "--save-state", &first]);
                 let bytes = recordings(&b);
-                assert!(b.read(&first).starts_with(b"ZAMSCOSIMCKP4"));
+                assert!(b.read(&first).starts_with(b"ZAMSCOSIMCKP5"));
                 let warm = trial(&[
                     "--restart",
                     &first,

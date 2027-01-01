@@ -1,6 +1,6 @@
 //! One portable image: configuration identity, sealed CLI and bridge state,
 //! complete recording prefixes, and the SV wire journal through the pending ACK.
-use super::{digit, new_output, transcript::Wire, Circuit, EventLog, LoadedDeck, Mode, Tick};
+use super::{digit, new_output, transcript::Wire, Circuit, EventLog, LoadedDeck, Mode};
 use crate::{
     compile::{digest, file_digest},
     source_text::open_input_file,
@@ -21,8 +21,7 @@ use zams_solve::{
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
 const MAX_BRANCH_BYTES: u64 = 16 << 20;
-const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
-const MAGIC: &[u8] = b"ZAMSCOSIMCKP4";
+const MAGIC: &[u8] = b"ZAMSCOSIMCKP5";
 
 type RestoreResult<T> = std::result::Result<T, RestoreError>;
 
@@ -67,8 +66,8 @@ impl std::error::Error for RestoreError {
     }
 }
 
-// Both automatic sync detection and full restore use the same guarded open.
-fn open_image(path: &Path) -> RestoreResult<(File, u64, bool)> {
+// Check the version before any variable-length checkpoint data is read.
+fn open_image(path: &Path) -> RestoreResult<(File, u64)> {
     let io_error = |e| RestoreError::io(path, e);
     // Only the leaf is restricted. Keep the shared nonblocking FIFO guard
     // and check the opened handle against the directory entry before reading.
@@ -94,23 +93,24 @@ fn open_image(path: &Path) -> RestoreResult<(File, u64, bool)> {
             "cosim checkpoint exceeds 1 GiB".into(),
         ));
     }
-    let mut header = [0; MAGIC.len() + VPI_SYNC.len()];
+    let mut header = [0; MAGIC.len()];
     file.read_exact(&mut header)
         .map_err(|source| match source.kind() {
             io::ErrorKind::UnexpectedEof => RestoreError::Diverged("truncated checkpoint".into()),
             _ => io_error(source),
         })?;
-    if !header.starts_with(MAGIC) {
+    if &header == b"ZAMSCOSIMCKP4" {
         return Err(RestoreError::Diverged(
-            "checkpoint format or configuration mismatch; regenerate a CKP4 image".into(),
+            "CKP4 is unsupported. Regenerate a CKP5 checkpoint".into(),
+        ));
+    }
+    if header != MAGIC {
+        return Err(RestoreError::Diverged(
+            "checkpoint format or configuration mismatch. Regenerate a CKP5 image".into(),
         ));
     }
     file.rewind().map_err(io_error)?;
-    Ok((file, size, header.ends_with(VPI_SYNC)))
-}
-
-pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
-    Ok(open_image(Path::new(path))?.2)
+    Ok((file, size))
 }
 
 pub(super) struct Save {
@@ -171,10 +171,9 @@ pub(super) fn identity(
         })
         .collect::<io::Result<Vec<_>>>()?;
     files.sort(); // Identity follows the inputs when they move to another machine.
-                  // Bind only simulation inputs. The wire journal checks the digital peer's
-                  // behavior, so backend names, HDL paths and executable overrides stay out.
+                  // The branch section separately binds the resolved digital project.
     let mut key = format!(
-        "cosim-2\ntick_fs={tick_fs}\nmax_step={:016x}\nerrpreset={:?}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "cosim-5\ntick_fs={tick_fs}\nmax_step={:016x}\nerrpreset={:?}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         config.max_step.to_bits(),
         config.errpreset,
         config.osdi_workers,
@@ -248,19 +247,13 @@ pub(super) fn logic(input: &mut impl Read) -> Result<Logic> {
 
 impl Circuit<'_> {
     fn host_state(&self, deliver_next: bool, hash: u64) -> Result<Vec<u8>> {
-        // The original header (flags 0/1) encodes a 1000 fs tick. Keep
-        // that image byte-exact. Bit 1 adds a little-endian tick_fs word.
-        let extended = self.quantum != Tick::Ps;
-        // Bit 2 carries multi-island accounting across the sealed cut.
         let named = self.named_islands;
-        let mut out =
-            vec![u8::from(deliver_next) | (u8::from(extended) << 1) | (u8::from(named) << 2)];
-        if self.scalars.aperture_energy.is_some() {
-            out[0] |= 8 | 16; // Aperture sum and its rounding correction.
-        }
-        if extended {
-            out.extend(self.quantum.fs().to_le_bytes());
-        }
+        let mut out = vec![
+            u8::from(deliver_next)
+                | (u8::from(named) << 1)
+                | (u8::from(self.scalars.aperture_energy.is_some()) << 2),
+        ];
+        out.extend(self.quantum.fs().to_le_bytes());
         for value in [self.sealed.0, self.generation, hash] {
             out.extend(value.to_le_bytes());
         }
@@ -273,11 +266,7 @@ impl Circuit<'_> {
         out.extend(self.inputs().map(|bit| digit(bit) as u8));
         for pin in &self.io {
             let watch = &pin.receiver;
-            if extended {
-                out.extend(watch.feedback_ticks.to_le_bytes());
-            } else {
-                out.push((watch.feedback_ticks / self.feedback_gap.end()).try_into()?);
-            }
+            out.extend(watch.feedback_ticks.to_le_bytes());
             out.push(watch.last_toggle.is_some() as u8);
             if let Some((tick, bit)) = watch.last_toggle {
                 out.extend(tick.0.to_le_bytes());
@@ -319,14 +308,11 @@ impl Circuit<'_> {
         frame: &str,
     ) -> Result<(bool, u64)> {
         let flags = read_bytes::<1>(&mut input)?[0];
-        let extended = flags & 2 != 0;
-        let tick_fs = if extended { word(&mut input)? } else { 1000 };
-        let named = flags & 4 != 0;
-        let saved_energy = flags & 8 != 0;
-        let compensated = flags & 16 != 0;
-        if flags > 31
-            || (compensated && !saved_energy)
-            || (saved_energy && self.scalars.aperture_energy.is_none())
+        let tick_fs = word(&mut input)?;
+        let named = flags & 2 != 0;
+        let saved_energy = flags & 4 != 0;
+        if flags > 7
+            || saved_energy != self.scalars.aperture_energy.is_some()
             || named != self.named_islands
             || tick_fs != self.quantum.fs()
         {
@@ -360,13 +346,7 @@ impl Circuit<'_> {
         }
         for pin in &mut self.io {
             pin.change(&self.drives)?; // The sealed out/OE pair determines the cached intent.
-            let elapsed = if extended {
-                word(&mut input)?
-            } else {
-                u64::from(read_bytes::<1>(&mut input)?[0])
-                    .checked_mul(*self.feedback_gap.end())
-                    .ok_or("invalid checkpoint pad watch")?
-            };
+            let elapsed = word(&mut input)?;
             pin.receiver.feedback_ticks = elapsed;
             pin.receiver.last_toggle = match read_bytes(&mut input)? {
                 [0] if elapsed == 0 => None,
@@ -415,25 +395,12 @@ impl Circuit<'_> {
         if saved_energy {
             let energy = super::adc::Energy {
                 sum: f64::from_le_bytes(read_bytes(&mut input)?),
-                correction: if compensated {
-                    f64::from_le_bytes(read_bytes(&mut input)?)
-                } else {
-                    0.
-                },
+                correction: f64::from_le_bytes(read_bytes(&mut input)?),
             };
             if !energy.sum.is_finite() || !energy.correction.is_finite() {
                 return Err("invalid checkpoint ADC aperture energy".into());
             }
             self.scalars.aperture_energy = Some(energy);
-        } else if self
-            .scalars
-            .adc
-            .as_ref()
-            .and_then(super::adc::Aperture::window)
-            .is_some_and(|w| w[0] < PhysTime::at(self.sealed))
-        {
-            // Legacy ADC+rail images contain only the whole-transient integral.
-            self.scalars.aperture_energy = None;
         }
         self.power
             .restore(&mut input, tick, tick_fs, &self.scalars.groups)?;
@@ -461,8 +428,7 @@ fn blob(out: &mut File, bytes: &[u8]) -> Result<()> {
 
 // A live --event controller is restored by replaying its Wire through the
 // pending ACK. Standalone runners supply opaque save_state bytes instead.
-// This overlong zero cannot begin a legacy OPEN (see transcript::Wire).
-const DIGITAL: &[u8] = b"\x80\0D3";
+const DIGITAL: &[u8] = b"WIRE";
 const WIRE_PROTOCOL: u32 = 3;
 const OVERHEAD: usize = DIGITAL.len() + DigitalCheckpointEnvelope::HEADER_LEN;
 
@@ -491,7 +457,7 @@ fn check_records(image: &mut File, range: Range<u64>) -> Result<()> {
 fn load_state(image: &mut File, journal: Range<u64>, events: Range<u64>) -> Result<Wire> {
     let mut input = part(image, journal.clone())?;
     if read_bytes::<{ DIGITAL.len() }>(&mut input)? != DIGITAL {
-        return Err("unsupported pre-V4 digital checkpoint".into());
+        return Err("invalid digital checkpoint section".into());
     }
     // Check framing before materializing the state. The full header, including
     // both digests, is still recomputed from the sealed bytes below.
@@ -527,7 +493,6 @@ impl Staged {
     pub fn capture(
         path: &Path,
         key: &str,
-        vpi: bool,
         circuit: &Circuit,
         deliver: bool,
         event_hash: u64,
@@ -535,9 +500,6 @@ impl Staged {
         let dir = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)?;
         let mut out = File::create_new(dir.0.join("image"))?;
         out.write_all(MAGIC)?;
-        if vpi {
-            out.write_all(VPI_SYNC)?;
-        }
         out.write_all(key.as_bytes())?;
         blob(&mut out, &circuit.host_state(deliver, event_hash)?)?;
         blob(&mut out, circuit.bridge.checkpoint()?.as_bytes())?;
@@ -621,7 +583,6 @@ pub(super) struct Replay {
     observe_sha256: [u8; 64],
     image: File,
     key: [u8; 64],
-    pub named_islands: bool,
     host: Range<u64>,
     bridge: Range<u64>,
     wave: Range<u64>,
@@ -650,10 +611,10 @@ impl Replay {
     pub fn snapshot(&self) -> PathBuf {
         self.temp.0.join("image")
     }
-    pub fn load(path: &Path, vpi: bool) -> RestoreResult<Self> {
+    pub fn load(path: &Path) -> RestoreResult<Self> {
         // Replay can take arbitrarily long. Keep the exact file whose digest
         // was verified, even if the caller edits the original in place.
-        let (source, size, _) = open_image(path)?;
+        let (source, size) = open_image(path)?;
         let temp = Scratch::new().map_err(|e| RestoreError::io(&std::env::temp_dir(), e))?;
         let copy = temp.0.join("image");
         let mut image = File::options()
@@ -673,10 +634,10 @@ impl Replay {
             ));
         }
         image.rewind().map_err(|e| RestoreError::io(&copy, e))?;
-        Self::decode(image, size, temp, vpi).map_err(|e| RestoreError::Diverged(e.to_string()))
+        Self::decode(image, size, temp).map_err(|e| RestoreError::Diverged(e.to_string()))
     }
 
-    fn decode(mut image: File, size: u64, temp: Scratch, vpi: bool) -> Result<Self> {
+    fn decode(mut image: File, size: u64, temp: Scratch) -> Result<Self> {
         let end = size.checked_sub(64).ok_or("truncated checkpoint")?;
         let hash = digest(BufReader::new((&mut image).take(end)))?;
         if read_bytes::<64>(&mut image)? != hash.as_bytes() {
@@ -685,16 +646,10 @@ impl Replay {
         image.rewind()?;
         if read_bytes::<{ MAGIC.len() }>(&mut image)? != MAGIC {
             return Err(
-                "checkpoint format or configuration mismatch; regenerate a CKP4 image".into(),
+                "checkpoint format or configuration mismatch. Regenerate a CKP5 image".into(),
             );
         }
-        if vpi && read_bytes::<{ VPI_SYNC.len() }>(&mut image)? != *VPI_SYNC {
-            return Err("checkpoint sync mismatch (expected sync=vpi)".into());
-        }
         let key = read_bytes(&mut image)?;
-        if key.starts_with(VPI_SYNC) {
-            return Err("checkpoint sync mismatch (expected sync=sv)".into());
-        }
         let host = section(&mut image, end)?;
         let bridge = section(&mut image, end)?;
         let wave = section(&mut image, end)?;
@@ -703,7 +658,7 @@ impl Replay {
         let branch = section(&mut image, end)?;
         // Match BridgeCheckpoint::read_from's limit before its streaming
         // reader accumulates a section already known to be too large.
-        if host.end - host.start < 1 + 3 * 8
+        if host.end - host.start < 1 + 4 * 8
             || bridge.end - bridge.start > 512 << 20
             || journal.end - journal.start <= OVERHEAD as u64
             || end - branch.end != 64
@@ -723,15 +678,11 @@ impl Replay {
             return Err("invalid checkpoint worker count".into());
         }
         let wire = load_state(&mut image, journal, events.clone())?;
-        // Old named-deck images used the unmodified seed and solver config.
-        // Select their configuration before constructing the destination bridge.
-        let named_islands = read_bytes::<1>(&mut part(&mut image, host.clone())?)?[0] & 4 != 0;
         Ok(Self {
             image,
             cut,
             observe_sha256,
             key,
-            named_islands,
             host,
             bridge,
             wave,

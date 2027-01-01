@@ -95,6 +95,10 @@ fn invalid_edges_and_plain_restore() {
     let src = String::from_utf8(b.bytes("dut.sv")).unwrap();
     b.put("dut.sv", src.replace("sel[0] ?", "!sel[0] ?"));
     assert_eq!(b.run("bad", &strict).status.code(), Some(3));
+    let stale = b.run("bad", &["--restart", "image"]);
+    assert_eq!(stale.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("project_sha256"));
+    b.put("dut.sv", src);
     b.ok("plain", &["--restart", "image"]);
     assert_eq!(
         b.run(

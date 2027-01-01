@@ -312,7 +312,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()?;
         let mut journal = Wire::default();
-        journal.enable_renewals(false);
+        journal.enable_renewals();
         let mut input = peer.stdin.take().unwrap();
         let offer =
             "ZAMS_COSIM_RUNNER_V4 07 100 0 sense:I:L:1:0000000000000000 d:O:L:2:0000000000000000";

@@ -1,4 +1,4 @@
-//! Faults on the public cmd transport, including the replay of a real CKP4 cut.
+//! Faults on the public cmd transport, including the replay of a real CKP5 cut.
 #![cfg(unix)]
 
 #[path = "../support/executable.rs"]
@@ -342,7 +342,7 @@ fn checkpoint_replay_rejects_truncation_corruption_and_unsolicited_snapshots() {
     let recordings = || [b.read("cosim.zwf"), b.read("cosim.events")];
     let original = recordings();
     let restore = ["--restart", "cut"];
-    // CKP4 replays Sense/Drive. A native W or X reply cannot replace a Drive.
+    // CKP5 replays Sense/Drive. A native W or X reply cannot replace a Drive.
     for (fault, detail) in [
         ("partial", "missing LF"),
         ("diverge", "expected drives"),

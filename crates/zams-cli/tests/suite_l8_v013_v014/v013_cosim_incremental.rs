@@ -423,10 +423,10 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
     let saved = run("saved", &["--save-at", "20ps", "--save-state", "cut"])?;
     assert!(saved.status.success(), "{saved:?}");
     let image = fs::read(dir.0.join("cut"))?;
-    let tag = image.windows(4).position(|w| w == b"\x80\0D3").unwrap();
+    let tag = image.windows(4).position(|w| w == b"WIRE").unwrap();
     let event = image.windows(5).position(|w| w == b"\ta2d\t").unwrap();
     // Exercise the inner checks after recomputing the outer file digest.
-    // The length prefix right before D3 spans the digital envelope and state.
+    // The length prefix right before WIRE spans the digital envelope and state.
     let state_len = u64::from_le_bytes(image[tag - 8..tag].try_into().unwrap()) as usize;
     let last_state_byte = tag + state_len - 1;
     for offset in [event + 1, tag + 4, tag + 8, last_state_byte] {
@@ -453,7 +453,12 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
         rtl.replace("trial[0] = cmp", "trial[0] = !cmp"),
     )?;
     let cold = run("cold", &[])?;
-    let warm = run("warm", &["--restart", "cut"])?;
+    let stale = run("stale-suffix", &["--restart", "cut"])?;
+    assert_eq!(stale.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("project_sha256"));
+    let saved = run("changed", &["--save-at", "20ps", "--save-state", "new-cut"])?;
+    assert!(saved.status.success(), "{saved:?}");
+    let warm = run("warm", &["--restart", "new-cut"])?;
     assert!(cold.status.success(), "{cold:?}");
     assert!(warm.status.success(), "{warm:?}");
     for ext in ["events", "zwf"] {

@@ -177,8 +177,7 @@ fn d2a_branch_matches_cold_run_with_same_stim() {
 
 // ---------- 3. Strict `peer_sha256` enforcement -----------------------------
 
-/// §2.3: `peer_sha256` is enforced only with `--branch-stim` or
-/// `study branches`; plain `--restart` keeps the existing HDL-suffix freedom.
+/// CKP5 validates the same project identity for plain and stimulated runs.
 #[test]
 fn peer_sha256_split_enforcement_matches_the_brief() {
     let b = Bench::new();
@@ -192,14 +191,9 @@ fn peer_sha256_split_enforcement_matches_the_brief() {
     let sha_b = peer_sha(&save2).expect(&save2);
     assert_ne!(sha_a, sha_b, "peer_sha256 must track SV suffix edits");
 
-    // Plain `--restart` with the edited HDL must still succeed: the existing
-    // `divergences_fail_closed_and_suffix_can_branch` test relies on this.
     let plain = b.cosim("plain", &["--restart", "image"]);
-    assert!(
-        plain.status.success(),
-        "plain --restart must permit edited HDL suffix; stderr={}",
-        String::from_utf8_lossy(&plain.stderr)
-    );
+    assert_eq!(plain.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("project_sha256"));
 
     // `--branch-stim` with the edited HDL must fail closed with exit 3.
     b.put("stim.dtl", dtl(1000, &[(25, "trial", "010")]));

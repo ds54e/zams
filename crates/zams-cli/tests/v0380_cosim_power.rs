@@ -1,6 +1,6 @@
 //! Exercise the same public Sense/Drive exchange with real HDL peers.
-#[path = "support/ckp4.rs"]
-mod ckp4;
+#[path = "support/ckp5.rs"]
+mod ckp5;
 #[cfg(unix)]
 #[path = "support/executable.rs"]
 mod executable;
@@ -667,7 +667,7 @@ fn power_checkpoint_preserves_a_dip_across_sv_peers() {
     let b = bench();
     b.put("d.sp", &DECK.replace("max_brownouts=1", "max_brownouts=0"));
     let mut reference = None;
-    for (i, &writer) in peers.iter().enumerate() {
+    for &writer in &peers {
         let image = format!("{writer}.ckpt");
         let args = ["--mode", "sampled", "--threads", "1"];
         let save = [
@@ -682,14 +682,14 @@ fn power_checkpoint_preserves_a_dip_across_sv_peers() {
         ];
         let cold = json::parse(&run(&b, writer, &[&args[..], &save].concat(), 1));
         let bytes = b.read(&image);
-        let (common, digest) = ckp4::common(&bytes, writer);
+        let (common, digest) = ckp5::common(&bytes, writer);
         assert_eq!(cold["summary"]["branch"]["peer_sha256"].string(), digest);
         if let Some(expected) = &reference {
             assert!(&common == expected, "{writer} power checkpoint differs");
         } else {
             reference = Some(common);
         }
-        let reader = peers[(i + 1) % peers.len()];
+        let reader = writer;
         let restore = ["--restart", &image, "--no-wave"];
         let warm = json::parse(&run(&b, reader, &[&args[..], &restore].concat(), 1));
         assert_eq!(check(&warm, "brownout")["t_s"].number(), 5e-12);

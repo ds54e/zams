@@ -246,13 +246,13 @@ pub(super) fn run(
         .transpose()?;
     let runner = session.prepare_sv(flags, includes)?;
     if let Some(peer) = peer {
-        let key = peer.digest(&runner)?;
+        let key = peer.digest()?;
         if expected.is_some_and(|e| e != key) {
             return Err(crate::outcome::input("checkpoint peer_sha256 mismatch"));
         }
         let result = session.run(&runner, trial, Some(recording))?;
         let current = branch::Peer::new(session, flags, includes)
-            .and_then(|p| p.digest(&runner))
+            .and_then(|p| p.digest())
             .map_err(crate::outcome::input)?;
         if key != current {
             return Err(crate::outcome::input("peer_sha256 changed during branch"));
@@ -297,10 +297,7 @@ pub(super) fn verify(
 pub(crate) struct Image(checkpoint::Replay);
 impl Image {
     pub fn load(path: &str) -> Result<Self> {
-        Ok(Self(checkpoint::Replay::load(
-            Path::new(path),
-            checkpoint::uses_vpi(path)?,
-        )?))
+        Ok(Self(checkpoint::Replay::load(Path::new(path))?))
     }
     pub fn path(&self) -> PathBuf {
         self.0.snapshot()

@@ -191,7 +191,7 @@ fn fine_tick_preserves_physical_grid_and_checkpoint_units() {
             assert!(b.bytes(&format!("saved.{ext}")) == b.bytes(&format!("restored.{ext}")));
         }
         let image = b.bytes("image");
-        let header = b"ZAMSCOSIMCKP4".len() + 64 + 8;
+        let header = b"ZAMSCOSIMCKP5".len() + 64 + 8;
         assert_eq!(&image[header + 1..header + 9], &10_u64.to_le_bytes());
         let wrong = run("wrong", "100fs", &["--restart", "image"]);
         assert!(!wrong.status.success());
@@ -689,8 +689,8 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
         let mut reference = None;
         let mut metrics = None;
         for threads in ["1", "20"] {
-            for (i, writer) in peers.iter().enumerate() {
-                let reader = &peers[(i + 1) % peers.len()];
+            for writer in &peers {
+                let reader = writer;
                 let image = format!("{}-{threads}.ckp", writer.0);
                 let mut prefix = String::new();
                 for (peer, sync, checkpoint) in [
@@ -734,7 +734,7 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
                             stderr.contains("saved cosim checkpoint at 4294967 ps"),
                             "{stderr}"
                         );
-                        assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
+                        assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP5"));
                         let (clock, delay) = samples[0];
                         assert!(clock + delay <= 4_294_967_000);
                         prefix = format!("TDC {clock} {delay}\n");

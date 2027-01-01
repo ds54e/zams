@@ -134,7 +134,8 @@ impl Suite {
             // parity compares the full lossless XWF2 and event bytes, including
             // the replayed prefix, as well as the committed trajectory hash.
             for threads in ["1", "20"] {
-                for (writer, reader) in [(icarus, xezim), (xezim, icarus)] {
+                for writer in [icarus, xezim] {
+                    let reader = writer;
                     let tag = format!("{view}-{}-{threads}", writer.0);
                     if writer != icarus || threads != "1" {
                         parity(&b, &tag, &run(&tag, threads, writer, &[]), &cold);

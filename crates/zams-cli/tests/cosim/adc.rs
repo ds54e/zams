@@ -466,7 +466,7 @@ fn restore_verifies_raw_drive_before_validating_adc_fields() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
-        err.contains("COSIM-RESTORE-DIVERGED") && err.contains("expected drives"),
+        err.contains("COSIM-RESTORE-DIVERGED") && err.contains("project_sha256"),
         "{err}"
     );
 }

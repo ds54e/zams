@@ -483,8 +483,8 @@ fn matrix(design: Design, checkpoint: bool) {
                     ],
                 );
                 parity(&b, &tag, &saved, &cold);
-                assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
-                let reader = peers[1 - i];
+                assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP5"));
+                let reader = writer;
                 let id = format!("{tag}-on-{}", reader.0);
                 let resumed = run(&id, reader, threads, &["--restart", &image]);
                 parity(&b, &id, &resumed, &cold);

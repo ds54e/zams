@@ -216,3 +216,82 @@ exec "$REAL_XEZIM" "$@"
         }
     }
 }
+
+#[test]
+fn ckp5_binds_the_project_and_rejects_ckp4_without_migration() {
+    let b = fixture("`include \"logic.svh\"\n", r#"{"tie":{"en":1}}"#);
+    let source = "module sar(input a,en,output q); assign q=a & en; endmodule";
+    b.put("logic.svh", source);
+    let args = ["--digital-backend", "icarus"];
+    let run = |opts: &[&str]| b.cosim("dut.sp", &[&args[..], opts].concat());
+    success(run(&["--save-state", "cut", "--save-at", "2ps"]));
+    let bytes = b.bytes("cut");
+    assert!(bytes.starts_with(b"ZAMSCOSIMCKP5"));
+    let text = String::from_utf8_lossy(&bytes);
+    for marker in [
+        "backend=icarus\n",
+        "project_sha256=",
+        "input_bindings=[",
+        r#""kind":"tie","value":"1""#,
+        "sample_region=settled\n",
+    ] {
+        assert!(text.contains(marker), "{marker}");
+    }
+    assert!(!text.contains("sync="));
+    // Recompute the file checksum so these exercise the semantic checks.
+    for (field, changed, reason) in [
+        (r#""value":"1""#, r#""value":"0""#, "input_bindings"),
+        (
+            "sample_region=settled",
+            "sample_region=invalid",
+            "sample_region",
+        ),
+    ] {
+        use zams_cli::pdk_install::{hex, sha256_bytes};
+        let mut body = bytes[..bytes.len() - 64].to_vec();
+        let start = body
+            .windows(field.len())
+            .position(|w| w == field.as_bytes())
+            .unwrap();
+        body[start..start + field.len()].copy_from_slice(changed.as_bytes());
+        body.extend(hex(&sha256_bytes(&body)).as_bytes());
+        std::fs::write(b.0.join("changed"), body).unwrap();
+        reject(run(&["--restart", "changed", "--no-wave"]), reason);
+    }
+    success(run(&[
+        "--restart",
+        "cut",
+        "--wave-out",
+        "warm.zwf",
+        "--event-log",
+        "warm.events",
+    ]));
+    for ext in ["events", "zwf"] {
+        assert_eq!(
+            b.bytes(&format!("cosim.{ext}")),
+            b.bytes(&format!("warm.{ext}"))
+        );
+    }
+    b.put("old", "ZAMSCOSIMCKP4");
+    reject(
+        run(&["--restart", "old", "--no-wave"]),
+        "CKP4 is unsupported",
+    );
+    b.put("logic.svh", &format!("{source}\n// suffix-only edit"));
+    reject(run(&["--restart", "cut", "--no-wave"]), "project_sha256");
+    reject(
+        b.cosim(
+            "dut.sp",
+            &[
+                "--restart",
+                "cut",
+                "--no-wave",
+                "--digital-backend",
+                "sv-cmd",
+                "--digital-bin",
+                "missing",
+            ],
+        ),
+        "backend",
+    );
+}

@@ -829,18 +829,34 @@ R2 c2 0 1k
     let mut modes = vec![];
     if available("zams-xezim", "-V") || available("xezim", "-V") {
         modes.push(vec!["--digital-backend", "xezim", "--sync", "sv"]);
-        modes.push(vec!["--digital-backend", "xezim", "--restart", "ic.ckp"]);
+        b.cosim(&[
+            "--digital-backend",
+            "xezim",
+            "--save-at",
+            "5ps",
+            "--save-state",
+            "xe.ckp",
+        ]);
+        modes.push(vec!["--digital-backend", "xezim", "--restart", "xe.ckp"]);
         if cfg!(unix) {
             modes.push(vec!["--digital-backend", "xezim", "--sync", "vpi"]);
         }
     }
     if verilator::available() {
         modes.push(vec!["--digital-backend", "verilator"]);
+        b.cosim(&[
+            "--digital-backend",
+            "verilator",
+            "--save-at",
+            "5ps",
+            "--save-state",
+            "vl.ckp",
+        ]);
         modes.push(vec![
             "--digital-backend",
             "verilator",
             "--restart",
-            "ic.ckp",
+            "vl.ckp",
         ]);
     }
     for mode in modes {
