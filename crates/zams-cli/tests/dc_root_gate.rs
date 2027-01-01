@@ -171,3 +171,29 @@ m6 blb wl qb 0 nch w=0.3u l=0.13u";
         }
     }
 }
+
+#[test]
+fn singular_load_starts_on_the_conducting_supply_branch() {
+    // Voltage increases with the supply on the upper branch. Independently
+    // check the bleeder and load current, including a Schottky and an
+    // external series path.
+    for (path, model, power, at_ten) in [
+        ("D1 a b dm", "(rs=0.1)", 10., 9.052049),
+        ("D1 a b dm", "(rs=0.1)", 1., 9.209755),
+        ("D1 a b dm", "", 10., 9.163738),
+        ("D1 a b dm", "(is=1u n=1.05 rs=0.05)", 10., 9.570635),
+        ("D1 a d dm\nRs d b 0.1", "", 10., 9.052049),
+    ] {
+        let circuit =
+            format!("V1 a 0 10\n{path}\nR1 b 0 1k\nB1 b 0 I={power}/v(b)\n.model dm d{model}");
+        let single = dc(&format!("{circuit}\n.op"), "v(b),i(v1)");
+        assert!((single[0][0] - at_ten).abs() < 1e-6, "{single:?}");
+        let rows = dc(&format!("{circuit}\n.dc V1 8 12 1"), "v(b),i(v1)");
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let b = row[1];
+            assert!(b > row[0] - 1.5 && b < row[0], "{row:?}");
+            assert!((row[2] + b / 1000. + power / b).abs() < 1e-8, "{row:?}");
+        }
+    }
+}

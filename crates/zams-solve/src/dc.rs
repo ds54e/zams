@@ -2238,6 +2238,48 @@ impl Circuit {
         else {
             return;
         };
+        // An open junction can hide the supply from the unloaded
+        // linear network. Reconnect forward-biased junctions at their
+        // critical drop for this seed only. Solving the network again
+        // also propagates through series access resistors on either side.
+        let mut path = None;
+        let mut terminals = vec![];
+        let mut forward = |p, n, isat: f64, vt: f64| {
+            let drop = crate::device::junction_critical(isat, vt);
+            if drop > 0. && voltage(&bias, p) - voltage(&bias, n) > drop {
+                terminals.extend([p, n]);
+                let (matrix, rhs) =
+                    path.get_or_insert_with(|| (Matrix::clone(&self.core.g), w.rhs.clone()));
+                // dI/dV at Vcrit = Is exp(Vcrit/Vt) / Vt.
+                let g = std::f64::consts::FRAC_1_SQRT_2;
+                contact(matrix, p, n, g, true);
+                inject(rhs, p, g * drop);
+                inject(rhs, n, -g * drop);
+            }
+        };
+        for d in &self.core.diodes {
+            forward(d.p, d.n, d.unit_isat, d.vt);
+        }
+        for d in &self.core.devices {
+            d.0.dc_junctions(&mut forward);
+        }
+        let bias = if let Some((loaded, _)) =
+            path.and_then(|(matrix, rhs)| dc_linear_solve(&matrix, &rhs, &Backend::Auto, w.workers))
+        {
+            // Seed both sides of the junction. Leaving a private
+            // series node at zero would turn the diode off again.
+            for n in terminals {
+                if n != GROUND
+                    && !self.core.ic_nodes.contains(&n)
+                    && !self.core.nodeset.iter().any(|&(node, _)| node == n)
+                {
+                    x[n.0] = loaded[n.0];
+                }
+            }
+            loaded
+        } else {
+            bias
+        };
         drop(w);
         for &i in &self.core.dc_voltage_rows {
             if controls[i] {
