@@ -1,92 +1,184 @@
-# F1 earn card · Device/DAE IR
+# F1 Device/DAE IR · Stage 2
 
-**Stage 1 passes on the local DC, AC and TRAN fixture.** The comparison
-uses two dispatch engines in one binary. Both use the same device laws,
-sparse gather and test solver. Parity with the shipped solver and end-to-end
-timing remain Stage 2 work. There is no HB path.
+The [same-binary gate](src/bin/overhead/main.rs) runs the shipped
+`zams-solve` 0.79.0 analyses, F1 `GenericAssembler` and the local
+`LegacyMatchAssembler` on one connected 1,044-device array. At a shared
+operating point all 3,739 F, Q, J and C comparisons are bit-exact.
+Independent solves meet the numerical limits below. No shipped path is
+enabled by this experiment.
 
-| Gate | Measured result |
-| --- | --- |
-| Bit equality | 0 ULP for both engines at 1T, 4T and 8T in debug and release |
-| Directional derivatives | 47/47 passed. Worst qualifying errors were 1.773750e-12 at the floor and 1.139507e-8 with quadratic convergence |
-| Release assembly overhead ≤ +2% | **−2.0024%** paired median at 1T |
-| Device-type branches | Zero in the generic assembly loop. The per-card match lives in `src/legacy.rs` |
-| Clean audit | Limiting disabled, full drive, permanent shunt **0.0 S** with positive-zero bits |
+## Stage 2 earn-gate evidence
 
-## Contract
+Measurements used an Intel Core i5-13500 and rustc 1.100.0.
+Absolute errors use the maximum over individual real components. Relative
+PSD error divides the absolute difference by the shipped density at that
+frequency. The tests reject non-finite results.
 
-The nested workspace has its own lockfile and zero Cargo dependencies.
-[The library](src/lib.rs) imports the production `SlotMap` and the
-`zams-detmath` Rust kernels by source path. As in `zams-solve`, `exp` is
-`compensated_exp`. The shipped detmath package exports only a C dynamic
-library.
+| Comparison | Coverage and limit | Measured result |
+| --- | --- | --- |
+| DC vs shipped | All 387 voltages, ≤ 2e-12 V | 9.721112804e-13 V |
+| AC vs shipped | 3,870 real and imaginary transimpedance components, ≤ 5e-9 Ω | 1.710844799e-9 Ω |
+| TRAN vs shipped | 6,192 voltages at 16 accepted endpoints, ≤ 2e-12 V | 9.290346270e-13 V |
+| Output noise vs shipped | 5 one-sided PSDs in V²/Hz, ≤ 5e-11 relative | 1.787454730e-11 |
+| Input-referred noise vs shipped | 5 PSDs in A²/Hz, ≤ 5e-11 relative | 1.217602807e-11 |
+| Same-bias stamps vs shipped | 387 F, 387 Q, 1,923 J, 1,042 C | **0 ULP** including signed zeros |
+| Generic vs local match, 1T = 4T = 8T | DC, AC, TRAN and both noise spectra, 10,459 scalars per trace plus sparse stamp checks | **0 ULP** |
+| Shipped 1T = 4T = 8T | Same 10,459 scalars with the shipped worker settings | **0 ULP** |
+| Directional finite differences | 47 local checks plus F and Q on the entire array | **49/49** |
+| Generic device-type branches | Bind by type, dispatch once per batch per worker | **0** |
+| Clean audit | Full drive, limiting off, no permanent shunt | **+0.0 S** |
+| Paired assembly overhead vs local match | ≤ +2.0% at 1T and 4T | **-5.5813%** at 1T, **-0.3898%** at 4T |
+| Paired full trace vs shipped | ≤ +2.0% at 1T and 4T | **-39.3053%** at 1T, **-29.7983%** at 4T |
 
-`DaeDevice::bind` declares signed branches with opaque handles. The binder
-assigns ordinals before grounding or merging pins. `GenericAssembler` groups
-instances by Rust type at registration and calls each typed batch once per
-worker. Workers write disjoint contributions. One ordered gather folds each
-destination from +0.0 by path, family and ordinal. The six sparse outputs
-are F, Q (charge or flux), J = ∂F/∂x, C = ∂Q/∂x, Fp and Qp. Parameter
-columns can be shared across devices.
+### What each solver runs
 
-| Model | Law and analytic parameter columns |
-| --- | --- |
-| R | Linear conductance at the specified temperature, R and T |
-| C | Q = C(v + a v³), including a = 0, with ∂Q/∂C |
-| D | Shockley current with Is and n, bounded junction steps of 0.1 V |
-| M | Four-pin square-law NMOS with body effect, channel modulation and three gate plates. β, threshold and oxide capacitance. Only 8 J and 10 C coordinates |
+[The deck](src/bin/overhead/deck.rs) uses the public SPICE options and
+`CircuitBuilder` API. A Norton supply feeds 128 source-degenerated common-source
+cells. Each gate has an RC input, each drain a load, a capacitor and a
+forward-biased diode. Resistors connect the drains to a common output.
+There are 514 resistors, 258 capacitors, 128 diodes, 128 MOS1s with seven
+widths and 16 Berkeley BSIM4s in parallel with every eighth MOS1. The two
+independent drives are extra. The input rises from 0.70 to 0.87 mA, holds
+and returns. A unit AC current defines the transfer. Frequencies are
+10 Hz, 1 kHz, 100 kHz, 10 MHz and 1 GHz. Both paths use fixed backward
+Euler with h = 2⁻³¹ s, 27 °C and GMIN = 0.
 
-DC and TRAN write candidate limiter biases. A clipped evaluation reports
-derivatives at the limited bias and cannot certify convergence. `accept`
-advances the bias, `rollback` discards a candidate, and `restore` reinstates
-an owner-bound snapshot in path order. AC and `CleanAudit` receive no
-limiter history. Only `DaeEvalContract::dc_step` can add temporary diagonal
-conductance or scale the drive at the solve layer.
+[The solve harness](src/bin/overhead/solve.rs) calls `Circuit::dc`,
+`map_ac_frequencies`, `noise_sweep_with_workers` and `Simulator::step` on
+the shipped circuit. It verifies the time and method of each accepted
+step. F1 starts at zero, assembles its own Newton residual and tangent,
+then solves the real block form of J + jωC and its transpose with
+`zams_solve::linear::SparseFactor`. F1 advances charge using
+F + (Q − Qprev)/h − drive. Only the diagnostic re-evaluation supplies the
+shipped bias to F1.
 
-## Evidence and reproduction
+[The compact-model adapters](src/compact.rs) reuse the temperature-adjusted
+MOS1 `DeviceEval` and private `osdi_probe_arena` instances rebuilt from
+the shipped recipes. MOS1 uses its resistive and charge masks. BSIM4 uses
+the active descriptor indices and preserves duplicate entries after pin
+projection. The devices are quasi-static. The F1 adapters do not implement
+general native history, bypass, correlated drain/gate noise or compact-model
+parameter derivatives. Harmonic balance is outside this test.
 
-[The A/B test](tests/equivalence.rs) checks finite values with `to_bits()`.
-Each run covers 83 assemblies, 4,648 sparse entries, 80 solved scalars and
-126 snapshot scalars. It solves a four-node bias cell by damped Newton,
-solves (J + iωC) at 1, 100 and 1,000 MHz, then takes twelve 0.4 ns backward
-Euler steps with one rejection and replay. Accepted DC and transient
-residuals are below 1e-15 A and checked again without limiting.
+### Why independent solutions differ
 
-[The FD test](tests/directional.rs) takes centered differences at six decade
-steps from 1e-3 to 1e-8. F and Q are scored separately by infinity norm
-relative to the larger analytic or numerical norm. Fifteen checks reach
-≤ 1e-10 at two consecutive steps. The other 32 show order 1.8–2.2 over
-two successive reductions in h and end that window at ≤ 1e-6. Probes cover
-each parameter, forward and reverse triode, saturation and the mixed cell.
+* At the shipped bias, the test compares `dc_residual`, `charges` and
+  `ac_jacobians` in both sparsity directions. The shipped
+  `total_capacitance` adds linear, native and prepared-device C terms in
+  that order. Q adds native terms last. A separate C rank assigned at bind
+  time removes a one-ULP difference at the two shared gate diagonals
+  (148,148) and (316,316).
+* The DC and TRAN solvers use different Newton paths. F1 caps each voltage
+  update at 0.1 V and requires an unlimited residual below 1e-15 A. The
+  shipped solver uses its own damping and convergence tests with RELTOL
+  1e-10, ABSTOL 1e-15 A and VNTOL 1e-12 V. The shipped input residual is
+  9.7155356676e-16 A. The two input voltages are 0.7004095000009720 and
+  0.7004094999999999 V. Each path carries its own accepted charge forward.
+* AC and noise include that bias difference. The shipped complex LU and
+  refined adjoint also round differently from F1's doubled real system.
+  F1 combines independent powers per terminal pair before projection,
+  while the shipped sweep projects individual sources. Holding the bias
+  fixed leaves maxima of 7.767085e-10 Ω in AC, 9.767149e-14 relative
+  output PSD and 1.396924e-12 relative input PSD.
 
-[The release benchmark](src/bin/overhead.rs) ran on an Intel Core i5-13500,
-pinned to CPU 4 with rustc 1.100.0. It warms 128 cells (1,152 devices), verifies bit
-parity, then alternates order over 30 pairs of 768 assemblies per arm,
-cycling DC, AC and TRAN. Timing includes evaluation and reduction, excludes
-binding and solves, and uses the median of paired time ratios minus one.
+## Device and noise contract
 
-| Arm | Median ns/assembly | Assemblies/s |
-| --- | ---: | ---: |
-| GenericAssembler | 17,874.757 | 55,944.818 |
-| LegacyMatchAssembler | 18,243.715 | 54,813.398 |
+[The binder](src/stamp.rs) allocates contributors before pin projection.
+[The assembler](src/assembly.rs) partitions devices across workers with
+disjoint scratch. Two frozen `zams_pattern::SlotMap` gathers reduce
+contributions from +0.0 in path, family and ordinal order. One returns F,
+Q, J = ∂F/∂x, C = ∂Q/∂x, Fp and Qp. The other returns independent current
+spectra keyed by unordered terminal pair. Only [the local control](src/legacy.rs)
+matches device types in the evaluation loop.
 
-Run from this directory with the assigned Cargo target directory. CPU
-affinity is host-specific. The benchmark exits unsuccessfully above +2%.
+`DaeEvalContract::noise` requires a positive finite frequency. Like AC and
+clean audit it cannot read or advance candidate limiter biases.
+`DaeDevice::eval_noise` stamps one-sided PSDs. Johnson voltage noise
+4kTR becomes a 4kT/R Norton density. Diodes contribute 2q|I| and
+Kf |I|^Af / f. MOS1 supplies its channel white and power-law terms.
+BSIM4 uses `spectral_noise` with TNOIMOD = 0 and FNOIMOD = 0.
+The output sum uses |zₚ − zₙ|² for each pair, with z at ground equal to
+zero. Dividing by the squared transfer gives input-referred PSD.
+The shipped ranking confirms positive contributions from all four noisy
+families at 10 Hz, including 4.169435e-17 V²/Hz of BSIM4 flicker.
+
+[Contract tests](tests/contract.rs) check Johnson scaling, common-mode
+cancellation, shot and flicker in both polarities and a pending trial
+across read-only probes. [The Stage 1 cell](tests/equivalence.rs) retains
+rejection and replay. Each run now checks 86 assemblies, 4,666 entries,
+83 solved scalars and 126 snapshot scalars.
+
+[The original FD suite](tests/directional.rs) takes six centered steps
+from 1e-3 to 1e-8. Fifteen checks reach ≤ 1e-10 twice in succession
+(worst 1.773750e-12). Another 32 show order 1.8–2.2 twice and finish the
+window at ≤ 1e-6 (worst 1.139507e-8). The two array checks apply the same
+quadratic criterion to simultaneous drain, gate and source perturbations
+at 3e-3, 3e-4 and 3e-5. Final relative infinity-norm errors are
+1.570542e-10 for F and 9.750589e-11 for Q.
+
+## Release timing
+
+Each comparison warms both arms, then alternates order over 30 pairs.
+The overhead is 100 × (median of paired F1/baseline times − 1).
+The two time columns are separate medians. CPU 4 runs 1T and CPUs
+2, 4, 6, 8 run 4T. Both comparisons fail the binary above +2%.
+
+| Timed work | Workers | Generic (ns) | Baseline (ns) | Paired overhead |
+| --- | ---: | ---: | ---: | ---: |
+| Assembly vs local match | 1T | 41,935.194 | 44,325.664 | -5.5813% |
+| Assembly vs local match | 4T | 50,714.487 | 50,852.604 | -0.3898% |
+| Full trace vs shipped | 1T | 9,091,739.000 | 14,971,462.000 | -39.3053% |
+| Full trace vs shipped | 4T | 10,756,397.000 | 15,333,153.500 | -29.7983% |
+
+Assembly measures 256 cycles of DC, AC, TRAN and noise per arm, or
+1,024 evaluations including worker startup and ordered reduction. It
+compares identical device laws with different dispatch. The full trace
+measures one complete set of analyses per arm, excluding deck binding,
+snapshot reset and result comparisons. F1 reuses one DC bias across
+analyses. The shipped public entry points perform their own initialization
+and convergence work. This second measurement is specific to the two
+workflows and cannot isolate the cost of replacing shipped dispatch.
+
+## Reproduce
+
+The nested lockfile has only three registry packages, with the same
+versions and checksums as the root lockfile (`cfg-if 1.0.5`,
+`libloading 0.8.9`, `windows-link 0.2.1`). Solver, OSDI and pattern
+dependencies are workspace paths. The built-in BSIM4 evaluator rejects
+noise. The array test and benchmark require the worker's existing
+`$ZAMS_OSDI_DIR/osdi/bsim4_ecl.osdi` with SHA-256
+`7bcbd269ec9af017b128abdbecc70da8cdbaab7a36d632fdfc02d9a0fdeff8cd`.
+The loader verifies the receipt before loading the library. Missing or
+different binaries fail the test. The kit is read-only and unbundled.
+
+Run from this directory on the assigned worker.
 
 ```sh
+export TMPDIR="$(mktemp -d /tmp/zw.XXXXXXXX)"
+export CLAUDE_CODE_TMPDIR="$TMPDIR"
+export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8
+export CARGO_TARGET_DIR="$HOME/zams-work/slot-targets/slot-lane-f1"
+export ZAMS_OSDI_DIR="$HOME/zams-work/osdi"
+cargo tree --offline --locked --target all
+cargo fmt --all -- --check
+cargo clippy --offline --locked --all-targets -- -D warnings
 cargo test --offline --locked -- --nocapture
-cargo test --offline --locked --release
-taskset -c 4 cargo run --offline --locked --release --bin overhead
+cargo test --release --offline --locked
+taskset -c 4 cargo run --release --offline --locked --bin overhead -- 1
+taskset -c 2,4,6,8 cargo run --release --offline --locked --bin overhead -- 4
 ```
 
-## Stage 2 · v0.81.0
+## Proposed v0.81.0 migration
 
-1. Bind the real `LinearStamps` path ranks, projected `PreparedDevice` rows
-   and `charge_entry` masks in `crates/zams-solve/src/circuit.rs`. Map
-   handles to frozen matrix slots and the existing sensitivity registry.
-2. Adapt production device kernels and solver-owned checkpoints. Route
-   clean probes through `DcTerms::CLEAN` with `ENABLE_LIM = 0`. Keep the
-   solver's existing worker pool and integration history.
-3. Run both paths in the solver binary on the same decks and rejected
-   steps. Recheck word equality, directional derivatives and timing before
-   enabling any shipped path.
+All paths below are relative to `crates/zams-solve/`. This plan leaves
+the solver and its lockfile unchanged during Stage 2.
+
+| Order | Files | Change and verification |
+| --- | --- | --- |
+| 1 | `src/lib.rs`, new `src/dae.rs`, `src/dae/bind.rs`, `src/dae/assembly.rs` | Add a private contract and frozen bindings using the existing `zams-pattern` dependency. Keep the existing path selectable for same-binary checks. |
+| 2 | `src/circuit.rs`, `src/circuit/flow.rs` | Bind `LinearStamps`, `flow::Plan`, `PreparedDevice` projections, masks and separate C ranks to real matrix slots. Check ground, ties and all raw F/Q/J/C bits before switching `Workspace::stamp`. |
+| 3 | `src/device.rs`, `src/device/diode_charge.rs`, `src/device/mos1.rs`, `src/osdi.rs` | Adapt existing laws and native scatter in place. Keep native state, limiter flags, worker pools, coherent sources and errors under solver ownership. Check serial and parallel replay. |
+| 4 | `src/sens.rs`, `src/dc.rs`, `src/circuit.rs` | Bind Fp/Qp to `sens_partials` and shared parameter indices. Retain continuation outside the physical stamp. Require `DcTerms::CLEAN`, full drive and disabled limiting for audits. |
+| 5 | `src/lti.rs`, `src/sweep.rs` | Route AC and stationary noise through the common tangent and source declarations. Retain complex refinement, native noise tapes, coherent pairs and source ranking. Compare output and input-referred spectra. |
+| 6 | `src/integrate.rs`, `src/checkpoint.rs`, `src/circuit.rs` | Connect `StorageHistory`, accepted and rejected trials and native snapshots. Replay rejected steps before enabling any transient path. |
+| 7 | New `tests/f1_dae.rs` and `benches/f1_dae.rs`, `Cargo.toml` | Register the benchmark, port the mixed deck and FD probes and run both dispatches inside the same production Newton, integration and noise paths. Require worker bit equality and ≤ +2% paired overhead before changing defaults. |

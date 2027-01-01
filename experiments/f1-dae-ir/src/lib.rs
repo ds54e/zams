@@ -1,26 +1,18 @@
 //! F1. Frozen sparse DAE bindings, deterministic trials and two dispatch policies.
 #![forbid(unsafe_code)]
 
-// Use the production gather and the solver's Rust entry point. The detmath
-// package builds only a C preload library. Neither path adds a Cargo edge.
-#[rustfmt::skip]
-#[path = "../../../crates/zams-pattern/src/slot_map.rs"]
-mod slot_map;
-#[rustfmt::skip]
-#[allow(dead_code, unused_imports)]
-#[path = "../../../crates/zams-detmath/src/kernels/scale.rs"]
-mod kernels;
-
 mod assembly;
+mod compact;
 mod devices;
 pub mod fixture;
 mod legacy;
 mod stamp;
 
 pub use assembly::{Assembler, Assembly, Builder, Circuit, GenericAssembler, Register, Snapshot};
+pub use compact::{Bsim4, LevelOne};
 pub use devices::{Capacitor, Diode, Mosfet, Resistor};
 pub use legacy::LegacyMatchAssembler;
-pub use stamp::{Binder, Branch, Entry, Law, Stamp};
+pub use stamp::{Binder, Branch, Entry, Law, Slot, Stamp};
 
 pub const GROUND: usize = usize::MAX;
 pub const PERMANENT_SHUNT_S: f64 = 0.0;
@@ -29,6 +21,7 @@ pub const PERMANENT_SHUNT_S: f64 = 0.0;
 pub enum EvalMode {
     Dc,
     Ac,
+    Noise,
     Tran,
     CleanAudit,
 }
@@ -40,19 +33,40 @@ pub struct DaeEvalContract<'a> {
     mode: EvalMode,
     pub x: &'a [f64],
     pub p: &'a [f64],
+    hz: f64,
     alpha: f64,
     g: f64,
 }
 
 impl<'a> DaeEvalContract<'a> {
     pub fn new(mode: EvalMode, x: &'a [f64], p: &'a [f64]) -> Self {
+        assert_ne!(
+            mode,
+            EvalMode::Noise,
+            "use noise() for a positive frequency"
+        );
         Self {
             mode,
             x,
             p,
+            hz: 0.0,
             alpha: 1.0,
             g: PERMANENT_SHUNT_S,
         }
+    }
+
+    /// Stationary spectra at an unlimited AC operating point.
+    pub fn noise(x: &'a [f64], p: &'a [f64], hz: f64) -> Self {
+        assert!(hz.is_finite() && hz > 0.0);
+        Self {
+            mode: EvalMode::Noise,
+            hz,
+            ..Self::new(EvalMode::Ac, x, p)
+        }
+    }
+
+    pub fn frequency_hz(self) -> f64 {
+        self.hz
     }
 
     pub fn dc_step(x: &'a [f64], p: &'a [f64], alpha: f64, g: f64) -> Self {
@@ -61,6 +75,7 @@ impl<'a> DaeEvalContract<'a> {
             mode: EvalMode::Dc,
             x,
             p,
+            hz: 0.0,
             alpha,
             g,
         }
@@ -102,4 +117,8 @@ pub trait DaeDevice: Send + Sync + 'static {
     type Slots: Send + Sync;
     fn bind(&self, binder: &mut Binder<'_>) -> Self::Slots;
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>);
+
+    /// Overwrite each bound independent source with its one-sided PSD.
+    /// Ideal storage and other noiseless devices bind no sources.
+    fn eval_noise(&self, _: &Self::Slots, _: DaeEvalContract<'_>, _: &mut Stamp<'_>) {}
 }

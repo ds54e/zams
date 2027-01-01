@@ -4,10 +4,10 @@ use std::{
     sync::Arc,
     thread,
 };
+use zams_pattern::SlotMap;
 
 use crate::{
-    Binder, DaeDevice, DaeEvalContract, Entry, Stamp,
-    slot_map::SlotMap,
+    Binder, DaeDevice, DaeEvalContract, Entry, EvalMode, Stamp,
     stamp::{History, Input},
 };
 
@@ -33,12 +33,16 @@ pub struct Bound<D: DaeDevice> {
 
 impl<D: DaeDevice> Bound<D> {
     #[inline]
-    pub(crate) fn eval(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
+    pub(crate) fn eval<const NOISE: bool>(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
         let mut stamp = Stamp {
             values: work.terms,
             history: work.history.as_deref_mut().map(|h| &mut h[self.index]),
         };
-        self.device.eval(&self.slots, at, &mut stamp);
+        if NOISE {
+            self.device.eval_noise(&self.slots, at, &mut stamp);
+        } else {
+            self.device.eval(&self.slots, at, &mut stamp);
+        }
     }
 }
 
@@ -48,8 +52,14 @@ trait Batch: Any + Send {
 
 impl<D: DaeDevice> Batch for Vec<Bound<D>> {
     fn run(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
-        for device in self {
-            device.eval(at, work);
+        if at.mode() == EvalMode::Noise {
+            for device in self {
+                device.eval::<true>(at, work);
+            }
+        } else {
+            for device in self {
+                device.eval::<false>(at, work);
+            }
         }
     }
 }
@@ -114,6 +124,15 @@ impl<A: Assembler> Builder<A> {
     where
         A: Register<D>,
     {
+        self.push_with_capacitance_rank(device, self.next);
+    }
+
+    /// The shipped total_capacitance pass adds native before prepared
+    /// stamps, unlike Q. Supply the separate ordering at bind time only.
+    pub fn push_with_capacitance_rank<D: DaeDevice>(&mut self, device: D, rank: usize)
+    where
+        A: Register<D>,
+    {
         let path = self.next;
         self.next += 1;
         let worker = path % self.workers.len();
@@ -125,6 +144,13 @@ impl<A: Assembler> Builder<A> {
             start: inputs.len(),
             inputs,
         });
+        if rank != path {
+            for (entry, key) in inputs[w.count..].iter_mut().flatten() {
+                if matches!(entry, Entry::C(..)) {
+                    key.path = rank;
+                }
+            }
+        }
         w.engine.register(Bound {
             device,
             slots,
@@ -141,22 +167,28 @@ impl<A: Assembler> Builder<A> {
             inputs.extend(local);
             workers.push(worker);
         }
-        let active = inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| v.map(|_| i))
-            .collect();
-        let map = SlotMap::bind(active, |i| inputs[i].unwrap()).expect("unique stamp keys");
-        let output = Assembly {
-            entries: map.groups().map(|(key, _)| (key, 0.0)).collect(),
-            limited: false,
+        let bind = |noise| {
+            let active = inputs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    let (entry, _) = (*v)?;
+                    (matches!(entry, Entry::Noise(..)) == noise).then_some(i)
+                })
+                .collect();
+            let map = SlotMap::bind(active, |i| inputs[i].unwrap()).expect("unique stamp keys");
+            let output = Assembly {
+                entries: map.groups().map(|(key, _)| (key, 0.0)).collect(),
+                limited: false,
+            };
+            (map, output)
         };
         Circuit {
             dim: self.dim,
             params: self.params,
             workers,
-            map,
-            output,
+            dae: bind(false),
+            noise: bind(true),
             terms: vec![0.0; inputs.len()],
             pending: false,
             owner: Arc::new(()),
@@ -172,6 +204,27 @@ pub struct Assembly {
 impl Assembly {
     pub fn entries(&self) -> &[(Entry, f64)] {
         &self.entries
+    }
+
+    /// Project each independent source through a complex transpose solve.
+    /// Both terminals see the same realization with opposite signs.
+    pub fn output_psd(&self, adjoint: impl Fn(usize) -> zams_solve::Complex64) -> f64 {
+        let gain = |i| {
+            if i == crate::GROUND {
+                zams_solve::Complex64::default()
+            } else {
+                adjoint(i)
+            }
+        };
+        self.entries
+            .iter()
+            .map(|&(entry, psd)| {
+                let Entry::Noise(p, n) = entry else {
+                    panic!("expected noise assembly")
+                };
+                (gain(p) - gain(n)).norm2() * psd
+            })
+            .sum()
     }
 
     pub fn get(&self, key: Entry) -> f64 {
@@ -197,9 +250,9 @@ pub struct Circuit<A> {
     dim: usize,
     params: usize,
     workers: Vec<Worker<A>>,
-    map: SlotMap<Entry>,
+    dae: (SlotMap<Entry>, Assembly),
+    noise: (SlotMap<Entry>, Assembly),
     terms: Vec<f64>,
-    output: Assembly,
     pending: bool,
     owner: Arc<()>,
 }
@@ -222,20 +275,27 @@ impl<A: Assembler> Circuit<A> {
             self.workers[0].run(at, &mut self.terms);
         } else {
             thread::scope(|scope| {
-                let mut tail = self.terms.as_mut_slice();
-                for worker in &mut self.workers {
+                let (first, rest) = self.workers.split_first_mut().unwrap();
+                let (head, mut tail) = self.terms.split_at_mut(first.count);
+                for worker in rest {
                     let (part, rest) = tail.split_at_mut(worker.count);
                     tail = rest;
                     scope.spawn(move || worker.run(at, part));
                 }
+                first.run(at, head);
             });
         }
         // Fold from +0.0 in key order. No partial sums across workers.
-        let sums = self.map.reduce(|i| self.terms[i]);
-        for ((_, value), (_, sum)) in self.output.entries.iter_mut().zip(sums) {
+        let (map, output) = if at.mode() == EvalMode::Noise {
+            &mut self.noise
+        } else {
+            &mut self.dae
+        };
+        let sums = map.reduce(|i| self.terms[i]);
+        for ((_, value), (_, sum)) in output.entries.iter_mut().zip(sums) {
             *value = sum;
         }
-        self.output.limited = at.enable_lim()
+        output.limited = at.enable_lim()
             && self
                 .workers
                 .iter()
@@ -243,10 +303,10 @@ impl<A: Assembler> Circuit<A> {
         if at.enable_lim() {
             self.pending = true;
         }
-        &self.output
+        output
     }
 
-    /// Commit the last DC/TRAN candidate. AC and audit are read-only probes.
+    /// Commit the last DC/TRAN candidate. AC, noise and audit are read-only probes.
     pub fn accept(&mut self) {
         assert!(self.pending, "no pending trial");
         for h in self.workers.iter_mut().flat_map(|w| &mut w.history) {

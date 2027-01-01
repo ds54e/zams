@@ -1,6 +1,7 @@
-use crate::{GROUND, slot_map::StampKey};
+use crate::GROUND;
+use zams_pattern::StampKey;
 
-/// Coordinates of the six independent sparse outputs. The second index
+/// Coordinates of the DAE and independent noise outputs. The second index
 /// in Fp/Qp addresses a global parameter, which devices can share.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Entry {
@@ -10,6 +11,8 @@ pub enum Entry {
     C(usize, usize),
     Fp(usize, usize),
     Qp(usize, usize),
+    /// Independent KCL current PSD between the two rows, in A²/Hz.
+    Noise(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +26,10 @@ pub enum Law {
 #[derive(Clone, Copy)]
 pub struct Branch<const X: usize, const P: usize>(usize);
 
+/// A single residual, Jacobian or independent noise contribution.
+#[derive(Clone, Copy)]
+pub struct Slot(usize);
+
 pub(crate) type Input = Option<(Entry, StampKey)>;
 
 pub struct Binder<'a> {
@@ -34,6 +41,23 @@ pub struct Binder<'a> {
 }
 
 impl Binder<'_> {
+    pub fn noise(&mut self, [p, n]: [usize; 2]) -> Slot {
+        assert!([p, n].iter().all(|&i| i < self.dim || i == GROUND));
+        // Reversing a source has no effect on its squared transfer.
+        self.scalar(Entry::Noise(p.min(n), p.max(n)))
+    }
+
+    pub(crate) fn scalar(&mut self, entry: Entry) -> Slot {
+        let index = self.inputs.len();
+        let key = StampKey {
+            path: self.path,
+            kind: 2,
+            ordinal: index - self.start,
+        };
+        self.inputs.push(Some((entry, key)));
+        Slot(index)
+    }
+
     pub fn branch<const X: usize, const P: usize>(
         &mut self,
         law: Law,
@@ -88,7 +112,16 @@ pub struct Stamp<'a> {
 }
 
 impl Stamp<'_> {
-    /// One junction limiter per instance in F1. Audits and AC have no
+    pub(crate) fn scalar(&mut self, slot: Slot, value: f64) {
+        self.values[slot.0] = value;
+    }
+
+    pub fn noise(&mut self, slot: Slot, psd: f64) {
+        assert!(psd >= 0.0 && psd.is_finite(), "invalid noise PSD");
+        self.scalar(slot, psd);
+    }
+
+    /// One junction limiter per instance in F1. Audits, noise and AC have no
     /// access to either the previous bias or the candidate buffer.
     pub fn limit_voltage(&mut self, v: f64, step: f64) -> f64 {
         let Some(h) = &mut self.history else {

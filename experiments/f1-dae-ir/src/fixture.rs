@@ -27,6 +27,8 @@ pub fn cell<A: Models>(b: &mut Builder<A>, base: usize) {
         pins,
         saturation: 7,
         ideality: 8,
+        kf: 2e-15,
+        af: 1.2,
     };
     b.push(load(0));
     b.push(junction([d, s]));

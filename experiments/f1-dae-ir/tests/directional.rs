@@ -166,6 +166,8 @@ fn directional_fd() {
             pins,
             saturation: 0,
             ideality: 1,
+            kf: 2e-15,
+            af: 1.2,
         },
         [0.46, 0.06],
         [7e-10, 1.2],

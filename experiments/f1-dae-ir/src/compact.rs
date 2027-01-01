@@ -1,0 +1,190 @@
+//! Reuse terminal laws only. F1 owns projection, accumulation and solves.
+use std::sync::Mutex;
+use zams_osdi::{OsdiArena, abi};
+use zams_solve::{DeviceEval, EvalPoint, LocalStamp, Mos1, detmath};
+
+use crate::{Binder, DaeDevice, DaeEvalContract, Entry, EvalMode, GROUND, Slot, Stamp};
+
+/// Project compact residuals and sparse Jacobian positions once, retaining
+/// all descriptor duplicates for the path-ordered gather.
+#[derive(Default)]
+pub struct Projection {
+    rows: Vec<(usize, Slot, Slot)>,
+    j: Vec<(usize, Slot)>,
+    c: Vec<(usize, Slot)>,
+    sources: Vec<Slot>,
+}
+
+impl Projection {
+    fn new(b: &mut Binder<'_>, rows: &[usize]) -> Self {
+        let mut slots = Self::default();
+        for (i, &r) in rows.iter().enumerate() {
+            if r != GROUND {
+                assert!(r < b.dim);
+                slots
+                    .rows
+                    .push((i, b.scalar(Entry::F(r)), b.scalar(Entry::Q(r))));
+            }
+        }
+        slots
+    }
+
+    fn put(&self, out: &mut Stamp<'_>, f: &[f64], q: &[f64], j: &[f64], c: &[f64]) {
+        for &(i, flow, charge) in &self.rows {
+            out.scalar(flow, f[i]);
+            out.scalar(charge, q[i]);
+        }
+        for &(k, slot) in &self.j {
+            out.scalar(slot, j[k]);
+        }
+        for &(k, slot) in &self.c {
+            out.scalar(slot, c[k]);
+        }
+    }
+}
+
+/// Ward–Dutton MOS1. Scratch belongs to this instance, never to the reference circuit.
+pub struct LevelOne {
+    model: Box<Mos1>,
+    scratch: Box<Mutex<LocalStamp>>,
+}
+
+impl LevelOne {
+    pub fn new(model: Mos1) -> Self {
+        assert!(model.ac_charge_integrable());
+        Self {
+            model: Box::new(model),
+            scratch: Box::default(),
+        }
+    }
+}
+
+impl DaeDevice for LevelOne {
+    type Slots = Projection;
+
+    fn bind(&self, b: &mut Binder<'_>) -> Projection {
+        let pins = self.model.terminals.map(|node| node.0);
+        let mut slots = Projection::new(b, &pins);
+        for (i, &r) in pins.iter().enumerate() {
+            for (j, &c) in pins.iter().enumerate() {
+                if r == GROUND || c == GROUND {
+                    continue;
+                }
+                if self.model.resist_entry(i, j) {
+                    slots.j.push((4 * i + j, b.scalar(Entry::J(r, c))));
+                }
+                if self.model.charge_entry(i, j) {
+                    slots.c.push((4 * i + j, b.scalar(Entry::C(r, c))));
+                }
+            }
+        }
+        slots.sources.push(b.noise([pins[0], pins[2]]));
+        slots
+    }
+
+    fn eval(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let x = self.model.terminals.map(|node| at.voltage(node.0));
+        let p = EvalPoint {
+            x: &x,
+            time: 0.,
+            init_lim: false,
+            enable_lim: false,
+            tran: at.mode() == EvalMode::Tran,
+        };
+        let mut s = self.scratch.lock().unwrap();
+        assert!(!self.model.evaluate(&p, &mut s).limited);
+        slots.put(out, &s.f, &s.q, &s.jf, &s.jq);
+    }
+
+    fn eval_noise(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let x = self.model.terminals.map(|node| at.voltage(node.0));
+        let white = self.model.white_noise_sources(&x).unwrap();
+        let colored = self.model.flicker_noise_sources(&x).unwrap();
+        let mut power = white[0].2;
+        for (_, _, law) in colored {
+            power += law.pwr / detmath::pow(at.frequency_hz(), law.exp);
+        }
+        out.noise(slots.sources[0], power);
+    }
+}
+
+/// Quasi-static Berkeley BSIM4 with independent (TNOIMOD=0) spectra.
+/// Each probe is rebuilt from the same recipe with its own native state.
+pub struct Bsim4 {
+    arena: Box<Mutex<OsdiArena>>,
+    rows: Vec<usize>,
+}
+
+impl Bsim4 {
+    pub fn new(arena: OsdiArena) -> Self {
+        let rows = arena
+            .scatter()
+            .local_to_external
+            .iter()
+            .map(|&i| i as usize)
+            .collect();
+        Self {
+            arena: Box::new(Mutex::new(arena)),
+            rows,
+        }
+    }
+}
+
+fn node(i: u32) -> usize {
+    if i == abi::GROUND { GROUND } else { i as usize }
+}
+
+impl DaeDevice for Bsim4 {
+    type Slots = Projection;
+
+    fn bind(&self, b: &mut Binder<'_>) -> Projection {
+        let mut slots = Projection::new(b, &self.rows);
+        let mut arena = self.arena.lock().unwrap();
+        let map = arena.scatter();
+        for k in map.active_jacobian_indices() {
+            let (i, j) = map.jacobian[k];
+            let (r, c) = (self.rows[i as usize], self.rows[j as usize]);
+            slots.j.push((k, b.scalar(Entry::J(r, c))));
+            slots.c.push((k, b.scalar(Entry::C(r, c))));
+        }
+        // spectral_noise rejects coherent sources. Freeze the descriptor
+        // order even for sources that vanish at the binding bias.
+        for (p, n, _) in arena
+            .spectral_noise(&vec![0.; self.rows.len()], 1.)
+            .unwrap()
+        {
+            slots.sources.push(b.noise([node(p), node(n)]));
+        }
+        assert!(!slots.sources.is_empty());
+        slots
+    }
+
+    fn eval(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        // Request Q and C even in DC so the initial charge is available.
+        let flags = match at.mode() {
+            EvalMode::Ac => abi::ANALYSIS_AC,
+            EvalMode::Tran => abi::ANALYSIS_TRAN,
+            _ => abi::ANALYSIS_DC,
+        };
+        let mut arena = self.arena.lock().unwrap();
+        let s = arena
+            .eval_dae_mapped(at.x, &self.rows, 0., flags, 0., true)
+            .unwrap();
+        assert!(!s.limited);
+        slots.put(out, s.f, s.q, s.jr, s.jq);
+    }
+
+    fn eval_noise(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let x: Vec<_> = self.rows.iter().map(|&i| at.x[i]).collect();
+        let psd = self
+            .arena
+            .lock()
+            .unwrap()
+            .spectral_noise(&x, at.frequency_hz())
+            .unwrap();
+        assert_eq!(psd.len(), slots.sources.len());
+        for (&slot, (_, _, value)) in slots.sources.iter().zip(psd) {
+            out.noise(slot, value);
+        }
+    }
+}

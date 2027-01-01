@@ -8,6 +8,14 @@ edition = "2024"
 publish = false
 license = "Apache-2.0"
 
+[dependencies]
+zams-osdi = { path = "../../crates/zams-osdi" }
+zams-pattern = { path = "../../crates/zams-pattern" }
+zams-solve = { path = "../../crates/zams-solve" }
+
+[profile.dev]
+debug = 0
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

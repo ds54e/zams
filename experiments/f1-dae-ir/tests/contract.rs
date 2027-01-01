@@ -15,6 +15,8 @@ fn clean_audit_cannot_limit_perturb_or_commit_a_trial() {
             pins: [0, GROUND],
             saturation: 0,
             ideality: 1,
+            kf: 2e-15,
+            af: 1.2,
         });
         let mut c = b.build();
         let x = [0.51, 0.75];
@@ -201,4 +203,79 @@ fn path_order_survives_round_robin_partition_and_batching() {
             ]
         );
     }
+}
+
+#[test]
+fn johnson_noise_and_differential_projection() {
+    // Two independent Norton sources between the same pins in opposite
+    // orientations. Neither an ideal plate nor a common-mode gain adds noise.
+    let mut b = Builder::<GenericAssembler>::new(2, 3, 4);
+    for pins in [[0, 1], [1, 0]] {
+        b.push(Resistor {
+            pins,
+            resistance: 0,
+            kelvin: 1,
+        });
+    }
+    b.push(Capacitor {
+        pins: [0, GROUND],
+        capacitance: 2,
+        cubic: 0.,
+    });
+    let mut c = b.build();
+    let r = 1024.;
+    let t = 300.;
+    let a = c.assemble(DaeEvalContract::noise(&[0., 0.], &[r, t, 1e-12], 1e4));
+    let johnson = 4.0 * 1.380649e-23 * t;
+    assert_eq!(a.entries(), [(Entry::Noise(0, 1), 2. * johnson / r)]);
+    assert_eq!(
+        a.output_psd(|_| zams_solve::Complex64::new(1., -2.))
+            .to_bits(),
+        0
+    );
+    // Across the parallel pair the series voltage PSD is 4 k T (R/2).
+    let gain = |i| zams_solve::Complex64::new(1., if i == 0 { r / 4. } else { -r / 4. });
+    assert_eq!(a.output_psd(gain), johnson * (r / 2.));
+}
+
+#[test]
+fn shot_and_flicker_use_unlimited_bias_and_leave_trial_intact() {
+    let mut b = Builder::<GenericAssembler>::new(1, 2, 1);
+    let kf = 2e-15;
+    b.push(Diode {
+        pins: [0, GROUND],
+        saturation: 0,
+        ideality: 1,
+        kf,
+        af: 1.5,
+    });
+    let mut c = b.build();
+    let p = [1e-12, 1.];
+    assert!(
+        c.assemble(DaeEvalContract::new(EvalMode::Dc, &[0.45], &p))
+            .limited
+    );
+    for voltage in [0.45, -0.45, 0.] {
+        let x = [voltage];
+        let current = c
+            .assemble(DaeEvalContract::new(EvalMode::Ac, &x, &p))
+            .get(Entry::F(0))
+            .abs();
+        for hz in [1., 1e3, 1e9] {
+            let at = DaeEvalContract::noise(&x, &p, hz);
+            assert!(!at.enable_lim());
+            assert_eq!(at.shunt_s().to_bits(), 0);
+            let psd = c.assemble(at).get(Entry::Noise(0, GROUND));
+            let expected = 2. * 1.602176634e-19 * current + kf * current * current.sqrt() / hz;
+            assert!((psd - expected).abs() <= 4. * f64::EPSILON * expected);
+        }
+    }
+    c.accept();
+    assert_eq!(c.snapshot().biases(), [0.1]);
+}
+
+#[test]
+#[should_panic]
+fn noise_rejects_dc() {
+    DaeEvalContract::noise(&[], &[], 0.);
 }

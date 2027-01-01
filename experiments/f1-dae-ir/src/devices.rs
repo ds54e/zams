@@ -1,5 +1,9 @@
-use crate::kernels::compensated_exp as exp;
-use crate::{Binder, Branch, DaeDevice, DaeEvalContract, Law, Stamp};
+use crate::{Binder, Branch, DaeDevice, DaeEvalContract, Law, Slot, Stamp};
+use zams_solve::detmath::{exp, expm1, pow};
+
+const BOLTZMANN: f64 = 1.380649e-23;
+const Q_E: f64 = 1.602176634e-19;
+const TC: f64 = 0.0039;
 
 #[derive(Clone, Copy)]
 pub struct Resistor {
@@ -8,26 +12,40 @@ pub struct Resistor {
     pub kelvin: usize,
 }
 
+impl Resistor {
+    pub fn ohms(&self, p: &[f64]) -> f64 {
+        p[self.resistance] * (1.0 + TC * (p[self.kelvin] - 300.0))
+    }
+}
+
 impl DaeDevice for Resistor {
-    type Slots = Branch<2, 2>;
+    type Slots = (Branch<2, 2>, Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
-        b.branch(
+        let flow = b.branch(
             Law::Flow,
             self.pins,
             self.pins,
             [self.resistance, self.kelvin],
-        )
+        );
+        (flow, b.noise(self.pins))
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
-        const TC: f64 = 0.0039;
         let [a, b] = self.pins.map(|i| at.voltage(i));
         let r = at.p[self.resistance];
         let factor = 1.0 + TC * (at.p[self.kelvin] - 300.0);
-        let g = (r * factor).recip();
+        let g = self.ohms(at.p).recip();
         let i = (a - b) * g;
-        out.put(*slots, i, [g, -g], [-i / r, -i * TC / factor]);
+        out.put(slots.0, i, [g, -g], [-i / r, -i * TC / factor]);
+    }
+
+    fn eval_noise(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        // Norton equivalent of the series 4 k T R voltage spectrum.
+        out.noise(
+            slots.1,
+            4.0 * BOLTZMANN * at.p[self.kelvin] / self.ohms(at.p),
+        );
     }
 }
 
@@ -64,18 +82,21 @@ pub struct Diode {
     pub pins: [usize; 2],
     pub saturation: usize,
     pub ideality: usize,
+    pub kf: f64,
+    pub af: f64,
 }
 
 impl DaeDevice for Diode {
-    type Slots = Branch<2, 2>;
+    type Slots = (Branch<2, 2>, Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
-        b.branch(
+        let flow = b.branch(
             Law::Flow,
             self.pins,
             self.pins,
             [self.saturation, self.ideality],
-        )
+        );
+        (flow, b.noise(self.pins))
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -86,13 +107,18 @@ impl DaeDevice for Diode {
         let vt = n * 0.02585;
         let z = v / vt;
         let e = exp(z);
-        let di_dis = if z.abs() < 0.5 {
-            crate::kernels::expm1(z)
-        } else {
-            e - 1.0
-        };
-        let g = is * e / vt;
-        out.put(*slots, is * di_dis, [g, -g], [di_dis, -is * e * z / n]);
+        let di_dis = expm1(z);
+        let g = (is / vt) * e;
+        out.put(slots.0, is * di_dis, [g, -g], [di_dis, -is * e * z / n]);
+    }
+
+    fn eval_noise(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        let [a, b] = self.pins.map(|i| at.voltage(i));
+        let z = (a - b) / (at.p[self.ideality] * 0.02585);
+        let current = (at.p[self.saturation] * expm1(z)).abs();
+        let shot = 2.0 * Q_E * current;
+        let flicker = self.kf * pow(current, self.af) / at.frequency_hz();
+        out.noise(slots.1, shot + flicker);
     }
 }
 
@@ -108,13 +134,13 @@ pub struct Mosfet {
 }
 
 impl DaeDevice for Mosfet {
-    type Slots = (Branch<4, 2>, [Branch<2, 1>; 3]);
+    type Slots = (Branch<4, 2>, [Branch<2, 1>; 3], Slot);
 
     fn bind(&self, b: &mut Binder<'_>) -> Self::Slots {
         let [d, g, s, bulk] = self.pins;
         let channel = b.branch(Law::Flow, [d, s], self.pins, [self.beta, self.threshold]);
         let plates = [s, d, bulk].map(|i| b.branch(Law::Charge, [g, i], [g, i], [self.cox]));
-        (channel, plates)
+        (channel, plates, b.noise([d, s]))
     }
 
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
@@ -145,5 +171,15 @@ impl DaeDevice for Mosfet {
         plate(out, slots.1[0], g - s, c, 1.0, 0.2);
         plate(out, slots.1[1], g - d, c, 0.2, 0.0);
         plate(out, slots.1[2], g - b, c, 0.1, 0.0);
+    }
+
+    fn eval_noise(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {
+        // Long-channel thermal noise at the fixture's nominal 300 K.
+        let [d, g, s, b] = self.pins.map(|i| at.voltage(i));
+        let lo = d.min(s);
+        let v = (d - s).abs();
+        let u = g - lo - at.p[self.threshold] + 0.2 * (b - lo);
+        let gm = at.p[self.beta] * u.clamp(0.0, v) * (1.0 + 0.08 * v);
+        out.noise(slots.2, 4.0 * BOLTZMANN * 300.0 * (2.0 / 3.0) * gm);
     }
 }

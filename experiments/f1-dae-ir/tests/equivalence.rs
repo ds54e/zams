@@ -153,6 +153,16 @@ fn sweep<A: Models>(workers: usize) -> Trace {
         let z = solve(matrix, [0., 1e-5, 0., 0., 0., 0., 0., 0.]);
         assert!(z[0].abs() > 1e-8 && z[4].abs() > 1e-8);
         trace.states.extend(z.map(bits));
+
+        let adjoint = solve(
+            from_fn(|i| from_fn(|j| matrix[j][i])),
+            [1., 0., 0., 0., 0., 0., 0., 0.],
+        );
+        let noise = c.assemble(DaeEvalContract::noise(&bias, &PARAMS, hz));
+        trace.record(EvalMode::Noise, noise);
+        let psd = noise.output_psd(|i| zams_solve::Complex64::new(adjoint[i], -adjoint[i + 4]));
+        assert!(psd > 0.0 && !noise.limited);
+        trace.states.push(bits(psd));
     }
 
     // Backward Euler with a current pulse, then a return to the bias drive.
@@ -184,7 +194,7 @@ fn same_binary_dc_ac_tran_at_zero_ulp() {
         }
     }
     println!(
-        "0 ULP, both engines at 1T/4T/8T, per run: {} assemblies, {} F/Q/J/C/Fp/Qp entries, {} solved scalars, {} snapshot scalars",
+        "0 ULP, both engines at 1T/4T/8T, per run: {} assemblies, {} F/Q/J/C/Fp/Qp/Noise entries, {} solved scalars, {} snapshot scalars",
         reference.modes.len(),
         reference.stamps.len(),
         reference.states.len(),
