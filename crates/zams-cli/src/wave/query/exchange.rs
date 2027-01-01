@@ -1,6 +1,7 @@
 //! Strict SPICE3 all-double RAW and swept PSF-ASCII. Only publish after
 //! validating the whole stream, including plots after the selected one.
 use super::*;
+use crate::wave::raw::{header_field, metadata};
 use std::io::Read;
 use zams_cli::zwf::{NoiseUnits, Writer as Wave};
 
@@ -68,7 +69,7 @@ pub(super) fn import(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-fn line<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
+fn line_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     let n = input
         .iter()
         .position(|&b| b == b'\n')
@@ -78,7 +79,11 @@ fn line<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
     }
     let (a, b) = input.split_at(n + 1);
     *input = b;
-    Ok(std::str::from_utf8(a)?.trim())
+    Ok(a.trim_ascii())
+}
+
+fn line<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
+    Ok(std::str::from_utf8(line_bytes(input)?)?.trim())
 }
 fn writer(path: Option<&Path>, labels: &[String], units: NoiseUnits) -> Result<Option<Wave<File>>> {
     if labels.is_empty() || labels.iter().collect::<BTreeSet<_>>().len() != labels.len() {
@@ -189,22 +194,22 @@ fn raw_integrated_noise_contributors_round_trip_units() -> Result<()> {
 fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut headers = BTreeMap::new();
     loop {
-        let s = line(b)?;
-        if s == "Variables:" {
+        let s = line_bytes(b)?;
+        if s == b"Variables:" {
             break;
         }
-        let (key, v) = s.split_once(':').ok_or("invalid RAW header")?;
+        let (key, v) = header_field(s)?;
         if headers.len() > 256 {
             return Err("too many RAW header fields".into());
         }
-        if headers.insert(key, v.trim()).is_some() && key != "Command" && key != "Option" {
+        if headers.insert(key, v).is_some() && key != "Command" && key != "Option" {
             return Err("duplicate RAW header".into());
         }
     }
     let get = |key| {
         headers
             .get(key)
-            .copied()
+            .map(|v| v.trim())
             .ok_or_else(|| format!("missing RAW {key}"))
     };
     let complex = match get("Flags")? {
@@ -223,7 +228,7 @@ fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut labels = Vec::new();
     let mut noise = headers
         .get("Plotname")
-        .is_some_and(|title| title.starts_with("Integrated Noise"));
+        .is_some_and(|title| title.trim_start().starts_with("Integrated Noise"));
     let mut units = None;
     for i in 0..width {
         let mut fields = line(b)?.split_whitespace();
@@ -313,7 +318,13 @@ fn psf(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut remaining = 0;
     for header in ["HEADER", "TYPE", "SWEEP", "TRACE", "VALUE"] {
         loop {
-            let mut s = line(b)?;
+            let property;
+            let mut s = if section == 1 {
+                property = metadata(line_bytes(b)?)?;
+                property.trim()
+            } else {
+                line(b)?
+            };
             if s == header {
                 section += 1;
                 break;
@@ -342,7 +353,7 @@ fn psf(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
                 }
                 if !props.ends_with(')') {
                     loop {
-                        let property = line(b)?;
+                        let property = metadata(line_bytes(b)?)?;
                         if property == ")" {
                             break;
                         }

@@ -5,6 +5,7 @@ use crate::analysis::op::{DeviceIndex, DeviceSlot, ModelFamily, Signals, StreamO
 use crate::deck::{probe, LoadedDeck, Probe, TransientProbes};
 use crate::probe_core::voltage_difference;
 use crate::{Result, Scratch};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -302,6 +303,35 @@ fn check_time(last: &mut f64, time: f64) -> io::Result<()> {
     Ok(())
 }
 
+// Legacy simulators copy free text from deck titles and comments verbatim.
+// Decode just the metadata, never variable names, samples or the binary tail.
+pub(super) fn metadata(bytes: &[u8]) -> Result<Cow<'_, str>> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(Cow::Borrowed(text)),
+        Err(error) => {
+            if bytes
+                .utf8_chunks()
+                .any(|chunk| chunk.invalid().iter().any(|&b| b < 0xa0))
+            {
+                return Err(error.into());
+            }
+            Ok(Cow::Owned(crate::source_text::SourceText::decode(
+                bytes.to_vec(),
+            )))
+        }
+    }
+}
+
+pub(super) fn header_field(bytes: &[u8]) -> Result<(&str, Cow<'_, str>)> {
+    let colon = bytes
+        .iter()
+        .position(|&b| b == b':')
+        .ok_or("invalid RAW header")?;
+    let key = std::str::from_utf8(&bytes[..colon])?.trim_start();
+    let value = metadata(bytes[colon + 1..].trim_ascii())?;
+    Ok((key, value))
+}
+
 // The XWF2 writer checks only the selected plot. Walk the other RAW time
 // axes as well, without decoding signal columns or retaining another file
 // image. Skip binary plots by byte count, never by scanning for "Title:".
@@ -329,15 +359,18 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
     if !prefix.starts_with(b"Title:") && !prefix.starts_with(b"HEADER") {
         return Ok(());
     }
-    fn line<'a>(input: &mut BufReader<File>, text: &'a mut String) -> Result<&'a str> {
+    fn bytes<'a>(input: &mut BufReader<File>, text: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         text.clear();
-        input.by_ref().take((1 << 20) + 2).read_line(text)?;
-        if !text.ends_with('\n') {
+        input.by_ref().take((1 << 20) + 2).read_until(b'\n', text)?;
+        if !text.ends_with(b"\n") {
             return Err("truncated or oversized waveform line".into());
         }
-        Ok(text.trim())
+        Ok(text.trim_ascii())
     }
-    let mut text = String::new();
+    fn line<'a>(input: &mut BufReader<File>, text: &'a mut Vec<u8>) -> Result<&'a str> {
+        Ok(std::str::from_utf8(bytes(input, text)?)?.trim())
+    }
+    let mut text = Vec::new();
     let mut plot = 0;
     loop {
         let buf = input.fill_buf()?;
@@ -349,12 +382,12 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
             input.consume(padding);
             continue;
         }
-        let title = line(&mut input, &mut text)?;
-        if title == "HEADER" {
+        let title = bytes(&mut input, &mut text)?;
+        if title == b"HEADER" {
             // Mixed streams may interleave PSF-ASCII and RAW plots.
             loop {
-                match line(&mut input, &mut text) {
-                    Ok("END") => break,
+                match bytes(&mut input, &mut text) {
+                    Ok(b"END") => break,
                     Ok(_) => {}
                     Err(_) => return Ok(()), // Let the PSF decoder report the error.
                 }
@@ -362,16 +395,16 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
             plot += 1;
             continue;
         }
-        if !title.starts_with("Title:") {
+        if !title.starts_with(b"Title:") {
             break;
         }
         let (mut width, mut points, mut stride) = (0usize, 0usize, 0usize);
         loop {
-            let field = line(&mut input, &mut text)?;
-            if field == "Variables:" {
+            let field = bytes(&mut input, &mut text)?;
+            if field == b"Variables:" {
                 break;
             }
-            let (key, value) = field.split_once(':').ok_or("invalid RAW header")?;
+            let (key, value) = header_field(field)?;
             match (key, value.trim()) {
                 ("No. Variables", n) => width = n.parse()?,
                 ("No. Points", n) => points = n.parse()?,

@@ -10210,3 +10210,48 @@ Xdut in out cell
     plan("[[1000,-160],[30000,-161],[1e6,-165]]");
     assert_eq!(run("A", "8", true, 1), run("D", "1", false, 1));
 }
+
+#[test]
+fn wave_import_accepts_legacy_metadata_without_decoding_samples() {
+    let f = Fixture::new();
+    let header = b"Title: amplifier, CL = 1 \xb5F\nDate: Fri Jan  1 00:00:00  2027\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(a)\tvoltage\n";
+    let ascii = [
+        header.as_slice(),
+        b"Values:\n 0\t0\n\t0\n\n 1\t1e-6\n\t1\n\n",
+    ]
+    .concat();
+    let mut binary = [
+        b"\xef\xbb\xbfTitle: test\nCommand: temp 25\xb0C\n".as_slice(),
+        &header[header.iter().position(|&b| b == b'\n').unwrap() + 1..],
+        b"Binary:\n",
+    ]
+    .concat();
+    for x in [0_f64, 0., 1e-6, 1.] {
+        binary.extend(x.to_le_bytes());
+    }
+    let psf = b"HEADER\n\"design\" \"1 \xb5F\"\nTYPE\n\"real\" FLOAT DOUBLE\nSWEEP\n\"time_s\" \"real\"\nTRACE\n\"v(a)\" \"real\"\nVALUE\n\"time_s\" 0\n\"v(a)\" 0\n\"time_s\" 1e-6\n\"v(a)\" 1\nEND\n";
+    let import = ["wave", "import", "input.raw", "--out", "out.zwf"];
+    let utf8 = [
+        b"Title: amplifier, CL = 1 \xc2\xb5F".as_slice(),
+        &ascii[ascii.iter().position(|&b| b == b'\n').unwrap()..],
+    ]
+    .concat();
+    fs::write(f.0.join("input.raw"), utf8).unwrap();
+    f.success(&import);
+    let expected = fs::read(f.0.join("out.zwf")).unwrap();
+    for data in [&ascii[..], &binary[3..], &binary[..], psf] {
+        fs::write(f.0.join("input.raw"), data).unwrap();
+        // Import has no solver worker option. Compare every stored bit.
+        f.success(&import);
+        assert_eq!(fs::read(f.0.join("out.zwf")).unwrap(), expected);
+        assert_eq!(
+            f.success(&["wave", "find", "out.zwf", "--probe", "v(a)", "--cross", "0.5"]),
+            "row,time_s,direction\n1,0.0000005,rise\n"
+        );
+    }
+    let mut bad = ascii;
+    let start = bad.windows(4).position(|w| w == b"v(a)").unwrap();
+    bad[start + 2] = 0xb5;
+    fs::write(f.0.join("input.raw"), bad).unwrap();
+    assert_eq!(f.run(&import).status.code(), Some(3));
+}
