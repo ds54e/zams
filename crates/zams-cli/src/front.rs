@@ -353,7 +353,7 @@ impl Cards {
 // Select active cards before lowering a sweep. Keep the order across
 // conditional sections and includes, including repeated analyses.
 pub(super) fn selected_dc(cards: &Cards, seed: u64) -> Result<Vec<SpiceLine>> {
-    select_dc(cards, DrawKey::new(seed, 0), Env::new())
+    select_dc(cards, DrawKey::new(seed, 0).for_deck(cards), Env::new())
 }
 
 // Walk the same guards, parameter overrides and includes as point elaboration.
@@ -2977,7 +2977,7 @@ impl<'a> Template<'a> {
         };
         let coords = self.point_parameters(point)?;
         let mut data = Expansion {
-            seed: self.draw_key(0),
+            seed: self.draw_key(0).for_deck(self.cards),
             sources: sources.at_point(&coords)?,
             include_cache: cache.clone(),
             temperature_reset: self
@@ -3138,6 +3138,7 @@ impl<'a> Template<'a> {
         grid_key: DrawKey,
         preserve_transient_names: bool,
     ) -> Result<Self> {
+        let grid_key = grid_key.for_deck(cards);
         if !cards.view_errors.is_empty() {
             return Err(cards.view_errors.join("\n").into());
         }
@@ -4435,7 +4436,7 @@ impl<'a> Template<'a> {
                     None,
                     &cards.preloaded.bins,
                 )?,
-                DrawKey::new(case.seed, 0),
+                DrawKey::new(case.seed, 0).for_deck(cards),
                 cards,
                 false,
                 0,
@@ -4463,7 +4464,7 @@ impl<'a> Template<'a> {
                 ngspice,
                 reference_instance: instance,
                 stitches: Some(&case.cards.stitched),
-                seed: DrawKey::new(case.seed, 0),
+                seed: DrawKey::new(case.seed, 0).for_deck(cards),
                 waves: Some(&self.cards.waves),
                 include_cache: IncludeCache::for_cards(self.cards),
                 ..Default::default()
@@ -4514,7 +4515,7 @@ impl<'a> Template<'a> {
         let coordinates = self.point_parameters(0)?;
         let mut data = Expansion {
             sources: sources.at_point(&coordinates)?,
-            seed: self.draw_key(0),
+            seed: self.draw_key(0).for_deck(self.cards),
             waves: Some(&self.cards.waves),
             include_cache: IncludeCache::for_cards(self.cards),
             ..Default::default()
@@ -4748,6 +4749,7 @@ impl<'a> Template<'a> {
         if let Some(config) = &self.cards.cosim_config {
             inputs.extend(config.module_inputs().cloned());
         }
+        let key = key.for_deck(self.cards);
         let (sampled, mut coordinates, mut trial_temperature) = match sampled {
             Some((template, coordinates)) => (Some(template), coordinates, None),
             None => {

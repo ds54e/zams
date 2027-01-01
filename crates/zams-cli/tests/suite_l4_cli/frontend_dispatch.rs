@@ -184,3 +184,63 @@ fn dialect_follows_logical_cards_across_nested_includes() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hspice_draws_only_in_statistical_runs() {
+    let source = "* divider
+.option post
+.param r=agauss(1k,300,3) q='gauss(1k,0.3,3)'
+V1 a 0 1
+R1 a b r
+R2 b 0 1k
+R3 a c q
+R4 c 0 1k
+.subckt leg p n
+.param d=agauss(0,0.1,1)
+R1 p n '1k*(1+d)'
+.ends
+X1 a x leg
+X2 x 0 leg
+.op
+.dc V1 1 1 1
+.tran 1n 10n
+.print op v(b) v(c) v(x)
+.print dc v(b) v(c) v(x)
+.print tran v(b) v(c) v(x)
+.meas tran vb find v(b) at=5n
+.meas tran vc find v(c) at=5n
+.meas tran vx find v(x) at=5n
+.end";
+    let report = super::json::parse(&direct("a.sp", source, &["--json"], 0));
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 3);
+    for (run, skip) in runs.iter().zip([0, 1, 1]) {
+        for row in run["table"]["rows"].array() {
+            let voltages = &row.array()[skip..];
+            assert_eq!(voltages.len(), 3);
+            assert!(voltages.iter().all(|v| v.number() == 0.5));
+        }
+    }
+    for name in ["vb", "vc", "vx"] {
+        assert_eq!(runs[2]["measurements"][name].number(), 0.5);
+    }
+    let monte = source.replace(".tran 1n 10n", ".tran 1n 10n sweep monte=3");
+    let mc = super::json::parse(&direct("a.sp", &monte, &["--json"], 0));
+    let spice = super::json::parse(&direct(
+        "a.sp",
+        &source.replace(".option post", ""),
+        &["--json"],
+        0,
+    ));
+    let trials = &mc["runs"].array()[2..];
+    assert_eq!(trials.len(), 3);
+    for name in ["vb", "vc", "vx"] {
+        let first = trials[0]["measurements"][name].number();
+        assert_ne!(first, 0.5);
+        assert_ne!(first, trials[1]["measurements"][name].number());
+        assert_eq!(
+            first,
+            spice["runs"].array()[2]["measurements"][name].number()
+        );
+    }
+}

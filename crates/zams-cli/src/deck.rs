@@ -2043,7 +2043,9 @@ impl<'a> DeckPlan<'a> {
                 seed,
                 parasitics.clone().filter(|rc| rc.needs_binding()),
                 grid_key
-                    .with_variation(Some(variation))
+                    .with_variation(
+                        (!cards.preloaded.hspice() || grid.is_some()).then_some(variation),
+                    )
                     .in_island(&cards.draw_island),
             )
         };

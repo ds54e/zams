@@ -81,6 +81,16 @@ impl<'a> DrawKey<'a> {
         Self(self.0, self.1, variation)
     }
 
+    // Grid discovery and ordinary HSPICE analyses use nominal mismatch.
+    // An explicit trial variation or frozen campaign ledger owns its draws.
+    pub(super) fn for_deck(self, cards: &super::Cards) -> Self {
+        if cards.preloaded.hspice() && self.1.is_none() && self.2.is_none() {
+            self.with_variation(Some(super::Variation::Process))
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn gaussian(self, counter: u64) -> f64 {
         // SPICE expressions are mismatch draws. Keep them at their means
         // and out of the latent vector in a process-only trial.
