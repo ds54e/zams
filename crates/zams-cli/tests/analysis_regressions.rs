@@ -72,6 +72,30 @@ fn alter_replaces_the_positional_controlled_source_gain() {
 }
 
 #[test]
+fn alter_gain_rejects_trailing_source_syntax() {
+    let c = Case::new();
+    for (tail, prior) in [
+        (" bogus=7", ""),
+        ("", "alter @g1[bogus]=7\n"),
+        (" extra", ""),
+    ] {
+        c.deck(&format!("alter malformed source\nVin in 0 1\nG1 0 out in 0 1m{tail}\nRL out 0 1k\n.control\n{prior}alter @g1[gain]=2m\nop\nprint v(out)\n.endc\n.end\n"));
+        for threads in ["1", "4", "8"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&c.0)
+                .args(["case.sp", "--threads", threads])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("invalid gain"),
+                "{tail} {prior}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_transient_analyses_apply_deck_startup_options() {
     let c = Case::new();
     let spice = "bias and AC cards beside a transient with UIC

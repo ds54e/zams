@@ -873,7 +873,7 @@ impl FoundryDiodeModel {
     }
 
     // Build the same temperature-scaled laws for the forward stamp and
-    // for local parameter differences at fixed terminal voltages.
+    // for local parameter derivatives at fixed terminal voltages.
     fn laws(self, model: DiodeModel, temp: f64) -> crate::Result<[JunctionLaw; 2]> {
         if !self.pj.is_finite() || self.pj < 0. {
             return Err(crate::error(format!(
@@ -1097,6 +1097,7 @@ impl FoundryDiodeModel {
 #[derive(Clone, Copy)]
 struct Avalanche {
     onset: f64,
+    onset_partials: [f64; 2],
     vt: f64,
     direct: Option<Breakdown>,
 }
@@ -1153,7 +1154,7 @@ impl Avalanche {
         if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
             return Err(crate::error("invalid scaled diode breakdown parameters"));
         }
-        let (onset, _) = avalanche_onset(bv, ibv, isat, vtb, vt);
+        let (onset, onset_partials) = avalanche_onset(bv, ibv, isat, vtb, vt);
         // Without bottom or sidewall leakage no onset shift can scale IS
         // to IBV. Use the directly calibrated law on the bottom junction.
         let direct = if isat == 0. && ibv > 0. {
@@ -1163,18 +1164,20 @@ impl Avalanche {
         };
         Ok(Self {
             onset,
+            onset_partials,
             vt: vtb,
             direct,
         })
     }
 }
 
-/// A single model coordinate may affect both junctions, including the
-/// shared breakdown onset. Prepare their stencils once per adjoint column.
+/// Derivatives of the scaled law with respect to one nominal card parameter.
 pub(crate) struct JunctionPartial {
-    plus: JunctionLaw,
-    minus: JunctionLaw,
-    span: f64,
+    law: JunctionLaw,
+    disat: f64,
+    dlog_vt: f64,
+    donset: f64,
+    dlog_vtb: f64,
 }
 
 impl DiodeModel {
@@ -1186,59 +1189,127 @@ impl DiodeModel {
         let process = self
             .foundry
             .ok_or_else(|| crate::error("missing foundry diode model"))?;
-        let nominal = match axis {
-            "is" => self.isat,
-            "vt" => self.vt,
+        let laws = process.laws(self, temp)?;
+        let tnom = process.tnom + 273.15;
+        let n = self.vt / (K_OVER_Q * tnom);
+        let log_scale = process.log_saturation_scale(temp, tnom, n);
+        // Only bottom IS scales with the card's N. The sidewall and
+        // breakdown voltages inherit N unless NS or NBV overrides it.
+        let (nominal, disat, dlog_vt) = match axis {
+            "is" if process.area == 0. => (self.isat, 0., 0.),
+            "is" => (self.isat, process.area * detmath::exp(log_scale), 0.),
+            "vt" => (self.vt, -laws[0].isat * log_scale / self.vt, 1. / self.vt),
             _ => {
                 return Err(crate::error(format!(
                     "unsupported foundry diode axis {axis}"
                 )))
             }
         };
-        // Center in card units before temperature and geometry scaling.
-        // IS=0 is the physical boundary and requires a one-sided stencil.
-        let scale = if nominal == 0. {
-            DiodeModel::default().isat
-        } else {
-            nominal
-        };
-        let step = scale * detmath::cbrt(f64::EPSILON);
-        let hi = nominal + step;
-        let lo = (nominal - step).max(0.);
-        if hi <= lo || !hi.is_finite() {
-            return Err(crate::error("unrepresentable foundry diode parameter step"));
-        }
-        let at = |value| {
-            let mut model = self;
-            if axis == "is" {
-                model.isat = value;
-            } else {
-                model.vt = value;
+        let dlog_vtb = if process.nbv.is_none() { dlog_vt } else { 0. };
+        let total = laws[0].isat + laws[1].isat;
+        let partials = std::array::from_fn(|i| {
+            let law = laws[i];
+            let donset = law.avalanche.map_or(0., |a| {
+                let [di, dt] = a.onset_partials;
+                if total == 0. {
+                    0.
+                } else {
+                    di * (disat / total) + dt * dlog_vtb
+                }
+            });
+            JunctionPartial {
+                law,
+                disat: if i == 0 { disat } else { 0. },
+                dlog_vt: if i == 0 || process.ns.is_none() {
+                    dlog_vt
+                } else {
+                    0.
+                },
+                donset,
+                dlog_vtb,
             }
-            process.laws(model, temp)
-        };
-        let plus = at(hi)?;
-        let minus = at(lo)?;
-        Ok((
-            nominal,
-            std::array::from_fn(|i| JunctionPartial {
-                plus: plus[i],
-                minus: minus[i],
-                span: hi - lo,
-            }),
-        ))
+        });
+        Ok((nominal, partials))
     }
 }
 
 impl JunctionPartial {
-    // Depletion charge is independent of IS and VT. Difference only the
-    // conduction law so it cannot hide a small TT diffusion contribution.
+    fn primary_partial(&self, v: f64) -> (f64, f64) {
+        let law = &self.law;
+        if let Some(a) = law.avalanche {
+            if let Some(br) = a.direct {
+                // With zero total leakage the direct law is normalized at -BV.
+                let (shape, slope) = br.shape(v, a.vt);
+                let u = -br.bv / a.vt;
+                let z = -(br.bv + v) / a.vt;
+                let scale = br.amplitude * self.dlog_vtb;
+                let norm = u * br.zero_exp / br.normalization;
+                return (
+                    scale * (z * slope * a.vt - u * br.zero_exp - shape * norm),
+                    -scale * slope * (norm + 1. + if z < AVALANCHE_LIMIT { z } else { 0. }),
+                );
+            }
+        }
+        // At fixed onset and thermal voltage the primary law is linear
+        // in IS, including the right derivative at zero leakage.
+        if law.isat == 0. || (self.dlog_vt == 0. && self.donset == 0. && self.dlog_vtb == 0.) {
+            return law.primary(v, self.disat);
+        }
+        let (i, g) = law.primary(v, law.isat);
+        let scale = self.disat / law.isat;
+        if let Some(a) = law.active_avalanche(v) {
+            let z = -(v + a.onset) / a.vt;
+            let shift = self.donset + a.vt * z * self.dlog_vtb;
+            let dz = if z < AVALANCHE_LIMIT {
+                -shift / a.vt
+            } else {
+                0.
+            };
+            return (i * scale + g * shift, g * (scale + dz - self.dlog_vtb));
+        }
+        // Both normal branches depend on V/VT. Reverse leakage has G
+        // proportional to VT^3, while the forward slope is IS exp(V/VT)/VT.
+        let power = if v < -3. * law.vt {
+            3.
+        } else {
+            -1. - v / law.vt
+        };
+        (
+            i * scale - g * v * self.dlog_vt,
+            g * (scale + power * self.dlog_vt),
+        )
+    }
+
     pub(crate) fn evaluate(&self, v: f64) -> (f64, f64, f64, f64) {
-        let (ip, gp) = self.plus.current(v);
-        let (im, gm) = self.minus.current(v);
-        let di = (ip - im) / self.span * self.plus.multiplier;
-        let dg = (gp - gm) / self.span * self.plus.multiplier;
-        let tt = self.plus.cap.tt;
+        let law = &self.law;
+        let (mut di, mut dg) = self.primary_partial(v);
+        let reverse = -3. * law.vt;
+        if law.isr != 0. && v < reverse && self.dlog_vt != 0. {
+            // The clamped current follows the moving endpoint, but its
+            // voltage slope stays zero. At equality the stamp is unclamped.
+            di += law.recombination(reverse).1 * reverse * self.dlog_vt;
+        }
+        // Tunneling is independent of both axes. It enters only through
+        // high injection, where G_out = F'(I) G needs the product rule.
+        if law.knee > 0. || law.reverse_knee > 0. {
+            let (i, g) = law.uncorrected(v);
+            if let Some((knee, s)) = law.injection(i) {
+                // Elasticity is I F''(I) / F'(I) for F(I) = I / (1 + s).
+                let (slope, elasticity) = if s.is_infinite() {
+                    (0.5 * detmath::sqrt(knee) / detmath::sqrt(i.abs()), -0.5)
+                } else {
+                    (
+                        (1. + 0.5 * s) / detmath::powi(1. + s, 2),
+                        -0.5 * (s / (1. + s)) * ((3. + s) / (2. + s)),
+                    )
+                };
+                dg = slope * (dg + elasticity * (g / i) * di);
+                di *= slope;
+            }
+        }
+        di *= law.multiplier;
+        dg *= law.multiplier;
+        let tt = law.cap.tt;
         (di, dg, tt * di, tt * dg)
     }
 }
@@ -1302,32 +1373,46 @@ impl JunctionLaw {
         Ok(())
     }
 
-    fn current(&self, v: f64) -> (f64, f64) {
-        let reverse = -3. * self.vt;
-        let direct = self.avalanche.and_then(|a| {
-            let br = a.direct?;
-            let (i, g) = br.shape(v, a.vt);
-            Some((br.amplitude * i, br.amplitude * g))
-        });
-        let (mut i, mut g) = if let Some(pair) = direct {
-            pair
-        } else if v >= reverse {
-            let (_, i, g) = diode_tangent(v, self.isat, self.vt);
+    fn active_avalanche(&self, v: f64) -> Option<Avalanche> {
+        self.avalanche.filter(|a| v < -3. * self.vt && v < -a.onset)
+    }
+
+    fn primary(&self, v: f64, isat: f64) -> (f64, f64) {
+        if let Some(a) = self.avalanche {
+            if let Some(br) = a.direct {
+                let (i, g) = br.shape(v, a.vt);
+                return (br.amplitude * i, br.amplitude * g);
+            }
+        }
+        if let Some(a) = self.active_avalanche(v) {
+            avalanche_tangent(v, a.onset, isat, a.vt)
+        } else if v >= -3. * self.vt {
+            let (_, i, g) = diode_tangent(v, isat, self.vt);
             (i, g)
-        } else if let Some(a) = self.avalanche.filter(|a| v < -a.onset) {
-            avalanche_tangent(v, a.onset, self.isat, a.vt)
         } else {
-            reverse_leakage(v, self.isat, self.vt)
-        };
+            reverse_leakage(v, isat, self.vt)
+        }
+    }
+
+    fn recombination(&self, u: f64) -> (f64, f64) {
+        let (_, ir, gr) = diode_tangent(u, self.isr, self.vtr);
+        let x = 1. - u / self.cap.vj;
+        let denom = x * x + 0.005;
+        let generation = detmath::pow(denom, 0.5 * self.cap.m);
+        (
+            ir * generation,
+            generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom)),
+        )
+    }
+
+    fn uncorrected(&self, v: f64) -> (f64, f64) {
+        let (mut i, mut g) = self.primary(v, self.isat);
         if self.isr != 0. {
-            let u = v.max(reverse);
-            let (_, ir, gr) = diode_tangent(u, self.isr, self.vtr);
-            let x = 1. - u / self.cap.vj;
-            let denom = x * x + 0.005;
-            let generation = detmath::pow(denom, 0.5 * self.cap.m);
-            i += ir * generation;
+            let reverse = -3. * self.vt;
+            let (ir, gr) = self.recombination(v.max(reverse));
+            i += ir;
             if v >= reverse {
-                g += generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom));
+                g += gr;
             }
         }
         // The tunneling exponential sees -V. Its current reverses sign
@@ -1337,11 +1422,19 @@ impl JunctionLaw {
             i -= it;
             g += gt;
         }
+        (i, g)
+    }
+
+    fn injection(&self, i: f64) -> Option<(f64, f64)> {
         // Both high-injection corrections have the same derivative with
         // respect to signed junction current.
         let knee = if i < 0. { self.reverse_knee } else { self.knee };
-        if knee > 0. && i.abs() > 1e-18 {
-            let s = detmath::sqrt(i.abs() / knee);
+        (knee > 0. && i.abs() > 1e-18).then(|| (knee, detmath::sqrt(i.abs() / knee)))
+    }
+
+    fn current(&self, v: f64) -> (f64, f64) {
+        let (mut i, mut g) = self.uncorrected(v);
+        if let Some((knee, s)) = self.injection(i) {
             if s.is_infinite() && i.is_finite() {
                 // Here 1 + s rounds to s and even s can exceed f64::MAX.
                 // Evaluate I/s and G/(2s) without forming the ratio.
@@ -1495,6 +1588,138 @@ impl DeviceEval for FoundryJunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_diffusion_partial(actual: (f64, f64, f64, f64), di: f64, dg: f64, tt: f64) {
+        for (got, expected) in [
+            (actual.0, di),
+            (actual.1, dg),
+            (actual.2, tt * di),
+            (actual.3, tt * dg),
+        ] {
+            assert!(
+                (got / expected - 1.).abs() < 1e-12,
+                "{got:e} vs {expected:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn foundry_is_partial_ignores_independent_leakage() -> crate::Result<()> {
+        let tt = 2e-9;
+        for exponent in -18..=-9 {
+            for (isr, jtun) in [(1e-6, 0.), (0., 1e-6), (1e-6, 1e-6)] {
+                let model = DiodeModel {
+                    isat: 10_f64.powi(exponent),
+                    foundry: Some(FoundryDiodeModel {
+                        isr,
+                        jtun,
+                        ..Default::default()
+                    }),
+                    capacitance: DiodeCapacitance::new(1e-12, 1., 0.5, 0.5, tt)?,
+                    ..Default::default()
+                };
+                let (_, [bottom, _]) = model.foundry_partials(REF_TEMP, "is")?;
+                let r = (3. * model.vt).powi(3) * detmath::exp(-3.);
+                check_diffusion_partial(bottom.evaluate(-1.), r - 1., 3. * r, tt);
+                let z = 0.1 / model.vt;
+                check_diffusion_partial(
+                    bottom.evaluate(0.1),
+                    detmath::expm1(z),
+                    detmath::exp(z) / model.vt,
+                    tt,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foundry_vt_partial_follows_the_recombination_cutoff() -> crate::Result<()> {
+        let vt = K_OVER_Q * REF_TEMP;
+        let tt = 1e-9;
+        let isr = 1e-12;
+        // M=0 leaves just the exponential at V or at the moving clamp.
+        let model = DiodeModel {
+            vt,
+            foundry: Some(FoundryDiodeModel {
+                isr,
+                ..Default::default()
+            }),
+            capacitance: DiodeCapacitance::new(1e-12, 1., 0., 0.5, tt)?,
+            ..Default::default()
+        };
+        let (_, [bottom, _]) = model.foundry_partials(REF_TEMP, "vt")?;
+        for offset in [1e-6, 0., -1e-6] {
+            let v = -3. * vt * (1. + offset);
+            let (di, dg) = if offset > 0. {
+                let r = detmath::exp(-3.) / (1. + offset).powi(3);
+                let gr = isr * detmath::exp(-1.5) / (2. * vt);
+                (
+                    3. * model.isat * r / vt - 3. * gr,
+                    -9. * model.isat * r / (v * vt),
+                )
+            } else {
+                let z = v / vt;
+                let g = model.isat * detmath::exp(z) / vt;
+                (-z * g, -(1. + z) * g / vt)
+            };
+            check_diffusion_partial(bottom.evaluate(v), di, dg, tt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foundry_partials_track_shared_breakdown_and_injection() -> crate::Result<()> {
+        let process = FoundryDiodeModel {
+            area: 2.,
+            pj: 1.,
+            jsw: 2e-14,
+            multiplier: 3.,
+            ik: 1e-2,
+            ikr: 1e-4,
+            ikp: 1e-3,
+            isr: 4e-15,
+            jtun: 1e-14,
+            ..Default::default()
+        };
+        let model = DiodeModel {
+            foundry: Some(process),
+            breakdown: Some((4., 1e-3)),
+            ..Default::default()
+        };
+        // Away from branch boundaries, independently rescale both laws
+        // at a non-nominal temperature and compare logarithmic derivatives.
+        let h = 1e-5;
+        for axis in ["is", "vt"] {
+            let (nominal, partials) = model.foundry_partials(330., axis)?;
+            let at = |step: f64| {
+                let mut m = model;
+                if axis == "is" {
+                    m.isat *= 1. + step;
+                } else {
+                    m.vt *= 1. + step;
+                }
+                process.laws(m, 330.)
+            };
+            let (lo, hi) = (at(-h)?, at(h)?);
+            for (j, partial) in partials.iter().enumerate() {
+                for v in [-3.96, -0.3, 0.64] {
+                    let (il, gl) = lo[j].current(v);
+                    let (ih, gh) = hi[j].current(v);
+                    let (di, dg, _, _) = partial.evaluate(v);
+                    for (d, delta) in [(di, ih - il), (dg, gh - gl)] {
+                        let expected = process.multiplier * delta / (2. * h);
+                        assert!(
+                            (nominal * d - expected).abs() <= 2e-6 * expected.abs(),
+                            "{axis} junction {j} at {v}: {} vs {expected}",
+                            nominal * d
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cached_depletion_matches_both_sides_of_the_rounded_knee() {

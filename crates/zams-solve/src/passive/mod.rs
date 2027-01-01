@@ -349,26 +349,33 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
     {
         return Err(error("invalid raw scattering grid"));
     }
-    // An isolated DC anchor fixes the static gain but cannot resolve
-    // the integral up to the measured band. With more than a 2:1 step
-    // ratio, coarsening the first two panels barely changes the wide
-    // trapezoid. Bound that interval as a missing low-frequency tail.
-    let first = usize::from(hz.len() >= 3 && hz[0] == 0. && hz[1] > 2. * (hz[2] - hz[1]));
-    let hz = &hz[first..];
-    let raw = &raw[first * n * n..];
+    // Keep the original interior rows and sampling stride even when the
+    // integral starts at the first positive frequency.
     let count = hz.len();
     if count < 6 {
         return Ok(());
     }
+    // An isolated DC anchor fixes the static gain but cannot resolve
+    // the integral up to the measured band. With more than a 2:1 step
+    // ratio, coarsening the first two panels barely changes the wide
+    // trapezoid. Bound that interval as a missing low-frequency tail.
+    let first = usize::from(hz[0] == 0. && hz[1] > 2. * (hz[2] - hz[1]));
     let end = hz[count - 1];
     let x: Vec<_> = hz.iter().map(|f| f / end).collect();
-    let bound = raw.iter().map(|z| z.abs()).fold(1., f64::max);
+    let bound = raw[first * n * n..]
+        .iter()
+        .map(|z| z.abs())
+        .fold(1., f64::max);
     for k in 0..n * n {
         let at = |i: usize| raw[i * n * n + k];
         for i in (2..count - 2).step_by((count / 128).max(1)) {
             let w = x[i];
             let z = at(i);
-            let slope = |d: usize| (at(i + d).re - at(i - d).re) / (x[i + d] - x[i - d]);
+            let slope = |d: usize| {
+                // At row two the wider secant must also stay in-band.
+                let left = (i - d).max(first);
+                (at(i + d).re - at(left).re) / (x[i + d] - x[left])
+            };
             let val = |j: usize| {
                 if i == j {
                     slope(1)
@@ -381,8 +388,8 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
             // can cancel almost exactly in a whole-band comparison.
             let mut fine = 0.;
             let mut uncertainty = 0.;
-            let mut left = val(0);
-            for j in (0..count - 1).step_by(2) {
+            let mut left = val(first);
+            for j in (first..count - 1).step_by(2) {
                 let mid = val(j + 1);
                 let mut area = (x[j + 1] - x[j]) * (left + mid) * 0.5;
                 if j + 2 < count {
@@ -397,7 +404,7 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
             // The removable singularity uses a numerical derivative. Account
             // separately for its own grid error with its trapezoidal weight.
             uncertainty += (slope(1) - slope(2)).abs() * (x[i + 1] - x[i - 1]) * 0.5;
-            let low = 2. * detmath::atanh(x[0] / w);
+            let low = 2. * detmath::atanh(x[first] / w);
             let high = 2. * detmath::atanh(w);
             let residual = std::f64::consts::PI * z.im - fine + z.re * (high - low);
             let allowance = bound * (low + high) + 2. * uncertainty + 0.01;
@@ -412,4 +419,21 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn isolated_dc_preserves_interior_phase_checks() {
+    for (count, index, phase) in [(501, 38, 0.0045), (6, 2, -0.65), (6, 3, 0.65)] {
+        let mut hz: Vec<_> = (0..count).map(|i| (i as f64).powi(3) + 20.).collect();
+        hz[0] = 0.;
+        let mut raw = vec![C::new(0.5, 0.); count];
+        check_sample_causality(&hz, &raw, 1).unwrap();
+        raw[index].im = phase;
+        let err = check_sample_causality(&hz, &raw, 1).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!(r#""frequency_hz":{},"#, hz[index])),
+            "{err}"
+        );
+    }
 }

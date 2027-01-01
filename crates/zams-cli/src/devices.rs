@@ -429,6 +429,7 @@ pub(crate) fn replace_linear_gain(name: &str, args: &str, value: &str) -> Result
     if gain.trim().is_empty() {
         return Err(format!("{name}: missing gain").into());
     }
+    Expr::check_syntax(&gain).map_err(|e| format!("{name}: invalid gain: {e}"))?;
     write!(card, " {value}")?;
     if let Some(m) = multiplier {
         write!(card, " M={m}")?;
