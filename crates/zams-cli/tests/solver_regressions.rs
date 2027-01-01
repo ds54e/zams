@@ -137,3 +137,45 @@ fn passive_charge_closure_survives_measurement_and_fourier_replay() {
     let (_, err) = deterministic(&b, &["case.sp", "--strict-dc-float"], 4);
     assert!(err.contains("no DC path to ground at top"));
 }
+
+#[test]
+fn actimes_distinguishes_trap_rate_ripple_from_a_moving_input() {
+    let b = Bench::new();
+    for (law, real, imag) in [
+        (
+            "B1 c 0 v=v(a)+5n*ddt(v(a))\nR3 c 0 100",
+            1.,
+            std::f64::consts::PI / 10.,
+        ),
+        ("B1 a 0 i=1p*ddt(v(a))\nR1 a c 1k\nR2 c 0 1k", 0.5, 0.),
+    ] {
+        b.deck(&format!(
+            "V1 a 0 ac 1 pulse(0 .8 3n 1n 1n 1 2)\n{law}\n.ac lin 1 10meg 10meg\n.tran 1n 3u"
+        ));
+        let run = |times: &str, exit| {
+            deterministic(
+                &b,
+                &[
+                    "sim",
+                    "--netlist",
+                    "case.sp",
+                    "--probe",
+                    "v(c)",
+                    "--actimes",
+                    times,
+                ],
+                exit,
+            )
+            .0
+        };
+        let output = run("0.1u,1u,2.9u", 0);
+        assert_eq!(output.matches("reason_code=PASS").count(), 3);
+        let mut rows = output.lines().filter_map(|line| line.strip_prefix("1e7,"));
+        for _ in 0..3 {
+            let (mag, phase) = rows.next().unwrap().split_once(',').unwrap();
+            assert!((mag.parse::<f64>().unwrap() - imag.hypot(real)).abs() < 1e-14);
+            assert!((phase.parse::<f64>().unwrap() - imag.atan2(real).to_degrees()).abs() < 1e-12);
+        }
+        assert!(run("3.5n", 5).contains("ACTIMES_UNSETTLED"));
+    }
+}

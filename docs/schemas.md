@@ -451,7 +451,10 @@ Settlement requires finite values with `dv` at most 1 nV, `di` at most
 Both change limits include drift projected over the print interval.
 After two trapezoidal steps, the current check discounts an alternating
 branch current only when both successive endpoint averages agree with the
-recomputed DC current within projected roundoff.
+recomputed DC current within projected roundoff. For an alternating private
+`ddt()` rate, both successive averages must agree with zero within
+differencing roundoff. Even the largest endpoint rate projected over one
+print interval must stay within the voltage change limit.
 The growth estimate ignores roundoff separately for voltage and current.
 Zams reports `di` as zero at or below the current roundoff floor of
 `64 × ε × max(I_peak, I_KCL)`. Here `ε` is double-precision machine epsilon

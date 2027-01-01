@@ -292,6 +292,13 @@ fn delay_roundoff(
     Ok(true)
 }
 
+fn alternates([x, y, z]: [f64; 3], floor: f64) -> bool {
+    x.is_sign_positive() != y.is_sign_positive()
+        && z.is_sign_positive() != y.is_sign_positive()
+        && x.midpoint(y).abs() <= floor
+        && y.midpoint(z).abs() <= floor
+}
+
 fn settlement(
     sim: &Simulator,
     branches: &BTreeSet<usize>,
@@ -315,10 +322,16 @@ fn settlement(
         let h = h1.max(t1 - t0);
         for (Node(i), scale) in sim.accepted_rate_scales() {
             let bound = (roundoff(scale) / h).min(DV_RECAPTURE_TOL / window);
-            if bias[i] == 0.
-                && residual[i] == c[i]
-                && [a[i], b[i], c[i]].iter().all(|v| v.abs() <= bound)
-            {
+            let rates = [a[i], b[i], c[i]];
+            // Trap preserves an alternating remainder from an earlier,
+            // shorter step. Its interval integral uses the endpoint mean.
+            // Check both means and cap even the uncentered excursion over
+            // a print interval so large ringing cannot masquerade as rest.
+            let quiet = rates.iter().all(|v| v.abs() <= bound)
+                || history.trap_steps >= 2
+                    && alternates(rates, bound)
+                    && rates.iter().all(|v| v.abs() * window <= DV_RECAPTURE_TOL);
+            if bias[i] == 0. && residual[i] == c[i] && quiet {
                 quiet_rates.insert(i);
             }
         }
@@ -333,12 +346,6 @@ fn settlement(
     let mut ringing = BTreeMap::new();
     if let (Some(bias), [earlier @ .., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
         if history.trap_steps >= 2 {
-            let alternates = |[x, y, z]: [f64; 3], floor: f64| {
-                x.is_sign_positive() != y.is_sign_positive()
-                    && z.is_sign_positive() != y.is_sign_positive()
-                    && x.midpoint(y).abs() <= floor
-                    && y.midpoint(z).abs() <= floor
-            };
             let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
             for &i in branches {
                 if alternates([a[i], b[i], c[i]].map(|v| v - bias[i]), floor) {
