@@ -435,6 +435,44 @@ fn adjoint_pad_requires_resolved_reciprocal_conductances() -> Result<()> {
 
 #[cfg(test)]
 #[test]
+fn issue_2307_floating_incidence_pivot_requires_unique_solution() -> Result<()> {
+    // Keep the reserved zeros of the voltage block so AMD reaches the
+    // incidence row before the final voltage. The null vector is (1,1,1,1,0).
+    let pattern = CscPattern {
+        n: 5,
+        col_ptr: vec![0, 4, 8, 13, 18, 20],
+        row_idx: vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 2, 3],
+    };
+    let g = 1000.;
+    #[rustfmt::skip]
+    let mut values = [
+        3. * g, -g, -2. * g, 0.,
+        -g, 2. * g, -g, 0.,
+        -2. * g, -g, 4. * g, -g, 1.,
+        0., 0., -g, g, -1.,
+        1., -1.,
+    ];
+    let plan = HelixLu::adjoint_plan(&pattern)?;
+    let mut lu = AdjointLu::new(Arc::new(pattern), plan, 1);
+    let mut work = Vec::new();
+    let result = lu.install(&values, &mut work);
+    assert!(!lu.helix.has_unscaled_input());
+    // The raw triangular solve gives an exact zero residual. The adjoint
+    // must still reject this factor because the solution is not unique.
+    let mut rhs = [0.; 5];
+    lu.helix.solve_transpose(&mut rhs, &mut [0.; 5]);
+    assert_eq!(rhs, [0.; 5]);
+    assert!(lu.helix.rank_warning(5));
+    assert!(result.is_err());
+
+    values[0] += 1.;
+    lu.install(&values, &mut work)?;
+    assert!(!lu.helix.rank_warning(5));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn dc_relaxed_and_retried_pivots_verify_without_rank_warnings() -> Result<()> {
     // Both rows and columns are already equilibrated. The first pivot
     // is acceptable at 1/2 and forces a pivot search at 1/16.

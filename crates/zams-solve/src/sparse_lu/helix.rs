@@ -63,6 +63,8 @@ pub(crate) struct Symbolic {
     leaf: usize,
     // Only build the fallback ordering if a numeric pivot requires it.
     gp: OnceLock<Arc<super::GpSymbolic>>,
+    // Original CSC slots of GP's structural diagonal, indexed by input column.
+    gp_diagonal: OnceLock<Vec<usize>>,
     packed: OnceLock<Arc<PackedPlan>>,
 }
 
@@ -845,6 +847,7 @@ impl Symbolic {
             root_flops_pct,
             leaf,
             gp: OnceLock::new(),
+            gp_diagonal: OnceLock::new(),
             packed: OnceLock::new(),
         })
     }
@@ -1158,12 +1161,8 @@ impl HelixLu {
         let assignment = if let Some(m) = values.and_then(|v| ordering::weighted(a, v)) {
             m
         } else {
-            let mut sorted = a.clone();
-            for j in 0..n {
-                sorted.row_idx[a.column(j)].sort_unstable();
-            }
             ordering::Assignment {
-                rows: super::matching(&sorted)?,
+                rows: a.sorted_matching()?.1,
                 row_scale: vec![1.; n],
                 col_scale: vec![1.; n],
             }
@@ -1652,22 +1651,37 @@ impl HelixLu {
                     .any(|&s| s != fill && !super::passes_threshold(pivot, value(s).abs())))
     }
 
+    // HELIX may use a weighted or reduced matching. GP always starts
+    // from the structural matching, even when it retries a weighted plan.
+    fn gp_diagonal(&self) -> Result<&[usize]> {
+        let plan = &self.symbolic;
+        if let Some(slots) = plan.gp_diagonal.get() {
+            return Ok(slots);
+        }
+        let a = &plan.pattern;
+        let (_, rows) = a.sorted_matching()?;
+        Ok(plan.gp_diagonal.get_or_init(|| {
+            rows.into_iter()
+                .enumerate()
+                .map(|(j, row)| a.column(j).find(|&s| a.row_idx[s] == row).unwrap())
+                .collect()
+        }))
+    }
+
     // A device can reserve both directions but only stamp one (e.g.
     // insulated MOS gates at DC). Check the original in-block inputs
     // before GP symmetrizes them. Exclude both fill and BTF couplings.
-    fn weak_diagonal_blocks(&self, value: &impl Fn(usize) -> f64) -> Vec<usize> {
+    fn weak_diagonal_blocks(&self, value: &impl Fn(usize) -> f64) -> Result<Vec<usize>> {
         let plan = &self.symbolic;
         let mut weak = Vec::new();
         let mut first = 0;
         for &end in &plan.block_ends {
             let n = end - first;
             if n >= ordering::WIDE_BLOCK {
+                let diagonal = self.gp_diagonal()?;
                 let rejected = (first..end)
                     .filter(|&k| {
-                        let sources = self.column_sources(k);
-                        let (l, p) = plan.position[k];
-                        let d = plan.levels[l][p / WIDTH].column(p % WIDTH).diagonal;
-                        let pivot = value(sources[d]).abs();
+                        let pivot = value(diagonal[plan.perm[k]]).abs();
                         // Off-block slots were appended in CSC order. Scan
                         // the input column, even if its factor is dense.
                         let mut external = plan.off_block[k].iter().peekable();
@@ -1686,7 +1700,7 @@ impl HelixLu {
             first = end;
         }
         weak.sort_unstable();
-        weak
+        Ok(weak)
     }
 
     fn static_still_fails(&self, value: &impl Fn(usize) -> f64) -> bool {
@@ -1865,7 +1879,7 @@ impl HelixLu {
             if self.symbolic.pattern.n >= ordering::WIDE_BLOCK
                 && (stage_entry || !self.fallback || factor)
             {
-                let weak = self.weak_diagonal_blocks(&value);
+                let weak = self.weak_diagonal_blocks(&value)?;
                 if weak != self.weak_blocks {
                     self.weak_blocks = weak;
                     self.pivoted = None;
@@ -3186,6 +3200,69 @@ mod compact_tests;
 mod tests {
     use super::*;
     use ordering::OrderingPolicy::*;
+
+    #[test]
+    fn issue_2354_weighted_ring_fallback_checks_gp_diagonal() -> Result<()> {
+        let taps = ordering::WIDE_BLOCK;
+        let n = taps + 2;
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for j in 0..taps {
+            // Reserve the reverse edge. Weighted matching takes the
+            // forward edge, while structural matching keeps the diagonal.
+            a.row_idx.extend([j, (j + 1) % taps, (j + taps - 1) % taps]);
+            values.extend([0.01, 1., 0.]);
+            a.col_ptr.push(values.len());
+        }
+        a.row_idx.extend([taps, taps + 1, taps, taps + 1]);
+        values.extend([2., 1., 1., 2.]);
+        a.col_ptr.extend([values.len() - 2, values.len()]);
+        // Force a static rejection in a separate block without changing
+        // the ring or its weighted matching.
+        let mut live = values.clone();
+        live[a.col_ptr[taps]] = 0.;
+        let run = |workers| -> Result<_> {
+            let mut lu = HelixLu::analyze(&a, &values, workers)?;
+            for j in 0..taps {
+                assert_eq!(
+                    lu.symbolic.row_perm[lu.symbolic.col_order[j]],
+                    (j + 1) % taps
+                );
+            }
+            lu.factor(&live)?;
+            assert!(lu.fallback);
+            assert_eq!(lu.weak_blocks, [0]);
+            let gp = &lu.pivoted.as_ref().unwrap().0;
+            assert!(gp.symbolic.col_perm[..taps / 2]
+                .iter()
+                .copied()
+                .eq(0..taps / 2));
+            assert!(gp.stats.nnz_l + gp.stats.nnz_u - n <= 6 * n);
+            let rhs: Vec<_> = (0..n).map(|j| (j % 7) as f64).collect();
+            let mut x = rhs.clone();
+            lu.solve(&mut x, &mut vec![0.; n]);
+            for j in 0..taps {
+                let prev = (j + taps - 1) % taps;
+                assert!((x[prev] + 0.01 * x[j] - rhs[j]).abs() < 1e-14);
+            }
+            // The same plan must discard the weak order at a healthy bias.
+            let mut strong = live.clone();
+            for j in 0..taps {
+                strong[a.col_ptr[j]] = 2.;
+            }
+            lu.factor(&strong)?;
+            assert!(lu.fallback && lu.weak_blocks.is_empty());
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(4)?);
+        assert_eq!(serial, run(8)?);
+        Ok(())
+    }
 
     #[test]
     fn inspection_tracks_structural_fill_pivots_and_invalidation() -> Result<()> {

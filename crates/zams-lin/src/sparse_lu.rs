@@ -87,6 +87,24 @@ impl CscPattern {
         }
     }
 
+    // Structural matching resolves alternating paths in sorted row order.
+    // Keep this canonicalization shared with the numeric GP ordering screen.
+    #[doc(hidden)]
+    pub fn sorted_matching(&self) -> Result<(Self, Vec<usize>)> {
+        let n = self.n;
+        check_offsets(n, &self.col_ptr, self.row_idx.len())?;
+        let mut sorted = self.clone();
+        for j in 0..n {
+            let rows = &mut sorted.row_idx[self.column(j)];
+            rows.sort_unstable();
+            if rows.last().is_some_and(|&i| i >= n) || rows.windows(2).any(|r| r[0] == r[1]) {
+                return Err(error("out-of-range or duplicate CSC row"));
+            }
+        }
+        let matched = matching(&sorted)?;
+        Ok((sorted, matched))
+    }
+
     /// Strongly connected components under a simultaneous row/column permutation.
     pub fn diagonal_blocks(&self) -> Vec<Vec<usize>> {
         ordering::btf(self, &(0..self.n).collect::<Vec<_>>())
@@ -673,6 +691,7 @@ enum Incidence {
 struct PivotScaling {
     rows: Vec<Incidence>,
     scale: Vec<f64>,
+    column_peak: Vec<f64>,
     active: bool,
 }
 
@@ -681,6 +700,7 @@ impl PivotScaling {
         self.rows.fill(Incidence::Empty);
         for j in 0..a.n {
             let peak = max_abs(0., a.column(j).map(&value));
+            self.column_peak[j] = peak;
             for s in a.column(j) {
                 let v = value(s);
                 if v == 0. {
@@ -1595,11 +1615,17 @@ impl<P: FactorProfile> GilbertPeierls<f64, P> {
     // A pivot may be healthy relative to the *remaining* column even
     // when elimination cancelled every significant bit of that column.
     pub fn rank_warning(&self, n: usize) -> bool {
+        let limit = pivot_warning_threshold(n);
         self.u_diag.iter().enumerate().any(|(k, p)| {
-            self.u
-                .column(k)
-                .iter()
-                .any(|&(_, u)| p.abs() <= pivot_warning_threshold(n) * u.abs())
+            // Pivoting on an incidence row can leave only a unit entry
+            // in U where a large conductance cancelled. Keep the original
+            // column peak as well as the growth visible in U.
+            (self.pivot_scale.active && p.abs() <= limit * self.pivot_scale.column_peak[k])
+                || self
+                    .u
+                    .column(k)
+                    .iter()
+                    .any(|&(_, u)| p.abs() <= limit * u.abs())
         })
     }
 }
@@ -1738,6 +1764,7 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
                 PivotScaling {
                     rows: vec![Incidence::Empty; n],
                     scale: vec![1.; n],
+                    column_peak: vec![0.; n],
                     active: false,
                 }
             } else {
@@ -1766,16 +1793,7 @@ impl<T: Scalar, P: FactorProfile> GilbertPeierls<T, P> {
     #[doc(hidden)]
     pub fn analyze_for_pivots(pattern: &CscPattern, weak_blocks: &[usize]) -> Result<Self> {
         let n = pattern.n;
-        check_offsets(n, &pattern.col_ptr, pattern.row_idx.len())?;
-        let mut sorted = pattern.clone();
-        for j in 0..n {
-            let rows = &mut sorted.row_idx[pattern.column(j)];
-            rows.sort_unstable();
-            if rows.last().is_some_and(|&i| i >= n) || rows.windows(2).any(|r| r[0] == r[1]) {
-                return Err(error("out-of-range or duplicate CSC row"));
-            }
-        }
-        let matched = matching(&sorted)?;
+        let (sorted, matched) = pattern.sorted_matching()?;
         let (col_perm, ends) = if T::BLOCK_AMD {
             ordering::btf_amd_for_pivots(&sorted, &matched, weak_blocks)
         } else {
