@@ -576,8 +576,23 @@ impl<'a> SaAmg<'a> {
         let mut p = vec![0.; n];
         let mut ap = vec![0.; n];
         let mut previous = None;
+        // Each independent row has its own scale (e.g. Joule heat on
+        // an unloaded wire). A coarse aggregate mixes unrelated loads,
+        // so solve diagonal operators locally before the usual residual
+        // and original-edge KCL checks. Positive diagonals are verified
+        // on every refresh, hence nnz == n excludes all coupling.
+        let diagonal = self.fine().a.nnz() == n;
+        let max_iters = if diagonal {
+            max_iters.min(1)
+        } else {
+            max_iters
+        };
         for iterations in 0..=max_iters {
-            if iterations > 0 {
+            if iterations > 0 && diagonal {
+                for i in 0..n {
+                    x[i] = b[i] / self.fine().a.get(i, i);
+                }
+            } else if iterations > 0 {
                 cycle(&mut self.levels, &self.factor, &r, &mut z, self.workers)?;
                 let rho = positive(dot(&r, &z))?;
                 if let Some(old) = previous {
@@ -1456,6 +1471,59 @@ mod heating {
             assert!((b.delta_t_k - t[i]).abs() < 1e-12);
             assert!((b.power_w - p[i] * (1. + W.alpha_r * t[i])).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn independent_wires_keep_tiny_and_zero_power_local() -> Result<()> {
+        for odd in [0., 10e-9] {
+            let n = 257;
+            let mut currents = vec![100e-6; n];
+            currents[5] = odd;
+            let wires: Vec<_> = (0..n)
+                .map(|branch_id| EmirWire {
+                    branch_id,
+                    r0_ohm: 0.5,
+                    alpha_r: 0.0039,
+                    ..W
+                })
+                .collect();
+            let edges: Vec<_> = (0..n as u32)
+                .map(|i| (i, n as u32, Branch { g: 0.01, c: 1e-9 }))
+                .collect();
+            let samples: Vec<_> = (0..=20)
+                .map(|k| {
+                    (
+                        k as f64 * 1e-9,
+                        Solution {
+                            voltage: Vec::new(),
+                            currents: currents.clone(),
+                            iterations: 0,
+                            relative_residual: 0.,
+                            relative_kcl: 0.,
+                        },
+                    )
+                })
+                .collect();
+            let run = |workers| -> Result<_> {
+                let report =
+                    analyze_emir_self_heating_from_dc(&wires, &samples, &edges, 0., workers)?;
+                Ok(report
+                    .branches
+                    .iter()
+                    .map(|b| {
+                        let i = currents[b.branch_id];
+                        let rise = 50. * i * i;
+                        let exact = rise / (1. - 0.0039 * rise);
+                        assert!((b.delta_t_k - exact).abs() <= 1e-13 * exact);
+                        [b.power_w, b.delta_t_k, b.transient_peak_k.unwrap()].map(f64::to_bits)
+                    })
+                    .collect::<Vec<_>>())
+            };
+            let one = run(1)?;
+            assert_eq!(one, run(4)?);
+            assert_eq!(one, run(8)?);
+        }
+        Ok(())
     }
 
     #[test]

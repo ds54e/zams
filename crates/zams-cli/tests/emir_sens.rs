@@ -542,3 +542,56 @@ fn issue_0931_thermal_peak_controls_refinement_and_uncertainty() {
         }
     }
 }
+
+#[test]
+fn self_heating_certifies_a_quiet_wire_above_the_direct_limit() {
+    use std::fmt::Write;
+    for odd in ["", "I5 n5 0 10n\n"] {
+        let mut deck = String::from("supply net\nRpad vdd 0 1m\n");
+        let mut spef = String::from("*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n");
+        for i in 0..257 {
+            if i == 5 {
+                deck.push_str(odd);
+            } else {
+                writeln!(deck, "I{i} n{i} 0 100u").unwrap();
+            }
+            writeln!(spef, "{} vdd n{i} 0.5 W=2u layer=M1", i + 1).unwrap();
+        }
+        let f = Fixture::new(&format!("{deck}.tran 1n 20n\n.end\n"));
+        fs::write(f.0.join("net.spef"), format!("{spef}*END\n")).unwrap();
+        fs::write(
+            f.0.join("metal.toml"),
+            "[M1]\navg=\"1 A/um\"\nrms=\"1 A/um\"\npeak=\"1 A/um\"\n",
+        )
+        .unwrap();
+        for (solver, mode) in [("amg", "--self-heating"), ("direct", "--thermal-sens")] {
+            let run = |workers| {
+                result::serial_provenance(&f.run(
+                    &[
+                        "emir",
+                        "test.sp",
+                        "--spef",
+                        "net.spef",
+                        "--pad",
+                        "vdd",
+                        "--limits",
+                        "metal.toml",
+                        "--solver",
+                        solver,
+                        mode,
+                        "--threads",
+                        workers,
+                        "--json",
+                    ],
+                    0,
+                ))
+            };
+            let one = run("1");
+            let report = parse(&one);
+            let rise = report["summary"]["self_heating"]["max_delta_t_k"].number();
+            assert!((rise - 5e-7).abs() < 1e-14);
+            assert_eq!(one, run("4"));
+            assert_eq!(one, run("8"));
+        }
+    }
+}
