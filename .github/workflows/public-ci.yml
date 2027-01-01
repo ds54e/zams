@@ -126,6 +126,9 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == "push" && "$PUSH_BEFORE" =~ ^[0-9a-fA-F]{40}$ && ! "$PUSH_BEFORE" =~ ^0{40}$ ]] \
             && git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
             BASE_SHA="$PUSH_BEFORE"
+          elif [[ "$(git rev-parse --is-shallow-repository)" == false && -z "$(git log -1 --format=%P)" ]]; then
+            # A root commit has no earlier snapshot for either governance check.
+            BASE_SHA=HEAD
           else
             BASE_SHA=$(git merge-base HEAD origin/main 2>/dev/null || true)
             if [[ -z "$BASE_SHA" || "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
@@ -385,10 +388,9 @@ jobs:
       - name: Build and test standalone runner workspaces
         run: |
           set -euo pipefail
-          cmp tools/zams-cosim-veryl/tests/rtl/bench.veryl tools/zams-cosim-celox/tests/hdl/bench.veryl
           # Run inside each workspace so rustup picks up the Celox 1.100.1 pin.
           rc=0
-          for tool in tools/zams-cosim-{runner-core,veryl,celox}; do
+          for tool in tools/zams-cosim-{runner-core,celox}; do
             pushd "$tool"
             cargo fetch --locked
             CARGO_NET_OFFLINE=true cargo fmt --all -- --check
@@ -406,15 +408,13 @@ jobs:
       - name: Check SAR parity and checkpoint restore with real runners
         if: runner.os == 'Linux' && !cancelled()
         env:
-          ZAMS_REQUIRE_VERYL: "1"
           ZAMS_REQUIRE_CELOX: "1"
-          ZAMS_VERYL_RUNNER: ${{ github.workspace }}/tools/zams-cosim-veryl/target/debug/veryl-cosim
           ZAMS_CELOX_RUNNER: ${{ github.workspace }}/tools/zams-cosim-celox/target/debug/celox-cosim
         run: |
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(env -u ZAMS_VERYL_RUNNER ./target/debug/zams --version)" = "zams 0.80.0"
+          test "$(./target/debug/zams --version)" = "zams 0.80.0"
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact || rc=$?
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked --no-fail-fast -p zams-cli --test v013_cross_backend_parity || rc=$?

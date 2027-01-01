@@ -2,9 +2,9 @@
 
 The Linux x86_64 and aarch64 runner archives ship Xezim 0.12.0 as
 `zams-xezim` beside `zams`. The archive includes the upstream Apache-2.0
-license at `LICENSES/xezim/LICENSE`. Windows archives continue to ship
-Veryl and Celox while Xezim's native build and stdin handling need fixes
-for `-fPIC` and `$fscanf`.
+license at `LICENSES/xezim/LICENSE`. Windows runner archives ship only
+Celox. Xezim's native build and stdin handling on Windows still need
+fixes for `-fPIC` and `$fscanf`.
 
 [PIN.json](PIN.json) records the Xezim source commit and the shared
 xezim-core revision for both Rust dependencies. The build applies

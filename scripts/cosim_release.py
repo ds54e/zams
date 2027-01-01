@@ -10,7 +10,7 @@ import sys
 import tarfile
 
 
-TOOLCHAINS = {"cosim-veryl": "1.100.0", "cosim-celox": "1.100.1", "cosim-xezim": "1.100.0"}
+TOOLCHAINS = {"cosim-celox": "1.100.1", "cosim-xezim": "1.100.0"}
 HOSTS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
     "linux-aarch64": "aarch64-unknown-linux-gnu",
@@ -98,7 +98,7 @@ def verify(package, target, sha):
 
 def unpack(target, sha):
     # Verify the exact platform inventory against this checkout before writing executables.
-    packages = {"cosim-veryl", "cosim-celox"}
+    packages = {"cosim-celox"}
     if target.startswith("linux-"):
         packages.add("cosim-xezim")
     if {path.name for path in Path("intermediate").iterdir()} != packages:

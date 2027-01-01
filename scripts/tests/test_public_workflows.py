@@ -284,7 +284,13 @@ class PublicWorkflows(unittest.TestCase):
                 cache = body.split(pin)[1].split("\n      - ")[0]
                 self.assertIn("~/.cargo/registry/cache", cache)
                 self.assertIn(target, cache)
-        standalone, root = [step for step in jobs["cosim-runners"].split("\n      - ") if pin in step]
+        runners = jobs["cosim-runners"]
+        self.assertIn("tools/zams-cosim-{runner-core,celox}", runners)
+        self.assertIn("ZAMS_REQUIRE_CELOX:", runners)
+        self.assertIn("ZAMS_CELOX_RUNNER:", runners)
+        self.assertNotIn("ZAMS_REQUIRE_VERYL", runners)
+        self.assertNotIn("ZAMS_VERYL_RUNNER", runners)
+        standalone, root = [step for step in runners.split("\n      - ") if pin in step]
         self.assertNotIn("crates/", standalone)
         self.assertNotIn("target/debug/", standalone)
         self.assertNotIn("tools/", root)
@@ -314,7 +320,7 @@ class PublicWorkflows(unittest.TestCase):
         matrix = build.split("      matrix:\n")[1].split("    runs-on:")[0]
         shared, extra = matrix.split("        include:\n")
         packages = re.search(r"package: \[(.+)\]", shared)[1].split(", ")
-        self.assertEqual(packages, ["cli", "cosim-veryl", "cosim-celox", "cosim-xezim"])
+        self.assertEqual(packages, ["cli", "cosim-celox", "cosim-xezim"])
         self.assertIn("- &windows\n            os: windows\n", shared)
         self.assertIn("exclude:\n          - package: cosim-xezim\n            platform: *windows\n", shared)
         platforms = re.findall(r"- (?:&windows\n +)?os: (\w+)\n +arch: (\w+)\n"
@@ -327,7 +333,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertEqual(re.findall(r"- {os: (\w+), arch: (\w+), runner: ([\w.-]+)}", package), platforms)
         included = re.findall(r"- package: (\S+)\n +platform:\n +os: (\w+)\n +arch: (\w+)\n +runner: (\S+)", extra)
         self.assertEqual(included, [("cli", "macos", "aarch64", "macos-15")])
-        self.assertEqual(len(packages) * len(platforms) - 1 + len(included), 12)
+        self.assertEqual(len(packages) * len(platforms) - 1 + len(included), 9)
 
     def test_release_build_passes_commit_to_linux_container(self):
         build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
@@ -430,23 +436,21 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn('rustc +"$1" -Vv > rustc-version.txt', linux)
         self.assertNotIn("rustup toolchain install", linux)
         setup = build.split('if [[ "$PACKAGE" == "cosim-celox" ]]; then\n')[1].split("          fi\n")[0]
-        celox, veryl = setup.split("          else\n")
+        celox, cli = setup.split("          else\n")
         self.assertEqual(build.count("rustup toolchain install"), 2)
-        self.assertEqual(build.count("cargo "), 3)
-        for backend, version, install in (("veryl", "1.100.0", veryl), ("celox", "1.100.1", celox)):
-            with self.subTest(backend=backend):
-                self.assertIn(f"rustup toolchain install {version} --profile minimal", install)
-                self.assertIn(f"rustc +{version} -Vv > rustc-version.txt", install)
-                command = (f"cargo +{version} build --release --locked --manifest-path "
-                           f"tools/zams-cosim-{backend}/Cargo.toml --bin {backend}-cosim")
-                native, = [s for s in build.split("\n      - ") if command in s]
-                self.assertIn(f"if: matrix.platform.os == 'windows' && matrix.package == 'cosim-{backend}'", native)
-                case = linux.split(f"  cosim-{backend})\n")[1].split("    ;;")[0]
-                self.assertEqual(re.findall(r"install_rust (\S+)", case), [version])
-                self.assertEqual(re.findall(r"^ +(cargo .*)$", case, re.MULTILINE), [command])
-                self.assertIn(f"scripts/check_glibc_max.py tools/zams-cosim-{backend}/target/release/{backend}-cosim",
-                              case)
-                self.assertNotIn("xezim", case)
+        self.assertEqual(build.count("cargo "), 2)
+        for version, install in (("1.100.0", cli), ("1.100.1", celox)):
+            self.assertIn(f"rustup toolchain install {version} --profile minimal", install)
+            self.assertIn(f"rustc +{version} -Vv > rustc-version.txt", install)
+        command = ("cargo +1.100.1 build --release --locked --manifest-path "
+                   "tools/zams-cosim-celox/Cargo.toml --bin celox-cosim")
+        native, = [s for s in build.split("\n      - ") if command in s]
+        self.assertIn("if: matrix.platform.os == 'windows' && matrix.package == 'cosim-celox'", native)
+        case = linux.split("  cosim-celox)\n")[1].split("    ;;")[0]
+        self.assertEqual(re.findall(r"install_rust (\S+)", case), ["1.100.1"])
+        self.assertEqual(re.findall(r"^ +(cargo .*)$", case, re.MULTILINE), [command])
+        self.assertIn("scripts/check_glibc_max.py tools/zams-cosim-celox/target/release/celox-cosim", case)
+        self.assertNotIn("xezim", case)
         case = linux.split("  cosim-xezim)\n")[1].split("    ;;")[0]
         self.assertIn("install_rust 1.100.0", case)
         self.assertLess(case.index("export CARGO_PROFILE_RELEASE_DEBUG=0"),
@@ -513,13 +517,12 @@ class PublicWorkflows(unittest.TestCase):
         for job in (build, package):
             self.assertIn("SOURCE_SHA: ${{ github.sha }}", job)
         downloads = [s for s in package.split("\n      - ") if "uses: actions/download-artifact@" in s]
-        self.assertEqual(len(downloads), 4)
+        self.assertEqual(len(downloads), 3)
         promoted, = [s for s in downloads if f"name: release-cosim-runners-{suffix}" in s]
         self.assertIn("if: inputs.promote_dry_run_id != ''", promoted)
         self.assertIn("path: dist", promoted)
-        for backend in ("veryl", "celox"):
-            step, = [s for s in downloads if f"name: intermediate-cosim-{backend}-{suffix}" in s]
-            self.assertIn(f"path: intermediate/cosim-{backend}", step)
+        celox, = [s for s in downloads if f"name: intermediate-cosim-celox-{suffix}" in s]
+        self.assertIn("path: intermediate/cosim-celox", celox)
         xezim, = [s for s in downloads if "name: intermediate-cosim-xezim-linux-${{ matrix.platform.arch }}" in s]
         self.assertIn("if: matrix.platform.os == 'linux'", xezim)
         self.assertIn("path: intermediate/cosim-xezim", xezim)
@@ -531,17 +534,16 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("path: dist/", upload)
         self.assertIn("if-no-files-found: error", upload)
         verify = package.index('cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"')
-        self.assertLess(package.index("name: intermediate-cosim-veryl-"), verify)
+        self.assertNotIn("cosim-veryl", package)
         self.assertLess(package.index("name: intermediate-cosim-celox-"), verify)
         self.assertLess(package.index("name: intermediate-cosim-xezim-"), verify)
         self.assertLess(verify, package.index("chmod +x runners/zams-xezim"))
         smoke = package[verify:package.index("actions/upload-artifact")]
         for marker in ("diff -r bundle unpacked", "unpacked/zams-xezim -s inverter inverter.sv",
                        "unpacked/zams-xezim -V", "tools/zams-cosim-xezim/check-rtl.sh unpacked/zams-xezim",
-                       "for runner in veryl celox",
-                       'bin="unpacked/zams-$runner-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
+                       "tools/zams-cosim-celox/tests/hdl/bench.veryl",
+                       'bin="unpacked/zams-celox-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
                        "input=digest", "--engine interp", "cmp default.txt interp.txt", "--engine jit",
-                       'if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then',
                        "cmp default.txt jit.txt", "run: *checksum-archive"):
             self.assertIn(marker, smoke)
         self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 2)
@@ -683,6 +685,40 @@ class PublicWorkflows(unittest.TestCase):
             (root / "cross-os-digest-extra").mkdir()
             check(False)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "exercise the Linux setup action")
+    def test_setup_installs_the_published_linux_companions(self):
+        action = (WORKFLOWS.parent / "actions/setup-zams/action.yml").read_text()
+        script = textwrap.dedent(action.split("      run: |\n", 1)[1])
+        tag = "v1.2.3"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "github-path"
+            with (root / "SHA256SUMS").open("w") as sums:
+                for package, commands in [
+                    ("zams", {"zams": 'test "$1" = --version && echo "zams 1.2.3"'}),
+                    ("zams-cosim-runners", {
+                        "zams-celox-cosim": 'test "$1" = --protocol && echo ZAMS_COSIM_RUNNER_V4',
+                        "zams-xezim": 'test "$1" = -V && echo "xezim 0.12.0"',
+                    }),
+                ]:
+                    asset = root / f"{package}-{tag}-linux-x86_64.tar.gz"
+                    with tarfile.open(asset, "w:gz") as archive:
+                        for name, command in commands.items():
+                            data = f"#!/bin/sh\n{command}\n".encode()
+                            entry = tarfile.TarInfo(name)
+                            entry.mode, entry.size = 0o755, len(data)
+                            archive.addfile(entry, io.BytesIO(data))
+                    print(hashlib.sha256(asset.read_bytes()).hexdigest(), asset.name, sep="  ", file=sums)
+            # Serve local archives while exercising the action's own checks and extraction.
+            script = 'curl() { local url=${!#}; cp "$RUNNER_TEMP/${url##*/}" .; }\n' + script
+            env = dict(os.environ, RUNNER_TEMP=tmp, RUNNER_OS="Linux", RUNNER_ARCH="X64",
+                       GITHUB_PATH=str(path), TAG=tag, COSIM_RUNNERS="true", PIN="")
+            result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"xezim 0.12.0", result.stdout)
+            self.assertEqual({p.name for p in Path(path.read_text().strip()).iterdir()},
+                             {"zams", "zams-celox-cosim", "zams-xezim"})
+
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "verification needs Bash and sha256sum")
     def test_dispatch_verifies_exactly_seven_archives_and_their_checksums(self):
         verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
@@ -702,7 +738,7 @@ class PublicWorkflows(unittest.TestCase):
                 names = common + list(extra)
                 ext = ".exe" if asset.suffix == ".zip" else ""
                 if asset.name.startswith("zams-cosim-runners-"):
-                    names.extend(["zams-veryl-cosim" + ext, "zams-celox-cosim" + ext])
+                    names.append("zams-celox-cosim" + ext)
                     if not ext:
                         names.extend(["zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"])
                 else:
@@ -756,7 +792,10 @@ class PublicWorkflows(unittest.TestCase):
             check(False)
             extra.unlink()
             arm = root / f"zams-cosim-runners-{tag}-linux-aarch64.tar.gz"
-            leaked = root / "intermediate-cosim-veryl-linux-aarch64.tar.gz"
+            pack(arm, ["zams-veryl-cosim"])
+            check(False, "zams-veryl-cosim")
+            pack(arm)
+            leaked = root / "intermediate-cosim-celox-linux-aarch64.tar.gz"
             arm.rename(leaked)
             check(False)
             leaked.rename(arm)
@@ -1199,7 +1238,7 @@ class ReleasePromotion(unittest.TestCase):
         self.git("config", "commit.gpgsign", "false")
         self.git("commit", "--allow-empty", "-qm", "Previous version")
         self.old = self.git("rev-parse", "HEAD")
-        for path in self.legal + ("tools/zams-cosim-veryl/Cargo.lock", "tools/zams-cosim-celox/Cargo.lock",
+        for path in self.legal + ("tools/zams-cosim-celox/Cargo.lock",
                                   "tools/zams-cosim-xezim/PIN.json"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(b"fixture")
@@ -1293,11 +1332,10 @@ class ReleasePromotion(unittest.TestCase):
 
         host = target.split("-")[1] + ("-unknown-linux-gnu" if linux else "-pc-windows-msvc")
         runners = legal.copy()
-        for backend, version in (("veryl", "1.100.0"), ("celox", "1.100.1")):
-            package = "cosim-" + backend
-            self.add_job(f"build ({package}, {target})")
-            binary = backend + "-cosim" + exe
-            runner = b'''#!/bin/sh
+        package = "cosim-celox"
+        self.add_job(f"build ({package}, {target})")
+        binary = "celox-cosim" + exe
+        runner = b'''#!/bin/sh
 case "$1" in
   --protocol) echo ZAMS_COSIM_RUNNER_V4 ;;
   -s) echo "ZAMS_COSIM_RUNNER_V4 07 1000 0 clk:I:L:1:0000000000000000 rst:I:L:1:0000000000000000 count:O:L:16:0000000000000000"
@@ -1305,10 +1343,10 @@ case "$1" in
   --standalone|--engine) cat ;;
 esac
 '''
-            inputs = {binary: runner}
-            runners["zams-" + binary] = inputs[binary]
-            self.bundle(f"intermediate-{package}-{target}", f"{package}-{target}.tar.gz", inputs,
-                        package=package, target=target, rustc=f"host: {host}\nrelease: {version}\n")
+        inputs = {binary: runner}
+        runners["zams-" + binary] = inputs[binary]
+        self.bundle(f"intermediate-{package}-{target}", f"{package}-{target}.tar.gz", inputs,
+                    package=package, target=target, rustc=f"host: {host}\nrelease: 1.100.1\n")
         if linux:
             self.add_job(f"build (cosim-xezim, {target})")
             xezim = b"""#!/bin/sh
@@ -1363,7 +1401,7 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
         mirrored = re.findall(r"with: {name: ([\w-]+), path: promoted/\1/, if-no-files-found: error}",
                               jobs["promote-fetch"])
-        self.assertEqual(len(mirrored), 21)
+        self.assertEqual(len(mirrored), 18)
         self.assertCountEqual([p.name for p in outputs.iterdir()], mirrored)
         self.assertEqual(len(self.archive_bytes), 7)
         for asset, data in self.archive_bytes.items():
@@ -1410,7 +1448,7 @@ runpy.run_path("scripts/verify_release_promotion.py", run_name="__main__")
         for target in self.shared:
             work = self.root / target
             work.mkdir()
-            backends = ("veryl", "celox", "xezim") if target.startswith("linux-") else ("veryl", "celox")
+            backends = ("celox", "xezim") if target.startswith("linux-") else ("celox",)
             for backend in backends:
                 package = "cosim-" + backend
                 shutil.copytree(outputs / f"intermediate-{package}-{target}", work / "intermediate" / package)
@@ -1621,7 +1659,7 @@ class CosimRelease(unittest.TestCase):
                     "windows-x86_64": "x86_64-pc-windows-msvc"}[target]
             command = [sys.executable, SCRIPTS / "cosim_release.py"]
             (root / "intermediate").mkdir()
-            versions = {"veryl": "1.100.0", "celox": "1.100.1"}
+            versions = {"celox": "1.100.1"}
             if target.startswith("linux-"):
                 versions["xezim"] = "1.100.0"
             for backend, version in versions.items():
@@ -1661,7 +1699,7 @@ class CosimRelease(unittest.TestCase):
             with self.subTest(target=target), self.artifacts(target) as (root, command):
                 subprocess.run(command, cwd=root, check=True)
                 suffix = ".exe" if target.startswith("windows") else ""
-                expected = ["veryl-cosim" + suffix, "celox-cosim" + suffix]
+                expected = ["celox-cosim" + suffix]
                 if target.startswith("linux"):
                     expected += ["zams-xezim", "xezim-LICENSE"]
                 files = list((root / "runners").iterdir())
@@ -1701,7 +1739,7 @@ class CosimRelease(unittest.TestCase):
 
     def test_all_intermediates_must_verify_before_extraction(self):
         with self.artifacts("linux-x86_64") as (root, command):
-            for package in ("cosim-veryl", "cosim-celox", "cosim-xezim"):
+            for package in ("cosim-celox", "cosim-xezim"):
                 pin = "PIN.json" if package == "cosim-xezim" else "Cargo.lock"
                 download = root / "intermediate" / package
                 archive = download / f"{package}-linux-x86_64.tar.gz"

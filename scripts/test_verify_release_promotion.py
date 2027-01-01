@@ -16,7 +16,8 @@ class PromotionVersion(unittest.TestCase):
         for target in linux:
             self.assertEqual(inventory[f"intermediate-cosim-xezim-{target}"], (
                 f"build (cosim-xezim, {target})", f"cosim-xezim-{target}.tar.gz", {"zams-xezim", "xezim-LICENSE"}))
-            self.assertEqual(inventory[f"intermediate-cosim-veryl-{target}"][2], {"veryl-cosim"})
+            self.assertEqual(inventory[f"intermediate-cosim-celox-{target}"][2], {"celox-cosim"})
+        self.assertFalse(any("cosim-veryl" in name for name in inventory))
 
     def test_exact_versions_reach_remote_ref_checks(self):
         for version in ("0.78.0", "0.100.0", "1.2.3", "12.34.567", "0.0.0"):

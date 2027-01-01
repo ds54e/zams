@@ -6348,10 +6348,10 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let mut expected = vec!["actions/checkout", "actions/checkout"];
     expected.extend(["actions/upload-artifact"; 4]);
     expected.push("actions/checkout");
-    // Promotion mirrors seven archives, four digests, two OSDI fixtures and eight runner inputs.
-    expected.extend(["actions/upload-artifact"; 21]);
+    // Promotion mirrors seven archives, four digests, two OSDI fixtures and five runner inputs.
+    expected.extend(["actions/upload-artifact"; 18]);
     expected.push("actions/checkout");
-    expected.extend(["actions/download-artifact"; 4]);
+    expected.extend(["actions/download-artifact"; 3]);
     expected.push("actions/upload-artifact");
     expected.extend(["actions/download-artifact"; 2]);
     expected.push("actions/checkout");
@@ -6367,7 +6367,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         assert!(gate.contains(&format!(r#""{workflow}": {{"#)));
     }
     assert!(download.contains("      - *require-ci\n"));
-    assert!(build.contains("package: [cli, cosim-veryl, cosim-celox, cosim-xezim]"));
+    assert!(build.contains("package: [cli, cosim-celox, cosim-xezim]"));
     assert!(build
         .contains("exclude:\n          - package: cosim-xezim\n            platform: *windows"));
     assert!(build.contains("if: inputs.promote_dry_run_id == ''"));
@@ -6394,9 +6394,8 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         "      ((needs.build.result == 'success' && needs.promote-fetch.result == 'skipped' && inputs.promote_dry_run_id == '') ||\n",
         "       (needs.build.result == 'skipped' && needs.promote-fetch.result == 'success' && inputs.promote_dry_run_id != ''))\n"
     )));
-    for backend in ["veryl", "celox"] {
-        assert!(package.contains(&format!("name: intermediate-cosim-{backend}-")));
-    }
+    assert!(package.contains("name: intermediate-cosim-celox-"));
+    assert!(!release.contains("cosim-veryl"));
     for arch in ["x86_64", "aarch64"] {
         assert!(promote.contains(&format!("name: intermediate-cosim-xezim-linux-{arch},")));
     }

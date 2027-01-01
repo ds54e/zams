@@ -67,7 +67,7 @@ jobs:
       contents: read
     strategy:
       matrix:
-        package: [cli, cosim-veryl, cosim-celox, cosim-xezim]
+        package: [cli, cosim-celox, cosim-xezim]
         platform:
           - os: linux
             arch: x86_64
@@ -238,10 +238,6 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Build native Veryl runner
-        if: matrix.platform.os == 'windows' && matrix.package == 'cosim-veryl'
-        shell: bash
-        run: cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
       - name: Build native Celox runner
         if: matrix.platform.os == 'windows' && matrix.package == 'cosim-celox'
         shell: bash
@@ -300,19 +296,13 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: release-cli-macos-aarch64, path: promoted/release-cli-macos-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with: {name: intermediate-cosim-veryl-linux-x86_64, path: promoted/intermediate-cosim-veryl-linux-x86_64/, if-no-files-found: error}
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-x86_64, path: promoted/intermediate-cosim-celox-linux-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-xezim-linux-x86_64, path: promoted/intermediate-cosim-xezim-linux-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with: {name: intermediate-cosim-veryl-linux-aarch64, path: promoted/intermediate-cosim-veryl-linux-aarch64/, if-no-files-found: error}
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-linux-aarch64, path: promoted/intermediate-cosim-celox-linux-aarch64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-xezim-linux-aarch64, path: promoted/intermediate-cosim-xezim-linux-aarch64/, if-no-files-found: error}
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with: {name: intermediate-cosim-veryl-windows-x86_64, path: promoted/intermediate-cosim-veryl-windows-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with: {name: intermediate-cosim-celox-windows-x86_64, path: promoted/intermediate-cosim-celox-windows-x86_64/, if-no-files-found: error}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -363,10 +353,6 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: intermediate-cosim-veryl-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
-          path: intermediate/cosim-veryl
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
           name: intermediate-cosim-celox-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: intermediate/cosim-celox
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -401,7 +387,6 @@ jobs:
           cp crates/zams-detmath/LICENSE-libm.txt bundle/crates/zams-detmath/
           ext=""
           if [[ "$TARGET_OS" == "windows" ]]; then ext=".exe"; fi
-          cp "runners/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
           cp "runners/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
           if [[ "$TARGET_OS" == "linux" ]]; then
             cp runners/zams-xezim bundle/
@@ -443,29 +428,25 @@ jobs:
             fi
           fi
           printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
-          for runner in veryl celox; do
-            bin="unpacked/zams-$runner-cosim$ext"
-            "$PYTHON" - "$bin" <<'PY'
+          bin="unpacked/zams-celox-cosim$ext"
+          "$PYTHON" - "$bin" <<'PY'
           import hashlib, subprocess, sys
           binary = sys.argv[1]
           version = b"ZAMS_COSIM_RUNNER_V4"
           if subprocess.check_output([binary, "--protocol"]) != version+b"\n":
               sys.exit(f"unexpected protocol from {binary}")
-          cmd = [binary, "-s", "Bench", "--stdio", "tools/zams-cosim-veryl/tests/rtl/bench.veryl"]
+          cmd = [binary, "-s", "Bench", "--stdio", "tools/zams-cosim-celox/tests/hdl/bench.veryl"]
           offer = version+b" 07 1000 0 clk:I:L:1:0000000000000000 rst:I:L:1:0000000000000000 count:O:L:16:0000000000000000"
           digest = hashlib.sha256(offer).hexdigest().encode()+b"\n"
           if subprocess.check_output(cmd, input=digest, timeout=60) != offer+b"\n"+digest:
               sys.exit(f"unexpected V4 handshake from {binary}")
           PY
-            args=(--standalone -s Bench tools/zams-cosim-veryl/tests/rtl/bench.veryl)
-            "$bin" "${args[@]}" < steps.txt > default.txt
-            "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
-            cmp default.txt interp.txt
-            if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then
-              "$bin" --engine jit "${args[@]}" < steps.txt > jit.txt
-              cmp default.txt jit.txt
-            fi
-          done
+          args=(--standalone -s Bench tools/zams-cosim-celox/tests/hdl/bench.veryl)
+          "$bin" "${args[@]}" < steps.txt > default.txt
+          "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
+          cmp default.txt interp.txt
+          "$bin" --engine jit "${args[@]}" < steps.txt > jit.txt
+          cmp default.txt jit.txt
       - name: Checksum the tested archive
         shell: bash
         if: inputs.promote_dry_run_id == ''
@@ -619,7 +600,7 @@ jobs:
                        "LICENSES/MIT.txt", "LICENSES/MPL-2.0.txt"}
               ext = ".exe" if asset.endswith(".zip") else ""
               if asset.startswith("zams-cosim-runners-"):
-                  files.update({"zams-veryl-cosim" + ext, "zams-celox-cosim" + ext})
+                  files.add("zams-celox-cosim" + ext)
                   if not ext:
                       files.update({"zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"})
               else:

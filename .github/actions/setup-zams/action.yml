@@ -8,7 +8,7 @@ inputs:
     description: Optional trusted SHA-256 digest for the CLI archive
     required: false
   cosim-runners:
-    description: Install Veryl, Celox and, when available on Linux, Xezim beside Zams
+    description: Install Celox and, when available on Linux, Xezim beside Zams
     required: false
     default: 'false'
 runs:
@@ -92,15 +92,13 @@ runs:
         expected_ver="${expected_ver%%-*}"
         test "$("bin/$bin" --version | tr -d '\r')" = "zams $expected_ver"
         if [[ "$COSIM_RUNNERS" == "true" ]]; then
-          for runner in zams-veryl-cosim zams-celox-cosim; do
-            entry="$runner${bin#zams}"
-            extract_binary "$companion" "$entry"
-            proto=$("bin/$entry" --protocol) || exit 1
-            case "$proto" in
-              ZAMS_COSIM_RUNNER_V4) ;;
-              *) echo "Unexpected runner protocol from $entry: $proto" >&2; exit 1 ;;
-            esac
-          done
+          entry="zams-celox-cosim${bin#zams}"
+          extract_binary "$companion" "$entry"
+          proto=$("bin/$entry" --protocol) || exit 1
+          case "$proto" in
+            ZAMS_COSIM_RUNNER_V4) ;;
+            *) echo "Unexpected runner protocol from $entry: $proto" >&2; exit 1 ;;
+          esac
           if [[ "$RUNNER_OS" == Linux ]] && tar -tzf "$companion" | grep -Fx zams-xezim > /dev/null; then
             extract_binary "$companion" zams-xezim
             bin/zams-xezim -V

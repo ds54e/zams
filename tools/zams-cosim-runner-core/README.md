@@ -16,11 +16,11 @@ cargo run --offline --quiet -- --emit-ports --top Dff
 ```
 
 For the [Sense/Drive exchange](../../docs/cosim.md#runner-protocol-and-backend-parity), read the [wire format](src/wire_v4.rs) and [handshake](src/bridge.rs).
-Celox and Veryl require V4. For the built-in register try `printf 'step rst_n=1 d=42 clk=1\nsave_state\nquit\n' | cargo run --offline --quiet -- -s Dff --standalone`.
+Celox requires V4 for both SystemVerilog and Veryl. For the built-in register try `printf 'step rst_n=1 d=42 clk=1\nsave_state\nquit\n' | cargo run --offline --quiet -- -s Dff --standalone`.
 
 ## V4 stdio formats
 
-The reference runner, `celox-cosim` and `veryl-cosim` default to `--wire-format hex`.
+The reference runner and `celox-cosim` default to `--wire-format hex`.
 Keep that default with the Zams CLI. A host that supports [binary batches](src/wire_v4_batch.rs)
 can launch the runner with `--stdio --wire-format binary-batch` and use
 `BridgeV4::connect_with_format` with `WireFormat::BinaryBatch`. Both peers

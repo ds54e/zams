@@ -83,14 +83,12 @@ def inventory(tag):
             yield "smoke-osdi-" + target.split("-")[1], (job, "resistor.osdi", None)
         if target.startswith("macos-"):
             continue
-        for backend in ("veryl", "celox"):
-            job = f"build (cosim-{backend}, {target})"
-            name = f"cosim-{backend}-{target}"
-            yield f"intermediate-{name}", (job, name + ".tar.gz", {backend + "-cosim" + exe})
+        yield f"intermediate-cosim-celox-{target}", (
+            f"build (cosim-celox, {target})", f"cosim-celox-{target}.tar.gz", {"celox-cosim" + exe})
         if linux:
             yield f"intermediate-cosim-xezim-{target}", (
                 f"build (cosim-xezim, {target})", f"cosim-xezim-{target}.tar.gz", {"zams-xezim", "xezim-LICENSE"})
-        members = legal | {"zams-veryl-cosim" + exe, "zams-celox-cosim" + exe}
+        members = legal | {"zams-celox-cosim" + exe}
         if linux:
             members.update(("zams-xezim", "xezim-cache-key", "LICENSES/xezim/LICENSE"))
         yield f"release-cosim-runners-{target}", (

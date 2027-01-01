@@ -24,11 +24,6 @@ case "$1" in
       -lm -o target/release/resistor.osdi
     scripts/check_glibc_max.py target/release/resistor.osdi
     ;;
-  cosim-veryl)
-    install_rust 1.100.0
-    cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
-    scripts/check_glibc_max.py tools/zams-cosim-veryl/target/release/veryl-cosim
-    ;;
   cosim-xezim)
     install_rust 1.100.0
     dnf -y install jq
@@ -45,5 +40,5 @@ case "$1" in
     cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
     scripts/check_glibc_max.py tools/zams-cosim-celox/target/release/celox-cosim
     ;;
-  *) echo "Expected cli, cosim-veryl, cosim-celox or cosim-xezim" >&2; exit 2 ;;
+  *) echo "Expected cli, cosim-celox or cosim-xezim" >&2; exit 2 ;;
 esac

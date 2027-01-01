@@ -119,7 +119,7 @@ root_pins = external_pins(check_lock_versions("Cargo.lock", packages))
 external = sorted(pin[:2] for pin in root_pins.elements())
 
 for path in ("tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
-             "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
+             "tools/zams-fair-bench/Cargo.lock"):
     check_lock_versions(path)
 
 # Each external pin may occur at most as often as it does in the root lock.
@@ -252,7 +252,7 @@ for name, version in (("Veryl", veryl), ("Celox", f"`={celox}`"), ("BLAKE3", run
         fail(f"THIRD_PARTY_NOTICES.md: expected {name} {version}")
 for path, phrases in {
     "THIRD_PARTY_NOTICES.md": (f"Celox companion uses Rust {celox_rust}", f"Zams workspace uses Rust {rust}"),
-    "docs/cosim.md": (f"Veryl `{veryl}` runner with Rust {rust}",
+    "docs/cosim.md": (f"Veryl `{veryl}` metadata",
                       f"Celox `{celox}` runner uses Rust {celox_rust}",
                       f"rustup toolchain install {rust} {celox_rust}", f"Celox pins Rust {celox_rust}"),
 }.items():
