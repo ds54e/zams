@@ -31,6 +31,8 @@ pub struct PanelPattern {
     scatter: Vec<u16>,
     // One bit per panel row, set only at certified four-column starts.
     fused: Vec<u64>,
+    // Candidate starts of four independent columns with a common run.
+    groups: u32,
     pub tree_index: usize,
 }
 
@@ -522,6 +524,7 @@ impl PanelPattern {
             col.scatter = NONE;
             col.runs = NONE;
         }
+        self.groups = 0;
         std::mem::take(&mut self.scatter).len()
     }
 
@@ -717,6 +720,9 @@ impl PanelPattern {
         ) {
             Some(work) => {
                 c.runs = start;
+                if (4..=WIDTH).contains(&self.len()) && self.shared_run(self.len() - 4) {
+                    self.groups |= 1 << (self.len() - 4);
+                }
                 Some((self.scatter.len() - start, work))
             }
             None => {
@@ -771,6 +777,74 @@ impl PanelPattern {
             first = end;
         }
         Some(work)
+    }
+
+    // The run encoding proves consecutive pivot rows and a common ordered
+    // lower tail. Matching the first pivot and width therefore suffices,
+    // even if the four columns have different local tail destinations.
+    fn shared_run(&self, p: usize) -> bool {
+        let (a, rest) = self.cols[p..p + 4].split_first().unwrap();
+        if a.runs == NONE || a.diagonal < WIDTH {
+            return false;
+        }
+        let width = self.scatter[a.runs] as usize;
+        width >= WIDTH
+            && width + self.scatter[a.runs + 1] as usize >= 64
+            && rest.iter().all(|c| {
+                c.runs != NONE
+                    && c.diagonal >= width
+                    && self.rows[c.start] == self.rows[a.start]
+                    && self.scatter[c.runs] as usize == width
+            })
+    }
+
+    fn stage_four(
+        &self,
+        p: usize,
+        previous: &[Vec<Panel>],
+        level: usize,
+        input: &[f64],
+        work: &mut Scatter,
+    ) {
+        let mut scratch = [[0.; 4]; Self::RUN_ROWS];
+        let first = &self.cols[p];
+        let plan = &self.scatter[first.runs..];
+        let width = plan[0] as usize;
+        let n = plan[1] as usize;
+        let addr = &plan[2..2 + 3 * width];
+        let rows = &mut scratch[..width + n];
+        let slots = |c: &Header| {
+            let start = c.runs + 2 + 3 * width;
+            &self.scatter[start..start + n]
+        };
+        for (j, c) in self.cols[p..p + 4].iter().enumerate() {
+            let x = &mut work.values[c.start..c.end];
+            self.load(p + j, input, x);
+            for (row, &v) in rows[..width].iter_mut().zip(&x[..width]) {
+                row[j] = v;
+            }
+            for (row, &s) in rows[width..].iter_mut().zip(slots(c)) {
+                row[j] = x[s as usize];
+            }
+        }
+        tile::eliminate_four(rows, width, |k| {
+            let &[distance, index, start] = addr[3 * k..].first_chunk().unwrap();
+            let panel = &previous[level - distance as usize][index as usize];
+            &panel.values[start as usize..]
+        });
+        for (j, c) in self.cols[p..p + 4].iter().enumerate() {
+            let x = &mut work.values[c.start..c.end];
+            for (row, v) in rows[..width].iter().zip(&mut x[..width]) {
+                *v = row[j];
+            }
+            for (row, &s) in rows[width..].iter().zip(slots(c)) {
+                x[s as usize] = row[j];
+            }
+            work.prefix[p + j] = Prefix {
+                pivots: width,
+                offset: c.runs + 2 + 3 * width + n,
+            };
+        }
     }
 
     // Only complete runs can be staged before a batch. Resume at the
@@ -995,6 +1069,36 @@ fn scatter_tile(x: &mut [f64], slot: impl Fn(usize) -> usize, cols: [&[f64]; 4],
 }
 
 impl Scatter {
+    #[inline(never)]
+    fn prepare_groups(
+        &mut self,
+        pattern: &PanelPattern,
+        previous: &[Vec<Panel>],
+        position: &[(usize, usize)],
+        input: &[f64],
+        changed: Option<&[bool]>,
+    ) {
+        let mut starts = pattern.groups;
+        while starts != 0 {
+            let p = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            let cols = &pattern.cols[p..p + 4];
+            if changed.is_some_and(|flags| cols.iter().any(|c| !flags[c.original])) {
+                continue;
+            }
+            let c = &cols[0];
+            let width = pattern.scatter[c.runs] as usize;
+            if pattern.ready_prefix(c, previous.len(), position) < width {
+                continue;
+            }
+            self.prefix.resize(pattern.len(), Prefix::default());
+            self.values.resize(pattern.rows.len(), 0.);
+            let level = position[pattern.pivot(p)].0;
+            pattern.stage_four(p, previous, level, input, self);
+            starts &= !(0b1111 << p);
+        }
+    }
+
     pub fn prepare(
         &mut self,
         panel: &Panel,
@@ -1006,8 +1110,11 @@ impl Scatter {
         let pattern = &panel.pattern;
         self.prefix.clear();
         self.prefix.resize(pattern.len(), Prefix::default());
+        if pattern.groups != 0 {
+            self.prepare_groups(pattern, previous, position, input, changed);
+        }
         for (p, c) in pattern.cols.iter().enumerate() {
-            if c.diagonal < WIDTH {
+            if c.diagonal < WIDTH || self.prefix[p].pivots == c.diagonal {
                 continue;
             }
             let rows = &pattern.rows[c.start..c.end];
@@ -1021,18 +1128,14 @@ impl Scatter {
             }
             self.values.resize(panel.values.len(), 0.);
             let x = &mut self.values[c.start..c.end];
-            pattern.load(p, input, x);
+            let prefix = &mut self.prefix[p];
+            if prefix.pivots == 0 {
+                pattern.load(p, input, x);
+                prefix.offset = c.runs;
+            }
             if c.runs != NONE {
-                self.prefix[p] = pattern.apply_runs(
-                    x,
-                    previous,
-                    position[rows[c.diagonal]].0,
-                    Prefix {
-                        pivots: 0,
-                        offset: c.runs,
-                    },
-                    end,
-                );
+                *prefix =
+                    pattern.apply_runs(x, previous, position[rows[c.diagonal]].0, *prefix, end);
             } else {
                 Self::apply(&mut self.slots, x, rows, 0..end, previous, position);
                 self.prefix[p].pivots = end;
@@ -1197,9 +1300,11 @@ impl Panel {
                 x.copy_from_slice(&slots.as_ref().unwrap().values[c.start..c.end]);
             }
             if c.runs != NONE {
-                let level = position[rows[c.diagonal]].0;
-                self.pattern
-                    .apply_runs(x, previous, level, prefix, c.diagonal);
+                if prefix.pivots < c.diagonal {
+                    let level = position[rows[c.diagonal]].0;
+                    self.pattern
+                        .apply_runs(x, previous, level, prefix, c.diagonal);
+                }
             } else {
                 Scatter::apply(
                     &mut slots.unwrap().slots,
@@ -1363,16 +1468,33 @@ impl Panel {
         input: &[f64],
         changed: Option<&[bool]>,
         root: &std::ops::Range<usize>,
-        mut slots: Option<&mut Scatter>,
+        slots: Option<&mut Scatter>,
     ) {
         self.updated = 0;
         self.root_updated = 0;
+        // A narrow parallel pass may have already prepared this panel.
+        // On wide levels keep any extra workspace local to this job.
+        let mut local;
+        let local_only = slots.is_none() && self.pattern.groups != 0;
+        let mut slots = if self.pattern.groups == 0 {
+            slots
+        } else {
+            local = Scatter::default();
+            let work = slots.unwrap_or(&mut local);
+            if work.prefix.iter().all(|prefix| prefix.pivots == 0) {
+                work.prepare_groups(&self.pattern, prev, pos, input, changed);
+            }
+            Some(work)
+        };
         for p in 0..self.pattern.len() {
+            let work = slots
+                .as_deref_mut()
+                .filter(|_| !local_only || self.pattern.cols[p].runs != NONE);
             let refreshed = if let Some(changed) = changed {
                 let dirty = changed[self.pattern.cols[p].original];
-                self.numeric::<true>(p, prev, pos, input, dirty, slots.as_deref_mut())
+                self.numeric::<true>(p, prev, pos, input, dirty, work)
             } else {
-                self.numeric::<false>(p, prev, pos, input, true, slots.as_deref_mut())
+                self.numeric::<false>(p, prev, pos, input, true, work)
             };
             if refreshed {
                 self.updated += 1;
@@ -1385,6 +1507,9 @@ impl Panel {
         self.ratio = self.state.iter().map(|c| c.ratio).fold(1., f64::min);
     }
 }
+
+#[cfg(test)]
+mod staging_tests;
 
 #[cfg(test)]
 mod tests {

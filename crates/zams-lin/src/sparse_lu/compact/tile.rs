@@ -1,5 +1,5 @@
 //! Four successive pivots. Each destination sees all four rounded products
-//! in order. Only different destination rows can be evaluated in parallel.
+//! in order. Only independent destinations may run in parallel.
 
 use super::{Lower, Sweep};
 
@@ -49,6 +49,51 @@ pub(in crate::sparse_lu) fn update(
         dst[i] -= b[i] * v;
         dst[i] -= c[i] * w;
         dst[i] -= d[i] * z;
+    }
+}
+
+/// Rows of a gathered supernode, with four independent target columns per
+/// row. A source load feeds every lane. The leading triangle must finish
+/// before its U rows can be broadcast over the rest of the rectangle.
+pub(in crate::sparse_lu) fn eliminate_four<'a>(
+    rows: &mut [[f64; 4]],
+    width: usize,
+    lower: impl Fn(usize) -> &'a [f64],
+) {
+    let mut k = 0;
+    while k + 4 <= width {
+        let [a, b, c, d] = std::array::from_fn(|i| lower(k + i));
+        let ([u, v, w, z], dst) = rows[k..].split_first_chunk_mut::<4>().unwrap();
+        for j in 0..4 {
+            v[j] -= a[0] * u[j];
+            w[j] -= a[1] * u[j];
+            w[j] -= b[0] * v[j];
+            z[j] -= a[2] * u[j];
+            z[j] -= b[1] * v[j];
+            z[j] -= c[0] * w[j];
+        }
+        let n = dst.len();
+        let (a, b, c, d) = (&a[3..3 + n], &b[2..2 + n], &c[1..1 + n], &d[..n]);
+        for i in 0..n {
+            for j in 0..4 {
+                let mut x = dst[i][j];
+                x -= a[i] * u[j];
+                x -= b[i] * v[j];
+                x -= c[i] * w[j];
+                x -= d[i] * z[j];
+                dst[i][j] = x;
+            }
+        }
+        k += 4;
+    }
+    // Never pad the last tile. Even a zero product can change a zero sign.
+    for i in k..width {
+        let (u, dst) = rows[i..].split_first_mut().unwrap();
+        for (row, &m) in dst.iter_mut().zip(lower(i)) {
+            for j in 0..4 {
+                row[j] -= m * u[j];
+            }
+        }
     }
 }
 
@@ -118,6 +163,75 @@ pub(super) fn backward(k: usize, cols: &[Sweep], values: &[f64], work: &mut [f64
 #[cfg(test)]
 mod tests {
     use super::update;
+
+    #[test]
+    fn four_targets_match_each_scalar_product_and_source_tail() {
+        for width in [1, 2, 3, 4, 5, 7, 8, 16, 32, 33, 64] {
+            for tail in 0..=7 {
+                let n = width + tail;
+                let lower: Vec<Vec<_>> = (0..width)
+                    .map(|k| {
+                        (k + 1..n)
+                            .map(|i| {
+                                if (i + k) % 7 == 0 {
+                                    -0.
+                                } else {
+                                    ((37 * i + k) % 41) as f64 / 163. - 0.1
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut got: Vec<[f64; 4]> = (0..n)
+                    .map(|i| {
+                        [
+                            i as f64 / 37.,
+                            -0.,
+                            (i as f64 - 17.) / 13.,
+                            f64::from_bits(i as u64),
+                        ]
+                    })
+                    .collect();
+                let mut want = got.clone();
+                for j in 0..4 {
+                    for (k, col) in lower.iter().enumerate() {
+                        let u = want[k][j];
+                        for (row, &m) in want[k + 1..].iter_mut().zip(col) {
+                            row[j] -= m * u;
+                        }
+                    }
+                }
+                super::eliminate_four(&mut got, width, |k| &lower[k]);
+                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(
+                        a.map(f64::to_bits),
+                        b.map(f64::to_bits),
+                        "width {width}, row {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_targets_keep_ieee_bits_and_round_before_subtracting() {
+        let delta = 2_f64.powi(-27);
+        let nan = f64::from_bits(0x7ff8_0000_0000_0456);
+        for lane in 0..4 {
+            let mut rows = [[0.; 4]; 9];
+            rows[lane] = [1. - delta, 0., 0., 0.];
+            rows[4..].fill([1., -0., nan, f64::NEG_INFINITY]);
+            let mut cols = [[0.; 8]; 4];
+            cols[lane][3 - lane..].fill(1. + delta);
+            super::eliminate_four(&mut rows, 4, |k| &cols[k]);
+            for row in &rows[4..] {
+                assert_eq!(
+                    row.map(f64::to_bits),
+                    [0., -0., nan, f64::NEG_INFINITY].map(f64::to_bits)
+                );
+            }
+        }
+    }
 
     #[test]
     fn tile_update_matches_scalar_order_across_lengths_and_ieee_edges() {

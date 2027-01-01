@@ -21,6 +21,9 @@ enum Products {
 }
 
 impl Products {
+    // Keep dispatch in both numeric loops. Sharing an out-of-line apply
+    // across the two schedules penalizes small unstaged factors.
+    #[inline(always)]
     fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
         match self {
             Self::U16(p) => p.apply(c, previous, x),
@@ -198,6 +201,7 @@ impl<I: Copy + Into<u32>> Scatter<I> {
         self.scalar = true;
     }
 
+    #[inline(always)]
     fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
         let count = c.indexed as usize;
         let dense = c.diag - c.start - count;
@@ -341,6 +345,7 @@ struct Header {
     pairs: Range<u16>,
     pair_row: u32,
     kind: Prefix,
+    group: bool,
 }
 
 impl Header {
@@ -406,6 +411,7 @@ pub struct CompactPattern {
     sources: Vec<u32>,
     products: Products,
     scratch_len: usize,
+    stage_rows: usize,
 }
 
 // Partial updates visit set bits in pivot order. Retain the ratio and
@@ -423,6 +429,7 @@ pub struct Compact {
     values: Vec<f64>,
     off_values: Vec<f64>,
     column_scratch: Vec<f64>,
+    staged: Vec<[f64; 4]>,
     // Unreached +0 divided by a finite pivot, in output column order.
     pub zero_solution: Vec<f64>,
     words: Vec<PivotWord>,
@@ -456,6 +463,7 @@ impl CompactPattern {
     /// Only the oracle needs explicit destinations for band and packed prefixes.
     #[doc(hidden)]
     pub fn use_scalar(&mut self) {
+        self.stage_rows = 0;
         match &mut self.products {
             Products::U16(p) => p.use_scalar(&mut self.cols, &self.rows),
             Products::U32(p) => p.use_scalar(&mut self.cols, &self.rows),
@@ -592,6 +600,7 @@ impl CompactPattern {
                 groups: group_start..packed.groups.len() as u32,
                 pairs: pair_start..packed.pairs.len() as u16,
                 pair_row,
+                group: false,
                 kind: if pack_prefix {
                     Prefix::Packed
                 } else if band {
@@ -601,7 +610,26 @@ impl CompactPattern {
                 },
             });
         }
+        // Each dense predecessor covers the entire remaining suffix.
+        // Equal row lists then allow all four columns to use the first
+        // column's pivots, up to (but excluding) its own diagonal.
+        let mut stage_rows = 0;
+        for k in 3..cols.len() {
+            let first = &cols[k - 3];
+            let width = first.diag - first.start;
+            if first.indexed == 0 && width >= 64 && first.end - first.start >= 128 {
+                cols[k - 3].group = cols[k - 2..=k].iter().all(|c| {
+                    c.indexed == 0
+                        && c.diag - c.start >= width
+                        && rows[c.start..c.end] == rows[first.start..first.end]
+                });
+                if cols[k - 3].group {
+                    stage_rows = stage_rows.max(cols[k].end - cols[k].start);
+                }
+            }
+        }
         Some(Self {
+            stage_rows,
             sweep: Vec::new(),
             indices: Vec::new(),
             off_rows: Vec::new(),
@@ -759,6 +787,7 @@ impl Compact {
             values: vec![0.; pattern.rows.len()],
             off_values: vec![0.; pattern.off_sources.len()],
             column_scratch: vec![0.; pattern.scratch_len],
+            staged: vec![[0.; 4]; pattern.stage_rows],
             zero_solution: if pattern.cols.len() >= super::solve_plan::SPARSE_MIN {
                 vec![0.; pattern.cols.len()]
             } else {
@@ -991,6 +1020,23 @@ impl Compact {
         root: &std::ops::Range<usize>,
         root_updated: &mut usize,
     ) -> (f64, u64, Option<usize>) {
+        if self.staged.is_empty() {
+            self.factor::<false>(input, partial, successors, perm, root, root_updated)
+        } else {
+            self.factor::<true>(input, partial, successors, perm, root, root_updated)
+        }
+    }
+
+    #[inline(never)]
+    fn factor<const GROUPS: bool>(
+        &mut self,
+        input: &[f64],
+        partial: bool,
+        successors: &[Vec<usize>],
+        perm: &[usize],
+        root: &std::ops::Range<usize>,
+        root_updated: &mut usize,
+    ) -> (f64, u64, Option<usize>) {
         let mut ratio = if partial { self.minimum } else { 1. };
         let mut rescan_words = false;
         let mut updated = 0;
@@ -1013,10 +1059,20 @@ impl Compact {
                 current.minimum = 1.;
             }
             let mut rescan = false;
+            // Keep the staging cursor local: an abort drops it before retry.
+            let mut staged_end = 0;
             while current.dirty != 0 {
                 let local = current.dirty.trailing_zeros();
                 let k = first + local as usize;
                 let bit = 1_u64 << local;
+                if GROUPS
+                    && k >= staged_end
+                    && self.pattern.cols[k].group
+                    && (current.dirty >> local) & 15 == 15
+                {
+                    self.stage_four(k, input);
+                    staged_end = k + 4;
+                }
                 current.dirty ^= bit;
                 updated += 1;
                 *root_updated += usize::from(root.contains(&k));
@@ -1042,7 +1098,7 @@ impl Compact {
                             };
                             dirty & bits != bits
                         }));
-                let (state, pivot, propagate) = self.factor_column(k, input, watch);
+                let (state, pivot, propagate) = self.factor_column(k, input, watch, staged_end);
                 let old = std::mem::replace(&mut self.state[k], state).ratio;
                 if !state.upper_max.is_finite() || state.ratio == 0. {
                     self.words.fill(PivotWord::default());
@@ -1098,11 +1154,33 @@ impl Compact {
         (ratio, updated, None)
     }
 
+    #[inline(never)]
+    fn stage_four(&mut self, k: usize, input: &[f64]) {
+        let pattern = &self.pattern;
+        let c = &pattern.cols[k];
+        let width = c.diag - c.start;
+        let staged = &mut self.staged[..c.end - c.start];
+        for (j, target) in pattern.cols[k..k + 4].iter().enumerate() {
+            for (row, &s) in staged
+                .iter_mut()
+                .zip(&pattern.sources[target.start..target.end])
+            {
+                row[j] = input[s as usize];
+            }
+        }
+        tile::eliminate_four(staged, width, |i| {
+            let source = &pattern.cols[pattern.rows[c.start + i]];
+            &self.values[source.diag + 1..source.end]
+        });
+    }
+
+    #[inline(always)]
     fn factor_column(
         &mut self,
         k: usize,
         input: &[f64],
         watch_lower: bool,
+        staged_end: usize,
     ) -> (ColumnState, f64, bool) {
         let c = &self.pattern.cols[k];
         if c.end == c.start + 1 {
@@ -1148,18 +1226,38 @@ impl Compact {
             (column, None)
         };
 
-        // Each group has four independent CSC gathers, including any
-        // fill slots mapped to the zero sentinel.
-        let (groups, rest) = x[..len].as_chunks_mut::<4>();
-        let (src, tail) = self.pattern.sources[c.start..c.end].as_chunks::<4>();
-        for (values, slots) in groups.iter_mut().zip(src) {
-            *values = slots.map(|s| input[s as usize]);
-        }
-        for (v, &s) in rest.iter_mut().zip(tail) {
-            *v = input[s as usize];
-        }
-        if diag != 0 {
-            self.pattern.products.apply(c, previous, x);
+        if k < staged_end {
+            let first = staged_end - 4;
+            let source = &self.pattern.cols[first];
+            for (v, row) in x.iter_mut().zip(&self.staged) {
+                *v = row[k - first];
+            }
+            // Only the preceding targets of this group were unavailable
+            // during staging. Their normalized L is now committed.
+            for i in source.diag - source.start..diag {
+                let pred = &self.pattern.cols[self.pattern.rows[c.start + i]];
+                let u = x[i];
+                for (v, &m) in x[i + 1..]
+                    .iter_mut()
+                    .zip(&previous[pred.diag + 1..pred.end])
+                {
+                    *v -= m * u;
+                }
+            }
+        } else {
+            // Each group has four independent CSC gathers, including any
+            // fill slots mapped to the zero sentinel.
+            let (groups, rest) = x[..len].as_chunks_mut::<4>();
+            let (src, tail) = self.pattern.sources[c.start..c.end].as_chunks::<4>();
+            for (values, slots) in groups.iter_mut().zip(src) {
+                *values = slots.map(|s| input[s as usize]);
+            }
+            for (v, &s) in rest.iter_mut().zip(tail) {
+                *v = input[s as usize];
+            }
+            if diag != 0 {
+                self.pattern.products.apply(c, previous, x);
+            }
         }
         let x = &mut x[..len];
         let (upper, rest) = x.split_at_mut(diag);
@@ -1196,6 +1294,98 @@ impl Compact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_target_compact_refactors_split_dirty_words_and_recover_after_abort() {
+        // A dense root and smaller independent blocks inside the compact
+        // product budget. Use a scalar schedule over the same CSC slots.
+        let n = 128 + 12 * 32;
+        let perm: Vec<_> = (0..n).collect();
+        let fill = 128 * 128 + 12 * 32 * 32;
+        let src: Vec<_> = (0..fill).collect();
+        let pattern = || {
+            CompactPattern::new(&perm, fill, |k| {
+                let (start, len, offset) = if k < 128 {
+                    (0, 128, k * 128)
+                } else {
+                    (k / 32 * 32, 32, 128 * 128 + (k - 128) * 32)
+                };
+                (
+                    ColumnPattern {
+                        rows: &perm[start..start + len],
+                        diagonal: k - start,
+                    },
+                    &src[offset..offset + len],
+                )
+            })
+            .unwrap()
+        };
+        let plan = pattern();
+        assert!(plan.cols[65].group);
+        let mut single = pattern();
+        single.use_scalar();
+        let mut factors = [plan, single].map(|p| Compact::new(&Arc::new(p)));
+        let mut input = vec![-0.; fill];
+        for c in &factors[0].pattern.cols {
+            for (i, v) in input[c.start..c.diag].iter_mut().enumerate() {
+                *v = ((i * 11 + c.start) % 37) as f64 / 97.;
+            }
+            input[c.diag] = 4.;
+        }
+        let successors: Vec<_> = (0..n).map(|k| (k + 1..128).collect()).collect();
+        let run = |factors: &mut [Compact; 2], input: &[f64], dirty: &[usize]| {
+            let result = factors.each_mut().map(|factor| {
+                for &k in dirty {
+                    factor.mark(k);
+                }
+                let mut count = 0;
+                let (min, updates, failed) = factor.numeric(
+                    input,
+                    !dirty.is_empty(),
+                    &successors,
+                    &perm,
+                    &(0..128),
+                    &mut count,
+                );
+                (min.to_bits(), updates, failed, count)
+            });
+            assert_eq!(result[0], result[1]);
+            for (a, b) in factors[0].values.iter().zip(&factors[1].values) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in factors[0].state.iter().zip(&factors[1].state) {
+                assert_eq!(a.ratio.to_bits(), b.ratio.to_bits());
+                assert_eq!(a.upper_max.to_bits(), b.upper_max.to_bits());
+            }
+            result[0]
+        };
+        assert_eq!(run(&mut factors, &input, &[]).2, None);
+        assert!(factors[0].staged.iter().flatten().any(|&v| v != 0.));
+        for len in [1, 2, 3, 4, 5, 7, 8, 16, 32, 33, 64] {
+            let dirty: Vec<_> = (63..63 + len).filter(|&k| k != 69).collect();
+            for &k in &dirty {
+                input[k * 129] += 0.125;
+            }
+            let (_, updates, failed, count) = run(&mut factors, &input, &dirty);
+            assert_eq!(
+                (updates, failed, count),
+                (dirty.len() as u64, None, dirty.len())
+            );
+        }
+        let mut bad = input.clone();
+        bad[66 * 129] = 0.;
+        let dirty = [65, 66, 67, 68];
+        assert_eq!(run(&mut factors, &bad, &dirty).2, Some(66));
+        assert!(factors[0].pending.iter().all(|&bits| bits == 0));
+        for (i, v) in input[..128 * 128].iter_mut().enumerate() {
+            if i % 128 > i / 128 {
+                *v = ((i * 19) % 59) as f64 / 7901.;
+            }
+        }
+        assert_eq!(run(&mut factors, &input, &[]).2, None);
+        input[65 * 129] += 1.;
+        assert_eq!(run(&mut factors, &input, &dirty).2, None);
+    }
 
     #[test]
     fn four_pivots_round_separately_in_every_lane_and_tail() {
@@ -1330,7 +1520,7 @@ mod tests {
         input[0] = 1. - delta;
         input[1] = 2.;
         for partial in [false, true] {
-            factor.factor_column(1, &input, partial);
+            factor.factor_column(1, &input, partial, 0);
             let col = factor.column(1);
             assert_eq!(col.values[1], 1.);
             // A fused update would leave 2^-54 in each lower slot.
@@ -1420,8 +1610,8 @@ mod tests {
                 input[(k - 8) % 8] = 1. - delta;
                 input[k] = 10.;
                 for watch in [false, true, true] {
-                    let expected = scalar.factor_column(k, &input, watch);
-                    let actual = packed.factor_column(k, &input, watch);
+                    let expected = scalar.factor_column(k, &input, watch, 0);
+                    let actual = packed.factor_column(k, &input, watch, 0);
                     assert_eq!(actual.0.ratio.to_bits(), expected.0.ratio.to_bits());
                     assert_eq!(actual.0.upper_max.to_bits(), expected.0.upper_max.to_bits());
                     assert_eq!(
@@ -1513,8 +1703,8 @@ mod tests {
         for k in 0..n {
             let mut input: Vec<_> = (0..n).map(|i| (i + k) as f64 / 503.).collect();
             input[k] = 2.;
-            scalar.factor_column(k, &input, true);
-            factor.factor_column(k, &input, true);
+            scalar.factor_column(k, &input, true, 0);
+            factor.factor_column(k, &input, true, 0);
         }
         assert!(super::super::same_stamp(&factor.values, &scalar.values));
         let mut actual = [0.7; 32];
