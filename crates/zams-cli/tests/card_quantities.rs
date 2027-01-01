@@ -414,28 +414,107 @@ Cout out ss 1p m=2
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 
+fn rpc(calls: &str) -> json::Json {
+    let mut server = zams_cli::rpc_core::RpcServer::new();
+    let mut reply = String::new();
+    for line in calls.trim().lines() {
+        reply = server.handle_line(line).unwrap();
+        assert!(!reply.contains(r#""error":"#), "{reply}");
+    }
+    json::parse(&reply)
+}
+
+#[test]
+fn multiplied_current_uses_one_card_in_sens_hb_and_rpc() {
+    let circuit = "I1 0 out 1m m=3\nR1 out 0 1k";
+    let deck = format!("* parallel drive\n{circuit}\n.tran 1n 10n\n.sens v(out)\n.end");
+    for args in [
+        &["sens", "case.sp"][..],
+        &["sens", "case.sp", "--analysis", "tran"],
+    ] {
+        let csv = run(&deck, args);
+        assert_eq!(csv_fields(&csv, "i1.dc"), [r#""i1.dc""#, "0.001", "3000"]);
+    }
+
+    // At harmonic zero the Fourier coefficient is the DC voltage.
+    let hb = run(
+        &format!("* driven HB\n{circuit}\nV1 in 0 sin(0 1 1k)\nR2 in 0 1k\n.end"),
+        &[
+            "hb",
+            "case.sp",
+            "--fund",
+            "1k",
+            "--sens",
+            "v(out)",
+            "--sens-harmonics",
+            "0",
+        ],
+    );
+    let row = csv_fields(&hb, "i1.dc");
+    assert_eq!([row[4], row[7]], ["0.001", "3000"]);
+
+    for (drive, analysis, name, card) in [
+        ("1m", "op", "i1.dc", 0.001),
+        ("1m", "tran", "I1.DC", 0.001),
+        ("DC 1m SIN(2m 1m 1meg)", "op", "i1.dc", 0.001),
+        ("DC 1m SIN(2m 1m 1meg)", "tran", "i1.offset", 0.002),
+        ("SIN(1m 2m 1meg)", "tran", "i1", 0.001),
+        ("PULSE(1m 2m 1n 1n 1n 2n 20n)", "tran", "i1.lo", 0.001),
+    ] {
+        let deck = zams_cli::quote_json(&format!("{}\n.tran 1n 10n", circuit.replace("1m", drive)));
+        let report = rpc(&format!(
+            r#"
+{{"jsonrpc":"2.0","id":1,"method":"session.open"}}
+{{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{{"session":1,"deck":{deck}}}}}
+{{"jsonrpc":"2.0","id":3,"method":"sens.gradient","params":{{"session":1,"analysis":"{analysis}","objective":"v(out)","parameters":["{name}"]}}}}"#
+        ));
+        let result = &report["result"];
+        assert_eq!(result["nominal"][name].number(), card, "{report:?}");
+        assert_eq!(result["gradients"][name].number(), 3000., "{report:?}");
+        if drive == "1m" {
+            assert_eq!(result["objective"].number(), 3.);
+        }
+    }
+}
+
+#[test]
+fn multiplied_sine_scales_hb_amplitude_but_not_phase() {
+    let csv = run(
+        "* parallel sine\nI1 0 out sin(1m 2m 1k) m=3\nR1 out 0 1k\n.end",
+        &["hb", "case.sp", "--fund", "1k", "--sens", "v(out)"],
+    );
+    // Positive-frequency coefficient of a sine is -j times half its peak.
+    let amplitude = csv_fields(&csv, "i1.amplitude");
+    assert_eq!([amplitude[4], amplitude[8]], ["0.002", "-1500"]);
+    close(csv_fields(&csv, "i1.phase")[10].parse().unwrap(), 1., 1e-12);
+}
+
+#[test]
+fn rpc_switch_resistance_uses_the_inherited_card_axis() {
+    let report = rpc(r#"
+{"jsonrpc":"2.0","id":1,"method":"session.open"}
+{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{"session":1,"deck":"V1 a 0 1\n.model sm sw(ron=1k roff=1meg vt=0.5 vh=0.1)\n.subckt cell p q\nS1 p q p 0 sm\n.ends\nX1 a out cell m=3\nR1 out 0 1k"}}
+{"jsonrpc":"2.0","id":3,"method":"sens.gradient","params":{"session":1,"objective":"v(out)","parameters":["x1.s1.ron"]}}"#);
+    // Vout = R1 / (R1 + Ron/3).
+    let result = &report["result"];
+    assert_eq!(result["nominal"]["x1.s1.ron"].number(), 1000.);
+    close(result["gradients"]["x1.s1.ron"].number(), -0.0001875, 1e-12);
+}
+
 #[test]
 fn rpc_transient_card_axes_match_perturbations() {
     let calls = r#"
 {"jsonrpc":"2.0","id":1,"method":"session.open"}
 {"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{"session":1,"deck":"V1 in 0 pwl(0 0 1n 1)\nR1 in a 1k m=2\nL1 a out 100n m=2\nC1 out 0 1p m=3\n.options method=trbdf2\n.tran 20p 3n"}}
 {"jsonrpc":"2.0","id":3,"method":"sens.gradient","params":{"session":1,"objective":"v(out)","parameters":["r1","l1","c1"],"fixed_step":1e-11}}"#;
-    let solve = |calls: &str| {
-        let mut server = zams_cli::rpc_core::RpcServer::new();
-        let mut reply = String::new();
-        for line in calls.trim().lines() {
-            reply = server.handle_line(line).unwrap();
-        }
-        json::parse(&reply)
-    };
-    let report = solve(calls);
+    let report = rpc(calls);
     for (name, literal, value) in [
         ("r1", "1k", 1000.),
         ("l1", "100n", 1e-7),
         ("c1", "1p", 1e-12),
     ] {
         let side = |scale: f64| {
-            solve(&calls.replace(literal, &format!("{:e}", value * scale)))["result"]["objective"]
+            rpc(&calls.replace(literal, &format!("{:e}", value * scale)))["result"]["objective"]
                 .number()
         };
         close(report["result"]["nominal"][name].number(), value, 1e-14);
@@ -444,6 +523,30 @@ fn rpc_transient_card_axes_match_perturbations() {
             (side(1.001) - side(0.999)) / (0.002 * value),
             1e-5,
         );
+    }
+}
+
+#[test]
+fn pjf_bias_and_transient_currents_are_positive_into_each_pin() {
+    let deck = "* P-channel JFET
+Vd d 0 -5
+Vg g 0 0
+Vs s 0 0
+J1 d g s jm
+.model jm pjf(vto=-1 beta=1m is=1n)
+.save i(Vd) i(Vg) i(Vs) @j1[id] @j1[ig] @j1[is]";
+    for (mode, card) in [("op", ".op"), ("sim", ".tran 1n 5n")] {
+        let csv = run(&format!("{deck}\n{card}\n.end"), &[mode, "case.sp"]);
+        let row = csv.lines().last().unwrap().split(',').collect::<Vec<_>>();
+        let values = &row[usize::from(mode == "sim")..];
+        let [vd, vg, vs, id, ig, is] =
+            [0, 1, 2, 3, 4, 5].map(|i| values[i].parse::<f64>().unwrap());
+        // The channel conducts from source to drain. Each isolated pin
+        // must balance its own voltage source, including gate leakage.
+        assert!(id < 0. && ig > 0. && is > 0., "{csv}");
+        for (pin, branch) in [(id, vd), (ig, vg), (is, vs)] {
+            close(pin, -branch, 1e-10);
+        }
     }
 }
 

@@ -904,8 +904,9 @@ impl Signals {
         for mos in self.mos1.values() {
             mos.sample(x, values)?;
         }
-        // DC sweeps use each accepted state. AC device opvars use the
-        // operating bias, just like MOS. Transients retain the time stencil.
+        // Bias and transient probes share the solver's physical pin rows,
+        // positive into the device. The JFET stamp already applies P-channel
+        // polarity. Only the transient probe adds the charge current.
         for (&device, fields) in &self.bias_pins {
             let currents = c.junction_bias_currents(device, x)?;
             for &(column, pin) in fields {

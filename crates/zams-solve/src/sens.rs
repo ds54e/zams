@@ -51,7 +51,10 @@ impl crate::SpiceDeck {
         }
         let number = crate::expr::stamp_number;
         Ok(match (e.kind, e.args.as_slice()) {
-            ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => Some((number(v)? / m, m)),
+            // A scalar current is stored as the total of all copies.
+            // Waveforms have separate bias, amplitude and phase axes.
+            ('i', [v]) | ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => Some((number(v)? / m, m)),
+            ('i', [dc, v]) if dc == "dc" => Some((number(v)? / m, m)),
             ('r' | 'l', [v, ..]) | ('h', [_, v]) => Some((number(v)? * m, m.recip())),
             _ => None,
         })

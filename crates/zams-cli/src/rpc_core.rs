@@ -605,6 +605,7 @@ struct Plan {
 #[derive(Clone)]
 struct Point {
     axes: BTreeMap<String, (f64, f64)>,
+    multipliers: BTreeMap<String, f64>,
     circuit: Circuit,
     plan: Plan,
 }
@@ -625,6 +626,7 @@ impl Point {
         let mut circuit = CircuitBuilder::new().build()?;
         let mut plan = Plan::default();
         let mut axes = BTreeMap::new();
+        let mut multipliers = BTreeMap::new();
         circuit.apply_parameters_with(
             template,
             0,
@@ -635,6 +637,9 @@ impl Point {
                 for e in deck.elements().iter().filter(|e| e.kind != 'r') {
                     if let Some(axis) = deck.sensitivity_axis(e)? {
                         axes.insert(e.name.clone(), axis);
+                    } else if matches!(e.kind, 'i' | 's' | 'w') && e.multiplier != 1. {
+                        // Waveform and switch fields have distinct solver nominals.
+                        multipliers.insert(e.name.clone(), e.multiplier);
                     }
                 }
                 if let Some((_, stop)) = deck.tran {
@@ -677,6 +682,7 @@ impl Point {
             circuit,
             plan,
             axes,
+            multipliers,
         })
     }
 
@@ -967,7 +973,12 @@ impl Objective {
     fn solve(&self, point: &Point, workers: usize) -> zams_solve::Result<Evaluation> {
         let pullback = |mut partials: Vec<DcMismatchDerivative>| {
             for (name, g) in self.names.iter().zip(&mut partials) {
-                if let Some(&(card, scale)) = point.axes.get(&name.to_ascii_lowercase()) {
+                let key = name.to_ascii_lowercase();
+                if let Some((card, scale)) =
+                    crate::analysis::sens::card_axis(&point.axes, &key, g.nominal, |device| {
+                        point.multipliers.get(device).copied()
+                    })
+                {
                     g.nominal = card;
                     g.derivative *= scale;
                 }

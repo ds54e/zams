@@ -164,25 +164,40 @@ pub(crate) fn card_axes(deck: &LoadedDeck) -> impl Fn(&str, f64) -> Option<(f64,
         copies
     });
     move |key, effective| {
-        if let Some(&axis) = deck.sensitivity_nominals.get(key) {
-            return Some(axis);
+        card_axis(&deck.sensitivity_nominals, key, effective, |device| {
+            deck.current_multiplier(device)
+                .or_else(|| multipliers.get(device).copied())
+        })
+    }
+}
+
+pub(crate) fn card_axis(
+    nominals: &BTreeMap<String, (f64, f64)>,
+    key: &str,
+    effective: f64,
+    copies: impl Fn(&str) -> Option<f64>,
+) -> Option<(f64, f64)> {
+    // A scalar current has one card value, named I in transient requests
+    // and I.dc in sensitivity tables. Keep dotted instance paths intact.
+    if let Some(&axis) = nominals
+        .get(key)
+        .or_else(|| nominals.get(key.strip_suffix(".dc")?))
+    {
+        return Some(axis);
+    }
+    match key.rsplit_once('.') {
+        // Amplitudes add. A phase perturbation already rotates the
+        // entire phasor and must not be scaled a second time.
+        Some((device, "dc" | "acmag" | "offset" | "amplitude" | "lo" | "hi")) => {
+            let m = copies(device)?;
+            Some((effective / m, m))
         }
-        let (device, axis) = key.rsplit_once('.')?;
-        match axis {
-            // Amplitudes add. A phase perturbation already rotates the
-            // entire phasor and must not be scaled a second time.
-            "dc" | "acmag" | "offset" => {
-                let m = deck
-                    .current_multiplier(device)
-                    .or_else(|| multipliers.get(device).copied())?;
-                Some((effective / m, m))
-            }
-            "ron" | "roff" => {
-                let &m = multipliers.get(device)?;
-                Some((effective * m, m.recip()))
-            }
-            _ => None,
+        Some((device, "ron" | "roff")) => {
+            let m = copies(device)?;
+            Some((effective * m, m.recip()))
         }
+        // A transient request may use the bare source name for a SIN offset.
+        _ => copies(key).map(|m| (effective / m, m)),
     }
 }
 
