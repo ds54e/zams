@@ -5186,6 +5186,7 @@ Rbad out out R='{law}'
         };
         let serial = run(1)?;
         assert!(serial == run(4)?, "{method} differs at 4T");
+        assert!(serial == run(8)?, "{method} differs at 8T");
         Ok(serial)
     }
 
@@ -5255,6 +5256,29 @@ max2 blb wl qb 0 nm w=0.3u l=0.1u
 .meas tran q3 find v(q) at=3n
 .meas tran q7 find v(q) at=7.5n
 .end";
+        // A second cross-coupled pair shares VDD but has no write port.
+        // Its opposite stored value must survive both writes to the first cell.
+        let two_latches = sram.replace(
+            ".nodeset",
+            "mph1 h hb vdd vdd pm w=0.2u l=0.1u
+mnh1 h hb 0 0 nm w=0.4u l=0.1u
+mph2 hb h vdd vdd pm w=0.2u l=0.1u
+mnh2 hb h 0 0 nm w=0.4u l=0.1u
+.nodeset v(h)=0 v(hb)=1.2",
+        );
+        let bytes = convergence_waveform(&two_latches, "v(q),v(h),v(hb)", "trbdf2")?;
+        let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
+        let written = wave.samples(1, 0..wave.rows())?;
+        assert!(
+            written[0] > 1.19
+                && written.iter().any(|&v| v < 0.01)
+                && *written.last().unwrap() > 1.19
+        );
+        for (index, expected) in [(2, 0.), (3, 1.2)] {
+            let held = wave.samples(index, 0..wave.rows())?;
+            assert!(held.iter().all(|v| (v - expected).abs() < 3e-8));
+        }
+
         for method in ["trap", "gear", "be", "trbdf2"] {
             // The same trip voltages must track a change in ramp slope.
             for (deck, ramp) in [

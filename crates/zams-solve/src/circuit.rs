@@ -694,6 +694,8 @@ enum DiodeInstance {
 struct DiodePlates {
     linear: Vec<usize>,
     junctions: Vec<usize>,
+    // RS links across which two different junctions store opposing Q.
+    links: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -5928,6 +5930,38 @@ impl Core {
             // plates must keep that constraint at perfect coupling.
             if !self.ideal_turns.is_empty() {
                 return true;
+            }
+            // On a floating rectifier the two capacitor histories can
+            // differ by an ulp of k*C*V. Even a strong return converts
+            // that mismatch to an alternating common-mode voltage.
+            // Detect the source / diode path across the same two plates.
+            if self.devices.is_empty() && !self.diodes.is_empty() && self.shorts.is_empty() {
+                let mut plates = BTreeMap::new();
+                for group in &self.groups {
+                    for &row in group {
+                        plates.insert(Node(row), group[0]);
+                    }
+                }
+                let mut feeds = BTreeSet::new();
+                for law in self.kvl.iter().filter(|k| k.is_voltage_source) {
+                    let (_, _, a, b, _) = self.linear_branches[law.voltage_term];
+                    for (plate, pin) in [(a, b), (b, a)] {
+                        if let Some(&group) = plates.get(&plate) {
+                            if pin != GROUND && self.q.pat.row_is_empty(pin.0) {
+                                feeds.insert((pin, group));
+                            }
+                        }
+                    }
+                }
+                if self.diodes.iter().any(|d| {
+                    [(d.p, d.n), (d.n, d.p)].into_iter().any(|(pin, plate)| {
+                        plates
+                            .get(&plate)
+                            .is_some_and(|&group| feeds.contains(&(pin, group)))
+                    })
+                }) {
+                    return true;
+                }
             }
             // Delta Newton and passive elimination can retain the individual
             // plate equations when every plate has a strong resistive return.
@@ -12287,7 +12321,7 @@ impl PreparedDevice {
         }
     }
 }
-fn balanced_row(a: &Matrix, b: &[f64], y: &[f64], i: usize, floor: f64) -> bool {
+fn row_residual(a: &Matrix, b: &[f64], y: &[f64], i: usize) -> (f64, f64) {
     let mut sum = 0.;
     let mut scale = b[i].abs();
     for &(j, g) in a.row(i) {
@@ -12295,7 +12329,12 @@ fn balanced_row(a: &Matrix, b: &[f64], y: &[f64], i: usize, floor: f64) -> bool 
         sum += v;
         scale += v.abs();
     }
-    scale.is_finite() && (sum - b[i]).abs() <= floor + 1e-10 * scale
+    ((sum - b[i]).abs(), scale)
+}
+
+fn balanced_row(a: &Matrix, b: &[f64], y: &[f64], i: usize, floor: f64) -> bool {
+    let (residual, scale) = row_residual(a, b, y, i);
+    scale.is_finite() && residual <= floor + 1e-10 * scale
 }
 
 fn requires_numeric_dispatch(plan: &Backend, a: &Matrix) -> bool {
@@ -15511,6 +15550,40 @@ impl Workspace {
         crate::linear::solve(&a, &b, plan)
     }
 
+    // A summed KCL can lose the entire internal load conductance.
+    // Reconstruct its rounding scale from the individual static rows
+    // only when the ordinary componentwise backward error failed.
+    fn jump_diode_balance(&self, c: &Circuit, y: &[f64]) -> bool {
+        let projection = &self.projection;
+        let (a, b) = (&projection.matrix, &self.rhs);
+        (0..y.len()).all(|i| {
+            let (residual, scale) = row_residual(a, b, y, i);
+            if !residual.is_finite() || !scale.is_finite() {
+                return false;
+            }
+            if scale <= crate::linear::ETA_FLOOR || residual / scale <= 1e-10 {
+                return true;
+            }
+            if !projection.summed[i] || residual > c.current_tolerance() {
+                return false;
+            }
+            let Some(group) = c.core.groups.iter().find(|g| g[0] == i) else {
+                return false;
+            };
+            if !c.core.diodes.iter().any(|d| {
+                d.charge_device.is_none() && (group.contains(&d.p.0) || group.contains(&d.n.0))
+            }) {
+                return false;
+            }
+            let before: f64 = group
+                .iter()
+                .flat_map(|&row| self.matrix.row(row))
+                .map(|&(j, g)| (g * y[j]).abs())
+                .sum();
+            before.is_finite() && residual <= 64. * f64::EPSILON * before
+        })
+    }
+
     fn system(&self, eq: Equation) -> (&Matrix, &[f64]) {
         (
             eq.matrix(&self.matrix, &self.projection, self.floating.as_ref()),
@@ -17356,15 +17429,62 @@ impl Circuit {
             })
     }
 
-    pub(crate) fn algebraic_mos(&self) -> bool {
-        !self.core.mos1_group.is_empty()
-            && self.core.mos1_group.len() == self.core.devices.len()
-            && !self.core.traits.osdi
-            && !self.core.traits.nl_charge
-            && self.core.mos1_group.iter().any(|(_, m)| {
-                let drain = m.terminals[0];
-                drain != GROUND && !self.has_charge_storage(drain.0)
-            })
+    // A prescribed rail can feed several independent latches. Cut at
+    // those rails and at stored states, whose history must survive the
+    // recovery. Only use the frozen equilibrium on the failing island.
+    pub(crate) fn fold_rows(&self, failure: &StageFailure) -> Option<Vec<usize>> {
+        let evidence = failure.evidence.as_ref()?;
+        let c = &self.core;
+        if c.mos1_group.is_empty()
+            || c.mos1_group.len() != c.devices.len()
+            || c.traits.osdi
+            || c.traits.nl_charge
+        {
+            return None;
+        }
+        let dim = c.init.len();
+        let independent = self.unobserved_source_currents().ok()?;
+        let mut rails = BTreeMap::new();
+        for law in &c.kvl {
+            if independent[law.row.0] {
+                let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+                if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                    rails.insert(rail, law.row.0);
+                }
+            }
+        }
+        let interior = |i| !rails.contains_key(&Node(i)) && !self.has_charge_storage(i);
+        let mut sets = circuit_components::Components::new(dim);
+        self.visit_connections(|_, pins| {
+            let mut rows = pins.iter().filter(|p| **p != GROUND && interior(p.0));
+            if let Some(first) = rows.next() {
+                for pin in rows {
+                    sets.join(first.0, pin.0);
+                }
+            }
+        });
+        let &(failed, _) = evidence
+            .residual
+            .entries
+            .iter()
+            .chain(&evidence.oscillation.entries)
+            .find(|&&(i, score)| score > 0. && interior(i) && !c.current_rows[i])?;
+        let root = sets.root(failed);
+        let mut affected = |pin: Node| pin != GROUND && sets.root(pin.0) == root;
+        if !c.mos1_group.iter().any(|(_, m)| affected(m.terminals[0])) {
+            return None;
+        }
+        let mut rows: Vec<_> = (0..dim).filter(|&i| affected(Node(i))).collect();
+        // A supply current can jump with the drain current. The prescribed
+        // voltage itself and supplies of unrelated circuits retain their LTE.
+        self.visit_connections(|_, pins| {
+            if pins.iter().copied().any(&mut affected) {
+                rows.extend(pins.iter().filter_map(|pin| rails.get(pin)));
+            }
+        });
+        rows.sort_unstable();
+        rows.dedup();
+        Some(rows)
     }
 
     pub(crate) fn has_meyer_gates(&self) -> bool {
@@ -18945,10 +19065,44 @@ impl Circuit {
                 }
             }
         }
+        // A series resistor splits an intermediate plate into two
+        // physical rows. Keep the link only for adjacent charged diodes.
+        let cathodes: BTreeMap<_, _> = self
+            .core
+            .diodes
+            .iter()
+            .filter(|d| d.n != GROUND && d.charge_device.is_some())
+            .map(|d| (d.n, d))
+            .collect();
+        for d in &self.core.diodes {
+            let (Some(rs), Some(_)) = (d.series_resistor, d.charge_device) else {
+                continue;
+            };
+            let (p, j, r) = self.core.resistors[rs];
+            let Some(other) = cathodes.get(&p) else {
+                continue;
+            };
+            // A separate load capacitor would make the assembled Q
+            // ambiguous on the shared cathode.
+            if j != d.p
+                || p == d.n
+                || r <= 0.
+                || self.core.q.lin.get(p.0, p.0) != other.gmin_cap
+                || plates.get(&p.0).is_none_or(|row| row.junctions.len() != 1)
+            {
+                continue;
+            }
+            for pin in [other.p, p, j, d.n] {
+                if let Some(rows) = plates.get_mut(&pin.0) {
+                    rows.links.push(rs);
+                }
+            }
+        }
         for rows in plates.values_mut() {
             rows.linear.sort_unstable();
             rows.linear.dedup();
             rows.junctions.dedup();
+            rows.links.dedup();
         }
         plates
     }
@@ -18973,10 +19127,15 @@ impl Circuit {
     // cancel, even when both plates sit at almost the same DC potential.
     #[inline]
     pub(crate) fn diode_charge_roundoff(&self, i: usize, x: &[f64]) -> f64 {
-        self.diode_charge_floor(i, x, 0., 0.)
+        self.diode_charge_floor(i, x, None)
     }
 
-    pub(crate) fn diode_charge_floor(&self, i: usize, x: &[f64], h: f64, atol: f64) -> f64 {
+    pub(crate) fn diode_charge_floor(
+        &self,
+        i: usize,
+        x: &[f64],
+        stencil: Option<(f64, &[f64], &[f64])>,
+    ) -> f64 {
         if self.core.diode_instances.is_empty()
             || self.core.q.kind.get(i) != Some(&StorageKind::Device)
             || self.core.thermal[i]
@@ -18997,11 +19156,7 @@ impl Circuit {
             .iter()
             .map(|&row| self.charge_scale(None, row, x, x, 0., 64. * f64::EPSILON))
             .fold(0., f64::max);
-        // The linear diagonal can be just TT * GMIN. It cannot resolve
-        // changes in the nonlinear charge to that same tiny scale. Bound
-        // the ambiguity by both the KCL and junction voltage tolerances.
-        let current_floor = h * self.flow_atol(i);
-        if rows.junctions.len() < 2 && current_floor <= linear {
+        if stencil.is_none() && rows.junctions.len() < 2 {
             return linear;
         }
         // Series junctions can have zero net Q at a large forward current.
@@ -19010,17 +19165,29 @@ impl Circuit {
         let mut local = Vec::new();
         let mut stamp = LocalStamp::default();
         let mut scale = 0.;
-        let mut capacitance = 0.;
         for &device in &rows.junctions {
             let dev = &*self.core.devices[device].0;
             evaluate(dev, 0., x, EvalMode::SAMPLE, &mut local, &mut stamp);
             let cap = stamp.jq[0].abs();
             scale += cap * (local[0].abs() + local[1].abs());
-            capacitance += cap;
         }
-        linear
-            .max(64. * f64::EPSILON * scale)
-            .max(current_floor.min(atol * capacitance))
+        // For a split plate, summing KCL eliminates (Vp - Vj) / RS.
+        // Rounding both voltages in that drop (also in an explicit
+        // Vp - Vj = RS * I row) perturbs I by up to their error / RS.
+        // Refer this to charge only for opposing plates at both ends.
+        if let Some((h, start, end)) = stencil {
+            for &rs in &rows.links {
+                let (p, j, r) = self.core.resistors[rs];
+                let cancels = |q: &[f64]| {
+                    let (a, b) = (q[p.0], q[j.0]);
+                    (a + b).abs() < a.abs().min(b.abs())
+                };
+                if cancels(start) && cancels(end) {
+                    scale += h * (x[p.0].abs() + x[j.0].abs()) / r;
+                }
+            }
+        }
+        linear.max(64. * f64::EPSILON * scale)
     }
 
     // A negative-VH switch has no discrete state. Resolve its finite
@@ -24081,16 +24248,15 @@ impl Circuit {
                             };
                             self.dc_converged(t, &y, p, w, check)
                         }
-                        // A floating KCL sum or a blocked diode can have a
-                        // zero scale after cancellation. Check absolute KCL
-                        // and charge floors there, even when every diode is
-                        // memoryless and has no separate charge device.
                         _ if !plateau
                             && self.core.devices.is_empty()
-                            && (self.core.groups.is_empty() || self.core.diodes.is_empty())
                             && differentiated.is_none() =>
                         {
                             a.backward_error(&y, b) <= 1e-10
+                                || (matches!(eq, Equation::Jump(..))
+                                    && !self.core.groups.is_empty()
+                                    && !self.core.diodes.is_empty()
+                                    && w.jump_diode_balance(self, &y))
                         }
                         _ => (0..y.len()).all(|i| {
                             if source_jump.is_some_and(|(q, _)| q.released(i))
@@ -24108,6 +24274,8 @@ impl Circuit {
                                 && w.projection.differential.binary_search(&i).is_ok()
                             {
                                 self.thermal_charge_atol(i).max(1e-26)
+                            } else if self.core.devices.is_empty() && !self.source_branch(i) {
+                                self.current_tolerance().min(1e-12)
                             } else {
                                 1e-12
                             };
@@ -27312,6 +27480,38 @@ RL out 0 5",
                 assert_eq!(cards, run(true, workers, r, projected)?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2244_unrelated_capacitor_keeps_backward_error() -> Result<()> {
+        // The large internal currents cancel on both summed rows. Only
+        // the first group contains a diode. Keep the second row strict
+        // even for residuals smaller than the configured ABSTOL.
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-3, 1e-15, 1e-6)?;
+        let [p, n, x, y] = ["p", "n", "x", "y"].map(|name| b.node(name));
+        for (a, z) in [(p, n), (x, y)] {
+            b.capacitor(a, z, 1e-9);
+            b.resistor(a, z, 1.);
+            b.resistor(a, GROUND, 1.);
+        }
+        b.diode(p, n, 1e-14, 0.026);
+        let c = b.build()?;
+        assert!(!c.projects_floating_kcl());
+        let mut bias = c.initial();
+        bias[n.0] = 1.;
+        bias[y.0] = 1.;
+        let q = c.charges(&bias)?;
+        let mut w = c.workspace.lock().unwrap();
+        w.stamp(&c, 0., &bias, Equation::Jump(JumpCharge::fixed(&q), &[]));
+        w.rhs[p.0] = 5e-16;
+        assert!(w.jump_diode_balance(&c, &bias));
+        w.rhs[x.0] = 5e-16;
+        assert!(!w.jump_diode_balance(&c, &bias));
+        w.rhs[x.0] = 0.;
+        w.rhs[p.0] = 2e-15;
+        assert!(!w.jump_diode_balance(&c, &bias));
         Ok(())
     }
 

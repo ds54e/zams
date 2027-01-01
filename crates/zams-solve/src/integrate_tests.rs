@@ -7534,7 +7534,9 @@ fn issue_2242_stationary_series_diffusion_charge() -> Result<()> {
                     sim.voltage(out).to_bits(),
                 ))
             };
-            assert_eq!(run(1)?, run(4)?);
+            let serial = run(1)?;
+            assert_eq!(serial, run(4)?);
+            assert_eq!(serial, run(8)?);
         }
     }
     Ok(())
@@ -7578,6 +7580,283 @@ C1 n60 0 100u
             sim.voltage(out).to_bits(),
         ))
     };
-    assert_eq!(run(1)?, run(4)?);
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
+fn diode_samples(
+    deck: &str,
+    times: &[f64],
+    max_step: f64,
+    rtol: f64,
+    workers: usize,
+) -> Result<(Vec<f64>, u64)> {
+    let c = crate::parse_netlist(deck)?;
+    let out = c.node("out").unwrap();
+    let mut sim = Simulator::new(
+        c,
+        Config {
+            method: Method::SpiceTrap,
+            max_step,
+            initial_step: max_step.min(10e-12),
+            rtol,
+            trtol: Some(1.),
+            osdi_workers: workers,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let mut samples = vec![];
+    for &time in times {
+        sim.advance(time)?;
+        samples.push(sim.voltage(out));
+    }
+    Ok((samples, sim.trajectory_hash))
+}
+
+#[test]
+fn issue_2242_forward_to_reverse_recovery() -> Result<()> {
+    let deck = "V1 in 0 pwl(0 2 1n 2 1.1n -2 6n -2)
+R1 in out 100
+D1 out j dm
+D2 j 0 dm
+.model dm d(is=1e-14 cjo=1p tt=2n)";
+    let times = [1e-9, 1.1e-9, 1.2e-9, 1.3e-9, 1.4e-9, 1.5e-9, 2e-9, 4e-9];
+    let (reference, _) = diode_samples(deck, &times, 1e-12, 1e-6, 1)?;
+    assert!(reference[0] > 1. && reference[1] > 1. && reference[7] < -1.9);
+    let run = |workers| -> Result<_> {
+        let (samples, hash) = diode_samples(deck, &times, 50e-12, 1e-4, workers)?;
+        for (&v, &expected) in samples.iter().zip(&reference) {
+            assert!((v - expected).abs() < 5e-3, "{samples:?} vs {reference:?}");
+        }
+        Ok((
+            samples.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            hash,
+        ))
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2242_single_junction_small_signal() -> Result<()> {
+    let deck = "V1 in 0 sin(0 2u 1g)
+R1 in out 100k
+D1 out 0 dm
+.model dm d(is=1e-14 cjo=1f tt=1n)";
+    // A 0.2 uV change in 10 ps is about 20 pA. TT * GMIN
+    // contributes only 1e-18 A of absolute rate tolerance here.
+    let c = crate::parse_netlist(deck)?;
+    let i = c.node("out").unwrap().0;
+    let sim = Simulator::new(
+        c,
+        Config {
+            method: Method::SpiceTrap,
+            rtol: 1e-5,
+            trtol: Some(1.),
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let c = &sim.circuit;
+    let h = 1e-11;
+    let mut x = sim.x.to_vec();
+    x[i] += 2e-7;
+    let q = c.charges(&sim.x)?;
+    let qe = c.charges(&x)?;
+    let cap = c.linear_capacitance(i);
+    let tol = HistoryTolerance::new(c, i, cap, &sim.config);
+    let floor = c.diode_charge_floor(i, &sim.x, Some((h, &q, &qe)));
+    let rate = (qe[i] - q[i]) / h;
+    let reference = sim.history_rate_tolerance(i, cap, h, qe[i].abs(), rate);
+    assert!((reference - 2.01e-16).abs() < 1e-18, "{reference}");
+    let score = sim.dd3_scorer(Method::SpiceTrap, false, [h; 3]);
+    let ((_, _, measured), _) = score(i, [qe[i], q[i]], &tol, [0.; 2], floor);
+    assert!((measured / (rate / (72. * reference)) - 1.).abs() < 1e-12);
+    assert!(measured > 1000.);
+
+    let times = [0.25e-9, 0.5e-9, 0.75e-9, 1e-9, 1.25e-9, 1.5e-9];
+    let (reference, _) = diode_samples(deck, &times, 0.5e-12, 1e-7, 1)?;
+    assert!(reference[0] > 1e-6 && reference[2] < -1e-6);
+    let run = |workers| -> Result<_> {
+        let (samples, hash) = diode_samples(deck, &times, 50e-12, 1e-5, workers)?;
+        for (&v, &expected) in samples.iter().zip(&reference) {
+            assert!((v - expected).abs() < 2e-9, "{samples:?} vs {reference:?}");
+        }
+        Ok((
+            samples.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            hash,
+        ))
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2242_parallel_diode_dd3() -> Result<()> {
+    let mut deck = String::from(".model dm d(is=1e-14 cjo=1p tt=1n)\n");
+    for i in 0..=CHUNK_ROWS {
+        deck.push_str(&format!(
+            "I{i} 0 n{i} pwl(0 0 1n 1u)\nR{i} n{i} 0 1k\nD{i} n{i} 0 dm\n"
+        ));
+    }
+    let c = crate::parse_netlist(&deck)?;
+    assert!(c.history_lte().rows.len() > CHUNK_ROWS);
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method: Method::SpiceTrap,
+                max_step: 1e-12,
+                initial_step: 1e-12,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        for _ in 0..6 {
+            sim.step(1e-9)?;
+        }
+        assert!(sim.scratch.accepted_dd3.len() > CHUNK_ROWS);
+        if osdi_workers > 1 {
+            assert!(sim.scratch.lte.peak_rows.len() > 1);
+        }
+        assert!(sim.stats.last_lte > 0.);
+        Ok((
+            sim.trajectory_hash,
+            sim.stats.last_lte.to_bits(),
+            sim.scratch
+                .accepted_dd3
+                .iter()
+                .map(|d| d.map(f64::to_bits))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2244_rectifier_requires_a_return() -> Result<()> {
+    let deck = "V1 a b pulse(0 5 1u 10n 10n 5u 10u)
+D1 a d dr
+C2 d b 1u
+R2 d b 1k
+.model dr d is=1e-9";
+    for workers in [1, 4, 8] {
+        let c = crate::parse_netlist(deck)?;
+        c.set_osdi_workers(workers);
+        let err = c.dc(0., &Backend::Auto).unwrap_err();
+        assert!(err.to_string().contains("singular"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2244_tight_return_and_unrelated_plates() -> Result<()> {
+    for (r, extra) in [
+        ("1k", ""),
+        ("1g", ""),
+        ("1k", "C3 x y 1n\nRx x 0 1g\nRy y 0 1g\nIx 0 x 1n"),
+    ] {
+        let deck = format!(
+            "rectifier
+V1 a b pulse(0 5 1u 10n 10n 5u 10u)
+D1 a d dr
+C2 d b 1u
+R2 d b 1k
+Ri b 0 {r}
+{extra}
+.model dr d is=1e-9
+.options abstol=1e-15
+.tran 0.1u 30u
+.end"
+        );
+        let run = |workers| -> Result<_> {
+            let (mut sim, stop) = convergence_run(&deck, Method::SpiceTrap, workers)?;
+            assert_eq!(sim.circuit.current_tolerance(), 1e-15);
+            assert!(sim.circuit.projects_floating_kcl());
+            let b = sim.circuit.node("b").unwrap();
+            let d = sim.circuit.node("d").unwrap();
+            let mut peak = 0_f64;
+            while sim.time < stop {
+                sim.step(stop)?;
+                peak = peak.max(sim.voltage(d) - sim.voltage(b));
+                assert!(sim.voltage(b).abs() < 1e-6, "{r} {}", sim.voltage(b));
+                if let Some(x) = sim.circuit.node("x") {
+                    assert!((sim.voltage(x) - 1.).abs() < 1e-6);
+                }
+            }
+            assert!((peak - 4.59422).abs() < 1e-3, "{peak}");
+            Ok((sim.trajectory_hash, peak.to_bits()))
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(4)?);
+        assert_eq!(serial, run(8)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2255_fold_keeps_independent_algebraic_lte() -> Result<()> {
+    // The Schmitt input crosses the upper fold in the second half of a
+    // resolved interval. A separate divider starts moving after its midpoint.
+    let deck = "Schmitt trigger and independent ramp
+.model nm nmos (vto=1 kp=50u lambda=0.02)
+.model pm pmos (vto=-1 kp=20u lambda=0.02)
+vdd vdd 0 5
+vi a 0 pwl(0 0 1u 3.14031 1.000001u 3.140325)
+m1 n1 a 0 0 nm w=10u l=1u
+m2 o a n1 0 nm w=10u l=1u
+m3 vdd o n1 0 nm w=10u l=1u
+m4 p1 a vdd vdd pm w=25u l=1u
+m5 o a p1 vdd pm w=25u l=1u
+m6 0 o p1 vdd pm w=25u l=1u
+vx x 0 pwl(0 0 1.0000006u 0 1.000001u 1)
+rx x y 1k
+ry y 0 1k
+.tran 1u 2u
+.end";
+    let run = |workers| -> Result<_> {
+        let (mut sim, _) = convergence_run(deck, Method::Trapezoidal, workers)?;
+        sim.advance(1e-6)?;
+        let out = sim.circuit.node("o").unwrap().0;
+        let y = sim.circuit.node("y").unwrap().0;
+        let end = 1.000001e-6;
+        sim.config.max_step = 2e-6;
+        let trial = sim
+            .trial(end, Method::Trapezoidal, false, false, &[])
+            .map_err(|e| e.diagnose(&sim.circuit))?;
+        assert!(trial.first[out] > 2.5 && trial.last[out] < 2.5);
+        assert_eq!(trial.stage[y], 0.);
+        assert!((trial.last[y] - 0.5).abs() < 1e-10);
+        let score = 0.25 / (sim.config.atol + sim.config.rtol * 0.5);
+        let algebraic = trial.lte_failure.unwrap()[LteKind::Algebraic as usize];
+        assert!(
+            algebraic
+                .entries
+                .iter()
+                .any(|&(i, value)| i == y && value >= 0.99 * score),
+            "{algebraic:?} vs {score}",
+        );
+        Ok((
+            trial.error.to_bits(),
+            trial.last.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ))
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
     Ok(())
 }

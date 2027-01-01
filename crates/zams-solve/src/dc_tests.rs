@@ -6549,7 +6549,9 @@ vm vm 0 -5
             assert!((v - sign * 6.00196).abs() < 2e-5, "{v}");
             Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
         };
-        assert_eq!(run(1)?, run(4)?);
+        let serial = run(1)?;
+        assert_eq!(serial, run(4)?);
+        assert_eq!(serial, run(8)?);
     }
     Ok(())
 }

@@ -6018,7 +6018,7 @@ impl Simulator {
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
         let sample = self.current_sample()?;
-        let mut recovered_fold = false;
+        let mut recovered_rows = std::collections::BTreeSet::new();
         let mut stage = |role,
                          time,
                          base: &[f64],
@@ -6120,19 +6120,28 @@ impl Simulator {
                     // Freeze the drives at this stage for a new Newton seed.
                     // Re-solve with the original history, including any load
                     // charge, before exposing a candidate to the LTE tests.
-                    if !self.adaptive_analog()
+                    // A predictor failure first goes back to the ordinary
+                    // accepted-bias retry of this same interval.
+                    if prediction.is_some()
+                        || !self.adaptive_analog()
                         || h > self.behavioral_step_resolution()
-                        || !circuit.algebraic_mos()
                         || !matches!(&failure.cause, crate::api::AmsError::ProtocolViolation(msg) if msg == "Newton iteration limit")
                     {
                         return Err(failure);
                     }
-                    let Ok((_, Some(seed))) = circuit.frozen_dc_recapture(time, base, &self.config.backend) else {
+                    let Some(rows) = circuit.fold_rows(&failure) else {
                         return Err(failure);
                     };
+                    let Ok((_, Some(equilibrium))) = circuit.frozen_dc_recapture(time, base, &self.config.backend) else {
+                        return Err(failure);
+                    };
+                    let mut seed = base.to_vec();
+                    for &i in &rows {
+                        seed[i] = equilibrium[i];
+                    }
                     *factors = None;
                     let solution = circuit.factored_stage(time, &seed, k, history, &self.config.backend, factors)?;
-                    recovered_fold = true;
+                    recovered_rows.extend(rows);
                     Ok(solution)
                 })
                 .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))?;
@@ -7174,10 +7183,9 @@ impl Simulator {
                 }
             };
             let stage = probe_mid.as_ref().unwrap_or(mid);
-            let jump = recovered_fold
-                || (isolated_stage || probe_diode)
-                    && c.has_behavioral_sources()
-                    && c.behavioral_jump([(t, &first), (t + m * h, stage), (end, &last)]);
+            let jump = (isolated_stage || probe_diode)
+                && c.has_behavioral_sources()
+                && c.behavioral_jump([(t, &first), (t + m * h, stage), (end, &last)]);
             let junctions = self
                 .control_diode_current()
                 .then(|| {
@@ -7333,7 +7341,7 @@ impl Simulator {
                         && !self.current_driven_bias();
                     let score_row = |i: usize, tol: &HistoryTolerance, d| {
                         let roundoff = c
-                            .diode_charge_floor(i, &first, h, self.config.atol)
+                            .diode_charge_floor(i, &first, Some((h, q, qe)))
                             .max(c.linear_charge_roundoff(i, &first, &last));
                         // Keep the tight current check through recovery.
                         let reverse = check_depletion
@@ -7860,7 +7868,10 @@ impl Simulator {
                             {
                                 defect *= h / self.reference_max_step();
                             }
-                            if jump || native_pins.get(i) == Some(&true) {
+                            if jump
+                                || recovered_rows.contains(&i)
+                                || native_pins.get(i) == Some(&true)
+                            {
                                 let plateau =
                                     (mid[i] - first[i]).abs().min((mid[i] - last[i]).abs());
                                 if !c.trap_storage(i) {
