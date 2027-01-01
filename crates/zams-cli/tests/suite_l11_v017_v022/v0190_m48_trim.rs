@@ -795,3 +795,72 @@ fn tcxo_recovers_centered_fit_and_enforces_degrees_of_freedom() {
         assert!(String::from_utf8_lossy(&short.stderr).contains("order+2 distinct temperatures"));
     }
 }
+
+#[test]
+fn autonomous_mc_separates_the_tank_search_from_the_output_probe() {
+    let tank = "differential LC oscillator
+.param mm=agauss(1,0.1,3)
+Vcc vcc 0 2
+L1 vcc a 1n
+L2 b vcc 1n
+R1 vcc a 300
+R2 vcc b 300
+Ca a b 200f
+C1 a 0 1p
+C2 b 0 1p
+B1 a 0 I=1m*(1+tanh(v(b,a)*{4m*mm}/1m))
+B2 b 0 I=1m*(1-tanh(v(b,a)*{4m*mm}/1m))
+Ik a 0 PWL(0 0 10p 1m 50p 1m 60p 0)
+.tran 2p 60n
+.end";
+    let check = |deck: &str, probe: &str, runs: &str, expected: f64| {
+        let b = Bench::new(deck);
+        let args = [
+            "mc",
+            "--autonomous",
+            "--fund",
+            "4.25g",
+            "--harmonics",
+            "31",
+            "--probe",
+            probe,
+            "--runs",
+            runs,
+            "--seed",
+            "42",
+            "--report",
+            "summary",
+        ];
+        let report = b.ok(&args);
+        assert_eq!(success(b.run(&args, "4")), report);
+        assert_eq!(field(&report, "solver_failures"), 0.);
+        assert_eq!(field(&report, "unresolved"), 0.);
+        assert_eq!(field(&report, "yield"), expected, "{report}");
+        assert_eq!(
+            field(&report, "osc_no_start_count"),
+            (1. - expected) * field(&report, "trials")
+        );
+        report
+    };
+    let pair = check(tank, "v(a,b)", "6", 1.);
+    for probe in ["v(a)", "v(b)"] {
+        let side = check(tank, probe, "6", 1.);
+        close(field(&side, "f0_hz_mean"), field(&pair, "f0_hz_mean"), 1e-9);
+        close(
+            2. * field(&side, "amplitude_v_mean"),
+            field(&pair, "amplitude_v_mean"),
+            1e-5,
+        );
+    }
+
+    let buffered = tank.replace("4m*mm", "3m").replace(
+        ".tran",
+        "E1 bf 0 a 0 1\nRb bf obuf 50\nCb obuf 0 100f\n.tran",
+    );
+    let pin = check(&buffered, "v(obuf)", "3", 1.);
+    close(field(&pin, "f0_hz_mean"), 4.25291e9, 1e-4);
+    // Time-domain startup gives 0.666 V peak to peak after the buffer.
+    close(field(&pin, "amplitude_v_mean"), 0.333, 0.005);
+    // Below 1/(2R) the tank itself cannot start.
+    check(&buffered.replace("{3m}", "{1m}"), "v(obuf)", "1", 0.);
+}

@@ -1,7 +1,90 @@
 //! One scalar per requested probe and measurement, in table-column order.
 use super::*;
 use crate::measure::Reading;
-use zams_solve::{AcSweep, Node};
+use std::collections::BTreeSet;
+use zams_solve::{AcSweep, AutoHbDiagnostic as Diagnostic, Node, GROUND};
+
+fn oscillator_diagnostic(e: &(dyn std::error::Error + 'static)) -> Option<Diagnostic> {
+    e.downcast_ref::<zams_api::AmsError>()
+        .and_then(Diagnostic::from_error)
+}
+
+// The driving-point admittance of a buffered output can be entirely
+// passive. A strong differential mode may also have no single-ended
+// susceptance crossing. Seed at the LC junctions, differential first,
+// but retain the requested output for swing and overdrive.
+fn oscillator_sample(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    flags: &Flags,
+    reference: f64,
+) -> Result<(f64, f64, f64)> {
+    let solve = |options: &Flags| hb::autonomous::solve_mc(deck, c, options, reference);
+    let original = match solve(flags) {
+        Ok((orbit, probe, df)) => {
+            return Ok((
+                orbit.frequency_hz,
+                hb::autonomous::amplitude(&orbit, probe),
+                df,
+            ))
+        }
+        Err(e) if oscillator_diagnostic(&*e) == Some(Diagnostic::NoStart) => e,
+        Err(e) => return Err(e),
+    };
+    let label = flags
+        .get("--probe")
+        .or(deck.rf.osc_probe.as_ref())
+        .ok_or("missing --probe")?;
+    let output = hb::parse_signal(deck, label)?.nodes(c)?;
+    let inductive: BTreeMap<_, _> = deck
+        .elements()
+        .iter()
+        .filter(|e| e.kind == 'l')
+        .flat_map(|e| &e.nodes)
+        .filter_map(|name| Some((c.probe_node(name)?, name)))
+        .filter(|&(node, _)| node != GROUND)
+        .collect();
+    // Search actual capacitor spans, then their individual inductive
+    // terminals. Do not form arbitrary pairs across unrelated tanks.
+    let mut ports = BTreeSet::new();
+    for &(p, n, cap) in c.fixed_capacitors() {
+        if cap <= 0. || p == n {
+            continue;
+        }
+        for node in [p, n] {
+            if inductive.contains_key(&node) {
+                ports.insert((true, node, GROUND));
+            }
+        }
+        if inductive.contains_key(&p) && inductive.contains_key(&n) {
+            ports.insert((false, p.min(n), p.max(n)));
+        }
+    }
+    let mut search = flags.clone();
+    for (_, a, b) in ports {
+        if output == (a, b) || output == (b, a) {
+            continue;
+        }
+        let probe = if b == GROUND {
+            format!("v({})", inductive[&a])
+        } else {
+            format!("v({},{})", inductive[&a], inductive[&b])
+        };
+        search.insert("--probe".into(), probe);
+        match solve(&search) {
+            Ok((orbit, _, df)) => {
+                let amplitude = hb::autonomous::amplitude(&orbit, output);
+                if !amplitude.is_finite() || amplitude <= 0. {
+                    return Err("autonomous MC tank oscillation is unobservable at --probe".into());
+                }
+                return Ok((orbit.frequency_hz, amplitude, df));
+            }
+            Err(e) if oscillator_diagnostic(&*e) == Some(Diagnostic::NoStart) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(original)
+}
 
 // Convert the one-based input once. The exclusive end is the last one-based
 // run, so every offset within the validated range fits even at u64::MAX.
@@ -302,16 +385,13 @@ impl<'a> ScalarRequest<'a> {
         counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
         if let Some((reference, maximum)) = self.oscillator {
-            use zams_solve::AutoHbDiagnostic as Diagnostic;
             let bad = |state| vec![None, None, None, None, Some(state)];
             let sample = || -> Result<_> {
-                let (orbit, probe, df_unc_hz) =
-                    hb::autonomous::solve_mc(deck, &c, self.flags, reference)?;
-                let amplitude = hb::autonomous::amplitude(&orbit, probe);
+                let (hz, amplitude, df_unc_hz) =
+                    oscillator_sample(deck, &c, self.flags, reference)?;
                 if amplitude > maximum {
                     return Ok(bad(3.));
                 }
-                let hz = orbit.frequency_hz;
                 Ok(vec![
                     Some(hz),
                     Some(1e6 * (hz - reference) / reference),
@@ -320,16 +400,11 @@ impl<'a> ScalarRequest<'a> {
                     Some(0.),
                 ])
             };
-            return sample().or_else(|e| {
-                match e
-                    .downcast_ref::<zams_api::AmsError>()
-                    .and_then(Diagnostic::from_error)
-                {
-                    Some(Diagnostic::NoStart) => Ok(bad(1.)),
-                    Some(Diagnostic::WrongMode) => Ok(bad(2.)),
-                    Some(Diagnostic::Squegging) => Ok(bad(4.)),
-                    _ => Err(e),
-                }
+            return sample().or_else(|e| match oscillator_diagnostic(&*e) {
+                Some(Diagnostic::NoStart) => Ok(bad(1.)),
+                Some(Diagnostic::WrongMode) => Ok(bad(2.)),
+                Some(Diagnostic::Squegging) => Ok(bad(4.)),
+                _ => Err(e),
             });
         }
         if let Some(grid) = &self.hb {
