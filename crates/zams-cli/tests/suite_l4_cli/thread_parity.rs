@@ -349,3 +349,69 @@ echo script finished
         results
     });
 }
+
+#[test]
+fn issue_2305_ac_captures_implicit_device_vectors_for_each_consumer() {
+    parity(|case| {
+        let mut results = Vec::new();
+        for (width, gm) in [("10u", 7e-4_f64), ("20u", 1.4e-3)] {
+            for command in [
+                "meas ac y max @m1[gm]",
+                "let q=@m1[gm]\nprint q",
+                "wrdata o.txt @m1[gm]",
+                "print @m1[gm]",
+            ] {
+                case.put(
+                    "gm.sp",
+                    &format!(
+                        "gm = kp * W/L * (vgs - vto)
+V1 g 0 dc 1 ac 1
+V2 d 0 dc 2
+M1 d g 0 0 nm w={width} l=1u
+.model nm nmos(vto=0.3 kp=1e-4)
+.control
+ac dec 1 1k 1meg
+{command}
+echo script finished
+.endc
+.end"
+                    ),
+                );
+                let out = case.run(&["gm.sp", "--json"], 0);
+                assert!(out.stderr.is_empty(), "{out:?}");
+                let doc = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+                let console = doc["summary"]["console"]
+                    .string()
+                    .strip_suffix("script finished\n")
+                    .unwrap();
+                let mut words = Vec::new();
+                if command.starts_with("meas") {
+                    let metric = &doc["runs"].array()[0]["metrics"].array()[0];
+                    assert_eq!(metric["name"].string(), "y");
+                    words.push(metric["value"].number().to_bits());
+                    assert_eq!(words, [gm.to_bits()]);
+                } else if command.starts_with("wrdata") {
+                    let text = String::from_utf8(case.read("o.txt")).unwrap();
+                    for row in text.lines() {
+                        let fields: Vec<_> = row
+                            .split_whitespace()
+                            .map(|x| x.parse::<f64>().unwrap().to_bits())
+                            .collect();
+                        assert_eq!(fields[1..], [gm.to_bits(), 0.0_f64.to_bits()]);
+                        words.extend(fields);
+                    }
+                    assert_eq!(words.len(), 12);
+                } else {
+                    for row in console.lines() {
+                        let (_, value) = row.split_once(" = ").unwrap();
+                        let (re, im) = value.split_once(',').unwrap();
+                        words.extend([re, im].map(|s| s.parse::<f64>().unwrap().to_bits()));
+                    }
+                    assert_eq!(words, [gm.to_bits(), 0.0_f64.to_bits()].repeat(4));
+                }
+                results.push(words);
+            }
+        }
+        results
+    });
+}

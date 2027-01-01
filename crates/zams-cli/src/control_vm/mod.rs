@@ -913,9 +913,7 @@ impl State {
             vectors.extend_from_slice(selected);
             // Saves restrict node and branch vectors. Device queries need
             // live samples even when omitted from the default export list.
-            if matches!(kind, Analysis::Tran | Analysis::Op | Analysis::Dc) {
-                vectors.extend(self.devices.iter().cloned());
-            }
+            vectors.extend(self.devices.iter().cloned());
             vectors.sort();
             vectors.dedup();
         }
