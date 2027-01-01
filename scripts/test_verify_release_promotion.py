@@ -9,7 +9,7 @@ from scripts import verify_release_promotion as promotion
 class PromotionVersion(unittest.TestCase):
     def test_linux_xezim_has_its_own_cold_build_and_archive(self):
         with patch.object(promotion, "git", return_value=""):
-            inventory = dict(promotion.inventory("v0.78.2"))
+            inventory = dict(promotion.inventory("v0.78.0"))
         linux = ("linux-x86_64", "linux-aarch64")
         self.assertCountEqual([name for name in inventory if name.startswith("intermediate-cosim-xezim-")],
                               [f"intermediate-cosim-xezim-{target}" for target in linux])
@@ -19,7 +19,7 @@ class PromotionVersion(unittest.TestCase):
             self.assertEqual(inventory[f"intermediate-cosim-veryl-{target}"][2], {"veryl-cosim"})
 
     def test_exact_versions_reach_remote_ref_checks(self):
-        for version in ("0.78.2", "0.100.0", "1.2.3", "12.34.567", "0.0.0"):
+        for version in ("0.78.0", "0.100.0", "1.2.3", "12.34.567", "0.0.0"):
             tag = "v" + version
             ref = "refs/tags/" + tag
             sha = "a" * 40
@@ -30,10 +30,10 @@ class PromotionVersion(unittest.TestCase):
                 git.assert_any_call("rev-parse", "--verify", ref + "^{commit}")
 
     def test_mismatch_and_invalid_versions_fail_before_fetch(self):
-        cases = [("0.78.2", "v0.78.1"), ("0.100.0", "v0.10.0"), ("0.78.2\n", "v0.78.2"),
-                 ("0.78.2", "0.78.2"), ("v0.78.2", "vv0.78.2")]
-        for version in ("", "0.78", "0.78.2.0", "0.78.2-rc.0", "0.78.2+build", "0.78.2\n",
-                        "00.78.2", "0.078.2", "0.78.02", "0.x.2", "0.７８.2"):
+        cases = [("1.2.3", "v1.2.4"), ("0.100.0", "v0.10.0"), ("0.78.0\n", "v0.78.0"),
+                 ("0.78.0", "0.78.0"), ("v0.78.0", "vv0.78.0")]
+        for version in ("", "0.78", "0.78.0.0", "0.78.0-rc.0", "0.78.0+build", "0.78.0\n",
+                        "00.78.0", "0.078.0", "0.78.00", "0.x.0", "0.７８.0"):
             cases.append((version, "v" + version))
         for version, tag in cases:
             with self.subTest(version=version, tag=tag), patch.object(

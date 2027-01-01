@@ -2,19 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
-## [0.78.1] - 2027-01-01
+## [0.78.0] - 2027-01-01
 
-### Clients and builds
+### Clients and Builds
 - Retired the `libzams` build and the `ZAMS_LIB` startup variable. Use the [CLI from C or Python](docs/integrations.md#running-from-c-or-python) or supply an external ABI 2 library for the [legacy clients](tools/zams-capi/README.md).
 - Removed the `embedded` and `verify-driver-breaks` Cargo features. Moved session and snapshot regressions into the CLI test suite and updated co-simulation scripts to use the Rev. 3.1 digital backend options.
 
-### Solver and waveforms
+### Solver and Waveforms
 - Moved Schur solvers into the circuit module and added regression checks that compare results with and without profiling.
 - Renamed the Rust waveform module from `zams_cli::xwf2` to `zams_cli::zwf` while preserving the `.zwf` file format.
-
-For public benchmarks, see `oss-spice-bench` via [docs/benchmarks.md](docs/benchmarks.md).
-
-## [0.78.0] - 2027-01-01
 
 ### Solver and Checkpoints
 - Made modified nodal analysis (MNA) assembly independent of device declaration order with `SlotMap`. Electrical rule checks retain source locations in declaration order.
@@ -25,6 +21,9 @@ For public benchmarks, see `oss-spice-bench` via [docs/benchmarks.md](docs/bench
 - Added cold and warm startup checks for built-in BSIM4 with 1, 4 and 8 threads. The Linux runner blocks network access and uses an absolute `TMPDIR` across directory changes.
 - Added 10,000 seeded, correlated Monte Carlo trials to check statistical equivalence, tail quantiles and deterministic results across worker counts and shard merges.
 - Restricted campaign-wide missing-descriptor errors to the primary diagnostic so numerical initialization failures affect only the individual trial.
+
+### Release Verification and CI
+- CI checks the archived CLI’s commit and compares divider digests across four platforms. Publishing now requires promotion of a verified dry run.
 
 For public benchmarks, see `oss-spice-bench` via [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -158,7 +157,7 @@ Patch release superseding the unpublished v0.68.0 tag so `scripts/check_docs.sh`
 
 Refreshes the official AWS EC2 `c8a.2xlarge` SKY130 11-bit SAR ADC benchmarks against freshly paired ngspice-47 KLU runs using the published v0.67.0 binary, and simplifies the root `README.md` into a release-invariant doorway. No solver code changed. See the [release notes](.github/release-notes/v0.68.0.md) for details.
 
-- **Benchmarks:** Measured the published v0.67.0 binary alongside 3 fresh Full-RC and 3 fresh C-only ngspice-47 KLU runs on `c8a.2xlarge` (8T medians: Full-RC `ax` 57.378 s / 9.75×, `mx` 16.945 s / 33.02×; C-only `ax` 40.388 s / 8.88×, `mx` 15.540 s / 23.08×; 5/5 ADC codes exact and 1T == 8T at 0 ULP across all four configurations; vs v0.42.0: C-only `mx` −4.3%, the other three cases +2.7% to +3.3%), archiving v0.42.0 under `aws_sar_adc_v0420` and `docs/benchmarks-history.md`.
+- **Benchmarks.** On Full-RC and C-only extractions, `ax` and `mx` reproduced all five ADC codes and matched at 1 and 8 threads (0 ULP). Archived v0.42.0 under `aws_sar_adc_v0420` and `docs/benchmarks-history.md`.
 - **Documentation:** Replaced the root `README.md` with a 32-line release-invariant doorway (no version pins or front-page benchmark tables) and updated `docs/roadmap.md`.
 
 ## 0.67.0 (2026-12-30)
@@ -264,8 +263,8 @@ This release resolves 286 tracked issues across analyses, front ends, characteri
 
 This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/release-notes/v0.58.0.md) for workloads, limits and examples.
 
-- **Charge-conserving OSDI dormancy.** Opt in with `--preset vx`. On AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, 8 threads, ABBA3; [raw data](docs/benchmarks-v0580-vx.json)), `vx` ran **1.589×** as fast as `mx` on the 23.7k-node full-RC SKY130 SAR (standard BSIM4 OSDI). The presets agreed on 5/5 codes. The maximum strobed difference was 11.8 µV and the worst crossing shift was **68.6 ps**, with zero changed edge sequences.
-- **Other measured workloads.** Speedups over `mx` were **1.565×** on SG13G2 32×8 SRAM (standard PSP103 OSDI, 12.2 nV peak difference), **1.755×** on SKY130 48×12 gated logic (standard BSIM4 OSDI, 0.28 µV peak difference) and **1.062×** with batch SIMD `bsim4_ecl_v40_bt_simd.osdi` (5/5 codes identical, 8.64 µV max strobed difference). Measured `vx` runs matched at 1, 4 and 8 threads (0 ULP). Legacy `cx`, `ax` and `mx` results matched their prior baselines (0 ULP).
+- **Charge-conserving OSDI dormancy.** Opt in with `--preset vx`. On the [23.7k-node full-RC SKY130 SAR](docs/benchmarks-v0580-vx.json) with standard BSIM4 OSDI, `vx` and `mx` agreed on 5/5 codes. The maximum strobed difference was 11.8 µV and the worst crossing shift was **68.6 ps**, with zero changed edge sequences.
+- **Other measured workloads.** Peak differences from `mx` were 12.2 nV on SG13G2 SRAM and 0.28 µV on SKY130 gated logic. With batch SIMD `bsim4_ecl_v40_bt_simd.osdi`, all five codes matched and the maximum strobed difference was 8.64 µV. Measured `vx` runs matched at 1, 4 and 8 threads (0 ULP). Legacy `cx`, `ax` and `mx` results matched their prior baselines (0 ULP).
 - **Adjoint optimization.** `zams opt` adds `wcd`, `minimax-pvt`, `pareto` and `multifidelity` modes. `study sim --prune` screens PVT corners. `study center --adjoint` uses `NetlistGradientProvider` and reports fallback methods.
 - **Signoff and characterization.** `zams why pex` compares `--old-spef` and `--new-spef` with SPEF `*C` coordinate provenance. `wave diff --align --ttol` checks adaptive traces and `sens --emit-ngspice` exports perturbation decks. `zams char` supports static CMOS `.subckt` inputs, multiple PDK corners and Monte Carlo audits of MOS1 LVF tables. Tests cover joint 2D setup/hold. The two-stage OpenSTA 3.1.0 check reported CCS driver `CONSUMED` and receiver `NOT_CONSUMED`.
 - **RF and power.** AC sweeps can reuse factors and Krylov vectors. S-parameter and noise adjoints, two-tone QP-HB and the oscillator PPV adjoint extend RF analysis and phase-noise estimates. EM/IR adds AMG, LDLT and electrothermal sensitivities. New adjoints cover stability, eye metrics, PMICs, aging, saltation, switched capacitors, analog figures of merit, BJTs and OSDI devices.
@@ -295,55 +294,55 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 
 ## 0.42.0 (2026-12-26)
 
-- [Five SKY130 SAR ADC conversions](docs/benchmarks-history.md#v0420-sky130-11-bit-sar-adc) on AWS `c8a.2xlarge` at 8 threads took 55.628 s (`ax`, 9.80× ngspice-47 KLU) and 16.494 s (`mx`, 33.06×) on Full-RC. C-only took 39.084 s (9.20×) and 16.242 s (22.13×). All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
+- [Five SKY130 SAR ADC conversions](docs/benchmarks-history.md#v0420-sky130-11-bit-sar-adc) covered `ax` and `mx` on Full-RC and C-only extractions. All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
 - `sens --design` accepts `--source` for AC. Single-analysis commands accept ngspice `.control` settings such as `set num_threads=4`. `study --help` lists `equiv --pvt`.
 - Stdio co-simulation separates startup and simulation budgets from control deadlines. The optional Celox runner now uses 0.19.0.
 - The [99 hardening and speedup lanes](.github/release-notes/v0.42.0.md) include modal AC and Twiss noise, AMG DC with compact MOS loads, compiled OSDI scatter and stricter deck, waveform and checkpoint validation. Updated the native BSIM4 notices to `Apache-2.0 AND ECL-2.0`.
 
 ## [0.41.0] - 2026-12-26
 
-- **SKY130 11-bit SAR ADC.** On AWS `c8a.2xlarge`, [five Full-RC conversions](docs/benchmarks-history.md#v0410-sky130-11-bit-sar-adc) took 16.645 s with `mx` (32.77× ngspice-47 KLU) and 56.924 s with `ax` (9.58×). Full-RC `mx` wall time fell 37.8% from v0.40.0. C-only took 16.493 s (21.80×) and 40.036 s (8.98×), respectively. All four runs matched 5/5 codes. Full-RC `ax` and both C-only trajectories matched v0.40.0 at 0 ULP. Full-RC `mx` changed trajectory, with 247.7 ps maximum edge error and 45.48 mV RMSE.
+- **SKY130 11-bit SAR ADC.** The [five-conversion study](docs/benchmarks-history.md#v0410-sky130-11-bit-sar-adc) covered `ax` and `mx` on Full-RC and C-only extractions. All four runs matched 5/5 codes. Full-RC `ax` and both C-only trajectories matched v0.40.0 at 0 ULP. Full-RC `mx` changed trajectory, with 247.7 ps maximum edge error and 45.48 mV RMSE.
 - **Transient solver.** Per-component Lanczos3D certification and modal evolution took Full-RC `mx` from 16,714 physical interior rows to zero. The inner loop skips padding and empty charge rows. Sparse LU pairs panel updates, streams contiguous stamps and skips empty triangular sweeps.
 - **Built-in BSIM4.** The safe Rust `Lane8` structure-of-arrays engine measured 161.5 ns/device for residuals and 291.5 ns/device for full evaluation. [Qualified level 54 and 14 cards](docs/pdk.md#built-in-bsim4) work without OSDI in `zams sim`, `zams check --erc` and the convergence doctor (`zams why convergence`), including mixed MOS1 decks.
-- **RFIC and linear analyses.** With 0-ULP agreement against each reference, `.sp` sped up 6.72×, `.hb` 2.49×, Floquet phase noise 97.80× and PNoise 3.33×. Shared complex LU schedules and noise refinement sped up `.ac`, `.stb` and `.noise` by 1.54×, 1.29× and 1.24×.
-- **Extracted RC.** Cold DC with AMG-PCG reached 1,961× versus sparse LU on a 100,000-node, 40-layer mesh. [`zams pdk rc`](docs/pdk.md#passive-rc-export) exports a passivity-certified reduced-order model (ROM) as SPICE and Touchstone files. The ROM ran 25.4× faster than the full network.
+- **RFIC and linear analyses.** `.sp`, `.hb`, Floquet phase noise and PNoise matched their references at 0 ULP. `.ac`, `.stb` and `.noise` share complex LU schedules and noise refinement.
+- **Extracted RC.** Tested AMG-PCG for cold DC on a 100,000-node, 40-layer mesh. [`zams pdk rc`](docs/pdk.md#passive-rc-export) exports a passivity-certified reduced-order model (ROM) as SPICE and Touchstone files.
 - **Parallel transients.** [`zams sim --clock-period`](docs/cli.md#parallel-clock-windows) verifies Parareal windows in order. A separate solver API supports coarse serial seeding for non-periodic windows.
-- **Experimental VX.** Guarded CMOS scheduling and charge correction across channel-connected components enabled the first SKY130 B01 results faster than MX (1.033–1.057×). All 237,330,033 VX state words matched at 0 ULP across 1, 4, 8 and 12 threads. See the [20 release highlights](.github/release-notes/v0.41.0.md) for scope and benchmarks.
+- **Experimental VX.** Guarded CMOS scheduling and charge correction across channel-connected components were tested on SKY130 B01. All 237,330,033 VX state words matched at 0 ULP across 1, 4, 8 and 12 threads. See the [20 release highlights](.github/release-notes/v0.41.0.md) for scope and benchmarks.
 
 ## [0.40.0] - 2026-12-26
 
-- **SKY130 11-bit SAR ADC.** For [five conversions](docs/benchmarks-history.md#v0400-sky130-11-bit-sar-adc) with 8 threads per simulator, Full-RC `mx` took 26.77 s (20.37× ngspice-47 KLU) and `ax` took 63.69 s (8.56×). C-only took 18.15 s (19.81×) and 44.90 s (8.01×), respectively. Both presets matched 5/5 codes on each extraction. All four trajectories match v0.39.0 at 0 ULP.
+- **SKY130 11-bit SAR ADC.** The [five-conversion study](docs/benchmarks-history.md#v0400-sky130-11-bit-sar-adc) covered `ax` and `mx` on Full-RC and C-only extractions. Both presets matched 5/5 codes on each extraction. All four trajectories match v0.39.0 at 0 ULP.
 - **Transient solver.** Portable BSIM4 batches use worker-local parameter caches and runtime AVX2 or AVX-512 dispatch for device loads and TRAL interpolation. Reduced Newton streams passive histories, screens short rows and batches four LDL columns. Certified `mx` latency now covers GF180MCU and other supported planar BSIM4 models.
 - **Co-simulation.** [Frozen AC and Tian stability](docs/cosim-checks.md#frozen-ac-and-loop-stability) use the settled analog state and digital drives at committed exchanges. [MAP v4](docs/cosim-checks.md#map-v4) adds rail hysteresis, isolation clamps, four-state `X` propagation and CKP4 replay of isolation state.
-- **Design studies.** [`zams study center`](docs/schemas.md#deck-driven-centering) verifies candidate parameters against deck corners. The divider example gains 168.75 mV of margin. Sharing execution tapes and symbolic LU plans sped up PVT and Monte Carlo sweeps by 1.5×–5.0× at 0 ULP.
-- **Solver and verification.** Pipelined Parareal clock windows reached 6.86× scaling from 1 to 20 workers and 3.28× versus serial stepping. The release includes a width-generic Rust BSIM4 reference, deterministic AMG-PCG, passivity-certified RC model export and accuracy tests for 6T SRAM, a transistor PLL, a 32-island grid and FastSPICE traps. See the [release notes](.github/release-notes/v0.40.0.md) for test conditions and scope.
+- **Design studies.** [`zams study center`](docs/schemas.md#deck-driven-centering) verifies candidate parameters against deck corners. The divider example gains 168.75 mV of margin. PVT and Monte Carlo sweeps share execution tapes and symbolic LU plans with 0-ULP agreement.
+- **Solver and verification.** Pipelined Parareal clock windows now support parallel execution. The release includes a width-generic Rust BSIM4 reference, deterministic AMG-PCG, passivity-certified RC model export and accuracy tests for 6T SRAM, a transistor PLL, a 32-island grid and FastSPICE traps. See the [release notes](.github/release-notes/v0.40.0.md) for test conditions and scope.
 
 ## [0.39.0] - 2026-12-26
 
-- **SKY130 11-bit SAR ADC.** Fewer ringing retries and less work per transient step cut `mx` wall time by 6.7% on Full-RC (28.02 s, 19.46× ngspice-47) and 6.4% on C-only (18.35 s, 19.60×). Waveform RMSE fell by 11% and 16%, respectively. Both `ax` trajectories match v0.38.0 at 0 ULP. See the [five-conversion results](docs/benchmarks-history.md#v0390-sky130-11-bit-sar-adc).
-- **Sparse LU and cold DC.** A compact LU root kernel cuts refactor time by 17.5% for `ax` and 12.6% for `mx`. Workers share symbolic plans and specialize solves for blocks of order 1–4. Reusing the resistive interior factor sped up cold DC by 76.3×–95.4× on 3D RC meshes with about 35,000 nodes.
+- **SKY130 11-bit SAR ADC.** The `mx` preset reduced ringing retries and work per transient step. Waveform RMSE fell by 11% on Full-RC and 16% on C-only. Both `ax` trajectories match v0.38.0 at 0 ULP. See the [five-conversion results](docs/benchmarks-history.md#v0390-sky130-11-bit-sar-adc).
+- **Sparse LU and cold DC.** Both `ax` and `mx` use a compact LU root kernel. Workers share symbolic plans and specialize solves for blocks of order 1–4. Cold DC reuses the resistive interior factor on 3D RC meshes.
 - **RFIC studies.** [`zams study rfic`](docs/schemas.md#rfic-study-plans) grades gain, noise, stability, compression, IP3 and power amplifier efficiency across process, voltage and temperature corners. Examples cover SG13G2 HBT and CMOS devices.
 - **Loop stability.** [`zams sim --stbtimes`](docs/schemas.md#frozen-state-loop-stability) measures Tian loop gain at settled transient states and checks for closed-loop right-half-plane poles.
 - **Experimental solver work.** Clock windows can restart reduced Newton without changing the live state during capture. Exact Newton corrections validate surrogate predictions, and KCL error bounds govern dormancy for nine-node BSIM4 devices. See the [release notes](.github/release-notes/v0.39.0.md) for scope and limits.
 
 ## [0.38.0] - 2026-12-26
 
-- **Five-conversion SAR ADC benchmarks.** With 8 threads on AWS EC2 `c8a.2xlarge`, median wall times fell by 6.6% to about 11% from v0.37.0. Full-RC takes 65.24 s (`ax`, 8.36×) and 30.02 s (`mx`, 18.17×). C-only takes 45.79 s (`ax`, 7.85×) and 19.60 s (`mx`, 18.34×). Both presets match all five codes on each extraction. See the [cached ngspice-47 baselines and waveform errors](docs/benchmarks-history.md#v0380-sky130-11-bit-sar-adc).
+- **Five-conversion SAR ADC benchmarks.** Both `ax` and `mx` match all five codes on Full-RC and C-only extractions. See the [cached ngspice-47 baselines and waveform errors](docs/benchmarks-history.md#v0380-sky130-11-bit-sar-adc).
 - **OSDI execution.** A flat-offset, register-fused execution tape handles five-row Schur elimination and endpoint assembly with 0-ULP parity from 1T to 20T. All four SAR trajectory hashes match v0.37.0.
-- **Extracted networks.** Opt-in single-point block Lanczos reduction in [`lanczos3d.rs`](crates/zams-solve/src/circuit/lanczos3d.rs) achieved a 3.45× speedup on a separate 35,000-node 3D RC+CC BSIM4 transient. Failed checks trigger an exact PassiveSchur retry.
-- **Frontend startup.** Indexed protected-node lookup, shared identical leaf definitions and overlapping independent work cut SAR frontend startup time by 43% with 0-ULP parity.
+- **Extracted networks.** Opt-in single-point block Lanczos reduction in [`lanczos3d.rs`](crates/zams-solve/src/circuit/lanczos3d.rs) was tested on a 35,000-node 3D RC+CC BSIM4 transient. Failed checks trigger an exact PassiveSchur retry.
+- **Frontend startup.** Indexed protected-node lookup, shared identical leaf definitions and overlapping independent work preserved 0-ULP parity on the SAR deck.
 - **Co-simulation.** A portable host monitor checks power domains, brownouts and resets across `icarus`, `verilator`, `ghdl`, `nvc` and `xezim`. SKY130 gate-level power-pin checks require a live canary response. See the [release notes](.github/release-notes/v0.38.0.md) for setup and limits.
 
 ## [0.37.0] - 2026-12-25
 
-- **Unified SAR ADC benchmarks.** Both Full-RC and C-only cover 5 conversions (`976.5625 ns`) on AWS EC2 `c8a.2xlarge`, with 8 threads. Full-RC takes 69.85 s (`ax`, 7.81×) and 32.48 s (`mx`, 16.79×) against a fresh 3-run ngspice-47 baseline of 545.38 s. C-only takes 50.40 s (`ax`, 7.13×) and 22.01 s (`mx`, 16.34×) against the cached 2-run v0.35.0 ngspice reference. All four pairs match 5/5 ADC codes. C-only improves by 19.4% and 12.0% over v0.36.0; Full-RC's longer window prevents a direct wall-time delta. See the [measurements and waveform errors](docs/benchmarks-history.md#v0370-sky130-11-bit-sar-adc).
+- **Unified SAR ADC benchmarks.** Both Full-RC and C-only cover 5 conversions (`976.5625 ns`) on AWS EC2 `c8a.2xlarge`, with 8 threads. All four pairs match 5/5 ADC codes. See the [measurements and waveform errors](docs/benchmarks-history.md#v0370-sky130-11-bit-sar-adc).
 - **Portable BSIM4 SIMD.** Runtime-dispatched AVX2 and AVX-512 residuals and Jacobians, deterministic packed exp/log and compact tails preserve 0-ULP scalar parity. Symbol-scoped archive checks keep the baseline portable.
 - **Solver work.** OSDI packs Schur scatter and 5-row private recovery. Per-net voltage offsets reduce Full-RC interior refinement attempts to 994 (`ax`) and 319 (`mx`), all recovered. Compact LU uses fixed-order 4-column supernodal updates, chords bound currents before expansion, and TICER eliminates eligible tee nodes.
 - **Startup and experiments.** Literal RC streaming and shared passive-cell bindings reduce parser and binding work. Modal RC reduction and dithered clock-window foundations remain experimental and opt-in. The [release notes](.github/release-notes/v0.37.0.md) describe verification and limits; the [roadmap](docs/roadmap.md) records the next solver and design-workflow priorities.
 
 ## [0.36.0] - 2026-12-25
 
-- **Post-layout transients.** On AWS EC2 `c8a.2xlarge` with 8 threads, SKY130 11-bit SAR ADC `ax` medians fell from 20.46 s to 19.75 s on Full-RC (6.01×) and from 65.19 s to 62.53 s on C-only (5.75×). C-only `mx` fell from 25.46 s to 25.01 s (14.37×). Full-RC `mx` rose from 9.53 s to 9.58 s (12.38×). Speedups use the cached 8-thread ngspice-47 KLU medians. Both presets matched all sampled codes. Signoff edge times and RMSE matched v0.35.0 at 0 ULP. See the [measurements and waveform errors](docs/benchmarks-history.md#v0360-sky130-11-bit-sar-adc).
+- **Post-layout transients.** On the SKY130 11-bit SAR ADC, `ax` and `mx` matched all sampled codes on Full-RC and C-only extractions. Signoff edge times and RMSE matched v0.35.0 at 0 ULP. See the [measurements and waveform errors](docs/benchmarks-history.md#v0360-sky130-11-bit-sar-adc).
 - **Solver changes.** OSDI reuses packed private Schur factors across limiter restores. Reduced Newton parallelizes passive interior expansion. BSIM4 streams evaluations and supports resident `ax` Jacobian overwrite with an additive fallback for legacy `rc.1` libraries.
 - **Stability and RF.** Event Floquet checks guard against numerical damping of growing modes and use a sparse energy certificate above 256 charge rows. Average PNoise corrects stationary flicker folding. MOS1 cycle power includes private drain and source resistance.
 - **Devices and PDKs.** `dc --gm-id` honors X-line `m=` and scales per-copy quantities. `op --info captab` includes diode, JFET and expression capacitances. `pdk check-bin` filters for OSDI instances. BSIM4 qualification retries roundoff-sized current mismatches at 125 °C.
@@ -352,7 +351,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 
 ## [0.35.0] - 2026-12-25
 
-- **Post-layout transients.** On the SKY130 11-bit SAR ADC Full-RC extraction, median wall time fell from 24.61 s to 20.46 s for `ax` (−16.9%) and from 11.04 s to 9.53 s for `mx` (−13.7%). With 8 threads per simulator on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), speedups over ngspice-47 KLU were 5.80× and 12.44×. C-only took 65.19 s (5.51×) and 25.46 s (14.12×). Both presets matched all sampled codes. See the [measurements and waveform errors](docs/benchmarks-history.md#v0350-sky130-11-bit-sar-adc).
+- **Post-layout transients.** On the SKY130 11-bit SAR ADC, `ax` and `mx` matched all sampled codes on Full-RC and C-only extractions. See the [measurements and waveform errors](docs/benchmarks-history.md#v0350-sky130-11-bit-sar-adc).
 - **Solver changes.** OSDI uses more workers for large device banks and preserves eligible tangents across rollback. Passive Schur blocks compile in parallel and use a division-free residual screen and compensated Dekker products. The `ax` solver fuses charge and history work and parallelizes LTE checks. Compact and Helix LU use checked narrow indices. Rail-less LDL uses GTH compensation and reuses pivot reciprocals. Regenerate reduced-Newton checkpoints after upgrading.
 - **Inputs and models.** Analog checkpoints validate numerical state and share a read/write size bound. `EXP` tails, FIFO handling, parameter tables, Verilog-A integer powers and signed-zero derivatives have new regression coverage. Spectre translation corrects `mos1` defaults and junction areas, `bsource` expressions, BSIM-CMG model values and batch controls.
 - **RF and noise.** Harmonic balance and PNoise preserve pinned hubs and check AC-coupled stages. Zams rechecks 64-port passivity, preserves dispersive RLGC jumps and scales VBIC 1.3 and PSP103 noise for parallel devices.
@@ -362,7 +361,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 ## [0.34.0] - 2026-12-25
 
 - **PassiveSchur reduced-Newton unlatch (Wave 1).** The `PBORDER4` policy reuses cached factors for up to two steps of compensated FP64 interior refinement. If a frozen endpoint fails to expand, Zams restores the previous iterate and retries with the live tangent. The residual and failure limits stay unchanged.
-- **SKY130 11-bit SAR ADC.** On the 23,742-node Full-RC extraction, both presets recovered 100% of attempted refinements. The `ax` profile recorded zero fallbacks. With 8 threads per simulator on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), wall speedups over ngspice-47 KLU were 4.79× for `ax` and 10.68× for `mx`. The C-only speedups were 5.01× and 13.09×. The [README](https://github.com/ds54e/zams/blob/cd3e72a8de4cf59ac23939e7fb173fd37f2e9d71/README.md#benchmarks) now shows these four comparisons, with [run times, waveform errors and older results](docs/benchmarks.md) in the benchmark guide.
+- **SKY130 11-bit SAR ADC.** On the 23,742-node Full-RC extraction, both presets recovered 100% of attempted refinements. The `ax` profile recorded zero fallbacks. See the [benchmark guide](docs/benchmarks.md) for waveform errors and older results.
 - **Multi-test studies.** `zams study equiv --pvt` compares paired recordings at each process, voltage and temperature corner. A study manifest can forward a scalar calculation from one test to another with `from_test` for the same point and trial.
 - **Variation and trim.** `zams check scope` finds ineffective or incorrectly shared process and mismatch draws. `zams study trim` searches a discrete code range at each corner and reports saturation.
 - **Memory and fault coverage.** `zams study sram` measures 6T hold and read static noise margins, write margin and joint Monte Carlo yield. `zams study faults` injects shorts, bridges and parameter changes one at a time and measures diagnostic coverage.
@@ -387,8 +386,8 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 - **Waveform equivalence.** `zams study equiv` compares one signal from two recordings within voltage, time and glitch limits. RNM traces use zero-order hold, and `--autonomous metrics-only` compares period, jitter and harmonics of oscillators.
 - **Flight recorder.** `zams sim --flight-record FILE` writes a binary trace of every accepted step. [`scripts/flight_diff.py`](docs/verification.md#numerical-flight-recorder) reports the first step where two traces differ.
 - **Post-layout solving.** `--reduced-newton auto` enables passive reduction for large RC networks that fit its limits. Eligible symmetric AC systems and reduced passive interiors use LDLᵀ factors, with LU as the fallback for AC. Noise sweeps stream their solutions.
-- **Reduced-Newton cache.** Shared symbolic factors are no longer charged to every cached Schur system, the factor cache limit rises from 256 MiB to 1 GiB, and boundary right-hand sides are solved in parallel with identical bits at any thread count. A 35,344-node 2D RC-mesh PEX transient runs 18.53× faster than ngspice-47 KLU with mx (12.62× wall time, 13 µV RMSE) and 8.54× faster with ax (6.97× wall time, 2 µV RMSE).
-- **Extracted SAR ADC.** With `--preset ax --step-ladder on` at `reltol=1e-4`, a full-RC SKY130 11-bit SAR ADC transient takes 66.80 s against 145.30 s for ngspice-47 KLU, or 2.18× (2.12× wall time). The output code matches at 947, the edge error is −4.82 ps and the RMSE is 1.154 mV. Zams used 20 threads and ngspice used 8 in [both comparisons](docs/benchmarks-history.md#v0320-post-layout-transients).
+- **Reduced-Newton cache.** Shared symbolic factors are no longer charged to every cached Schur system, the factor cache limit rises from 256 MiB to 1 GiB, and boundary right-hand sides are solved in parallel with identical bits at any thread count. A 35,344-node 2D RC-mesh PEX transient had 13 µV RMSE with `mx` and 2 µV with `ax`.
+- **Extracted SAR ADC.** With `--preset ax --step-ladder on` at `reltol=1e-4`, a full-RC SKY130 11-bit SAR ADC transient reproduced code 947 with an edge error of −4.82 ps and RMSE of 1.154 mV. See the [post-layout results](docs/benchmarks-history.md#v0320-post-layout-transients).
 - **Solver overhead.** Linear RC stamps separate static matrix entries and pack indices into `u32`. Sparse LU partitions subtrees more widely and shares a bounded scatter-offset cache.
 - **Newton certification.** With ax, mx or `ZAMS_FAST_SOLVE=1`, direct transient corrections defer the weak-island and residual checks until convergence. No stage is accepted before they pass. A failed check restores checked solves for the rest of the stage. cx and DC keep every check.
 - **Transient presets.** mx evaluates the first step after the DC operating point without table approximation, which prevents the time step from collapsing. An explicit cx preset now prunes unobserved capacitor stubs that carry no current.
@@ -474,9 +473,9 @@ This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate 
 
 ## [0.20.0] - 2026-12-23
 
-- **M39 · Periodic small-signal analysis.** Matrix-free LPTV PAC, PXF, PSP and PSTB matched bit for bit at one and 20 workers through 50,000 nodes. The [50k sweep](bench/m39.md) peaked at 1,224,056 KiB. On the 1k smooth pump, PAC ran 16.730× faster than signed sparse LU (16.7× rounded). Without declared smooth regions it ran at 0.603× the direct speed. PSTB uses dense QR through 64 unknowns, then checks the eight leading Arnoldi multipliers against the transpose projection, with dense fallback through 512. A marginal or growing mode coupled to the grounded probe blocks the report.
-- **M40 · Two-tone RF.** QPHB certifies both IM3 products by refining order and grid density, extrapolates IIP3 to zero drive and reports single-tone and equal-power two-tone P1dB. QPNOISE requires a stable common period and checks translated frequencies against measured channel bandwidth. The [isolated 500-node rerun](bench/m40.md) on AMD EPYC measured a 24.259× speedup and a 0.11927× peak allocation ratio against signed-complex sparse LU. Speedup depends on the host.The ratio measures live requested bytes. Using independent real coordinates for LU reduced the speedup to about 6×.
-- **M41 · Event-driven Poincaré shooting.** `pss --poincare` follows switch events on a fixed mesh. Use `--section` for an autonomous return. Both grids must follow the same event path and pass the Floquet stability check. Unstable or undecidable modes block output. [Five-run release medians](bench/m41.md) gave 44.54× for buck, 41.89× for boost and 44.25× for inverting buck-boost against the faster of settling and transient stepping. Each exceeded the 8× target and 5× cutoff.
+- **M39 · Periodic small-signal analysis.** Matrix-free LPTV PAC, PXF, PSP and PSTB matched bit for bit at one and 20 workers through [50,000 nodes](bench/m39.md). PSTB uses dense QR through 64 unknowns, then checks the eight leading Arnoldi multipliers against the transpose projection, with dense fallback through 512. A marginal or growing mode coupled to the grounded probe blocks the report.
+- **M40 · Two-tone RF.** QPHB certifies both IM3 products by refining order and grid density, extrapolates IIP3 to zero drive and reports single-tone and equal-power two-tone P1dB. QPNOISE requires a stable common period and checks translated frequencies against measured channel bandwidth. See the [500-node rerun](bench/m40.md).
+- **M41 · Event-driven Poincaré shooting.** `pss --poincare` follows switch events on a fixed mesh. Use `--section` for an autonomous return. Both grids must follow the same event path and pass the Floquet stability check. Unstable or undecidable modes block output. [Test cases](bench/m41.md) include buck, boost and inverting buck-boost converters.
 - **Cycle energy.** `--power-breakdown` uses the same stability gate and emits signed per-instance electrical energy and average power as CSV. Both meshes must balance within 0.1% of delivered energy. Flow, charge and total energy must agree to 0.1% of the row scale plus one millionth of delivered energy. Ideal zero-resistance switches are unsupported.
 - **M41.1 · Structural Reset VII.** Shared Arnoldi projection, GMRES updates, channel noise accumulation, shooting tolerances and noise reporting across the RF analyses.
 
@@ -501,7 +500,7 @@ This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate 
 - **Breaking change · Co-simulation runners.** Zams now requires [ZAMS_COSIM_RUNNER_V3](docs/cosim.md#runner-protocol-and-backend-parity) and rejects V1 and V2 runners. Upgrade companion runners and remove the discontinued `--digital-protocol` option from scripts.
 - **M33 · Co-simulation.** EEnet and SystemVerilog real-number modeling (SV-RNM) support a 1 GHz clock over sampled VPI. The feedback guard fails closed with `COSIM-OSC`. Protocol tests exercise I2C, SPI, UART, JTAG and QSPI transactors.
 - **M34 · Reliability.** Added 6σ importance sampling with a veto for off-axis cliffs and NaNs, `.assert` and safe operating area checks, and BTI/HCI MOSFET aging.
-- **M35 · Design sensitivities.** `zams sens --design` computes adjoint and direct design-variable sensitivities. Divider gradients agreed with centered finite differences to ≤ 2.3e-9 relative error. The experimental `zams opt` optimizer remains outside the public CLI because its [median function-evaluation speedup](bench/opt/RESULTS.md) was 1.606×, below the 5× gate.
+- **M35 · Design sensitivities.** `zams sens --design` computes adjoint and direct design-variable sensitivities. Divider gradients agreed with centered finite differences to ≤ 2.3e-9 relative error. The [experimental `zams opt` optimizer](bench/opt/RESULTS.md) remains outside the public CLI.
 - **M35.1 · Structural Reset V.** Consolidated CLI report generation and input validation and reviewed native OSDI invariants. Results for 10,000 randomly generated netlists matched at 0 ULP across concurrent worker counts.
 - **22 post-v0.17.0 dogfood fixes (#780–#801).** Corrected adaptive-grid `wave summary` RMS and transition counts, statistical eye alignment under delay, transient adjoints, MOS1 multiplier sensitivity, lossy S2P and coupled S4P vector fitting, the differential `stb` phase floor, SPEF wire attribution and DEC spacing. Fixed `absdelay` noise isolation, 64-bit `.trannoise` seeds, capacitance cancellation, MOS1 `noise --top-k`, Spectre `dc` sweep isolation, `compat` and `check --json` parity, Fourier plot preservation, transient thread limits and broken-pipe handling.
 
@@ -509,7 +508,7 @@ This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate 
 
 - **M26 · Linear solves and CLI reports.** Deterministic partitioned LU supports block-bordered `solve_transpose`. SRAM and PDN qualification covers 100k–500k unknowns with 0 ULP variation at tested thread counts from 1T to 20T. The shared CLI JSON envelope carries `schema_version`, `status`, `units` and `provenance`. Existing flat reports retain their formats.
 - **M26 · Extracted circuits and transients.** Magic PEX retains negative capacitances that pass the exact positive semidefiniteness (PSD) test, subject to roundoff. GTH elimination keeps shunts separate from coupling terms. `LinearSlots` reuses exact LU matches in LRU order. Opt into two step sizes per octave with `--step-ladder sqrt2`. Coincident pulse corners from three sources now coalesce.
-- **M27 · Sensitivity and wire ranking.** Added checkpointed adaptive transient adjoints and DC, AC and noise adjoints. The 1,024-parameter transient test checks 0 ULP agreement with the forward result and a median runtime of at most 4× the forward solve. [Wire ranking](docs/sensitivity.md#rank-extracted-wires) traces `zams why --spec` and `zams sens --spef` results to SPEF and DSPF elements, including after Schur reduction of a 100k-stage ladder.
+- **M27 · Sensitivity and wire ranking.** Added checkpointed adaptive transient adjoints and DC, AC and noise adjoints. The 1,024-parameter transient test checks 0 ULP agreement with the forward result. [Wire ranking](docs/sensitivity.md#rank-extracted-wires) traces `zams why --spec` and `zams sens --spef` results to SPEF and DSPF elements, including after Schur reduction of a 100k-stage ladder.
 - **M28 · Noise and oscillators.** Dyadic Brownian bridges accumulate exact `i128` increments for `.trannoise`. OSDI sources support generic `1/f^α` flicker noise. Scalable autonomous PSS and Floquet PPV jitter analysis extend oscillator coverage to at least 12 cases. AC and noise include the `absdelay` phase factor `e^{-jωτ}`.
 - **M29 · Channels and eyes.** Relaxed Vector Fitting supports up to 32 ports. Passivity enforcement uses a real half-size Hamiltonian and dual-NNLS residue perturbation. A subtracted Kramers–Kronig check rejects data with noncausal phase in the measured band. Use `passivity=clip` for explicit projection. Added causal, coupled `RLGC-NONMODAL` W-lines and statistical NRZ and PAM4 eye diagrams.
 - **M29.1 · Structural Reset IV.** Consolidated factor, checkpoint, noise, delay and report handling. The 3 GiB LU cache budget applies only to `sqrt2`. The `off` and `on` policies retain full and half steps without that cap.
@@ -548,21 +547,9 @@ All 26 fixes are included.
 - On `cx` and `ax`, set a charge floor with `.options chgtol=<value>` or select `--accuracy fast` for `chgtol=1e-14` and `trtol=7`. Explicit deck values take precedence. Neither option relaxes `mx`. Checkpoint and incremental-cache keys now include `chgtol`.
 - For circuits without native `bsim4_ecl` devices, `mx` automatically enables transient device latency (TRAL) where supported and defaults to chord depth 1 while keeping SKY130 adapters on TRAL-off and chord depth 2 (v0.15.1 mx checkpoints without bsim4_ecl are rejected due to the updated policy).
 
-### Benchmarks compared with Zams v0.15.1
+### Regression checks against Zams v0.15.1
 
-End-to-end CLI runs on an idle Ubuntu 24.04 x86_64 workstation comparing release LTO binaries (`v0.15.2` vs `v0.15.1`, same preset unless noted):
-
-| Workload | `v0.15.1` | `v0.15.2` | Speedup vs `v0.15.1` | Runs (`v0.15.1`/`v0.15.2`) | Accuracy / notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 16-bit multiplier DCOP (11,228 MOS, 1T) | 52.156 s | 354.94 ms | 146.94× | 1 / 5 | `0 ULP`; `19.80×` vs `ngspice-47` (`7.028 s`) |
-| 204,800-node RC+MOS chain DCOP (1T) | 70.073 s | 3.638 s | 19.26× | 1 / 3 | Linear `O(N)` block-local SCC; `0 ULP` |
-| TICER `MaxTau` 10,240-node 2D grid (4T) | 10.218 s | 19.29 ms | 529.68× | 1 / 3 | Zero-elimination early exit; byte-identical |
-| VBIC 5 GHz periodic stage (1T) | 614.46 ms | 25.77 ms | 23.84× | 5 / 5 | `0.006 mV` vs tight `ngspice-47` |
-| IHP SG13G2 PSP103 512-node PEX (`cx`, 1T) | 278.37 ms | 221.74 ms | 1.26× | 5 / 5 | Separate 10×20 RC PEX check: `0.38 mV` max error |
-| IHP SG13G2 PSP103 512-node PEX (`mx`, 1T) | 98.69 ms | 91.94 ms | 1.07× | 5 / 5 | Same-preset `mx` comparison |
-| BSIM4 ECL 1,024-node PEX (`cx`, 1T) | 232.11 ms | 169.89 ms | 1.37× | 5 / 5 | Separate 10×20 SKY130 PEX check: `2.1 mV` max error |
-
-Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PEX `274.09 ms → 149.39 ms` (`1.83×`, `5/5` runs), BSIM4 ECL PEX `232.66 ms → 93.83 ms` (`2.48×`, `5/5` runs).
+The 16-bit multiplier and 204,800-node RC+MOS chain DC operating points matched at 0 ULP. The TICER `MaxTau` grid check produced byte-identical output. The VBIC stage differed by 0.006 mV from the tight reference. Separate RC extraction checks reported maximum errors of 0.38 mV for IHP SG13G2 and 2.1 mV for SKY130.
 
 ## [0.15.1] - 2026-12-22
 
@@ -642,16 +629,7 @@ Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PE
 
 ### Single-rate FastSPICE
 
-On the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`), single-rate reduced Newton peaked at **15.10×** with six P-cores. We ran Zams on an idle Intel Core i5-13500 (load 0.00) with `bsim4_ecl.osdi` and default `--preset mx` settings. All ratios use `ngspice-47` KLU 1T at **591.49 s**.
-
-| Threads | Wall time | Speedup |
-| --- | ---: | ---: |
-| 1T | 101.79 s | 5.81× |
-| 6T (6 P-cores) | **39.18 s** | **15.10×** |
-| 12T | 40.53 s | 14.59× |
-| 20T | 43.62 s | 13.56× |
-
-The 1T time fell from 106.32 s in the v0.10.0 comparison run to 101.79 s. The [original v0.10.0 release table](#0100---2026-12-21) recorded a separate 113.53 s 1T run and a best time of 44.19 s (13.38×) at 12T.
+Tested single-rate reduced Newton on the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`) with `bsim4_ecl.osdi` and default `--preset mx` settings.
 
 All four thread counts reproduced the ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`. Zams waveforms were bit-identical across 1T, 6T, 12T and 20T (`0 ULP`, SHA-256 prefix `0bcebd74c14120fd`). Further multi-rate acceleration is tracked in the [roadmap](docs/roadmap.md#under-evaluation) (not currently scheduled).
 
@@ -667,17 +645,11 @@ Resolved **16/16 open GitHub issues** (#392, #393, #403, #409, #419, #430, #439,
 
 ## [0.10.0] - 2026-12-21
 
-### Pure-SPICE Transient & DC Acceleration (13.38×)
+### Pure-SPICE Transient and DC
 
-On an idle Intel Core i5-13500, `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, 1,950 MOSFETs, 2,312 MiM capacitors and 12,092 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
+The SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`) contains 1,950 MOSFETs, 2,312 MiM capacitors and 12,092 extracted capacitors.
 
-| Simulator / preset | 1T | 6T (P-cores) | 12T | 20T | `{1T, 6T, 12T}` determinism | Accuracy |
-| --- | ---: | ---: | ---: | ---: | --- | --- |
-| `ngspice-47` KLU (`+OpenMP`) | 591.49 s (1.00×) | 432.36 s (1.37×) | 493 s (1.20×) | — | — | Reference |
-| `zams sim --preset ax` | **299.26 s (1.98×)** | **110.76 s (5.34×)** | **105.52 s (5.61×)** | — | `0 ULP` (`c6a59cf1`) | `0.0 LSB` |
-| `zams sim --preset mx` | **113.53 s (5.21×)** | **45.62 s (12.96×)** | **44.19 s (13.38×)** | 49.32 s (11.99×) | `0 ULP` (`0bcebd74`) | `0.0 LSB` |
-
-All seven four-conversion runs (three with `ax` and four with `mx`) reproduced the five sampled ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`, and both `ax` and `mx` produced bit-identical (`0 ULP`) output CSV waveforms across `1`, `6`, and `12` threads. Even single-threaded (`1T`), `zams sim --preset mx` runs **5.21× faster than `ngspice-47` 1T** and **3.81× faster than `ngspice-47` 6T OpenMP**. A separate one-conversion `--preset cx` run on 12T took `133.16 s` transient, matched the golden reference waveform at `0 ULP` (`6ba212a9a4f763a3`), and cut DC initialization from `4.13 s` to `2.70 s`.
+All seven four-conversion runs (three with `ax` and four with `mx`) reproduced the five sampled ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`, and both `ax` and `mx` produced bit-identical (`0 ULP`) output CSV waveforms across `1`, `6`, and `12` threads. A separate one-conversion `--preset cx` run on 12T matched the golden reference waveform at `0 ULP` (`6ba212a9a4f763a3`).
 
 - The Rust `mx_hot` Taylor bank specializes predictions by device layout before calling C. The solver publishes interior table entries directly and caches each junction separately.
 - Zero-copy `eval_batch_with_bits` removes batch staging. The solver skips Schur updates when `RET_UNCHANGED_JAC` signals an unchanged Jacobian and uses sticky work-stealing to keep work local.
@@ -711,16 +683,9 @@ All seven four-conversion runs (three with `ax` and four with `mx`) reproduced t
 
 ## [0.8.0] - 2026-12-20
 
-### Pure-SPICE transient performance
+### Pure-SPICE transient verification
 
-On an Intel Core i5-13500 running `b01_4conv`, ngspice-47 took **591.49 s**. The Zams presets produced the following wall times and speedups against that run.
-
-| Zams preset | Threads | Wall time | Speedup |
-| --- | ---: | ---: | ---: |
-| `ax` | 1T | 397.13 s | 1.49x |
-| `ax` | 12T | 143.66 s | 4.12x |
-| `ax` | 20T | 148.61 s | 3.98x |
-| `mx` | 20T | 122.97 s | 4.81x |
+Tested `b01_4conv` with `ax` at 1, 12 and 20 threads and `mx` at 20 threads.
 
 All four configurations passed 5/5 checks with a maximum ADC code error of `0.0 LSB` against ngspice-47. The `ax` waveforms matched at `0 ULP` across `{1T, 12T}`.
 
@@ -773,14 +738,14 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 ## [0.6.0] - 2026-12-18
 
 ### Added
-- **SPICE-Top Mixed-Signal Co-Simulation**: Added full per-instance view-swapping (`spice`/`osdi`/`svrnm`/`rtl`, explicit `fallback=spice`) on unmodified SPICE/Spectre top netlists, automatic connect-module insertion (`L2E`/`E2L`/split-`Bidir`/`E2R`/`R2E`/`EE2E`), scoped IE cards (`amsd` / IEEE `config` / native JSON) with `vsup=auto`, per-bit multi-island rail resolution, and pre-simulation `--ie-report` (`table` / `json`), automatic `real`/`realtime` port wrapping, nested `-f` filelists, and a peer-agnostic Unix-socket lockstep protocol (`ZAMS_COSIM_VPI_V1` / `ZAMS_COSIM_RENEW_V1`) with `PeerStartError` startup classification and a non-extending 5 s frame deadline.
+- **SPICE-Top Mixed-Signal Co-Simulation**: Added full per-instance view-swapping (`spice`/`osdi`/`svrnm`/`rtl`, explicit `fallback=spice`) on unmodified SPICE/Spectre top netlists, automatic connect-module insertion (`L2E`/`E2L`/split-`Bidir`/`E2R`/`R2E`/`EE2E`), scoped IE cards (`amsd` / IEEE `config` / native JSON) with `vsup=auto`, per-bit multi-island rail resolution, and pre-simulation `--ie-report` (`table` / `json`), automatic `real`/`realtime` port wrapping, nested `-f` filelists, and a peer-agnostic Unix-socket lockstep protocol (`ZAMS_COSIM_VPI_V1` / `ZAMS_COSIM_RENEW_V1`) with `PeerStartError` startup classification and a fixed frame deadline.
 - **Real Open-PDK 3-Config Co-Simulation Verification**: Verified immutable-top `all-SPICE`, `SPICE+RTL`, and single-subblock `SVRNM` co-simulation with `{1, 20}`-thread `0 ULP` determinism and bidirectional `Icarus ↔ Xezim` `--save-at`/`--restore` replay across two unmodified open-PDK hierarchical schematics (SkyWater SKY130 11-bit SAR ADC on `bsim4_ecl.osdi`, IHP SG13G2 SSTL-2 DQ pad on `psp103.osdi`) and two transistor-level SG13G2 `psp103.osdi` test circuits (Dual-LDO and Charge-Pump PLL).
 - **SKY130 `bsim4_ecl` Disk Checkpoints (`--save-at` / `--restore`)**: Enabled bit-exact (`0 ULP`) disk checkpoint capture and restart (including mid-quiet-interval TRAL checkpoints) for stateless-instance OSDI models with replayable limiter states (`OSDILIM1`), while keeping truly stateful OSDI models fail-closed.
 - **Zero-TOCTOU Sealed `memfd` OSDI Loading & Ownership Guards**: Hardened Linux `.osdi` verification with `F_SEAL_WRITE|GROW|SHRINK|SEAL`-sealed `memfd` loading (with `MFD_EXEC` + `EINVAL` fallback), Windows write-deny loading, and same-image ownership verification (`dladdr` on standard-ABI Unix / `GetModuleHandleExW` on Windows) for optional `ZAMS_OSDI_*` symbols.
 - **Hermetic 3-Leg Public Windows CI**: Split Public CI `test-windows` into three cache-free parallel legs (`cli`, `remaining-workspace`, `static-release-smoke` running ThinLTO `+crt-static` and PowerShell `ZipFile::ExtractToFile` archive verification) with `CARGO_INCREMENTAL=0`.
 
 ### Performance
-- **Bit-Exact (`0 ULP`) Open-PDK Startup & VACASK Speedup**: Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.6.0`, improving single-thread wins against `VACASK 0.3.4` from **`13/41` (`v0.5.2`) to `37/41` (`0.97×–3.15×`, `41/41` parity, `0` skips; SG13G2 `20/20` sweep)** and `ngspice-47` KLU speedups to `1.39×–28.20×` (`40/40`, peak error `0.0181 mV`, `60/60` `0 ULP` `{1, 20}`-thread parity) via schema-versioned (`zams-spice-cards-v9`) `.lib` PSP/SKY130 disk caching, `$ZAMS_CACHE_DIR/qual` qualification cache fallback, single-pass SHA-256 verification (retaining lazy `v0.5.2` FNV-1a64 checkpoint compatibility), shared read-only `BSIM4model` in `bsim4_ecl_osdi.c`, and `HelixLu`/Jacobian/`DcScratch` bit-exact reuse. In a separate unsealed quiet-host check (`20` threads, `--tral off`), `b01_sar` preserved `0 ULP` byte-identical output (`fa878cc0…`) against `v0.5.2` (`613.21 s` vs `622.26 s`).
+- **Bit-exact Open-PDK startup.** Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.6.0` with 41/41 VACASK parity checks, 40/40 ngspice checks (peak error 0.0181 mV) and 60/60 thread parity checks (0 ULP). Added schema-versioned (`zams-spice-cards-v9`) `.lib` PSP/SKY130 disk caching, `$ZAMS_CACHE_DIR/qual` qualification cache fallback, single-pass SHA-256 verification (retaining lazy `v0.5.2` FNV-1a64 checkpoint compatibility), shared read-only `BSIM4model` in `bsim4_ecl_osdi.c`, and `HelixLu`/Jacobian/`DcScratch` bit-exact reuse. In a separate unsealed quiet-host check (`20` threads, `--tral off`), `b01_sar` preserved `0 ULP` byte-identical output (`fa878cc0…`) against `v0.5.2`.
 
 ### Fixed
 - **Front-End, Solver & Analysis Regressions**: Fixed subcircuit parenthesized port tokens (`#493`), deferred mixed-language `.if` inactive `.include` handling and local Spectre `subckt` declarations, DSPF sensitivity branch labeling, comments, escaped dots, and ground self-shorts (`#487`), diode sidewall series-resistance (`RS`/`RSW`) `zams ledger` internal-row mapping (`#547`), 1D/2D `dcmatch` switch hysteresis continuation (`#542`), `tranmatch` startup adjoint sensitivity across inductive jumps and DC-offset ramps (`#543`), `acmatch --cmrr` paired LAPLACE rejection floors (`#540`), unchanged-BJT `*match` eligibility (`#538`), autonomous HB `m=` current-source sensitivity scaling (`#546`), `.meas DERIV AT` 1-ULP corner snapping (`#395`), and `fft` grid sizing and harmonic-folding fallback (`#442`, `#443`).
@@ -793,7 +758,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 - **Co-Simulation Preview (Uncertified)**: Added early CLI preview support for `--config`, `--ie-report`, `-f` filelists, and automatic connect-module diagnostics ahead of the `v0.6.0` SPICE-top co-simulation milestone.
 
 ### Performance
-- **Large-OSDI Transient Acceleration (`b01_sar`)**: Accelerated the 3,700-transistor SkyWater SKY130 PEX 11-bit SAR ADC (`b01_sar`, `20` threads, `--tral off`) by `1.257×` (`20.46%` lower wall-clock time / `+25.7%` throughput, `782.29 s → 622.26 s` unsealed paired ABAB quiet-host median; min `759.71 s → 620.30 s`, `1.225×`) via Modified Newton LU reuse and BSIM4 evaluation tuning, cutting LU refactorizations by `34.9%` (`149,112 → 97,019`) and full LU factorizations by `42.1%` (`2,081 → 1,204`) while preserving `0.0 LSB` code parity vs `ngspice-47` KLU (`19.88 ps` max edge delta) and `0 ULP` `{1, 20}`-thread determinism. Separately re-sealed the parity reports `docs/status.{md,json,sha256}`, `docs/timings.json`, and `docs/subsystems.{md,json,sha256}` on `v0.5.2`.
+- **Large-OSDI transients (`b01_sar`).** Modified Newton LU reuse and BSIM4 evaluation tuning reduced refactorizations from 149,112 to 97,019 and full LU factorizations from 2,081 to 1,204 on the 3,700-transistor SKY130 PEX SAR ADC with `--tral off`. The run preserved `0.0 LSB` code parity vs `ngspice-47` KLU (`19.88 ps` max edge delta) and `0 ULP` `{1, 20}`-thread determinism. Separately re-sealed the parity reports `docs/status.{md,json,sha256}`, `docs/timings.json`, and `docs/subsystems.{md,json,sha256}` on `v0.5.2`.
 
 ### Fixed
 - **Solver, Front-End & Windows Portability**: Fixed transient Backward-Euler ramp LTE error estimation, `.if 0` view-swap evaluation ordering, ACMI `vsup=auto` rail canonicalization, solver homotopy/UIC/signed-zero edge cases, Spectre `.alter`/`.param`/statistics diagnostics, Windows Icarus `-grelative-include` forward-slash path handling and `-E -o` output handling, and cross-platform canonical/UNC path stripping for external tools.
@@ -801,12 +766,12 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 ## [0.5.1] - 2026-12-17
 
 ### Performance
-- **DC Sweep Throughput & Startup**: Reduced 256-code SG13G2 Video DAC `.dc` sweep (`b02_s1_dac_dc`) runtime by `20.4×` on 20 threads (`112.43 s → 5.50 s`) and `30.8×` on 1 thread (`300.09 s → 9.75 s`) with `0 ULP` `{1, 20}`-thread determinism. Enabled thin-LTO release builds, disk-cached OSDI qualification and transitive PDK card caching, subcircuit expansion memoization, `0 ULP` parallel spin-pool execution, sticky `HelixLu`, and LU numeric reuse.
+- **DC sweeps and startup.** The 256-code SG13G2 Video DAC `.dc` sweep (`b02_s1_dac_dc`) matched across 1 and 20 threads (0 ULP). Enabled thin-LTO release builds, disk-cached OSDI qualification and transitive PDK card caching, subcircuit expansion memoization, `0 ULP` parallel spin-pool execution, sticky `HelixLu`, and LU numeric reuse.
 - **Harmonic Balance Preconditioning**: Accelerated large-signal Harmonic Balance preconditioning and GMRES workspace reuse while preserving exact IEEE-754 `-0.0` and `{1, 20}`-thread determinism.
 
 ### Added
 - **Opt-In Transient Acceleration CLI Flags (`zams sim`)**:
-  - `--condense on|off` (default `off`): passive RC mesh and OSDI/BSIM4 internal-node Schur condensation, achieving `1.99×` speedup (`7.94 s → 3.98 s` at 20T) on `b02_s1_dac_carry` with `{1, 20}`-thread `0 ULP` determinism under `--condense on --tral off`.
+  - `--condense on|off` (default `off`): passive RC mesh and OSDI/BSIM4 internal-node Schur condensation. The `b02_s1_dac_carry` case matched at 1 and 20 threads (0 ULP) with `--condense on --tral off`.
   - `--step-ladder on|off` (default `off`): octave-quantized adaptive step ladder.
   - `--chord-depth 1..4` (default `1`): Newton tangent chord reuse depth.
   - `--tral-certify on|off` (default `off`): certified 3-tier `TRAL v2` residual and charge-defect verification, plus explicit `--restart` checkpoint parameter binding.
@@ -823,7 +788,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
   - **IHP SG13G2 8-bit Video DAC (`b02_s1_dac_dc`, `b02_s1_dac_carry`)**: Full 256-code DC sweep (`0.112 nV` max code error, `2.32e-7 LSB` INL delta, `3.61e-7 LSB` DNL delta) and `127→128` major-carry transient (`0.605 mV` max metric delta).
   - **IHP SG13G2 SSTL-2 DDR-PHY (`b03_sstl2_eye`)**: Full 64-UI (`340 ns`) eye (`47.7 nV` center error, `7.67 fs` eye-width delta, `52.1 fs` crossing delta).
 - **CLI `.tran ... UIC` Wire-Up**: Enabled `.tran ... UIC` in `zams sim` across SPICE and Spectre front ends with capacitor/inductor `ic=` charge conservation, strict fail-closed checkpoint state binding, and explicit diagnostics for unsupported analyses.
-- **Re-Sealed Public Benchmark Provenance**: Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.5.0` with explicit release version, date, compiler, and host provenance (`40/40` foundry circuits `1.40×–5.48×` faster than `ngspice-47` KLU within `≤ 0.0182 mV`; `41/41` vs `VACASK 0.3.4` within `≤ 0.0309 mV`, `11/41` faster; `5/5` adjoint `*match` `542×–1,308×` faster vs `4,096–65,536`-trial Monte Carlo; `60/60` `0 ULP`).
+- **Re-Sealed Public Benchmark Provenance.** Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.5.0` with explicit release version, date, compiler, and host provenance. All 40 foundry circuits matched within 0.0182 mV and all 41 VACASK cases matched within 0.0309 mV. Verification included five adjoint `*match` checks and 60 bit-exact checks.
 - **Release & Report Tooling**: Added deterministic SHA-256-sealed subsystem report generation (`scripts/generate_subsystems_report.py`), isolated SKY130 `.spiceinit` handling in `scripts/run_tier3_bench.py`, and fail-closed `docs-only` fast-path checks in `scripts/export_public.sh` and Public CI.
 
 ### Performance
@@ -851,7 +816,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 ## [0.4.2] - 2026-12-14
 
 ### Performance
-- **Open-PDK Transient Acceleration**: Added compact serial LU elimination for small blocks, direct transient delta stamping, and mapped OSDI state swaps in `zams-solve`, reducing SKY130 `ring_vco` transient runtime to 213.2 ms in standalone benchmark runs (compare the sealed `v0.4.0` `docs/timings.json` 241.8 ms baseline) while preserving bit-identical `1T == 20T` (`0 ULP`) determinism.
+- **Open-PDK Transient Acceleration**: Added compact serial LU elimination for small blocks, direct transient delta stamping, and mapped OSDI state swaps in `zams-solve`. The SKY130 `ring_vco` transient matched across 1 and 20 threads (0 ULP).
 
 ### Fixed
 - **Solver & Device Accuracy**: Resolved 35 verified issues across BJT and current-source `m=` multiplier scaling, `.options gmin` handling on intrinsic junctions and switches (including `.options gmin=0` fallback), Spectre `mos1` body-bias gate charge and AC drain sensitivity, `WeakTie` residual-coupling and quiescent island checks, `hb --pnoise` ideal multiplier pruning, and cosim D2A release-ramp LTE control.
@@ -869,7 +834,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 
 The six Zams crates and the CLI shipped as `0.4.0`.
 
-- **Open-PDK throughput and 3-way verification.** All 20 SG13G2 circuits (`> 1.16×`) and all 20 SKY130 circuits (`≥ 1.30×`, including `ring_vco` and `ldo`) outperformed `ngspice-47` KLU at 1 thread while preserving `≤ 0.0183 mV` peak voltage accuracy and `60/60` bit-exact `1T`/`20T` determinism (`0 ULP`). Added live 3-way comparison against `VACASK 0.3.4` (`41/41` passed, `0` skipped, `≤ 0.0309 mV` peak difference).
+- **Open-PDK verification.** The 20 SG13G2 and 20 SKY130 circuits matched the reference within 0.0183 mV. All 60 determinism checks matched at 1 and 20 threads (0 ULP). Added live 3-way comparison against `VACASK 0.3.4` (`41/41` passed, `0` skipped, `≤ 0.0309 mV` peak difference).
 - **Reproducible multi-run benchmark sealing.** `zams-bench` natively supports `--warmup` and `--repeats`, serializing per-run timings (`runs_ns`), median speedups, promotion gates, and tolerance disclosures directly into `docs/status.md`, `docs/status.json`, `docs/timings.json`, and `docs/status.sha256` with zero manual editing.
 - **Linear solver soundness.** Hardened dense, sparse, star, and bordered factorizations with per-block two-sided MC64-equilibrated condition estimates, exhaustive rank-deficiency propagation, and accurate off-state MOSFET DC convergence.
 - **Parser, Verilog-AMS, measurements, and co-simulation.** Resolved over a hundred reported edge cases across SPICE/Spectre netlist parsing, combined independent sources, `.meas` discontinuity handling, harmonic balance noise/load-pull, Verilog-AMS elaboration and connectmodule parameter typing, and multi-island co-simulation.
