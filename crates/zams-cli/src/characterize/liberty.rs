@@ -1041,10 +1041,7 @@ pub(super) fn generate_with_options(
                 return Err(format!("{} {pin}: invalid input capacitance {cap} pF", c.name).into());
             }
             if s.audit {
-                report.pin_charges.push(format!(
-                    r#"{{"cell":"{}","pin":"{pin}","charge":{q:?}}}"#,
-                    c.name
-                ));
+                report.pin_charges.push(super::pin_charge(c.name, pin, q));
             }
             writeln!(out, "    pin ({pin}) {{ direction : input;").unwrap();
             writeln!(out, "      capacitance : {cap:.14e};").unwrap();

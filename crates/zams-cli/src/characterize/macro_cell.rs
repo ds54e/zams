@@ -648,6 +648,13 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
                 None => bench.input_capacitance(i, &states)?,
             };
             if let Some(cap) = cap {
+                if s.audit {
+                    report.pin_charges.push(super::pin_charge(
+                        &m.name,
+                        &p.name,
+                        cap * m.supplies[p.rail].1,
+                    ));
+                }
                 writeln!(out, "      capacitance : {:.14e};", cap * 1e12)?;
             } else {
                 report.warnings.push(format!(

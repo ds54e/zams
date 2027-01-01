@@ -96,8 +96,10 @@ Use `--cold` to rebuild every point. The `--format json` report uses
 count and external check status. Add `--audit` for full precision measurements
 in SI units. Liberty `raw` columns are slew, load, reference time, delay,
 transition, internal energy, rail energy, leakage energy, output voltage
-change, C1, C2 and input charge. The `pin_charges` array reports the mean
-charge used for each scalar input capacitance in coulombs. Output and meter
+change, C1, C2 and input charge. The `pin_charges` array reports the charge
+in coulombs for each published scalar input capacitance. Standard cells use
+the mean charge. Macros use the maximum measured capacitance multiplied by
+the input pin's supply voltage. Output and meter
 arrays alternate time and sample. IBIS bias rows contain the pulldown, pullup, ground clamp and
 power clamp currents per corner. Waveform arrays alternate time and voltage.
 

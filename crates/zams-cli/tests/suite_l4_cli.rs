@@ -62,6 +62,8 @@ mod analyses;
 mod autonomous_pnoise;
 #[path = "suite_l4_cli/autonomous_pss.rs"]
 mod autonomous_pss;
+#[path = "suite_l4_cli/characterization.rs"]
+mod characterization;
 #[path = "suite_l4_cli/comparator.rs"]
 mod comparator;
 #[path = "suite_l4_cli/delta_cli.rs"]

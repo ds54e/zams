@@ -105,6 +105,10 @@ struct Report {
     pin_charges: Vec<String>,
 }
 
+fn pin_charge(cell: &str, pin: &str, charge: f64) -> String {
+    format!(r#"{{"cell":"{cell}","pin":"{pin}","charge":{charge:?}}}"#)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if args == ["--help"] {
         writeln!(crate::outcome::stdout(), "{HELP}")?;
