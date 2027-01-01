@@ -1526,6 +1526,9 @@ fn transient_measure(
 ) -> Result<(f64, Option<zams_solve::DcMismatchProjection>)> {
     let flags = readout.flags;
     let draws = draws.filter(|d| !d.parameters.is_empty());
+    if draws.is_some() {
+        deck.check_transient_adjoint("tranmatch")?;
+    }
     if flags.contains_key("--threshold") {
         let params = draws.map_or(&[][..], |d| d.parameters.as_slice());
         let t = mesh.measure(deck, c, readout, params, workers)?;

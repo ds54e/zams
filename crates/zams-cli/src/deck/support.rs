@@ -368,6 +368,50 @@ fn transport_delay(device: &Extra) -> Option<&str> {
     }
 }
 
+impl super::LoadedDeck {
+    fn adjoint_delay(&self) -> Option<(Kind, &str, Option<&SourceLine>)> {
+        if let Some(line) = self.rf.lines.first() {
+            return Some((Kind::TransmissionLine, &line.name, line.origin.as_ref()));
+        }
+        if self.element_kinds().any(|k| matches!(k, 't' | 'o')) {
+            if let Some(e) = self.elements().iter().find(|e| matches!(e.kind, 't' | 'o')) {
+                return Some((Kind::TransmissionLine, &e.name, e.location.as_ref()));
+            }
+        }
+        self.extra.iter().find_map(|(e, site)| {
+            transport_delay(e).map(|name| (Kind::TransportDelay, name, site.as_ref()))
+        })
+    }
+
+    // Only adjoint recordings require memoryless devices. Forward runs
+    // (including paired mismatch draws) can still use delayed elements.
+    pub(crate) fn check_transient_adjoint(&self, analysis: &str) -> Result<()> {
+        let Some((kind, name, site)) = self.adjoint_delay() else {
+            return Ok(());
+        };
+        let element = Element {
+            kind,
+            name,
+            origin: None,
+        };
+        if let Err(reason) = support(element, analysis) {
+            let Some(site) = site else {
+                return Err(crate::outcome::input(reason));
+            };
+            return Err(Box::new(crate::outcome::CodedError {
+                exit: crate::Exit::Input,
+                file: site.file.display().to_string(),
+                line: site.line,
+                object: name.into(),
+                code: reason.code,
+                message: format!("element={name} analysis={analysis}"),
+                hint: reason.hint,
+            }));
+        }
+        Ok(())
+    }
+}
+
 impl super::DeckPlan<'_> {
     // These decisions depend on the bound provider or on how the active
     // draws reach the circuit. Only compat needs to predict the solver path.
@@ -392,20 +436,19 @@ impl super::DeckPlan<'_> {
         // changes() rejects RF lines before pairing, even with coupled
         // inductors. Native T and O cards can use the paired path below.
         if analysis == "tranmatch" {
-            if let Some(line) = deck.rf.lines.first() {
-                return check_element(
-                    analysis,
-                    Kind::TransmissionLine,
-                    &line.name,
-                    line.origin.as_ref(),
-                );
+            if let Some((kind, name, site)) = deck.adjoint_delay() {
+                if !deck.rf.lines.is_empty()
+                    || self.mismatch_uses_adjoint(index, analysis, false)?
+                {
+                    check_element(analysis, kind, name, site)?;
+                }
             }
+            return Ok(());
         }
         let candidate = match analysis {
             "dcmatch" => None,
             _ => deck.elements().iter().find_map(|e| {
                 let kind = match (analysis, e.kind) {
-                    ("tranmatch", 't' | 'o') => Kind::TransmissionLine,
                     ("acmatch", 'j') => Kind::Jfet,
                     ("acmatch", 'q') if excess_phase(deck.models.get(e.args.first()?)?) => {
                         Kind::BjtExcessPhase

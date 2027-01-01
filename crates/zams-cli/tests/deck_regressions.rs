@@ -246,3 +246,90 @@ fn study_screening_keeps_switches_and_dynamic_sources_out() {
         );
     }
 }
+
+#[test]
+fn transient_adjoints_locate_line_and_transport_history() {
+    let deck = |device: &str, model: &str| {
+        format!(
+            "* delay
+V1 in 0 DC 0.5 AC 1 PULSE(0.5 1 5n 10n 10n 1u 2u)
+R9 in a 50
+{device}
+R3 b 0 300
+C2 b 0 50p
+{model}
+.noise v(b) V1 lin 1 10meg 10meg
+.tran 0.1n 40n
+.end\n"
+        )
+    };
+    let control = Fixture::new(&deck("R1 a b 60", ""));
+    let table = stable(|n| {
+        control.run(
+            &[
+                "sens",
+                "--netlist",
+                "test.sp",
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(b)",
+                "--threads",
+                n,
+            ],
+            0,
+        )
+    });
+    assert!(table.contains("\"r1\",60,"));
+    for (device, model, name, code) in [
+        ("T1 a 0 b 0 Z0=60 TD=9n", "", "t1", "TLINE_UNSUPPORTED"),
+        (
+            "O1 a 0 b 0 mm",
+            ".model mm ltra r=10 l=300n c=100p len=1",
+            "o1",
+            "TLINE_UNSUPPORTED",
+        ),
+        (
+            "E1 b2 0 a 0 2 TD=9n\nR4 b2 b 100",
+            "",
+            "e1",
+            "TD_UNSUPPORTED",
+        ),
+        ("Gdelay b 0 a 0 1m td=3n", "", "gdelay", "TD_UNSUPPORTED"),
+    ] {
+        let text = deck(device, model);
+        for (command, probe) in [
+            (
+                &["sens", "--netlist", "test.sp", "--analysis", "tran"][..],
+                "v(b)",
+            ),
+            (&["sens", "test.sp"], "tran(v(b),checkpoints=3)"),
+            (&["mismatch", "tran", "test.sp"], "v(b)"),
+        ] {
+            let mismatch = command[0] == "mismatch";
+            let f = Fixture::new(&if mismatch {
+                text.replace("0 300", "0 {agauss(300,1,1)}")
+            } else {
+                text.clone()
+            });
+            stable(|n| {
+                let args = [command, &["--probe", probe, "--threads", n, "--json"]].concat();
+                let json = f.run(&args, 3);
+                let report = support::json::parse(&json);
+                let [d] = report["diagnostics"].array() else {
+                    panic!("{json}")
+                };
+                assert_eq!(d["code"].string(), code, "{json}");
+                assert!(d["file"].string().ends_with("test.sp"));
+                assert_eq!(d["line"].number(), 4.);
+                assert_eq!(d["object"].string(), name);
+                let mode = if mismatch { "tranmatch" } else { "tran-sens" };
+                assert_eq!(
+                    d["message"].string(),
+                    format!("element={name} analysis={mode}")
+                );
+                d["hint"].string().to_owned()
+            });
+        }
+    }
+}

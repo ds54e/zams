@@ -268,6 +268,7 @@ impl Request {
         solver: crate::solver_options::SolverOptions,
     ) -> Result<Report> {
         let (_, stop) = deck.tran.ok_or("--compact osdi requires a .tran card")?;
+        deck.check_transient_adjoint("tran-sens")?;
         let c = circuit(deck)?;
         c.set_osdi_workers(workers);
         let (p, n) = SensOutput::Voltage(output.0.into(), output.1.into()).resolve(&c)?;

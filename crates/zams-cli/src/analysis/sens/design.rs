@@ -173,6 +173,9 @@ impl Request<'_> {
         work: &mut Work,
     ) -> Result<Metrics> {
         let stop = deck.tran.ok_or("expected .tran")?.1;
+        if keys.is_some() {
+            deck.check_transient_adjoint("tran-sens")?;
+        }
         let objectives = self
             .probes
             .iter()

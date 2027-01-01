@@ -227,6 +227,11 @@ the step near transitions between operating regions.
 
 For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src/checkpoint_sens.rs) uses positive finite real instance coordinates supported by the descriptor. Candidates are `w`, `l`, `m`, `$mfactor`, `mult` and explicitly set `nf`, `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, `sd`. Aliases share a column. Integer-only BSIM4 `nf` is excluded. This covers continuous geometry and multipliers on replayable devices. Check the reported rows before assuming an axis exists. Use cx/ax without UIC or startup clamps. See [checkpoint limits](limits.md#incremental-simulation-and-checkpoint-limits).
 
+Transient CLI adjoints reject transmission lines (`TLINE_UNSUPPORTED`)
+and controlled sources with positive transport delay (`TD_UNSUPPORTED`).
+The diagnostic identifies the element and its card. The same restriction
+applies to transient mismatch when it uses an adjoint.
+
 ## Rust solver adjoints
 
 For a lossless transmission line, `Circuit::dc_sensitivity` and

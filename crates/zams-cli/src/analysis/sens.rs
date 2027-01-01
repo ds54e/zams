@@ -606,6 +606,7 @@ fn transient(
     emit_dir: Option<&str>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("transient sens requires a .tran card")?;
+    deck.check_transient_adjoint("tran-sens")?;
     if deck.uic {
         return Err(
             "transient sens requires DC initialization and does not support UIC or Spectre skipdc=yes"
