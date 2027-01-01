@@ -251,6 +251,7 @@ impl Circuit {
             }
         }
         start.run_inputs = Some(Arc::new(RunInputs {
+            diode_dc: None,
             editing: None,
             switches: start.switches.clone(),
             drivers: start.drivers.clone(),

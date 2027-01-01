@@ -606,18 +606,21 @@ impl Circuit {
         driven
     }
 
+    pub(super) fn supply_branches(&self) -> impl Iterator<Item = (Node, Node, Node)> + '_ {
+        let sources = self.startup_voltage_sources().map(|(law, _)| {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            (law.row, p, n)
+        });
+        sources.chain(self.ideal_jumpers())
+    }
+
     // Each pinned rail maps to its branch current and the next node toward ground.
     pub(crate) fn pinned_supply_branches(&self) -> BTreeMap<usize, (usize, Node)> {
-        let c = &self.core;
         // Orient each independent voltage tree toward ground. A change at
         // a pinned junction flows into its supply (possibly a zero-volt
         // meter), never sideways into another load on that rail.
         let mut edges = BTreeMap::<Node, Vec<_>>::new();
-        let sources = self.startup_voltage_sources().map(|(law, _)| {
-            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
-            (law.row, p, n)
-        });
-        for (row, p, n) in sources.chain(self.ideal_jumpers()) {
+        for (row, p, n) in self.supply_branches() {
             edges.entry(p).or_default().push((n, row.0));
             edges.entry(n).or_default().push((p, row.0));
         }

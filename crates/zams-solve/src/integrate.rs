@@ -3075,6 +3075,9 @@ impl Simulator {
             circuit.prepare_evolution(&x)?;
         }
         let x: Arc<[f64]> = x.into();
+        if dc && config.noise_seed().is_none() {
+            circuit.remember_diode_dc(&x);
+        }
         if !circuit.channels.is_empty() {
             let tolerances = circuit.newton_tolerances();
             for channel in Arc::make_mut(&mut circuit.channels) {

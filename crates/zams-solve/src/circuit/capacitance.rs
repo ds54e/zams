@@ -52,11 +52,7 @@ impl Circuit {
     ) -> impl Iterator<Item = usize> {
         let dim = self.core.init.len();
         let mut sets = Components::new(dim + 1);
-        let sources = self.startup_voltage_sources().map(|(law, _)| {
-            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-            (law.row, p, n)
-        });
-        for (row, p, n) in sources.chain(self.ideal_jumpers()) {
+        for (row, p, n) in self.supply_branches() {
             if include(row) {
                 sets.join(p.0.min(dim), n.0.min(dim));
             }

@@ -7586,6 +7586,56 @@ C1 n60 0 100u
     Ok(())
 }
 
+#[test]
+fn issue_2242_stationary_string_allows_independent_rc_discharge() -> Result<()> {
+    let c = crate::parse_netlist(
+        "Istring 0 top 1
+D1 top mid upper
+Ctop top 0 1p
+.model upper d(is=1e-14 cjo=1p tt=1n)
+D2 mid 0 dm
+.model dm d(is=1e-14 rs=1 cjo=1p tt=1n)
+Vref ref 0 1048576
+I1 ref out 8
+I2 out ref 8
+R1 out ref 1073741824
+C1 out ref 9.094947017729282e-13",
+    )?;
+    let out = c.node("out").unwrap().0;
+    let reference = c.node("ref").unwrap().0;
+    let run = |workers| -> Result<_> {
+        let sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                osdi_workers: workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let c = &sim.circuit;
+        let mut x = sim.x.to_vec();
+        let precharge = 2_f64.powi(-13);
+        x[out] = x[reference] + precharge;
+        // The two 8 A sources cancel exactly. With h = RC, backward Euler
+        // must halve the differential voltage despite the large common mode.
+        let h = 2_f64.powi(-10);
+        let history: Vec<_> = c.charges(&x)?.into_iter().map(|q| q / h).collect();
+        // A predictor can also land back at DC with the same charged history.
+        let mut states = Vec::new();
+        for guess in [&x[..], &sim.x[..]] {
+            let (y, _) = c.stage(h, guess, h.recip(), &history, &Backend::Auto)?;
+            assert_eq!(y[out] - y[reference], precharge / 2.);
+            states.extend(y.into_iter().map(f64::to_bits));
+        }
+        Ok(states)
+    };
+    let serial = run(1)?;
+    assert_eq!(serial, run(4)?);
+    assert_eq!(serial, run(8)?);
+    Ok(())
+}
+
 fn diode_samples(
     deck: &str,
     times: &[f64],
@@ -7831,8 +7881,25 @@ Iload a 0 pwl(0 0 1.0000006u 0 1.000001u 1m)
 .tran 1u 2u
 .end"
     );
+    check_gate_supply_current_lte(&deck)
+}
+
+#[test]
+fn issue_2255_fold_keeps_resistively_driven_gate_current_lte() -> Result<()> {
+    let trigger = SCHMITT_FOLD.replace("vi a 0", "vi drive 0");
+    let deck = format!(
+        "{trigger}
+Rg drive a 1k
+Iload drive 0 pwl(0 0 1.0000006u 0 1.000001u 1m)
+.tran 1u 2u
+.end"
+    );
+    check_gate_supply_current_lte(&deck)
+}
+
+fn check_gate_supply_current_lte(deck: &str) -> Result<()> {
     let run = |workers| -> Result<_> {
-        let (mut sim, _) = convergence_run(&deck, Method::Trapezoidal, workers)?;
+        let (mut sim, _) = convergence_run(deck, Method::Trapezoidal, workers)?;
         sim.advance(1e-6)?;
         let out = sim.circuit.node("o").unwrap().0;
         let i = sim.circuit.branch("vi").unwrap().0;

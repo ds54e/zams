@@ -6185,6 +6185,7 @@ enum ModalReduction {
 // These are COW handles, never a link to a previous workspace or trajectory.
 #[derive(Clone, Debug)]
 pub(crate) struct RunInputs {
+    diode_dc: Option<Arc<[f64]>>,
     editing: Option<InputEdit>,
     switches: Arc<[Switch]>,
     drivers: Drivers,
@@ -17431,6 +17432,22 @@ impl Circuit {
             })
     }
 
+    // Both the component walk and the supply walk must use current paths.
+    // MOS1 gates and linear controls only sense voltage or current. Explicit
+    // KVL currents belong to the output pair, including for dependent laws.
+    fn visit_fold_paths(&self, mut visit: impl FnMut(&[Node])) {
+        use circuit_components::Stamp;
+        self.visit_connections(|stamp, pins| match (stamp, pins) {
+            (Stamp::Device(_), &[d, _, s, b]) => visit(&[d, s, b]),
+            (Stamp::Linear(_), _) => visit(&pins[..2]),
+            _ => visit(pins),
+        });
+        for law in &self.core.kvl {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            visit(&[p, n, law.row]);
+        }
+    }
+
     // A prescribed rail can feed several independent latches. Cut at
     // those rails and at stored states, whose history must survive the
     // recovery. Only use the frozen equilibrium on the failing island.
@@ -17445,11 +17462,17 @@ impl Circuit {
             return None;
         }
         let dim = c.init.len();
-        let independent = self.unobserved_voltage_laws(true).ok()?;
+        let mut independent = self.unobserved_voltage_laws(true).ok()?;
+        // Jumpers have a KVL row too. Keep the veto on sensed currents.
+        let mut owners = None;
+        for (row, _, _) in self.ideal_jumpers() {
+            independent[row.0] =
+                owners.get_or_insert_with(|| self.exclusive_branches())[row.0].is_some();
+        }
         let mut rails = self.pinned_supply_branches();
         let interior = |i| !rails.contains_key(&i) && !self.has_charge_storage(i);
         let mut sets = circuit_components::Components::new(dim);
-        self.visit_connections(|_, pins| {
+        self.visit_fold_paths(|pins| {
             let mut rows = pins.iter().filter(|p| **p != GROUND && interior(p.0));
             if let Some(first) = rows.next() {
                 for pin in rows {
@@ -17457,6 +17480,18 @@ impl Circuit {
                 }
             }
         });
+        // A cross-coupled latch needs both drains reseeded together.
+        // Match reciprocal outputs without following one-way gate feeds.
+        let mut controls = BTreeSet::new();
+        for (_, m) in &c.mos1_group {
+            let [d, g, ..] = m.terminals;
+            if d != GROUND && g != GROUND && interior(d.0) && interior(g.0) {
+                controls.insert((d, g));
+                if controls.contains(&(g, d)) {
+                    sets.join(d.0, g.0);
+                }
+            }
+        }
         let &(failed, _) = evidence
             .residual
             .entries
@@ -17470,13 +17505,9 @@ impl Circuit {
         }
         let mut rows: Vec<_> = (0..dim).filter(|&i| affected(Node(i))).collect();
         // Follow each supply path toward ground once, including series meters.
-        // An insulated MOS1 gate controls the channel but draws no current.
-        self.visit_connections(|stamp, pins| {
+        self.visit_fold_paths(|pins| {
             if pins.iter().copied().any(&mut affected) {
-                for (index, mut pin) in pins.iter().copied().enumerate() {
-                    if index == 1 && matches!(stamp, circuit_components::Stamp::Device(_)) {
-                        continue;
-                    }
+                for mut pin in pins.iter().copied() {
                     while let Some((branch, parent)) = rails.remove(&pin.0) {
                         if !independent[branch] {
                             break;
@@ -19118,11 +19149,37 @@ impl Circuit {
         (a + b).abs() < a.abs().min(b.abs())
     }
 
+    // Constant drives alone do not rule out discharge. Only an unclamped
+    // DC solve establishes the starting equilibrium for all stored states.
+    pub(crate) fn remember_diode_dc(&mut self, x: &Arc<[f64]>) {
+        if self.has_diffusion()
+            && self.core.only_diode_charges
+            && self.core.diodes.iter().any(|d| d.series_resistor.is_some())
+            && self.dc_clamps().is_empty()
+            && !self.initial_source_jump()
+            && self.transitions.is_empty()
+            && self.core.norton_ports.is_empty()
+            && !self.has_delay_history()
+            && self.autonomous_after(0.)
+        {
+            if let Some(inputs) = &mut self.run_inputs {
+                Arc::make_mut(inputs).diode_dc = Some(x.clone());
+            }
+        }
+    }
+
     // Solving a rounded zero KCL can move a weakly anchored series string
     // and excite its outer plates. Keep the incoming bias only if both the
     // static flow and transient correction RHS are at roundoff on every row.
     // The ordinary update check and unlimited restamp still apply.
-    fn stationary_diode_string(&self, t: f64, x: &[f64], eq: Equation, w: &mut Workspace) -> bool {
+    fn stationary_diode_string(
+        &self,
+        t: f64,
+        x: &[f64],
+        y: &[f64],
+        eq: Equation,
+        w: &mut Workspace,
+    ) -> bool {
         let Equation::Transient(_, history) = eq else {
             return false;
         };
@@ -19133,6 +19190,7 @@ impl Circuit {
             || !self.drivers.is_empty()
             || !self.switches.is_empty()
             || !self.autonomous_after(0.)
+            || self.run_inputs.as_ref().and_then(|r| r.diode_dc.as_deref()) != Some(x)
         {
             return false;
         }
@@ -19148,6 +19206,11 @@ impl Circuit {
         self.physical_flow_into(t, x, DcTerms::CLEAN, true, None, None, flow);
         let eps = 64. * f64::EPSILON;
         (0..x.len()).all(|i| {
+            // Even a predictor equal to DC can carry a different charge
+            // history. Keep every correction to independent storage.
+            if self.has_charge_storage(i) && !self.device_storage(i) && x[i] != y[i] {
+                return false;
+            }
             // Include the voltages before subtraction in explicit KVL rows.
             let scale = c
                 .g
@@ -23918,7 +23981,7 @@ impl Circuit {
                     && !w.limited
                     && x == guess
                     && self.small_update(x, &y)
-                    && self.stationary_diode_string(t, x, eq, w)
+                    && self.stationary_diode_string(t, x, &y, eq, w)
                 {
                     y.copy_from_slice(x);
                 }
@@ -27623,6 +27686,57 @@ My y x 0 0 nm
             assert_eq!(c.fold_rows(&failure).unwrap(), expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn issue_2255_jumpered_supply_separates_latches() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vdd raw 0 1.2
+Rwire raw vdd 0
+Ra vdd a 10k
+Rb vdd b 10k
+Ma a b 0 0 nm
+Mb b a 0 0 nm
+Rx vdd x 10k
+Ry vdd y 10k
+Mx x y 0 0 nm
+My y x 0 0 nm
+.model nm nmos (vto=0.4 kp=1m)",
+        )?;
+        let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap().0);
+        let wire = c.named_resistor("rwire").unwrap().3.unwrap();
+        let mut expected = vec![a, b, wire.0, c.branch("vdd").unwrap().0];
+        expected.sort_unstable();
+        assert_eq!(c.fold_rows(&fold_failure(a)).unwrap(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2255_fold_excludes_controlled_source_inputs() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vi drive 0 0
+Rg drive sense 1k
+G1 a 0 sense 0 1m
+E1 a out drive 0 1
+Ro out 0 10k
+Ma a a 0 0 nm
+.model nm nmos (vto=0.4 kp=1m)",
+        )?;
+        let [a, out] = ["a", "out"].map(|name| c.node(name).unwrap().0);
+        let mut expected = vec![a, out, c.branch("e1").unwrap().0];
+        expected.sort_unstable();
+        assert_eq!(c.fold_rows(&fold_failure(a)).unwrap(), expected);
+        Ok(())
+    }
+
+    fn fold_failure(row: usize) -> StageFailure {
+        StageFailure {
+            cause: error("Newton iteration limit"),
+            evidence: Some(Box::new(NewtonEvidence {
+                residual: TopFive::from_scores([(row, 1.)].into_iter()),
+                ..Default::default()
+            })),
+        }
     }
 
     #[test]
