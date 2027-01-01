@@ -1071,11 +1071,15 @@ impl ShootingMesh {
             for (v, s) in rhs.iter_mut().zip(&scale) {
                 *v /= s;
             }
-            let dx = krylov.solve(
+            // A stiff link can lose digits on a fresh tangent product.
+            // As in event shooting, allow an inexact direction only after
+            // a full restart stalls. The nonlinear replay checks closure.
+            let dx = krylov.solve_with_stall_limit(
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
                 NEWTON_RTOL,
                 restart,
+                1e-5,
                 |v, out| {
                     for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
                         *x = v * s;
@@ -1221,13 +1225,16 @@ impl ShootingMesh {
         // The last stage maps the charge defect to a consistent state update,
         // including the algebraic voltages and currents dependent on that charge.
         last.last.lu.solve(&mut dq, &mut left.r);
-        if self.constant_pencil.is_some() {
-            // The integrated defect is needed for modes near +1. A fast
-            // feedback loop instead forgets earlier stage roundoff, which
-            // the last LU alone can turn into a large idle branch current.
-            // Keep the measured endpoint drift intact and propagate only
-            // the defect: (I-Phi)^-1 Phi = (I-Phi)^-1 - I retains the
-            // full slow-mode amplification without the direct feedthrough.
+        // The integrated defect is needed for modes near +1. A fast
+        // feedback loop instead forgets earlier stage roundoff, which
+        // the last LU alone can turn into a large idle branch current.
+        // Keep the measured endpoint drift intact and propagate only
+        // the defect: (I-Phi)^-1 Phi = (I-Phi)^-1 - I retains the
+        // full slow-mode amplification without the direct feedthrough.
+        // In a varying pencil with coupled windings the defect also
+        // contains the integrated loop flux. Preserve its direct correction
+        // so a dissipative period cannot mask a flux constraint error.
+        if self.constant_pencil.is_some() || !(0..dq.len()).any(|i| c.has_mutual_flux(i)) {
             self.product_into(&mut dq, false, sweep);
         }
         axpy(drift, 1., &dq);

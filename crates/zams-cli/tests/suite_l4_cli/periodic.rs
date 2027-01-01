@@ -596,3 +596,70 @@ Rd out 0 100
         assert!((orbit.last().unwrap()[1] - 0.10244163).abs() < 1e-6);
     }
 }
+
+#[test]
+fn pss_2245_isolated_return_preserves_rectifier_and_clipper() {
+    for (deck, reference) in [
+        (
+            "half-wave rectifier on a floating source, return tied to ground by Ri
+V1 a b sin(0 5 1meg)
+D1 a d dm
+C1 d b 1n
+R1 d b 1k
+Ri b 0 1k
+.model dm d is=1e-9 rs=1 cjo=10p
+.tran 2n 4u
+.end",
+            2.21515,
+        ),
+        (
+            "diode clipper on a floating source, return tied to ground by Ri
+V1 a b sin(0 1 1meg)
+R1 a d 100
+D1 d b dm
+C1 d b 100p
+Ri b 0 1k
+.model dm d is=1e-14
+.tran 2n 4u
+.end",
+            -0.0625851,
+        ),
+    ] {
+        for r in ["30", "1k", "1meg"] {
+            let text = deck.replace("Ri b 0 1k", &format!("Ri b 0 {r}"));
+            let (_, orbit) = rows(repeatable_pss(&text, "1u", "v(d,b)", &[]));
+            assert!((orbit.last().unwrap()[1] - reference).abs() < 5e-6);
+        }
+    }
+}
+
+#[test]
+fn pss_2379_resolves_the_slow_coupling_and_bypass_modes() {
+    let deck = "common-emitter amplifier, 10 MHz, 1 mV
+.model n npn(is=1e-15 bf=150 vaf=80 rb=50 re=0.5 rc=5 cje=5p cjc=2p tf=300p)
+.param cc=1u ce=10u
+Vcc vcc 0 12
+Vin in 0 SIN(0 1m 10meg) AC 1m
+Rs in s 600
+C1 s b {cc}
+R1 vcc b 68k
+R2 b 0 12k
+Rc vcc c 1k
+Re e 0 1k
+Ce e 0 {ce}
+Q1 c b e n
+C3 c out {cc}
+Rl out 0 600
+.tran 0.5n 100n
+.hb 10meg 9
+.ac lin 1 10meg 10meg
+.end";
+    for step in ["0.1n", "0.25n", "0.5n", "1n"] {
+        let text = deck.replace(".tran 0.5n", &format!(".tran {step}"));
+        let (_, orbit) = rows(repeatable_pss(&text, "100n", "v(out)", &[]));
+        // Independent Poincare seam and 10 MHz AC fundamental.
+        assert!((orbit.last().unwrap()[1] - 0.0059788).abs() < 1e-6);
+        let peak = orbit.iter().map(|r| r[1].abs()).fold(0., f64::max);
+        assert!((peak - 0.0079314).abs() < 3e-5);
+    }
+}
