@@ -240,9 +240,9 @@ fn bsim_parameter(key: &str) -> bool {
         wlodku0 llodvth wlodvth stk2 steta0 lodeta0 web wec kvth0we k2we ku0we scref wpemod
         noia noib noic em ef af kf tnoia tnoib rnoia rnoib ntnoi lintnoi paramchk mtrlmod
         cvchargemod gidlclamp cdsc cdscb cdscd cit nfactor vsat at a0 ags a1 a2 keta ketac
-        mult_i mult_q kt1 kt1l kt2 jtss jtsd jtssws jtsswd jtsswgs jtsswgd njts njtssw njtsswg
-        xtss xtsd xtssws xtsswd xtsswgs xtsswgd tnjts tnjtssw tnjtsswg vtss vtsd
-        vtssws vtsswd vtsswgs vtsswgd jtweff";
+        mult_i mult_q kt1 kt1l kt2 jtss jtsd jtssws jtsswd jtsswgs jtsswgd
+        njts njtsd njtssw njtsswd njtsswg njtsswgd xtss xtsd xtssws xtsswd xtsswgs xtsswgd
+        tnjts tnjtsd tnjtssw tnjtsswd tnjtsswg tnjtsswgd vtss vtsd vtssws vtsswd vtsswgs vtsswgd jtweff";
     static KEYS: std::sync::LazyLock<std::collections::HashSet<&str>> =
         std::sync::LazyLock::new(|| REAL.split_ascii_whitespace().collect());
     KEYS.contains(key)
