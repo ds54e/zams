@@ -609,8 +609,14 @@ fn execute(
                 .iter()
                 .map(|t| &t.points)
                 .eq(snapshots.iter().map(|t| &t.points))
+            // The new plan already passed validation on its own grids. Only
+            // rescore if the saved grids also cover every requested mask.
+            // A missing breakpoint needs the normal fingerprint/rebuild path.
+            && s.tests
+                .iter()
+                .zip(&saved)
+                .all(|(test, snapshot)| test.validate_grids(snapshot).is_ok())
         {
-            // Keep the solved grids when a report-only mask drops breakpoints.
             if let Some(readers) = storage::complete_readers(dir, s, &saved)? {
                 validate_spec_inputs(s, &saved)?;
                 for t in &s.tests {

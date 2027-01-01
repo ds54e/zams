@@ -10151,3 +10151,62 @@ C1 out 0 100p ic=0.5
         assert_ne!(dc[0], dc[1]);
     }
 }
+
+#[test]
+fn study_resume_rebuilds_only_for_unsolved_mask_frequencies() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC noise
+.subckt cell in out
+R1 in out {agauss(1k,10,1)}
+C1 out 0 1n
+.ends
+Vin in 0 dc 0 ac 1
+Xdut in out cell
+.noise v(out) Vin dec 2 1k 1meg
+.end
+",
+    )
+    .unwrap();
+    let plan = |mask: &str| {
+        let manifest = r#"{"schema":"zams.study/1","seed":1,"runs":4,"dut":"xdut","tests":[
+ {"name":"n","netlist":"rc.sp","analysis":"noise",
+  "capture":[{"name":"psd","kind":"psd","probe":"output_psd","unit":"V^2/Hz"}],
+  "calc":[{"name":"m","op":"mask","input":"psd","unit":"V^2/Hz","mask":MASK}]}],
+ "specs":[{"name":"mask","test":"n","calc":"m","min":0}]}"#;
+        fs::write(f.0.join("s.json"), manifest.replace("MASK", mask)).unwrap();
+    };
+    let run = |out: &str, threads: &str, resume: bool, solved: usize| {
+        let mut args = vec!["study", "run", "s.json", "--out", out, "--threads", threads];
+        if resume {
+            args.push("--resume");
+        }
+        let result = f.run(&args);
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(&format!("solved_chunks={solved} ")),
+            "{result:?}"
+        );
+        (
+            result.stdout,
+            fs::read(f.0.join(out).join("tests/n/trials.zlg")).unwrap(),
+        )
+    };
+    plan("[[1000,-160],[1e6,-160]]");
+    run("A", "1", false, 1);
+    plan("[[1000,-160],[20000,-160],[1e6,-165]]");
+    let report = f.run(&["study", "report", "A", "--specs", "s.json"]);
+    assert!(String::from_utf8_lossy(&report.stderr).contains("unsolved breakpoint"));
+    let rebuilt = run("A", "1", true, 1);
+    assert!(String::from_utf8_lossy(&rebuilt.0).contains(r#""worst_margin":7.175"#));
+    assert_eq!(rebuilt, run("A", "1", true, 0));
+    assert_eq!(rebuilt, run("B", "4", false, 1));
+    assert_eq!(rebuilt, run("C", "8", false, 1));
+    plan("[[1000,-160],[1e6,-165]]");
+    assert_eq!(rebuilt.1, run("A", "4", true, 0).1);
+    plan("[[1000,-160],[20000,-161],[1e6,-165]]");
+    assert_eq!(rebuilt.1, run("A", "8", true, 0).1);
+    plan("[[1000,-160],[30000,-161],[1e6,-165]]");
+    assert_eq!(run("A", "8", true, 1), run("D", "1", false, 1));
+}
