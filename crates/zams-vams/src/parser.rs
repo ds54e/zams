@@ -26,7 +26,14 @@ pub(crate) fn parse_typed_source(src: &str) -> Result<SourceFile, Vec<Diagnostic
 }
 
 fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
-    let tokens = tokenize(src)?;
+    parse_tokens(src, typed, tokenize(src)?)
+}
+
+pub(crate) fn parse_osdi(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
+    parse_tokens(src, false, crate::lexer::tokenize_osdi(src)?)
+}
+
+fn parse_tokens(src: &str, typed: bool, tokens: Vec<Token>) -> Result<SourceFile, Vec<Diagnostic>> {
     // Validate before parsing, including tokens in ranges the emission
     // parser skips. The standard electrical access functions are built in.
     for token in &tokens {

@@ -111,7 +111,7 @@ pub fn compile_vams_for_osdi(
     src: &str,
     opts: &ElaborateOptions,
 ) -> Result<ElaborationOutput, Vec<Diagnostic>> {
-    let ast = parse_vams(src)?;
+    let ast = parser::parse_osdi(src)?;
     let mut sites = std::collections::BTreeMap::new();
     let mut out = elab::elaborate_inner(&ast, opts, None, Some(&mut sites))?;
     for (feature, span) in sites {
@@ -164,4 +164,33 @@ endmodule"#;
         assert!(d.message.contains("OSDI 0.5"));
     }
     assert_eq!(warnings[0].span.line, 7);
+}
+
+#[test]
+fn osdi_noise_drives_are_private_per_call_and_shared_per_assignment() {
+    let source = r#"`include "constants.vams"
+module amp(inout electrical g,d,amp_$noise0);
+  real w;
+  analog begin
+    w = white_noise(1e-18,"shared");
+    I(g) <+ w;
+    I(d) <+ w;
+    I(d) <+ sqrt(2*`P_Q*abs(V(g))) * white_noise(1.0,"shot");
+    I(d) <+ V(g) * flicker_noise(1e-16,1,"f");
+    I(g) <+ white_noise(1e-20,"direct");
+  end
+endmodule"#;
+    let ir = compile_vams_for_osdi(source, &Default::default())
+        .unwrap()
+        .analog_ir;
+    assert_eq!(ir.internal_nodes.len(), 3);
+    let va = ir.emit_openvaf_va();
+    assert_eq!(va.matches("white_noise(").count(), 3);
+    assert_eq!(va.matches("flicker_noise(").count(), 1);
+    assert!(va.contains("I(g) <+ w;") && va.contains("I(d) <+ w;"));
+    for node in &ir.internal_nodes {
+        assert!(!ir.nodes.contains(node));
+        assert_eq!(va.matches(&format!("I({node})")).count(), 1);
+        assert_eq!(va.matches(&format!("V({node})")).count(), 2);
+    }
 }

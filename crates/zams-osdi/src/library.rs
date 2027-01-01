@@ -638,6 +638,7 @@ pub(crate) struct Model {
     pub layout: crate::arena::Layout,
     pub noise_sources: Vec<(String, OsdiNodePair)>,
     pub noise_nodes: Vec<usize>,
+    pub missing_noise_power: bool,
     pub psp_noise_branch: Option<(usize, usize)>,
     pub spice_rhs_dc: Option<unsafe extern "C" fn(Data, Data, *mut f64, *mut f64)>,
     pub spice_rhs_tran: Option<unsafe extern "C" fn(Data, Data, *mut f64, *mut f64, f64)>,
@@ -1661,6 +1662,7 @@ impl Model {
             let mut reference_nodes = Vec::new();
             let mut only_non_electrical_terminals = d.num_terminals != 0;
             let mut implicit_states = Vec::new();
+            let mut implicit_drives = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
             let mut flow_residual = Vec::new();
@@ -1721,11 +1723,12 @@ impl Model {
                     && node_name
                         .strip_prefix("implicit_equation_")
                         .is_some_and(|index| index.parse::<u32>().is_ok());
-                if dimensionless_equation
-                    && residual_units == Some(b"")
-                    && n.react_residual_off != u32::MAX
-                {
-                    implicit_states.push(i);
+                if dimensionless_equation && residual_units == Some(b"") {
+                    if n.react_residual_off != u32::MAX {
+                        implicit_states.push(i);
+                    } else if n.resist_residual_off == u32::MAX {
+                        implicit_drives.push(i);
+                    }
                 }
                 if matches!(class, SlotClass::Terminal | SlotClass::Internal)
                     && (residual_units.is_none()
@@ -1892,6 +1895,36 @@ impl Model {
                     && !pairs.iter().any(touches)
                     && !noise_sources.iter().any(|(_, p)| touches(p))
             });
+            // Some OpenVAF versions retain the linearized transfer of
+            // a shared or scaled noise call but omit the source itself.
+            // Require a private residual-free dimensionless equation with
+            // just a constant resistive self term and a consumer. The
+            // independent frozen RHS still has to verify every gain.
+            let mut missing_noise_power = false;
+            for i in implicit_drives {
+                if node_class[i] != SlotClass::Internal
+                    || pairs
+                        .iter()
+                        .any(|p| p.node_1 as usize == i || p.node_2 as usize == i)
+                    || !jac
+                        .iter()
+                        .any(|j| j.nodes.node_2 as usize == i && j.nodes.node_1 as usize != i)
+                {
+                    continue;
+                }
+                let mut row = jac.iter().filter(|j| j.nodes.node_1 as usize == i);
+                let Some(diagonal) = row.next() else { continue };
+                let constant = JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST;
+                if row.next().is_none()
+                    && diagonal.nodes.node_2 as usize == i
+                    && diagonal.flags & constant == constant
+                    && diagonal.react_ptr_off == u32::MAX
+                {
+                    missing_noise_power = true;
+                    node_class[i] = SlotClass::SmallSignal;
+                    noise_nodes.push(i);
+                }
+            }
             // A correlated source can drive another residual-free internal
             // equation (for example ddt of the noise voltage). Follow column
             // to row in descriptor space, before any circuit nodes are tied.
@@ -2019,6 +2052,7 @@ impl Model {
                 name: model_name,
                 noise_sources,
                 noise_nodes,
+                missing_noise_power,
                 psp_noise_branch: None,
                 spice_rhs_dc: d.load_spice_rhs_dc,
                 spice_rhs_tran: d.load_spice_rhs_tran,

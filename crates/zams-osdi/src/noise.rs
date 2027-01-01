@@ -94,8 +94,18 @@ pub enum NoiseCapability {
 }
 
 impl Model {
+    pub(crate) fn require_noise_power(&self) -> Result<()> {
+        if self.missing_noise_power {
+            return Err(OsdiError::UnsupportedFeature(format!(
+                "{}: OSDI contains a noise transfer without source power. Rebuild the Verilog-A source with zams pdk compile",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn noise_capability(&self) -> NoiseCapability {
-        if !self.noise_sources.is_empty() && !self.typed_noise {
+        if self.missing_noise_power || (!self.noise_sources.is_empty() && !self.typed_noise) {
             NoiseCapability::Unknown
         } else if self.noise.iter().any(|entry| {
             matches!(

@@ -121,7 +121,11 @@ pub struct Token {
 /// Tokenizes a Verilog-AMS source string into a `Vec<Token>`.
 pub fn tokenize(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let mut lexer = Lexer::new(src);
-    lexer.run()
+    lexer.run(false)
+}
+
+pub(crate) fn tokenize_osdi(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    Lexer::new(src).run(true)
 }
 
 struct Lexer<'a> {
@@ -244,7 +248,8 @@ impl<'a> Lexer<'a> {
         rest.trim().to_owned()
     }
 
-    fn run(&mut self) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    fn run(&mut self, osdi: bool) -> Result<Vec<Token>, Vec<Diagnostic>> {
+        let mut constants = false;
         let mut tokens = Vec::new();
         loop {
             self.skip_ws_and_comments();
@@ -271,7 +276,20 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     let name = self.src[name_start..self.pos].to_string();
+                    // Match the built-in OpenVAF constants header without
+                    // opening an include path or consuming the rest of the law.
+                    if constants && name == "P_Q" {
+                        tokens.push(Token {
+                            kind: TokenKind::Number(1.602_176_462e-19, NumericKind::Real),
+                            span: Span::new(start_line, start_col, start_pos, self.pos),
+                        });
+                        continue;
+                    }
                     let rest = self.directive_args();
+                    if osdi && name == "include" && rest == "\"constants.vams\"" {
+                        constants = true;
+                        continue;
+                    }
                     tokens.push(Token {
                         kind: TokenKind::Directive { name, rest },
                         span: Span::new(start_line, start_col, start_pos, self.pos),

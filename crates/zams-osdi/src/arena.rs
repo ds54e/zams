@@ -3221,6 +3221,7 @@ impl OsdiArena {
         grid: &'g [f64],
     ) -> Result<crate::NoiseTape<'g>> {
         crate::noise::validate_frequency_grid(grid)?;
+        self.model().require_noise_power()?;
         let row = |n| {
             if n == GROUND {
                 Ok(GROUND)
@@ -3406,6 +3407,7 @@ impl OsdiArena {
         band: Option<(f64, f64)>,
     ) -> Result<crate::WhiteNoiseSample> {
         let desc = self.model();
+        desc.require_noise_power()?;
         if !desc.noise_sources.is_empty() && !desc.typed_noise {
             return Err(OsdiError::UnsupportedFeature(
                 "white noise requires OSDI 0.4 noise types".into(),

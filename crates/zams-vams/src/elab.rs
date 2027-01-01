@@ -450,6 +450,7 @@ pub(crate) fn elaborate_inner(
     }
     let integers = IntegerHelpers::new(&prefix);
     let mut ctx = ElabContext {
+        noise: &crate::ir::NoiseDrives::new(&prefix),
         osdi,
         typed,
         typed_nodes: NodeIndex::default(),
@@ -788,6 +789,7 @@ enum ElabStep<'a> {
 }
 
 struct ElabContext<'a> {
+    noise: &'a crate::ir::NoiseDrives,
     osdi: Option<&'a mut BTreeMap<&'static str, Span>>,
     typed: Option<&'a mut TypedAnalogIr>,
     typed_nodes: NodeIndex,
@@ -902,6 +904,7 @@ impl<'a> ElabContext<'a> {
                 // Instance overrides refer to the caller's parameters,
                 // while defaults refer to earlier declarations here.
                 let scope = EmitScope {
+                    noise: None,
                     integers: self.integers,
                     variables: &Default::default(),
                     wide_params: &wide_params,
@@ -987,6 +990,7 @@ impl<'a> ElabContext<'a> {
             self.structure.mark_bounds(m, &param_bindings);
         }
         let emit_scope = EmitScope {
+            noise: None,
             integers: self.integers,
             variables: &module.variables,
             wide_params: &wide_params,
@@ -1163,7 +1167,10 @@ impl<'a> ElabContext<'a> {
                 )
             } else {
                 lower_stmt(
-                    scope,
+                    EmitScope {
+                        noise: self.osdi.as_ref().map(|_| self.noise),
+                        ..scope
+                    },
                     &body,
                     &mut |access| {
                         let local_pair =

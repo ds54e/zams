@@ -362,3 +362,81 @@ endmodule"#
     )
     .unwrap();
 }
+
+#[test]
+fn issue_2249_shared_and_modulated_noise_keep_their_transfer_and_power() {
+    let Some(bin) = super::openvaf_compiler() else {
+        return;
+    };
+    let f = Fixture::new();
+    // Two 1k resistors see transimpedances of 2500 and 500 ohms.
+    let thermal = 4. * 1.380649e-23 * 300.15 / 1000. * (2500. * 2500. + 500. * 500.);
+    for (law, extra) in [
+        (
+            r#"w=white_noise(1e-18,"w"); I(g)<+w; I(d)<+w;"#,
+            2000. * 2000. * 1e-18,
+        ),
+        (
+            r#"I(d)<+sqrt(2*`P_Q*1e-2*abs(V(g)))*white_noise(1.0,"s");"#,
+            500. * 500. * 2. * 1.602176462e-19 * 1e-2 * 0.05,
+        ),
+        (
+            r#"I(d)<+V(g)*flicker_noise(1e-16,1,"f");"#,
+            500. * 500. * 0.05 * 0.05 * 1e-16 / 1000.,
+        ),
+    ] {
+        let source = format!(
+            r#"`include "constants.vams"
+`include "disciplines.vams"
+module amp(g,d); inout g,d; electrical g,d; real w;
+analog begin
+  I(g)<+1e-3*V(g);
+  I(d)<+1e-3*V(d)+1e-2*V(g);
+  {law}
+end
+endmodule"#
+        );
+        assert!(f.compile_osdi("dut", &source));
+        let lib = f.success(&["compile", "dut.va", "--openvaf-bin", bin.to_str().unwrap()]);
+        for (model, path) in [("amp", "dut.osdi"), ("amp_analog", lib.trim())] {
+            let deck = |analysis: &str| {
+                fs::write(f.0.join("bench.sp"),format!(
+                "noise\n.model mm {model}\nV1 x 0 DC 0.1 AC 1\nRg x g 1k\nN1 g d mm\nRd d 0 1k\n{analysis}\n.end"
+            )).unwrap()
+            };
+            deck(".op");
+            let (dc, _) =
+                f.identical_traces(&["dc", "bench.sp", "--probe", "v(d)", "--osdi", path]);
+            assert_eq!(dc.lines().nth(1), Some("-0.25"));
+            deck(".noise v(d) V1 lin 1 1k 1k");
+            let args = ["noise", "bench.sp", "--osdi", path];
+            // OpenVAF builds that drop the source provide no recoverable
+            // power. Never report just the resistors for those binaries.
+            if model == "amp" {
+                let run = f.run(&args);
+                if !run.status.success() {
+                    assert!(
+                        String::from_utf8_lossy(&run.stderr).contains("without source power"),
+                        "{run:?}"
+                    );
+                    continue;
+                }
+            }
+            let (noise, _) = f.identical_traces(&args);
+            let psd = noise
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!(
+                (psd - thermal - extra).abs() < 1e-9 * (thermal + extra),
+                "{law} {psd:e} vs {:e}",
+                thermal + extra
+            );
+        }
+    }
+}

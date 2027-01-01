@@ -311,6 +311,7 @@ fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments:
 
 #[derive(Clone, Copy)]
 pub(crate) struct EmitScope<'a> {
+    pub noise: Option<&'a NoiseDrives>,
     pub integers: &'a IntegerHelpers,
     pub variables: &'a crate::analog::Variables,
     pub wide_params: &'a BTreeSet<&'a str>,
@@ -407,6 +408,48 @@ impl ResolvedBranch {
     }
 }
 
+// A noise call used as a value needs its own injection row. Otherwise
+// OpenVAF can emit only its transfer column and discard the PSD. Bind
+// each call once, at the statement that evaluates its power, so every
+// later use of the assigned variable sees the same random process.
+#[derive(Default)]
+pub(crate) struct NoiseDrives {
+    prefix: String,
+    next: std::cell::Cell<usize>,
+    pending: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl NoiseDrives {
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..Self::default()
+        }
+    }
+
+    fn bind(&self, call: String) -> String {
+        let index = self.next.get();
+        self.next.set(index + 1);
+        let name = format!("{}_$noise{index}", self.prefix);
+        self.pending.borrow_mut().push((name.clone(), call));
+        format!("V({name})")
+    }
+
+    fn emit(&self, nodes: &mut BTreeSet<String>, elements: &mut Vec<AnalogElement>) {
+        for (name, call) in self.pending.borrow_mut().drain(..) {
+            nodes.insert(name.clone());
+            elements.push(AnalogElement::BehavioralContrib {
+                instance: name.clone(),
+                kind: AccessKind::Current,
+                branch: None,
+                rhs: format!("V({name}) - {call}"),
+                p: name,
+                n: "0".into(),
+            });
+        }
+    }
+}
+
 pub(crate) fn lower_stmt(
     scope: EmitScope<'_>,
     stmt: &AnalogStmt,
@@ -415,6 +458,12 @@ pub(crate) fn lower_stmt(
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
     let (inst_prefix, params) = (scope.instance, scope.params);
+    // Keep injected equations at the original evaluation site. A node
+    // stamped in only one arm of a conditional could float in the other.
+    let plain = EmitScope {
+        noise: None,
+        ..scope
+    };
     let mut node = |branch: &BranchAccess| {
         let resolved = resolve(branch)?;
         if resolved.p != resolved.n || resolved.name.is_some() {
@@ -433,6 +482,7 @@ pub(crate) fn lower_stmt(
             }
         }
         AnalogStmt::Event { event, body, .. } => {
+            let scope = plain;
             let values = event.resolve_arguments(Some(params))?;
             let arguments = |args: &[Option<&Expr>]| {
                 args.iter()
@@ -491,6 +541,7 @@ pub(crate) fn lower_stmt(
             else_branch,
             ..
         } => {
+            let scope = plain;
             let condition = render_expr(cond, &mut node, scope)?.text;
             let mut yes = Vec::new();
             let mut no = Vec::new();
@@ -536,7 +587,11 @@ pub(crate) fn lower_stmt(
                     rhs = &negated;
                 }
             }
-            let rendered = format_expr(rhs, &mut node, scope)?;
+            // Bare noise calls already have an injection row. Only a
+            // value used in an expression needs a private transfer node.
+            let direct = matches!(rhs, Expr::Call { name, .. }
+                if matches!(name.as_str(), "white_noise" | "flicker_noise" | "transition"));
+            let rendered = format_expr(rhs, &mut node, if direct { plain } else { scope })?;
             if let Expr::Call { name, args, span } = rhs {
                 if name == "transition" && lhs.kind == AccessKind::Voltage {
                     let (delay, tr, tf) = transition_timing(args, *span, params)?;
@@ -546,7 +601,7 @@ pub(crate) fn lower_stmt(
                         p: target.p,
                         n: target.n,
                         rhs: rendered,
-                        target: format_expr(&args[0], &mut node, scope)?,
+                        target: format_expr(&args[0], &mut node, plain)?,
                         delay,
                         tr,
                         tf,
@@ -555,7 +610,7 @@ pub(crate) fn lower_stmt(
                 }
             }
 
-            if let Some(elem) = try_lower_primitive(
+            let primitive = try_lower_primitive(
                 inst_prefix,
                 lhs.kind,
                 &target,
@@ -563,7 +618,11 @@ pub(crate) fn lower_stmt(
                 &rendered,
                 &mut node,
                 params,
-            ) {
+            );
+            if let Some(noise) = scope.noise {
+                noise.emit(nodes, elements);
+            }
+            if let Some(elem) = primitive {
                 elements.push(elem);
             } else {
                 elements.push(AnalogElement::BehavioralContrib {
@@ -578,11 +637,14 @@ pub(crate) fn lower_stmt(
         }
         AnalogStmt::SystemTask(call) => {
             elements.push(AnalogElement::SystemTask {
-                call: format_expr(call, &mut node, scope)?,
+                call: format_expr(call, &mut node, plain)?,
             });
         }
         AnalogStmt::Assign { lhs, rhs, .. } => {
             let mut value = format_expr(rhs, &mut node, scope)?;
+            if let Some(noise) = scope.noise {
+                noise.emit(nodes, elements);
+            }
             if scope.variables[lhs] == NumericKind::Integer && !rhs.is_i32_literal() {
                 value = scope.integers.store(&value);
             }
@@ -1297,7 +1359,12 @@ fn render_expr(
                 })
                 .collect::<Result<_, _>>()?;
             let call = format!("{name}({})", rendered.join(", "));
-            if name == "analysis" {
+            if let Some(noise) = scope
+                .noise
+                .filter(|_| matches!(name.as_str(), "white_noise" | "flicker_noise"))
+            {
+                noise.bind(call)
+            } else if name == "analysis" {
                 kind = NumericKind::Integer;
                 call
             } else {
