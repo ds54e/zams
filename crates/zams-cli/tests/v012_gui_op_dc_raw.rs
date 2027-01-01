@@ -12,6 +12,129 @@ mod bsim4;
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
 
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+#[test]
+fn cli_osdi_duplicate_providers_name_both_paths_before_binding() -> Result<()> {
+    let dir = native::build_dir();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_compat.c");
+    for (file, stride) in [
+        ("first.osdi", "-DSTRIDE=352"),
+        ("second.osdi", "-DSTRIDE=360"),
+    ] {
+        native::compile(&source, &dir.join(file), &["-DMINOR=4", stride]);
+    }
+    fs::write(
+        dir.join("bias.sp"),
+        "collision\n.model r1 resistor\nN1 d 0 r1\nVd d 0 1\n.end\n",
+    )?;
+    for args in [["op", "bias.sp"], ["pdk", "inspect"]] {
+        let run = |last: &str| {
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args(args)
+                .args(["--osdi", "first.osdi", "--osdi", last])
+                .output()
+        };
+        let same = run("./first.osdi")?;
+        assert!(same.status.success(), "{same:?}");
+        let other = run("./first.osdi,second.osdi")?;
+        assert!(!other.status.success());
+        let stderr = String::from_utf8(other.stderr)?;
+        let (_, diagnostic) = stderr
+            .split_once("duplicate OSDI descriptor")
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(
+            diagnostic.contains("resistor")
+                && diagnostic.contains("first.osdi")
+                && diagnostic.contains("second.osdi"),
+            "{diagnostic}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_osdi_sg13g2_mixed_corner_cards_if_present() -> Result<()> {
+    let root = osdi_dir::osdi_dir();
+    let models = root.join("pdk_models/ihp-sg13g2-models/models");
+    let libs = ["psp103", "r3_cmc", "mosvar", "vbic_1p3"]
+        .map(|name| root.join("osdi").join(format!("{name}.osdi")));
+    let corners = [
+        ("MOSlv", "mos_tt"),
+        ("RES", "res_typ"),
+        ("MOShv", "mos_tt"),
+        ("HBT", "hbt_typ"),
+    ];
+    let mut deck = String::from("* SG13G2 mixed bias\n");
+    for (name, corner) in corners {
+        let path = models.join(format!("corner{name}.lib"));
+        if !path.is_file() {
+            eprintln!("Skipping mixed SG13G2 corners, missing {}", path.display());
+            return Ok(());
+        }
+        deck.push_str(&format!(
+            ".lib \"{}\" {corner}\n",
+            zams_api::clean_canonicalize(&path)?.display()
+        ));
+    }
+    if let Some(path) = libs.iter().find(|p| !p.is_file()) {
+        eprintln!("Skipping mixed SG13G2 corners, missing {}", path.display());
+        return Ok(());
+    }
+    deck.push_str(
+        "Vd d 0 1
+Vg g 0 0.8
+Xn d g 0 0 sg13_lv_nmos l=340n w=1u
+Xp 0 g d d sg13_lv_pmos l=340n w=1u
+Xr d 0 0 rsil l=2u w=500n
+Xv d 0 g 0 sg13_hv_svaricap l=600n w=4u
+Xq d g 0 0 npn13G2
+.model shorthand PsP103 type=1
+Nprobe d g 0 0 shorthand w=1u l=340n
+.op
+.end\n",
+    );
+    let dir = Scratch::new()?;
+    fs::write(dir.0.join("bias.sp"), deck)?;
+    let paths = libs
+        .iter()
+        .map(|p| zams_api::clean_canonicalize(p).map(|p| p.display().to_string()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let run = |args: &[String]| -> Result<String> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&dir.0).args(["op", "bias.sp", "--op-info"]);
+        for group in args {
+            cmd.arg("--osdi").arg(group);
+        }
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let repeated = run(&paths)?;
+    let reverse = paths.into_iter().rev().collect::<Vec<_>>().join(",");
+    assert_eq!(repeated, run(&[reverse])?);
+    for (name, count) in [
+        ("PSP103VA", 3),
+        ("r3_cmc", 1),
+        ("mosvar", 2),
+        ("vbic13_4t", 1),
+    ] {
+        assert_eq!(
+            repeated.matches(&format!("\"{name}\",\"0.4\",")).count(),
+            count,
+            "{repeated}"
+        );
+    }
+    Ok(())
+}
+
 mod op_dc_raw {
     use super::*;
     use std::io::BufRead;

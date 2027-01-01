@@ -1213,6 +1213,55 @@ fn measure_pelgrom_builds(
 }
 
 #[test]
+fn conflicting_osdi_providers_fail_before_partial_registration() -> Result<()> {
+    let dir = crate::native::build_dir();
+    let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
+    let single = dir.join("single.osdi");
+    let pair = dir.join("pair.osdi");
+    crate::native::compile(
+        &mocks.join("mock_bsim.c"),
+        &single,
+        &[r#"-DMODEL_NAME="ReSiStOr_2""#],
+    );
+    crate::native::compile(
+        &mocks.join("mock_compat.c"),
+        &pair,
+        &["-DMINOR=4", "-DSTRIDE=352"],
+    );
+    let mut cache = DeckModelCache::default();
+    for path in [&single, &pair] {
+        let b = super::tests::with_osdi_fixture(CircuitBuilder::new(), path)?;
+        cache.register_library(path, &b.libraries.loaded[0].library);
+    }
+    for (first, second) in [(&single, &pair), (&pair, &single)] {
+        let diagnostic = |e: crate::api::AmsError| {
+            let text = e.to_string().to_ascii_lowercase();
+            assert!(
+                text.contains("duplicate osdi descriptor") && text.contains("resistor_2"),
+                "{text}"
+            );
+            let position = |path: &Path| {
+                text.find(path.file_name().unwrap().to_str().unwrap())
+                    .unwrap()
+            };
+            assert!(position(first) < position(second), "{text}");
+        };
+        let mut b = super::tests::with_osdi_fixture(CircuitBuilder::new(), first)?;
+        b = super::tests::with_osdi_fixture(b, first)?;
+        assert_eq!(b.libraries.loaded.len(), 1);
+        let other = cache.library(second).unwrap().clone();
+        diagnostic(b.libraries.attach(other).unwrap_err());
+        assert_eq!(b.libraries.loaded.len(), 1);
+        assert_eq!(b.libraries.find_model("resistor").is_some(), first == &pair);
+        let mut registered = CircuitBuilder::new();
+        cache.attach_registered(&mut registered, first)?;
+        diagnostic(cache.attach_registered(&mut registered, second).unwrap_err());
+        assert_eq!(registered.libraries.loaded.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn saturated_deck_cache_builds_uncached_libraries_and_model_cards() -> Result<()> {
     let mut cache = DeckModelCache::default();
     let mut builder = CircuitBuilder::new();

@@ -325,7 +325,7 @@ impl CircuitBuilder {
         let name = if let Some(family) = Bsim::from_card(kind, &card.numeric) {
             family.descriptor(kind, &card.numeric, &card.strings, &self.libraries)?
         } else {
-            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| {
+            zams_osdi::spice_descriptor_alias(kind, &card.numeric, |name| {
                 self.libraries.find_model(name).is_some()
             })
             .unwrap_or(kind)
@@ -1618,12 +1618,23 @@ impl Libraries {
         })
     }
 
-    fn attach(&mut self, library: Arc<OsdiLibrary>) {
+    fn attach(&mut self, library: Arc<OsdiLibrary>) -> Result<()> {
+        if self
+            .loaded
+            .iter()
+            .any(|old| Arc::ptr_eq(&old.library, &library))
+        {
+            return Ok(());
+        }
+        library
+            .check_registration(self.loaded.iter().map(|old| old.library.as_ref()))
+            .map_err(native_error)?;
         // Check the loaded image even when a worker reuses a handle.
         self.loaded.push(LoadedLibrary {
             verified_bsim4: StrictDevice::verified_adapter(&library),
             library,
         });
+        Ok(())
     }
 
     pub(super) fn allows_dc_prediction(
@@ -1741,8 +1752,7 @@ impl DeckModelCache {
         let library = self
             .library(path)
             .ok_or_else(|| error(format!("unregistered OSDI library {}", path.display())))?;
-        self.bind_library(builder, library.clone());
-        Ok(())
+        self.bind_library(builder, library.clone())
     }
 
     pub(crate) unsafe fn attach(
@@ -1761,14 +1771,14 @@ impl DeckModelCache {
             }
             library
         };
-        self.bind_library(builder, library);
-        Ok(())
+        self.bind_library(builder, library)
     }
 
-    fn bind_library(&self, builder: &mut CircuitBuilder, library: Arc<OsdiLibrary>) {
+    fn bind_library(&self, builder: &mut CircuitBuilder, library: Arc<OsdiLibrary>) -> Result<()> {
+        builder.libraries.attach(library)?;
         builder.libraries.certificates = self.certificates.clone();
         builder.libraries.models = self.models.clone();
-        builder.libraries.attach(library);
+        Ok(())
     }
 }
 
@@ -1924,8 +1934,7 @@ impl CircuitBuilder {
         let path = path.as_ref();
         let library = unsafe { OsdiLibrary::load_with_optional_sha256(path, expected) }
             .map_err(native_error)?;
-        self.libraries.attach(library);
-        Ok(())
+        self.libraries.attach(library)
     }
 
     /// Enable common-mode TRAL projection for an instance whose equations are
@@ -2080,7 +2089,7 @@ impl CircuitBuilder {
             family.check_terminals(terminals)?;
             family.descriptor(&kind, params, strings, &self.libraries)?
         } else {
-            zams_osdi::vbic_descriptor(model, params, |name| {
+            zams_osdi::spice_descriptor_alias(model, params, |name| {
                 self.libraries.find_model(name).is_some()
             })
             .unwrap_or(model)
@@ -13253,8 +13262,8 @@ mod tests {
         let v33 = CircuitBuilder::mock_osdi_library("bsim")?;
         for loaded in [false, true] {
             if loaded {
-                without_v32.libraries.attach(v33.clone());
-                with_v32.libraries.attach(v33.clone());
+                without_v32.libraries.attach(v33.clone())?;
+                with_v32.libraries.attach(v33.clone())?;
             }
             for model in [
                 "nmos LEVEL=49 VERSION=3.2.4",

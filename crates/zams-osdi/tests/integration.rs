@@ -492,6 +492,32 @@ fn open_compat(name: &str, defines: &[&str]) -> zams_osdi::Result<Arc<OsdiLibrar
 }
 
 #[test]
+fn v4_duplicate_descriptor_names_are_case_insensitive() {
+    let bad = open_compat(
+        "duplicate_names",
+        &["-DMINOR=4", "-DSTRIDE=352", "-DDUPLICATE_MODEL"],
+    );
+    assert!(matches!(bad, Err(OsdiError::InvalidDescriptor(message))
+        if message.contains("duplicate OSDI descriptor")
+            && message.contains("ReSiStOr") && message.contains("duplicate_names.osdi")));
+}
+
+#[test]
+fn psp103_alias_respects_exact_modules_and_model_variants() {
+    let resolve = |providers: &[&str]| {
+        zams_osdi::spice_descriptor_alias("PsP103", &[], |name| providers.contains(&name))
+    };
+    assert_eq!(resolve(&["psp103va"]), Some("psp103va"));
+    assert_eq!(resolve(&["psp103va", "psp103"]), None);
+    assert_eq!(resolve(&["psp103", "psp103va"]), None);
+    assert_eq!(resolve(&["psp103tva", "pspnqs103va"]), None);
+    assert_eq!(
+        zams_osdi::spice_descriptor_alias("psp103tva", &[], |_| true),
+        None
+    );
+}
+
+#[test]
 fn official_v4_abstime_outside_probe_window() {
     let lib = open_compat("official", &["-DMINOR=4", "-DSTRIDE=352", "-DFLAGS=1"]).unwrap();
     assert_eq!(lib.version(), AbiVersion::V0_4);
@@ -2875,6 +2901,61 @@ fn live_library(file: &str) -> Option<Arc<OsdiLibrary>> {
         return None;
     }
     Some(unsafe { OsdiLibrary::load(&path) }.unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+#[test]
+fn sg13g2_v4_libraries_keep_independent_parameter_tables() -> zams_osdi::Result<()> {
+    use zams_osdi::ParamType::{Int, Real};
+    if missing_default_bundle() {
+        eprintln!("SG13G2 OSDI bundle unavailable");
+        return Ok(());
+    }
+    let modules = [
+        ("psp103", "PSP103VA", "vfbo", "dtemp", "nf"),
+        ("r3_cmc", "r3_cmc", "rsh", "dtemp", "sw_et"),
+        ("mosvar", "mosvar", "toxo", "dta", "ngcon"),
+        ("vbic_1p3", "vbic13_4t", "is", "dtemp", "sw_et"),
+    ];
+    // Keep every handle live while resolving names shared by several DSOs.
+    let libs = modules
+        .iter()
+        .map(|m| native_library(m.0))
+        .collect::<zams_osdi::Result<Vec<_>>>()?;
+    for (i, (_, name, field, alias, switch)) in modules.into_iter().enumerate() {
+        let lib = &libs[i];
+        lib.check_registration(libs[..i].iter().map(Arc::as_ref))?;
+        let info = lib.model_info().find(|m| m.name == name).unwrap();
+        assert_eq!(info.version, AbiVersion::V0_4);
+        assert!(matches!(info.descriptor_size, 352 | 360));
+        assert!(!info.uses_abstime);
+        assert_eq!(lib.parameter_scope(name, field), Some(Model));
+        assert_eq!(lib.parameter_type(name, field), Some(Real));
+        assert_eq!(lib.parameter_scope(name, switch), Some(Instance));
+        assert_eq!(lib.parameter_type(name, switch), Some(Int));
+        assert_eq!(lib.parameter_scope(name, alias), Some(Instance));
+        assert_eq!(
+            lib.parameter_id(name, alias),
+            lib.parameter_id(name, "TRISE")
+        );
+        // VBIC declares both m (area) and $mfactor (parallel copies).
+        assert_eq!(lib.parameter_scope(name, "M"), Some(Instance));
+        assert_eq!(lib.parameter_scope(name, "$mfactor"), Some(Instance));
+        assert_eq!(
+            lib.parameter_id(name, "M") == lib.parameter_id(name, "$mfactor"),
+            name != "vbic13_4t"
+        );
+        let mut b = lib.instance(&name.to_ascii_uppercase())?;
+        assert!(b.set_param_numeric(Instance, field, 1.).is_err());
+        assert!(matches!(
+            b.set_param_numeric(Instance, switch, 1.5),
+            Err(OsdiError::InvalidIntegerParam { .. })
+        ));
+        b.set_real_param(Instance, alias, 2.)?;
+        let n = b.num_terminals() as u32;
+        let mut arena = b.setup(300.15, &(0..n).collect::<Vec<_>>(), n)?;
+        assert_eq!(arena.get_real_param(Instance, "trise")?, 2.);
+    }
+    Ok(())
 }
 
 #[test]

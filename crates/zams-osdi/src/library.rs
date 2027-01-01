@@ -620,6 +620,7 @@ pub(crate) struct Model {
 // Independent deck builders now acquire references to the same library.
 #[repr(align(64))]
 pub struct OsdiLibrary {
+    source: PathBuf,
     lifecycle: &'static str,
     pub(crate) eval_batch: Option<EvalBatch>,
     pub(crate) set_bypass: Option<crate::arena::SetBypass>,
@@ -1237,6 +1238,20 @@ impl OsdiLibrary {
                 shared_size,
                 &domains,
             )?;
+            // SPICE folds module names. Check the entire descriptor array
+            // before publishing any handle, including the legacy 0.3 path.
+            if models.len() > 1 {
+                let mut names = HashSet::new();
+                for model in &models {
+                    if !names.insert(model.name.to_ascii_lowercase()) {
+                        return Err(invalid(format!(
+                            "duplicate OSDI descriptor {:?} in {}",
+                            model.name,
+                            crate::diagnostic_path(path)
+                        )));
+                    }
+                }
+            }
             let required = match lifecycle {
                 "hidden_state" => MODULEFLAG_HIDDEN_STATE,
                 "initial_step" => MODULEFLAG_INITIAL_STEP,
@@ -1298,6 +1313,7 @@ impl OsdiLibrary {
                 && matches!(models.as_slice(), [m] if m.states == 12 && m.nodes.len() == 11
                     && m.jac.len() == 62 && m.jac.iter().all(|j| j.react_ptr_off != u32::MAX));
             let library = Arc::new(Self {
+                source: canonical,
                 lifecycle,
                 version,
                 mx_hot: bsim4_overwrite
@@ -1359,6 +1375,34 @@ impl OsdiLibrary {
     pub fn model_names(&self) -> impl Iterator<Item = &str> {
         self.models.iter().map(|m| m.name.as_str())
     }
+
+    /// Check a provider before binding any cards. Reusing the same loaded
+    /// handle is harmless. Distinct providers must have disjoint module
+    /// names, even when only their case differs. Report in load order.
+    pub fn check_registration<'a>(
+        &self,
+        previous: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<()> {
+        for other in previous {
+            if std::ptr::eq(self, other) {
+                continue;
+            }
+            for name in self.model_names() {
+                if other
+                    .model_names()
+                    .any(|old| old.eq_ignore_ascii_case(name))
+                {
+                    return Err(OsdiError::LoadFailed(format!(
+                        "duplicate OSDI descriptor {name:?} in {} and {}",
+                        crate::diagnostic_path(&other.source),
+                        crate::diagnostic_path(&self.source)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn model_info(&self) -> impl Iterator<Item = ModelInfo<'_>> {
         self.models.iter().map(|m| ModelInfo {
             name: &m.name,

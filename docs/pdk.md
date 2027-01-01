@@ -290,6 +290,29 @@ models reject unsupported keys.
 | OpenSUSI TR-1um | `.include tr1um` | BSIM3 3.3 and 3.2, shuttle-unverified |
 | ISHI-kai OpenRule1um | External NMOS/PMOS cards with `LEVEL=8` | Supply `bsim3v3.osdi` separately. [Illustrative inverter](../examples/xschem/openrule1um_bsim3v3_inv.spice) |
 
+For a mixed SG13G2 deck, load the providers in one command, for example
+`zams op bias.sp --osdi psp103.osdi,r3_cmc.osdi --osdi mosvar.osdi,vbic_1p3.osdi --op-info`.
+The corresponding descriptors are `PSP103VA`, `r3_cmc`, `mosvar` and
+`vbic13_4t`. A `.model` using `psp103` can select a loaded `PSP103VA`
+when no exact module exists. Thermal and NQS variants remain separate.
+The generic `vbic` spelling prefers an exact module, then `vbic13_4t`,
+then `vbic13_5t`.
+
+The [mixed SG13G2 operating-point test](../crates/zams-cli/tests/v012_gui_op_dc_raw.rs)
+uses `cornerMOSlv.lib mos_tt`, `cornerMOShv.lib mos_tt`, `cornerRES.lib res_typ`
+and `cornerHBT.lib hbt_typ`. It compares repeated options with a reversed
+comma-separated list. It skips if the four libraries under `$ZAMS_OSDI_DIR/osdi`
+or the corner files under `$ZAMS_OSDI_DIR/pdk_models/ihp-sg13g2-models/models`
+are missing. The tested OSDI 0.4 `vbic13_4t` descriptor does not expose
+`vbe_max`, `vbc_max` or `vce_max`. Zams warns and retains these as text.
+A successful bias solve does not establish compliance with those limits.
+
+Zams processes repeated and comma-separated `--osdi` arguments in order,
+before libraries named in the deck. Repeating the same canonical path is
+harmless. Distinct libraries that export the same descriptor name, ignoring
+ASCII case, produce a diagnostic naming both paths. A single library must
+also have unique descriptor names.
+
 For the GF180MCU typical corner, set `.param fnoicor=0` before the
 `.lib` line unless your design settings already provide that noise selector.
 SKY130 sheet resistors apply the width correction at both edges by default.

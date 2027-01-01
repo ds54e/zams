@@ -124,6 +124,20 @@ pub fn vbic_descriptor(
     [VBIC_4T, VBIC_5T].into_iter().find(|name| available(name))
 }
 
+/// Resolve SPICE shorthand only against available modules. A literal
+/// PSP103 provider wins over PSP103VA regardless of load order. Neither
+/// the thermal nor the NQS variant is a substitute for the ordinary model.
+pub fn spice_descriptor_alias(
+    kind: &str,
+    params: &[(String, f64)],
+    available: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if kind.eq_ignore_ascii_case("psp103") {
+        return (!available("psp103") && available("psp103va")).then_some("psp103va");
+    }
+    vbic_descriptor(kind, params, available)
+}
+
 /// Check source even for targets and optional fixtures excluded by this build.
 /// Clippy separately checks the compiled syntax including multiline blocks.
 #[test]

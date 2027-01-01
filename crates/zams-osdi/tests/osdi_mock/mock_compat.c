@@ -267,7 +267,11 @@ MOCK_INIT(init_compat) {
 #endif
     for (size_t k = 0; k < COUNT; ++k) {
         Descriptor *row = &OSDI_DESCRIPTORS[k];
+#ifdef DUPLICATE_MODEL
+        if (k) d.name = "ReSiStOr";
+#else
         if (k) d.name = "resistor_2";
+#endif
 #if STRIDE == 400
         row->discontinuity_offset = UINT32_MAX;
 #endif

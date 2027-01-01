@@ -139,11 +139,11 @@ pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
     needed
 }
 
-pub(super) fn vbic_descriptor(
+pub(super) fn descriptor_alias(
     card: &zams_solve::ModelCard,
     libraries: &[std::sync::Arc<OsdiLibrary>],
 ) -> Option<&'static str> {
-    zams_osdi::vbic_descriptor(&card.model_type, &card.numeric, |name| {
+    zams_osdi::spice_descriptor_alias(&card.model_type, &card.numeric, |name| {
         libraries
             .iter()
             .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(name)))
@@ -161,7 +161,7 @@ pub(super) fn bind(
         if let Some(engine) = Engine::try_for_card_with_strings(kind, &card.numeric, &card.strings)
             .map_err(|e| format!(".model {name}: {e}"))?
         {
-            if engine == Engine::Vbic && vbic_descriptor(card, explicit).is_some() {
+            if engine == Engine::Vbic && descriptor_alias(card, explicit).is_some() {
                 continue;
             }
             needed.insert(engine);

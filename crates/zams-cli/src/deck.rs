@@ -2586,6 +2586,9 @@ impl<'a> DeckPlan<'a> {
             )?);
             deck.libraries.extend(providers.into_iter().map(|r| r.path));
         }
+        // Check the combined list, including worker cache hits and PDK
+        // providers, before resolving ports or binding model inputs.
+        crate::front::ModelRouter::check_providers(&loaded_libraries)?;
         let osdi_load = osdi_start
             .filter(|_| !deck.libraries.is_empty())
             .map_or(Duration::ZERO, |start| start.elapsed());
@@ -2608,9 +2611,11 @@ impl<'a> DeckPlan<'a> {
                 .filter(|e| e.kind == 'n')
                 .filter_map(|e| {
                     let model = deck.models.get(e.args.first()?)?;
+                    let descriptor = crate::pdk::descriptor_alias(model, &loaded_libraries)
+                        .unwrap_or(&model.model_type);
                     let names = loaded_libraries
                         .iter()
-                        .find_map(|lib| lib.terminal_names(&model.model_type))?;
+                        .find_map(|lib| lib.terminal_names(descriptor))?;
                     Some((e.name.as_str(), names))
                 })
                 .collect();

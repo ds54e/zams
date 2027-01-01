@@ -9912,7 +9912,17 @@ impl ModelRouter {
         json: bool,
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         let requests = crate::compile::take_inspection_requests(paths)?;
-        Self::load_libraries_with_diagnostics(&requests, &Default::default(), |_, _| {}, json)
+        let libraries =
+            Self::load_libraries_with_diagnostics(&requests, &Default::default(), |_, _| {}, json)?;
+        Self::check_providers(&libraries)?;
+        Ok(libraries)
+    }
+
+    pub(super) fn check_providers(libraries: &[Arc<zams_osdi::OsdiLibrary>]) -> Result<()> {
+        for (i, library) in libraries.iter().enumerate() {
+            library.check_registration(libraries[..i].iter().map(Arc::as_ref))?;
+        }
+        Ok(())
     }
 
     pub(super) fn load_libraries(
@@ -9999,6 +10009,7 @@ impl ModelRouter {
             // LEVEL and VERSION can be the only assignments. The descriptor
             // decides whether they are parameters or just SPICE selectors.
             if model.model_type == "bsimcmg_va"
+                || model.model_type.eq_ignore_ascii_case("psp103")
                 || bounds.is_some() && !model.is_mos1()
                 || (!model.strings.is_empty()
                     || model
@@ -10033,7 +10044,7 @@ impl ModelRouter {
                 .source
                 .map(|loc| format!("{loc}: "))
                 .unwrap_or_default();
-            if let Some(descriptor) = crate::pdk::vbic_descriptor(card, libraries) {
+            if let Some(descriptor) = crate::pdk::descriptor_alias(card, libraries) {
                 card.model_type = descriptor.into();
             }
             let Some(lib) = libraries.iter().find(|lib| {

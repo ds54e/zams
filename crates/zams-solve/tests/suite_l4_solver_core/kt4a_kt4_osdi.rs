@@ -41,6 +41,58 @@ fn simulator(d: &SpiceDeck) -> Simulator {
     .unwrap()
 }
 #[test]
+fn sg13g2_four_providers_bind_aliases_and_replay_in_deck_order() -> Result<()> {
+    let dir = osdi_dir().join("osdi");
+    let paths =
+        ["psp103", "r3_cmc", "mosvar", "vbic_1p3"].map(|file| dir.join(format!("{file}.osdi")));
+    if let Some(missing) = paths.iter().find(|p| !p.is_file()) {
+        eprintln!("Skipping mixed SG13G2 test, missing {}", missing.display());
+        return Ok(());
+    }
+    let mut deck = parse_spice_str(
+        "mixed OSDI
+Vd d 0 1
+Vg g 0 0.8
+.model mn PsP103 type=1
+.model rr R3_CMC rsh=100
+.model var MOSVAR
+.model q1 vbic type=1
+N1 d g 0 0 mn w=1u l=340n nf=1
+N2 d 0 0 0 rr w=1u l=2u dtemp=2
+N3 d 0 0 var w=4u l=600n trise=2
+N4 d g 0 0 q1 dtemp=2",
+        None,
+    )?;
+    let mut cache = DeckModelCache::default();
+    let mut reference = None;
+    deck.libraries.extend(paths);
+    for _ in 0..2 {
+        // SAFETY: The configured bundle supplies trusted OpenVAF libraries.
+        let builder = unsafe { deck.circuit_builder_cached(&mut cache)? };
+        let c = builder.build()?;
+        for (i, name) in ["PSP103VA", "r3_cmc", "mosvar", "vbic13_4t"]
+            .into_iter()
+            .enumerate()
+        {
+            let info = c.osdi_model_info(i).unwrap();
+            assert_eq!(info.name, name);
+            assert_eq!(info.version, zams_osdi::AbiVersion::V0_4);
+        }
+        for workers in [1, 4, 8] {
+            let worker = c.worker_clone()?;
+            worker.set_osdi_workers(workers);
+            let bias = worker.dc(0., &linear::Backend::Sparse)?;
+            assert!(bias[worker.branch("vd").unwrap().0] < -1e-6);
+            assert!(bias.iter().all(|v| v.is_finite()));
+            let bits: Vec<_> = bias.into_iter().map(f64::to_bits).collect();
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        deck.libraries.reverse();
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires third_party/osdi toolchain"]
 fn kt4a_psp103_inverter_valgrind_target() {
     let d = deck("psp103_inv_tran");
