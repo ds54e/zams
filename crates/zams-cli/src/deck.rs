@@ -360,6 +360,78 @@ pub fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
     !(e.kind == 'm' && card.is_mos1() || deck.builtin_bsim4(card))
 }
 
+// A flat card ordinal addresses elements and AC metadata. Only native
+// devices consume OSDI slots, in the order chosen by the circuit builder.
+#[derive(Clone, Copy)]
+pub(crate) struct CardIdx(usize);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OsdiIdx(usize);
+
+impl OsdiIdx {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
+pub(crate) struct OsdiSlots {
+    by_card: Vec<Option<OsdiIdx>>,
+    by_slot: Vec<CardIdx>,
+}
+
+impl OsdiSlots {
+    pub(crate) fn get(&self, card: CardIdx) -> Option<OsdiIdx> {
+        self.by_card[card.0]
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_slot.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.by_slot.len()
+    }
+
+    pub(crate) fn element<'a>(
+        &self,
+        deck: &'a LoadedDeck,
+        slot: OsdiIdx,
+    ) -> &'a zams_solve::SpiceElement {
+        &deck.elements()[self.by_slot[slot.0].0]
+    }
+}
+
+impl LoadedDeck {
+    pub(crate) fn cards(&self) -> impl Iterator<Item = (CardIdx, &zams_solve::SpiceElement)> {
+        self.elements()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (CardIdx(i), e))
+    }
+
+    pub(crate) fn osdi_assembly(
+        &self,
+    ) -> impl Iterator<Item = (OsdiIdx, CardIdx, &zams_solve::SpiceElement)> {
+        self.assembly_order()
+            .into_iter()
+            .filter(|(_, e)| osdi_instance(self, e))
+            .enumerate()
+            .map(|(slot, (card, e))| (OsdiIdx(slot), CardIdx(card), e))
+    }
+
+    pub(crate) fn osdi_slots(&self) -> OsdiSlots {
+        let mut by_card = vec![None; self.elements().len()];
+        let mut by_slot = Vec::new();
+        if self.elements().iter().any(|e| osdi_instance(self, e)) {
+            for (slot, card, _) in self.osdi_assembly() {
+                by_card[card.0] = Some(slot);
+                by_slot.push(card);
+            }
+        }
+        OsdiSlots { by_card, by_slot }
+    }
+}
+
 /// Index names per elaboration. Solver row numbers belong to the individual
 /// circuit and can change across sweep points or worker builds.
 #[derive(Default)]
@@ -645,12 +717,11 @@ impl LoadedDeck {
             .into_iter()
             .map(|(name, node)| (Probe::Current(name), node))
             .collect();
-        let mut index = 0;
         let mos: &[&str] = &["id", "ig", "is", "ib"];
-        let ordinary = self.elements().iter().filter_map(|e| {
-            if osdi_instance(self, e) {
-                let info = circuit.osdi_model_info(index);
-                index += 1;
+        let slots = self.osdi_slots();
+        let ordinary = self.cards().filter_map(|(card, e)| {
+            if let Some(slot) = slots.get(card) {
+                let info = circuit.osdi_model_info(slot.index());
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
                     return None;
                 }

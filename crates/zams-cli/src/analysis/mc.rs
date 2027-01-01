@@ -2117,6 +2117,97 @@ Vdd dd 0 1.8
         Ok(())
     }
 
+    // G-INV-2. The shared draw must reach both devices with their own
+    // widths, regardless of which device occupies the first native slot.
+    #[cfg(unix)]
+    #[test]
+    fn osdi_mc_draws_and_yield_survive_card_permutation_and_rename() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let library = crate::deck::trial_audit::build(&dir.0, "mos4", &[])?;
+        let file = dir.0.join("draws.sp");
+        let mut reference = None;
+        // Use plain numeric literals so the worker can replay the full recipe.
+        for (wide, narrow, reverse) in [
+            ("M9", "M10", false),
+            ("M9", "M10", true),
+            ("M10", "M9", false),
+            ("M2", "M1", false),
+        ] {
+            let mut cards = [
+                format!("{wide} d2 g 0 0 nm w=40e-6 l=1e-6 delvto={{dv}}"),
+                format!("{narrow} d1 g 0 0 nm w=10e-6 l=1e-6 delvto={{dv}}"),
+            ];
+            if reverse {
+                cards.reverse();
+            }
+            std::fs::write(
+                &file,
+                format!(
+                    "two native MOS devices
+.param dv=agauss(0,1m,1)
+.model nm mos4
+Vg g 0 0.8
+V1 d1 0 1
+V2 d2 0 1
+{}
+.op
+.end",
+                    cards.join("\n")
+                ),
+            )?;
+            for workers in [1, 4] {
+                let flags = Flags::from([
+                    ("--osdi".into(), library.clone()),
+                    ("--probe".into(), "i(v1),i(v2)".into()),
+                    ("--runs".into(), "12".into()),
+                    ("--param-seed".into(), "8732".into()),
+                ]);
+                let (inputs, rc) = crate::deck::load_inputs(&file, &flags, false, Some("op"))?;
+                let plan = DeckPlan::new(&inputs, &flags, rc)?;
+                let simulate = |flags: &Flags| -> Result<_> {
+                    let spool = Spool::new(workers, flags)?;
+                    let mut table = Table::default();
+                    let paths = run(
+                        &plan,
+                        0,
+                        plan.nominal_point(0, &plan.models)?,
+                        flags,
+                        &mut table,
+                        &spool,
+                    )?;
+                    spool.status()?;
+                    if flags.contains_key("--spec") {
+                        assert_eq!(table.columns.last().unwrap(), "yield");
+                        return Ok(table.rows);
+                    }
+                    Ok(paths
+                        .into_iter()
+                        .map(std::fs::read_to_string)
+                        .collect::<std::io::Result<String>>()?)
+                };
+                let draws = simulate(&flags)?;
+                assert_eq!(draws.lines().count(), 12);
+                let mut currents = std::collections::BTreeSet::new();
+                for row in draws.lines() {
+                    let mut columns = row.rsplit(',');
+                    let large: f64 = columns.next().unwrap().parse()?;
+                    let small: f64 = columns.next().unwrap().parse()?;
+                    assert!((-0.009..-0.007).contains(&small), "{row}");
+                    assert_eq!(large, 4. * small);
+                    currents.insert(small.to_bits());
+                }
+                assert_eq!(currents.len(), 12);
+                let mut summary_flags = flags.clone();
+                summary_flags.insert("--spec".into(), "i(v1) > -10m".into());
+                let summary = simulate(&summary_flags)?;
+                assert_eq!(summary.trim().rsplit(',').next(), Some("1"));
+                let result = (draws, summary);
+                assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn parameter_trials_match_cold_builds_across_layout_and_branch_changes() -> Result<()> {

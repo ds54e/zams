@@ -120,11 +120,6 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
             .get("--instance")
             .map(|s| deck.element_name(s))
             .transpose()?;
-        let native: Vec<_> = deck
-            .elements()
-            .iter()
-            .filter(|e| crate::deck::osdi_instance(&deck, e))
-            .collect();
         let candidates: Vec<_> = deck
             .elements()
             .iter()
@@ -139,7 +134,10 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         if deck.builtin_bsim4_instance(e) {
             return Err("BSIM4 device LUT requires bsim4_ecl.osdi".into());
         }
-        let index = native.iter().position(|d| d.name == e.name);
+        let index = deck
+            .osdi_assembly()
+            .find(|(_, _, d)| d.name == e.name)
+            .map(|(slot, _, _)| slot.index());
         let polarity = op::model_polarity(&deck, e);
         let (source, bulk) = if e.kind == 'n' {
             let [_, _, s, b] = index

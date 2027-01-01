@@ -3497,14 +3497,19 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
 
 #[cfg(unix)]
 fn build_mock_resistor(f: &Fixture) {
+    build_mock_osdi(f, "resistor");
+}
+
+#[cfg(unix)]
+fn build_mock_osdi(f: &Fixture, name: &str) {
     let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+        .join(format!("../zams-osdi/tests/osdi_mock/mock_{name}.c"));
     assert!(Command::new("cc")
         .args(["-std=c11", "-fPIC", "-shared"])
         .arg(mock)
         .arg("-lm")
         .arg("-o")
-        .arg(f.0.join("resistor.osdi"))
+        .arg(f.0.join(format!("{name}.osdi")))
         .status()
         .unwrap()
         .success());
@@ -9759,5 +9764,197 @@ C1 out 0 1p
         assert!((cards - 3.106e-4).abs() < 1e-7);
         assert_eq!(run(".options cshunt=1f", &[]), cards);
         assert_eq!(run("", &["--cmin", "1f"]), cards);
+    }
+}
+
+// G-INV-2. Compare by physical device, independently of CSV row order.
+fn sensitivity_row(csv: &str, key: &str) -> (f64, f64) {
+    let prefix = format!("\"{key}\",");
+    let mut fields = csv
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {key} in {csv}"))
+        .split(',');
+    (
+        fields.next().unwrap().parse().unwrap(),
+        fields.next().unwrap().parse().unwrap(),
+    )
+}
+
+#[test]
+fn card_invariance_transient_mos1_and_design_gradients() {
+    let f = Fixture::new();
+    let args = [
+        "sens",
+        "bench.sp",
+        "--analysis",
+        "tran",
+        "--probe",
+        "v(out)",
+    ];
+    for stacked in [false, true] {
+        let mut baseline = None;
+        for (top, bottom, reverse) in [
+            ("mp", "mn", false),
+            ("mp", "mn", true),
+            ("m2", "m10", false),
+            ("m10", "m2", false),
+        ] {
+            let (widths, mut cards, expected) = if stacked {
+                (
+                    "wp=2u wn=6u",
+                    [
+                        format!("{top} out in s 0 n w=wp l=0.18u"),
+                        format!("{bottom} s dd 0 0 n w=wn l=0.18u"),
+                    ],
+                    [(2e-6, -186109.), (6e-6, -5159.)],
+                )
+            } else {
+                (
+                    "wp=4u wn=2u",
+                    [
+                        format!("{top} out in dd dd p w=wp l=0.18u"),
+                        format!("{bottom} out in 0 0 n w=wn l=0.18u"),
+                    ],
+                    [(4e-6, 43290.), (2e-6, -93616.)],
+                )
+            };
+            if reverse {
+                cards.reverse();
+            }
+            let load = if stacked {
+                "rl dd out 5k\ncs s 0 10f"
+            } else {
+                ""
+            };
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "Transient width sensitivity
+.param {widths}
+.model n nmos vto=0.45 kp=200u
+.model p pmos vto=-0.45 kp=80u
+vdd dd 0 1.8
+vin in 0 pulse(0 0.8 100p 50p 50p 10n 20n)
+{}
+{load}
+cl out 0 50f
+.tran 2p 400p
+.end",
+                    cards.join("\n")
+                ),
+            )
+            .unwrap();
+            let (csv, _) = f.repeatable(&args);
+            let replay = f.success(&[&args[..], &["--checkpoints", "8"]].concat());
+            assert_eq!(csv, replay);
+            let (design, _) = f.repeatable(&[&args[..], &["--design", "wp,wn"]].concat());
+            let doc = json::parse(&design);
+            let parameters = doc["payload"]["parameters"].array();
+            let mut bits = Vec::new();
+            for (i, name) in [top, bottom].iter().enumerate() {
+                let (width, derivative) = sensitivity_row(&csv, &format!("{name}.w"));
+                let (nominal, reference) = expected[i];
+                assert_eq!(width, nominal);
+                assert!((derivative - reference).abs() < 1., "{csv}");
+                let variable = &parameters[i];
+                assert_eq!(variable["name"].string(), ["wp", "wn"][i]);
+                assert_eq!(variable["method"].string(), "adjoint");
+                let design = variable["derivatives"].at(0);
+                assert!((design - derivative).abs() < 1e-6, "{doc:?}");
+                bits.extend([derivative.to_bits(), design.to_bits()]);
+            }
+            if !stacked {
+                assert_eq!(sensitivity_row(&csv, &format!("{top}.vto")).0, -0.45);
+                assert_eq!(sensitivity_row(&csv, &format!("{bottom}.vto")).0, 0.45);
+            }
+            assert_eq!(&bits, baseline.get_or_insert_with(|| bits.clone()));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn card_invariance_osdi_transient_and_compact_gradients() {
+    let f = Fixture::new();
+    build_mock_osdi(&f, "mos4");
+    for extra in [&[][..], &["--compact", "osdi"]] {
+        let mut baseline = None;
+        for (other, active) in [("m9", "m10"), ("m10", "m9")] {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "Independent native MOS loads
+.model nm mos4
+vdd dd 0 1.8
+vg g 0 0.8
+r1 dd out 10
+r2 dd dummy 10
+{other} dummy g 0 0 nm w=4u l=1u
+{active} out g 0 0 nm w=2u l=1u
+.tran 1m 4m
+.end"
+                ),
+            )
+            .unwrap();
+            let args = [
+                "sens",
+                "bench.sp",
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(out)",
+                "--osdi",
+                "mos4.osdi",
+            ];
+            let (csv, _) = f.repeatable(&[&args[..], extra].concat());
+            assert_eq!(sensitivity_row(&csv, &format!("{other}.w")), (4e-6, 0.));
+            let (width, derivative) = sensitivity_row(&csv, &format!("{active}.w"));
+            assert_eq!(width, 2e-6);
+            assert!((derivative + 8000.).abs() < 1e-5, "{csv}");
+            assert_eq!(
+                derivative.to_bits(),
+                *baseline.get_or_insert(derivative.to_bits())
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn card_invariance_mismatch_uses_the_random_devices_own_slot() {
+    let f = Fixture::new();
+    build_mock_osdi(&f, "mos4");
+    let mut baseline = None;
+    for other in ["m9", "m1"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Only the measured branch varies
+.param dw=agauss(2u,0.1u,1)
+.model nm mos4
+vdd dd 0 1.8
+vg g 0 0.8
+r1 dd out 10
+r2 dd dummy 10
+{other} dummy g 0 0 nm w=4u l=1u
+m10 out g 0 0 nm w={{dw}} l=1u
+.end"
+            ),
+        )
+        .unwrap();
+        let (csv, _) = f.repeatable(&[
+            "dcmatch",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--osdi",
+            "mos4.osdi",
+        ]);
+        let row = csv.lines().nth(1).unwrap();
+        let derivative: f64 = row.split(',').nth(4).unwrap().parse().unwrap();
+        // -8000 V/m times the 0.1 um standard deviation.
+        assert!((derivative + 8e-4).abs() < 1e-12, "{csv}");
+        assert_eq!(&csv, baseline.get_or_insert_with(|| csv.clone()));
     }
 }

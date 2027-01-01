@@ -392,10 +392,11 @@ impl TransientAxes {
 // Keep the same axes and flattened element order for both adjoint paths.
 fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes> {
     let mut mos1 = BTreeMap::new();
-    let mut names = c.transient_mos1_instances();
+    // Both SPICE and Spectre stamps retain their internal instance names.
+    let names: BTreeMap<_, _> = c.transient_mos1_instances().collect();
     let mut params = Vec::new();
     let mut shorted = Vec::new();
-    let mut instance = 0;
+    let slots = deck.osdi_slots();
     let primitive = |name: String| {
         (
             parameter_label(deck, &name),
@@ -403,9 +404,11 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
         )
     };
     let mut mos = |name: &str, metadata: Option<Mos1Instance>| -> Result<_> {
-        let (key, has_tox) = names.next().ok_or("missing MOS1 sensitivity stamp")?;
+        let &has_tox = names
+            .get(name)
+            .ok_or_else(|| format!("missing MOS1 sensitivity stamp for {name}"))?;
         if let Some(metadata) = metadata {
-            mos1.insert(key.to_owned(), metadata);
+            mos1.insert(name.to_owned(), metadata);
         }
         let axes = [
             "w", "l", "m", "vto", "kp", "lambda", "cox", "cgso", "cgdo", "cgbo",
@@ -416,12 +419,12 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
             .map(|axis| {
                 (
                     format!("{}.{axis}", deck.display_name(name)),
-                    TransientParameter::Primitive(format!("{key}.{axis}")),
+                    TransientParameter::Primitive(format!("{name}.{axis}")),
                 )
             })
             .collect::<Vec<_>>())
     };
-    for e in deck.elements() {
+    for (card, e) in deck.cards() {
         let name = &e.name;
         if let Some(nominal) = shorted_capacitor(e) {
             shorted.push(Contribution {
@@ -446,8 +449,8 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
                 params.push(primitive(format!("{name}.is")));
                 params.push(primitive(format!("{name}.vt")));
             }
-            'm' | 'n' if crate::deck::osdi_instance(deck, e) => {
-                for spec in c.transient_osdi_parameters(instance)? {
+            'm' | 'n' if let Some(slot) = slots.get(card) => {
+                for spec in c.transient_osdi_parameters(slot.index())? {
                     let axis = if spec.name == "$mfactor" {
                         "m"
                     } else {
@@ -456,7 +459,6 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
                     let label = format!("{}.{axis}", deck.display_name(name));
                     params.push((label, TransientParameter::Osdi(spec)));
                 }
-                instance += 1;
             }
             'm' | 'n' if deck.builtin_bsim4_instance(e) => {
                 return Err(

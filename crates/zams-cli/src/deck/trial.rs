@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 pub(crate) struct TrialCircuit<'a> {
     base: &'a LoadedDeck,
     circuit: OnceLock<Option<Circuit>>,
+    slots: OnceLock<OsdiSlots>,
 }
 
 type Bias<'a> = (&'a str, f64);
@@ -21,6 +22,7 @@ impl<'a> TrialCircuit<'a> {
         Self {
             base,
             circuit: OnceLock::new(),
+            slots: OnceLock::new(),
         }
     }
 
@@ -74,10 +76,12 @@ impl<'a> TrialCircuit<'a> {
                 return None;
             }
         }
-        let mut instance = 0;
-        let polar =
-            |deck: &LoadedDeck, i| deck.ac_polar(i).map(|(m, p)| (m.to_bits(), p.to_bits()));
-        for (i, (a, b)) in base.elements().iter().zip(die.elements()).enumerate() {
+        let slots = self.slots.get_or_init(|| base.osdi_slots());
+        let polar = |deck: &LoadedDeck, card: CardIdx| {
+            deck.ac_polar(card.0)
+                .map(|(m, p)| (m.to_bits(), p.to_bits()))
+        };
+        for ((i, a), b) in base.cards().zip(die.elements()) {
             // Parallel copies can change a stamp without changing any arguments.
             if a.kind != b.kind
                 || a.name != b.name
@@ -89,9 +93,8 @@ impl<'a> TrialCircuit<'a> {
             {
                 return None;
             }
-            let native = osdi_instance(base, a);
             if a.args != b.args {
-                if native {
+                if let Some(instance) = slots.get(i) {
                     // Replay the whole assignment sequence so aliases retain
                     // last-wins order. BSIM selectors and temperature are
                     // translated by the builder, outside the instance recipe.
@@ -123,7 +126,7 @@ impl<'a> TrialCircuit<'a> {
                             return None;
                         }
                         let value = right[1].parse::<f64>().ok().filter(|x| x.is_finite())?;
-                        edits.instance.push((instance, key, value));
+                        edits.instance.push((instance.index(), key, value));
                     }
                 } else if allow_bias
                     // Current arguments already include M, unlike replacement biases.
@@ -138,11 +141,10 @@ impl<'a> TrialCircuit<'a> {
                     return None;
                 }
             }
-            instance += usize::from(native);
         }
         // The solver uses a different DC recovery sequence on a native
         // source sweep. Preserve the cold card path in that case.
-        if instance != 0 && edits.bias.is_some() {
+        if !slots.is_empty() && edits.bias.is_some() {
             return None;
         }
         Some(edits)
@@ -185,6 +187,37 @@ N4 d g 0 0 native rd={rd}
         assert_eq!(instances, ["m2", "n4"]);
         let edits = TrialCircuit::new(&base).edits(&load(30)?, false).unwrap();
         assert_eq!(edits.instance, [(1, "rd", 30.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn trial_edits_follow_legacy_and_current_assembly_with_one_random_card() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("legacy.sp");
+        let load = |width, legacy| -> Result<_> {
+            std::fs::write(
+                &file,
+                format!(
+                    "one changed instance
+.model dut mos4
+M9 a g 0 0 dut w=40e-6
+Vg g 0 ac 1 45
+M10 b g 0 0 dut w={width}e-6
+.end"
+                ),
+            )?;
+            let mut deck = load_deck(&file, &BTreeMap::new())?;
+            if legacy {
+                deck.base = deck.for_legacy_checkpoint();
+            }
+            Ok(deck)
+        };
+        for (legacy, expected) in [(false, 0), (true, 1)] {
+            let base = load(10, legacy)?;
+            let trial = TrialCircuit::new(&base);
+            let edits = trial.edits(&load(16, legacy)?, false).unwrap();
+            assert_eq!(edits.instance, [(expected, "w", 16e-6)]);
+        }
         Ok(())
     }
 

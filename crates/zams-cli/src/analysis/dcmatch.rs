@@ -5,7 +5,7 @@ use super::{
 };
 use crate::probe_core::voltage_difference;
 use crate::{
-    deck::{osdi_instance, LoadedDeck},
+    deck::{LoadedDeck, OsdiIdx, OsdiSlots},
     expr::scalar,
     front::DrawLedger,
 };
@@ -33,13 +33,13 @@ Capacitance, inductance, mutual coupling and diode charge have zero DC sensitivi
 Paired solves cover Spectre MOS1, built-in MOS threshold, gain and geometry, and BJT BF.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.";
 
-// OSDI's insertion order is the flattened deck order. Model perturbations
+// OSDI slots follow circuit assembly order. Model perturbations
 // apply to each consuming instance, even when they share a model card.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Axis {
     Primitive(String),
     Native {
-        instance: usize,
+        instance: OsdiIdx,
         model: bool,
         position: usize,
     },
@@ -51,7 +51,7 @@ impl Axis {
         loading: f64,
         relative_step: f64,
         deck: &LoadedDeck,
-        native: &[&zams_solve::SpiceElement],
+        slots: &OsdiSlots,
     ) -> Result<Option<DcMismatchParameter>> {
         let (instance, model, position) = match self {
             Self::Primitive(name) => return Ok(Some(DcMismatchParameter::Primitive(name.clone()))),
@@ -61,7 +61,7 @@ impl Axis {
                 position,
             } => (instance, model, position),
         };
-        let device = native[*instance];
+        let device = slots.element(deck, *instance);
         let card = &deck.models[&device.args[0]];
         let args = device.args[1..].as_chunks::<2>().0;
         let (scope, name) = if *model {
@@ -88,7 +88,7 @@ impl Axis {
         }
         Ok((marker.get_real_param(scope, name)? == 0.).then(|| {
             ScopedParam {
-                instance: *instance,
+                instance: instance.index(),
                 scope,
                 name: name.clone(),
                 step: nominal.abs().max(loading.abs()) * relative_step,
@@ -202,12 +202,8 @@ impl DeckPlan<'_> {
         if ledger.is_empty() {
             return Ok(true);
         }
-        let layouts: Vec<_> = center
-            .elements()
-            .iter()
-            .filter(|e| osdi_instance(&center, e))
-            .map(|_| OnceLock::new())
-            .collect();
+        let slots = center.osdi_slots();
+        let layouts: Vec<_> = (0..slots.len()).map(|_| OnceLock::new()).collect();
         let hz = center
             .ac
             .as_ref()
@@ -218,7 +214,7 @@ impl DeckPlan<'_> {
             let perturb = |delta| {
                 let side = DrawLedger::batch(std::iter::once(*key), delta);
                 let shifted = self.frozen_point(index, &side, &self.models)?;
-                changes(&center, &shifted, &layouts, command, hz)
+                changes(&center, &shifted, &slots, &layouts, command, hz)
             };
             let lo = perturb(-DEFAULT_HALF_STEP)?;
             let hi = perturb(DEFAULT_HALF_STEP)?;
@@ -237,6 +233,7 @@ impl DeckPlan<'_> {
 fn changes(
     center: &LoadedDeck,
     side: &LoadedDeck,
+    slots: &OsdiSlots,
     layouts: &[OnceLock<std::result::Result<Layout, String>>],
     command: &str,
     hz: Option<f64>,
@@ -309,13 +306,12 @@ fn changes(
                 .insert(Axis::Primitive(name.clone()), (*value, *shifted));
         }
     }
-    let mut instance = 0;
     let mut record = |axis, a, b| {
         if a != b {
             changes.axes.insert(axis, (a, b));
         }
     };
-    for (e, f) in elements.iter().zip(side.elements()) {
+    for ((card, e), f) in center.cards().zip(side.elements()) {
         let topology = || format!("draw changes topology or model bin at {}", e.name);
         if e.kind != f.kind
             || e.name != f.name
@@ -344,7 +340,7 @@ fn changes(
             drives.extend(["acmag", "acphase"].map(|k| format!("{}.{k}", e.name)));
         }
         let args = &e.args;
-        if osdi_instance(center, e) {
+        if let Some(instance) = slots.get(card) {
             if args.is_empty() || args[0] != f.args[0] || args.len().is_multiple_of(2) {
                 return Err(topology().into());
             }
@@ -374,7 +370,7 @@ fn changes(
                         }
                     })
                     .collect::<Vec<_>>();
-                let nominal = layouts[instance]
+                let nominal = layouts[instance.index()]
                     .get_or_init(|| {
                         crate::native::configured_arena(center, e, &pins)
                             .map(|arena| Layout::of(&arena))
@@ -426,7 +422,6 @@ fn changes(
                     }
                 }
             }
-            instance += 1;
             continue;
         }
         if e.kind == 's' {
@@ -1007,12 +1002,8 @@ pub(super) fn run(
     let mut parameters = Vec::new();
     let mut indices = BTreeMap::new();
     let mut columns = Vec::new();
-    let native: Vec<_> = deck
-        .elements()
-        .iter()
-        .filter(|e| osdi_instance(deck, e))
-        .collect();
-    let layouts: Vec<_> = native.iter().map(|_| OnceLock::new()).collect();
+    let slots = deck.osdi_slots();
+    let layouts: Vec<_> = (0..slots.len()).map(|_| OnceLock::new()).collect();
     let perturb = |group: &[usize], delta: f64| -> Result<(Changes, LoadedDeck)> {
         let ids = group.iter().map(|&i| keys[i]);
         let side = if let Some(mut z) = coordinates.clone() {
@@ -1076,7 +1067,7 @@ pub(super) fn run(
         {
             return Err("draw changes transient mesh or initial conditions".into());
         }
-        let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
+        let mut delta = changes(deck, &shifted, &slots, &layouts, command, drive_hz)?;
         delta.paired |= paired_ac || coupled_start && !delta.axes.is_empty();
         if let Some(grid) = &dc {
             // A sweep replaces the card bias but retains M. A zero
@@ -1123,7 +1114,7 @@ pub(super) fn run(
             }
             // Reuse the compiled side, with independent continuation for each perturbation.
             if let Some(SourceSweep::Single { source, values, .. }) = &dc {
-                if values.len() > 1 && shifted.typed.is_empty() && native.is_empty() {
+                if values.len() > 1 && shifted.typed.is_empty() && slots.is_empty() {
                     let template = shifted.circuit()?;
                     let (p, n) = shifted.resolve_pair(readout.probe, &template)?;
                     let mut previous = DcSeed::default();
@@ -1225,7 +1216,7 @@ pub(super) fn run(
         for (axis, values) in changes.axes {
             let name = match &axis {
                 Axis::Primitive(name) => name,
-                Axis::Native { instance, .. } => &native[*instance].name,
+                Axis::Native { instance, .. } => &slots.element(deck, *instance).name,
             };
             let index = group
                 .iter()
@@ -1294,7 +1285,7 @@ pub(super) fn run(
                     indices.entry(axis.clone())
                 {
                     let index = axis
-                        .parameter(nominal, weight, relative_step, deck, &native)?
+                        .parameter(nominal, weight, relative_step, deck, &slots)?
                         .map(|parameter| {
                             parameters.push(parameter);
                             parameters.len() - 1
@@ -1753,9 +1744,10 @@ fn ac_draw_preserves_card_phase_at_zero_and_signed_magnitude() -> Result<()> {
         crate::deck::load_deck(&file, &Flags::new())
     };
     let center = deck(-1, 30)?;
+    let slots = center.osdi_slots();
     let mut sides = [(
-        changes(&center, &deck(-2, -90)?, &[], "acmatch", Some(100.))?,
-        changes(&center, &deck(0, 150)?, &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(-2, -90)?, &slots, &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(0, 150)?, &slots, &[], "acmatch", Some(100.))?,
     )];
     acmatch::resolve_drives(&center.circuit()?, 100., &mut sides)?;
     let [(lo, hi)] = sides;

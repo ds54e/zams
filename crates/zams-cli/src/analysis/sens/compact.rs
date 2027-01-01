@@ -202,16 +202,12 @@ impl Request {
 
     fn axes(&self, deck: &LoadedDeck, c: &Circuit) -> Result<BTreeMap<String, Vec<ScopedParam>>> {
         let mut axes = BTreeMap::new();
-        let devices: Vec<_> = deck
-            .elements()
-            .iter()
-            .filter(|e| crate::deck::osdi_instance(deck, e))
-            .collect();
+        let devices: Vec<_> = deck.osdi_assembly().collect();
         if devices.is_empty() {
             return Err("--compact osdi requires native OSDI instances".into());
         }
-        for (instance, e) in devices.iter().enumerate() {
-            for mut p in c.transient_osdi_parameters(instance)? {
+        for &(slot, _, e) in &devices {
+            for mut p in c.transient_osdi_parameters(slot.index())? {
                 if self.parameters.is_empty() && !matches!(p.name.as_str(), "w" | "l") {
                     continue;
                 }
@@ -244,10 +240,10 @@ impl Request {
             if fields.next().is_some() || axes.contains_key(key) {
                 return Err(format!("ambiguous OSDI parameter {key}").into());
             }
-            for (instance, e) in devices.iter().enumerate() {
+            for &(slot, _, e) in &devices {
                 if e.args.first().is_some_and(|m| m == model) {
                     axes.entry(key.clone()).or_default().push(ScopedParam {
-                        instance,
+                        instance: slot.index(),
                         scope: ParamScope::Model,
                         name: name.clone(),
                         step: if *value == 0. {

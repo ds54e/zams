@@ -92,8 +92,9 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
         // Bias response reports independent source slots. Bind them before
         // ranking so a quiet source cannot shift a later device's name.
         let junctions = deck
-            .elements()
-            .iter()
+            .assembly_order()
+            .into_iter()
+            .map(|(_, e)| e)
             .filter(|e| matches!(e.kind, 'q' | 'j'));
         for (i, e) in circuit.junction_transistor_indices().zip(junctions) {
             owners.insert(NoiseStamp::Device(i), e.name.clone());
