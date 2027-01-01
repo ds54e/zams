@@ -173,3 +173,43 @@ r1 x b 5
     assert!((peak - 229.2).abs() < 0.2, "{peak}");
     Ok(())
 }
+
+#[test]
+fn diffusion_charge_in_inductive_bridges() -> Result<()> {
+    let bridge = r#"24 V supply: source inductance, 1N4007 bridge, reservoir capacitor
+Vac a 0 SIN(0 34 50)
+Ls a s 100u
+D1 s p ds
+D2 0 p ds
+D3 n s ds
+D4 n 0 ds
+Co p n 1000u
+RL p n 50
+.model ds d(IS=14.11n N=1.984 RS=33.89m IKF=94.81 CJO=25.89p M=0.44 VJ=0.3245 TT=5.7u)
+.tran 20u 2m
+.meas tran vend find v(p,n) at=2m
+.end
+"#;
+    let b4148 = r#"1 kHz bridge with 1N4148
+Vac a 0 SIN(0 12 1k)
+Ls a s 10u
+D1 s p ds
+D2 0 p ds
+D3 n s ds
+D4 n 0 ds
+Co p n 10u
+RL p n 1k
+.model ds d(IS=4.35n N=1.906 RS=0.6458 IKF=0.04 CJO=7.048p VJ=0.869 M=0.03 TT=3.48n)
+.tran 1u 2m
+.meas tran vend find v(p,n) at=2m
+.end
+"#;
+    for model in ["IKF=94.81", "IKF=1e6", "ISR=1n"] {
+        let deck = bridge.replace("IKF=94.81", model);
+        let v = simulate(&deck, "v(p,n),i(ls)", "")?["vend"];
+        assert!((v - 18.60).abs() < 0.06, "{model} {v}");
+    }
+    let v = simulate(b4148, "v(p,n),i(ls)", "")?["vend"];
+    assert!((v - 10.03).abs() < 0.03, "{v}");
+    Ok(())
+}

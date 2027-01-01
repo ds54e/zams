@@ -4390,7 +4390,7 @@ impl Simulator {
         let active_lc = cx
             && c.has_inductors()
             && c.has_nonlinear_devices_and_caps()
-            && !c.has_diodes()
+            && !c.has_diode_instances()
             && c.switches.is_empty()
             && tm - self.time >= self.config.min_step;
         let prev_h = self.time - old.time;

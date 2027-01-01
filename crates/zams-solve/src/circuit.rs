@@ -18584,6 +18584,10 @@ impl Circuit {
                 && !self.core.devices.is_empty()
                 && (!self.core.capacitors.is_empty() || self.has_inductors()))
     }
+    pub(crate) fn has_diode_instances(&self) -> bool {
+        !self.core.diode_instances.is_empty()
+    }
+
     pub(crate) fn has_diodes(&self) -> bool {
         !self.core.diodes.is_empty()
     }
