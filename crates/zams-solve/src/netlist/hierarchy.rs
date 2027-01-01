@@ -3114,7 +3114,7 @@ fn element(
 ) -> Result<()> {
     let (element, polar) = primitive(
         scope,
-        &deck.models,
+        (&deck.models, &deck.model_scopes),
         cmd,
         kind,
         w,
@@ -3368,7 +3368,12 @@ fn capacitor_geometry(
 
 // Model-backed devices take an instance parameter. Merge it with a local
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
-fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
+fn model_multiplier(
+    args: &mut Vec<String>,
+    m: f64,
+    kind: u8,
+    defaults: Option<(&ModelCard, Option<&ScopedValues>)>,
+) -> Result<()> {
     if m != 1. {
         // Scalar R= has only pairs, a positional value or model adds one field.
         let start = args.len() % 2;
@@ -3390,7 +3395,24 @@ fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
             } else {
                 "m"
             };
-            args.extend([key.into(), m.to_string()]);
+            // An OSDI card supplies instance defaults. An explicit local
+            // setter above overrides them, but an enclosing X replicates
+            // the entire instance, including its default copy count.
+            let mut copies = m;
+            if let Some((card, declaration)) = defaults {
+                let multiplier = |key: &str| matches!(key, "m" | "$mfactor");
+                // Descriptor inputs may still be deferred text. Evaluate in
+                // the declaration scope, never in the caller's environment.
+                if let Some((_, expr)) = card.strings.iter().rev().find(|(k, _)| multiplier(k)) {
+                    let empty = ScopedValues::default();
+                    copies = combined_multiplier(m, value(expr, declaration.unwrap_or(&empty))?)?;
+                } else if let Some((_, local)) =
+                    card.numeric.iter().rev().find(|(k, _)| multiplier(k))
+                {
+                    copies = combined_multiplier(m, *local)?;
+                }
+            }
+            args.extend([key.into(), copies.to_string()]);
         }
     }
     Ok(())
@@ -3406,7 +3428,15 @@ pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPr
         }),
         ..Default::default()
     };
-    primitive(&scope, &Default::default(), w[0], None, &w[1..], None, None)
+    primitive(
+        &scope,
+        (&Default::default(), &Default::default()),
+        w[0],
+        None,
+        &w[1..],
+        None,
+        None,
+    )
 }
 
 // Replace only a scalar nominal, keeping modifiers and initial conditions.
@@ -3455,7 +3485,7 @@ fn stepped_passive<'a>(
 
 fn primitive(
     scope: &Instance,
-    models: &super::models::ModelTable,
+    (models, scopes): (&super::models::ModelTable, &BTreeMap<String, ScopedValues>),
     cmd: &str,
     explicit_kind: Option<u8>,
     w: &[&str],
@@ -3707,7 +3737,7 @@ fn primitive(
             e = resistor_args(args, lookup_model, |v| scope.num(v))?;
             let start = e.len() % 2;
             scale_geometry(&mut e[start..], scope.local_geometry_factor())?;
-            model_multiplier(&mut e, m, kind)?;
+            model_multiplier(&mut e, m, kind, None)?;
         }
         (b'f' | b'h', [control, gain @ ..]) => {
             // Like W, the branch name is local to this instance and cannot be
@@ -3786,7 +3816,11 @@ fn primitive(
                 }
             }
             scale_geometry(&mut e[1..], factor)?;
-            model_multiplier(&mut e, m, kind)?;
+            let defaults = models
+                .get(selected)
+                .filter(|card| !card.is_mos1())
+                .map(|card| (card, scopes.get(selected)));
+            model_multiplier(&mut e, m, kind, defaults)?;
         }
         (b'c' | b'd', [model, rest @ ..])
             if lookup_model(model).is_some() && rest.first() != Some(&"=") =>
@@ -3796,7 +3830,7 @@ fn primitive(
             if kind == b'c' {
                 capacitor_geometry(scope, cmd, &mut e, explicit_kind.is_some())?;
             }
-            model_multiplier(&mut e, m, kind)?;
+            model_multiplier(&mut e, m, kind, None)?;
         }
         (b'c', [value, key, "=", ic]) if key.eq_ignore_ascii_case("ic") => {
             // Copies add capacitance but share the same initial voltage.
@@ -3819,7 +3853,7 @@ fn primitive(
             if explicit_kind == Some(b'c') {
                 capacitor_geometry(scope, cmd, &mut e, true)?;
             }
-            model_multiplier(&mut e, m, kind)?;
+            model_multiplier(&mut e, m, kind, None)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {
             let mut params: BTreeMap<_, _> = assignments(params)?.into_iter().collect();

@@ -135,3 +135,36 @@ Mtop out g 0 0 nch w=1u l=1u
         }
     }
 }
+
+#[test]
+fn osdi_default_copies_compose_with_nested_instances() {
+    for key in ["m", "$mfactor"] {
+        for (local, copies) in [("", "12"), ("m=5", "30"), ("$mfactor=4", "24")] {
+            for part in ["N1 p 0", "M1 p p 0 0"] {
+                let deck = zams_solve::parse_spice_str(
+                    &format!(
+                        "copies
+.param copies=2
+.model md rva {key}={{copies}}
+.subckt cell p params: copies=8
+{part} md {local}
+.ends
+.subckt outer p
+Xinner p cell m=2
+.ends
+Xtop x outer m=3
+.end"
+                    ),
+                    None,
+                )
+                .unwrap();
+                let args = &deck.elements()[0].args;
+                assert_eq!(
+                    args.last().unwrap(),
+                    copies,
+                    "{key} {part} {local} {args:?}"
+                );
+            }
+        }
+    }
+}

@@ -413,7 +413,7 @@ impl Compiler {
                 };
                 let parsed = primitive(
                     scope,
-                    &deck.models,
+                    (&deck.models, &deck.model_scopes),
                     &card.cmd,
                     card.kind,
                     &w,
