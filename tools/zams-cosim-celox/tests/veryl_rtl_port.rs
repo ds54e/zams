@@ -44,15 +44,17 @@ fn run(args: &str, input: &str) -> String {
 #[test]
 fn function_arguments_stay_out_of_module_ports() {
     for top in ["LocalFunction", "PackageFunction"] {
-        let args = format!("-s {top} functions.veryl");
-        assert_eq!(
-            run_fixture(&format!("--emit-ports {args}"), ""),
-            format!("module {top}(input [0:0] a, output [0:0] q); endmodule\n")
-        );
-        assert_eq!(
-            run_fixture(&args, "step a=0\nstep a=1\n"),
-            "outputs q=1\noutputs q=0\n"
-        );
+        for engine in ["auto", "interp"] {
+            let args = format!("--engine {engine} -s {top} functions.veryl");
+            assert_eq!(
+                run_fixture(&format!("--emit-ports {args}"), ""),
+                format!("module {top}(input [0:0] a, output [0:0] q); endmodule\n")
+            );
+            assert_eq!(
+                run_fixture(&args, "step a=0\nstep a=1\n"),
+                "outputs q=1\noutputs q=0\n"
+            );
+        }
     }
 }
 

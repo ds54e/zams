@@ -71,7 +71,9 @@ impl<B: SimBackend> Celox<B> {
         // Source IDs preserve declaration order independently of storage layout.
         let mut named = sim.named_signals();
         named.sort_by_key(|s| s.info.id);
-        for s in named {
+        // The interpreter retains scoped function formals with input/output
+        // direction. Only direct children of the top are boundary ports.
+        for s in named.into_iter().filter(|s| s.info.path.len() == 1) {
             let direction = match s.info.var_kind {
                 VariableKind::Input => Direction::Input,
                 VariableKind::Output => Direction::Output,
