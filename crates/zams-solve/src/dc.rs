@@ -357,6 +357,16 @@ fn solve_access_kcl(
     pairs: impl IntoIterator<Item = (usize, usize)>,
     backend: &Backend,
 ) -> Option<(Vec<f64>, Metrics)> {
+    let (reduced, rhs) = access_kcl_rows(a, b, pairs)?;
+    let (x, metrics) = dc_linear_solve(&reduced, &rhs, backend, dc_workers(a))?;
+    (a.backward_error(&x, b) <= crate::linear::BACKWARD_LIMIT).then_some((x, metrics))
+}
+
+fn access_kcl_rows(
+    a: &Matrix,
+    b: &[f64],
+    pairs: impl IntoIterator<Item = (usize, usize)>,
+) -> Option<(Matrix, Vec<f64>)> {
     let mut sets = circuit_components::Components::new(a.dim());
     let mut joined = false;
     for (i, j) in pairs {
@@ -420,8 +430,7 @@ fn solve_access_kcl(
                 .collect(),
         );
     }
-    let (x, metrics) = dc_linear_solve(&reduced, &rhs, backend, dc_workers(a))?;
-    (a.backward_error(&x, b) <= crate::linear::BACKWARD_LIMIT).then_some((x, metrics))
+    Some((reduced, rhs))
 }
 
 fn dc_linear_solve(
@@ -1029,8 +1038,8 @@ impl Circuit {
         verdict
     }
 
-    pub(super) fn audit_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) {
-        self.audit_dc_endpoint(t, x, terms, None);
+    pub(super) fn audit_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<()> {
+        self.audit_dc_endpoint(t, x, terms, None)
     }
 
     pub(super) fn audit_dc_endpoint(
@@ -1039,21 +1048,24 @@ impl Circuit {
         x: &[f64],
         terms: DcTerms,
         scratch: Option<&mut DcScratch>,
-    ) {
+    ) -> Result<()> {
         assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
-        let result =
-            if let Some(SweepAudit { diagonal, ranks }) = scratch.and_then(|s| s.audit.as_mut()) {
-                diagonal
-                    .as_mut()
-                    .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
-                    .and_then(|d| d.check(x, terms))
-                    .unwrap_or_else(|| {
-                        ranks.restart(u64::MAX);
-                        self.accept_dc_root_with_budget(t, x, terms, ranks)
-                    })
-            } else {
-                self.accept_dc_root(t, x, terms)
-            };
+        let mut local = dc_root::Budget::new(u64::MAX);
+        let (diagonal, ranks) = match scratch.and_then(|s| s.audit.as_mut()) {
+            Some(SweepAudit { diagonal, ranks }) => {
+                ranks.restart(u64::MAX);
+                (diagonal.as_mut(), ranks)
+            }
+            None => (None, &mut local),
+        };
+        ranks.certify_blocks = true;
+        let result = diagonal
+            .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
+            .and_then(|d| d.check(x, terms))
+            .unwrap_or_else(|| self.accept_dc_root_with_budget(t, x, terms, ranks));
+        if let Some(failure) = ranks.block_failure.take() {
+            return Err(failure);
+        }
         let mut w = self.workspace.lock().unwrap();
         w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
         w.dc_stats.clean_warning = match &result {
@@ -1061,6 +1073,7 @@ impl Circuit {
             Ok(_) => None,
             Err(reason) => Some(*reason),
         };
+        Ok(())
     }
 
     pub(super) fn dc_balanced(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<bool> {
@@ -2363,13 +2376,14 @@ impl Circuit {
                 result
             }
         };
-        result.inspect(|root| {
+        result.and_then(|root| {
             self.clear_dc_failure();
             // A physical .ic can be the final constraint even when a
             // closure plan exists. Only defer for a pending projection.
             if !terms.pending_charge_projection {
-                self.audit_dc_endpoint(t, root, terms, Some(scratch));
+                self.audit_dc_endpoint(t, &root, terms, Some(scratch))?;
             }
+            Ok(root)
         })
     }
 

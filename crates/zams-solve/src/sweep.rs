@@ -1000,7 +1000,7 @@ impl Circuit {
         let probe = terms.sweep_probe();
         match self.dc_newton(0., seed, backend, probe, &AtomicBool::new(false)) {
             Ok(x) => {
-                self.audit_dc_endpoint(0., &x, terms, Some(scratch));
+                self.audit_dc_endpoint(0., &x, terms, Some(scratch))?;
                 Ok(Some(x))
             }
             Err(e) => {
@@ -1038,7 +1038,7 @@ impl Circuit {
             let _profile = self.profile_dc();
             self.workspace.lock().unwrap().dc_stats = Default::default();
             if let Ok(x) = self.dc_newton(0., guess, backend, terms, &AtomicBool::new(false)) {
-                self.audit_dc_endpoint(0., &x, terms, Some(scratch));
+                self.audit_dc_endpoint(0., &x, terms, Some(scratch))?;
                 return Ok(x);
             }
             // Let the ordinary path diagnose a failed solve.

@@ -493,7 +493,7 @@ impl Circuit {
             terms.pending_charge_projection = true;
             let x = solve(self, terms)?;
             // Repeat the clean audit only to populate the caller's DC stats.
-            self.audit_dc_root(0., &x, physical);
+            self.audit_dc_root(0., &x, physical)?;
             return Ok(x);
         }
         let mut held = if terms.clamp_ic {
@@ -511,7 +511,7 @@ impl Circuit {
         self.active_clamps = previous;
         let mut x = result?;
         plan.project(&mut x)?;
-        self.audit_dc_root(0., &x, physical);
+        self.audit_dc_root(0., &x, physical)?;
         Ok(x)
     }
 

@@ -235,6 +235,9 @@ enum Reference {
 #[derive(Default)]
 pub(super) struct Budget {
     pub remaining: u64,
+    // Preserve the full MC64 diagnostic separately from descriptor warnings.
+    pub(super) certify_blocks: bool,
+    pub(super) block_failure: Option<AmsError>,
     // A one-shot audit needs only one plan. During a sweep or PTC,
     // compare each rate to the same rate at the preceding endpoint:
     // switching rates can change every column of a passive network.
@@ -1124,6 +1127,20 @@ pub(super) fn probe(
         (w.matrix.clone(), w.newton_scratch.flow.r.clone(), cuts)
     };
     c.native_restore(&image).map_err(|_| "DC history restore")?;
+    // A homogeneous RHS proves consistency even if the common mode is
+    // lost. Check the original live blocks before projection or summing
+    // cut currents can hide that loss. Newton's permissive rank policy is
+    // only for intermediate corrections. Omit zero slots of the union
+    // pattern so an unrelated device cannot merge two blocks.
+    let mut failed = None;
+    if budget.certify_blocks {
+        let mut live = Matrix::new(system.dim());
+        live.add_scaled(&system, 1.);
+        budget.block_failure = crate::linear::check_live_rank(&live).err();
+        if budget.block_failure.is_some() {
+            failed = Some(live);
+        }
+    }
     let q = c.charges_at(t, x).map_err(|_| "invalid unlimited charge")?;
     c.native_restore(&image)
         .map_err(|_| "charge history restore")?;
@@ -1153,6 +1170,65 @@ pub(super) fn probe(
         dx[chord.0] = x[chord.0];
     }
     let modes = certify_modes(c, &report, open, &cap, budget)?;
+    if let Some(mut live) = failed {
+        // A series contact can swallow the diagonal of an entire
+        // device. Use its compensated cut KCL, as in the correction
+        // below, only for resistive groups. A repeated forest column
+        // means the group includes an ideal voltage law. Keep those
+        // original rows: the drive would excite their lost common mode.
+        let mut seen = vec![false; p.dim];
+        for cut in &cuts {
+            if cut.nodes.len() > 1
+                && !cut.crossing.tangent.is_empty()
+                && cut
+                    .nodes
+                    .iter()
+                    .all(|&i| p.column[i].is_some_and(|k| !std::mem::replace(&mut seen[k], true)))
+            {
+                let row = cut.nodes[0];
+                live.replace_row(
+                    row,
+                    system
+                        .row(row)
+                        .iter()
+                        .copied()
+                        .filter(|e| e.1 != 0.)
+                        .collect(),
+                );
+            }
+        }
+        // Physical charge and circulation constraints remove only the
+        // modes independently certified by the pencil above.
+        for row in modes
+            .iter()
+            .map(Mode::index)
+            .chain(terms.winding_chords(c).iter().map(|n| n.0))
+        {
+            live.replace_row(row, vec![(row, 1.)]);
+        }
+        budget.block_failure = crate::linear::check_live_rank(&live).err();
+        // Internal access resistors belong to the device stamp, so they
+        // are absent from the external resistance cuts. Apply the same
+        // compensated KCL row operation as the DC access solver. Retain
+        // every voltage law and require strict rank on the whole result.
+        if budget.block_failure.is_some() {
+            let pairs = c.core.bsim4_batches.iter().flat_map(|batch| {
+                let pins = batch.nodes();
+                pins.iter().enumerate().flat_map(move |(r, &Node(i))| {
+                    pins.iter().enumerate().filter_map(move |(k, &Node(j))| {
+                        (i != j
+                            && c.core.is_dc_voltage_row(i)
+                            && c.core.is_dc_voltage_row(j)
+                            && batch.resist_entry(r, k))
+                        .then_some((i, j))
+                    })
+                })
+            });
+            if let Some((a, _)) = access_kcl_rows(&live, &vec![0.; x.len()], pairs) {
+                budget.block_failure = crate::linear::check_live_rank(&a).err();
+            }
+        }
+    }
     let mut neutral = true;
     for mode in &modes {
         neutral &= mode.stamp(x, &q, &cap, &mut system, &mut dx);
