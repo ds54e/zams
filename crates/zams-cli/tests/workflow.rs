@@ -10111,3 +10111,43 @@ Cout out 0 1n
         assert_eq!(f.run(&args).status.code(), Some(3));
     }
 }
+
+#[test]
+fn direct_four_inherits_transient_startup_across_steps_and_cases() {
+    let f = Fixture::new();
+    let deck = "square wave into an RC low-pass, started with uic
+V1 in 0 PULSE(0 1 0 1n 1n 499n 1u)
+R1 in out 1k
+C1 out 0 100p ic=0.5
+.tran 1n 10u uic
+.four 1meg v(out)
+.end
+";
+    let path = f.0.join("four.sp");
+    fs::write(&path, deck).unwrap();
+    let report = f.deterministic_output(&["four.sp", "--json"]);
+    assert!(report.contains(r#""thd_percent(v(out))":20.27"#));
+    assert!(report.contains(r#""h1(v(out))":0.539"#));
+    assert!(f.success(&["compat", "four.sp"]).contains("0 unsupported"));
+    let batch = f.success(&["-b", "four.sp"]);
+    assert!(batch.contains("h0(v(out)) = 5.00000000e-1"), "{batch}");
+
+    // One period leaves a visible startup contribution in the spectrum.
+    let short = deck.replace("10u uic", "1u uic");
+    for variant in [
+        short
+            .replace("1k\nC1", "{r}\nC1")
+            .replace(".end", ".step param r list 1k 2k\n.end"),
+        short.replace(".end", ".alter dc\n.tran 1n 1u\n.end"),
+    ] {
+        fs::write(&path, variant).unwrap();
+        let report = f.deterministic_output(&["four.sp", "--json"]);
+        let dc: Vec<_> = report
+            .split(r#""h0(v(out))":"#)
+            .skip(1)
+            .map(|s| s.split(',').next().unwrap())
+            .collect();
+        assert_eq!(dc.len(), 2);
+        assert_ne!(dc[0], dc[1]);
+    }
+}

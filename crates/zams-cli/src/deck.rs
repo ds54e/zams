@@ -2247,7 +2247,7 @@ impl<'a> DeckPlan<'a> {
             } else {
                 crate::mtline::Domain::Transient
             },
-            transient: cards.analysis.as_deref() == Some("tran"),
+            transient: matches!(cards.analysis.as_deref(), Some("tran" | "four")),
             deferred_analysis: cards.analysis.is_none(),
             dc_replaced: cards.dc_replaced,
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
