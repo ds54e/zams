@@ -309,9 +309,10 @@ struct Bsim4Instance {
     fingerprint: u64,
 }
 
-fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
+fn missing_bsim4(descriptor: &str, key: Option<&str>) -> crate::api::AmsError {
+    let detail = key.map_or_else(String::new, |key| format!(" (unsupported input {key})"));
     error(format!(
-        "unknown OSDI model {descriptor}: unsupported built-in BSIM4 card, load bsim4_ecl.osdi"
+        "unknown OSDI model {descriptor}: unsupported built-in BSIM4 card, load bsim4_ecl.osdi{detail}"
     ))
 }
 
@@ -393,7 +394,10 @@ impl CircuitBuilder {
         let params =
             bsim4_soa::checked_params(model, &instance, temp_c, tnom_c).map_err(|reason| {
                 match reason {
-                    bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
+                    bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor, None),
+                    bsim4_soa::CardError::UnsupportedInput(key) => {
+                        missing_bsim4(descriptor, Some(&key))
+                    }
                     bsim4_soa::CardError::Invalid(key, value) => error(format!(
                         "unsupported built-in BSIM4 card: invalid effective {key}={value}"
                     )),
@@ -2088,11 +2092,11 @@ impl CircuitBuilder {
         {
             // Version is routing metadata for the fixed built-in equations.
             // All other inputs must still pass native card qualification.
-            if strings
+            if let Some((key, _)) = strings
                 .iter()
-                .any(|(key, _)| !key.eq_ignore_ascii_case("version"))
+                .find(|(key, _)| !key.eq_ignore_ascii_case("version"))
             {
-                return Err(missing_bsim4(model));
+                return Err(missing_bsim4(model, Some(key)));
             }
             let mut numeric = params.to_vec();
             numeric.retain(|(key, _)| !key.eq_ignore_ascii_case("version"));

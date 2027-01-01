@@ -283,6 +283,22 @@ fn residual_and_restart() -> Result<()> {
 
 #[test]
 fn fail_closed() -> Result<()> {
+    for (selector, value, input) in [
+        ("diomod", 0, "bvs=11.9"),
+        ("diomod", 2, "bvs=12.8 xjbvs=7 ijthsrev=0.25"),
+        ("capmod", 0, "vfbcv=-0.1446893"),
+        ("capmod", 1, "vfbcv=0.125"),
+    ] {
+        let err = parse_netlist(&format!(
+            ".model bad nmos level=54 {selector}={value} {input}\nM1 d g 0 0 bad l=1u w=1u"
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("unsupported input {selector}")),
+            "{err}"
+        );
+    }
     for key in [
         "foo_unsupported",
         "nqsmod",
@@ -380,13 +396,149 @@ Cload out 0 4f";
     Ok(())
 }
 
-// Optional worker fixture. Keep the actual HVT bin and instance intact. A
-// rejected card rules out a native timing or code comparison for this deck.
+#[test]
+fn switched_off_inputs_preserve_native_bsim4_waveforms() -> Result<()> {
+    let mut reference: Option<Trace> = None;
+    for (n, p) in [
+        ("", ""),
+        ("bvs=11.9", "bvs=12.8 vfbcv=-0.1446893"),
+        (
+            "diomod=1 bvs=-7 xjbvs=23 ijthsrev=4.2 vfbcv=0.125",
+            "capmod=2 bvs=33 xjbvs=-5 ijthsrev=-3 vfbcv=4.5",
+        ),
+    ] {
+        let deck = format!(
+            "* Native BSIM4 inverter
+.model mn nmos level=54 vth0=.5 {n}
+.model mp pmos level=54 vth0=-.5 {p}
+Vdd dd 0 1.8
+Vin in 0 PWL(0 0 10p 0 50p 1.8 150p 1.8 190p 0) AC 1
+Mp out in dd dd mp l=160n w=1.1u
+Mn out in 0 0 mn l=160n w=1.1u
+Cout out 0 4f"
+        );
+        let mut b = zams_solve::parse_spice_str(&deck, None)?.builtin_builder()?;
+        let calls = b.track_native_bsim4();
+        assert_eq!(b.native_bsim4_thresholds().len(), 2);
+        let c = b.build()?;
+        assert!(c.osdi_model_info(0).is_none());
+        for workers in [1, 4, 8] {
+            let trace = run(
+                c.worker_clone()?,
+                workers,
+                ReducedPreset::Ax,
+                Cell::Inverter,
+            )?;
+            assert!(calls().0 > 0);
+            if let Some(first) = &reference {
+                assert_eq!(first.trajectory, trace.trajectory);
+                exact(&first.linear, &trace.linear);
+                exact(&first.wave, &trace.wave);
+                exact(&first.crossings, &trace.crossings);
+            } else {
+                reference = Some(trace);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Opt in with the SkyWater primitive model tree, including LVT, HVT and HV cells.
+#[test]
+fn sky130_native_bsim4_all_corners_if_present() -> Result<()> {
+    use std::{fmt::Write, path::PathBuf};
+    let Some(root) = std::env::var_os("ZAMS_SKY130_MODELS").map(PathBuf::from) else {
+        return Ok(());
+    };
+    for (cell, bins) in [
+        ("nfet_01v8_lvt", 88),
+        ("pfet_01v8_hvt", 198),
+        ("nfet_g5v0d10v5", 88),
+        ("pfet_g5v0d10v5", 88),
+    ] {
+        let stem = format!("cells/{cell}/sky130_fd_pr__{cell}");
+        let sign = if cell.starts_with('n') { 1. } else { -1. };
+        for corner in ["tt", "ff", "ss", "sf", "fs"] {
+            let mut deck = format!(
+                "* {cell} {corner}
+.include \"models/parameters/lod.spice\"
+.include \"{stem}__{corner}.corner.spice\"
+.include \"{stem}__mismatch.corner.spice\"
+Vd d 0 {}
+Vg g 0 {}\n",
+                sign * 0.9,
+                sign * 1.6
+            );
+            // Instantiate each subcircuit at the midpoint of a different bin.
+            let cards =
+                std::fs::read_to_string(root.join(format!("{stem}__{corner}.pm3.spice"))).unwrap();
+            for (i, line) in cards.lines().filter(|s| s.contains("lmin")).enumerate() {
+                let bound = |key| {
+                    line.split_once(key)
+                        .unwrap()
+                        .1
+                        .split_once('=')
+                        .unwrap()
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                };
+                let l = (bound("lmin") + bound("lmax")) * 0.5;
+                let w = (bound("wmin") + bound("wmax")) * 0.5;
+                writeln!(deck, "X{i} d g 0 0 sky130_fd_pr__{cell} l={l:e} w={w:e}").unwrap();
+            }
+            let mut flat = zams_solve::parse_spice_str(&deck, Some(&root))?;
+            let selected: std::collections::BTreeSet<_> = flat
+                .elements()
+                .iter()
+                .filter(|e| e.kind == 'm')
+                .map(|e| e.args[0].rsplit_once("%2e").unwrap().1)
+                .collect();
+            assert_eq!(selected.len(), bins, "{cell} {corner}");
+            let mut b = flat.builtin_builder()?;
+            assert_eq!(b.native_bsim4_thresholds().len(), bins);
+            let calls = b.track_native_bsim4();
+            let c = b.build()?;
+            assert!(c.osdi_model_info(0).is_none());
+            let solve = |c: &Circuit, workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let mut x = c.dc(0., &Backend::Sparse)?;
+                let currents: Vec<_> = c.builtin_bsim4_currents(&x)?.collect();
+                assert_eq!(currents.len(), bins);
+                x.extend(c.charges_at(0., &x)?);
+                x.extend(currents.into_iter().flatten());
+                assert!(x.iter().all(|v| v.is_finite()));
+                Ok(x)
+            };
+            let one = solve(&c, 1)?;
+            for workers in [4, 8] {
+                exact(&one, &solve(&c, workers)?);
+            }
+            assert!(calls().0 > 0);
+            for card in flat.models.values_mut() {
+                card.numeric.retain(|(key, _)| {
+                    !matches!(key.as_str(), "bvs" | "xjbvs" | "ijthsrev" | "vfbcv")
+                });
+            }
+            exact(&one, &solve(&flat.builtin_builder()?.build()?, 1)?);
+            eprintln!("{cell} {corner}: {bins} native bins, 1/4/8T at 0 ULP");
+        }
+    }
+    Ok(())
+}
+
+// Optional worker fixture. Keep the actual HVT bin and instance intact.
 #[test]
 fn b01_qualification_if_present() -> Result<()> {
     use std::{fs, path::Path};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    let Ok(deck) = fs::read_to_string(root.join("decks/b01_1conv.sp")) else {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let Ok(deck) = fs::read_to_string(root.join("decks/b01_1conv.sp"))
+        .or_else(|_| fs::read_to_string(root.join("../decks/b01_1conv.sp")))
+    else {
         return Ok(());
     };
     let include = |suffix: &str| {
@@ -409,8 +561,8 @@ fn b01_qualification_if_present() -> Result<()> {
     let card = &flat.models[model];
     assert!(card.numeric.contains(&("bvs".into(), 12.8)));
     assert!(card.numeric.contains(&("vfbcv".into(), -0.1446893)));
-    let err = parse_netlist(&source).unwrap_err();
-    assert!(err.to_string().contains("unknown OSDI model"), "{err}");
-    eprintln!("B01 {model} at {x} requires the descriptor ({err})");
+    let c = parse_netlist(&source)?;
+    assert!(c.osdi_model_info(0).is_none());
+    assert_eq!(c.builtin_bsim4_currents(&c.initial())?.count(), 1);
     Ok(())
 }

@@ -487,6 +487,7 @@ const INSTANCE_PARAMETERS: &[&str] = &[
 
 pub(super) enum CardError {
     Unsupported,
+    UnsupportedInput(String),
     Invalid(&'static str, f64),
 }
 
@@ -515,7 +516,7 @@ pub(super) fn checked_params(
     for (is_instance, scope) in [(false, model), (true, instance)] {
         for &(ref name, value) in scope {
             if !value.is_finite() {
-                return Err(CardError::Unsupported);
+                return Err(CardError::UnsupportedInput(name.clone()));
             }
             let name = name.to_ascii_lowercase();
             let name = match name.as_str() {
@@ -531,7 +532,7 @@ pub(super) fn checked_params(
                 _ => name,
             };
             if is_instance && !INSTANCE_PARAMETERS.contains(&name.as_str()) {
-                return Err(CardError::Unsupported);
+                return Err(CardError::UnsupportedInput(name));
             }
             let value = match name.trim_start_matches(['l', 'w', 'p']) {
                 "ndep" if value > 1e20 => value * 1e-6,
@@ -554,7 +555,7 @@ pub(super) fn checked_params(
             ("mtrlmod", 0.),
         ] {
             if val(selector, expected) != expected {
-                return Err(CardError::Unsupported);
+                return Err(CardError::UnsupportedInput(selector.into()));
             }
         }
         if !matches!(val("rbodymod", 0.), 0. | 1.)
@@ -590,10 +591,13 @@ pub(super) fn checked_params(
     // Keep exact read tracking for generated bin and junction names. Only
     // model inputs inert in the selected DC / noiseless TRAN equations may
     // remain unread. Instance scope was checked before insertion.
-    let supported = card.values.iter().all(|(key, v)| {
-        v.read.get() || inactive_sky130_input(key, v.value, params.body, card.stress.is_some())
-    });
-    (supported && params.finite())
+    for (key, v) in &card.values {
+        if !v.read.get() && !inactive_sky130_input(key, v.value, &card) {
+            return Err(CardError::UnsupportedInput(key.clone()));
+        }
+    }
+    params
+        .finite()
         .then_some(params)
         .ok_or(CardError::Unsupported)
 }
@@ -601,7 +605,7 @@ pub(super) fn checked_params(
 // Checked by dropping each input separately from the complete TT cards in
 // the live descriptor test. The mode restrictions in qualify_bsim4_soa apply
 // to both scopes. Do not extend these exceptions to noise analysis.
-fn inactive_sky130_input(key: &str, value: f64, body: f64, stress: bool) -> bool {
+fn inactive_sky130_input(key: &str, value: f64, card: &Card) -> bool {
     match key {
         // Bin selection precedes setup. VERSION=4.5 only changes access noise.
         "lmin" | "lmax" | "wmin" | "wmax" => value >= 0.,
@@ -631,18 +635,20 @@ fn inactive_sky130_input(key: &str, value: f64, body: f64, stress: bool) -> bool
         "ngcon" | "xrcrg2" => value == 1.,
         "rshg" => value == 0.1,
         "xrcrg1" => value == 12.,
-        // MOBMOD=0, CAPMOD=2 and DIOMOD=1 exclude these branches.
+        // MOBMOD=0.
         "eu" => value == 1.67,
-        "vfbcv" => matches!(value, -1. | -0.14469),
-        "bvs" => matches!(value, 11.7 | 12.69),
-        "ijthsrev" => value == 0.1,
-        "xjbvs" => value == 1.,
+        // All values were checked for finiteness before setup. CAPMOD=2
+        // derives its flat-band voltage independently of VFBCV. DIOMOD=1
+        // has no reverse breakdown branch. Keep these gates explicit even
+        // if the evaluator later admits additional selector values.
+        "vfbcv" => card.get("capmod", 2.) == 2.,
+        "bvs" | "xjbvs" | "ijthsrev" => card.get("diomod", 1.) == 1.,
         // Active body and layout coefficients must be consumed by setup.
-        "gbmin" => body == 0. && value == 1e-12,
-        "saref" | "sbref" => !stress && value > 0.,
+        "gbmin" => card.z("rbodymod") == 0. && value == 1e-12,
+        "saref" | "sbref" => card.stress.is_none() && value > 0.,
         "wlod" | "kvth0" | "lkvth0" | "wkvth0" | "pkvth0" | "llodvth" | "wlodvth" | "stk2"
         | "lodk2" | "lodeta0" | "ku0" | "lku0" | "wku0" | "pku0" | "llodku0" | "wlodku0"
-        | "kvsat" | "steta0" | "tku0" => !stress,
+        | "kvsat" | "steta0" | "tku0" => card.stress.is_none(),
         _ => false,
     }
 }
@@ -4294,6 +4300,35 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     }
 
     #[test]
+    fn reverse_breakdown_and_flat_band_exceptions_require_inactive_selectors() {
+        for (key, selector, off) in [
+            ("bvs", "diomod", 1.),
+            ("xjbvs", "diomod", 1.),
+            ("ijthsrev", "diomod", 1.),
+            ("vfbcv", "capmod", 2.),
+        ] {
+            for value in [f64::MIN, -9.875, 0., 0.125, f64::MAX] {
+                let input = [(key.to_owned(), value)];
+                assert!(checked_params(&input, &[], 27., None).is_ok(), "{key}");
+                assert!(checked_params(&[], &input, 27., None).is_err(), "{key}");
+            }
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let input = [(key.to_owned(), value)];
+                assert!(checked_params(&input, &[], 27., None).is_err(), "{key}");
+            }
+            for mode in [0., 1., 2.] {
+                // Test the exception itself as well as today's stricter
+                // selector whitelist, so future modes cannot bypass the gate.
+                let mut card = Card::default();
+                card.insert(selector.into(), mode);
+                assert_eq!(inactive_sky130_input(key, 17.5, &card), mode == off);
+                let model = [(key.into(), 17.5), (selector.into(), mode)];
+                assert_eq!(checked_params(&model, &[], 27., None).is_ok(), mode == off);
+            }
+        }
+    }
+
+    #[test]
     fn unread_foundry_parameters_individually_require_osdi() {
         for sign in [1., -1.] {
             for body in [false, true] {
@@ -4937,14 +4972,26 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 c.instance = parse("w=1.1e-6 l=1.6e-7");
                 let full = cases.len();
                 cases.push(c.clone());
+                let mut card = Card::default();
+                for (key, value) in &c.model {
+                    card.insert(key.clone(), *value);
+                }
                 for (i, (key, value)) in c.model.iter().enumerate() {
-                    if inactive_sky130_input(key, *value, f64::from(body), false) {
+                    if inactive_sky130_input(key, *value, &card) {
                         let mut omitted = c.clone();
                         omitted.model.remove(i);
                         identical.push((full, cases.len(), key.clone()));
                         cases.push(omitted);
                     }
                 }
+                let mut variant = c.clone();
+                variant.model.extend(parse(if sign > 0. {
+                    "bvs=11.9 xjbvs=7 ijthsrev=0.25 vfbcv=0.123"
+                } else {
+                    "bvs=12.8 xjbvs=9 ijthsrev=0.75 vfbcv=-0.1446893"
+                }));
+                identical.push((full, cases.len(), "diomod=1 capmod=2".into()));
+                cases.push(variant);
                 c.model.extend(parse("fnoimod=0"));
                 identical.push((full, cases.len(), "fnoimod".into()));
                 cases.push(c);
