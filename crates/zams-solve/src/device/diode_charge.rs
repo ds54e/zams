@@ -1234,26 +1234,38 @@ impl DiodeModel {
 }
 
 impl JunctionPartial {
-    fn primary_partial(&self, v: f64) -> (f64, f64) {
+    fn primary_partial(&self, v: f64) -> crate::Result<(f64, f64)> {
         let law = &self.law;
         if let Some(a) = law.avalanche {
             if let Some(br) = a.direct {
                 // With zero total leakage the direct law is normalized at -BV.
                 let (shape, slope) = br.shape(v, a.vt);
+                if self.disat != 0. {
+                    // Positive IS replaces the direct branch with a shifted
+                    // onset. Where the direct stamp vanishes, differentiate
+                    // the ordinary forward or reverse leakage from the right.
+                    if br.amplitude * shape != 0. || br.amplitude * slope != 0. {
+                        return Err(crate::error(
+                            "diode IS sensitivity is undefined at IS=0 with active breakdown, use a positive IS",
+                        ));
+                    }
+                    let (_, di, dg) = junction_tangent(v, self.disat, law.vt, None, true);
+                    return Ok((di, dg));
+                }
                 let u = -br.bv / a.vt;
                 let z = -(br.bv + v) / a.vt;
                 let scale = br.amplitude * self.dlog_vtb;
                 let norm = u * br.zero_exp / br.normalization;
-                return (
+                return Ok((
                     scale * (z * slope * a.vt - u * br.zero_exp - shape * norm),
                     -scale * slope * (norm + 1. + if z < AVALANCHE_LIMIT { z } else { 0. }),
-                );
+                ));
             }
         }
         // At fixed onset and thermal voltage the primary law is linear
         // in IS, including the right derivative at zero leakage.
         if law.isat == 0. || (self.dlog_vt == 0. && self.donset == 0. && self.dlog_vtb == 0.) {
-            return law.primary(v, self.disat);
+            return Ok(law.primary(v, self.disat));
         }
         let (i, g) = law.primary(v, law.isat);
         let scale = self.disat / law.isat;
@@ -1265,7 +1277,7 @@ impl JunctionPartial {
             } else {
                 0.
             };
-            return (i * scale + g * shift, g * (scale + dz - self.dlog_vtb));
+            return Ok((i * scale + g * shift, g * (scale + dz - self.dlog_vtb)));
         }
         // Both normal branches depend on V/VT. Reverse leakage has G
         // proportional to VT^3, while the forward slope is IS exp(V/VT)/VT.
@@ -1274,15 +1286,15 @@ impl JunctionPartial {
         } else {
             -1. - v / law.vt
         };
-        (
+        Ok((
             i * scale - g * v * self.dlog_vt,
             g * (scale + power * self.dlog_vt),
-        )
+        ))
     }
 
-    pub(crate) fn evaluate(&self, v: f64) -> (f64, f64, f64, f64) {
+    pub(crate) fn evaluate(&self, v: f64) -> crate::Result<(f64, f64, f64, f64)> {
         let law = &self.law;
-        let (mut di, mut dg) = self.primary_partial(v);
+        let (mut di, mut dg) = self.primary_partial(v)?;
         let reverse = -3. * law.vt;
         if law.isr != 0. && v < reverse && self.dlog_vt != 0. {
             // The clamped current follows the moving endpoint, but its
@@ -1310,7 +1322,7 @@ impl JunctionPartial {
         di *= law.multiplier;
         dg *= law.multiplier;
         let tt = law.cap.tt;
-        (di, dg, tt * di, tt * dg)
+        Ok((di, dg, tt * di, tt * dg))
     }
 }
 
@@ -1604,6 +1616,33 @@ mod tests {
     }
 
     #[test]
+    fn foundry_zero_is_breakdown_has_a_forward_right_derivative() -> crate::Result<()> {
+        let process = FoundryDiodeModel {
+            ik: 10e-3,
+            ..Default::default()
+        };
+        let model = DiodeModel {
+            isat: 0.,
+            breakdown: Some((50., 1e-3)),
+            foundry: Some(process),
+            ..Default::default()
+        };
+        let (_, [bottom, _]) = model.foundry_partials(REF_TEMP, "is")?;
+        // Keep the one-sided step below the high-injection cutoff.
+        let h = 1e-24;
+        let [right, _] = process.laws(DiodeModel { isat: h, ..model }, REF_TEMP)?;
+        for v in [0.2, -1.] {
+            let (di, dg, _, _) = bottom.evaluate(v)?;
+            let (i, g) = right.current(v);
+            assert!((di * h / i - 1.).abs() < 1e-12, "{di} vs {}", i / h);
+            assert!((dg * h / g - 1.).abs() < 1e-12, "{dg} vs {}", g / h);
+        }
+        let err = bottom.evaluate(-50.).unwrap_err();
+        assert!(err.to_string().contains("use a positive IS"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn foundry_is_partial_ignores_independent_leakage() -> crate::Result<()> {
         let tt = 2e-9;
         for exponent in -18..=-9 {
@@ -1620,10 +1659,10 @@ mod tests {
                 };
                 let (_, [bottom, _]) = model.foundry_partials(REF_TEMP, "is")?;
                 let r = (3. * model.vt).powi(3) * detmath::exp(-3.);
-                check_diffusion_partial(bottom.evaluate(-1.), r - 1., 3. * r, tt);
+                check_diffusion_partial(bottom.evaluate(-1.)?, r - 1., 3. * r, tt);
                 let z = 0.1 / model.vt;
                 check_diffusion_partial(
-                    bottom.evaluate(0.1),
+                    bottom.evaluate(0.1)?,
                     detmath::expm1(z),
                     detmath::exp(z) / model.vt,
                     tt,
@@ -1663,7 +1702,7 @@ mod tests {
                 let g = model.isat * detmath::exp(z) / vt;
                 (-z * g, -(1. + z) * g / vt)
             };
-            check_diffusion_partial(bottom.evaluate(v), di, dg, tt);
+            check_diffusion_partial(bottom.evaluate(v)?, di, dg, tt);
         }
         Ok(())
     }
@@ -1706,7 +1745,7 @@ mod tests {
                 for v in [-3.96, -0.3, 0.64] {
                     let (il, gl) = lo[j].current(v);
                     let (ih, gh) = hi[j].current(v);
-                    let (di, dg, _, _) = partial.evaluate(v);
+                    let (di, dg, _, _) = partial.evaluate(v)?;
                     for (d, delta) in [(di, ih - il), (dg, gh - gl)] {
                         let expected = process.multiplier * delta / (2. * h);
                         assert!(

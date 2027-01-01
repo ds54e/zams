@@ -1037,6 +1037,7 @@ fn periodic_stb(
     workers: usize,
     frequencies: &[f64],
 ) -> Result<()> {
+    crate::periodic::require_dc_start(deck, "stb --periodic")?;
     let probe = stb_probe(deck, flags)?;
     let period = crate::periodic::forced_period(required(flags, "--period")?)?;
     let config = crate::periodic::forced_config(deck, period, flags)?;

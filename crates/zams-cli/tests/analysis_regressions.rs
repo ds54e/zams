@@ -74,12 +74,14 @@ fn alter_replaces_the_positional_controlled_source_gain() {
 #[test]
 fn alter_gain_rejects_trailing_source_syntax() {
     let c = Case::new();
-    for (tail, prior) in [
-        (" bogus=7", ""),
-        ("", "alter @g1[bogus]=7\n"),
-        (" extra", ""),
+    for (gain, prior) in [
+        ("1m bogus=7", ""),
+        ("1m", "alter @g1[bogus]=7\n"),
+        ("1m extra", ""),
+        ("sqrt()", ""),
+        ("pow(1,2,3)", ""),
     ] {
-        c.deck(&format!("alter malformed source\nVin in 0 1\nG1 0 out in 0 1m{tail}\nRL out 0 1k\n.control\n{prior}alter @g1[gain]=2m\nop\nprint v(out)\n.endc\n.end\n"));
+        c.deck(&format!("alter malformed source\nVin in 0 1\nG1 0 out in 0 {gain}\nRL out 0 1k\n.control\n{prior}alter @g1[gain]=2m\nop\nprint v(out)\n.endc\n.end\n"));
         for threads in ["1", "4", "8"] {
             let out = Command::new(env!("CARGO_BIN_EXE_zams"))
                 .current_dir(&c.0)
@@ -89,7 +91,7 @@ fn alter_gain_rejects_trailing_source_syntax() {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(
                 !out.status.success() && err.contains("invalid gain"),
-                "{tail} {prior}: {err}"
+                "{gain} {prior}: {err}"
             );
         }
     }
@@ -164,6 +166,40 @@ run tran step=10n stop=1u skipdc=yes
         .unwrap();
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--uic"));
+}
+
+#[test]
+fn periodic_stb_checks_transient_startup() {
+    let c = Case::new();
+    let deck = "periodic feedback
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+G1 p 0 n 0 8m
+C1 p 0 1n
+.tran 1u 100u uic
+.stb Vprobe dec 3 10 10k
+.end
+";
+    let periodic = ["stb", "case.sp", "--periodic", "--period", "100u"];
+    c.deck(deck);
+    let ordinary = c.run(&["stb", "case.sp"]);
+    for threads in ["1", "4", "8"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(periodic)
+            .args(["--threads", threads])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("stb --periodic") && err.contains("UIC"),
+            "{err}"
+        );
+    }
+    c.deck(&deck.replace(" uic", ""));
+    assert_eq!(ordinary, c.run(&["stb", "case.sp"]));
+    assert!(c.run(&periodic).contains("floquet_multiplier"));
 }
 
 #[test]

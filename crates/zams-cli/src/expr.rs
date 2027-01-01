@@ -1547,10 +1547,29 @@ impl Parser<'_> {
             }
             return Ok((probe, 1));
         }
-        // A user .func can take any number of arguments, including zero.
-        // Check the argument expressions without binding the function.
+        // Normalize the unit-step alias before binding live predicates.
+        let name = if name == "stp" && matches!(self.law, Law::Live { .. }) {
+            "u".into()
+        } else {
+            name
+        };
+        // A pending user .func can take any number of arguments, including
+        // zero. Built-in arities are known even before binding or drawing.
         let syntax = matches!(self.law, Law::Syntax);
+        let allow_ddt = syntax || matches!(self.law, Law::Live { allow_ddt: true });
+        let valid_arity = |n: usize| match name.as_str() {
+            "if" | "limit" | "agauss" | "gauss" => n == 3,
+            "ddt" => allow_ddt && n == 1,
+            "pwl" => n >= 5 && n % 2 == 1,
+            "min" | "max" => n >= 2,
+            _ if core::unary(&name).is_some() => n == 1,
+            _ if core::binary(&name).is_some() => n == 2,
+            _ => syntax,
+        };
         if syntax && core::take(&mut self.rest, ")") {
+            if !valid_arity(0) {
+                return Err(format!("invalid function {name} or argument count").into());
+            }
             return Ok((Expr::Call(name, Vec::new()), 1));
         }
         let (first, first_height) = self.expression(0, child)?;
@@ -1565,28 +1584,11 @@ impl Parser<'_> {
             height = height.max(arg_height);
             args.push(arg);
         }
-        let closed = core::take(&mut self.rest, ")");
-        if syntax && closed {
-            return Ok((Expr::Call(name, args), height + 1));
-        }
-        // Normalize the unit-step alias before binding live predicates.
-        let name = if name == "stp" && matches!(self.law, Law::Live { .. }) {
-            "u".into()
-        } else {
-            name
-        };
-        if !closed
-            || !match (name.as_str(), args.len()) {
-                ("if" | "limit" | "agauss" | "gauss", 3) => true,
-                ("ddt", 1) => matches!(self.law, Law::Live { allow_ddt: true }),
-                ("pwl", n) => n >= 5 && n % 2 == 1,
-                ("min" | "max", 2..) => true,
-                (_, 1) => core::unary(&name).is_some(),
-                (_, 2) => core::binary(&name).is_some(),
-                _ => false,
-            }
-        {
+        if !core::take(&mut self.rest, ")") || !valid_arity(args.len()) {
             return Err(format!("invalid function {name} or argument count").into());
+        }
+        if syntax {
+            return Ok((Expr::Call(name, args), height + 1));
         }
         if matches!(name.as_str(), "gauss" | "agauss") {
             let seed = self

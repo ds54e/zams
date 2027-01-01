@@ -1463,7 +1463,8 @@ impl Column {
                         .collect();
                     return Ok(Self::new(nominal, move |s, sum| {
                         for &((p, n), rows, ref law) in &paths {
-                            let (di, _, dq, _) = law.evaluate(voltage(&s.x, p) - voltage(&s.x, n));
+                            let (di, _, dq, _) =
+                                law.evaluate(voltage(&s.x, p) - voltage(&s.x, n))?;
                             *sum += s.pair(rows, di, dq);
                         }
                         Ok(())

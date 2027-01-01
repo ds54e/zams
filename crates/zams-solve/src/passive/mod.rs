@@ -349,8 +349,6 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
     {
         return Err(error("invalid raw scattering grid"));
     }
-    // Keep the original interior rows and sampling stride even when the
-    // integral starts at the first positive frequency.
     let count = hz.len();
     if count < 6 {
         return Ok(());
@@ -366,9 +364,14 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
         .iter()
         .map(|z| z.abs())
         .fold(1., f64::max);
+    // Test every interior phase. Bound the cost per row by coarsening
+    // only the distant integration panels, retaining the original grid
+    // around the removable singularity and both band endpoints.
+    let stride = (count / 256).max(1);
+    let last = count - 1;
     for k in 0..n * n {
         let at = |i: usize| raw[i * n * n + k];
-        for i in (2..count - 2).step_by((count / 128).max(1)) {
+        for i in 2..count - 2 {
             let w = x[i];
             let z = at(i);
             let slope = |d: usize| {
@@ -388,18 +391,29 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
             // can cancel almost exactly in a whole-band comparison.
             let mut fine = 0.;
             let mut uncertainty = 0.;
-            let mut left = val(first);
-            for j in (first..count - 1).step_by(2) {
-                let mid = val(j + 1);
-                let mut area = (x[j + 1] - x[j]) * (left + mid) * 0.5;
-                if j + 2 < count {
-                    let right = val(j + 2);
-                    area += (x[j + 2] - x[j + 1]) * (mid + right) * 0.5;
-                    let coarse = (x[j + 2] - x[j]) * (left + right) * 0.5;
-                    uncertainty += (area - coarse).abs();
-                    left = right;
-                }
+            let lo = i.saturating_sub(16).max(first);
+            let hi = (i + 16).min(last);
+            let nodes = (first..lo)
+                .step_by(stride)
+                .chain(lo..hi)
+                .chain((hi..last).step_by(stride))
+                .chain(std::iter::once(last));
+            let mut left = (x[first], val(first));
+            let mut mid = left;
+            let mut previous = 0.;
+            for (panel, j) in nodes.enumerate().skip(1) {
+                let right = (x[j], val(j));
+                let area = (right.0 - mid.0) * (mid.1 + right.1) * 0.5;
                 fine += area;
+                // An odd final interval shares the preceding interval for
+                // the error estimate only. Count each area exactly once.
+                if panel % 2 == 0 || j == last {
+                    let coarse = (right.0 - left.0) * (left.1 + right.1) * 0.5;
+                    uncertainty += (previous + area - coarse).abs();
+                }
+                previous = area;
+                left = mid;
+                mid = right;
             }
             // The removable singularity uses a numerical derivative. Account
             // separately for its own grid error with its trapezoidal weight.
@@ -423,7 +437,13 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
 
 #[test]
 fn isolated_dc_preserves_interior_phase_checks() {
-    for (count, index, phase) in [(501, 38, 0.0045), (6, 2, -0.65), (6, 3, 0.65)] {
+    for (count, index, phase) in [
+        (501, 38, 0.0045),
+        (501, 39, 0.0045),
+        (4097, 301, 0.0045),
+        (6, 2, -0.65),
+        (6, 3, 0.65),
+    ] {
         let mut hz: Vec<_> = (0..count).map(|i| (i as f64).powi(3) + 20.).collect();
         hz[0] = 0.;
         let mut raw = vec![C::new(0.5, 0.); count];
@@ -436,4 +456,11 @@ fn isolated_dc_preserves_interior_phase_checks() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn isolated_dc_allows_a_one_pole_response_with_a_wide_last_interval() {
+    let hz = [0., 3., 4., 5., 6., 8., 200.];
+    let raw = hz.map(|f| C::new(1., 0.) / C::new(1., f / 3.));
+    check_sample_causality(&hz, &raw, 1).unwrap();
 }

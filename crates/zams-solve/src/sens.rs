@@ -1685,7 +1685,7 @@ impl Circuit {
                         let (value, laws) = d.model.foundry_partials(d.kelvin, axis)?;
                         let param = parts.label(&format!("{name}.{axis}"), value);
                         for (&pins, law) in d.junctions.iter().zip(laws) {
-                            let (di, dg, _, dc) = law.evaluate(v(pins.0, pins.1));
+                            let (di, dg, _, dc) = law.evaluate(v(pins.0, pins.1))?;
                             parts.stamp(param, pins, pins, -di, dg, dc);
                         }
                     }

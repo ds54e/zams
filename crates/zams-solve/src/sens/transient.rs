@@ -376,7 +376,7 @@ impl Circuit {
                     let (value, laws) = d.model.foundry_partials(d.kelvin, axis)?;
                     for (_, x, _, w) in samples {
                         for (&(p, n), law) in d.junctions.iter().zip(&laws) {
-                            let (di, _, dq, _) = law.evaluate(voltage(x, p) - voltage(x, n));
+                            let (di, _, dq, _) = law.evaluate(voltage(x, p) - voltage(x, n))?;
                             derivative +=
                                 contract(w, (self.residual_row(p), self.residual_row(n)), di, dq);
                         }
