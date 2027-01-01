@@ -817,12 +817,16 @@ fn fold_names(text: &str) -> Result<String> {
             out.push_str(&rest[start..rest.len() - chars.as_str().len()]);
         } else if c.is_ascii_alphanumeric() || c == '_' {
             let word = &rest[start..];
-            let n = zams_solve::expr::identifier_len(word);
-            let word = &word[..n];
-            if c.is_ascii_digit() {
-                out.push_str(word);
+            let n = if c.is_ascii_digit() {
+                // Consume the decimal point and suffix together, even in 1.M.
+                zams_solve::expr::numeric_token_len(word)
             } else {
-                out.push_str(&word.to_ascii_lowercase());
+                zams_solve::expr::identifier_len(word)
+            };
+            if c.is_ascii_digit() {
+                out.push_str(&word[..n]);
+            } else {
+                out.push_str(&word[..n].to_ascii_lowercase());
             }
             if n > 1 {
                 chars.nth(n - 2);

@@ -445,15 +445,30 @@ pub(super) fn select_spectre(
     Ok(())
 }
 
-fn select_dc(cards: &Cards, key: DrawKey, mut initial: Env) -> Result<Vec<SpiceLine>> {
-    if !cards.lines.iter().any(|line| {
+// A guard without a possible DC sweep belongs to point elaboration.
+// Evaluating it on the grid would record topology draws as coordinates.
+fn may_define_dc(cards: &Cards) -> bool {
+    cards.lines.iter().any(|line| {
         let cmd = split(&line.text).0;
         crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case(".dc")
-    }) {
+    })
+}
+
+fn select_dc(cards: &Cards, key: DrawKey, initial: Env) -> Result<Vec<SpiceLine>> {
+    if !may_define_dc(cards) {
         return Ok(Vec::new());
     }
     let mut root = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
     root.include_context = Some(&cards.preloaded);
+    select_block_dc(cards, &root, key, initial)
+}
+
+fn select_block_dc(
+    cards: &Cards,
+    root: &Block<'_>,
+    key: DrawKey,
+    mut initial: Env,
+) -> Result<Vec<SpiceLine>> {
     let grid = GridPlan::from_lines(&root.params.defs, root.grid_lines.iter().copied(), key)?;
     // A later include can change the temperature seen by an earlier guard.
     // Settle it as for point elaboration before choosing the sweep to lower.
@@ -463,26 +478,19 @@ fn select_dc(cards: &Cards, key: DrawKey, mut initial: Env) -> Result<Vec<SpiceL
             seed: key,
             ..Default::default()
         };
-        let settled = data.temperature_declarations(&root, &initial, &mut BTreeSet::new())?;
+        let settled = data.temperature_declarations(root, &initial, &mut BTreeSet::new())?;
         if let Some(temp) = settled.operating {
             initial.insert("temper".into(), temp);
         }
     }
-    let [selected, _] = grid.select_declarations(&root, key, initial)?.sections;
+    let [selected, _] = grid.select_declarations(root, key, initial)?.sections;
     let active = Block::read(&mut selected.iter(), None)?;
-    let mut dc: Vec<_> = active
+    Ok(active
         .lines
         .into_iter()
         .filter(|line| split(&line.text).0.eq_ignore_ascii_case(".dc"))
         .cloned()
-        .collect();
-    // Includes can introduce cards after finish_overrides.
-    if let Some(temp) = cards.scalar_temp_override {
-        for line in &mut dc {
-            Cards::override_dc_temperature(&mut line.text, &temp.to_string())?;
-        }
-    }
-    Ok(dc)
+        .collect())
 }
 
 pub(super) struct DcRow<'a> {
@@ -3545,11 +3553,14 @@ impl<'a> Template<'a> {
                 && cards.analysis.as_deref() == Some("dc")))
             && !cards.dc_replaced;
         // Never preselect a guard that depends on a pending outer sweep
-        // or a different .alter section. An unconditional .dc is already
-        // available on this block without replaying those declarations.
+        // or a different .alter section. Scalar .temp and .options cards
+        // supply defaults, so guards can already see those and scalar --set.
         let sweep = if !standalone {
             None
-        } else if axes.is_empty()
+        } else if !swept_temp
+            && !axes
+                .iter()
+                .any(|l| split(&l.text).0.eq_ignore_ascii_case(".step"))
             && rows.is_none()
             && !cards
                 .lines
@@ -3559,8 +3570,9 @@ impl<'a> Template<'a> {
                 crate::cards::is_include(split(&l.text).0)
                     || split(&l.text).0.eq_ignore_ascii_case(".if")
             })
+            && may_define_dc(cards)
         {
-            let mut active = select_dc(cards, seed, Env::new())?;
+            let mut active = select_block_dc(cards, root, seed, Env::new())?;
             if let Some(second) = active.get(1) {
                 return Err(located(second, analysis_cards::multiple("dc")).into());
             }
@@ -5197,6 +5209,20 @@ impl<'a> Template<'a> {
         }
         if data.dc_list.is_some() && deck.dc.is_some() {
             return Err("multiple .dc analysis cards".into());
+        }
+        // A guard depending on an outer row can reveal .dc temp only now.
+        // The scalar override already set the operating point. Retain its
+        // coordinate for plots and measurements without driving a source.
+        if let (Some("dc"), Some(temp), Some(axis), None) = (
+            self.cards.invocation.command,
+            self.cards.preloaded.dc_temp_override,
+            &deck.dc,
+            &deck.dc2,
+        ) {
+            if axis.source.eq_ignore_ascii_case("temp") && axis.start == temp && axis.stop == temp {
+                deck.dc = None;
+                data.dc_list = Some(DcList::bound("temp", temp));
+            }
         }
         data.initial.report(true)?;
         // The effective .tran can follow .meas or vary between sweep points.

@@ -48,6 +48,7 @@ fn values(text: &str, temperature: bool) -> Result<Vec<String>> {
 
 // A mixed deck selects includes while it is being read. Stage the same
 // validated cards for that reader and the ordinary SPICE elaborator.
+#[derive(Clone)]
 pub(crate) struct Overrides {
     pub sets: Vec<ParameterOverride>,
     pub temp: Option<String>,
@@ -117,7 +118,19 @@ impl Cards {
         Ok(())
     }
 
+    // A control script's set temp sets the bias for subsequent commands.
+    // An explicit dc temp command still owns its full sweep.
+    pub(crate) fn apply_control_temperature(&mut self, temp: f64) -> Result<()> {
+        self.pending_overrides =
+            Overrides::parse(&BTreeMap::from([("--temp".into(), temp.to_string())]))?;
+        self.finish_temperature_overrides(false)
+    }
+
     pub(crate) fn finish_overrides(&mut self) -> Result<()> {
+        self.finish_temperature_overrides(true)
+    }
+
+    pub(super) fn finish_temperature_overrides(&mut self, replace_dc: bool) -> Result<()> {
         let Some(overrides) = self.pending_overrides.take() else {
             return Ok(());
         };
@@ -132,6 +145,9 @@ impl Cards {
         // Only a single validated value replaces a column.
         if let Some(temp) = overrides.temp.as_ref().filter(|t| !t.contains(' ')) {
             self.scalar_temp_override = Some(temp.parse()?);
+            if replace_dc {
+                self.preloaded.dc_temp_override = self.scalar_temp_override;
+            }
         }
         self.override_data_columns();
         let Some(temp) = overrides.temp else {
@@ -160,7 +176,10 @@ impl Cards {
                 {
                     continue;
                 }
-                if cmd.eq_ignore_ascii_case(".dc") && self.scalar_temp_override.is_some() {
+                if replace_dc
+                    && self.preloaded.dc_temp_override.is_some()
+                    && cmd.eq_ignore_ascii_case(".dc")
+                {
                     Self::override_dc_temperature(&mut line.text, &temp)?;
                     kept.push(line);
                     continue;

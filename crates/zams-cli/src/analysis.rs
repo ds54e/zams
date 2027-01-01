@@ -2183,6 +2183,7 @@ fn transfer_function(deck: &LoadedDeck, table: &mut Table) -> Result<()> {
 
 enum SourceSweep {
     Single {
+        parameter: bool,
         source: String,
         label: String,
         values: Vec<f64>,
@@ -2201,6 +2202,7 @@ impl SourceSweep {
         }
         crate::limits::dc(axis, None)?;
         Ok(Self::Single {
+            parameter: false,
             source: axis.source.clone(),
             label: "source_value".into(),
             values: axis.values()?,
@@ -2209,6 +2211,9 @@ impl SourceSweep {
 
     fn set_start(&self, deck: &mut LoadedDeck) -> Result<()> {
         match self {
+            Self::Single {
+                parameter: true, ..
+            } => Ok(()),
             Self::Single { source, values, .. } => {
                 deck.set_dc_source(source, *values.first().ok_or("empty DC source sweep")?)
             }
@@ -2255,6 +2260,7 @@ fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
     }
     if let Some(axis) = &deck.dc_list {
         return Ok(Some(SourceSweep::Single {
+            parameter: axis.parameter,
             source: axis.source.clone(),
             label: axis.label.clone(),
             values: axis.values.clone(),
@@ -2570,6 +2576,17 @@ fn same_switches(a: &LoadedDeck, b: &LoadedDeck) -> bool {
     switches(a).eq(switches(b))
 }
 
+impl crate::deck::DcList {
+    pub(crate) fn bound(axis: &str, at: f64) -> Self {
+        Self {
+            source: axis.into(),
+            label: axis.into(),
+            values: vec![at],
+            parameter: true,
+        }
+    }
+}
+
 impl crate::front::ParameterCurve<'_> {
     // The row binder has already applied this value to every dependent
     // expression. Keep the coordinate for plots without sweeping a source.
@@ -2578,12 +2595,7 @@ impl crate::front::ParameterCurve<'_> {
             .coordinates
             .remove(self.axis)
             .ok_or("missing DC coordinate")?;
-        deck.dc_list = Some(crate::deck::DcList {
-            source: self.axis.into(),
-            label: self.axis.into(),
-            values: vec![at],
-            parameter: true,
-        });
+        deck.dc_list = Some(crate::deck::DcList::bound(self.axis, at));
         Ok(())
     }
 

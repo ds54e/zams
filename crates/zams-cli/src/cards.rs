@@ -1810,6 +1810,15 @@ impl Cards {
             }
         }
         normalize_spice_cards(&mut cards)?;
+        if let Some(temp) = cache.dc_temp_override {
+            let mut depth = SpiceDepth::default();
+            for line in &mut cards.lines {
+                let cmd = split(&line.text).0;
+                if depth.at_root(cmd) && cmd.eq_ignore_ascii_case(".dc") {
+                    Self::override_dc_temperature(&mut line.text, &temp.to_string())?;
+                }
+            }
+        }
         Ok(cards)
     }
 
@@ -2670,20 +2679,19 @@ impl Cards {
         }) {
             return Ok(());
         }
-        let scope = Cards {
+        let mut scope = Cards {
             invocation: self.invocation,
             lines,
-            // Output selection precedes finish_overrides on the full deck.
-            sets: self
-                .pending_overrides
-                .as_ref()
-                .map_or_else(Vec::new, |cli| cli.sets.clone()),
+            // Select the same guarded includes as the full deck, even when
+            // a scalar --temp or --set changes which file is reachable.
+            pending_overrides: self.pending_overrides.clone(),
             preloaded: CardCache {
                 control_sources: Some(sources),
                 ..cache.clone()
             },
             ..Default::default()
         };
+        scope.finish_overrides()?;
         let plan = crate::front::Template::new(&scope, 0)?;
         let mut active_sites = BTreeSet::new();
         let mut blocks = BTreeMap::new();
@@ -3047,6 +3055,8 @@ pub(crate) struct CardCache {
     // the same mode as eager includes, including during batch planning.
     invocation: Invocation,
     pub(crate) control_sources: Option<crate::front::Sources>,
+    // Deferred .dc cards must see the same scalar --temp as eager cards.
+    pub(crate) dc_temp_override: Option<f64>,
     // The batch planner has already copied selected top-level analysis
     // and measurement cards out of deferred includes in declaration order.
     pub(crate) batch_scheduled: bool,
@@ -3073,6 +3083,7 @@ impl CardCache {
         self.invocation = root.invocation;
         self.dialect = root.dialect;
         self.batch_scheduled = root.batch_scheduled;
+        self.dc_temp_override = root.dc_temp_override;
         if !root.sourcepath.is_empty() && self.sourcepath.is_empty() {
             self.sourcepath = root.sourcepath.clone();
         }

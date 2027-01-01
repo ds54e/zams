@@ -273,11 +273,10 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
             } else {
                 &t.analysis
             };
-            let (mut cards, rc) = crate::deck::load_inputs(
+            let (mut cards, rc) = crate::deck::load_inputs_preserving_dc(
                 Path::new(&flags["--netlist"]),
                 flags,
-                false,
-                Some(analysis),
+                analysis,
             )?;
             cards.scalar_dc = analysis == "dc";
             keep_defaults(&mut cards, t);

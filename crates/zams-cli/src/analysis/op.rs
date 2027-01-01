@@ -1454,6 +1454,21 @@ pub(super) fn biases(
                 emit(table, &c, &p.x, &[p.outer, p.inner])
             })?;
         }
+        Bias::Solve(Some(SourceSweep::Single {
+            parameter: true,
+            values,
+            ..
+        })) => {
+            let [at] = values.as_slice() else {
+                return Err("expected one bound DC parameter value".into());
+            };
+            let x = super::table_dc_bias(deck, &mut c, table)?;
+            deck.check_swept_bias(&c, &x)?;
+            emit(table, &c, &x, &values)?;
+            let mut measures = crate::measure::start_selected(specs, deck, "dc", &c)?;
+            crate::measure::sample_at(&mut measures, &c, *at, &x)?;
+            table.measure(&measures)?;
+        }
         Bias::Solve(Some(SourceSweep::Single { source, values, .. })) => {
             let resistances = deck.resistances(&c)?;
             let mut measures = crate::measure::start_selected(specs, deck, "dc", &c)?;

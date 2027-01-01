@@ -802,10 +802,7 @@ impl State {
         let evaluated;
         let temp = match &self.temp {
             Some(Temperature::Set(temp, _)) if cards.spectre.is_empty() => {
-                crate::deck::apply_overrides(
-                    cards,
-                    &BTreeMap::from([("--temp".into(), temp.to_string())]),
-                )?;
+                cards.apply_control_temperature(*temp)?;
                 None
             }
             // Native analyses are rebuilt from their original input. Supply

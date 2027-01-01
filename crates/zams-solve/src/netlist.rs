@@ -1445,12 +1445,19 @@ impl SpiceComments {
         let start = raw.len() - args.len();
         let card = self.trim_card(raw, path_end, start, dollar_comment);
         if self.pins_left != 0 {
-            let fields = card.get(start..).unwrap_or_default().split_whitespace();
+            let fields = Self::pin_fields(card.get(start..).unwrap_or_default());
             self.pins_left = self
                 .pins_left
                 .saturating_sub(fields.take(self.pins_left).count());
         }
         card
+    }
+
+    // A comma can separate adjacent pins or stand alone between spaces.
+    // Count the same nonempty fields on both sides of a continuation.
+    fn pin_fields(args: &str) -> impl Iterator<Item = &str> {
+        args.split(hierarchy::positional_separator)
+            .filter(|field| !field.is_empty())
     }
 
     /// Keep doubled separators through path_end (the whole line for DSPF).
@@ -1486,12 +1493,11 @@ impl SpiceComments {
                 && i >= args_start
                 && (self.pins_left == 0
                     || prefix[args_start..].contains('=')
-                    || prefix[args_start..]
-                        .split_whitespace()
+                    || Self::pin_fields(&prefix[args_start..])
                         .nth(self.pins_left)
                         .is_some())
                 && raw[..i]
-                    .rsplit(|c: char| c.is_whitespace() || c == '=')
+                    .rsplit(|c| hierarchy::positional_separator(c) || c == '=')
                     .next()
                     .is_some_and(|word| crate::expr::parse_scale(word).is_ok())
         };

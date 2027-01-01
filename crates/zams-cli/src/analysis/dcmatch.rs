@@ -758,11 +758,10 @@ pub(super) fn conditional_temperature(
         }
         let mut flags = readout.flags.clone();
         flags.insert("--temp".into(), temp.to_string());
-        let (cards, rc) = crate::deck::load_inputs(
+        let (cards, rc) = crate::deck::load_inputs_preserving_dc(
             Path::new(required(&flags, "--netlist")?),
             &flags,
-            false,
-            Some("dcmatch"),
+            "dcmatch",
         )?;
         let mut plan = DeckPlan::with_grid_ledger(
             &cards,

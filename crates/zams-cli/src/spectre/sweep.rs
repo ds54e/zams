@@ -1102,7 +1102,7 @@ fn device_axis(
     // coordinate must also be a valid scalar parameter identifier.
     let mut key = String::new();
     for ch in name.chars() {
-        if !line.spice && "<>[]+-.".contains(ch) {
+        if "<>[]+-.".contains(ch) {
             use std::fmt::Write;
             write!(key, "_{:02x}_", ch as u32)?;
         } else {

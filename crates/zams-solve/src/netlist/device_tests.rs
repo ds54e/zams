@@ -1601,3 +1601,30 @@ fn dollar_suffix_depends_on_pin_position_across_continuations() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn comma_separated_pins_distinguish_dollar_names_from_comments() {
+    let mut comments = crate::SpiceComments::default();
+    for (card, expected) in [
+        ("R1 a , 1$b 1k", "R1 a , 1$b 1k"),
+        ("R1 a,0 1k$load", "R1 a,0 1k"),
+        ("R1 a,0,1k$load", "R1 a,0,1k"),
+        ("R1 a ,", "R1 a ,"),
+        ("+ 1$b 1k$load", "+ 1$b 1k"),
+        ("R1 a,0", "R1 a,0"),
+        ("+ 1k$load", "+ 1k"),
+    ] {
+        assert_eq!(comments.card(card, false), expected);
+    }
+}
+
+#[test]
+fn comma_separated_dollar_divider_binds_in_both_readers() -> Result<()> {
+    let text = "* divider\nV1 a 0 1\nR1 a , 1$b 1k\nR2 1$b,0 1k$load";
+    let deck = crate::parse_spice_str(text, None)?;
+    for circuit in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
+        let x = circuit.dc(0., &Backend::Auto)?;
+        assert_eq!(x[circuit.node("1$b").unwrap().0], 0.5);
+    }
+    Ok(())
+}

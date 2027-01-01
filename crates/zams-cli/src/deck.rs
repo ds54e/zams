@@ -1685,6 +1685,16 @@ pub(super) fn load_transient_sens_inputs(
     load_inputs_with(path, flags, meters, Some("tran"), InputMode::TransientSens)
 }
 
+// Study corners and mismatch replay set an operating temperature while
+// retaining the original DC grid for probe selection and draw validation.
+pub(super) fn load_inputs_preserving_dc(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    analysis: &str,
+) -> Result<Inputs> {
+    load_inputs_with(path, flags, false, Some(analysis), InputMode::PreserveDc)
+}
+
 pub(super) fn load_waveform_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
@@ -1739,6 +1749,7 @@ pub(crate) fn load_cosim_inputs(
 enum InputMode<'a> {
     Standard,
     TransientSens,
+    PreserveDc,
     Wire,
     Sources(SourceMode),
     Cosim {
@@ -1890,7 +1901,7 @@ fn load_inputs_with(
             load()?
         };
         crate::rc::stitch::substitute(&mut cards, flags)?;
-        cards.finish_overrides()?;
+        cards.finish_temperature_overrides(!matches!(mode, InputMode::PreserveDc))?;
         Ok(cards)
     };
     let mut cards = read_host(sens_rc)?;

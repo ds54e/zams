@@ -16,14 +16,27 @@ pub(super) fn component(c: Component, z: Z) -> Option<f64> {
 }
 
 impl Expr {
+    // Affine combinations of live probes have a bias and a small-signal
+    // response. Products and ratios of phasors and explicit projections
+    // belong to the measurement, where no DC division is required.
+    fn live_ac_base(&self) -> bool {
+        match self {
+            Self::Voltage(..) | Self::Current(_) => true,
+            Self::Neg(a) => a.live_ac_base(),
+            Self::Op(op, a, b) => match (op.as_str(), a.independent(false), b.independent(false)) {
+                ("+" | "-" | "*" | "/", false, true) => a.live_ac_base(),
+                ("+" | "-" | "*", true, false) => b.live_ac_base(),
+                ("+" | "-", false, false) => a.live_ac_base() && b.live_ac_base(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn bind_ac_powers(&mut self, bind: &mut impl FnMut(Self) -> Self) {
         match self {
-            // Only a live probe with a fixed exponent has a device gain.
-            // Ratios and projected components must never enter a DC stamp.
             Self::Op(op, base, exponent)
-                if op == "pwrs"
-                    && matches!(base.as_ref(), Self::Voltage(..) | Self::Current(_))
-                    && exponent.independent(false) =>
+                if op == "pwrs" && base.live_ac_base() && exponent.independent(false) =>
             {
                 *self = bind(std::mem::replace(self, Self::Number(0.)));
             }

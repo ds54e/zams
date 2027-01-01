@@ -463,3 +463,99 @@ ra (a 0) resistor r=1k";
     let affine = run("0", "1", "1", "1");
     assert!(affine.contains("\n0,0.25\n1,1.25\n"), "{affine}");
 }
+
+#[test]
+fn insensitive_spectre_preserves_scales_after_a_decimal_point() {
+    let c = Case::new();
+    for (literal, volts) in [
+        ("1.M", "1000000"),
+        ("1.m", "0.001"),
+        ("1.K", "1000"),
+        ("1.G", "1000000000"),
+        ("1.T", "1000000000000"),
+        ("1.MV", "1000000"),
+    ] {
+        c.write(
+            "d.scs",
+            &format!("simulator lang=spectre insensitive=yes\nV1 (OUT 0) VSOURCE dc={literal}\nR1 (out 0) resistor r=1k\no1 dc"),
+        );
+        assert_eq!(
+            c.run(&["dc", "d.scs", "--probe", "v(out)"], 0),
+            format!("v(out)\n{volts}\n"),
+            "{literal}"
+        );
+    }
+}
+
+#[test]
+fn ac_par_linearizes_equivalent_live_power_bases() {
+    let c = Case::new();
+    c.write(
+        "p.sp",
+        "small signal
+.param zero=0
+V1 a 0 dc -2 ac 1
+V2 b 0 dc 0 ac 2
+.ac lin 1 1k 1k
+.meas ac direct find par('pwr(v(a),3)') at=1k
+.meas ac sum find par('pwr(v(a)+0,3)') at=1k
+.meas ac scaled find par('pwr((zero+v(a))*2/2,3)') at=1k
+.meas ac ratio find par('pwr(v(a)/v(b),3)') at=1k
+.meas ac projected find par('pwr(vm(a),3)') at=1k
+.end",
+    );
+    let out = c.run(&["p.sp"], 0);
+    for name in ["direct", "sum", "scaled"] {
+        assert_eq!(reading(&out, name), 12., "{out}");
+    }
+    assert_eq!(reading(&out, "ratio"), 0.125);
+    assert_eq!(reading(&out, "projected"), 1.);
+}
+
+#[test]
+fn scalar_temperature_reaches_guarded_dc_includes() {
+    let c = Case::new();
+    for axis in [
+        "temp 0 50 25",
+        "temp list 10 20",
+        "v1 0 2 1 temp 0 50 25",
+        "temp 0 50 25 v1 0 2 1",
+    ] {
+        let run = || c.run(&["dc", "d.sp", "--temp", "125", "--probe", "v(out)"], 0);
+        c.write("d.sp", &format!("{DIVIDER}\n.dc {axis}\n.end"));
+        let direct = run();
+        c.write("sweep.inc", &format!(".dc {axis}"));
+        c.write(
+            "d.sp",
+            &format!("{DIVIDER}\n.if (code == 0)\n.include sweep.inc\n.endif\n.end"),
+        );
+        assert_eq!(run(), direct, "{axis}");
+        c.write(
+            "d.sp",
+            &format!("{DIVIDER}\n.if (temper > 100)\n.include sweep.inc\n.else\n.include missing.inc\n.endif\n.end"),
+        );
+        assert_eq!(run(), direct, "{axis}");
+    }
+}
+
+#[test]
+fn guarded_dc_temperature_is_bound_after_outer_step_selection() {
+    let c = Case::new();
+    c.write("sweep.inc", ".dc temp 0 50 25");
+    c.write(
+        "d.sp",
+        &format!(
+            "{DIVIDER}
+.step param code list 1 2
+.if (code > 0)
+.include sweep.inc
+.endif
+.meas dc hot find v(out) at=125
+.end"
+        ),
+    );
+    let out = c.run(&["dc", "d.sp", "--temp", "125", "--probe", "v(out)"], 0);
+    assert!(out.starts_with("code,temp,v(out)\n1,125,"), "{out}");
+    assert!(out.contains("\n2,125,"), "{out}");
+    assert_eq!(out.matches("hot = ").count(), 2, "{out}");
+}

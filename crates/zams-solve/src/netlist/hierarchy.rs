@@ -558,6 +558,10 @@ pub(super) fn bit_index(name: &str, s: &str) -> bool {
     rest.len() < s.len() && rest.starts_with(')')
 }
 
+pub(super) fn positional_separator(c: char) -> bool {
+    c.is_whitespace() || c == ','
+}
+
 fn split_fields<'a>(
     s: &'a str,
     out: &mut Vec<&'a str>,
@@ -595,7 +599,7 @@ fn split_fields<'a>(
             });
         } else if matches!(c, '}' | ')') {
             return Err(error(format!("expression syntax: unexpected {c}")));
-        } else if closes.is_empty() && (c.is_whitespace() || matches!(c, ',' | '=')) {
+        } else if closes.is_empty() && (positional_separator(c) || c == '=') {
             // Keep comparison operators inside an ungrouped assignment RHS.
             // The first '=' still separates the key, even for a missing value.
             if c == '='

@@ -220,6 +220,30 @@ impl WhenRhs {
 }
 
 impl Kind {
+    fn signals_mut(&mut self) -> [Option<&mut Signal>; 3] {
+        match self {
+            Self::Param(..) => [None, None, None],
+            Self::DerivWhen(p, e, rhs) | Self::FindWhen(p, e, rhs) => [
+                Some(p),
+                Some(&mut e.probe),
+                rhs.as_mut().and_then(|r| r.signal.as_mut()),
+            ],
+            Self::Find(p, _) | Self::Deriv(p, _) | Self::Window(_, p, _, _) => {
+                [Some(p), None, None]
+            }
+            Self::Delay(a, b) => [Some(a), Some(b), None].map(|t| match t {
+                Some(Trigger::Crossing(e)) => Some(&mut e.probe),
+                _ => None,
+            }),
+            Self::When(a, rhs) => [
+                Some(&mut a.probe),
+                rhs.as_mut().and_then(|r| r.signal.as_mut()),
+                None,
+            ],
+            Self::Supply(s) => [s.voltage.as_mut(), Some(&mut s.current), None],
+        }
+    }
+
     fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
         match self {
             Self::When(e, _) | Self::FindWhen(_, e, _) | Self::DerivWhen(_, e, _) => {
@@ -666,14 +690,24 @@ impl Measure {
             Signal::parse(s, analysis, &node, &branch)
         })?;
         let mut par = Expressions::default();
-        for (slot, signal) in spec.signals().into_iter().enumerate() {
-            let Some(Probe::Device(label)) = signal.map(|s| &s.probe) else {
+        for (slot, signal) in spec.kind.signals_mut().into_iter().enumerate() {
+            let Some(Signal {
+                probe: Probe::Device(label),
+                component,
+                ..
+            }) = signal
+            else {
                 continue;
             };
             let Some(body) = par_body(label) else {
                 continue;
             };
             let mut expr = parse_par(body)?;
+            // Only a projection of the entire PAR operand carries its units.
+            // Arithmetic such as vp(a) + 180 remains a scalar expression.
+            if let Expr::Call(name, _) = &expr {
+                *component = Signal::component(name, &spec.analysis).unwrap_or(Component::Real);
+            }
             expr.bind(&mut |term| {
                 let (probe, negative) = match term {
                     Expr::Voltage(p, n) => (Probe::Voltage(p.clone()), Some(n.clone())),
@@ -923,30 +957,8 @@ impl Measure {
     }
 
     pub(super) fn bind_names(&mut self, deck: &crate::deck::LoadedDeck) -> Result<()> {
-        match &mut self.kind {
-            Kind::DerivWhen(p, _, _)
-            | Kind::FindWhen(p, _, _)
-            | Kind::Find(p, _)
-            | Kind::Deriv(p, _)
-            | Kind::Window(_, p, _, _) => p.bind_names(deck)?,
-            Kind::Supply(s) => {
-                if let Some(v) = &mut s.voltage {
-                    v.bind_names(deck)?;
-                }
-                s.current.bind_names(deck)?;
-            }
-            Kind::When(..) | Kind::Param(..) | Kind::Delay(..) => {}
-        }
-        if let Kind::When(_, Some(rhs))
-        | Kind::FindWhen(_, _, Some(rhs))
-        | Kind::DerivWhen(_, _, Some(rhs)) = &mut self.kind
-        {
-            if let Some(signal) = &mut rhs.signal {
-                signal.bind_names(deck)?;
-            }
-        }
-        for edge in self.kind.edges_mut() {
-            edge.probe.bind_names(deck)?;
+        for signal in self.kind.signals_mut().into_iter().flatten() {
+            signal.bind_names(deck)?;
         }
         if let Some(par) = &mut self.par {
             for input in &mut par.inputs {
@@ -3875,6 +3887,27 @@ By y 0 V={2 + v(a) * v(a)}
         assert!(!ArcKind::Dc.level_equal(f64::MAX, f64::INFINITY));
         assert!(!ArcKind::Dc.level_equal(1., f64::from_bits(1_f64.to_bits() + 5)));
         assert!(ArcKind::Dc.level_equal(-1., -above));
+        Ok(())
+    }
+
+    #[test]
+    fn ac_par_phase_interpolates_across_the_branch_cut() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("phase.sp");
+        std::fs::write(
+            &file,
+            "phase\nV1 a 0 ac 1\n.ac lin 2 1 3\n.meas ac mid find par('vp(a)') at=2\n.end",
+        )?;
+        let deck = crate::deck::load_deck(&file, &Default::default())?;
+        let circuit = deck.circuit()?;
+        let a = circuit.node("a").unwrap();
+        let mut reading = deck.measures[0].start(&circuit)?;
+        for (f, degrees) in [(1., 170_f64), (3., -170.)] {
+            let (im, re) = degrees.to_radians().sin_cos();
+            let values = reading.ac_values(|n| if n == a { (re, im) } else { (0., 0.) });
+            reading.record_ac(f, values);
+        }
+        assert_eq!(reading.value(), Some(180.));
         Ok(())
     }
 

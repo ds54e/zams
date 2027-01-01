@@ -5329,6 +5329,32 @@ dc1 dc dev=v\<1\> param=dc values=[0 0.5 1]",
 }
 
 #[test]
+fn cli_dc_escapes_the_sweep_column_for_an_inline_source() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v\<1\> (out 0) driver dc=0
+load (out 0) resistor r=1k
+inline subckt driver (p n) dc=0
+  driver (p n) vsource dc=2*dc
+ends driver
+op1 dc",
+    );
+    assert_eq!(
+        output(deck.run_netlist(
+            "test.scs",
+            "dc",
+            &[
+                "--source", "v<1>", "--start", "0", "--stop", "1", "--step", "0.5", "--probe",
+                "v(out)",
+            ]
+        )),
+        "v_3c_1_3e__dc,v(out)\n0,0\n0.5,1\n1,2\n"
+    );
+}
+
+#[test]
 fn issue_1561_dotted_device_has_a_valid_sweep_column() {
     let deck = Deck::new("");
     deck.write(
