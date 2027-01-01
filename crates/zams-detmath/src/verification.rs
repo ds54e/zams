@@ -160,6 +160,70 @@ fn subnormal_inputs_and_nan_payloads() {
 }
 
 #[test]
+fn exports_canonicalize_nan_payloads_on_one_and_four_threads() {
+    use super::{asinh, cosh, fmax, fmin, lround, sinh, tanh};
+
+    // Both signs and both states of the quiet bit, with payloads in both words.
+    let inputs = [
+        0x7ff8_1234_5678_9abc,
+        0xfff8_1234_5678_9abc,
+        0x7ff0_1234_5678_9abc,
+        0xfff0_1234_5678_9abc,
+    ];
+    let sweep = || {
+        inputs.map(|bits| {
+            let x = f64::from_bits(std::hint::black_box(bits));
+            let y = f64::from_bits(bits ^ 0x8008_0000_0000_0001);
+            // These cases intentionally return a number despite the NaN input.
+            assert_eq!(lround(x), std::ffi::c_long::MIN);
+            assert_eq!(pow(x, -0.0), 1.0);
+            assert_eq!(pow(1.0, x), 1.0);
+            for (a, b) in [(x, -0.0), (-0.0, x)] {
+                assert_eq!(fmax(a, b).to_bits(), (-0.0_f64).to_bits());
+                assert_eq!(fmin(a, b).to_bits(), (-0.0_f64).to_bits());
+            }
+
+            // Inspect the C wrappers directly, without normalizing their results here.
+            [
+                ("exp", exp(x)),
+                ("exp2", exp2(x)),
+                ("floor", floor(x)),
+                ("log", log(x)),
+                ("pow(x, 2)", pow(x, 2.0)),
+                ("pow(2, x)", pow(2.0, x)),
+                ("pow(x, y)", pow(x, y)),
+                ("atan", atan(x)),
+                ("log1p", log1p(x)),
+                ("asinh", asinh(x)),
+                ("cosh", cosh(x)),
+                ("sinh", sinh(x)),
+                ("tanh", tanh(x)),
+                ("fmax", fmax(x, y)),
+                ("fmin", fmin(x, y)),
+            ]
+            .map(|(name, value)| {
+                let actual = value.to_bits();
+                assert_eq!(
+                    actual, NAN,
+                    "{name} input {bits:#018x} returned {actual:#018x}"
+                );
+                actual
+            })
+        })
+    };
+    let serial = sweep();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                assert_eq!(sweep(), serial);
+            });
+        }
+    });
+}
+
+#[test]
 fn pow_parity_domains_and_signed_limits() {
     // At 2^52 the spacing becomes one. At 2^53 every representable integer is even.
     let two52 = (1_u64 << 52) as f64;

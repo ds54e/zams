@@ -50,3 +50,22 @@ pub(super) fn lround(x: f64) -> std::ffi::c_long {
 }
 
 pub(crate) mod scalar;
+
+#[test]
+fn internal_kernels_propagate_quiet_and_signaling_nans() {
+    // These functions have no C export. Only the export wrapper fixes the payload.
+    for bits in [0x7ff8_1234_5678_9abc, 0xfff0_1234_5678_9abc] {
+        let x = f64::from_bits(std::hint::black_box(bits));
+        for (name, value) in [
+            ("expm1", expm1(x)),
+            ("log10", scalar::log10(x)),
+            ("sin", scalar::sin(x)),
+            ("cos", scalar::cos(x)),
+            ("tan", scalar::tan(x)),
+            ("cbrt", scalar::cbrt(x)),
+            ("scalbn", scalbn(x, -1023)),
+        ] {
+            assert!(value.is_nan(), "{name} input {bits:#018x} returned {value}");
+        }
+    }
+}

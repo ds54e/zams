@@ -181,7 +181,8 @@ class PublicWorkflows(unittest.TestCase):
         checks = gate.partition('if [[ "$RUN_CODE" == "false" ]]; then')[2]
         fast_path, _, code_path = checks.partition("else")
         for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES"),
-                            ("test", "TEST_RES"), ("test-windows", "WIN_RES"), ("embedded", "EMBEDDED_RES")):
+                            ("test", "TEST_RES"), ("test-windows", "WIN_RES"), ("embedded", "EMBEDDED_RES"),
+                            ("cosim-runners", "COSIM_RES")):
             self.assertIn(f"{result}: ${{{{ needs.{job}.result }}}}", gate)
             self.assertIn(f'test "${result}" = "skipped"', fast_path)
             self.assertIn(f'test "${result}" = "success"', code_path)
@@ -212,6 +213,14 @@ class PublicWorkflows(unittest.TestCase):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
         self.assertEqual(cargo_test_commands(jobs["embedded"]), [f"{TEST} -p zams-cli --lib"])
         self.assertNotIn("-p zams-cli --lib", jobs["test"])
+
+    def test_linux_arm64_runs_detmath_with_preload(self):
+        runners = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["cosim-runners"]
+        self.assertIn("cosim-runners (ubuntu-24.04-arm)", check_names({"cosim-runners": runners}))
+        step, = [s for s in runners.split("\n      - ") if "-p zams-detmath" in s]
+        self.assertIn("if: matrix.os == 'ubuntu-24.04-arm'\n", step)
+        self.assertLess(step.index("cargo fetch --locked"), step.index(TEST))
+        self.assertEqual(cargo_test_commands(step), [f"{TEST} -p zams-detmath"])
 
     def test_linux_test_dependencies(self):
         body = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test"]
@@ -1087,9 +1096,10 @@ class PublicWorkflows(unittest.TestCase):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
         mac = jobs["test-macos"]
         self.assertNotIn("\n\n", mac.strip())
+        self.assertIn("runs-on: macos-15", mac)
         self.assertIn("leg: [int, lib]", mac)
         commands = self.matrix_tests("public-ci.yml", "test-macos", ("int", "lib"))
-        self.assertEqual(commands["lib"], [f"{TEST} -p zams-cli --lib"])
+        self.assertEqual(commands["lib"], [f"{TEST} -p zams-detmath", f"{TEST} -p zams-cli --lib"])
         cli, solve = commands["int"]
         self.assertCountEqual(self.explicit_targets(cli, "-p zams-cli"), [
             "v020_cross_os_paths", "v020_pdk_install_doctor", "v014_pdk_install", "v032_finfet_gan_osdi",

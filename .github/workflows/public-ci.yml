@@ -363,6 +363,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-root-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-*/src/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-root-1.100.0-
+      - name: Test zams-detmath and ELF preloading on Linux ARM64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          cargo fetch --locked
+          cargo test --offline --locked --no-fail-fast -p zams-detmath
       - name: Build and cache zams-xezim by runner OS, architecture and pinned commit
         if: runner.os == 'Linux'
         env:
@@ -459,6 +464,9 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 brew install icarus-verilog
           fi
           iverilog -V
+      - name: Test zams-detmath on Apple Silicon
+        if: matrix.leg == 'lib'
+        run: cargo test --offline --locked --no-fail-fast -p zams-detmath
       - name: Test the CLI library
         if: matrix.leg == 'lib'
         run: cargo test --offline --locked --no-fail-fast -p zams-cli --lib
