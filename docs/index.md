@@ -1,7 +1,7 @@
-# Zams v0.81.1
+# Zams v0.82.0
 
 Start with the [installation guide](cli.md). Check that `zams --version` prints
-`zams 0.81.1`, then run `zams demo` for a voltage divider and an RC transient.
+`zams 0.82.0`, then run `zams demo` for a voltage divider and an RC transient.
 
 ## Using this release
 
@@ -9,5 +9,5 @@ Start with the [installation guide](cli.md). Check that `zams --version` prints
 - Check how [RF analyses](rf.md) handle port noise and periodic steady state.
 - Use the [sensitivity guide](sensitivity.md) to select a terminal voltage or branch current for a transient study.
 
-See the [release notes](release-notes/v0.81.1.md) for the MOS current convention and all 25 corrections by issue number.
+See the [release notes](release-notes/v0.82.0.md) for solver and waveform changes, the Verilator deprecation and corrections by issue number.
 Browse the [full guide index](README.md) for all analyses and data formats.

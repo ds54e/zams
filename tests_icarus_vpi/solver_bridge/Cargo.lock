@@ -34,11 +34,11 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "zams-api"
-version = "0.81.1"
+version = "0.82.0"
 
 [[package]]
 name = "zams-lin"
-version = "0.81.1"
+version = "0.82.0"
 dependencies = [
  "zams-api",
  "zams-pattern",
@@ -46,18 +46,18 @@ dependencies = [
 
 [[package]]
 name = "zams-osdi"
-version = "0.81.1"
+version = "0.82.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "zams-pattern"
-version = "0.81.1"
+version = "0.82.0"
 
 [[package]]
 name = "zams-solve"
-version = "0.81.1"
+version = "0.82.0"
 dependencies = [
  "zams-api",
  "zams-lin",
