@@ -17,6 +17,34 @@ fn real(x: f64) -> Z {
     Z::new(x, 0.)
 }
 
+fn differentiate_curve(x: &[f64], data: &[Z], slope: &mut Vec<Z>) -> Result<()> {
+    if x.len() < 2 {
+        return Err("deriv requires at least two samples per curve".into());
+    }
+    // Differentiate the local quadratic on nonuniform grids.
+    // Two samples determine only a secant.
+    for i in 0..x.len() {
+        let a = i.saturating_sub(1).min(x.len().saturating_sub(3));
+        let secant = |j: usize| -> Result<Z> {
+            let dx = x[j + 1] - x[j];
+            if dx == 0. {
+                return Err("duplicate deriv scale value".into());
+            }
+            Ok((data[j + 1] - data[j]) * dx.recip())
+        };
+        let mut d = secant(a)?;
+        if x.len() > 2 {
+            let span = x[a + 2] - x[a];
+            if span == 0. {
+                return Err("duplicate deriv scale value".into());
+            }
+            d += (secant(a + 1)? - d) * (((x[i] - x[a]) + (x[i] - x[a + 1])) / span);
+        }
+        slope.push(d);
+    }
+    Ok(())
+}
+
 impl Vector {
     pub fn scalar(x: f64) -> Self {
         Self::real(vec![x])
@@ -119,31 +147,24 @@ impl Vector {
             "+" => return Ok(self),
             "length" => return Ok(Self::scalar(self.data.len() as f64)),
             "deriv" => {
-                let x = &self.scale.as_ref().ok_or("deriv requires a scale")?.axis;
-                if x.len() != self.data.len() || x.len() < 2 {
-                    return Err("deriv requires at least two samples".into());
+                let scale = self.scale.as_ref().ok_or("deriv requires a scale")?;
+                let x = &scale.axis;
+                if x.len() != self.data.len() {
+                    return Err("deriv scale length differs from vector".into());
                 }
-                // Differentiate the local quadratic on nonuniform grids.
-                // Two samples determine only a secant.
                 let mut slope = Vec::with_capacity(x.len());
-                for i in 0..x.len() {
-                    let a = i.saturating_sub(1).min(x.len().saturating_sub(3));
-                    let secant = |j: usize| -> Result<Z> {
-                        let dx = x[j + 1] - x[j];
-                        if dx == 0. {
-                            return Err("duplicate deriv scale value".into());
-                        }
-                        Ok((self.data[j + 1] - self.data[j]) * dx.recip())
-                    };
-                    let mut d = secant(a)?;
-                    if x.len() > 2 {
-                        let span = x[a + 2] - x[a];
-                        if span == 0. {
-                            return Err("duplicate deriv scale value".into());
-                        }
-                        d += (secant(a + 1)? - d) * (((x[i] - x[a]) + (x[i] - x[a + 1])) / span);
+                if scale.outer.is_empty() {
+                    differentiate_curve(x, &self.data, &mut slope)?;
+                } else {
+                    if scale.outer.len() != x.len() {
+                        return Err("outer sweep length differs from scale".into());
                     }
-                    slope.push(d);
+                    // Match meas dc's contiguous runs of equal outer bias.
+                    for curve in scale.outer.chunk_by(|a, b| a == b) {
+                        let start = slope.len();
+                        let end = start + curve.len();
+                        differentiate_curve(&x[start..end], &self.data[start..end], &mut slope)?;
+                    }
                 }
                 self.data = slope;
                 return Ok(self);

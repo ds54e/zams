@@ -112,7 +112,9 @@ A constant signal in a `.four` measurement produces an undefined THD error. Full
 ## DC list sweeps
 
 For a nested DC sweep, `.meas dc` cards and `meas dc` commands measure each
-outer bias independently. For example, `meas dc area integ v(x)` with outer
+outer bias independently. The `deriv()` vector function likewise uses only
+samples from the same curve, including at the endpoints. Each curve needs
+at least two samples. For example, `meas dc area integ v(x)` with outer
 source `V2` at 0 and 10 V reports `area@v2=0` and `area@v2=10`. When both
 measurements succeed, `area[0]` and `area[1]` hold the results in sweep order.
 

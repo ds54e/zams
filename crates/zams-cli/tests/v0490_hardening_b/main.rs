@@ -13,6 +13,7 @@ mod wave_a;
 
 use wave_a::json;
 
+mod control_deriv;
 mod control_settings;
 mod dc_projection;
 mod spectre_ahdl;
