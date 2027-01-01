@@ -140,8 +140,21 @@ impl Startup {
             .trim_end_matches(separator))
     }
 
-    pub fn resolve(&self, flags: &BTreeMap<String, String>, transient: bool) -> Result<bool> {
+    pub fn resolve(
+        &self,
+        flags: &BTreeMap<String, String>,
+        transient: bool,
+        deferred: bool,
+    ) -> Result<bool> {
         let flag = flags.contains_key("--uic");
+        // A deck may describe several analyses. Only its transient window
+        // selects a startup mode, while a CLI override targets this run.
+        if !transient && flag {
+            return Err("this analysis does not support --uic".into());
+        }
+        if !transient && !deferred {
+            return Ok(false);
+        }
         let (mode, origin) = self
             .option
             .as_ref()
@@ -150,13 +163,6 @@ impl Startup {
             return Err(located_at(origin, "--uic conflicts with Spectre skipdc=no").into());
         }
         let uic = flag || mode == Mode::Uic;
-        if uic && !transient {
-            return Err(located_at(
-                origin,
-                "this analysis does not support .tran UIC or Spectre skipdc=yes",
-            )
-            .into());
-        }
         // ngspice's first UIC sample is at positive time. A fresh accepted
         // recording includes t=0 and verification must cover every row.
         if uic

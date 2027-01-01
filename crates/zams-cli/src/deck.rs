@@ -1634,6 +1634,8 @@ pub struct DeckPlan<'a> {
     use_sp_ports: bool,
     standalone_dc_table: bool,
     pub(super) transient: bool,
+    // Mixed consumers such as EM/IR select the analysis after elaboration.
+    deferred_analysis: bool,
     linearize_sources: bool,
     // A batch isolates each analysis. Its transient step owns assertion
     // evaluation even when the current step has no transient window.
@@ -2245,6 +2247,7 @@ impl<'a> DeckPlan<'a> {
                 crate::mtline::Domain::Transient
             },
             transient: cards.analysis.as_deref() == Some("tran"),
+            deferred_analysis: cards.analysis.is_none(),
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
                 || cards.invocation.command == Some("pac")
                 || flags.contains_key("--actimes")
@@ -2558,7 +2561,11 @@ impl<'a> DeckPlan<'a> {
                 crate::limits::transient(step, stop)?;
             }
         }
-        let uic = startup.resolve(self.flags, self.transient || self.requested == "scope")?;
+        let uic = startup.resolve(
+            self.flags,
+            self.transient,
+            self.deferred_analysis || self.requested == "scope",
+        )?;
         if self.transient && deck.has_tline_ic() {
             // The CLI strips UIC from the window and resolves it with --uic.
             // The line builder needs that choice before stamping the ports.

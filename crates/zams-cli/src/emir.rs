@@ -814,8 +814,10 @@ fn analyze(
         }
         let mut initial = None;
         if let Some(g) = &mut grid {
-            if deck.uic
-                || !deck.ic.is_empty()
+            if deck.uic {
+                return Err("--solver amg requires DC startup and does not support .tran UIC or Spectre skipdc=yes".into());
+            }
+            if !deck.ic.is_empty()
                 || !c.capacitor_ics().is_empty()
                 || deck.options.contains_key("method") && config.method != Method::TrBdf2
             {

@@ -70,3 +70,74 @@ fn alter_replaces_the_positional_controlled_source_gain() {
         assert_eq!(values, [initial, initial * 2.], "{card}");
     }
 }
+
+#[test]
+fn only_transient_analyses_apply_deck_startup_options() {
+    let c = Case::new();
+    let spice = "bias and AC cards beside a transient with UIC
+.param rr=agauss(1k,10,1)
+V1 in 0 1 ac 1
+R1 in out 1k
+R2 out 0 {rr}
+C1 out 0 1n ic=0
+.op
+.dc V1 0 1 0.5
+.ac dec 1 1k 1k
+.noise v(out) V1 dec 1 1k 1k
+.tran 10n 1u uic
+.end
+";
+    let spectre = "simulator lang=spectre
+V1 (in 0) vsource dc=1
+R1 (in out) resistor r=1k
+R2 (out 0) resistor r=1k
+sweep dc dev=V1 param=dc start=0 stop=1 step=0.5
+run tran step=10n stop=1u skipdc=yes
+";
+    let compare = |src: &str, option: &str, args: &[&str]| {
+        c.deck(src);
+        let rows = c.run(args);
+        c.deck(&src.replace(option, ""));
+        assert_eq!(rows, c.run(args), "{args:?}");
+        rows
+    };
+    for args in [
+        &["op", "case.sp"][..],
+        &["dc", "case.sp", "--probe", "v(out)"],
+        &["ac", "case.sp", "--probe", "v(out)"],
+        &["noise", "case.sp"],
+        &["sens", "case.sp", "--probe", "v(out)"],
+        &["mismatch", "dc", "case.sp", "--probe", "v(out)"],
+    ] {
+        compare(spice, " uic", args);
+    }
+    for analysis in ["op", "dc", "ac"] {
+        compare(
+            spice,
+            " uic",
+            &[
+                "mc",
+                "case.sp",
+                "--analysis",
+                analysis,
+                "--probe",
+                "v(out)",
+                "--runs",
+                "2",
+            ],
+        );
+    }
+    let rows = compare(
+        spectre,
+        " skipdc=yes",
+        &["dc", "case.sp", "--probe", "v(out)"],
+    );
+    assert_eq!(rows.lines().last(), Some("1,0.5"));
+    let invalid = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&c.0)
+        .args(["dc", "case.sp", "--probe", "v(out)", "--uic"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--uic"));
+}
