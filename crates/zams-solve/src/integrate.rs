@@ -3022,6 +3022,11 @@ impl Simulator {
             })
             .collect();
         let flight_record = crate::flight::FlightRecord::new(config.flight_record_path.take())?;
+        // An opened card can leave every accepted voltage unchanged. Seed
+        // once at launch so continuation extends the saved digest verbatim.
+        let trajectory_hash = circuit
+            .negative_cap_clamp()
+            .map_or(FNV_OFFSET, |clamp| crate::fnv1a(FNV_OFFSET, &clamp.digest));
         Ok(Self {
             tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),
@@ -3058,7 +3063,7 @@ impl Simulator {
             },
             accepted,
             conservation_stats: Default::default(),
-            trajectory_hash: FNV_OFFSET,
+            trajectory_hash,
             flight_record,
         })
     }

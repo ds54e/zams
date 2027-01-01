@@ -1511,10 +1511,25 @@ pub struct ClampedCapacitor {
     pub farads: f64,
 }
 
+struct ClampedCard {
+    name: String,
+    pins: [Node; 2],
+    farads: f64,
+    ic: Option<f64>,
+}
+
+/// Identity of an enabled clamp, including runs that opened no cards.
+#[derive(Clone, Copy, Debug)]
+pub struct NegativeCapClampIdentity {
+    pub digest: [u8; 32],
+    /// Resolved ic= bindings omitted from the physical charge model.
+    pub ignored_ics: usize,
+}
+
 #[derive(Default)]
 pub struct CircuitBuilder {
     pub(crate) negative_cap_clamp: Option<f64>,
-    clamped_capacitors: Vec<(String, [Node; 2], f64)>,
+    clamped_capacitors: Vec<ClampedCard>,
     observations: ObservationRegistry,
     probe_stiff_links: bool,
     die: thermal::Die,
@@ -2756,56 +2771,103 @@ impl CircuitBuilder {
     /// Negative cards opened by [`crate::SpiceDeck::negative_cap_clamp`],
     /// in stamp order.
     pub fn clamped_capacitors(&self) -> Vec<ClampedCapacitor> {
-        if self.clamped_capacitors.is_empty() {
-            return Vec::new();
-        }
+        self.resolved_clamps().map(|(cap, _)| cap).collect()
+    }
+
+    fn resolved_clamps(&self) -> impl Iterator<Item = (ClampedCapacitor, Option<f64>)> + '_ {
         // Resolve all pins in one pass, keeping the first alias of each.
         let mut names: BTreeMap<_, _> = self
             .clamped_capacitors
             .iter()
-            .flat_map(|(_, pins, _)| pins)
+            .flat_map(|card| &card.pins)
             .map(|&pin| (pin, None))
             .collect();
-        for (name, node) in self.names.iter() {
-            if let Some(slot) = names.get_mut(node) {
-                slot.get_or_insert(name);
+        if !names.is_empty() {
+            for (name, node) in self.names.iter() {
+                if let Some(slot) = names.get_mut(node) {
+                    slot.get_or_insert(name);
+                }
             }
         }
-        let resolve = |pin: Node| {
+        let resolve = move |pin: Node| {
             if pin == GROUND {
                 "0".to_owned()
             } else {
                 names[&pin].map_or_else(|| format!("row {}", pin.0), |name| name.to_string())
             }
         };
-        self.clamped_capacitors
-            .iter()
-            .map(|(name, pins, farads)| ClampedCapacitor {
-                name: name.clone(),
-                nodes: pins.map(resolve),
-                farads: *farads,
-            })
-            .collect()
+        self.clamped_capacitors.iter().map(move |card| {
+            let cap = ClampedCapacitor {
+                name: card.name.clone(),
+                nodes: card.pins.map(&resolve),
+                farads: card.farads,
+            };
+            (cap, card.ic)
+        })
     }
 
-    // Apply the clamp before the charge stamp and the initial-charge record,
-    // so Q, dQ/dV and Q(0) all use the returned value.
-    pub(crate) fn clamp_capacitance(
+    // Share one framed, per-assembly identity across SOLVPOL2, checkpoints
+    // and the trajectory. The CLI's sweep-wide report deduplicates cards.
+    fn clamp_identity(&self) -> Option<NegativeCapClampIdentity> {
+        let bound = self.negative_cap_clamp?;
+        let mut bytes = crate::disk_io::Encoder(Vec::new());
+        bytes.blob(b"zams/negative-cap-clamp/v1");
+        bytes.float(bound);
+        bytes.word(self.clamped_capacitors.len() as u64);
+        let mut ignored_ics = 0;
+        for (cap, ic) in self.resolved_clamps() {
+            bytes.blob(cap.name.as_bytes());
+            for node in cap.nodes {
+                bytes.blob(node.as_bytes());
+            }
+            bytes.float(cap.farads);
+            bytes.flag(ic.is_some());
+            if let Some(volts) = ic {
+                bytes.float(volts);
+                ignored_ics += 1;
+            }
+        }
+        Some(NegativeCapClampIdentity {
+            digest: zams_api::solvpol2::digest_bytes(&bytes.0),
+            ignored_ics,
+        })
+    }
+
+    // An opened card contributes neither a charge stamp nor an IC constraint.
+    pub(crate) fn spice_capacitor(
         &mut self,
-        name: &str,
+        (ordinal, name): (usize, &str),
         (p, n): (Node, Node),
         c: f64,
-    ) -> Result<f64> {
-        let Some(bound) = self.negative_cap_clamp.filter(|_| c < 0. && p != n) else {
-            return Ok(c);
-        };
-        if c < -bound {
-            return Err(error(format!(
-                "{name}: negative capacitance {c:e} F exceeds the clamp bound of {bound:e} F"
-            )));
+        ic: Option<f64>,
+        retain_zero: bool,
+    ) -> Result<bool> {
+        if let Some(bound) = self.negative_cap_clamp.filter(|_| c < 0.) {
+            if c < -bound {
+                return Err(error(format!(
+                    "{name}: negative capacitance {c:e} F exceeds the clamp bound of {bound:e} F"
+                )));
+            }
+            if p != n {
+                self.clamped_capacitors.push(ClampedCard {
+                    name: name.to_owned(),
+                    pins: [p, n],
+                    farads: c,
+                    ic,
+                });
+                return Ok(false);
+            }
         }
-        self.clamped_capacitors.push((name.to_owned(), [p, n], c));
-        Ok(0.)
+        // Retain zero-valued storage only for sensitivity axes.
+        let stamped = if retain_zero {
+            self.semiconductor_capacitor(p, n, c)
+        } else {
+            self.stamp_capacitor(p, n, c)
+        };
+        if let Some(volts) = ic {
+            self.record_capacitor_ic(p, n, c, (ordinal, name, volts));
+        }
+        Ok(stamped)
     }
     pub(crate) fn record_capacitor_ic(
         &mut self,
@@ -4230,6 +4292,7 @@ impl CircuitBuilder {
     }
 
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
+        let negative_cap_clamp = self.clamp_identity();
         for (device, control, loc) in std::mem::take(&mut self.branch_controls) {
             device
                 .bind(&mut self, &control)
@@ -4901,6 +4964,7 @@ impl CircuitBuilder {
             bsim4_batches: self.libraries.bsim4_batches,
             nodeset,
             seeded_capacitor: self.seeded_capacitor,
+            negative_cap_clamp,
             capacitor_ic: self.capacitor_ic,
             jfet_ic: self.jfet_ic,
             heat_capacity,
@@ -5663,6 +5727,7 @@ struct DeviceLaws {
     gmin_nodes: Vec<Node>,
     nodeset: Vec<(Node, f64)>,
     seeded_capacitor: bool,
+    negative_cap_clamp: Option<NegativeCapClampIdentity>,
     capacitor_ic: Vec<CapacitorIc>,
     jfet_ic: Vec<JfetIc>,
     stateful: bool,
@@ -16720,6 +16785,10 @@ impl Circuit {
             Arc::make_mut(&mut self.core).tolerances[0] = transient;
         }
         result
+    }
+    /// Clamp policy and opened cards, if the deck opted in.
+    pub fn negative_cap_clamp(&self) -> Option<NegativeCapClampIdentity> {
+        self.core.negative_cap_clamp
     }
     /// Resolved overrides in the same order used to initialize stored charge.
     pub fn capacitor_ics(&self) -> &[CapacitorIc] {

@@ -658,6 +658,12 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
 }
 
 fn encode_core(core: &super::Core, w: &mut Encoder) -> Result<()> {
+    // The topology digest also feeds the resolved solver policy and prefix key.
+    // Preserve the original byte stream for decks without the opt-in.
+    if let Some(clamp) = core.negative_cap_clamp {
+        w.blob(b"negative capacitor clamp");
+        w.blob(&clamp.digest);
+    }
     w.word(core.physical_unknowns as u64);
     {
         w.word(core.names.iter().len() as u64);

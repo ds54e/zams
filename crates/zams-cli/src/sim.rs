@@ -1343,6 +1343,7 @@ fn run_with_stats(
         return Ok(());
     };
     let mut options = crate::solver_options::RunOptions::take(&mut flags)?;
+    let mut cap_clamp = NegativeCapClamp::new(&flags)?;
     let failure_checkpoint = flags.contains_key("--checkpoint-on-failure");
     if failure_checkpoint || flags.contains_key("--forensics-out") {
         for flag in ["--actimes", "--stbtimes", "--incremental"] {
@@ -1671,7 +1672,6 @@ fn run_with_stats(
     let mut reports = Vec::new();
     let mut unresolved = false;
     let mut osdi_warnings = std::collections::BTreeSet::new();
-    let mut cap_clamp = NegativeCapClamp::new(&flags)?;
     let mut bandwidth_warned = false;
     let mut delay_notice_emitted = false;
     let mut recorded = false;
@@ -4128,7 +4128,7 @@ struct NegativeCapClamp {
     bound: Option<f64>,
     seen: std::collections::BTreeSet<(String, [String; 2], u64)>,
     instances: String,
-    total: f64,
+    total: Option<f64>,
 }
 
 impl NegativeCapClamp {
@@ -4136,26 +4136,49 @@ impl NegativeCapClamp {
     // Extraction roundoff is attofarads. 1 fF is already a real wire load.
     const DEFAULT_BOUND: f64 = 1e-15;
 
+    fn parse_bound(text: &str) -> Result<f64> {
+        use zams_solve::expr::{parse_scale, scale_decimal, scale_len, ParsedScale};
+        let invalid = || {
+            crate::Exit::Usage.error(format!(
+                "{} requires a positive finite bound in farads",
+                Self::FLAG
+            ))
+        };
+        let text = text.trim();
+        let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let suffix = text[number.len()..].to_ascii_lowercase();
+        // A lone F means femto in SPICE. Only a second F or the full
+        // word farad can follow a scale. Here A unambiguously means atto.
+        let scale = match suffix.as_str() {
+            "f" => "f",
+            s => s
+                .strip_suffix("farad")
+                .or_else(|| s.strip_suffix('f'))
+                .unwrap_or(s),
+        };
+        let literal = &text[..number.len() + scale.len()];
+        let power = match parse_scale(literal) {
+            Ok(ParsedScale::AmbiguousA(_)) => -18,
+            Ok(ParsedScale::Scaled(_, power, 1)) if scale_len(power) == scale.len() => power,
+            _ => return Err(invalid()),
+        };
+        scale_decimal(number, power as i32)
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.)
+            .ok_or_else(invalid)
+    }
+
     fn new(flags: &std::collections::BTreeMap<String, String>) -> Result<Self> {
         let bound = match flags.get(Self::FLAG).map(String::as_str) {
             None => None,
             Some("") => Some(Self::DEFAULT_BOUND),
-            Some(text) => {
-                let bound = crate::number(Self::FLAG, text).map_err(crate::usage_error)?;
-                if !bound.is_finite() || bound <= 0. {
-                    return Err(crate::Exit::Usage.error(format!(
-                        "{} requires a positive finite bound in farads",
-                        Self::FLAG
-                    )));
-                }
-                Some(bound)
-            }
+            Some(text) => Some(Self::parse_bound(text)?),
         };
         Ok(Self {
             bound,
             seen: Default::default(),
             instances: String::new(),
-            total: 0.,
+            total: Some(0.),
         })
     }
 
@@ -4191,7 +4214,9 @@ impl NegativeCapClamp {
             self.instances.push(',');
             zams_cli::append_json_string(&mut self.instances, n);
             write!(self.instances, r#"],"original_f":{:e}}}"#, cap.farads)?;
-            self.total += cap.farads;
+            // All terms are negative. Once out of range the total cannot
+            // recover, but every individual card is still representable.
+            self.total = self.total.map(|t| t + cap.farads).filter(|t| t.is_finite());
         }
         let msg = format!(
             "Clamped {} negative capacitors to 0 F (bound {bound:e} F). \
@@ -4204,9 +4229,9 @@ impl NegativeCapClamp {
         r.provenance.insert(
             "negative_cap_clamp".into(),
             format!(
-                r#"{{"signoff":false,"bound_f":{bound:e},"count":{},"total_f":{:e},"instances":[{}]}}"#,
+                r#"{{"signoff":false,"bound_f":{bound:e},"count":{},"total_f":{},"instances":[{}]}}"#,
                 self.seen.len(),
-                self.total,
+                crate::json_number(self.total),
                 self.instances
             ),
         );
@@ -4217,6 +4242,38 @@ impl NegativeCapClamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_cap_clamp_requires_a_complete_positive_capacitance() {
+        for bad in [
+            "1garbage", "1foo", "-1f", "0", "nan", "inf", "1e999", "1e-999", "1megmore", "1pFx",
+            "1mil", "1V", "1e+f", "1 f", " ", "1.2.3",
+        ] {
+            assert!(NegativeCapClamp::parse_bound(bad).is_err(), "{bad}");
+        }
+        for (text, expected) in [
+            ("  +.5E-14  ", 5e-15),
+            ("1a", 1e-18),
+            ("1aF", 1e-18),
+            ("1F", 1e-15),
+            ("1fF", 1e-15),
+            ("1pF", 1e-12),
+            ("1nfarad", 1e-9),
+            ("1u", 1e-6),
+            ("1M", 1e-3),
+            ("1k", 1e3),
+            ("1MegF", 1e6),
+            ("1g", 1e9),
+            ("1t", 1e12),
+            ("1farad", 1.),
+        ] {
+            assert_eq!(
+                NegativeCapClamp::parse_bound(text).unwrap(),
+                expected,
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn ax_static_qr_singular_small_step_matches_full_newton() -> Result<()> {

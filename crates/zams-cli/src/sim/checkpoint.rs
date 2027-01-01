@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::{fs, path::Path};
 use zams_solve::{Circuit, Node, Simulator, GROUND};
 
+const STARTUP_V4: &[u8] = b"ZAMSSTART4";
 const STARTUP_V3: &[u8] = b"ZAMSSTART3";
 const STARTUP: &[u8] = b"ZAMSSTART2";
 const STARTUP_V1: &[u8] = b"ZAMSSTART1";
@@ -23,13 +24,17 @@ impl LoadedDeck {
     // capacitor names to branches. Use the same resolved overrides as Q(0).
     fn startup_identity(&self, circuit: &Circuit) -> Result<Vec<u8>> {
         let overrides = circuit.capacitor_ics();
-        if overrides.len() != self.capacitor_ic.len() {
+        let clamp = circuit.negative_cap_clamp();
+        // Opened cards bind their original ic= in the clamp digest only.
+        if overrides.len() + clamp.map_or(0, |c| c.ignored_ics) != self.capacitor_ic.len() {
             return Err("analog checkpoint has unresolved capacitor ic= bindings".into());
         }
         let junctions = circuit.jfet_ics();
         // A distinct tag prevents a shorter identity from matching a prefix
-        // of a checkpoint with JFET overrides. Keep older identities otherwise.
-        let mut bytes = if junctions.len() != 0 {
+        // of a checkpoint with extra bindings. Keep older identities otherwise.
+        let mut bytes = if clamp.is_some() {
+            STARTUP_V4
+        } else if junctions.len() != 0 {
             STARTUP_V3
         } else if overrides.is_empty() {
             STARTUP_V1
@@ -37,6 +42,9 @@ impl LoadedDeck {
             STARTUP
         }
         .to_vec();
+        if let Some(clamp) = clamp {
+            bytes.extend(clamp.digest);
+        }
         bytes.push(u8::from(self.uic));
         bytes.extend((overrides.len() as u64).to_le_bytes());
         for ic in overrides {
@@ -47,7 +55,7 @@ impl LoadedDeck {
             encode_nodes(&mut bytes, [ic.p, ic.n]);
             bytes.extend(ic.charge_law_fingerprint()?.to_le_bytes());
         }
-        if junctions.len() != 0 {
+        if clamp.is_some() || junctions.len() != 0 {
             bytes.extend((junctions.len() as u64).to_le_bytes());
             for (device, nodes, volts) in junctions {
                 bytes.extend((device as u64).to_le_bytes());
@@ -66,7 +74,9 @@ impl LoadedDeck {
         // A matching model fingerprint cannot establish the CLI startup mode.
         let identity = self.startup_identity(circuit)?;
         if !context.starts_with(&identity) {
-            let binding = if identity.starts_with(STARTUP_V3) || context.starts_with(STARTUP_V3) {
+            let binding = if identity.starts_with(STARTUP_V4) || context.starts_with(STARTUP_V4) {
+                "UIC, negative capacitor clamp or ic= binding"
+            } else if identity.starts_with(STARTUP_V3) || context.starts_with(STARTUP_V3) {
                 "UIC, capacitor or JFET ic= binding"
             } else {
                 "UIC or capacitor ic= binding"

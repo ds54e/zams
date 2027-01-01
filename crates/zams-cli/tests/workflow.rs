@@ -4330,7 +4330,7 @@ fn negative_cap_clamp_is_an_explicit_bounded_opt_in() {
         3,
         "exceeds the clamp bound",
     );
-    for bad in ["0", "-1f", "nan", "inf", ""] {
+    for bad in ["1garbage", "1foo", "0", "-1f", "nan", "inf", ""] {
         fails(&[&format!("{flag}={bad}")], 2, flag);
     }
     fails(&[flag, flag], 2, flag);
@@ -4354,12 +4354,92 @@ fn negative_cap_clamp_is_an_explicit_bounded_opt_in() {
     assert!(matches!(clamp["signoff"], json::Json::False), "{out}");
     assert_eq!(clamp["count"].number(), 1.);
     assert_eq!(clamp["bound_f"].number(), 1e-15);
+    assert_eq!(clamp["total_f"].number(), -7.28e-19);
     let instance = &clamp["instances"].array()[0];
     assert_eq!(instance["name"].string(), "x1.c6858");
     assert_eq!(instance["original_f"].number(), -7.28e-19);
 
     negative_pex(&f, "C6858 tap 0 -1p");
     fails(&[flag], 3, "exceeds the clamp bound");
+    negative_pex(&f, "C6858 tap tap -1p");
+    fails(&[flag], 3, "exceeds the clamp bound");
+}
+
+#[test]
+fn negative_cap_clamp_keeps_overflowing_totals_valid_json() {
+    let f = Fixture::new();
+    negative_pex(&f, "C2 tap 0 -1e308\nC3 tap 0 -1e308");
+    let out = f.success(&[
+        "sim",
+        "bench.sp",
+        "--probe",
+        "v(out)",
+        "--json",
+        "--allow-negative-cap-clamp=1e308",
+    ]);
+    let report = json::parse(&out);
+    let clamp = &report["provenance"]["negative_cap_clamp"];
+    assert!(matches!(clamp["total_f"], json::Json::Null), "{out}");
+    assert_eq!(clamp["count"].number(), 2.);
+    for cap in clamp["instances"].array() {
+        assert_eq!(cap["original_f"].number(), -1e308);
+    }
+}
+
+#[test]
+fn negative_cap_clamp_ignores_ic_for_floating_island_charge_closure() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Floating divider
+V1 in 0 1
+C1 in x 2p
+C2 x 0 1p
+Cneg x 0 -7.28e-19 ic=0.4
+.tran 1p 20p
+.end
+",
+    )
+    .unwrap();
+    let args = [
+        "sim",
+        "bench.sp",
+        "--probe",
+        "v(x)",
+        "--allow-negative-cap-clamp",
+    ];
+    let out = f.run(
+        &[
+            &args[..],
+            &["--json", "--save-state", "state", "--save-at", "5p"],
+        ]
+        .concat(),
+    );
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("passive charge closure at x"), "{log}");
+    assert!(log.contains("artificial shunt 0.0 S"), "{log}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(
+        report["resolved_policy"]["permanent_shunt_siemens"]
+            .number()
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    let restart = f.run(&[&args[..], &["--profile", "--restart", "state"]].concat());
+    let log = String::from_utf8(restart.stderr).unwrap();
+    assert!(restart.status.success(), "{log}");
+    assert_eq!(
+        log_field(&log, "trajectory_hash="),
+        report["determinism"]["trajectory_hash"].string()
+    );
+    // At neutral charge, 2p * (x - 1) + 1p * x = 0.
+    let trace = String::from_utf8(restart.stdout).unwrap();
+    assert!(trace.lines().count() > 1);
+    for row in trace.lines().skip(1) {
+        let x = row.split_once(',').unwrap().1.parse::<f64>().unwrap();
+        assert!((x - 2. / 3.).abs() < 1e-14, "{row}");
+    }
 }
 
 #[test]
@@ -4423,10 +4503,13 @@ Cpos a b 2f
 .tran 1p 50p
 .end
 ";
-    let run = |card: &str, extra: &[&str]| {
+    let invoke = |card: &str, extra: &[&str]| {
         fs::write(f.0.join("bench.sp"), deck.replace("{card}", card)).unwrap();
-        let args = ["sim", "bench.sp", "--profile", "--probe", "v(in)"];
-        let out = f.run(&[&args[..], extra].concat());
+        let args = ["sim", "bench.sp", "--profile", "--probe", "v(in),v(a),v(b)"];
+        f.run(&[&args[..], extra].concat())
+    };
+    let run = |card: &str, extra: &[&str]| {
+        let out = invoke(card, extra);
         let log = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{extra:?} {log}");
         (String::from_utf8(out.stdout).unwrap(), log)
@@ -4434,24 +4517,71 @@ Cpos a b 2f
     let flag = "--allow-negative-cap-clamp";
     let card = "Cneg a b -7.28e-19";
     for preset in ["cx", "ax", "mx"] {
-        let runs = ["1", "4"].map(|n| run(card, &[flag, "--preset", preset, "--threads", n]));
-        for (_, log) in &runs {
+        let base = [flag, "--preset", preset];
+        let runs = ["1", "4", "8"].map(|n| {
+            let mut args = [&base[..], &["--threads", n]].concat();
+            if n == "1" {
+                args.extend(["--save-state", "state", "--save-at", "17p"]);
+            }
+            run(card, &args)
+        });
+        let hash = |log: &str| log_field(log, "trajectory_hash=").to_owned();
+        let (serial, first) = &runs[0];
+        for (trace, log) in &runs {
             assert!(log.contains("Clamped 1 negative capacitors"), "{log}");
             assert!(
                 log.contains("cneg between a and b: -7.28e-19 F"),
                 "{preset}: {log}"
             );
+            assert_eq!(trace, serial, "{preset}");
+            assert_eq!(hash(log), hash(first), "{preset}");
         }
-        assert_eq!(runs[0].0, runs[1].0, "{preset}");
-        let hash = |log: &str| log_field(log, "trajectory_hash=").to_owned();
-        assert_eq!(hash(&runs[0].1), hash(&runs[1].1), "{preset}");
+        let saved: f64 = log_field(first, "saved analog checkpoint at ")
+            .parse()
+            .unwrap();
+        let restart = ["--preset", preset, "--threads", "8", "--restart", "state"];
+        let (suffix, resumed) = run(
+            card,
+            &[&restart[..], &["--allow-negative-cap-clamp=1f"]].concat(),
+        );
+        let expected = serial
+            .lines()
+            .skip(1)
+            .filter(|row| row.split_once(',').unwrap().0.parse::<f64>().unwrap() > saved);
+        assert!(suffix.lines().count() > 2);
+        assert!(suffix.lines().skip(1).eq(expected), "{preset}");
+        assert_eq!(hash(first), hash(&resumed), "{preset}");
+
+        for (other, flags) in [
+            (card, &[][..]),
+            (card, &["--allow-negative-cap-clamp=2f"]),
+            ("", &[flag]),
+            ("Cneg a b 0", &[flag]),
+            ("Cneg a b -7.29e-19", &[flag]),
+        ] {
+            let rejected = invoke(other, &[&restart[..], flags].concat());
+            let err = String::from_utf8(rejected.stderr).unwrap();
+            assert_eq!(
+                rejected.status.code(),
+                Some(3),
+                "{preset} {other} {flags:?}: {err}"
+            );
+            assert!(rejected.stdout.is_empty());
+            assert!(
+                err.contains("checkpoint circuit or configuration mismatch"),
+                "{err}"
+            );
+        }
         if preset == "mx" {
             // Only the unsigned pair is lumped. Cneg never enters a shunt.
-            assert_eq!(log_field(&runs[0].1, "lumped_caps="), "2->1");
+            assert_eq!(log_field(first, "lumped_caps="), "2->1");
         } else {
-            // Without lumping the clamp equals deleting the card.
-            let (_, bare) = run("", &[flag, "--preset", preset]);
-            assert_eq!(hash(&runs[0].1), hash(&bare), "{preset}");
+            // Same physical waveform, distinct provenance.
+            for other in ["", "Cneg a b 0"] {
+                let (trace, bare) = run(other, &base);
+                assert_eq!(&trace, serial, "{preset}");
+                assert_ne!(hash(first), hash(&bare), "{preset}");
+            }
         }
     }
 }

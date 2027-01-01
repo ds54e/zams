@@ -4222,9 +4222,7 @@ impl SpiceDeck {
                 }
                 let cap_index = element.cap_index;
                 let cap_ic = if element.kind == 'c' {
-                    self.capacitor_ic
-                        .get(name)
-                        .map(|&volts| (cap_index, name, volts))
+                    self.capacitor_ic.get(name).copied()
                 } else {
                     None
                 };
@@ -4245,7 +4243,8 @@ impl SpiceDeck {
                         let device =
                             build([p, n], temp + 273.15, &vector(v)?, &vector(t)?, &vector(y)?)
                                 .map_err(|e| located(loc, e))?;
-                        let index = b.tabulated_passive(device, cap_ic);
+                        let index =
+                            b.tabulated_passive(device, cap_ic.map(|v| (cap_index, name, v)));
                         if kind == 'c' {
                             b.record_charge_device(name, index, 2);
                         }
@@ -4315,15 +4314,16 @@ impl SpiceDeck {
                             geometry_scale,
                         )
                         .map_err(|e| located(loc, e))?;
-                        let c = b
-                            .clamp_capacitance(name, (p, n), c)
-                            .map_err(|e| located(loc, e))?;
-                        let stamped = b.semiconductor_capacitor(p, n, c);
-                        if let Some(ic) = cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
+                        if !b
+                            .spice_capacitor(
+                                (cap_index, name),
+                                (p, n),
+                                c,
+                                cap_ic.or(inline_ic),
+                                true,
+                            )
+                            .map_err(|e| located(loc, e))?
                         {
-                            b.record_capacitor_ic(p, n, c, ic);
-                        }
-                        if !stamped {
                             return Ok(());
                         }
                     }
@@ -4346,24 +4346,17 @@ impl SpiceDeck {
                         if kind == 'l' {
                             stamp_inductor(b, (p, n), name, value, inline_ic)
                                 .map_err(|e| located(loc, e))?;
-                        } else {
-                            let value = b
-                                .clamp_capacitance(name, (p, n), value)
-                                .map_err(|e| located(loc, e))?;
-                            // Retain zero-valued storage only for sensitivity axes.
-                            let stamped = if self.retain_zero_capacitance {
-                                b.semiconductor_capacitor(p, n, value)
-                            } else {
-                                b.stamp_capacitor(p, n, value)
-                            };
-                            if let Some(ic) =
-                                cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
-                            {
-                                b.record_capacitor_ic(p, n, value, ic);
-                            }
-                            if !stamped {
-                                return Ok(());
-                            }
+                        } else if !b
+                            .spice_capacitor(
+                                (cap_index, name),
+                                (p, n),
+                                value,
+                                cap_ic.or(inline_ic),
+                                self.retain_zero_capacitance,
+                            )
+                            .map_err(|e| located(loc, e))?
+                        {
+                            return Ok(());
                         }
                     }
                     (kind @ ('v' | 'i'), args) => {

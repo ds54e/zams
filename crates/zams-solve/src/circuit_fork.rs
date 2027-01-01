@@ -916,6 +916,10 @@ impl Core {
         }
         let mut layout = Digest::new();
         let mut params = Digest::new();
+        if let Some(clamp) = self.negative_cap_clamp {
+            layout.bytes(b"negative capacitor clamp");
+            layout.bytes(&clamp.digest);
+        }
         layout.words(&[self.init.len() as u64, self.physical_unknowns as u64]);
         if !self.prescribed_rates.is_empty() {
             layout.bytes(b"prescribed derivatives");

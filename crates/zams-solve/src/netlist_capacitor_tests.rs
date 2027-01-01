@@ -262,6 +262,7 @@ fn negative_cap_clamp_opens_charge_tangent_and_initial_charge() -> Result<()> {
         assert_eq!(clamped[0].name, "c6858");
         assert_eq!(clamped[0].nodes[0], "c");
         assert_eq!(clamped[0].farads, farads, "{card}");
+        assert!(c.capacitor_ics().is_empty(), "{card}");
         let bits = |c: &Circuit| -> Vec<_> {
             c.history_capacitors()
                 .iter()
@@ -311,11 +312,75 @@ fn negative_cap_clamp_rejects_values_beyond_the_bound() {
 
 #[test]
 fn negative_cap_clamp_leaves_positive_and_shorted_cards_alone() -> Result<()> {
-    let cards = format!("{SIGNED_PEX}\nC3 a a -1p\nC4 a 0 0");
+    let large = format!("{SIGNED_PEX}\nC3 a a -1p");
+    build_deck(&large)?;
+    let err = deck_with_clamp(&large, Some(1e-15)).unwrap_err();
+    assert!(err.to_string().contains("exceeds the clamp bound"), "{err}");
+
+    let cards = format!("{SIGNED_PEX}\nC3 a a -1e-18\nC4 a 0 0");
     let (c, clamped) = deck_with_clamp(&cards, Some(1e-15))?;
     assert!(clamped.is_empty());
     let plain = build_deck(&cards)?;
     assert_eq!(c.history_capacitors(), plain.history_capacitors());
     assert_eq!(c.charges(&c.initial())?, plain.charges(&plain.initial())?);
+    Ok(())
+}
+
+#[test]
+fn negative_cap_clamp_binds_policy_topology_prefix_and_portable_checkpoint() -> Result<()> {
+    use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+
+    let run = |card: &str, bound| {
+        let (circuit, _) = deck_with_clamp(&format!("{SIGNED_PEX}\n{card}"), bound)?;
+        Simulator::new(circuit, Config::default(), vec![], true)
+    };
+    let prefix = |sim: &Simulator| PrefixCacheKey::compute(sim, 0., &PrefixInputs::default());
+    let bound = Some(1e-15);
+    let card = "C3 a 0 -1e-18";
+    let original = run(card, bound)?;
+    let policy = original.circuit.resolved_policy(&original.config)?;
+    let key = prefix(&original)?;
+    let checkpoint = original.checkpoint(&[])?;
+    run(card, bound)?.resume(&checkpoint)?;
+
+    for (other, limit) in [
+        ("", bound),
+        ("C3 a 0 0", bound),
+        ("C4 a 0 -1e-18", bound),
+        ("C3 b 0 -1e-18", bound),
+        ("C3 a 0 -2e-18", bound),
+        ("C3 a 0 -1e-18 ic=0.4", bound),
+        (card, Some(1e-15_f64.next_up())),
+        (card, None),
+    ] {
+        let mut candidate = run(other, limit)?;
+        let changed = candidate.circuit.resolved_policy(&candidate.config)?;
+        assert_ne!(policy.topology_digest, changed.topology_digest, "{other}");
+        assert_ne!(
+            policy.digest().unwrap(),
+            changed.digest().unwrap(),
+            "{other}"
+        );
+        assert_ne!(
+            original.trajectory_digest(),
+            candidate.trajectory_digest(),
+            "{other}"
+        );
+        assert_ne!(key, prefix(&candidate)?, "{other}");
+        let cp = candidate.checkpoint(&[])?;
+        assert_ne!(checkpoint.layout_hash(), cp.layout_hash(), "{other}");
+        assert_ne!(
+            checkpoint.static_params_hash(),
+            cp.static_params_hash(),
+            "{other}"
+        );
+        assert!(candidate.resume(&checkpoint).is_err(), "{other}");
+    }
+
+    // The enabled policy matters even if it did not open any cards.
+    let off = run("", None)?;
+    let mut on = run("", bound)?;
+    assert_ne!(off.trajectory_digest(), on.trajectory_digest());
+    assert!(on.resume(&off.checkpoint(&[])?).is_err());
     Ok(())
 }
