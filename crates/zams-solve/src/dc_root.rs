@@ -1,5 +1,5 @@
 //! Unlimited DC endpoint verification. All matrices here are sparse and
-//! private to the audit. No continuation stamp or cached LU is reused.
+//! private to the audit. No continuation stamp or Newton LU is reused.
 use super::*;
 use crate::detmath;
 use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
@@ -17,18 +17,172 @@ pub(super) struct Report {
     pub index_two: bool,
 }
 
-// One DC audit may probe several rates on the same pattern. Keep the
-// matching, BTF/AMD order, scatter and factor storage local to that audit.
+// A plan is valid only for this exact nonzero pattern. Numeric zeros
+// created by equilibration still occupy their original slots.
+#[derive(Clone)]
 struct RankPlan {
     offsets: Vec<usize>,
     columns: Vec<usize>,
-    scatter: Vec<usize>,
+    source: Vec<usize>, // ordered GP slot -> row-major value
     lu: GpLu,
 }
 
-// Scale both sides of each equation, then equilibrate columns. In
-// particular a femtosiemens diagonal is a unit pivot in its own row.
-// GP factors the actual nonzero pattern, never a dense rank surrogate.
+type RankSlot = Option<Box<RankPlan>>;
+
+struct ScaledRows {
+    offsets: Vec<usize>,
+    columns: Vec<usize>,
+    values: Vec<f64>,
+    col: Vec<f64>,
+}
+
+impl ScaledRows {
+    // Scale both sides of each equation, then equilibrate columns. In
+    // particular a femtosiemens diagonal is a unit pivot in its own row.
+    fn new<I: Iterator<Item = (usize, f64)>>(
+        scales: &mut [f64],
+        nnz: usize,
+        row: impl Fn(usize) -> I,
+    ) -> Check<Self> {
+        let n = scales.len();
+        let mut col = vec![0_f64; n];
+        let mut values = Vec::with_capacity(nnz);
+        let mut columns = Vec::with_capacity(nnz);
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        for (i, scale) in scales.iter_mut().enumerate() {
+            let start = values.len();
+            *scale = 0.;
+            for (j, v) in row(i) {
+                if v != 0. {
+                    *scale = scale.max(v.abs());
+                    columns.push(j);
+                    values.push(v);
+                }
+            }
+            if !scale.is_finite() || *scale == 0. {
+                return Err("deficient DC row");
+            }
+            for (&j, v) in columns[start..].iter().zip(&mut values[start..]) {
+                *v /= *scale;
+                col[j] = col[j].max(v.abs());
+            }
+            offsets.push(values.len());
+        }
+        Ok(Self {
+            offsets,
+            columns,
+            values,
+            col,
+        })
+    }
+
+    // Sufficient certificate on the actual equilibrated stamp. Require
+    // unit diagonals (so column scaling is the identity) and find positive
+    // row weights making every column strictly diagonally dominant. The
+    // averaging sweeps just propose weights, never a rank decision.
+    fn dominant(&self, weights: &mut [f64]) -> bool {
+        let n = weights.len();
+        for (i, r) in self.offsets.windows(2).enumerate() {
+            let mut slots = r[0]..r[1];
+            if !self.columns[slots.clone()].windows(2).all(|p| p[0] < p[1])
+                || !slots.any(|s| self.columns[s] == i && self.values[s].abs() == 1.)
+            {
+                return false;
+            }
+        }
+        // GP's matching is then the diagonal, in any symmetric AMD
+        // order. With 1 <= w <= 8 a dominant pivot passes the 0.1 test.
+        // Each earlier elimination consumes w[p]*|u| and redistributes
+        // at most that mass, since sum_i w[i]*|L[i,p]| <= w[p].
+        // This preserves the diagonal margin as well as bounding growth.
+        const MAX: f64 = 8.;
+        const { assert!(MAX * crate::policy::LU_PIVOT_TOL < 1.) };
+        // Weighted column 1-norm starts below 16. While below 17,
+        // rounding the products costs <= 17 eps in that norm, and
+        // subtraction <= 35 eps (plus negligible subnormal terms).
+        // Allow 128 eps per elimination and another 128*n eps for
+        // scaling, summing the input and rounding the L divisions. This
+        // keeps the norm below 17 and the margin positive by induction.
+        let margin = 256. * f64::EPSILON * n as f64;
+        if margin >= 1. {
+            return false;
+        }
+        let peak = weights.iter().copied().fold(0., f64::max);
+        for w in weights.iter_mut() {
+            *w = (MAX * (*w / peak)).max(1.);
+        }
+        let mut off = vec![0.; n];
+        for _ in 0..8 {
+            off.fill(0.);
+            for (i, (&w, r)) in weights.iter().zip(self.offsets.windows(2)).enumerate() {
+                for s in r[0]..r[1] {
+                    let j = self.columns[s];
+                    if j != i {
+                        off[j] += w * self.values[s].abs();
+                    }
+                }
+            }
+            if weights.iter().zip(&off).all(|(&w, &v)| w > v + margin) {
+                return true;
+            }
+            for (w, &v) in weights.iter_mut().zip(&off) {
+                *w = (0.5 * (*w + v)).clamp(1., MAX);
+            }
+        }
+        false
+    }
+
+    fn matches(&self, plan: &RankSlot) -> bool {
+        plan.as_ref()
+            .is_some_and(|p| p.offsets == self.offsets && p.columns == self.columns)
+    }
+
+    fn factor(self, plan: &mut RankSlot) -> Check<Vec<f64>> {
+        let matches = self.matches(plan);
+        let Self {
+            offsets,
+            columns,
+            values,
+            col,
+        } = self;
+        // A cancellation can remove a different coordinate at each rate.
+        // Compare the entire unscaled nonzero pattern, even for equal nnz.
+        if !matches {
+            *plan = None;
+            let map = CscPattern::from_csr(col.len(), &offsets, &columns)
+                .map_err(|_| "invalid DC pattern")?;
+            let lu = GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
+            let mut source = vec![0; values.len()];
+            for (s, &slot) in map.csr_to_csc.iter().enumerate() {
+                source[lu.symbolic.scatter[slot]] = s;
+            }
+            *plan = Some(Box::new(RankPlan {
+                offsets,
+                columns,
+                source,
+                lu,
+            }));
+        }
+        let RankPlan {
+            columns,
+            source,
+            lu,
+            ..
+        } = plan.as_deref_mut().unwrap();
+        // Stage zero requires the fresh pivot including tie breaking. GP
+        // compares input bits and the L dependencies of every column,
+        // rechecks recovered pivots and repivots the first differing suffix.
+        lu.update_stage(0, |slot| {
+            let s = source[slot];
+            values[s] / col[columns[s]]
+        })
+        .map_err(|_| "singular DC pivot")?;
+        Ok(col)
+    }
+}
+
+#[cfg(test)]
 fn solve(a: &Matrix, rhs: &mut [f64]) -> Check<()> {
     solve_rows(rhs, a.nnz(), |i| a.row(i).iter().copied(), &mut None)
 }
@@ -37,65 +191,27 @@ fn solve_rows<I: Iterator<Item = (usize, f64)>>(
     rhs: &mut [f64],
     nnz: usize,
     row: impl Fn(usize) -> I,
-    plan: &mut Option<RankPlan>,
+    plan: &mut RankSlot,
 ) -> Check<()> {
     let n = rhs.len();
     if n == 0 {
         return Ok(());
     }
-    let mut col = vec![0_f64; n];
-    let mut values = Vec::with_capacity(nnz);
-    let mut columns = Vec::with_capacity(nnz);
-    let mut offsets = Vec::with_capacity(n + 1);
-    offsets.push(0);
-    for (i, b) in rhs.iter_mut().enumerate() {
-        let start = values.len();
-        let mut scale = 0_f64;
-        for (j, v) in row(i) {
-            if v != 0. {
-                scale = scale.max(v.abs());
-                columns.push(j);
-                values.push(v);
-            }
-        }
-        if !scale.is_finite() || scale == 0. {
-            return Err("deficient DC row");
-        }
-        *b /= scale;
-        for (&j, v) in columns[start..].iter().zip(&mut values[start..]) {
-            *v /= scale;
-            col[j] = col[j].max(v.abs());
-        }
-        offsets.push(values.len());
+    let mut work = vec![0.; n];
+    let a = ScaledRows::new(&mut work, nnz, row)?;
+    for (b, s) in rhs.iter_mut().zip(&work) {
+        *b /= s;
     }
-    // A cancellation can remove a different coordinate at each rate.
-    // Compare the entire unscaled nonzero pattern, even for equal nnz.
-    if plan
-        .as_ref()
-        .is_none_or(|p| p.offsets != offsets || p.columns != columns)
-    {
-        *plan = None;
-        let map = CscPattern::from_csr(n, &offsets, &columns).map_err(|_| "invalid DC pattern")?;
-        let lu = GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
-        *plan = Some(RankPlan {
-            offsets,
-            columns,
-            scatter: map.csr_to_csc,
-            lu,
-        });
-    }
-    let plan = plan.as_mut().unwrap();
-    let mut numeric = vec![0.; values.len()];
-    for ((&slot, &j), v) in plan.scatter.iter().zip(&plan.columns).zip(values) {
-        numeric[slot] = v / col[j];
-    }
-    // Reuse DFS reach only while the fresh pivot search (including tie
-    // breaking) agrees. A locked-pivot refactor could change the verdict.
-    plan.lu
-        .load(&numeric)
-        .and_then(|()| plan.lu.factor_fresh_loaded())
-        .map_err(|_| "singular DC pivot")?;
-    SparseLuBackend::solve(&plan.lu, rhs, &mut vec![0.; n]);
+    // A projected rank check may already have factored this exact
+    // Jacobian. Never displace it with a different correction pattern.
+    let mut local = None;
+    let plan = if plan.is_some() && !a.matches(plan) {
+        &mut local
+    } else {
+        plan
+    };
+    let col = a.factor(plan)?;
+    SparseLuBackend::solve(&plan.as_ref().unwrap().lu, rhs, &mut work);
     for (d, s) in rhs.iter_mut().zip(col) {
         *d /= s;
         if !d.is_finite() {
@@ -105,21 +221,60 @@ fn solve_rows<I: Iterator<Item = (usize, f64)>>(
     Ok(())
 }
 
-// Charge rank probes, including unsuccessful trials, to the same
+#[cfg(test)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    #[default]
+    Off,
+    Fresh,
+    Base,
+}
+
+// Charge logical rank probes, including unsuccessful trials, to the same
 // deterministic allowance as continuation. Ordinary audits have no limit.
-pub(super) struct Budget(pub u64);
+#[derive(Default)]
+pub(super) struct Budget {
+    pub remaining: u64,
+    // A one-shot audit needs only one plan. During a sweep or PTC,
+    // compare each rate to the same rate at the preceding endpoint:
+    // switching rates can change every column of a passive network.
+    direct: RankSlot,
+    rates: Option<[RankSlot; PENCIL_RATES.len()]>,
+    #[cfg(test)]
+    reference: Reference,
+    #[cfg(test)]
+    factors: usize,
+}
+
+impl std::fmt::Debug for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Budget")
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Budget {
+    pub(super) fn new(remaining: u64) -> Self {
+        Self {
+            remaining,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restart(&mut self, remaining: u64) {
+        self.remaining = remaining;
+        self.rates.get_or_insert_default();
+    }
+
     fn reserve(&mut self) -> Check<()> {
-        self.0 = self
-            .0
+        self.remaining = self
+            .remaining
             .checked_sub(1)
             .ok_or("PTC factorization budget exhausted")?;
         Ok(())
     }
 
-    // Charge a logical rank check even when an identical block was just
-    // checked. Scalar equilibrated pivots never require a factorization.
     fn reserve_rank(&mut self, dim: usize) -> Check<()> {
         if dim > 1 {
             self.reserve()?;
@@ -128,7 +283,7 @@ impl Budget {
     }
 
     fn full_rank(&mut self, a: &Matrix) -> Check<bool> {
-        self.rank_rows(a.dim(), a.nnz(), |i| a.row(i).iter().copied(), &mut None)
+        self.rank_rows(a.dim(), a.nnz(), |i| a.row(i).iter().copied(), None)
     }
 
     fn rank_rows<I: Iterator<Item = (usize, f64)>>(
@@ -136,13 +291,51 @@ impl Budget {
         n: usize,
         nnz: usize,
         row: impl Fn(usize) -> I,
-        plan: &mut Option<RankPlan>,
+        rate: Option<usize>,
     ) -> Check<bool> {
         self.reserve_rank(n)?;
         if n <= 1 {
             return Ok(n == 0 || row(0).any(|(j, v)| j == 0 && v.is_finite() && v != 0.));
         }
-        Ok(solve_rows(&mut vec![0.; n], nnz, row, plan).is_ok())
+        let mut scales = vec![0.; n];
+        let Ok(a) = ScaledRows::new(&mut scales, nnz, row) else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        if self.reference != Reference::Off {
+            if self.reference == Reference::Fresh || rate.is_none_or(|k| k == 0) {
+                self.direct = None;
+            }
+            return Ok(a
+                .reference_rank(&mut self.direct, &mut self.factors)
+                .is_ok());
+        }
+        if a.dominant(&mut scales) {
+            return Ok(true);
+        }
+        let plan = if let (Some(k), Some(rates)) = (rate, &mut self.rates) {
+            // Bootstrap the second rate with the first rate's DFS reach.
+            // Each workspace owns its numeric values and pivot choices.
+            if k != 0 && rates[k].is_none() && a.matches(&rates[0]) {
+                rates[k] = rates[0].clone();
+            }
+            &mut rates[k]
+        } else {
+            &mut self.direct
+        };
+        // A successful GP factor has finite entries and nonzero pivots.
+        // The zero RHS necessarily solves to zeros, including unscaling.
+        #[cfg(test)]
+        let skipped = plan.as_ref().map_or(0, |p| p.lu.stats.refactor_identity);
+        let ok = a.factor(plan).is_ok();
+        #[cfg(test)]
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.lu.stats.refactor_identity <= skipped)
+        {
+            self.factors += 1;
+        }
+        Ok(ok)
     }
 }
 
@@ -372,7 +565,7 @@ fn deficiency(g: &Matrix, budget: &mut Budget) -> Check<usize> {
         // Stream the unit completions into the private rank probe without
         // cloning and unpacking the entire projected Jacobian.
         let completed = |i: usize| g.row(i).iter().copied().chain(empty[i].then_some((i, 1.)));
-        if budget.rank_rows(g.dim(), g.nnz() + count, completed, &mut None)? {
+        if budget.rank_rows(g.dim(), g.nnz() + count, completed, None)? {
             return Ok(count);
         }
     }
@@ -397,14 +590,13 @@ fn pencil(j: &Matrix, c: &Matrix, budget: &mut Budget) -> Check<()> {
         entries.extend(cap.map(|(l, v)| (l, 0., v)));
         offsets.push(entries.len());
     }
-    let mut plan = None;
-    for alpha in PENCIL_RATES {
+    for (k, alpha) in PENCIL_RATES.into_iter().enumerate() {
         let row = |i: usize| {
             entries[offsets[i]..offsets[i + 1]]
                 .iter()
                 .map(move |&(k, g, v)| (k, g + alpha * v))
         };
-        if !budget.rank_rows(j.dim(), entries.len(), row, &mut plan)? {
+        if !budget.rank_rows(j.dim(), entries.len(), row, Some(k))? {
             return Err("singular projected DC pencil");
         }
     }
@@ -413,7 +605,7 @@ fn pencil(j: &Matrix, c: &Matrix, budget: &mut Budget) -> Check<()> {
 
 #[cfg(test)]
 fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
-    classify(j, c, inductive, &mut Budget(u64::MAX))
+    classify(j, c, inductive, &mut Budget::new(u64::MAX))
 }
 
 fn classify(j: &Matrix, c: &Matrix, inductive: bool, budget: &mut Budget) -> Check<Report> {
@@ -966,7 +1158,12 @@ pub(super) fn probe(
         neutral &= mode.stamp(x, &q, &cap, &mut system, &mut dx);
     }
     budget.reserve()?;
-    solve(&system, &mut dx)?;
+    solve_rows(
+        &mut dx,
+        system.nnz(),
+        |i| system.row(i).iter().copied(),
+        &mut budget.direct,
+    )?;
     let verdict = if neutral {
         check_step(c, x, &dx).map(|()| report)
     } else {
@@ -1434,7 +1631,7 @@ mod tests {
         cost: u64,
     ) {
         for limit in 0..=cost + 1 {
-            let mut budget = Budget(limit);
+            let mut budget = Budget::new(limit);
             let result = classify(j, c, inductive, &mut budget).map(|r| (r.open, r.index_two));
             let verdict = if limit < cost {
                 Err("PTC factorization budget exhausted")
@@ -1442,7 +1639,7 @@ mod tests {
                 expected
             };
             assert_eq!(result, verdict, "limit={limit}");
-            assert_eq!(budget.0, limit.saturating_sub(cost));
+            assert_eq!(budget.remaining, limit.saturating_sub(cost));
         }
     }
 
@@ -1545,7 +1742,7 @@ mod tests {
         let c = matrix([[1., 1.], [0., 0.]]);
         for second in [[1., 0.], [0., 1.], [1., 1.]] {
             let j = matrix([[-1., -1e9], second]);
-            let mut fresh = Budget(2);
+            let mut fresh = Budget::new(2);
             let expected = PENCIL_RATES.into_iter().try_for_each(|alpha| {
                 let mut a = Matrix::new(2);
                 a.add_scaled(&j, 1.);
@@ -1556,9 +1753,9 @@ mod tests {
                     Err("singular projected DC pencil")
                 }
             });
-            let mut reused = Budget(2);
+            let mut reused = Budget::new(2);
             assert_eq!(pencil(&j, &c, &mut reused), expected);
-            assert_eq!(reused.0, fresh.0);
+            assert_eq!(reused.remaining, fresh.remaining);
         }
     }
 
@@ -1653,10 +1850,10 @@ mod tests {
         let (j, c) = circuit.jacobians(0., &circuit.initial())?;
         assert_eq!((hub.0, c.dim()), (0, 641));
         // Reference the original pivot order once, including both rate probes.
-        pencil(&j, &c, &mut Budget(2)).unwrap();
+        pencil(&j, &c, &mut Budget::new(2)).unwrap();
         let natural = (0..c.dim()).collect::<Vec<_>>();
         let aa = eliminate_in_order(&c, Some(&j), &natural).unwrap();
-        let index_two = !Budget(1).full_rank(&aa).unwrap();
+        let index_two = !Budget::new(1).full_rank(&aa).unwrap();
         assert!(!index_two);
 
         let run = |workers| -> Result<_> {
@@ -1729,7 +1926,7 @@ mod tests {
                     .collect::<Vec<_>>()
             });
             assert_eq!(reference.get_or_insert_with(|| stamps.clone()), &stamps);
-            let mut budget = Budget(5);
+            let mut budget = Budget::new(5);
             let start = std::time::Instant::now();
             ALLOCATIONS.set(Some(0));
             let report = classify(&j, &c, false, &mut budget).unwrap();
@@ -1741,7 +1938,280 @@ mod tests {
             // Guard against the quadratic carried map fill without a
             // machine-dependent time limit on shared CI runners.
             assert!(count < 64 * j.dim(), "{count} allocations");
-            assert_eq!((report.open, report.index_two, budget.0), (2, false, 0));
+            assert_eq!(
+                (report.open, report.index_two, budget.remaining),
+                (2, false, 0)
+            );
+        }
+        Ok(())
+    }
+
+    impl ScaledRows {
+        // Before the rank shortcut: independently scatter, search every pivot
+        // and solve the zero RHS. The base revision shared one plan per pencil.
+        pub(super) fn reference_rank(self, plan: &mut RankSlot, factors: &mut usize) -> Check<()> {
+            let Self {
+                offsets,
+                columns,
+                values,
+                col,
+            } = self;
+            let n = col.len();
+            if plan
+                .as_ref()
+                .is_none_or(|p| p.offsets != offsets || p.columns != columns)
+            {
+                let map = CscPattern::from_csr(n, &offsets, &columns)
+                    .map_err(|_| "invalid DC pattern")?;
+                let lu =
+                    GpLu::analyze(&map.pattern).map_err(|_| "structurally deficient DC matrix")?;
+                *plan = Some(Box::new(RankPlan {
+                    offsets,
+                    columns,
+                    source: map.csr_to_csc,
+                    lu,
+                }));
+            }
+            let p = plan.as_mut().unwrap();
+            let mut numeric = vec![0.; values.len()];
+            for ((&slot, &j), v) in p.source.iter().zip(&p.columns).zip(values) {
+                numeric[slot] = v / col[j];
+            }
+            *factors += 1;
+            p.lu.load(&numeric)
+                .and_then(|()| p.lu.factor_fresh_loaded())
+                .map_err(|_| "singular DC pivot")?;
+            let mut rhs = vec![0.; n];
+            p.lu.solve(&mut rhs, &mut vec![0.; n]);
+            if rhs.iter().zip(col).any(|(&d, s)| !(d / s).is_finite()) {
+                return Err("non-finite DC correction");
+            }
+            Ok(())
+        }
+    }
+
+    fn verdict(
+        j: &Matrix,
+        c: &Matrix,
+        inductive: bool,
+        budget: &mut Budget,
+    ) -> Check<(usize, bool)> {
+        classify(j, c, inductive, budget).map(|r| (r.open, r.index_two))
+    }
+
+    #[test]
+    fn borderline_rank_and_index_match_uncached_pivots() {
+        let mut seed = 0x9f59_2fdf_b079_0001_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut reused = Budget::default();
+        let mut outcomes = [0; 3];
+        for trial in 0..60_000 {
+            // Straddle both exact zeros and the 32 epsilon cancellation
+            // cutoff. Keep patterns for runs of trials, then change them
+            // underneath the same plans. Independent binary scales vary
+            // which diagonal passes the pivot threshold.
+            let delta = if trial % 8 == 0 {
+                0.
+            } else {
+                (next() as i32 % 36) as f64 * f64::EPSILON
+            };
+            let x = 1. + delta;
+            let y = [0., delta, 1., -1., 0.1 * x][next() as usize % 5];
+            let rate = PENCIL_RATES[next() as usize % 2];
+            let (mut g, mut cap) = match (trial / 32) % 6 {
+                0 => (
+                    [[1., -1., y], [-1., x, 0.], [0.; 3]],
+                    [[1., -1., 0.], [-1., x, y], [0., 0., 1.]],
+                ),
+                1 => (
+                    [[0., 1., 1.], [1., y, 0.], [0.; 3]],
+                    [[0.; 3], [0., 1., 0.], [0., 0., x]],
+                ),
+                2 => (
+                    [[-rate * x, y, 1.], [0., 1., 1.], [0.; 3]],
+                    [[1., 0., 0.], [0.; 3], [0., 0., 1.]],
+                ),
+                3 => (
+                    [[1., -1., 1.], [-1., x, 1.], [1., y, 0.]],
+                    [[0.; 3], [0.; 3], [0., 0., -1e-6]],
+                ),
+                4 => (
+                    [[0.1 * x, 1., 1.], [1., y, 1.], [-1., 1., y]],
+                    [[1., 1., y], [1., x, 0.], [y, 0., 0.]],
+                ),
+                _ => (
+                    [[1., -1., 0.], [-1., x, 0.], [0.; 3]],
+                    [[1., -1., 0.], [-1., 2., -1.], [0., -1., x]],
+                ),
+            };
+            let mut scale = || {
+                if trial % 5 == 0 {
+                    1.
+                } else {
+                    2_f64.powi((next() as i32 % 48) * 2)
+                }
+            };
+            let columns = [scale(), scale(), scale()];
+            for i in 0..3 {
+                let row = scale();
+                for (k, &col) in columns.iter().enumerate() {
+                    g[i][k] *= row * col;
+                    cap[i][k] *= row * col;
+                }
+            }
+            let (j, c) = (matrix(g), matrix(cap));
+            let inductive = next() & 1 == 0;
+            let mut fresh = Budget {
+                reference: Reference::Fresh,
+                ..Budget::new(32)
+            };
+            reused.restart(32);
+            let expected = verdict(&j, &c, inductive, &mut fresh);
+            let actual = verdict(&j, &c, inductive, &mut reused);
+            assert_eq!(
+                (actual, reused.remaining),
+                (expected, fresh.remaining),
+                "trial={trial}"
+            );
+            outcomes[actual.map_or(2, |(_, index)| usize::from(index))] += 1;
+            assert_eq!(
+                pencil(&j, &c, &mut reused),
+                pencil(&j, &c, &mut fresh),
+                "trial={trial}"
+            );
+            assert_eq!(reused.remaining, fresh.remaining);
+        }
+        eprintln!("60,000 randomized descriptors [index one, index two, rejected] = {outcomes:?}");
+        assert!(outcomes.iter().all(|&n| n > 1000));
+    }
+
+    #[test]
+    fn pex_mesh_rank_work_and_worker_bits() -> Result<()> {
+        const WIDTH: usize = 16;
+        const N: usize = WIDTH * 160;
+        let mut b = CircuitBuilder::new();
+        let mesh: Vec<_> = (0..N).map(|_| b.private_node()).collect();
+        for (i, &v) in mesh.iter().enumerate() {
+            let (x, y) = (i % WIDTH, i / WIDTH);
+            b.capacitor(v, GROUND, 2e-16);
+            if x != 0 {
+                b.resistor(mesh[i - 1], v, if i % 7 == 0 { 2.5 } else { 2. });
+                b.capacitor(mesh[i - 1], v, 1e-15);
+            }
+            if y != 0 {
+                b.resistor(mesh[i - WIDTH], v, 4.);
+            }
+            // Distributed substrate contacts and capacitively coupled
+            // floating gates, each one wire segment from a contact.
+            if x % 4 == 1 && y % 4 == 1 {
+                b.resistor(v, GROUND, 2.);
+            }
+            if x % 4 == 2 && y % 16 == 1 {
+                let gate = b.private_node();
+                b.capacitor(gate, v, 2e-15);
+                b.capacitor(gate, GROUND, 2e-15);
+            }
+        }
+        let circuit = b.build()?;
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            circuit.set_osdi_workers(workers);
+            let (j, c) = circuit.jacobians(0., &circuit.initial())?;
+            assert_eq!(j.dim(), N + 40);
+            for rates_only in [false, true] {
+                let run = |mode| {
+                    let mut budget = Budget {
+                        reference: mode,
+                        ..Budget::new(5)
+                    };
+                    let start = std::time::Instant::now();
+                    let result = if rates_only {
+                        pencil(&j, &c, &mut budget).map(|_| (0, false))
+                    } else {
+                        verdict(&j, &c, false, &mut budget)
+                    };
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    let expected = if rates_only {
+                        (0, false, 3)
+                    } else {
+                        (40, false, 0)
+                    };
+                    let (open, index) = result.unwrap();
+                    assert_eq!((open, index, budget.remaining), expected);
+                    (ms, budget.factors)
+                };
+                let (fresh, count) = run(Reference::Fresh);
+                let (base, old) = run(Reference::Base);
+                let (now, new) = run(Reference::Off);
+                let name = if rates_only { "pencil" } else { "classify" };
+                eprintln!(
+                    "PEX 2600 {name} {workers}T LU {old}->{new} fresh={fresh:.3} ms \
+                     base={base:.3} ms optimized={now:.3} ms speedup={:.2}x",
+                    base / now
+                );
+                assert_eq!(count, old);
+                assert_eq!(old, if rates_only { 2 } else { 3 });
+                assert_eq!(new, 0);
+            }
+            // An active drain controlled by an open gate defeats the
+            // dominance test. Exercise full, identical and partial LU.
+            let mut active = j.clone();
+            active.add(0, N, 2.);
+            let mut audit = Budget::default();
+            for (step, change) in [0., 0., 0.01].into_iter().enumerate() {
+                active.add(0, N, change);
+                audit.restart(5);
+                let mut fresh = Budget {
+                    reference: Reference::Fresh,
+                    ..Budget::new(5)
+                };
+                let start = std::time::Instant::now();
+                let expected = verdict(&active, &c, false, &mut fresh);
+                let before = start.elapsed().as_secs_f64() * 1000.;
+                let factors = audit.factors;
+                let start = std::time::Instant::now();
+                let actual = verdict(&active, &c, false, &mut audit);
+                let after = start.elapsed().as_secs_f64() * 1000.;
+                eprintln!(
+                    "active {workers}T step={step} LU {}->{} fresh={before:.3} ms \
+                     optimized={after:.3} ms speedup={:.2}x",
+                    fresh.factors,
+                    audit.factors - factors,
+                    before / after
+                );
+                assert_eq!(expected, Ok((40, false)));
+                assert_eq!(actual, expected);
+                assert_eq!(audit.remaining, fresh.remaining);
+                assert_eq!(audit.factors, [3, 3, 6][step]);
+            }
+            let mut rates = audit.rates.unwrap();
+            for plan in rates.iter().chain([&audit.direct]).flatten() {
+                let stats = plan.lu.stats;
+                assert!(stats.refactor_identity > 0 && stats.refactor_partial > 0);
+            }
+            let mut bits = Vec::new();
+            for (alpha, plan) in PENCIL_RATES.into_iter().zip(&mut rates) {
+                let mut a = active.clone();
+                a.add_scaled(&c, alpha);
+                let mut rhs = vec![0.; a.dim()];
+                rhs[0] = 1e-3;
+                let mut fresh = rhs.clone();
+                solve(&a, &mut fresh).unwrap();
+                let previous = plan.as_ref().unwrap().lu.stats.refactor_identity;
+                solve_rows(&mut rhs, a.nnz(), |i| a.row(i).iter().copied(), plan).unwrap();
+                assert_eq!(
+                    plan.as_ref().unwrap().lu.stats.refactor_identity,
+                    previous + 1
+                );
+                assert!(crate::sparse_lu::same_stamp(&rhs, &fresh));
+                bits.extend(rhs.into_iter().map(f64::to_bits));
+            }
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
         }
         Ok(())
     }

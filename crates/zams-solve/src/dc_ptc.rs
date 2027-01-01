@@ -18,6 +18,7 @@ struct Work {
     factors: u64,
     updates: u64,
     cache: Option<Cache>,
+    audit: dc_root::Budget,
 }
 
 struct Cache {
@@ -57,9 +58,9 @@ impl Work {
         check: impl FnOnce(&mut dc_root::Budget) -> dc_root::Check<T>,
     ) -> dc_root::Check<T> {
         let remaining = MAX_FACTORS - self.factors - self.updates;
-        let mut budget = dc_root::Budget(remaining);
-        let result = check(&mut budget);
-        self.factors += remaining - budget.0;
+        self.audit.restart(remaining);
+        let result = check(&mut self.audit);
+        self.factors += remaining - self.audit.remaining;
         result
     }
 

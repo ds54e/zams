@@ -35,17 +35,26 @@ impl Circuit {
     }
 }
 
-// Retain storage across biases, never the previous topology or tangent.
+// Recheck the live topology and tangent at every bias.
 #[derive(Debug)]
 pub(super) struct DcScratch {
     components: circuit_components::Components,
     block: BlockScratch,
-    audit: Option<Box<dc_root::DiagonalSweep>>,
+    audit: Option<SweepAudit>,
+}
+
+#[derive(Debug)]
+struct SweepAudit {
+    diagonal: Option<Box<dc_root::DiagonalSweep>>,
+    ranks: dc_root::Budget,
 }
 
 impl DcScratch {
     pub(super) fn begin_sweep(&mut self, circuit: &Circuit) {
-        self.audit = dc_root::DiagonalSweep::new(circuit);
+        self.audit = Some(SweepAudit {
+            diagonal: dc_root::DiagonalSweep::new(circuit),
+            ranks: dc_root::Budget::default(),
+        });
     }
 
     pub(super) fn end_sweep(&mut self) {
@@ -953,7 +962,7 @@ impl Circuit {
     // Only the source selections and explicit physical IC holds belong
     // to the endpoint. Search shunts, stepping and limiting end upstream.
     fn accept_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> dc_root::Check<dc_root::Report> {
-        self.accept_dc_root_with_budget(t, x, terms, &mut dc_root::Budget(u64::MAX))
+        self.accept_dc_root_with_budget(t, x, terms, &mut dc_root::Budget::new(u64::MAX))
     }
 
     fn accept_dc_root_with_budget(
@@ -1032,11 +1041,19 @@ impl Circuit {
         scratch: Option<&mut DcScratch>,
     ) {
         assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
-        let result = scratch
-            .and_then(|s| s.audit.as_mut())
-            .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
-            .and_then(|s| s.check(x, terms))
-            .unwrap_or_else(|| self.accept_dc_root(t, x, terms));
+        let result =
+            if let Some(SweepAudit { diagonal, ranks }) = scratch.and_then(|s| s.audit.as_mut()) {
+                diagonal
+                    .as_mut()
+                    .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
+                    .and_then(|d| d.check(x, terms))
+                    .unwrap_or_else(|| {
+                        ranks.restart(u64::MAX);
+                        self.accept_dc_root_with_budget(t, x, terms, ranks)
+                    })
+            } else {
+                self.accept_dc_root(t, x, terms)
+            };
         let mut w = self.workspace.lock().unwrap();
         w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
         w.dc_stats.clean_warning = match &result {
