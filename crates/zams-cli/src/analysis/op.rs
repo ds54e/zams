@@ -165,6 +165,7 @@ pub(crate) struct Signals {
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
     mos1: BTreeMap<String, MosProbe>,
     bsim4: BTreeMap<usize, Vec<(usize, usize)>>,
+    jfets: BTreeMap<usize, Vec<(usize, usize)>>,
     polarity: BTreeMap<usize, f64>,
 }
 
@@ -670,6 +671,17 @@ impl Signals {
                     self.names.push(observable.canonical_name());
                     return Ok(());
                 }
+                Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'j' => {
+                    if let Some(zams_solve::Terminal {
+                        device: zams_solve::TerminalDevice::Jfet(index),
+                        pin,
+                    }) = transient_terminal(deck, c, label)
+                    {
+                        self.jfets.entry(index).or_default().push((column, pin));
+                        self.names.push(observable.canonical_name());
+                        return Ok(());
+                    }
+                }
                 Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'm' => {
                     return self.bind_mos1(c, &deck.elements()[i].name, param, &observable);
                 }
@@ -834,6 +846,12 @@ impl Signals {
         for mos in self.mos1.values() {
             mos.sample(x, values)?;
         }
+        for (&index, fields) in &self.jfets {
+            let pins = c.jfet_bias_currents(index, x)?;
+            for &(column, pin) in fields {
+                values[column] = pins[pin];
+            }
+        }
         if !self.bsim4.is_empty() {
             // Read each requested instance once, in the solver's assembly order.
             let mut currents = c.builtin_bsim4_currents(x)?;
@@ -939,6 +957,7 @@ impl StreamOpvars {
         if signals.devices.is_empty()
             && signals.mos1.is_empty()
             && signals.bsim4.is_empty()
+            && signals.jfets.is_empty()
             && defaults.len() <= probes.len()
             && !labels.iter().any(|v| v.contains('@'))
         {
@@ -958,7 +977,7 @@ impl StreamOpvars {
             })
             || (0..x.len()).any(|i| {
                 !nodes.contains(&Node(i))
-                    && (!signals.bsim4.is_empty() || circuit.osdi_node_name(i).is_some())
+                    && (!signals.bsim4.is_empty() || !signals.jfets.is_empty() || circuit.osdi_node_name(i).is_some())
             });
         let (circuit, state) = if private {
             let mut worker = circuit.worker_clone()?;

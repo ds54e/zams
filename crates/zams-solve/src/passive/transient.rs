@@ -1730,20 +1730,29 @@ impl Channel {
         !self.arrivals.is_empty() || (model.through.is_some() && !model.modes.is_empty())
     }
 
+    // A pole-free path interpolates incident waves directly. Its error
+    // depends on launch curvature, independently of the modal clock.
+    pub(crate) fn interpolation_delays(&self) -> &[f64] {
+        let model = &self.state.model;
+        if !model.modes.is_empty() {
+            return &[];
+        }
+        if let Some(tap) = &model.delay_tap {
+            return std::slice::from_ref(&tap.0);
+        }
+        match &self.state.flights {
+            None => &[],
+            // A static flight uses a common delay for all ports.
+            Some(flights) if self.arrivals.is_empty() => &flights[..1],
+            Some(_) => &self.arrivals,
+        }
+    }
+
     // The scattering states are outside the charge LTE stencil. For a
     // bilinear step the leading term of (1+p*h/2)/(1-p*h/2) - exp(p*h)
     // is (p*h)^3/12. Limit the common step at the fastest driven pole.
     pub(crate) fn modal_step_limit(&self, drive_hz: f64, jump: bool, reltol: f64) -> f64 {
         let model = &self.state.model;
-        // With no pole, a smooth source can traverse a whole launch
-        // cell without a charge LTE signal. Bound the linear interpolation
-        // error by h² max|u''| / 8 for a unit tone at the drive bandwidth.
-        if model.modes.is_empty()
-            && (self.state.flights.is_some() || model.delay_tap.is_some())
-            && drive_hz > 0.
-        {
-            return detmath::sqrt(8. * reltol) / (std::f64::consts::TAU * drive_hz);
-        }
         // A lone resonant pair already uses its own prewarped clock.
         if matches!(&model.modes[..], [m] if m.pole.im != 0.)
             && (model.local_resonator() || self.state.flights.is_some())
@@ -2545,6 +2554,64 @@ mod tests {
             }
             assert_eq!(saved(&c), saved(&clean));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pole_free_ramp_uses_launch_and_arrival_corners_without_a_global_slew_cap() -> Result<()> {
+        use crate::{CircuitBuilder, Config, Simulator, Source, GROUND};
+        let delay = 300e-12;
+        let rise = 10e-12;
+        let model = PassiveModel::from_modes(vec![delay / 2.; 2], vec![0., 1., 1., 0.], vec![])?;
+        let mut b = CircuitBuilder::new();
+        let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+        b.voltage(src, GROUND, Source::Pwl(vec![(0., 0.), (rise, 1.)]));
+        b.resistor(src, tx, 50.);
+        b.resistor(rx, GROUND, 50.);
+        b.passive_channel(&[tx, rx], 50., model.into())?;
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                rtol: 1e-4,
+                initial_step: rise,
+                max_step: 50e-12,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        for (stop, expected) in [(delay, 0.), (delay + rise / 2., 0.25), (2. * delay, 0.5)] {
+            while sim.time < stop {
+                sim.step(stop)?;
+                assert!(
+                    sim.stats.accepted < 100,
+                    "step cap persisted at {}",
+                    sim.time
+                );
+            }
+            assert!((sim.voltage(rx) - expected).abs() < 1e-10);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interpolation_limit_relaxes_between_exponential_launch_and_arrival() -> Result<()> {
+        use crate::{AnalyticWaveform, CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let [tx, rx] = ["tx", "rx"].map(|name| b.node(name));
+        let edge =
+            AnalyticWaveform::parse("exp", &[0., 1., 1e-9, 1e-12, 4e-9, 1e-12], 1e-12, 5e-9)?;
+        b.voltage(tx, GROUND, Source::Analytic(edge));
+        b.resistor(rx, GROUND, 50.);
+        let model = PassiveModel::from_modes(vec![0.5e-9; 2], vec![0., 1., 1., 0.], vec![])?;
+        b.passive_channel(&[tx, rx], 50., model.into())?;
+        let c = b.build()?;
+        let launch = c.interpolation_step_limit(1e-9);
+        assert!(launch > 0. && launch < 1e-12);
+        assert!(c.interpolation_step_limit(0.).is_infinite());
+        assert!(c.interpolation_step_limit(1.5e-9) > 1e-9);
+        assert_eq!(c.interpolation_step_limit(2e-9), launch);
+        assert!(c.interpolation_step_limit(2.5e-9) > 1e-9);
         Ok(())
     }
 

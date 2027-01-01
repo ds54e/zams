@@ -449,6 +449,37 @@ impl AnalyticWaveform {
         (initial != pulsed && (up != down || rise != fall)).then_some([(up, rise), (down, fall)])
     }
 
+    // Square root of the normalized curvature bound at a launch time.
+    // An exponential edge contributes only after its own delay and decays
+    // independently of the other edge, including across long plateaus.
+    pub(crate) fn interpolation_rate(&self, time: f64) -> f64 {
+        if time < self.delays[0] {
+            return 0.;
+        }
+        if let Some(edges) = self.exp_edges() {
+            return edges
+                .into_iter()
+                .filter(|&(start, _)| start <= time)
+                .map(|(start, tau)| detmath::exp(-0.5 * ((time - start) / tau)) / tau)
+                .sum();
+        }
+        if let Shape::Sin {
+            amplitude,
+            tone,
+            damping,
+            ..
+        } = self.shape
+        {
+            if amplitude == 0. {
+                return 0.;
+            }
+            let omega = TAU * tone.hz;
+            return detmath::sqrt(omega * omega + damping * damping)
+                * detmath::exp(-0.5 * damping.max(0.) * (time - self.delays[0]));
+        }
+        TAU * self.transient_bandwidth(f64::INFINITY)
+    }
+
     pub(crate) fn transient_bandwidth(&self, stop: f64) -> f64 {
         if self.delays[0] >= stop {
             return 0.;

@@ -200,3 +200,46 @@ C1 out 0 1p
         }
     }
 }
+
+#[test]
+fn pnoise_refines_a_breakpoint_limited_shooting_mesh() {
+    let b = Bench::new();
+    // 100 intervals, all shorter than the nominal period/64 fine cap.
+    b.write(
+        "mesh.sp",
+        "breakpoint mesh
+Vck ck 0 PULSE(0 1 0 10n 10n 0 20n)
+R1 out 0 1k
+C1 out 0 1n
+.tran 100n 1u
+.end",
+    );
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args([
+            "pss",
+            "--pnoise",
+            "--netlist",
+            "mesh.sp",
+            "--period",
+            "1u",
+            "--probe",
+            "v(out)",
+            "--frequency",
+            "10k",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let log = String::from_utf8(run.stderr).unwrap();
+    let h: f64 = log
+        .split_once("pnoise_mesh_step_s=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(h < 10e-9, "{log}");
+}

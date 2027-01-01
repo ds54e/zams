@@ -33,7 +33,8 @@ impl Circuit {
             .map(TerminalDevice::Mos1)
     }
 
-    /// Scale physical terminal currents for SPICE level-one FET probes.
+    /// Only MOS1 probes use model polarity. JFET bias and transient
+    /// probes both publish current into the physical pin.
     /// The terminal history itself always retains the physical KCL sign.
     pub fn terminal_probe_sign(&self, device: TerminalDevice) -> Option<f64> {
         match device {
@@ -41,9 +42,19 @@ impl Circuit {
                 sens::Device::Mos1(m, ..) => Some(m.sign()),
                 _ => None,
             },
-            TerminalDevice::Jfet(i) => Some(self.core.jfets.get(i)?.polarity()),
+            TerminalDevice::Jfet(i) => self.core.jfets.get(i).map(|_| 1.),
             _ => Some(1.),
         }
+    }
+
+    /// Physical DC currents into the external drain, gate and source.
+    /// Sample the same local flow rows used to seed transient history.
+    pub fn jfet_bias_currents(&self, index: usize, x: &[f64]) -> Result<[f64; 3]> {
+        if index >= self.core.jfets.len() || x.len() != self.core.init.len() {
+            return Err(error("invalid JFET instance or bias state"));
+        }
+        let pins = self.pin_stamp(TerminalDevice::Jfet(index), x, 0., None)?;
+        Ok(std::array::from_fn(|i| pins[i][0]))
     }
 
     pub(crate) fn pin_count(&self, device: TerminalDevice) -> Option<usize> {

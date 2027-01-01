@@ -756,15 +756,29 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         // its noise. Re-shoot from the same strobe and check every bin before
         // publishing any. HB channels already check sideband truncation.
         if orbit.hb_report().is_none() {
+            let mut mesh = shooting_mesh(&orbit);
             drop(orbit);
             // A switched spectrum need not approach its limit monotonically.
             // Spend one more refinement near the 2% acceptance boundary.
             for _ in 0..2 {
+                // Preserve the requested half-step grid unless breakpoints
+                // already enforce it. In that case halve the widest interval.
                 sim.config.max_step *= 0.5;
+                if sim.config.max_step >= mesh.1 {
+                    sim.config.max_step = 0.5 * mesh.1;
+                }
                 sim.config.initial_step = sim.config.max_step;
                 let refined =
                     shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
                 refined.require_stable()?;
+                let next = shooting_mesh(&refined);
+                if next.0 <= mesh.0 || next.1 >= mesh.1 {
+                    return Err(zams_api::AmsError::NoiseUnresolved(
+                        "PNoise shooting mesh did not refine. Reduce the .tran maximum step".into(),
+                    )
+                    .into());
+                }
+                mesh = next;
                 let fine = spectrum(&refined, &sim.circuit)?;
                 let mut change = 0_f64;
                 for ((hz, coarse), psd) in grid.iter().zip(&values).zip(&fine) {
@@ -798,6 +812,19 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
     }
     table.write(out)
+}
+
+fn shooting_mesh(orbit: &ForcedOrbit) -> (usize, f64) {
+    let mut times = orbit.samples().map(|(time, _)| time);
+    let mut previous = times.next().expect("shooting orbit includes the strobe");
+    let mut widest = 0_f64;
+    let mut count = 0;
+    for time in times {
+        widest = widest.max(time - previous);
+        previous = time;
+        count += 1;
+    }
+    (count, widest)
 }
 
 pub(crate) fn write_pss(

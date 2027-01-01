@@ -1803,14 +1803,49 @@ Vb b 0 0
             let meter = column(&raw, &format!("i(v{pin})"));
             assert!(currents.iter().any(|i| i.0.abs() > 1e-8), "{model} {pin}");
             if pin == 'd' {
-                assert!(currents[0].0 > 0.);
+                assert!(currents[0].0 * if mos { 1. } else { polarity } > 0.);
             }
             for (i, v) in currents.iter().zip(meter) {
                 assert!(
-                    (i.0 + polarity * v.0).abs() < 1e-11,
+                    (i.0 + if mos { polarity } else { 1. } * v.0).abs() < 1e-11,
                     "{model} {pin} {i:?} {v:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn pjfet_at_rest_matches_physical_op_pin_currents() {
+    let b = Bench::new(
+        "Vd d 0 -1
+Vg g 0 0.5
+Vs s 0 0
+J1 d g s dut
+.model dut pjf vto=-2 beta=1m cgd=10f cgs=10f
+.save @j1[id] @j1[ig] @j1[is] i(vd) i(vg) i(vs)
+.tran 1p 5p",
+    );
+    let raw = |command| {
+        b.run(&[command, "test.sp", "--raw-out", "test.raw", "--raw-ascii"]);
+        b.raw()
+    };
+    let op = raw("op");
+    let tran = raw("sim");
+    for pin in ['d', 'g', 's'] {
+        let label = format!("i(@j1[i{pin}])");
+        let bias = column(&op, &label)[0].0;
+        if pin == 'd' {
+            assert!(bias < -1e-4);
+        }
+        let meter = column(&tran, &format!("i(v{pin})"));
+        let samples = column(&tran, &label);
+        assert!(samples.len() > 1);
+        for (i, v) in samples.iter().zip(meter) {
+            assert!(
+                (i.0 - bias).abs() < 1e-12 && (i.0 + v.0).abs() < 1e-12,
+                "{pin} {bias} {i:?} {v:?}"
+            );
         }
     }
 }

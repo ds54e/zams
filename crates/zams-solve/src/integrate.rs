@@ -8031,7 +8031,9 @@ impl Simulator {
         // Apply the hard limit after proposal rounding and endpoint snapping.
         // Leave room to reach a nearby corner without a one-ulp tail.
         let td = if self.config.adaptive {
-            self.circuit.line_step_limit()
+            self.circuit
+                .line_step_limit()
+                .min(self.circuit.interpolation_step_limit(self.time))
         } else {
             f64::INFINITY
         };

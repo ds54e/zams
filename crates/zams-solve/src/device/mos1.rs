@@ -451,6 +451,83 @@ impl Mos1 {
         ]
     }
 
+    // Split first at D/S reversal and at the body-law joins. On each
+    // resulting interval u and u-|Vds| are affine or affine minus a
+    // square root. Split at their sole possible stationary point before
+    // bracketing roots, so even two crossings near a tangent are visible.
+    fn meyer_intervals(&self, left: [f64; 4], right: [f64; 4]) -> Vec<f64> {
+        let mut cuts = vec![0., 1.];
+        let v = |i: usize, t: f64| self.sign() * (left[i] + t * (right[i] - left[i]));
+        let phi = self.phi.max(0.);
+        for (s, d) in [(0, 2), (2, 0)] {
+            let body = |t| v(3, t) - v(s, t);
+            let ds = |t| v(d, t) - v(s, t);
+            let mut split = |a: f64, b: f64, level| {
+                let t = (level - a) / (b - a);
+                if t > 0. && t < 1. {
+                    cuts.push(t);
+                }
+            };
+            split(ds(0.), ds(1.), 0.);
+            split(ds(0.), ds(1.), MEYER_MIN_VDSAT);
+            split(body(0.), body(1.), 0.);
+            split(body(0.), body(1.), 2. * phi);
+            for pin in [s, d] {
+                let gate = |t| v(1, t) - v(pin, t);
+                // d(gate - Vth)/dt = gate' + gamma * body' / (2 sqrt(phi-body)).
+                let root = -0.5 * self.gamma * (body(1.) - body(0.)) / (gate(1.) - gate(0.));
+                if root > 0. {
+                    split(body(0.), body(1.), phi - root * root);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let mut boundaries = cuts.clone();
+        for pair in cuts.windows(2) {
+            let mid = 0.5 * (pair[0] + pair[1]);
+            let (d, s) = if v(0, mid) < v(2, mid) {
+                (2, 0)
+            } else {
+                (0, 2)
+            };
+            for (pin, level) in [
+                (s, -phi),
+                (s, -0.5 * phi),
+                (s, 0.),
+                (s, MEYER_MIN_VDSAT),
+                (d, 0.),
+            ] {
+                let margin = |t| v(1, t) - v(pin, t) - self.threshold(v(3, t) - v(s, t)).0 - level;
+                let [mut a, mut b] = [pair[0], pair[1]];
+                let fa = margin(a);
+                let fb = margin(b);
+                if fa == 0. || fb == 0. || (fa < 0.) == (fb < 0.) {
+                    continue;
+                }
+                if self.gamma == 0. {
+                    boundaries.push(a + (b - a) * (fa / (fa - fb)));
+                    continue;
+                }
+                for _ in 0..64 {
+                    let t = a + 0.5 * (b - a);
+                    if t == a || t == b {
+                        break;
+                    }
+                    if (margin(t) < 0.) == (fa < 0.) {
+                        a = t;
+                    } else {
+                        b = t;
+                    }
+                }
+                boundaries.push(b);
+            }
+        }
+        boundaries.sort_by(f64::total_cmp);
+        boundaries.dedup();
+        boundaries
+    }
+
     fn meyer(&self, overdrive: f64, vds: f64) -> [f64; 3] {
         let c = self.cox * self.w * self.l;
         self.meyer_partition(overdrive, vds).map(|(f, _, _)| f * c)
@@ -662,6 +739,27 @@ pub(crate) struct MeyerGate {
     pub model: Mos1,
 }
 
+// Compare two- and three-point Gauss rules on a single smooth regime.
+fn meyer_mean(sample: &impl Fn(f64) -> [f64; 3], lo: f64, hi: f64, depth: u8) -> [f64; 3] {
+    let mid = 0.5 * (lo + hi);
+    let pair = |x| {
+        let h = 0.5 * (hi - lo) * x;
+        let a = sample(mid - h);
+        let b = sample(mid + h);
+        std::array::from_fn::<_, 3, _>(|i| a[i] + b[i])
+    };
+    let two = pair(0.5773502691896258);
+    let three = pair(0.7745966692414834);
+    let center = sample(mid);
+    let mean = std::array::from_fn(|i| (5. * three[i] + 8. * center[i]) / 18.);
+    if depth == 0 || (0..3).all(|i| (mean[i] - 0.5 * two[i]).abs() <= 1e-10) {
+        return mean;
+    }
+    let a = meyer_mean(sample, lo, mid, depth - 1);
+    let b = meyer_mean(sample, mid, hi, depth - 1);
+    std::array::from_fn(|i| 0.5 * (a[i] + b[i]))
+}
+
 impl MeyerGate {
     fn rate_row(pin: usize) -> usize {
         match pin {
@@ -705,15 +803,17 @@ impl MeyerGate {
         let vg = crate::voltage(bias, self.nodes[1]);
         let right = m.terminals.map(|node| crate::voltage(bias, node) - vg);
         let end = self.fractions(right);
+        let at = |t: f64| std::array::from_fn(|i| left[i] + t * (right[i] - left[i]));
+        let cuts = m.meyer_intervals(left, right);
         let mut delta = [0.; 3];
-        // Composite midpoint quadrature resolves cutoff, saturation and
-        // terminal reversal without differentiating a discontinuous slope.
-        const N: usize = 64;
-        for k in 0..N {
-            let t = (k as f64 + 0.5) / N as f64;
-            let f = self.fractions(std::array::from_fn(|i| left[i] + t * (right[i] - left[i])));
+        for pair in cuts.windows(2) {
+            let [lo, hi] = [pair[0], pair[1]];
+            // Interior Gauss points avoid sampling the wrong side of a
+            // discontinuity (zero PHI). Linear depletion integrates exactly.
+            let sample = |t| self.fractions(at(t));
+            let mean = meyer_mean(&sample, lo, hi, 16);
             for i in 0..3 {
-                delta[i] += (f[i] - end[i]) / N as f64;
+                delta[i] += (hi - lo) * (mean[i] - end[i]);
             }
         }
         delta
@@ -1332,6 +1432,30 @@ impl Mos1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meyer_gate_step_captures_narrow_depletion_at_cutoff() {
+        let g = Node(0);
+        let z = crate::GROUND;
+        let mut model = Mos1::new(MosType::Nmos, z, g, z, z);
+        model.vth = 0.5;
+        model.phi = 0.6;
+        model.gamma = 0.;
+        let c = model.cox * model.w * model.l;
+        let gate = MeyerGate {
+            model,
+            oxide: Oxide::default(),
+            index: 0,
+            initial: None,
+            unloaded: false,
+            nodes: [z, g, z, z, Node(1), Node(2), Node(3)],
+        };
+        let correction = gate.impulse_correction(&[0., -5. * c, -5. * c, -5. * c], &[0.48]);
+        let bulk = gate.fractions([0., 0.48, 0., 0.])[2] + correction[2];
+        // Triangular bulk fraction from VTO down to the final gate voltage.
+        let expected = c * (0.5 - 0.48) * (0.5 - 0.48) / (2. * 0.6);
+        assert!((c * (5. - 0.48) * bulk / expected - 1.).abs() < 1e-11);
+    }
 
     #[test]
     fn reverse_junction_matches_both_limits_and_voltage_derivatives() {

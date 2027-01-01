@@ -81,6 +81,18 @@ fn par_body(text: &str) -> Option<&str> {
 }
 
 impl Measure {
+    pub(crate) fn integrated_current(&self) -> Option<usize> {
+        match &self.kind {
+            Kind::Supply(_) => Some(1),
+            Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
+                if matches!(signal.probe, Probe::Current(_)) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn wire_objective(&self) -> Result<(Signal, f64, bool)> {
         if let Kind::Find(signal, hz) = &self.kind {
             if self.analysis == "ac" {
@@ -1866,15 +1878,7 @@ impl Reading<'_> {
         settled: &[f64],
         modulation_jump: bool,
     ) -> Result<()> {
-        let current = match &self.accumulator.spec.kind {
-            Kind::Supply(_) => Some(1),
-            Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
-                if matches!(signal.probe, Probe::Current(_)) =>
-            {
-                Some(0)
-            }
-            _ => None,
-        };
+        let current = self.accumulator.spec.integrated_current();
         if let Some(i) = current.filter(|&i| {
             sim.config.method == zams_solve::Method::SpiceTrap
                 && self.opvars.is_none()
@@ -1883,37 +1887,31 @@ impl Reading<'_> {
                     BoundSignal(_, GROUND, SampleLaw::Difference)
                 )
         }) {
-            // Integrate the same current chord for charge and work. A switch
-            // spike is present in the settled state before the BE restart,
-            // which transfers h * I_end. A PWL slope change projects a new
-            // current only in step.first and keeps the outgoing chord.
+            // At a switch jump the BE restart transfers h * I_end.
+            // A PWL slope change projects a new current only in step.first.
+            // Keep the dense current for both work and charge otherwise,
+            // even when the voltage is constant.
+            if step.method != zams_solve::Method::BackwardEuler {
+                self.sample_dense(step, [0., 1.], [step.start, step.end]);
+                return Ok(());
+            }
             let mut first = self.values(step.start, |n| zams_solve::voltage(&step.first, n));
             let last = self.values(step.end, |n| zams_solve::voltage(&step.last, n));
-            let jumped = step.method == zams_solve::Method::BackwardEuler
-                && self.accumulator.prev.is_some_and(|(t, v)| {
-                    t == step.start
-                        && v[i] != first[i]
-                        && v[i] != self.values(step.start, |n| zams_solve::voltage(settled, n))[i]
-                });
-            if jumped {
-                first[i] = last[i];
+            let jumped = self.accumulator.prev.is_some_and(|(t, v)| {
+                t == step.start
+                    && v[i] != first[i]
+                    && v[i] != self.values(step.start, |n| zams_solve::voltage(settled, n))[i]
+            });
+            if !jumped {
+                self.sample_dense(step, [0., 1.], [step.start, step.end]);
+                return Ok(());
             }
+            first[i] = last[i];
             if let Kind::Supply(s) = &self.accumulator.spec.kind {
                 if self.accumulator.valid_interval(step.start, step.end) {
                     if let Some((dt, bounds)) = s.clip(step.start, step.end) {
-                        let [voltage, current] = self.curves(step);
-                        // Constant rails deliver V times the transferred
-                        // charge. On a moving rail keep the dense product
-                        // unless BE has prescribed the restart current.
-                        let chord = jumped || (voltage.a == 0. && voltage.b == 0.);
-                        let area = s.integral(dt, bounds, |u| {
-                            let amps = if chord {
-                                interpolate(first[i], last[i], u)
-                            } else {
-                                current.at(u)
-                            };
-                            [voltage.at(u), amps]
-                        });
+                        let [voltage, _] = self.curves(step);
+                        let area = s.integral(dt, bounds, |u| [voltage.at(u), last[i]]);
                         self.accumulator.add_supply(area, dt);
                     }
                     self.accumulator.prev = Some((step.end, last));
@@ -3540,6 +3538,43 @@ R1 x 0 1k
             last: [10., 10.].into(),
             method: zams_solve::Method::TrBdf2,
         }
+    }
+
+    #[test]
+    fn trap_constant_rail_integrates_dense_current_between_restarts() -> Result<()> {
+        let mut builder = zams_solve::CircuitBuilder::new();
+        let p = builder.node("p");
+        let n = builder.node("n");
+        builder.named_voltage("vs", p, n, zams_solve::Source::Dc(2.), Default::default())?;
+        builder.resistor(n, GROUND, 1.);
+        let circuit = builder.build()?;
+        let spec = Measure::parse(
+            "tran e integ p(p, n, vs)",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        let mut reading = spec.start(&circuit)?;
+        let sim = zams_solve::Simulator::new(
+            circuit,
+            zams_solve::Config {
+                method: zams_solve::Method::SpiceTrap,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )?;
+        // V=2, I=-u². Endpoint interpolation alone would give 1 J.
+        let step = DenseStep {
+            first: [2., 0., 0.].into(),
+            stage: vec![2., 0., -0.25],
+            last: [2., 0., -1.].into(),
+            method: zams_solve::Method::SpiceTrap,
+            ..parabola()
+        };
+        reading.sample_step(&step, &sim, &step.first, false)?;
+        assert!((reading.finish()?.1 - 2. / 3.).abs() < 2e-15);
+        Ok(())
     }
 
     #[test]

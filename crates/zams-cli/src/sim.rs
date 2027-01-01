@@ -3439,6 +3439,19 @@ pub(super) fn configure_measurements(
 ) -> Result<Vec<crate::four::Reading>> {
     if deck.measures.iter().any(|m| m.analysis == "tran") {
         limit_measurement_step(config, circuit);
+        // Dense integration resolves the curvature of switch currents between
+        // restarts. Trap controls a cubic local charge defect, but accumulated
+        // charge error is second order. Target h ~ sqrt(rtol) for these pulses.
+        if config.method == zams_solve::Method::SpiceTrap
+            && config.trtol.is_none()
+            && circuit.has_discrete_switches()
+            && deck
+                .measures
+                .iter()
+                .any(|m| m.analysis == "tran" && m.integrated_current().is_some())
+        {
+            config.trtol = Some(config.rtol.sqrt());
+        }
     }
     deck.four
         .iter()

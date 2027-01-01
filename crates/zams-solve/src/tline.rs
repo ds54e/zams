@@ -759,6 +759,36 @@ impl Circuit {
             Arc::make_mut(&mut self.core).line_bound = bound;
         }
     }
+
+    // For pole-free paths the chord error is bounded by h² max|u''|/8.
+    // PWL and pulse ramps are affine between scheduled launch and arrival
+    // corners. Their inverse slew is not a tone frequency. Resolve curved
+    // forcing only while launching a wave visible before stop or receiving it.
+    pub(crate) fn interpolation_step_limit(&self, time: f64) -> f64 {
+        let mut delays = self.channels.iter().flat_map(|c| c.interpolation_delays());
+        let Some(&first) = delays.next() else {
+            return f64::INFINITY;
+        };
+        let rate = |t| self.analytic_sources().map(|w| w.interpolation_rate(t)).fold(0., f64::max);
+        let mut fastest = 0_f64;
+        let mut launch = false;
+        let mut arrival = false;
+        for delay in std::iter::once(first).chain(delays.copied()) {
+            launch |= time + delay < self.core.channel_stop;
+            if time >= delay {
+                arrival = true;
+                fastest = fastest.max(rate(time - delay));
+            }
+        }
+        if launch {
+            fastest = fastest.max(rate(time));
+        }
+        if launch || arrival {
+            fastest = fastest.max(std::f64::consts::TAU * self.device_tone_frequency());
+        }
+        detmath::sqrt(8. * self.core.tolerances[0]) / fastest
+    }
+
     /// Whether continuation depends on accepted delay or scattering history.
     pub fn has_delay_history(&self) -> bool {
         !self.line_history.is_empty() || !self.channels.is_empty()
