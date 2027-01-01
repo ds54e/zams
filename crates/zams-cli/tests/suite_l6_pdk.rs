@@ -27,3 +27,6 @@ mod v011_noise_attribution;
 
 #[path = "suite_l6_pdk/v011_periodic_rf.rs"]
 mod v011_periodic_rf;
+
+#[path = "suite_l6_pdk/osdi_transients.rs"]
+mod osdi_transients;

@@ -3306,7 +3306,7 @@ impl OsdiArena {
         m.load_noise_params.is_some()
             && m.noise.iter().all(|s| match s.transfer {
                 crate::noise::NoiseTransfer::Flicker => m.kcl(s),
-                crate::noise::NoiseTransfer::Kcl => true,
+                crate::noise::NoiseTransfer::Kcl | crate::noise::NoiseTransfer::PspNoii => true,
                 _ => false,
             })
     }
@@ -3319,7 +3319,7 @@ impl OsdiArena {
             && !self.supports_bsim4_noise()
             && m.noise.iter().all(|s| match s.transfer {
                 Flicker | Colored => m.kcl(s),
-                Kcl => true,
+                Kcl | PspNoii => true,
                 _ => false,
             })
     }

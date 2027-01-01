@@ -163,9 +163,12 @@ impl Model {
     }
 
     fn white_transfer(&self, label: &str, nodes: OsdiNodePair) -> NoiseTransfer {
+        // The NQS descriptor exposes the same white NOII flow as QS.
+        // Only that grounded flow has a known transient projection.
         if label == "igig"
-            && self.name.starts_with("PSP103")
+            && (self.name.starts_with("PSP103") || self.name == "PSPNQS103VA")
             && nodes.node_2 == GROUND
+            && self.node_class.get(nodes.node_1 as usize) == Some(&SlotClass::Flow)
             && self
                 .nodes
                 .get(nodes.node_1 as usize)

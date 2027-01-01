@@ -1,0 +1,132 @@
+//! Live compact-model regressions. Compare the entire numerical output,
+//! including every transient sample, across solver worker budgets.
+#[path = "../support/oracle.rs"]
+mod oracle;
+#[path = "../support/test_dir.rs"]
+mod test_dir;
+use std::{fs, path::Path, process::Command};
+
+fn run(root: &Path, models: &[&str], deck: &str, args: &[&str]) -> String {
+    let dir = test_dir::create("osdi-transient");
+    let libs = models
+        .iter()
+        .map(|m| {
+            root.join("osdi")
+                .join(format!("{m}.osdi"))
+                .display()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(
+        dir.join("input.sp"),
+        deck.replace("$MODELS", root.join("ihp_sg13g2/models").to_str().unwrap()),
+    )
+    .unwrap();
+    let solve = |threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(args)
+            .args([
+                "--netlist",
+                "input.sp",
+                "--osdi",
+                &libs,
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} at {threads} threads: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let serial = solve("1");
+    for threads in ["4", "8"] {
+        assert_eq!(serial, solve(threads));
+    }
+    fs::remove_dir_all(dir).unwrap();
+    serial
+}
+
+fn last_value(csv: &str) -> f64 {
+    csv.lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn nqs_rf_flicker_tracks_small_signal_noise() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    let deck = "RF common source
+.lib $MODELS/cornerMOSlv.lib mos_tt
+Vdd vdd 0 1.2
+Rd vdd out 1k
+Cl out 0 20f
+Vg in 0 dc 0.55 ac 1 sin(0.55 20m 1g)
+Rg in g 200
+X1 out g 0 0 sg13_lv_nmos w=20u l=0.13u ng=10 rfmode=1
+.tran 5p 1n
+.noise v(out) Vg dec 1 1k 1meg
+.end";
+    let analyze = |args: &[&str]| run(&root, &["psp103", "psp103_nqs"], deck, args);
+    let dc = last_value(&analyze(&["noise"]));
+    assert!((dc / 4.306e-16 - 1.).abs() < 0.001);
+    for args in [
+        &[
+            "pss",
+            "--pnoise",
+            "--period",
+            "1n",
+            "--frequency",
+            "1meg",
+            "--probe",
+            "v(out)",
+            "--flicker",
+        ][..],
+        &[
+            "hb",
+            "--pnoise",
+            "--fund",
+            "1g",
+            "--harmonics",
+            "5",
+            "--frequency",
+            "1meg",
+            "--probe",
+            "v(out)",
+            "--flicker",
+        ],
+    ] {
+        let psd = last_value(&analyze(args));
+        assert!((psd / dc - 1.).abs() < 0.01, "{psd} vs {dc}");
+    }
+    let sampled = analyze(&[
+        "noise",
+        "--sample-phase",
+        "1n",
+        "--probe",
+        "v(out)",
+        "--flicker",
+    ]);
+    assert!(sampled.contains("\"variance\":"));
+    assert!(last_value(&analyze(&[
+        "sim",
+        "--noise-fmax",
+        "20g",
+        "--noise-flicker",
+        "--probe",
+        "v(out)"
+    ]))
+    .is_finite());
+}

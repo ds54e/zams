@@ -959,6 +959,31 @@ fn v5_correlated_noise_projects_one_flow_only_for_white_sampling() -> zams_osdi:
 }
 
 #[test]
+fn nqs_white_flow_preserves_typed_flicker() -> zams_osdi::Result<()> {
+    let lib = open_compat("nqs_noise", &["-DTHERMAL_NOII", "-DNQS_FLICKER"])?;
+    deterministic_traces(|i| {
+        let mut arena = lib
+            .instance("PSPNQS103VA")?
+            .setup(280. + i as f64, &[7, 3], 8)?;
+        assert!(arena.supports_clocked_noise() && arena.supports_power_laws());
+        let v = [0.5, 0., 0.];
+        let clocked = arena.clocked_noise(&v, 0., 1., 1e9)?;
+        let spectral = arena.periodic_noise(&v, 0.)?;
+        let power = spectral.sources[0].density;
+        assert!(power > 0.);
+        assert_eq!(spectral.sources[0].rows, [(8, 1.)]);
+        assert_eq!(clocked.sources[0].rows, [(7, 2.), (3, -2.)]);
+        assert_eq!(clocked.power_laws, [(3, 7, power, 1.)]);
+        assert_eq!(spectral.power_laws, clocked.power_laws);
+        Ok(vec![
+            power.to_bits(),
+            clocked.c_igid_squared.unwrap().to_bits(),
+        ])
+    });
+    Ok(())
+}
+
+#[test]
 fn v5_flow_noise_mfactor_preserves_projected_correlation() -> zams_osdi::Result<()> {
     let lib = open_compat("v5_parallel", &["-DTHERMAL_NOII"])?;
     let power = 4. * 1.380649e-23 * 300.;
@@ -1169,6 +1194,8 @@ fn deterministic_traces(
         })
     };
     let serial = run(1);
+    assert_eq!(serial, run(4));
+    assert_eq!(serial, run(8));
     assert_eq!(serial, run(20));
     serial
 }

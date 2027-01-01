@@ -1,6 +1,10 @@
 // One coherent white current drives a PSP-style internal flow equation.
 #define VERSION_04
+#ifdef NQS_FLICKER
+#define MODEL_NAME "PSPNQS103VA"
+#else
 #define MODEL_NAME "PSP103_mock"
+#endif
 #define N 3
 #define T 2
 #define HAS_CHARGE 0
@@ -14,7 +18,11 @@
 static char *node_names[] = {"DI", "SI", "flow(NOII)"};
 static OsdiParamOpvar params[] = {
     PARAM("$mfactor", PARA_KIND_INST, PARA_TY_REAL),
+#ifdef NQS_FLICKER
+    PARAM("cigid", PARA_KIND_OPVAR, PARA_TY_REAL)
+#else
     PARAM("current", PARA_KIND_OPVAR, PARA_TY_REAL)
+#endif
 };
 static void *access_param(void *inst, void *m, uint32_t id, uint32_t flags) {
     if (id == 0) {
@@ -58,11 +66,21 @@ static void noise(void *inst, void *model, double hz, double *psd) {
 #ifdef THERMAL_NOII
     psd[0] = i->hidden * i->rd;
     psd[1] = 2. * psd[0];
+#ifdef NQS_FLICKER
+    psd[2] = psd[0] / hz;
+#else
     psd[2] = -0.;
+#endif
 #else
     psd[0] = i->hidden;
 #endif
 }
+#ifdef NQS_FLICKER
+static void laws(void *inst, void *model, double *power, double *exponent) {
+    noise(inst, model, 1., power);
+    exponent[2] = 1.;
+}
+#endif
 static void set_noise(OsdiDescriptor *d) {
 #ifdef THERMAL_NOII
     static OsdiNoiseSource sources[] = {
@@ -72,6 +90,11 @@ static void set_noise(OsdiDescriptor *d) {
     sources[0].nodes.node_2 = 0;
 #endif
     static uint32_t types[] = {NOISE_TYPE_WHITE, NOISE_TYPE_WHITE, NOISE_TYPE_WHITE};
+#ifdef NQS_FLICKER
+    sources[2].name = "flicker";
+    types[2] = NOISE_TYPE_FLICKER;
+    d->load_noise_params = laws;
+#endif
     d->noise_sources = sources;
     d->num_noise_src = 3;
     d->noise_source_type = types;
