@@ -6522,3 +6522,34 @@ fn series_kvl_rejects_a_resolvable_high_voltage_error() -> Result<()> {
     assert!(!c.dc_balanced(0., &x, DcTerms::CLEAN)?);
     Ok(())
 }
+
+#[test]
+fn issue_2259_high_gain_diode_clamps() -> Result<()> {
+    let comparator = "comparator: gain 1e5, 75 ohm output, clamp diodes to +/-5 V
+vin in 0 0
+vr p 0 0.5
+e1 x 0 p in 1e5
+ro x out 75
+d1 out vp d
+d2 vm out d
+vp vp 0 5
+vm vm 0 -5
+.model d d is=1e-14
+.op
+.end";
+    for sign in [1., -1.] {
+        let run = |workers| -> Result<_> {
+            let deck = comparator.replace("0.5", &format!("{}", sign * 0.5));
+            let mut c = crate::parse_spice_str(&deck, None)?
+                .builtin_builder()?
+                .build()?;
+            c.set_osdi_workers(workers);
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            let v = x[c.node("out").unwrap().0];
+            assert!((v - sign * 6.00196).abs() < 2e-5, "{v}");
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}

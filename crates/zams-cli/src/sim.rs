@@ -5298,6 +5298,57 @@ max2 blb wl qb 0 nm w=0.3u l=0.1u
     }
 
     #[test]
+    fn issue_2259_high_voltage_precharge() -> Result<()> {
+        let boost = "325 V boost stage, output capacitor precharged to 400 V
+Vin in 0 325
+L1 in d 500u
+D1 d out dm
+Cout out 0 220u
+RL out 0 320
+Vg g 0 PULSE(0 10 1u 50n 50n 2u 10u)
+S1 d 0 g 0 sm
+.model sm sw(ron=50m roff=10meg vt=5 vh=0.5)
+.model dm d(is=1e-9 rs=20m cjo=100p)
+.ic v(out)=400
+.tran 50n 100u
+.meas tran x avg v(out)
+.end";
+        let blocking = "blocking diode between a source and a precharged capacitor
+Vin in 0 325
+R1 in d 1
+D1 d out dm
+Cout out 0 1u
+.model dm d
+.ic v(out)=400
+.tran 20n 1u
+.meas tran x find v(out) at=1u
+.end";
+        for (deck, start, mean) in [
+            (boost.to_string(), 400., 399.91),
+            (blocking.to_string(), 400., 400.),
+            (
+                blocking.replace("325", "600").replace("400", "675"),
+                675.,
+                675.,
+            ),
+        ] {
+            let bytes = convergence_waveform(&deck, "v(out)", "trap")?;
+            let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
+            let times = wave.samples(0, 0..wave.rows())?;
+            let volts = wave.samples(1, 0..wave.rows())?;
+            assert_eq!(volts[0], start);
+            let area: f64 = times
+                .windows(2)
+                .zip(volts.windows(2))
+                .map(|(t, v)| (t[1] - t[0]) * (v[0] + v[1]) * 0.5)
+                .sum();
+            let avg = area / times.last().unwrap();
+            assert!((avg - mean).abs() < 1e-3, "{avg}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vx_honors_tmax_and_tracks_tight_reference_edges() -> Result<()> {
         use crate::probe_core::crossing_coordinate;
         use zams_cli::zwf::Reader;

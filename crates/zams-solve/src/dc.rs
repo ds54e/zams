@@ -1563,11 +1563,13 @@ impl Circuit {
                     {
                         accepted = Some(actual);
                         if !self.traits().osdi {
-                            // Typed current laws can also drive kilovolts.
-                            // Preserve ordinary steps unless walking one volt
-                            // at a time would exhaust ITL1. For Jd = -F the
-                            // predicted norm drop is alpha * |F|.
-                            let tracking = terms.clean()
+                            // A physical IC clamp or a continuation stage can
+                            // also require a kilovolt excursion. With only diode
+                            // nonlinearities, junction damping already bounds
+                            // every exponential drop. Keep the conservative
+                            // continuation path for coupled device limiters.
+                            // Require the predicted decrease for Jd = -F.
+                            let tracking = (terms.clean() || self.core.only_diode_charges)
                                 && matches!(terms.pass, DcPass::Standard)
                                 && size >= self.core.itl1 as f64
                                 && self.core.temperature_rows.is_empty()
