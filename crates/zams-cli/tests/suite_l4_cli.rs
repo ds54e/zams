@@ -68,6 +68,8 @@ mod comparator;
 mod delta_cli;
 #[path = "suite_l4_cli/four.rs"]
 mod four;
+#[path = "suite_l4_cli/frontend_dispatch.rs"]
+mod frontend_dispatch;
 #[path = "suite_l4_cli/help.rs"]
 mod help;
 #[path = "suite_l4_cli/k14_sens.rs"]

@@ -130,6 +130,9 @@ pub(super) fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static
 
 pub(super) fn native_analysis<'a>(words: &[&'a str]) -> Option<&'a str> {
     Some(match words {
+        // Dot directives, including measurements in a native section, have
+        // no instance name. Their first argument can name an analysis.
+        [name, ..] if name.starts_with('.') => return None,
         // A node name can also be the name of an analysis.
         ["parameters" | "model" | "subckt" | "ends" | "global" | "save", ..]
         | ["ic" | "nodeset", _, "=", ..] => return None,
@@ -159,12 +162,13 @@ fn is_four(line: &Line) -> bool {
 // analysis. Keep topology changes and .step out of the shared declarations.
 fn netlist_directive(line: &Line) -> bool {
     let (cmd, args) = split(&line.text);
+    if cmd.eq_ignore_ascii_case(".meas") || cmd.eq_ignore_ascii_case(".measure") {
+        return true;
+    }
     if line.spice {
         return matches!(
             crate::cards::lowercase(cmd).as_ref(),
-            ".meas"
-                | ".measure"
-                | ".save"
+            ".save"
                 | ".print"
                 | ".probe"
                 | ".assert"
