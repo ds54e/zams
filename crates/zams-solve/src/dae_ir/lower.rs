@@ -390,6 +390,24 @@ impl DeviceIr for Local {
         ir::Projection::device(b, &*self.model)
     }
 
+    fn ac_partials(&self, at: At<'_>, out: &mut AcStamp) -> Result<()> {
+        // Only a charge-only junction supplies this two-terminal law.
+        // Never infer zero curvature from a missing mixed derivative.
+        let unsupported = || error("unsupported AC derivatives for local device");
+        let &[p, n] = self.model.nodes() else {
+            return Err(unsupported());
+        };
+        if self.model.has_nonlinear_resist() {
+            return Err(unsupported());
+        }
+        let pins = [p.0, n.0];
+        let dv = at.voltage(p.0) - at.voltage(n.0);
+        let dc = self.model.ac_charge_curvature(dv).ok_or_else(unsupported)?;
+        out.link(Axis::Bias(p.0), pins, pins, 0., dc);
+        out.link(Axis::Bias(n.0), pins, pins, 0., -dc);
+        Ok(())
+    }
+
     fn eval(&self, slots: &Self::Slots, at: At<'_>, out: &mut Stamp<'_>) {
         let mut guard = self.scratch.lock().unwrap();
         let (x, s) = &mut *guard;

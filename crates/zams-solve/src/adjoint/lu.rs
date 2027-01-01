@@ -135,6 +135,58 @@ impl AdjointLu {
         Ok((lu, condition, rank_warning))
     }
 
+    // Transfer the clean DC tangent once. Retain the residual pattern
+    // whenever the original real solve would require verification.
+    pub(crate) fn into_bias_factor(
+        self,
+        matrix: &Matrix,
+    ) -> Result<(crate::linear::SparseFactor, Option<Arc<CscPattern>>)> {
+        let values = self.values().to_vec();
+        let factor = crate::linear::SparseFactor::from_equilibrated(
+            matrix,
+            &self.pattern,
+            self.helix,
+            values,
+        )?;
+        Ok((factor, self.verify.then_some(self.pattern)))
+    }
+
+    // Check both lanes of an already solved complex RHS. Only a failed
+    // backward-error check calls for a correction through the same LU.
+    pub(crate) fn verify_bias(
+        pattern: &CscPattern,
+        factor: &crate::linear::SparseFactor,
+        b: &[f64],
+        solution: &mut [crate::Complex64],
+        lane: fn(&mut crate::Complex64) -> &mut f64,
+        work: &mut Vec<f64>,
+    ) -> Result<()> {
+        let n = pattern.n;
+        work.resize(5 * n, 0.);
+        let (x, scratch) = work.split_at_mut(n);
+        for (v, z) in x.iter_mut().zip(solution.iter_mut()) {
+            *v = *lane(z);
+        }
+        Self::refine::<true>(
+            pattern,
+            factor.equilibrated_values(),
+            b,
+            x,
+            scratch,
+            |r, temp| {
+                factor.solve_transpose(r, temp);
+                if !all_finite(r) {
+                    return Err(error("non-finite adjoint solve"));
+                }
+                Ok(())
+            },
+        )?;
+        for (z, &v) in solution.iter_mut().zip(x.iter()) {
+            *lane(z) = v;
+        }
+        Ok(())
+    }
+
     // Transfer the primal factors, including pivoted retries. The DAE
     // transpose must pass exactly the same residual checks as apply().
     pub(crate) fn solve_dae_transpose(
@@ -258,15 +310,27 @@ impl AdjointLu {
         if work.len() < len {
             work.resize(len, 0.);
         }
-        let (scratch, extra) = work[..len].split_at_mut(n);
         if !verify {
-            return solve(rhs, scratch);
+            return solve(rhs, &mut work[..n]);
         }
-        let (b, extra) = extra.split_at_mut(n);
+        let (b, scratch) = work[..len].split_at_mut(n);
+        b.copy_from_slice(rhs);
+        solve(rhs, &mut scratch[..n])?;
+        Self::refine::<TRANSPOSE>(pattern, values, b, rhs, scratch, solve)
+    }
+
+    fn refine<const TRANSPOSE: bool>(
+        pattern: &CscPattern,
+        values: &[f64],
+        b: &[f64],
+        rhs: &mut [f64],
+        work: &mut [f64],
+        solve: impl Fn(&mut [f64], &mut [f64]) -> Result<()>,
+    ) -> Result<()> {
+        let n = pattern.n;
+        let (scratch, extra) = work.split_at_mut(n);
         let (r, extra) = extra.split_at_mut(n);
         let (scale, row_max) = extra.split_at_mut(n);
-        b.copy_from_slice(rhs);
-        solve(rhs, scratch)?;
         // Check componentwise backward error in original coordinates. The
         // triangular scratch doubles as the low part of each residual sum.
         let cutoff = 1000. * n as f64 * f64::EPSILON;

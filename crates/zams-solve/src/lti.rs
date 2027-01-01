@@ -339,6 +339,43 @@ fn align_capacitance(pattern: &CscPattern, c: &crate::linear::Matrix) -> (Vec<f6
 }
 
 impl FrozenMatrix {
+    // Compare both sparse supports, including live IR entries outside the
+    // frozen pattern. Frequency-dependent overlays require their own laws.
+    pub(super) fn matches_dae(&self, a: &crate::dae_ir::Assembly) -> bool {
+        use crate::dae_ir::Entry;
+        if !a.unlimited_ac(self.pattern.n)
+            || !self.line_delays.is_empty()
+            || !self.channels.is_empty()
+            || !self.dc_chords.is_empty()
+        {
+            return false;
+        }
+        let mut live = 0;
+        for &(key, value) in a.entries() {
+            let (i, j, values) = match key {
+                Entry::J(i, j) => (i, j, &self.conductance),
+                Entry::C(i, j) => (i, j, &self.capacitance),
+                _ => continue,
+            };
+            if value != 0. {
+                let col = self.pattern.column(j);
+                let Ok(k) = self.pattern.row_idx[col.clone()].binary_search(&i) else {
+                    return false;
+                };
+                if values[col.start + k] != value {
+                    return false;
+                }
+                live += 1;
+            }
+        }
+        live == self
+            .conductance
+            .iter()
+            .chain(&self.capacitance)
+            .filter(|&&v| v != 0.)
+            .count()
+    }
+
     fn new(circuit: &Circuit, bias: &[f64]) -> Result<Self> {
         Self::at(circuit, 0., bias)
     }

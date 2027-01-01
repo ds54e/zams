@@ -134,7 +134,8 @@ impl Circuit {
     ) -> Result<DcMismatchProjection> {
         DcMismatchProjection::project(parameters.len(), draws, correlation, || {
             self.with_sweep_state(|c| {
-                let (bias, lambda) = c.dc_adjoint(output, backend, None)?;
+                let ir = c.lower_sensitivity().filter(|_| c.dae_dc_axes(parameters));
+                let (bias, lambda) = c.dc_adjoint(output, backend, ir)?;
                 let output = voltage(&bias, output.0) - voltage(&bias, output.1);
                 Ok((output, c.mismatch_derivatives(parameters, &bias, &lambda)?))
             })
@@ -204,6 +205,44 @@ impl DcMismatchProjection {
 type PrimitivePoints = HashMap<String, Option<DcMismatchDerivative>>;
 
 impl Circuit {
+    // Require a signed branch column for every draw coordinate before
+    // selecting the transpose. Sources also accept a bare name. Leave
+    // unknown names and native stencils to the original diagnostics.
+    fn dae_dc_axes(&self, parameters: &[DcMismatchParameter]) -> bool {
+        let mut pending = std::collections::HashSet::new();
+        for p in parameters {
+            let DcMismatchParameter::Primitive(name) = p else {
+                return false;
+            };
+            pending.insert(name.to_ascii_lowercase());
+        }
+        for (name, source) in &self.core.named_sources {
+            if self.core.dc_bias(source.index).is_some() {
+                pending.remove(name);
+                pending.remove(&format!("{name}.dc"));
+            }
+        }
+        for (name, dev) in &self.core.sens_devices {
+            let name = name.to_ascii_lowercase();
+            let suffixes: &[&str] = match dev {
+                Device::Resistor(..)
+                | Device::DiodeSeries(..)
+                | Device::Gain { .. }
+                | Device::Inductor(_) => &[""],
+                Device::Mos1(_, None, _) => &[".w", ".l", ".vth0", ".kp", ".lambda"],
+                Device::Diode { .. } => &[".is", ".vt"],
+                _ => continue,
+            };
+            for suffix in suffixes {
+                pending.remove(&format!("{name}{suffix}"));
+            }
+            if pending.is_empty() {
+                break;
+            }
+        }
+        pending.is_empty()
+    }
+
     fn mismatch_derivatives(
         &self,
         parameters: &[DcMismatchParameter],

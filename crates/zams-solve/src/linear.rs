@@ -3203,6 +3203,28 @@ impl SparseFactor {
         self.backend.certify_column_maxima(&self.values);
     }
 
+    // A Newton factor can predate the final unlimited evaluation. Reuse
+    // only a complete, well-pivoted factor of the exact physical stamp.
+    pub(crate) fn matches_bias(&self, a: &Matrix) -> bool {
+        let n = a.dim();
+        let Some(values) = self.backend.unscaled_input() else {
+            return false;
+        };
+        if !self.backend.is_valid()
+            || self.dim() != n
+            || self.stats().min_pivot_ratio < 1.
+            || self.pivot_warning(n)
+        {
+            return false;
+        }
+        let p = &self.map.plan.pattern;
+        let csc = Csc::from(a);
+        p.col_ptr == csc.offsets
+            && p.row_idx == csc.row_indices
+            && crate::sparse_lu::same_stamp(values, &csc.values)
+            && !p.weak_reference_warning(values, &mut vec![0.; n], &mut vec![0.; n])
+    }
+
     // Only for a numeric factor of this workspace's frozen pattern.
     pub(crate) fn same_values(&self, a: &Matrix) -> bool {
         let stamp = self.backend.unscaled_input().unwrap_or(&self.values);

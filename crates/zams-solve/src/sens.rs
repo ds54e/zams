@@ -2,7 +2,7 @@
 use super::lti::SWEEP_CHUNKS;
 use super::osdi::{ArenaRecipe, InstanceBinding};
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
-use crate::dae_ir::adjoint::{self as dae_adjoint, DcRhs};
+use crate::dae_ir::adjoint::{self as dae_adjoint, reactive, AcBranch, DcRhs};
 use crate::dae_ir::lower::{try_lower_circuit, LoweredCircuit};
 use crate::device::{DiodeCapacitance, TransistorSensitivity};
 use crate::linear::{row_divisor, Backend, Csc, Matrix};
@@ -58,6 +58,8 @@ pub(super) struct SeriesPort {
 // passive runs. Most analyses never request the owned sensitivity list.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Devices {
+    #[cfg(test)]
+    trace: Arc<std::sync::Mutex<SensTrace>>,
     // Reporting order is independent of the numerical device indices.
     pub(super) card: Option<usize>,
     ordinals: Vec<usize>,
@@ -192,6 +194,34 @@ struct BiasScratch {
     re: Vec<f64>,
     im: Vec<f64>,
     work: Vec<f64>,
+}
+
+impl BiasScratch {
+    fn save_rhs(&mut self) {
+        self.re.clear();
+        self.im.clear();
+        self.re.extend(self.gradient.iter().map(|v| v.re));
+        self.im.extend(self.gradient.iter().map(|v| v.im));
+    }
+
+    fn solve(&mut self, dc: &AdjointLu, hz: f64) -> Result<()> {
+        self.save_rhs();
+        let BiasScratch {
+            gradient,
+            re,
+            im,
+            work,
+        } = self;
+        dc.solve_transpose(re, work)?;
+        dc.solve_transpose(im, work)?;
+        for ((z, &r), &i) in gradient.iter_mut().zip(re.iter()).zip(im.iter()) {
+            *z = Z::new(r, i);
+            if !z.is_finite() {
+                return Err(error(format!("non-finite AC bias adjoint at {hz} Hz")));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct AcResults<T> {
@@ -493,45 +523,30 @@ pub(super) struct Stamp {
     pub(super) g: f64,
     pub(super) c: f64,
 }
-fn reactive(hz: f64, c: f64) -> f64 {
-    let omega = TAU * hz;
-    if omega.is_finite() {
-        omega * c
-    } else {
-        (hz * c) * TAU
-    }
-}
-
 impl Stamp {
     pub(super) fn dc_rhs(&self) -> f64 {
         self.dc.value()
     }
 
-    // Contract -hᵀ(dG + jω dC)x. For a resistance, dG can overflow or
-    // underflow even when both the branch current and dV/dR are ordinary.
+    fn ac_branch(&self) -> AcBranch {
+        let pins = |(p, n): Pair| [p.0, n.0];
+        AcBranch {
+            rows: pins(self.rows),
+            control: pins(self.control),
+            dc: self.dc,
+            resistance: self.resistance,
+            g: self.g,
+            c: self.c,
+            drive: self.drive,
+        }
+    }
+
     fn ac_matrix(&self, h: &[Z], x: &[Z], hz: f64) -> Z {
-        let weight = difference(h, self.rows);
-        let v = difference(x, self.control);
-        if weight == Z::default() || v == Z::default() {
-            return Z::default();
-        }
-        if let Some(r) = self.resistance {
-            let divide = |z: Z, d: f64| Z::new(z.re / d, z.im / d);
-            return divide(weight, self.dc.divisor) * divide(v, r);
-        }
-        let susceptance = reactive(hz, self.c);
-        if susceptance.is_infinite() {
-            // The derivative with respect to C contains ω itself even if
-            // ωC and the final response to a small drive both fit.
-            let product = weight * v;
-            return product * -self.g + Z::new(product.im, -product.re) * self.c * hz * TAU;
-        }
-        weight * (Z::new(-self.g, -susceptance) * v)
+        self.ac_branch().ac_matrix(h, x, hz)
     }
 
     fn ac_bias(&self, dual: &[Z]) -> Z {
-        let weight = difference(dual, self.rows);
-        Z::new(self.dc.weighted(weight.re), self.dc.weighted(weight.im))
+        self.ac_branch().ac_bias(dual)
     }
 }
 impl Partials {
@@ -1001,9 +1016,20 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
     }
 }
 
+// A test can independently check dispatch and compare the same circuit
+// with lowering disabled, including sweeps running on multiple threads.
 #[cfg(test)]
-thread_local! {
-    static DAE_DC_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[derive(Debug, Default)]
+struct SensTrace {
+    force_legacy: bool,
+    dc_threads: usize,
+    ac_solves: (usize, usize),
+}
+
+struct DcTableIr {
+    lowered: LoweredCircuit,
+    #[cfg(test)]
+    trace: Arc<std::sync::Mutex<SensTrace>>,
 }
 
 // The perturbations change the residual at fixed bias. Every parameter
@@ -1017,7 +1043,7 @@ fn dc_solve_many(
     mut lambda: Vec<f64>,
     extra: &mut [Vec<f64>],
     workers: usize,
-    ir: Option<&mut LoweredCircuit>,
+    ir: Option<DcTableIr>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let n = matrix.dim();
     let mut a = Csc::from(matrix);
@@ -1076,9 +1102,9 @@ fn dc_solve_many(
     };
     // The full table has one readout. Retain the original solver for
     // rank restoration and multi-readout designs.
-    if let Some(ir) = ir.filter(|_| !rank_warning) {
+    if let Some(mut ir) = ir.filter(|_| !rank_warning) {
         check_dc_finite(&x, "operating point")?;
-        let assembly = ir.assemble(crate::dae_ir::DaeEvalContract::new(
+        let assembly = ir.lowered.assemble(crate::dae_ir::DaeEvalContract::new(
             crate::dae_ir::EvalMode::CleanAudit,
             &x,
             &[],
@@ -1089,7 +1115,9 @@ fn dc_solve_many(
             divide(&mut lambda, &rows);
             check_dc_finite(&lambda, "adjoint")?;
             #[cfg(test)]
-            DAE_DC_THREADS.set(ir.assembly_threads());
+            {
+                ir.trace.lock().unwrap().dc_threads = ir.lowered.assembly_threads();
+            }
             return Ok((x, lambda));
         }
     }
@@ -1781,9 +1809,14 @@ impl Circuit {
         &mut self,
         output: Pair,
         backend: &Backend,
-        ir: Option<&mut LoweredCircuit>,
+        ir: Option<LoweredCircuit>,
     ) -> Result<(Vec<f64>, Vec<f64>)> {
         let workers = self.workspace.lock().unwrap().workers;
+        let ir = ir.map(|lowered| DcTableIr {
+            lowered,
+            #[cfg(test)]
+            trace: self.core.sens_devices.trace.clone(),
+        });
         self.dc_adjoint_with(output, backend, |a, rhs, bias, selector| {
             if !crate::linear::partition_candidate(backend, a) {
                 return dc_solve_many(a, rhs, bias, selector, &mut [], 1, ir);
@@ -1848,10 +1881,19 @@ impl Circuit {
         })
     }
 
-    // A table requests every exposed axis. Only admit devices whose DC
+    #[cfg(test)]
+    fn sens_trace(&self) -> std::sync::MutexGuard<'_, SensTrace> {
+        self.core.sens_devices.trace.lock().unwrap()
+    }
+
+    // A table requests every exposed axis. Only admit devices whose
     // columns are analytic signed branch stamps. In particular a lowered
     // native model can supply J without supplying geometry derivatives.
-    fn lower_dc_table(&self) -> Option<LoweredCircuit> {
+    fn lower_sensitivity(&self) -> Option<LoweredCircuit> {
+        #[cfg(test)]
+        if self.sens_trace().force_legacy {
+            return None;
+        }
         if !self.core.recipes.is_empty()
             || !self.core.bsim4_batches.is_empty()
             || !self.core.die.nodes.is_empty()
@@ -1892,8 +1934,8 @@ impl Circuit {
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
         self.check_table_sensitivity(false)?;
         self.with_sweep_state(|c| {
-            let mut ir = c.lower_dc_table();
-            let (x, h) = c.dc_adjoint(output, backend, ir.as_mut())?;
+            let ir = c.lower_sensitivity();
+            let (x, h) = c.dc_adjoint(output, backend, ir)?;
             let parts = c.sens_partials(&x, false)?;
             let derivatives = parts.dc_columns(&h, |z: &mut Z| &mut z.re)?;
             let y = Z::new(voltage(&x, output.0) - voltage(&x, output.1), 0.);
@@ -2074,6 +2116,41 @@ impl Circuit {
         })
     }
 
+    // Primitive table and mismatch columns are resolved before lowering.
+    // Unknown or ambiguous axes already failed lookup. Exclude every
+    // non-branch producer, even when its nominal Jacobian is lowerable.
+    fn ac_sweep_ir(
+        &self,
+        bias: &[f64],
+        matrix: &super::lti::FrozenMatrix,
+        dc: Option<&Matrix>,
+        parts: &Partials,
+        frequencies: &[f64],
+    ) -> Option<dae_adjoint::AcLinearization> {
+        use crate::dae_ir::{DaeEvalContract as At, EvalMode};
+        if !parts.lines.is_empty()
+            || parts.labels.iter().any(|(_, v)| !v.is_finite())
+            || frequencies
+                .iter()
+                .any(|&hz| hz <= 0. || !(TAU * hz).is_finite())
+        {
+            return None;
+        }
+        let mut ir = self.lower_sensitivity()?;
+        if !matrix.matches_dae(ir.assemble(At::new(EvalMode::Ac, bias, &[]))) {
+            return None;
+        }
+        if let Some(j) = dc {
+            if !ir
+                .assemble(At::new(EvalMode::CleanAudit, bias, &[]))
+                .matches_dc_jacobian(j)
+            {
+                return None;
+            }
+        }
+        ir.ac_linearization(bias).ok()
+    }
+
     // Share the bias, local stamps, frequency LU and (for equal outputs) adjoint.
     fn ac_experiments<T: Send, U>(
         &self,
@@ -2088,18 +2165,52 @@ impl Circuit {
         }
         self.with_lti(backend, |c, bias, matrix| {
             let parts = partials(c, bias)?;
-            let dc = if c.traits().nonlinear() {
-                Some(AdjointLu::factor(&c.jacobians(0., bias)?.0)?)
-            } else {
-                None
-            };
+            let jacobian = c
+                .traits()
+                .nonlinear()
+                .then(|| c.jacobians(0., bias).map(|p| p.0))
+                .transpose()?;
+            let ir = c.ac_sweep_ir(bias, &matrix, jacobian.as_ref(), &parts, frequencies);
             let (workers, init) = c.sens_workers(frequencies.len());
+            // Borrow an exact final Newton factor if available. A limited or
+            // earlier iterate is not the physical tangent. In that case bind
+            // the clean J once for the whole grid, as on the checked path.
+            let mut workspace = ir
+                .as_ref()
+                .and(jacobian.as_ref())
+                .map(|_| c.workspace.lock().unwrap());
+            let cached = workspace
+                .as_mut()
+                .zip(jacobian.as_ref())
+                .and_then(|(w, j)| {
+                    w.sparse.sparse[0]
+                        .as_mut()?
+                        .factorization
+                        .sparse_numeric()
+                        .filter(|lu| lu.matches_bias(j))
+                });
+            let owned;
+            let (dc, sparse) = match (cached, jacobian.as_ref()) {
+                (Some(lu), _) => (None, Some((&*lu, None))),
+                (None, Some(j)) => {
+                    let lu = AdjointLu::factor(j)?;
+                    if ir.is_some() {
+                        owned = lu.into_bias_factor(j)?;
+                        (None, Some((&owned.0, owned.1.as_deref())))
+                    } else {
+                        (Some(lu), None)
+                    }
+                }
+                (None, None) => (None, None),
+            };
+            #[cfg(test)]
+            let solves = std::sync::atomic::AtomicUsize::new(0);
             let points = matrix.sweep_with_workers(
                 frequencies,
                 workers,
                 || {
                     Ok((
-                        init()?,
+                        ir.is_none().then(&init).transpose()?,
                         [Vec::new(), Vec::new(), Vec::new()],
                         BiasScratch::default(),
                     ))
@@ -2116,7 +2227,11 @@ impl Circuit {
                         }
                         if last_output != Some(path.output) {
                             h.clone_from(&path.selector);
-                            lu.solve_transpose(h, work);
+                            if let Some(lin) = &ir {
+                                lin.sweep_transpose(lu, h, work)?;
+                            } else {
+                                lu.solve_transpose(h, work);
+                            }
                             last_output = Some(path.output);
                         }
                         // A zero adjoint weight can otherwise hide overflow
@@ -2126,20 +2241,50 @@ impl Circuit {
                                 "non-finite AC sensitivity solve at {hz} Hz"
                             )));
                         }
-                        if let Some(dc) = &dc {
-                            worker.fill_bias_dual(bias, dc, x, h, hz, dual)?;
+                        if let Some(lin) = &ir {
+                            if let Some((factor, verify)) = sparse {
+                                dual.gradient.resize(bias.len(), Z::default());
+                                lin.bias_rhs(TAU * hz, x, h, &mut dual.gradient);
+                                if verify.is_some() {
+                                    dual.save_rhs();
+                                }
+                                lin.bias_transpose(factor, &mut dual.gradient, work)?;
+                                if let Some(p) = verify {
+                                    AdjointLu::verify_bias(
+                                        p,
+                                        factor,
+                                        &dual.re,
+                                        &mut dual.gradient,
+                                        |z| &mut z.re,
+                                        &mut dual.work,
+                                    )?;
+                                    AdjointLu::verify_bias(
+                                        p,
+                                        factor,
+                                        &dual.im,
+                                        &mut dual.gradient,
+                                        |z| &mut z.im,
+                                        &mut dual.work,
+                                    )?;
+                                }
+                            }
+                            #[cfg(test)]
+                            solves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else if let Some(dc) = &dc {
+                            worker
+                                .as_ref()
+                                .unwrap()
+                                .fill_bias_dual(bias, dc, x, h, hz, dual)?;
                         }
                         let mut derivatives = vec![Z::default(); parts.labels.len()];
-                        for s in &parts.stamps {
-                            derivatives[s.param] += if s.drive == Z::default() {
-                                s.ac_matrix(h, x, hz)
-                            } else {
-                                difference(h, s.rows) * s.drive
-                            };
-                            if dc.is_some() {
-                                derivatives[s.param] += s.ac_bias(&dual.gradient);
-                            }
-                        }
+                        dae_adjoint::project_ac_branches(
+                            hz,
+                            x,
+                            h,
+                            jacobian.as_ref().map(|_| dual.gradient.as_slice()),
+                            parts.stamps.iter().map(|s| (s.param, s.ac_branch())),
+                            &mut derivatives,
+                        );
                         for &(i, [z0, td]) in &parts.lines {
                             let [dz, dt] = c.core.tlines[i].ac_partials(hz, x, h);
                             derivatives[z0] += dz;
@@ -2150,6 +2295,10 @@ impl Circuit {
                     })
                 },
             )?;
+            #[cfg(test)]
+            {
+                c.sens_trace().ac_solves = (solves.into_inner(), usize::from(sparse.is_some()));
+            }
             Ok(AcResults {
                 parameters: parts.labels,
                 points,
@@ -2182,28 +2331,10 @@ impl Circuit {
         hz: f64,
         dual: &mut BiasScratch,
     ) -> Result<()> {
-        let BiasScratch {
-            gradient,
-            re,
-            im,
-            work,
-        } = dual;
-        gradient.clear();
-        gradient.resize(bias.len(), Z::default());
-        self.ac_bias_gradient(bias, x, h, hz, gradient)?;
-        re.clear();
-        im.clear();
-        re.extend(gradient.iter().map(|v| v.re));
-        im.extend(gradient.iter().map(|v| v.im));
-        dc.solve_transpose(re, work)?;
-        dc.solve_transpose(im, work)?;
-        for ((z, &r), &i) in gradient.iter_mut().zip(re.iter()).zip(im.iter()) {
-            *z = Z::new(r, i);
-            if !z.is_finite() {
-                return Err(error(format!("non-finite AC bias adjoint at {hz} Hz")));
-            }
-        }
-        Ok(())
+        dual.gradient.clear();
+        dual.gradient.resize(bias.len(), Z::default());
+        self.ac_bias_gradient(bias, x, h, hz, &mut dual.gradient)?;
+        dual.solve(dc, hz)
     }
 
     fn ac_bias_gradient(
@@ -2614,6 +2745,10 @@ pub(super) fn point(
 }
 
 #[cfg(test)]
+#[path = "sens/dae_ir_tests.rs"]
+mod dae_ir_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{api::AmsError, parse_netlist, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
@@ -2724,9 +2859,9 @@ M1 out gate 0 0 nch w=2u l=1u
         let mut reference = Vec::new();
         for workers in [1, 4, 8] {
             c.set_osdi_workers(workers);
-            DAE_DC_THREADS.set(0);
+            c.sens_trace().dc_threads = 0;
             let table = c.dc_sensitivity(output, backend)?;
-            assert_eq!(DAE_DC_THREADS.get(), workers);
+            assert_eq!(c.sens_trace().dc_threads, workers);
             assert_eq!(table.parameters, parts.labels);
             let point = &table.points[0];
             assert_eq!(point.output.re.to_bits(), x[out.0].to_bits());
@@ -2770,9 +2905,9 @@ M1 out gate 0 0 nch w=2u l=1u
     fn dae_ir_dc_table_rejects_an_unsupported_device_as_a_whole() -> Result<()> {
         let c = parse_netlist("V1 a 0 1\nR1 a out 1k\nS1 out 0 a 0 10 1e6 0.5 0")?;
         let output = (c.node("out").unwrap(), GROUND);
-        DAE_DC_THREADS.set(0);
+        c.sens_trace().dc_threads = 0;
         let table = c.dc_sensitivity(output, &Backend::Auto)?;
-        assert_eq!(DAE_DC_THREADS.get(), 0);
+        assert_eq!(c.sens_trace().dc_threads, 0);
         let legacy = c.dc_design(&[output], &Backend::Auto)?;
         assert_eq!(table.parameters, legacy.parameters);
         assert_eq!(table.points[0].derivatives, legacy.points[0].derivatives);
@@ -2791,9 +2926,9 @@ M1 out gate 0 0 nch w=2u l=1u
         // Thermal power is a separate axis even though its nominal
         // conductance can be lowered as an ordinary linear link.
         try_lower_circuit(&c, 1)?;
-        DAE_DC_THREADS.set(0);
+        c.sens_trace().dc_threads = 0;
         let table = c.dc_sensitivity((out, tile), &Backend::Auto)?;
-        assert_eq!(DAE_DC_THREADS.get(), 0);
+        assert_eq!(c.sens_trace().dc_threads, 0);
         assert_eq!(
             table.points[0].derivatives,
             [Z::new(1., 0.), Z::default(), Z::new(-8., 0.)]

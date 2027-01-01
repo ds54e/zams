@@ -293,6 +293,10 @@ pub struct Assembly {
 }
 
 impl Assembly {
+    pub(crate) fn unlimited_ac(&self, n: usize) -> bool {
+        self.mode == EvalMode::Ac && !self.limited && self.dim == n
+    }
+
     pub fn entries(&self) -> &[(Entry, f64)] {
         &self.entries
     }

@@ -7,6 +7,7 @@
 use super::{Assembly, Circuit, DaeEvalContract as At, Entry, EvalMode, GenericAssembler};
 use crate::linear::{Matrix, SparseFactor};
 use crate::{error, Complex64 as Z, Result};
+use std::f64::consts::TAU;
 
 /// One transpose solution and all shared sensitivities in parameter order.
 pub struct Adjoint<T> {
@@ -78,6 +79,78 @@ pub(crate) fn project_branches<T>(
     let get = |i| if i == super::GROUND { 0. } else { lambda[i] };
     for (param, [p, n], rhs) in stamps {
         *real(&mut gradient[param]) += rhs.weighted(get(p) - get(n));
+    }
+}
+
+// Named card columns can have a source derivative as well as a matrix
+// and DC flow derivative. Keep the two terminals together through projection.
+pub(crate) struct AcBranch {
+    pub(crate) rows: [usize; 2],
+    pub(crate) control: [usize; 2],
+    pub(crate) dc: DcRhs,
+    pub(crate) resistance: Option<f64>,
+    pub(crate) g: f64,
+    pub(crate) c: f64,
+    pub(crate) drive: Z,
+}
+
+pub(crate) fn reactive(hz: f64, c: f64) -> f64 {
+    let omega = TAU * hz;
+    if omega.is_finite() {
+        omega * c
+    } else {
+        (hz * c) * TAU
+    }
+}
+
+impl AcBranch {
+    // Contract -hᵀ(dG + jω dC)x. For a resistance, dG can overflow or
+    // underflow even when both the branch current and dV/dR are ordinary.
+    pub(crate) fn ac_matrix(&self, h: &[Z], x: &[Z], hz: f64) -> Z {
+        let weight = difference(h, self.rows);
+        let v = difference(x, self.control);
+        if weight == Z::default() || v == Z::default() {
+            return Z::default();
+        }
+        if let Some(r) = self.resistance {
+            let divide = |z: Z, d: f64| Z::new(z.re / d, z.im / d);
+            return divide(weight, self.dc.divisor) * divide(v, r);
+        }
+        let susceptance = reactive(hz, self.c);
+        if susceptance.is_infinite() {
+            // The derivative with respect to C contains ω itself even if
+            // ωC and the final response to a small drive both fit.
+            let product = weight * v;
+            return product * -self.g + Z::new(product.im, -product.re) * self.c * hz * TAU;
+        }
+        weight * (Z::new(-self.g, -susceptance) * v)
+    }
+
+    pub(crate) fn ac_bias(&self, dual: &[Z]) -> Z {
+        let weight = difference(dual, self.rows);
+        Z::new(self.dc.weighted(weight.re), self.dc.weighted(weight.im))
+    }
+}
+
+// Interleave direct and bias terms in original stamp order. Combining
+// the two subtotals at the end can lose a small residual after cancellation.
+pub(crate) fn project_ac_branches(
+    hz: f64,
+    x: &[Z],
+    h: &[Z],
+    bias: Option<&[Z]>,
+    stamps: impl Iterator<Item = (usize, AcBranch)>,
+    gradient: &mut [Z],
+) {
+    for (param, s) in stamps {
+        gradient[param] += if s.drive == Z::default() {
+            s.ac_matrix(h, x, hz)
+        } else {
+            difference(h, s.rows) * s.drive
+        };
+        if let Some(dual) = bias {
+            gradient[param] += s.ac_bias(dual);
+        }
     }
 }
 
@@ -407,6 +480,57 @@ impl AcLinearization {
         &self.ids
     }
 
+    /// Native complex sweeps already have A, not its real block form.
+    /// Their plain transpose needs neither conjugation nor a second LU.
+    pub(crate) fn sweep_transpose(
+        &self,
+        ac: &crate::sparse_lu::ComplexGpLu,
+        selector: &mut [Z],
+        work: &mut [Z],
+    ) -> Result<()> {
+        if selector.len() != self.dim || work.len() != self.dim {
+            return Err(error("invalid AC sweep adjoint dimensions"));
+        }
+        ac.solve_transpose(selector, work);
+        Ok(())
+    }
+
+    // Contract mixed derivatives in device order. Group the two phasors
+    // first, just as the physical junction and MOS1 stamps do. A purely
+    // real curvature must not introduce a spurious imaginary cross term.
+    pub(crate) fn bias_rhs(&self, w: f64, x: &[Z], lambda: &[Z], rhs: &mut [Z]) {
+        rhs.fill(Z::default());
+        for &(i, d) in &self.bias {
+            let weight = difference(lambda, d.rows) * difference(x, d.cols);
+            let b = w * d.c;
+            rhs[i] -= if b == 0. {
+                weight * d.j
+            } else {
+                weight * Z::new(d.j, b)
+            };
+        }
+    }
+
+    pub(crate) fn bias_transpose(
+        &self,
+        dc: &SparseFactor,
+        out: &mut [Z],
+        work: &mut [Z],
+    ) -> Result<()> {
+        if dc.dim() != self.dim
+            || out.len() != self.dim
+            || work.len() != self.dim
+            || out.iter().any(|z| !z.is_finite())
+        {
+            return Err(error("invalid bias adjoint right hand side"));
+        }
+        dc.solve_transpose_complex(out, work);
+        if out.iter().any(|z| !z.is_finite()) {
+            return Err(error("non-finite bias-coupled AC adjoint"));
+        }
+        Ok(())
+    }
+
     fn validate(&self, dc: &SparseFactor, ac: &SparseFactor, x: &[Z], hz: f64) -> Result<f64> {
         if dc.dim() != self.dim
             || ac.dim() != 2 * self.dim
@@ -432,10 +556,8 @@ impl AcLinearization {
         let w = self.validate(dc, ac, x, hz)?;
         let lambda_ac = ac_transpose(ac, c)?;
         let mut lambda_dc = vec![Z::default(); self.dim];
-        for &(i, d) in &self.bias {
-            lambda_dc[i] -= difference(&lambda_ac, d.rows) * d.apply(w, x);
-        }
-        dc.solve_transpose_complex(&mut lambda_dc, &mut vec![Z::default(); self.dim]);
+        self.bias_rhs(w, x, &lambda_ac, &mut lambda_dc);
+        self.bias_transpose(dc, &mut lambda_dc, &mut vec![Z::default(); self.dim])?;
         let mut direct = Vec::with_capacity(self.ids.len());
         let mut gradient = Vec::with_capacity(self.ids.len());
         for column in &self.columns {
@@ -449,7 +571,7 @@ impl AcLinearization {
             }
             gradient.push(s);
         }
-        if lambda_dc.iter().chain(&gradient).any(|v| !v.is_finite()) {
+        if gradient.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite bias-coupled AC adjoint"));
         }
         Ok(BiasAdjoint {

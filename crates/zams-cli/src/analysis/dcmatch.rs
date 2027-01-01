@@ -1848,3 +1848,78 @@ fn bsim4_dcmatch_instance_axes_match_central_draw_replay() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dae_ir_mixed_bias_tables_are_byte_identical_across_workers() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("mixed.sp");
+    std::fs::write(
+        &path,
+        "Mixed DAE sensitivity
+.options gmin=0
+.param load=agauss(1000,10,1) drive=agauss(0.75,0.01,1)
+Vdd supply 0 0.6
+Vg gate 0 DC {drive} AC 1 32
+L1 supply rail 1u
+R1 rail out {load}
+C1 out 0 1p
+D1 out 0 dd
+.model dd D(IS=1e-14 CJO=2p VJ=0.8 M=0.4)
+M1 out gate 0 0 nch w=2u l=1u
+.model nch NMOS(level=1 vto=0.4 kp=100u lambda=0.02)
+.ac lin 9 10k 1g
+.sens V(out) AC LIN 9 10k 1g
+.end",
+    )?;
+    let flags = Flags::new();
+    for command in ["dcmatch", "acmatch", "sens"] {
+        let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some(command))?;
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let cache = crate::deck::ModelCache::default();
+        let elaborate = |side: &DrawLedger| plan.frozen_point(0, side, &cache);
+        let render = |workers| -> Result<_> {
+            let ledger = DrawLedger::default();
+            let mut deck = elaborate(&ledger)?;
+            let mut table = Table::default();
+            if command == "sens" {
+                sens::run(&mut deck, &flags, &mut table, workers)?;
+            } else {
+                run(
+                    &mut deck,
+                    ledger,
+                    Readout {
+                        command,
+                        probe: "v(out)",
+                        flags: &flags,
+                    },
+                    &mut table,
+                    workers,
+                    elaborate,
+                )?;
+            }
+            Ok((table.columns, table.rows))
+        };
+        let reference = render(1)?;
+        let (label, field) = match command {
+            "sens" => ("vg.dc", "derivative_real"),
+            "acmatch" => ("drive", "sensitivity_real"),
+            _ => ("drive", "sensitivity"),
+        };
+        let col = reference.0.iter().position(|k| k == field).unwrap();
+        let mut count = 0;
+        for row in reference.1.lines().filter(|row| row.contains(label)) {
+            let d: f64 = row.split(',').nth(col).unwrap().parse()?;
+            assert!(d.is_finite() && d != 0., "{row}");
+            count += 1;
+        }
+        assert_eq!(count, if command == "dcmatch" { 1 } else { 9 });
+        for workers in [4, 8] {
+            assert_eq!(
+                render(workers)?,
+                reference,
+                "{command} at {workers} workers"
+            );
+        }
+    }
+    Ok(())
+}
