@@ -2,6 +2,18 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.78.1] - 2027-01-01
+
+### Clients and builds
+- Retired the `libzams` build and the `ZAMS_LIB` startup variable. Use the [CLI from C or Python](docs/integrations.md#running-from-c-or-python) or supply an external ABI 2 library for the [legacy clients](tools/zams-capi/README.md).
+- Removed the `embedded` and `verify-driver-breaks` Cargo features. Moved session and snapshot regressions into the CLI test suite and updated co-simulation scripts to use the Rev. 3.1 digital backend options.
+
+### Solver and waveforms
+- Moved Schur solvers into the circuit module and added regression checks that compare results with and without profiling.
+- Renamed the Rust waveform module from `zams_cli::xwf2` to `zams_cli::zwf` while preserving the `.zwf` file format.
+
+For public benchmarks, see `oss-spice-bench` via [docs/benchmarks.md](docs/benchmarks.md).
+
 ## [0.78.0] - 2027-01-01
 
 ### Solver and Checkpoints
