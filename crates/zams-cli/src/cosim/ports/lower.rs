@@ -136,6 +136,136 @@ pub(super) fn wire<'a>(
     Ok(format!("input uwire {name}, output wire {out}, {oe}"))
 }
 
+// A loop body is a single generate item. Unbraced conditionals can
+// include an else, and semicolons in nested for headers are not item ends.
+fn inside_generate_item(mut prefix: &[&str]) -> bool {
+    let mut pending_else = 0;
+    loop {
+        while let [keyword @ ("if" | "for"), "(", rest @ ..] = prefix {
+            pending_else += usize::from(*keyword == "if");
+            let Some(tail) = rest.get(boundary(rest, &[")"]) + 1..) else {
+                return false;
+            };
+            prefix = tail;
+        }
+        let end = match prefix.first() {
+            Some(&open @ ("begin" | "case")) => {
+                let close = if open == "begin" { "end" } else { "endcase" };
+                let mut depth = 0;
+                prefix
+                    .iter()
+                    .position(|&word| {
+                        if word == open {
+                            depth += 1;
+                        } else if word == close {
+                            depth -= 1;
+                        }
+                        depth == 0
+                    })
+                    .unwrap_or(prefix.len())
+            }
+            _ => boundary(prefix, &[";"]),
+        };
+        let Some(tail) = prefix.get(end + 1..) else {
+            return true;
+        };
+        let tail = match tail {
+            [":", _, rest @ ..] => rest,
+            _ => tail,
+        };
+        let ["else", rest @ ..] = tail else {
+            return false;
+        };
+        if pending_else == 0 {
+            return false;
+        }
+        pending_else -= 1;
+        prefix = rest;
+    }
+}
+
+// A generate loop elaborates one driver per iteration, even if the pad
+// itself is scalar. Keep the loop in SV so the compiler evaluates bounds,
+// steps and constructor arguments using the same parameters as the DUT.
+fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Vec<&'a [&'a str]> {
+    use super::hierarchy::{scope_tokens, Scope};
+    let mut loops = Vec::new();
+    for i in scope_tokens(body, Scope::Elaboration).take_while(|&i| i < assignment) {
+        let ["for", "(", rest @ ..] = &body[i..] else {
+            continue;
+        };
+        let end = boundary(rest, &[")"]);
+        let Some(item) = rest.get(end + 1..) else {
+            continue;
+        };
+        let start = body.len() - item.len();
+        if start > assignment {
+            continue;
+        }
+        if inside_generate_item(&body[start..assignment]) {
+            let header = &rest[..end];
+            loops.push(header.strip_prefix(&["genvar"]).unwrap_or(header));
+        }
+    }
+    loops
+}
+
+// Return the lvalue and the number of packed contributions. A constant
+// function enumerates the genvar tuples in elaboration order, so sparse,
+// descending and nested loops need no assumptions about their indices.
+fn driver_slots(
+    locals: &mut String,
+    driver: &str,
+    bits: usize,
+    loops: &[&[&str]],
+) -> Result<(String, Option<String>)> {
+    // An unelaborated branch (or empty loop) has no contribution. tri0
+    // supplies the packed additive identity only on undriven bits.
+    if loops.is_empty() {
+        writeln!(locals, "tri0 [{}:0] {driver};", bits - 1)?;
+        return Ok((driver.into(), None));
+    }
+    let slot = format!("{driver}_slot");
+    let count = format!("{driver}_count");
+    let mut args = Vec::new();
+    let mut tests = Vec::new();
+    write!(
+        locals,
+        "function automatic integer {slot}(input bit {driver}_all"
+    )?;
+    for (i, header) in loops.iter().enumerate() {
+        let [var, "=", ..] = header else {
+            return Err("COSIM-UDN-DRIVER: expected genvar initialization".into());
+        };
+        write!(locals, ", input integer {driver}_idx{i}")?;
+        args.push(*var);
+        tests.push(format!("{var} == {driver}_idx{i}"));
+    }
+    writeln!(locals, ");\ninteger {};\n{slot} = 0;", args.join(","))?;
+    for header in loops {
+        writeln!(locals, "for ({})", header.concat())?;
+    }
+    writeln!(
+        locals,
+        "begin\nif (!{driver}_all && {}) return {slot};\n{slot} = {slot}+1;\nend\nendfunction",
+        tests.join(" && ")
+    )?;
+    writeln!(
+        locals,
+        "localparam integer {driver}_n = {slot}(1{});",
+        ",0".repeat(loops.len())
+    )?;
+    writeln!(
+        locals,
+        "localparam integer {count} = {driver}_n > 0 ? {driver}_n : 1;"
+    )?;
+    writeln!(locals, "tri0 [{bits}*{count}-1:0] {driver};")?;
+    Ok((
+        format!("{driver}[{bits}*{slot}(0,{}) +: {bits}]", args.join(",")),
+        Some(count),
+    ))
+}
+
 pub(super) fn norton_net<'a>(
     name: &str,
     size: usize,
@@ -152,6 +282,7 @@ pub(super) fn norton_net<'a>(
     let msb = if ee { 319 } else { 127 };
     let mut next_driver = 0;
     let mut drivers = vec![Vec::new(); size.max(1)];
+    let mut counts = vec![Vec::new(); size.max(1)];
     let dim = if size == 0 {
         String::new()
     } else {
@@ -226,19 +357,22 @@ pub(super) fn norton_net<'a>(
             _ => return Err(unsupported().into()),
         };
         if let Some(k) = element {
-            drivers
-                .get_mut(k)
-                .ok_or_else(unsupported)?
-                .push(driver.clone());
-            writeln!(locals, "uwire [{msb}:0] {driver};").unwrap();
-            replace(edits, target, driver);
+            let loops = enclosing_loops(body, i - 1);
+            let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops)?;
+            drivers.get_mut(k).ok_or_else(unsupported)?.push(driver);
+            counts[k].extend(count);
+            replace(edits, target, lhs);
         } else {
-            // A generate loop can drive one contribution per array element.
-            // uwire rejects duplicate drivers. Missing words fail the X/Z check.
-            writeln!(locals, "uwire [{msb}:0] {driver}{dim};").unwrap();
+            // A genvar used as the pad index already selects distinct nets.
+            // Preserve the single-driver check on each element. Only an
+            // entirely undriven contribution gets the additive identity.
+            writeln!(locals, "uwire [{msb}:0] {driver}{dim};")?;
             edits.push((word, driver.clone()));
             for (k, terms) in drivers.iter_mut().enumerate() {
-                terms.push(format!("{driver}[{k}]"));
+                terms.push(format!(
+                    "({driver}[{k}] === 'z ? {}'b0 : {driver}[{k}])",
+                    msb + 1
+                ));
             }
         }
     }
@@ -261,6 +395,10 @@ pub(super) fn norton_net<'a>(
             )
             .unwrap();
         }
+        let mut count = (terms.len().max(1) - counts[k].len()).to_string();
+        for slots in &counts[k] {
+            write!(count, "+{slots}")?;
+        }
         if ee {
             ports.push(format!("output wire [63:0] {pin}_up, {pin}_down, {pin}_c"));
             let inputs = if terms.is_empty() {
@@ -268,14 +406,14 @@ pub(super) fn norton_net<'a>(
             } else {
                 terms.join(",")
             };
-            writeln!(locals,"__zams_ee_resolve #({}) {pin}_sum({{{inputs}}}, {pin}_up,{pin}_down,{pin}_g,{pin}_j,{pin}_c);",terms.len().max(1)).unwrap();
+            writeln!(locals,"__zams_ee_resolve #({}) {pin}_sum({{{inputs}}}, {pin}_up,{pin}_down,{pin}_g,{pin}_j,{pin}_c);",count).unwrap();
         } else if terms.is_empty() {
             writeln!(locals, "assign {pin}_g = 0; assign {pin}_j = 0;").unwrap();
         } else {
             writeln!(
                 locals,
                 "__zams_norton_resolve #({}) {pin}_sum({{{}}}, {pin}_g, {pin}_j);",
-                terms.len(),
+                count,
                 terms.join(",")
             )
             .unwrap();

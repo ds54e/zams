@@ -3419,6 +3419,74 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     }
 }
 
+#[test]
+fn portable_norton_sums_elaborated_generate_drivers() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "generated pad\nVdd vdd 0 1.2\nVa a 0 1.2\nRp pad 0 1k\n.tran 1p 50p\n.end\n",
+    );
+    b.put("map.json", r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"a2d":[{"port":"a","node":"a"}],"io_udn":[{"port":"pad","node":"pad"}]}}}"#);
+    for (body, resistance) in [
+        (
+            "genvar i; generate for (i=0; i<N; i=i+1) begin : g
+            assign pad = norton_thv(a, 1.2, 600.0);
+          end endgenerate",
+            300.,
+        ),
+        (
+            "generate if (N==1) begin : g1
+            assign pad = norton_thv(a, 1.2, 100.0);
+          end else begin : g2
+            assign pad = norton_thv(a, 1.2, 200.0);
+          end endgenerate",
+            200.,
+        ),
+        (
+            "if (N==0) assign pad = norton_thv(a, 1.2, 0.0);
+          for (genvar i=0; i<0; i++) assign pad = norton_isrc(1,1.0);
+          assign pad = norton_thv(a, 1.2, 200.0);",
+            200.,
+        ),
+        (
+            "for (genvar i=0; i<N; i++) begin : g
+                for (genvar j=0; j<N; j++) begin : h
+                    assign pad = norton_thv(a, 1.2, 1200.0);
+                end
+            end",
+            300.,
+        ),
+        (
+            "for (genvar i=N; i>0; i--) begin : g
+            if (i==2) assign pad = norton_thv(a, 1.2, 100.0*i);
+          end",
+            200.,
+        ),
+    ] {
+        b.put("dut.sv", &format!("`timescale 1ps/1ps\nimport zams_norton_pkg::*;\nmodule sar #(parameter N=2)(input logic a, inout norton_net pad);\n{body}\nendmodule"));
+        for (backend, bin) in sv_compilers() {
+            b.recording(
+                "dut.sp",
+                "sar",
+                backend,
+                &native(backend, &bin, &["--threads", "1"]),
+            );
+            let mut wave = b.wave(&format!("{backend}.zwf"));
+            for (label, expected) in [
+                ("r(pad__g)", 1. / resistance),
+                ("r(pad__j)", 1.2 / resistance),
+                ("v(pad)", 1200. / (1000. + resistance)),
+            ] {
+                let value = *column(&mut wave, label).last().unwrap();
+                assert!(
+                    (value - expected).abs() < 1e-14,
+                    "{backend} {body}: {label} = {value}"
+                );
+            }
+        }
+    }
+}
+
 fn wire_and_norton_net_pulse() -> Bench {
     let b = Bench::new();
     b.put(
