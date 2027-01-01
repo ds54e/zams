@@ -290,15 +290,7 @@ impl<I: Copy + Into<u32>> Scatter<I> {
                 &previous[start..start + dst.len() + 3 - i]
             });
             tile::lower::<false>(u, a, b, c);
-            // Two independent four-row vectors per iteration. Keep the
-            // triangular dependencies and the final short tail in tile.
-            let (rows, rem) = dst.as_chunks_mut::<TILE_ROWS>();
-            let [(a, at), (b, bt), (c, ct), (d, dt)] =
-                [&a[3..], &b[2..], &c[1..], d].map(|col| col.as_chunks::<TILE_ROWS>());
-            for (j, row) in rows.iter_mut().enumerate().rev() {
-                tile::update(row, [&a[j], &b[j], &c[j], &d[j]], *u);
-            }
-            tile::update(rem, [at, bt, ct, dt], *u);
+            tile::update(dst, [&a[3..], &b[2..], &c[1..], d], *u);
             tail = dst;
         }
         if dense & 2 != 0 {
@@ -309,8 +301,10 @@ impl<I: Copy + Into<u32>> Scatter<I> {
             let b = &previous[n..n + dst.len()];
             *v -= a[0] * *u;
             for ((x, &l), &r) in dst.iter_mut().zip(&a[1..]).zip(b) {
-                *x -= l * *u;
-                *x -= r * *v;
+                let mut acc = *x;
+                acc -= l * *u;
+                acc -= r * *v;
+                *x = acc;
             }
             tail = dst;
         }
