@@ -282,3 +282,39 @@ r2 fb 0 10k
         assert!((row[1] - 5.000001).abs() < 2e-6, "{row:?}");
     }
 }
+
+#[test]
+fn issue_2399_symmetric_coupled_bridge_charges_from_zero() {
+    let bridge = "body diodes of an H-bridge, transformer primary between the legs, uic
+V1 i 0 48
+D1 a i dp
+D2 0 a dp
+D3 b i dp
+D4 0 b dp
+L1 a b 500u
+L2 s 0 500u
+K1 L1 L2 0.998
+Rs s 0 20
+.model dp d(is=1e-9 n=1.5 rs=30m cjo=100p)
+.tran 50n 6u uic
+.meas tran va FIND v(a) AT=5u
+.end";
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        for supply in [48., 5.] {
+            let cards = if supply == 48. {
+                bridge.to_owned()
+            } else {
+                bridge.replace("0 48", "0 5").replace(
+                    ".end",
+                    ".meas tran vb FIND v(b) AT=5u\n.meas tran ip FIND i(l1) AT=5u\n.end",
+                )
+            };
+            let log = transient(&cards, "v(a),v(b),i(l1),i(l2)", method);
+            check(&log, "va", supply / 2., 1e-6);
+            if supply == 5. {
+                check(&log, "vb", supply / 2., 1e-6);
+                check(&log, "ip", 0., 1e-10);
+            }
+        }
+    }
+}

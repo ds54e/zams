@@ -1864,10 +1864,19 @@ fn refine_solution(
         candidate,
     } = scratch;
     residual.resize(x.len(), 0.);
-    let mut best = measure(x, residual);
-    for step in 0..2 {
-        let retry = force_first && step == 0 && best.eta > 0.;
-        if !best.eta.is_finite() || !(retry || best.refine()) {
+    let mut current = measure(x, residual);
+    // In a nearly balanced bridge a winding correction can lose all
+    // significant bits to cancellation. Its componentwise error can stay
+    // near one even as the absolute residual shrinks. Keep the two-pass
+    // path for good solves. Only a failing certificate may spend four more
+    // corrections crossing a plateau, with the original checks unchanged.
+    let mut fallback = None;
+    for step in 0..6 {
+        let retry = force_first && step == 0 && current.eta > 0.;
+        if !current.eta.is_finite()
+            || !(retry || current.refine())
+            || (step >= 2 && current.score() <= 1.)
+        {
             break;
         }
         *candidate = solve(residual, std::mem::take(candidate))?;
@@ -1875,16 +1884,28 @@ fn refine_solution(
             *v += old;
         }
         let next = measure(candidate, residual);
-        if next.score() >= best.score() || !next.eta.is_finite() {
-            return Ok((
-                best,
-                (retry && next.score() <= 1.).then(|| std::mem::take(candidate)),
-            ));
+        if !next.eta.is_finite() {
+            break;
+        }
+        if next.score() >= current.score() {
+            if current.score() <= 1. {
+                return Ok((
+                    current,
+                    (retry && next.score() <= 1.).then(|| std::mem::take(candidate)),
+                ));
+            }
+            fallback.get_or_insert_with(|| (current, x.clone()));
         }
         std::mem::swap(x, candidate);
-        best = next;
+        current = next;
     }
-    Ok((best, None))
+    if let Some((prior, values)) = fallback {
+        if prior.score() < current.score() {
+            *x = values;
+            current = prior;
+        }
+    }
+    Ok((current, None))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
