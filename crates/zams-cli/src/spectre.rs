@@ -1428,6 +1428,7 @@ impl Template {
         let vm_edits = cards.control.program.iter().any(|(_, command)| {
             let (name, args) = split(command);
             name.eq_ignore_ascii_case("alter")
+                || name.eq_ignore_ascii_case("alterparam")
                 || name.eq_ignore_ascii_case("option")
                 || name.eq_ignore_ascii_case("options")
                 || name.eq_ignore_ascii_case("set")
@@ -1564,12 +1565,13 @@ impl Template {
     }
 
     pub(crate) fn with_batch_edits<'a>(
-        cards: &crate::cards::Cards,
+        cards: &mut crate::cards::Cards,
         options: impl Iterator<Item = &'a SpiceLine>,
         replace_temp: bool,
     ) -> Result<Option<Vec<Self>>> {
         let options: Vec<_> = options.collect();
-        if options.is_empty() && cards.device_edits.is_empty() {
+        let params = cards.pending_overrides.take();
+        if options.is_empty() && cards.device_edits.is_empty() && params.is_none() {
             return Ok(None);
         }
         let unsupported = || match options.first() {
@@ -1583,7 +1585,16 @@ impl Template {
             return Err(unsupported().into());
         };
         let input = cards.batch_source.as_ref().ok_or_else(unsupported)?;
-        let mut lines = input.lines.clone();
+        // Apply reset parameters before selecting guards and binding sweeps,
+        // exactly as when loading a mixed deck with scalar overrides.
+        let mut flat = input::Flat {
+            lines: input.lines.clone(),
+            ..Default::default()
+        };
+        let overrides = params
+            .map(|values| flat.apply_overrides(*values))
+            .transpose()?;
+        let mut lines = flat.lines;
         if !cards.device_edits.is_empty() {
             alter::control_devices(&mut lines, &cards.device_edits)?;
         }
@@ -1614,6 +1625,9 @@ impl Template {
             cards.analysis.as_deref(),
             &mut point,
         )?;
+        if let Some(overrides) = overrides {
+            overrides.validate(&mut point)?;
+        }
         let [configured] = point.spectre.as_mut_slice() else {
             return Err(unsupported().into());
         };

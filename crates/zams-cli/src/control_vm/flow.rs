@@ -433,7 +433,10 @@ impl Edits {
                 sets: self.params.values().cloned().collect(),
                 temp: None,
             }));
-            cards.finish_overrides()?;
+            // Mixed decks consume these when the selected source is replayed.
+            if cards.spectre.is_empty() {
+                cards.finish_overrides()?;
+            }
         }
         cards.device_edits.clone_from(&self.devices);
         if !cards.spectre.is_empty() && !self.models.is_empty() {

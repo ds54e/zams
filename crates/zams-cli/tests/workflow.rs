@@ -10255,3 +10255,40 @@ fn wave_import_accepts_legacy_metadata_without_decoding_samples() {
     fs::write(f.0.join("input.raw"), bad).unwrap();
     assert_eq!(f.run(&import).status.code(), Some(3));
 }
+
+#[test]
+fn mixed_control_reset_rebinds_parameters_at_each_analysis() {
+    let f = Fixture::new();
+    let mixed = "simulator lang=spectre
+v1 (in 0) vsource dc=2
+simulator lang=spice
+.param r=1k
+r1 in o {r}
+r2 o 0 1k
+.control
+alterparam r = 3k
+reset
+op
+print v(o)
+.endc
+";
+    let path = f.0.join("mixed.scs");
+    fs::write(&path, mixed).unwrap();
+    let levels = |s: &str| {
+        s.lines()
+            .filter_map(|line| line.strip_prefix("v(o) = "))
+            .map(|v| v.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(levels(&f.deterministic_output(&["mixed.scs"])), [0.5]);
+    assert_eq!(levels(&f.success(&["-b", "mixed.scs"])), [0.5]);
+    let repeated = mixed
+        .replace("r1 in o {r}", ".param twice={r*2}\nr1 in o {twice/2}")
+        .replace("reset", "op\nprint v(o)\nreset")
+        .replace(".endc", "alterparam r=7k\nreset\nop\nprint v(o)\n.endc");
+    fs::write(&path, repeated).unwrap();
+    assert_eq!(
+        levels(&f.deterministic_output(&["mixed.scs"])),
+        [1., 0.5, 0.25]
+    );
+}
