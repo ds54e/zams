@@ -11,7 +11,7 @@ const JUNCTION: u8 = 5;
 const LOCAL_DEVICE: u8 = 6;
 
 #[derive(Clone, Copy, Debug)]
-enum Term {
+pub(super) enum Term {
     Fixed(f64),
     Source(usize, bool),
     Junction(usize, bool),
@@ -172,6 +172,18 @@ pub(super) struct Bound {
 }
 
 impl Plan {
+    /// Export the already ordered terms at bind time only. Ground columns
+    /// are offsets and never contribute to the physical Jacobian.
+    pub(super) fn visit_jacobian(&self, mut visit: impl FnMut(usize, usize, usize, Term)) {
+        for ((i, j), inputs) in self.slots.groups() {
+            if j != GROUND {
+                for (rank, &input) in inputs.iter().enumerate() {
+                    visit(i.0, j.0, rank, self.terms[input]);
+                }
+            }
+        }
+    }
+
     pub fn resolve(&self, pattern: &Matrix, n: usize) -> Bound {
         let destinations = self
             .slots

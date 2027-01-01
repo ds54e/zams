@@ -191,6 +191,23 @@ impl<A: Assembler> Builder<A> {
         w.count = inputs.len();
     }
 
+    /// Project and rank contributions before freezing, retaining scratch
+    /// offsets even for pins omitted from the final gather.
+    pub(crate) fn project_inputs(
+        &mut self,
+        mut keep: impl FnMut(Entry, &mut zams_pattern::StampKey) -> bool,
+    ) {
+        for (_, local) in &mut self.workers {
+            for input in local {
+                if let Some((entry, key)) = input {
+                    if !keep(*entry, key) {
+                        *input = None;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn build(self) -> Circuit<A> {
         let mut inputs = Vec::new();
         let mut workers = Vec::new();
@@ -353,17 +370,27 @@ impl<A: Assembler> Circuit<A> {
     }
 
     pub fn assemble(&mut self, at: DaeEvalContract<'_>) -> &Assembly {
+        self.assemble_with(at, |_, indices, terms| {
+            indices.iter().fold(0., |v, &i| v + terms[i])
+        })
+    }
+
+    #[inline]
+    pub(crate) fn assemble_with(
+        &mut self,
+        at: DaeEvalContract<'_>,
+        mut reduce: impl FnMut(Entry, &[usize], &[f64]) -> f64,
+    ) -> &Assembly {
         assert_eq!((at.x.len(), at.p.len()), (self.dim, self.params));
         self.for_each_partition(|_, worker, part| worker.run(at, part));
-        // Fold from +0.0 in key order. No partial sums across workers.
+        // No partial sums across workers.
         let (map, output) = if at.mode() == EvalMode::Noise {
             &mut self.noise
         } else {
             &mut self.dae
         };
-        let sums = map.reduce(|i| self.terms[i]);
-        for ((_, value), (_, sum)) in output.entries.iter_mut().zip(sums) {
-            *value = sum;
+        for ((_, value), (entry, indices)) in output.entries.iter_mut().zip(map.groups()) {
+            *value = reduce(entry, indices, &self.terms);
         }
         output.limited = at.enable_lim()
             && self

@@ -47,7 +47,7 @@ impl Binder<'_> {
         self.scalar(Entry::Noise(p.min(n), p.max(n)))
     }
 
-    pub(super) fn scalar(&mut self, entry: Entry) -> Slot {
+    pub(crate) fn scalar(&mut self, entry: Entry) -> Slot {
         let index = self.inputs.len();
         let key = StampKey {
             path: self.path,
@@ -112,7 +112,7 @@ pub struct Stamp<'a> {
 }
 
 impl Stamp<'_> {
-    pub(super) fn scalar(&mut self, slot: Slot, value: f64) {
+    pub(crate) fn scalar(&mut self, slot: Slot, value: f64) {
         self.values[slot.0] = value;
     }
 

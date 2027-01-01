@@ -13,10 +13,12 @@ mod compact;
 mod devices;
 mod stamp;
 
+pub use crate::circuit::lower;
 pub use assembly::{
     Assembler, Assembly, Bound, Builder, Circuit, GenericAssembler, Register, Snapshot, Work,
 };
 pub use compact::{Bsim4, LevelOne};
+pub(crate) use compact::{NativeDae, Projection};
 pub use devices::{Capacitor, Diode, Mosfet, Resistor};
 pub use stamp::{Binder, Branch, Entry, Law, Slot, Stamp};
 

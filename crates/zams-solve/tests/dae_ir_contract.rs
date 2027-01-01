@@ -17,6 +17,14 @@ const P: [f64; 5] = [1024., 300., 1. / (1_u64 << 46) as f64, 4e-13, 1.2];
 const HZ: [f64; 2] = [10., 1e9];
 
 fn shipped(loads: usize, native: Option<&Path>) -> Result<z::Circuit> {
+    shipped_with_instances(loads, native, 1)
+}
+
+fn shipped_with_instances(
+    loads: usize,
+    native: Option<&Path>,
+    instances: usize,
+) -> Result<z::Circuit> {
     let mut b = z::parse_spice_str("IR cell\n.options gmin=0", None)?.builtin_builder()?;
     let [d, g, s] = ["d", "g", "s"].map(|name| b.node(name));
     assert_eq!([d, g, s], [Node(0), Node(1), Node(2)]);
@@ -44,22 +52,24 @@ fn shipped(loads: usize, native: Option<&Path>) -> Result<z::Circuit> {
         const SHA: &str = "7bcbd269ec9af017b128abdbecc70da8cdbaab7a36d632fdfc02d9a0fdeff8cd";
         // SAFETY: the loader verifies the Stage 2 Berkeley adapter image before dlopen.
         unsafe { b.load_osdi_library_with_sha256(path, Some(SHA))? };
-        b.add_osdi_instance(
-            "bsim4_ecl",
-            &[
-                ("type".into(), 1.),
-                ("vth0".into(), 0.45),
-                ("k1".into(), 0.53),
-                ("k2".into(), -0.0186),
-                ("tnoimod".into(), 0.),
-                ("fnoimod".into(), 0.),
-                ("kf".into(), 1e-27),
-            ],
-            &[],
-            &[("w".into(), 2e-6), ("l".into(), 0.5e-6)],
-            &[d, g, s, z::GROUND],
-            27.,
-        )?;
+        for _ in 0..instances {
+            b.add_osdi_instance(
+                "bsim4_ecl",
+                &[
+                    ("type".into(), 1.),
+                    ("vth0".into(), 0.45),
+                    ("k1".into(), 0.53),
+                    ("k2".into(), -0.0186),
+                    ("tnoimod".into(), 0.),
+                    ("fnoimod".into(), 0.),
+                    ("kf".into(), 1e-27),
+                ],
+                &[],
+                &[("w".into(), 2e-6), ("l".into(), 0.5e-6)],
+                &[d, g, s, z::GROUND],
+                27.,
+            )?;
+        }
     }
     b.build()
 }
@@ -533,6 +543,174 @@ fn square_law_shared_columns_match_centered_differences() -> Result<()> {
             probe[i] += delta;
             sample(&mut ir, &x, &probe)
         });
+    }
+    Ok(())
+}
+
+fn compare_lowering(c: &z::Circuit, time: f64, biases: &[&[f64]]) -> Result<()> {
+    use z::dae_ir::lower::{try_lower_circuit, try_lower_circuit_at};
+    for workers in [1, 4, 8] {
+        let mut ir = if time == 0. {
+            try_lower_circuit(c, workers)?
+        } else {
+            try_lower_circuit_at(c, workers, time)?
+        };
+        for &x in biases {
+            let f = c.dc_residual(time, x)?;
+            let q = c.charges_at(time, x)?;
+            let (j, cap) = c.ac_jacobians(time, x)?;
+            let check = |a: &Assembly, key, expected: f64| {
+                let v = a.get(key);
+                assert!(v.is_finite());
+                assert_eq!(
+                    v.to_bits(),
+                    expected.to_bits(),
+                    "{workers}T {key:?} at {x:?}: {v:e} vs {expected:e}"
+                );
+            };
+            let at = At::new(EvalMode::CleanAudit, x, &[]);
+            let a = ir.assemble(at);
+            assert!(!a.limited);
+            assert!(a.entries().windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for i in 0..x.len() {
+                check(a, Entry::F(i), f[i]);
+                check(a, Entry::Q(i), q[i]);
+            }
+            let a = ir.assemble(At::new(EvalMode::Ac, x, &[]));
+            for i in 0..x.len() {
+                for k in 0..x.len() {
+                    check(a, Entry::J(i, k), j.get(i, k));
+                    check(a, Entry::C(i, k), cap.get(i, k));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lower_builder_circuit_keeps_drives_ties_and_signed_zeros() -> Result<()> {
+    use z::dae_ir::lower::try_lower_circuit;
+    let mut b = z::CircuitBuilder::new();
+    let [a, bias, d, s] = ["a", "bias", "d", "s"].map(|name| b.node(name));
+    for n in [a, bias, d, s] {
+        b.resistor(n, z::GROUND, 1300.);
+    }
+    b.current(
+        z::GROUND,
+        bias,
+        z::Source::Pwl(vec![(0., 0.0007), (1., 0.001)]),
+    );
+    b.current(bias, d, z::Source::Dc(1e-5));
+    b.resistor(bias, d, 1100.);
+    b.resistor(d, bias, 2400.);
+    b.capacitor(bias, d, 1.3e-13);
+    b.capacitor(d, bias, 2.1e-14);
+    b.capacitor(s, z::GROUND, 1.7e-12);
+    b.diode_with_capacitance(
+        d,
+        s,
+        1e-13,
+        0.026,
+        z::DiodeCapacitance::new(1.7e-14, 0.8, 0.5, 0.5, 4e-11)?,
+    );
+    let mut m = Mos1::new(MosType::Nmos, d, bias, s, s);
+    m.gmin = 0.;
+    b.named_mos1("m1", m);
+    let c = b.build()?;
+    let x = [-0., 0.9, 0.35, 0.03];
+    assert_eq!(c.charges(&x)?[a.0].to_bits(), (-0.0_f64).to_bits());
+    for t in [0., 0.25] {
+        compare_lowering(&c, t, &[&x, &[0., 0.6, 0.03, 0.31], &[0.; 4]])?;
+    }
+    let mut ir = try_lower_circuit(&c, 1)?;
+    let id = ir.mos1_parameter(0, Mos1Param::Vto).unwrap();
+    let (df, dq) = ir.assemble_dp(At::new(EvalMode::CleanAudit, &x, &[]), id)?;
+    assert!(df[d.0] != 0. && dq[bias.0] != 0.);
+    Ok(())
+}
+
+#[test]
+fn lower_lexical_jacobian_and_builtin_bsim4() -> Result<()> {
+    let deck = "shared slots
+.options gmin=0
+Rz a 0 3100
+D1 a 0 1p 0.026
+Ra a 0 1300
+C1 a 0 1p
+I1 0 a 0.01";
+    let c = z::parse_spice_str(deck, None)?.builtin_builder()?.build()?;
+    compare_lowering(&c, 0., &[&[0.381], &[-0.]])?;
+
+    let mut b = z::parse_spice_str("built-in\n.options gmin=0", None)?.builtin_builder()?;
+    b.set_native_bsim4(true);
+    let [d, g, s] = ["d", "g", "s"].map(|n| b.node(n));
+    for v in [d, g, s] {
+        b.resistor(v, z::GROUND, 1024.);
+    }
+    b.current(z::GROUND, g, z::Source::Dc(0.001));
+    b.add_osdi_instance(
+        "nmos",
+        &[
+            ("level".into(), 54.),
+            ("vth0".into(), 0.45),
+            ("k1".into(), 0.53),
+            ("k2".into(), -0.0186),
+        ],
+        &[],
+        &[("w".into(), 2e-6), ("l".into(), 0.5e-6)],
+        &[d, g, s, z::GROUND],
+        27.,
+    )?;
+    let c = b.build()?;
+    let mut x = c.initial();
+    x[..3].copy_from_slice(&X);
+    compare_lowering(&c, 0., &[&x])
+}
+
+#[test]
+fn lower_osdi_bsim4_matches_shipped_bits() -> Result<()> {
+    let path = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if osdi_dir::configured_dir().is_none() && !path.try_exists().unwrap() {
+        eprintln!("BSIM4 test skipped, set ZAMS_OSDI_DIR to the Stage 2 bundle");
+        return Ok(());
+    }
+    let biases: &[&[f64]] = &[&X, &[X[2], X[1], X[0]], &[0.; 3]];
+    compare_lowering(&shipped(1, Some(&path))?, 0., biases)?;
+    // Multiple shared native terminals require a separate native subtotal.
+    // Enough resistors to actually start all eight assembly workers.
+    let large = shipped_with_instances(8192, Some(&path), 3)?;
+    assert_eq!(
+        z::dae_ir::lower::try_lower_circuit(&large, 8)?.assembly_threads(),
+        8
+    );
+    compare_lowering(&large, 0., biases)
+}
+
+#[test]
+fn lower_rejects_unported_devices_explicitly() -> Result<()> {
+    for expected in ["voltage source", "controlled source", "DeviceEval"] {
+        let mut b = z::CircuitBuilder::new();
+        let a = b.node("a");
+        b.resistor(a, z::GROUND, 100.);
+        match expected {
+            "voltage source" => {
+                b.voltage(a, z::GROUND, z::Source::Dc(1.));
+            }
+            "controlled source" => b.vccs(a, z::GROUND, a, z::GROUND, 0.1),
+            _ => {
+                b.nonlinear_capacitor(z::NonlinearCapacitor {
+                    terminals: [a, z::GROUND],
+                    c0: 1e-12,
+                    beta: 1e-14,
+                });
+            }
+        }
+        let c = b.build()?;
+        let Err(e) = z::dae_ir::lower::try_lower_circuit(&c, 4) else {
+            panic!("dropped {expected}")
+        };
+        assert!(e.to_string().contains(expected), "{e}");
     }
     Ok(())
 }
