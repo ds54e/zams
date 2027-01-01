@@ -925,3 +925,60 @@ fn osdi_power_law_cli_parallel_restore_and_mixed_rejection() {
         "{bad:?}"
     );
 }
+
+#[test]
+fn psp103_clocked_switch_has_no_off_state_gate_pulse() {
+    let root = osdi_dir::osdi_dir();
+    let library = root.join("osdi/psp103.osdi");
+    let models = root.join("ihp_sg13g2/models/cornerMOSlv.lib");
+    if !library.is_file() || !models.is_file() {
+        return;
+    }
+    let bench = Bench::new("psp103-clocked-switch");
+    let run = |seed, scale, threads| {
+        let deck = format!(
+            "SG13G2 NMOS track and hold
+.lib \"{}\" mos_tt
+Vin in 0 0.3
+Vck ck 0 pulse(0 1.2 0.3n 20p 20p 2.37n 5n)
+X1 in ck out 0 sg13_lv_nmos w=10u l=0.13u ng=2 rfmode=0
+C1 out 0 200f
+.tran 1p 12n
+.trannoise fmax=20g seed={seed} flicker=yes
+.print tran i(vck)
+.end",
+            models.display()
+        );
+        let csv = success(bench.output(
+            &deck,
+            "sim",
+            &[
+                "--osdi",
+                library.to_str().unwrap(),
+                "--noise-scale",
+                scale,
+                "--threads",
+                threads,
+            ],
+        ));
+        let peak = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap().abs())
+            .fold(0., f64::max);
+        (csv, peak)
+    };
+    let (quiet, reference) = run(1, "0", "1");
+    assert!((0.0009..0.0011).contains(&reference));
+    for seed in [1, 2, 3, 4, 5, 6] {
+        let (wave, peak) = run(seed, "1", "1");
+        assert_ne!(wave, quiet);
+        assert!(
+            (peak - reference).abs() < 1e-4,
+            "seed {seed}: {peak} vs {reference}"
+        );
+        if seed == 1 {
+            assert_eq!(wave, run(seed, "1", "4").0);
+        }
+    }
+}

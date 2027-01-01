@@ -104,6 +104,11 @@ start with zero noise variance. Comparator input gain requires DC initialization
   difference and measure peak and residual voltage. The residual time
   defaults to the transient stop and can be set with `--next-sample`.
 
+For PSP103 induced gate noise, `sim` with `.trannoise` holds one normalized
+random draw per noise cell. The internal gate-noise conductance and the
+correlated drain and source currents follow the instantaneous bias, even
+during switching edges shorter than a cell.
+
 ## Integer-N PLL noise
 
 Run `rf --pll-noise crates/zams-cli/tests/v0300/plla.json --json` from the

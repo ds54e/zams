@@ -2726,6 +2726,7 @@ impl Circuit {
                 .iter()
                 .zip(&mut native.pool.lock().unwrap().devices)
             {
+                arena.enable_clocked_gate_noise();
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
                     && !arena.supports_bsim4_noise()
                     && !Self::supports_psp_flicker(recipe, arena)?

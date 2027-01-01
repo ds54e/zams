@@ -4122,3 +4122,58 @@ fn v5_nature_and_discipline_override_electrical_units() -> zams_osdi::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn psp103_clocked_gate_draw_tracks_inversion_charge() -> zams_osdi::Result<()> {
+    let Some(lib) = live_library("psp103") else {
+        return Ok(());
+    };
+    let mut builder = lib.instance("PSP103VA")?;
+    builder.set_int_param(Model, "swign", 1)?;
+    let mut arena = builder.setup(300.15, &[0, 1, 2, 3], 4)?;
+    arena.enable_clocked_gate_noise();
+    let names = arena.active_node_names();
+    let flow = names.iter().position(|name| name == "flow(NOII)").unwrap();
+    let mut bias = vec![0.; names.len()];
+    bias[0] = 0.3;
+    let igig = |sample: zams_osdi::WhiteNoiseSample| {
+        sample
+            .sources
+            .into_iter()
+            .find(|s| s.name == "igig")
+            .unwrap()
+    };
+    let held = igig(arena.clocked_noise(&bias, 0., 1., 20e9)?);
+    assert_eq!(held.rows, [(flow as u32, 1.)]);
+    let off = igig(arena.white_noise(&bias, 0.)?);
+    bias[1] = 1.2;
+    let on = igig(arena.white_noise(&bias, 0.)?);
+    assert!(off.density > 100. * on.density);
+    // Reuse a one-sigma draw from the off state. The on-state transfer
+    // must equal the independent fixed-bias PSD projection on all rows.
+    let baseline = arena
+        .eval_with_gmin(&bias, 0., ANALYSIS_TRAN, 0.)?
+        .f
+        .to_vec();
+    bias[flow] = -(held.density * 20e9).sqrt();
+    let expected = (on.density * 20e9).sqrt();
+    let f = arena
+        .eval_transient_stamp(&bias, 1e-12, ANALYSIS_TRAN, 0., 1e12)?
+        .f
+        .to_vec();
+    for (row, gain) in on.rows {
+        let i = row as usize;
+        assert!(
+            (f[i] - baseline[i] + gain * expected).abs() < 1e-16,
+            "{}",
+            names[i]
+        );
+    }
+    assert_eq!(
+        arena
+            .eval_residuals_with_gmin(&bias, 1e-12, ANALYSIS_TRAN, 0.)?
+            .f,
+        f
+    );
+    Ok(())
+}

@@ -405,6 +405,14 @@ impl OsdiArenaConfig {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum PspStamp {
+    Ordinary,
+    Combined,
+    // The induced noise transfer needs G alone, never G + k*C.
+    Clocked,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum EvalMode {
     Full,
     NoiseSources,
@@ -1177,7 +1185,7 @@ pub struct OsdiArena {
     owner: std::cell::OnceCell<Arc<()>>,
     // Compact rows are bounded by the descriptor's u32 node count.
     active_nodes: u32,
-    combine_psp: bool,
+    psp_stamp: PspStamp,
     combined: bool,
     probing: bool,
     // Index of the committed buffers. The other pair is callback scratch.
@@ -1385,7 +1393,11 @@ impl InstanceBuilder {
             current: true,
             id: id as u32,
             config,
-            combine_psp,
+            psp_stamp: if combine_psp {
+                PspStamp::Combined
+            } else {
+                PspStamp::Ordinary
+            },
             active_nodes: scatter.local_to_external.len() as u32,
             combined: false,
             probing: false,
@@ -3358,6 +3370,14 @@ impl OsdiArena {
         self.sample_noise(v, time, false, None)
     }
 
+    /// Bind the transient interpretation of PSP103's private NOII flow
+    /// before the first draw, including when resuming inside a noise cell.
+    pub fn enable_clocked_gate_noise(&mut self) {
+        if self.psp_noise_branch().is_some() {
+            self.psp_stamp = PspStamp::Clocked;
+        }
+    }
+
     pub fn clocked_noise(
         &mut self,
         v: &[f64],
@@ -3423,6 +3443,22 @@ impl OsdiArena {
                 sample.bsim4_channel = self.bsim4_channel_noise(&density, &exponents)?;
             }
             sample.drain_gate = self.drain_gate()?;
+            if self.psp_stamp == PspStamp::Clocked
+                && band.is_some()
+                && let Some((noi, flow)) = self.psp_noise_branch()
+            {
+                // PSP stamps S_igig = nt / mig, G_NOI = 1 / mig. Drive the
+                // private flow equation with the normalized draw. Do not
+                // freeze the bias-dependent projection onto NOI, DI and SI.
+                for source in &mut sample.sources {
+                    if source.name == "igig" && source.density > 0. {
+                        let conductance = self.noi_conductance(noi)?;
+                        source.density /= conductance;
+                        source.rows.clear();
+                        source.rows.push((self.scatter.local_to_external[flow], 1.));
+                    }
+                }
+            }
             if let Some((low, high)) = band {
                 let desc = self.model();
                 use crate::noise::NoiseTransfer::*;
@@ -4153,7 +4189,7 @@ impl OsdiArena {
                         && Arc::as_ptr(&a.lib) == library
                         && a.tnom.to_bits() == tnom.to_bits()
                         && a.configured_model.tolerances == tolerances
-                        && !a.combine_psp
+                        && a.psp_stamp == PspStamp::Ordinary
                         && !a.combined
                         && a.junctions.is_none()
                         && a.last_issued_epoch != u64::MAX
@@ -4482,7 +4518,7 @@ impl OsdiArena {
                 });
             }
         }
-        let mode = if self.combine_psp {
+        let mode = if self.psp_stamp == PspStamp::Combined {
             EvalMode::Combined(k)
         } else {
             EvalMode::Newton
@@ -4497,7 +4533,7 @@ impl OsdiArena {
             (true, false) => EvalMode::Residuals,
             (false, false)
                 if flags & ANALYSIS_TRAN != 0
-                    && (self.combine_psp || self.lib.explicit_residuals) =>
+                    && (self.psp_stamp == PspStamp::Combined || self.lib.explicit_residuals) =>
             {
                 EvalMode::Residuals
             }
@@ -4632,7 +4668,13 @@ impl OsdiArena {
                 self.scatter.slot_class.get(col) == Some(&crate::SlotClass::SmallSignal)
                     && self.storage.values(self.input())[col] != 0.
             });
-        let load = if noise && mode.residual_only() {
+        let induced = (self.psp_stamp == PspStamp::Clocked
+            && flags & ANALYSIS_TRAN != 0
+            && mode != EvalMode::NoiseSources)
+            .then(|| self.psp_noise_branch())
+            .flatten()
+            .filter(|&(_, flow)| self.storage.values(self.input())[flow] != 0.);
+        let load = if (noise || induced.is_some()) && mode.residual_only() {
             EvalMode::Newton
         } else {
             mode
@@ -4693,6 +4735,9 @@ impl OsdiArena {
         if noise {
             self.add_noise_residuals();
         }
+        if let Some((noi, flow)) = induced {
+            self.stamp_induced_noise(noi, flow)?;
+        }
         let events = self.has_events();
         if (self.has_accept() || events)
             && dt.is_finite()
@@ -4726,6 +4771,55 @@ impl OsdiArena {
             self.transient = Transient::Chord(abstime, gmin, k);
         }
         Ok(self.stamp_output(mode, ret, bound_step, false))
+    }
+
+    fn psp_noise_branch(&self) -> Option<(usize, usize)> {
+        let (noi, flow) = self.model().psp_noise_branch?;
+        let noi = self.scatter.node_mapping[noi] as usize;
+        let flow = self.scatter.node_mapping[flow] as usize;
+        (self.scatter.slot_class.get(noi) == Some(&crate::SlotClass::Internal)
+            && self.scatter.slot_class.get(flow) == Some(&crate::SlotClass::Flow))
+        .then_some((noi, flow))
+    }
+
+    fn noi_conductance(&self, noi: usize) -> Result<f64> {
+        let g: f64 = self
+            .scatter
+            .jacobian
+            .iter()
+            .zip(self.storage.values(self.model().layout.jac[0]))
+            .filter(|&(&(r, c), _)| r as usize == noi && c as usize == noi)
+            .map(|(_, g)| *g)
+            .sum();
+        if g > 0. && g.is_finite() {
+            Ok(g)
+        } else {
+            Err(OsdiError::NoiseDensity(format!(
+                "invalid PSP103 NOI conductance {g}"
+            )))
+        }
+    }
+
+    // Undo normalization at the current Newton bias. The flow diagonal
+    // stays algebraic, while all three transfers share one realization.
+    // OpenVAF includes the flow in F_NOI but only supplies the correlated
+    // drain/source terms in the Jacobian. Rebuild F_NOI without cancellation.
+    fn stamp_induced_noise(&mut self, noi: usize, flow: usize) -> Result<()> {
+        let g = self.noi_conductance(noi)?;
+        let scale = g.sqrt();
+        let solve = self.prev_solve();
+        let draw = self.storage.values(solve)[flow];
+        let layout = &self.lib.models[self.id as usize].layout;
+        self.storage.values_mut(layout.residual[0])[noi] = g * self.storage.values(solve)[noi];
+        for (k, &(row, col)) in self.scatter.jacobian.iter().enumerate() {
+            if col as usize != flow || row == GROUND || row == col {
+                continue;
+            }
+            let transfer = self.storage.values(layout.jac[0])[k] * scale;
+            self.storage.values_mut(layout.jac[0])[k] = transfer;
+            self.storage.values_mut(layout.residual[0])[row as usize] += transfer * draw;
+        }
+        Ok(())
     }
 
     // Include the internal equation and all its transfer paths, in

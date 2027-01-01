@@ -132,6 +132,12 @@ impl Model {
                 // Unknown laws have no white-noise guarantee either.
                 _ => NoiseTransfer::Unknown,
             };
+            if matches!(transfer, NoiseTransfer::PspNoii)
+                && let Some(noi) = self.nodes.iter().position(|name| name == "NOI")
+                && self.node_class[noi] == SlotClass::Internal
+            {
+                self.psp_noise_branch = Some((noi, nodes.node_1 as usize));
+            }
             self.noise.push(NoiseEntry {
                 index,
                 name: label.clone(),
