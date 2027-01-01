@@ -565,6 +565,91 @@ mod tests {
     }
 
     #[test]
+    fn closure_holds_are_not_reported_as_structural_defects() -> Result<()> {
+        let island = "V1 in 0 1\nR1 in 0 1k\nC1 in x 2p\nC2 x 0 1p";
+        let held = DcTerms {
+            clamp_ic: true,
+            pending_charge_projection: true,
+            ..DcTerms::CLEAN
+        };
+        let diagnose = |text: &str, terms| -> Result<String> {
+            let mut c = parse_netlist(text)?;
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(c.charge_closure.is_some());
+            let cause = error("Newton iteration limit");
+            Ok(c.diagnose_dc_failure(0., terms, cause).to_string())
+        };
+        assert_eq!(diagnose(island, held)?, "Newton iteration limit");
+        // A solve that never installed the holds is singular at x.
+        let strict = diagnose(island, DcTerms::CLEAN)?;
+        assert!(
+            strict.contains("structurally singular") && strict.contains("columns [x"),
+            "{strict}"
+        );
+        // Holding x must not hide parallel voltage sources elsewhere.
+        let parallel = diagnose(&format!("{island}\nV2 in 0 1"), held)?;
+        assert!(
+            parallel.contains("structurally singular") && !parallel.contains("columns [x"),
+            "{parallel}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_dc_with_closed_island_keeps_only_the_numerical_cause() -> Result<()> {
+        use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+        // I = 1 mA (v^2 + 1) has no root, so DC fails numerically on y
+        // while x has a valid charge-defined coordinate.
+        struct Rootless([Node; 2]);
+        impl DeviceEval for Rootless {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let v = p.x[0] - p.x[1];
+                let (f, g) = (1e-3 * (v * v + 1.), 2e-3 * v);
+                s.f.copy_from_slice(&[f, -f]);
+                s.jf.copy_from_slice(&[g, -g, -g, g]);
+                EvalFlags::default()
+            }
+        }
+        let build = || -> Result<Circuit> {
+            let mut b = CircuitBuilder::new();
+            let [supply, x, y] = ["in", "x", "y"].map(|name| b.node(name));
+            b.voltage(supply, GROUND, crate::Source::Dc(1.));
+            b.capacitor(supply, x, 2e-12);
+            b.capacitor(x, GROUND, 1e-12);
+            b.resistor(y, GROUND, 1e9);
+            b.device(Box::new(Rootless([y, GROUND])));
+            b.build()
+        };
+        let mut c = build()?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert!(c.charge_closure.is_some());
+        let closed = c.ac_bias(&Backend::Auto).unwrap_err().to_string();
+        assert!(!closed.contains("structurally singular"), "{closed}");
+        // The holds are diagnostic input only. No conductance is stamped.
+        let x = c.node("x").unwrap().0;
+        assert!(c.core.g.row(x).iter().all(|&(_, g)| g == 0.));
+        // The same failure without a closure plan still names x.
+        let open = build()?.ac_bias(&Backend::Auto).unwrap_err().to_string();
+        assert!(
+            open.contains("structurally singular") && open.contains("columns [x"),
+            "{open}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn capacitance_certificate_includes_signed_pivots_and_ground_reachability() -> Result<()> {
         let mut c = parse_netlist("C1 x y 1p\nC2 y z 1p")?;
         c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;

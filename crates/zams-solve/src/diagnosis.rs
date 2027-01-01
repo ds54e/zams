@@ -295,7 +295,16 @@ impl Circuit {
         if analysis == ConstraintAnalysis::Jump {
             return error(message);
         }
-        if let Some(detail) = self.structural_singularity(analysis) {
+        // Linear passive charge closure replaces one redundant KCL row per
+        // island; coupled closure certifies the same coordinate by charge.
+        // The bare DC pattern lacks that row, so supply it to the matching.
+        let held: Vec<Node> = self
+            .charge_closure
+            .iter()
+            .filter(|_| terms.pending_charge_projection)
+            .flat_map(|plan| plan.components.iter().map(|group| group.nodes[0]))
+            .collect();
+        if let Some(detail) = self.structural_singularity_with(analysis, &held) {
             if !message.contains(&detail.to_string()) {
                 message.push_str(&format!("; {detail}"));
             }
@@ -316,7 +325,7 @@ impl Circuit {
         Ok(InitialDcEvidence {
             floating_nodes: self.initial_dc_floating_nodes(clamps),
             structural_singularity: self
-                .structural_witness(ConstraintAnalysis::InitialDc, clamps)?,
+                .structural_witness(ConstraintAnalysis::InitialDc, clamps, &[])?,
         })
     }
 
@@ -327,12 +336,21 @@ impl Circuit {
         &self,
         analysis: ConstraintAnalysis,
     ) -> Option<StructuralSingularity> {
+        self.structural_singularity_with(analysis, &[])
+    }
+
+    fn structural_singularity_with(
+        &self,
+        analysis: ConstraintAnalysis,
+        held: &[Node],
+    ) -> Option<StructuralSingularity> {
         let active = if analysis == ConstraintAnalysis::InitialDc {
             self.initial_dc_clamps().ok().flatten()
         } else {
             None
         };
-        self.structural_witness(analysis, active.as_deref().unwrap_or(&self.core.ic_nodes))
+        let clamps = active.as_deref().unwrap_or(&self.core.ic_nodes);
+        self.structural_witness(analysis, clamps, held)
             .ok()
             .flatten()
     }
@@ -359,6 +377,7 @@ impl Circuit {
         &self,
         analysis: ConstraintAnalysis,
         clamps: &[Node],
+        held: &[Node],
     ) -> Result<Option<StructuralSingularity>> {
         use crate::sparse_lu::{match_columns, CscPattern};
         // Read symbolic support only. A device can have a zero derivative at
@@ -375,6 +394,9 @@ impl Circuit {
                 for &row in clamps {
                     pat.replace_row(row.0, vec![(row.0, 1.)]);
                 }
+            }
+            for &row in held {
+                pat.replace_row(row.0, vec![(row.0, 1.)]);
             }
             if analysis == ConstraintAnalysis::Transient {
                 pat.add_scaled(&self.core.q.pat, 1.);
