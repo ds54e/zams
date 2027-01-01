@@ -386,26 +386,54 @@ pub(crate) fn source_pair<'a>(
 }
 
 // Use the source reader's pin and option grammar for positional gain edits.
-pub(crate) fn replace_e_gain(name: &str, args: &str, value: &str) -> Result<String> {
+pub(crate) fn replace_linear_gain(name: &str, args: &str, value: &str) -> Result<String> {
     use std::fmt::Write as _;
+    let kind = name.as_bytes()[0].to_ascii_lowercase();
+    let voltage_control = matches!(kind, b'e' | b'g');
     let (p, n, tail) = source_pair(name, args, "output")?;
-    let (law, td) = source_option(name, b'e', tail, "TD")?;
+    let (law, option) = if voltage_control {
+        source_option(name, kind, tail, "TD")?
+    } else {
+        source_option(name, kind, tail, "M")?
+    };
     let law = law.trim();
-    if eg_value(law).is_some()
-        || poly::arguments(law).is_some()
-        || table::Card::recognize(law).is_some()
-        || laplace::Card::recognize(law)?.is_some()
+    if poly::arguments(law).is_some()
+        || (voltage_control
+            && (eg_value(law).is_some()
+                || table::Card::recognize(law).is_some()
+                || laplace::Card::recognize(law)?.is_some()))
     {
-        return Err(
-            format!("unsupported alter target {name}: gain requires a linear E source").into(),
-        );
+        return Err(format!(
+            "unsupported alter target {name}: gain requires a linear {} source",
+            (kind as char).to_ascii_uppercase()
+        )
+        .into());
     }
-    let (a, b, gain) = source_pair(name, law, "control")?;
-    if gain.is_empty() {
+    let mut card = format!("{name} {p} {n}");
+    let (gain, multiplier) = if voltage_control {
+        let (a, b, gain) = source_pair(name, law, "control")?;
+        write!(card, " {a} {b}")?;
+        if kind == b'g' {
+            source_option(name, kind, gain, "M")?
+        } else {
+            (gain.into(), None)
+        }
+    } else {
+        let (branch, gain) = positional(law);
+        if branch.is_empty() || branch.contains('=') {
+            return Err(format!("{name}: expected a controlling branch").into());
+        }
+        write!(card, " {branch}")?;
+        (gain.into(), option)
+    };
+    if gain.trim().is_empty() {
         return Err(format!("{name}: missing gain").into());
     }
-    let mut card = format!("{name} {p} {n} {a} {b} {value}");
-    if let Some(td) = td {
+    write!(card, " {value}")?;
+    if let Some(m) = multiplier {
+        write!(card, " M={m}")?;
+    }
+    if let Some(td) = option.filter(|_| voltage_control) {
         write!(card, " TD={td}")?;
     }
     Ok(card)

@@ -496,8 +496,8 @@ fn replace(
     let number = value.to_string();
     let (name, tail) = cards::split(card);
     let kind = name.to_ascii_lowercase();
-    if kind.starts_with('e') && matches!(param, "" | "gain") {
-        return crate::devices::replace_e_gain(name, tail, &number);
+    if kind.starts_with(['e', 'g', 'f', 'h']) && matches!(param, "" | "gain") {
+        return crate::devices::replace_linear_gain(name, tail, &number);
     }
     if kind.starts_with('v') && param == "z0" {
         let (source, mut options) = crate::front::split_voltage_port(name, tail)?;
