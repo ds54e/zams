@@ -2890,7 +2890,7 @@ fn run_with_stats(
                             cold.time,
                             &cold.x,
                             Some(&cold.circuit),
-                            false,
+                            cold.time == 0.,
                         )?;
                         compare_row(&mut compared, &expected.row, SampleKind::OffGrid)?;
                     }

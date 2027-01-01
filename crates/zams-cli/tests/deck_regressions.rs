@@ -757,23 +757,25 @@ tr tran stop=2n step=1n
 save a x1.i1:1 x1:1\n",
     );
     let csv = stable(|n| {
-        f.run(
-            &[
-                "sim",
-                "--netlist",
-                "test.sp",
-                "--wave-grid",
-                "accepted",
-                "--wave-out",
-                "wave.zwf",
-                "--threads",
-                n,
-                "-o",
-                "wave.csv",
-            ],
-            0,
-        );
-        String::from_utf8(f.bytes("wave.csv")).unwrap()
+        let mut args = vec![
+            "sim",
+            "--netlist",
+            "test.sp",
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "wave.zwf",
+            "--threads",
+            n,
+            "-o",
+            "wave.csv",
+        ];
+        f.run(&args, 0);
+        let expected = f.bytes("wave.csv");
+        args.extend(["--incremental", "--cache-dir", "cache", "--verify-cold"]);
+        f.run(&args, 0);
+        assert_eq!(f.bytes("wave.csv"), expected);
+        String::from_utf8(expected).unwrap()
     });
     let mut rows = csv.lines();
     assert_eq!(rows.next(), Some("time_s,v(a),i(x1.i1),i(x1)"));
