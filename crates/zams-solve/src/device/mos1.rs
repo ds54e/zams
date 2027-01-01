@@ -165,7 +165,8 @@ impl Mos1 {
         [("w", self.w, dw), ("l", self.l, dl)]
     }
 
-    fn sign(&self) -> f64 {
+    /// Convert physical terminal currents and voltages to channel polarity.
+    pub fn sign(&self) -> f64 {
         match self.kind {
             MosType::Nmos => 1.,
             MosType::Pmos => -1.,

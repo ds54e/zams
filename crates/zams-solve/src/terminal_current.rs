@@ -33,6 +33,19 @@ impl Circuit {
             .map(TerminalDevice::Mos1)
     }
 
+    /// Scale physical terminal currents for SPICE level-one FET probes.
+    /// The terminal history itself always retains the physical KCL sign.
+    pub fn terminal_probe_sign(&self, device: TerminalDevice) -> Option<f64> {
+        match device {
+            TerminalDevice::Mos1(i) => match &self.core.sens_devices.non_passives().get(i)?.1 {
+                sens::Device::Mos1(m, ..) => Some(m.sign()),
+                _ => None,
+            },
+            TerminalDevice::Jfet(i) => Some(self.core.jfets.get(i)?.polarity()),
+            _ => Some(1.),
+        }
+    }
+
     pub(crate) fn pin_count(&self, device: TerminalDevice) -> Option<usize> {
         use TerminalDevice::*;
         let core = &self.core;

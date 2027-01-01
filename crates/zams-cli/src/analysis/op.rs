@@ -160,7 +160,7 @@ impl DeviceOutput {
 pub(crate) struct Signals {
     uic: bool,
     pub names: Vec<String>,
-    terminals: Vec<(usize, zams_solve::Terminal)>,
+    terminals: Vec<(usize, zams_solve::Terminal, f64)>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
     mos1: BTreeMap<String, MosProbe>,
@@ -274,11 +274,7 @@ impl MosProbe {
         let currents = sample.currents;
         let mos = self.device.model();
         let [d, g, s, b] = mos.terminals.map(|p| voltage(x, p));
-        let sign = if mos.kind == zams_solve::MosType::Pmos {
-            -1.
-        } else {
-            1.
-        };
+        let sign = mos.sign();
         let overdrive = point.vov.ok_or("missing MOS1 overdrive")?;
         for (i, key) in &self.fields {
             out[*i] = match key.as_str() {
@@ -643,7 +639,10 @@ impl Signals {
         if let Observable::Device { device, param } = &observable {
             if deck.transient_probes.is_some() {
                 if let Some(terminal) = transient_terminal(deck, c, label) {
-                    self.terminals.push((column, terminal));
+                    let sign = c
+                        .terminal_probe_sign(terminal.device)
+                        .ok_or("missing terminal device")?;
+                    self.terminals.push((column, terminal, sign));
                     self.names.push(observable.canonical_name());
                     return Ok(());
                 }
@@ -769,7 +768,7 @@ impl Signals {
     }
 
     pub(crate) fn terminals(&self) -> impl Iterator<Item = zams_solve::Terminal> + '_ {
-        self.terminals.iter().map(|&(_, p)| p)
+        self.terminals.iter().map(|&(_, p, _)| p)
     }
 
     /// Sample a transient print point using the batch solver's node reader.
@@ -810,8 +809,8 @@ impl Signals {
         incoming: bool,
         values: &mut [f64],
     ) -> Result<()> {
-        for &(column, terminal) in &self.terminals {
-            values[column] = c.terminal_sample(terminal, time, incoming)?;
+        for &(column, terminal, sign) in &self.terminals {
+            values[column] = sign * c.terminal_sample(terminal, time, incoming)?;
         }
         // The initial solution is a DC operating point unless UIC skipped it.
         let bias = if time == 0. && !self.uic {

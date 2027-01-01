@@ -1751,3 +1751,66 @@ R2 e 0 1k
     let bad = b.output(&["sim", "test.sp", "--probe", "i(e.x1.l1)"]);
     assert_eq!(bad.status.code(), Some(3), "{bad:?}");
 }
+
+#[test]
+fn issue_2167_tran_fet_probes_normalize_all_pins_including_displacement() {
+    for (device, model, polarity) in [
+        (
+            "M1 d g s b",
+            "pmos vto=-.4 kp=40u tox=10n cgso=1n cgdo=1n cbd=12f cbs=8f",
+            -1.,
+        ),
+        (
+            "M1 d g s b",
+            "nmos vto=.4 kp=40u tox=10n cgso=1n cgdo=1n cbd=12f cbs=8f",
+            1.,
+        ),
+        ("J1 d g s", "pjf vto=-2 beta=1m cgd=10f cgs=10f", -1.),
+        ("J1 d g s", "njf vto=-2 beta=1m cgd=10f cgs=10f", 1.),
+    ] {
+        let mos = device.starts_with('M');
+        let name = if mos { "m1" } else { "j1" };
+        let gate = if mos { polarity } else { -0.586 * polarity };
+        let pins = if mos { "dgsb" } else { "dgs" };
+        let b = Bench::new(&format!(
+            "Vd d 0 PWL(0 {polarity} 10p {polarity} 50p {})
+Vg g 0 PWL(0 {gate} 10p {gate} 50p {})
+Vs s 0 0
+Vb b 0 0
+{device} dut
+.model dut {model}
+.tran 1p 60p 0 1p
+.save {}",
+            0.8 * polarity,
+            0.7 * gate,
+            pins.chars()
+                .map(|p| format!("i(v{p}) @{name}[i{p}]"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        b.run(&[
+            "sim",
+            "test.sp",
+            "--raw-out",
+            "test.raw",
+            "--raw-ascii",
+            "--wave-grid",
+            "accepted",
+        ]);
+        let raw = b.raw();
+        for pin in pins.chars() {
+            let currents = column(&raw, &format!("i(@{name}[i{pin}])"));
+            let meter = column(&raw, &format!("i(v{pin})"));
+            assert!(currents.iter().any(|i| i.0.abs() > 1e-8), "{model} {pin}");
+            if pin == 'd' {
+                assert!(currents[0].0 > 0.);
+            }
+            for (i, v) in currents.iter().zip(meter) {
+                assert!(
+                    (i.0 + polarity * v.0).abs() < 1e-11,
+                    "{model} {pin} {i:?} {v:?}"
+                );
+            }
+        }
+    }
+}
