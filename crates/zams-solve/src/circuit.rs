@@ -5598,6 +5598,7 @@ struct NumericalPlans {
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     rail_feeds: std::sync::OnceLock<WireDrops>,
     shooting_wires: WireDrops,
+    shooting_stages: bool,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, DiodePlates>>,
     native_switches: std::sync::OnceLock<Vec<osdi::VoltageSwitch>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
@@ -16215,20 +16216,9 @@ impl Circuit {
                 }
             }
             let core = Arc::make_mut(&mut self.core);
-            // Native charge stages mix access currents and dQ/dt. Match
-            // their voltage resolution across a 1 kΩ reference load to
-            // avoid demanding sub-roundoff KCL. Static native devices
-            // retain the tighter 10 kΩ scale for integrated drift on
-            // external coupling capacitors. Honor tighter deck tolerances.
-            let reference = if core.native_storage.contains(&true) {
-                1e3
-            } else {
-                1e4
-            };
-            let [reltol, abstol, vntol] = &mut core.tolerances;
-            *reltol = reltol.min(1e-8);
-            *vntol = vntol.min(1e-12);
-            *abstol = abstol.min(*vntol / reference);
+            for (v, limit) in core.tolerances.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
+                *v = v.min(limit);
+            }
             // ABSTOL and VNTOL select the transient row pattern. Keep a
             // replay's projection and factors separate if that choice flips.
             let previous = core.plans.weak_floating_return.take();
@@ -16237,6 +16227,7 @@ impl Circuit {
                 core.retire_plans();
             }
             core.plans.shooting_wires = wires;
+            core.plans.shooting_stages = true;
             if rebuild {
                 let workers = self.workspace.lock().unwrap().workers;
                 self.workspace = self.fresh_workspace();
@@ -18719,6 +18710,37 @@ impl Circuit {
         }
         self.rail_rows = Some(rows.into());
         true
+    }
+
+    // A native access resistor can sit between an algebraic terminal
+    // and a private charge node. At equal bias its net current vanishes
+    // but rounding either voltage still changes the terminal KCL.
+    fn shooting_roundoff(&self, w: &Workspace, i: usize, y: &[f64]) -> f64 {
+        if !self.core.plans.shooting_stages
+            || self.source_branch(i)
+            || self.differential(i)
+            || self.core.thermal[i]
+        {
+            return 0.;
+        }
+        let matrix = &w.matrix;
+        let mut currents = [0.; 2];
+        let mut access = false;
+        for (&(j, value), slot) in matrix.row(i).iter().zip(matrix.row_slots(i)) {
+            let g = if w.direct_csc {
+                w.native.as_ref().unwrap().jacobian_at_csr_slot(slot)
+            } else {
+                value
+            };
+            let current = g * y[j];
+            access |= g != 0. && self.core.native_storage[j];
+            currents[current.is_sign_negative() as usize] += current.abs();
+        }
+        if access && currents.iter().all(|v| v.is_finite()) {
+            (8. * f64::EPSILON * currents[0].min(currents[1])).min(1e-15)
+        } else {
+            0.
+        }
     }
 
     fn balance_roundoff(
@@ -25071,6 +25093,7 @@ impl Circuit {
                 }
                 self.balance_roundoff(workspace, i, y, None)
                     .is_some_and(|floor| r.abs() <= tolerance + floor)
+                    || r.abs() <= tolerance.max(self.shooting_roundoff(workspace, i, y))
             };
             let balanced = all_rows(y.len(), workspace.workers, row_balanced)?;
             if !balanced
@@ -28446,6 +28469,34 @@ Ma a a 0 0 nm
         let (y, _) = c.stage(1e-12, &x, 1e12, &history, &Backend::Sparse)?;
         let change = y[supply.0] - x[supply.0];
         assert!((change + 100e-6).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn shooting_access_roundoff_is_bounded_and_local() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [gate, private, quiet] = ["gate", "private", "quiet"].map(|s| b.node(s));
+        b.resistor(gate, private, 0.1);
+        b.resistor(quiet, private, 1e6);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[private, GROUND], 25.)?;
+        let mut c = b.build()?;
+        // Mark the mock's private node as a native charge terminal.
+        Arc::make_mut(&mut c.core).native_storage[private.0] = true;
+        c.tighten_shooting_stages();
+        assert_eq!(c.core.tolerances[1], 1e-16);
+        let mut y = vec![1.; c.initial().len()];
+        let mut w = c.workspace.lock().unwrap();
+        w.direct_csc = false;
+        w.matrix = Matrix::new(y.len());
+        for (row, g) in [(gate, 10.), (quiet, 1e-6)] {
+            w.matrix.add(row.0, row.0, g);
+            w.matrix.add(row.0, private.0, -g);
+        }
+        w.matrix.freeze();
+        assert_eq!(c.shooting_roundoff(&w, gate.0, &y), 1e-15);
+        assert!(c.shooting_roundoff(&w, quiet.0, &y) < 1e-16);
+        y[private.0] = 0.;
+        assert_eq!(c.shooting_roundoff(&w, gate.0, &y), 0.);
         Ok(())
     }
 
