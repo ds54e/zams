@@ -1190,11 +1190,18 @@ impl Circuit {
                     let terms = DcTerms {
                         swept: Some(moving),
                         swept2: Some(fixed),
-                        cold_init: previous.is_none(),
+                        // A nodeset selects the initial branch of each
+                        // inner sweep. Retain the outer anchor and its
+                        // history as the guess for all other coordinates.
+                        cold_init: previous.is_none()
+                            || (column == 0 && !c.core.nodeset.is_empty()),
                         ..DcTerms::CLEAN
                     };
                     // Row starts form their own outer sweep at fixed inner bias.
-                    let seed = if column == 0 {
+                    let seed = if terms.cold_init {
+                        // A successful prediction would bypass the held trial.
+                        None
+                    } else if column == 0 {
                         let starts = points
                             .chunks_exact(columns.len())
                             .rev()

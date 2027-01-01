@@ -130,3 +130,44 @@ m4 b a vdd vdd p w=.5u l=0.18u
         }
     }
 }
+
+#[test]
+fn nested_sram_read_releases_hints_at_every_supply() {
+    let cell = ".model nch nmos level=1 vto=0.35 kp=300u lambda=0.05
+.model pch pmos level=1 vto=-0.35 kp=100u lambda=0.05
+vdd vdd 0 1.2
+vbl bl 0 1.2
+vblb blb 0 1.2
+vwl wl 0 1.2
+m1 q qb 0 0 nch w=0.3u l=0.13u
+m2 q qb vdd vdd pch w=0.15u l=0.13u
+m3 qb q 0 0 nch w=0.3u l=0.13u
+m4 qb q vdd vdd pch w=0.15u l=0.13u
+m5 bl wl q 0 nch w=0.3u l=0.13u
+m6 blb wl qb 0 nch w=0.3u l=0.13u";
+    for outer in ["0.8 1.2 0.2", "1.2 0.8 -0.2"] {
+        for (hints, probes) in [
+            ("v(q)=1.2 v(qb)=0", "v(q),v(qb)"),
+            ("v(qb)=1.2 v(q)=0", "v(qb),v(q)"),
+        ] {
+            let cards = format!("{cell}\n.nodeset {hints}\n.dc vbl 1.2 1.18 -0.01 vdd {outer}");
+            let rows = dc(&cards, probes);
+            assert_eq!(rows.len(), 9);
+            for row in rows.iter().step_by(3) {
+                // Both bit lines equal. The lowest supply has a single
+                // symmetric state. The other two match independent reads.
+                let (high, low) = if row[0] < 0.9 {
+                    (0.6, 0.6)
+                } else if row[0] < 1.1 {
+                    (1., 0.306186)
+                } else {
+                    (1.2, 0.254028)
+                };
+                assert!(
+                    (row[2] - high).abs() < 1e-6 && (row[3] - low).abs() < 1e-6,
+                    "{row:?}"
+                );
+            }
+        }
+    }
+}
