@@ -281,6 +281,149 @@ impl Network {
         })
     }
 
+    // Ground declarations that never occurred as bare nodes are discarded
+    // by the first import. Recover them only for otherwise unbound taps,
+    // using the same SPEF lexer, name map and free-format record reader.
+    fn tap_grounds(path: &std::path::Path, missing: &[(u32, &str)]) -> Result<BTreeSet<String>> {
+        let mut reader = crate::source_text::SourceText::load(path)?;
+        let mut lexer = super::SpefLexer::default();
+        let mut record = super::SpefRecord::default();
+        let mut spef = super::Spef::default();
+        let mut header = Self::default();
+        let mut line = String::new();
+        let mut in_net = false;
+        let mut recognized = path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("spef"));
+        'lines: for number in 1.. {
+            line.clear();
+            if reader.read_line(&mut line, u64::MAX)? == 0 {
+                break;
+            }
+            let mut rest = line.trim();
+            while let Some((token, start)) = lexer.next(&mut rest, number, &spef, None) {
+                if !recognized {
+                    if !token.eq_ignore_ascii_case("*SPEF") {
+                        return Ok(BTreeSet::new());
+                    }
+                    recognized = true;
+                }
+                if in_net {
+                    in_net = !token.eq_ignore_ascii_case("*END");
+                } else if token.eq_ignore_ascii_case("*D_NET") {
+                    if record.len != 0 {
+                        record.consume(record.len, &mut spef, &mut header, path)?;
+                        // Usually all grounds are in the header. Skip RC bodies
+                        // if we still need a later declaration.
+                        if missing
+                            .iter()
+                            .all(|&(_, root)| header.spef_grounds.contains(root))
+                        {
+                            break 'lines;
+                        }
+                    }
+                    in_net = true;
+                } else {
+                    record.push(&token, start, &mut spef, &mut header, path)?;
+                }
+            }
+        }
+        if record.len != 0 {
+            record.consume(record.len, &mut spef, &mut header, path)?;
+        }
+        Ok(header.spef_grounds)
+    }
+
+    // Only numeric, capacitor-only taps of omitted nets can be collapsed.
+    // Wait for late blocks, pins, shorts and resistors before deciding.
+    pub(super) fn bind_partial_taps(
+        &mut self,
+        path: &std::path::Path,
+        cards: &crate::cards::Cards,
+    ) -> Result<()> {
+        let mut taps = BTreeMap::new();
+        for &(a, b, value) in &self.capacitors {
+            if a == b || value == 0. {
+                continue;
+            }
+            for id in [a, b] {
+                let name = self.names.name(id);
+                let Some((root, index)) = name.rsplit_once(self.delimiter()) else {
+                    continue;
+                };
+                if !root.is_empty()
+                    && !index.is_empty()
+                    && index.bytes().all(|c| c.is_ascii_digit())
+                    && !self.defined.0.contains_key(root)
+                    && !self.defined.0.contains_key(name)
+                    && !self.ports.contains(&id)
+                {
+                    taps.insert(id, root);
+                }
+            }
+        }
+        if taps.is_empty() {
+            return Ok(());
+        }
+        for (a, b) in self
+            .resistors
+            .iter()
+            .map(|&(a, b, _)| (a, b))
+            .chain(self.boundary_shorts.iter().copied())
+        {
+            taps.remove(&a);
+            taps.remove(&b);
+        }
+        for &id in self.aliases.values() {
+            taps.remove(&id);
+        }
+        if taps.is_empty() {
+            return Ok(());
+        }
+        let host = crate::front::Template::new(cards, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let nodes = host.terminal_names()?;
+        let divider = self.divider.unwrap_or('/');
+        let terminal = |name: &str| {
+            let flat = component(name, divider);
+            if name.starts_with('x') && self.divider.is_some() {
+                let path = hierarchy_path(name, divider);
+                if nodes.contains_key(&path) {
+                    return Some(path.into_owned());
+                }
+            }
+            nodes.contains_key(&flat).then(|| flat.into_owned())
+        };
+        let mut missing = Vec::new();
+        for (id, root) in taps {
+            let name = self.names.name(id);
+            let target = if let Some(exact) = terminal(name) {
+                exact
+            } else if self.ground_net(root) {
+                "0".into()
+            } else if let Some(node) = terminal(root) {
+                node
+            } else {
+                missing.push((id, root));
+                continue;
+            };
+            // Preserve physical tap IDs for provenance. Stamping and RC
+            // export both consume these canonical circuit names.
+            self.circuit_aliases.insert(id, target);
+        }
+        if !missing.is_empty() {
+            let grounds = Self::tap_grounds(path, &missing)?;
+            for (id, root) in missing {
+                if !grounds.contains(root) {
+                    return Err(format!("unbound extraction net {}", self.names.name(id)).into());
+                }
+                self.circuit_aliases.insert(id, "0".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_literal_endpoints(&mut self, cards: &crate::cards::Cards) -> Result<()> {
         let mut candidates: BTreeMap<_, _> = self
             .implicit_paths()
@@ -1067,6 +1210,115 @@ mod tests {
             let err = nodes(pin).unwrap_err();
             assert!(err.to_string().contains("unknown extraction pin"), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_coupling_taps_load_the_host_or_ground_like_bare_nets() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("cc.sp");
+        std::fs::write(
+            &host,
+            "* partial load\nV1 in 0 dc 0 ac 1\nVagg agg 0 0\nRl out 0 1meg\n.end",
+        )?;
+        let spef = |metadata: &str, plates: &str| {
+            format!(
+                "*DIVIDER /\n*C_UNIT 1 PF\n*R_UNIT 1 KOHM\n{metadata}\n\
+                     *D_NET out 1\n*CAP\n1 {plates} 1\n*RES\n1 in out 1\n*END\n"
+            )
+        };
+        for (ext, text, target) in [
+            ("spef", spef("*DELIMITER :", "out agg:7"), "agg"),
+            ("spef", spef("*GROUND_NETS VSS", "out VSS:3"), "0"),
+            ("spef", spef("", "out VSS:3") + "*GROUND_NETS VSS", "0"),
+            (
+                "spef",
+                spef("*DELIMITER |\n*NAME_MAP\n*2 AGG", "*2|17 out"),
+                "agg",
+            ),
+            (
+                "spef",
+                spef("*NAME_MAP\n*2 VSS\n*GROUND_NETS *2", "out *2:7"),
+                "0",
+            ),
+            (
+                "dspf",
+                "*|DELIMITER :\n*|NET out 1p\nR1 in out 1k\nC2 out agg:7 1p".into(),
+                "agg",
+            ),
+            (
+                "dspf",
+                "*|DELIMITER :\n*|GROUND_NET vss\nR1 in out 1k\nC2 out vss:3 1p".into(),
+                "0",
+            ),
+        ] {
+            let path = dir.0.join(format!("cc.{ext}"));
+            std::fs::write(&path, &text)?;
+            let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+            let deck = crate::deck::load_deck(&host, &flags)?;
+            let (a, b, _) = deck
+                .parasitics
+                .as_ref()
+                .unwrap()
+                .capacitances()
+                .next()
+                .unwrap();
+            assert_eq!(if a == "out" { b } else { a }, target, "{text}");
+            let circuit = deck.circuit()?;
+            let out = circuit.node("out").unwrap().0;
+            let gain = circuit.map_ac_frequencies(
+                &[1e9],
+                None,
+                1,
+                &zams_solve::linear::Backend::Auto,
+                |p| p.x[out].abs(),
+            )?[0];
+            // 1 / |1 + R/Rload + j*omega*R*C| at 1 GHz.
+            assert!(
+                (gain - 1. / 1.001_f64.hypot(std::f64::consts::TAU)).abs() < 1e-13,
+                "{text}: {gain}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_taps_preserve_explicit_connections_and_reject_missing_hosts() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("cc.sp");
+        std::fs::write(
+            &host,
+            "* host\nV1 out 0 1\nVagg agg 0 0\nRret vss 0 10\nRtap agg:9 0 50\n.end",
+        )?;
+        let path = dir.0.join("cc.spef");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        let load = |name: &str, extra: &str| -> Result<_> {
+            std::fs::write(
+                &path,
+                format!(
+                    "*DELIMITER :\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n*GROUND_NETS VSS\n\
+                *D_NET out 1\n*CAP\n1 out {name} 1\n*END\n{extra}"
+                ),
+            )?;
+            crate::deck::load_deck(&host, &flags)
+        };
+        for (name, extra, target) in [
+            (
+                "agg:7",
+                "*D_NET agg 1\n*CAP\n1 agg:7 out 1\n*RES\n1 agg agg:7 1\n*END",
+                "agg:7",
+            ),
+            ("agg:9", "", "agg:9"),
+            ("vss:3", "", "vss"),
+        ] {
+            let deck = load(name, extra)?;
+            let caps: Vec<_> = deck.parasitics.as_ref().unwrap().capacitances().collect();
+            assert_eq!(caps, [("out", target, 1e-12)]);
+        }
+        let err = load("missing:7", "")
+            .and_then(|deck| deck.circuit())
+            .expect_err("missing host");
+        assert!(err.to_string().contains("missing:7"), "{err}");
         Ok(())
     }
 

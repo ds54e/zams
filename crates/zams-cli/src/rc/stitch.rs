@@ -65,6 +65,7 @@ impl Network {
         cards: &Cards,
     ) -> Result<()> {
         self.bind_literal_endpoints(cards)?;
+        self.bind_partial_taps(path, cards)?;
         let warn = |code: &str, message: &str| {
             let text = format!("{}: {message}", path.display());
             if outcome::json() {
