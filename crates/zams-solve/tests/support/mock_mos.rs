@@ -28,6 +28,10 @@ pub fn compile_mock(model: &str) -> PathBuf {
             flags.extend(["-DFAMILY=3", "-DHV6"]);
             root.join("../zams-osdi/tests/osdi_mock/mock_family.c")
         }
+        "mx_bypass" => {
+            flags.push("-DMX_BYPASS_FIXTURE");
+            root.join("../zams-osdi/tests/osdi_mock/mock_mos4.c")
+        }
         "bsim_cutoff" => {
             flags.push("-DCUTOFF_GMIN=1e-12");
             root.join("../zams-osdi/tests/osdi_mock/mock_bsim.c")

@@ -8,6 +8,16 @@
 #define WIDTH_PARAM "w"
 #define DEFAULT_WIDTH 1e-6
 #endif
+#ifdef MX_BYPASS_FIXTURE
+// Expose the collapsed node and selector used by the MX eligibility check.
+#undef MODEL_NAME
+#define MODEL_NAME "bsim4_ecl"
+#define INTERNAL_NODE "bi"
+#define MODE_PARAM "igcmod"
+#else
+#define INTERNAL_NODE "di"
+#define MODE_PARAM "stateful_mode"
+#endif
 #define N 5
 #define T 4
 #define HAS_CHARGE 1
@@ -27,10 +37,10 @@ MOCK_EXPORT OsdiLimFunction OSDI_LIM_TABLE[]={{"fetlim",1,NULL},{"limvds",0,NULL
 MOCK_EXPORT uint32_t OSDI_LIM_TABLE_LEN=2;
 typedef double (*Fetlim)(bool,bool*,double,double,double);
 
-static char *node_names[]={"d","g","s","b","di"};
+static char *node_names[]={"d","g","s","b",INTERNAL_NODE};
 static OsdiParamOpvar params[]={
     PARAM("rd",PARA_KIND_INST,PARA_TY_REAL),
-    PARAM("stateful_mode",PARA_KIND_INST,PARA_TY_INT),
+    PARAM(MODE_PARAM,PARA_KIND_INST,PARA_TY_INT),
     PARAM(WIDTH_PARAM,PARA_KIND_INST,PARA_TY_REAL),
     PARAM("l",PARA_KIND_INST,PARA_TY_REAL),
     PARAM("delvto",PARA_KIND_INST,PARA_TY_REAL),

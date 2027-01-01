@@ -165,7 +165,20 @@ impl SpiceDeck {
         };
         let mut sources = Vec::new();
         let mut instances = Vec::new();
-        let mut native = 0;
+        // The builder records the exact recipe slot for each flattened name.
+        // Keep card ordinals for AC metadata and skip the map for source-only edits.
+        let slots = std::cell::LazyCell::new(|| {
+            root.core
+                .sens_devices
+                .ordinary()
+                .iter()
+                .filter_map(|(name, device)| match device {
+                    super::sens::Device::Osdi(index) => Some((name.as_str(), *index)),
+                    _ => None,
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let mut native_count = 0;
         for (i, (a, b)) in self.elements().iter().zip(other.elements()).enumerate() {
             let ac = |x: Complex64| (x.re.to_bits(), x.im.to_bits());
             let polar = |d: &Self| d.ac_polar(i).map(|(x, y)| (x.to_bits(), y.to_bits()));
@@ -179,8 +192,7 @@ impl SpiceDeck {
             if matches!(a.kind, 'm' | 'n') {
                 let model = self.models.get(a.args.first()?)?;
                 if a.kind == 'n' || !model.is_mos1() {
-                    let index = native;
-                    native += 1;
+                    native_count += 1;
                     if a.args == b.args {
                         continue;
                     }
@@ -188,6 +200,7 @@ impl SpiceDeck {
                     // Exclude translated geometry, model-scope selectors and
                     // temperature overrides. The original recipe must contain
                     // exactly the assignments we saw in the resolved card.
+                    let &index = slots.get(a.name.as_str())?;
                     let recipe = &root.core.recipes.get(index)?.0;
                     if self.options.contains_key("scale")
                         || model.model_type.eq_ignore_ascii_case("bsimcmg_va")
@@ -223,7 +236,7 @@ impl SpiceDeck {
                 sources.push((a.name.as_str(), dc(&b.args)?));
             }
         }
-        if native != root.core.recipes.len() {
+        if native_count != root.core.recipes.len() {
             return None;
         }
         root.sweep_worker(&sources, &instances).ok()

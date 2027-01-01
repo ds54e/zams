@@ -72,12 +72,8 @@ pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
 }
 
 pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: bool) -> Result<()> {
-    let native = deck
-        .elements()
-        .iter()
-        .filter(|e| matches!(e.kind, 'm' | 'n'));
-    for (instance, e) in native.enumerate() {
-        let mut arena = circuit.osdi_probe_arena(instance)?;
+    for (instance, _, e) in deck.osdi_assembly() {
+        let mut arena = circuit.osdi_probe_arena(instance.index())?;
         let capability = arena.noise_capability();
         if capability == zams_osdi::NoiseCapability::WhiteOnly {
             continue;
@@ -492,6 +488,41 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_noise_diagnostic_names_the_colored_instance_in_unsorted_decks() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
+        for name in ["mos4", "compat"] {
+            crate::native_fixture::compile(
+                &fixtures.join(format!("mock_{name}.c")),
+                &dir.0.join(format!("{name}.osdi")),
+                &[],
+            );
+        }
+        let path = dir.0.join("noise.sp");
+        std::fs::write(
+            &path,
+            "mixed noise
+pre_osdi ./mos4.osdi ./compat.osdi
+.model colored resistor
+.model quiet mos4
+N9 d 0 colored
+N10 d g 0 0 quiet
+Vg g 0 1
+.end",
+        )?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        let circuit = deck.circuit()?;
+        for transient in [false, true] {
+            let err = validate_native(&deck, &circuit, transient)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("n9:") && err.contains("colored"), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn mixed_ports_keep_their_series_and_norton_noise_in_both_orders() -> Result<()> {

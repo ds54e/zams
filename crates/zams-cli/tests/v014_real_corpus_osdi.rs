@@ -42,17 +42,21 @@ pub fn export() -> Result<()> {
 
     let names: Vec<_> = args.collect();
     let signals: Vec<_> = names.iter().map(String::as_str).collect();
+    // ngspice prefixes flattened paths with the device letter.
+    let native: Vec<_> = deck
+        .assembly_order()
+        .into_iter()
+        .filter(|(_, e)| deck::osdi_instance(&deck, e))
+        .map(|(_, e)| format!("{}.{}", e.kind, e.name))
+        .collect();
     for &label in &signals {
         let probe = Observable::parse(label)?;
         let Observable::Device { device, param } = &probe else {
             panic!("{label}")
         };
-        // ngspice prefixes flattened paths with the device letter.
-        let index = deck
-            .elements()
+        let index = native
             .iter()
-            .filter(|e| deck::osdi_instance(&deck, e))
-            .position(|e| format!("{}.{}", e.kind, e.name).eq_ignore_ascii_case(device))
+            .position(|name| name.eq_ignore_ascii_case(device))
             .unwrap_or_else(|| panic!("missing instance {device}"));
         let model = circuit.osdi_model_info(index).unwrap();
         let descriptor = if device.starts_with("n.") {
@@ -336,12 +340,13 @@ mod live {
         for file in includes {
             sky.push_str(&format!(".include \"{}\"\n", file.display()));
         }
+        // Reverse declaration order so the two BSIM4 probes must use assembled slots.
         sky.push_str(
             "Vd d 0 0.9
 Vg g 0 0.85
 Vdd dd 0 1.8
-Xn d g 0 0 sky130_fd_pr__nfet_01v8 w=1.15 l=.22
-Xp d g dd dd sky130_fd_pr__pfet_01v8 w=2.25 l=.22\n",
+Xp d g dd dd sky130_fd_pr__pfet_01v8 w=2.25 l=.22
+Xn d g 0 0 sky130_fd_pr__nfet_01v8 w=1.15 l=.22\n",
         );
         let ihp = format!(
             "IHP SG13G2 TT

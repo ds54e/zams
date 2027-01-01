@@ -3374,7 +3374,8 @@ impl crate::Circuit {
     ) -> std::result::Result<bool, String> {
         let mut other_osdi = false;
         let mut planar = false;
-        for (i, device) in deck.elements().iter().filter(|e| routed(e)).enumerate() {
+        let native = deck.assembly_order().into_iter().filter(|(_, e)| routed(e));
+        for (i, (_, device)) in native.enumerate() {
             if !self
                 .osdi_model_info(i)
                 .is_some_and(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"))

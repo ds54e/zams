@@ -6,6 +6,82 @@ use crate::{
 
 const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
 
+fn mock_mos_cache(fixtures: &[&str]) -> Result<crate::DeckModelCache> {
+    let mut cache = crate::DeckModelCache::default();
+    for &name in fixtures {
+        let lib = crate::CircuitBuilder::mock_osdi_library(name)?;
+        cache.register_library(std::path::Path::new(name), &lib);
+    }
+    Ok(cache)
+}
+
+#[test]
+fn replay_width_follows_assembled_m10_with_identical_nominal_devices() -> Result<()> {
+    let cache = mock_mos_cache(&["mos4"])?;
+    let build = |deck: &crate::SpiceDeck| {
+        deck.builder_with(|b, lib| cache.attach_registered(b, lib))?
+            .build()
+    };
+    let deck = |width, legacy| -> Result<_> {
+        let mut deck = crate::parse_spice_str(
+            &format!(
+                "shared sweep
+.model dut mos4
+M9 a g 0 0 dut w=1u
+Vg g 0 1 AC 1 45
+M10 b g 0 0 dut w={width}u
+Va a 0 1
+Vb b 0 1"
+            ),
+            None,
+        )?;
+        deck.libraries.push("mos4".into());
+        Ok(if legacy {
+            deck.for_legacy_checkpoint()
+        } else {
+            deck
+        })
+    };
+    for legacy in [false, true] {
+        let base = deck(1, legacy)?;
+        let target = deck(2, legacy)?;
+        let replay = base.replay_sweep_edits(&build(&base)?, &target).unwrap();
+        let expected = build(&target)?.dc(0., &Backend::Auto)?;
+        let actual = replay.dc(0., &Backend::Auto)?;
+        let [a, b] = ["va", "vb"].map(|v| replay.branch(v).unwrap().0);
+        assert_ne!(expected[a], expected[b]);
+        assert_eq!([actual[a], actual[b]], [expected[a], expected[b]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn mx_bypass_uses_the_selector_on_the_assembled_berkeley_device() -> Result<()> {
+    let cache = mock_mos_cache(&["mos4", "mx_bypass"])?;
+    for igcmod in [0, 1] {
+        let mut deck = crate::parse_spice_str(
+            &format!(
+                "mixed MX bank
+.model other mos4
+.model dut bsim4_ecl
+M9 a g 0 0 other
+Vg g 0 1
+M10 b g 0 0 dut igcmod={igcmod}"
+            ),
+            None,
+        )?;
+        deck.libraries.extend(["mos4".into(), "mx_bypass".into()]);
+        let circuit = deck
+            .builder_with(|b, lib| cache.attach_registered(b, lib))?
+            .build()?;
+        assert_eq!(
+            circuit.uses_mx_bypass(&deck, |e| e.kind == 'm').unwrap(),
+            igcmod == 0
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn backslash_keeps_the_first_spice_file_operand_pending() {
     for (directive, operand) in [
