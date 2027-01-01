@@ -251,7 +251,7 @@ jobs:
           test "$("$bin" --version | tr -d '\r')" = "zams $expected_ver"
           if [[ "$TARGET_OS" == "macos" ]]; then
             "$bin" demo
-            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --format json || true)
+            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --json || true)
             printf '%s\n' "$doctor_out" |
               jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
           fi

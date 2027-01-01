@@ -450,7 +450,7 @@ jobs:
           shasum -a 256 -c zams.sha256
           ./zams --version | grep -E '^zams [0-9]+\.[0-9]+\.[0-9]+'
           ./zams demo
-          doctor_out=$(HOME="$(mktemp -d)" ./zams pdk doctor --format json || true)
+          doctor_out=$(HOME="$(mktemp -d)" ./zams pdk doctor --json || true)
           printf '%s\n' "$doctor_out" |
             jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
 
