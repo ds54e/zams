@@ -210,8 +210,13 @@ fn bsim4_prefers_only_the_seven_native_opvars_and_falls_back_per_parameter() {
         let native = format!("ng_{param}");
         let vars = opvars(&[param, &native]);
         let resolve = |list| obs.resolve_opvar(model("BSIM4_ECL", list));
-        assert_eq!(resolve(&vars), Some(native.as_str()));
-        assert_eq!(resolve(&vars[1..]), Some(native.as_str()));
+        if param == "id" {
+            assert_eq!(resolve(&vars), Some("id"));
+            assert_eq!(resolve(&vars[1..]), None);
+        } else {
+            assert_eq!(resolve(&vars), Some(native.as_str()));
+            assert_eq!(resolve(&vars[1..]), Some(native.as_str()));
+        }
         assert_eq!(resolve(&vars[..1]), Some(param));
         assert_eq!(resolve(&[]), None);
         assert_eq!(obs.resolve_opvar(model("PSP103VA", &vars)), Some(param));
@@ -222,7 +227,7 @@ fn bsim4_prefers_only_the_seven_native_opvars_and_falls_back_per_parameter() {
     assert_eq!(gm.resolve_opvar(model("bsim4_ecl", &vars)), Some("GM"));
     let vars = opvars(&["ID", "NG_ID"]);
     let id = Observable::parse("i(@m1[id])").unwrap();
-    assert_eq!(id.resolve_opvar(model("bsim4_ecl", &vars)), Some("NG_ID"));
+    assert_eq!(id.resolve_opvar(model("bsim4_ecl", &vars)), Some("ID"));
     let branch = Observable::parse("id#branch").unwrap();
     assert_eq!(branch.resolve_opvar(model("bsim4_ecl", &vars)), None);
 }

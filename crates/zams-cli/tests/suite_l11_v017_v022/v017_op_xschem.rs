@@ -586,11 +586,11 @@ M1 d g 0 b dut w=10u l=1u
     );
     b.run(&["-b", "-r", "test.raw", "test.sp", "--raw-ascii"]);
     let raw = b.raw();
-    // ngspice 47, with a nonzero body bias so vbs and ib both test polarity.
+    // Convert ngspice 47 currents to pin polarity. Nonzero body bias tests ib.
     for (name, expected) in [
-        ("i(@m1[id])", 6.125000131e-5),
-        ("i(@m1[is])", -6.124999989e-5),
-        ("i(@m1[ib])", -1.42e-12),
+        ("i(@m1[id])", -6.125000131e-5),
+        ("i(@m1[is])", 6.124999989e-5),
+        ("i(@m1[ib])", 1.42e-12),
         ("v(@m1[vgs])", 0.8),
         ("v(@m1[vds])", 1.2),
         ("v(@m1[vbs])", -0.1),
@@ -1009,7 +1009,7 @@ M1 d g 0 0 dut w=10u l=1u nrd=1 nrs=1
     let raw = b.raw();
     assert_eq!(column(&raw, "@m1[region]"), [(2., 0.)]);
     assert!(
-        (column(&raw, "i(@m1[id])")[0].0 - 9.489645382627358e-5).abs() < 1e-10,
+        (column(&raw, "i(@m1[id])")[0].0 + 9.489645382627358e-5).abs() < 1e-10,
         "{raw}"
     );
     assert!((column(&raw, "@m1[gm]")[0].0 - 5.405946829136639e-4).abs() < 1e-10);
@@ -1097,9 +1097,16 @@ fn issue_1124_psp_pin_currents_follow_interchange_without_changing_raw_outputs()
             let (id, is) = (at("i(@m1[id])"), at("i(@m1[is])"));
             let (ide, ise) = (at("i(@m1[ide])"), at("@m1[ise]"));
             assert_eq!(at("@m1[sdint]") < 0., reversed);
-            assert_eq!((id, is), if reversed { (ise, ide) } else { (ide, ise) });
+            assert_eq!(
+                (id, is),
+                if reversed {
+                    (polarity * ise, polarity * ide)
+                } else {
+                    (polarity * ide, polarity * ise)
+                }
+            );
             // Saved MOS currents use the same polarity convention as MOS1.
-            assert!((id + polarity * at("i(vd)")).abs() < 2e-12, "{raw}");
+            assert!((id + at("i(vd)")).abs() < 2e-12, "{raw}");
             let [one, four] = ["1", "4"].map(|threads| {
                 b.run(&[
                     "op",
@@ -1834,13 +1841,10 @@ Vb b 0 0
             let meter = column(&raw, &format!("i(v{pin})"));
             assert!(currents.iter().any(|i| i.0.abs() > 1e-8), "{model} {pin}");
             if pin == 'd' {
-                assert!(currents[0].0 * if mos { 1. } else { polarity } > 0.);
+                assert!(currents[0].0 * polarity > 0.);
             }
             for (i, v) in currents.iter().zip(meter) {
-                assert!(
-                    (i.0 + if mos { polarity } else { 1. } * v.0).abs() < 1e-11,
-                    "{model} {pin} {i:?} {v:?}"
-                );
+                assert!((i.0 + v.0).abs() < 1e-11, "{model} {pin} {i:?} {v:?}");
             }
         }
     }
@@ -1877,6 +1881,74 @@ J1 d g s dut
                 (i.0 - bias).abs() < 1e-12 && (i.0 + v.0).abs() < 1e-12,
                 "{pin} {bias} {i:?} {v:?}"
             );
+        }
+    }
+}
+
+// G-INV-3. Check each device independently, including tied source and bulk.
+// Opposite errors on complementary devices must never cancel in this test.
+#[test]
+fn per_device_terminal_kcl_and_drain_orientation() {
+    for (model, library) in [
+        ("level=1 vto=SIGN0.4 kp=50u", None),
+        ("level=54 version=4.8 toxe=2e-9 vth0=SIGN0.4", None),
+        (
+            "level=54 version=4.8 toxe=2e-9 vth0=SIGN0.4",
+            Some("bsim4_ecl.osdi"),
+        ),
+        ("type=SIGN1", Some("psp103.osdi")),
+    ] {
+        let path = library.map(|name| osdi_dir::osdi_dir().join("osdi").join(name));
+        if path.as_ref().is_some_and(|p| !p.is_file()) {
+            continue;
+        }
+        let card = |kind, sign: &str| {
+            let ty = if model.starts_with("type") {
+                "psp103va"
+            } else {
+                kind
+            };
+            format!(".model {kind} {ty} {}", model.replace("SIGN", sign))
+        };
+        for analysis in [".op", ".dc vp 0.3 0.4 0.1", ".tran 1n 2n"] {
+            let b = Bench::new(&format!(
+                "{}
+{}
+Vdd vdd 0 1
+Vn dn 0 0.7
+Vp dp 0 0.3
+Mn dn vdd 0 0 nmos w=2u l=0.13u
+Mp dp 0 vdd vdd pmos w=2u l=0.13u
+.option savecurrents
+{analysis}",
+                card("nmos", ""),
+                card("pmos", "-")
+            ));
+            let mut args = vec!["-b", "-r", "test.raw", "test.sp", "--raw-ascii"];
+            if let Some(path) = &path {
+                args.extend(["--osdi", path.to_str().unwrap()]);
+            }
+            b.run(&args);
+            let raw = b.raw();
+            for (device, sign) in [("p", -1.), ("n", 1.)] {
+                let pins = ["id", "ig", "is", "ib"]
+                    .map(|pin| column(&raw, &format!("i(@m{device}[{pin}])")));
+                for (i, (supply, _)) in column(&raw, &format!("i(v{device})"))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let currents = pins.each_ref().map(|pin| pin[i].0);
+                    let id = currents[0];
+                    assert!(
+                        sign * id > 1e-6 && (id + supply).abs() < 2e-11,
+                        "{model} {analysis} {device} {currents:?} {supply}"
+                    );
+                    assert!(
+                        currents.iter().sum::<f64>().abs() < 2e-11,
+                        "{model} {analysis} {device} {currents:?}"
+                    );
+                }
+            }
         }
     }
 }

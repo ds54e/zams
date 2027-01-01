@@ -123,7 +123,7 @@ impl OsdiArena {
     }
 
     // PSP reports active-channel order and already includes its own MULT.
-    // Only the simulator multiplier is missing from each pin output.
+    // Convert its normalized currents to physical polarity at every pin.
     pub(super) fn psp_pin_current(&mut self, pin: &str) -> Result<f64> {
         let native = match pin {
             "ig" => "ige",
@@ -141,10 +141,11 @@ impl OsdiArena {
             _ => return Err(OsdiError::UnknownParam(pin.into())),
         };
         let copies = self.get_real_param(ParamScope::Instance, "$mfactor")?;
-        Ok(self.get_opvar(native)? * copies)
+        let sign = f64::from(self.get_int_param(ParamScope::Model, "type")?);
+        Ok(sign * self.get_opvar(native)? * copies)
     }
 
-    pub(super) fn mos_currents(&mut self, bias: &[f64], time: f64) -> Result<[f64; 4]> {
+    pub(super) fn mos_currents(&mut self, bias: &[f64], time: f64, flags: u32) -> Result<[f64; 4]> {
         let roles = self.lib.mos_roles(&self.model().name)?;
         self.separate_pins(bias, |a, v| {
             let rows = roles
@@ -153,8 +154,8 @@ impl OsdiArena {
             if rows.iter().any(|&row| row >= a.active_nodes()) {
                 return Err(invalid("collapsed MOS current terminal"));
             }
-            let dc = a.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
-            Ok(rows.map(|row| dc.f[row]))
+            let stamp = a.eval(v, time, flags)?;
+            Ok(rows.map(|row| stamp.f[row]))
         })
     }
 

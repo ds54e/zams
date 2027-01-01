@@ -3334,7 +3334,7 @@ impl Circuit {
     }
 
     /// Sample instantaneous operating-point outputs at the supplied print time.
-    /// PSP103 pin saves include all copies and follow the model polarity convention.
+    /// PSP103 pin saves include all copies and are positive into the device.
     pub fn opvars_at<const N: usize>(
         &self,
         instance: usize,

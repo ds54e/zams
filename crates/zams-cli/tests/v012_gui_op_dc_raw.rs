@@ -491,7 +491,7 @@ N1 d g 0 b dut w=2u l=500n
             assert_eq!(v(vgs), -v(0));
             assert_eq!(v(vds), -v(1));
             assert_eq!(v(vbs), -0.15);
-            assert!(v(id) > 0. && v(cgg) > 0. && v(cgso) > v(cgdo) && v(cgdo) > 0.);
+            assert!(v(id) < 0. && v(cgg) > 0. && v(cgso) > v(cgdo) && v(cgdo) > 0.);
         }
         assert_ne!(plot.rows[0][id], plot.rows[2][id]);
         Ok(())

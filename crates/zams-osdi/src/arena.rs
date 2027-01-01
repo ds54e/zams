@@ -2534,8 +2534,7 @@ impl OsdiArena {
 
     /// Instantaneous operating-point outputs at a frozen bias and sample time.
     /// A time selects transient laws. Use SavedBias::Dc for a saved DC row.
-    /// PSP103 pin saves follow the model polarity convention. Use `dc_opvars`
-    /// for signed physical pin currents from the DC stamp.
+    /// MOS pin currents are positive into the device.
     pub fn opvars_at<const N: usize>(
         &mut self,
         v: &[f64],
@@ -2580,7 +2579,7 @@ impl OsdiArena {
                 .any(|name| pins.contains(name) && !self.model().outputs.contains_key(*name))
             && self.lib.mos_roles(&self.model().name).is_ok()
         {
-            Some(self.mos_currents(v, time)?)
+            Some(self.mos_currents(v, time, flags)?)
         } else {
             None
         };

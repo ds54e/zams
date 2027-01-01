@@ -294,10 +294,10 @@ impl MosProbe {
         let overdrive = point.vov.ok_or("missing MOS1 overdrive")?;
         for (i, key) in &self.fields {
             out[*i] = match key.as_str() {
-                "id" | "ids" => sign * currents[0],
-                "ig" => sign * currents[1],
-                "is" => sign * currents[2],
-                "ib" => sign * currents[3],
+                "id" | "ids" => currents[0],
+                "ig" => currents[1],
+                "is" => currents[2],
+                "ib" => currents[3],
                 "gm" => sample.channel_gm,
                 "gds" => sample.channel_gds,
                 "cgg" => point.caps.cgg()?,

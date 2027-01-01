@@ -58,8 +58,8 @@ For MOS1, BSIM and PSP devices, look for `i(@m1[id])`, `i(@m1[ig])`,
 prefix, for example `i(@m.x1.xm1.msky130_fd_pr__nfet_01v8[id])`.
 An explicit save of the same current adds only one column.
 
-Built-in BSIM4 reports signed currents into the four external pins in
-operating-point and DC sweep output. This includes any access resistances.
+MOS1, built-in and OSDI BSIM4, and PSP103 report positive current into
+each external pin for both NMOS and PMOS. BSIM4 includes access resistances.
 
 Spectre `options currents=all` includes the same four MOS1 terminal currents in operating-point and DC sweep output. Use `save M1:d` or `save M1:1` to select the drain. Transient device saves include only the instantaneous drain current because the other terminal currents require charge history.
 
@@ -81,13 +81,12 @@ If the solution includes private nodes that public probes cannot cover,
 verification omits implicit MOS currents with a warning and rejects explicit
 device outputs that need those nodes.
 
-MOS1 reports polarity-normalized terminal currents and `vgs`, `vds` and
+MOS1 reports polarity-normalized `vgs`, `vds` and
 `vbs` as in ngspice. Its signed `vth` and `vdsat` include temperature and
 body bias.
 
-PSP103 uses the same polarity convention for saved `id` and `is`. These
-follow the drain and source pins in the netlist. Direct requests for `ide`
-and `ise` return the model's active drain and source values. When `sdint`
+PSP103 saves `id` and `is` in netlist pin order. Direct requests for `ide`
+and `ise` return the model's polarity-normalized active drain and source values. When `sdint`
 is negative, the model has interchanged those terminals.
 
 For SPICE level 1 cards, the CLI uses Meyer differential gate capacitances

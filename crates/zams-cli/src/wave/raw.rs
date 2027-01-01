@@ -611,10 +611,12 @@ impl Observable {
                 .find(|v| v.name.eq_ignore_ascii_case(name))
                 .map(|v| v.name.as_str())
         };
+        // Berkeley id is the physical drain residual. Its ng_id alias
+        // reports normalized channel current and must remain opt-in.
         if ModelFamily::classify(model.name) == ModelFamily::Bsim4Ecl
             && matches!(
                 param.as_str(),
-                "id" | "vgs" | "vds" | "vbs" | "cgg" | "cgso" | "cgdo"
+                "vgs" | "vds" | "vbs" | "cgg" | "cgso" | "cgdo"
             )
         {
             if let Some(native) = find(&format!("ng_{param}")) {

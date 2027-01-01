@@ -33,18 +33,10 @@ impl Circuit {
             .map(TerminalDevice::Mos1)
     }
 
-    /// Only MOS1 probes use model polarity. JFET bias and transient
-    /// probes both publish current into the physical pin.
-    /// The terminal history itself always retains the physical KCL sign.
+    /// Bias and transient probes both use the physical KCL sign, including
+    /// displacement current for P-channel devices.
     pub fn terminal_probe_sign(&self, device: TerminalDevice) -> Option<f64> {
-        match device {
-            TerminalDevice::Mos1(i) => match &self.core.sens_devices.non_passives().get(i)?.1 {
-                sens::Device::Mos1(m, ..) => Some(m.sign()),
-                _ => None,
-            },
-            TerminalDevice::Jfet(i) => self.core.jfets.get(i).map(|_| 1.),
-            _ => Some(1.),
-        }
+        self.pin_count(device).map(|_| 1.)
     }
 
     pub(crate) fn pin_count(&self, device: TerminalDevice) -> Option<usize> {
