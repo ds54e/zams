@@ -447,9 +447,11 @@ impl Circuit {
         let c = &self.core;
         // Only use the cut for known, current-conserving terminal stamps.
         if rails.is_empty()
-            || self.has_storage()
             || self.traits().osdi
-            || c.devices.len() != c.bjts.len() + c.mos1_group.len()
+            || c.devices.len() != c.bjts.len() + c.mos1_group.len() + c.diode_charge_count
+            || c.devices
+                .iter()
+                .any(|d| d.0.has_nonlinear_charge() && !d.0.charge_conserving_terminals())
             || c.controlled_sources != 0
             || !c.numerical_shunts.is_empty()
         {
@@ -473,17 +475,22 @@ impl Circuit {
                 sets.join(p.0.min(ground), n.0.min(ground));
             }
         }
+        // A floating capacitor transfers current within the component.
+        // Include both plates, even for device charge with no DC path.
+        // A plate at ground is a real return and vetoes the cut.
         self.visit_connections(|stamp, pins| {
+            if matches!(stamp, Stamp::Linear(_)) {
+                return;
+            }
             let mut first = None;
             for (row, &pin) in pins.iter().enumerate() {
-                match stamp {
-                    Stamp::Linear(_) => return,
-                    Stamp::Device(i)
-                        if !(0..pins.len()).any(|j| c.devices[i].0.resist_entry(row, j)) =>
+                if let Stamp::Device(i) = stamp {
+                    let dev = &c.devices[i].0;
+                    if !(0..pins.len())
+                        .any(|j| dev.resist_entry(row, j) || dev.charge_entry(row, j))
                     {
-                        continue
+                        continue;
                     }
-                    _ => {}
                 }
                 let index = pin.0.min(ground);
                 sets.join(*first.get_or_insert(index), index);

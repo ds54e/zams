@@ -694,3 +694,15 @@ fn issue_2273_quadrature_follows_the_loaded_source() -> crate::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_2308_only_floating_storage_cancels_in_the_return() -> crate::Result<()> {
+    for (plate, grounded) in [("ref", false), ("0", true)] {
+        let c = crate::parse_netlist(&format!(
+            "Vm ref 0 0\nD1 a ref dm\nR1 a b 1k\nC1 b {plate} 1u\n.model dm d"
+        ))?;
+        let rows = c.prescribed_current_rows();
+        assert_eq!(rows.len(), usize::from(grounded));
+    }
+    Ok(())
+}

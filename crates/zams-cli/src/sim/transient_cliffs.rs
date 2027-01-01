@@ -82,3 +82,46 @@ D1 c vee dm
     }
     Ok(())
 }
+
+#[test]
+fn issue_2308_ammeter_as_only_ground_tie() -> Result<()> {
+    let amp = "common-source stage, all supplies referred to vee
+.model nm nmos level=1 vto=0.5 kp=200u
+Vcc vcc vee 5
+Vin in vee sin(2.5 1 100k)
+M2 d in vee vee nm w=10u l=1u
+R2 vcc d 1k
+Vss vee 0 0
+.tran 20n 20u
+.meas tran v avg v(d,vee)
+.end";
+    let control = amp.replace("Vss vee 0 0", "Rss vee 0 1m");
+    let reference = transient(&control, "v(d,vee)", 1100)?;
+    assert!((reference - 2.0153982246333744).abs() < 1e-10);
+    let value = transient(amp, "v(d,vee),i(Vss)", 1100)?;
+    assert!((value - reference).abs() < 1e-7, "{value}");
+
+    for (stop, limit, volts) in [("1m", 400, 98.564744), ("10m", 1100, 306.827982)] {
+        let deck = format!(
+            "mains bridge, DC minus tied to ground through a 0 V source
+V1 l n sin(0 325 50)
+D1 l p d
+D2 n p d
+D3 m l d
+D4 m n d
+C1 p m 470u
+R1 p m 200
+Vm m 0 0
+.model d d
+.tran 20u {stop}
+.meas tran v find v(p,m) at={stop}
+.end"
+        );
+        let control = deck.replace("Vm m 0 0", "Rm m 0 1m");
+        let reference = transient(&control, "v(p,m)", limit)?;
+        assert!((reference - volts).abs() < 1e-6);
+        let value = transient(&deck, "v(p,m),i(Vm)", limit)?;
+        assert!((value - reference).abs() < 1e-6, "{value} vs {reference}");
+    }
+    Ok(())
+}
