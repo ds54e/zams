@@ -15,6 +15,7 @@
 
 use crate::adjoint::{factor, PencilLu, StageCsc};
 use crate::checkpoint_sens::MosPartial;
+use crate::device::MeyerGate;
 use crate::linear::Backend;
 use crate::sparse_lu::{ComplexGpLu, GpLu, SparseLuBackend};
 use crate::{
@@ -173,7 +174,7 @@ impl LdoSpec<'_> {
         // fixed nonlinear stamp would also invalidate the bias derivative.
         let (sources, drives) = c.xf_drives();
         let mut allowed = ActiveStampSummary {
-            devices: c.mos_models().count(),
+            devices: c.mos_models().count() + c.meyer_gates().count(),
             ..Default::default()
         };
         let mut input = None;
@@ -211,11 +212,10 @@ impl LdoSpec<'_> {
         }
         if c.passive_linear_decomposition().active != allowed
             || c.mos_models().any(|m| !m.ac_charge_integrable())
-            || c.has_meyer_gates()
             || c.max_source_frequency() != 0.
         {
             return Err(error(
-                "unsupported LDO device, expected R, C, DC sources and charge-based MOS1",
+                "unsupported LDO device, expected R, C, DC sources and MOS1",
             ));
         }
         c.check_checkpointed_adjoint()?;
@@ -239,6 +239,8 @@ struct Sample<'a> {
 struct MosAxis<'a> {
     model: &'a Mos1,
     partial: MosPartial,
+    gate: Option<&'a MeyerGate>,
+    field: String,
     process: Option<&'static str>,
 }
 
@@ -255,13 +257,13 @@ impl<'a> Axis<'a> {
     fn bind(c: &'a Circuit, name: &str, load: &str) -> Result<(Self, f64)> {
         let key = name.to_ascii_lowercase();
         if let Some((device, field)) = key.rsplit_once('.') {
-            if let Some(model) = c.mos1_instance(device) {
+            if let Some((model, gate)) = c.mos1_with_gate(device) {
                 let field = match field {
                     "vth0" | "vt0" => "vto",
                     "w" | "l" | "vto" | "kp" | "lambda" | "cox" | "cgdo" | "cgso" | "cgbo" => field,
                     _ => return Err(error(format!("unsupported LDO MOS1 parameter {name}"))),
                 };
-                let partial = MosPartial::new(model, None, field, model.multiplier)
+                let partial = MosPartial::new(model, gate, field, model.multiplier)
                     .ok_or_else(|| error(format!("unknown LDO parameter {name}")))?;
                 let nominal = partial.nominal;
                 let process = match field {
@@ -273,6 +275,8 @@ impl<'a> Axis<'a> {
                     Self::Mos(Box::new(MosAxis {
                         model,
                         partial,
+                        gate,
+                        field: field.to_owned(),
                         process,
                     })),
                     nominal,
@@ -305,13 +309,19 @@ impl<'a> Axis<'a> {
                 let mut stamp = LocalStamp::default();
                 let mut sum = 0.;
                 for s in samples {
-                    // The supported MOS charge law is identical in DC and transient.
-                    m.partial.evaluate(0., s.x, 0, &mut stamp);
-                    for (i, row) in m.model.terminals.iter().enumerate() {
-                        if *row != GROUND {
-                            let (wf, wq) = s.weights[row.0];
-                            sum += wf * stamp.f[i] + wq * stamp.q[i];
+                    let mut add = |nodes: &[Node], stamp: &LocalStamp| {
+                        for (i, &row) in nodes.iter().enumerate() {
+                            if row != GROUND {
+                                let (wf, wq) = s.weights[row.0];
+                                sum += wf * stamp.f[i] + wq * stamp.q[i];
+                            }
                         }
+                    };
+                    m.partial.evaluate(0., s.x, 0, &mut stamp);
+                    add(&m.model.terminals, &stamp);
+                    if let Some(gate) = m.gate {
+                        gate.partial(&m.field, s.x, &mut stamp);
+                        add(&gate.nodes, &stamp);
                     }
                 }
                 Ok(sum)
@@ -322,46 +332,54 @@ impl<'a> Axis<'a> {
 
 // Precompute each non-ground terminal's exact mixed derivative at the OP.
 // Aliased terminals (e.g. body tied to source) contribute separately.
-struct Curvature {
-    nodes: [Node; 4],
+struct Curvature<'a> {
+    nodes: &'a [Node],
     bias_node: Node,
     stamp: LocalStamp,
 }
 
-fn curvature(c: &Circuit, x: &[f64]) -> Result<Vec<Curvature>> {
+fn curvature<'a>(c: &'a Circuit, x: &[f64]) -> Result<Vec<Curvature<'a>>> {
     let mut result = Vec::new();
-    for mos in c.mos_models() {
-        let local = mos.terminals.map(|node| voltage(x, node));
-        mos.check_ac_bias(&local)?;
-        for (i, bias_node) in mos.terminals.into_iter().enumerate() {
+    let mut append = |device: &'a dyn DeviceEval| -> Result<()> {
+        let nodes = device.nodes();
+        let local: Vec<_> = nodes.iter().map(|&node| voltage(x, node)).collect();
+        for (i, &bias_node) in nodes.iter().enumerate() {
             if bias_node == GROUND {
                 continue;
             }
             let mut stamp = LocalStamp::default();
-            if !mos.ac_jacobian_partial(&local, i, &mut stamp) {
+            if !device.ac_jacobian_partial(&local, i, &mut stamp) {
                 return Err(error("missing LDO MOS1 bias derivative"));
             }
-            stamp.validate(4, false)?;
+            stamp.validate(nodes.len(), false)?;
             result.push(Curvature {
-                nodes: mos.terminals,
+                nodes,
                 bias_node,
                 stamp,
             });
         }
+        Ok(())
+    };
+    for mos in c.mos_models() {
+        mos.check_ac_bias(&mos.terminals.map(|node| voltage(x, node)))?;
+        append(mos)?;
+    }
+    for gate in c.meyer_gates() {
+        append(gate)?;
     }
     Ok(result)
 }
 
-fn mixed(nodes: [Node; 4], stamp: &LocalStamp, signals: &[Sample<'_>]) -> f64 {
+fn mixed(nodes: &[Node], stamp: &LocalStamp, signals: &[Sample<'_>]) -> f64 {
     let mut sum = 0.;
     for s in signals {
-        for (i, row) in nodes.into_iter().enumerate() {
+        for (i, &row) in nodes.iter().enumerate() {
             if row == GROUND {
                 continue;
             }
             let (wf, wq) = s.weights[row.0];
-            for (j, col) in nodes.into_iter().enumerate() {
-                let k = 4 * i + j;
+            for (j, &col) in nodes.iter().enumerate() {
+                let k = nodes.len() * i + j;
                 sum += (wf * stamp.jf[k] + wq * stamp.jq[k]) * voltage(s.x, col);
             }
         }
@@ -374,7 +392,7 @@ struct Bias<'a> {
     ports: Ports,
     x: Vec<f64>,
     dc: GpLu,
-    curvature: Vec<Curvature>,
+    curvature: Vec<Curvature<'a>>,
     axes: Vec<Axis<'a>>,
     parameters: Vec<(String, f64)>,
 }
@@ -445,7 +463,12 @@ impl Bias<'_> {
                     } else {
                         m.partial.evaluate(0., &self.x, 0, &mut stamp);
                     }
-                    mixed(nodes, &stamp, signals)
+                    let mut value = mixed(&nodes, &stamp, signals);
+                    if let Some(gate) = m.gate {
+                        gate.partial(&m.field, &self.x, &mut stamp);
+                        value += mixed(&gate.nodes, &stamp, signals);
+                    }
+                    value
                 }
             });
         }
@@ -706,8 +729,8 @@ fn extreme<'a>(
 /// Differentiate all LDO metrics with one common DC operating point.
 ///
 /// Use an assembled circuit with named constant sources, linear R/C and
-/// conservative MOS1 devices. Extra nonlinear junction devices and Meyer
-/// gates are unsupported. Parameter names are flattened R/C names, source
+/// MOS1 devices with Ward–Dutton charges or separate Meyer rate rows.
+/// Extra nonlinear junction devices are unsupported. Parameter names are flattened R/C names, source
 /// names (optionally suffixed `.dc`), or MOS1 instance names with `.w`, `.l`,
 /// `.kp`, `.lambda`, signed `.vto` (`.vth0`), `.cox`, `.cgdo`, `.cgso` or
 /// `.cgbo`. MOS parameters are effective, local, temperature-adjusted values.

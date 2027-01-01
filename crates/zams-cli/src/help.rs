@@ -59,8 +59,9 @@ pub const FOM_LDO: &str = "zams fom ldo FILE.sp [--supply Vin] [--load Iload] [-
   --loop-probe Vloop     Tian loop UGF, phase and gain margins. Orient a zero-V
                          probe from return to drive. Use --band LO,HI in Hz
                          (default 100,1g) spanning unity and -180 deg crossings.
-Use R, C, conservative MOS1 and DC sources. The load sinks from output to
-ground. Line and load slopes are signed. Select R, C, sources or MOS1 axes.
+Use R, C, MOS1 (Meyer for tox, Ward–Dutton for cox) and DC sources.
+The load sinks from output to ground. Line and load slopes are signed.
+Select R, C, sources or MOS1 axes.
 LDO also accepts .cox, .cgdo, .cgso and .cgbo for charge sensitivities.";
 
 pub const FOM_COMPARATOR: &str =

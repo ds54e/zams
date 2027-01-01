@@ -226,7 +226,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             analog(cards, &opt)?
         }
     } else {
-        let mut deck = load_deck(path, &BTreeMap::new()).map_err(outcome::input_source)?;
+        let deck = load_deck(path, &BTreeMap::new()).map_err(outcome::input_source)?;
         if let Some((name, ..)) = deck.first_duplicate_element() {
             return Err(format!("duplicate element {name}").into());
         }
@@ -240,8 +240,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         {
             return Err("fom requires built-in devices without initial conditions".into());
         }
-        // Match the conservative MOS1 charges required by the solver adjoints.
-        deck.meyer_mos1 = false;
         match mode.as_str() {
             "ldo" => regulator(&deck, &opt)?,
             "comparator" => comparator(&deck, &opt)?,
@@ -851,6 +849,7 @@ impl<'a> Cell<'a> {
                 (key == "is" && *value > 1e-14) || (key == "js" && *value != 0.)
             })
             || m.cox != 0.
+            || m.meyer_cox != 0.
             || m.cgdo != 0.
             || m.cgso != 0.
             || m.cgbo != 0.

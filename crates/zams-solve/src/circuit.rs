@@ -24224,12 +24224,18 @@ impl Circuit {
 
     /// Temperature-adjusted intrinsic model, including any private series nodes.
     pub fn mos1_instance(&self, name: &str) -> Option<&Mos1> {
+        self.mos1_with_gate(name).map(|(model, _)| model)
+    }
+
+    pub(crate) fn mos1_with_gate(&self, name: &str) -> Option<(&Mos1, Option<&MeyerGate>)> {
         self.core
             .sens_devices
             .ordinary()
             .iter()
             .find_map(|(key, device)| match device {
-                sens::Device::Mos1(mos, ..) if key.eq_ignore_ascii_case(name) => Some(mos.as_ref()),
+                sens::Device::Mos1(mos, gate, _) if key.eq_ignore_ascii_case(name) => {
+                    Some((mos.as_ref(), gate.as_deref()))
+                }
                 _ => None,
             })
     }

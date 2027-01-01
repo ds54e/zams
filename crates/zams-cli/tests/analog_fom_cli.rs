@@ -784,3 +784,87 @@ fn issue_1420_amplifier_honors_control_temperature() {
         hot
     );
 }
+
+#[test]
+fn issue_2187_ldo_charge_and_gradients_follow_the_card() {
+    let deck = "PMOS LDO
+Vin in 0 3.3 ac 1
+Vref ref 0 1.2
+Iload out 0 20m
+Itail tail 0 20u
+M1 gate ref tail 0 n W=20u L=1u
+M2 mir fbs tail 0 n W=20u L=1u
+M3 mir mir in in p W=20u L=2u
+M4 gate mir in in p W=20u L=2u
+MP out gate in in p W=8000u L=0.5u
+R1 out fb 120k
+R2 fb 0 120k
+Vloop fb fbs 0
+Cout out 0 1n
+.model n nmos(level=1 vto=.5 kp=170u lambda=.05 tox=7n cgso=.3n cgdo=.3n)
+.model p pmos(level=1 vto=-.6 kp=60u lambda=.05 tox=7n cgso=.3n cgdo=.3n)
+.option reltol=1e-10 abstol=1e-16 vntol=1e-13
+.end";
+    // Independent AC probe and STB Tian references at the same bias.
+    for (oxide, psrr, gain, phase) in [
+        ("tox=7n", 4.69936, 13.44919, 30.77060),
+        ("cox=4.93306257m", 4.67152, 13.09999, 30.50994),
+    ] {
+        let doc = certify(
+            "ldo",
+            &deck.replace("tox=7n", oxide),
+            &[
+                "--freq",
+                "10meg",
+                "--loop-probe",
+                "Vloop",
+                "--param",
+                "cout,mp.w",
+            ],
+            ("mp.w", "8000u", 8e-3),
+            &["psrr_db", "z_out_ohm", "droop_v", "gain_margin_db"],
+        );
+        for (name, value) in [
+            ("psrr_db", psrr),
+            ("gain_margin_db", gain),
+            ("phase_margin_deg", phase),
+        ] {
+            let got = metric(&doc, name)["value"].number();
+            assert!((got - value).abs() < 1e-4, "{oxide} {name} {got}");
+        }
+    }
+}
+
+#[test]
+fn issue_2187_converter_settling_uses_transient_gate_model() {
+    let deck = "One-bit PMOS current cell
+Vdd vdd 0 1.8
+V0 d 0 PWL(0 0 1n 0 1.2n 1.8)
+M1 g d 0 0 n W=4u L=0.5u
+M2 g d vdd vdd p W=8u L=0.5u
+M3 out g vdd vdd p W=40u L=0.5u
+Rl out 0 1k
+.model n nmos(level=1 vto=.5 kp=170u lambda=.05 tox=7n cgso=.3n cgdo=.3n)
+.model p pmos(level=1 vto=-.5 kp=60u lambda=.05 tox=7n cgso=.3n cgdo=.3n)
+.tran 5p 2n
+.option reltol=1e-9 abstol=1e-16 vntol=1e-12
+.end";
+    // 1 ps .meas tran 50% trigger-to-output delays, rounded to 0.01 ps.
+    for (oxide, delay) in [("tox=7n", 168.22e-12), ("cox=4.93306257m", 175.77e-12)] {
+        let args = [
+            "--bits",
+            "1",
+            "--high",
+            "1.8",
+            "--param",
+            "Rl,m3.w",
+            "--settle",
+            "vdd,d,0.9,0,1.530036613,0.0153",
+        ];
+        let cards = deck.replace("tox=7n", oxide);
+        let one = run("converter", &cards, &args, "1");
+        assert_eq!(one, run("converter", &cards, &args, "4"));
+        let got = metric(&json::parse(&one), "t_pd")["value"].number();
+        assert!((got - delay).abs() < 0.3e-12, "{oxide} {got}");
+    }
+}

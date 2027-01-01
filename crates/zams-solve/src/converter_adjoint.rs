@@ -156,7 +156,9 @@ impl ConverterSweep<'_> {
         }
         let active = circuit.passive_linear_decomposition().active;
         let supported = ActiveStampSummary {
-            devices: transistors.len(),
+            // The private Meyer rates vanish at DC. Count their stamps
+            // while keeping the channel as the sole DC derivative.
+            devices: transistors.len() + circuit.meyer_gates().count(),
             voltage_sources: active.voltage_sources,
             current_sources: active.current_sources,
             controlled_sources: active.controlled_sources,
