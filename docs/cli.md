@@ -281,7 +281,8 @@ adds no conductance to this passive network. `--prune-safety` scales the
 error radius by a finite factor of at least one.
 
 Zams solves a point directly if it has a negative resistance, a diode or
-MOS device, an `.ic` or `.nodeset` hint, or a `reltol`, `abstol` or `vntol`
+MOS device, a BJT, JFET, inductor, static controlled or behavioral source,
+an `.ic` or `.nodeset` hint, or a `reltol`, `abstol` or `vntol`
 above the solver default. Ties, overlapping intervals and other points
 without an enclosure also receive cold solves. The guarantee covers the
 specified grid only.

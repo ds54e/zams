@@ -3,6 +3,7 @@
 use super::Corner;
 use crate::{
     deck::{dc_source_value, DeckPlan, LoadedDeck, Probe},
+    devices::{BehaviorKind, Control, Extra},
     outcome, quoted, Exit, Result,
 };
 use std::{
@@ -186,6 +187,28 @@ fn enclosure(
     (lo.is_finite() && hi.is_finite()).then_some([lo, hi])
 }
 
+// Cold OP admits static controlled sources as well as native SPICE
+// stamps. The enclosure has its own, narrower passive RC gate below.
+fn static_extra(device: &Extra) -> bool {
+    match device {
+        Extra::Nodeset(..) | Extra::Resistor(..) | Extra::Mutual(..) => true,
+        Extra::Linear { control, .. } => {
+            !matches!(control, Control::Voltage { td: Some(t), .. } if *t > 0.)
+        }
+        Extra::Behavior {
+            kind:
+                BehaviorKind::Current
+                | BehaviorKind::Voltage
+                | BehaviorKind::Poly { .. }
+                | BehaviorKind::Resistance { .. },
+            expr,
+            td,
+            ..
+        } => !expr.time_dependent(true) && td.is_none_or(|t| t == 0.),
+        _ => false,
+    }
+}
+
 fn load(plan: &DeckPlan<'_>, id: usize) -> Result<LoadedDeck> {
     let d = plan.point(id, &plan.models)?;
     if d.tran.is_some()
@@ -197,17 +220,16 @@ fn load(plan: &DeckPlan<'_>, id: usize) -> Result<LoadedDeck> {
         || d.stb.is_some()
         || d.sens.is_some()
         || !d.four.is_empty()
-        || d.extra
-            .iter()
-            .any(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)))
+        || d.extra.iter().any(|(device, _)| !static_extra(device))
         || !d.libraries.is_empty()
         || !d.typed.is_empty()
         || !d.nports.is_empty()
+        || !d.rf.lines.is_empty()
         || !d.measures.is_empty()
         || !d.soa.is_empty()
         || d.elements()
             .iter()
-            .any(|e| !matches!(e.kind, 'v' | 'i' | 'r' | 'c' | 'd' | 'm'))
+            .any(|e| matches!(e.kind, 's' | 'w' | 't' | 'o') || crate::deck::osdi_instance(&d, e))
     {
         return Err("study sim OP requires a static built-in SPICE deck without other analyses or measurements".into());
     }

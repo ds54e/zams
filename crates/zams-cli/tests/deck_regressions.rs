@@ -131,3 +131,118 @@ print v(a)
     let undeclared = Fixture::new(&deck.replace(".param temp=3", ".temp 3"));
     undeclared.run(&["test.sp"], 3);
 }
+
+#[test]
+fn study_static_devices_match_cold_op_at_every_temperature() {
+    use support::json::{parse, Json};
+    for device in [
+        "q1 a x 0 qn\n.model qn npn",
+        "j1 a 0 x jn\n.model jn njf",
+        "l1 x y 1n\nr3 y 0 1k",
+        "e1 y 0 a 0 2\nr3 y 0 1k",
+        "g1 x 0 a 0 0.1m",
+        "f1 x 0 v1 0.1",
+        "h1 y 0 v1 100\nr3 y 0 1k",
+        "b1 x 0 i='0.1m*v(x)'",
+        "b1 y 0 v='v(a)*v(x)'\nr3 x y 1k",
+    ] {
+        let f = Fixture::new(&format!(
+            "divider\nv1 a 0 1\nr1 a x 1k\nr2 x 0 1k\n{device}\n.end\n"
+        ));
+        for sweep in [&[][..], &["--temp", "0,27,54"]] {
+            let op = f.run(&[&["op", "test.sp"][..], sweep].concat(), 0);
+            let mut rows = op.lines();
+            let x = rows
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|s| s == "v(x)")
+                .unwrap();
+            let values: Vec<_> = rows
+                .map(|row| row.split(',').nth(x).unwrap().parse::<f64>().unwrap())
+                .collect();
+            assert_eq!(values.len(), if sweep.is_empty() { 1 } else { 3 });
+            for prune in [false, true] {
+                if prune && sweep.is_empty() {
+                    continue;
+                }
+                let (bits, _) = stable(|n| {
+                    let mut args = vec![
+                        "study",
+                        "sim",
+                        "--analysis",
+                        "op",
+                        "--corner",
+                        "TT=test.sp",
+                        "--probe",
+                        "v(x)",
+                        "--threads",
+                        n,
+                        "--json",
+                    ];
+                    args.extend_from_slice(sweep);
+                    if prune {
+                        args.push("--prune");
+                    }
+                    let report = parse(&f.run(&args, 0));
+                    let summary = &report["summary"];
+                    assert_eq!(summary["evaluated_corners"].number(), values.len() as f64);
+                    let worst = values.iter().copied().reduce(f64::max).unwrap();
+                    assert_eq!(
+                        summary["worst_value"].number().to_bits(),
+                        worst.to_bits(),
+                        "{device}"
+                    );
+                    let runs = report["runs"].array();
+                    let slope = prune.then(|| runs[0]["source_derivative"].number().to_bits());
+                    let samples = runs
+                        .iter()
+                        .map(|run| {
+                            assert!(matches!(run["interval"], Json::Null));
+                            run["value"].number().to_bits()
+                        })
+                        .collect::<Vec<_>>();
+                    (samples, slope)
+                });
+                assert_eq!(
+                    bits,
+                    values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{device}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn study_screening_keeps_switches_and_dynamic_sources_out() {
+    for device in [
+        "s1 x 0 a 0 sw\n.model sw sw ron=10 roff=1Meg vt=.5",
+        "g1 x 0 a 0 1m td=9n",
+        "b1 x 0 i='0.1m*time'",
+        "b1 x 0 i='1p*ddt(v(x))'",
+    ] {
+        let f = Fixture::new(&format!(
+            "divider\nv1 a 0 1\nr1 a x 1k\nr2 x 0 1k\n{device}\n.end\n"
+        ));
+        let report = f.run(
+            &[
+                "study",
+                "sim",
+                "--corner",
+                "TT=test.sp",
+                "--probe",
+                "v(x)",
+                "--temp",
+                "0,27,54",
+                "--prune",
+                "--json",
+            ],
+            3,
+        );
+        assert!(
+            report.contains("requires a static built-in SPICE deck"),
+            "{report}"
+        );
+    }
+}

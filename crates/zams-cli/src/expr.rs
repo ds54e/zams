@@ -509,13 +509,18 @@ impl Expr {
     }
 
     pub fn uses_time(&self) -> bool {
+        self.time_dependent(false)
+    }
+
+    // Before binding, a ddt call can introduce dynamics even when none
+    // of its operands explicitly reads the clock.
+    pub(crate) fn time_dependent(&self, include_ddt: bool) -> bool {
+        let depends = |arg: &Self| arg.time_dependent(include_ddt);
         match self {
             Self::Time => true,
-            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) | Self::Integral(_, a) => {
-                a.uses_time()
-            }
-            Self::Op(_, a, b) => a.uses_time() || b.uses_time(),
-            Self::Call(_, args) => args.iter().any(Self::uses_time),
+            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) | Self::Integral(_, a) => depends(a),
+            Self::Op(_, a, b) => depends(a) || depends(b),
+            Self::Call(name, args) => include_ddt && name == "ddt" || args.iter().any(depends),
             _ => false,
         }
     }
