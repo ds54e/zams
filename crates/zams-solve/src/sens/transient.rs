@@ -363,6 +363,25 @@ impl Circuit {
                         }
                     }
                     partial.nominal
+                } else if let Some((d, axis)) = unique(
+                    self.core.sens_devices.iter().filter_map(|(name, dev)| {
+                        let Device::FoundryDiode(d) = dev else {
+                            return None;
+                        };
+                        let (base, axis) = key.rsplit_once('.')?;
+                        name.eq_ignore_ascii_case(base).then_some((d, axis))
+                    }),
+                    name,
+                )? {
+                    let (value, laws) = d.model.foundry_partials(d.kelvin, axis)?;
+                    for (_, x, _, w) in samples {
+                        for (&(p, n), law) in d.junctions.iter().zip(&laws) {
+                            let (di, _, dq, _) = law.evaluate(voltage(x, p) - voltage(x, n));
+                            derivative +=
+                                contract(w, (self.residual_row(p), self.residual_row(n)), di, dq);
+                        }
+                    }
+                    value
                 } else if let Some((diode, cap, suffix)) = unique(
                     self.core.sens_devices.iter().filter_map(|(name, dev)| {
                         let Device::Diode { index, cap } = *dev else {
@@ -1108,8 +1127,10 @@ Cload out 0 {cap}"
     fn diffusion_diode_four_microseconds_under_address_space_cap() -> Result<()> {
         // Cap the step at 1 ps so the memory test still covers millions of
         // accepted steps when the adaptive controller needs few cutbacks.
-        let deck =
-            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 4u 0 1p\n.end"), None)?;
+        let deck = crate::parse_spice_str(
+            &format!("RLC filter\n{DIODE}\n.tran 10n 4u 0 1p\n.end"),
+            None,
+        )?;
         let c = crate::parse_netlist(DIODE)?;
         let out = c.node("out").unwrap();
         let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;

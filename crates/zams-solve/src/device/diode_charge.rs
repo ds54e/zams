@@ -872,22 +872,16 @@ impl FoundryDiodeModel {
         DiodeCapacitance::new(cap.cjo, cap.vj, cap.m, cap.fc, cap.tt)
     }
 
-    /// Return the linear diffusion capacitance stamped on the bottom
-    /// and sidewall paths, in junction assembly order.
-    pub(crate) fn stamp(
-        self,
-        builder: &mut crate::CircuitBuilder,
-        nodes: [Node; 2],
-        model: DiodeModel,
-        temp: f64,
-    ) -> crate::Result<[f64; 2]> {
+    // Build the same temperature-scaled laws for the forward stamp and
+    // for local parameter differences at fixed terminal voltages.
+    fn laws(self, model: DiodeModel, temp: f64) -> crate::Result<[JunctionLaw; 2]> {
         if !self.pj.is_finite() || self.pj < 0. {
             return Err(crate::error(format!(
                 "diode pj must be finite and nonnegative, got pj={:?}",
                 self.pj
             )));
         }
-        let total_area = diode_area(self.area, self.multiplier)?;
+        diode_area(self.area, self.multiplier)?;
         let area = self.area;
         let nominal = self.tnom + 273.15;
         let n = model.vt / (K_OVER_Q * nominal);
@@ -1004,6 +998,26 @@ impl FoundryDiodeModel {
         };
         bottom.validate()?;
         side.validate()?;
+        Ok([bottom, side])
+    }
+
+    /// Return the linear diffusion capacitance stamped on the bottom
+    /// and sidewall paths, in junction assembly order.
+    pub(crate) fn stamp(
+        self,
+        builder: &mut crate::CircuitBuilder,
+        nodes: [Node; 2],
+        model: DiodeModel,
+        temp: f64,
+    ) -> crate::Result<[f64; 2]> {
+        let [bottom, side] = self.laws(model, temp)?;
+        let area = self.area;
+        let perimeter = self.pj;
+        let total_area = area * self.multiplier;
+        let total_perimeter = perimeter * self.multiplier;
+        let dt = temp - (self.tnom + 273.15);
+        let (itun, itunsw, jsw) = (bottom.itun, side.itun, side.isat);
+        let (cap, side_cap) = (bottom.cap, side.cap);
         let rs_factor = 1. + dt * (self.trs + dt * self.trs2);
         // At zero area a positive shared RS is an open circuit. An explicit
         // RSW still connects the sidewall independently of the bottom junction.
@@ -1152,6 +1166,80 @@ impl Avalanche {
             vt: vtb,
             direct,
         })
+    }
+}
+
+/// A single model coordinate may affect both junctions, including the
+/// shared breakdown onset. Prepare their stencils once per adjoint column.
+pub(crate) struct JunctionPartial {
+    plus: JunctionLaw,
+    minus: JunctionLaw,
+    span: f64,
+}
+
+impl DiodeModel {
+    pub(crate) fn foundry_partials(
+        self,
+        temp: f64,
+        axis: &str,
+    ) -> crate::Result<(f64, [JunctionPartial; 2])> {
+        let process = self
+            .foundry
+            .ok_or_else(|| crate::error("missing foundry diode model"))?;
+        let nominal = match axis {
+            "is" => self.isat,
+            "vt" => self.vt,
+            _ => {
+                return Err(crate::error(format!(
+                    "unsupported foundry diode axis {axis}"
+                )))
+            }
+        };
+        // Center in card units before temperature and geometry scaling.
+        // IS=0 is the physical boundary and requires a one-sided stencil.
+        let scale = if nominal == 0. {
+            DiodeModel::default().isat
+        } else {
+            nominal
+        };
+        let step = scale * detmath::cbrt(f64::EPSILON);
+        let hi = nominal + step;
+        let lo = (nominal - step).max(0.);
+        if hi <= lo || !hi.is_finite() {
+            return Err(crate::error("unrepresentable foundry diode parameter step"));
+        }
+        let at = |value| {
+            let mut model = self;
+            if axis == "is" {
+                model.isat = value;
+            } else {
+                model.vt = value;
+            }
+            process.laws(model, temp)
+        };
+        let plus = at(hi)?;
+        let minus = at(lo)?;
+        Ok((
+            nominal,
+            std::array::from_fn(|i| JunctionPartial {
+                plus: plus[i],
+                minus: minus[i],
+                span: hi - lo,
+            }),
+        ))
+    }
+}
+
+impl JunctionPartial {
+    // Depletion charge is independent of IS and VT. Difference only the
+    // conduction law so it cannot hide a small TT diffusion contribution.
+    pub(crate) fn evaluate(&self, v: f64) -> (f64, f64, f64, f64) {
+        let (ip, gp) = self.plus.current(v);
+        let (im, gm) = self.minus.current(v);
+        let di = (ip - im) / self.span * self.plus.multiplier;
+        let dg = (gp - gm) / self.span * self.plus.multiplier;
+        let tt = self.plus.cap.tt;
+        (di, dg, tt * di, tt * dg)
     }
 }
 

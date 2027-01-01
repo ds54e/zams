@@ -292,6 +292,7 @@ pub(super) enum Device {
         index: usize,
         cap: DiodeCapacitance,
     },
+    FoundryDiode(Arc<FoundryDiode>),
     Switch(usize),
     Mos1(
         std::sync::Arc<crate::Mos1>,
@@ -310,6 +311,13 @@ pub(super) enum Device {
         inductances: (f64, f64),
         k: f64,
     },
+}
+
+#[derive(Debug)]
+pub(super) struct FoundryDiode {
+    pub model: crate::DiodeModel,
+    pub kelvin: f64,
+    pub junctions: Vec<Pair>,
 }
 
 impl CircuitBuilder {
@@ -453,6 +461,33 @@ impl CircuitBuilder {
             _ => return,
         };
         self.sens_devices.push((name.into(), device));
+    }
+
+    pub(crate) fn record_foundry_diode(
+        &mut self,
+        name: &str,
+        model: crate::DiodeModel,
+        kelvin: f64,
+    ) {
+        let Some(super::DiodeInstance::Foundry { junctions, .. }) = self.diode_instances.last()
+        else {
+            unreachable!("expected a just-stamped foundry diode")
+        };
+        let junctions = junctions
+            .clone()
+            .map(|i| {
+                let nodes = self.devices[i].0.nodes();
+                (nodes[0], nodes[1])
+            })
+            .collect();
+        self.sens_devices.push((
+            name.into(),
+            Device::FoundryDiode(Arc::new(FoundryDiode {
+                model,
+                kelvin,
+                junctions,
+            })),
+        ));
     }
 
     pub(crate) fn record_sens_diode(&mut self, name: &str, cap: DiodeCapacitance) {
@@ -1503,7 +1538,9 @@ impl Circuit {
         devices: impl Iterator<Item = &'a (String, Device)>,
     ) -> Result<Partials> {
         let devices = devices.filter(|(_, d)| match d {
-            Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(..) => false,
+            Device::Diode { .. } | Device::FoundryDiode(_) | Device::Osdi(_) | Device::Mos1(..) => {
+                false
+            }
             // HB drives a SIN with its offset, independently of the OP bias.
             Device::Source { index, .. } => matches!(self.core.sources[*index].2, Source::Dc(_)),
             _ => true,
@@ -1642,6 +1679,16 @@ impl Circuit {
                     let j = parts.label(name, gain);
                     let dg = if voltage { -1. } else { 1. };
                     parts.stamp(j, rows, control, -dg * v(control.0, control.1), dg, 0.);
+                }
+                Device::FoundryDiode(ref d) => {
+                    for axis in ["is", "vt"] {
+                        let (value, laws) = d.model.foundry_partials(d.kelvin, axis)?;
+                        let param = parts.label(&format!("{name}.{axis}"), value);
+                        for (&pins, law) in d.junctions.iter().zip(laws) {
+                            let (di, dg, _, dc) = law.evaluate(v(pins.0, pins.1));
+                            parts.stamp(param, pins, pins, -di, dg, dc);
+                        }
+                    }
                 }
                 Device::Diode { index, cap } => {
                     let d = &self.core.diodes[index];

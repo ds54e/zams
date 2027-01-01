@@ -332,7 +332,9 @@ impl Plan {
                     };
                     add(name, axis)?;
                 }
-                'd' => {
+                // Two-tone HB supports only standard junction columns.
+                // Transient IS/VT availability cannot certify the HB law.
+                'd' if !deck.uses_foundry_diode(e)? => {
                     let value = |key| model?.numeric.iter().find(|(k, _)| k == key).map(|p| p.1);
                     let is = format!("{name}.is");
                     let is_axis = if model.is_none() && e.args.len() == 2 && e.multiplier != 1. {
@@ -691,17 +693,6 @@ pub fn solve(
         Ok(())
     })?;
     let mut plan = plan.ok_or_else(|| error("missing two-tone deck"))?;
-    // A foundry diode can have a perfectly valid HB stamp without
-    // supporting the standard junction partials. Reject it even for a
-    // subset request that happens to omit its parameters.
-    for axis in plan.axes.values() {
-        if let Axis::Emission { vt, .. } = axis {
-            c.transient_derivative(
-                &DcMismatchParameter::Primitive(vt.clone()),
-                std::iter::empty(),
-            )?;
-        }
-    }
     let axes = plan.select(parameters)?;
     let drive = plan.drive;
     let source = c

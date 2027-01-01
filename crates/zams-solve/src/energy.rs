@@ -550,7 +550,7 @@ impl Point<'_> {
         for (&id, (_, d)) in devices.iter().zip(&core.sens_devices) {
             let row = &mut ledger.work[id];
             match *d {
-                D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } => (),
+                D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } | D::FoundryDiode(_) => (),
                 D::Mos1(_, _, ref stamps) => {
                     // The channel stamp uses the internal D/S voltages.
                     // Its private RD and RS are in the linear KCL matrix.

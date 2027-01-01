@@ -1076,7 +1076,10 @@ impl<'a> Catalog<'a> {
             .collect();
         let mut nonlinear = HashMap::new();
         let devices = c.core.sens_devices.iter().filter(|(name, d)| {
-            if matches!(d, Device::Mos1(..) | Device::Diode { .. }) {
+            if matches!(
+                d,
+                Device::Mos1(..) | Device::Diode { .. } | Device::FoundryDiode(_)
+            ) {
                 nonlinear
                     .entry(name.to_ascii_lowercase())
                     .and_modify(|v| *v = None)
@@ -1449,6 +1452,22 @@ impl Column {
                         junctions: stamps.junctions,
                     });
                     return Self::mos1(c, name, mos, gate.as_ref(), axis, instance, stamps);
+                }
+                Device::FoundryDiode(d) => {
+                    let (nominal, laws) = d.model.foundry_partials(d.kelvin, axis)?;
+                    let paths: Vec<_> = d
+                        .junctions
+                        .iter()
+                        .zip(laws)
+                        .map(|(&(p, n), law)| ((p, n), (c.residual_row(p), c.residual_row(n)), law))
+                        .collect();
+                    return Ok(Self::new(nominal, move |s, sum| {
+                        for &((p, n), rows, ref law) in &paths {
+                            let (di, _, dq, _) = law.evaluate(voltage(&s.x, p) - voltage(&s.x, n));
+                            *sum += s.pair(rows, di, dq);
+                        }
+                        Ok(())
+                    }));
                 }
                 &Device::Diode { index, cap } => {
                     let d = c.core.diodes[index].clone();

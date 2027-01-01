@@ -356,3 +356,107 @@ C1 out 0 10p
         assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous switch event"));
     }
 }
+
+#[test]
+fn foundry_diode_axes_follow_the_stamped_junctions() {
+    fn number(rows: &str, column: &str) -> f64 {
+        let mut lines = rows.lines();
+        let i = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|s| s == column)
+            .unwrap();
+        lines
+            .next()
+            .unwrap()
+            .split(',')
+            .nth(i)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let c = Case::new();
+    let check = |actual: f64, expected: f64| {
+        assert!(
+            (actual / expected - 1.).abs() < 2e-5,
+            "{actual} vs {expected}"
+        );
+    };
+    for (instance, extra) in [
+        ("", "ikf=10m"),
+        ("", "ikf=1e30"),
+        ("", "isr=1e-12"),
+        ("", "jsw=1e-12"),
+        ("", "cjsw=1p"),
+        ("area=2", "bv=50"),
+        (
+            "area=2 pj=10u m=2",
+            "ikf=10m jsw=1n cjsw=1p rs=2 rsw=5 tt=1n",
+        ),
+    ] {
+        let deck = format!("transient sens, {extra}\nV1 in 0 5\nR1 in o 1k\nD1 o 0 dm {instance}\n.model dm d(is=1e-14 {extra})\n.tran 0.1n 10n\n.end\n");
+        let mm = deck
+            .replace("V1 in", ".param ais=agauss(1e-14,1e-15,1)\nV1 in")
+            .replace("is=1e-14", "is='ais'");
+        let ac = |src: &str| {
+            src.replace("0 5\n", "0 5 ac 1\n")
+                .replace(".tran 0.1n 10n", ".ac lin 1 1meg 1meg")
+        };
+        // Independent, fully rebiased solves at IS +/- 0.1%. Convert
+        // the difference to the signed response to a 10% draw.
+        let [lo, hi] = ["0.999e-14", "1.001e-14"].map(|is| {
+            let at = deck.replace("is=1e-14", &format!("is={is}"));
+            c.deck(&at.replace(".tran 0.1n 10n", ".op"));
+            let op = c.run(&["op", "case.sp"]);
+            c.deck(&ac(&at));
+            let small = c.run(&["ac", "case.sp", "--probe", "v(o)"]);
+            [number(&op, "v(o)"), number(&small, "real(v(o))")]
+        });
+        let dc = (hi[0] - lo[0]) * 50.;
+        let small = (hi[1] - lo[1]) * 50.;
+        if extra == "ikf=10m" {
+            check(dc, -0.002566208535);
+        }
+        let mismatch = |src: &str, analysis: &str| {
+            c.deck(src);
+            c.run(&[
+                "mismatch",
+                analysis,
+                "--netlist",
+                "case.sp",
+                "--probe",
+                "v(o)",
+            ])
+        };
+        let bias = mismatch(&mm.replace(".tran 0.1n 10n", ".dc V1 5 5 1"), "dc");
+        check(number(&bias, "sigma"), dc.abs());
+        check(number(&bias, "sensitivity"), dc);
+        check(number(&mismatch(&mm, "tran"), "sensitivity"), dc);
+        check(number(&mismatch(&ac(&mm), "ac"), "sensitivity_real"), small);
+        c.deck(&deck);
+        let sens = c.run(&["sens", "case.sp", "--analysis", "tran", "--probe", "v(o)"]);
+        let replay = c.run(&[
+            "sens",
+            "case.sp",
+            "--analysis",
+            "tran",
+            "--probe",
+            "v(o)",
+            "--checkpoints",
+            "4",
+        ]);
+        assert_eq!(sens, replay);
+        for axis in ["v1.dc", "r1", "d1.is", "d1.vt"] {
+            let row = sens
+                .lines()
+                .find(|line| line.starts_with(&format!("\"{axis}\",")))
+                .unwrap();
+            let derivative = row.split(',').next_back().unwrap().parse::<f64>().unwrap();
+            assert!(derivative.is_finite() && derivative != 0.);
+            if axis == "d1.is" {
+                check(derivative * 1e-15, dc);
+            }
+        }
+    }
+}

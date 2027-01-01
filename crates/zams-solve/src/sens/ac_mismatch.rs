@@ -178,7 +178,9 @@ impl Circuit {
                     | Device::Capacitor(_)
                     | Device::Inductor(_)
                     | Device::Gain { .. } => names.contains(&name),
-                    Device::Diode { .. } | Device::Switch(_) => owners.contains(name.as_str()),
+                    Device::Diode { .. } | Device::FoundryDiode(_) | Device::Switch(_) => {
+                        owners.contains(name.as_str())
+                    }
                     Device::Mos1(..) => owners.contains(name.as_str()),
                     Device::Osdi(_) => false,
                 }

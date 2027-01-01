@@ -390,7 +390,7 @@ impl Circuit {
                     false
                 }
                 Device::Switch(_) => wants(".ron") || wants(".roff"),
-                Device::Diode { .. } => wants(".is") || wants(".vt"),
+                Device::Diode { .. } | Device::FoundryDiode(_) => wants(".is") || wants(".vt"),
                 _ => false,
             }
         });

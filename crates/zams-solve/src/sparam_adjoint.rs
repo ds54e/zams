@@ -332,7 +332,7 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
                 gates += usize::from(gate.is_some());
             }
             Device::Mutual { .. } => (),
-            Device::Switch(_) | Device::Osdi(_) => {
+            Device::Switch(_) | Device::Osdi(_) | Device::FoundryDiode(_) => {
                 return Err(error("unsupported RF sensitivity device"))
             }
         }

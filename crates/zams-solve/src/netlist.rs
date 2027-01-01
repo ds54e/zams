@@ -1080,7 +1080,9 @@ fn stamp_diode<'a>(
                 builder.record_sens_diode(name, model.capacitance);
                 return Ok(());
             }
-            return builder.diode_model_at(p, n, model, kelvin);
+            builder.diode_model_at(p, n, model, kelvin)?;
+            builder.record_foundry_diode(name, model, kelvin);
+            return Ok(());
         }
     } else if !matches!(params, [] | [_, _]) {
         return Err(error("expected diode model or IS VT"));
