@@ -420,7 +420,7 @@ impl Config {
             // Bjt::noise_bias samples the instantaneous collector current.
             c.reject_bjt_ptf("transient noise")?;
             if self.noise_fmax.is_some() {
-                return c.require_clocked_declarations();
+                return c.require_clocked_declarations(self.min_step);
             }
             c.require_white_declarations("transient white noise", false)?;
         }

@@ -2560,6 +2560,7 @@ impl crate::CircuitBuilder {
 
     pub(crate) fn with_mock_model(name: &str) -> Result<Self> {
         use std::{path::PathBuf, sync::OnceLock};
+        static GATE_POLE: OnceLock<PathBuf> = OnceLock::new();
         static PUSHOUT: OnceLock<PathBuf> = OnceLock::new();
         static MOS4: OnceLock<PathBuf> = OnceLock::new();
         static RESISTOR: OnceLock<PathBuf> = OnceLock::new();
@@ -2574,6 +2575,7 @@ impl crate::CircuitBuilder {
         static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
         static SERIES2: OnceLock<PathBuf> = OnceLock::new();
         let path = match name {
+            "gate_pole" => &GATE_POLE,
             "pushout" => &PUSHOUT,
             "mos4" => &MOS4,
             "tnom" => &RESISTOR,
@@ -8027,5 +8029,47 @@ fn native_pushout_charge_preserves_bias_across_an_unrelated_step() -> Result<()>
         assert_eq!(one, run(4)?);
         assert_eq!(one, run(8)?);
     }
+    Ok(())
+}
+
+#[test]
+fn clocked_gate_pole_keeps_the_draw_and_bounds_the_private_voltage() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut builder = CircuitBuilder::with_mock_model("gate_pole")?;
+    let out = builder.node("out");
+    let gate = builder.node("gate");
+    builder.voltage(gate, GROUND, Source::Dc(0.7));
+    builder.resistor(out, GROUND, 1e4);
+    builder.capacitor(out, GROUND, 1e-14);
+    builder.add_osdi_instance(
+        "PSP103_mock",
+        &[("swign".into(), 0.)],
+        &[],
+        &[],
+        &[out, gate],
+        27.,
+    )?;
+    let circuit = builder.build()?;
+    let noi = circuit.osdi_node(0, "NOI").unwrap();
+    let flow = circuit.osdi_node(0, "flow(NOII)").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            white_noise_seed: Some(1),
+            noise_fmax: Some(20e9),
+            initial_step: 5e-15,
+            max_step: 25e-12,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        sim.advance(110e-12)?;
+        let draw = sim.voltage(flow);
+        assert!(draw != 0. && sim.voltage(out) != 0.);
+        assert!((sim.voltage(noi) * 1e20 / draw + 1.).abs() < 1e-12);
+        Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
     Ok(())
 }

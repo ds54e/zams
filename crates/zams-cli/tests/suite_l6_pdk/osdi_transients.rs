@@ -277,3 +277,29 @@ R2 vcc out 200
     assert!((last_value(&noisy) - 1.30026341).abs() < 0.01);
     assert_ne!(last_value(&noisy), last_value(&csv));
 }
+
+#[test]
+fn disabled_gate_noise_drives_a_loaded_stage_at_both_biases() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    for (bias, expected) in [("0", 1.2), ("0.7", 0.115)] {
+        let deck = format!(
+            "PSP103 common source
+Vdd vdd 0 1.2
+Rd vdd out 10k
+Vg g 0 dc {bias} ac 1
+M1 out g 0 0 nn w=1u l=0.13u
+.model nn nmos level=103.6 swgeo=1 swign=0
+C1 out 0 10f
+.tran 50p 10n
+.trannoise fmax=20g seed=1 flicker=yes
+.end"
+        );
+        let csv = run(&root, &["psp103"], &deck, &["sim", "--probe", "v(out)"]);
+        let samples: Vec<_> = csv.lines().skip(1).map(last_value).collect();
+        assert!(samples.len() >= 200);
+        assert!(samples.iter().all(|v| (v - expected).abs() < 0.01));
+        assert!(samples.windows(2).any(|w| w[0] != w[1]));
+    }
+}

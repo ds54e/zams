@@ -26040,6 +26040,21 @@ impl Circuit {
             if t > 0. && stored && self.core.thermal[i] && q.row(i).iter().all(|&(_, v)| v == 0.) {
                 equations.push(derivative(&[i]));
             }
+            // A clocked flow can drive an algebraic private voltage whose
+            // rate still enters terminal charges. Differentiate its KCL
+            // even at the first draw, keeping the charge check below.
+            if stored
+                && self.core.native_storage[i]
+                && !self.core.thermal[i]
+                && native.is_some_and(|n| n.clocked_charge)
+                && qx[i] == 0.
+                && q.row(i).iter().all(|&(_, v)| v == 0.)
+                && g.row(i)
+                    .iter()
+                    .any(|&(j, v)| j != i && v != 0. && self.is_osdi_flow_unknown(j))
+            {
+                equations.push(derivative(&[i]));
+            }
             let summed = workspace.projection.summed[i];
             let flow = if summed {
                 &workspace.projection.matrix

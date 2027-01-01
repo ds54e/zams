@@ -2687,7 +2687,7 @@ impl Circuit {
         Ok(power.finish(builtin))
     }
 
-    pub(crate) fn require_clocked_declarations(&self) -> Result<()> {
+    pub(crate) fn require_clocked_declarations(&self, min_step: f64) -> Result<()> {
         if self
             .core
             .devices
@@ -2703,7 +2703,7 @@ impl Circuit {
                 .iter()
                 .zip(&mut native.pool.lock().unwrap().devices)
             {
-                arena.enable_clocked_gate_noise();
+                arena.enable_clocked_gate_noise_at(min_step);
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
                     && !arena.supports_bsim4_noise()
                     && !Self::supports_psp_flicker(recipe, arena)?
@@ -10217,7 +10217,7 @@ pub(super) struct Native {
     locked_trial: Option<Arc<LockedTrial>>,
     // Set by the first reduced stamp and retained for expanded samples.
     tral_reduced_newton: bool,
-    clocked_charge: bool,
+    pub(super) clocked_charge: bool,
     calibrated_k: Option<u64>,
     tral_direct_tangent: bool,
     baseline: Baseline,

@@ -1177,6 +1177,7 @@ pub struct OsdiArena {
     // without growing the three-cache-line arena.
     id: u32,
     config: OsdiArenaConfig,
+    gate_step_exponent: u16,
     scatter: Arc<ScatterMap>,
     tnom: f64,
     epoch: u64,
@@ -1394,6 +1395,7 @@ impl InstanceBuilder {
             current: true,
             id: id as u32,
             config,
+            gate_step_exponent: 0,
             psp_stamp: if combine_psp {
                 PspStamp::Combined
             } else {
@@ -3375,8 +3377,22 @@ impl OsdiArena {
     /// Bind the transient interpretation of PSP103's private NOII flow
     /// before the first draw, including when resuming inside a noise cell.
     pub fn enable_clocked_gate_noise(&mut self) {
+        self.enable_clocked_gate_noise_at(0.);
+    }
+
+    /// Specify the minimum resolved transient step for the private gate pole.
+    pub fn enable_clocked_gate_noise_at(&mut self, min_step: f64) {
         if self.psp_noise_branch().is_some() {
+            // Only the disabled setting gives a bias-independent shunt.
+            let disabled = matches!(self.get_int_param(ParamScope::Model, "swign"), Ok(0));
             self.psp_stamp = PspStamp::Clocked;
+            // Round the step down to a power of two for a conservative
+            // bound that fits beside the arena policy. Zero disables it.
+            self.gate_step_exponent = if disabled && min_step > 0. && min_step.is_normal() {
+                (min_step.to_bits() >> 52) as u16
+            } else {
+                0
+            };
         }
     }
 

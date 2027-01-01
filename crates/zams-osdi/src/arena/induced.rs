@@ -137,8 +137,37 @@ impl OsdiArena {
                 }
             }
         }
+        if self.gate_step_exponent != 0 {
+            let min_step = f64::from_bits(u64::from(self.gate_step_exponent) << 52);
+            let cap = map
+                .iter()
+                .zip(self.storage.values(layout.jac[1]))
+                .filter(|((row, _), _)| *row as usize == noi)
+                .map(|(_, c)| c.abs())
+                .sum::<f64>();
+            if unresolved_pole(g, cap, min_step) {
+                // With SWIGN off, G is constant and C/G is shorter than
+                // the resolution of even the smallest implicit step.
+                // Solve the private balance in volts. Keep the held draw
+                // and all terminal displacement charges and derivatives.
+                self.storage.values_mut(layout.residual[0])[noi] /= g;
+                self.storage.values_mut(layout.residual[1])[noi] = 0.;
+                for (k, &(row, _)) in map.iter().enumerate() {
+                    if row as usize == noi {
+                        self.storage.values_mut(layout.jac[0])[k] /= g;
+                        self.storage.values_mut(layout.jac[1])[k] = 0.;
+                    }
+                }
+            }
+        }
         Ok(())
     }
+}
+
+// The largest integration coefficient is 2/(gamma*h) for TR-BDF2.
+// Require even an upper bound on k*C to round away in G + k*C.
+fn unresolved_pole(g: f64, cap: f64, min_step: f64) -> bool {
+    g + 4. * cap / min_step == g
 }
 
 // Use the same continuous quadratic for the channel residual and its
