@@ -206,7 +206,7 @@ jobs:
             --test char_lvf --test transient_screening --test v0400_tral_pdk_general `
             --test v020_cross_os_paths --test why_pex_eco --test v0460_cli_native_bsim4 `
             --test v015_b01_multirate_profile --test analog_fom_cli --test v0240_runner_v4 `
-            --test v0400_frozen_stb --test rom_methods `
+            --test v0400_frozen_stb --test rom_methods --test s0_effectiveness_gate `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The filters are ORed. Skipping those same modules selects the exact complement.
