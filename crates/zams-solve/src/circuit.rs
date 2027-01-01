@@ -18883,14 +18883,21 @@ impl Circuit {
                 _ => None,
             })
     }
-    // Independent currents enter nodal charge balance directly. Voltage
-    // sources instead drive a branch equation. Cache this for LTE trials.
+    // Voltage sources drive a branch equation. A DC zero current
+    // contributes nothing to KCL, even on a native device terminal.
+    fn current_drives(&self) -> impl Iterator<Item = &Source> {
+        self.core.sources.iter().filter_map(|(p, _, source)| {
+            ((*p == GROUND || !self.source_branch(p.0)) && !matches!(source, Source::Dc(0.)))
+                .then_some(source)
+        })
+    }
+    pub(crate) fn has_current_drive(&self) -> bool {
+        self.current_drives().next().is_some()
+    }
     pub(crate) fn has_current_tone(&self) -> bool {
         *self.core.plans.current_tone.get_or_init(|| {
-            self.core.sources.iter().any(|(p, _, source)| {
-                (*p == GROUND || !self.source_branch(p.0))
-                    && matches!(source, Source::Analytic(w) if w.max_frequency() > 0.)
-            })
+            self.current_drives()
+                .any(|source| matches!(source, Source::Analytic(w) if w.max_frequency() > 0.))
         })
     }
     // A forcing-only continuation keeps the accepted charge and native

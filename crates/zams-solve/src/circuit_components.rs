@@ -473,6 +473,11 @@ impl Circuit {
         // Include both plates, even for device charge with no DC path.
         // A plate at ground is a real return and vetoes the cut.
         self.visit_connections(|stamp, pins| {
+            // An open current probe provides no return path. Voltage
+            // sources still connect their terminals through KVL above.
+            if matches!(stamp, Stamp::Source(i) if matches!(c.sources[i].2, Source::Dc(0.))) {
+                return;
+            }
             if let Stamp::Linear(i) = stamp {
                 // Include every two-terminal conductance. Even with ISS
                 // and CJS zero, substrate GMIN can carry a nonlinear

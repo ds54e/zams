@@ -126,13 +126,14 @@ impl OsdiArena {
             {
                 continue;
             }
-            // A nonlinear use of ddt(q) also produces an implicit equation,
-            // but its charge differentiates a terminal or another state.
+            // OpenVAF includes derivatives of a bias-dependent idt initial
+            // condition in the sparsity pattern. Require an isolated state
+            // column and check the actual transient row at both biases.
             let mut storage = map
                 .jacobian
                 .iter()
                 .zip(self.reactive_entries())
-                .filter(|&(&(row, col), reactive)| reactive && (row == slot || col == slot));
+                .filter(|&(&(_, col), reactive)| reactive && col == slot);
             if let Some((&(r, c), _)) = storage.next()
                 && (r, c) == (slot, slot)
                 && storage.next().is_none()
@@ -160,6 +161,9 @@ impl OsdiArena {
                     }
                     for k in out.scatter.active_jacobian_indices() {
                         let (row, col) = out.scatter.jacobian[k];
+                        if row as usize == *slot && row != col && out.jq[k] != 0. {
+                            return false;
+                        }
                         if col as usize != *slot {
                             continue;
                         }

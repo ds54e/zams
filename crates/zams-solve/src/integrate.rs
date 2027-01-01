@@ -4766,7 +4766,7 @@ impl Simulator {
         let a = parts.active;
         if a.devices != 0
             || a.diodes != 0
-            || a.current_sources != 0
+            || (a.current_sources != 0 && c.has_current_drive())
             || a.controlled_sources != 0
             || a.switches != 0
             || a.norton_ports != 0
@@ -4782,7 +4782,7 @@ impl Simulator {
                 return Ok(());
             };
             if crate::circuit::Bsim::from_card(&model.name.to_ascii_lowercase(), &[]).is_some()
-                || model.name.eq_ignore_ascii_case("psp103va")
+                || zams_osdi::mos::is_psp103(model.name)
             {
                 return Ok(());
             }

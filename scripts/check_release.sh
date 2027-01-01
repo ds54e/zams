@@ -253,6 +253,7 @@ fi
 
 export ZAMS_OSDI_DIR="$bundle"
 post_check cargo test --offline --locked --release -p zams-cli --test workflow -- --ignored --test-threads=2
+post_check cargo test --offline --locked --release -p zams-cli --test g_inv_1 issue_2346_rf_transmission_gate -- --exact
 # The silicon corpus and certification tests share the consolidated PDK target.
 post_check cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk silicon_corpus:: -- --ignored --test-threads=2
 post_check cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk pdk_certification:: -- --test-threads=4

@@ -71,6 +71,10 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
 #endif
     if (s->flags & (ANALYSIS_IC | ANALYSIS_DC)) {
         i->f[3] = v[3]-0.3; i->g[3*N+3] = 1.; i->q[3] = 0.3;
+#ifdef BIASED_IC
+        i->f[3] -= v[0]; i->g[3*N] = -1.;
+        i->q[3] += v[0]; i->c[3*N] = 1.;
+#endif
     } else {
 #ifdef SWITCHED
         // idt(V(p) > 3 ? 1 : 0, 0.3) has no gate derivative.
@@ -83,6 +87,9 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
         i->f[3] = en*(v[2]-(m->scale == 5 ? 0.7 : 0.3)); i->g[3*N+2] = en;
 #endif
         i->q[3] = v[3]; i->c[3*N+3] = 1.;
+#ifdef BIASED_IC
+        if (m->scale == 2) { i->q[3] += v[0]; i->c[3*N] = 1.; }
+#endif
     }
     if (m->scale == 3) { i->f[0] += v[2]; i->g[2] += 1.; }
 #endif
@@ -143,6 +150,8 @@ MOCK_INIT(descriptor_init) {
     nodes[2].name = "implicit_equation_1";
     nodes[2].units = nodes[2].residual_units = "";
     int entries[] = {2*N+2, 3*N+3};
+#elif defined(BIASED_IC)
+    int entries[] = {3*N, 3*N+3};
 #else
     int entries[] = {3*N+3};
 #endif
@@ -545,6 +554,26 @@ fn jacobian_probes_find_both_one_sided_domains() -> Result<()> {
             .map_err(native_error)?;
         assert!((out.f[0] - 1e-3 * expected).abs() < 1e-17);
     }
+    Ok(())
+}
+
+#[test]
+fn biased_integral_uses_state_units_only_for_transient_identity_storage() -> Result<()> {
+    // Identical descriptor and IC. Only the second instance retains a
+    // terminal derivative in transient. At zero bias both have Q = x.
+    let mut b = reactive_fixture("-DBIASED_IC")?;
+    let p = b.node("p");
+    add_reactive(&mut b, p, 1.)?;
+    add_reactive(&mut b, p, 2.)?;
+    let c = b.build()?;
+    let first = c.initial().len();
+    let second = first + c.core.layouts[0].rows().len();
+    // Row 2 is electrical KCL with unit current gain from the state.
+    assert_eq!(
+        c.integrator_atol(first + 2, 1e-6),
+        Some(c.current_tolerance())
+    );
+    assert_eq!(c.integrator_atol(second + 2, 1e-6), None);
     Ok(())
 }
 

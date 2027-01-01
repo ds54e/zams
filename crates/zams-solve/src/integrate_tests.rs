@@ -3091,6 +3091,30 @@ fn parallel_power_mos_promotes_only_supply_fed_milliohm_leads() -> Result<()> {
 }
 
 #[test]
+fn native_current_quadrature_ignores_open_current_probes() -> Result<()> {
+    use crate::{AnalyticWaveform, CircuitBuilder, Source, GROUND};
+    let run = |current| -> Result<_> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_osdi_bypass(false);
+        let pin = b.node("pin");
+        let sine = AnalyticWaveform::parse("sin", &[0., 0.1, 1e6], 1e-9, 1e-6)?;
+        b.voltage(pin, GROUND, Source::Analytic(sine));
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        b.current(pin, GROUND, Source::Dc(current));
+        let config = Config {
+            method: Method::SpiceTrap,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        sim.step(1e-6)?;
+        Ok(sim.scratch.current_probe.is_some())
+    };
+    assert!(run(0.)?);
+    assert!(!run(1e-6)?);
+    Ok(())
+}
+
+#[test]
 fn sine_current_probe_respects_entry_chords_and_reduced_presets() -> Result<()> {
     use crate::{AnalyticWaveform, CircuitBuilder, ReducedPreset, Source, GROUND};
     let mut b = CircuitBuilder::with_mock_model("quadratic")?;
