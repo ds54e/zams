@@ -260,6 +260,18 @@ pub(crate) fn parse_flags_with_inputs(
             }
             continue;
         }
+        if let Some(bound) = flag.strip_prefix("--allow-negative-cap-clamp=") {
+            const FLAG: &str = "--allow-negative-cap-clamp";
+            if bound.is_empty()
+                || !allowed.contains(&FLAG)
+                || flags.insert(FLAG.into(), bound.into()).is_some()
+            {
+                return Err(
+                    crate::Exit::Usage.error("expected --allow-negative-cap-clamp[=FARADS] once")
+                );
+            }
+            continue;
+        }
         if let Some(preset) = flag.strip_prefix("--preset=") {
             if allowed.contains(&"--preset") {
                 if flags
@@ -295,6 +307,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--values"
                     | "--raw-ascii"
                     | "--strict-dc-float"
+                    | "--allow-negative-cap-clamp"
                     | "--thermal-audit"
                     | "--json"
                     | "--spef"

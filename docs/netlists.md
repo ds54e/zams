@@ -256,6 +256,8 @@ Magic PEX shunts such as `C65 top_c0.n1 VSUBS -1.04934f` retain their sign if th
 
 Only shunts store energy under common-mode motion. Per connected component their sum may be negative by at most `1e-12` times the sum of absolute shunts before cancellation. Elimination keeps shunts separate and applies coupling tolerance `1e-12` only to voltage differences. Thus `Cbig x a 1m` alone cannot offset `Cneg a 0 -0.9f`. Adding `Cpos x 0 1f` restores passivity. Check units and substrate connections on failure.
 
+If the extraction cannot be corrected, `zams sim circuit.sp --allow-negative-cap-clamp` opens each negative capacitor card of at most 1 fF before stamping, including cards that the default check would accept. Set another bound with `--allow-negative-cap-clamp=10f`. A larger negative card still fails. Positive cards keep their exact values. The run lists every clamped card and its original value on stderr and records `provenance.negative_cap_clamp` with `signoff: false` in JSON. Treat these results as exploratory.
+
 Spectre `mos1` uses the SPICE level-1 defaults of `w=100u`, `l=100u`, `vto=0`, `kp=20u` and `lambda=0`. Gate and junction capacitances default to zero. The model parameter `cj` is a density in F/m². At zero bias the drain and source capacitances are `cj * ad * m` and `cj * as * m` respectively. Each omitted area defaults to zero. For example, with `cj=1e-4` on the model, `M1 (d g s b) nm ad=10p as=20p` gives 1 fF from drain to bulk and 2 fF from source to bulk.
 
 SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal noise for nonzero `KF`. An explicit `NLEV` overrides the CLI default.

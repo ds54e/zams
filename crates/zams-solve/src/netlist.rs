@@ -2956,6 +2956,10 @@ pub struct SpiceDeck {
     /// Retain the charge derivative of scalar zero-farad cards when building
     /// a sensitivity circuit. Ordinary simulations omit these open branches.
     pub retain_zero_capacitance: bool,
+    /// Open scalar capacitor cards with a negative value of at most this
+    /// magnitude in farads and reject larger ones. `None` keeps every sign
+    /// and requires a positive semidefinite capacitance matrix.
+    pub negative_cap_clamp: Option<f64>,
     /// Select SPICE differential gate capacitances for level-one MOS cards.
     /// Library callers retain conservative charges unless they opt in.
     pub meyer_mos1: bool,
@@ -3453,6 +3457,7 @@ impl SpiceDeck {
     pub fn same_non_element_state(&self, other: &Self) -> bool {
         self.series_branch_mode == other.series_branch_mode
             && self.retain_zero_capacitance == other.retain_zero_capacitance
+            && self.negative_cap_clamp == other.negative_cap_clamp
             && self.meyer_mos1 == other.meyer_mos1
             && self.options == other.options
             && self.models == other.models
@@ -3505,6 +3510,7 @@ impl SpiceDeck {
             series_branch_mode: self.series_branch_mode,
             frequency_lines: self.frequency_lines,
             retain_zero_capacitance: self.retain_zero_capacitance,
+            negative_cap_clamp: self.negative_cap_clamp,
             meyer_mos1: self.meyer_mos1,
             tran: self.tran,
             elements: vec![element.clone()],
@@ -4123,6 +4129,15 @@ impl SpiceDeck {
         let mut b = CircuitBuilder::new();
         b.series_branch_mode = self.series_branch_mode;
         b.tran_stop = self.tran.map(|(_, stop)| stop);
+        if self
+            .negative_cap_clamp
+            .is_some_and(|bound| !bound.is_finite() || bound <= 0.)
+        {
+            return Err(error(
+                "negative capacitance clamp bound must be finite and positive",
+            ));
+        }
+        b.negative_cap_clamp = self.negative_cap_clamp;
         let branch_switch = self
             .options
             .get("switch")
@@ -4300,6 +4315,9 @@ impl SpiceDeck {
                             geometry_scale,
                         )
                         .map_err(|e| located(loc, e))?;
+                        let c = b
+                            .clamp_capacitance(name, (p, n), c)
+                            .map_err(|e| located(loc, e))?;
                         let stamped = b.semiconductor_capacitor(p, n, c);
                         if let Some(ic) = cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
                         {
@@ -4329,6 +4347,9 @@ impl SpiceDeck {
                             stamp_inductor(b, (p, n), name, value, inline_ic)
                                 .map_err(|e| located(loc, e))?;
                         } else {
+                            let value = b
+                                .clamp_capacitance(name, (p, n), value)
+                                .map_err(|e| located(loc, e))?;
                             // Retain zero-valued storage only for sensitivity axes.
                             let stamped = if self.retain_zero_capacitance {
                                 b.semiconductor_capacitor(p, n, value)

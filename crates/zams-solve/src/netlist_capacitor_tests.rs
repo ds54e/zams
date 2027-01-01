@@ -2,9 +2,19 @@ use super::*;
 use crate::{Config, Simulator};
 
 fn build_deck(cards: &str) -> Result<Circuit> {
-    let deck = parse_spice_str(&format!("parasitic capacitors\n{cards}"), None)?;
+    deck_with_clamp(cards, None).map(|(circuit, _)| circuit)
+}
+
+fn deck_with_clamp(
+    cards: &str,
+    bound: Option<f64>,
+) -> Result<(Circuit, Vec<crate::ClampedCapacitor>)> {
+    let mut deck = parse_spice_str(&format!("parasitic capacitors\n{cards}"), None)?;
+    deck.negative_cap_clamp = bound;
     // These test decks contain no native libraries.
-    unsafe { deck.build_circuit() }
+    let builder = unsafe { deck.circuit_builder()? };
+    let clamped = builder.clamped_capacitors();
+    Ok((builder.build()?, clamped))
 }
 
 #[test]
@@ -216,5 +226,96 @@ fn parasitic_capacitors_transient_1t_20t_zero_ulp() -> Result<()> {
             assert_eq!(&trace, reference.get_or_insert_with(|| trace.clone()));
         }
     }
+    Ok(())
+}
+
+const SIGNED_PEX: &str = "V1 in 0 1\nR1 in a 1k\nR2 a b 1k\nC1 a 0 3.3f\nC2 a b 0.7f";
+
+#[test]
+fn negative_cap_clamp_is_off_by_default() -> Result<()> {
+    let cards = format!("{SIGNED_PEX}\nR3 b c 1k\nC6858 c 0 -7.28e-19");
+    for result in [parse_netlist(&cards), build_deck(&cards)] {
+        let msg = result.unwrap_err().to_string();
+        for detail in ["c6858", "net capacitance", "positive semidefinite"] {
+            assert!(msg.contains(detail), "{msg}");
+        }
+    }
+    // A negative card with enough positive storage keeps its sign.
+    let signed = build_deck(&format!("{SIGNED_PEX}\nC6858 a 0 -7.28e-19"))?;
+    assert!(signed.history_capacitors().iter().any(|c| c.2 == -7.28e-19));
+    Ok(())
+}
+
+#[test]
+fn negative_cap_clamp_opens_charge_tangent_and_initial_charge() -> Result<()> {
+    let bare = build_deck(&format!("{SIGNED_PEX}\nR3 b c 1k"))?;
+    for (card, farads) in [
+        ("C6858 c 0 -7.28e-19", -7.28e-19),
+        ("C6858 c 0 -7.28e-19 ic=0.4", -7.28e-19),
+        ("C6858 c a -3.64e-19 m=2", -7.28e-19),
+        // The bound itself is included.
+        ("C6858 c 0 -1e-15", -1e-15),
+    ] {
+        let (c, clamped) =
+            deck_with_clamp(&format!("{SIGNED_PEX}\nR3 b c 1k\n{card}"), Some(1e-15))?;
+        assert_eq!(clamped.len(), 1, "{card}");
+        assert_eq!(clamped[0].name, "c6858");
+        assert_eq!(clamped[0].nodes[0], "c");
+        assert_eq!(clamped[0].farads, farads, "{card}");
+        let bits = |c: &Circuit| -> Vec<_> {
+            c.history_capacitors()
+                .iter()
+                .map(|&(p, n, c)| (p, n, c.to_bits()))
+                .collect()
+        };
+        assert_eq!(bits(&c), bits(&bare), "{card}");
+        let x: Vec<_> = (1..=c.initial().len()).map(|i| i as f64 * 0.3).collect();
+        let [q, expected] = [&c, &bare].map(|c| c.charges(&x).unwrap());
+        assert_eq!(q, expected, "{card}");
+        assert_eq!(c.initial_charge(&x)?, bare.initial_charge(&x)?, "{card}");
+        let [dq, expected] = [&c, &bare].map(|c| c.jacobians(0., &x).unwrap().1);
+        for row in 0..x.len() {
+            let stored = |m: &crate::linear::Matrix| -> Vec<_> {
+                m.row(row).iter().copied().filter(|e| e.1 != 0.).collect()
+            };
+            assert_eq!(stored(&dq), stored(&expected), "{card}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_cap_clamp_rejects_values_beyond_the_bound() {
+    for (value, bound) in [
+        ("-1e-12", 1e-15),
+        ("-1.0000000000000003e-15", 1e-15),
+        ("-Inf", 1e-15),
+        ("NaN", 1e-15),
+        ("-1e-18", f64::NAN),
+        ("-1e-18", f64::INFINITY),
+        ("-1e-18", 0.),
+    ] {
+        // C1 alone would make the finite values pass the default check.
+        let cards = format!("C1 a 0 10p\nC2 a 0 {value}");
+        let msg = deck_with_clamp(&cards, Some(bound))
+            .unwrap_err()
+            .to_string();
+        if value == "-1e-12" {
+            assert!(
+                msg.contains("c2: negative capacitance -1e-12 F exceeds"),
+                "{msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn negative_cap_clamp_leaves_positive_and_shorted_cards_alone() -> Result<()> {
+    let cards = format!("{SIGNED_PEX}\nC3 a a -1p\nC4 a 0 0");
+    let (c, clamped) = deck_with_clamp(&cards, Some(1e-15))?;
+    assert!(clamped.is_empty());
+    let plain = build_deck(&cards)?;
+    assert_eq!(c.history_capacitors(), plain.history_capacitors());
+    assert_eq!(c.charges(&c.initial())?, plain.charges(&plain.initial())?);
     Ok(())
 }

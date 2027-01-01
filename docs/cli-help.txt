@@ -181,6 +181,9 @@ With .option savecurrents, named branch currents supplement default or requested
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --strict-dc-float    Require a conductive DC reference at startup.
   --cmin F             Add F farads to ground per named node (transient only).
+  --allow-negative-cap-clamp[=F]
+                       Open negative capacitor cards of at most F farads (default 1f).
+                       Reject larger ones. Report every card. Not for signoff.
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile[=FILE]     Report solver settings, work counts and trajectory hash on stderr.

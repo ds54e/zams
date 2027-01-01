@@ -124,6 +124,9 @@ With .option savecurrents, named branch currents supplement default or requested
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --strict-dc-float    Require a conductive DC reference at startup.
   --cmin F             Add F farads to ground per named node (transient only).
+  --allow-negative-cap-clamp[=F]
+                       Open negative capacitor cards of at most F farads (default 1f).
+                       Reject larger ones. Report every card. Not for signoff.
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile[=FILE]     Report solver settings, work counts and trajectory hash on stderr.
@@ -309,6 +312,7 @@ fn parse_sim_flags(
         "--openvaf-bin",
         "--osdi-dir",
         "--cmin",
+        NegativeCapClamp::FLAG,
         "--threads",
         "--profile",
         "--verbose",
@@ -1667,6 +1671,7 @@ fn run_with_stats(
     let mut reports = Vec::new();
     let mut unresolved = false;
     let mut osdi_warnings = std::collections::BTreeSet::new();
+    let mut cap_clamp = NegativeCapClamp::new(&flags)?;
     let mut bandwidth_warned = false;
     let mut delay_notice_emitted = false;
     let mut recorded = false;
@@ -1709,6 +1714,7 @@ fn run_with_stats(
                 noise::reject_unsupported(&deck, "--preset vx")?;
             }
             solver.configure_deck(&mut deck, &flags)?;
+            deck.negative_cap_clamp = cap_clamp.bound;
             let mut reduced_fmax = None;
             let stats = if optimize {
                 plan.template.take_optimizations(point)?
@@ -1793,6 +1799,7 @@ fn run_with_stats(
             // Stamping sets up and qualifies model instances before the final build.
             let qualify_start = profile.then(Instant::now);
             let mut builder = deck.builder_with_drives(&mut drives)?;
+            cap_clamp.report(&builder.clamped_capacitors())?;
             stamp_cmin(&mut builder, flags.get("--cmin"))?;
             if let Some(start) = qualify_start {
                 timings.qualify = start.elapsed();
@@ -2067,6 +2074,7 @@ fn run_with_stats(
                     let mut reference =
                         crate::analysis::info::reference(&flags, point, true, extracted)?;
                     solver.configure_deck(&mut reference, &flags)?;
+                    reference.negative_cap_clamp = cap_clamp.bound;
                     Ok(reference)
                 };
                 let full = (fold || pruned).then(|| load(true)).transpose()?;
@@ -4112,6 +4120,98 @@ pub(crate) fn stamp_cmin(
         format!(r#"{{"f_per_node":{f:e},"nodes":{nodes},"total_f":{total:e}}}"#),
     );
     Ok(())
+}
+
+/// Opt-in removal of tiny negative extraction artifacts. Sweep points
+/// share one report, which lists each card and value once.
+struct NegativeCapClamp {
+    bound: Option<f64>,
+    seen: std::collections::BTreeSet<(String, [String; 2], u64)>,
+    instances: String,
+    total: f64,
+}
+
+impl NegativeCapClamp {
+    const FLAG: &str = "--allow-negative-cap-clamp";
+    // Extraction roundoff is attofarads. 1 fF is already a real wire load.
+    const DEFAULT_BOUND: f64 = 1e-15;
+
+    fn new(flags: &std::collections::BTreeMap<String, String>) -> Result<Self> {
+        let bound = match flags.get(Self::FLAG).map(String::as_str) {
+            None => None,
+            Some("") => Some(Self::DEFAULT_BOUND),
+            Some(text) => {
+                let bound = crate::number(Self::FLAG, text).map_err(crate::usage_error)?;
+                if !bound.is_finite() || bound <= 0. {
+                    return Err(crate::Exit::Usage.error(format!(
+                        "{} requires a positive finite bound in farads",
+                        Self::FLAG
+                    )));
+                }
+                Some(bound)
+            }
+        };
+        Ok(Self {
+            bound,
+            seen: Default::default(),
+            instances: String::new(),
+            total: 0.,
+        })
+    }
+
+    fn report(&mut self, clamped: &[zams_solve::ClampedCapacitor]) -> Result<()> {
+        let Some(bound) = self.bound else {
+            return Ok(());
+        };
+        let mut fresh = Vec::new();
+        for cap in clamped {
+            let key = (cap.name.clone(), cap.nodes.clone(), cap.farads.to_bits());
+            if self.seen.insert(key) {
+                fresh.push(cap);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut lines = String::new();
+        for cap in &fresh {
+            let [p, n] = &cap.nodes;
+            write!(
+                lines,
+                "\n  {} between {p} and {n}: {:e} F",
+                cap.name, cap.farads
+            )?;
+            if !self.instances.is_empty() {
+                self.instances.push(',');
+            }
+            self.instances.push_str(r#"{"name":"#);
+            zams_cli::append_json_string(&mut self.instances, &cap.name);
+            self.instances.push_str(r#","nodes":["#);
+            zams_cli::append_json_string(&mut self.instances, p);
+            self.instances.push(',');
+            zams_cli::append_json_string(&mut self.instances, n);
+            write!(self.instances, r#"],"original_f":{:e}}}"#, cap.farads)?;
+            self.total += cap.farads;
+        }
+        let msg = format!(
+            "Clamped {} negative capacitors to 0 F (bound {bound:e} F). \
+             Results are not for signoff{lines}",
+            fresh.len()
+        );
+        writeln!(io::stderr(), "warning: NEGATIVE_CAP_CLAMPED {msg}")?;
+        let mut r = crate::outcome::report();
+        r.diagnostic("NEGATIVE_CAP_CLAMPED", "warning", &msg);
+        r.provenance.insert(
+            "negative_cap_clamp".into(),
+            format!(
+                r#"{{"signoff":false,"bound_f":{bound:e},"count":{},"total_f":{:e},"instances":[{}]}}"#,
+                self.seen.len(),
+                self.total,
+                self.instances
+            ),
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

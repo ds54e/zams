@@ -4286,6 +4286,176 @@ Cdust a b 2f
     }
 }
 
+const NEGATIVE_PEX: &str = "Signed extraction
+.subckt cell in out
+R1 in out 1k
+C1 out 0 20f
+R2 out tap 2k
+{card}
+.ends
+V1 in 0 PULSE(0 1 20p 20p 20p 300p 1n)
+X1 in out cell
+.tran 5p 200p
+.end
+";
+
+fn negative_pex(f: &Fixture, card: &str) {
+    fs::write(f.0.join("bench.sp"), NEGATIVE_PEX.replace("{card}", card)).unwrap();
+}
+
+#[test]
+fn negative_cap_clamp_is_an_explicit_bounded_opt_in() {
+    let f = Fixture::new();
+    let args = ["sim", "bench.sp", "--probe", "v(out)"];
+    let flag = "--allow-negative-cap-clamp";
+    let fails = |extra: &[&str], code: i32, reason: &str| {
+        let out = f.run(&[&args[..], extra].concat());
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{extra:?} {log}");
+        assert!(log.contains(reason), "{extra:?} {log}");
+        assert!(!log.contains("NEGATIVE_CAP_CLAMPED"), "{extra:?} {log}");
+    };
+    negative_pex(&f, "");
+    let bare = f.success(&args);
+    // Positive decks are bit-identical and silent with the flag.
+    let out = f.run(&[&args[..], &[flag]].concat());
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), bare);
+    assert!(!String::from_utf8(out.stderr).unwrap().contains("CLAMPED"));
+
+    negative_pex(&f, "C6858 tap 0 -7.28e-19");
+    fails(&[], 3, "positive semidefinite");
+    fails(
+        &["--allow-negative-cap-clamp=1e-19"],
+        3,
+        "exceeds the clamp bound",
+    );
+    for bad in ["0", "-1f", "nan", "inf", ""] {
+        fails(&[&format!("{flag}={bad}")], 2, flag);
+    }
+    fails(&[flag, flag], 2, flag);
+    for accepted in [flag, "--allow-negative-cap-clamp=1f"] {
+        let out = f.run(&[&args[..], &[accepted]].concat());
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{log}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), bare);
+        for detail in [
+            "warning: NEGATIVE_CAP_CLAMPED Clamped 1 negative capacitors",
+            "not for signoff",
+            "x1.c6858 between x1.tap and 0: -7.28e-19 F",
+        ] {
+            assert!(log.contains(detail), "{log}");
+        }
+    }
+
+    let out = f.success(&[&args[..], &[flag, "--json"]].concat());
+    let report = json::parse(&out);
+    let clamp = &report["provenance"]["negative_cap_clamp"];
+    assert!(matches!(clamp["signoff"], json::Json::False), "{out}");
+    assert_eq!(clamp["count"].number(), 1.);
+    assert_eq!(clamp["bound_f"].number(), 1e-15);
+    let instance = &clamp["instances"].array()[0];
+    assert_eq!(instance["name"].string(), "x1.c6858");
+    assert_eq!(instance["original_f"].number(), -7.28e-19);
+
+    negative_pex(&f, "C6858 tap 0 -1p");
+    fails(&[flag], 3, "exceeds the clamp bound");
+}
+
+#[test]
+fn negative_cap_clamp_reports_each_sweep_value_once() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Swept artifact
+.param cx=-1e-18
+V1 in 0 1
+R1 in a 1k
+C1 a 0 1f
+C2 a 0 {cx}
+C3 a in -2e-18
+.tran 1p 10p
+.end
+",
+    )
+    .unwrap();
+    let out = f.run(&[
+        "sim",
+        "bench.sp",
+        "--probe",
+        "v(a)",
+        "--set",
+        "cx=-1e-18,-3e-18,1e-18",
+        "--allow-negative-cap-clamp",
+    ]);
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{log}");
+    for line in [
+        "c2 between a and 0: -1e-18 F",
+        "c2 between a and 0: -3e-18 F",
+        "c3 between a and in: -2e-18 F",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line}: {log}");
+    }
+}
+
+#[test]
+fn negative_cap_clamp_survives_mx_folding_and_coupling_lumping() {
+    let f = Fixture::new();
+    // Cdust lumps into shunts. Cneg sits in parallel with a positive
+    // coupling that mx would otherwise fold or lump.
+    let deck = "Signed couplings
+.model n nmos level=1
+Vbias g 0 1
+Va in 0 PULSE(0 1 5p 5p 5p 1n 2n)
+Ra in a 1k
+Ma a g 0 0 n l=150n
+Mb b g 0 0 n l=150n
+Mc c g 0 0 n l=150n
+Md d g 0 0 n l=150n
+Ca a 0 98f
+Cb b 0 98f
+Cc c 0 98f
+Cd d 0 98f
+Cdust c d 2f
+Cpos a b 2f
+{card}
+.tran 1p 50p
+.end
+";
+    let run = |card: &str, extra: &[&str]| {
+        fs::write(f.0.join("bench.sp"), deck.replace("{card}", card)).unwrap();
+        let args = ["sim", "bench.sp", "--profile", "--probe", "v(in)"];
+        let out = f.run(&[&args[..], extra].concat());
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{extra:?} {log}");
+        (String::from_utf8(out.stdout).unwrap(), log)
+    };
+    let flag = "--allow-negative-cap-clamp";
+    let card = "Cneg a b -7.28e-19";
+    for preset in ["cx", "ax", "mx"] {
+        let runs = ["1", "4"].map(|n| run(card, &[flag, "--preset", preset, "--threads", n]));
+        for (_, log) in &runs {
+            assert!(log.contains("Clamped 1 negative capacitors"), "{log}");
+            assert!(
+                log.contains("cneg between a and b: -7.28e-19 F"),
+                "{preset}: {log}"
+            );
+        }
+        assert_eq!(runs[0].0, runs[1].0, "{preset}");
+        let hash = |log: &str| log_field(log, "trajectory_hash=").to_owned();
+        assert_eq!(hash(&runs[0].1), hash(&runs[1].1), "{preset}");
+        if preset == "mx" {
+            // Only the unsigned pair is lumped. Cneg never enters a shunt.
+            assert_eq!(log_field(&runs[0].1, "lumped_caps="), "2->1");
+        } else {
+            // Without lumping the clamp equals deleting the card.
+            let (_, bare) = run("", &[flag, "--preset", preset]);
+            assert_eq!(hash(&runs[0].1), hash(&bare), "{preset}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn startup_timings_and_phase_counters_have_separate_stderr_records() {

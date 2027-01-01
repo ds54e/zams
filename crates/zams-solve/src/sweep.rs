@@ -95,6 +95,7 @@ impl SpiceDeck {
     pub fn same_sweep_topology(&self, other: &Self) -> bool {
         self.series_branch_mode == other.series_branch_mode
             && self.frequency_lines == other.frequency_lines
+            && self.negative_cap_clamp == other.negative_cap_clamp
             && self.meyer_mos1 == other.meyer_mos1
             && self.libraries == other.libraries
             && self.models.len() == other.models.len()

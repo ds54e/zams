@@ -541,6 +541,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
             | "--incremental"
             | "--raw-ascii"
             | "--strict-dc-float"
+            | "--allow-negative-cap-clamp"
             | "--json"
             | "--spef"
             | "--p1db"

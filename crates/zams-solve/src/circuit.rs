@@ -1502,8 +1502,19 @@ pub enum SeriesBranchMode {
     SmallSignal,
 }
 
+/// A negative capacitor card replaced by an open branch on explicit request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClampedCapacitor {
+    pub name: String,
+    pub nodes: [String; 2],
+    /// Capacitance requested by the card, including its multiplier.
+    pub farads: f64,
+}
+
 #[derive(Default)]
 pub struct CircuitBuilder {
+    pub(crate) negative_cap_clamp: Option<f64>,
+    clamped_capacitors: Vec<(String, [Node; 2], f64)>,
     observations: ObservationRegistry,
     probe_stiff_links: bool,
     die: thermal::Die,
@@ -2741,6 +2752,60 @@ impl CircuitBuilder {
         }
         self.stamp_capacitor(p, n, c);
         Ok(())
+    }
+    /// Negative cards opened by [`crate::SpiceDeck::negative_cap_clamp`],
+    /// in stamp order.
+    pub fn clamped_capacitors(&self) -> Vec<ClampedCapacitor> {
+        if self.clamped_capacitors.is_empty() {
+            return Vec::new();
+        }
+        // Resolve all pins in one pass, keeping the first alias of each.
+        let mut names: BTreeMap<_, _> = self
+            .clamped_capacitors
+            .iter()
+            .flat_map(|(_, pins, _)| pins)
+            .map(|&pin| (pin, None))
+            .collect();
+        for (name, node) in self.names.iter() {
+            if let Some(slot) = names.get_mut(node) {
+                slot.get_or_insert(name);
+            }
+        }
+        let resolve = |pin: Node| {
+            if pin == GROUND {
+                "0".to_owned()
+            } else {
+                names[&pin].map_or_else(|| format!("row {}", pin.0), |name| name.to_string())
+            }
+        };
+        self.clamped_capacitors
+            .iter()
+            .map(|(name, pins, farads)| ClampedCapacitor {
+                name: name.clone(),
+                nodes: pins.map(resolve),
+                farads: *farads,
+            })
+            .collect()
+    }
+
+    // Apply the clamp before the charge stamp and the initial-charge record,
+    // so Q, dQ/dV and Q(0) all use the returned value.
+    pub(crate) fn clamp_capacitance(
+        &mut self,
+        name: &str,
+        (p, n): (Node, Node),
+        c: f64,
+    ) -> Result<f64> {
+        let Some(bound) = self.negative_cap_clamp.filter(|_| c < 0. && p != n) else {
+            return Ok(c);
+        };
+        if c < -bound {
+            return Err(error(format!(
+                "{name}: negative capacitance {c:e} F exceeds the clamp bound of {bound:e} F"
+            )));
+        }
+        self.clamped_capacitors.push((name.to_owned(), [p, n], c));
+        Ok(0.)
     }
     pub(crate) fn record_capacitor_ic(
         &mut self,
