@@ -37,7 +37,7 @@ pub struct Mna {
     g: Matrix,
     c: Matrix,
     b: Columns,
-    floating: bool,
+    shunts: Option<Vec<f64>>,
 }
 
 #[derive(Debug)]
@@ -120,13 +120,14 @@ fn component(g: &Matrix, skew: bool) -> Matrix {
 // PSD. Bound the row slack downwards so rounding cannot grant this fast
 // path to a borderline row. This avoids fill on large grounded RC meshes.
 // Also recognize a resistor Laplacian, but only after the same PSD tests.
-fn check_psd(a: &Matrix, name: &str) -> Result<bool> {
+fn check_psd(a: &Matrix, name: &str) -> Result<Option<Vec<f64>>> {
     let invalid = || error(format!("non-passive PRIMA {name}"));
     let n = a.dim();
     let mut dominant = true;
     let mut laplacian = true;
+    let mut shunts = vec![0.; n];
     let mut scale = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, shunt) in shunts.iter_mut().enumerate() {
         let d = a.get(i, i);
         if d < 0. || !d.is_finite() {
             return Err(invalid());
@@ -151,12 +152,16 @@ fn check_psd(a: &Matrix, name: &str) -> Result<bool> {
         // The diagonal and the incident conductances can be accumulated
         // in different orders. Bound their discrepancy locally, so a large
         // conductance elsewhere cannot hide a real shunt on this row.
-        laplacian &= (d - incident).abs() <= a.row(i).len() as f64 * f64::EPSILON * d;
+        let surplus = d - incident;
+        if surplus.abs() > a.row(i).len() as f64 * f64::EPSILON * d {
+            laplacian &= surplus > 0.;
+            *shunt = surplus;
+        }
         dominant &= slack >= 0.;
         scale.push(d.sqrt());
     }
     if dominant {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Sparse LDLᵀ on the equilibrated upper triangle. The diagonal-relative
@@ -179,7 +184,7 @@ fn check_psd(a: &Matrix, name: &str) -> Result<bool> {
     let plan = Plan::build_interior(n, &ptr, &rows).map_err(|_| invalid())?;
     plan.factor_into(&values, &mut LdlWorkspace::new(&plan))
         .map_err(|_| invalid())?;
-    Ok(laplacian)
+    Ok(laplacian.then_some(shunts))
 }
 
 impl Mna {
@@ -278,10 +283,10 @@ impl Mna {
         if (0..n).any(|i| g.row(i).iter().any(|&(j, x)| j >= n || !x.is_finite())) {
             return Err(error("invalid PRIMA conductance entry"));
         }
-        let floating = check_psd(&component(&g, false), "symmetric part of G")?
-            && (0..n).all(|i| g.row(i).iter().all(|&(j, x)| g.get(j, i) == x));
+        let shunts = check_psd(&component(&g, false), "symmetric part of G")?
+            .filter(|_| (0..n).all(|i| g.row(i).iter().all(|&(j, x)| g.get(j, i) == x)));
         check_psd(&c, "storage C")?;
-        Ok(Self { g, c, b, floating })
+        Ok(Self { g, c, b, shunts })
     }
 
     pub fn blocks(&self) -> (&Matrix, &Matrix, &[Vec<f64>]) {
@@ -472,12 +477,23 @@ fn project(a: &Matrix, v: &[Vec<f64>], skew: bool, workers: usize) -> Result<Mat
 // Evaluate Vᵀ G V as the sum of resistor losses g (ΔV)ᵀ ΔV. Near DC
 // the first column is almost constant. Forming G v first can introduce
 // O(eps ||G||) spurious dissipation, much larger than the true loss.
-fn project_laplacian(g: &Matrix, v: &[Vec<f64>], workers: usize) -> Result<Matrix> {
+fn project_laplacian(g: &Matrix, shunts: &[f64], v: &[Vec<f64>], workers: usize) -> Result<Matrix> {
     let mut triangle = vec![Vec::new(); v.len()];
     parallel(&mut triangle, workers, 1, |j, col| {
         col.resize(j + 1, 0.);
         let mut tail = vec![0.; j + 1];
-        for p in 0..g.dim() {
+        // Grounded and floating components can coexist. Include real
+        // shunt losses separately so a load on one component cannot
+        // contaminate the common mode of another.
+        for (p, &shunt) in shunts.iter().enumerate() {
+            if shunt > 0. {
+                let current = shunt * v[j][p];
+                for (i, u) in v[..=j].iter().enumerate() {
+                    let (sum, residual) = two_sum(col[i], current * u[p]);
+                    col[i] = sum;
+                    tail[i] += residual;
+                }
+            }
             for &(m, x) in g.row(p) {
                 if m >= p {
                     break;
@@ -531,8 +547,8 @@ impl Mna {
         if basis.is_empty() {
             return Err(error("empty PRIMA subspace"));
         }
-        let g = if self.floating {
-            project_laplacian(&self.g, &basis, workers)?
+        let g = if let Some(shunts) = &self.shunts {
+            project_laplacian(&self.g, shunts, &basis, workers)?
         } else {
             let mut g = project(&component(&self.g, false), &basis, false, workers)?;
             let skew = project(&component(&self.g, true), &basis, true, workers)?;
@@ -664,7 +680,7 @@ impl Mna {
             g,
             c,
             b,
-            floating: false,
+            shunts: None,
         }
     }
 
@@ -729,7 +745,11 @@ impl Mna {
             pattern,
             stamps,
             probes,
-        } = if self.floating {
+        } = if self
+            .shunts
+            .as_ref()
+            .is_some_and(|s| s.iter().all(|&x| x == 0.))
+        {
             self.relative_voltages().ac_pencil(response)?
         } else {
             self.ac_pencil(response)?

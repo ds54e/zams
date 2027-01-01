@@ -477,3 +477,55 @@ fn aliases_keep_default_rc_export_and_document_both_methods() {
         .error(&["pdk", "rc", "case.sp", "--method", "unknown", "--order", "1"])
         .contains("--method"));
 }
+
+#[test]
+fn prima_preserves_a_dc_open_line_next_to_a_loaded_line() {
+    let b = Bench::new();
+    let mut deck = String::new();
+    for (s, a, b) in [("x", "a", "b"), ("y", "c", "d")] {
+        let mut p = a.to_owned();
+        for i in 0..20 {
+            let q = if i == 19 {
+                b.to_owned()
+            } else {
+                format!("{s}{}", i + 1)
+            };
+            writeln!(deck, "R{s}{i} {p} {q} 5\nC{s}{i} {q} 0 2f").unwrap();
+            p = q;
+        }
+    }
+    for i in 1..20 {
+        writeln!(deck, "Cc{i} x{i} y{i} 2f").unwrap();
+    }
+    for load in ["10k", "2.2k"] {
+        b.deck(&format!("{deck}Rload b 0 {load}"));
+        for order in ["8", "12", "16"] {
+            let run = |workers| {
+                let report = b.ok(&[
+                    "pdk",
+                    "rc",
+                    "case.sp",
+                    "--ports",
+                    "a,b,c,d",
+                    "--fmax",
+                    "20G",
+                    "--method",
+                    "prima",
+                    "--order",
+                    order,
+                    "--threads",
+                    workers,
+                    "--json",
+                ]);
+                let doc = json::parse(&report);
+                assert!(matches!(doc["summary"]["passive"], Json::True));
+                assert!(doc["summary"]["max_transfer_error"].number() <= 1e-4);
+                // The serialized pencil uses round-trip precision.
+                report.split_once("\"summary\":").unwrap().1.to_owned()
+            };
+            let one = run("1");
+            assert_eq!(one, run("4"));
+            assert_eq!(one, run("8"));
+        }
+    }
+}
