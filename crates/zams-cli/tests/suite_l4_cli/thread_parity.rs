@@ -294,3 +294,58 @@ R2 out 0 1k
         results
     });
 }
+
+#[test]
+fn issue_2304_control_measurement_names_are_literal_plot_keys() {
+    parity(|case| {
+        let mut results = Vec::new();
+        for (body, expected) in [
+            (
+                "foreach lv 0.1 0.5\n  meas tran tt_$lv when v(a)=$lv\nend",
+                vec![("tt_0.1", 1e-7_f64), ("tt_0.5", 5e-7)],
+            ),
+            ("meas tran t-50 when v(a)=0.5", vec![("t-50", 5e-7)]),
+            (
+                "meas tran t+50 when v(a)=0.5
+meas tran t:50 when v(a)=0.5
+meas tran t@50 when v(a)=0.5
+meas tran delay.5 when v(a)=0.5
+meas tran copied param='delay.5'",
+                vec![
+                    ("t+50", 5e-7),
+                    ("t:50", 5e-7),
+                    ("t@50", 5e-7),
+                    ("delay.5", 5e-7),
+                    ("copied", 5e-7),
+                ],
+            ),
+        ] {
+            case.put(
+                "ramp.sp",
+                &format!(
+                    "delay to several levels of a 1 V/us ramp
+V1 a 0 PWL(0 0 1u 1)
+R1 a 0 1k
+.control
+tran 10n 2u
+{body}
+echo script finished
+.endc
+.end"
+                ),
+            );
+            let out = case.run(&["ramp.sp", "--json"], 0);
+            let doc = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(doc["summary"]["console"].string(), "script finished\n");
+            let metrics = doc["runs"].array()[0]["metrics"].array();
+            assert_eq!(metrics.len(), expected.len());
+            for (name, value) in expected {
+                let metric = metrics.iter().find(|m| m["name"].string() == name).unwrap();
+                let bits = metric["value"].number().to_bits();
+                assert_eq!(bits, value.to_bits(), "{name}");
+                results.push(bits);
+            }
+        }
+        results
+    });
+}

@@ -335,6 +335,12 @@ pub(super) struct State {
 }
 
 impl Data {
+    fn store_variable(&mut self, key: &str, value: Vector) {
+        self.samples += value.data.len();
+        self.unresolved.remove(key);
+        self.vars.insert(key.into(), value);
+    }
+
     // setscale also creates RAW metadata for user plots. Only a solved
     // plot owns an entry in the run report and an implicit output slot.
     fn solved(&self) -> bool {
@@ -1124,28 +1130,22 @@ impl State {
                 }
                 Ok(((value, index), ()))
             })?;
-            return self.assign(&format!("const.{variable}"), value, index, true);
+            return self.assign_let(&format!("const.{variable}"), value, index);
         }
         if key.contains('.') {
             let (value, index) = evaluate(self)?;
-            return self.assign(key, value, index, true);
+            return self.assign_let(key, value, index);
         }
         let result = plots.into_iter().try_for_each(|plot| {
             self.current = plot;
             let (value, index) = evaluate(self)?;
-            self.assign(key, value, index, true)
+            self.assign_let(key, value, index)
         });
         self.current = current;
         result
     }
 
-    fn assign(
-        &mut self,
-        name: &str,
-        v: Vector,
-        index: Option<usize>,
-        from_let: bool,
-    ) -> Result<()> {
+    fn assign_let(&mut self, name: &str, v: Vector, index: Option<usize>) -> Result<()> {
         let name = name.trim().to_ascii_lowercase();
         let name = name.as_str();
         let (plot, key) = name.split_once('.').unwrap_or((&self.current, name));
@@ -1168,17 +1168,22 @@ impl State {
             target.complex |= v.complex;
             target.open_resistance |= v.open_resistance;
         } else {
-            p.samples += v.data.len();
-            p.unresolved.remove(key);
-            if from_let {
-                p.let_names.insert(key.into());
-            } else {
-                p.let_names.remove(key);
-            }
-            p.vars.insert(key.into(), v);
+            p.let_names.insert(key.into());
+            p.store_variable(key, v);
         }
         Ok(())
     }
+
+    // Measure already parsed and normalized the result name. It is a
+    // literal key on the measured and active plots, never a let target.
+    fn store_measurement(&mut self, plot: &str, key: &str, value: Vector) -> Result<()> {
+        self.budget.reserve(0, value.data.len(), 0)?;
+        let p = self.plots.get_mut(plot).unwrap();
+        p.let_names.remove(key);
+        p.store_variable(key, value);
+        Ok(())
+    }
+
     fn expand(&self, text: &str) -> Result<String> {
         self.expand_output(text).map(|(expanded, _)| expanded)
     }
@@ -1442,10 +1447,9 @@ impl State {
                 return Ok(());
             };
             if active != &name {
-                self.assign(&key, values.clone(), None, false)?;
-                self.current.clone_from(active);
+                self.store_measurement(&name, &key, values.clone())?;
             }
-            self.assign(&key, values, None, false)
+            self.store_measurement(active, &key, values)
         });
         self.current = saved;
         result
