@@ -1106,7 +1106,7 @@ impl Measure {
                 if let Some(label) = signal.device_label(deck, c) {
                     if self.analysis == "ac" {
                         reading.nodes[i] = (raw::bind_ac(deck, c, &label)?, signal.component);
-                    } else if let Ok(bound) = raw::bind_static(deck, c, &label) {
+                    } else if let Ok(bound) = crate::analysis::op::bind_static(deck, c, &label) {
                         reading.nodes[i] = (bound, signal.component);
                     } else {
                         // MOS operating variables need the full accepted state.

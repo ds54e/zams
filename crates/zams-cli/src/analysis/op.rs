@@ -503,10 +503,42 @@ pub(crate) struct AcBias {
     values: BTreeMap<String, f64>,
 }
 
+// Read writable resistor parameters in card units. Current and power still
+// use the physical branch, including temperature and all parallel copies.
+pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<raw::BoundSignal> {
+    let mut signal = raw::bind_static(deck, c, label)?;
+    if let raw::SampleLaw::Constant(_) = signal.2 {
+        if let Observable::Device { device, param } = Observable::parse(label)? {
+            let key = deck.element_name(&device)?;
+            let card = deck.rf.resistor_nominals.get(key).map(|&(r, _)| r);
+            let inherited = || {
+                let DeviceSlot::Element(i, _) = DeviceIndex::get(deck, c, key)? else {
+                    return None;
+                };
+                let e = &deck.elements()[i];
+                (e.kind == 'r' && e.multiplier != 1.).then_some(e)
+            };
+            let r = match (card, inherited()) {
+                (Some(r), _) => Some(r),
+                (None, Some(e)) => Some(crate::expr::scalar(&e.args[0])? * e.multiplier),
+                _ => None,
+            };
+            if let Some(r) = r {
+                signal.2 = raw::SampleLaw::Constant(match param.as_str() {
+                    "r" | "resistance" => r,
+                    "g" | "conductance" if r != 0. => r.recip(),
+                    _ => return Ok(signal),
+                });
+            }
+        }
+    }
+    Ok(signal)
+}
+
 // Power requires the DC solution, including for series-form resistors
 // whose sample is a branch current. Batch it with the other bias outputs.
 fn ac_device_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Option<raw::BoundSignal> {
-    let signal = raw::bind_static(deck, c, label).ok()?;
+    let signal = bind_static(deck, c, label).ok()?;
     (!matches!(signal.2, raw::SampleLaw::Power(_))).then_some(signal)
 }
 
@@ -521,7 +553,7 @@ pub(crate) fn bind_ac_output(
         return raw::bind_ac(deck, c, label);
     }
     let value = match ac_device_signal(deck, c, label) {
-        // R and G already include temperature and need no bias solve.
+        // R and G are card constants and need no bias solve.
         Some(BoundSignal(_, _, SampleLaw::Constant(value))) => value,
         Some(signal) => return Ok(signal),
         None => Signals::at_bias(deck, c, label)?,
@@ -699,7 +731,7 @@ impl Signals {
                 _ => {}
             }
         }
-        self.nodes.push((column, raw::bind_static(deck, c, label)?));
+        self.nodes.push((column, bind_static(deck, c, label)?));
         self.names.push(observable.canonical_name());
         Ok(())
     }

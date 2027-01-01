@@ -1,0 +1,75 @@
+//! Card values and physical totals at public command boundaries.
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::{fs, process::Command};
+
+fn run(deck: &str, args: &[&str]) -> String {
+    let dir = test_dir::create("card-quantities");
+    fs::write(dir.join("case.sp"), deck).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .args(args)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{args:?} {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn close(got: f64, expected: f64, tol: f64) {
+    assert!(
+        (got - expected).abs() <= tol * expected.abs(),
+        "{got} vs {expected}"
+    );
+}
+
+#[test]
+fn resistor_readback_preserves_card_and_total_laws() {
+    for (part, name, effective) in [
+        ("R1 in o 1k m=2", "r1", 500.),
+        ("X1 in o cell m=2", "r.x1.r1", 500.),
+        ("R1 in o 1k tc1=5m", "r1", 1500.),
+        ("R1 in o 1k tc2=1e-4 m=4", "r1", 500.),
+    ] {
+        let deck = format!(
+            "readback
+V1 in 0 1
+{part}
+R2 o 0 1k
+.subckt cell p q
+R1 p q 1k
+.ends
+.temp 127
+.control
+op
+print v(o) @{name}[resistance] @{name}[r] @{name}[g] @{name}[i] @{name}[p]
+let r0=@{name}[resistance]
+alter @{name}[resistance]=r0
+op
+print v(o)
+.endc
+.end"
+        );
+        let text = run(&deck, &["case.sp"]);
+        let values = text
+            .lines()
+            .filter_map(|s| s.split_once(" = ")?.1.trim().parse::<f64>().ok())
+            .collect::<Vec<_>>();
+        let current = 1. / (1000. + effective);
+        let v = 1000. * current;
+        let expected = [
+            v,
+            1000.,
+            1000.,
+            0.001,
+            current,
+            current * current * effective,
+            v,
+        ];
+        assert_eq!(values.len(), expected.len(), "{text}");
+        for (x, y) in values.into_iter().zip(expected) {
+            close(x, y, 1e-5);
+        }
+    }
+}
