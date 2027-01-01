@@ -8,7 +8,7 @@ use zams_pattern::SlotMap;
 
 use super::{
     stamp::{History, Input},
-    Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, Stamp, GROUND,
+    Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, ParamId, Stamp, GROUND,
 };
 use crate::Complex64;
 
@@ -52,10 +52,32 @@ impl<D: DeviceIr> Bound<D> {
 }
 
 trait DeviceBatch: Any + Send {
+    fn run_dp(
+        &self,
+        at: DaeEvalContract<'_>,
+        id: ParamId,
+        selected: &[bool],
+        out: &mut Stamp<'_>,
+    ) -> bool;
     fn run(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>);
 }
 
 impl<D: DeviceIr> DeviceBatch for Vec<Bound<D>> {
+    fn run_dp(
+        &self,
+        at: DaeEvalContract<'_>,
+        id: ParamId,
+        selected: &[bool],
+        out: &mut Stamp<'_>,
+    ) -> bool {
+        for d in self {
+            if selected[d.index] && !d.device.eval_dp(&d.slots, at, id, out) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn run(&self, at: DaeEvalContract<'_>, work: &mut Work<'_>) {
         if at.mode() == EvalMode::Noise {
             for device in self {
@@ -199,7 +221,19 @@ impl<A: Assembler> Builder<A> {
         } else {
             1
         };
+        // Only devices that declared a column participate in its probe.
+        // Deduplicate repeated pins and branches of the same instance.
+        let mut paths = BTreeMap::<usize, Vec<usize>>::new();
+        for &(entry, key) in inputs.iter().flatten() {
+            if let Entry::Fp(_, p) | Entry::Qp(_, p) = entry {
+                let v = paths.entry(p).or_default();
+                if v.last() != Some(&key.path) {
+                    v.push(key.path);
+                }
+            }
+        }
         Circuit {
+            paths,
             dim: self.dim,
             params: self.params,
             workers,
@@ -265,6 +299,7 @@ impl Snapshot {
 
 /// Frozen device bindings and trial state, independent of [`crate::Circuit`].
 pub struct Circuit<A> {
+    paths: BTreeMap<usize, Vec<usize>>,
     dim: usize,
     params: usize,
     workers: Vec<Worker<A>>,
@@ -293,27 +328,33 @@ impl<A: Assembler> Circuit<A> {
         self.assembly_threads
     }
 
-    pub fn assemble(&mut self, at: DaeEvalContract<'_>) -> &Assembly {
-        assert_eq!((at.x.len(), at.p.len()), (self.dim, self.params));
+    #[inline]
+    fn for_each_partition(&mut self, run: impl Fn(usize, &mut Worker<A>, &mut [f64]) + Sync) {
         if self.assembly_threads == 1 {
             let mut tail = self.terms.as_mut_slice();
-            for worker in &mut self.workers {
+            for (i, worker) in self.workers.iter_mut().enumerate() {
                 let (part, rest) = tail.split_at_mut(worker.count);
-                worker.run(at, part);
+                run(i, worker, part);
                 tail = rest;
             }
         } else {
             thread::scope(|scope| {
+                let run = &run;
                 let (first, rest) = self.workers.split_first_mut().unwrap();
                 let (head, mut tail) = self.terms.split_at_mut(first.count);
-                for worker in rest {
+                for (i, worker) in rest.iter_mut().enumerate() {
                     let (part, rest) = tail.split_at_mut(worker.count);
                     tail = rest;
-                    scope.spawn(move || worker.run(at, part));
+                    scope.spawn(move || run(i + 1, worker, part));
                 }
-                first.run(at, head);
+                run(0, first, head);
             });
         }
+    }
+
+    pub fn assemble(&mut self, at: DaeEvalContract<'_>) -> &Assembly {
+        assert_eq!((at.x.len(), at.p.len()), (self.dim, self.params));
+        self.for_each_partition(|_, worker, part| worker.run(at, part));
         // Fold from +0.0 in key order. No partial sums across workers.
         let (map, output) = if at.mode() == EvalMode::Noise {
             &mut self.noise
@@ -380,5 +421,66 @@ impl<A: Assembler> Circuit<A> {
             }
         }
         self.rollback();
+    }
+}
+
+impl Circuit<GenericAssembler> {
+    /// Assemble (∂F/∂p, ∂Q/∂p) in node order at fixed x without changing
+    /// limiter history or the pending trial. The two gathers use the same
+    /// contributor order as the primal. A bad instance or column is an error.
+    pub fn assemble_dp(
+        &mut self,
+        at: DaeEvalContract<'_>,
+        id: ParamId,
+    ) -> crate::Result<(Vec<f64>, Vec<f64>)> {
+        if (at.x.len(), at.p.len()) != (self.dim, self.params) {
+            return Err(crate::error("invalid DAE derivative dimensions"));
+        }
+        let count = self.workers.len();
+        let mut selected: Vec<_> = self
+            .workers
+            .iter()
+            .map(|w| vec![false; w.history.len()])
+            .collect();
+        match id {
+            ParamId::Shared(p) if p < self.params => {
+                for &path in self.paths.get(&p).into_iter().flatten() {
+                    selected[path % count][path / count] = true;
+                }
+            }
+            ParamId::Mos1 { path, .. } if path / count < selected[path % count].len() => {
+                selected[path % count][path / count] = true;
+            }
+            _ => return Err(crate::error(format!("invalid DAE parameter {id:?}"))),
+        }
+        let at = DaeEvalContract::new(EvalMode::CleanAudit, at.x, at.p);
+        let unsupported = std::sync::atomic::AtomicBool::new(false);
+        self.terms.fill(0.);
+        self.for_each_partition(|partition, worker, terms| {
+            let mut out = Stamp {
+                values: terms,
+                history: None,
+            };
+            for batch in worker.engine.0.values() {
+                if !batch.run_dp(at, id, &selected[partition], &mut out) {
+                    unsupported.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        if unsupported.into_inner() {
+            return Err(crate::error(format!("unsupported DAE parameter {id:?}")));
+        }
+        let (mut df, mut dq) = (vec![0.; self.dim], vec![0.; self.dim]);
+        for (entry, indices) in self.dae.0.groups() {
+            let dst = match (id, entry) {
+                (ParamId::Shared(p), Entry::Fp(i, j)) if p == j => &mut df[i],
+                (ParamId::Shared(p), Entry::Qp(i, j)) if p == j => &mut dq[i],
+                (ParamId::Mos1 { .. }, Entry::F(i)) => &mut df[i],
+                (ParamId::Mos1 { .. }, Entry::Q(i)) => &mut dq[i],
+                _ => continue,
+            };
+            *dst = indices.iter().fold(0., |v, &i| v + self.terms[i]);
+        }
+        Ok((df, dq))
     }
 }

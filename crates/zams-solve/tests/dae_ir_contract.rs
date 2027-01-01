@@ -6,8 +6,9 @@ mod osdi_dir;
 use std::path::Path;
 use zams_solve::dae_ir::{
     Assembly, Bsim4, Builder, Capacitor, Circuit, DaeEvalContract as At, Diode, Entry, EvalMode,
-    GenericAssembler, LevelOne, Resistor, GROUND,
+    GenericAssembler, LevelOne, Mos1Param, ParamId, Resistor, GROUND, PERMANENT_SHUNT_S,
 };
+use zams_solve::linear::{Matrix, SparseFactor};
 use zams_solve::{self as z, DeviceEval, Mos1, MosType, Node, Result};
 
 type Ir = Circuit<GenericAssembler>;
@@ -64,6 +65,10 @@ fn shipped(loads: usize, native: Option<&Path>) -> Result<z::Circuit> {
 }
 
 fn bind(reference: &z::Circuit, loads: usize, workers: usize) -> Result<Ir> {
+    bind_at_vto(reference, loads, workers, 0.)
+}
+
+fn bind_at_vto(reference: &z::Circuit, loads: usize, workers: usize, delta: f64) -> Result<Ir> {
     let mut b = Builder::new(X.len(), P.len(), workers);
     let load = |i| Resistor {
         pins: [i, GROUND],
@@ -88,7 +93,8 @@ fn bind(reference: &z::Circuit, loads: usize, workers: usize) -> Result<Ir> {
         af: 1.,
     });
     // Q takes the MOS1 term before native charge. C takes it last.
-    let m = reference.mos1_instance("m1").unwrap().clone();
+    let mut m = reference.mos1_instance("m1").unwrap().clone();
+    m.vth += delta;
     b.push_with_capacitance_rank(LevelOne::new(m), usize::MAX);
     if reference.osdi_model_info(0).is_some() {
         b.push(Bsim4::new(reference.osdi_probe_arena(0)?));
@@ -248,4 +254,285 @@ fn mixed_bsim4_cell_matches_shipped_on_caller_and_workers() -> Result<()> {
         return Ok(());
     }
     exercise_cell(Some(&path))
+}
+
+type Column = (Vec<f64>, Vec<f64>);
+
+fn sample(ir: &mut Ir, x: &[f64], p: &[f64]) -> Column {
+    let a = ir.assemble(At::new(EvalMode::CleanAudit, x, p));
+    let rows = |key: fn(usize) -> Entry| (0..x.len()).map(|i| a.get(key(i))).collect();
+    (rows(Entry::F), rows(Entry::Q))
+}
+
+// Score both laws independently, including a relative test so tiny Q
+// derivatives cannot pass by returning zero. Halving h divides O(h²)
+// truncation error by four. Affine responses hit roundoff immediately.
+fn check_column(id: ParamId, scale: f64, dp: Column, mut eval: impl FnMut(f64) -> Column) {
+    assert!(dp.0.iter().chain(&dp.1).any(|&v| v != 0.));
+    let errors = [
+        1e-2,
+        5e-3,
+        2.5e-3,
+        1.25e-3,
+        6.25e-4,
+        3.125e-4,
+        1.5625e-4,
+        7.8125e-5,
+        3.90625e-5,
+        1.953125e-5,
+    ]
+    .map(|step| {
+        let h = scale * step;
+        let (lo, hi) = (eval(-h), eval(h));
+        [(&dp.0, lo.0, hi.0), (&dp.1, lo.1, hi.1)].map(|(analytic, lo, hi)| {
+            let mut norm = 0_f64;
+            let mut err = 0_f64;
+            for ((&d, a), b) in analytic.iter().zip(lo).zip(hi) {
+                let fd = (b - a) / (2. * h);
+                assert!(d.is_finite() && fd.is_finite());
+                norm = norm.max(d.abs());
+                err = err.max((d - fd).abs());
+            }
+            if norm == 0. {
+                assert_eq!(err, 0.);
+            }
+            err / norm.clamp(f64::MIN_POSITIVE, 1.)
+        })
+    });
+    for k in 0..2 {
+        let e = errors.map(|pair| pair[k]);
+        assert!(
+            e.windows(2).any(|w| w[0].max(w[1]) <= 1e-10)
+                || e.windows(3)
+                    .any(|w| w[2] <= 1e-6
+                        && w.windows(2).all(|p| (3.5..4.5).contains(&(p[0] / p[1])))),
+            "{id:?} law {k}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn shared_parameter_columns_converge_and_preserve_pending_trial() -> Result<()> {
+    let x = [0.19, 0.065];
+    let p = [4., 315., 0.7, 0.01, 1.2];
+    let pins = [0, 1];
+    let mut b = Builder::new(2, p.len(), 1);
+    b.push(Resistor {
+        pins,
+        resistance: 0,
+        kelvin: 1,
+    });
+    b.push(Capacitor {
+        pins,
+        capacitance: 2,
+        cubic: 0.6,
+    });
+    b.push(Diode {
+        pins,
+        saturation: 3,
+        ideality: 4,
+        kf: 0.,
+        af: 1.,
+    });
+    let mut ir = b.build();
+    let at = At::new(EvalMode::Dc, &x, &p);
+    assert!(ir.assemble(at).limited);
+    for (i, &scale) in p.iter().enumerate() {
+        let id = ParamId::Shared(i);
+        check_column(id, scale, ir.assemble_dp(at, id)?, |delta| {
+            let mut q = p;
+            q[i] += delta;
+            sample(&mut ir, &x, &q)
+        });
+    }
+    assert!(ir.assemble_dp(at, ParamId::Shared(p.len())).is_err());
+    assert!(ir
+        .assemble_dp(
+            at,
+            ParamId::Mos1 {
+                path: 0,
+                parameter: Mos1Param::W
+            }
+        )
+        .is_err());
+    ir.accept();
+    assert_eq!(ir.snapshot().biases(), [0., 0., 0.1]);
+    Ok(())
+}
+
+#[test]
+fn mos1_parameter_columns_include_intrinsic_and_overlap_charge() -> Result<()> {
+    use Mos1Param::*;
+    for (kind, sign) in [(MosType::Nmos, 1.), (MosType::Pmos, -1.)] {
+        let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+        m.gamma = 0.32;
+        m.gmin = 0.;
+        m.multiplier = 2.5;
+        let cell = |model| {
+            let mut b = Builder::new(4, 0, 1);
+            b.push(LevelOne::new(model));
+            b.build()
+        };
+        let mut ir = cell(m.clone());
+        for v in [[0.22, 1., 0.05, -0.1], [0.05, 0.8, 0.52, -0.1]] {
+            let x = v.map(|v| v * sign);
+            let at = At::new(EvalMode::CleanAudit, &x, &[]);
+            for (parameter, scale) in [(W, m.w), (L, m.l), (Kp, m.kp), (Vto, m.vth)] {
+                let id = ParamId::Mos1 { path: 0, parameter };
+                check_column(id, scale, ir.assemble_dp(at, id)?, |delta| {
+                    let mut probe = m.clone();
+                    match parameter {
+                        W => probe.w += delta,
+                        L => probe.l += delta,
+                        Kp => probe.kp += delta,
+                        Vto => probe.vth += sign * delta,
+                    }
+                    sample(&mut cell(probe), &x, &[])
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn derivative_gather_is_bit_identical_on_real_workers() -> Result<()> {
+    let mut baseline = None;
+    for workers in [1, 4, 8] {
+        let mut b = Builder::new(X.len(), P.len(), workers);
+        for i in 0..8192 {
+            let pins = [i % 3, (i / 7) % 3];
+            match i % 5 {
+                0 => b.push(Diode {
+                    pins,
+                    saturation: 3,
+                    ideality: 4,
+                    kf: 0.,
+                    af: 1.,
+                }),
+                1 | 2 => b.push(Capacitor {
+                    pins,
+                    capacitance: 2,
+                    cubic: 0.1,
+                }),
+                _ => b.push(Resistor {
+                    pins,
+                    resistance: 0,
+                    kelvin: 1,
+                }),
+            }
+        }
+        let m = Mos1::new(MosType::Nmos, Node(0), Node(1), Node(2), z::GROUND);
+        b.push(LevelOne::new(m));
+        let mut ir = b.build();
+        assert_eq!(ir.assembly_threads(), workers);
+        let at = At::new(EvalMode::CleanAudit, &X, &P);
+        let mut words = Vec::new();
+        for id in (0..P.len()).map(ParamId::Shared).chain(
+            [Mos1Param::W, Mos1Param::L, Mos1Param::Kp, Mos1Param::Vto].map(|parameter| {
+                ParamId::Mos1 {
+                    path: 8192,
+                    parameter,
+                }
+            }),
+        ) {
+            let (f, q) = ir.assemble_dp(at, id)?;
+            assert!(f.iter().chain(&q).any(|&v| v != 0.));
+            words.extend(f.into_iter().chain(q).map(f64::to_bits));
+        }
+        assert_eq!(&words, baseline.get_or_insert_with(|| words.clone()));
+    }
+    Ok(())
+}
+
+fn operating_point(ir: &mut Ir) -> Result<([f64; 3], SparseFactor)> {
+    let mut x = [0.; 3];
+    let drive = [4.5e-4, 9.0e-4, 0.];
+    for _ in 0..32 {
+        let at = At::new(EvalMode::CleanAudit, &x, &P);
+        assert_eq!(at.shunt_s().to_bits(), 0);
+        let a = ir.assemble(at);
+        let mut j = Matrix::new(3);
+        let mut r = [0.; 3];
+        for i in 0..3 {
+            r[i] = at.kcl(i, a.get(Entry::F(i)), drive[i]);
+            for k in 0..3 {
+                j.add(i, k, a.get(Entry::J(i, k)));
+            }
+        }
+        let mut lu = SparseFactor::analyze(&j)?;
+        lu.factor(&j)?;
+        if r.iter().all(|v| v.abs() < 5e-19) {
+            return Ok((x, lu));
+        }
+        lu.solve(&mut r, &mut [0.; 3]);
+        for (v, d) in x.iter_mut().zip(r) {
+            *v -= d;
+        }
+    }
+    panic!("unlimited DC solve did not converge")
+}
+
+fn duality(reference: &z::Circuit) -> Result<()> {
+    assert_eq!(PERMANENT_SHUNT_S.to_bits(), 0);
+    let mut ir = bind(reference, 1, 4)?;
+    let (x, lu) = operating_point(&mut ir)?;
+    let at = At::new(EvalMode::CleanAudit, &x, &P);
+    let id = ParamId::Mos1 {
+        path: 5,
+        parameter: Mos1Param::Vto,
+    };
+    let (df, _) = ir.assemble_dp(at, id)?;
+    let c = [0.75, -0.125, -0.5];
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(u, v)| u * v).sum::<f64>();
+    let mut dx: Vec<_> = df.iter().map(|d| -d).collect();
+    let mut lambda = c;
+    lu.solve(&mut dx, &mut [0.; 3]);
+    lu.solve_transpose(&mut lambda, &mut [0.; 3]);
+    let forward = dot(&c, &dx);
+    let adjoint = -dot(&lambda, &df);
+    assert!(forward.abs() > 0.01 && (forward - adjoint).abs() <= 1e-10);
+    // Rebuild and converge from zero at each endpoint, keeping drive fixed.
+    let objective = |delta| -> Result<f64> {
+        let mut probe = bind_at_vto(reference, 1, 1, delta)?;
+        Ok(dot(&c, &operating_point(&mut probe)?.0))
+    };
+    let h = 1e-5;
+    let fd = (objective(h)? - objective(-h)?) / (2. * h);
+    assert!((fd - adjoint).abs() <= 1e-10, "{fd} vs {adjoint}");
+    Ok(())
+}
+
+#[test]
+fn forward_adjoint_and_resolved_dc_agree() -> Result<()> {
+    duality(&shipped(1, None)?)?;
+    let path = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if osdi_dir::configured_dir().is_some() || path.try_exists().unwrap() {
+        duality(&shipped(1, Some(&path))?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn square_law_shared_columns_match_centered_differences() -> Result<()> {
+    let x = [0.48, 1., 0.1, 0.];
+    let p = [0.02, 0.36, 1e-12];
+    let mut b = Builder::new(x.len(), p.len(), 1);
+    b.push(z::dae_ir::Mosfet {
+        pins: [0, 1, 2, 3],
+        beta: 0,
+        threshold: 1,
+        cox: 2,
+    });
+    let mut ir = b.build();
+    for (i, &scale) in p.iter().enumerate() {
+        let id = ParamId::Shared(i);
+        let at = At::new(EvalMode::CleanAudit, &x, &p);
+        check_column(id, scale, ir.assemble_dp(at, id)?, |delta| {
+            let mut probe = p;
+            probe[i] += delta;
+            sample(&mut ir, &x, &probe)
+        });
+    }
+    Ok(())
 }

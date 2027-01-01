@@ -3,7 +3,9 @@ use crate::{detmath, DeviceEval, EvalPoint, LocalStamp, Mos1};
 use std::sync::Mutex;
 use zams_osdi::{abi, OsdiArena};
 
-use super::{Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, Slot, Stamp, GROUND};
+use super::{
+    Binder, DaeEvalContract, DeviceIr, Entry, EvalMode, Mos1Param, ParamId, Slot, Stamp, GROUND,
+};
 
 /// Project compact residuals and sparse Jacobian positions once, retaining
 /// all descriptor duplicates for the path-ordered gather.
@@ -94,6 +96,57 @@ impl DeviceIr for LevelOne {
         let mut s = self.scratch.lock().unwrap();
         assert!(!self.model.evaluate(&p, &mut s).limited);
         slots.put(out, &s.f, &s.q, &s.jf, &s.jq);
+    }
+
+    fn eval_dp(
+        &self,
+        slots: &Projection,
+        at: DaeEvalContract<'_>,
+        id: ParamId,
+        out: &mut Stamp<'_>,
+    ) -> bool {
+        let ParamId::Mos1 { parameter, .. } = id else {
+            return false;
+        };
+        let x = self.model.terminals.map(|node| at.voltage(node.0));
+        let p = EvalPoint {
+            x: &x,
+            time: 0.,
+            init_lim: false,
+            enable_lim: false,
+            tran: false,
+        };
+        let mut s = self.scratch.lock().unwrap();
+        match parameter {
+            Mos1Param::W | Mos1Param::L => {
+                // Differentiated coefficients retain overlap terms, excluding
+                // the independent junction areas and saturation currents.
+                let partials = self.model.geometry_partials();
+                partials[usize::from(parameter == Mos1Param::L)]
+                    .2
+                    .evaluate(&p, &mut s);
+            }
+            Mos1Param::Kp => self.model.process_stamp(&x, "kp", &mut s),
+            Mos1Param::Vto => {
+                // Signed VTO shifts intrinsic overdrive like -Vg in both
+                // polarities. Geometric overlaps do not move with threshold.
+                let mut intrinsic = (*self.model).clone();
+                intrinsic.cgdo = 0.;
+                intrinsic.cgso = 0.;
+                intrinsic.cgbo = 0.;
+                intrinsic.evaluate(&p, &mut s);
+            }
+        }
+        for &(i, flow, charge) in &slots.rows {
+            let (df, dq) = if parameter == Mos1Param::Vto {
+                (-s.jf[4 * i + 1], -s.jq[4 * i + 1])
+            } else {
+                (s.f[i], s.q[i])
+            };
+            out.scalar(flow, df);
+            out.scalar(charge, dq);
+        }
+        true
     }
 
     fn eval_noise(&self, slots: &Projection, at: DaeEvalContract<'_>, out: &mut Stamp<'_>) {

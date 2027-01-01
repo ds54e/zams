@@ -121,12 +121,48 @@ impl<'a> DaeEvalContract<'a> {
     }
 }
 
+/// A column in the shared parameter vector or a parameter stored directly
+/// on a compact instance. Paths are zero-based Builder insertion ranks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParamId {
+    Shared(usize),
+    Mos1 { path: usize, parameter: Mos1Param },
+}
+
+/// Effective device values at the operating temperature. Vto is the signed
+/// SPICE threshold (negative for an enhancement-mode p-channel transistor).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mos1Param {
+    W,
+    L,
+    Kp,
+    Vto,
+}
+
 /// Declare structure once. Each evaluation must overwrite every declared
 /// branch, including zeros (e.g. a transistor entering cutoff).
 pub trait DeviceIr: Send + Sync + 'static {
     type Slots: Send + Sync;
     fn bind(&self, binder: &mut Binder<'_>) -> Self::Slots;
     fn eval(&self, slots: &Self::Slots, at: DaeEvalContract<'_>, out: &mut Stamp<'_>);
+
+    /// Unlimited fixed-state derivative. Branch devices already emit analytic
+    /// Fp/Qp slots in eval. An instance-local parameter instead uses the
+    /// instance's F/Q slots as scratch and returns false if unsupported.
+    fn eval_dp(
+        &self,
+        slots: &Self::Slots,
+        at: DaeEvalContract<'_>,
+        id: ParamId,
+        out: &mut Stamp<'_>,
+    ) -> bool {
+        if let ParamId::Shared(_) = id {
+            self.eval(slots, at, out);
+            true
+        } else {
+            false
+        }
+    }
 
     /// Overwrite each bound independent source with its one-sided PSD.
     /// Ideal storage and other noiseless devices bind no sources.
