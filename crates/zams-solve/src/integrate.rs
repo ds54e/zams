@@ -3576,7 +3576,8 @@ impl Simulator {
     // With the other voltages held fixed, |Q''| = |Q'| / RC. Compare
     // h² |Q''| / 2 with the larger of the charge and h * current budgets.
     // This only shortens the proposal. The trial still checks the full DAE.
-    fn initial_euler_step(&self, mut h: f64) -> f64 {
+    fn initial_euler_step(&self, proposal: f64) -> f64 {
+        let mut h = proposal;
         let c = &self.circuit;
         let cfg = &self.config;
         let budget = cfg.errpreset.budget() * cfg.trtol.unwrap_or(1.);
@@ -3599,7 +3600,41 @@ impl Simulator {
             let by_current = factor * (cfg.rtol + flow_atol / rate);
             h = h.min(0.9 * by_charge.max(by_current));
         }
+        if h < proposal {
+            h = h.max(self.charge_rounding_step()).min(proposal);
+        }
         h.max(cfg.min_step)
+    }
+
+    // The current into a coupled plate sums terms C v / h that can cancel.
+    // Newton allows for the roundoff of the net charge in each row, but not
+    // for the terms lost in it. Below 64 eps |C v| / ABSTOL that noise alone
+    // can exceed the flow tolerance, whatever the iterate. An Euler step
+    // far beyond a fast RC leaves a history rate of dQ / h. The relative LTE
+    // test then cuts the next step to about RELTOL * h, which must still be
+    // above the same limit.
+    fn charge_rounding_step(&self) -> f64 {
+        let c = &self.circuit;
+        let voltage = |n: Node| self.x.get(n.0).map_or(0., |v| v.abs());
+        let mut terms = vec![0.; c.physical_unknowns()];
+        for &(p, n, cap) in c.history_capacitors() {
+            let magnitude = cap.abs() * (voltage(p) + voltage(n));
+            for pin in [p, n] {
+                if let Some(sum) = terms.get_mut(pin.0) {
+                    *sum += magnitude;
+                }
+            }
+        }
+        let resolvable = terms
+            .iter()
+            .zip(self.accepted.q.iter())
+            .enumerate()
+            .map(|(i, (terms, q))| {
+                let cancelled = (terms - q.abs()).max(0.);
+                64. * f64::EPSILON * cancelled / c.flow_atol(i)
+            })
+            .fold(0., f64::max);
+        resolvable / self.config.rtol
     }
 
     #[cfg(test)]

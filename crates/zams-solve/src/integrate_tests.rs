@@ -2018,6 +2018,66 @@ fn initial_euler_step_resolves_the_fast_active_rc_without_retries() -> Result<()
     Ok(())
 }
 
+// Two supplies hold large opposing charges on a quiet plate. An unrelated
+// contact RC of 1e-18 s must not force steps where the roundoff of those
+// charges, divided by h, exceeds ABSTOL.
+#[test]
+fn uic_first_step_stays_above_the_charge_rounding_floor() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let build = || -> Result<_> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let [high, mid, fast, plate, gate] =
+            ["high", "mid", "fast", "plate", "gate"].map(|name| b.node(name));
+        b.voltage(high, GROUND, Source::Dc(1.8));
+        b.voltage(mid, GROUND, Source::Dc(1.1));
+        b.resistor(high, fast, 1e-3);
+        b.capacitor(fast, GROUND, 1e-15);
+        b.capacitor(plate, high, 1e-12);
+        b.capacitor(plate, mid, 1e-12);
+        b.resistor(plate, gate, 1e3);
+        let card = [("qcoef".into(), 1e-15)];
+        b.add_osdi_instance("quadratic", &card, &[], &[], &[gate, GROUND], 27.)?;
+        b.ic(plate, 0.73);
+        b.ic(gate, 0.73);
+        Ok((b.build()?, fast, plate, gate))
+    };
+    for method in [Method::Gear2, Method::SpiceTrap] {
+        let mut reference = None;
+        for osdi_workers in [1, 4, 8] {
+            let (c, fast, plate, gate) = build()?;
+            let config = Config {
+                method,
+                osdi_workers,
+                uic: true,
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, config, vec![], false)?;
+            // 1 pF (2.53 V + 1.83 V) cancels to 1.44 pC on the plate.
+            let floor = 64. * f64::EPSILON * 2.92e-12 / 1e-12 / sim.config.rtol;
+            let h = sim.initial_euler_step(1e-9);
+            let bounded = [1e-12, 1e-18].map(|short| sim.initial_euler_step(short));
+            let stop = 1e-8;
+            while sim.time < stop {
+                sim.step(stop)?;
+            }
+            assert!((h / floor - 1.).abs() < 1e-3, "{h:e} {floor:e}");
+            // The floor never extends a shorter interval.
+            assert_eq!(bounded, [1e-12, 1e-18]);
+            assert!((sim.voltage(fast) - 1.8).abs() < 1e-6);
+            // Only 2^-26 S loads the 2 pF plate for 10 ns.
+            for node in [plate, gate] {
+                assert!((sim.voltage(node) - 0.73).abs() < 1e-4);
+            }
+            let bits: Vec<_> = sim.x.iter().map(|v| v.to_bits()).collect();
+            let result = (sim.trajectory_hash, sim.stats.accepted, bits);
+            assert_eq!(*reference.get_or_insert_with(|| result.clone()), result);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn spice_trap_restarts_on_stalled_algebraic_lte() -> Result<()> {
     use crate::{CircuitBuilder, GROUND};
