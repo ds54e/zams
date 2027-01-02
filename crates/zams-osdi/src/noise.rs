@@ -438,6 +438,32 @@ mod tests {
     }
 
     #[test]
+    fn clocked_gate_normalization_preserves_same_named_kcl_source() -> Result<()> {
+        let dir = mock::build_dir();
+        mock::compile(
+            &dir,
+            "mock_gate_pole.c",
+            "gate",
+            &["-DDUPLICATE_IGIG"],
+            true,
+        );
+        // SAFETY: The audited gate fixture declares both white source slots.
+        let lib = unsafe { OsdiLibrary::load(dir.join("gate.osdi")) }?;
+        let mut arena = lib.instance("PSP103_mock")?.setup(300., &[7, 3], 8)?;
+        arena.enable_clocked_gate_noise();
+        let sample = arena.clocked_noise(&[0.; 4], 0., 1., 1e9)?;
+        let [gate, kcl] = sample.sources.as_slice() else {
+            panic!("expected two independent sources");
+        };
+        assert_eq!((gate.descriptor_index, kcl.descriptor_index), (0, 1));
+        assert_eq!(gate.rows, [(8, 1.)]);
+        assert!((gate.density / 1.6e-20 - 1.).abs() < 1e-14);
+        assert_eq!(kcl.rows, [(7, 1.), (3, -1.)]);
+        assert_eq!(kcl.density, 3e-20);
+        Ok(())
+    }
+
+    #[test]
     fn v5_table_stays_colored_even_with_zero_flicker_parameters() {
         let (lib, mut arena) = v5_resistor(&["-DTABLE_NOISE", "-DZERO_COLORED_PSD"]);
         let model = &lib.models[0];

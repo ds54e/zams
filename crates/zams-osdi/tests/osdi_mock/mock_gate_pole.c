@@ -28,6 +28,7 @@ static void configure(Model *m, OsdiInitInfo *out) {
 }
 static void initialize(Instance *i, Model *m) { (void)i; (void)m; }
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
+    (void)branch;
     double draw = s->prev_solve[i->mapping[2]];
     double v = s->prev_solve[i->mapping[3]];
     i->f[2] = -draw;
@@ -45,13 +46,20 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
 static void noise(void *inst, void *m, double hz, double *psd) {
     (void)inst; (void)hz;
     psd[0] = 1.6e-20 * ((Model *)m)->r;
+#ifdef DUPLICATE_IGIG
+    psd[1] = 3e-20;
+#endif
 }
 static void set_noise(OsdiDescriptor *d) {
-    static OsdiNoiseSource source = {"igig", {2, X}};
-    static uint32_t type = NOISE_TYPE_WHITE;
-    d->noise_sources = &source;
+    static OsdiNoiseSource sources[] = {{"igig", {2, X}}, {"igig", {0, 1}}};
+    static uint32_t types[] = {NOISE_TYPE_WHITE, NOISE_TYPE_WHITE};
+    d->noise_sources = sources;
+#ifdef DUPLICATE_IGIG
+    d->num_noise_src = 2;
+#else
     d->num_noise_src = 1;
-    d->noise_source_type = &type;
+#endif
+    d->noise_source_type = types;
     nodes[2].is_flow = true;
     d->load_noise = noise;
 }

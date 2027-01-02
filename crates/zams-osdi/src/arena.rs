@@ -3302,6 +3302,13 @@ impl OsdiArena {
             .collect())
     }
 
+    /// Only the pinned global geometry card uses the dedicated EFO/EFEDGEO
+    /// laws. Local geometry uses the descriptor's typed flicker parameters.
+    pub fn supports_psp_flicker(&mut self) -> Result<bool> {
+        Ok(self.lib.is_pinned_psp103(&self.model().name)
+            && self.get_int_param(ParamScope::Model, "swgeo")? == 1)
+    }
+
     /// A complete set of typed flicker laws with KCL terminals.
     pub fn supports_power_laws(&self) -> bool {
         let m = self.model();
@@ -3349,8 +3356,7 @@ impl OsdiArena {
         }
         let declared = self.model().noise_capability();
         if declared == crate::NoiseCapability::Colored
-            && self.lib.is_pinned_psp103(&self.model().name)
-            && matches!(self.get_int_param(ParamScope::Model, "swgeo"), Ok(1))
+            && matches!(self.supports_psp_flicker(), Ok(true))
             && [
                 "nfalw",
                 "nfblw",
@@ -3440,6 +3446,7 @@ impl OsdiArena {
             self.load_densities(1., &mut density, &mut logs)?;
             // A sampled PSD cannot establish that a colored spectrum vanishes
             // between samples. Typed flicker has the law power / Hz^exponent.
+            let generic = !self.supports_bsim4_noise() && !self.supports_psp_flicker()?;
             let desc = self.model();
             let params = desc.load_noise_params.map(|load| {
                 let mut power = vec![f64::NAN; density.len()];
@@ -3455,7 +3462,7 @@ impl OsdiArena {
                 &self.scatter,
                 (!spectral).then(|| self.storage.values(self.model().layout.jac[0])),
                 &density,
-                !self.supports_bsim4_noise() && !self.lib.is_pinned_psp103(&desc.name),
+                generic,
                 params.as_ref().map(|(p, e)| (p.as_slice(), e.as_slice())),
             )?;
             if let Some((_, exponents)) = params {
@@ -3470,7 +3477,11 @@ impl OsdiArena {
                 // private flow equation with the normalized draw. Do not
                 // freeze the bias-dependent projection onto NOI, DI and SI.
                 for source in &mut sample.sources {
-                    if source.name == "igig" && source.density > 0. {
+                    if matches!(
+                        self.model().noise[source.descriptor_index].transfer,
+                        crate::noise::NoiseTransfer::PspNoii
+                    ) && source.density > 0.
+                    {
                         let conductance = self.noi_conductance(noi)?;
                         source.density /= conductance;
                         source.rows.clear();
@@ -6052,6 +6063,39 @@ fn mixed_instance_strides_isolate_native_buffers() {
 #[cfg(test)]
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
+
+#[test]
+fn psp103_local_flicker_matches_native_spectrum() -> Result<()> {
+    let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if osdi_dir::configured_dir().is_none() && !path.try_exists().unwrap() {
+        eprintln!("PSP103 test skipped, offline bundle unavailable");
+        return Ok(());
+    }
+    // SAFETY: The test bundle supplies the trusted PSP103 image.
+    let lib = unsafe { OsdiLibrary::load(path) }?;
+    assert!(lib.is_pinned_psp103("PSP103VA"));
+    let mut b = lib.instance("PSP103VA")?;
+    b.set_int_param(ParamScope::Model, "swgeo", 0)?;
+    b.set_real_param(ParamScope::Model, "nfa", 1e24)?;
+    b.set_real_param(ParamScope::Model, "ef", 1.)?;
+    let mut arena = b.setup(300.15, &[0, 1, 2, 3], 4)?;
+    let mut bias = vec![0.; arena.active_nodes()];
+    bias[..2].copy_from_slice(&[0.6, 0.9]);
+    let tape = arena.noise_tape(&bias, &[1., 10.])?;
+    let i = tape
+        .sources()
+        .iter()
+        .position(|s| s.0 == "flicker")
+        .unwrap();
+    let (_, p, n) = tape.sources()[i];
+    let power = tape.densities(0).unwrap()[i];
+    assert!((power / 4.418e-19 - 1.).abs() < 1e-4, "{power}");
+    let sample = arena.periodic_noise(&bias, 0.)?;
+    assert!(sample.has_nonzero_colored && arena.supports_power_laws());
+    assert_eq!(sample.power_laws.first(), Some(&(p, n, power, 1.)));
+    assert!((power / 10. / tape.densities(1).unwrap()[i] - 1.).abs() < 1e-12);
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires third_party/osdi pinned PSP103 library"]

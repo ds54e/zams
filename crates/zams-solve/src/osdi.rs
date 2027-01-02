@@ -2697,16 +2697,11 @@ impl Circuit {
             return Err(error("unknown device noise capability"));
         }
         if let Some(native) = &mut self.workspace.lock().unwrap().native {
-            for ((recipe, _), arena) in self
-                .core
-                .recipes
-                .iter()
-                .zip(&mut native.pool.lock().unwrap().devices)
-            {
+            for arena in &mut native.pool.lock().unwrap().devices {
                 arena.enable_clocked_gate_noise_at(min_step);
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
                     && !arena.supports_bsim4_noise()
-                    && !Self::supports_psp_flicker(recipe, arena)?
+                    && !arena.supports_psp_flicker().map_err(native_error)?
                     && !arena.supports_clocked_noise()
                 {
                     arena
@@ -2720,14 +2715,6 @@ impl Circuit {
             native.clocked_charge = self.core.native_storage.contains(&true);
         }
         Ok(())
-    }
-
-    fn supports_psp_flicker(recipe: &ArenaRecipe, arena: &mut OsdiArena) -> Result<bool> {
-        Ok(recipe.library.is_pinned_psp103(&recipe.model)
-            && arena
-                .get_int_param(ParamScope::Model, "swgeo")
-                .map_err(native_error)?
-                == 1)
     }
 
     pub(crate) fn require_white_declarations(
@@ -2875,13 +2862,7 @@ impl Circuit {
         let Some(native) = &workspace.native else {
             return Ok(sources);
         };
-        for (instance, ((recipe, _), arena)) in self
-            .core
-            .recipes
-            .iter()
-            .zip(&mut native.pool.lock().unwrap().devices)
-            .enumerate()
-        {
+        for (instance, arena) in native.pool.lock().unwrap().devices.iter_mut().enumerate() {
             let local: Vec<_> = arena
                 .scatter()
                 .local_to_external
@@ -2934,9 +2915,9 @@ impl Circuit {
                 sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
                 continue;
             }
-            let laws = if Self::supports_psp_flicker(recipe, arena)? {
+            let laws = if arena.supports_psp_flicker().map_err(native_error)? {
                 Self::psp_flicker(arena, &local)?
-            } else if arena.supports_power_laws() {
+            } else if arena.supports_power_laws() && !sample.power_laws.is_empty() {
                 Self::generic_flicker(sample.power_laws).collect()
             } else {
                 return Err(error("unsupported colored HB OSDI noise"));
@@ -3194,7 +3175,7 @@ impl Circuit {
                     clock.tables.extend(sample.tables);
                     if let Some(channel) = sample.bsim4_channel {
                         clock.laws.push(Self::bsim4_flicker(channel));
-                    } else if Self::supports_psp_flicker(&self.core.recipes[i].0, arena)? {
+                    } else if arena.supports_psp_flicker().map_err(native_error)? {
                         let local: Vec<_> = arena
                             .scatter()
                             .local_to_external

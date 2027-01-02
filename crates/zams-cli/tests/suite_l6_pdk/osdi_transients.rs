@@ -75,6 +75,41 @@ fn last_value(csv: &str) -> f64 {
 }
 
 #[test]
+fn psp103_local_flicker_tracks_small_signal_noise() {
+    let Some(root) = oracle::osdi_dir() else {
+        return;
+    };
+    let deck = "PSP103 local flicker
+Vdd vdd 0 1.2
+Rd vdd out 1k
+Vg g 0 dc 0.8 ac 1
+M1 out g 0 0 nn w=1u l=0.13u
+.model nn nmos level=103.6 swgeo=0 nfa=1e24 ef=1
+C1 out 0 10f
+.tran 10n 1u
+.noise v(out) Vg lin 1 1 1
+.end";
+    let analyze = |args: &[&str]| last_value(&run(&root, &["psp103"], deck, args));
+    let dc = analyze(&["noise"]);
+    let periodic = analyze(&[
+        "pss",
+        "--pnoise",
+        "--period",
+        "1u",
+        "--frequency",
+        "1",
+        "--probe",
+        "v(out)",
+        "--flicker",
+    ]);
+    // At constant bias the unfolded 1 Hz spectrum must match .noise.
+    assert!(
+        dc > 1e-13 && (periodic / dc - 1.).abs() < 1e-6,
+        "{periodic} vs {dc}"
+    );
+}
+
+#[test]
 fn nqs_rf_flicker_tracks_small_signal_noise() {
     let Some(root) = oracle::osdi_dir() else {
         return;
