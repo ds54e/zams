@@ -830,7 +830,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             if flicker {
                 table.row_fmt(format_args!("{hz},{psd}"));
             } else {
-                table.row_fmt(format_args!("{hz:.15e},{psd:.15e}"));
+                table.row_fmt(format_args!("{hz:.17e},{psd:.17e}"));
             }
         }
     }

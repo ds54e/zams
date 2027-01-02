@@ -11537,6 +11537,11 @@ impl RailCurrent {
 // seed stays live until its replacement has passed all convergence checks.
 #[derive(Default, Debug)]
 struct NewtonScratch {
+    // Rows tried as algebraic KCL require exact charge at acceptance.
+    // Once a trial resolves a change, retain that row for the whole jump.
+    exact_charge: BTreeSet<usize>,
+    resolved_charge: BTreeSet<usize>,
+    gate_poles: Vec<(usize, usize)>,
     clamped: Vec<bool>,
     limited_nr: LimitedNrTelemetry,
     dc_dense: DenseScratch,
@@ -11553,6 +11558,8 @@ struct NewtonScratch {
     dc_csc: Vec<f64>,
     #[cfg(test)]
     dc_trace: Option<Vec<Vec<u64>>>,
+    #[cfg(test)]
+    jump_equations: Option<Vec<JumpEquation>>,
     #[cfg(test)]
     force_dc_pivoting: bool,
     // Accepted seed or pre-chord state, current iterate and next correction.
@@ -23445,6 +23452,15 @@ impl Circuit {
         }
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
+        if let (Equation::Jump(..), Some(pool)) = (eq, arenas.as_ref()) {
+            let scratch = &mut w.newton_scratch;
+            scratch.exact_charge.clear();
+            scratch.resolved_charge.clear();
+            scratch.gate_poles.clear();
+            scratch.gate_poles.extend(
+                pool.devices.iter().filter_map(|arena| arena.clocked_gate_pole()),
+            );
+        }
         let private_history = arenas
             .as_mut()
             .map(|pool| {
@@ -23698,6 +23714,21 @@ impl Circuit {
                 let used_bypass = inline_bypass || w.used_probe_residual || w.jacobian_displaced;
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
+                }
+                if let (Equation::Jump(target, _), Some(native)) = (eq, &w.native) {
+                    // A KCL trial can leave a rounded charge plateau. Restart
+                    // from the incoming state with those tangents restored,
+                    // before linearizing at the wrong resistive equilibrium.
+                    let scratch = &mut w.newton_scratch;
+                    let previous = scratch.resolved_charge.len();
+                    for &i in &scratch.exact_charge {
+                        if native.q[i] != target.charge[i] {
+                            scratch.resolved_charge.insert(i);
+                        }
+                    }
+                    if scratch.resolved_charge.len() != previous {
+                        return Ok(Continue(guess.to_vec()));
+                    }
                 }
                 if let (Some(rows), Equation::Transient(k, history)) = (&self.rail_rows, eq) {
                     let flow = &mut w.newton_scratch.flow;
@@ -25070,6 +25101,14 @@ impl Circuit {
                     }
                 },
             )?;
+            // The algebraic fallback is valid only on the same rounded
+            // charge plateau. Check the unlimited sample before applying
+            // the ordinary absolute and relative charge tolerances.
+            for &i in &scratch.exact_charge {
+                if native.q[i] != target.charge[i] || q[i] != target.charge[i] {
+                    return Ok(false);
+                }
+            }
             for &i in differential {
                 if target.released(i) {
                     // The differentiated solve verifies KCL and supernode charge.
@@ -25769,17 +25808,23 @@ impl Circuit {
             &mut scratch.flow,
         );
         let native = workspace.native.as_ref();
+        let qx = &mut scratch.charge;
+        self.builtin_charge_into(t, x, 1, qx, &mut scratch.flow)?;
         if let Some(native) = native {
-            // A saturated OSDI charge (e.g. VBIC pushout) can have a
-            // nonzero analytic slope but no resolvable change over VNTOL.
-            // An already satisfied row then cannot determine a voltage
-            // increment. Use its algebraic KCL, retaining the exact charge
-            // check on every candidate and any other storage on this row.
+            for (v, b) in qx.iter_mut().zip(&native.q) {
+                *v += b;
+            }
+            // A saturated native charge (e.g. VBIC pushout) can have a
+            // nonzero slope but no resolvable change over VNTOL. Use KCL
+            // only while the native charge matches the target exactly.
             let vntol = self.core.tolerances[2];
             for (i, &value) in native.q.iter().enumerate() {
                 if value != 0.
                     && !self.core.thermal[i]
-                    && (target.charge[i] - value).abs() <= 8. * f64::EPSILON * value.abs()
+                    && !target.released(i)
+                    && target.charge[i] == value
+                    && qx[i] == value
+                    && !scratch.resolved_charge.contains(&i)
                 {
                     let row = q.row(i);
                     let scale = row.iter().map(|&(_, c)| c.abs()).sum::<f64>();
@@ -25787,6 +25832,7 @@ impl Circuit {
                         && scale * vntol < f64::EPSILON * value.abs()
                         && row.iter().all(|&(j, c)| c == native.jq.get(i, j))
                     {
+                        scratch.exact_charge.insert(i);
                         q.replace_row(i, Vec::new());
                     }
                 }
@@ -25807,13 +25853,6 @@ impl Circuit {
         } else {
             None
         };
-        let qx = &mut scratch.charge;
-        self.builtin_charge_into(t, x, 1, qx, &mut scratch.flow)?;
-        if let Some(d) = native {
-            for (v, b) in qx.iter_mut().zip(&d.q) {
-                *v += b;
-            }
-        }
         // A junction can store orders of magnitude more charge than
         // its load. If both charges already match, the Newton increment
         // on this isolated, nonsingular pair is exactly zero. Use those
@@ -26021,6 +26060,7 @@ impl Circuit {
                 equations.push((row, rhs, floor));
             }
         }
+        let mut auxiliary_rates = Vec::new();
         for i in 0..n {
             if target.sources.is_some_and(|s| s.holds.nodes.contains(&i)) {
                 // Recovery is indexed by the original rows. Released plates
@@ -26038,22 +26078,7 @@ impl Circuit {
             // store no heat. Use the algebraic law for its post-event
             // rate while retaining the charge consistency check below.
             if t > 0. && stored && self.core.thermal[i] && q.row(i).iter().all(|&(_, v)| v == 0.) {
-                equations.push(derivative(&[i]));
-            }
-            // A clocked flow can drive an algebraic private voltage whose
-            // rate still enters terminal charges. Differentiate its KCL
-            // even at the first draw, keeping the charge check below.
-            if stored
-                && self.core.native_storage[i]
-                && !self.core.thermal[i]
-                && native.is_some_and(|n| n.clocked_charge)
-                && qx[i] == 0.
-                && q.row(i).iter().all(|&(_, v)| v == 0.)
-                && g.row(i)
-                    .iter()
-                    .any(|&(j, v)| j != i && v != 0. && self.is_osdi_flow_unknown(j))
-            {
-                equations.push(derivative(&[i]));
+                auxiliary_rates.push(i);
             }
             let summed = workspace.projection.summed[i];
             let flow = if summed {
@@ -26110,6 +26135,20 @@ impl Circuit {
             }
             equations.push((r, rhs, floor));
         }
+        // The winding detector indexes the first two equations per state.
+        // Append auxiliary rate laws only after those pairs. A reduced
+        // private gate voltage still contributes to terminal charge rates.
+        for &(i, flow) in &scratch.gate_poles {
+            if self.differential(i)
+                && !target.released(i)
+                && qx[i] == 0.
+                && q.row(i).iter().all(|&(_, v)| v == 0.)
+                && g.get(i, flow) != 0.
+            {
+                auxiliary_rates.push(i);
+            }
+        }
+        equations.extend(auxiliary_rates.into_iter().map(|i| derivative(&[i])));
         for group in &self.core.groups {
             let mut law = derivative(group);
             if workspace.projection.clamped_winding || !workspace.projection.terminals.is_empty() {
@@ -26206,6 +26245,10 @@ impl Circuit {
         if original.is_some() {
             isolate_zero_constraints(&mut equations, 2 * n);
         }
+        #[cfg(test)]
+        if let Some(record) = &mut scratch.jump_equations {
+            record.clone_from(&equations);
+        }
         let mut trial = crate::linear::jump_state_and_rates(
             equations,
             n,
@@ -26224,6 +26267,14 @@ impl Circuit {
         }
         Ok(trial)
     }
+
+    // Arm capture for the next projection and return the previous system.
+    #[cfg(test)]
+    pub(crate) fn capture_jump_equations(&self) -> Option<Vec<JumpEquation>> {
+        let mut w = self.workspace.lock().unwrap();
+        w.newton_scratch.jump_equations.replace(Vec::new())
+    }
+
     pub(crate) fn record_floating_jump(&mut self, time: f64) {
         self.floating_jump = Some(self.floating_jump.map_or(time, |last| last.max(time)));
     }

@@ -610,3 +610,42 @@ fn package_jump_is_unique_for_all_card_permutations() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn clocked_gate_pole_preserves_later_series_winding_cutset() -> Result<()> {
+    let (mut b, _) = CircuitBuilder::with_gate_pole()?;
+    let [drive, a, mid] = ["drive", "a", "mid"].map(|name| b.node(name));
+    b.voltage(drive, GROUND, Source::Dc(1.));
+    let first = b.inductor(drive, a, 1.);
+    b.resistor(a, mid, 1.);
+    let second = b.inductor(mid, GROUND, 3.);
+    let c = b.build()?;
+    let noi = c.osdi_node(0, "NOI").unwrap();
+    let flow = c.osdi_node(0, "flow(NOII)").unwrap();
+    assert!(first.0 > noi.0);
+    c.require_clocked_declarations(Config::default().min_step)?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        c.capture_jump_equations();
+        let x = c.solve_consistent_ic_at_jump(0., &c.initial(), &Backend::Auto)?;
+        // A retry can recover the same voltages even if the winding
+        // detector missed the series constraint. Check both outcomes.
+        let n = x.len();
+        let (rows, _) = compact_constraints(c.capture_jump_equations().unwrap(), 2 * n);
+        let rate = &rows[2 * n].0;
+        assert!(rate.iter().any(|&(j, _)| j == n + noi.0));
+        assert!(rate.iter().any(|&(j, _)| j == n + flow.0));
+        let cuts = differentiated_cutsets(&rows, n)?;
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].0, [(n + first.0, -1.), (n + second.0, 1.)]);
+        assert_eq!(cuts[0].1, 0.);
+        for pin in [a, mid] {
+            assert!((x[pin.0] - 0.75).abs() < 1e-12, "{x:?}");
+        }
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}

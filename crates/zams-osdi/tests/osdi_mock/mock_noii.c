@@ -51,9 +51,15 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     i->g[1*N+2] = copies;
     i->g[2*N+2] = 1.;
 #ifdef THERMAL_NOII
+#ifdef FLAT_FLICKER
+    // The deck supplies the only conductance and both white sources are silent.
+    double g = 0.;
+#else
     // The independent idid source represents this two-siemens branch.
+    double g = 2. * copies;
+#endif
     double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
-    branch(i->f, i->g, 0, 1, 2. * copies * v, 2. * copies);
+    branch(i->f, i->g, 0, 1, g * v, g);
     // A half-unit flow diagonal doubles both projected current gains.
     i->f[2] = 0.5 * current;
     i->g[2*N+2] = 0.5;
@@ -63,7 +69,10 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
 static void noise(void *inst, void *model, double hz, double *psd) {
     (void)model; (void)hz;
     Instance *i = inst;
-#ifdef THERMAL_NOII
+#if defined(THERMAL_NOII) && defined(FLAT_FLICKER)
+    psd[0] = psd[1] = 0.;
+    psd[2] = 1e-20 * i->hidden;
+#elif defined(THERMAL_NOII)
     psd[0] = i->hidden * i->rd;
     psd[1] = 2. * psd[0];
 #ifdef NQS_FLICKER
@@ -78,7 +87,11 @@ static void noise(void *inst, void *model, double hz, double *psd) {
 #ifdef NQS_FLICKER
 static void laws(void *inst, void *model, double *power, double *exponent) {
     noise(inst, model, 1., power);
+#ifdef FLAT_FLICKER
+    exponent[2] = 0.;
+#else
     exponent[2] = 1.;
+#endif
 }
 #endif
 static void set_noise(OsdiDescriptor *d) {

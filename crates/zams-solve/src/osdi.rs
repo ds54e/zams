@@ -10217,7 +10217,7 @@ pub(super) struct Native {
     locked_trial: Option<Arc<LockedTrial>>,
     // Set by the first reduced stamp and retained for expanded samples.
     tral_reduced_newton: bool,
-    pub(super) clocked_charge: bool,
+    clocked_charge: bool,
     calibrated_k: Option<u64>,
     tral_direct_tangent: bool,
     baseline: Baseline,

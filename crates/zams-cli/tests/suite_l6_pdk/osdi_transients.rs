@@ -1,5 +1,7 @@
 //! Live compact-model regressions. Compare the entire numerical output,
 //! including every transient sample, across solver worker budgets.
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "../support/oracle.rs"]
 mod oracle;
 #[path = "../support/test_dir.rs"]
@@ -44,7 +46,16 @@ fn run(root: &Path, models: &[&str], deck: &str, args: &[&str]) -> String {
         );
         String::from_utf8(output.stdout).unwrap()
     };
+    // These tables use round-tripping Display or .17e. Keep the
+    // scientific PNoise path lossless even if its formatter changes.
     let serial = solve("1");
+    if args.contains(&"--pnoise") && !args.contains(&"--flicker") {
+        for row in serial.lines().skip(1) {
+            for field in row.split(',') {
+                assert_eq!(field, format!("{:.17e}", field.parse::<f64>().unwrap()));
+            }
+        }
+    }
     for threads in ["4", "8"] {
         assert_eq!(serial, solve(threads));
     }
@@ -302,4 +313,72 @@ C1 out 0 10f
         assert!(samples.iter().all(|v| (v - expected).abs() < 0.01));
         assert!(samples.windows(2).any(|w| w[0] != w[1]));
     }
+}
+
+#[test]
+fn sampled_flat_flicker_rejects_a_resistive_path_with_silent_white_sources() {
+    let dir = test_dir::create("flat-flicker");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_compat.c");
+    native::compile(
+        &source,
+        &dir.join("flat.osdi"),
+        &["-DTHERMAL_NOII", "-DNQS_FLICKER", "-DFLAT_FLICKER"],
+    );
+    fs::write(
+        dir.join("flat.sp"),
+        "Flat flicker
+R1 out 0 1k noisy=0
+N1 out 0 dut
+.model dut PSPNQS103VA
+.tran 10n 2u
+.end
+",
+    )
+    .unwrap();
+    let solve = |readout: &str, threads: &str| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "pss",
+                "--pnoise",
+                "--netlist",
+                "flat.sp",
+                "--osdi",
+                "flat.osdi",
+                "--period",
+                "1u",
+                "--frequency",
+                "100k",
+                "--probe",
+                "v(out)",
+                "--flicker",
+                "--readout",
+                readout,
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap()
+    };
+    for threads in ["1", "4", "8"] {
+        let out = solve("sampled", threads);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("direct white noise feedthrough"),
+            "{out:?}"
+        );
+    }
+    // Average readout sees the finite unfolded PSD of 1e-20 A²/Hz * R².
+    let average = |threads| {
+        let out = solve("average", threads);
+        assert!(out.status.success(), "{out:?}");
+        last_value(&String::from_utf8(out.stdout).unwrap())
+    };
+    let one = average("1");
+    assert!((one / 1e-14 - 1.).abs() < 1e-12);
+    assert_eq!(one.to_bits(), average("4").to_bits());
+    assert_eq!(one.to_bits(), average("8").to_bits());
+    fs::remove_dir_all(dir).unwrap();
 }

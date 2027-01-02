@@ -4793,6 +4793,17 @@ impl OsdiArena {
         Ok(self.stamp_output(mode, ret, bound_step, false))
     }
 
+    /// External rows of the private NOI voltage and NOII flow eligible
+    /// for the unresolved-pole reduction in clocked transient noise.
+    pub fn clocked_gate_pole(&self) -> Option<(usize, usize)> {
+        if self.gate_step_exponent == 0 {
+            return None;
+        }
+        let (noi, flow) = self.psp_noise_branch()?;
+        let rows = &self.scatter.local_to_external;
+        Some((rows[noi] as usize, rows[flow] as usize))
+    }
+
     fn psp_noise_branch(&self) -> Option<(usize, usize)> {
         let (noi, flow) = self.model().psp_noise_branch?;
         let noi = self.scatter.node_mapping[noi] as usize;

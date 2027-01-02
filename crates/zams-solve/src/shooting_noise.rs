@@ -50,7 +50,16 @@ impl Circuit {
                         injections.push(vec![(self.noise_tape_row(row), 1.), (common, -1.)]);
                     }
                 }
-            } else if source.power_law(n)?.is_none() && source.white_density(n)? > 0. {
+            } else {
+                // A zero exponent gives white noise. A rising spectrum
+                // also needs at least the same high-frequency rejection.
+                let active = match source.power_law(n)? {
+                    Some(law) => law.pwr > 0. && law.exp <= 0.,
+                    None => source.white_density(n)? > 0.,
+                };
+                if !active {
+                    continue;
+                }
                 injections.push(
                     source
                         .rows
@@ -980,6 +989,28 @@ fn shooting_phase_noise(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config};
+
+    #[test]
+    fn sampled_guard_checks_positive_flat_and_rising_power_laws() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1000.);
+        let c = b.build()?;
+        let check = |pwr, exp| {
+            let law = NoiseSpectrum::Flicker(PowerLaw { pwr, exp });
+            let src = NoiseSource::between(out, GROUND, law);
+            c.check_white_guard(0., &c.initial(), &[(out, 1.)], &[src])
+        };
+        check(0., 0.)?;
+        check(1e-20, 2.)?;
+        for exponent in [-1., 0.] {
+            assert!(check(1e-20, exponent)
+                .unwrap_err()
+                .to_string()
+                .contains("direct white noise feedthrough"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn parallel_device_charges_constrain_the_sampled_probe() -> Result<()> {

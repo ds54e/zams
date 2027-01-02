@@ -8032,23 +8032,30 @@ fn native_pushout_charge_preserves_bias_across_an_unrelated_step() -> Result<()>
     Ok(())
 }
 
+impl crate::CircuitBuilder {
+    pub(crate) fn with_gate_pole() -> Result<(Self, crate::Node)> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut builder = CircuitBuilder::with_mock_model("gate_pole")?;
+        let out = builder.node("out");
+        let gate = builder.node("gate");
+        builder.voltage(gate, GROUND, Source::Dc(0.7));
+        builder.resistor(out, GROUND, 1e4);
+        builder.capacitor(out, GROUND, 1e-14);
+        builder.add_osdi_instance(
+            "PSP103_mock",
+            &[("swign".into(), 0.)],
+            &[],
+            &[],
+            &[out, gate],
+            27.,
+        )?;
+        Ok((builder, out))
+    }
+}
+
 #[test]
 fn clocked_gate_pole_keeps_the_draw_and_bounds_the_private_voltage() -> Result<()> {
-    use crate::{CircuitBuilder, Source, GROUND};
-    let mut builder = CircuitBuilder::with_mock_model("gate_pole")?;
-    let out = builder.node("out");
-    let gate = builder.node("gate");
-    builder.voltage(gate, GROUND, Source::Dc(0.7));
-    builder.resistor(out, GROUND, 1e4);
-    builder.capacitor(out, GROUND, 1e-14);
-    builder.add_osdi_instance(
-        "PSP103_mock",
-        &[("swign".into(), 0.)],
-        &[],
-        &[],
-        &[out, gate],
-        27.,
-    )?;
+    let (builder, out) = crate::CircuitBuilder::with_gate_pole()?;
     let circuit = builder.build()?;
     let noi = circuit.osdi_node(0, "NOI").unwrap();
     let flow = circuit.osdi_node(0, "flow(NOII)").unwrap();
@@ -8067,6 +8074,45 @@ fn clocked_gate_pole_keeps_the_draw_and_bounds_the_private_voltage() -> Result<(
         assert!(draw != 0. && sim.voltage(out) != 0.);
         assert!((sim.voltage(noi) * 1e20 / draw + 1.).abs() < 1e-12);
         Ok(sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
+    Ok(())
+}
+
+#[test]
+fn pushout_current_step_conserves_resolvable_native_charge() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_model("pushout")?;
+    let [lo, hi] = ["lo", "hi"].map(|name| b.node(name));
+    b.current(
+        GROUND,
+        hi,
+        Source::Pwl(vec![(0., 0.9e-3), (1e-9, 0.9e-3), (1e-9, 0.18e-3)]),
+    );
+    b.resistor(hi, GROUND, 1000.);
+    b.resistor(lo, GROUND, 1000.);
+    b.add_osdi_instance("resistor", &[], &[], &[], &[lo, hi], 27.)?;
+    // A free winding voltage forces the differentiated jump path.
+    let feed = b.node("feed");
+    b.inductor(feed, GROUND, 1.);
+    let circuit = b.build()?;
+    let run = |workers| -> Result<_> {
+        circuit.set_osdi_workers(workers);
+        let before = circuit.dc_op(0., &circuit.initial(), &Backend::Auto)?;
+        let charge = circuit.charges_at(0., &before)?;
+        let dc = circuit.dc_op(1e-9, &before, &Backend::Auto)?;
+        let relaxed = circuit.charges_at(1e-9, &dc)?;
+        assert_eq!(relaxed[lo.0].to_bits() - charge[lo.0].to_bits(), 6);
+        let after = circuit.jump_with_charge(1e-9, &before, &charge, &Backend::Auto)?;
+        let projected = circuit.charges_at(1e-9, &after)?;
+        for pin in [lo, hi] {
+            assert_eq!(projected[pin.0].to_bits(), charge[pin.0].to_bits());
+        }
+        assert!((after[lo.0] - after[hi.0] + 0.3).abs() < 1e-12);
+        assert!((after[lo.0] + after[hi.0] - 0.18).abs() < 1e-12);
+        Ok(after.into_iter().map(f64::to_bits).collect::<Vec<_>>())
     };
     let one = run(1)?;
     assert_eq!(one, run(4)?);
