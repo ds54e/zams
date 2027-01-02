@@ -70,20 +70,8 @@ fn reduce_charge(
             for &(j, v) in &f {
                 flow.add(i, j, factor * v);
             }
-            // Equal or opposite input rows prove an exact KCL constraint.
-            // Compare the original stamps, never two rounded remainders.
-            if factor.abs() == 1.
-                && shunts[i].is_none()
-                && shunts[p].is_none()
-                && c.row(i)
-                    .iter()
-                    .chain(c.row(p))
-                    .all(|&(j, _)| c.get(i, j) == -factor * c.get(p, j))
-            {
-                charge.replace_row(i, Vec::new());
-                scale[i] = 0.;
-                continue;
-            }
+            // Even opposite input rows can hide a shunt lost during
+            // assembly. Only the structural sums below can recover it.
             charge.add(i, col, -entry);
             for &(j, v) in &q {
                 if j != col {

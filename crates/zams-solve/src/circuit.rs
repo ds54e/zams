@@ -4273,11 +4273,37 @@ impl CircuitBuilder {
                 }
             }
         }
+        // A rail stays clamped through a stack of voltage sources, including
+        // zero-volt current probes. Remove each adjacency list on first visit.
+        let mut sources = BTreeMap::<Node, Vec<_>>::new();
+        for law in self.kvl.iter().filter(|law| law.source.is_some()) {
+            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+            sources.entry(p).or_default().push((n, law.row));
+            sources.entry(n).or_default().push((p, law.row));
+        }
+        let mut parent = BTreeMap::new();
+        let mut pending = vec![GROUND];
+        while let Some(rail) = pending.pop() {
+            if let Some(neighbors) = sources.remove(&rail) {
+                for (pin, row) in neighbors {
+                    if sources.contains_key(&pin) {
+                        parent.insert(pin, (rail, row));
+                        pending.push(pin);
+                    }
+                }
+            }
+        }
+        let clamped = |pin: &Node| *pin == GROUND || parent.contains_key(pin);
         let mut junctions = BTreeSet::new();
         for d in self.diodes.iter().filter(|d| d.diffusion_only) {
             // Match on the external pins, before any series resistance.
             // Either pin of a switch-adjacent diode can carry the bias feed.
             let p = d.series_resistor.map_or(d.p, |i| self.resistors[i].0);
+            // A diode between two ideal rails cannot see a switch
+            // transition, even if it shares a rail with the switch.
+            if clamped(&p) && clamped(&d.n) {
+                continue;
+            }
             let mut switched = false;
             for pin in [p, d.n] {
                 switched |= switch_pins.contains(&pin);
@@ -4303,29 +4329,7 @@ impl CircuitBuilder {
                 rows.extend(self.switch_branches.get(&index));
             }
         }
-        // A rail stays clamped through a stack of voltage sources, including
-        // zero-volt current probes. Remove each adjacency list on first visit.
-        let mut sources = BTreeMap::<Node, Vec<_>>::new();
-        for law in self.kvl.iter().filter(|law| law.source.is_some()) {
-            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
-            sources.entry(p).or_default().push((n, law.row));
-            sources.entry(n).or_default().push((p, law.row));
-        }
-        let mut parent = BTreeMap::new();
-        let mut pending = vec![GROUND];
-        while let Some(rail) = pending.pop() {
-            if let Some(neighbors) = sources.remove(&rail) {
-                if junctions.remove(&rail) {
-                    supplies.insert(rail);
-                }
-                for (pin, row) in neighbors {
-                    if sources.contains_key(&pin) {
-                        parent.insert(pin, (rail, row));
-                        pending.push(pin);
-                    }
-                }
-            }
-        }
+        supplies.extend(junctions.extract_if(.., clamped));
         // A bias resistor converts the junction voltage step into a pulse
         // in its supply current. Follow just one resistor from each free pin.
         for &(p, n, r) in &self.resistors {
@@ -27252,9 +27256,8 @@ V4 bias 0 1"
         Ok(())
     }
 
-    #[test]
-    fn recovery_excludes_auxiliary_load_on_clamped_supply() -> Result<()> {
-        let c = crate::parse_netlist(
+    fn switched_supply_with_auxiliary_load(load: &str) -> Result<Circuit> {
+        crate::parse_netlist(&format!(
             "Vin in 0 12 AC 1
 Vg g 0 pulse(0 5 10n 10n 10n 400n 1u)
 S1 in sw g 0 swm
@@ -27263,12 +27266,31 @@ D1 0 sw dd
 .model dd d(is=1e-8 tt=5n)
 L1 sw out 10u
 Rload out 0 3
-Vaux in x SIN(0 1 1meg)
+{load}"
+        ))
+    }
+
+    #[test]
+    fn recovery_excludes_auxiliary_load_on_clamped_supply() -> Result<()> {
+        let c = switched_supply_with_auxiliary_load(
+            "Vaux in x SIN(0 1 1meg)
 Raux x y 1k
 Caux y 0 1n",
         )?;
         assert!(c.recovery_row(c.branch("vin").unwrap().0));
         assert!(!c.recovery_row(c.branch("vaux").unwrap().0));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_excludes_diode_across_clamped_auxiliary_source() -> Result<()> {
+        let c = switched_supply_with_auxiliary_load(
+            "Vaux in x SIN(2 1 1meg)
+Daux x in dd",
+        )?;
+        assert!(c.recovery_row(c.branch("vin").unwrap().0));
+        assert!(!c.recovery_row(c.branch("vaux").unwrap().0));
+        assert!(!c.recovery_row(c.node("x").unwrap().0));
         Ok(())
     }
 

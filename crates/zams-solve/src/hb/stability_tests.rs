@@ -564,9 +564,6 @@ fn fixed_block_resolves_both_signs_across_frequency_scales() -> Result<()> {
 
 #[test]
 fn rounded_charge_pivot_cannot_certify_shooting_or_driven_hb() -> Result<()> {
-    use crate::floquet::{ForcedOrbit, Shooting};
-    use crate::{Config, Method, Simulator};
-
     // det(C) = 0.81 - 0.9² is positive in exact arithmetic on the
     // stored entries. Rounding the product hides the pole at +1/det(C).
     let c = crate::parse_netlist(
@@ -588,6 +585,29 @@ R2 in 0 1",
         check_poles(&pencil, &[a, b], &c.capacitor_shunts(), 1., true, &mut 0),
         Err(Failure::Unresolved(_))
     ));
+    assert_shooting_and_driven_hb_reject(c)
+}
+
+#[test]
+fn opposite_charge_rows_can_hide_a_signed_capacitor_shunt() -> Result<()> {
+    // det(G + s C) = 1e-20 s² - (1 + 2e-20) s - 2. Assembly
+    // rounds away Ca, hiding the positive pole near 1e20.
+    let c = crate::parse_netlist(
+        "C1 a z 2
+C2 a z -1
+Ca a 0 1e-20
+Ra a 0 1
+Rz z 0 1
+G1 0 z z 0 3
+V1 in 0 sin(0 1 1)
+R2 in 0 1",
+    )?;
+    assert_shooting_and_driven_hb_reject(c)
+}
+
+fn assert_shooting_and_driven_hb_reject(c: Circuit) -> Result<()> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+    use crate::{Config, Method, Simulator};
 
     let sim = Simulator::new(
         c.clone(),

@@ -670,25 +670,42 @@ impl GmresWorkspace {
             if defect == 0. || self.x.iter().any(|d| d.abs() > 1.) {
                 return Ok((&self.x, true));
             }
-            // Only a small direction can certify closure. GMRES may stop
-            // before exploring a strongly amplified residual direction.
-            // Probe Phi on that direction in scaled coordinates.
-            self.basis.clear();
-            self.basis.extend(self.residual.iter().map(|r| r / defect));
-            apply(&self.basis, &mut self.product);
-            axpy(&mut self.product, -1., &self.basis);
-            if norm(&self.product) < 1. {
-                return Ok((&self.x, true));
-            }
-            // A transient gain need not imply a large inverse. Above the
-            // direct solve limit, restart from the normalized defect alone
-            // and require the refinement to be negligible in closure units.
             if !direct {
-                if let Some(delta) = gmres(&self.basis, product_roundoff, rtol, &mut apply)
-                    .ok()
-                    .filter(|d| defect * norm(d) <= rtol)
+                // A mixed residual can shrink once while a small component
+                // keeps growing. Sum r + Phi*r + ... only while each term
+                // contracts, checking at least two periods unless it vanishes.
+                self.basis.clear();
+                self.basis.extend(self.residual.iter().map(|r| r / defect));
+                let mut delta = vec![0.; n];
+                let mut previous = 1.;
+                for k in 1..=32 {
+                    axpy(&mut delta, 1., &self.basis);
+                    apply(&self.basis, &mut self.product);
+                    axpy(&mut self.basis, -1., &self.product);
+                    let next = norm(&self.basis);
+                    if !next.is_finite() || next >= previous {
+                        break;
+                    }
+                    if next == 0. || k >= 2 && next <= rtol {
+                        axpy(&mut self.x, defect, &delta);
+                        return Ok((&self.x, true));
+                    }
+                    previous = next;
+                }
+                // Transient gain or slow decay need not imply a large
+                // inverse. Solve for the omitted correction independently
+                // and require a negligible update and componentwise fit.
+                let rhs: Vec<_> = self.residual.iter().map(|r| r / defect).collect();
+                let mut refinement = Self::default();
+                if refinement
+                    .solve(&rhs, product_roundoff, rtol, 32, &mut apply)
+                    .is_ok()
+                    && defect * norm(&refinement.x) <= rtol
+                    && refinement.residual.iter().enumerate().all(|(i, r)| {
+                        r.abs() <= rtol * rhs[i].abs() + product_roundoff * refinement.x[i].abs()
+                    })
                 {
-                    axpy(&mut self.x, defect, &delta);
+                    axpy(&mut self.x, defect, &refinement.x);
                     return Ok((&self.x, true));
                 }
             }
@@ -3283,6 +3300,12 @@ impl ShootingMesh {
                 })
                 .clone()?;
         }
+        // A singular signed capacitance can give direct white feedthrough
+        // even when its Floquet rank is undecidable. Diagnose the invalid
+        // sampled readout before checking stability for integration.
+        if readout == NoiseReadout::Sampled {
+            self.check_sampled_white(probe, &sources(self.start, &self.initial)?)?;
+        }
         self.pnoise_stability
             .get_or_init(|| self.check_stability())
             .clone()?;
@@ -3310,7 +3333,6 @@ impl ShootingMesh {
         // Sampled readout instead observes the initial state.
         let mut rhs = vec![0.; 2 * n];
         if readout == NoiseReadout::Sampled {
-            self.check_sampled_white(probe, &sources(self.start, &self.initial)?)?;
             seed_readout(&mut rhs, probe, 1.);
         } else {
             rhs = self.reverse_readout(hz, probe, Some(readout), &rhs, |_, _, _| Ok(()))?;
@@ -3338,21 +3360,36 @@ mod tests {
     fn small_nilpotent_residual_cannot_certify_closure() -> Result<()> {
         let mut b = vec![0.; 300];
         b[0] = 0.5;
+        check_nilpotent_correction(&b, 2_f64.powi(-37))
+    }
+
+    #[test]
+    fn mixed_nilpotent_residual_cannot_certify_closure() -> Result<()> {
+        let mut b = vec![0.; 300];
+        b[0] = 0.5;
+        b[298] = 2_f64.powi(-35);
+        // The larger residual at index 299 vanishes after one product,
+        // masking the doubling of the smaller component at index 1.
+        check_nilpotent_correction(&b, krylov_hypot(2_f64.powi(-37), b[298]))
+    }
+
+    fn check_nilpotent_correction(b: &[f64], expected_defect: f64) -> Result<()> {
         let gain = |i| match i {
             1 => 2_f64.powi(-36),
             2..=50 => 2.,
             _ => 1.,
         };
-        let mut exact = b.clone();
+        let mut exact = b.to_vec();
         for i in 1..b.len() {
             exact[i] += gain(i) * exact[i - 1];
         }
-        assert_eq!(exact[299], 4096.);
+        assert_eq!(exact[50], 4096.);
+        assert_eq!(exact[299], 4096. + b[298]);
         // Both smooth and event shooting meet the residual target in one step.
         for (rtol, restart, stall) in [(1e-10, 256, 1e-5), (1e-9, 64, 1e-4)] {
             let mut solver = GmresWorkspace::default();
             let (dx, accurate) = solver.shooting_direction(
-                &b,
+                b,
                 8. * f64::EPSILON,
                 rtol,
                 restart,
@@ -3366,7 +3403,7 @@ mod tests {
             )?;
             assert_eq!(dx[0], 0.5);
             assert!(!accurate);
-            assert_eq!(norm(&solver.residual), 2_f64.powi(-37));
+            assert_eq!(norm(&solver.residual), expected_defect);
         }
         Ok(())
     }
