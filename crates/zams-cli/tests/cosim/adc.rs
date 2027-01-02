@@ -613,6 +613,38 @@ end endmodule",
 }
 
 #[test]
+fn adc_fom_rejects_nonuniform_incomplete_aperture() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "ADC FoM\nVs rail 0 1\nRload rail 0 1k\n.tran 1p 26p\n.end",
+    );
+    b.put(
+        "map.json",
+        &MAP.replace(
+            r#""captures""#,
+            r#""power_rails":[{"name":"core","node":"rail","branch":"Vs"}],"captures""#,
+        )
+        .replace(":64", ":32"),
+    );
+    let mut sv = String::from(
+        "`timescale 1ps/1fs\nmodule dut(output reg ready, output reg [7:0] code);
+         initial begin ready=0; code=1;\n",
+    );
+    let mut tick = 0;
+    for edge in [1, 4, 7, 10, 13, 17, 21, 25] {
+        writeln!(sv, "#{} ready=1; #1 ready=0;", edge - tick).unwrap();
+        tick = edge + 1;
+    }
+    sv.push_str("end\nendmodule");
+    b.put("dut.sv", &sv);
+    let out = b.cosim_top("dut.sp", "dut", &["--no-wave"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("nonuniform ADC strobe at tick 25"), "{err}");
+}
+
+#[test]
 fn adc_fom_exact_aperture_including_last_period() {
     let (b, _) = bench();
     let deck = "ADC FoM

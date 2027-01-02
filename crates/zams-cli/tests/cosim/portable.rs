@@ -220,6 +220,45 @@ endmodule"#
 }
 
 #[test]
+fn portable_slot_headers_preserve_lexical_bindings_and_literals() {
+    let b = Bench::new();
+    b.put("dut.sp", "pad\nRp p 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#,
+    );
+    for (loops, drivers) in [
+        ("for (genvar i=0; i<N; i++) for (genvar N=0; N<2; N++)", 4),
+        ("for (genvar i=0; i<2; i++) for (genvar j=0; j<=i; j++)", 3),
+        (r"for (genvar i=0; i < \limit.x ; i++)", 2),
+        ("import cfg::*; for (genvar i=0; i < 8'd2; i++)", 2),
+        ("import cfg::*; for (genvar i=0; i < 8'sh02; i++)", 2),
+        ("import cfg::*; for (genvar i=0; i < limits::N; i++)", 2),
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"`timescale 1ps/1fs
+package cfg; localparam int M=1; endpackage
+package limits; localparam int N=2; endpackage
+import zams_norton_pkg::*;
+module sar #(parameter N=2, parameter \limit.x =2)(inout norton_net pad);
+    if (1) begin : bank
+        {loops} assign pad = norton_thv(1, 1.2, 600.0);
+    end
+endmodule"#
+            ),
+        );
+        b.recording("dut.sp", "sar", "slots", &["--digital-backend", "icarus"]);
+        let g = column(&mut b.wave("slots.zwf"), "r(pad__g)");
+        assert!(
+            (g.last().unwrap() * 600.0 - f64::from(drivers)).abs() < 1e-10,
+            "{loops}: {g:?}"
+        );
+    }
+}
+
+#[test]
 fn imported_generate_bound_fails_closed() {
     let b = Bench::new();
     b.put("dut.sp", "pad\nRp p 0 1k\n.tran 1p 12p\n.end\n");

@@ -175,10 +175,18 @@ impl Aperture {
             }
         }
         self.edges.push(tick);
-        if self.edges.len() == self.n && !uniform(&self.edges) {
-            return Err(format!("nonuniform ADC strobe at tick {tick}").into());
+        if self.edges.len() == self.n {
+            self.validate_clock()?;
         }
         self.codes.push(Complex64::new(value as f64, 0.));
+        Ok(())
+    }
+
+    fn validate_clock(&self) -> Result<()> {
+        if self.edges.len() >= 2 && !uniform(&self.edges) {
+            let tick = self.edges.last().unwrap();
+            return Err(format!("nonuniform ADC strobe at tick {tick}").into());
+        }
         Ok(())
     }
 
@@ -222,6 +230,9 @@ impl Aperture {
             && self.codes.len() < self.n
             && end.is_some_and(|t| t > u128::from(stop))
         {
+            // A short run can leave metrics unresolved only if the observed
+            // edges could still be samples of one clock.
+            self.validate_clock()?;
             [None; 4]
         } else {
             self.finish()?

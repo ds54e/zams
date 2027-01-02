@@ -155,7 +155,7 @@ fn inside_generate_item(mut prefix: &[&str]) -> bool {
                 prefix
                     .iter()
                     .position(|&word| {
-                        if word == open {
+                        if word == open || (open == "case" && matches!(word, "casex" | "casez")) {
                             depth += 1;
                         } else if word == close {
                             depth -= 1;
@@ -188,6 +188,25 @@ fn inside_generate_item(mut prefix: &[&str]) -> bool {
 struct LoopScope {
     capture: bool,
     keep_slot: bool,
+}
+
+// Only unqualified identifiers can bind to a genvar or a scoped import.
+// The lexer splits 8'shFF into 8, ', shFF. The digits can also follow
+// the base as a separate token, as in 8'sh FF.
+fn loop_identifier<'a>(header: &[&'a str], i: usize) -> Option<&'a str> {
+    let token = header[i];
+    let before = &header[..i];
+    if !token.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '\\'))
+        || matches!(before, [.., "'" | "."] | [.., ":", ":"])
+        || header[i + 1..].starts_with(&[":", ":"])
+        || matches!(before, [.., "'", base] if matches!(
+            base.strip_prefix(['s', 'S']).unwrap_or(base),
+            "d" | "D" | "h" | "H" | "o" | "O" | "b" | "B"
+        ))
+    {
+        return None;
+    }
+    Some(sv_name(token))
 }
 
 fn check_loop_scope(
@@ -235,22 +254,20 @@ fn check_loop_scope(
                 // N[2] declares N0 and N1. Match any decimal suffix so the
                 // compiler remains responsible for evaluating the range.
                 let ranged = block[i] == "enum" && matches!(field, [_, "[", ..]);
-                if let Some(name) = names.iter().copied().find(|&token| {
-                    let word = sv_name(token);
-                    if wildcard {
-                        // Only a nested scope can hide the loop's own genvar.
-                        return start > loop_body
-                            || (word != sv_name(header[0])
-                                && token.starts_with(|c: char| {
-                                    c.is_ascii_alphabetic() || matches!(c, '_' | '\\')
-                                }));
-                    }
-                    word == name
-                        || (ranged
-                            && word
-                                .strip_prefix(name)
-                                .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit())))
-                }) {
+                if let Some(name) = (0..names.len())
+                    .filter_map(|j| loop_identifier(names, j))
+                    .find(|&word| {
+                        if wildcard {
+                            // Only a nested scope can hide the loop's own genvar.
+                            return start > loop_body || word != sv_name(header[0]);
+                        }
+                        word == name
+                            || (ranged
+                                && word.strip_prefix(name).is_some_and(|suffix| {
+                                    suffix.bytes().all(|b| b.is_ascii_digit())
+                                }))
+                    })
+                {
                     if start > loop_body {
                         scope.capture = true;
                         continue;
@@ -269,6 +286,7 @@ struct GenerateLoop<'a> {
     header: &'a [&'a str],
     argument: String,
     keep_slot: bool,
+    guarded: bool,
 }
 
 // A generate loop elaborates one driver per iteration, even if the pad
@@ -282,7 +300,16 @@ fn enclosing_loops<'a, 's>(
 ) -> Result<Vec<GenerateLoop<'a>>> {
     use super::hierarchy::{scope_tokens, Scope};
     let mut loops = Vec::new();
+    let mut guards = Vec::new();
     for i in scope_tokens(body, Scope::Elaboration).take_while(|&i| i < assignment) {
+        // A literal if (1) is also used to introduce a declaration scope.
+        // Check the else arm independently, even for that condition.
+        match body[i] {
+            "if" if !body[i..].starts_with(&["if", "(", "1", ")"]) => guards.push(i),
+            "else" => guards.push(i + 1),
+            "case" => guards.push(i),
+            _ => (),
+        }
         let ["for", "(", rest @ ..] = &body[i..] else {
             continue;
         };
@@ -327,6 +354,7 @@ fn enclosing_loops<'a, 's>(
                 header,
                 argument,
                 keep_slot: scope.keep_slot,
+                guarded: guards.iter().any(|&g| inside_generate_item(&body[g..i])),
             });
         }
     }
@@ -365,15 +393,38 @@ fn driver_slots(
         "function automatic integer {slot}(input bit {driver}_all"
     )?;
     for (i, generate) in loops.iter().enumerate() {
-        let var = generate.header[0];
+        // Replaying an inactive loop can turn a legal step into zero.
+        if generate.guarded {
+            return Err(
+                "COSIM-UDN-DRIVER: conditional generate loop cannot be replayed for driver slots"
+                    .into(),
+            );
+        }
+        let var = format!("{driver}_gv{i}");
         write!(locals, ", input integer {driver}_idx{i}")?;
-        variables.push(var);
         args.push(generate.argument.as_str());
         tests.push(format!("{var} == {driver}_idx{i}"));
+        variables.push(var);
     }
     writeln!(locals, ");\ninteger {};\n{slot} = 0;", variables.join(","))?;
-    for generate in loops {
-        writeln!(locals, "for ({})", generate.header.concat())?;
+    // Introduce each binding only at its own header. A later genvar may
+    // have the same spelling as a parameter used by an earlier loop.
+    let mut bindings = super::BTreeMap::new();
+    for (generate, var) in loops.iter().zip(&variables) {
+        let header = generate.header;
+        bindings.insert(sv_name(header[0]), var.as_str());
+        locals.push_str("for (");
+        for (i, &token) in header.iter().enumerate() {
+            let word = loop_identifier(header, i)
+                .and_then(|name| bindings.get(name).copied())
+                .unwrap_or(token);
+            locals.push_str(word);
+            // Escapes end at whitespace. Keep operators like ++ and :: intact.
+            if word.starts_with('\\') {
+                locals.push(' ');
+            }
+        }
+        locals.push_str(")\n");
     }
     writeln!(
         locals,
@@ -826,6 +877,30 @@ endmodule"#;
             let src = format!("module dut({decl}); endmodule");
             let err = lower(&src, map).unwrap_err();
             assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
+        }
+    }
+
+    #[test]
+    fn portable_norton_rejects_conditional_slot_loops_before_elaboration() {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
+        for (guard, end) in [
+            ("if (i>0)", ""),
+            ("if (i==0) begin end else begin : active", "end"),
+            ("case (i) 1:", "endcase"),
+        ] {
+            let src = format!(
+                "module dut(inout norton_net pad);
+                    for (genvar i=0; i<2; i++)
+                        {guard} for (genvar j=0; j<2; j=j+i)
+                            assign pad = norton_thv(1, 1.2, 600.0);
+                        {end}
+                endmodule"
+            );
+            let err = lower(&src, map).unwrap_err().to_string();
+            assert!(
+                err.contains("COSIM-UDN-DRIVER: conditional generate loop"),
+                "{guard}: {err}"
+            );
         }
     }
 
