@@ -143,6 +143,9 @@ junction storage through access resistances to the external pins and
 combines pins tied to the same net. Built-in BSIM4 devices also contribute
 to the net pairs in `op --info captab`. `slew`
 checks rising and falling 10–90% transitions against the specified swing.
+Equality passes for `level_shifter`, `bulk_diode` and both `slew` bounds.
+These comparisons allow eight times binary64 machine epsilon times the
+larger absolute voltage or timestamp used in the subtraction.
 If an edge starts inside the band, returns through its entry threshold or
 remains unfinished at the stop time, the observed duration is a lower
 bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule

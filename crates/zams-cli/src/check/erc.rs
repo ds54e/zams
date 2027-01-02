@@ -49,6 +49,13 @@ struct Report {
     rules: BTreeMap<usize, Check>,
     hits: BTreeMap<(usize, String), Check>,
 }
+
+// Subtraction can lose low bits, particularly for a short edge late in a
+// transient. Allow a few rounding steps at the scale of the original readings.
+fn difference_roundoff(a: f64, b: f64) -> f64 {
+    8. * f64::EPSILON * a.abs().max(b.abs())
+}
+
 impl Report {
     fn unknown(&mut self, rule: usize, why: &str) {
         if let Some(check) = self.rules.get_mut(&rule) {
@@ -148,7 +155,8 @@ impl Report {
         complete: bool,
     ) {
         let duration = end - start;
-        if duration > bounds[1] || complete && duration < bounds[0] {
+        let roundoff = difference_roundoff(start, end);
+        if duration - bounds[1] > roundoff || complete && bounds[0] - duration > roundoff {
             self.fail(
                 SLEW,
                 name,
@@ -788,7 +796,7 @@ fn bulk_checks(parts: &[Part], t: f64, read: impl Fn(&str) -> Option<f64>, out: 
         for pin in [0, 2] {
             if let (Some(b), Some(d)) = (read(p.pins[3]), read(p.pins[pin])) {
                 let bias = sign * (b - d);
-                if bias > 0.3 {
+                if bias - 0.3 > difference_roundoff(b, d) {
                     out.fail(
                         BULK,
                         p.name,
@@ -1069,7 +1077,7 @@ fn static_checks<'a>(
                 continue;
             };
             let drop = receiver - driver;
-            if drop > threshold {
+            if drop - threshold > difference_roundoff(receiver, driver) {
                 out.fail(
                     LEVEL,
                     p.name,

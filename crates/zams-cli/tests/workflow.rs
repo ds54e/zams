@@ -11406,3 +11406,61 @@ R1 out 0 1k
         "{bad:?}"
     );
 }
+
+#[test]
+fn erc_accepts_equal_differences_but_reports_real_excesses() {
+    let f = Fixture::new();
+    let check = |deck: &str, rule: &str, options: &[&str], exit| {
+        fs::write(f.0.join("erc.sp"), deck).unwrap();
+        let run = f
+            .command(&["check", "--erc", "erc.sp", "--rules", rule])
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(exit), "{deck} {options:?} {run:?}");
+    };
+    for (input, exit) in [("1.4", 0), ("1.39999999", 1)] {
+        check(
+            &format!(
+                "low input high
+.model n nmos level=1 vto=0.4 kp=200u
+.model p pmos level=1 vto=-0.4 kp=80u
+vdd vdd 0 1.8
+vin in 0 {input}
+mp out in vdd vdd p w=1u l=1u
+mn out in 0 0 n w=1u l=1u
+.op
+.end"
+            ),
+            "level_shifter",
+            &[],
+            exit,
+        );
+    }
+    for (bulk, exit) in [("1.5", 0), ("1.50000001", 1)] {
+        check(
+            &format!(
+                "body junction
+.model n nmos level=1 vto=0.4 kp=200u
+vdd vdd 0 1.8
+vs s 0 1.2
+vb b 0 {bulk}
+vg g 0 0
+mn vdd g s b n w=1u l=1u
+.op
+.end"
+            ),
+            "bulk_diode",
+            &[],
+            exit,
+        );
+    }
+    let ramp = "linear ramp
+v1 in 0 pulse(0 1.2 1n 2.5n 2.5n 30n 100n)
+r1 in 0 1k
+.tran 0.1n 80n
+.end";
+    check(ramp, "slew", &["--slew-min", "2n", "--slew-max", "2n"], 0);
+    check(ramp, "slew", &["--slew-min", "2.0000001n"], 1);
+    check(ramp, "slew", &["--slew-max", "1.9999999n"], 1);
+}
