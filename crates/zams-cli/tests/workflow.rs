@@ -10257,6 +10257,54 @@ fn wave_import_accepts_legacy_metadata_without_decoding_samples() {
 }
 
 #[test]
+fn wave_import_validates_full_metadata_lines_and_inline_properties() {
+    let f = Fixture::new();
+    let import = ["wave", "import", "input.raw", "--out", "out.zwf"];
+    let check = |parts: &[&[u8]], code| {
+        fs::write(f.0.join("input.raw"), parts.concat()).unwrap();
+        let run = f.run(&import);
+        assert_eq!(run.status.code(), Some(code), "{parts:?} {run:?}");
+    };
+    let raw = b"\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 1\nVariables:\n0 time time\n1 v(a) voltage\nValues:\n0 0\n1\n";
+    check(&[b"Title: amplifier \xb5F", raw], 0);
+    for title in [
+        b"amplifier\x00\xb5F".as_slice(),
+        b"test\x1b\xff",
+        b"\xff\xfe\x00",
+        b"bad\x7f",
+        b"bad\xc2\x85",
+        b"bad\xc2\x85\xb5",
+        b"bad\x9f",
+        b"bad\x0c",
+    ] {
+        check(&[b"Title: ", title, raw], 3);
+    }
+    let body = b"\nSWEEP\n\"time_s\" \"real\"\nTRACE\n\"v(a)\" \"real\"\nVALUE\n\"time_s\" 0\n\"v(a)\" 1\nEND\n";
+    let ty = b"\nTYPE\n\"real\" FLOAT DOUBLE";
+    for header in [
+        b"\"design\" \"bad\x00\xb5\"".as_slice(),
+        b"\"design\" \"bad\xc2\x9f\"",
+        br#""design" "bad\u0000""#,
+        b"\xff\xfe\x00",
+        b"unquoted junk",
+        b"\"design\" \"unterminated",
+    ] {
+        check(&[b"HEADER\n", header, ty, body], 3);
+    }
+    let start = b"HEADER\n\"design\" \"test\xb5\"";
+    check(&[start, ty, b" PROP(\"units\" \"\xb5V\")", body], 0);
+    check(&[start, ty, b" PROP(\n\"units\" \"\xb5V\"\n)", body], 0);
+    for prop in [
+        b" PROP(\"units\" \"bad\x1b\xff\")".as_slice(),
+        b" PROP(\n\"units\" \"bad\x00\xb5\"\n)",
+        b" PROP(\"units\")",
+        b" PROP(\n\"units\" \"V\" junk\n)",
+    ] {
+        check(&[start, ty, prop, body], 3);
+    }
+}
+
+#[test]
 fn mixed_control_reset_rebinds_parameters_at_each_analysis() {
     let f = Fixture::new();
     let mixed = "simulator lang=spectre
@@ -10291,6 +10339,104 @@ print v(o)
         levels(&f.deterministic_output(&["mixed.scs"])),
         [1., 0.5, 0.25]
     );
+}
+
+#[test]
+fn mixed_control_reset_reselects_spice_guards() {
+    let f = Fixture::new();
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=2
+simulator lang=spice
+.param sel=0
+.if (sel==1)
+r1 in o 3k
+.else
+r1 in o 1k
+.endif
+r2 o 0 1k
+.control
+op
+print v(o)
+alterparam sel=1
+reset
+op
+print v(o)
+.endc
+";
+    fs::write(f.0.join("active.sp"), "r1 in o 3k\n").unwrap();
+    for variant in [
+        deck.to_owned(),
+        deck.replace("r1 in o 3k", ".temp 25\nr1 in o 3k"),
+        deck.replace("r1 in o 3k", ".include active.sp"),
+    ] {
+        fs::write(f.0.join("conditional.scs"), variant).unwrap();
+        let output = f.deterministic_output(&["conditional.scs"]);
+        let levels: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("v(o) = "))
+            .map(|v| v.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(levels, [1., 0.5]);
+    }
+    let conditional_program = deck
+        .replace(".control", ".if (sel==0)\n.control")
+        .replace(".endc", ".endc\n.endif");
+    fs::write(f.0.join("conditional.scs"), conditional_program).unwrap();
+    let rejected = f.run(&["conditional.scs"]);
+    assert_eq!(rejected.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("cannot reselect"));
+}
+
+#[test]
+fn mixed_alterparam_temp_requires_a_declaration_and_preserves_physical_steps() {
+    let f = Fixture::new();
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=2
+simulator lang=spice
+.temp 42
+r1 in o {temp}
+r2 o 0 1k
+.control
+alterparam temp=5
+reset
+op
+print v(o)
+.endc
+";
+    let path = f.0.join("temperature.scs");
+    for variant in [
+        deck.to_owned(),
+        deck.replace(
+            ".temp 42",
+            ".temp 42\n.if (temper==5)\n.param temp=3\n.endif",
+        ),
+    ] {
+        fs::write(&path, variant).unwrap();
+        let rejected = f.run(&["temperature.scs"]);
+        assert_eq!(rejected.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("alterparam temp requires a top-level .param temp"),
+            "{rejected:?}"
+        );
+    }
+    let grid = deck.replace(
+        ".temp 42\nr1 in o {temp}\nr2 o 0 1k",
+        ".param temp=3\n.step temp list 15 45\ni1 0 o 1\nr1 o 0 {temp+temper}",
+    );
+    for variant in [
+        grid.clone(),
+        grid.replace(".param temp=3", ".if (temper>0)\n.param temp=3\n.endif"),
+    ] {
+        fs::write(&path, variant).unwrap();
+        let output = f.deterministic_output(&["temperature.scs"]);
+        let levels: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("v(o) = "))
+            .map(|v| v.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(levels, [20., 50.]);
+    }
 }
 
 fn recorded_measure(f: &Fixture, body: &str) -> f64 {

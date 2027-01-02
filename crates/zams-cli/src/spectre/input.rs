@@ -389,6 +389,24 @@ pub(super) struct CliOverrides {
 }
 
 impl CliOverrides {
+    // Only alterparam can set temp. Its own generated .param and references
+    // to the built-in temperature are not declarations in the selected deck.
+    pub(super) fn check_temp_declaration(&self, lines: &[Line]) -> Result<()> {
+        if let Some(matched) = self.sets.get("temp") {
+            let mut scope = super::sweep::ScopeDepth::default();
+            if !lines.iter().any(|line| {
+                scope.top_level(line)
+                    && line.spice
+                    && line.cli_override().is_none()
+                    && super::sweep::declares(line, "temp")
+            }) {
+                return Err("alterparam temp requires a top-level .param temp declaration".into());
+            }
+            matched.get_or_init(|| ());
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self, cards: &mut crate::cards::Cards) -> Result<()> {
         // Nominal expansion cannot see a parameter declared only on another
         // native row. Replay just the scheduled points until all names match.
@@ -461,6 +479,9 @@ impl CliOverrides {
         if self.sets.values().any(|m| m.get().is_none()) {
             let defaults = super::sweep::top_defaults(lines)?;
             for (name, matched) in &self.sets {
+                if name == "temp" {
+                    continue;
+                }
                 // Guarded declarations are legal override targets even though
                 // they are excluded from the unconditional grid defaults.
                 let mut scope = super::sweep::ScopeDepth::default();
@@ -501,7 +522,8 @@ impl CliOverrides {
                         let name = step.name.to_ascii_lowercase();
                         if let Some(matched) = self.sets.get(&name).filter(|_| {
                             step.explicit_param
-                                || targets.as_ref().is_some_and(|t| !t.contains(&name))
+                                || !step.is_temperature()
+                                    && targets.as_ref().is_some_and(|t| !t.contains(&name))
                         }) {
                             matched.get_or_init(|| ());
                             return false;

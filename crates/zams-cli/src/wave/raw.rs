@@ -306,20 +306,30 @@ fn check_time(last: &mut f64, time: f64) -> io::Result<()> {
 // Legacy simulators copy free text from deck titles and comments verbatim.
 // Decode just the metadata, never variable names, samples or the binary tail.
 pub(super) fn metadata(bytes: &[u8]) -> Result<Cow<'_, str>> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(Cow::Borrowed(text)),
-        Err(error) => {
-            if bytes
-                .utf8_chunks()
-                .any(|chunk| chunk.invalid().iter().any(|&b| b < 0xa0))
-            {
-                return Err(error.into());
-            }
-            Ok(Cow::Owned(crate::source_text::SourceText::decode(
-                bytes.to_vec(),
-            )))
-        }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(crate::source_text::SourceText::decode(bytes.to_vec())),
+    };
+    check_metadata(&text)?;
+    Ok(text)
+}
+
+pub(super) fn check_metadata(text: &str) -> Result<()> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err("control character in waveform metadata".into());
     }
+    Ok(())
+}
+
+// trim_ascii also discards form feeds, which are invalid in metadata.
+pub(super) fn trim_line(bytes: &[u8]) -> Result<&[u8]> {
+    if bytes.contains(&0x0c) {
+        return Err("form feed in waveform line".into());
+    }
+    Ok(bytes.trim_ascii())
 }
 
 pub(super) fn header_field(bytes: &[u8]) -> Result<(&str, Cow<'_, str>)> {
@@ -327,8 +337,10 @@ pub(super) fn header_field(bytes: &[u8]) -> Result<(&str, Cow<'_, str>)> {
         .iter()
         .position(|&b| b == b':')
         .ok_or("invalid RAW header")?;
-    let key = std::str::from_utf8(&bytes[..colon])?.trim_start();
-    let value = metadata(bytes[colon + 1..].trim_ascii())?;
+    let key = std::str::from_utf8(&bytes[..colon])?;
+    check_metadata(key)?;
+    let key = key.trim_start();
+    let value = metadata(&bytes[colon + 1..])?;
     Ok((key, value))
 }
 
@@ -365,7 +377,7 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
         if !text.ends_with(b"\n") {
             return Err("truncated or oversized waveform line".into());
         }
-        Ok(text.trim_ascii())
+        trim_line(text)
     }
     fn line<'a>(input: &mut BufReader<File>, text: &'a mut Vec<u8>) -> Result<&'a str> {
         Ok(std::str::from_utf8(bytes(input, text)?)?.trim())
@@ -398,6 +410,7 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
         if !title.starts_with(b"Title:") {
             break;
         }
+        header_field(title)?;
         let (mut width, mut points, mut stride) = (0usize, 0usize, 0usize);
         loop {
             let field = bytes(&mut input, &mut text)?;

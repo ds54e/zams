@@ -421,7 +421,9 @@ impl BatchGrid {
                     && line.spice
                     && cmd.eq_ignore_ascii_case(".step")
                     && front::step_header(args).is_some_and(|s| {
-                        !s.explicit_param && sets.contains(&s.name.to_ascii_lowercase())
+                        !s.explicit_param
+                            && !s.is_temperature()
+                            && sets.contains(&s.name.to_ascii_lowercase())
                     }))
             });
         }
@@ -959,7 +961,7 @@ pub(super) fn batch_groups(
     let mut guarded = lines
         .iter()
         .filter_map(Line::cli_override)
-        .any(|(flag, name)| flag == "--set" && bare.contains(name));
+        .any(|(flag, name)| flag == "--set" && (name == "temp" || bare.contains(name)));
     for (i, line) in lines.iter().enumerate() {
         if !scope.top_level(line) || !guards.guarded(line) {
             continue;

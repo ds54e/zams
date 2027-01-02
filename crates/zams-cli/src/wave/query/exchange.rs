@@ -1,7 +1,8 @@
 //! Strict SPICE3 all-double RAW and swept PSF-ASCII. Only publish after
 //! validating the whole stream, including plots after the selected one.
 use super::*;
-use crate::wave::raw::{header_field, metadata};
+use crate::wave::raw::{check_metadata, header_field, metadata, trim_line};
+use std::borrow::Cow;
 use std::io::Read;
 use zams_cli::zwf::{NoiseUnits, Writer as Wave};
 
@@ -79,7 +80,7 @@ fn line_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     }
     let (a, b) = input.split_at(n + 1);
     *input = b;
-    Ok(a.trim_ascii())
+    trim_line(a)
 }
 
 fn line<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
@@ -309,6 +310,50 @@ fn field(text: &mut &str) -> Result<String> {
     *text = j.rest();
     Ok(name)
 }
+
+fn psf_property(mut text: &str) -> Result<()> {
+    if matches!(text, "PSF-XL" | "PSFXL") {
+        return Err("unsupported PSF-XL".into());
+    }
+    let key = field(&mut text)?;
+    check_metadata(&key)?;
+    if matches!(key.as_str(), "PSF-XL" | "PSFXL") {
+        return Err("unsupported PSF-XL".into());
+    }
+    if text.starts_with('"') {
+        let value = field(&mut text)?;
+        check_metadata(&value)?;
+        if key == "PSFversion" && matches!(value.as_str(), "PSF-XL" | "PSFXL") {
+            return Err("unsupported PSF-XL".into());
+        }
+        if !text.is_empty() {
+            return Err("extra PSF property fields".into());
+        }
+    } else if !text.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Err("invalid PSF property value".into());
+    }
+    Ok(())
+}
+
+fn psf_properties(text: &str, b: &mut &[u8]) -> Result<()> {
+    let first = text
+        .trim_start()
+        .strip_prefix('(')
+        .ok_or("invalid PSF PROP")?;
+    let mut line = Cow::Borrowed(first);
+    loop {
+        let closing = line.strip_suffix(')');
+        let pair = closing.unwrap_or(&line).trim();
+        if !pair.is_empty() {
+            psf_property(pair)?;
+        }
+        if closing.is_some() {
+            return Ok(());
+        }
+        line = metadata(line_bytes(b)?)?;
+    }
+}
+
 fn psf(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut types = BTreeMap::new();
     let mut labels = Vec::new();
@@ -318,51 +363,30 @@ fn psf(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
     let mut remaining = 0;
     for header in ["HEADER", "TYPE", "SWEEP", "TRACE", "VALUE"] {
         loop {
-            let property;
-            let mut s = if section == 1 {
-                property = metadata(line_bytes(b)?)?;
-                property.trim()
-            } else {
-                line(b)?
-            };
-            if s == header {
+            let bytes = line_bytes(b)?;
+            if bytes == header.as_bytes() {
                 section += 1;
                 break;
             }
+            if bytes.is_empty() {
+                continue;
+            }
             if section == 1 {
-                let mut fields = s.split_ascii_whitespace();
-                let key = fields.next().unwrap_or_default().trim_matches('"');
-                let version = fields.next().unwrap_or_default().trim_matches('"');
-                if matches!(key, "PSF-XL" | "PSFXL")
-                    || key == "PSFversion" && matches!(version, "PSF-XL" | "PSFXL")
-                {
-                    return Err("unsupported PSF-XL".into());
-                }
+                psf_property(&metadata(bytes)?)?;
                 continue;
             }
-            if s.is_empty() {
-                continue;
-            }
+            // Only a PROP suffix can contain legacy bytes. Parse the name
+            // and declaration from the strictly UTF-8 prefix.
+            let prefix = bytes.utf8_chunks().next().unwrap().valid();
+            check_metadata(prefix)?;
+            let mut s = prefix;
             let name = field(&mut s)?;
-            // Cadence properties may span lines. Only scalar type and
-            // trace declarations participate in the numeric layout.
-            if let Some((decl, properties)) = s.split_once("PROP") {
-                let props = properties.trim_start();
-                if !props.starts_with('(') {
-                    return Err("invalid PSF PROP".into());
-                }
-                if !props.ends_with(')') {
-                    loop {
-                        let property = metadata(line_bytes(b)?)?;
-                        if property == ")" {
-                            break;
-                        }
-                        if !property.starts_with('"') {
-                            return Err("malformed PSF property".into());
-                        }
-                    }
-                }
+            if let Some((decl, props)) = s.split_once("PROP") {
+                let start = prefix.len() - props.len();
+                psf_properties(&metadata(&bytes[start..])?, b)?;
                 s = decl.trim_end();
+            } else if prefix.len() != bytes.len() {
+                return Err("invalid UTF-8 in PSF declaration".into());
             }
             if names.len() > MAX_FIELDS || types.len() > MAX_FIELDS {
                 return Err("too many PSF fields".into());

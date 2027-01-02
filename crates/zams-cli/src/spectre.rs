@@ -824,7 +824,7 @@ struct SpAnalysis {
     noise: Option<bool>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BatchSelection {
     pub axes: std::sync::Arc<[(String, usize, SourceLine)]>,
     pub points: std::sync::Arc<[usize]>,
@@ -946,6 +946,15 @@ pub struct Template {
 pub(crate) struct BatchSource {
     lines: Vec<input::Line>,
     dir: PathBuf,
+    guarded: Option<GuardedAnalysis>,
+}
+
+// A reset may change which devices and includes are active. Share the
+// unselected epoch across analyses, retaining each run's original slots.
+struct GuardedAnalysis {
+    lines: std::sync::Arc<[input::Line]>,
+    analysis: alter::BatchAnalysis,
+    runs: Vec<(usize, Option<BatchSelection>)>,
 }
 
 enum InstanceName {
@@ -1407,11 +1416,47 @@ impl Template {
         epoch: Option<usize>,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
+        let alters_parameters = cards
+            .control
+            .program
+            .iter()
+            .any(|(_, command)| split(command).0.eq_ignore_ascii_case("alterparam"));
+        let vm_edits = alters_parameters
+            || cards.control.program.iter().any(|(_, command)| {
+                let (name, args) = split(command);
+                name.eq_ignore_ascii_case("alter")
+                    || name.eq_ignore_ascii_case("option")
+                    || name.eq_ignore_ascii_case("options")
+                    || name.eq_ignore_ascii_case("set")
+                        && crate::front::comma_fields(args).is_ok_and(|fields| {
+                            fields
+                                .windows(2)
+                                .any(|w| w[0].eq_ignore_ascii_case("temp") && w[1] == "=")
+                        })
+            });
+        let guarded = (alters_parameters
+            && lines
+                .iter()
+                .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".if")))
+        .then(|| std::sync::Arc::<[input::Line]>::from(lines));
         Self::batch_analyses(
             lines,
             cards,
             epoch.is_none(),
             |analysis, selected, source, point| {
+                point.batch_source = vm_edits.then(|| {
+                    Box::new(BatchSource {
+                        lines: selected.clone(),
+                        dir: dir.into(),
+                        guarded: guarded.as_ref().map(|lines| GuardedAnalysis {
+                            lines: lines.clone(),
+                            analysis,
+                            runs: source
+                                .group
+                                .map_or_else(|| vec![(0, None)], |g| g.runs.clone()),
+                        }),
+                    })
+                });
                 Self::batch_point_lines(selected, dir, source, epoch, Some(analysis.kind), point)
             },
         )
@@ -1425,25 +1470,6 @@ impl Template {
         wanted: Option<&str>,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
-        let vm_edits = cards.control.program.iter().any(|(_, command)| {
-            let (name, args) = split(command);
-            name.eq_ignore_ascii_case("alter")
-                || name.eq_ignore_ascii_case("alterparam")
-                || name.eq_ignore_ascii_case("option")
-                || name.eq_ignore_ascii_case("options")
-                || name.eq_ignore_ascii_case("set")
-                    && crate::front::comma_fields(args).is_ok_and(|fields| {
-                        fields
-                            .windows(2)
-                            .any(|w| w[0].eq_ignore_ascii_case("temp") && w[1] == "=")
-                    })
-        });
-        cards.batch_source = vm_edits.then(|| {
-            Box::new(BatchSource {
-                lines: lines.clone(),
-                dir: dir.into(),
-            })
-        });
         // A selected schedule already carries its own point mask. Otherwise
         // rebind device guards to the active options and sweep coordinates.
         if source.schedule().is_none()
@@ -1587,17 +1613,15 @@ impl Template {
         let input = cards.batch_source.as_ref().ok_or_else(unsupported)?;
         // Apply reset parameters before selecting guards and binding sweeps,
         // exactly as when loading a mixed deck with scalar overrides.
+        let guarded = input.guarded.as_ref().filter(|_| params.is_some());
         let mut flat = input::Flat {
-            lines: input.lines.clone(),
+            lines: guarded.map_or_else(|| input.lines.clone(), |g| g.lines.to_vec()),
             ..Default::default()
         };
         let overrides = params
             .map(|values| flat.apply_overrides(*values))
             .transpose()?;
         let mut lines = flat.lines;
-        if !cards.device_edits.is_empty() {
-            alter::control_devices(&mut lines, &cards.device_edits)?;
-        }
         if options.iter().any(|line| split(&line.text).0 == ".temp") {
             // A control temperature replaces the scalar default before binding
             // guards. Only set temp also replaces a temperature step.
@@ -1617,10 +1641,36 @@ impl Template {
             lines.push(input::Line::directive(line.text.clone(), origin));
         }
         let mut point = Self::batch_point(cards, cards.analysis.clone());
+        let groups;
+        let (source, mut selected) = if let Some(guarded) = guarded {
+            groups = sampling::batch_groups(&lines, &mut point, sampling::Mode::Batch)?;
+            // The VM already scheduled these slots. Never silently reuse an
+            // old mask if the parameter edit changes the sweep partition.
+            let group = if groups.is_empty() && guarded.runs == [(0, None)] {
+                None
+            } else {
+                Some(
+                    groups
+                        .iter()
+                        .find(|g| g.runs == guarded.runs)
+                        .ok_or("alterparam changes the conditional sweep schedule")?,
+                )
+            };
+            let source = Lowering::selected(&lines, group);
+            (source, guarded.analysis.reselect(source)?)
+        } else {
+            (Lowering::default(), lines)
+        };
+        if let Some(overrides) = &overrides {
+            overrides.check_temp_declaration(source.schedule().unwrap_or(&selected))?;
+        }
+        if !cards.device_edits.is_empty() {
+            alter::control_devices(&mut selected, &cards.device_edits)?;
+        }
         Self::batch_point_lines(
-            lines,
+            selected,
             &input.dir,
-            Lowering::default(),
+            source,
             template.epoch,
             cards.analysis.as_deref(),
             &mut point,

@@ -684,7 +684,23 @@ pub(super) fn select_spice_guards(
     guards.finish()?;
     flat.lines = selected;
     flat.remap(&offsets);
+    // A guarded control program or function must be bound before the VM
+    // starts. Its original branches are no longer available at reset.
+    let preselected = flat.guarded_functions || !flat.deferred_controls.is_empty();
     let guarded = flat.select_blocks()?;
+    if cards.invocation.sequential && preselected {
+        let mut commands = flat.control.program.iter();
+        if commands.any(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("alterparam")) {
+            if let Some((at, _)) =
+                commands.find(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("reset"))
+            {
+                return Err(format!(
+                    "{at}: alterparam reset cannot reselect a guarded .control or .func"
+                )
+                .into());
+            }
+        }
+    }
     if guarded.is_some() {
         flat.control.reject_conditional_reset()?;
     }
