@@ -11464,3 +11464,78 @@ r1 in 0 1k
     check(ramp, "slew", &["--slew-min", "2.0000001n"], 1);
     check(ramp, "slew", &["--slew-max", "1.9999999n"], 1);
 }
+
+#[test]
+fn driven_pnoise_switch_guidance_matches_compat_and_preserves_event_pss() {
+    let f = Fixture::new();
+    let path = f.0.join("switch.sp");
+    let deck = "track and hold
+Vin in 0 dc 0
+Vck ck 0 PULSE(0 1 100n 20n 20n 400n 1u)
+S1 in out ck 0 sw1
+.model sw1 sw(ron=1k roff=1g vt=0.5)
+C1 out 0 1p
+.tran 1n 5u
+.end";
+    let pss = [
+        "pss",
+        "--netlist",
+        "switch.sp",
+        "--period",
+        "1u",
+        "--probe",
+        "v(out)",
+        "--threads",
+        "1",
+    ];
+    let mut noise = pss.to_vec();
+    noise.extend(["--pnoise", "--frequency", "10k", "--readout", "sampled"]);
+    for (element, text) in [
+        ("s1", deck.to_owned()),
+        (
+            "w1",
+            deck.replace("S1 in out ck 0", "Vs ck c2 0\nRc c2 0 1meg\nW1 in out Vs")
+                .replace(" sw(", " csw(")
+                .replace("vt=0.5", "it=0.5u"),
+        ),
+    ] {
+        fs::write(&path, text).unwrap();
+        let run = f.run(&noise);
+        assert_eq!(run.status.code(), Some(3), "{run:?}");
+        let compat = f.run(&[
+            "compat",
+            "switch.sp",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1u",
+        ]);
+        assert!(!compat.status.success());
+        for message in [&run.stderr, &compat.stdout] {
+            let text = String::from_utf8_lossy(message);
+            assert!(
+                text.contains(&format!(
+                    "SWITCH_UNSUPPORTED element={element} analysis=pnoise"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("driven PNoise")
+                    && text.contains("behavioral resistor")
+                    && !text.contains("--poincare"),
+                "{text}"
+            );
+        }
+    }
+    fs::write(&path, deck).unwrap();
+    let run = f.run(&pss);
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("pss --poincare"),
+        "{run:?}"
+    );
+    let invalid = f.command(&noise).arg("--poincare").output().unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("driven PNoise"));
+    let help = f.success(&["pss", "--pnoise", "--help"]);
+    assert!(help.contains("Driven PNoise does not support S/W switches"));
+}

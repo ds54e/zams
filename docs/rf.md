@@ -124,6 +124,19 @@ For `hb --imd3`, select a voltage with `--probe` and run the two-tone analysis s
 
 Run the [MOS1 amplifier](../crates/zams-cli/examples/rf_imd3_mos.sp) with `--tones 2.4g,2.424g --probe 'v(out)' --imd3 --rs 50 --rl 75`. Both the two-tone orbit and the blocker reference with the higher tone muted must pass stability checks before either intercept is reported. To exercise the common-period Floquet limit, change the `Vhi` frequency in a copy of the deck to `2.401g` and use `--tones 2.4g,2.401g`. The longer beat period exceeds the mesh budget. Expect exit 5, `UNKNOWN` stability and no intercept rows.
 
+### Driven PNoise with a clocked switch
+
+Driven `pss --pnoise` does not support voltage-controlled `S` or current-controlled
+`W` switches. Event PNoise (`--autonomous --poincare`) is limited to autonomous
+oscillators. For driven PSS alone, `pss --poincare` supports discrete switches.
+
+If a continuous conductance is an appropriate approximation, a clock that
+swings from 0 to 1 V can drive a behavioral resistor such as
+`R1 in out r='1/(1e-9+1e-3*v(ck))'`. This gives 1 GΩ off and about 1 kΩ on.
+Conductance follows the clock during each edge, without switch hysteresis.
+Choose a `.tran` step that resolves the shortest RC time constant and the
+clock edges. Reduce the step and check that the noise result converges.
+
 ### Event shooting and cycle energy
 
 See [event shooting and cycle energy](oscillators.md#event-shooting-and-cycle-energy) for `pss --poincare` and `--power-breakdown`. The [oscillator guide](oscillators.md) covers HB trim, phase noise, Allan deviation, yield, threshold jitter, EM tanks and pulling.

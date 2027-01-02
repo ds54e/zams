@@ -6,7 +6,7 @@ use crate::{
     rf, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use zams_api::support::{support, Element, Kind};
+use zams_api::support::{support, Element, Kind, Refusal};
 use zams_solve::{Source, SourceLine, SpiceDeck, SpiceElement};
 
 fn check_element(
@@ -14,18 +14,18 @@ fn check_element(
     kind: Kind,
     name: &str,
     origin: Option<&SourceLine>,
-) -> Result<()> {
+) -> std::result::Result<(), Refusal> {
     // The full noise sensitivity table needs small-signal derivatives
     // even for a fixed BJT with PTF=0. Keep the specific nonzero-PTF
     // diagnostic and ordinary noise support in the shared device table.
     if matches!((kind, analysis), (Kind::Bjt, "noise-sens")) {
-        return Err(Box::new(zams_api::support::Refusal {
+        return Err(Refusal {
             code: "BJT_UNSUPPORTED",
             element: name.into(),
             origin: origin.map(ToString::to_string),
             analysis: analysis.into(),
             hint: "BJT small-signal parameter sensitivity is unsupported even with PTF=0",
-        }));
+        });
     }
     support(
         Element {
@@ -34,8 +34,7 @@ fn check_element(
             origin: origin.map(|s| s as &dyn std::fmt::Display),
         },
         analysis,
-    )?;
-    Ok(())
+    )
 }
 
 fn excess_phase(card: &zams_solve::ModelCard) -> bool {
@@ -359,7 +358,12 @@ impl super::DeckPlan<'_> {
                 } else {
                     Kind::DiscreteSwitch
                 };
-                check(kind, name, site)?;
+                check(kind, name, site).map_err(|mut refusal| {
+                    if forced && analysis == "pnoise" {
+                        refusal.hint = "driven PNoise does not support S/W switches. Use a clock-controlled behavioral resistor and resolve the shortest RC time constant in .tran";
+                    }
+                    refusal
+                })?;
             }
         }
         Ok(())

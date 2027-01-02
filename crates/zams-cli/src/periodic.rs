@@ -88,7 +88,10 @@ The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplit
 Forced probes accept v(p), v(p,n) or i(branch).
 PAC automatically uses event shooting for discrete switches. --poincare selects
 it explicitly. error_estimate is the absolute complex change under mesh refinement.
-Other forced analyses require smooth forcing unless --poincare is selected.
+Driven PSS requires smooth forcing unless --poincare is selected.
+Driven PNoise does not support S/W switches. Use a clock-controlled behavioral
+resistor and resolve the shortest RC time constant in .tran. Event PNoise is
+available only for autonomous oscillators.
 Use a .tran mesh and --method be|trbdf2 (default TR-BDF2
 unless the deck specifies a method). --start SEC advances the initial strobe past
 startup. --max-newton N limits shooting corrections (default 10).
@@ -443,6 +446,9 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
     let auto = flags.contains_key("--autonomous");
+    if cmd == "pnoise" && !auto && flags.contains_key("--poincare") {
+        return Err("driven PNoise does not support event shooting. Omit --poincare and model S/W switches with clock-controlled behavioral resistors".into());
+    }
     let hybrid = auto && flags.contains_key("--poincare");
     if (flags.contains_key("--threshold-noise")
         || cmd == "pnoise" && flags.contains_key("--poincare"))
