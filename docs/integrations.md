@@ -78,7 +78,7 @@ saves that require the full solution. Use `.save ac @m1[gm]` to limit a save
 to AC in a mixed deck. With `--verify-ngspice`, Zams compares public node
 voltages and branch currents and uses them to compute RAW device outputs.
 If the solution includes private nodes that public probes cannot cover,
-verification omits implicit MOS currents with a warning and rejects explicit
+verification omits implicit device currents with a warning and rejects explicit
 device outputs that need those nodes.
 
 MOS1 reports polarity-normalized `vgs`, `vds` and

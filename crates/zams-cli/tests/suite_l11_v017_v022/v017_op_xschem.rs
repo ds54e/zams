@@ -549,7 +549,7 @@ N1 d g 0 0 dut w=10u l=1u
         args.extend(["--osdi", psp.to_str().unwrap()]);
         let out = b.output(&args);
         assert!(out.status.success(), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("omits implicit MOS currents"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("omits implicit device currents"));
         let raw = b.raw();
         assert_eq!(column(&raw, "i(vd)").len(), 5);
         assert!(!raw.contains(":state:") && !raw.contains("@n1["));
