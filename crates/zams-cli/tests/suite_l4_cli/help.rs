@@ -87,9 +87,12 @@ fn reserved_commands_accept_help_after_operands() {
 }
 
 fn assert_usage_error(args: &[&str], message: &str) {
+    assert_json_error(args, message, 2, "USAGE");
+}
+
+fn assert_json_error(args: &[&str], message: &str, exit_code: i32, code: &str) {
     let out = invoke(args);
     let command = args[0];
-    let exit_code = 2;
     assert_eq!(out.status.code(), Some(exit_code), "{args:?} {out:?}");
     let report = super::json::parse(std::str::from_utf8(&out.stdout).unwrap());
     assert_eq!(report["schema"].string(), "zams.result/3");
@@ -98,7 +101,7 @@ fn assert_usage_error(args: &[&str], message: &str) {
     assert_eq!(report["exit_code"].number(), f64::from(exit_code));
     assert!(report["runs"].array().is_empty());
     let diagnostic = &report["diagnostics"].array()[0];
-    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert_eq!(diagnostic["code"].string(), code);
     assert_eq!(diagnostic["message"].string(), message);
 }
 
@@ -119,9 +122,9 @@ fn rpc_json_reports_unavailable_engine() {
 #[test]
 fn delta_json_reports_unavailable_engine() {
     let message = "expected a SPICE file at a.sp";
-    assert_usage_error(&["delta", "a.sp", "b.sp", "--json"], message);
+    assert_json_error(&["delta", "a.sp", "b.sp", "--json"], message, 3, "INPUT");
     assert_eq!(
-        failure(&["delta", "a.sp", "b.sp"]),
+        failure_with_code(&["delta", "a.sp", "b.sp"], 3),
         format!("zams: {message}\n")
     );
 }

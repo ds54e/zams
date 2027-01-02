@@ -141,7 +141,7 @@ pub(super) fn save_option(args: &mut Vec<String>) -> Result<Option<Save>> {
         }
         return Ok(None);
     };
-    let path = new_output("--save-state", &file)?;
+    let path = new_output("--save-state", &file).map_err(crate::outcome::output)?;
     Ok(Some(Save {
         target: 0,
         seconds,

@@ -10921,3 +10921,110 @@ fn check_transports_large_default_and_golden_probe_lists_without_argv_limits() {
     let checked = f.success(&["check", "--netlist", "wide.sp", "--golden-csv", "ref.csv"]);
     assert!(checked.starts_with("PASS"), "{checked}");
 }
+
+#[test]
+fn cli_input_errors_keep_their_class_across_analysis_boundaries() {
+    let f = Fixture::new();
+    let op = "divider\n.param rr=1k\nV1 in 0 DC 1 AC 1 PULSE(0 1 0 1n 1n 5u 10u)\nR1 in out {rr}\nC1 out 0 1n\nR2 out 0 1k\n";
+    fs::write(f.0.join("op.sp"), format!("{op}.end\n")).unwrap();
+    fs::write(f.0.join("rc.sp"), format!("{op}.tran 0.1u 10u\n.end\n")).unwrap();
+    fs::write(
+        f.0.join("bad.va"),
+        "module r1(a,b); inout a,b; electrical a,b;\nanalog I(a,b) <+ V(a,b)\nendmodule\n",
+    )
+    .unwrap();
+    for args in [
+        &[
+            "study",
+            "sim",
+            "--analysis",
+            "op",
+            "--corner",
+            "a=op.sp",
+            "--probe",
+            "v(zz)",
+        ][..],
+        &[
+            "study",
+            "sim",
+            "--analysis",
+            "op",
+            "--corner",
+            "a=rc.sp",
+            "--probe",
+            "v(out)",
+        ],
+        &["osc", "rc.sp", "--probe", "v(zz)"],
+        &[
+            "yield", "op.sp", "--node", "zz", "--vary", "rr=50", "--lower", "0.4",
+        ],
+        &[
+            "opt",
+            "op.sp",
+            "--param",
+            "rr=500:3k",
+            "--objective",
+            "v(zz)=0.6",
+        ],
+        &["check", "--osdi-audit", "missing.sp"],
+        &[
+            "opt",
+            "missing.sp",
+            "--param",
+            "rr=500:3k",
+            "--objective",
+            "v(out)=0.6",
+        ],
+        &["delta", "rc.sp", "missing.sp"],
+        &["pss", "rc.sp", "--period", "10u", "--probe", "v(zz)"],
+        &["pss", "op.sp", "--period", "10u", "--probe", "v(out)"],
+        &[
+            "pss",
+            "rc.sp",
+            "--period",
+            "10u",
+            "--probe",
+            "v(out)",
+            "--pac",
+            "--source",
+            "Vnope",
+            "--frequency",
+            "1k",
+        ],
+        &["pdk", "compile", "bad.va"],
+    ] {
+        let out = f.command(args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?} {out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(report["exit_code"].number(), 3.);
+        assert_eq!(
+            report["diagnostics"].array()[0]["code"].string(),
+            "INPUT",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn output_failures_in_cosim_setup_and_scope_are_exit_six() {
+    let f = Fixture::new();
+    let run = f.run(&["cosim", "--save-state", "bench.sp/state.ckp", "--json"]);
+    assert_eq!(run.status.code(), Some(6), "{run:?}");
+    let doc = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+    assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "OUTPUT");
+    assert!(doc["artifacts"].array().is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        fs::write(f.0.join("rc.sp"), "RC\nV1 in 0 1\nR1 in 0 1k\n.end\n").unwrap();
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = f
+            .command(&["check", "scope", "rc.sp"])
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
+    }
+}

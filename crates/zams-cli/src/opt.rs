@@ -221,7 +221,7 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     }
     let path = Path::new(path);
     if !path.is_file() {
-        return Err(Exit::Usage.error(format!("missing SPICE deck {}", path.display())));
+        return Err(Exit::Input.error(format!("missing SPICE deck {}", path.display())));
     }
     outcome::phase(Exit::Input);
     let template = load_template(path, flags.get("--corners").map(String::as_str))?;
@@ -279,6 +279,14 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     } else {
         None
     };
+    // Resolve every objective and limit on each input deck before the
+    // optimizer starts evaluating trial designs.
+    for deck in std::iter::once(&problem.base).chain(low.as_ref().map(|p| &p.base)) {
+        let circuit = deck.builtin_builder()?.build()?;
+        for probe in &problem.spec.probes {
+            probe.resolve(&circuit)?;
+        }
+    }
     outcome::phase(Exit::Exec);
     let result = if method == "wcd" {
         let process = Process::parse(&problem, &flags).map_err(crate::usage_error)?;
@@ -1285,9 +1293,10 @@ impl Problem {
 
 impl Problem {
     fn low_deck(&self, high: &Path, low: &Path) -> Result<Self> {
-        if !low.is_file()
-            || zams_api::clean_canonicalize(low)? == zams_api::clean_canonicalize(high)?
-        {
+        if !low.is_file() {
+            return Err(Exit::Input.error(format!("missing SPICE deck {}", low.display())));
+        }
+        if zams_api::clean_canonicalize(low)? == zams_api::clean_canonicalize(high)? {
             return Err(Exit::Usage.error("--low-deck requires a separate SPICE deck"));
         }
         let template = load_template(low, None)?;

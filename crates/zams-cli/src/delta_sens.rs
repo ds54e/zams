@@ -141,7 +141,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     };
     for path in &paths {
         if !path.is_file() {
-            return Err(Exit::Usage.error(format!("expected a SPICE file at {}", path.display())));
+            return Err(Exit::Input.error(format!("expected a SPICE file at {}", path.display())));
         }
     }
     outcome::phase(Exit::Input);

@@ -75,13 +75,15 @@ pub(super) fn build(flags: &BTreeMap<String, String>) -> Result<Artifact> {
 // still report a failed integrity check before loading any native code.
 fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifact> {
     let src = flags.get("--vams").ok_or("missing .vams input")?;
-    let text = crate::source_text::SourceKind::VerilogA.read_input(Path::new(src))?;
+    let text = crate::source_text::SourceKind::VerilogA
+        .read_input(Path::new(src))
+        .map_err(crate::outcome::input)?;
     let opts = ElaborateOptions {
         top_module: flags.get("--top").cloned(),
         ..Default::default()
     };
     let out = compile_vams_for_osdi(&text, &opts)
-        .map_err(|ds| crate::deck::vams_diagnostics(Path::new(src), ds))?;
+        .map_err(|ds| crate::outcome::input(crate::deck::vams_diagnostics(Path::new(src), ds)))?;
     for diagnostic in &out.diagnostics {
         let _ = writeln!(std::io::stderr(), "{src}: {diagnostic}");
     }

@@ -89,8 +89,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .collect::<Vec<_>>()
             .join(","),
     );
+    let (cards, rc) = deck::load_inputs(Path::new(&path), &flags, false, Some("dc"))
+        .map_err(outcome::input_source)?;
     outcome::phase(Exit::Fail);
-    let (cards, rc) = deck::load_inputs(Path::new(&path), &flags, false, Some("dc"))?;
     let plan = deck::DeckPlan::with_grid_ledger(&cards, &flags, rc, None, "dc")?;
     if plan.template.point_count() != sweep.len() {
         return Err("--osdi-audit requires a single deck point per temperature".into());

@@ -480,6 +480,10 @@ fn nonlinear_diode_sizing_replays_in_dc() {
 fn deterministic_workers_and_fail_closed_usage() {
     let b = Case::new(DIVIDER);
     assert_eq!(b.optimize("1"), b.optimize("4"));
+    b.check_input_error(
+        "opt absent.sp --param top=500:2k --objective v(out)",
+        "missing",
+    );
     for (args, reason) in [
         (
             vec!["case.sp", "--param", "top=2k:500", "--objective", "v(out)"],
@@ -488,16 +492,6 @@ fn deterministic_workers_and_fail_closed_usage() {
         (
             vec!["case.sp", "--param", "top=1k:1k", "--objective", "v(out)"],
             "bounds",
-        ),
-        (
-            vec![
-                "absent.sp",
-                "--param",
-                "top=500:2k",
-                "--objective",
-                "v(out)",
-            ],
-            "missing",
         ),
         (
             vec!["--param", "top=500:2k", "--objective", "v(out)"],
@@ -2717,7 +2711,7 @@ fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
         assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "USAGE");
         assert!(doc["runs"].array().is_empty());
     }
-    for (args, reason) in [
+    for (args, reason, exit) in [
         (
             [
                 &PARETO_ARGS[..4],
@@ -2725,14 +2719,21 @@ fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
             ]
             .concat(),
             "missing",
+            3,
         ),
         (
             [&MF_ARGS[..MF_ARGS.len() - 1], &["1/(v(out)-v(out))"]].concat(),
             "non-finite",
+            4,
         ),
-        ([MF_ARGS, &["--budget", "1"]].concat(), "budget"),
+        ([MF_ARGS, &["--budget", "1"]].concat(), "budget", 4),
     ] {
-        let fail = |n| b.run(&[args.as_slice(), &["--threads", n, "--json"]].concat(), 4);
+        let fail = |n| {
+            b.run(
+                &[args.as_slice(), &["--threads", n, "--json"]].concat(),
+                exit,
+            )
+        };
         let raw = fail("1");
         assert_eq!(raw, fail("4"));
         let doc = parse(&raw);

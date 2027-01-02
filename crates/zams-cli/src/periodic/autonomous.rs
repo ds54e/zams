@@ -68,7 +68,11 @@ impl Options {
     }
 
     pub fn shoot(&self, deck: &LoadedDeck) -> Result<(AutonomousOrbit, Node)> {
-        let (orbit, probe) = self.shoot_circuit(deck, deck.circuit()?, false)?;
+        let (orbit, probe) = self.shoot_circuit(
+            deck,
+            deck.circuit().map_err(crate::outcome::input_source)?,
+            false,
+        )?;
         if self.refine_to == 0 {
             orbit.require_stable()?;
         }
@@ -81,8 +85,11 @@ impl Options {
         circuit: Circuit,
         white_noise: bool,
     ) -> Result<(AutonomousOrbit, Node)> {
-        let mut config = deck.transient_config()?;
-        let stop = deck.tran.ok_or("missing .tran")?.1;
+        let mut config = deck.transient_config().map_err(crate::outcome::input)?;
+        let stop = deck
+            .tran
+            .ok_or_else(|| crate::outcome::input("missing .tran"))?
+            .1;
         if self.start >= stop {
             return Err("--start must precede the .tran stop time".into());
         }
@@ -93,9 +100,13 @@ impl Options {
             config.max_step = config.max_step.min(period / 32.);
         }
         config.initial_step = config.max_step;
-        let probe = deck.resolve(&self.probe, &circuit)?;
+        let probe = deck
+            .resolve(&self.probe, &circuit)
+            .map_err(crate::outcome::input)?;
         if probe == GROUND {
-            return Err("autonomous shooting requires a non-ground probe".into());
+            return Err(crate::outcome::input(
+                "autonomous shooting requires a non-ground probe",
+            ));
         }
         let resistances = deck.resistances(&circuit)?;
         let mut sim = resistances.start(circuit, config, vec![])?;

@@ -180,7 +180,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     .execute(path)
 }
 
-fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
+fn load_netlist(path: &Path, analysis: &str, node: &str) -> Result<String> {
     let mut cards = Cards::load_for_analysis(path, false, Some(analysis), false, None)?;
     cards.prepare_spice_study("yield")?;
     if cards.rows.is_some() || cards.control.present {
@@ -198,6 +198,16 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     {
         return Err("specify all random variations on the yield command line".into());
     }
+    // The analyzer defers its objective lookup until the first draw.
+    // Bind the node against the same folded, nominal SPICE cards here.
+    let template = zams_solve::SpiceTemplate::from_stream(
+        lines.clone().map(|line| (&line.text, line.source.clone())),
+    )?
+    .with_meyer_mos1();
+    let circuit = template.point(0)?.builtin_builder()?.build()?;
+    if circuit.node(node).is_none_or(|n| n == zams_solve::GROUND) {
+        return Err(outcome::input(format!("unknown or grounded output {node}")));
+    }
     let mut netlist = String::new();
     for line in lines {
         netlist.push_str(&line.text);
@@ -209,7 +219,7 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
 impl Plan {
     fn execute(&self, path: &Path) -> Result<()> {
         outcome::phase(Exit::Input);
-        let netlist = load_netlist(path, self.analysis)?;
+        let netlist = load_netlist(path, self.analysis, &self.node)?;
         let objective = if self.analysis == "dc" {
             Objective::Dc(&self.node)
         } else {

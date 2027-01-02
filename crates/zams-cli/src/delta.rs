@@ -85,7 +85,7 @@ fn parse(args: &[String]) -> Result<(&Path, &Path, DeltaConfig)> {
     };
     for path in &paths {
         if !path.is_file() {
-            return Err(Exit::Usage.error(format!("expected a SPICE file at {}", path.display())));
+            return Err(Exit::Input.error(format!("expected a SPICE file at {}", path.display())));
         }
     }
     let mut cfg = DeltaConfig::default();
@@ -345,16 +345,16 @@ fn unavailable_engine_fails_closed() {
     let dir = crate::Scratch::new().unwrap();
     let missing = dir.0.join("base.sp");
     let operands = [missing.to_str().unwrap(), "edited.sp", "--threads", "2"].map(String::from);
-    for (args, expected) in [
-        (&[][..], "deck"),
-        (&operands[..1], "deck"),
-        (&operands[..3], "--threads"),
-        (&operands[..], "expected a SPICE file at"),
+    for (args, expected, exit) in [
+        (&[][..], "deck", Exit::Usage),
+        (&operands[..1], "deck", Exit::Usage),
+        (&operands[..3], "--threads", Exit::Usage),
+        (&operands[..], "expected a SPICE file at", Exit::Input),
     ] {
         let mut out = Vec::new();
         let error = run(args, &mut out).unwrap_err();
         assert!(out.is_empty());
-        assert_eq!(crate::outcome::classify(error.as_ref()), Exit::Usage);
+        assert_eq!(crate::outcome::classify(error.as_ref()), exit);
         assert!(error.to_string().contains(expected));
     }
 }

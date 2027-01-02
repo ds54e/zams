@@ -540,7 +540,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             .map_err(crate::outcome::input_source)?;
         require_dc_start(&deck, cmd)?;
         crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
-        let (orbit, output) = options.shoot(&deck).map_err(crate::outcome::execution)?;
+        crate::outcome::phase(crate::Exit::Exec);
+        let (orbit, output) = options.shoot(&deck)?;
         let swing = autonomous::swing(&orbit, output);
         writeln!(std::io::stderr(),
             "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e} crossings={} probe_hz={:.15e}",
@@ -613,28 +614,44 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 .and_then(|c| c.probe.as_ref())
         })
         .ok_or("missing --probe")?;
-    let output @ (p, n) = deck.resolve_pair(probe, &sim.circuit)?;
+    let output @ (p, n) = deck
+        .resolve_pair(probe, &sim.circuit)
+        .map_err(crate::outcome::input)?;
     if output == (GROUND, GROUND) {
-        return Err("periodic analysis requires a non-ground probe".into());
+        return Err(crate::outcome::input(
+            "periodic analysis requires a non-ground probe",
+        ));
     }
     let offset = if cmd == "pss" {
         center_currents(&deck, &mut sim, p)?
     } else {
         0.
     };
-    resistances.advance(&mut sim, start)?;
-    if cmd == "pac" && (sim.circuit.has_discrete_switches() || flags.contains_key("--poincare")) {
+    let pac = if cmd == "pac" {
+        Some(
+            drive(
+                "PAC",
+                &deck,
+                &sim.circuit,
+                sim.x.len(),
+                flags.get("--source").map(String::as_str),
+            )
+            .map_err(crate::outcome::input)?,
+        )
+    } else {
+        None
+    };
+    resistances
+        .advance(&mut sim, start)
+        .map_err(crate::outcome::execution)?;
+    if let Some(drive) = pac
+        .as_ref()
+        .filter(|_| sim.circuit.has_discrete_switches() || flags.contains_key("--poincare"))
+    {
         let hz = scalar(get("--frequency")?)?;
         let k = flags
             .get("--sideband")
             .map_or(Ok(0), |s| crate::integer::<i32>(s))?;
-        let drive = drive(
-            "PAC",
-            &deck,
-            &sim.circuit,
-            sim.x.len(),
-            flags.get("--source").map(String::as_str),
-        )?;
         let orbit = shoot_event(&sim, period, &flags, &resistances)?;
         let response = orbit.pac(hz, &drive.rhs, output, k).map_err(event_error)?;
         let mut table = crate::analysis::Table::for_flags(&flags)?;
@@ -693,19 +710,12 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         );
     }
     let mut table = crate::analysis::Table::for_flags(&flags)?;
-    if cmd == "pac" {
+    if let Some(drive) = pac {
         table.stable_orbit = true;
         let hz = scalar(get("--frequency")?)?;
         let k = flags
             .get("--sideband")
             .map_or(Ok(0), |s| crate::integer::<i32>(s))?;
-        let drive = drive(
-            "PAC",
-            &deck,
-            &sim.circuit,
-            sim.x.len(),
-            flags.get("--source").map(String::as_str),
-        )?;
         let response = orbit.pac(hz, &drive.rhs, output, k)?;
         table.columns(
             [
@@ -905,7 +915,7 @@ pub(super) fn forced_config(
     period: f64,
     flags: &BTreeMap<String, String>,
 ) -> Result<Config> {
-    let mut config = deck.transient_config()?;
+    let mut config = deck.transient_config().map_err(crate::outcome::input)?;
     let method = flags.get("--method").or_else(|| deck.options.get("method"));
     config.method = match method.map(|m| m.to_ascii_lowercase()).as_deref() {
         None | Some("trbdf2") => Method::TrBdf2,
@@ -1122,7 +1132,9 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         table.write(out)
     } else {
         let probe = flags.get("--probe").ok_or("missing --probe")?;
-        let pair = deck.resolve_pair(probe, &sim.circuit)?;
+        let pair = deck
+            .resolve_pair(probe, &sim.circuit)
+            .map_err(crate::outcome::input)?;
         let start = orbit.coarse.samples().next().unwrap().0;
         write_pss(
             out,

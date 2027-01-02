@@ -24,7 +24,8 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     if !matches!(mode, "both" | "process" | "mismatch") {
         return Err(Exit::Usage.error("--variation requires process, mismatch or both"));
     }
-    audit(Path::new(path), seed, mode).map_err(outcome::input_source)
+    outcome::phase(Exit::Input);
+    audit(Path::new(path), seed, mode)
 }
 
 // The two source bindings can differ only for waveform and file sources.
@@ -236,7 +237,7 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
             checks.push(check);
         }
     }
-    emit(checks, mode, seed, active_sites)
+    emit(checks, mode, seed, active_sites).map_err(outcome::output)
 }
 
 fn qualified(path: &str, name: &str) -> String {
