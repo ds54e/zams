@@ -564,6 +564,7 @@ fn check_blocks(
         values: v,
         ..
     } = scratch;
+    let mut conditioning_failure = None;
     for block in blocks {
         let VerificationBlock {
             pairs,
@@ -779,15 +780,15 @@ fn check_blocks(
         let inaccurate = rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT;
         // The callback exists only on an unlimited, released DC stamp.
         // Neither Newton nor the fallback on transformed rows can use it.
-        let reduced = if rank_loss
+        let retryable = rank_loss
             && policy == RankPolicy::Strict
             && lu.valid
             && rcond.is_finite()
             && rcond > 0.
             && !weak_tie
             && !unresolved_cut
-            && !inaccurate
-        {
+            && !inaccurate;
+        let reduced = if retryable {
             endpoint.and_then(|certify| certify(pairs))
         } else {
             None
@@ -818,13 +819,20 @@ fn check_blocks(
             });
         }
         if (suspect && !shunted && reduced.is_none()) || inaccurate {
-            return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
+            let failure = error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})"));
+            // A KCL retry changes the whole stamp. During an endpoint
+            // audit keep looking for a hard veto in later BTF blocks.
+            if log.is_some() && retryable {
+                conditioning_failure.get_or_insert(failure);
+                continue;
+            }
+            return Err(failure);
         }
         // A failed or short-circuited verification never publishes new
         // factors. Rank policy and weak-cut tests run even on exact hits.
         certificate.valid = lu.valid && rcond.is_finite() && rcond > 0.;
     }
-    Ok(())
+    conditioning_failure.map_or(Ok(()), Err)
 }
 
 // In a principal, irreducible conductance block the internal branches

@@ -677,8 +677,9 @@ impl Matrix {
     }
 
     /// Compute b - A x, retaining both product and summation roundoff.
-    pub(crate) fn compensated_residual(&self, x: &[f64], b: &[f64], residual: &mut [f64]) {
-        self.residual_check(x, b, Some(residual), |_, v| v, 1);
+    /// Return the componentwise backward error from those same residuals.
+    pub(crate) fn compensated_residual(&self, x: &[f64], b: &[f64], residual: &mut [f64]) -> f64 {
+        self.residual_check(x, b, Some(residual), |_, v| v, 1).eta
     }
 
     fn residual_check(
@@ -7946,6 +7947,10 @@ mod backward_error_tests {
         let tau = 256. * f64::EPSILON;
         // The ordinary dot products both round to one. Only the first
         // row fails that screen, but only the second fails with compensation.
+        assert_eq!(a.backward_error(&x, &b), 0.);
+        let mut residual = vec![0.; a.dim()];
+        assert!(a.compensated_residual(&x, &b, &mut residual) > tau);
+        assert_eq!(residual[1], -2_f64.powi(-42));
         b[0] += 2_f64.powi(-42);
         assert!(a.backward_error_exceeds(&values, &x, &b, tau));
     }

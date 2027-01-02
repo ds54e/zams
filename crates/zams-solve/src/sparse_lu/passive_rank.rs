@@ -1,7 +1,7 @@
 //! Cold proof for a clean, ill-conditioned DC block. Work in original MNA
 //! coordinates until the final equilibration. Never form a dense inverse.
 use super::*;
-use crate::linear::{rank_threshold, two_sum};
+use crate::linear::two_sum;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BORDER: usize = 256;
@@ -213,8 +213,13 @@ impl Network {
 // Stream a row of R from a transposed solve. Treat its computed binary64
 // entries as exact numbers. Outward FMA intervals enclose every term of
 // I-RA and Rr, including roundoff, without storing R or assuming accurate LU.
-fn verified(a: &Matrix, b: &[f64], tol: &[f64], mut inverse_row: impl FnMut(&mut [f64])) -> bool {
+fn verified_contraction(a: &Matrix, b: &[f64], tol: &[f64]) -> Option<f64> {
     let n = a.dim();
+    if tol.iter().any(|&v| !v.is_finite() || v <= 0.) {
+        return None;
+    }
+    let (lu, scale, _) = scaled_factor(a)?;
+    let mut work = vec![0.; n];
     let mut row = vec![0.; n];
     let mut bounds = vec![(0., 0.); n];
     let mut q = 0_f64;
@@ -225,9 +230,11 @@ fn verified(a: &Matrix, b: &[f64], tol: &[f64], mut inverse_row: impl FnMut(&mut
     for i in 0..n {
         row.fill(0.);
         row[i] = 1.;
-        inverse_row(&mut row);
+        multiply(&mut row, &scale.col_scale);
+        lu.solve_transpose(&mut row, &mut work);
+        multiply(&mut row, &scale.row_scale);
         if !crate::linear::all_finite(&row) {
-            return false;
+            return None;
         }
         bounds.fill((0., 0.));
         bounds[i] = (1., 1.);
@@ -245,22 +252,19 @@ fn verified(a: &Matrix, b: &[f64], tol: &[f64], mut inverse_row: impl FnMut(&mut
         let norm = (sum / tol[i]).next_up();
         let drift = (rb.0.abs().max(rb.1.abs()) / tol[i]).next_up();
         if !norm.is_finite() || !drift.is_finite() {
-            return false;
+            return None;
         }
         q = q.max(norm);
         correction = correction.max(drift);
         if q >= 1. || correction > (1. - q).next_down() {
-            return false;
+            return None;
         }
     }
-    true
+    Some(q)
 }
 
-fn reduced_solve(a: &Matrix, b: &mut [f64], tol: &[f64]) -> Option<f64> {
+fn scaled_factor(a: &Matrix) -> Option<(GpLu, ordering::Assignment, f64)> {
     let n = a.dim();
-    if n == 0 {
-        return Some(1.);
-    }
     let (pattern, mut v) = csc(a)?;
     let scale = ordering::weighted(&pattern, &v)?;
     let mut norm = 0_f64;
@@ -275,6 +279,21 @@ fn reduced_solve(a: &Matrix, b: &mut [f64], tol: &[f64]) -> Option<f64> {
     }
     let mut lu = GpLu::analyze(&pattern).ok()?;
     lu.factor(&v).ok()?;
+    Some((lu, scale, norm))
+}
+
+fn multiply(z: &mut [f64], d: &[f64]) {
+    for (x, s) in z.iter_mut().zip(d) {
+        *x *= s;
+    }
+}
+
+fn reduced_solve(a: &Matrix, b: &mut [f64]) -> Option<f64> {
+    let n = a.dim();
+    if n == 0 {
+        return Some(1.);
+    }
+    let (lu, scale, norm) = scaled_factor(a)?;
     let mut work = vec![0.; n];
     let inv = inverse_norm_1(&mut vec![0.; n], |z, transpose| {
         if transpose {
@@ -285,20 +304,6 @@ fn reduced_solve(a: &Matrix, b: &mut [f64], tol: &[f64]) -> Option<f64> {
     });
     let rcond = (norm * inv).recip();
     if !rcond.is_finite() || rcond <= 0. {
-        return None;
-    }
-    let multiply = |z: &mut [f64], d: &[f64]| {
-        for (x, s) in z.iter_mut().zip(d) {
-            *x *= s;
-        }
-    };
-    if rcond <= rank_threshold(n)
-        && !verified(a, b, tol, |z| {
-            multiply(z, &scale.col_scale);
-            lu.solve_transpose(z, &mut work);
-            multiply(z, &scale.row_scale);
-        })
-    {
         return None;
     }
     multiply(b, &scale.row_scale);
@@ -345,15 +350,26 @@ pub(crate) fn certify(
         }
     }
 
-    let pivots = net.peel()?;
+    // A rounded Schur complement can be a well-conditioned scalar even
+    // when the original block is exactly singular. Prove contraction on
+    // the untouched principal block, before either elimination. With
+    // D = diag(tol), ||D^-1 (I - R A) D||_inf < 1 proves invertibility
+    // independently of the accuracy of the factors or the reduction.
+    {
+        let ids: Vec<_> = net.keep.iter().copied().collect();
+        let original = principal(&net.rows, &ids);
+        let rhs: Vec<_> = ids.iter().map(|&i| net.rhs[i].value()).collect();
+        let tolerance: Vec<_> = ids.iter().map(|&i| tol[i]).collect();
+        verified_contraction(&original, &rhs, &tolerance)?;
+    }
 
+    let pivots = net.peel()?;
     let meshes = net.schur()?;
 
     let ids: Vec<_> = net.keep.into_iter().collect();
     let s = principal(&net.rows, &ids);
     let mut rhs: Vec<_> = ids.iter().map(|&i| net.rhs[i].value()).collect();
-    let tolerance: Vec<_> = ids.iter().map(|&i| tol[i]).collect();
-    let rcond = reduced_solve(&s, &mut rhs, &tolerance)?;
+    let rcond = reduced_solve(&s, &mut rhs)?;
     for (&i, d) in ids.iter().zip(rhs) {
         x[i] = d;
     }
@@ -485,6 +501,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rounded_scalar_schur_cannot_certify_an_exact_null_vector() {
+        let mut a = Matrix::new(3);
+        for (i, row) in [[17., 0., -10.], [0., 17., -11.], [-10., -11., 13.]]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, v) in row.into_iter().enumerate() {
+                a.add(i, j, v / 32768.);
+            }
+        }
+        let pairs = [(0, 0), (1, 1), (2, 2)];
+        assert_eq!(a.backward_error(&[10., 11., 17.], &[0.; 3]), 0.);
+        assert!(certify(
+            &a,
+            &pairs,
+            &[true, true, false],
+            &[0.; 3],
+            &[1e-6; 3],
+            &mut [0.; 3],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn split_wire_with_active_mos_has_wide_contraction_margin() {
+        // 240 ohms, a 2 Gohm rail tie and an active device with its
+        // drain and gate at opposite ends (gm = 0.4 nS).
+        for split in [false, true] {
+            let n = 241 + usize::from(split);
+            let mut a = Matrix::new(n);
+            for i in 1..n {
+                let g = if split && (120..=121).contains(&i) {
+                    2.
+                } else {
+                    1.
+                };
+                a.add(i - 1, i - 1, g);
+                a.add(i, i, g);
+                a.add(i, i - 1, -g);
+                a.add(i - 1, i, -g);
+            }
+            a.add(0, 0, 0.5e-9);
+            a.add(0, n - 1, 0.4e-9);
+            let b = vec![0.; n];
+            let tol = vec![1e-6; n];
+            let q = verified_contraction(&a, &b, &tol).unwrap();
+            assert!(q < 0.01, "split={split}, q={q:e}");
+            let pairs: Vec<_> = (0..n).map(|i| (i, i)).collect();
+            let passive: Vec<_> = (0..n).map(|i| i > 0 && i < n - 1).collect();
+            let (size, _) = certify(&a, &pairs, &passive, &b, &tol, &mut vec![0.; n]).unwrap();
+            assert_eq!(size, 2);
+        }
+    }
+
+    #[test]
     fn oversized_border_requires_determinacy_even_at_zero_rhs() {
         let n = MAX_BORDER + 2;
         let mut a = Matrix::new(n);
@@ -506,7 +577,7 @@ mod tests {
         a.add(1, 1, 1e-9);
         let (size, rcond) = check(&a, 0.).unwrap();
         assert_eq!(size, n);
-        assert!(rcond > 0. && rcond <= rank_threshold(size));
+        assert!(rcond > 0. && rcond <= crate::linear::rank_threshold(size));
         assert!(check(&a, 1e-11).is_none());
     }
 

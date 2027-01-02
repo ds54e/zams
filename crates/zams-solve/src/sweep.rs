@@ -1033,7 +1033,7 @@ impl Circuit {
     ) -> Result<Option<Vec<f64>>> {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _profile = self.profile_dc();
-        self.workspace.lock().unwrap().dc_stats = Default::default();
+        self.begin_dc_endpoint();
         let image = self.sweep_snapshot();
         let probe = terms.sweep_probe();
         match self.dc_newton(0., seed, backend, probe, &AtomicBool::new(false)) {
@@ -1074,7 +1074,7 @@ impl Circuit {
         {
             #[cfg(any(test, feature = "profiling-counters"))]
             let _profile = self.profile_dc();
-            self.workspace.lock().unwrap().dc_stats = Default::default();
+            self.begin_dc_endpoint();
             if let Ok(x) = self.dc_newton(0., guess, backend, terms, &AtomicBool::new(false)) {
                 self.audit_dc_endpoint(0., &x, terms, Some(scratch))?;
                 return Ok(x);
@@ -1474,6 +1474,39 @@ mod tests;
 mod shared_sweep_tests {
     use super::*;
     use crate::{parse_spice_str, GROUND};
+
+    #[test]
+    fn fast_sweep_audits_publish_only_the_current_endpoint() -> Result<()> {
+        let mut c = crate::parse_netlist("V1 s 0 1\nR1 s a 10\nR2 a b 50\nR3 b 0 20")?;
+        assert!(c.fixed_dc_matrix());
+        let capture = crate::FailureCapture::default();
+        c.set_failure_capture(&capture);
+        let mut scratch = DcScratch::new();
+        let mut x = c.initial();
+        for (i, value) in [1., 2., 3., 4.].into_iter().enumerate() {
+            let terms = DcTerms {
+                swept: Some(c.sweep_source("V1")?.swept(value)?),
+                cold_init: false,
+                ..DcTerms::CLEAN
+            };
+            x = if i % 2 == 0 {
+                c.predicted_bias(&x, &Backend::Sparse, terms, &mut scratch)?
+                    .unwrap()
+            } else {
+                c.sweep_bias(&x, None, &Backend::Sparse, terms, None, &mut scratch)?
+            };
+            let report = capture.report();
+            assert_eq!(
+                report
+                    .dc_attempts
+                    .iter()
+                    .filter(|a| matches!(a.outcome, crate::DcOutcome::Accepted))
+                    .count(),
+                1
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn same_size_is_not_a_topology_certificate() -> Result<()> {

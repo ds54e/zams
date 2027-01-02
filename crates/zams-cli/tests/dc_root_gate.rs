@@ -462,6 +462,17 @@ fn common_rail_replicated_wires_keep_their_dc_and_ac_gain() {
             4,
         );
     }
+    // A strong reference on X1 cannot resolve X2 through the common rail.
+    let wire = cards.split_once(".ends").unwrap().0;
+    let weak_wire = wire
+        .replace(".subckt net ", ".subckt weak ")
+        .replace("Rload n100 0 1e9", "Rload n100 0 1e15");
+    let mixed = cards.replace("X2 r o2 net", "X2 r o2 weak");
+    run(
+        &format!("{weak_wire}.ends\n{mixed}.op"),
+        &["dc", "case.sp", "--probe", "v(o2)"],
+        4,
+    );
     for (command, analysis) in [
         ("dc", ".op"),
         ("ac", ".ac lin 1 1k 1k"),

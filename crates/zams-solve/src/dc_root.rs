@@ -238,7 +238,7 @@ pub(super) struct Budget {
     // Preserve the full MC64 diagnostic separately from descriptor warnings.
     pub(super) certify_blocks: bool,
     pub(super) reduced: bool,
-    pub(super) rank_log: Option<crate::sparse_lu::RankLog>,
+    pub(super) rank_log: crate::sparse_lu::RankLog,
     pub(super) block_failure: Option<AmsError>,
     // A one-shot audit needs only one plan. During a sweep or PTC,
     // compare each rate to the same rate at the preceding endpoint:
@@ -270,6 +270,50 @@ impl Budget {
     pub(super) fn restart(&mut self, remaining: u64) {
         self.remaining = remaining;
         self.rates.get_or_insert_default();
+    }
+
+    fn recheck_rank(&mut self, live: &Matrix) {
+        self.block_failure = crate::linear::observe_live_rank(
+            live,
+            crate::linear::RankPolicy::Strict,
+            Some(&self.rank_log),
+        )
+        .err();
+        // An alternative rank proof always requires a clean correction.
+        self.reduced |= self.block_failure.is_none();
+    }
+
+    // Only conditioning failures may be reconsidered using summed
+    // contact rows. A weak supply tie can disappear into a singleton
+    // after that transformation, losing the original conductance scale.
+    fn retry_access_rank(
+        &mut self,
+        live: &Matrix,
+        pairs: impl IntoIterator<Item = (usize, usize)>,
+    ) {
+        if self.block_failure.is_none() {
+            return;
+        }
+        let mut eligible = false;
+        for probe in self.rank_log.get_mut().unwrap().iter() {
+            if let Some(reason) = probe.failure {
+                if !matches!(reason, RankFailure::Conditioning)
+                    || !probe.weak_rank
+                    || probe.weak_tie
+                    || probe.unresolved_cut
+                    || probe.grounded
+                    || probe.wire
+                {
+                    return;
+                }
+                eligible = true;
+            }
+        }
+        if eligible {
+            if let Some((a, _)) = access_kcl_rows(live, &vec![0.; live.dim()], pairs) {
+                self.recheck_rank(&a);
+            }
+        }
     }
 
     fn reserve(&mut self) -> Check<()> {
@@ -1217,11 +1261,10 @@ fn endpoint_block(
     let metrics = crate::sparse_lu::passive_rank::certify(a, pairs, &passive, b, &tol, &mut dx)?;
     let mut residual = vec![0.; b.len()];
     for _ in 0..3 {
-        if a.backward_error(&dx, b) <= crate::linear::BACKWARD_LIMIT {
+        if a.compensated_residual(&dx, b, &mut residual) <= crate::linear::BACKWARD_LIMIT {
             check_step(c, x, &dx).ok()?;
             return Some(metrics);
         }
-        a.compensated_residual(&dx, b, &mut residual);
         solve_rows(
             &mut residual,
             a.nnz(),
@@ -1294,20 +1337,17 @@ pub(super) fn probe(
         let mut live = Matrix::new(system.dim());
         live.add_scaled(&system, 1.);
         assert_eq!(terms.g.to_bits(), 0.0_f64.to_bits());
-        let reduced = AtomicBool::new(false);
-        let certify = |pairs: &[(usize, usize)]| {
-            let metrics = endpoint_block(c, &live, x, &dx, pairs)?;
-            reduced.store(true, Ordering::Relaxed);
-            Some(metrics)
-        };
+        let certify = |pairs: &[(usize, usize)]| endpoint_block(c, &live, x, &dx, pairs);
         budget.block_failure = crate::linear::check_endpoint(
             &live,
             crate::linear::RankPolicy::Strict,
-            budget.rank_log.as_ref(),
+            Some(&budget.rank_log),
             Some(&certify),
         )
         .err();
-        budget.reduced = reduced.load(Ordering::Relaxed);
+        budget.reduced = budget.rank_log.get_mut().unwrap().iter().any(|probe| {
+            probe.reduced.is_some() || (probe.weak_rank && (probe.wire || probe.grounded))
+        });
         if budget.block_failure.is_some() {
             failed = Some(live);
         }
@@ -1377,12 +1417,7 @@ pub(super) fn probe(
         {
             live.replace_row(row, vec![(row, 1.)]);
         }
-        budget.block_failure = crate::linear::observe_live_rank(
-            &live,
-            crate::linear::RankPolicy::Strict,
-            budget.rank_log.as_ref(),
-        )
-        .err();
+        budget.recheck_rank(&live);
         // Internal access resistors belong to the device stamp, so they
         // are absent from the external resistance cuts. Apply the same
         // compensated KCL row operation as the DC access solver. Retain
@@ -1418,14 +1453,7 @@ pub(super) fn probe(
                         .then_some((i, j))
                     })
                 });
-            if let Some((a, _)) = access_kcl_rows(&live, &vec![0.; x.len()], pairs.chain(native)) {
-                budget.block_failure = crate::linear::observe_live_rank(
-                    &a,
-                    crate::linear::RankPolicy::Strict,
-                    budget.rank_log.as_ref(),
-                )
-                .err();
-            }
+            budget.retry_access_rank(&live, pairs.chain(native));
         }
     }
     let mut neutral = true;
@@ -1686,6 +1714,54 @@ impl DiagonalSweep {
 mod tests {
     use super::*;
     use crate::{parse_netlist, Config, Simulator};
+
+    #[test]
+    fn access_kcl_cannot_erase_a_weak_supply_tie() {
+        for resistance in [1e14, 1e15] {
+            // The first two rows are a private contact and its terminal.
+            // Keep the reciprocal supply edge so the original audit sees
+            // the weak cut, including its scale relative to the contact.
+            let g = 1. / resistance;
+            let mut a = Matrix::new(3);
+            a.add(0, 0, 1.);
+            a.add(0, 1, -1.);
+            a.add(1, 0, -1.);
+            a.add(1, 1, 1. + g);
+            a.add(1, 2, -g);
+            a.add(2, 1, -g);
+            a.add(2, 2, 1. + g);
+            let mut budget = Budget::default();
+            budget.recheck_rank(&a);
+            assert!(budget.block_failure.is_some());
+            assert!(budget
+                .rank_log
+                .get_mut()
+                .unwrap()
+                .iter()
+                .any(|p| p.weak_tie && p.unresolved_cut));
+            let pairs = [(0, 1)];
+            let (summed, _) = access_kcl_rows(&a, &[0.; 3], pairs).unwrap();
+            assert!(crate::linear::check_live_rank(&summed).is_ok());
+            budget.retry_access_rank(&a, pairs);
+            assert!(budget.block_failure.is_some());
+            assert!(!budget.reduced);
+        }
+    }
+
+    #[test]
+    fn access_conditioning_retry_requires_clean_correction() {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(0, 1, -1.);
+        a.add(1, 0, -1. + 1e-14);
+        a.add(1, 1, 1.);
+        let mut budget = Budget::default();
+        budget.recheck_rank(&a);
+        assert!(budget.block_failure.is_some());
+        budget.retry_access_rank(&a, [(0, 1)]);
+        assert!(budget.block_failure.is_none());
+        assert!(budget.reduced);
+    }
 
     #[test]
     fn lumped_rail_currents_keep_their_algebraic_rows() -> Result<()> {

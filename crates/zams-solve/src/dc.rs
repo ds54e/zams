@@ -1090,6 +1090,13 @@ impl Circuit {
         self.audit_dc_endpoint(t, x, terms, None)
     }
 
+    pub(super) fn begin_dc_endpoint(&self) {
+        if let Some(capture) = &self.forensics {
+            capture.begin_dc(None);
+        }
+        self.workspace.lock().unwrap().dc_stats = DcStats::default();
+    }
+
     pub(super) fn audit_dc_endpoint(
         &self,
         t: f64,
@@ -1112,14 +1119,14 @@ impl Circuit {
         };
         ranks.certify_blocks = true;
         ranks.reduced = false;
-        ranks.rank_log = self.forensics.as_ref().map(|_| Default::default());
+        ranks.rank_log.get_mut().unwrap().clear();
         let result = diagonal
             .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
             .and_then(|d| d.check(x, terms))
             .unwrap_or_else(|| self.accept_dc_root_with_budget(t, x, terms, ranks));
         if let Some(capture) = &self.forensics {
             let stage = self.dc_stats().stage;
-            for probe in ranks.rank_log.take().unwrap().into_inner().unwrap() {
+            for probe in ranks.rank_log.get_mut().unwrap().drain(..) {
                 let outcome = if probe.failure.is_some() {
                     DcOutcome::RankReject(probe)
                 } else {
@@ -2658,10 +2665,7 @@ impl Circuit {
         self.validate_dc_guess(guess, origin)?;
         #[cfg(any(test, feature = "profiling-counters"))]
         let _profile = self.profile_dc();
-        if let Some(capture) = &self.forensics {
-            capture.begin_dc(None);
-        }
-        self.workspace.lock().unwrap().dc_stats = DcStats::default();
+        self.begin_dc_endpoint();
         let stop = AtomicBool::new(false);
         let warm = terms.swept.is_some() && !terms.cold_init && self.traits().nonlinear();
         let mut search = if warm {
@@ -3016,18 +3020,17 @@ impl Circuit {
         }
         let (outer_lanes, inner_workers) = search.recovery_workers();
         let plan = backend.limited_workers(inner_workers);
-        // Keep speculative lanes private. Publish only in portfolio priority order.
-        let traces = self.forensics.as_ref().map(|_| {
-            (0..LANES)
-                .map(|_| FailureCapture::default())
-                .collect::<Vec<_>>()
-        });
-        let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant, terms| {
+        let run = |worker: &Circuit,
+                   index: usize,
+                   stop: &AtomicBool,
+                   start: Instant,
+                   terms,
+                   trace: Option<&FailureCapture>| {
             let before = worker.doctor.as_ref().map(|_| worker.dc_stats().iterations);
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
             let _scope = (search.workers > 1).then(|| search.solve_scope(None));
             let stage = index % 5 + 1;
-            search.trace = traces.as_ref().map(|v| (stage, v[index].clone()));
+            search.trace = trace.map(|log| (stage, log.clone()));
             let root = search.lane(guess, index, deferred_cold_scc);
             if let (Some((_, capture)), Err(reason)) = (&search.trace, &root) {
                 capture.record(
@@ -3156,6 +3159,14 @@ impl Circuit {
                     outer_lanes.min(LANES - next)
                 };
                 let stops = [const { AtomicBool::new(false) }; LANES];
+                // Scope evidence to this batch. Cancelled lanes drop their
+                // private attempts before the same index can be restarted.
+                let traces = self.forensics.as_ref().map(|_| {
+                    (0..count)
+                        .map(|_| FailureCapture::default())
+                        .collect::<Vec<_>>()
+                });
+                let trace = |offset: usize| traces.as_ref().map(|logs| &logs[offset]);
                 let mut candidates = vec![None; count];
                 crate::linear::parallel(&mut candidates, count, 1, |offset, slot| {
                     if !stops[offset].load(Ordering::Relaxed) {
@@ -3169,7 +3180,8 @@ impl Circuit {
                             let borrowed = failures.stalled
                                 && index == 0
                                 && self.transfer_dc_lu(&worker, &plan);
-                            let result = run(&worker, index, &stops[offset], start, terms);
+                            let result =
+                                run(&worker, index, &stops[offset], start, terms, trace(offset));
                             if borrowed {
                                 worker.transfer_dc_lu(self, &plan);
                             }
@@ -3215,7 +3227,7 @@ impl Circuit {
                         }
                         _ if self.stateful() => {
                             self.native_restore(history)?;
-                            match run(self, index, stop, Instant::now(), terms) {
+                            match run(self, index, stop, Instant::now(), terms, trace(offset)) {
                                 Ok((root, steps)) => {
                                     self.native_restore(history)?;
                                     self.dc_balanced(t, &root, terms)?.then_some((
@@ -3231,8 +3243,8 @@ impl Circuit {
                         }
                         _ => None,
                     };
-                    if let (Some(capture), Some(logs)) = (&self.forensics, &traces) {
-                        capture.append(&logs[index]);
+                    if let (Some(capture), Some(log)) = (&self.forensics, trace(offset)) {
+                        capture.append(log);
                         if candidate.is_none() && generated {
                             capture.record(self, index % 5 + 1, terms, DcOutcome::PhysicalResidual);
                         }

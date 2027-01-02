@@ -8133,15 +8133,22 @@ fn rejected_steps_and_snapshot_replay_retain_each_pwl_corner_once() -> Result<()
         let run = |s: &mut Simulator| -> Result<_> {
             let mut corners = Vec::new();
             let mut retries = 0;
+            let mut retried_from = Vec::new();
             while s.time < 5e-6 {
                 let before = s.stats.rejected;
+                let start = s.time;
                 let end = s.step(5e-6)?.0.end;
+                // Count retries of the very first step leaving a retained
+                // breakpoint, excluding startup and interior rejections.
+                if s.stats.rejected > before && corners.last() == Some(&start) {
+                    retried_from.push(start);
+                }
                 retries += s.stats.rejected - before;
                 if s.circuit.is_corner(end) || end == 5e-6 {
                     corners.push(end);
                 }
             }
-            assert!(retries > 0);
+            assert_eq!(retried_from, [1e-6, 2e-6, 3e-6, 4e-6]);
             assert_eq!(corners, [1e-6, 2e-6, 3e-6, 4e-6, 5e-6]);
             Ok((corners, retries, s.trajectory_hash))
         };
