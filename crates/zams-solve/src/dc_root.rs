@@ -1400,7 +1400,25 @@ pub(super) fn probe(
                     })
                 })
             });
-            if let Some((a, _)) = access_kcl_rows(&live, &vec![0.; x.len()], pairs) {
+            // The OSDI descriptor advertises the union of charge and
+            // resistive slots. Only propose contacts involving a private
+            // BSIM4 node. The live DC stamp must still prove the coupling.
+            let native = c
+                .core
+                .layouts
+                .iter()
+                .zip(c.core.recipes.iter())
+                .filter(|(_, (recipe, _))| zams_osdi::mos::is_bsim4(&recipe.model))
+                .flat_map(|(layout, _)| {
+                    layout.entries().filter_map(move |(Node(i), Node(j), _)| {
+                        (i != j
+                            && c.core.is_dc_voltage_row(i)
+                            && c.core.is_dc_voltage_row(j)
+                            && layout.internal_rows().any(|k| k == i || k == j))
+                        .then_some((i, j))
+                    })
+                });
+            if let Some((a, _)) = access_kcl_rows(&live, &vec![0.; x.len()], pairs.chain(native)) {
                 budget.block_failure = crate::linear::observe_live_rank(
                     &a,
                     crate::linear::RankPolicy::Strict,
