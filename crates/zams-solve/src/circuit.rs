@@ -23990,7 +23990,7 @@ impl Circuit {
                 // Require strict physical balance and a small undamped
                 // correction on the original, unlimited equations.
                 let mut try_cuts =
-                    |terms: DcTerms, w: &mut Workspace| -> Result<Option<Vec<f64>>> {
+                    |x: &[f64], terms: DcTerms, w: &mut Workspace| -> Result<_> {
                         if refined_cuts
                             || w.limited
                             || !terms.clean()
@@ -24066,7 +24066,7 @@ impl Circuit {
                         }
                     }
                     (Err(e), Equation::Dc(terms)) => {
-                        if let Some(root) = try_cuts(terms, w)? {
+                        if let Some(root) = try_cuts(x, terms, w)? {
                             return Ok(Break((root, Metrics::default())));
                         }
                         return Err(e.into());
@@ -24625,6 +24625,20 @@ impl Circuit {
                         } else if transient && !w.certify_full_newton(eq) {
                             return Ok(Continue(y));
                         } else {
+                            // A reverse-biased junction behind a series contact can
+                            // lose its common-mode correction even when the assembled
+                            // step rounds to zero. Polish the balanced trial with
+                            // crossing currents before the independent rank audit.
+                            if let Equation::Dc(terms) = eq {
+                                if self.core.diodes.iter().any(|d| {
+                                    d.series_resistor.is_some()
+                                        && voltage(&y, d.p) < voltage(&y, d.n)
+                                }) {
+                                    if let Some(root) = try_cuts(&y, terms, w)? {
+                                        return Ok(Break((root, metrics)));
+                                    }
+                                }
+                            }
                             // The unlimited restamp just evaluated both terminal
                             // laws at y. Capture the physical sample before the
                             // workspace can be reused by another stage or retry.
@@ -24664,7 +24678,7 @@ impl Circuit {
                         && alpha == 1.
                         && (search.is_err() || (iter > 0 && y == x) || iter >= 12)
                     {
-                        if let Some(root) = try_cuts(terms, w)? {
+                        if let Some(root) = try_cuts(x, terms, w)? {
                             return Ok(Break((root, metrics)));
                         }
                     }

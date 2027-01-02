@@ -1716,6 +1716,39 @@ mod tests {
     use crate::{parse_netlist, Config, Simulator};
 
     #[test]
+    fn segmented_pad_with_diode_contacts_preserves_midrail_bias() -> Result<()> {
+        let c = parse_netlist(
+            "Vdd vdd 0 1.8
+Vin a 0 DC 0 AC 1
+C1 a w 1p
+R1 w w1 1
+R2 w1 out 1
+D1 0 out dx
+D2 out vdd dx
+C2 out 0 1p
+.model dx d(is=1e-15 cjo=0.2p rs=0.5)",
+        )?;
+        // Equal reverse currents and equal contacts put the unloaded
+        // wire at half the supply, even when both currents are below ABSTOL.
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let run = |workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &backend)?;
+                for name in ["w", "w1", "out"] {
+                    assert!((x[c.node(name).unwrap().0] - 0.9).abs() < 1e-10);
+                }
+                c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap();
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            let one = run(1)?;
+            assert_eq!(one, run(4)?);
+            assert_eq!(one, run(8)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn access_kcl_cannot_erase_a_weak_supply_tie() {
         for resistance in [1e14, 1e15] {
             // The first two rows are a private contact and its terminal.
