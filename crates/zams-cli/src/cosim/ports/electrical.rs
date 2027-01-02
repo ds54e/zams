@@ -437,11 +437,12 @@ pub(crate) fn electrical(
                 }
                 let prev = &words[..i];
                 let tail = &words[i + 1..];
-                let (index, tail) = if let ["[", k, "]", tail @ ..] = tail {
-                    (k.parse::<usize>().ok(), tail)
+                let (select, tail) = if let ["[", k, "]", tail @ ..] = tail {
+                    (*k, tail)
                 } else {
-                    (Some(0), tail)
+                    ("0", tail)
                 };
+                let index = select.parse::<usize>().ok();
                 if matches!(tail, [".", "V" | "G" | "J", ..])
                     && (!matches!(tail, [".", _, "=", ..])
                         || matches!(tail, [".", _, "=", "=", ..]))
@@ -512,6 +513,14 @@ pub(crate) fn electrical(
                         "COSIM-EE-CAP: {}: {name} requires a fixed, nonnegative capacitance literal",
                         origin(&files, word)
                     ))?;
+                // The host stamps one capacitor per assignment per pad.
+                // Additional driver slots depend on SV elaboration.
+                if cap > 0. && !super::lower::slot_loops(words, i - 1, select)?.is_empty() {
+                    return Err(format!(
+                        "COSIM-EE-CAP: {}: {name}: generate loop may repeat nonzero capacitance on one pad",
+                        origin(&files, word)
+                    ).into());
+                }
                 for k in 0..caps.len() {
                     if index.is_none_or(|idx| idx == k) {
                         caps[k].push(cap);

@@ -171,6 +171,40 @@ endmodule"#,
 }
 
 #[test]
+fn generated_eenet_rejects_repeated_capacitance_before_simulation() {
+    let b = Bench::new();
+    b.put("dut.sp", "pads\nRp p 0 1k\nRq q 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","nodes":["p","q"]}]}}}"#,
+    );
+    let src = r#"`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module sar(inout EEnet pad[0:1]);
+    for (genvar i=0; i<2; i++)
+        for (genvar j=0; j<2; j++)
+            assign pad[i] = ee_abs(1, 1.0, 100.0, 1e-12);
+endmodule"#;
+    b.put("dut.sv", src);
+    let flags = ["--digital-backend", "icarus", "--no-wave"];
+    let out = b.cosim("dut.sp", &flags);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("COSIM-EE-CAP") && err.contains("generate loop"),
+        "{err}"
+    );
+    super::expect_code(out, 3);
+
+    for supported in [
+        src.replace("1e-12", "0.0"),
+        src.replace("for (genvar j=0; j<2; j++)", ""),
+    ] {
+        b.put("dut.sv", &supported);
+        super::success(b.cosim("dut.sp", &flags));
+    }
+}
+
+#[test]
 fn shadowed_array_index_preserves_all_generate_drivers() {
     for (backend, bin) in super::sv_compilers() {
         check_shadowed_index("localparam int i=0;", backend, &bin);

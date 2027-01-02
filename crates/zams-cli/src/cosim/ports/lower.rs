@@ -282,9 +282,9 @@ fn check_loop_scope(
     Ok(scope)
 }
 
-struct GenerateLoop<'a> {
-    header: &'a [&'a str],
-    argument: String,
+pub(super) struct GenerateLoop<'a, 's> {
+    header: &'a [&'s str],
+    capture: Option<&'s str>,
     keep_slot: bool,
     guarded: bool,
 }
@@ -292,12 +292,11 @@ struct GenerateLoop<'a> {
 // A generate loop elaborates one driver per iteration, even if the pad
 // itself is scalar. Keep the loop in SV so the compiler evaluates bounds,
 // steps and constructor arguments using the same parameters as the DUT.
-fn enclosing_loops<'a, 's>(
+pub(super) fn slot_loops<'a, 's>(
     body: &'a [&'s str],
     assignment: usize,
-    driver: &str,
-    edits: &mut Edits<'s>,
-) -> Result<Vec<GenerateLoop<'a>>> {
+    index: &str,
+) -> Result<Vec<GenerateLoop<'a, 's>>> {
     use super::hierarchy::{scope_tokens, Scope};
     let mut loops = Vec::new();
     let mut guards = Vec::new();
@@ -330,7 +329,7 @@ fn enclosing_loops<'a, 's>(
             // Capture the iteration before a nested declaration hides it.
             // The pad select itself must still use the inner binding.
             let scope = check_loop_scope(body, start, assignment, header)?;
-            let argument = if scope.capture {
+            let capture = if scope.capture {
                 let anchor = match item {
                     ["begin", ":", label, ..] => label,
                     ["begin", ..] => &item[0],
@@ -341,22 +340,22 @@ fn enclosing_loops<'a, 's>(
                         .into());
                     }
                 };
-                let alias = format!("{driver}_gen{}", loops.len());
-                edits.push((
-                    &anchor[anchor.len()..],
-                    format!(" localparam integer {alias} = {var} ;"),
-                ));
-                alias
+                Some(&anchor[anchor.len()..])
             } else {
-                (*var).to_owned()
+                None
             };
             loops.push(GenerateLoop {
                 header,
-                argument,
+                capture,
                 keep_slot: scope.keep_slot,
                 guarded: guards.iter().any(|&g| inside_generate_item(&body[g..i])),
             });
         }
+    }
+    // A single visible genvar already separates drivers by pad index.
+    // In a nest even an independent inner step may rely on an outer guard.
+    if matches!(loops.as_slice(), [g] if !g.keep_slot && g.header[0] == index) {
+        loops.clear();
     }
     Ok(loops)
 }
@@ -364,11 +363,12 @@ fn enclosing_loops<'a, 's>(
 // Return the lvalue and the number of packed contributions. A constant
 // function enumerates the genvar tuples in elaboration order, so sparse,
 // descending and nested loops need no assumptions about their indices.
-fn driver_slots(
+fn driver_slots<'s>(
     locals: &mut String,
+    edits: &mut Edits<'s>,
     driver: &str,
     bits: usize,
-    loops: &[GenerateLoop<'_>],
+    loops: &[GenerateLoop<'_, 's>],
     array: Option<(&str, usize)>,
 ) -> Result<(String, Option<String>)> {
     // Keep the assign target unresolved. Only a completely undriven
@@ -402,7 +402,16 @@ fn driver_slots(
         }
         let var = format!("{driver}_gv{i}");
         write!(locals, ", input integer {driver}_idx{i}")?;
-        args.push(generate.argument.as_str());
+        let name = generate.header[0];
+        args.push(if let Some(anchor) = generate.capture {
+            let alias = format!("{driver}_gen{i}");
+            edits.push((anchor, format!(" localparam integer {alias} = {name} ;")));
+            alias
+        } else if name.starts_with('\\') {
+            format!("{name} ")
+        } else {
+            name.to_owned()
+        });
         tests.push(format!("{var} == {driver}_idx{i}"));
         variables.push(var);
     }
@@ -419,8 +428,13 @@ fn driver_slots(
                 .and_then(|name| bindings.get(name).copied())
                 .unwrap_or(token);
             locals.push_str(word);
-            // Escapes end at whitespace. Keep operators like ++ and :: intact.
-            if word.starts_with('\\') {
+            // Tokens borrow the source. Preserve gaps (including skipped
+            // comments) so - - stays distinct while -- and :: stay intact.
+            if word.starts_with('\\')
+                || header
+                    .get(i + 1)
+                    .is_some_and(|next| token.as_bytes().as_ptr_range().end != next.as_ptr())
+            {
                 locals.push(' ');
             }
         }
@@ -549,25 +563,17 @@ pub(super) fn norton_net<'a>(
             Some([k]) => *k,
             _ => return Err(unsupported().into()),
         };
-        let mut loops = enclosing_loops(body, i - 1, &driver, edits)?;
+        let loops = slot_loops(body, i - 1, index)?;
         if let Ok(k) = index.parse::<usize>() {
-            let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops, None)?;
+            let (lhs, count) = driver_slots(locals, edits, &driver, msb + 1, &loops, None)?;
             drivers.get_mut(k).ok_or_else(unsupported)?.push(driver);
             counts[k].extend(count);
             replace(edits, target, lhs);
         } else {
-            // Only a visible genvar separates its iterations by pad index.
-            // Keep every loop across scoped declarations and imports.
-            if !loops
-                .iter()
-                .any(|g| g.keep_slot || (g.header[0] != index && g.header.contains(&index)))
-            {
-                loops.retain(|g| g.argument != index);
-            }
             if !loops.is_empty() {
                 let bits = msb + 1;
                 let (lhs, count) =
-                    driver_slots(locals, &driver, bits, &loops, Some((index, size)))?;
+                    driver_slots(locals, edits, &driver, bits, &loops, Some((index, size)))?;
                 let count = count.expect("nonempty loops have a slot count");
                 replace(edits, target, lhs);
                 for (k, terms) in drivers.iter_mut().enumerate() {
@@ -878,6 +884,53 @@ endmodule"#;
             let err = lower(&src, map).unwrap_err();
             assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
         }
+    }
+
+    #[test]
+    fn portable_array_keeps_the_empty_outer_loop_around_a_zero_step() -> Result<()> {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","nodes":["p","q"]}]}}}"#;
+        let src = "module dut #(parameter N=0)(inout norton_net pad[0:1]);
+            for (genvar i=0; i<N; i++)
+                for (genvar j=0; j<2; j=j+N)
+                    assign pad[i] = norton_thv(1, 1.2, 600.0);
+            endmodule";
+        // Inspect the replay without asking a simulator to run an unguarded loop.
+        let text = lower(src, map)?;
+        let replay = text.split_once("endfunction").unwrap().0;
+        assert_eq!(replay.matches("for (").count(), 2, "{text}");
+        assert!(text.contains("_slot(0,i,j)"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn portable_slot_terminates_escaped_arguments_before_punctuation() -> Result<()> {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#;
+        let src = r"module dut(inout norton_net pad);
+            for (genvar \idx.x =0; \idx.x <2; \idx.x ++)
+                for (genvar \idx.y =0; \idx.y <2; \idx.y ++)
+                    assign pad = norton_thv(1, 1.2, 600.0);
+            endmodule";
+        let text = lower(src, map)?;
+        assert!(text.contains(r"_slot(0,\idx.x ,\idx.y )"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn portable_slot_preserves_operator_boundaries_in_loop_headers() -> Result<()> {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#;
+        let src = "module dut(inout norton_net pad);
+            for (genvar i = 0; i <= (cfg::N << 1); i = i - -1)
+                for (genvar j=2; j>=0; j--)
+                    assign pad = norton_thv(1, 1.2, 600.0);
+            endmodule";
+        let text = lower(src, map)?;
+        let replay = text.split_once("endfunction").unwrap().0;
+        for fragment in ["_gv0 <= (cfg::N << 1)", "_gv0 - -1", "_gv1>=0", "_gv1--"] {
+            assert!(replay.contains(fragment), "{text}");
+        }
+        Ok(())
     }
 
     #[test]
