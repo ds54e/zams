@@ -10827,3 +10827,74 @@ fn cosim_saved_checkpoint_has_its_own_digest() {
     ]);
     verify_artifacts(&f, &out, &["cosim.zwf", "cosim.events", "co.ckp"]);
 }
+
+#[test]
+fn study_equiv_reports_causes_and_continues_after_unreadable_corners() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 20n\n.end\n",
+    )
+    .unwrap();
+    for (probe, file) in [("v(out)", "a.zwf"), ("v(out),v(in)", "two.zwf")] {
+        f.success(&["sim", "rc.sp", "--probe", probe, "-o", file]);
+    }
+    fs::write(f.0.join("m.json"), r#"{"corners":[{"name":"ss","a":"a.zwf","b":"gone.zwf"},{"name":"tt","a":"a.zwf","b":"a.zwf"}]}"#).unwrap();
+    let run = |args: &[&str]| {
+        let out = f
+            .command(&[
+                "study",
+                "equiv",
+                "--epsilon-v",
+                "1m",
+                "--delta-t",
+                "1p",
+                "--glitch-min-width",
+                "1p",
+                "--glitch-min-amp",
+                "1m",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        out
+    };
+    for (args, cause) in [
+        (&["--pvt", "gone.json"][..], "gone.json"),
+        (&["--a", "a.zwf", "--b", "gone.zwf"], "gone.zwf"),
+        (&["--rnm_side", "a"], "--rnm_side"),
+        (&["--a", "a.zwf", "--b", "two.zwf"], "one voltage signal"),
+        (
+            &[
+                "--a",
+                "a.zwf",
+                "--b",
+                "a.zwf",
+                "--autonomous",
+                "metrics-only",
+            ],
+            "three rising",
+        ),
+        (&["--pvt", "m.json"], "corner ss: gone.zwf"),
+    ] {
+        let out = run(&[args, &["--json"]].concat());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(cause),
+            "{out:?}"
+        );
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert!(report["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(cause));
+        let study = &report["summary"]["study_equiv"];
+        assert_eq!(study["reason_code"].string(), "TUBE_USAGE_INVALID");
+        if args == ["--pvt", "m.json"] {
+            assert_eq!(study["pvt_summary"]["inconclusive"].number(), 1.);
+            assert_eq!(study["corners"].array()[1]["reason_code"].string(), "PASS");
+        }
+    }
+    let out = run(&["--a", "a.zwf", "--b", "gone.zwf"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("gone.zwf"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("TUBE_USAGE_INVALID"));
+}

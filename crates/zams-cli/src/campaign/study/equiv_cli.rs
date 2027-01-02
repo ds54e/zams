@@ -1,17 +1,11 @@
 //! File and command-line boundary for the single-probe kernel.
 use super::equiv::{compare, Limits, Mode, Report, Trace};
 use crate::{
-    number,
+    number, outcome, source_text,
     wave::raw::{Observable, RawType},
     Result,
 };
-use std::{
-    collections::BTreeSet,
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-    process::ExitCode,
-};
+use std::{collections::BTreeSet, io::Write, path::Path, process::ExitCode};
 use zams_cli::zwf::Reader;
 use zams_cli::{cosim_config::reader::Json, quote_json};
 
@@ -37,47 +31,20 @@ harmonic RMS voltages within epsilon-v. Supply at least three rising mid-swing c
 
 const CLAIM: &str = "correlation within declared stimulus only";
 
-fn open_regular(path: &Path) -> Result<File> {
-    if !path.is_file() {
-        return Err(HELP.into());
-    }
-    let mut options = File::options();
-    options.read(true);
-    // A FIFO can replace the checked path before open. Use O_NONBLOCK
-    // on Unix and check the opened handle before reading any bytes.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let nonblock = if cfg!(any(target_os = "linux", target_os = "android")) {
-            if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
-                0x80
-            } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-                0x4000
-            } else {
-                0x800
-            }
-        } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
-            0x80
-        } else {
-            0x4 // Darwin and BSD
-        };
-        options.custom_flags(nonblock);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(HELP.into());
-    }
-    Ok(file)
-}
-
 fn read(path: &Path) -> Result<(Vec<f64>, Vec<f64>)> {
-    let mut reader = Reader::open(open_regular(path)?)?;
+    let mut reader = Reader::open(source_text::open_regular_file(path)?)?;
     let time = reader.time_column()?;
     if reader.run_count() != 1 || reader.labels().len() != 2 {
-        return Err(HELP.into());
+        return Err(format!(
+            "expected one time_s run and one voltage signal (runs={}, signals={})",
+            reader.run_count(),
+            reader.labels().len() - 1
+        )
+        .into());
     }
-    if Observable::parse(&reader.labels()[1 - time])?.kind() != RawType::Voltage {
-        return Err(HELP.into());
+    let label = &reader.labels()[1 - time];
+    if Observable::parse(label)?.kind() != RawType::Voltage {
+        return Err(format!("expected a voltage signal, found {label:?}").into());
     }
     let rows = reader.run_rows(0)?;
     Ok((
@@ -91,9 +58,7 @@ fn evaluate(args: &[String]) -> Result<(String, u8)> {
     // option here, including --autonomous, takes exactly one operand.
     let mut flags = std::collections::BTreeMap::new();
     for pair in args.chunks(2) {
-        let [key, value] = pair else {
-            return Err(HELP.into());
-        };
+        let key = &pair[0];
         if !matches!(
             key.as_str(),
             "--a"
@@ -105,13 +70,23 @@ fn evaluate(args: &[String]) -> Result<(String, u8)> {
                 | "--glitch-min-amp"
                 | "--rnm-side"
                 | "--autonomous"
-        ) || value.starts_with("--")
-            || flags.insert(key.as_str(), value.as_str()).is_some()
-        {
-            return Err(HELP.into());
+        ) {
+            return Err(format!("unknown study equiv option {key}").into());
+        }
+        let value = pair
+            .get(1)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {key}"))?;
+        if flags.insert(key.as_str(), value.as_str()).is_some() {
+            return Err(format!("duplicate option {key}").into());
         }
     }
-    let get = |key: &str| flags.get(key).copied().ok_or(HELP);
+    let get = |key: &str| {
+        flags
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("missing {key}"))
+    };
     let limit = |key: &str| -> Result<f64> { number(key, get(key)?) };
     let limits = Limits {
         epsilon: limit("--epsilon-v")?,
@@ -124,31 +99,60 @@ fn evaluate(args: &[String]) -> Result<(String, u8)> {
         (Some("a"), None) => Mode::RnmA,
         (Some("b"), None) => Mode::RnmB,
         (None, Some("metrics-only")) => Mode::MetricsOnly,
-        _ => return Err(HELP.into()),
+        (Some(_), Some(_)) => return Err("--rnm-side conflicts with --autonomous".into()),
+        (Some(_), None) => return Err("--rnm-side requires a or b".into()),
+        (None, Some(_)) => return Err("--autonomous requires metrics-only".into()),
     };
     if let Ok(path) = get("--pvt") {
         if flags.contains_key("--a") || flags.contains_key("--b") {
-            return Err(HELP.into());
+            return Err("--pvt conflicts with --a and --b".into());
         }
         return sweep(Path::new(path), limits, mode);
     }
-    let r = pair(Path::new(get("--a")?), Path::new(get("--b")?), limits, mode)?;
+    let r = pair(
+        Path::new(get("--a")?),
+        Path::new(get("--b")?),
+        limits,
+        mode,
+        None,
+    )?;
     Ok((
         format!(r#"{},"claim":"{CLAIM}""#, fields(&r, mode)),
         r.exit(),
     ))
 }
 
-fn pair(a: &Path, b: &Path, limits: Limits, mode: Mode) -> Result<Report> {
-    let (ta, va) = read(a)?;
-    let (tb, vb) = read(b)?;
-    Ok(compare(
+// Comparisons and PVT sweeps still have a report to publish on invalid
+// input. Keep its fields and send the cause to both diagnostic streams.
+fn report_input(corner: Option<&str>, cause: &str) {
+    let message = match corner {
+        Some(name) => format!("corner {name}: {cause}"),
+        None => cause.to_owned(),
+    };
+    let _ = writeln!(std::io::stderr(), "zams: {message}");
+    if outcome::json() {
+        outcome::report().record(crate::Exit::Input, &message);
+    }
+}
+
+fn pair(a: &Path, b: &Path, limits: Limits, mode: Mode, corner: Option<&str>) -> Result<Report> {
+    let recording = |path: &Path| read(path).map_err(|e| format!("{}: {e}", path.display()));
+    let (ta, va) = recording(a)?;
+    let (tb, vb) = recording(b)?;
+    let report = compare(
         Trace { t: &ta, v: &va },
         Trace { t: &tb, v: &vb },
         limits,
         mode,
         true,
-    ))
+    );
+    if let Some(cause) = report.invalid_cause {
+        report_input(
+            corner,
+            &format!("{} vs {}: {cause}", a.display(), b.display()),
+        );
+    }
+    Ok(report)
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -181,12 +185,15 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         writeln!(out, "{HELP}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    let Ok((fields, exit)) = evaluate(args) else {
-        writeln!(
-            out,
-            r#"{{"study_equiv":{{"reason_code":"TUBE_USAGE_INVALID"}}}}"#
-        )?;
-        return Ok(ExitCode::from(3));
+    let (fields, exit) = match evaluate(args) {
+        Ok(result) => result,
+        Err(e) => {
+            writeln!(
+                out,
+                r#"{{"study_equiv":{{"reason_code":"TUBE_USAGE_INVALID"}}}}"#
+            )?;
+            return Err(outcome::input(e));
+        }
     };
     writeln!(out, r#"{{"study_equiv":{{{fields}}}}}"#)?;
     Ok(ExitCode::from(exit))
@@ -205,31 +212,24 @@ struct Corner {
 fn identifier(j: &mut Json<'_>) -> Result<String> {
     let s = j.string()?;
     if s.trim().is_empty() || s.len() > 256 {
-        return Err(HELP.into());
+        return Err("corner name and process must be nonempty and at most 256 bytes".into());
     }
     Ok(s)
 }
 
 fn manifest(path: &Path) -> Result<Vec<Corner>> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let file = open_regular(path)?;
-    if file.metadata()?.len() > MAX_BYTES {
-        return Err(HELP.into());
-    }
-    let mut input = String::new();
-    if file.take(MAX_BYTES + 1).read_to_string(&mut input)? as u64 > MAX_BYTES {
-        return Err(HELP.into());
-    }
+    let input = source_text::read_bounded_regular_string(path, MAX_BYTES)?;
     let mut j = Json::new(&input, "PVT manifest");
     let mut corners = Vec::new();
     let mut names = BTreeSet::new();
     j.object(|key, j| {
         if key != "corners" {
-            return Err(HELP.into());
+            return Err(format!("unknown manifest key {key:?}").into());
         }
         corners = j.array(|j| {
             if names.len() >= 4096 {
-                return Err(HELP.into());
+                return Err("manifest exceeds 4096 corners".into());
             }
             let mut c = Corner::default();
             j.object(|key, j| {
@@ -240,38 +240,51 @@ fn manifest(path: &Path) -> Result<Vec<Corner>> {
                     "temp_c" => c.temp_c = Some(j.finite()?),
                     "a" => c.a = j.string()?,
                     "b" => c.b = j.string()?,
-                    _ => return Err(HELP.into()),
+                    _ => return Err(format!("unknown corner key {key:?}").into()),
                 }
                 Ok(())
             })?;
-            if c.name.is_empty()
-                || c.a.is_empty()
-                || c.b.is_empty()
-                || !names.insert(c.name.clone())
-            {
-                return Err(HELP.into());
+            if c.name.is_empty() || c.a.is_empty() || c.b.is_empty() {
+                return Err(
+                    format!("corner {} requires nonempty name, a and b", names.len() + 1).into(),
+                );
+            }
+            if !names.insert(c.name.clone()) {
+                return Err(format!("duplicate corner {:?}", c.name).into());
             }
             Ok(c)
         })?;
         Ok(())
     })?;
-    if corners.is_empty() || !j.rest().is_empty() {
-        return Err(HELP.into());
+    if corners.is_empty() {
+        return Err("expected a nonempty corners array".into());
+    }
+    if !j.rest().is_empty() {
+        return Err("trailing data after manifest".into());
     }
     Ok(corners)
 }
 
 fn sweep(path: &Path, limits: Limits, mode: Mode) -> Result<(String, u8)> {
-    let corners = manifest(path)?;
-    let base = path.parent().ok_or(HELP)?;
+    let corners = manifest(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base = path.parent().ok_or("missing manifest directory")?;
     let total = corners.len();
     let (mut passed, mut failed, mut inconclusive) = (0usize, 0usize, 0usize);
     let (mut exit, mut reason, mut worst) = (0, "PASS", String::from("null"));
     let mut rows = Vec::with_capacity(total);
     for c in corners {
         // Keep evaluating subsequent corners even if one waveform is unreadable.
-        let r = pair(&base.join(c.a), &base.join(c.b), limits, mode)
-            .unwrap_or_else(|_| Report::invalid());
+        let r = pair(
+            &base.join(c.a),
+            &base.join(c.b),
+            limits,
+            mode,
+            Some(&c.name),
+        )
+        .unwrap_or_else(|e| {
+            report_input(Some(&c.name), &e.to_string());
+            Report::invalid()
+        });
         match r.exit() {
             0 => passed += 1,
             1 => failed += 1,

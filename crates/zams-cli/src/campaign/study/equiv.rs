@@ -26,6 +26,7 @@ pub enum Mode {
 #[derive(Debug, PartialEq)]
 pub struct Report {
     pub reason: &'static str,
+    pub(super) invalid_cause: Option<&'static str>,
     pub time_axes_identical: bool,
     pub events: [usize; 2],
     pub covered: [bool; 2],
@@ -35,6 +36,7 @@ impl Report {
     pub(super) fn invalid() -> Self {
         Self {
             reason: "TUBE_USAGE_INVALID",
+            invalid_cause: None,
             time_axes_identical: false,
             events: [0; 2],
             covered: [false; 2],
@@ -342,15 +344,21 @@ fn covers(a: Trace<'_>, b: Trace<'_>, l: Limits, sa: &[bool], sb: &[bool]) -> bo
 
 pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional: bool) -> Report {
     let mut r = Report::invalid();
-    if !bidirectional
-        || !a.valid()
-        || !b.valid()
-        || ![l.epsilon, l.delta, l.width, l.amplitude]
-            .iter()
-            .all(|&x| x.is_finite() && x >= 0.)
-        || l.delta == 0.
-        || l.delta >= 0.1 * a.span().min(b.span())
+    r.invalid_cause = if !bidirectional {
+        Some("comparison must be bidirectional")
+    } else if !a.valid() || !b.valid() {
+        Some("each recording needs finite voltages at two or more strictly increasing times")
+    } else if ![l.epsilon, l.delta, l.width, l.amplitude]
+        .iter()
+        .all(|&x| x.is_finite() && x >= 0.)
     {
+        Some("all comparison limits must be finite and nonnegative")
+    } else if l.delta == 0. || l.delta >= 0.1 * a.span().min(b.span()) {
+        Some("--delta-t must be positive and less than one tenth of each recording span")
+    } else {
+        None
+    };
+    if r.invalid_cause.is_some() {
         return r;
     }
     r.time_axes_identical = a.t == b.t;
@@ -364,6 +372,9 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
             } else {
                 "TUBE_EXCEEDED"
             };
+        } else {
+            r.invalid_cause =
+                Some("metrics-only requires three rising mid-swing crossings and finite metrics");
         }
         return r;
     }
