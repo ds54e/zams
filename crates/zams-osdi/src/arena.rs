@@ -5376,7 +5376,7 @@ fn bsim4_fast_residual_is_local_to_each_batch() -> Result<()> {
 }
 
 #[cfg(test)]
-mod setup_tests {
+pub(crate) mod setup_tests {
     use super::*;
     use crate::mock;
     use std::sync::OnceLock;
@@ -5385,7 +5385,7 @@ mod setup_tests {
         compile_fixture("mock_setup.c", flags)
     }
 
-    fn compile_fixture(source: &str, flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
+    pub(crate) fn compile_fixture(source: &str, flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
         let dir = mock::build_dir();
         mock::compile(&dir, source, "setup", flags, true);
         // SAFETY: these fixtures only inject malformed metadata,
@@ -6071,9 +6071,7 @@ fn psp103_local_flicker_matches_native_spectrum() -> Result<()> {
         eprintln!("PSP103 test skipped, offline bundle unavailable");
         return Ok(());
     }
-    // SAFETY: The test bundle supplies the trusted PSP103 image.
-    let lib = unsafe { OsdiLibrary::load(path) }?;
-    assert!(lib.is_pinned_psp103("PSP103VA"));
+    let lib = load_psp103_fixture();
     let mut b = lib.instance("PSP103VA")?;
     b.set_int_param(ParamScope::Model, "swgeo", 0)?;
     b.set_real_param(ParamScope::Model, "nfa", 1e24)?;
@@ -6097,12 +6095,19 @@ fn psp103_local_flicker_matches_native_spectrum() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires third_party/osdi pinned PSP103 library"]
-fn psp103_transient_residual_request_omits_both_jacobians() {
+#[cfg(test)]
+fn load_psp103_fixture() -> Arc<OsdiLibrary> {
     let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
     // SAFETY: This opt-in test requires the trusted pinned PSP103 image.
     let lib = unsafe { OsdiLibrary::load(path) }.unwrap();
+    assert!(lib.is_pinned_psp103("PSP103VA"));
+    lib
+}
+
+#[test]
+#[ignore = "requires third_party/osdi pinned PSP103 library"]
+fn psp103_transient_residual_request_omits_both_jacobians() {
+    let lib = load_psp103_fixture();
     let mut arena = lib
         .instance("PSP103VA")
         .unwrap()

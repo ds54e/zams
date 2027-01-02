@@ -439,16 +439,8 @@ mod tests {
 
     #[test]
     fn clocked_gate_normalization_preserves_same_named_kcl_source() -> Result<()> {
-        let dir = mock::build_dir();
-        mock::compile(
-            &dir,
-            "mock_gate_pole.c",
-            "gate",
-            &["-DDUPLICATE_IGIG"],
-            true,
-        );
-        // SAFETY: The audited gate fixture declares both white source slots.
-        let lib = unsafe { OsdiLibrary::load(dir.join("gate.osdi")) }?;
+        let lib =
+            crate::arena::setup_tests::compile_fixture("mock_gate_pole.c", &["-DDUPLICATE_IGIG"])?;
         let mut arena = lib.instance("PSP103_mock")?.setup(300., &[7, 3], 8)?;
         arena.enable_clocked_gate_noise();
         let sample = arena.clocked_noise(&[0.; 4], 0., 1., 1e9)?;
