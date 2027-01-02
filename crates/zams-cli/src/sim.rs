@@ -282,6 +282,7 @@ fn parse_sim_flags(
     let mut allowed = vec![
         "--netlist",
         "--probe",
+        crate::check::PROBE_FILE,
         "--actimes",
         "--stbtimes",
         "--uic",
@@ -1346,6 +1347,7 @@ fn run_with_stats(
         )?;
         return Ok(());
     };
+    crate::check::load_probes(&mut flags)?;
     let mut options = crate::solver_options::RunOptions::take(&mut flags)?;
     let mut cap_clamp = NegativeCapClamp::new(&flags)?;
     let failure_checkpoint = flags.contains_key("--checkpoint-on-failure");

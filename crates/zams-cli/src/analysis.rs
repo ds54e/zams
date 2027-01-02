@@ -790,6 +790,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         _ => {}
     }
+    if matches!(command, "dc" | "ac" | "noise") {
+        allowed.push(crate::check::PROBE_FILE);
+    }
     let mut args = args;
     // These are switches only for the indicated commands. In particular,
     // --sens still takes an operand in the periodic analyses.
@@ -920,6 +923,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         return Ok(());
     };
+    crate::check::load_probes(&mut flags)?;
     if flags.contains_key("--passivity") {
         return passivity::run(&flags);
     }

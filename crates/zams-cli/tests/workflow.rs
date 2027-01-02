@@ -10898,3 +10898,26 @@ fn study_equiv_reports_causes_and_continues_after_unreadable_corners() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("gone.zwf"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("TUBE_USAGE_INVALID"));
 }
+
+#[test]
+fn check_transports_large_default_and_golden_probe_lists_without_argv_limits() {
+    use std::fmt::Write as _;
+    let f = Fixture::new();
+    let mut deck = String::from("wide\nV1 in 0 1\n");
+    let mut header = String::from("time_s");
+    let mut row = String::from("1e-9");
+    let prefix = "hierarchy.".repeat(18);
+    for i in 0..750 {
+        writeln!(deck, "R{i} in {prefix}{i} 1k").unwrap();
+        write!(header, ",v({prefix}{i})").unwrap();
+        row.push_str(",1");
+    }
+    assert!(header.len() > 131072);
+    deck.push_str(".tran 1n 1n\n.end\n");
+    fs::write(f.0.join("wide.sp"), deck).unwrap();
+    fs::write(f.0.join("ref.csv"), format!("{header}\n{row}\n")).unwrap();
+    let smoke = f.success(&["check", "--netlist", "wide.sp"]);
+    assert!(smoke.starts_with("COMPLETED"), "{smoke}");
+    let checked = f.success(&["check", "--netlist", "wide.sp", "--golden-csv", "ref.csv"]);
+    assert!(checked.starts_with("PASS"), "{checked}");
+}

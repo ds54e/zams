@@ -1748,6 +1748,26 @@ impl Sampler<'_> {
     }
 }
 
+// Private child transport. A generated selection can exceed both the
+// per-argument and total command line limits, even for a short deck path.
+// Decode only after parsing so probe text can never become CLI switches.
+pub(crate) const PROBE_FILE: &str = "--check-probes-file";
+
+pub(crate) fn load_probes(flags: &mut BTreeMap<String, String>) -> Result<()> {
+    if let Some(path) = flags.remove(PROBE_FILE) {
+        if flags.contains_key("--probe") {
+            return Err(crate::Exit::Usage.error("duplicate probe selection"));
+        }
+        let selection = crate::source_text::read_regular_string(Path::new(&path))
+            .map_err(|e| crate::outcome::input(format!("{path}: {e}")))?;
+        if selection.trim().is_empty() {
+            return Err(crate::outcome::input("empty probe selection"));
+        }
+        flags.insert("--probe".into(), selection);
+    }
+    Ok(())
+}
+
 fn simulate(
     analysis: Analysis,
     flags: &BTreeMap<String, String>,
@@ -1758,7 +1778,13 @@ fn simulate(
     let mut sim = crate::env_compat::child_command(std::env::current_exe()?);
     sim.arg(command).args(crate::cards::startup_args());
     for (key, value) in flags {
-        sim.args([key, value]);
+        if key == "--probe" {
+            let probes = path.with_extension("probes");
+            fs::write(&probes, value).map_err(crate::outcome::output)?;
+            sim.arg(PROBE_FILE).arg(probes);
+        } else {
+            sim.args([key, value]);
+        }
     }
     let mut results = Measurements::default();
     // Qualification always reads the complete file, even when the JSON
