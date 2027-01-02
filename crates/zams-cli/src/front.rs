@@ -5538,7 +5538,7 @@ pub(super) fn spice_resistance(args: &str) -> bool {
         || (assigned && (dialect_expression(value) || has_front_flag("r", value)))
 }
 
-fn behavioral_resistance(expr: &str) -> bool {
+pub(super) fn behavioral_resistance(expr: &str) -> bool {
     function_calls(expr)
         .any(|name| name.eq_ignore_ascii_case("v") || name.eq_ignore_ascii_case("i"))
         || expr
@@ -6294,6 +6294,13 @@ fn indexed_assignments<T>(
         Ok(())
     })?;
     Ok(defs)
+}
+
+// Hoist unconditional root defaults for inline conditional selection.
+pub(super) fn root_parameters(lines: &[SpiceLine]) -> Result<Defs> {
+    let root = Block::read(&mut lines.iter(), None)?;
+    let plan = GridPlan::from_lines(&root.params.defs, root.grid_lines, DrawKey::default())?;
+    Ok(plan.defs.into_owned())
 }
 
 pub(super) fn param_defs(args: &str) -> Result<Defs> {

@@ -40,7 +40,7 @@
 //! (-32001), missing decks (-32002), invalid decks (-32003), unknown
 //! snapshots (-32004) and unsupported operations (-32005).
 
-use crate::{cosim_config::reader::Json, pdk_install, quote_json};
+use crate::{cards, cosim_config::reader::Json, front, pdk_install, quote_json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -53,13 +53,18 @@ use zams_solve::{
     linear::Backend,
     snap_fork::CanonicalSnapshot,
     AnalogSolverBridge, CheckpointSchedule, Circuit, CircuitBuilder, Config, DcDrive,
-    DcMismatchDerivative, DcSweep, DenseStep, Node, NortonPortId, Simulator, SpiceTemplate, GROUND,
+    DcMismatchDerivative, DcSweep, DenseStep, Node, NortonPortId, Simulator, SpiceLine,
+    SpiceTemplate, GROUND,
 };
 
 #[derive(Debug)]
 struct Fault(i32, String);
 type Result<T> = std::result::Result<T, Fault>;
 const INVALID_DECK: i32 = -32003;
+
+fn bad_deck(error: impl std::fmt::Display) -> Fault {
+    Fault(INVALID_DECK, error.to_string())
+}
 
 fn invalid(detail: impl Into<String>) -> Fault {
     Fault(-32602, detail.into())
@@ -372,7 +377,16 @@ impl RpcServer {
                     .as_ref()
                     .ok_or_else(|| Fault(-32002, "call session.load_deck".into()))?;
                 let overrides = p.values("overrides")?;
-                let point = deck.point(&overrides, p)?;
+                // A root override can select a different circuit. Use the same
+                // active cards for the solve, load edits and sensitivity draws.
+                let rebound = if !overrides.is_empty() && !deck.conditional.is_empty() {
+                    let active = select_cards(&deck.conditional, &overrides)?;
+                    Some(Deck::compile(active, &overrides)?)
+                } else {
+                    None
+                };
+                let deck = rebound.as_ref().unwrap_or(deck);
+                let point = deck.point(&overrides, p, rebound.is_some())?;
                 match method {
                     "snap.capture" => {
                         let snap = point.capture(p, session.workers)?;
@@ -425,6 +439,7 @@ pub fn run_stdio() -> io::Result<()> {
 type Values = BTreeMap<String, f64>;
 
 struct Deck {
+    conditional: Vec<SpiceLine>,
     cards: Vec<String>,
     template: SpiceTemplate,
     base: Point,
@@ -457,10 +472,84 @@ fn bindings(values: &Values) -> Vec<(&str, f64)> {
     values.iter().map(|(k, &v)| (k.as_str(), v)).collect()
 }
 
+// Select a single inline circuit without resolving files or evaluating
+// device expressions. Keep the symbolic cards for sensitivities and edits.
+fn select_cards(lines: &[SpiceLine], overrides: &Values) -> Result<Vec<SpiceLine>> {
+    let mut defs = front::root_parameters(lines).map_err(bad_deck)?;
+    for (name, value) in overrides {
+        defs.insert(name.clone(), value.to_string());
+    }
+    let mut depth = cards::SpiceDepth::default();
+    let mut conditions = zams_solve::SpiceConditions::default();
+    let mut selected = Vec::new();
+    for line in lines {
+        let (cmd, args) = cards::split(&line.text);
+        let cmd = cards::lowercase(cmd);
+        let at_root = depth.at_root(&cmd);
+        let mut instance_dependent = false;
+        let active = conditions
+            .select(&cmd, || -> crate::Result<f64> {
+                if at_root {
+                    return front::sweep_value(args, &defs);
+                }
+                let predicate = crate::expr::Expr::parse(args)?;
+                instance_dependent = !predicate.independent(false);
+                predicate.constant_value()
+            })
+            .map_err(|e| {
+                if instance_dependent {
+                    unsupported(front::located(
+                        line,
+                        "RPC requires constant conditions inside subcircuits",
+                    ))
+                } else {
+                    bad_deck(front::located(line, e))
+                }
+            })?;
+        if active {
+            if at_root && cmd == ".param" {
+                defs.extend(
+                    front::param_defs(args)
+                        .map_err(|e| bad_deck(front::located(line, e)))?
+                        .into_iter()
+                        .filter(|(k, _)| !overrides.contains_key(k)),
+                );
+            }
+            selected.push(line.clone());
+        }
+    }
+    conditions.finish().map_err(bad_deck)?;
+    Ok(selected)
+}
+
+fn check_inline_element(line: &SpiceLine) -> Result<()> {
+    let (name, args) = cards::split(&line.text);
+    let kind = name.as_bytes()[0].to_ascii_lowercase();
+    let reason = match kind {
+        b'k' if !cards::positional_pair(args).2.is_empty() => "mutual inductance",
+        b'b' if args.contains('=') => "behavioral sources",
+        b'e' | b'g'
+            if front::source_prefix(args)
+                .is_ok_and(|(_, tail)| crate::devices::eg_value(tail).is_some()) =>
+        {
+            "behavioral sources"
+        }
+        b'r' if front::source_prefix(args)
+            .is_ok_and(|(_, tail)| front::behavioral_resistance(tail)) =>
+        {
+            "behavioral resistors"
+        }
+        _ => return Ok(()),
+    };
+    Err(unsupported(front::located(
+        line,
+        format!("{name}: RPC does not support {reason}"),
+    )))
+}
+
 impl Deck {
     fn load(src: &str) -> Result<Self> {
         const SPICE_ONLY: &str = "use a self-contained SPICE deck with built-in models";
-        let bad_deck = |e: AmsError| Fault(INVALID_DECK, e.to_string());
         let file: Arc<std::path::Path> = std::path::Path::new("<rpc>").into();
         // Diagnose Spectre syntax at its source before a SPICE reader can
         // mistake the language header for a switch. Never resolve includes.
@@ -472,8 +561,7 @@ impl Deck {
         }
         // The template accepts title-free, continuation-folded cards. Screen
         // file directives before it has an opportunity to resolve any path.
-        let mut cards: Vec<String> = Vec::new();
-        let mut line_numbers = Vec::new();
+        let mut lines = Vec::<SpiceLine>::new();
         let mut comments = zams_solve::SpiceComments::default();
         for (i, line) in src.lines().enumerate() {
             let text = comments.card(line, false);
@@ -481,50 +569,86 @@ impl Deck {
                 continue;
             }
             if let Some(rest) = text.strip_prefix('+') {
-                let last = cards
+                let last = lines
                     .last_mut()
                     .ok_or_else(|| invalid("orphan continuation"))?;
-                last.push(' ');
-                last.push_str(rest);
+                cards::append_continuation(&mut last.text, rest);
                 continue;
             }
-            let cmd = text.split_whitespace().next().unwrap().to_ascii_lowercase();
-            match cmd.as_str() {
-                ".include" | ".inc" | ".lib" | "pre_osdi" | ".control" => {
-                    return Err(unsupported(SPICE_ONLY));
-                }
-                ".end" => break,
-                ".title" => continue,
-                _ => {
-                    cards.push(text.to_owned());
-                    line_numbers.push(i + 1);
-                }
+            if cards::split(text).0.eq_ignore_ascii_case(".end") {
+                break;
             }
+            lines.push(SpiceLine {
+                text: text.to_owned(),
+                source: Some(zams_solve::SourceLine {
+                    file: file.clone(),
+                    line: i + 1,
+                }),
+            });
         }
-        let origins = line_numbers.into_iter().map(|line| {
-            Some(zams_solve::SourceLine {
-                file: file.clone(),
-                line,
-            })
+        // Filter after folding so a continued output cannot modify a device.
+        lines.retain(|line| {
+            let cmd = cards::split(&line.text).0;
+            !matches!(
+                cards::lowercase(cmd).as_ref(),
+                ".title" | ".print" | ".save" | ".probe"
+            ) && !cards::study_output(line)
         });
-        let template = SpiceTemplate::from_stream(cards.iter().zip(origins))
-            .map_err(bad_deck)?
-            .with_meyer_mos1();
+        let mut functions = false;
+        let mut conditional = false;
+        for line in &mut lines {
+            let (cmd, args) = cards::split(&line.text);
+            if SpiceTemplate::is_include(cmd, args)
+                || cmd.eq_ignore_ascii_case("pre_osdi")
+                || cmd.eq_ignore_ascii_case(".control")
+            {
+                return Err(unsupported(front::located(line, SPICE_ONLY)));
+            }
+            functions |= cmd.eq_ignore_ascii_case(".func");
+            conditional |= matches!(
+                cards::lowercase(cmd).as_ref(),
+                ".if" | ".elseif" | ".else" | ".endif"
+            );
+            cards::normalize_spice_header(&mut line.text);
+        }
+        if functions {
+            front::expand_card_functions(&mut lines, None).map_err(bad_deck)?;
+            lines.retain(|line| !line.text.is_empty());
+        }
+        let nominal = Values::new();
+        if conditional {
+            let active = select_cards(&lines, &nominal)?;
+            let mut deck = Self::compile(active, &nominal)?;
+            deck.conditional = lines;
+            return Ok(deck);
+        }
+        Self::compile(lines, &nominal)
+    }
+
+    fn compile(lines: Vec<SpiceLine>, overrides: &Values) -> Result<Self> {
+        for line in &lines {
+            check_inline_element(line)?;
+        }
+        let template =
+            SpiceTemplate::from_stream(lines.iter().map(|l| (&l.text, l.source.clone())))
+                .map_err(bad_deck)?
+                .with_meyer_mos1();
         if template.grid().point_count() != 1 {
             return Err(unsupported("use one deck point per request"));
         }
-        let base = Point::build(&template, &Values::new(), None).map_err(bad_deck)?;
+        let base = Point::build(&template, overrides, None).map_err(bad_deck)?;
         if base.circuit.named_voltages().next().is_none() {
             return Err(Fault(INVALID_DECK, "empty circuit".into()));
         }
         Ok(Self {
-            cards,
+            conditional: Vec::new(),
+            cards: lines.into_iter().map(|l| l.text).collect(),
             template,
             base,
         })
     }
 
-    fn point(&self, overrides: &Values, p: &Fields<'_>) -> Result<Cow<'_, Point>> {
+    fn point(&self, overrides: &Values, p: &Fields<'_>, rebound: bool) -> Result<Cow<'_, Point>> {
         let node = p.get("node").map(|_| p.string("node")).transpose()?;
         if p.get("load").is_some() {
             if node.is_some() {
@@ -534,7 +658,7 @@ impl Deck {
                 .switchable_load(&p.string("load")?, overrides)
                 .map(Cow::Owned);
         }
-        if overrides.is_empty() && node.is_none() {
+        if (overrides.is_empty() || rebound) && node.is_none() {
             return Ok(Cow::Borrowed(&self.base));
         }
         Point::build(

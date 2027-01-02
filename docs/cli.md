@@ -252,6 +252,16 @@ zams rpc --stdio <<'RPC'
 RPC
 ```
 
+`session.load_deck` expands `.func` and selects `.if` branches. Root parameter
+overrides can change the selected branch on each request. Conditions inside
+subcircuits must be constant. RPC ignores `.print`, `.save`, `.probe`, `.meas`,
+`.measure`, `.plot` and `.width`, including their continuations. Select the
+analysis with `sim.run` or the objective with `sens.gradient`.
+
+Includes, native model loading, `.control`, behavioral B sources, E/G value
+expressions, behavioral resistors and K couplings are unsupported in RPC
+(`-32005`). A malformed deck returns `-32003`.
+
 Each reply is flushed before the next line is read. Notifications receive
 no reply. Close stdin to stop the server. See the [JSON contract](contract.md#versioned-json-schemas).
 

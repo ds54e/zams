@@ -259,6 +259,8 @@ fn rpc_validates_decks_and_settles_switches_at_single_point_bias() {
         client.call(1, "session.open", "");
         for (invalid, message) in [
             (".options rseries=10", "unknown .options name rseries"),
+            (".if (missing)", "undefined parameter missing"),
+            (".else", "unexpected .else"),
             ("R1 a 0 1k\nr1 a 0 2k", "duplicate element r1"),
             (".model d1 d\n.model D1 d", "duplicate .model d1"),
         ] {
@@ -400,4 +402,79 @@ fn rpc_usage_errors_are_json_and_exit_two() {
         assert_eq!(doc["status"].string(), "ERROR");
         assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "USAGE");
     }
+}
+
+#[test]
+fn rpc_folds_outputs_and_selects_symbolic_cards_per_request() {
+    let (mut child, mut client) = start(&[]);
+    client.call(1, "session.open", "");
+    let deck = r#"V1 a 0 1
+.param r=1k mode=1
+.temp 80
+R1 a o 1k
+.print tran v(o)
++ v(a)
+.SAVE v(o)
+.probe v(o)
+.meas tran m max v(o)
+.measure op ignored param=1
+.plot tran v(o)
+.width out=80
+.if (0)
+Bbad o 0 V=v(a)
+.elseif(mode && temper>70)
+R2 o 0 {twice(r)}
+.else
+R2 o 0 {r}
+.endif
+.func twice(x) {x*2}
+.tran 1n 10n
+.end"#;
+    client.call(
+        2,
+        "session.load_deck",
+        &format!(r#""session":1,"deck":{}"#, zams_cli::quote_json(deck)),
+    );
+    for (overrides, expected) in [
+        (r#"{"mode":0}"#, 0.5),
+        (r#"{"r":1500}"#, 0.75),
+        ("{}", 2. / 3.),
+    ] {
+        let run = client.call(
+            3,
+            "sim.run",
+            &format!(r#""session":1,"analysis":"tran","overrides":{overrides}"#),
+        );
+        near(run["metrics"]["final"]["v(o)"].number(), expected, 1e-12);
+    }
+    drop(client.input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn rpc_distinguishes_unsupported_devices_from_invalid_cards() {
+    let (mut child, mut client) = start(&[]);
+    client.call(1, "session.open", "");
+    for card in [
+        "B1 x 0 V=2*v(o)",
+        "E1 x 0 value={v(o)*2}",
+        "G1 o 0 value={v(o)*1m}",
+        "R3 o 0 r='1k*(1+v(o))'",
+        "K1 l1 l2 0.5",
+        ".inc nowhere",
+        "include \"nowhere\"",
+        ".control",
+    ] {
+        let deck = zams_cli::quote_json(&format!("V1 o 0 1\n.print op v(o)\n{card}"));
+        let reply = client.exchange(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{{"session":1,"deck":{deck}}}}}"#
+        ));
+        assert_eq!(reply["error"]["code"].number(), -32005., "{card}");
+        assert!(
+            reply["error"]["data"].string().contains("<rpc>:3:"),
+            "{reply:?}"
+        );
+    }
+    drop(client.input);
+    assert!(child.wait().unwrap().success());
 }
