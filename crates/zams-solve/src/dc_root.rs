@@ -237,6 +237,7 @@ pub(super) struct Budget {
     pub remaining: u64,
     // Preserve the full MC64 diagnostic separately from descriptor warnings.
     pub(super) certify_blocks: bool,
+    pub(super) reduced: bool,
     pub(super) rank_log: Option<crate::sparse_lu::RankLog>,
     pub(super) block_failure: Option<AmsError>,
     // A one-shot audit needs only one plan. During a sweep or PTC,
@@ -1113,6 +1114,128 @@ impl Mode {
     }
 }
 
+// Eligibility is based on physical cards, not the signs of a linearized
+// MOS Jacobian. A zero device derivative does not make its pin passive.
+fn passive_rows(c: &Circuit, a: &Matrix) -> Vec<bool> {
+    let core = &c.core;
+    let n = a.dim();
+    let mut eligible: Vec<_> = (0..n)
+        .map(|i| core.is_dc_voltage_row(i) && !c.is_charge_row(i))
+        .collect();
+    let mut resist = Matrix::new(n);
+    for (index, &(p, q, r)) in core.resistors.iter().enumerate() {
+        if r <= 0. || !r.is_finite() || core.resistor_branches.contains_key(&index) || p == q {
+            for node in [p, q] {
+                if node != GROUND {
+                    eligible[node.0] = false;
+                }
+            }
+            continue;
+        }
+        let g = r.recip();
+        for (i, j) in [(p, q), (q, p)] {
+            if i != GROUND {
+                resist.add(i.0, i.0, g);
+                if j != GROUND {
+                    resist.add(i.0, j.0, -g);
+                }
+            }
+        }
+    }
+    for node in core
+        .devices
+        .iter()
+        .flat_map(|d| d.0.nodes().iter().copied())
+        .chain(
+            core.bsim4_batches
+                .iter()
+                .flat_map(|b| b.nodes().iter().copied()),
+        )
+        .chain(
+            core.layouts
+                .iter()
+                .flat_map(|l| l.rows().iter().copied().map(Node)),
+        )
+        .chain(core.diodes.iter().flat_map(|d| [d.p, d.n]))
+        .chain(core.sources.iter().flat_map(|&(p, q, _)| [p, q]))
+        .chain(
+            core.linear_branches
+                .iter()
+                .filter(|&&(p, q, u, v, g)| p != u || q != v || g <= 0.)
+                .flat_map(|&(p, q, u, v, _)| [p, q, u, v]),
+        )
+        .chain(core.ic_nodes.iter().copied())
+    {
+        if node != GROUND {
+            eligible[node.0] = false;
+        }
+    }
+    for i in 0..n {
+        eligible[i] &= !resist.row(i).is_empty() && a.row(i) == resist.row(i);
+        for &(j, v) in a.row(i) {
+            if v != resist.get(j, i) {
+                eligible[j] = false;
+            }
+        }
+    }
+    eligible
+}
+
+fn endpoint_block(
+    c: &Circuit,
+    a: &Matrix,
+    x: &[f64],
+    b: &[f64],
+    pairs: &[(usize, usize)],
+) -> Option<(usize, f64)> {
+    // A floating supply can leave a small nonzero common-mode pivot
+    // from rounding. Before any elimination, a uniform voltage shift
+    // must be observable above assembly uncertainty in this very block.
+    // Include KVL rows, but never shift a branch current or another BTF.
+    let mut shift = vec![0.; a.dim()];
+    for &(_, j) in pairs {
+        if c.core.is_dc_voltage_row(j) {
+            shift[j] = 1.;
+        }
+    }
+    if !pairs.iter().any(|&(i, _)| {
+        let (r, scale, _) = crate::linear::compensated_row(a.row(i).iter().copied(), &shift, 0.);
+        r.is_finite() && r.abs() > crate::linear::rank_threshold(1) * scale
+    }) {
+        return None;
+    }
+    let passive = passive_rows(c, a);
+    let tol: Vec<_> = x
+        .iter()
+        .enumerate()
+        .map(|(i, v)| step_tolerance(c, i, *v))
+        .collect();
+    // Obtain off-block boundary values, then replace the entire suspect
+    // block by its independently reconstructed Schur solution.
+    let mut dx = b.to_vec();
+    solve_rows(&mut dx, a.nnz(), |i| a.row(i).iter().copied(), &mut None).ok()?;
+    let metrics = crate::sparse_lu::passive_rank::certify(a, pairs, &passive, b, &tol, &mut dx)?;
+    let mut residual = vec![0.; b.len()];
+    for _ in 0..3 {
+        if a.backward_error(&dx, b) <= crate::linear::BACKWARD_LIMIT {
+            check_step(c, x, &dx).ok()?;
+            return Some(metrics);
+        }
+        a.compensated_residual(&dx, b, &mut residual);
+        solve_rows(
+            &mut residual,
+            a.nnz(),
+            |i| a.row(i).iter().copied(),
+            &mut None,
+        )
+        .ok()?;
+        for (v, d) in dx.iter_mut().zip(&residual) {
+            *v += d;
+        }
+    }
+    None
+}
+
 pub(super) fn check(
     c: &Circuit,
     t: f64,
@@ -1170,12 +1293,21 @@ pub(super) fn probe(
     if budget.certify_blocks {
         let mut live = Matrix::new(system.dim());
         live.add_scaled(&system, 1.);
-        budget.block_failure = crate::linear::observe_live_rank(
+        assert_eq!(terms.g.to_bits(), 0.0_f64.to_bits());
+        let reduced = AtomicBool::new(false);
+        let certify = |pairs: &[(usize, usize)]| {
+            let metrics = endpoint_block(c, &live, x, &dx, pairs)?;
+            reduced.store(true, Ordering::Relaxed);
+            Some(metrics)
+        };
+        budget.block_failure = crate::linear::check_endpoint(
             &live,
             crate::linear::RankPolicy::Strict,
             budget.rank_log.as_ref(),
+            Some(&certify),
         )
         .err();
+        budget.reduced = reduced.load(Ordering::Relaxed);
         if budget.block_failure.is_some() {
             failed = Some(live);
         }
@@ -1402,15 +1534,18 @@ fn certify_modes(
     Ok(modes)
 }
 
-fn check_step(c: &Circuit, x: &[f64], f: &[f64]) -> Check<()> {
+fn step_tolerance(c: &Circuit, i: usize, x: f64) -> f64 {
     let [reltol, abstol, vntol] = c.core.tolerances;
+    let floor = if c.core.current_rows[i] || i >= c.physical_unknowns() {
+        abstol
+    } else {
+        vntol
+    };
+    floor + reltol * x.abs()
+}
+fn check_step(c: &Circuit, x: &[f64], f: &[f64]) -> Check<()> {
     for (i, &d) in f.iter().enumerate() {
-        let floor = if c.core.current_rows[i] || i >= c.physical_unknowns() {
-            abstol
-        } else {
-            vntol
-        };
-        if !d.is_finite() || d.abs() > floor + reltol * x[i].abs() {
+        if !d.is_finite() || d.abs() > step_tolerance(c, i, x[i]) {
             return Err("clean Newton correction exceeds tolerance");
         }
     }

@@ -1111,6 +1111,7 @@ impl Circuit {
             None => (None, &mut local),
         };
         ranks.certify_blocks = true;
+        ranks.reduced = false;
         ranks.rank_log = self.forensics.as_ref().map(|_| Default::default());
         let result = diagonal
             .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
@@ -1140,6 +1141,11 @@ impl Circuit {
         }
         if let Some(failure) = ranks.block_failure.take() {
             return Err(failure);
+        }
+        if ranks.reduced {
+            if let Err(reason) = &result {
+                return Err(error(format!("unverified reduced DC endpoint: {reason}")));
+            }
         }
         if terms.swept.is_some() && matches!(result, Err("unbalanced clean KCL or KVL")) {
             return Err(error("DC residual exceeds tolerance"));

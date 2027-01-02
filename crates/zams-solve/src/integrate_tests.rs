@@ -8119,3 +8119,35 @@ fn pushout_current_step_conserves_resolvable_native_charge() -> Result<()> {
     assert_eq!(one, run(8)?);
     Ok(())
 }
+
+#[test]
+fn rejected_steps_and_snapshot_replay_retain_each_pwl_corner_once() -> Result<()> {
+    for workers in [1, 4, 8] {
+        let mut sim = ladder_ramp(
+            Some(crate::ReducedPreset::Mx {
+                reference_max_step: 2.5e-7,
+            }),
+            workers,
+        )?;
+        let mark = sim.snapshot()?;
+        let run = |s: &mut Simulator| -> Result<_> {
+            let mut corners = Vec::new();
+            let mut retries = 0;
+            while s.time < 5e-6 {
+                let before = s.stats.rejected;
+                let end = s.step(5e-6)?.0.end;
+                retries += s.stats.rejected - before;
+                if s.circuit.is_corner(end) || end == 5e-6 {
+                    corners.push(end);
+                }
+            }
+            assert!(retries > 0);
+            assert_eq!(corners, [1e-6, 2e-6, 3e-6, 4e-6, 5e-6]);
+            Ok((corners, retries, s.trajectory_hash))
+        };
+        let expected = run(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(run(&mut sim)?, expected);
+    }
+    Ok(())
+}

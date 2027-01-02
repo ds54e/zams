@@ -445,3 +445,94 @@ fn weak_cells_share_reverse_bias_in_unshunted_pv_strings() {
         }
     }
 }
+
+#[test]
+fn common_rail_replicated_wires_keep_their_dc_and_ac_gain() {
+    // #2288. Each 100 ohm wire has its own resolved 1 Gohm reference.
+    let mut cards = String::from(".subckt net r n100\nRt r n0 1e9\n");
+    for i in 1..=100 {
+        cards.push_str(&format!("R{i} n{} n{i} 1\n", i - 1));
+    }
+    cards.push_str("Rload n100 0 1e9\n.ends\nV1 s 0 1 ac 1\nRs s r 1m\nX1 r o1 net\nX2 r o2 net\n");
+    for load in ["1e14", "1e15"] {
+        let weak = cards.replace("Rload n100 0 1e9", &format!("Rload n100 0 {load}"));
+        run(
+            &format!("{weak}.op"),
+            &["dc", "case.sp", "--probe", "v(o1)"],
+            4,
+        );
+    }
+    for (command, analysis) in [
+        ("dc", ".op"),
+        ("ac", ".ac lin 1 1k 1k"),
+        ("sim", ".tran 1n 10n"),
+    ] {
+        let output = run(
+            &format!("{cards}{analysis}"),
+            &[command, "case.sp", "--probe", "v(o1)"],
+            0,
+        );
+        let expected = 1e9 / (2e9 + 100. + 2e-3);
+        let mut count = 0;
+        for row in output.lines().skip(1) {
+            let gain: f64 = row
+                .split(',')
+                .nth(usize::from(command != "dc"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((gain - expected).abs() < 1e-6, "{output}");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+}
+
+#[test]
+fn isolated_secondary_differential_bias_is_reference_invariant() {
+    // An isolated auxiliary supply and load share exactly one reference.
+    for r in ["1", "10meg", "100meg", "1g"] {
+        let cards = format!(
+            "Vp pri 0 5\nRp pri 0 1k\nVs a ret 12\nRw a out 10\nRl out ret 990\nRref ret 0 {r}\n.op"
+        );
+        let rows = dc(&cards, "v(out),v(ret),i(Vs)");
+        let v = &rows[0];
+        assert!((v[0] - v[1] - 11.88).abs() < 1e-9);
+        assert!((v[2] + 0.012).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn mixed_mos_series_split_order_and_disconnected_load() {
+    let mut reference = None;
+    for split in [false, true] {
+        for reverse in [false, true] {
+            let mut cards = vec![
+                "Vdd rail 0 1".to_owned(),
+                ".model m nmos level=1 vto=0.3 kp=1n".into(),
+                "M1 w0 w240 0 0 m w=1u l=1u".into(),
+                "Rtop rail w0 2g".into(),
+            ];
+            for i in 1..=240 {
+                if split && i == 120 {
+                    cards.extend(["Ra w119 tap 0.5".into(), "Rb tap w120 0.5".into()]);
+                } else {
+                    cards.push(format!("R{i} w{} w{i} 1", i - 1));
+                }
+            }
+            if reverse {
+                cards.reverse();
+            }
+            for other in ["", "Vaux x 0 1\nRaux x y 1k\nRload y 0 1k"] {
+                let row = dc(
+                    &format!("{}\n{other}\n.op", cards.join("\n")),
+                    "v(w0),v(w240)",
+                );
+                let v = row[0][0];
+                assert!((v - row[0][1]).abs() < 1e-6);
+                assert!((0.6..0.9).contains(&v));
+                assert!((v - *reference.get_or_insert(v)).abs() < 1e-6);
+            }
+        }
+    }
+}

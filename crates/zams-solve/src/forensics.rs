@@ -33,6 +33,7 @@ pub struct RankProbe {
     pub wire: bool,
     pub unresolved_cut: bool,
     pub failure: Option<RankFailure>,
+    pub reduced: Option<(usize, f64)>,
     /// Representative original MNA coordinates, before ordering.
     pub row: usize,
     pub column: usize,

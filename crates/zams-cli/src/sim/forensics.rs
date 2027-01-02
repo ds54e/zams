@@ -223,6 +223,14 @@ fn attempts_json(report: &FailureReport) -> String {
         }
         if let RankReject(p) | RankPass(p) = &a.outcome {
             write!(out,r#","size":{},"rcond":{},"tau":{},"weak_rank":{},"weak_tie":{},"grounded":{},"wire":{},"unresolved_cut":{},"failure":{}"#,p.size,json_number(Some(p.rcond)),json_number(Some(p.tau)),p.weak_rank,p.weak_tie,p.grounded,p.wire,p.unresolved_cut,p.failure.map_or_else(||"null".into(),|f|quoted(&format!("{f:?}")))).unwrap();
+            if let Some((n, rcond)) = p.reduced {
+                write!(
+                    out,
+                    r#","reduced_size":{n},"reduced_rcond":{}"#,
+                    json_number(Some(rcond))
+                )
+                .unwrap();
+            }
             if let Some((row, col)) = &a.coordinates {
                 write!(out, r#","row":{},"column":{}"#, quoted(row), quoted(col)).unwrap();
             }

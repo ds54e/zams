@@ -23,6 +23,7 @@ mod helix;
 pub(crate) mod ldl;
 pub mod mixed_precision;
 pub(crate) mod ordering;
+pub(crate) mod passive_rank;
 mod solve_plan;
 pub mod stale_lu_gmres;
 pub mod supernodal;
@@ -446,6 +447,7 @@ pub(crate) fn verify_blocks_with_workers(
         policy,
         workers,
         None,
+        None,
     )
 }
 
@@ -463,10 +465,12 @@ impl RankProbe {
             wire: false,
             unresolved_cut: false,
             failure: Some(reason),
+            reduced: None,
         }
     }
 }
 
+pub(crate) type Certify<'a> = dyn Fn(&[(usize, usize)]) -> Option<(usize, f64)> + Sync + 'a;
 pub(crate) type RankLog = std::sync::Mutex<Vec<RankProbe>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -480,6 +484,7 @@ pub(crate) fn verify_observed(
     policy: RankPolicy,
     workers: usize,
     log: Option<&RankLog>,
+    endpoint: Option<&Certify<'_>>,
 ) -> Result<()> {
     with_verification(a, |scratch| {
         scratch.prepare(a).inspect_err(|_| {
@@ -530,6 +535,7 @@ pub(crate) fn verify_observed(
                 group,
                 lane,
                 log,
+                endpoint,
             )
         });
         scratch.trim_factors(VERIFY_ENTRIES);
@@ -548,6 +554,7 @@ fn check_blocks(
     blocks: &mut [VerificationBlock],
     scratch: &mut BlockWork,
     log: Option<&RankLog>,
+    endpoint: Option<&Certify<'_>>,
 ) -> Result<()> {
     let BlockWork {
         matching,
@@ -697,7 +704,13 @@ fn check_blocks(
         // Require strong internal branches on a forward solve. A weak
         // tie between two islands can conceal an offset on just one of
         // them even when their combined shunt is well resolved.
-        let wire = policy == RankPolicy::Strict && weak_rank && resolved_shunt(f64::EPSILON.sqrt());
+        let wire = policy == RankPolicy::Strict
+            && weak_rank
+            && (resolved_shunt(f64::EPSILON.sqrt())
+                || (weak_tie
+                    && rcond.is_finite()
+                    && rcond > 0.
+                    && passive_rank::grounded_wires(a, pairs, referenced)));
         // A weakly tied island can follow an erroneous active voltage
         // exactly, leaving no residual on the island itself. Propagate the
         // signed residual of the whole block through the equilibrated LU.
@@ -764,12 +777,27 @@ fn check_blocks(
             && policy == RankPolicy::Adjoint
             && resolved_shunt(crate::linear::rank_threshold(1));
         let inaccurate = rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT;
+        // The callback exists only on an unlimited, released DC stamp.
+        // Neither Newton nor the fallback on transformed rows can use it.
+        let reduced = if rank_loss
+            && policy == RankPolicy::Strict
+            && lu.valid
+            && rcond.is_finite()
+            && rcond > 0.
+            && !weak_tie
+            && !unresolved_cut
+            && !inaccurate
+        {
+            endpoint.and_then(|certify| certify(pairs))
+        } else {
+            None
+        };
         if let Some(log) = log {
             let failure = if !lu.valid || rcond <= 0. || !rcond.is_finite() {
                 Some(RankFailure::Pivot)
             } else if unresolved_cut && !shunted {
                 Some(RankFailure::PhysicalDrift)
-            } else if reject_rank && !shunted {
+            } else if reject_rank && !shunted && reduced.is_none() {
                 Some(RankFailure::Conditioning)
             } else {
                 inaccurate.then_some(RankFailure::BackwardError)
@@ -784,11 +812,12 @@ fn check_blocks(
                 wire,
                 unresolved_cut,
                 failure,
+                reduced,
                 row: pairs[0].0,
                 column: pairs[0].1,
             });
         }
-        if (suspect && !shunted) || inaccurate {
+        if (suspect && !shunted && reduced.is_none()) || inaccurate {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
         }
         // A failed or short-circuited verification never publishes new
