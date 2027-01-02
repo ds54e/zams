@@ -158,6 +158,28 @@ fn check_discarded_waveform(
     Ok(())
 }
 
+// Canonicalize only the selected source clause. Leave pins, parameters
+// and scalar calls alone. Active cards get full diagnostics on elaboration.
+pub(crate) fn normalize_sine_source(card: &mut String) -> bool {
+    let (name, args) = split(card);
+    if !super::function_calls(args).any(|s| s.eq_ignore_ascii_case("sine")) {
+        return false;
+    }
+    let Ok(clauses) = Clauses::parse(name, args) else {
+        return false;
+    };
+    let Some(first) = clauses.transient.first() else {
+        return false;
+    };
+    let keyword = first.split('(').next().unwrap();
+    if !keyword.eq_ignore_ascii_case("sine") {
+        return false;
+    }
+    let start = first.as_ptr() as usize - card.as_ptr() as usize;
+    card.remove(start + 3);
+    true
+}
+
 // SIN and EXP also name unary functions. Check the source fields before
 // trying a scalar parse, which would read SIN(0 -1) as subtraction.
 pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
@@ -165,6 +187,13 @@ pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
     let (name, call) = match word.find('(') {
         Some(start) => (&word[..start], Some(&word[start..])),
         None => (word, None),
+    };
+    let name = if name.eq_ignore_ascii_case("sine")
+        && (call.is_some() || fields.get(i + 1).is_some_and(|s| s.starts_with('(')))
+    {
+        "sin"
+    } else {
+        name
     };
     if !is_waveform(name) {
         return false;
@@ -203,11 +232,9 @@ pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
         return false;
     };
     // A standalone operator in sin(0 - 1) is not a positional argument.
-    // Probe syntax without recording any draws against the source's key.
-    params.len() >= 2
-        && params
-            .iter()
-            .all(|s| Expr::parse_with_seed(s, Some(DrawKey::default())).is_ok())
+    // At header normalization .func calls have not been expanded yet.
+    // Check syntax without binding functions or drawing random values.
+    params.len() >= 2 && params.iter().all(|s| Expr::check_syntax(s).is_ok())
 }
 
 fn voltage_literal(s: &str) -> Option<&str> {

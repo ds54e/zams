@@ -60,8 +60,8 @@ use crate::spectre::{
     statistics::{Trial, Variation},
 };
 pub(crate) use sources::{
-    has_pattern, is_voltage_port, positional_waveform, prefix as source_prefix, split_voltage_port,
-    voltage_port_option, Sources,
+    has_pattern, is_voltage_port, normalize_sine_source, positional_waveform,
+    prefix as source_prefix, split_voltage_port, voltage_port_option, Sources,
 };
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{

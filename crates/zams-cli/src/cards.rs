@@ -1389,6 +1389,9 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
 }
 // Normalize after continuations, before either hierarchy reader binds pins.
 pub(super) fn normalize_spice_header(card: &mut String) -> bool {
+    if card.starts_with(['v', 'V', 'i', 'I']) && card.contains('(') {
+        return crate::front::normalize_sine_source(card);
+    }
     let renamed = normalize_subckt_alias(card);
     normalize_terminals(card) || renamed
 }

@@ -11371,3 +11371,38 @@ fn output_failures_in_cosim_setup_and_scope_are_exit_six() {
         assert_eq!(out.status.code(), Some(6), "{out:?}");
     }
 }
+
+#[test]
+fn ltspice_sine_matches_sin_for_voltage_and_current_sources() {
+    let f = Fixture::new();
+    let path = f.0.join("sine.net");
+    let deck = "* LTspice netlist
+.param freq=1k
+.func twice(x) {2*x}
+V1 sine 0 SINE(0 1 {twice(freq)}) AC 1
+I1 0 out sInE (0 1m 1k)
+R1 out 0 1k
+.tran 10u 2m
+.print tran v(sine) v(out)
+.end
+";
+    let args = ["sim", "--netlist", "sine.net", "--threads", "1"];
+    fs::write(&path, deck).unwrap();
+    let waveform = f.success(&args);
+    f.success(&["compat", "sine.net"]);
+    fs::write(&path, deck.replace("SINE", "SIN").replace("sInE", "sin")).unwrap();
+    assert_eq!(waveform, f.success(&args));
+    fs::write(
+        &path,
+        deck.replace(".tran 10u 2m\n.print tran v(sine) v(out)", ".op"),
+    )
+    .unwrap();
+    f.success(&["sine.net"]);
+    fs::write(&path, deck.replace("0 1 {twice(freq)}", "0 1 1k 0 0 0 2")).unwrap();
+    let bad = f.run(&args);
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("2 to 6 finite sin parameters"),
+        "{bad:?}"
+    );
+}

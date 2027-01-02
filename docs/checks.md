@@ -209,6 +209,10 @@ LTspice supports parameter list steps, measurements, coupled coils,
 On C, L and V, `Rser` adds a series resistor. `Rpar` and `Cpar` shunt the
 external terminals. `plotwinsize=0` requests uncompressed samples.
 
+Independent voltage and current sources accept `SINE(...)` as an alias
+for `SIN(...)`, as in `V1 in 0 SINE(0 1 1k) AC 1`. Both accept two to six
+parameters. The optional LTspice cycle count is unsupported.
+
 Nodes with the `$G_` prefix are global throughout an LTspice deck.
 Explicit declarations such as `.global $G_VCC` are also accepted.
 Write absolute PWL times both inline and in waveform files. Zams rejects
