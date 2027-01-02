@@ -172,6 +172,20 @@ endmodule"#,
 
 #[test]
 fn shadowed_array_index_preserves_all_generate_drivers() {
+    for (backend, bin) in super::sv_compilers() {
+        check_shadowed_index("localparam int i=0;", backend, &bin);
+    }
+}
+
+#[test]
+fn imported_array_index_preserves_all_generate_drivers() {
+    // Xezim 0.12 binds i to the outer genvar even in unmodified SV.
+    for declaration in ["import cfg::i;", "import cfg::*;"] {
+        check_shadowed_index(declaration, "icarus", "iverilog");
+    }
+}
+
+fn check_shadowed_index(declaration: &str, backend: &str, bin: &str) {
     let b = Bench::new();
     b.put("dut.sp", "pads\nRp p 0 1k\nRq q 0 1k\n.tran 1p 12p\n.end\n");
     b.put(
@@ -180,27 +194,59 @@ fn shadowed_array_index_preserves_all_generate_drivers() {
     );
     b.put(
         "dut.sv",
-        r#"`timescale 1ps/1fs
+        &format!(
+            r#"`timescale 1ps/1fs
+package cfg; localparam int i = 0; endpackage
 import zams_norton_pkg::*;
 module sar(inout norton_net pad[0:1]);
     for (genvar i=0; i<2; i++) begin : outer
         for (genvar j=0; j<2; j++) begin : inner
-            localparam int i=0;
+            {declaration}
             assign pad[i] = norton_thv(1, 1.2, 600.0);
         end
     end
-endmodule"#,
+endmodule"#
+        ),
     );
-    for (backend, bin) in super::sv_compilers() {
-        b.recording("dut.sp", "sar", backend, &super::native(backend, &bin, &[]));
-        let mut wave = b.wave(&format!("{backend}.zwf"));
-        let g = column(&mut wave, "r(pad[0]__g)");
-        let resistance = 1.0 / g.last().unwrap();
-        assert!(
-            (resistance - 150.0).abs() < 1e-10,
-            "{backend}: {resistance}"
+    b.recording("dut.sp", "sar", backend, &super::native(backend, bin, &[]));
+    let mut wave = b.wave(&format!("{backend}.zwf"));
+    let g = column(&mut wave, "r(pad[0]__g)");
+    let resistance = 1.0 / g.last().unwrap();
+    assert!(
+        (resistance - 150.0).abs() < 1e-10,
+        "{backend} {declaration}: {resistance}"
+    );
+    assert_eq!(column(&mut wave, "r(pad[1]__g)").last(), Some(&0.0));
+}
+
+#[test]
+fn imported_generate_bound_fails_closed() {
+    let b = Bench::new();
+    b.put("dut.sp", "pad\nRp p 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#,
+    );
+    for import in ["cfg::*", "cfg::N"] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"`timescale 1ps/1fs
+package cfg; localparam int N = 2; endpackage
+import zams_norton_pkg::*;
+module sar #(parameter N=1)(inout norton_net pad);
+    if (1) begin : bank
+        import {import};
+        for (genvar i=0; i<N; i++)
+            assign pad = norton_thv(1, 1.2, 600.0);
+    end
+endmodule"#
+            ),
         );
-        assert_eq!(column(&mut wave, "r(pad[1]__g)").last(), Some(&0.0));
+        let out = b.cosim("dut.sp", &["--digital-backend", "icarus", "--no-wave"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("COSIM-UDN-DRIVER: scoped import N "), "{err}");
+        super::expect_code(out, 3);
     }
 }
 

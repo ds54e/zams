@@ -184,21 +184,39 @@ fn inside_generate_item(mut prefix: &[&str]) -> bool {
     }
 }
 
-// The slot function runs at module scope. A block constant in a loop
-// header would bind differently there, even when a module default exists.
-fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
+#[derive(Default)]
+struct LoopScope {
+    capture: bool,
+    keep_slot: bool,
+}
+
+fn check_loop_scope(
+    body: &[&str],
+    loop_body: usize,
+    assignment: usize,
+    header: &[&str],
+) -> Result<LoopScope> {
     // A block can shadow a name even with a declaration after the loop.
     use super::hierarchy::{block_ends, scope_tokens, Scope};
+    let mut scope = LoopScope::default();
     for (start, end) in block_ends(body) {
-        if !(start < at && at < end) {
+        if !(start < assignment && assignment < end) {
             continue;
         }
+        // The slot function replays the header at module scope. Inside
+        // the loop only the genvar needs to reach the slot call unchanged.
+        let names = if start < loop_body {
+            header
+        } else {
+            &header[..1]
+        };
         let block = &body[start + 1..end];
         for i in scope_tokens(block, Scope::Observe) {
             let rest = &block[i + 1..];
             let (kind, decl) = match block[i] {
                 "parameter" | "localparam" => ("parameter", &rest[..boundary(rest, &[";"])]),
                 "const" | "typedef" => ("declaration", &rest[..boundary(rest, &[";"])]),
+                "import" => ("import", &rest[..boundary(rest, &[";"])]),
                 // The enum members enter this scope alongside the type name.
                 "enum" => {
                     let ["{", members @ ..] = &rest[boundary(rest, &["{", ";"])..] else {
@@ -208,20 +226,35 @@ fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
                 }
                 _ => continue,
             };
+            scope.keep_slot |= start >= loop_body;
             for field in super::sky130::fields(decl) {
+                let wildcard = block[i] == "import" && field.ends_with(&["*"]);
                 let Some(name) = super::declared_name(field) else {
                     continue;
                 };
                 // N[2] declares N0 and N1. Match any decimal suffix so the
                 // compiler remains responsible for evaluating the range.
                 let ranged = block[i] == "enum" && matches!(field, [_, "[", ..]);
-                if let Some(name) = header.iter().map(|w| sv_name(w)).find(|&word| {
+                if let Some(name) = names.iter().copied().find(|&token| {
+                    let word = sv_name(token);
+                    if wildcard {
+                        // Only a nested scope can hide the loop's own genvar.
+                        return start > loop_body
+                            || (word != sv_name(header[0])
+                                && token.starts_with(|c: char| {
+                                    c.is_ascii_alphabetic() || matches!(c, '_' | '\\')
+                                }));
+                    }
                     word == name
                         || (ranged
                             && word
                                 .strip_prefix(name)
                                 .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit())))
                 }) {
+                    if start > loop_body {
+                        scope.capture = true;
+                        continue;
+                    }
                     return Err(
                         format!("COSIM-UDN-DRIVER: scoped {kind} {name} in generate loop").into(),
                     );
@@ -229,12 +262,13 @@ fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(scope)
 }
 
 struct GenerateLoop<'a> {
     header: &'a [&'a str],
     argument: String,
+    keep_slot: bool,
 }
 
 // A generate loop elaborates one driver per iteration, even if the pad
@@ -262,20 +296,24 @@ fn enclosing_loops<'a, 's>(
         }
         if inside_generate_item(&body[start..assignment]) {
             let header = &rest[..end];
-            check_loop_scope(body, i, header)?;
             let header = header.strip_prefix(&["genvar"]).unwrap_or(header);
             let [var, "=", ..] = header else {
                 return Err("COSIM-UDN-DRIVER: expected genvar initialization".into());
             };
             // Capture the iteration before a nested declaration hides it.
             // The pad select itself must still use the inner binding.
-            let argument = if let Err(shadow) = check_loop_scope(body, assignment, &[*var]) {
+            let scope = check_loop_scope(body, start, assignment, header)?;
+            let argument = if scope.capture {
                 let anchor = match item {
                     ["begin", ":", label, ..] => label,
                     ["begin", ..] => &item[0],
-                    _ => return Err(shadow),
+                    _ => {
+                        return Err(format!(
+                            "COSIM-UDN-DRIVER: shadowed genvar {var} needs a loop block"
+                        )
+                        .into());
+                    }
                 };
-                check_loop_scope(body, start + 1, &[*var])?;
                 let alias = format!("{driver}_gen{}", loops.len());
                 edits.push((
                     &anchor[anchor.len()..],
@@ -285,7 +323,11 @@ fn enclosing_loops<'a, 's>(
             } else {
                 (*var).to_owned()
             };
-            loops.push(GenerateLoop { header, argument });
+            loops.push(GenerateLoop {
+                header,
+                argument,
+                keep_slot: scope.keep_slot,
+            });
         }
     }
     Ok(loops)
@@ -464,10 +506,10 @@ pub(super) fn norton_net<'a>(
             replace(edits, target, lhs);
         } else {
             // Only a visible genvar separates its iterations by pad index.
-            // Keep captured genvars and those needed by other loop bounds.
+            // Keep every loop across scoped declarations and imports.
             if !loops
                 .iter()
-                .any(|g| g.header[0] != index && g.header.contains(&index))
+                .any(|g| g.keep_slot || (g.header[0] != index && g.header.contains(&index)))
             {
                 loops.retain(|g| g.argument != index);
             }
