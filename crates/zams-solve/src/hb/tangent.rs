@@ -10,13 +10,14 @@ pub(super) fn resolution_hint(needed: usize) -> String {
     }
 }
 
-/// Whether a linearization about a verified HB orbit was refused because the
-/// orbit's order cannot resolve a Jacobian entry, a device crossing or the
-/// small-signal response itself. The orbit remains valid. A port response
-/// may still be measured from finite differences of verified orbits.
+const UNRESOLVED_SWITCH: &str = "unresolved HB tangent at a switching transition";
+
+/// Whether a refused linearization can be retried by differencing verified
+/// orbits. Both difference orders can miss a switching interval detected
+/// only by the tangent's shifted phase or crossing checks.
 pub fn hb_tangent_unresolved(err: &crate::api::AmsError) -> bool {
     matches!(err, crate::api::AmsError::ProtocolViolation(s)
-        if s.starts_with("unresolved HB tangent ")
+        if (s.starts_with("unresolved HB tangent ") && s != UNRESOLVED_SWITCH)
             || s.starts_with("HB tangent harmonic truncation at "))
 }
 
@@ -411,16 +412,36 @@ impl Circuit {
     // the rest of the circuit splits its linear and nonlinear stamps.
     fn port_current_scale(&self, dx: &[Vec<Z>]) -> Vec<f64> {
         let mut scale = vec![0_f64; self.core.init.len()];
+        if self.core.rf_ports.is_empty() {
+            return scale;
+        }
+        let mut port_row = vec![false; scale.len()];
+        let mut port_peak = 0_f64;
         for port in &self.core.rf_ports {
             let current = |band: &[Z]| {
                 let v = |pin: crate::Node| band.get(pin.0).copied().unwrap_or_default();
                 (v(port.p) - v(port.n)).abs() / port.z0
             };
             let peak = current(&dx[0]) + 2. * dx[1..].iter().map(|b| current(b)).sum::<f64>();
+            port_peak = port_peak.max(peak);
             for pin in [port.p, port.n] {
-                if let Some(s) = scale.get_mut(self.residual_row(pin).0) {
+                let row = self.residual_row(pin).0;
+                if let Some(s) = scale.get_mut(row) {
+                    port_row[row] = true;
                     *s = s.max(peak);
                 }
+            }
+        }
+        // An internal stage can also balance its load. Refer those KCL
+        // rows to the peak termination current, independent of any large
+        // cancelling stamps. Keep each port's own scale, even at a null.
+        for (row, s) in scale.iter_mut().take(self.physical_unknowns()).enumerate() {
+            if !port_row[row]
+                && !self.source_branch(row)
+                && !self.core.thermal[row]
+                && !self.core.is_auxiliary_row(row)
+            {
+                *s = port_peak;
             }
         }
         scale
@@ -514,27 +535,42 @@ fn hot_tail_sample(
 ) -> (Vec<f64>, Vec<f64>) {
     let mut f = g.product(v);
     let mut q = c.product(v);
-    let max_rate = omega * (dx.len() - 1) as f64;
     for (row, bound) in scale.iter_mut().enumerate() {
         f[row] -= g0.boundary_product(row, v);
         q[row] -= c0.boundary_product(row, v);
-        *bound =
-            bound.max(hot_row_bound(g.row(row), dx) + max_rate * hot_row_bound(c.row(row), dx));
+        *bound = bound.max(hot_row_bound(
+            g.row(row),
+            c.row(row),
+            c0.row(row),
+            dx,
+            omega,
+        ));
     }
     (f, q)
 }
 
-// At a fixed pump phase, collapse the signed row for each perturbation
-// harmonic before taking its magnitude. Zero-current branches cancel even
-// when the gain and perturbation peaks occur at different phases. Bound
-// the DC offset plus the peak-to-peak swing (each AC bin has peak 2|z|).
-fn hot_row_bound(row: &[(usize, f64)], dx: &[Vec<Z>]) -> f64 {
-    let response = |band: &[Z]| {
-        row.iter()
-            .fold(Z::default(), |sum, &(j, gain)| sum + band[j] * gain)
-            .abs()
+// At each perturbation harmonic, combine flow and displacement currents
+// before taking the magnitude. Bound DC plus the peak-to-peak AC swing.
+fn hot_row_bound(
+    g: &[(usize, f64)],
+    c: &[(usize, f64)],
+    c0: &[(usize, f64)],
+    dx: &[Vec<Z>],
+    omega: f64,
+) -> f64 {
+    let max_rate = omega * (dx.len() - 1) as f64;
+    let response = |h: usize| {
+        let product = |row: &[(usize, f64)]| {
+            row.iter()
+                .fold(Z::default(), |sum, &(j, gain)| sum + dx[h][j] * gain)
+        };
+        let charge = product(c);
+        let net = product(g) + Z::new(0., omega * h as f64) * charge;
+        // d(C dx)/dt also contains (dC/dt) dx. Apply the retained
+        // bandwidth only to the variation from the frozen charge law.
+        net.abs() + max_rate * (charge - product(c0)).abs()
     };
-    response(&dx[0]) + 4. * dx[1..].iter().map(|band| response(band)).sum::<f64>()
+    response(0) + 4. * (1..dx.len()).map(response).sum::<f64>()
 }
 
 // Product between signed harmonics -K..K sees differences through 2K.
@@ -795,6 +831,13 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
             .map(|h| nodes.iter().map(|&node| coefficient(h, node)).collect())
             .collect();
         let mut stamp = crate::LocalStamp::default();
+        let unresolved = |reason| {
+            error(if dev.has_dc_discontinuity() {
+                UNRESOLVED_SWITCH
+            } else {
+                reason
+            })
+        };
         let tangent = |x: &[f64], stamp: &mut crate::LocalStamp| {
             stamp.clear(nodes.len());
             dev.evaluate(
@@ -850,7 +893,7 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                     || !estimate.is_finite()
                     || (estimate - actual).abs() > 1e-8 * peak
                 {
-                    return Err(error(
+                    return Err(unresolved(
                         "unresolved HB tangent at a device crossing or extremum",
                     ));
                 }
@@ -908,7 +951,9 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                     if !estimate.is_finite()
                         || (actual - estimate).abs() > 1e-8 * peak.max(actual.abs())
                     {
-                        return Err(error("unresolved HB tangent between verification samples"));
+                        return Err(unresolved(
+                            "unresolved HB tangent between verification samples",
+                        ));
                     }
                 }
             }

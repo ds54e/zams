@@ -202,6 +202,48 @@ fn hot_s_uses_finite_differences_when_the_tangent_tail_is_unresolved() {
     assert!((im - 0.7639).abs() < 2e-3, "{im}");
 }
 
+const HOT_S: &[&str] = &[
+    "rf",
+    "--engine",
+    "hb",
+    "--f1",
+    "1meg",
+    "--hot-s",
+    "--pin-dbm",
+    "0",
+    "--harmonics",
+];
+
+#[test]
+fn hot_s_rejects_a_switch_between_unshifted_grid_points() {
+    // At 1 V peak the switch is visible on the tangent's shifted dense
+    // mesh but absent from both unshifted difference grids.
+    let deck = "Narrow switching interval
+P1 in 0 port=1 z0=125
+P2 out 0 port=2 z0=125
+B1 0 out I=0.008*v(in)+0.072*if(abs(v(in)-0.999999855)<1.35e-7,1,0)*(v(in)-v(out))
+.end";
+    let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
+    assert!(
+        err.contains("unresolved HB tangent at a switching transition"),
+        "{err}"
+    );
+}
+
+#[test]
+fn hot_s_resolves_a_balanced_internal_stage() {
+    let deck = "Resistively loaded feedforward stage
+P1 in 0 port=1 z0=125
+P2 out 0 port=2 z0=125
+B1 0 mid I=0.008*v(in)+8e-12*v(in)*v(in)
+Rmid mid 0 125
+Gout 0 out mid 0 0.008
+.end";
+    let csv = success(deck, &[HOT_S, &["1"]].concat());
+    // The quadratic term mixes the probe only to DC and the second harmonic.
+    assert!((rows(&csv)[0][6] - 2.).abs() < 1e-8, "{csv}");
+}
+
 #[test]
 fn hot_s_rejects_a_step_converged_but_harmonically_truncated_derivative() {
     // The pump has v(in) == v(out). The linearized output conductance
@@ -211,20 +253,9 @@ P1 in 0 port=1 z0=125
 P2 out 0 port=2 z0=125
 B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
 .end";
-    let args = [
-        "rf",
-        "--engine",
-        "hb",
-        "--f1",
-        "1meg",
-        "--hot-s",
-        "--pin-dbm",
-        "0",
-        "--harmonics",
-    ];
-    let err = refusal(deck, &[&args[..], &["1"]].concat(), 4);
+    let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
     assert!(err.contains("harmonic order"), "{err}");
-    let csv = success(deck, &[&args[..], &["9"]].concat());
+    let csv = success(deck, &[HOT_S, &["9"]].concat());
     let row = &rows(&csv)[0];
     assert!((row[8] + row[16] - 1.00502515735).abs() < 1e-8, "{csv}");
 
@@ -243,13 +274,18 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
         &fifth.replace("I=", "I=4*v(out)+"),
         "Ecopy copy 0 out 0 1\nGnull out 0 copy 0 4",
     );
-    for deck in [&fifth, &copy, &split] {
-        let err = refusal(deck, &[&args[..], &["1"]].concat(), 4);
+    // The mirrored capacitor current cancels across flow and charge.
+    let mirror = with_card(
+        &fifth,
+        "Cnull out sense 1u\nVsense sense 0 0\nFnull 0 out Vsense 1",
+    );
+    for deck in [&fifth, &copy, &split, &mirror] {
+        let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
         assert!(
             err.contains("harmonic order") && err.contains("harmonic 4"),
             "{err}"
         );
-        let csv = success(deck, &[&args[..], &["31"]].concat());
+        let csv = success(deck, &[HOT_S, &["31"]].concat());
         assert!((rows(&csv)[0][8] - 1.006430885).abs() < 1e-8, "{csv}");
     }
 }
