@@ -690,13 +690,22 @@ impl GmresWorkspace {
         }
         // Reserve the wider direct solve for verifying a proposed small
         // correction. If it exposes a large update, withhold certification.
-        if n <= 128 || n <= 512 && small {
+        // Cap the explicit map at 2^22 entries. Above the small-system
+        // budget form it only for a converged Krylov candidate.
+        if n <= 128 || small && (n <= 512 || n <= 2048 && defect <= target) {
             let mut a = Matrix::new(n);
             let mut unit = vec![0.; n];
             for j in 0..n {
                 unit[j] = 1.;
                 apply(&unit, &mut self.product);
                 unit[j] = 0.;
+                // An exactly empty column of I-Phi is a unit multiplier
+                // in the sampled map, even if the drift misses this mode.
+                if self.product.iter().all(|&v| v == 0.) {
+                    return Err(crate::api::AmsError::FloquetUnresolved(format!(
+                        "UNDECIDABLE neutral shooting direction at column {j}"
+                    )));
+                }
                 for (i, &v) in self.product.iter().enumerate() {
                     a.add(i, j, v);
                 }
@@ -704,7 +713,17 @@ impl GmresWorkspace {
             let (dx, _) = crate::linear::solve(&a, b, &crate::linear::Backend::Auto)?;
             let mut residual = a.product(&dx);
             axpy(&mut residual, -1., b);
-            if norm(&residual) <= target && (!small || dx.iter().all(|d| d.abs() <= 1.)) {
+            // In a slow mode the small drift can be many digits below
+            // the cancelling terms of an algebraic row. Bound the direct
+            // product's rounding locally, never by another row's scale.
+            let verified = norm(&residual) <= target
+                || residual.iter().enumerate().all(|(i, r)| {
+                    let row = a.row(i);
+                    let terms = row.iter().map(|&(j, v)| (v * dx[j]).abs()).sum::<f64>();
+                    let rounding = (row.len() + 1) as f64 * f64::EPSILON * terms;
+                    rounding.is_finite() && r.abs() <= rtol * b[i].abs() + rounding
+                });
+            if verified && (!small || dx.iter().all(|d| d.abs() <= 1.)) {
                 self.x = dx;
                 return Ok((&self.x, true));
             }
