@@ -10789,6 +10789,31 @@ fn startup_failure_preserves_campaign_manifest() {
 }
 
 #[test]
+fn missing_spiceinit_operand_preserves_merge_manifest() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("camp")).unwrap();
+    let manifest = "camp/campaign.json";
+    fs::write(f.0.join(manifest), "original").unwrap();
+    let out = f.run(&[
+        "--spiceinit",
+        "--json",
+        "study",
+        "mc",
+        "--merge-shards",
+        "camp",
+        "-o",
+        manifest,
+    ]);
+    assert_eq!(fs::read(f.0.join(manifest)).unwrap(), b"original");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["command"].string(), "study");
+    let diagnostic = &report["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert!(diagnostic["message"].string().contains("--spiceinit"));
+}
+
+#[test]
 fn merge_shards_preserves_campaign_manifest() {
     let f = Fixture::new();
     fs::create_dir(f.0.join("camp")).unwrap();
@@ -10831,6 +10856,23 @@ fn merge_shards_protects_manifests_from_file_and_parent_operands() {
                 "{out:?}"
             );
         }
+    }
+}
+
+#[test]
+fn op_profile_cannot_share_a_report_destination() {
+    let f = Fixture::new();
+    fs::write(f.0.join("op.sp"), "OP\nV1 in 0 1\nR1 in 0 1k\n.end\n").unwrap();
+    for (profile, report) in [
+        ("--profile=out.json", "out.json"),
+        ("--profile=./out.csv", "out.csv"),
+    ] {
+        let out = f.run(&["op", "op.sp", profile, "-o", report, "--json"]);
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
+        assert!(!f.0.join(report).exists());
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "OUTPUT");
+        assert!(doc["artifacts"].array().is_empty());
     }
 }
 
@@ -11080,6 +11122,40 @@ fn study_output_preflight_identifies_missing_corner_deck() {
 }
 
 #[test]
+fn study_output_preflight_identifies_deferred_corner_errors() {
+    let f = Fixture::new();
+    for (cards, cause) in [
+        (".if 1\nX1 in 0 missing_cell\n.endif", "missing_cell"),
+        (
+            ".subckt bad a a\n.ends\n.if 1\nR1 in 0 1k\n.endif",
+            "duplicate formal pin",
+        ),
+    ] {
+        fs::write(
+            f.0.join("bad.sp"),
+            format!("corner\nV1 in 0 1\n{cards}\n.tran 1n 4n\n.end\n"),
+        )
+        .unwrap();
+        let out = f.run(&[
+            "study",
+            "sim",
+            "--corner",
+            "ss=bad.sp",
+            "--raw-out",
+            "ss.raw",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let diagnostic = &report["diagnostics"].array()[0];
+        assert_eq!(diagnostic["code"].string(), "INPUT");
+        assert_eq!(diagnostic["corner"].string(), "ss");
+        assert!(diagnostic["message"].string().contains(cause));
+        assert!(!f.0.join("ss.raw").exists());
+    }
+}
+
+#[test]
 fn study_op_probe_errors_identify_the_corner_with_and_without_pruning() {
     let f = Fixture::new();
     fs::write(
@@ -11110,6 +11186,34 @@ fn study_op_probe_errors_identify_the_corner_with_and_without_pruning() {
         assert_eq!(d["corner"].string(), "a");
         assert!(d["message"].string().contains("zz"));
     }
+}
+
+#[test]
+fn study_pss_unknown_probe_is_an_input_error() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nVctrl in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 2u\n.end\n",
+    )
+    .unwrap();
+    let out = f.run(&[
+        "study",
+        "pss",
+        "--corner",
+        "tt=rc.sp",
+        "--vctrl",
+        "1,2",
+        "--probe",
+        "v(missing)",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let diagnostic = &report["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "INPUT");
+    let message = diagnostic["message"].string();
+    assert!(message.contains("corner tt") && message.contains("Vctrl=1 V"));
+    assert!(message.contains("v(missing)"));
 }
 
 #[test]

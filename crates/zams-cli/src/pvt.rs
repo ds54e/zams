@@ -486,6 +486,15 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     let mut inputs = BTreeSet::new();
     let mut missing = BTreeSet::new();
     for corner in corners {
+        let input_error = |e: Box<dyn std::error::Error>| {
+            // Report collisions already carry an output error.
+            let e = if e.is::<crate::outcome::CliError>() {
+                e
+            } else {
+                crate::outcome::input_source(e)
+            };
+            crate::outcome::corner_error(&corner.name, e)
+        };
         // Select the same transient sweep as the child. Other Spectre
         // analyses can have independent axes in the same corner file.
         let mut cards = crate::cards::Cards::load_with_line_meters(
@@ -494,15 +503,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             Some("tran"),
             false,
         )
-        .map_err(|e| {
-            // Report collisions already carry an output error.
-            let e = if e.is::<crate::outcome::CliError>() {
-                e
-            } else {
-                crate::outcome::input_source(e)
-            };
-            crate::outcome::corner_error(&corner.name, e)
-        })?;
+        .map_err(input_error)?;
         let mut flags = BTreeMap::new();
         for (key, value) in &corner.options {
             if matches!(key.as_str(), "--temp" | "--set" | "--osdi") {
@@ -537,12 +538,14 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                 .map(crate::integer)
                 .transpose()?
                 .unwrap_or(0);
-            let template = crate::front::Template::new(&cards, seed)?;
+            let template = crate::front::Template::new(&cards, seed).map_err(input_error)?;
             if let Some(path) = flight {
                 outputs.flight_records(Path::new(path), template.point_count())?;
             }
             for index in 0..template.point_count() {
-                let (deck, _, _, _, _, _, rf, ..) = template.elaborate(index, &mut inputs)?;
+                let (deck, _, _, _, _, _, rf, ..) = template
+                    .elaborate(index, &mut inputs)
+                    .map_err(input_error)?;
                 for instance in rf.nports {
                     match zams_api::clean_canonicalize(&instance.file) {
                         Ok(path) => {

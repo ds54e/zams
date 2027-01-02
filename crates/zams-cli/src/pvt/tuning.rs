@@ -153,9 +153,15 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         let mut meshes = Vec::with_capacity(volts.len());
         for &v in &volts {
             deck.set_dc_source(&source, v)?;
-            let (orbit, probe) = options
-                .shoot(&deck)
-                .map_err(|e| outcome::execution(format!("Vctrl={v} V: {e}")))?;
+            let (orbit, probe) = options.shoot(&deck).map_err(|e| {
+                // Shooting validates the circuit and probe before solving.
+                let exit = if e.is::<outcome::CliError>() || e.is::<outcome::CodedError>() {
+                    outcome::classify(e.as_ref())
+                } else {
+                    Exit::Exec
+                };
+                exit.error(format!("Vctrl={v} V: {e}"))
+            })?;
             meshes.push(orbit.samples().count() / 2);
             coarse.push(orbit.coarse_period.recip());
             fine.push(orbit.period.recip());

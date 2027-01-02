@@ -48,17 +48,20 @@ fn presentation(command: &str, flag: &str) -> bool {
 // Capture can run before startup succeeds. Keep original indices for operands
 // while looking past the same leading options that dispatch consumes.
 fn command_words(args: &[String]) -> impl Iterator<Item = (usize, &String)> {
-    let mut words = args.iter().enumerate().filter(|(_, s)| *s != "--json");
+    let mut words = args.iter().enumerate();
     let first = loop {
         match words.next() {
             Some((_, s)) if s == "--spiceinit" => {
+                // Even a rejected operand such as --json occupies this slot.
                 words.next();
             }
-            Some((_, s)) if s == "--ngspice-compat" => continue,
+            Some((_, s)) if matches!(s.as_str(), "--ngspice-compat" | "--json") => continue,
             word => break word,
         }
     };
-    first.into_iter().chain(words)
+    first
+        .into_iter()
+        .chain(words.filter(|(_, s)| *s != "--json"))
 }
 
 pub(crate) fn command_name(args: &[String]) -> &str {
@@ -1054,7 +1057,7 @@ pub fn finish(command: &str, args: &[String]) -> String {
     // deck operand, skipping the output paths themselves. With no operands
     // a usage diagnostic can still replace a stale report.
     if exit == Exit::Usage && outcome::report().json_files.iter().any(|p| p.exists()) {
-        let mut words = args.iter().filter(|a| *a != "--json").skip(1);
+        let mut words = command_words(args).skip(1).map(|(_, arg)| arg);
         while let Some(arg) = words.next() {
             if presentation(command, arg) {
                 words.next();

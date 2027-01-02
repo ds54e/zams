@@ -28,6 +28,17 @@ impl Destination {
                 "--profile requires a new file: {value}"
             )));
         }
+        // Presentation options have already been removed from the solver flags.
+        if outcome::json() {
+            let report = outcome::report();
+            let reserved = report
+                .json_files
+                .iter()
+                .chain(&report.csv_files)
+                .map(|p| crate::sim::output_collision_key(p))
+                .collect();
+            crate::sim::check_destination(&path, &reserved)?;
+        }
         Ok(Self::File(path))
     }
 
