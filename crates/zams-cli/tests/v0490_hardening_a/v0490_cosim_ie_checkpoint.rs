@@ -481,7 +481,7 @@ fn valid_xwf2_with_wrong_schema_or_samples_fails_even_without_output() {
 fn save_never_clobbers_an_existing_or_concurrently_created_checkpoint() {
     let b = fixture();
     let original = save_image(&b, "20");
-    simulate(&b, "1", &["--save-at", "10ps", "--save-state", "image"], 2);
+    simulate(&b, "1", &["--save-at", "10ps", "--save-state", "image"], 6);
     assert_eq!(b.read("image"), original);
     // The DUT creates the file after destination preflight and before the cut.
     b.put(
@@ -525,7 +525,7 @@ fn only_the_leaf_must_be_link_free_for_save_and_restore() {
     for name in ["image", "absent"] {
         let path = format!("alias/link-{name}");
         symlink(name, b.0.join(&path)).unwrap();
-        simulate(&b, "1", &["--save-at", "10ps", "--save-state", &path], 2);
+        simulate(&b, "1", &["--save-at", "10ps", "--save-state", &path], 6);
         for sync in ["auto", "sv"] {
             let out = simulate(&b, "1", &["--sync", sync, "--restart", &path], 3);
             let err = String::from_utf8_lossy(&out.stderr);

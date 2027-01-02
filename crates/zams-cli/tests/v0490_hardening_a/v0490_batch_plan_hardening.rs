@@ -60,6 +60,36 @@ impl Case {
         stdout
     }
 
+    // Check each attestation against this invocation's files before comparing
+    // the rest of result/3 byte for byte. Paths vary by destination and a live
+    // parallel ledger appends chunks in completion order. Canonical merges
+    // still have to reproduce the serial files themselves below.
+    fn campaign_result(&self, dir: &str, stdout: impl AsRef<[u8]>) -> String {
+        let text = std::str::from_utf8(stdout.as_ref()).unwrap();
+        let doc = json::parse(text);
+        let entries = doc["artifacts"].array();
+        let files = ["campaign.json", "trials.zlg", "report.csv", "report.json"];
+        assert_eq!(entries.len(), files.len());
+        for (entry, file) in entries.iter().zip(files) {
+            let relative = std::path::Path::new(dir).join(file);
+            assert_eq!(std::path::Path::new(entry["path"].string()), relative);
+            let path = self.0.join(relative);
+            assert_eq!(entry["format"].string(), path.extension().unwrap());
+            assert_eq!(
+                entry["bytes"].number(),
+                path.metadata().unwrap().len() as f64
+            );
+            assert_eq!(
+                entry["sha256"].string(),
+                zams_cli::pdk_install::sha256_file(&path).unwrap()
+            );
+            assert!(matches!(entry["complete"], json::Json::True));
+        }
+        let (body, artifacts) = text.rsplit_once(r#""artifacts":["#).unwrap();
+        let (_, tail) = artifacts.split_once(']').unwrap();
+        format!(r#"{body}"artifacts":[]{tail}"#)
+    }
+
     fn reject(&self, args: &[&str], code: i32, reason: &str) {
         let text = self.run(args, code);
         assert!(
@@ -562,7 +592,10 @@ R1 out 0 1k
     };
     let one = run("1", "serial");
     let four = run("4", "parallel");
-    same_report(&one, &four);
+    same_report(
+        &c.campaign_result("serial", &one),
+        &c.campaign_result("parallel", &four),
+    );
     for file in ["report.json", "report.csv", "campaign.json"] {
         assert_eq!(
             c.read(&format!("serial/{file}")),
@@ -1006,7 +1039,7 @@ fn study_mc_10000_trials_merge_one_and_four_shards_bit_for_bit() {
         let overall = &doc["summary"]["overall"];
         assert_eq!(overall["passed"].number(), 10_000.);
         assert_eq!(overall["metrics"].array()[0]["count"].number(), 10_000.);
-        report
+        c.campaign_result(&dir, report)
     };
     assert_eq!(merge(1), merge(4));
     for file in ["trials.zlg", "report.json", "report.csv"] {
@@ -1037,7 +1070,7 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
             0,
         )
     };
-    let full = run("full", "1", &[]);
+    let full = c.campaign_result("full", run("full", "1", &[]));
     for m in [1, 3, 4, 10] {
         let root = format!("parts-{m}");
         let mut files = Vec::new();
@@ -1073,7 +1106,7 @@ fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
         } else {
             args.push(&root);
         }
-        assert_eq!(c.run(&args, 0), full);
+        assert_eq!(c.campaign_result(&dir, c.run(&args, 0)), full);
         // Serial full and canonical merged ledgers must match down to the
         // padded trial words, frame indices, checksums and fingerprint.
         for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
@@ -1172,11 +1205,11 @@ fn campaign_shards_reproduce_failed_checks_after_removing_inputs() {
             code,
         )
     };
-    let full = trial("full", &[], 1);
+    let full = c.campaign_result("full", trial("full", &[], 1));
     trial("p", &["--shard", "1/2"], 0);
     trial("q", &["--shard", "2/2"], 0);
     fs::remove_file(c.0.join("draws.sp")).unwrap();
-    assert_eq!(invoke(&["--merge-shards", "q", "p"], 1), full);
+    assert_eq!(invoke(&["--merge-shards", "q", "p"], 1), full.as_bytes());
 }
 
 // Compare against a fresh serial run. Shard capture succeeds even when the
@@ -1207,7 +1240,10 @@ fn compare_shards(c: &Case, name: &str, options: &[&str], code: i32) -> json::Js
         );
     }
     let out = format!("{name}-merged");
-    assert_eq!(run(&out, &["--merge-shards", &root], code), full);
+    assert_eq!(
+        c.campaign_result(&out, run(&out, &["--merge-shards", &root], code)),
+        c.campaign_result(name, &full)
+    );
     for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
         assert!(
             fs::read(c.0.join(&out).join(file)).unwrap()

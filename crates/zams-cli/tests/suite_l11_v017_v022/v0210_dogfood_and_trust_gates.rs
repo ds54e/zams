@@ -812,7 +812,7 @@ Bx x 0 I=-1*v(clk)*v(x)\n.tran 1n 1u\n.end\n",
     );
     for args in [
         "pss --netlist a.sp --period 1u --probe v(n1)",
-        "pss --pac --netlist a.sp --period 1u --frequency 1meg --probe v(n1)",
+        "pss --pac --source Vin --netlist a.sp --period 1u --frequency 1meg --probe v(n1)",
         "pss --pnoise --netlist a.sp --period 1u --frequency 1k --probe v(n1)",
     ] {
         let out = run(&lad17, args);
