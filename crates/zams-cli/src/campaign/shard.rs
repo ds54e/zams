@@ -139,6 +139,7 @@ impl Shard {
         ledger.verify_inputs_unchanged()?;
         crate::publish::write_atomic_synced(&dir.join("shard.json"), doc.as_bytes())
             .map_err(outcome::output)?;
+        record_artifacts(&ledger, &["shard.json"])?;
         ledger.close().map_err(outcome::output)?;
         if outcome::json() {
             writeln!(outcome::stdout(), "{doc}")?;

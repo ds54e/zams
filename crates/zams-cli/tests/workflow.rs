@@ -10715,3 +10715,115 @@ fn diagnostics_distinguish_source_columns_from_unlocated_time_options() {
     assert!(matches!(d["line"], json::Json::Null));
     assert!(!String::from_utf8_lossy(&run.stderr).contains(":0:"));
 }
+
+fn verify_artifacts(f: &Fixture, output: &str, names: &[&str]) {
+    let report = json::parse(output);
+    let entries = report["artifacts"].array();
+    assert_eq!(entries.len(), names.len(), "{entries:?}");
+    for name in names {
+        let path = zams_api::clean_canonicalize(&f.0.join(name)).unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| zams_api::clean_canonicalize(&f.0.join(e["path"].string())).unwrap() == path)
+            .unwrap_or_else(|| panic!("missing {name} in {entries:?}"));
+        assert_eq!(entry["format"].string(), path.extension().unwrap());
+        assert_eq!(
+            entry["bytes"].number(),
+            path.metadata().unwrap().len() as f64
+        );
+        assert_eq!(
+            entry["sha256"].string(),
+            zams_cli::pdk_install::sha256_file(&path).unwrap()
+        );
+        assert!(matches!(entry["complete"], json::Json::True));
+    }
+}
+
+#[test]
+fn campaign_and_profile_artifacts_match_published_files() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 2u\n.dc V1 0 1 0.5\n.end\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "study",
+        "mc",
+        "--netlist",
+        "rc.sp",
+        "--analysis",
+        "dc",
+        "--probe",
+        "v(out)",
+        "--runs",
+        "4",
+        "--seed",
+        "1",
+        "--campaign",
+        "camp",
+        "--json",
+    ];
+    for resume in [false, true] {
+        if resume {
+            args.push("--resume");
+        }
+        verify_artifacts(
+            &f,
+            &f.success(&args),
+            &[
+                "camp/campaign.json",
+                "camp/trials.zlg",
+                "camp/report.csv",
+                "camp/report.json",
+            ],
+        );
+    }
+    verify_artifacts(
+        &f,
+        &f.success(&[
+            "sim",
+            "rc.sp",
+            "--profile=prof.json",
+            "--raw-out",
+            "z.raw",
+            "--json",
+        ]),
+        &["prof.json", "z.raw"],
+    );
+}
+
+#[test]
+fn cosim_saved_checkpoint_has_its_own_digest() {
+    if ["iverilog", "vvp"]
+        .iter()
+        .any(|tool| Command::new(tool).arg("-V").output().is_err())
+    {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("dut.sp"),
+        "plant\nVdd vdd 0 1\nRq q 0 1k\n.tran 1p 50p\n.end\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("dut.sv"), "`timescale 1ps/1ps\nmodule dut(output reg q); initial begin q = 0; #20 q = 1; end endmodule\n").unwrap();
+    fs::write(f.0.join("map.json"), r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#).unwrap();
+    let out = f.success(&[
+        "cosim",
+        "dut.sp",
+        "dut.sv",
+        "--top",
+        "dut",
+        "--connect",
+        "map.json",
+        "--digital-backend",
+        "icarus",
+        "--save-state",
+        "co.ckp",
+        "--save-at",
+        "20ps",
+        "--json",
+    ]);
+    verify_artifacts(&f, &out, &["cosim.zwf", "cosim.events", "co.ckp"]);
+}

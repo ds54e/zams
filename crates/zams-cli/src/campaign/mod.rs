@@ -342,6 +342,10 @@ impl Campaign {
         self.writer.append(*point, point_index, chunk_id, trials)
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn verify_inputs_unchanged(&self) -> Result<()> {
         for (path, expected) in &self.inputs {
             fingerprint::verify_input(path, expected)?;

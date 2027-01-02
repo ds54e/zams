@@ -842,11 +842,22 @@ impl Recipe {
     }
 }
 
+// Hash the flushed state and the files published by this invocation while
+// the campaign lock still excludes other writers, including on resume.
+fn record_artifacts(ledger: &Campaign, published: &[&str]) -> Result<()> {
+    for name in ["campaign.json", "trials.zlg"].iter().chain(published) {
+        let path = ledger.directory().join(name);
+        crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)?;
+    }
+    Ok(())
+}
+
 fn publish(mut ledger: Option<Campaign>, (csv, json, reason): Report) -> Result<()> {
     if let Some(ledger) = &mut ledger {
         ledger
             .publish_reports(&csv, &json)
             .map_err(crate::outcome::output)?;
+        record_artifacts(ledger, &["report.csv", "report.json"])?;
     }
     if crate::outcome::json() {
         writeln!(crate::outcome::stdout(), "{json}")?;

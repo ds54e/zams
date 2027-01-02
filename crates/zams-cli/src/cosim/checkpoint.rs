@@ -556,7 +556,7 @@ impl Staged {
         // Keep the solver state and journal independent of the recording layout.
         self.out.write_all(self.observe_sha256.as_bytes())?;
         seal_and_publish(self.out, &image, &save.path)?;
-        Ok(())
+        crate::outcome::artifact(&save.path, &save.path, true)
     }
 }
 

@@ -40,6 +40,7 @@ impl Destination {
                 let file = stage.0.join("profile.json");
                 fs::write(&file, format!("{record}\n"))?;
                 zams_cli::publish::create_no_clobber(&file, &path)?;
+                outcome::artifact(&path, &path, true)?;
             }
         }
         Ok(())
