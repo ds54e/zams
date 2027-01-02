@@ -1533,6 +1533,29 @@ mod policy {
         D1 out 0 dd
         .model dd d is=1e-12";
 
+    #[test]
+    fn envelope_turn_off_clamps_the_source_and_preserves_charge() -> Result<()> {
+        let deck = "Vin in 0 SIN(1 0.1 1meg)
+            R1 in out 1k
+            C1 out 0 1n
+            M1 out in 0 0 nm w=1u l=1u
+            .model nm nmos level=1 vto=2 kp=100u";
+        let (c, points) = on_workers(
+            deck,
+            |c| c.hb_envelope(1e6, 3, 2e-6, &[1., 0., 0.]),
+            |points| points.iter().flat_map(|p| bits(&p.harmonics)).collect(),
+        )?;
+        let input = c.node("in").unwrap().0;
+        let output = c.node("out").unwrap().0;
+        for point in &points[1..] {
+            assert!(point.harmonics[1..]
+                .iter()
+                .all(|b| b[input] == Z::default()));
+            assert!(point.harmonics[1][output].abs() > 0.);
+        }
+        Ok(())
+    }
+
     // Issue 2266. The divider carries DC only, so its AC is pure rounding.
     #[test]
     fn envelope_and_two_tone_hb_ignore_rounding_on_a_dc_only_divider() -> Result<()> {

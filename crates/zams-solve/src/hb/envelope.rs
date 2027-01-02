@@ -105,6 +105,48 @@ pub(super) struct Step<'a> {
 }
 
 impl Step<'_> {
+    fn solve_point(
+        &self,
+        gain: f64,
+        blocks: &mut Blocks,
+        scratch: &mut HbGmresScratch,
+    ) -> Result<Spectrum> {
+        let x = self.newton_into(self.previous.to_vec(), gain, blocks, scratch)?;
+        // Once the carrier is off, the last digits of a decaying response
+        // can survive in the spectrum but disappear in the biased samples.
+        // Try an exact DC solution only at the voltage roundoff floor.
+        // The full BDF residual must still close with the unchanged charge
+        // history, and the independent grid checks the returned spectrum.
+        let c = &self.driven.system.workers[0];
+        if gain == 0.
+            && self
+                .driven
+                .devices
+                .nonlinear_inputs
+                .iter()
+                .any(|&j| x[1..].iter().any(|band| band[j] != Z::default()))
+            && x[0].iter().enumerate().all(|(j, bias)| {
+                c.source_branch(j)
+                    || 2. * x[1..].iter().map(|b| b[j].abs()).sum::<f64>()
+                        <= 32. * f64::EPSILON * bias.re.abs()
+            })
+        {
+            let mut dc = x.clone();
+            for band in &mut dc[1..] {
+                band.fill(Z::default());
+            }
+            let mut grid = PhaseGrid::default();
+            if self
+                .newton_sample(&dc, gain, SampleMode::Newton, &mut grid)?
+                .converged
+            {
+                scratch.matvec.grid.charge = grid.charge;
+                return Ok(dc);
+            }
+        }
+        Ok(x)
+    }
+
     #[cfg(test)]
     fn evaluate(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<(Evaluation, Samples)> {
         let mut grid = PhaseGrid::default();
@@ -281,10 +323,11 @@ impl Step<'_> {
 impl HbNewton for Step<'_> {
     type Gain = f64;
 
-    fn dc_rails(&self) -> Vec<usize> {
-        // The slow derivative changes charge rows only. Fixed voltage
-        // constraints still have exactly zero AC at every envelope point.
-        self.driven.dc_rails()
+    fn ac_zeros(&self, gain: f64) -> Vec<usize> {
+        // At turn-off the ideal carrier sources become DC rails. Only
+        // homogeneous algebraic rows propagate zeros, so stored charge
+        // can still drive ring-down through the BDF history.
+        self.driven.ac_zeros(gain)
     }
 
     fn newton_sample(
@@ -497,7 +540,7 @@ impl Circuit {
                 alpha: 3. * inv_two_dt,
                 beta: inv_two_dt,
             };
-            let x = step.newton_into(step.previous.to_vec(), gain, &mut blocks, &mut scratch)?;
+            let x = step.solve_point(gain, &mut blocks, &mut scratch)?;
             if let Some(history) = &mut check {
                 let verify = Step { history, ..step };
                 verify.verify_into(&x, gain, n, &mut fine)?;

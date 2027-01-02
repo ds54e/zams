@@ -556,8 +556,8 @@ impl Circuit {
                     seed,
                     &mut blocks,
                     &mut scratch,
-                    Some(&mut solver),
-                    corrections.as_mut(),
+                    (Some(&mut solver), corrections.as_mut()),
+                    driven.dc_rails(),
                     sample,
                 )?
             } else {

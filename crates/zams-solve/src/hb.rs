@@ -2453,7 +2453,7 @@ fn project_zeros(x: &mut [Vec<Z>], columns: &[usize]) -> bool {
 trait HbNewton {
     type Gain: Copy;
 
-    fn dc_rails(&self) -> Vec<usize> {
+    fn ac_zeros(&self, _gain: Self::Gain) -> Vec<usize> {
         Vec::new()
     }
 
@@ -2517,8 +2517,8 @@ trait HbNewton {
             x,
             blocks,
             scratch,
-            solver.as_mut(),
-            None,
+            (solver.as_mut(), None),
+            self.ac_zeros(amplitude),
             |x, mode, grid| self.newton_sample(x, amplitude, mode, grid),
         )
     }
@@ -2528,8 +2528,11 @@ trait HbNewton {
         mut x: Spectrum,
         blocks: &mut Blocks,
         scratch: &mut HbGmresScratch,
-        mut solver: Option<&mut GcroDr>,
-        mut sweep: Option<&mut coupled_gcrodr::SweepCorrections>,
+        recycling: (
+            Option<&mut GcroDr>,
+            Option<&mut coupled_gcrodr::SweepCorrections>,
+        ),
+        rails: Vec<usize>,
         sample: impl Fn(&[Vec<Z>], SampleMode, &mut PhaseGrid) -> Result<NewtonSample>,
     ) -> Result<Spectrum> {
         // A one-term KCL requires zero current at every harmonic. An
@@ -2537,7 +2540,7 @@ trait HbNewton {
         // Keep both the seed and damped corrections in the constraint space.
         let open = self.open_currents();
         let dc_open = self.dc_open_currents();
-        let rails = self.dc_rails();
+        let (mut solver, mut sweep) = recycling;
         let project = |x: &mut [Vec<Z>]| {
             let changed = project_zeros(x, &open);
             let changed = project_zeros(&mut x[..1], &dc_open) || changed;
@@ -2624,17 +2627,21 @@ impl DrivenSystem {
             converged,
         })
     }
+
+    fn dc_rails(&self) -> Vec<usize> {
+        self.ac_zeros(1.)
+    }
 }
 
 impl HbNewton for DrivenSystem {
     type Gain = f64;
 
-    fn dc_rails(&self) -> Vec<usize> {
+    fn ac_zeros(&self, gain: f64) -> Vec<usize> {
         let system = &self.system;
         self.devices.fixed_ac_zeros(
             &system.workers[0],
             &self.jacobian,
-            &system.drive,
+            if gain == 0. { &[] } else { &system.drive },
             &system.waves,
             |row| {
                 system

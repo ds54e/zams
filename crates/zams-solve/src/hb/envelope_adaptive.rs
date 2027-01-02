@@ -324,7 +324,7 @@ impl Circuit {
             };
             let value = gain.value(end);
             let trial = step
-                .newton(previous.clone(), value, &mut blocks)
+                .solve_point(value, &mut blocks, &mut HbGmresScratch::default())
                 .and_then(|x| {
                     let stencil = step.defect_stencil(
                         &trace.times,
