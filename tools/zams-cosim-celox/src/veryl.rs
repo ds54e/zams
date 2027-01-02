@@ -388,10 +388,19 @@ fn local_signals<'a, 's>(
     tokens
         .windows(3)
         .take_while(|w| !component_start(w) && w[0].text != "package")
-        .filter_map(|w| match (w[0].text, w[1].text, w[2].text) {
-            (kind @ ("var" | "let" | "inst"), _, _) => Some((w[1], kind)),
-            (_, ":", kind @ ("input" | "output" | "inout" | "modport" | "interface")) => {
-                Some((w[0], kind))
+        .enumerate()
+        .filter_map(|(i, w)| match (w[0].text, w[1].text) {
+            (kind @ ("var" | "let" | "inst"), _) => Some((w[1], kind)),
+            (_, ":") => {
+                // A clock domain can precede an interface. Trivia can
+                // separate the quote from the domain identifier.
+                let kind = match w[2].text {
+                    "'" => tokens.get(i + 4)?.text,
+                    domain if domain.starts_with('\'') => tokens.get(i + 3)?.text,
+                    kind => kind,
+                };
+                matches!(kind, "input" | "output" | "inout" | "modport" | "interface")
+                    .then_some((w[0], kind))
             }
             _ => None,
         })
@@ -496,4 +505,27 @@ pub(super) fn mark_template(texts: &mut [(String, &Path)], module: &str) -> bool
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_domain_does_not_hide_interface_ports() {
+        for port in [
+            "bus: 'clk interface",
+            "bus: 'clk modport Bus::consumer",
+            "bus: ' clk interface",
+            "bus: 'r#type interface",
+        ] {
+            let text = format!("module Consumer (\n    {port},\n) {{}}");
+            let sources = [(text, Path::new("bus.veryl"))];
+            let err = top_ports(&sources, "Consumer").unwrap_err().to_string();
+            assert!(
+                err.contains("bus.veryl:2: unsupported interface port bus."),
+                "{err}"
+            );
+        }
+    }
 }

@@ -64,7 +64,9 @@ pub(super) fn tokens(text: &str) -> Vec<Token<'_>> {
             } else if rest.starts_with("::") {
                 2
             } else {
-                let word = rest.strip_prefix("r#").unwrap_or(rest);
+                // A clock domain can use a raw identifier, as in 'r#type.
+                let word = rest.strip_prefix('\'').unwrap_or(rest);
+                let word = word.strip_prefix("r#").unwrap_or(word);
                 let tail = word.trim_start_matches(|c: char| {
                     c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '\'')
                 });

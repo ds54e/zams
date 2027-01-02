@@ -208,8 +208,20 @@ fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
                 }
                 _ => continue,
             };
-            for name in super::sky130::fields(decl).filter_map(super::declared_name) {
-                if header.iter().any(|word| sv_name(word) == name) {
+            for field in super::sky130::fields(decl) {
+                let Some(name) = super::declared_name(field) else {
+                    continue;
+                };
+                // N[2] declares N0 and N1. Match any decimal suffix so the
+                // compiler remains responsible for evaluating the range.
+                let ranged = block[i] == "enum" && matches!(field, [_, "[", ..]);
+                if let Some(name) = header.iter().map(|w| sv_name(w)).find(|&word| {
+                    word == name
+                        || (ranged
+                            && word
+                                .strip_prefix(name)
+                                .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit())))
+                }) {
                     return Err(
                         format!("COSIM-UDN-DRIVER: scoped {kind} {name} in generate loop").into(),
                     );
@@ -220,10 +232,20 @@ fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
     Ok(())
 }
 
+struct GenerateLoop<'a> {
+    header: &'a [&'a str],
+    argument: String,
+}
+
 // A generate loop elaborates one driver per iteration, even if the pad
 // itself is scalar. Keep the loop in SV so the compiler evaluates bounds,
 // steps and constructor arguments using the same parameters as the DUT.
-fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Result<Vec<&'a [&'a str]>> {
+fn enclosing_loops<'a, 's>(
+    body: &'a [&'s str],
+    assignment: usize,
+    driver: &str,
+    edits: &mut Edits<'s>,
+) -> Result<Vec<GenerateLoop<'a>>> {
     use super::hierarchy::{scope_tokens, Scope};
     let mut loops = Vec::new();
     for i in scope_tokens(body, Scope::Elaboration).take_while(|&i| i < assignment) {
@@ -241,7 +263,29 @@ fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Result<Vec<&'a
         if inside_generate_item(&body[start..assignment]) {
             let header = &rest[..end];
             check_loop_scope(body, i, header)?;
-            loops.push(header.strip_prefix(&["genvar"]).unwrap_or(header));
+            let header = header.strip_prefix(&["genvar"]).unwrap_or(header);
+            let [var, "=", ..] = header else {
+                return Err("COSIM-UDN-DRIVER: expected genvar initialization".into());
+            };
+            // Capture the iteration before a nested declaration hides it.
+            // The pad select itself must still use the inner binding.
+            let argument = if let Err(shadow) = check_loop_scope(body, assignment, &[*var]) {
+                let anchor = match item {
+                    ["begin", ":", label, ..] => label,
+                    ["begin", ..] => &item[0],
+                    _ => return Err(shadow),
+                };
+                check_loop_scope(body, start + 1, &[*var])?;
+                let alias = format!("{driver}_gen{}", loops.len());
+                edits.push((
+                    &anchor[anchor.len()..],
+                    format!(" localparam integer {alias} = {var} ;"),
+                ));
+                alias
+            } else {
+                (*var).to_owned()
+            };
+            loops.push(GenerateLoop { header, argument });
         }
     }
     Ok(loops)
@@ -254,7 +298,7 @@ fn driver_slots(
     locals: &mut String,
     driver: &str,
     bits: usize,
-    loops: &[&[&str]],
+    loops: &[GenerateLoop<'_>],
     array: Option<(&str, usize)>,
 ) -> Result<(String, Option<String>)> {
     // Keep the assign target unresolved. Only a completely undriven
@@ -271,23 +315,23 @@ fn driver_slots(
     }
     let slot = format!("{driver}_slot");
     let count = format!("{driver}_count");
+    let mut variables = Vec::new();
     let mut args = Vec::new();
     let mut tests = Vec::new();
     write!(
         locals,
         "function automatic integer {slot}(input bit {driver}_all"
     )?;
-    for (i, header) in loops.iter().enumerate() {
-        let [var, "=", ..] = header else {
-            return Err("COSIM-UDN-DRIVER: expected genvar initialization".into());
-        };
+    for (i, generate) in loops.iter().enumerate() {
+        let var = generate.header[0];
         write!(locals, ", input integer {driver}_idx{i}")?;
-        args.push(*var);
+        variables.push(var);
+        args.push(generate.argument.as_str());
         tests.push(format!("{var} == {driver}_idx{i}"));
     }
-    writeln!(locals, ");\ninteger {};\n{slot} = 0;", args.join(","))?;
-    for header in loops {
-        writeln!(locals, "for ({})", header.concat())?;
+    writeln!(locals, ");\ninteger {};\n{slot} = 0;", variables.join(","))?;
+    for generate in loops {
+        writeln!(locals, "for ({})", generate.header.concat())?;
     }
     writeln!(
         locals,
@@ -412,20 +456,20 @@ pub(super) fn norton_net<'a>(
             Some([k]) => *k,
             _ => return Err(unsupported().into()),
         };
-        let mut loops = enclosing_loops(body, i - 1)?;
+        let mut loops = enclosing_loops(body, i - 1, &driver, edits)?;
         if let Ok(k) = index.parse::<usize>() {
             let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops, None)?;
             drivers.get_mut(k).ok_or_else(unsupported)?.push(driver);
             counts[k].extend(count);
             replace(edits, target, lhs);
         } else {
-            // The index already separates iterations of its own loop. Keep
-            // the full tuple if another loop needs it to evaluate its bounds.
+            // Only a visible genvar separates its iterations by pad index.
+            // Keep captured genvars and those needed by other loop bounds.
             if !loops
                 .iter()
-                .any(|header| header.first() != Some(&index) && header.contains(&index))
+                .any(|g| g.header[0] != index && g.header.contains(&index))
             {
-                loops.retain(|header| header.first() != Some(&index));
+                loops.retain(|g| g.argument != index);
             }
             if !loops.is_empty() {
                 let bits = msb + 1;
@@ -784,6 +828,27 @@ endmodule"#;
             "{err}"
         );
         lower(&src.replace("N=2", "M=2"), map).unwrap();
+    }
+
+    #[test]
+    fn portable_norton_rejects_ranged_enum_shadowed_generate_bounds() {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
+        let src = "module dut #(parameter N0=1, N1=1)(inout norton_net pad);
+            if (1) begin : bank
+                typedef enum int { N[2]=2 } lanes_t;
+                for (genvar i=0; i<N0; i++)
+                    assign pad = norton_thv(1, 1.2, 600.0);
+            end
+            endmodule";
+        for bound in ["N0", "N1"] {
+            let err = lower(&src.replace("<N0", &format!("<{bound}")), map).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("scoped enum member {bound} ")),
+                "{err}"
+            );
+        }
+        lower(&src.replace("N[2]", "M[2]"), map).unwrap();
     }
 
     #[test]
