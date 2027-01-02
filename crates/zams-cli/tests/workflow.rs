@@ -10685,6 +10685,9 @@ fn diagnostics_distinguish_source_columns_from_unlocated_time_options() {
     let f = Fixture::new();
     fs::write(f.0.join("bad.va"), "`include \"disciplines.vams\"\nmodule r1(a,b); inout a,b; electrical a,b;\nparameter real r=1k;\nanalog I(a,b) <+ V(a,b)/r\nendmodule\n").unwrap();
     fs::write(f.0.join("rc.sp"), "RC\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nC1 out 0 1n\n.ac dec 2 1k 1meg\n.tran 10n 30u\n.end\n").unwrap();
+    // A numeric suffix can be a real filename on Unix, but here it is the line.
+    #[cfg(unix)]
+    fs::write(f.0.join("bad.va:5"), "unrelated").unwrap();
     let run = f.run(&[
         "op",
         "rc.sp",
@@ -10714,6 +10717,29 @@ fn diagnostics_distinguish_source_columns_from_unlocated_time_options() {
     assert_eq!(d["code"].string(), "ACTIMES_INVALID_RANGE");
     assert!(matches!(d["line"], json::Json::Null));
     assert!(!String::from_utf8_lossy(&run.stderr).contains(":0:"));
+}
+
+#[test]
+fn unsupported_vams_event_reports_its_source_coordinate() {
+    let f = Fixture::new();
+    fs::write(f.0.join("op.sp"), "event\nV1 in 0 1\n.end\n").unwrap();
+    fs::write(
+        f.0.join("model.va"),
+        "module m(inout electrical in,out);
+real x;
+analog begin
+  @(above(V(in)-0.5)) x=x+V(in);
+  V(out)<+x;
+end endmodule",
+    )
+    .unwrap();
+    let out = f.run(&["op", "op.sp", "--typed-vams", "model.va", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let d = &report["diagnostics"].array()[0];
+    assert!(d["message"].string().contains("construct=above"), "{d:?}");
+    assert!(d["file"].string().ends_with("model.va"));
+    assert_eq!(d["line"].number(), 4.);
 }
 
 fn verify_artifacts(f: &Fixture, output: &str, names: &[&str]) {
@@ -10779,6 +10805,22 @@ fn campaign_and_profile_artifacts_match_published_files() {
             ],
         );
     }
+    // Even an early usage error can publish a JSON envelope.
+    for name in ["campaign.json", "report.json", "shard.json"] {
+        let path = format!("camp/./{name}");
+        let before = fs::read(f.0.join(&path)).ok();
+        for extra in [&[][..], &["--json"]] {
+            let out = f
+                .command(&args)
+                .args(["-o", &path])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert_eq!(fs::read(f.0.join(&path)).ok(), before);
+        }
+    }
+    f.success(&args);
     verify_artifacts(
         &f,
         &f.success(&[
@@ -10920,6 +10962,63 @@ fn check_transports_large_default_and_golden_probe_lists_without_argv_limits() {
     assert!(smoke.starts_with("COMPLETED"), "{smoke}");
     let checked = f.success(&["check", "--netlist", "wide.sp", "--golden-csv", "ref.csv"]);
     assert!(checked.starts_with("PASS"), "{checked}");
+}
+
+#[test]
+fn study_op_probe_errors_identify_the_corner_with_and_without_pruning() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("op.sp"),
+        "divider\n.param supply=1\nV1 in 0 {supply}\nR1 in 0 1k\n.end\n",
+    )
+    .unwrap();
+    for extra in [&["--set", "supply=1,2", "--prune"][..], &[]] {
+        let out = f
+            .command(&[
+                "study",
+                "sim",
+                "--analysis",
+                "op",
+                "--corner",
+                "a=op.sp",
+                "--probe",
+                "v(zz)",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let d = &report["diagnostics"].array()[0];
+        assert_eq!(d["code"].string(), "INPUT");
+        assert_eq!(d["corner"].string(), "a");
+        assert!(d["message"].string().contains("zz"));
+    }
+}
+
+#[test]
+fn forced_shooting_invalid_newton_limit_is_usage() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 2u\n.end\n",
+    )
+    .unwrap();
+    let out = f.run(&[
+        "pss",
+        "rc.sp",
+        "--period",
+        "1u",
+        "--probe",
+        "v(out)",
+        "--max-newton",
+        "invalid",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["diagnostics"].array()[0]["code"].string(), "USAGE");
 }
 
 #[test]

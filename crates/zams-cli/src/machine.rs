@@ -80,6 +80,22 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
         if Some(i) == skip {
             return false;
         }
+        // A resume reads the ledger and may republish reports. Reserve those
+        // names during early JSON capture as well as after flag normalization.
+        if command == "study" && arg == "--campaign" {
+            let dir = args[i + 1..].iter().find(|s| *s != "--json");
+            if let Some(dir) = dir.and_then(|s| zams_api::clean_canonicalize(Path::new(s)).ok()) {
+                return [
+                    "campaign.json",
+                    "trials.zlg",
+                    "report.json",
+                    "report.csv",
+                    "shard.json",
+                ]
+                .iter()
+                .any(|name| reserved(&dir.join(name)));
+            }
+        }
         let flag = i.checked_sub(1).map_or("", |j| args[j].as_str());
         if flag == "--osdi" {
             return crate::osdi_paths(arg).any(|p| matches(p, true));

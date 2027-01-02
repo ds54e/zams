@@ -598,6 +598,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let mut config = forced_config(&deck, period, &flags)?;
     config.osdi_workers = shooting_workers(&flags)?;
+    let options = forced_options(&config, period, &flags)?;
     let (circuit, typed_noise) = if cmd == "pnoise" {
         deck.noise_circuit().map_err(crate::outcome::input)?
     } else {
@@ -679,7 +680,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         ));
         return table.write(out);
     }
-    let orbit = shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
+    let orbit = shoot_forced(&sim, options, &resistances).map_err(crate::outcome::execution)?;
     // On both PNoise grids the solver checks sampled white feedthrough
     // before requiring stability, even when the charge rank is ambiguous.
     if cmd != "pnoise" {
@@ -790,7 +791,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 }
                 sim.config.initial_step = sim.config.max_step;
                 let mut refined =
-                    shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
+                    shoot_forced(&sim, options, &resistances).map_err(crate::outcome::execution)?;
                 if readout == NoiseReadout::Sampled {
                     refined.limit_sampled_flicker(reference_step)?;
                 }
@@ -928,8 +929,8 @@ pub(super) fn forced_config(
     Ok(config)
 }
 
-pub(crate) fn shooting_options(
-    sim: &Simulator,
+fn shooting_options(
+    config: &Config,
     period: f64,
     flags: &BTreeMap<String, String>,
 ) -> Result<Shooting> {
@@ -937,12 +938,29 @@ pub(crate) fn shooting_options(
         period,
         max_newton: flags
             .get("--max-newton")
-            .map_or(Ok(10), |s| crate::integer(s))?,
+            .map_or(Ok(10), |s| crate::integer(s))
+            .map_err(|e| crate::Exit::Usage.error(format!("invalid --max-newton: {e}")))?,
         // Pass tighter deck tolerances through to shooting. The solver
         // applies roundoff floors to closure without changing the replay.
-        atol: sim.config.atol.min(1e-9),
-        rtol: sim.config.rtol.min(1e-7),
+        atol: config.atol.min(1e-9),
+        rtol: config.rtol.min(1e-7),
     })
+}
+
+fn forced_options(
+    config: &Config,
+    period: f64,
+    flags: &BTreeMap<String, String>,
+) -> Result<(Shooting, usize)> {
+    let shooting = shooting_options(config, period, flags)?;
+    let harmonics = flags
+        .get("--harmonics")
+        .map_or(Ok(9), |s| crate::integer(s))
+        .map_err(|e| crate::Exit::Usage.error(format!("invalid --harmonics: {e}")))?;
+    if !(1..=31).contains(&harmonics) {
+        return Err(crate::Exit::Usage.error("--harmonics requires 1 through 31"));
+    }
+    Ok((shooting, harmonics))
 }
 
 pub(super) fn shoot(
@@ -951,13 +969,19 @@ pub(super) fn shoot(
     flags: &BTreeMap<String, String>,
     resistances: &crate::devices::resistance::Resistances,
 ) -> Result<ForcedOrbit> {
-    let orbit = ForcedOrbit::shoot_with_harmonics(
+    shoot_forced(
         sim,
-        shooting_options(sim, period, flags)?,
-        flags
-            .get("--harmonics")
-            .map_or(Ok(9), |s| crate::integer(s))?,
-    )?;
+        forced_options(&sim.config, period, flags)?,
+        resistances,
+    )
+}
+
+fn shoot_forced(
+    sim: &Simulator,
+    (shooting, harmonics): (Shooting, usize),
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<ForcedOrbit> {
+    let orbit = ForcedOrbit::shoot_with_harmonics(sim, shooting, harmonics)?;
     resistances.check_orbit(orbit.samples())?;
     Ok(orbit)
 }
@@ -970,7 +994,7 @@ pub(crate) fn shoot_event(
 ) -> Result<zams_solve::floquet::EventOrbit> {
     let orbit = zams_solve::floquet::PeriodicOrbit::shoot_events(
         sim,
-        shooting_options(sim, period, flags)?,
+        shooting_options(&sim.config, period, flags)?,
         None,
     )
     .map_err(event_error)?;
@@ -1072,6 +1096,7 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
     }
     config.uic = deck.uic;
     config.osdi_workers = shooting_workers(flags)?;
+    let options = shooting_options(&config, period, flags)?;
     let circuit = deck.circuit()?;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances
@@ -1081,18 +1106,9 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         .advance(&mut sim, autonomous::start(flags)?)
         .map_err(crate::outcome::execution)?;
     if hybrid {
-        return hybrid::run(
-            out,
-            &deck,
-            flags,
-            pnoise,
-            &sim,
-            shooting_options(&sim, period, flags)?,
-            section.unwrap(),
-        );
+        return hybrid::run(out, &deck, flags, pnoise, &sim, options, section.unwrap());
     }
-    let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)
-        .map_err(event_error)?;
+    let orbit = PeriodicOrbit::shoot_events(&sim, options, section).map_err(event_error)?;
     for o in [&orbit.coarse, &orbit.refined] {
         resistances.check_orbit(o.samples())?;
     }

@@ -24,7 +24,8 @@ a `.control` block with `run` and `write`, as in [transient.spice](transient.spi
 Open `transient.raw` in the simulation working directory to compare the input
 pulse with the capacitor voltage. The same deck runs with `zams sim --netlist
 examples/xschem/transient.spice` or `ngspice -b examples/xschem/transient.spice`.
-With the link, `-o FILE` captures the log and `-r FILE` selects the RAW path.
+Use `-o FILE` to select the output format by extension or `-r FILE` to write
+SPICE RAW. Redirect stderr with `2>run.log` to capture diagnostics.
 
 ## ISHI-kai OpenRule1um-style inverter
 

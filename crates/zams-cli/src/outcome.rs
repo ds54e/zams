@@ -61,11 +61,21 @@ impl Exit {
         message: impl ToString,
         hint: Option<&'static str>,
     ) -> Box<dyn std::error::Error> {
-        Box::new(CliError(self, message.to_string(), hint))
+        Box::new(CliError(self, message.to_string(), hint, None))
     }
 }
 #[derive(Debug)]
-pub struct CliError(pub Exit, String, Option<&'static str>);
+pub struct CliError(pub Exit, String, Option<&'static str>, Option<String>);
+
+pub fn corner_error(name: &str, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    Box::new(CliError(
+        classify(e.as_ref()),
+        format!("corner {name}: {e}"),
+        e.downcast_ref::<CliError>().and_then(|e| e.2),
+        Some(name.to_owned()),
+    ))
+}
+
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.1)
@@ -243,29 +253,35 @@ impl<'a> Located<'a> {
     // SourceLine. Match the numeric suffix, keeping colons inside the path.
     fn input(message: &'a str) -> Option<Self> {
         fn coordinate(text: &str) -> Option<(&str, usize)> {
-            let (prefix, digits) = text.rsplit_once(':')?;
-            let n = digits.parse().ok()?;
-            (n > 0 && digits.bytes().all(|b| b.is_ascii_digit())).then_some((prefix, n))
+            let prefix = text.trim_end_matches(|c: char| c.is_ascii_digit());
+            let n = text[prefix.len()..].parse().ok()?;
+            (n > 0).then_some((prefix.strip_suffix(':')?, n))
         }
 
-        message.match_indices(": ").find_map(|(end, _)| {
-            let (prefix, last) = coordinate(&message[..end])?;
-            // Try FILE:LINE first so a numeric suffix on an existing path
-            // stays part of that path. Verilog-AMS adds a column after LINE.
-            std::iter::once((prefix, last))
-                .chain(coordinate(prefix))
-                .find_map(|(path, line)| {
-                    let file = std::iter::once(path)
-                        .chain(path.match_indices(": ").map(|(i, _)| &path[i + 2..]))
-                        .map(std::path::Path::new)
-                        .find(|path| path.is_file())?;
-                    Some(Self {
-                        file: Some(file),
-                        line: Some(line),
-                        ..Self::default()
+        message
+            .match_indices(char::is_whitespace)
+            .find_map(|(end, _)| {
+                let text = &message[..end];
+                let (prefix, last) = coordinate(text.strip_suffix(':').unwrap_or(text))?;
+                // Prefer FILE:LINE:COL even if FILE:LINE also exists. A bare
+                // whitespace delimiter is used by UNSUPPORTED_VAMS spans.
+                coordinate(prefix)
+                    .into_iter()
+                    .chain(text.ends_with(':').then_some((prefix, last)))
+                    .find_map(|(path, line)| {
+                        let file = std::iter::once(path)
+                            .chain(path.match_indices(": ").map(|(i, _)| &path[i + 2..]))
+                            .chain(path.rsplit_once("UNSUPPORTED_VAMS ").map(|(_, p)| p))
+                            .chain(path.split_whitespace().next_back())
+                            .map(std::path::Path::new)
+                            .find(|path| path.is_file())?;
+                        Some(Self {
+                            file: Some(file),
+                            line: Some(line),
+                            ..Self::default()
+                        })
                     })
-                })
-        })
+            })
     }
 }
 
@@ -368,7 +384,29 @@ impl Outcome {
         self.diagnostic_at(code, severity, Located::default(), message);
     }
     pub fn diagnostic_at(&mut self, code: &str, severity: &str, loc: Located<'_>, message: &str) {
-        self.diagnostics.push(format!(r#"{{"code":{},"severity":{},"file":{},"line":{},"object":{},"t_s":{},"message":{},"hint":{}}}"#,quoted(code),quoted(severity), loc.file.map_or("null".into(),|p|quoted(&p.to_string_lossy())),loc.line.map_or("null".into(),|v|v.to_string()), loc.object.map_or("null".into(),quoted),crate::json_number(loc.t_s),quoted(message),loc.hint.map_or("null".into(),quoted)));
+        self.push_diagnostic(code, severity, loc, message, None);
+    }
+    fn push_diagnostic(
+        &mut self,
+        code: &str,
+        severity: &str,
+        loc: Located<'_>,
+        message: &str,
+        corner: Option<&str>,
+    ) {
+        let corner =
+            corner.map_or_else(String::new, |name| format!(r#","corner":{}"#, quoted(name)));
+        self.diagnostics.push(format!(
+            r#"{{"code":{},"severity":{},"file":{},"line":{},"object":{},"t_s":{},"message":{},"hint":{}{corner}}}"#,
+            quoted(code),
+            quoted(severity),
+            loc.file.map_or("null".into(), |p| quoted(&p.to_string_lossy())),
+            loc.line.map_or("null".into(), |v| v.to_string()),
+            loc.object.map_or("null".into(), quoted),
+            crate::json_number(loc.t_s),
+            quoted(message),
+            loc.hint.map_or("null".into(), quoted),
+        ));
     }
     pub fn record_orbit_error(&mut self, e: &(dyn std::error::Error + 'static)) -> bool {
         let message = e.to_string();
@@ -414,17 +452,13 @@ impl Outcome {
                 &e.message,
             );
         } else {
-            self.record_cli_error(classify(e), e);
+            self.record_with_context(classify(e), &e.to_string(), e.downcast_ref::<CliError>());
         }
     }
     pub fn record(&mut self, exit: Exit, message: &str) {
-        self.record_with_hint(exit, message, None);
+        self.record_with_context(exit, message, None);
     }
-    pub fn record_cli_error(&mut self, exit: Exit, error: &(dyn std::error::Error + 'static)) {
-        let hint = error.downcast_ref::<CliError>().and_then(|e| e.2);
-        self.record_with_hint(exit, &error.to_string(), hint);
-    }
-    fn record_with_hint(&mut self, exit: Exit, message: &str, hint: Option<&str>) {
+    fn record_with_context(&mut self, exit: Exit, message: &str, error: Option<&CliError>) {
         self.exit = self.exit.merge(exit);
         let code = match exit {
             Exit::Fail => "FAIL",
@@ -441,8 +475,14 @@ impl Outcome {
         } else {
             Located::default()
         };
-        loc.hint = hint;
-        self.diagnostic_at(code, "error", loc, message)
+        loc.hint = error.and_then(|e| e.2);
+        self.push_diagnostic(
+            code,
+            "error",
+            loc,
+            message,
+            error.and_then(|e| e.3.as_deref()),
+        )
     }
 }
 struct Invocation {

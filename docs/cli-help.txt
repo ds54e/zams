@@ -726,7 +726,7 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --tick 10fs              SV crossing resolution for --verify-views (fixed at 10 fs)
   --views DIR              Save verified views in a new directory or check an existing set
   --threads N              Independent point workers (default 1)
-  --format text | --json       Report status or a zams.char/1 envelope
+  --format text | --json   Report status as text or a zams.result/3 envelope
   --audit                  Include raw measurements in the JSON report
   --lvf                    Add MOS1 early/late delay and transition sigma tables
   --lvf-mc N               Also audit each LVF point with N SPICE draws (N >= 1000)
@@ -2233,8 +2233,8 @@ Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
 With study sim --json, the flat runs array follows corner order. Each run
 identifies its corner in the corner field. For a failed corner, see the
-corner field in diagnostics. Single-corner --profile keeps the native sim
-report for timing comparisons.
+corner field in diagnostics. --profile writes timings to stderr and keeps
+the same JSON layout even for a single corner.
 
 === zams study mc --help (exit=0) ===
 Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
@@ -2311,8 +2311,8 @@ Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
 With study sim --json, the flat runs array follows corner order. Each run
 identifies its corner in the corner field. For a failed corner, see the
-corner field in diagnostics. Single-corner --profile keeps the native sim
-report for timing comparisons.
+corner field in diagnostics. --profile writes timings to stderr and keeps
+the same JSON layout even for a single corner.
 
 === zams study corner --help (exit=0) ===
 Usage: zams study corner --netlist FILE --analysis dc|ac|tran [--probe EXPR]

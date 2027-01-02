@@ -14,7 +14,7 @@ use std::{
 use zams_solve::{
     corner_pruning::{AdjointCornerPruner, CornerSpec, Direction, ScreenStatus},
     linear::Backend,
-    voltage, ActiveStampSummary, BranchPool, Circuit, CircuitBuilder, SensOutput, GROUND,
+    voltage, ActiveStampSummary, BranchPool, Circuit, CircuitBuilder, Node, SensOutput, GROUND,
 };
 
 type Flags = BTreeMap<String, String>;
@@ -59,7 +59,7 @@ fn options(corner: &Corner, prune: bool) -> Result<Flags> {
 fn enclosure(
     deck: &LoadedDeck,
     c: &Circuit,
-    output: &SensOutput,
+    (p, n): (Node, Node),
     defaults: [f64; 3],
 ) -> Option<[f64; 2]> {
     // Compare effective tolerances after all deck overrides.
@@ -71,7 +71,6 @@ fn enclosure(
     {
         return None;
     }
-    let (p, n) = output.resolve(c).ok()?;
     let network = c.passive_linear_decomposition();
     let mut rails = BTreeMap::new();
     let mut branches = BTreeSet::new();
@@ -320,6 +319,9 @@ fn sweep(
             .find(|e| e.name == source && e.kind == 'v')
             .and_then(|e| dc_source_value(&e.args))
             .ok_or_else(|| format!("expected DC voltage source {source} at point {id}"))?;
+        // Validate even boundary points before screening can enter a solve.
+        let circuit = d.circuit()?;
+        let output = spec.output.resolve(&circuit)?;
         // The front end can store .nodeset in extra or in the base deck.
         // Preserve both kinds of hints on the cold solve.
         let bound = if boundary(&points[id])
@@ -332,7 +334,7 @@ fn sweep(
         {
             None
         } else {
-            enclosure(&d, &d.circuit()?, &spec.output, defaults)
+            enclosure(&d, &circuit, output, defaults)
         };
         Ok(([v], bound))
     };
@@ -465,7 +467,7 @@ fn emit(points: &[Point<'_>], probe: &str, direction: Direction, json: bool) -> 
     Ok(())
 }
 
-pub(super) fn run(corners: &[Corner], jobs: Option<usize>, prune: bool) -> Result<()> {
+pub(super) fn run<'a>(corners: &'a [Corner], jobs: Option<usize>, prune: bool) -> Result<()> {
     let all = corners
         .iter()
         .map(|c| options(c, prune))
@@ -513,7 +515,7 @@ pub(super) fn run(corners: &[Corner], jobs: Option<usize>, prune: bool) -> Resul
     // always uses one worker, which is the provenance recorded in the result.
     outcome::report().threads = Some(1);
     let mut points = Vec::new();
-    for (corner, flags) in corners.iter().zip(&all) {
+    let mut run_corner = |corner: &'a Corner, flags: &Flags| -> Result<()> {
         outcome::phase(Exit::Input);
         let (cards, network) =
             crate::deck::load_inputs(Path::new(&corner.file), flags, false, Some("op"))?;
@@ -552,7 +554,9 @@ pub(super) fn run(corners: &[Corner], jobs: Option<usize>, prune: bool) -> Resul
             workers,
             prune.then_some(safety),
         )
-        .map_err(|e| outcome::classify(e.as_ref()).error(format!("corner {}: {e}", corner.name)))?;
+    };
+    for (corner, flags) in corners.iter().zip(&all) {
+        run_corner(corner, flags).map_err(|e| outcome::corner_error(&corner.name, e))?;
     }
     emit(&points, probe, direction, outcome::json())
 }

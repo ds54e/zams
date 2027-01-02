@@ -60,14 +60,14 @@ Alternating bits travel down one conductor of a 10 cm lossless pair. At the far 
 zams cosim --netlist sar_cosim.sp --sv sar_cosim.sv --top sar --connect sar_cosim.json
 ```
 
-The SystemVerilog controller tries one DAC bit at a time and reads the analog comparator after each trial. A 0.68 V input on a 1 V reference gives `SAR code 101`. The command also writes `cosim.xwf2` and `cosim.events`.
+The SystemVerilog controller tries one DAC bit at a time and reads the analog comparator after each trial. A 0.68 V input on a 1 V reference gives `SAR code 101`. The command also writes `cosim.zwf` and `cosim.events`.
 
 ## Sweeps, measurements and model setup
 
 | Example | Command | What to look for |
 | --- | --- | --- |
 | [DC list sweep](../../../docs/sweeps.md#dc-list-sweeps) | `zams dc --netlist divider.sp --probe 'v(out)'` | Five rows with two consecutive visits to 2 V. |
-| [Transient measurements](../../../docs/sweeps.md#find-when-and-deriv-measurements) | `zams sim --netlist divider.sp --json-out -` | The last 250 mV crossing occurs at 3.5 ns. |
+| [Transient measurements](../../../docs/sweeps.md#find-when-and-deriv-measurements) | `zams sim --netlist divider.sp --json` | The last 250 mV crossing occurs at 3.5 ns. |
 | [ngspice comparison](../../../docs/sweeps.md#transient-verification-with-ngspice) | `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` | Each sample agrees with ngspice within tolerance. Requires ngspice. |
 | [Hierarchical SPEF](../../../docs/netlists.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
 | [Spectre statistics](../../../docs/sweeps.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |

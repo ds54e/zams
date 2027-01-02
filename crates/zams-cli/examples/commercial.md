@@ -3,8 +3,9 @@
 ## Running several analyses
 
 Run `zams tb.scs --threads 4 --json` to execute analyses in declaration order.
-The worker count defaults to 1 and accepts 1 through 20. A circuit without
-an analysis or control program gets an operating point and a warning.
+The worker count defaults to 1. Set `--threads` to a number from 1 through 256
+or use `--threads auto` for up to 8 CPUs. A circuit without an analysis or
+control program gets an operating point and a warning.
 Use `-o results.json` to keep the result tables, including embedded stability,
 transfer and periodic analyses. For example, the following deck computes a
 carrier and two readouts.

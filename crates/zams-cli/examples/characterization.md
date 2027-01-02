@@ -5,7 +5,7 @@ or the [three-state pad](pad.toml).
 
 ```sh
 zams char --liberty cell.toml --out cell.lib --threads 8
-zams char --ibis pad.toml --out pad.ibs --format json
+zams char --ibis pad.toml --out pad.ibs --json
 ```
 
 Use a TOML file with one assignment per line, double-quoted names and
@@ -91,9 +91,10 @@ The validator runs before publication when available. Add
 `--strict-external-check` to require OpenSTA 3.1.0 (`sta` or `opensta`) or
 `ibischk5` on PATH. A validator error or warning leaves the previous file intact.
 
-Use `--cold` to rebuild every point. The `--format json` report uses
-`zams.envelope/1` with schema `zams.char/1`, the spec digest, fallback build
-count and external check status. Add `--audit` for full precision measurements
+Use `--cold` to rebuild every point. With `--json`, Zams writes a
+`zams.result/3` report to stdout. Read `summary.fallback_builds` for the
+fallback build count and `summary.external_check` for the validator status.
+Add `--audit` for full precision measurements
 in SI units. Liberty `raw` columns are slew, load, reference time, delay,
 transition, internal energy, rail energy, leakage energy, output voltage
 change, C1, C2 and input charge. The `pin_charges` array reports the charge
@@ -135,7 +136,7 @@ Try the [two-supply inverter](macro/cell.toml) from this directory.
 ```sh
 zams char --liberty macro/cell.toml --out macro.lib --strict-external-check
 echo '{"slew_ps":30,"load_ff":15,"arrival_ps":2}' > point.json
-zams char --liberty macro/cell.toml --out macro.lib --sta-context point.json --format json --audit
+zams char --liberty macro/cell.toml --out macro.lib --sta-context point.json --json --audit
 ```
 
 Put the netlist, time grid and optional limits before the single `[macro]`
@@ -239,7 +240,7 @@ resolution. A passing view check alone does not establish receiver use.
 
 Missing tools, warnings from OpenSTA, incomplete measurements and
 mismatches give nonzero exits and preserve the previous report. Use
-`--format json` for the status envelope on stdout. The report file is
+`--json` for the status envelope on stdout. The report file is
 independent of the worker count. From the repository root, run
 `./scripts/check_char.sh target/release/zams --verify-views` for a complete
 inverter example and one-worker versus eight-worker comparison.
@@ -269,7 +270,7 @@ samples. Voltage samples use microvolt resolution. Negative differential
 resistance in the measured Hi-Z or total enabled pad current fails
 characterization. Reversals confined to the clamp-subtracted drive tables
 or to the transient waveforms (such as Miller kicks) produce diagnostics
-on stderr and in the JSON `warnings` array. The exporter applies no smoothing.
+on stderr and in the `summary.warnings` array. The exporter applies no smoothing.
 A waveform endpoint must agree with the rounded load line within 2% of
 the measured swing. Use external validation for signoff.
 

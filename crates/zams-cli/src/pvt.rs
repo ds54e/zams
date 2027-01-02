@@ -49,8 +49,8 @@ Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
 With study sim --json, the flat runs array follows corner order. Each run
 identifies its corner in the corner field. For a failed corner, see the
-corner field in diagnostics. Single-corner --profile keeps the native sim
-report for timing comparisons.";
+corner field in diagnostics. --profile writes timings to stderr and keeps
+the same JSON layout even for a single corner.";
 
 struct Corner {
     name: String,
@@ -228,18 +228,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let mut output = child.arg("--json").arg("-o").arg(&path).output()?;
             if matches!(output.status.code(), Some(0 | 1 | 5)) {
                 output.stdout = std::fs::read(path)?;
-            } else if !crate::outcome::json() {
-                output.stdout.clear();
             }
             Ok(output)
         } else {
             child.output()
         }
     };
-    let profile = first.value("--profile").is_some();
-    let grouped = json && (crate::outcome::json() || !profile || corners.len() != 1);
-    let mut legacy = Vec::new();
-    if grouped {
+    if json {
         write!(
             crate::outcome::stdout(),
             "{{{}\"corners\":[",
@@ -273,11 +268,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .transpose()?
                     .map(str::trim);
                 let fields = report
-                    .filter(|_| crate::outcome::json() || soa)
                     .map(crate::machine::object)
                     .transpose()?
                     .unwrap_or_default();
-                if crate::outcome::json() {
+                if json {
                     let mut parent = crate::outcome::report();
                     if let Some(text) = report.filter(|_| output.status.success() && !soa) {
                         // Parallelism can be across trials instead of inside a
@@ -300,7 +294,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .map(|text| crate::sim::summary::read(text, |j| j.skip_value(8)))
                     .transpose()
                     .map_err(|e| format!("corner {name}: {e}"))?;
-                if grouped {
+                if json {
                     if name != &first.name {
                         write!(crate::outcome::stdout(), ",")?;
                     }
@@ -312,19 +306,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         .map(|s| format!("[{s}]"));
                     let runs = soa_run.as_deref().or_else(|| summary.and_then(|s| s.runs));
                     print_corner(name, report, runs, fields.get("checks").copied())?;
-                    // Profile consumers also look up timings by corner name.
-                    if profile
-                        && !crate::outcome::json()
-                        && !matches!(name.as_str(), "corners" | "schema_version")
-                    {
-                        legacy.push(format!(
-                            "{}:{}",
-                            crate::quoted(name),
-                            report.unwrap_or("null")
-                        ));
-                    }
                 } else {
-                    if !json && (output.status.success() || !output.stdout.is_empty()) {
+                    if output.status.success() || !output.stdout.is_empty() {
                         writeln!(crate::outcome::stdout(), "[{name}]")?;
                     }
                     crate::outcome::stdout().write_all(&output.stdout)?;
@@ -346,12 +329,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             Ok(())
         })?;
     }
-    if grouped {
-        write!(crate::outcome::stdout(), "]")?;
-        for field in legacy {
-            write!(crate::outcome::stdout(), ",{field}")?;
-        }
-        writeln!(crate::outcome::stdout(), "}}")?;
+    if json {
+        writeln!(crate::outcome::stdout(), "]}}")?;
     }
     if failed.is_empty() {
         Ok(())
