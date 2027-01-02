@@ -10801,6 +10801,40 @@ fn merge_shards_preserves_campaign_manifest() {
 }
 
 #[test]
+fn merge_shards_protects_manifests_from_file_and_parent_operands() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("camp")).unwrap();
+    fs::write(f.0.join("camp/shard.json"), "{}").unwrap();
+    let manifest = "camp/campaign.json";
+    fs::write(f.0.join(manifest), "original").unwrap();
+    for parts in [
+        &["camp/shard.json", "-o", manifest][..],
+        &[".", "-o", manifest],
+        &["-o", manifest, "camp/shard.json"],
+        &["missing", "camp/shard.json", "-o", manifest],
+    ] {
+        for prefix in [&[][..], &["--spiceinit", "missing.init"]] {
+            let out = f.run(&[prefix, &["study", "mc", "--merge-shards"], parts].concat());
+            assert_eq!(
+                fs::read(f.0.join(manifest)).unwrap(),
+                b"original",
+                "{out:?}"
+            );
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let cause = if prefix.is_empty() {
+                "output would overwrite input"
+            } else {
+                "--spiceinit missing.init"
+            };
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(cause),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn campaign_and_profile_artifacts_match_published_files() {
     let f = Fixture::new();
     fs::write(
@@ -11000,6 +11034,52 @@ fn check_transports_large_default_and_golden_probe_lists_without_argv_limits() {
 }
 
 #[test]
+fn leading_spiceinit_preserves_study_json_corners() {
+    let f = Fixture::new();
+    fs::write(f.0.join("empty.init"), "").unwrap();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nV1 in 0 1\nR1 in 0 1k\n.tran 1n 4n\n.end\n",
+    )
+    .unwrap();
+    let output = f.success(&[
+        "--spiceinit",
+        "empty.init",
+        "study",
+        "sim",
+        "--corner",
+        "tt=rc.sp",
+        "--probe",
+        "v(in)",
+        "--json",
+    ]);
+    let report = json::parse(&output);
+    assert_eq!(report["command"].string(), "study");
+    assert_eq!(report["runs"].array()[0]["corner"].string(), "tt");
+}
+
+#[test]
+fn study_output_preflight_identifies_missing_corner_deck() {
+    let f = Fixture::new();
+    let out = f.run(&[
+        "study",
+        "sim",
+        "--corner",
+        "ss=missing.sp",
+        "--raw-out",
+        "ss.raw",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let diagnostic = &report["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "INPUT");
+    assert_eq!(diagnostic["corner"].string(), "ss");
+    assert!(diagnostic["message"].string().contains("missing.sp"));
+    assert!(!f.0.join("ss.raw").exists());
+}
+
+#[test]
 fn study_op_probe_errors_identify_the_corner_with_and_without_pruning() {
     let f = Fixture::new();
     fs::write(
@@ -11029,6 +11109,31 @@ fn study_op_probe_errors_identify_the_corner_with_and_without_pruning() {
         assert_eq!(d["code"].string(), "INPUT");
         assert_eq!(d["corner"].string(), "a");
         assert!(d["message"].string().contains("zz"));
+    }
+}
+
+#[test]
+fn autonomous_shooting_start_at_or_after_stop_is_usage() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("rc.sp"),
+        "RC\nVctrl in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 2u\n.end\n",
+    )
+    .unwrap();
+    for (args, start) in [
+        (&["pss", "rc.sp", "--autonomous"][..], "2u"),
+        (&["pss", "rc.sp", "--autonomous"], "3u"),
+        (
+            &["study", "pss", "--corner", "tt=rc.sp", "--vctrl", "1,2"],
+            "2u",
+        ),
+    ] {
+        let out = f.run(&[args, &["--probe", "v(out)", "--start", start, "--json"]].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let diagnostic = &report["diagnostics"].array()[0];
+        assert_eq!(diagnostic["code"].string(), "USAGE");
+        assert!(diagnostic["message"].string().contains("--start"));
     }
 }
 

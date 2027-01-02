@@ -605,11 +605,21 @@ C2 quiet 0 3p
 #[test]
 fn invalid_arguments_use_the_json_usage_contract() {
     let case = Case::new(BASE);
+    let check = |args: &[&str], exit, code: &str| {
+        let out = case.run(&[&["delta"], args, &["--json"]].concat(), exit);
+        let doc = json::parse(&out);
+        assert_eq!(doc["schema"].string(), "zams.result/3");
+        assert_eq!(doc["command"].string(), "delta");
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["exit_code"].number(), f64::from(exit));
+        assert!(doc["runs"].array().is_empty());
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), code);
+    };
+    check(&["base.sp", "missing.sp"], 3, "INPUT");
     for args in [
         &["--no-such-option"][..],
         &[],
         &["base.sp"],
-        &["base.sp", "missing.sp"],
         &["base.sp", "base.sp", "extra.sp"],
         &["base.sp", "base.sp", "--threads"],
         &["base.sp", "base.sp", "--threads", "0"],
@@ -617,13 +627,6 @@ fn invalid_arguments_use_the_json_usage_contract() {
         &["base.sp", "base.sp", "--threads", "x"],
         &["base.sp", "base.sp", "--threads", "4", "--threads", "1"],
     ] {
-        let out = case.run(&[&["delta"], args, &["--json"]].concat(), 2);
-        let doc = json::parse(&out);
-        assert_eq!(doc["schema"].string(), "zams.result/3");
-        assert_eq!(doc["command"].string(), "delta");
-        assert_eq!(doc["status"].string(), "ERROR");
-        assert_eq!(doc["exit_code"].number(), 2.);
-        assert!(doc["runs"].array().is_empty());
-        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "USAGE");
+        check(args, 2, "USAGE");
     }
 }

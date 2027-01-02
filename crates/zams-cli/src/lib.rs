@@ -538,13 +538,7 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     } else {
         None
     };
-    let command = if batch_plan::handles(&args) {
-        "batch"
-    } else {
-        args.iter()
-            .find(|a| *a != "--json")
-            .map_or("zams", String::as_str)
-    };
+    let command = machine::command_name(&args);
     // Error reports can be published even when command parsing fails.
     outcome::report().no_clobber = command == "cosim" && args.iter().any(|a| a == "--no-clobber");
     // Taking the writer transfers the stream permanently, even if RPC

@@ -8,7 +8,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zams_cli::cosim_config::reader::Json;
 
 pub(crate) const PREVIEW_ROWS: usize = 20;
@@ -45,10 +45,37 @@ fn presentation(command: &str, flag: &str) -> bool {
     flag == "-o" || flag == "--out" && !matches!(command, "study" | "wave" | "char" | "pdk")
 }
 
+// Capture can run before startup succeeds. Keep original indices for operands
+// while looking past the same leading options that dispatch consumes.
+fn command_words(args: &[String]) -> impl Iterator<Item = (usize, &String)> {
+    let mut words = args.iter().enumerate().filter(|(_, s)| *s != "--json");
+    let first = loop {
+        match words.next() {
+            Some((_, s)) if s == "--spiceinit" => {
+                words.next();
+            }
+            Some((_, s)) if s == "--ngspice-compat" => continue,
+            word => break word,
+        }
+    };
+    first.into_iter().chain(words)
+}
+
+pub(crate) fn command_name(args: &[String]) -> &str {
+    let (index, name) = command_words(args)
+        .next()
+        .map_or((0, "zams"), |(i, s)| (i, s.as_str()));
+    if crate::batch_plan::handles(&args[index..]) {
+        "batch"
+    } else {
+        name
+    }
+}
+
 // Keep presentation flags in the power-fsm input slot for the study parser.
 // In particular, a leading -o must never claim the next path as a report.
 fn power_fsm_input(args: &[String]) -> Option<usize> {
-    let mut words = args.iter().enumerate().filter(|(_, arg)| *arg != "--json");
+    let mut words = command_words(args);
     let (_, command) = words.next()?;
     let (i, sub) = words.next()?;
     (command == "study" && sub == "power-fsm").then_some(i + 1)
@@ -58,27 +85,16 @@ fn power_fsm_input(args: &[String]) -> Option<usize> {
 // Canonicalize existing inputs (including links), and reserve missing file
 // operands by their resolved parent without treating every flag value as a path.
 fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> bool) -> bool {
-    let matches = |name: &str, file: bool| {
-        let path = Path::new(name);
-        match zams_api::clean_canonicalize(path) {
-            Ok(key) => reserved(&key),
-            Err(e) if file && e.kind() == std::io::ErrorKind::NotFound => {
-                regular_output_path(path).is_ok_and(|key| reserved(&key))
-            }
-            Err(_) => false,
+    let matches_path = |path: &Path, file: bool| match zams_api::clean_canonicalize(path) {
+        Ok(key) => reserved(&key),
+        Err(e) if file && e.kind() == std::io::ErrorKind::NotFound => {
+            regular_output_path(path).is_ok_and(|key| reserved(&key))
         }
+        Err(_) => false,
     };
-    let mut words = args.iter().enumerate().filter(|(_, s)| *s != "--json");
-    // Early capture runs before startup consumes its options and can fail.
-    let command = loop {
-        match words.next().map(|(_, s)| s.as_str()) {
-            Some("--spiceinit") => {
-                words.next();
-            }
-            Some("--ngspice-compat") => continue,
-            command => break command.unwrap_or_default(),
-        }
-    };
+    let matches = |name: &str, file| matches_path(Path::new(name), file);
+    let mut words = command_words(args);
+    let command = words.next().map_or("", |(_, s)| s.as_str());
     let first = words.next();
     let subcommand = first.map_or("", |(_, s)| s.as_str());
     let wave_file = words
@@ -91,11 +107,18 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
         }
         // Protect campaign files during both early capture and normal parsing.
         if command == "study" && matches!(arg.as_str(), "--campaign" | "--merge-shards") {
-            let mut dirs = args[i + 1..].iter().filter(|s| *s != "--json");
-            let owns_report = |s: &String| {
-                let Ok(dir) = zams_api::clean_canonicalize(Path::new(s)) else {
-                    return false;
-                };
+            // Startup and presentation options can also occur between parts.
+            let mut tail = args[i + 1..].iter();
+            let mut dirs = std::iter::from_fn(|| loop {
+                match tail.next()?.as_str() {
+                    "--json" => continue,
+                    "--spiceinit" | "-o" => {
+                        tail.next()?;
+                    }
+                    value => return Some(value),
+                }
+            });
+            let owns_report = |dir: &Path| {
                 [
                     "campaign.json",
                     "trials.zlg",
@@ -104,12 +127,16 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                     "shard.json",
                 ]
                 .iter()
-                .any(|name| reserved(&dir.join(name)))
+                .any(|name| matches_path(&dir.join(name), true))
             };
             if arg == "--campaign" {
-                return dirs.next().is_some_and(owns_report);
+                return dirs.next().is_some_and(|s| owns_report(Path::new(s)));
             }
-            return dirs.take_while(|s| !s.starts_with('-')).any(owns_report);
+            let paths: Vec<_> = dirs
+                .take_while(|s| !s.starts_with('-'))
+                .map(PathBuf::from)
+                .collect();
+            return crate::analysis::campaign::shard_conflicts(paths, owns_report);
         }
         let flag = i.checked_sub(1).map_or("", |j| args[j].as_str());
         if flag == "--osdi" {
@@ -155,11 +182,10 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
 // Discover destinations before parsing so even early usage errors replace
 // stale reports. Never publish over another argument naming the same input.
 pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
-    let mut words = args.iter().filter(|a| *a != "--json").map(String::as_str);
-    let command = words.next().unwrap_or_default();
+    let command = command_name(args);
     let mut capture = false;
     let mut reports = Vec::new();
-    let batch = crate::batch_plan::handles(args);
+    let batch = command == "batch";
     let input = power_fsm_input(args);
     for (i, arg) in args.iter().enumerate() {
         if input.is_some_and(|n| i == n || (i == n + 1 && args[n] == "--")) {

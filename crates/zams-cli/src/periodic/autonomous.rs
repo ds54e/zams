@@ -67,6 +67,17 @@ impl Options {
         })
     }
 
+    pub(crate) fn validated_stop(&self, deck: &LoadedDeck) -> Result<f64> {
+        let stop = deck
+            .tran
+            .ok_or_else(|| crate::outcome::input("missing .tran"))?
+            .1;
+        if self.start >= stop {
+            return Err(crate::Exit::Usage.error("--start must precede the .tran stop time"));
+        }
+        Ok(stop)
+    }
+
     pub fn shoot(&self, deck: &LoadedDeck) -> Result<(AutonomousOrbit, Node)> {
         let (orbit, probe) = self.shoot_circuit(
             deck,
@@ -85,14 +96,8 @@ impl Options {
         circuit: Circuit,
         white_noise: bool,
     ) -> Result<(AutonomousOrbit, Node)> {
+        let stop = self.validated_stop(deck)?;
         let mut config = deck.transient_config().map_err(crate::outcome::input)?;
-        let stop = deck
-            .tran
-            .ok_or_else(|| crate::outcome::input("missing .tran"))?
-            .1;
-        if self.start >= stop {
-            return Err("--start must precede the .tran stop time".into());
-        }
         config.osdi_workers = self.workers;
         config.method = Method::TrBdf2;
         config.adaptive = false;

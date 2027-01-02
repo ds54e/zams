@@ -2228,13 +2228,14 @@ For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
   exhaustively. Default worst is max. Use -o FILE.json for all point records.
   --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
-are passed to the analysis. Results are grouped in the supplied corner order.
+are passed to the analysis. Full reports group results in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With study sim --json, the flat runs array follows corner order. Each run
-identifies its corner in the corner field. For a failed corner, see the
-corner field in diagnostics. --profile writes timings to stderr and keeps
-the same JSON layout even for a single corner.
+For study sim, the full JSON runs array preserves corner order. Truncated
+--json previews on stdout show failed runs first, then unresolved runs.
+Use runs[].corner to group runs and diagnostics[].corner to identify failed
+corners. --profile writes timings to stderr and keeps the same JSON layout
+even for a single corner.
 
 === zams study mc --help (exit=0) ===
 Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
@@ -2306,13 +2307,14 @@ For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
   exhaustively. Default worst is max. Use -o FILE.json for all point records.
   --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
-are passed to the analysis. Results are grouped in the supplied corner order.
+are passed to the analysis. Full reports group results in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With study sim --json, the flat runs array follows corner order. Each run
-identifies its corner in the corner field. For a failed corner, see the
-corner field in diagnostics. --profile writes timings to stderr and keeps
-the same JSON layout even for a single corner.
+For study sim, the full JSON runs array preserves corner order. Truncated
+--json previews on stdout show failed runs first, then unresolved runs.
+Use runs[].corner to group runs and diagnostics[].corner to identify failed
+corners. --profile writes timings to stderr and keeps the same JSON layout
+even for a single corner.
 
 === zams study corner --help (exit=0) ===
 Usage: zams study corner --netlist FILE --analysis dc|ac|tran [--probe EXPR]

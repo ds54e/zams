@@ -120,6 +120,7 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
     let mut deck = load_transient_deck(Path::new(file), flags).map_err(outcome::input_source)?;
     crate::periodic::require_dc_start(&deck, "study pss")?;
+    options.validated_stop(&deck)?;
     let source = deck.element_name(source)?.to_owned();
     if !deck.elements().iter().any(|e| {
         e.kind == 'v'

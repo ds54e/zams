@@ -9,6 +9,7 @@ mod high;
 #[path = "report.rs"]
 mod report;
 mod shard;
+pub(crate) use shard::conflicts as shard_conflicts;
 #[path = "stop.rs"]
 mod stop;
 

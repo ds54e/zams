@@ -371,6 +371,20 @@ impl Matrix {
     }
 }
 
+fn part_dir(path: PathBuf) -> Result<PathBuf> {
+    if path.is_dir() {
+        Ok(path)
+    } else if path.file_name().is_some_and(|n| n == "shard.json") {
+        Ok(path.parent().unwrap().to_owned())
+    } else {
+        Err(format!(
+            "expected a shard directory or shard.json: {}",
+            path.display()
+        )
+        .into())
+    }
+}
+
 fn parts(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if let [root] = paths.as_slice() {
         if root.is_dir() && !root.join("shard.json").exists() {
@@ -388,22 +402,20 @@ fn parts(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
             return Ok(dirs);
         }
     }
+    paths.into_iter().map(part_dir).collect()
+}
+
+// Error reports can be published even when a sibling operand is invalid or
+// the requested directory has no completed shards yet.
+pub(crate) fn conflicts(paths: Vec<PathBuf>, reserved: impl Fn(&Path) -> bool) -> bool {
+    if let [root] = paths.as_slice() {
+        return reserved(root)
+            || parts(paths).is_ok_and(|dirs| dirs.iter().any(|dir| reserved(dir)));
+    }
     paths
         .into_iter()
-        .map(|path| {
-            if path.is_dir() {
-                Ok(path)
-            } else if path.file_name().is_some_and(|n| n == "shard.json") {
-                Ok(path.parent().unwrap().to_owned())
-            } else {
-                Err(format!(
-                    "expected a shard directory or shard.json: {}",
-                    path.display()
-                )
-                .into())
-            }
-        })
-        .collect()
+        .filter_map(|path| part_dir(path).ok())
+        .any(|dir| reserved(&dir))
 }
 
 pub(super) fn merge(mut args: Vec<String>, start: usize) -> Result<()> {

@@ -539,6 +539,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)
             .map_err(crate::outcome::input_source)?;
         require_dc_start(&deck, cmd)?;
+        options.validated_stop(&deck)?;
         crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
         crate::outcome::phase(crate::Exit::Exec);
         let (orbit, output) = options.shoot(&deck)?;
