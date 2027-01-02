@@ -11410,20 +11410,47 @@ R1 out 0 1k
 #[test]
 fn dc_sine_function_preserves_scalar_value() {
     let f = Fixture::new();
-    let deck = "* scalar source
-.func sine(a,b) {a+b}
-V1 out 0 DC sine(2,3)
+    for (definition, call) in [
+        ("sine(a,b) {a+b}", "sine(2,3)"),
+        ("sine(x) {x+4}", "sine(2 -1)"),
+    ] {
+        let deck = format!(
+            "* scalar source
+.func {definition}
+V1 out 0 DC {call}
 R1 out 0 1k
 .tran 1n 2n
-.end";
-    fs::write(f.0.join("sine.sp"), deck).unwrap();
-    let csv = f.success(&["sim", "--netlist", "sine.sp", "--probe", "v(out)"]);
-    let values: Vec<_> = csv
-        .lines()
-        .skip(1)
-        .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap())
-        .collect();
-    assert_eq!(values, [5., 5.]);
+.end"
+        );
+        fs::write(f.0.join("sine.sp"), deck).unwrap();
+        let csv = f.success(&["sim", "--netlist", "sine.sp", "--probe", "v(out)"]);
+        let values: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(values, [5., 5.], "{call}");
+    }
+}
+
+#[test]
+fn ltspice_sine_matches_sin_after_frequency_function_expansion() {
+    let f = Fixture::new();
+    let simulate = |source: &str| {
+        let deck = format!(
+            "* computed frequency
+{source}
+R1 out 0 1k
+.tran 250u 1m
+.end"
+        );
+        fs::write(f.0.join("sine.sp"), deck).unwrap();
+        f.success(&["sim", "--netlist", "sine.sp", "--probe", "v(out)"])
+    };
+    assert_eq!(
+        simulate(".func add(a,b) {a+b}\nV1 out 0 SINE(0 1 {add(500,500)})"),
+        simulate("V1 out 0 SIN(0 1 1000)")
+    );
 }
 
 #[test]

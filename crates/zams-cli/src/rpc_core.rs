@@ -646,18 +646,14 @@ impl Deck {
             if cmd.eq_ignore_ascii_case(".params") {
                 line.text = format!(".param {args}");
             }
-            if !functions || !front::possible_sine_function(&line.text) {
-                cards::normalize_spice_header(&mut line.text);
-            }
+            cards::normalize_spice_header(&mut line.text);
         }
         if functions {
             front::expand_card_functions(&mut lines, None).map_err(bad_deck)?;
-            lines.retain_mut(|line| {
-                if front::possible_sine_function(&line.text) {
-                    front::normalize_sine_source(&mut line.text);
-                }
-                !line.text.is_empty()
-            });
+            lines.retain(|line| !line.text.is_empty());
+        }
+        for line in &mut lines {
+            front::normalize_sine_source(&mut line.text);
         }
         let nominal = Values::new();
         if conditional {

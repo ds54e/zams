@@ -158,21 +158,18 @@ fn check_discarded_waveform(
     Ok(())
 }
 
-// Multi-argument .func calls use commas. Preserve such calls until
-// expansion can resolve the name in the source's lexical scope.
-pub(crate) fn possible_sine_function(card: &str) -> bool {
+pub(super) fn has_sine_call(card: &str) -> bool {
     card.starts_with(['v', 'V', 'i', 'I'])
-        && card.contains(',')
         && super::function_calls(card).any(|s| s.eq_ignore_ascii_case("sine"))
 }
 
-// Canonicalize only the selected source clause. Leave pins, parameters
-// and scalar calls alone. Active cards get full diagnostics on elaboration.
+// Resolve scoped .func calls first. Only the selected waveform keyword
+// is an alias, never a pin, parameter or scalar expression.
 pub(crate) fn normalize_sine_source(card: &mut String) -> bool {
-    let (name, args) = split(card);
-    if !super::function_calls(args).any(|s| s.eq_ignore_ascii_case("sine")) {
+    if !has_sine_call(card) {
         return false;
     }
+    let (name, args) = split(card);
     let Ok(clauses) = Clauses::parse(name, args) else {
         return false;
     };
@@ -236,7 +233,6 @@ pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
         return false;
     };
     // A standalone operator in sin(0 - 1) is not a positional argument.
-    // At header normalization .func calls have not been expanded yet.
     // Check syntax without binding functions or drawing random values.
     params.len() >= 2 && params.iter().all(|s| Expr::check_syntax(s).is_ok())
 }

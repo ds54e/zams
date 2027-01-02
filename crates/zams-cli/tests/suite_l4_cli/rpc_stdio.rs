@@ -566,8 +566,32 @@ R1 out 0 1k"#;
 
 #[test]
 fn rpc_expands_forward_sine_function_before_waveform_normalization() {
-    let deck = "V1 out 0 DC sine(2,3)\nR1 out 0 1k\n.func sine(a,b) {a+b}";
-    check_guard_output(deck, &[("{}", 5.)]);
+    for deck in [
+        "V1 out 0 DC sine(2,3)\nR1 out 0 1k\n.func sine(a,b) {a+b}",
+        "V1 out 0 DC sine(2 -1)\nR1 out 0 1k\n.func sine(x) {x+4}",
+    ] {
+        check_guard_output(deck, &[("{}", 5.)]);
+    }
+}
+
+#[test]
+fn rpc_normalizes_sine_after_frequency_function_expansion() {
+    let (mut child, mut client) = start(&[]);
+    client.call(1, "session.open", "");
+    let deck = ".func add(a,b) {a+b}
+V1 out 0 SINE(0 1 {add(500,500)})
+R1 out 0 1k
+.tran 250u 250u";
+    client.call(
+        2,
+        "session.load_deck",
+        &format!(r#""session":1,"deck":{}"#, zams_cli::quote_json(deck)),
+    );
+    let run = client.call(3, "sim.run", r#""session":1,"analysis":"tran""#);
+    // A 1 kHz sine reaches its first peak at 250 us.
+    near(run["metrics"]["final"]["v(out)"].number(), 1., 1e-12);
+    drop(client.input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

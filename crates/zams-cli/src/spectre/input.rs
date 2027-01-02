@@ -1507,6 +1507,11 @@ pub(super) fn included_functions(flat: &mut Flat, globals: crate::front::Functio
             .iter()
             .any(|l| l.spice && super::split(&l.text).0.eq_ignore_ascii_case(".func"))
     {
+        for line in &mut flat.lines {
+            if line.spice {
+                flat.translated |= crate::front::normalize_sine_source(&mut line.text);
+            }
+        }
         return Ok(());
     }
     // A deferred file inherits the caller's scope and can itself provide
@@ -1564,6 +1569,7 @@ pub(super) fn included_functions(flat: &mut Flat, globals: crate::front::Functio
             }
         }
         line.expand_functions(&bound[scope])?;
+        crate::front::normalize_sine_source(&mut line.text);
     }
     flat.remove_cards(&removed);
     flat.translated = true;

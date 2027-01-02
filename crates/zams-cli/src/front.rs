@@ -61,8 +61,7 @@ use crate::spectre::{
 };
 pub(crate) use sources::{
     has_pattern, is_voltage_port, normalize_sine_source, positional_waveform,
-    possible_sine_function, prefix as source_prefix, split_voltage_port, voltage_port_option,
-    Sources,
+    prefix as source_prefix, split_voltage_port, voltage_port_option, Sources,
 };
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{
@@ -13165,8 +13164,8 @@ impl<'a> Expansion<'a> {
                 out.push(card.into_owned());
                 continue;
             }
-            // Only normalize ambiguous SINE calls after scoped .func expansion.
-            if possible_sine_function(&card.text) {
+            // Scoped .func calls have expanded, including those in waveform arguments.
+            if sources::has_sine_call(&card.text) {
                 normalize_sine_source(&mut card.to_mut().text);
             }
             let l = card.as_ref();

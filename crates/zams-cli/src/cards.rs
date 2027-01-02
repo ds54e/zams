@@ -1250,12 +1250,6 @@ fn check_card_fields(cmd: &str, args: &str) -> Result<()> {
 }
 
 fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
-    // A forward declaration or a selected include can supply .func sine.
-    let defer_sine = cards
-        .lines
-        .iter()
-        .any(|l| crate::front::possible_sine_function(&l.text))
-        && (cards.include_paths.is_some() || cards.has_deferred_cards());
     let mut depth = SpiceDepth::default();
     let mut conditions = crate::front::MixedConditions::default();
     let mut deferred = BTreeMap::new();
@@ -1325,9 +1319,7 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
             }
         }
         crate::front::analysis_cards::compat_options(line)?;
-        if !defer_sine || !crate::front::possible_sine_function(&line.text) {
-            normalize_spice_header(&mut line.text);
-        }
+        normalize_spice_header(&mut line.text);
         normalize_dc_voltage_unit(&mut line.text);
     }
     if !deferred.is_empty() {
@@ -1397,9 +1389,6 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
 }
 // Normalize after continuations, before either hierarchy reader binds pins.
 pub(super) fn normalize_spice_header(card: &mut String) -> bool {
-    if card.starts_with(['v', 'V', 'i', 'I']) && card.contains('(') {
-        return crate::front::normalize_sine_source(card);
-    }
     let renamed = normalize_subckt_alias(card);
     normalize_terminals(card) || renamed
 }
@@ -1921,6 +1910,9 @@ impl Cards {
             crate::front::expand_card_functions(&mut self.lines, None)?;
             self.lines.retain(|line| !line.text.is_empty());
         }
+        for line in &mut self.lines {
+            crate::front::normalize_sine_source(&mut line.text);
+        }
         Ok(())
     }
 
@@ -2292,6 +2284,8 @@ impl Cards {
         // the file card itself is outside the lexical .if block.
         if !cards.has_deferred_cards() {
             for line in &mut cards.lines {
+                // Direct decks have no .func or include left to expand.
+                crate::front::normalize_sine_source(&mut line.text);
                 cards.waves.bind(line, &mut cards.inputs)?;
             }
         }
