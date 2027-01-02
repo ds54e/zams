@@ -764,7 +764,16 @@ fn check_blocks(
         // the rank threshold if the block is nonsingular and accurate.
         let rank_loss = !grounded && !wire && rcond <= crate::linear::rank_threshold(n);
         let reject_rank = match policy {
-            RankPolicy::Strict | RankPolicy::Adjoint => rank_loss,
+            RankPolicy::Strict => {
+                let eligible = rank_loss
+                    && lu.valid
+                    && rcond > 256. * f64::EPSILON
+                    && !weak_tie
+                    && !unresolved_cut
+                    && relative <= crate::linear::RELATIVE_LIMIT;
+                rank_loss && !(eligible && contracts(lu, probe, rhs, work))
+            }
+            RankPolicy::Adjoint => rank_loss,
             RankPolicy::NonlinearNewton | RankPolicy::InteriorNewton => {
                 let accurate = !weak_tie && relative <= crate::linear::RELATIVE_LIMIT;
                 !rcond.is_finite() || rcond <= 0. || (rank_loss && !accurate)
@@ -780,7 +789,7 @@ fn check_blocks(
         let inaccurate = rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT;
         // The callback exists only on an unlimited, released DC stamp.
         // Neither Newton nor the fallback on transformed rows can use it.
-        let retryable = rank_loss
+        let retryable = reject_rank
             && policy == RankPolicy::Strict
             && lu.valid
             && rcond.is_finite()
@@ -833,6 +842,70 @@ fn check_blocks(
         certificate.valid = lu.valid && rcond.is_finite() && rcond > 0.;
     }
     conditioning_failure.map_or(Ok(()), Err)
+}
+
+// Sample I - (LU)^-1 B on the equilibrated block B. This is a
+// directional check, not an upper bound on the full operator norm.
+fn contracts(lu: &GpLu, probe: &mut Vec<f64>, product: &mut [f64], work: &mut [f64]) -> bool {
+    let n = product.len();
+    probe.resize(n, 1.);
+    let symbolic = &lu.symbolic;
+    // Start near the weakest pivot, then test common and differential modes.
+    let mut pivot = 0;
+    for k in 1..n {
+        if lu.u_diag[k].abs() < lu.u_diag[pivot].abs() {
+            pivot = k;
+        }
+    }
+    probe.fill(0.);
+    probe[symbolic.original_row[lu.row_perm[pivot]]] = 1.;
+    lu.solve(probe, work);
+    let peak = max_abs(0., probe.iter().copied());
+    if !peak.is_finite() || peak == 0. {
+        return false;
+    }
+    for value in probe.iter_mut() {
+        *value /= peak;
+    }
+    for direction in 0..3 {
+        if direction == 1 {
+            probe.fill(1.);
+        } else if direction == 2 {
+            for value in probe.iter_mut().step_by(2) {
+                *value = -1.;
+            }
+        }
+        // LU retains B in ordered CSC even on a certificate cache hit.
+        // Accumulate in original RHS coordinates, using work for low parts.
+        product.fill(0.);
+        work.fill(0.);
+        for (k, &j) in symbolic.col_perm.iter().enumerate() {
+            for slot in symbolic.ordered.column(k) {
+                let i = symbolic.original_row[symbolic.ordered.row_idx[slot]];
+                let a = lu.values[slot];
+                let term = a * probe[j];
+                let (sum, low) = crate::linear::two_sum(product[i], term);
+                product[i] = sum;
+                work[i] += low + a.mul_add(probe[j], -term);
+            }
+        }
+        for (value, &tail) in product.iter_mut().zip(work.iter()) {
+            *value += tail;
+            if !value.is_finite() {
+                return false;
+            }
+        }
+        lu.solve(product, work);
+        // Every probe has unit infinity norm.
+        if !product
+            .iter()
+            .zip(probe.iter())
+            .all(|(x, v)| (x - v).abs() <= 0.125)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // In a principal, irreducible conductance block the internal branches
@@ -986,4 +1059,154 @@ fn stale_lu_newton_checks_live_residual_and_support() -> Result<()> {
     let stats = w.lu_stats(lu.stats());
     assert_eq!((stats.gmres_hits, stats.gmres_fallbacks), (1, 4));
     Ok(())
+}
+
+#[cfg(test)]
+mod contraction_tests {
+    use super::*;
+    use crate::linear::{Backend, Factorization, Reference};
+
+    const N: usize = 16;
+
+    // Extracted wire with a weak asymmetric device stamp. Powers of two
+    // keep the unit-voltage solution and its residual exactly representable.
+    fn wires(count: usize, bias: f64) -> (Matrix, Vec<f64>) {
+        let mut a = Matrix::new(count * N);
+        let mut b = vec![0.; a.dim()];
+        for start in (0..a.dim()).step_by(N) {
+            let end = start + N - 1;
+            for i in start..end {
+                a.add(i, i, 8.);
+                a.add(i + 1, i + 1, 8.);
+                a.add(i, i + 1, -8.);
+                a.add(i + 1, i, -8.);
+            }
+            let gm = 2f64.powi(-40);
+            a.add(end, end, gm);
+            a.add(end, start, -gm);
+            a.add(start, start, bias);
+            b[start] = bias;
+        }
+        a.freeze();
+        (a, b)
+    }
+
+    #[test]
+    fn strict_mid_band_is_bit_identical_across_workers() -> Result<()> {
+        // Enough independent blocks to exercise all eight verification lanes.
+        let (a, b) = wires(64, 2f64.powi(-34));
+        let mut baseline = None;
+        for workers in [1, 4, 8] {
+            let log = RankLog::default();
+            verify_observed(
+                &a,
+                &b,
+                &vec![1.; a.dim()],
+                &vec![0.; a.dim()],
+                &vec![Reference::Ordinary; a.dim()],
+                true,
+                RankPolicy::Strict,
+                workers,
+                Some(&log),
+                None,
+            )?;
+            let records = log.into_inner().unwrap();
+            assert_eq!(records.len(), 64);
+            for r in records {
+                assert!(
+                    r.rcond > 256. * f64::EPSILON && r.rcond <= r.tau,
+                    "{}",
+                    r.rcond
+                );
+                assert!(!r.grounded && !r.wire && r.failure.is_none());
+            }
+            let mut factor = Factorization::with_workers(&a, &Backend::Sparse, workers)?;
+            let (x, _) = factor.solve_checked(&a, &b)?;
+            assert!(x.iter().all(|v| (v - 1.).abs() < 0.01));
+            let bits: Vec<_> = x.into_iter().map(f64::to_bits).collect();
+            assert_eq!(baseline.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_singular_blocks_are_rejected() {
+        for sign in [-1., 1.] {
+            // Isolate a floating resistor or two duplicate equations
+            // from a well-constrained first node.
+            let mut a = Matrix::new(3);
+            a.add(0, 0, 1.);
+            a.add(1, 1, 1.);
+            a.add(1, 2, sign);
+            a.add(2, 1, sign);
+            a.add(2, 2, 1.);
+            a.freeze();
+            let err = verify_blocks(
+                &a,
+                &[0.; 3],
+                &[0.; 3],
+                &[0.; 3],
+                &[Reference::Ordinary; 3],
+                true,
+                RankPolicy::Strict,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("singular matrix block"), "{err}");
+        }
+    }
+
+    #[test]
+    fn contraction_rejects_bad_factors_and_nonfinite_products() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(1, 1, 1.);
+        let mut lu = GpLu::analyze(&CscPattern::from_matrix(&a)?.pattern)?;
+        lu.load(&[1., 1.])?;
+        lu.factor_fresh_loaded()?;
+        let mut check = |value| {
+            lu.values[0] = value;
+            contracts(&lu, &mut Vec::new(), &mut [0.; 2], &mut [0.; 2])
+        };
+        assert!(check(1.125));
+        assert!(!check(1.125_f64.next_up()));
+        assert!(!check(f64::NAN));
+        Ok(())
+    }
+
+    #[test]
+    fn contraction_preserves_rank_vetoes() {
+        let mid = 2f64.powi(-34);
+        for (bias, policy, weak, residual) in [
+            (mid, RankPolicy::Adjoint, false, 0.),
+            (mid, RankPolicy::Strict, true, 0.),
+            (mid, RankPolicy::Strict, false, mid),
+            (mid / 16., RankPolicy::Strict, false, 0.),
+            (0., RankPolicy::Strict, false, 0.),
+        ] {
+            let (a, b) = wires(1, bias);
+            let mut references = [Reference::Ordinary; N];
+            if weak {
+                references[N - 1] = Reference::WeakTie(N - 1);
+            }
+            let log = RankLog::default();
+            let err = verify_observed(
+                &a,
+                &b,
+                &[1.; N],
+                &[residual; N],
+                &references,
+                true,
+                policy,
+                1,
+                Some(&log),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("singular matrix block"), "{err}");
+            let records = log.into_inner().unwrap();
+            let r = &records[0];
+            assert_eq!(r.rcond > 256. * f64::EPSILON, bias == mid);
+            assert_eq!(r.unresolved_cut, weak);
+        }
+    }
 }
