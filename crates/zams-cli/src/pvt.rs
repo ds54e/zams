@@ -47,9 +47,10 @@ For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep.
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
-With sim --json, the corners array contains a name and a runs array
-for each corner in order. A failed corner has no runs. Single-corner --profile
-keeps the native sim report for timing comparisons.";
+With study sim --json, the flat runs array follows corner order. Each run
+identifies its corner in the corner field. For a failed corner, see the
+corner field in diagnostics. Single-corner --profile keeps the native sim
+report for timing comparisons.";
 
 struct Corner {
     name: String,
