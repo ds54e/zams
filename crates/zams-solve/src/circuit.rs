@@ -102,7 +102,9 @@ mod dc;
 mod doctor;
 mod forensics;
 pub use doctor::{ConvergenceTrace, RecoveryAttempt, Residual, RowId};
-pub use forensics::{FailureCapture, FailureReport, FailureRow};
+pub use forensics::{
+    DcAttempt, DcOutcome, FailureCapture, FailureReport, FailureRow, RankFailure, RankProbe,
+};
 pub mod energy;
 #[cfg_attr(
     not(test),

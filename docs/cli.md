@@ -367,6 +367,14 @@ alone. The `threads` field points to `solver_threads=N` on stderr so the same
 failure has identical JSON bytes across worker counts. With `--json`, the
 command's worker budget also appears in `provenance.threads` on stdout.
 
+With both flags, a successful run includes the last DC audit in
+`summary.dc_attempts`. DC failure files include `dc_attempts` at the top level.
+Each entry identifies the attempt stage, iteration count, temporary shunt
+type and conductance in siemens, and the separate junction Gmin. Rank probes
+include the block size, reciprocal condition estimate, threshold, cut checks
+and representative row and column. A rejected probe may precede a successful
+retry. The `Accepted` entry records the final shunt after release.
+
 The report gives the phase, exit reason, failing stage time `t`, last accepted
 time `t_accepted` and attempted interval `dt` in seconds. A stage can fall
 inside the interval. It includes the step counts, Newton iterations in the

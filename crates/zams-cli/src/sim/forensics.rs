@@ -61,6 +61,16 @@ impl Outputs {
         }
     }
 
+    // A successful solve never creates a failure artifact. Include the
+    // selected endpoint in the ordinary JSON summary when requested.
+    pub(crate) fn success(&self) {
+        if let Some(capture) = &self.evidence {
+            if outcome::json() {
+                outcome::field("dc_attempts", attempts_json(&capture.report()));
+            }
+        }
+    }
+
     pub(crate) fn failure(
         &self,
         error: Box<dyn std::error::Error>,
@@ -173,9 +183,54 @@ impl Outputs {
             )
             .unwrap();
         }
-        out.push_str("]}\n");
+        // A restart has no DC search history. Keep transient failure
+        // evidence identical across checkpoint replay.
+        if r.method.is_none() {
+            writeln!(out, r#"],"dc_attempts":{}}}"#, attempts_json(r)).unwrap();
+        } else {
+            out.push_str("]}\n");
+        }
         out
     }
+}
+
+fn attempts_json(report: &FailureReport) -> String {
+    use zams_solve::DcOutcome::*;
+    let mut out = String::from("[");
+    for (index, a) in report.dc_attempts.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        let (kind, detail) = match &a.outcome {
+            GenerationFail(s) => ("GenerationFail", Some(s.as_str())),
+            PhysicalResidual => ("PhysicalResidual", None),
+            CleanStepFail(s) => ("CleanStepFail", Some(*s)),
+            RankReject(_) => ("RankReject", None),
+            RankPass(_) => ("RankPass", None),
+            Continuation => ("Continuation", None),
+            Accepted => ("Accepted", None),
+        };
+        let shunt_type = if a.shunt == 0. {
+            "none"
+        } else if a.series {
+            "series_endpoints"
+        } else {
+            "node_to_ground"
+        };
+        write!(out,r#"{{"kind":"{kind}","attempt_stage":{},"iterations":{},"shunt_type":"{shunt_type}","shunt_s":{},"junction_gmin_s":{}"#,a.attempt_stage,a.iterations,json_number(Some(a.shunt)),json_number(Some(a.junction_gmin))).unwrap();
+        if let Some(detail) = detail {
+            write!(out, r#","detail":{}"#, quoted(detail)).unwrap();
+        }
+        if let RankReject(p) | RankPass(p) = &a.outcome {
+            write!(out,r#","size":{},"rcond":{},"tau":{},"weak_rank":{},"weak_tie":{},"grounded":{},"wire":{},"unresolved_cut":{},"failure":{}"#,p.size,json_number(Some(p.rcond)),json_number(Some(p.tau)),p.weak_rank,p.weak_tie,p.grounded,p.wire,p.unresolved_cut,p.failure.map_or_else(||"null".into(),|f|quoted(&format!("{f:?}")))).unwrap();
+            if let Some((row, col)) = &a.coordinates {
+                write!(out, r#","row":{},"column":{}"#, quoted(row), quoted(col)).unwrap();
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(test)]

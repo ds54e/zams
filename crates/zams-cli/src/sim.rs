@@ -2195,6 +2195,9 @@ fn run_with_stats(
                     Ok((sim, None))
                 }
             })?;
+            if let Some(output) = &failure {
+                output.success();
+            }
             if profile {
                 let uic = sim.circuit.uic_stats();
                 if uic.u1_used + uic.u1_fallback > 0 {

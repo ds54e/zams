@@ -237,6 +237,7 @@ pub(super) struct Budget {
     pub remaining: u64,
     // Preserve the full MC64 diagnostic separately from descriptor warnings.
     pub(super) certify_blocks: bool,
+    pub(super) rank_log: Option<crate::sparse_lu::RankLog>,
     pub(super) block_failure: Option<AmsError>,
     // A one-shot audit needs only one plan. During a sweep or PTC,
     // compare each rate to the same rate at the preceding endpoint:
@@ -1169,7 +1170,12 @@ pub(super) fn probe(
     if budget.certify_blocks {
         let mut live = Matrix::new(system.dim());
         live.add_scaled(&system, 1.);
-        budget.block_failure = crate::linear::check_live_rank(&live).err();
+        budget.block_failure = crate::linear::observe_live_rank(
+            &live,
+            crate::linear::RankPolicy::Strict,
+            budget.rank_log.as_ref(),
+        )
+        .err();
         if budget.block_failure.is_some() {
             failed = Some(live);
         }
@@ -1239,7 +1245,12 @@ pub(super) fn probe(
         {
             live.replace_row(row, vec![(row, 1.)]);
         }
-        budget.block_failure = crate::linear::check_live_rank(&live).err();
+        budget.block_failure = crate::linear::observe_live_rank(
+            &live,
+            crate::linear::RankPolicy::Strict,
+            budget.rank_log.as_ref(),
+        )
+        .err();
         // Internal access resistors belong to the device stamp, so they
         // are absent from the external resistance cuts. Apply the same
         // compensated KCL row operation as the DC access solver. Retain
@@ -1258,7 +1269,12 @@ pub(super) fn probe(
                 })
             });
             if let Some((a, _)) = access_kcl_rows(&live, &vec![0.; x.len()], pairs) {
-                budget.block_failure = crate::linear::check_live_rank(&a).err();
+                budget.block_failure = crate::linear::observe_live_rank(
+                    &a,
+                    crate::linear::RankPolicy::Strict,
+                    budget.rank_log.as_ref(),
+                )
+                .err();
             }
         }
     }

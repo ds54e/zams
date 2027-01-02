@@ -336,6 +336,9 @@ impl Output {
             err.write_all(after)?;
             return fail(self, error);
         }
+        if let Some(output) = &table.forensics {
+            output.success();
+        }
         self.stable_orbit |= table.stable_orbit;
         for (key, value) in table.summaries {
             self.summaries.entry(key).or_default().push(value);

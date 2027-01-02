@@ -7,7 +7,7 @@
 use crate::{
     error,
     linear::{Matrix, RankPolicy},
-    Result,
+    RankFailure, RankProbe, Result,
 };
 use zams_lin::sparse_lu::{
     check_offsets, compact, matching, panel, passes_threshold, pivot_warning_threshold,
@@ -436,8 +436,61 @@ pub(crate) fn verify_blocks_with_workers(
     policy: RankPolicy,
     workers: usize,
 ) -> Result<()> {
+    verify_observed(
+        a,
+        b,
+        x,
+        residual,
+        referenced,
+        require_rank,
+        policy,
+        workers,
+        None,
+    )
+}
+
+impl RankProbe {
+    fn failed(size: usize, (row, column): (usize, usize), reason: RankFailure) -> Self {
+        Self {
+            size,
+            row,
+            column,
+            rcond: 0.,
+            tau: crate::linear::rank_threshold(size),
+            weak_rank: true,
+            weak_tie: false,
+            grounded: false,
+            wire: false,
+            unresolved_cut: false,
+            failure: Some(reason),
+        }
+    }
+}
+
+pub(crate) type RankLog = std::sync::Mutex<Vec<RankProbe>>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_observed(
+    a: &Matrix,
+    b: &[f64],
+    x: &[f64],
+    residual: &[f64],
+    referenced: &[crate::linear::Reference],
+    require_rank: bool,
+    policy: RankPolicy,
+    workers: usize,
+    log: Option<&RankLog>,
+) -> Result<()> {
     with_verification(a, |scratch| {
-        scratch.prepare(a)?;
+        scratch.prepare(a).inspect_err(|_| {
+            if let Some(log) = log {
+                log.lock().unwrap().push(RankProbe::failed(
+                    a.dim(),
+                    (0, 0),
+                    RankFailure::Structural,
+                ));
+            }
+        })?;
         let blocks = scratch.blocks.as_mut().unwrap();
         let ends = &scratch.ends;
         let Some(&total) = ends.last() else {
@@ -476,6 +529,7 @@ pub(crate) fn verify_blocks_with_workers(
                 (require_rank, policy),
                 group,
                 lane,
+                log,
             )
         });
         scratch.trim_factors(VERIFY_ENTRIES);
@@ -493,6 +547,7 @@ fn check_blocks(
     (require_rank, policy): (bool, RankPolicy),
     blocks: &mut [VerificationBlock],
     scratch: &mut BlockWork,
+    log: Option<&RankLog>,
 ) -> Result<()> {
     let BlockWork {
         matching,
@@ -542,7 +597,14 @@ fn check_blocks(
             std::mem::swap(&mut certificate.scales, &mut matching.assignment);
             let assigned = ordering::weighted_into(pattern, v, matching);
             std::mem::swap(&mut certificate.scales, &mut matching.assignment);
-            assigned.ok_or_else(|| error("singular numeric block"))?;
+            assigned.ok_or_else(|| {
+                if let Some(log) = log {
+                    log.lock()
+                        .unwrap()
+                        .push(RankProbe::failed(n, pairs[0], RankFailure::Pivot));
+                }
+                error("singular numeric block")
+            })?;
         }
         #[cfg(test)]
         if hit {
@@ -701,9 +763,32 @@ fn check_blocks(
         let shunted = suspect
             && policy == RankPolicy::Adjoint
             && resolved_shunt(crate::linear::rank_threshold(1));
-        if (suspect && !shunted)
-            || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
-        {
+        let inaccurate = rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT;
+        if let Some(log) = log {
+            let failure = if !lu.valid || rcond <= 0. || !rcond.is_finite() {
+                Some(RankFailure::Pivot)
+            } else if unresolved_cut && !shunted {
+                Some(RankFailure::PhysicalDrift)
+            } else if reject_rank && !shunted {
+                Some(RankFailure::Conditioning)
+            } else {
+                inaccurate.then_some(RankFailure::BackwardError)
+            };
+            log.lock().unwrap().push(RankProbe {
+                size: n,
+                rcond,
+                tau: crate::linear::rank_threshold(n),
+                weak_rank,
+                weak_tie,
+                grounded,
+                wire,
+                unresolved_cut,
+                failure,
+                row: pairs[0].0,
+                column: pairs[0].1,
+            });
+        }
+        if (suspect && !shunted) || inaccurate {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
         }
         // A failed or short-circuited verification never publishes new

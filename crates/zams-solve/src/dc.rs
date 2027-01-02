@@ -1025,7 +1025,11 @@ impl Circuit {
         terms: DcTerms,
         budget: &mut dc_root::Budget,
     ) -> dc_root::Check<dc_root::Report> {
-        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        assert_eq!(
+            terms.g.to_bits(),
+            0.0_f64.to_bits(),
+            "permanent DC shunt must be 0.0 S"
+        );
         assert_eq!(terms.alpha, 1.);
         assert!(!terms.clamp_nodeset);
         let clean = DcTerms {
@@ -1093,7 +1097,11 @@ impl Circuit {
         terms: DcTerms,
         scratch: Option<&mut DcScratch>,
     ) -> Result<()> {
-        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        assert_eq!(
+            terms.g.to_bits(),
+            0.0_f64.to_bits(),
+            "permanent DC shunt must be 0.0 S"
+        );
         let mut local = dc_root::Budget::new(u64::MAX);
         let (diagonal, ranks) = match scratch.and_then(|s| s.audit.as_mut()) {
             Some(SweepAudit { diagonal, ranks }) => {
@@ -1103,15 +1111,41 @@ impl Circuit {
             None => (None, &mut local),
         };
         ranks.certify_blocks = true;
+        ranks.rank_log = self.forensics.as_ref().map(|_| Default::default());
         let result = diagonal
             .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
             .and_then(|d| d.check(x, terms))
             .unwrap_or_else(|| self.accept_dc_root_with_budget(t, x, terms, ranks));
+        if let Some(capture) = &self.forensics {
+            let stage = self.dc_stats().stage;
+            for probe in ranks.rank_log.take().unwrap().into_inner().unwrap() {
+                let outcome = if probe.failure.is_some() {
+                    DcOutcome::RankReject(probe)
+                } else {
+                    DcOutcome::RankPass(probe)
+                };
+                capture.record(self, stage, terms, outcome);
+            }
+            if let Err(reason) = result.as_ref() {
+                capture.record(
+                    self,
+                    stage,
+                    terms,
+                    match *reason {
+                        "unbalanced clean KCL or KVL" => DcOutcome::PhysicalResidual,
+                        _ => DcOutcome::CleanStepFail(reason),
+                    },
+                );
+            }
+        }
         if let Some(failure) = ranks.block_failure.take() {
             return Err(failure);
         }
         if terms.swept.is_some() && matches!(result, Err("unbalanced clean KCL or KVL")) {
             return Err(error("DC residual exceeds tolerance"));
+        }
+        if let Some(capture) = &self.forensics {
+            capture.record(self, self.dc_stats().stage, terms, DcOutcome::Accepted);
         }
         let mut w = self.workspace.lock().unwrap();
         w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
@@ -1810,7 +1844,9 @@ impl Circuit {
             && self.switches.is_empty()
             && c.bsim4_batches.is_empty()
             && !c.has_behavioral_sources
-            && c.resistors.iter().all(|&(_, _, r)| r.is_finite() && r >= 0.)
+            && c.resistors
+                .iter()
+                .all(|&(_, _, r)| r.is_finite() && r >= 0.)
             && c.mos1_group.iter().all(|(_, m)| {
                 [m.kp, m.lambda, m.gamma, m.gmin, m.isat, m.js, m.ad, m.asrc]
                     .iter()
@@ -2974,11 +3010,27 @@ impl Circuit {
         }
         let (outer_lanes, inner_workers) = search.recovery_workers();
         let plan = backend.limited_workers(inner_workers);
+        // Keep speculative lanes private. Publish only in portfolio priority order.
+        let traces = self.forensics.as_ref().map(|_| {
+            (0..LANES)
+                .map(|_| FailureCapture::default())
+                .collect::<Vec<_>>()
+        });
         let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant, terms| {
             let before = worker.doctor.as_ref().map(|_| worker.dc_stats().iterations);
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
             let _scope = (search.workers > 1).then(|| search.solve_scope(None));
+            let stage = index % 5 + 1;
+            search.trace = traces.as_ref().map(|v| (stage, v[index].clone()));
             let root = search.lane(guess, index, deferred_cold_scc);
+            if let (Some((_, capture)), Err(reason)) = (&search.trace, &root) {
+                capture.record(
+                    worker,
+                    stage,
+                    terms,
+                    DcOutcome::GenerationFail(reason.to_string()),
+                );
+            }
             let elapsed = start.elapsed();
             if let Some(before) = before {
                 let attempt = RecoveryAttempt {
@@ -3141,6 +3193,7 @@ impl Circuit {
                     let index = next;
                     next += 1;
                     let result = candidate.unwrap();
+                    let generated = result.is_ok();
                     // A direct replay can replace the original cause. Keep
                     // the Gmin detail separately until recovery is exhausted.
                     if let (0, Err(AmsError::ProtocolViolation(detail))) = (index, &result) {
@@ -3172,6 +3225,12 @@ impl Circuit {
                         }
                         _ => None,
                     };
+                    if let (Some(capture), Some(logs)) = (&self.forensics, &traces) {
+                        capture.append(&logs[index]);
+                        if candidate.is_none() && generated {
+                            capture.record(self, index % 5 + 1, terms, DcOutcome::PhysicalResidual);
+                        }
+                    }
                     if let Some(trace) = &self.doctor {
                         let mut trace = trace.lock().unwrap();
                         if let Some(mut item) = trace.pending.remove(&index) {
@@ -3316,6 +3375,7 @@ struct DcSearch<'a> {
     linear_probe: Option<Arc<std::sync::OnceLock<(usize, usize)>>>,
     steps: DcSteps,
     reached: Option<f64>,
+    trace: Option<(usize, FailureCapture)>,
     bordered_pivots: usize,
 }
 
@@ -3468,6 +3528,7 @@ impl<'a> DcSearch<'a> {
             linear_probe: None,
             steps: DcSteps::default(),
             reached: None,
+            trace: None,
             bordered_pivots: 0,
         }
     }
@@ -3761,7 +3822,14 @@ impl<'a> DcSearch<'a> {
         result
     }
 
+    fn trace_shunt(&self, terms: DcTerms) {
+        if let Some((stage, capture)) = &self.trace {
+            capture.record(self.circuit, *stage, terms, DcOutcome::Continuation);
+        }
+    }
+
     fn newton(&self, x: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
+        self.trace_shunt(terms);
         let solve = || {
             self.resume()?;
             self.circuit
@@ -3798,6 +3866,7 @@ impl<'a> DcSearch<'a> {
         if let Err(cause) = &mut result {
             if let Some(capture) = &c.forensics {
                 capture.direct_failure();
+                capture.record(c, 0, terms, DcOutcome::GenerationFail(cause.to_string()));
             }
             // Inspect the failed tangent before an SCC or access retry replaces it.
             failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
@@ -4082,6 +4151,7 @@ impl<'a> DcSearch<'a> {
         // A smaller step cannot repair an invalid accepted point.
         self.circuit.validate_dc_guess(x, "continuation")?;
         terms.can_cutback = attempted > ramp.min;
+        self.trace_shunt(terms);
         let solve = |terms| {
             self.with_gmin_trials(x, terms, || {
                 self.resume()?;
@@ -5272,6 +5342,23 @@ mod recovery_tests {
     }
 
     #[test]
+    fn dc_forensics_keeps_the_successful_rank_and_literal_release() -> Result<()> {
+        let mut c = crate::parse_netlist("V1 s 0 1\nR1 s a 10\nR2 a b 50\nR3 b 0 20")?;
+        let capture = FailureCapture::default();
+        c.set_failure_capture(&capture);
+        c.initial_dc(&c.initial(), true, &Backend::Sparse)?;
+        let report = capture.report();
+        assert!(report
+            .dc_attempts
+            .iter()
+            .any(|a| matches!(&a.outcome,DcOutcome::RankPass(p) if p.size==2 && p.rcond>p.tau)));
+        let last = report.dc_attempts.last().unwrap();
+        assert!(matches!(last.outcome, DcOutcome::Accepted));
+        assert_eq!(last.shunt.to_bits(), 0.0_f64.to_bits());
+        Ok(())
+    }
+
+    #[test]
     fn forensics_isolates_direct_newton_from_probes_and_recovery() -> Result<()> {
         let mut c = crate::parse_netlist("Vone out 0 1\nVtwo out 0 2")?;
         let capture = FailureCapture::default();
@@ -5288,6 +5375,10 @@ mod recovery_tests {
         let report = capture.report();
         assert_eq!(report.dc_stage, Some(0));
         assert_eq!(report.newton_iterations, 1);
+        assert!(matches!(
+            report.dc_attempts[0].outcome,
+            DcOutcome::GenerationFail(_)
+        ));
         Ok(())
     }
 

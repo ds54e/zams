@@ -1476,9 +1476,20 @@ pub(crate) fn check_live_rank(live: &Matrix) -> Result<()> {
 }
 
 pub(crate) fn check_live_rank_with_policy(live: &Matrix, policy: RankPolicy) -> Result<()> {
+    observe_live_rank(live, policy, None)
+}
+
+pub(crate) fn observe_live_rank(
+    live: &Matrix,
+    policy: RankPolicy,
+    log: Option<&crate::sparse_lu::RankLog>,
+) -> Result<()> {
     let zero = vec![0.; live.dim()];
     let refs = restore_reference(live, &zero, &mut vec![0.; live.dim()]);
-    crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, policy)
+    if log.is_none() {
+        return crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, policy);
+    }
+    crate::sparse_lu::verify_observed(live, &zero, &zero, &zero, &refs, true, policy, 1, log)
 }
 
 // A large global condition estimate is only a warning. Verify the actual

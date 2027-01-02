@@ -13,6 +13,53 @@ pub struct FailureRow {
     pub ratio: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum RankFailure {
+    Structural,
+    Pivot,
+    Conditioning,
+    BackwardError,
+    PhysicalDrift,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankProbe {
+    pub size: usize,
+    pub rcond: f64,
+    pub tau: f64,
+    pub weak_rank: bool,
+    pub weak_tie: bool,
+    pub grounded: bool,
+    pub wire: bool,
+    pub unresolved_cut: bool,
+    pub failure: Option<RankFailure>,
+    /// Representative original MNA coordinates, before ordering.
+    pub row: usize,
+    pub column: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum DcOutcome {
+    GenerationFail(String),
+    PhysicalResidual,
+    CleanStepFail(&'static str),
+    RankReject(RankProbe),
+    RankPass(RankProbe),
+    Continuation,
+    Accepted,
+}
+
+#[derive(Clone, Debug)]
+pub struct DcAttempt {
+    pub attempt_stage: usize,
+    pub iterations: usize,
+    pub shunt: f64,
+    pub series: bool,
+    pub junction_gmin: f64,
+    pub outcome: DcOutcome,
+    pub coordinates: Option<(String, String)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FailureReport {
     pub t: f64,
@@ -20,6 +67,7 @@ pub struct FailureReport {
     pub method: Option<Method>,
     /// Stage of the recorded DC attempt, using the numbering in DcStats.
     pub dc_stage: Option<usize>,
+    pub dc_attempts: Vec<DcAttempt>,
     pub breakpoint: Option<f64>,
     pub newton_iterations: usize,
     pub limiting: bool,
@@ -56,10 +104,47 @@ impl FailureCapture {
         self.0.lock().unwrap().report.clone()
     }
 
+    pub(super) fn record(
+        &self,
+        c: &Circuit,
+        stage: usize,
+        terms: super::DcTerms,
+        outcome: DcOutcome,
+    ) {
+        let coordinates = match &outcome {
+            DcOutcome::RankReject(p) | DcOutcome::RankPass(p) => Some((
+                c.diagnostic_row_name(p.row),
+                c.diagnostic_row_name(p.column),
+            )),
+            _ => None,
+        };
+        let item = DcAttempt {
+            attempt_stage: stage,
+            iterations: c.dc_stats().iterations,
+            shunt: terms.g,
+            series: terms.series_gmin,
+            junction_gmin: c.core.gmin,
+            outcome,
+            coordinates,
+        };
+        self.0.lock().unwrap().report.dc_attempts.push(item);
+    }
+
     pub(super) fn begin_dc(&self, stage: Option<usize>) {
         let mut data = self.0.lock().unwrap();
+        let attempts = stage.map(|_| std::mem::take(&mut data.report.dc_attempts));
         *data = Evidence::default();
+        data.report.dc_attempts = attempts.unwrap_or_default();
         data.report.dc_stage = stage;
+    }
+
+    pub(super) fn append(&self, lane: &Self) {
+        self.0
+            .lock()
+            .unwrap()
+            .report
+            .dc_attempts
+            .append(&mut lane.0.lock().unwrap().report.dc_attempts);
     }
 
     pub(super) fn direct_failure(&self) {
