@@ -50,10 +50,35 @@ struct Report {
     hits: BTreeMap<(usize, String), Check>,
 }
 
-// Subtraction can lose low bits, particularly for a short edge late in a
-// transient. Allow a few rounding steps at the scale of the original readings.
-fn difference_roundoff(a: f64, b: f64) -> f64 {
-    8. * f64::EPSILON * a.abs().max(b.abs())
+// TwoDiff represents the exact difference as the rounded value and its tail.
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let diff = a - b;
+    let back = a - diff;
+    (diff, (a - (diff + back)) + (back - b))
+}
+
+fn voltage_exceeds(a: f64, b: f64, limit: f64) -> bool {
+    let (diff, tail) = two_diff(a, b);
+    if (diff, tail) <= (limit, 0.) {
+        return false;
+    }
+    // Decimal inputs can round in opposite directions even when subtraction
+    // is exact (1.8 - 1.4 vs 0.4). Only check for a decimal tie when the
+    // input rounding intervals overlap the limit.
+    if !diff.is_finite() || a.next_down() - b.next_up() > limit.next_up() {
+        return true;
+    }
+    // Align the shortest round-trip decimals and require exact equality.
+    let terms = [a, -b, -limit].map(|v| {
+        let (digits, power) = crate::numeric::decimal(&format!("{:e}", v.abs())).unwrap();
+        let n = digits.parse::<i128>().unwrap();
+        (if v < 0. { -n } else { n }, power)
+    });
+    let scale = terms.iter().map(|&(_, power)| power).min().unwrap();
+    terms.into_iter().try_fold(0i128, |sum, (n, power)| {
+        let factor = 10i128.checked_pow((power - scale) as u32)?;
+        sum.checked_add(n.checked_mul(factor)?)
+    }) != Some(0)
 }
 
 impl Report {
@@ -154,9 +179,12 @@ impl Report {
         bounds: [f64; 2],
         complete: bool,
     ) {
-        let duration = end - start;
-        let roundoff = difference_roundoff(start, end);
-        if duration - bounds[1] > roundoff || complete && bounds[0] - duration > roundoff {
+        let (duration, tail) = two_diff(end, start);
+        // Each interpolated crossing is rounded to a representable time.
+        let roundoff = ((end.next_up() - end) + (start.next_up() - start)) * 0.5;
+        if (duration - bounds[1]) + tail > roundoff
+            || complete && (bounds[0] - duration) - tail > roundoff
+        {
             self.fail(
                 SLEW,
                 name,
@@ -795,8 +823,8 @@ fn bulk_checks(parts: &[Part], t: f64, read: impl Fn(&str) -> Option<f64>, out: 
         let sign = if model.kind == MosType::Pmos { -1. } else { 1. };
         for pin in [0, 2] {
             if let (Some(b), Some(d)) = (read(p.pins[3]), read(p.pins[pin])) {
-                let bias = sign * (b - d);
-                if bias - 0.3 > difference_roundoff(b, d) {
+                if voltage_exceeds(sign * b, sign * d, 0.3) {
+                    let bias = sign * (b - d);
                     out.fail(
                         BULK,
                         p.name,
@@ -1076,8 +1104,8 @@ fn static_checks<'a>(
                 out.missing(LEVEL, p, "PMOS threshold");
                 continue;
             };
-            let drop = receiver - driver;
-            if drop - threshold > difference_roundoff(receiver, driver) {
+            if voltage_exceeds(receiver, driver, threshold) {
+                let drop = receiver - driver;
                 out.fail(
                     LEVEL,
                     p.name,

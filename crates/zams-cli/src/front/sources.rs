@@ -188,23 +188,19 @@ pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
         Some(start) => (&word[..start], Some(&word[start..])),
         None => (word, None),
     };
-    let name = if name.eq_ignore_ascii_case("sine")
-        && (call.is_some() || fields.get(i + 1).is_some_and(|s| s.starts_with('(')))
-    {
-        "sin"
-    } else {
-        name
-    };
+    let sine = name.eq_ignore_ascii_case("sine")
+        && (call.is_some() || fields.get(i + 1).is_some_and(|s| s.starts_with('(')));
+    let name = if sine { "sin" } else { name };
     if !is_waveform(name) {
         return false;
     }
     if !name.eq_ignore_ascii_case("sin") && !name.eq_ignore_ascii_case("exp") {
         return true;
     }
-    // A function immediately after DC is its operand. A parenthesized
-    // waveform must end at a clause boundary, not in a scalar sum.
+    // SIN and EXP can be scalar DC operands. SINE is a waveform even
+    // after a bare DC. Still require the call to end at a clause boundary.
     if let Some(prev) = fields[..i].last() {
-        if prev.eq_ignore_ascii_case("dc")
+        if (!sine && prev.eq_ignore_ascii_case("dc"))
             || prev.ends_with(['+', '-', '*', '/', '^', '?', ':', '<', '>', '=', '&', '|'])
         {
             return false;

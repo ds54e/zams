@@ -144,8 +144,10 @@ combines pins tied to the same net. Built-in BSIM4 devices also contribute
 to the net pairs in `op --info captab`. `slew`
 checks rising and falling 10–90% transitions against the specified swing.
 Equality passes for `level_shifter`, `bulk_diode` and both `slew` bounds.
-These comparisons allow eight times binary64 machine epsilon times the
-larger absolute voltage or timestamp used in the subtraction.
+ERC retains the subtraction residual when comparing voltages and times.
+Voltage limits also accept exact equality in the shortest round-trip
+decimals, so a drop from 1.8 V to 1.4 V meets a 0.4 V limit. Slew bounds
+allow half a unit in the last place at each interpolated crossing time.
 If an edge starts inside the band, returns through its entry threshold or
 remains unfinished at the stop time, the observed duration is a lower
 bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule

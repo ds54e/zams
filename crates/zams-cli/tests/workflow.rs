@@ -11408,6 +11408,23 @@ R1 out 0 1k
 }
 
 #[test]
+fn ltspice_sine_matches_sin_after_bare_dc() {
+    let f = Fixture::new();
+    let simulate = |wave: &str| {
+        let deck = format!(
+            "* omitted DC value
+V1 in 0 DC {wave}(0 1 1k)
+R1 in 0 1k
+.tran 250u 1m
+.end"
+        );
+        fs::write(f.0.join("sine.sp"), deck).unwrap();
+        f.success(&["sim", "--netlist", "sine.sp", "--probe", "v(in)"])
+    };
+    assert_eq!(simulate("SIN"), simulate("SINE"));
+}
+
+#[test]
 fn erc_accepts_equal_differences_but_reports_real_excesses() {
     let f = Fixture::new();
     let check = |deck: &str, rule: &str, options: &[&str], exit| {
@@ -11419,13 +11436,20 @@ fn erc_accepts_equal_differences_but_reports_real_excesses() {
             .unwrap();
         assert_eq!(run.status.code(), Some(exit), "{deck} {options:?} {run:?}");
     };
-    for (input, exit) in [("1.4", 0), ("1.39999999", 1)] {
+    for (vdd, input, threshold, exit) in [
+        ("1.8", "1.4", "0.4", 0),
+        ("1.8", "1.39999999", "0.4", 1),
+        ("2", "1.5", "0.5", 0),
+        ("2", "1.4999999999999964", "0.5", 1),
+        // The rounded drop equals the limit, but TwoDiff retains the excess.
+        ("1", "0.49999999999999994", "0.5", 1),
+    ] {
         check(
             &format!(
                 "low input high
 .model n nmos level=1 vto=0.4 kp=200u
-.model p pmos level=1 vto=-0.4 kp=80u
-vdd vdd 0 1.8
+.model p pmos level=1 vto=-{threshold} kp=80u
+vdd vdd 0 {vdd}
 vin in 0 {input}
 mp out in vdd vdd p w=1u l=1u
 mn out in 0 0 n w=1u l=1u

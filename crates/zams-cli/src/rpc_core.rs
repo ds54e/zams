@@ -476,11 +476,17 @@ fn bindings(values: &Values) -> Vec<(&str, f64)> {
 // device expressions. Keep the symbolic cards for sensitivities and edits.
 fn select_cards(lines: &[SpiceLine], overrides: &Values) -> Result<Vec<SpiceLine>> {
     let mut defs = front::root_parameters(lines).map_err(bad_deck)?;
+    // Both override spellings set the ambient temperature. A declared
+    // parameter named temp keeps its own binding, as in the template.
+    defs.entry("temp".into()).or_insert_with(|| "temper".into());
     for (name, value) in overrides {
-        defs.insert(name.clone(), value.to_string());
+        let key = if name == "temp" { "temper" } else { name };
+        defs.insert(key.into(), value.to_string());
     }
     let mut depth = cards::SpiceDepth::default();
     let mut conditions = zams_solve::SpiceConditions::default();
+    let mut guard_depth = 0usize;
+    let mut shadowed = BTreeSet::new();
     let mut selected = Vec::new();
     for line in lines {
         let (cmd, args) = cards::split(&line.text);
@@ -506,14 +512,30 @@ fn select_cards(lines: &[SpiceLine], overrides: &Values) -> Result<Vec<SpiceLine
                     bad_deck(front::located(line, e))
                 }
             })?;
+        match cmd.as_ref() {
+            ".if" => guard_depth += 1,
+            ".endif" => guard_depth -= 1,
+            _ => {}
+        }
         if active {
-            if at_root && cmd == ".param" {
-                defs.extend(
-                    front::param_defs(args)
-                        .map_err(|e| bad_deck(front::located(line, e)))?
-                        .into_iter()
-                        .filter(|(k, _)| !overrides.contains_key(k)),
-                );
+            // As in sim, replay a hoisted name only after a selected
+            // conditional declaration has shadowed its final default.
+            if at_root && cmd == ".param" && (guard_depth > 0 || !shadowed.is_empty()) {
+                let declarations =
+                    front::param_defs(args).map_err(|e| bad_deck(front::located(line, e)))?;
+                for (name, rhs) in declarations {
+                    if (name != "temp" && overrides.contains_key(&name))
+                        || (name == "temper" && overrides.contains_key("temp"))
+                    {
+                        continue;
+                    }
+                    if guard_depth > 0 {
+                        shadowed.insert(name.clone());
+                    } else if !shadowed.contains(&name) {
+                        continue;
+                    }
+                    defs.insert(name, rhs);
+                }
             }
             selected.push(line.clone());
         }

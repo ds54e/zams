@@ -451,6 +451,70 @@ R2 o 0 {r}
     assert!(child.wait().unwrap().success());
 }
 
+fn check_guard_output(deck: &str, cases: &[(&str, f64)]) {
+    let (mut child, mut client) = start(&[]);
+    client.call(1, "session.open", "");
+    client.call(
+        2,
+        "session.load_deck",
+        &format!(r#""session":1,"deck":{}"#, zams_cli::quote_json(deck)),
+    );
+    for &(overrides, expected) in cases {
+        let run = client.call(
+            3,
+            "sim.run",
+            &format!(r#""session":1,"analysis":"op","overrides":{overrides}"#),
+        );
+        assert_eq!(
+            run["metrics"]["final"]["v(out)"].number(),
+            expected,
+            "{overrides}"
+        );
+    }
+    drop(client.input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn rpc_guards_use_hoisted_defaults_and_replay_only_shadowed_parameters() {
+    let deck = r#".if 1
+.param other=1
+.endif
+.param bot=1k
+.if (bot>2k && other)
+.param high=1
+.else
+.param high=0
+.endif
+.param bot=3k other=0
+.if (high && !other)
+V1 out 0 1
+.else
+V1 out 0 0
+.endif
+R1 out 0 {bot}"#;
+    check_guard_output(deck, &[("{}", 1.), (r#"{"bot":1000}"#, 0.)]);
+}
+
+#[test]
+fn rpc_temperature_overrides_select_guards_with_either_spelling() {
+    let deck = r#".temp 27
+.if (temper>100 && temp>100)
+V1 out 0 1
+.else
+V1 out 0 0
+.endif
+R1 out 0 1k"#;
+    check_guard_output(
+        deck,
+        &[
+            (r#"{"temp":125}"#, 1.),
+            (r#"{"temper":125}"#, 1.),
+            ("{}", 0.),
+        ],
+    );
+}
+
 #[test]
 fn rpc_distinguishes_unsupported_devices_from_invalid_cards() {
     let (mut child, mut client) = start(&[]);
