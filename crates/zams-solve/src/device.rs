@@ -597,6 +597,11 @@ pub trait DeviceEval: Send + Sync {
     fn charge_entry(&self, _row: usize, _col: usize) -> bool {
         self.has_nonlinear_charge()
     }
+    /// Plates receiving exactly opposite charge stamps, independent of
+    /// any additional control voltages in the device Jacobian.
+    fn charge_plates(&self) -> Option<[Node; 2]> {
+        None
+    }
     fn charge_conserving_terminals(&self) -> bool {
         true
     }

@@ -2738,6 +2738,12 @@ impl DeviceEval for Behavior {
                 .iter()
                 .any(|(i, _)| *i == col && row == col + 1)
     }
+    fn charge_plates(&self) -> Option<[Node; 2]> {
+        // Q stamps the first two equations only. Private ddt equations
+        // have additional storage, and a flux law starts with ground.
+        (self.dynamic && self.derivatives.is_empty() && !self.nodes[..2].contains(&GROUND))
+            .then(|| [self.nodes[0], self.nodes[1]])
+    }
     fn charge_conserving_terminals(&self) -> bool {
         // A floating two-plate Q law stamps +Q and -Q, including for
         // nonlinear Q. Keep its plates in the same charge component.

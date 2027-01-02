@@ -2475,6 +2475,13 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<(Vec<usize>, bool)>
         if !dev.0.has_nonlinear_charge() {
             continue;
         }
+        // A controlled two-plate law has derivative columns on its
+        // controls, but returns no charge there. The conservation check
+        // below still tests every column, including those controls.
+        if let Some([p, n]) = dev.0.charge_plates() {
+            edges.push((p, n));
+            continue;
+        }
         let nodes = dev.0.nodes();
         if !dev.0.charge_conserving_terminals() {
             edges.extend(nodes.iter().map(|&n| (n, GROUND)));
