@@ -291,6 +291,29 @@ fn layout_digest(offer: &str) -> String {
     hex(&sha256_bytes(offer.as_bytes()))
 }
 
+// Exercise the real nettype and resolution function once, without the DUT.
+fn check_native_udn(backend: &DigitalBackend, dir: &Scratch) -> Result<()> {
+    let package = dir.0.join("zams_norton_pkg.sv");
+    let scratch = Scratch::new()?;
+    let probe = scratch.0.join("norton_probe.sv");
+    fs::write(&probe, include_str!("cosim/norton_probe.sv"))?;
+    let runner = backend.prepare(scratch, "zams_norton_probe", &[&package, &probe], None)?;
+    let output = runner.command(dir, true)?.output()?;
+    if !output.status.success()
+        || !String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "zams-norton ok")
+    {
+        return Err(format!(
+            "COSIM-UDN-BACKEND: norton_net resolution probe failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn harness(
     map: &Map,
     top: &str,
@@ -357,7 +380,7 @@ fn harness(
     let mut watched_signals = Vec::new();
     let mut read_args = String::new();
     let mut deliver = String::new();
-    if map.portable_udn {
+    if map.portable_udn() {
         decl.push_str(
             "wire [63:0] canary_g, canary_j, cup, cdn, cc;
             __zams_ee_resolve #(2) charge_check({zams_norton_pkg::ee_supply(1,0.25,2.0,0.25),zams_norton_pkg::ee_abs(0,2.0,0.0,0.5)},cup,cdn,,,cc);
@@ -371,34 +394,22 @@ fn harness(
         );
         checks
             .push_str("#0; if (cup !== $realtobits(0.125) || cdn !== $realtobits(0.375) || cc !== $realtobits(0.75) || canary_g !== $realtobits(0.25) || canary_j !== $realtobits(1e-12))");
-    } else if map.udn != 0 {
-        decl.push_str(
-            "import zams_norton_pkg::*;
-            norton_net canary;
-            assign canary = ee_supply(1,0.25,2.0,0.25);
-            assign canary = ee_abs(0,2.0,0.0,0.5);
-            assign canary = norton_host(3.0);
-            assign canary = norton_thv(1, 2.0, 4.0);
-            assign canary = norton_thv(0, 1.0, 0.0);
-            assign canary = norton_isrc(1, -0.5);
-            assign canary = norton_isrc(1, 1e-12);
-            assign canary = norton_isrc(1, 1e16);
-            assign canary = norton_isrc(1, -1e16);\n",
-        );
         checks.push_str(
             r#"
-            #0;
-            if ($realtobits(canary.C) !== $realtobits(0.75) || $realtobits(canary.up) !== $realtobits(0.125) || $realtobits(canary.down) !== $realtobits(0.375) || canary.role !== NORTON_HOST || $realtobits(canary.V) !== $realtobits(3.0)
-                || $realtobits(canary.G) !== $realtobits(0.25)
-                || $realtobits(canary.J) !== $realtobits(1e-12))"#,
+                $fatal(1, "COSIM-UDN-BACKEND: norton_net resolution failed");
+        "#,
         );
+    } else if map.udn != 0 {
+        decl.push_str("import zams_norton_pkg::*;\n");
+        // Native resolution was checked separately. Keep the startup delta
+        // and the same readiness frame before the first exchange.
+        checks.push_str("#0;\n");
     }
     if map.udn != 0 {
         checks.push_str(
             r#"
-                $fatal(1, "COSIM-UDN-BACKEND: norton_net resolution failed");
             `ifndef ZAMS_VPI
-            else $display("\nZAMS_COSIM_UDN_V4");
+            $display("\nZAMS_COSIM_UDN_V4");
             `endif
         "#,
         );
@@ -427,7 +438,7 @@ fn harness(
         } else {
             &["G", "J"]
         };
-        if map.portable_udn {
+        if map.portable_udn() {
             let (base, index) = port
                 .port
                 .split_once('[')
@@ -2647,20 +2658,19 @@ impl Session {
         }
         if map.udn != 0 && map.controller.is_none() {
             let backend = map.sv_backend(flags)?;
-            map.portable_udn |= matches!(
-                backend,
-                Backend::Sv(DigitalBackend::Icarus(_)) | Backend::Verilator(_)
-            );
-            // Native UDNs can still read as zero over VPI in Xezim 0.12.0.
-            if !map.portable_udn
-                && flags.get("--sync").is_some_and(|s| s == "auto")
-                && quantum != Tick::Fs1
+            // Xezim 0.12.0 re-resolves native nets on every exchange.
+            // Keep native SV available only for an explicit opt-in.
+            let xezim = matches!(backend, Backend::Sv(DigitalBackend::Xezim(_)));
+            let portable = match backend {
+                Backend::Sv(DigitalBackend::Icarus(_)) | Backend::Verilator(_) => true,
+                _ => map.portable_udn.unwrap_or(xezim),
+            };
+            if !portable && flags.get("--sync").is_some_and(|s| s == "auto") && quantum != Tick::Fs1
             {
                 vpi = false;
             }
-            if vpi && matches!(backend, Backend::Sv(DigitalBackend::Xezim(_))) {
-                map.portable_udn = true;
-            }
+            // Native UDNs can still read as zero over VPI in Xezim 0.12.0.
+            map.portable_udn = Some(portable || (vpi && xezim));
         }
         if map.capture.is_some() && mode == Mode::Sampled {
             return Err("adc_spectrum requires --mode event to observe every strobe edge".into());
@@ -3034,6 +3044,9 @@ impl Session {
                 return backend::peer(dir, program, harness_top, Vec::new(), self.stop_fs());
             }
         };
+        if map.udn != 0 && !map.portable_udn() {
+            check_native_udn(&backend, &dir)?;
+        }
         let prepared = backend.prepare(
             dir,
             harness_top,
@@ -3046,7 +3059,7 @@ impl Session {
                 vpi,
             }),
         );
-        if map.portable_udn {
+        if map.portable_udn() {
             prepared
                 .map_err(|e| format!("COSIM-UDN-BACKEND: compiling lowered norton_net: {e}").into())
         } else {

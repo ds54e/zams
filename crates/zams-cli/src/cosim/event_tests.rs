@@ -73,6 +73,44 @@ fn scripted_host_xezim() -> Result<()> {
 }
 
 #[test]
+fn xezim_udn_harness_defaults_to_portable_and_keeps_native_probe_separate() -> Result<()> {
+    for (setting, sync, portable) in [
+        ("", "sv", true),
+        (r#""portable_udn":true,"#, "sv", true),
+        (r#""portable_udn":false,"#, "sv", false),
+        (r#""portable_udn":false,"#, "auto", false),
+        (r#""portable_udn":false,"#, "vpi", true),
+    ] {
+        let map = Map::parse(&format!(
+            r#"{{"schema_version":3,"structure":{{{setting}"ports":{{"io_udn":[{{"port":"pad","node":"pad"}}]}}}}}}"#
+        ))?;
+        map.backend
+            .get_or_init(|| Backend::Sv(DigitalBackend::Xezim("xezim".into())));
+        let flags = Flags::from([
+            ("--digital-backend".into(), "xezim".into()),
+            ("--sync".into(), sync.into()),
+        ]);
+        let session = Session::new(&flags, map, 4. * PS, Clock::from_flags(&flags)?)?;
+        let sv = harness(
+            &session.map,
+            "dut",
+            &BTreeSet::new(),
+            session.stop,
+            Mode::Event.template(),
+            session.quantum,
+            session.period,
+        );
+        assert_eq!(sv.contains(".__zams_norton_pad_0_v("), portable);
+        assert_eq!(sv.contains("norton_net ee_pad_0;"), !portable);
+        assert!(!sv.contains("norton_net canary"));
+        assert!(!sv.contains("assign canary ="));
+        assert!(sv.contains("while (watched === strobed_drives) @(watched);"));
+        assert!(!sv.contains("wait (watched !== strobed_drives)"));
+    }
+    Ok(())
+}
+
+#[test]
 fn early_real_open_does_not_authorize_drive_before_the_canary() -> Result<()> {
     let dir = Scratch::new()?;
     let source = dir.0.join("dut.sv");

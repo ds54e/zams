@@ -169,7 +169,8 @@ the VHDL sources in the project file passed with `-f`.
 
 Compile or simulation errors stop the run. Pin Icarus with
 `--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
-and selects Icarus for native Norton ports. See the
+and automatic backend selection prefers Icarus for `io_udn` unless
+`structure.portable_udn` is explicitly true. See the
 [Xezim guide](../tools/zams-cosim-xezim/README.md) for portable mode.
 Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 `--sync`. Packaged `zams-` runner names take priority on `PATH`.
@@ -255,7 +256,7 @@ Protocol probes, writes and final EOF have 5 s deadlines.
 
 | Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton contributions |
 | --- | --- | --- | --- |
-| Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
+| Xezim | SV logic | SV real or packed binary64 | Portable by default and with VPI, optional native nettypes with SV sync |
 | Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
 | Celox | V4 logic vectors | SV real or packed binary64 | V4 conductance and current pair, or one direct scalar SV driver |
 | Veryl on Celox | V4 wide logic vectors | Packed 64-bit carriers | V4 pair of packed 64-bit carriers |
@@ -338,10 +339,19 @@ Use `zams_norton_pkg::norton_net` for pads without fixed C. Each enabled
 Thevenin driver requires R > 0. Pass enable directly to `norton_thv` or
 `norton_isrc`. The host supplies the voltage. See the [divider](#do-this-first).
 
-Xezim 0.12.0 still has two limitations. VPI can leave native UDNs at
-zero, so `--sync auto` uses SV for these ports unless the tick is 1 fs.
-Unpacked `norton_net` inout arrays can return NaNs in the child module, so
-Zams resolves them locally and passes in the host voltage bits.
+With Xezim 0.12.0, Zams defaults to portable lowering for `io_udn` pads
+of type `norton_net` or `EEnet`. This also applies to pads inferred by
+`acmi`. Zams converts direct driver assignments and supported field reads
+to packed signals. If a construct cannot be lowered, the run stops.
+
+For native nettypes, set `"portable_udn": false` under `structure` and use
+`--sync sv`. This supports constructs such as a conditional expression
+that selects between two Norton drivers. Zams checks native resolution
+in a separate simulation before running the DUT. With this setting,
+`--sync auto` uses SV unless the tick is 1 fs. Xezim always uses portable
+lowering with VPI because native nets can read as zero. For native unpacked
+`norton_net` inout arrays, Zams resolves each element locally and passes
+in the host voltage bits to avoid NaNs in the child module.
 
 ## Choose an execution engine
 

@@ -6,8 +6,43 @@ const MAP: &str =
 fn bench() -> Bench {
     let b = Bench::new();
     b.put("dut.sp", "UDN\nRp pad 0 4\n.tran 1p 12p\n.end\n");
-    b.put("map.json", MAP);
+    // Exercise native resolution, including child drivers and struct conditionals.
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":false,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
+    );
     b
+}
+
+#[test]
+fn xezim_default_and_native_pads_match_icarus() {
+    let Some(bin) = xezim::binary() else { return };
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "500 MHz pad\nVdd vdd 0 1.8\nVc clk 0 PULSE(0 1.8 0.5n 10p 10p 0.99n 2n)\nRp pad 0 10k\n.tran 10p 4n\n.end\n",
+    );
+    let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd","vss":"0"},"ports":{"a2d":[{"port":"clk","node":"clk"}],"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
+    for (net, drive) in [
+        ("norton_net", "norton_thv(1'b1, clk ? 1.8 : 0.0, 50.0)"),
+        ("EEnet", "ee_supply(1'b1, clk ? 1.0 : 0.0, 50.0, 0.0)"),
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ns/1ps\nimport zams_norton_pkg::*;\nmodule sar(input clk, inout {net} pad);\n  assign pad = {drive};\nendmodule\n"
+            ),
+        );
+        b.put("map.json", map);
+        let reference = b.trajectory_hash("icarus", "iverilog");
+        let run = || b.trajectory_hash("xezim", bin.to_str().unwrap());
+        assert_eq!(run(), reference, "{net} default");
+        b.put(
+            "map.json",
+            &map.replace(r#""ports":"#, r#""portable_udn":false,"ports":"#),
+        );
+        assert_eq!(run(), reference, "{net} native");
+    }
 }
 
 #[test]
@@ -189,6 +224,7 @@ endmodule"#,
 fn struct_ternary_requires_known_native_xezim() {
     reject_ternary("./absent", MAP, "COSIM-RUNNER-MISSING");
     let Some(bin) = xezim::binary() else { return };
+    reject_ternary(bin.to_str().unwrap(), MAP, "COSIM-UDN-TERNARY");
     reject_ternary(
         bin.to_str().unwrap(),
         r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
@@ -426,10 +462,15 @@ fn array_guards_before_launch() {
         "inout norton_net [0:1] pad",
         "input norton_net pad[0:1]",
         "inout wire pad[0:1]",
-        "inout norton_net pad[0:1], input __zams_pad_1",
+        "inout norton_net pad[0:1], input __zams_norton_pad_1_v",
     ] {
         reject(port, map);
     }
+    // Native arrays use a different name for the injected host voltage.
+    reject(
+        "inout norton_net pad[0:1], input __zams_pad_1",
+        &map.replace(r#""ports":"#, r#""portable_udn":false,"ports":"#),
+    );
     let port = "inout norton_net pad[0:1]";
     reject(
         port,

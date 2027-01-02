@@ -1596,7 +1596,7 @@ impl Validated {
         }
         if map.udn != 0 && !verilator {
             let package = dir.join("zams_norton_pkg.sv");
-            let source = if map.portable_udn {
+            let source = if map.portable_udn() {
                 include_str!("portable_norton.sv")
             } else {
                 include_str!("zams_norton_pkg.sv")
@@ -1797,7 +1797,7 @@ pub(super) fn validate(
         |source, words, confirm_scales| {
             if !map.udn_shapes.is_empty() {
                 check_norton_calls(words)?;
-                if map.portable_udn {
+                if map.portable_udn() {
                     reject_struct_conditionals(words)?;
                 }
             }
@@ -2146,7 +2146,7 @@ fn validate_ports(
 ) -> Result<Validated> {
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
-    let checked = check_ports(words, top, &mapped, udn, map.portable_udn)?;
+    let checked = check_ports(words, top, &mapped, udn, map.portable_udn())?;
     let bindings = map.input_policy.resolve(
         &TopRef {
             language: Language::Sv,
@@ -2191,7 +2191,7 @@ fn validate_ports(
             .iter()
             .enumerate()
             .find_map(|(index, src)| {
-                let original = check_ports(&tokens(src), top, &mapped, udn, map.portable_udn).ok()?;
+                let original = check_ports(&tokens(src), top, &mapped, udn, map.portable_udn()).ok()?;
                 if original.lower != lower {
                     return None;
                 }

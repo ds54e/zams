@@ -839,7 +839,7 @@ pub(crate) struct Map {
     pub(super) island_parasitics: BTreeMap<String, std::path::PathBuf>,
     // Each scalar UDN occupies one trailing Norton drive and voltage sense.
     pub(super) udn: usize,
-    pub(super) portable_udn: bool,
+    pub(super) portable_udn: Option<bool>,
     // Zero denotes a scalar. A one-element array retains its subscript.
     pub(super) udn_shapes: BTreeMap<String, usize>,
     pub(super) d2a_real: Vec<RealDrive>,
@@ -951,6 +951,10 @@ impl Map {
             .map(|((pair, input), model)| (pair, input, model))
     }
 
+    pub(super) fn portable_udn(&self) -> bool {
+        self.udn != 0 && self.portable_udn == Some(true)
+    }
+
     pub(super) fn udn_ports(&self) -> &[RealSense] {
         &self.a2d_real[self.a2d_real.len() - self.udn..]
     }
@@ -1057,7 +1061,7 @@ impl Map {
             multi_island: false,
             island_parasitics: BTreeMap::new(),
             udn: 0,
-            portable_udn: false,
+            portable_udn: None,
             udn_shapes: BTreeMap::new(),
             d2a_real: vec![],
             report_only: false,
@@ -1225,7 +1229,7 @@ impl Map {
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
                 "io_real" => real_entries = j.array(|j| parse_pair(j, false))?,
-                "portable_udn" => map.portable_udn = j.boolean()?,
+                "portable_udn" => map.portable_udn = Some(j.boolean()?),
                 "io_udn" => udn_entries = j.array(|j| parse_pair(j, true))?,
                 "io" => split = j.array(|j| Split::parse(j, false))?,
                 "inout" => wires = j.array(|j| Split::parse(j, true))?,
@@ -1515,7 +1519,6 @@ impl Map {
                 };
             }
         }
-        map.portable_udn &= map.udn != 0;
         for (drive, sense) in real_pairs.into_iter().chain(udn_pairs) {
             map.d2a_real.push(drive);
             map.a2d_real.push(sense);

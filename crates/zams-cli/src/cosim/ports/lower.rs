@@ -290,7 +290,7 @@ mod tests {
 
     fn lower(src: &str, map: &str) -> Result<String> {
         let mut map = Map::parse(map)?;
-        map.portable_udn = map.udn != 0;
+        map.portable_udn = Some(true);
         let backend = Backend::Sv(DigitalBackend::Icarus("iverilog".into()));
         let mut validated =
             validate_ports(&[src.into()], &tokens(src), false, "dut", &map, &backend)?;
