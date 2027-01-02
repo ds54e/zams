@@ -782,9 +782,9 @@ impl GmresWorkspace {
                     }
                 }
                 let next = norm(product);
-                // Only this restart's basis counts. An exact Arnoldi
-                // breakdown also closes the invariant Krylov subspace.
-                *full_krylov = j + 1 == b.len() || next == 0.;
+                // Cancellation can round the next direction to zero even
+                // when a fresh product still leaves a nonzero residual.
+                *full_krylov = j + 1 == b.len();
                 h[j + 1] = next;
                 rotate_column(h, rotations);
                 let diag = krylov_hypot(h[j], next);
@@ -3431,6 +3431,30 @@ mod tests {
             assert_eq!(dx[0], 0.5);
             assert!(!accurate);
             assert_eq!(norm(&solver.residual), expected_defect);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_arnoldi_breakdown_cannot_certify_closure() -> Result<()> {
+        // Phi[2] cancels on b / ||b|| = (0.6, 0.8, ...), but on b
+        // the missing 2^-54 grows to 4096 after 66 doublings.
+        for n in [300, 600] {
+            let mut b = vec![0.; n];
+            b[..2].copy_from_slice(&[0.375, 0.5]);
+            let mut solver = GmresWorkspace::default();
+            let (_, accurate) =
+                solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                    out[..2].copy_from_slice(&v[..2]);
+                    out[2] = v[2] - (v[0] - 0.7499999999999999 * v[1]);
+                    for i in 3..n {
+                        let gain = if i <= 68 { 2. } else { 1. };
+                        out[i] = v[i] - gain * v[i - 1];
+                    }
+                })?;
+            assert_eq!(solver.iterations, 1);
+            assert_eq!(norm(&solver.residual), 2_f64.powi(-54));
+            assert!(!accurate, "dimension {n}");
         }
         Ok(())
     }

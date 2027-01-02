@@ -939,6 +939,31 @@ R2 in 0 1
 }
 
 #[test]
+fn shooting_rejects_signed_charge_cancellation_at_a_pinned_node() {
+    // The full charge determinant is -1. With p pinned, C2 rounds
+    // out of the free (a,b) block and hides the pole at +1e20.
+    let deck = "pinned signed capacitor shunt
+Vp p 0 0
+C1 a b 1
+C2 b 0 1e-20
+C3 b p -1
+C4 b 0 1
+R1 a b 1
+G1 0 b b 0 1
+V1 in 0 sin(0 1 1)
+R2 in 0 1
+.tran 0.01 1
+.end";
+    for args in [&[][..], &["--poincare"]] {
+        let out = repeatable_pss(deck, "1", "v(in)", args);
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(5), "{args:?} {log}");
+        assert!(out.stdout.is_empty());
+        assert!(log.contains("ambiguous Floquet charge rank"), "{log}");
+    }
+}
+
+#[test]
 fn tiny_charge_return_preserves_the_unstable_common_mode() {
     // C2 = 2^-48 F, G1 = -2^-16 S. The isolated pair has poles
     // -1 and +2^32 even though TR-BDF2 damps both on this mesh.

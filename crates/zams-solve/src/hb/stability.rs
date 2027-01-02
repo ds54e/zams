@@ -885,13 +885,17 @@ impl Circuit {
         if rows.is_empty() {
             return Ok(Some(0.));
         }
-        // A signed plate can cancel a shunt in the assembled pencil.
-        // Resolve its rank before either shifted test can mistake the
-        // missing fast pole for an algebraic constraint.
+        let pinned = std::cell::LazyCell::new(|| self.pinned_supplies(x.len()));
+        // A pinned plate can give C full rank even when signed shunts
+        // cancel on the free voltages. Check that block before either
+        // shift can mistake the missing fast pole for a constraint.
         if self.core.has_negative_capacitance
             && rows.iter().any(|&i| pencil.1.row(i).iter().any(|&(j, v)| j != i && v != 0.))
         {
-            poles::reduce_charge(&pencil, &rows, &self.capacitor_shunts())
+            let free: Vec<_> = (0..x.len()).filter(|&i| !pinned[i]).collect();
+            let sub = block_pencil(&pencil, &free, &mut vec![usize::MAX; x.len()]);
+            let storage = charge_rows(std::slice::from_ref(&sub));
+            poles::reduce_charge(&sub, &storage, &vec![None; free.len()])
                 .map_err(|e| AmsError::FloquetUnresolved(e.to_string()))?;
         }
         if rows.len() > MAX_DENSE_ORDER {
@@ -912,7 +916,6 @@ impl Circuit {
                 }
             }
             shifted.add_scaled(&storage, 0.5 / h);
-            let pinned = self.pinned_supplies(x.len());
             let remaining = uncertified_blocks(&[(shifted, storage)], &pinned, 0., None)?;
             // A shift cannot improve a purely algebraic KCL row. Give the
             // unshifted block a chance to prove the stronger decay bound.
