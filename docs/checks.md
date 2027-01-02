@@ -7,7 +7,7 @@ individual findings.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.83.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --thread-set 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.84.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --thread-set 1,4 --json`.
 
 ```json
 {

@@ -1,6 +1,6 @@
-# Zams v0.83.0
+# Zams v0.84.0
 
-> Zams simulates electronic circuits and mixed-signal systems. Run `zams --version` to check for `zams 0.83.0`.
+> Zams simulates electronic circuits and mixed-signal systems. Run `zams --version` to check for `zams 0.84.0`.
 
 ## Using Zams
 
