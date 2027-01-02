@@ -248,7 +248,11 @@ fn check_loop_scope(
                 }
                 _ => continue,
             };
-            scope.keep_slot |= start >= loop_body;
+            scope.keep_slot |= start >= loop_body
+                && matches!(
+                    block[i],
+                    "parameter" | "localparam" | "const" | "typedef" | "import" | "enum"
+                );
             for field in super::sky130::fields(decl) {
                 let wildcard = block[i] == "import" && field.ends_with(&["*"]);
                 let Some(name) = super::declared_name(field) else {
@@ -272,6 +276,7 @@ fn check_loop_scope(
                     })
                 {
                     if start > loop_body {
+                        scope.keep_slot = true;
                         scope.capture = true;
                         continue;
                     }

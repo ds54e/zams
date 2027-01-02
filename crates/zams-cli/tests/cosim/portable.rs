@@ -205,6 +205,29 @@ endmodule"#;
 }
 
 #[test]
+fn generated_eenet_accepts_a_local_enable_per_lane() {
+    let b = Bench::new();
+    b.put("dut.sp", "pads\nRp p 0 1k\nRq q 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","nodes":["p","q"]}]}}}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module sar(inout EEnet pad[0:1]);
+    for (genvar i=0; i<2; i++) begin : lane
+        wire en = 1'b1;
+        assign pad[i] = ee_abs(en, 1.0, 100.0, 1e-12);
+    end
+endmodule"#,
+    );
+    let out = b.cosim("dut.sp", &["--digital-backend", "icarus", "--no-wave"]);
+    super::expect_code(out, 0);
+}
+
+#[test]
 fn shadowed_array_index_preserves_all_generate_drivers() {
     for (backend, bin) in super::sv_compilers() {
         check_shadowed_index("localparam int i=0;", backend, &bin);
