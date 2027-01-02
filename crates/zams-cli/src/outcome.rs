@@ -271,7 +271,7 @@ impl<'a> Located<'a> {
                     .find_map(|(path, line)| {
                         let file = std::iter::once(path)
                             .chain(path.match_indices(": ").map(|(i, _)| &path[i + 2..]))
-                            .chain(path.rsplit_once("UNSUPPORTED_VAMS ").map(|(_, p)| p))
+                            .map(|p| p.strip_prefix("UNSUPPORTED_VAMS ").unwrap_or(p))
                             .chain(path.split_whitespace().next_back())
                             .map(std::path::Path::new)
                             .find(|path| path.is_file())?;

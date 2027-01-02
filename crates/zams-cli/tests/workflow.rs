@@ -10723,6 +10723,7 @@ fn diagnostics_distinguish_source_columns_from_unlocated_time_options() {
 fn unsupported_vams_event_reports_its_source_coordinate() {
     let f = Fixture::new();
     fs::write(f.0.join("op.sp"), "event\nV1 in 0 1\n.end\n").unwrap();
+    fs::write(f.0.join("UNSUPPORTED_VAMS model.va"), "unrelated").unwrap();
     fs::write(
         f.0.join("model.va"),
         "module m(inout electrical in,out);
@@ -10738,7 +10739,7 @@ end endmodule",
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
     let d = &report["diagnostics"].array()[0];
     assert!(d["message"].string().contains("construct=above"), "{d:?}");
-    assert!(d["file"].string().ends_with("model.va"));
+    assert_eq!(d["file"].string(), "model.va");
     assert_eq!(d["line"].number(), 4.);
 }
 
@@ -10763,6 +10764,40 @@ fn verify_artifacts(f: &Fixture, output: &str, names: &[&str]) {
         );
         assert!(matches!(entry["complete"], json::Json::True));
     }
+}
+
+#[test]
+fn startup_failure_preserves_campaign_manifest() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("camp")).unwrap();
+    let manifest = "camp/campaign.json";
+    fs::write(f.0.join(manifest), "original").unwrap();
+    let out = f.run(&[
+        "--spiceinit",
+        "missing.init",
+        "study",
+        "mc",
+        "--campaign",
+        "camp",
+        "--resume",
+        "-o",
+        manifest,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--spiceinit missing.init"));
+    assert_eq!(fs::read(f.0.join(manifest)).unwrap(), b"original");
+}
+
+#[test]
+fn merge_shards_preserves_campaign_manifest() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("camp")).unwrap();
+    let manifest = "camp/campaign.json";
+    fs::write(f.0.join(manifest), "original").unwrap();
+    let out = f.run(&["study", "mc", "--merge-shards", "camp", "-o", manifest]);
+    assert_eq!(fs::read(f.0.join(manifest)).unwrap(), b"original");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("output would overwrite input"));
 }
 
 #[test]

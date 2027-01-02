@@ -69,7 +69,16 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
         }
     };
     let mut words = args.iter().enumerate().filter(|(_, s)| *s != "--json");
-    let command = words.next().map_or("", |(_, s)| s.as_str());
+    // Early capture runs before startup consumes its options and can fail.
+    let command = loop {
+        match words.next().map(|(_, s)| s.as_str()) {
+            Some("--spiceinit") => {
+                words.next();
+            }
+            Some("--ngspice-compat") => continue,
+            command => break command.unwrap_or_default(),
+        }
+    };
     let first = words.next();
     let subcommand = first.map_or("", |(_, s)| s.as_str());
     let wave_file = words
@@ -80,12 +89,14 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
         if Some(i) == skip {
             return false;
         }
-        // A resume reads the ledger and may republish reports. Reserve those
-        // names during early JSON capture as well as after flag normalization.
-        if command == "study" && arg == "--campaign" {
-            let dir = args[i + 1..].iter().find(|s| *s != "--json");
-            if let Some(dir) = dir.and_then(|s| zams_api::clean_canonicalize(Path::new(s)).ok()) {
-                return [
+        // Protect campaign files during both early capture and normal parsing.
+        if command == "study" && matches!(arg.as_str(), "--campaign" | "--merge-shards") {
+            let mut dirs = args[i + 1..].iter().filter(|s| *s != "--json");
+            let owns_report = |s: &String| {
+                let Ok(dir) = zams_api::clean_canonicalize(Path::new(s)) else {
+                    return false;
+                };
+                [
                     "campaign.json",
                     "trials.zlg",
                     "report.json",
@@ -93,8 +104,12 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                     "shard.json",
                 ]
                 .iter()
-                .any(|name| reserved(&dir.join(name)));
+                .any(|name| reserved(&dir.join(name)))
+            };
+            if arg == "--campaign" {
+                return dirs.next().is_some_and(owns_report);
             }
+            return dirs.take_while(|s| !s.starts_with('-')).any(owns_report);
         }
         let flag = i.checked_sub(1).map_or("", |j| args[j].as_str());
         if flag == "--osdi" {
