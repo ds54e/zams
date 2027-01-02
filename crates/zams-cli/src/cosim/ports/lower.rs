@@ -234,7 +234,10 @@ fn check_loop_scope(
             let rest = &block[i + 1..];
             let (kind, decl) = match block[i] {
                 "parameter" | "localparam" => ("parameter", &rest[..boundary(rest, &[";"])]),
-                "const" | "typedef" => ("declaration", &rest[..boundary(rest, &[";"])]),
+                "const" | "typedef" | "wire" | "logic" | "reg" | "bit" | "int" | "integer"
+                | "real" | "byte" | "shortint" | "longint" | "tri" | "uwire" => {
+                    ("declaration", &rest[..boundary(rest, &[";"])])
+                }
                 "import" => ("import", &rest[..boundary(rest, &[";"])]),
                 // The enum members enter this scope alongside the type name.
                 "enum" => {
@@ -424,6 +427,11 @@ fn driver_slots<'s>(
         bindings.insert(sv_name(header[0]), var.as_str());
         locals.push_str("for (");
         for (i, &token) in header.iter().enumerate() {
+            if token.starts_with('$') {
+                return Err(
+                    format!("COSIM-UDN-DRIVER: system function {token} in generate loop").into(),
+                );
+            }
             let word = loop_identifier(header, i)
                 .and_then(|name| bindings.get(name).copied())
                 .unwrap_or(token);

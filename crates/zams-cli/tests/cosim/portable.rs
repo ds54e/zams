@@ -324,6 +324,51 @@ endmodule"#
 }
 
 #[test]
+fn portable_slot_rejects_system_queries_before_elaboration() {
+    let b = Bench::new();
+    b.put("dut.sp", "pad\nRp p 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#,
+    );
+    for (step, reason) in [
+        ("j=j+($bits(W)!=32)", "scoped declaration W"),
+        ("j=j+$clog2(2)", "system function $clog2"),
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module sar #(parameter int W=0)(inout norton_net pad);
+    if (1) begin : bank
+        wire [1:0] W;
+        for (genvar j=0; j<2; {step})
+            assign pad = norton_thv(1, 1.2, 600.0);
+    end
+endmodule"#
+            ),
+        );
+        // Replaying $bits(W) at module scope would give a zero step.
+        let out = b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--digital-bin",
+                "./missing-compiler",
+            ],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("COSIM-UDN-DRIVER: {reason}")),
+            "{err}"
+        );
+        super::expect_code(out, 3);
+    }
+}
+
+#[test]
 fn portable_array_matches_native_norton_words_and_restart() {
     use zams_solve::{NortonDriver, NortonNet};
     let b = Bench::new();
