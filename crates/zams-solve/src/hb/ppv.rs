@@ -297,6 +297,14 @@ pub(in crate::circuit) struct AdjointCache {
     result: Arc<std::sync::OnceLock<Result<Arc<HbAdjoint>>>>,
 }
 
+impl AdjointCache {
+    fn matches(&self, circuit: &Circuit, orbit: &HarmonicBalance) -> bool {
+        self.core.ptr_eq(&Arc::downgrade(&circuit.core))
+            && self.truncation == circuit.hb_truncation
+            && stability::same_orbit(&self.orbit, orbit)
+    }
+}
+
 impl Circuit {
     // Keep the verified orbit in the same cache as its public projection.
     // The single-ended retry must rotate the entire series before this step.
@@ -319,6 +327,19 @@ impl Circuit {
         public
     }
 
+    pub(super) fn auto_refinement(
+        &self,
+        orbit: &HarmonicBalance,
+    ) -> Result<Option<Arc<HarmonicBalance>>> {
+        let workspace = self.workspace.lock().unwrap();
+        let cache = workspace
+            .hb_adjoint
+            .as_ref()
+            .filter(|v| v.matches(self, orbit))
+            .ok_or_else(|| error("missing verified autonomous HB spectrum"))?;
+        Ok(cache.refined.clone())
+    }
+
     /// Solve `[J^T g; b^T 0] [w; mu] = [0; 1]`, with `b = dR/d(log f0)`.
     /// Returns the timing PPV and all independent DC-source sensitivities after
     /// verifying the physical orbit and a single neutral Floquet multiplier.
@@ -337,11 +358,7 @@ impl Circuit {
             let mut workspace = self.workspace.lock().unwrap();
             let core = Arc::downgrade(&self.core);
             let cache = &mut workspace.hb_adjoint;
-            if cache.as_ref().is_none_or(|v| {
-                !v.core.ptr_eq(&core)
-                    || v.truncation != self.hb_truncation
-                    || !stability::same_orbit(&v.orbit, orbit)
-            }) {
+            if cache.as_ref().is_none_or(|v| !v.matches(self, orbit)) {
                 // Checking an edited spectrum or another policy must not evict the only
                 // copy of the original orbit's verified cutoff tail.
                 if cache

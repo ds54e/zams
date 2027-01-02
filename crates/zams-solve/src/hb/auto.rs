@@ -122,7 +122,7 @@ impl Probe {
             .iter()
             .map(|z| (z[self.p] - z.get(self.n.0).copied().unwrap_or_default()).abs())
             .sum();
-        if !tail.is_finite() || tail > rtol * half {
+        if !half.is_finite() || !tail.is_finite() || tail > rtol * half {
             return Err(error(format!(
                 "autonomous harmonic truncation at K={k}: unresolved probe voltage tail {tail:e}"
             )));
@@ -1250,6 +1250,40 @@ impl Circuit {
         self.autonomous_operating_point().map(|(_, bias)| bias)
     }
 
+    fn auto_voltage(&self, v: Node) -> bool {
+        self.core.current_rows.get(v.0) == Some(&false)
+    }
+
+    fn check_auto_probe(&self, p: Node, n: Node) -> Result<()> {
+        if !self.auto_voltage(p) || !(n == GROUND || self.auto_voltage(n)) || p == n {
+            return Err(error("invalid differential voltage probe"));
+        }
+        Ok(())
+    }
+
+    /// Check the omitted voltage spectrum at a readout other than the
+    /// search probe. Call after hb_auto_adjoint on the same circuit and
+    /// orbit so that an absent refinement means no projection was needed.
+    pub fn check_hb_auto_probe_tail(
+        &self,
+        orbit: &HarmonicBalance,
+        (p, n): (Node, Node),
+    ) -> Result<()> {
+        let (p, n) = if p == GROUND { (n, p) } else { (p, n) };
+        self.check_auto_probe(p, n)?;
+        let Some(full) = self.auto_refinement(orbit)? else {
+            return Ok(());
+        };
+        let fundamental = &full.harmonics[1];
+        let half = (fundamental[p.0] - fundamental.get(n.0).copied().unwrap_or_default()).abs();
+        Probe::shunt(p.0, n).check_tail(
+            &full.harmonics,
+            orbit.harmonics.len() - 1,
+            half,
+            self.hb_truncation_rtol(),
+        )
+    }
+
     /// Find an unforced periodic solution of a smooth lumped oscillator from
     /// its DC operating point. A PWL kick must have a return edge or an
     /// explicit final plateau. Its last value is held for the solve. The returned
@@ -1335,10 +1369,7 @@ impl Circuit {
         let bias = self.autonomous_bias()?;
         let (p, n) = options.probe;
         let (p, n) = (self.residual_row(p), self.residual_row(n));
-        let voltage = |v: Node| self.core.current_rows.get(v.0) == Some(&false);
-        if !voltage(p) || !(n == GROUND || voltage(n)) || p == n {
-            return Err(error("invalid differential voltage probe"));
-        }
+        self.check_auto_probe(p, n)?;
         for (name, source) in &self.core.named_sources {
             if !matches!(self.core.sources[source.index].2, Source::Dc(_)) {
                 let _ = writeln!(
@@ -1364,7 +1395,9 @@ impl Circuit {
                     .names
                     .iter()
                     .filter(|&(_, &v)| {
-                        v != p && voltage(v) && shape.get(v.0).is_some_and(|z| z.abs() > 1e-8)
+                        v != p
+                            && self.auto_voltage(v)
+                            && shape.get(v.0).is_some_and(|z| z.abs() > 1e-8)
                     })
                     .max_by(|a, b| shape[a.1 .0].abs().total_cmp(&shape[b.1 .0].abs()));
                 if let Some((name, &other)) = peer {

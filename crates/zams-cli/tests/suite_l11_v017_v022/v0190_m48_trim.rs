@@ -864,3 +864,57 @@ Ik a 0 PWL(0 0 10p 1m 50p 1m 60p 0)
     // Below 1/(2R) the tank itself cannot start.
     check(&buffered.replace("{3m}", "{1m}"), "v(obuf)", "1", 0.);
 }
+
+#[test]
+fn autonomous_mc_checks_the_buffered_output_tail_before_grading_swing() {
+    // At K=9 the tank is resolved, but dropping the buffer's eleventh
+    // harmonic lowers its swing from 4.83993 V to 4.83547 V.
+    let b = Bench::new(
+        "LC tank with nonlinear output buffer
+R1 a 0 1k
+L1 a 0 1n
+C1 a 0 1p
+B1 a 0 I=-2m*v(a)+1m*v(a)^3
+Bbuf 0 out I=1m*v(a)^11
+Rbuf out 0 1k
+Cbuf out 0 1f
+.end",
+    );
+    let run = |probe, order, threads| {
+        b.run(
+            &[
+                "mc",
+                "--autonomous",
+                "--fund",
+                "5.03g",
+                "--harmonics",
+                order,
+                "--probe",
+                probe,
+                "--max-swing",
+                "4.837",
+                "--runs",
+                "1",
+                "--seed",
+                "1",
+                "--report",
+                "summary",
+            ],
+            threads,
+        )
+    };
+    let tank = success(run("v(a)", "9", "1"));
+    assert_eq!(field(&tank, "yield"), 1.);
+    let resolved = success(run("v(out)", "31", "1"));
+    assert_eq!(field(&resolved, "osc_overdrive_count"), 1.);
+    for threads in ["1", "4", "8"] {
+        let coarse = run("v(out)", "9", threads);
+        assert!(!coarse.status.success());
+        let err = String::from_utf8_lossy(&coarse.stderr);
+        assert!(err.contains("unresolved probe voltage tail"), "{err}");
+        let report = String::from_utf8(coarse.stdout).unwrap();
+        assert_eq!(field(&report, "solver_failures"), 1.);
+        assert_eq!(field(&report, "amplitude_v_count"), 0.);
+        assert_eq!(field(&report, "yield"), 0.);
+    }
+}

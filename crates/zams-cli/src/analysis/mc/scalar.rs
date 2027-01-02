@@ -73,6 +73,9 @@ fn oscillator_sample(
         search.insert("--probe".into(), probe);
         match solve(&search) {
             Ok((orbit, _, df)) => {
+                // The tank can be nearly sinusoidal even when the buffer
+                // generates substantial harmonics beyond the reported grid.
+                c.check_hb_auto_probe_tail(&orbit, output)?;
                 let amplitude = hb::autonomous::amplitude(&orbit, output);
                 if !amplitude.is_finite() || amplitude <= 0. {
                     return Err("autonomous MC tank oscillation is unobservable at --probe".into());
