@@ -342,6 +342,7 @@ fn build(
     metadata: Option<&Metadata>,
     id: String,
 ) -> Result<Box<dyn TypedBackend>> {
+    let declared = super::veryl::top_ports(veryl_texts, &design.top);
     // The builder is consumed by each build. Reuse the exact hashed sources
     // even if auto has to retry with the interpreter.
     let builder = || {
@@ -374,7 +375,7 @@ fn build(
     )))? {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         match builder().build_native() {
-            Ok(sim) => return Ok(Box::new(Celox::new(sim, id)?)),
+            Ok(sim) => return Ok(Box::new(Celox::new(sim, id, declared.as_ref())?)),
             Err(err)
                 if design.engine == Engine::Auto
                     && (design.lang != Language::Mixed || unresolved_width(&err).is_none()) =>
@@ -386,7 +387,11 @@ fn build(
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(Box::new(Celox::new(builder().build_interpreter()?, id)?))
+    Ok(Box::new(Celox::new(
+        builder().build_interpreter()?,
+        id,
+        declared.as_ref(),
+    )?))
 }
 
 #[cfg(test)]

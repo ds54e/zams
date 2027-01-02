@@ -366,6 +366,11 @@ impl Pin {
         quantum: Tick,
         pulses: &mut Pulses,
     ) -> Result<()> {
+        // A delayed voltage recording can start after several pulses.
+        // The first transition cannot stand in for the initial level.
+        if self.value.is_none() && e.at.0 != 0 {
+            return Err(format!("missing initial event for {name} at time zero").into());
+        }
         if self
             .direction
             .replace(e.direction)

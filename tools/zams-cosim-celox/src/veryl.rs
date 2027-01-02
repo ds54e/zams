@@ -338,6 +338,31 @@ fn component_start(tokens: &[Token]) -> bool {
     matches!(tokens, [kind, name, ..] if matches!(kind.text, "module" | "interface") && name.identifier())
 }
 
+// Restrict names to the selected module header. Parameter defaults and
+// groups of ports can contain braces inside the parenthesized lists.
+pub(super) fn top_ports<'a>(texts: &'a [(String, &Path)], top: &str) -> Option<HashSet<&'a str>> {
+    for (text, _) in texts {
+        let ts = tokens(text);
+        let Some(i) = ts
+            .windows(2)
+            .position(|pair| pair[0].text == "module" && pair[1].name() == top)
+        else {
+            continue;
+        };
+        let header = &ts[i + 2..];
+        let mut depth = 0;
+        for (end, token) in header.iter().enumerate() {
+            match token.text {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "{" if depth == 0 => return Some(local_signals(&header[..end])),
+                _ => (),
+            }
+        }
+    }
+    None
+}
+
 // Only local signals are guaranteed to give Celox a path. A bare name
 // can also be a generic argument or a constant imported from another file.
 fn local_signals<'s>(tokens: &[Token<'s>]) -> HashSet<&'s str> {

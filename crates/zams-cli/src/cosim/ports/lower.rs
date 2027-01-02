@@ -184,10 +184,38 @@ fn inside_generate_item(mut prefix: &[&str]) -> bool {
     }
 }
 
+// The slot function runs at module scope. A block parameter in a loop
+// header would bind differently there, even when a module default exists.
+fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
+    // A block can shadow a name even with a declaration after the loop.
+    use super::hierarchy::{block_ends, scope_tokens, Scope};
+    for (start, end) in block_ends(body) {
+        if !(start < at && at < end) {
+            continue;
+        }
+        let block = &body[start + 1..end];
+        for i in scope_tokens(block, Scope::Observe) {
+            let ["parameter" | "localparam", rest @ ..] = &block[i..] else {
+                continue;
+            };
+            let decl = &rest[..boundary(rest, &[";"])];
+            for name in super::sky130::fields(decl).filter_map(super::declared_name) {
+                if header.iter().any(|word| sv_name(word) == name) {
+                    return Err(format!(
+                        "COSIM-UDN-DRIVER: scoped parameter {name} in generate loop"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // A generate loop elaborates one driver per iteration, even if the pad
 // itself is scalar. Keep the loop in SV so the compiler evaluates bounds,
 // steps and constructor arguments using the same parameters as the DUT.
-fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Vec<&'a [&'a str]> {
+fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Result<Vec<&'a [&'a str]>> {
     use super::hierarchy::{scope_tokens, Scope};
     let mut loops = Vec::new();
     for i in scope_tokens(body, Scope::Elaboration).take_while(|&i| i < assignment) {
@@ -204,10 +232,11 @@ fn enclosing_loops<'a>(body: &'a [&'a str], assignment: usize) -> Vec<&'a [&'a s
         }
         if inside_generate_item(&body[start..assignment]) {
             let header = &rest[..end];
+            check_loop_scope(body, i, header)?;
             loops.push(header.strip_prefix(&["genvar"]).unwrap_or(header));
         }
     }
-    loops
+    Ok(loops)
 }
 
 // Return the lvalue and the number of packed contributions. A constant
@@ -219,11 +248,17 @@ fn driver_slots(
     bits: usize,
     loops: &[&[&str]],
 ) -> Result<(String, Option<String>)> {
-    // An unelaborated branch (or empty loop) has no contribution. tri0
-    // supplies the packed additive identity only on undriven bits.
+    // Keep the assign target unresolved. Only a completely undriven
+    // slot (an inactive branch or empty loop) contributes zero.
+    let raw = format!("{driver}_raw");
     if loops.is_empty() {
-        writeln!(locals, "tri0 [{}:0] {driver};", bits - 1)?;
-        return Ok((driver.into(), None));
+        writeln!(locals, "uwire [{}:0] {raw};", bits - 1)?;
+        writeln!(
+            locals,
+            "wire [{}:0] {driver} = {raw} === 'z ? {bits}'b0 : {raw};",
+            bits - 1
+        )?;
+        return Ok((raw, None));
     }
     let slot = format!("{driver}_slot");
     let count = format!("{driver}_count");
@@ -259,11 +294,13 @@ fn driver_slots(
         locals,
         "localparam integer {count} = {driver}_n > 0 ? {driver}_n : 1;"
     )?;
-    writeln!(locals, "tri0 [{bits}*{count}-1:0] {driver};")?;
-    Ok((
-        format!("{driver}[{bits}*{slot}(0,{}) +: {bits}]", args.join(",")),
-        Some(count),
-    ))
+    // Separate words let both simulators enforce one driver per slot.
+    // Xezim cannot prove disjoint packed selects through a function call.
+    writeln!(locals, "uwire [{}:0] {raw}[0:{count}-1];", bits - 1)?;
+    writeln!(locals, "wire [{bits}*{count}-1:0] {driver};")?;
+    let k = format!("{driver}_k");
+    writeln!(locals, "for (genvar {k}=0; {k}<{count}; {k}={k}+1) assign {driver}[{bits}*{k} +: {bits}] = {raw}[{k}] === 'z ? {bits}'b0 : {raw}[{k}];")?;
+    Ok((format!("{raw}[{slot}(0,{})]", args.join(",")), Some(count)))
 }
 
 pub(super) fn norton_net<'a>(
@@ -357,7 +394,7 @@ pub(super) fn norton_net<'a>(
             _ => return Err(unsupported().into()),
         };
         if let Some(k) = element {
-            let loops = enclosing_loops(body, i - 1);
+            let loops = enclosing_loops(body, i - 1)?;
             let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops)?;
             drivers.get_mut(k).ok_or_else(unsupported)?.push(driver);
             counts[k].extend(count);
@@ -651,6 +688,46 @@ endmodule"#;
             let err = lower(&src, r#"{"schema_version":3,"structure":{"ports":{"inout":[{"port":"p","node":"pad"}]}}}"#).unwrap_err();
             assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
         }
+    }
+
+    #[test]
+    fn raw_inout_initializers_are_rejected_before_lowering() {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"pad","node":"pad"}]}}}"#;
+        for decl in [
+            "inout logic pad = ",
+            "inout wire pad = 1'b0",
+            "inout tri p, pad = 1",
+        ] {
+            let src = format!("module dut({decl}); endmodule");
+            let err = lower(&src, map).unwrap_err();
+            assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
+        }
+    }
+
+    #[test]
+    fn portable_norton_rejects_shadowed_generate_bounds() {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
+        let src = "module dut #(parameter N=0)(inout norton_net pad);
+            if (1) begin : bank
+                localparam integer N=2;
+                for (genvar i=0; i<N; i=i+1)
+                    assign pad = norton_thv(1, 1.2, 600.0);
+            end
+            endmodule";
+        let late = src
+            .replace("localparam integer N=2;", "")
+            .replace("end\n", "localparam integer M=1, N=2; end\n");
+        for source in [src, &late] {
+            let err = lower(source, map).unwrap_err();
+            assert!(err.to_string().contains("scoped parameter N"), "{err}");
+        }
+        let sibling = src.replace("N=2;", "N=2; end if (1) begin : other");
+        let text = lower(&sibling, map).unwrap();
+        assert!(
+            text.contains("uwire [127:0] __zams_norton_pad_d0_raw["),
+            "{text}"
+        );
     }
 
     #[test]

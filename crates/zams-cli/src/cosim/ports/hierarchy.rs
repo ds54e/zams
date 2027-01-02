@@ -520,10 +520,7 @@ pub(super) fn host_types<'a>(words: Words<'a>, top: &str) -> Result<Types<'a>> {
     Ok(types)
 }
 
-// A generate region has no scope of its own. Each begin/end block can
-// hide a port in the entire block, including nested blocks. Keep the
-// delimiters so an adjacent instance still has its original context.
-pub(super) fn visible_to_port<'a>(body: &[&'a str], name: &str) -> Vec<&'a str> {
+pub(super) fn block_ends(body: &[&str]) -> BTreeMap<usize, usize> {
     // Match once so each child sees the declarations of its own scope
     // and its ancestors, without leaking aliases across siblings.
     let mut ends = BTreeMap::new();
@@ -537,6 +534,14 @@ pub(super) fn visible_to_port<'a>(body: &[&'a str], name: &str) -> Vec<&'a str> 
             }
         }
     }
+    ends
+}
+
+// A generate region has no scope of its own. Each begin/end block can
+// hide a port in the entire block, including nested blocks. Keep the
+// delimiters so an adjacent instance still has its original context.
+pub(super) fn visible_to_port<'a>(body: &[&'a str], name: &str) -> Vec<&'a str> {
+    let ends = block_ends(body);
     let mut types = Types::new();
     add_types(declarations(body), &mut types);
     let mut parents = Vec::new();

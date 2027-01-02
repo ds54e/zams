@@ -1,0 +1,8 @@
+interface Bus {
+    var data: logic<8>;
+    modport consumer { ..input }
+}
+
+module Consumer (bus: modport Bus::consumer, q: output logic<8>) {
+    assign q = bus.data;
+}

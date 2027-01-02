@@ -83,12 +83,8 @@ pub(super) fn split_frame(bits: &str) -> Result<(&str, &str, &str)> {
 fn uniform(edges: &[u64]) -> bool {
     let n = edges.len() as i128;
     let span = i128::from(edges[edges.len() - 1] - edges[0]);
-    let remainder = span % (n - 1);
-    // A single short or long interval is indistinguishable from a slip.
-    // Require recurring evidence before accepting fractional cadence.
-    if remainder == 1 || remainder == n - 2 {
-        return false;
-    }
+    // Even a single long or short interval can result from rounding.
+    // No nominal period is declared, so test feasibility over all periods.
     // Each pair gives strict period bounds (dt +/- 1) / di. Distinct
     // bounds differ by at least 1/(n-1)^2, so this integer search cannot
     // skip a feasible period. n <= 2^20 keeps all products within i128.
@@ -301,8 +297,19 @@ mod tests {
             );
         }
         assert!(!uniform(&[0, 3, 6, 9, 12, 16, 20, 24]));
-        assert!(!uniform(&[0, 5, 9, 13, 17, 21, 25, 29]));
+        assert!(!uniform(&[0, 5, 10, 14, 18, 22, 26, 30]));
+        assert!(uniform(&[0, 5, 9, 13, 17, 21, 25, 29]));
         assert!(uniform(&[0, 3, 7, 10, 14, 17, 21, 24]));
+    }
+
+    #[test]
+    fn fractional_122_88_mhz_clock_has_one_long_interval_in_32_samples() {
+        // Round 10 ps + (i + 1/2) * 390625/48 ps on the 1 ps grid.
+        let edges: Vec<_> = (0..32)
+            .map(|i| 10 + ((2 * i + 1) * 390625 + 48) / 96)
+            .collect();
+        assert_eq!(edges[31] - edges[0], 31 * 8138 + 1);
+        assert!(uniform(&edges));
     }
 
     fn analyze(n: usize, bin: usize, harmonics: usize, code: impl Fn(usize) -> u64) -> [f64; 4] {

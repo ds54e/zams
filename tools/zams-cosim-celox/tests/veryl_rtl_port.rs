@@ -43,7 +43,7 @@ fn run(args: &str, input: &str) -> String {
 
 #[test]
 fn function_arguments_stay_out_of_module_ports() {
-    for top in ["LocalFunction", "PackageFunction"] {
+    for top in ["LocalFunction", "PackageFunction", "VoidFunction"] {
         for engine in ["auto", "interp"] {
             let args = format!("--engine {engine} -s {top} functions.veryl");
             assert_eq!(
@@ -55,6 +55,19 @@ fn function_arguments_stay_out_of_module_ports() {
                 "outputs q=1\noutputs q=0\n"
             );
         }
+    }
+}
+
+#[test]
+fn modport_members_cannot_disappear_from_the_boundary() {
+    for engine in ["auto", "interp"] {
+        let args = format!("--emit-ports --engine {engine} -s Consumer modport.veryl");
+        let out = invoke(&args, "");
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unsupported interface port bus."),
+            "{out:?}"
+        );
     }
 }
 

@@ -14,3 +14,10 @@ module LocalFunction (a: input logic, q: output logic,) {
 module PackageFunction (a: input logic, q: output logic,) {
     assign q = util::inv(a);
 }
+
+module VoidFunction (a: input logic, q: output logic,) {
+    function inv (v: input logic, b: output logic,) {
+        b = ~v;
+    }
+    always_comb { inv(a, q); }
+}

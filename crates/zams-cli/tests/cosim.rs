@@ -2303,7 +2303,7 @@ endmodule",
             "report":{"adc_spectrum":{"samples":32,"bin":5}}}"#,
         );
         let mut baseline = None;
-        for f in ["f=250meg", "f=300meg", "f=48meg", "f=1.2g"] {
+        for f in ["f=250meg", "f=300meg", "f=48meg", "f=1.2g", "f=122.88meg"] {
             let out = success(b.cosim(
                 "dut.sp",
                 &[
@@ -4715,6 +4715,20 @@ fn delayed_trace_replays_boundary_history_and_checks_early_pulses() {
         "{out:?}"
     );
     expect_code(out, 1);
+
+    let events = String::from_utf8(b.bytes("cosim.events")).unwrap();
+    b.put(
+        "cosim.events",
+        events
+            .strip_prefix("0.0000000000000000\td2a\tq\t0\n")
+            .unwrap(),
+    );
+    let out = b.run(&[&export[..], &["--min-pulse-ps", "2"]].concat());
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing initial event for d(q)"),
+        "{out:?}"
+    );
 }
 
 #[test]

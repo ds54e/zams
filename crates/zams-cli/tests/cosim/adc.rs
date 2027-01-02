@@ -344,7 +344,9 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
         ),
         (
             MAP.into(),
-            sv.replacen("#2 ready<=0", "#3 ready<=0", 1),
+            // Two consecutive long periods followed by 4 ps periods
+            // cannot be explained by rounding a single clock.
+            sv.replacen("#2 ready<=0", "#3 ready<=0", 2),
             "nonuniform ADC strobe",
         ),
     ] {

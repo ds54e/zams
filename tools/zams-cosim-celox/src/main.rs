@@ -48,7 +48,7 @@ struct Celox<B: SimBackend> {
 }
 
 impl<B: SimBackend> Celox<B> {
-    fn new(sim: Simulator<B>, mut id: String) -> Result<Self> {
+    fn new(sim: Simulator<B>, mut id: String, declared: Option<&HashSet<&str>>) -> Result<Self> {
         let program = sim.program();
         let precision_fs = 10u128.pow((program.design.time_precision.exponent() + 15) as u32);
         let time_slots: Vec<_> = program
@@ -71,9 +71,17 @@ impl<B: SimBackend> Celox<B> {
         // Source IDs preserve declaration order independently of storage layout.
         let mut named = sim.named_signals();
         named.sort_by_key(|s| s.info.id);
-        // The interpreter retains scoped function formals with input/output
-        // direction. Only direct children of the top are boundary ports.
-        for s in named.into_iter().filter(|s| s.info.path.len() == 1) {
+        for s in named {
+            // The interpreter also labels Veryl function formals as ports.
+            // A scoped boundary member cannot be emitted as a flat SV pin.
+            if let [root, _, ..] = s.info.path.as_slice() {
+                if !s.info.var_kind.is_port()
+                    || declared.is_some_and(|ports| !ports.contains(root.as_str()))
+                {
+                    continue;
+                }
+                return Err(format!("unsupported interface port {}", s.name).into());
+            }
             let direction = match s.info.var_kind {
                 VariableKind::Input => Direction::Input,
                 VariableKind::Output => Direction::Output,

@@ -1101,6 +1101,9 @@ fn inspect_module<'a>(
                     if mapping == Some("inout")
                         || (mapping == Some("acmi") && direction == "inout" && scalar_wire(kind))
                     {
+                        if !initializer.is_empty() {
+                            return Err(format!("COSIM-INOUT: initializer on {top}.{name}").into());
+                        }
                         if direction != "inout" || !scalar_wire(kind) || !dimension.is_empty() {
                             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
                         }
