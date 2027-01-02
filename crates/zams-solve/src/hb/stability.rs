@@ -795,6 +795,74 @@ fn any_step_mode(step: &[Vec<Z>], mut reject: impl FnMut(Z) -> bool) -> Result<b
 }
 
 impl Circuit {
+    // Bound the entire correction, including all intermediate samples, on
+    // a constant reciprocal RC mesh with grounded ideal voltage sources.
+    // G > C/T gives rates lambda > 1/T in the C norm. For t = lambda*h,
+    // both BE and TR-BDF2 satisfy |R(-t)| <= 1/(1+t/8). Hence the period
+    // contracts by at least 1/9 and ||(I-Phi)^-1||_C <= 9.
+    pub(crate) fn rc_correction_bounded(
+        &self,
+        period: f64,
+        first_step: f64,
+        rhs: &[f64],
+        floors: &[f64],
+    ) -> bool {
+        if !self.linear_rc() || self.evolution.is_some() || self.core.has_negative_capacitance {
+            return false;
+        }
+        let pencil = ((*self.core.g).clone(), self.core.q.lin.clone());
+        let (g, c) = &pencil;
+        let n = g.dim();
+        let mut free = Vec::new();
+        let mut pinned = vec![false; n];
+        let mut gain = 1_f64;
+        for i in 0..n {
+            if c.row(i).iter().any(|&(j, v)| i != j && v != 0.)
+                || g.row(i).iter().any(|&(j, v)| v != g.get(j, i))
+            {
+                return false;
+            }
+            if self.core.current_rows[i] {
+                let &[(pin, sign)] = g.row(i) else {
+                    return false;
+                };
+                if sign.abs() != 1. || self.core.current_rows[pin] || pinned[pin] {
+                    return false;
+                }
+                pinned[pin] = true;
+                // At each endpoint KCL determines the source current.
+                gain = gain.max(g.row(pin).iter().map(|(_, v)| v.abs()).sum());
+            }
+        }
+        let mut smallest = f64::INFINITY;
+        let mut energy = 0_f64;
+        for i in 0..n {
+            if pinned[i] || self.core.current_rows[i] {
+                if c.get(i, i) != 0. {
+                    return false;
+                }
+                continue;
+            }
+            let cap = c.get(i, i);
+            if cap <= 0. || g.get(i, i) <= 0. {
+                return false;
+            }
+            free.push(i);
+            smallest = smallest.min(cap);
+            // Only the first trapezoidal stage sees the initial pin error.
+            // Its contribution through both stage inverses is bounded by
+            // h ||C^(-1/2) G_free,pin rhs_pin||.
+            let drive: f64 = g.row(i).iter().filter(|(j, _)| pinned[*j])
+                .map(|&(j, v)| (v * rhs[j]).abs()).sum();
+            energy = energy.hypot(cap.sqrt() * rhs[i].abs() + first_step * drive / cap.sqrt());
+        }
+        let peak = rhs.iter().map(|x| x.abs()).fold(0., f64::max);
+        let bound = peak + gain * 9. * energy / smallest.sqrt();
+        !free.is_empty()
+            && floors.iter().all(|&floor| 2. * bound < floor)
+            && scaled_rc_decay(&block_pencil(&pencil, &free, &mut vec![usize::MAX; n]), period.recip())
+    }
+
     pub(crate) fn growth_resolved(&self, t: f64, x: &[f64], h: f64) -> Result<bool> {
         Ok(self.resolved_growth_frequency(t, x, h)?.is_some())
     }
@@ -816,6 +884,15 @@ impl Circuit {
         let rows = charge_rows(std::slice::from_ref(&pencil));
         if rows.is_empty() {
             return Ok(Some(0.));
+        }
+        // A signed plate can cancel a shunt in the assembled pencil.
+        // Resolve its rank before either shifted test can mistake the
+        // missing fast pole for an algebraic constraint.
+        if self.core.has_negative_capacitance
+            && rows.iter().any(|&i| pencil.1.row(i).iter().any(|&(j, v)| j != i && v != 0.))
+        {
+            poles::reduce_charge(&pencil, &rows, &self.capacitor_shunts())
+                .map_err(|e| AmsError::FloquetUnresolved(e.to_string()))?;
         }
         if rows.len() > MAX_DENSE_ORDER {
             // Bound Re(s) < 0.5/h without forming a dense step matrix.

@@ -436,6 +436,27 @@ fn phase_shifted_pac_converts_both_signed_sidebands() {
 }
 
 #[test]
+fn sampled_white_feedthrough_precedes_ambiguous_floquet_rank() {
+    let deck = "singular signed capacitance
+Ra a 0 1k
+Rb b 0 1k
+Cab a b -1p
+Ca a 0 2p
+Cb b 0 2p
+.tran 0.03125u 1u
+.end";
+    let out = repeatable_pss(
+        deck,
+        "1u",
+        "v(a)",
+        &["--pnoise", "--frequency", "250k", "--readout", "sampled"],
+    );
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{log}");
+    assert!(log.contains("nonzero high-frequency transfer"), "{log}");
+}
+
+#[test]
 fn sampled_switch_noise_integrates_to_kt_over_c() {
     let kt_c = 1.380649e-23 * 300.15 / 1e-3;
     // For this smooth switch, integral G(t)/C dt = 3/8 per period.
@@ -894,6 +915,27 @@ Rl if2 0 50
         let out = repeatable_pss(&growing, "10n", "v(if)", &[]);
         assert!(!out.status.success() && out.stdout.is_empty());
     }
+}
+
+#[test]
+fn poincare_rejects_ambiguous_signed_capacitor_shunt() {
+    // Ca rounds out of C, hiding the positive pole near 1e20.
+    let deck = "signed capacitor shunt
+C1 a z 2
+C2 a z -1
+Ca a 0 1e-20
+Ra a 0 1
+Rz z 0 1
+G1 0 z z 0 3
+V1 in 0 sin(0 1 1)
+R2 in 0 1
+.tran 0.01 1
+.end";
+    let out = repeatable_pss(deck, "1", "v(in)", &["--poincare"]);
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{log}");
+    assert!(out.stdout.is_empty());
+    assert!(log.contains("ambiguous Floquet charge rank"), "{log}");
 }
 
 #[test]

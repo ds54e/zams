@@ -2144,18 +2144,18 @@ impl CircuitBuilder {
         self.stamp_vccs(p, n, p, n, g);
     }
 
+    fn ideal_jumpers(&self) -> impl Iterator<Item = (Node, Node, Node)> + '_ {
+        self.resistor_branches.iter().filter_map(|(&i, &row)| {
+            let (p, n, r) = self.resistors[i];
+            (r == 0.).then_some((row, p, n))
+        })
+    }
+
     // Ideal branches in a loop leave a circulating current undetermined.
     // Keep a spanning forest of exact shorts. Parallel jumpers share current
     // equally (including reversed cards), and a self-loop carries no current.
     fn constrain_jumper_loops(&mut self) {
-        let jumpers: Vec<_> = self
-            .resistor_branches
-            .iter()
-            .filter_map(|(&i, &row)| {
-                let (p, n, r) = self.resistors[i];
-                (r == 0.).then_some((p, n, row))
-            })
-            .collect();
+        let jumpers: Vec<_> = self.ideal_jumpers().collect();
         if jumpers.is_empty() {
             return;
         }
@@ -2179,7 +2179,7 @@ impl CircuitBuilder {
             }
         }
         let mut parallel = BTreeMap::new();
-        for (p, n, row) in jumpers {
+        for (row, p, n) in jumpers {
             let key = (p.min(n), p.max(n));
             let sign = if p < n { 1. } else { -1. };
             if link(p, n) {
@@ -4273,13 +4273,16 @@ impl CircuitBuilder {
                 }
             }
         }
-        // A rail stays clamped through a stack of voltage sources, including
-        // zero-volt current probes. Remove each adjacency list on first visit.
-        let mut sources = BTreeMap::<Node, Vec<_>>::new();
-        for law in self.kvl.iter().filter(|law| law.source.is_some()) {
+        // Ideal voltage sources and exact shorts both extend a clamped rail.
+        // A finite low-ohm lead can carry recovery without clamping its load.
+        let voltages = self.kvl.iter().filter(|law| law.source.is_some()).map(|law| {
             let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
-            sources.entry(p).or_default().push((n, law.row));
-            sources.entry(n).or_default().push((p, law.row));
+            (law.row, p, n)
+        });
+        let mut sources = BTreeMap::<Node, Vec<_>>::new();
+        for (row, p, n) in voltages.chain(self.ideal_jumpers()) {
+            sources.entry(p).or_default().push((n, row));
+            sources.entry(n).or_default().push((p, row));
         }
         let mut parent = BTreeMap::new();
         let mut pending = vec![GROUND];
@@ -27286,6 +27289,19 @@ Caux y 0 1n",
     fn recovery_excludes_diode_across_clamped_auxiliary_source() -> Result<()> {
         let c = switched_supply_with_auxiliary_load(
             "Vaux in x SIN(2 1 1meg)
+Daux x in dd",
+        )?;
+        assert!(c.recovery_row(c.branch("vin").unwrap().0));
+        assert!(!c.recovery_row(c.branch("vaux").unwrap().0));
+        assert!(!c.recovery_row(c.node("x").unwrap().0));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_excludes_diode_clamped_through_ideal_jumper() -> Result<()> {
+        let c = switched_supply_with_auxiliary_load(
+            "Vaux in raw SIN(2 1 1meg)
+Rjump raw x 0
 Daux x in dd",
         )?;
         assert!(c.recovery_row(c.branch("vin").unwrap().0));

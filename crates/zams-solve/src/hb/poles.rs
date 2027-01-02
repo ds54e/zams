@@ -9,7 +9,7 @@ use super::{
 // the poles and makes C diagonal up to permutation, so the nonzero pivot
 // magnitudes are its singular values in these coordinates. Complete pivoting
 // keeps both elimination factors bounded by one.
-fn reduce_charge(
+pub(super) fn reduce_charge(
     (g, c): &Jacobian,
     storage: &[usize],
     shunts: &[Option<f64>],

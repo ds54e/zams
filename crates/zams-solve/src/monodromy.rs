@@ -503,6 +503,7 @@ pub(crate) struct GmresWorkspace {
     columns: Vec<f64>,
     pub(crate) iterations: usize,
     pub(crate) workers: usize,
+    full_krylov: bool,
     rotations: Vec<(f64, f64)>,
     g: Vec<f64>,
 }
@@ -665,52 +666,31 @@ impl GmresWorkspace {
         let target = rtol * norm(b);
         let defect = norm(&self.residual);
         let n = b.len();
-        let direct = n <= 128;
-        if defect <= target + product_roundoff * norm(&self.x) {
-            if defect == 0. || self.x.iter().any(|d| d.abs() > 1.) {
-                return Ok((&self.x, true));
-            }
-            if !direct {
-                // A mixed residual can shrink once while a small component
-                // keeps growing. Sum r + Phi*r + ... only while each term
-                // contracts, checking at least two periods unless it vanishes.
-                self.basis.clear();
-                self.basis.extend(self.residual.iter().map(|r| r / defect));
-                let mut delta = vec![0.; n];
-                let mut previous = 1.;
-                for k in 1..=32 {
-                    axpy(&mut delta, 1., &self.basis);
-                    apply(&self.basis, &mut self.product);
-                    axpy(&mut self.basis, -1., &self.product);
-                    let next = norm(&self.basis);
-                    if !next.is_finite() || next >= previous {
-                        break;
-                    }
-                    if next == 0. || k >= 2 && next <= rtol {
-                        axpy(&mut self.x, defect, &delta);
-                        return Ok((&self.x, true));
-                    }
-                    previous = next;
+        // A nonnormal period map can amplify a residual after arbitrarily
+        // many shrinking powers. A tolerance stop alone gives a search
+        // direction, never a bound on the omitted correction.
+        if defect == 0. || self.full_krylov && defect <= target + product_roundoff * norm(&self.x) {
+            return Ok((&self.x, true));
+        }
+        let small = self.x.iter().all(|d| d.abs() <= 1.);
+        if n > 128 && small && defect <= target {
+            // Refine the candidate in working precision. Only an exact
+            // match on a fresh product of the entire solution suffices.
+            let mut dx = self.x.clone();
+            for _ in 0..4 {
+                for ((d, &rhs), &value) in dx.iter_mut().zip(b).zip(&self.product) {
+                    *d += rhs - value;
                 }
-                // Transient gain or slow decay need not imply a large
-                // inverse. Solve for the omitted correction independently
-                // and require a negligible update and componentwise fit.
-                let rhs: Vec<_> = self.residual.iter().map(|r| r / defect).collect();
-                let mut refinement = Self::default();
-                if refinement
-                    .solve(&rhs, product_roundoff, rtol, 32, &mut apply)
-                    .is_ok()
-                    && defect * norm(&refinement.x) <= rtol
-                    && refinement.residual.iter().enumerate().all(|(i, r)| {
-                        r.abs() <= rtol * rhs[i].abs() + product_roundoff * refinement.x[i].abs()
-                    })
-                {
-                    axpy(&mut self.x, defect, &refinement.x);
+                apply(&dx, &mut self.product);
+                if self.product == b {
+                    self.x = dx;
                     return Ok((&self.x, true));
                 }
             }
         }
-        if direct {
+        // Reserve the wider direct solve for verifying a proposed small
+        // correction. If it exposes a large update, withhold certification.
+        if n <= 128 || n <= 512 && small {
             let mut a = Matrix::new(n);
             let mut unit = vec![0.; n];
             for j in 0..n {
@@ -724,7 +704,7 @@ impl GmresWorkspace {
             let (dx, _) = crate::linear::solve(&a, b, &crate::linear::Backend::Auto)?;
             let mut residual = a.product(&dx);
             axpy(&mut residual, -1., b);
-            if norm(&residual) <= target {
+            if norm(&residual) <= target && (!small || dx.iter().all(|d| d.abs() <= 1.)) {
                 self.x = dx;
                 return Ok((&self.x, true));
             }
@@ -744,8 +724,10 @@ impl GmresWorkspace {
         mut apply: impl FnMut(&[f64], &mut [f64]),
     ) -> Result<&mut [f64]> {
         self.iterations = 0;
+        self.full_krylov = false;
         let Self {
             iterations,
+            full_krylov,
             workers,
             x,
             residual,
@@ -800,6 +782,9 @@ impl GmresWorkspace {
                     }
                 }
                 let next = norm(product);
+                // Only this restart's basis counts. An exact Arnoldi
+                // breakdown also closes the invariant Krylov subspace.
+                *full_krylov = j + 1 == b.len() || next == 0.;
                 h[j + 1] = next;
                 rotate_column(h, rotations);
                 let diag = krylov_hypot(h[j], next);
@@ -1158,6 +1143,16 @@ impl ShootingMesh {
             }
             if orbit.closure_error <= 1. {
                 orbit.refine_drift(&sim.circuit, &mut rhs, &mut sweep)?;
+                if rhs.len() > 128
+                    && sim.circuit.rc_correction_bounded(
+                        config.period,
+                        orbit.steps[0].end - orbit.start,
+                        &rhs,
+                        &floors,
+                    )
+                {
+                    return Ok(orbit);
+                }
             }
             for (v, s) in rhs.iter_mut().zip(&scale) {
                 *v /= s;
@@ -3360,7 +3355,7 @@ mod tests {
     fn small_nilpotent_residual_cannot_certify_closure() -> Result<()> {
         let mut b = vec![0.; 300];
         b[0] = 0.5;
-        check_nilpotent_correction(&b, 2_f64.powi(-37))
+        check_nilpotent_correction(&b, 2_f64.powi(-37), 50, nilpotent_gain)
     }
 
     #[test]
@@ -3370,21 +3365,53 @@ mod tests {
         b[298] = 2_f64.powi(-35);
         // The larger residual at index 299 vanishes after one product,
         // masking the doubling of the smaller component at index 1.
-        check_nilpotent_correction(&b, krylov_hypot(2_f64.powi(-37), b[298]))
+        check_nilpotent_correction(
+            &b,
+            krylov_hypot(2_f64.powi(-37), b[298]),
+            50,
+            nilpotent_gain,
+        )
     }
 
-    fn check_nilpotent_correction(b: &[f64], expected_defect: f64) -> Result<()> {
-        let gain = |i| match i {
+    fn nilpotent_gain(i: usize) -> f64 {
+        match i {
             1 => 2_f64.powi(-36),
             2..=50 => 2.,
             _ => 1.,
+        }
+    }
+
+    #[test]
+    fn delayed_nilpotent_amplification_cannot_certify_closure() -> Result<()> {
+        // Both Phi*r and Phi²*r shrink before 85 doublings at rows 4..=88.
+        let gain = |i| match i {
+            1 => 2_f64.powi(-36),
+            2..=3 => 2_f64.powi(-18),
+            4..=88 => 2.,
+            _ => 1.,
         };
+        // Cover both direct verification and the matrix-free limit.
+        for n in [300, 600] {
+            let mut b = vec![0.; n];
+            b[0] = 0.5;
+            b[n - 2] = 2_f64.powi(-35);
+            check_nilpotent_correction(&b, krylov_hypot(2_f64.powi(-37), b[n - 2]), 88, gain)?;
+        }
+        Ok(())
+    }
+
+    fn check_nilpotent_correction(
+        b: &[f64],
+        expected_defect: f64,
+        peak: usize,
+        gain: impl Fn(usize) -> f64,
+    ) -> Result<()> {
         let mut exact = b.to_vec();
         for i in 1..b.len() {
             exact[i] += gain(i) * exact[i - 1];
         }
-        assert_eq!(exact[50], 4096.);
-        assert_eq!(exact[299], 4096. + b[298]);
+        assert_eq!(exact[peak], 4096.);
+        assert_eq!(exact[b.len() - 1], 4096. + b[b.len() - 2]);
         // Both smooth and event shooting meet the residual target in one step.
         for (rtol, restart, stall) in [(1e-10, 256, 1e-5), (1e-9, 64, 1e-4)] {
             let mut solver = GmresWorkspace::default();

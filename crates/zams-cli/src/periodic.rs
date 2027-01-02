@@ -663,7 +663,11 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         return table.write(out);
     }
     let orbit = shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
-    orbit.require_stable()?;
+    // On both PNoise grids the solver checks sampled white feedthrough
+    // before requiring stability, even when the charge rank is ambiguous.
+    if cmd != "pnoise" {
+        orbit.require_stable()?;
+    }
     if let Some((k, tail)) = orbit.hb_report() {
         writeln!(
             std::io::stderr(),
@@ -777,7 +781,6 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 sim.config.initial_step = sim.config.max_step;
                 let mut refined =
                     shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
-                refined.require_stable()?;
                 if readout == NoiseReadout::Sampled {
                     refined.limit_sampled_flicker(reference_step)?;
                 }
