@@ -2410,6 +2410,20 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<(Vec<usize>, bool)>
     }
     let mut plates = Vec::new();
     for (instance, layout) in core.layouts.iter().enumerate() {
+        // As in the NQS model, PSP103's grounded NOI state controls
+        // terminal charges without receiving their return current. Use
+        // the complete plate graph even when a terminal is supply-pinned.
+        if core
+            .recipes
+            .get(instance)
+            .is_some_and(|(r, _)| r.library.is_pinned_psp103(&r.model))
+        {
+            let terminal = |pin: Node| layout.node_name(pin.0) != Some("NOI");
+            edges.extend(layout.entries().filter_map(|(p, n, reactive)| {
+                (reactive && p != n && terminal(p) && terminal(n)).then_some((p, n))
+            }));
+            continue;
+        }
         layout.conserved_charge_edges(&mut plates);
         poles::filter_vbic_controls(c, instance, &mut plates);
         candidates.append(&mut plates);

@@ -563,6 +563,67 @@ fn fixed_block_resolves_both_signs_across_frequency_scales() -> Result<()> {
 }
 
 #[test]
+fn rounded_charge_pivot_cannot_certify_shooting_or_driven_hb() -> Result<()> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+    use crate::{Config, Method, Simulator};
+
+    // det(C) = 0.81 - 0.9² is positive in exact arithmetic on the
+    // stored entries. Rounding the product hides the pole at +1/det(C).
+    let c = crate::parse_netlist(
+        "C1 a b 0.9
+Ca a 0 0.09999999999999998
+Cb b 0 -0.08999999999999997
+R1 a 0 1
+G1 0 a b 0 0.9
+G2 0 b b 0 1
+V1 in 0 sin(0 1 1)
+R2 in 0 1",
+    )?;
+    // One ulp above the cancellation still leaves the rank ambiguous.
+    let mut pencil = c.transient_jacobians(0., &c.initial())?;
+    let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap().0);
+    assert_eq!(pencil.1.get(b, b), 0.81);
+    pencil.1.add(b, b, 0.5 * f64::EPSILON);
+    assert!(matches!(
+        check_poles(&pencil, &[a, b], &c.capacitor_shunts(), 1., true, &mut 0),
+        Err(Failure::Unresolved(_))
+    ));
+
+    let sim = Simulator::new(
+        c.clone(),
+        Config {
+            method: Method::TrBdf2,
+            initial_step: 0.01,
+            max_step: 0.01,
+            adaptive: false,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let orbit = ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period: 1.,
+            max_newton: 4,
+            atol: 1e-9,
+            rtol: 1e-7,
+        },
+    )?;
+    for result in [
+        orbit.require_stable(),
+        c.harmonic_balance(1., 3).map(|_| ()),
+    ] {
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("UNKNOWN") || err.contains("unstable orbit"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn dense_constant_distinguishes_algebraic_and_fast_common_modes() -> Result<()> {
     // With no shunt the only finite pole is -2. A tiny shunt adds a
     // growing common mode, even when both assembled C matrices coincide.

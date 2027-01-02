@@ -663,11 +663,37 @@ impl GmresWorkspace {
             &mut apply,
         )?;
         let target = rtol * norm(b);
-        if norm(&self.residual) <= target + product_roundoff * norm(&self.x) {
-            return Ok((&self.x, true));
-        }
+        let defect = norm(&self.residual);
         let n = b.len();
-        if n <= 128 {
+        let direct = n <= 128;
+        if defect <= target + product_roundoff * norm(&self.x) {
+            if defect == 0. || self.x.iter().any(|d| d.abs() > 1.) {
+                return Ok((&self.x, true));
+            }
+            // Only a small direction can certify closure. GMRES may stop
+            // before exploring a strongly amplified residual direction.
+            // Probe Phi on that direction in scaled coordinates.
+            self.basis.clear();
+            self.basis.extend(self.residual.iter().map(|r| r / defect));
+            apply(&self.basis, &mut self.product);
+            axpy(&mut self.product, -1., &self.basis);
+            if norm(&self.product) < 1. {
+                return Ok((&self.x, true));
+            }
+            // A transient gain need not imply a large inverse. Above the
+            // direct solve limit, restart from the normalized defect alone
+            // and require the refinement to be negligible in closure units.
+            if !direct {
+                if let Some(delta) = gmres(&self.basis, product_roundoff, rtol, &mut apply)
+                    .ok()
+                    .filter(|d| defect * norm(d) <= rtol)
+                {
+                    axpy(&mut self.x, defect, &delta);
+                    return Ok((&self.x, true));
+                }
+            }
+        }
+        if direct {
             let mut a = Matrix::new(n);
             let mut unit = vec![0.; n];
             for j in 0..n {
@@ -3307,6 +3333,43 @@ impl ShootingMesh {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
+
+    #[test]
+    fn small_nilpotent_residual_cannot_certify_closure() -> Result<()> {
+        let mut b = vec![0.; 300];
+        b[0] = 0.5;
+        let gain = |i| match i {
+            1 => 2_f64.powi(-36),
+            2..=50 => 2.,
+            _ => 1.,
+        };
+        let mut exact = b.clone();
+        for i in 1..b.len() {
+            exact[i] += gain(i) * exact[i - 1];
+        }
+        assert_eq!(exact[299], 4096.);
+        // Both smooth and event shooting meet the residual target in one step.
+        for (rtol, restart, stall) in [(1e-10, 256, 1e-5), (1e-9, 64, 1e-4)] {
+            let mut solver = GmresWorkspace::default();
+            let (dx, accurate) = solver.shooting_direction(
+                &b,
+                8. * f64::EPSILON,
+                rtol,
+                restart,
+                stall,
+                |v, out| {
+                    out[0] = v[0];
+                    for i in 1..v.len() {
+                        out[i] = v[i] - gain(i) * v[i - 1];
+                    }
+                },
+            )?;
+            assert_eq!(dx[0], 0.5);
+            assert!(!accurate);
+            assert_eq!(norm(&solver.residual), 2_f64.powi(-37));
+        }
+        Ok(())
+    }
 
     #[test]
     fn stalled_nilpotent_shooting_direction_cannot_certify_closure() -> Result<()> {

@@ -8,14 +8,25 @@ use super::{
 // the same invertible row and column operations to G and C. This preserves
 // the poles and makes C diagonal up to permutation, so the nonzero pivot
 // magnitudes are its singular values in these coordinates. Complete pivoting
-// keeps both elimination factors bounded by one. Never threshold a pivot.
-fn reduce_charge((g, c): &Jacobian, storage: &[usize], shunts: &[Option<f64>]) -> Jacobian {
+// keeps both elimination factors bounded by one.
+fn reduce_charge(
+    (g, c): &Jacobian,
+    storage: &[usize],
+    shunts: &[Option<f64>],
+) -> Assessment<Jacobian> {
     let mut flow = g.clone();
     let mut charge = Matrix::new(c.dim());
     let mut sums = shunts.to_vec();
     let mut active = storage.to_vec();
+    let mut scale = vec![0_f64; c.dim()];
+    let mut derivatives = vec![false; c.dim()];
+    let ambiguous = || error("ambiguous Floquet charge rank after elimination");
     for &i in storage {
         charge.replace_row(i, c.row(i).to_vec());
+        for &(j, v) in c.row(i) {
+            scale[i] = scale[i].max(v.abs());
+            derivatives[j] |= v != 0.;
+        }
     }
     while !active.is_empty() {
         let mut pivot = (0, 0, 0.);
@@ -28,9 +39,21 @@ fn reduce_charge((g, c): &Jacobian, storage: &[usize], shunts: &[Option<f64>]) -
         }
         let (k, col, magnitude) = pivot;
         if magnitude == 0. {
+            // Exhausting the original derivative columns proves dependence.
+            // Otherwise a rounded zero needs an empty input row or a
+            // structural Laplacian return, just like a nonzero tiny pivot.
+            if derivatives.contains(&true)
+                && active.iter().any(|&i| scale[i] != 0. && sums[i].is_none())
+            {
+                return Err(ambiguous().into());
+            }
             break;
         }
         let p = active.swap_remove(k);
+        derivatives[col] = false;
+        if sums[p].is_none() && magnitude <= 64. * f64::EPSILON * scale[p] {
+            return Err(ambiguous().into());
+        }
         let d = charge.get(p, col);
         let q = charge.row(p).to_vec();
         let f = flow.row(p).to_vec();
@@ -40,8 +63,26 @@ fn reduce_charge((g, c): &Jacobian, storage: &[usize], shunts: &[Option<f64>]) -
                 continue;
             }
             let factor = -entry / d;
+            scale[i] += factor.abs() * scale[p];
+            if !factor.is_normal() || !scale[i].is_finite() {
+                return Err(ambiguous().into());
+            }
             for &(j, v) in &f {
                 flow.add(i, j, factor * v);
+            }
+            // Equal or opposite input rows prove an exact KCL constraint.
+            // Compare the original stamps, never two rounded remainders.
+            if factor.abs() == 1.
+                && shunts[i].is_none()
+                && shunts[p].is_none()
+                && c.row(i)
+                    .iter()
+                    .chain(c.row(p))
+                    .all(|&(j, _)| c.get(i, j) == -factor * c.get(p, j))
+            {
+                charge.replace_row(i, Vec::new());
+                scale[i] = 0.;
+                continue;
             }
             charge.add(i, col, -entry);
             for &(j, v) in &q {
@@ -52,19 +93,20 @@ fn reduce_charge((g, c): &Jacobian, storage: &[usize], shunts: &[Option<f64>]) -
             // For a capacitor Laplacian the remaining shunt is the
             // original shunt plus the return through the eliminated node.
             // Recover the diagonal without subtracting two large plates.
-            if let (Some(a), Some(b)) = (sums[i], sums[p]) {
+            if let (true, Some(a), Some(b)) = (col == p && factor > 0., sums[i], sums[p]) {
                 let sum = a + factor * b;
-                sums[i] = Some(sum);
-                if col == p {
-                    let off = charge
-                        .row(i)
-                        .iter()
-                        .filter(|&&(j, _)| j != i)
-                        .map(|&(_, v)| v)
-                        .sum::<f64>();
-                    charge.add(i, i, -charge.get(i, i));
-                    charge.add(i, i, sum - off);
+                if !sum.is_finite() || sum == 0. && b != 0. {
+                    return Err(ambiguous().into());
                 }
+                sums[i] = Some(sum);
+                let off = charge
+                    .row(i)
+                    .iter()
+                    .filter(|&&(j, _)| j != i)
+                    .map(|&(_, v)| v)
+                    .sum::<f64>();
+                charge.add(i, i, -charge.get(i, i));
+                charge.add(i, i, sum - off);
             } else {
                 sums[i] = None;
             }
@@ -83,7 +125,7 @@ fn reduce_charge((g, c): &Jacobian, storage: &[usize], shunts: &[Option<f64>]) -
             }
         }
     }
-    (flow, charge)
+    Ok((flow, charge))
 }
 
 // A frozen step already tests the modes resolved at its mesh rate. Only
@@ -129,7 +171,7 @@ pub(super) fn check_poles_into(
     }
     let reduced;
     let pencil = if coupled {
-        reduced = reduce_charge(pencil, storage, shunts);
+        reduced = reduce_charge(pencil, storage, shunts)?;
         &reduced
     } else {
         pencil

@@ -4305,16 +4305,25 @@ impl CircuitBuilder {
         }
         // A rail stays clamped through a stack of voltage sources, including
         // zero-volt current probes. Remove each adjacency list on first visit.
-        let mut sources = BTreeMap::<Node, Vec<Node>>::new();
-        for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
-            sources.entry(p).or_default().push(n);
-            sources.entry(n).or_default().push(p);
+        let mut sources = BTreeMap::<Node, Vec<_>>::new();
+        for law in self.kvl.iter().filter(|law| law.source.is_some()) {
+            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+            sources.entry(p).or_default().push((n, law.row));
+            sources.entry(n).or_default().push((p, law.row));
         }
+        let mut parent = BTreeMap::new();
         let mut pending = vec![GROUND];
         while let Some(rail) = pending.pop() {
             if let Some(neighbors) = sources.remove(&rail) {
-                junctions.remove(&rail);
-                pending.extend(neighbors);
+                if junctions.remove(&rail) {
+                    supplies.insert(rail);
+                }
+                for (pin, row) in neighbors {
+                    if sources.contains_key(&pin) {
+                        parent.insert(pin, (rail, row));
+                        pending.push(pin);
+                    }
+                }
             }
         }
         // A bias resistor converts the junction voltage step into a pulse
@@ -4324,11 +4333,12 @@ impl CircuitBuilder {
                 supplies.extend([p, n]);
             }
         }
-        supplies.remove(&GROUND);
-        for law in self.kvl.iter().filter(|law| law.is_voltage_source) {
-            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
-            if supplies.contains(&p) || supplies.contains(&n) {
-                rows.insert(law.row);
+        // Follow each feed back to ground. A source leaving the same
+        // clamped rail for an auxiliary load carries no recovery pulse.
+        for mut pin in supplies {
+            while let Some((rail, row)) = parent.remove(&pin) {
+                rows.insert(row);
+                pin = rail;
             }
         }
         rows.remove(&GROUND);
@@ -27239,6 +27249,26 @@ V4 bias 0 1"
             }
             assert_eq!(c.recovery_row(c.branch("v1").unwrap().0), expected != 0.);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_excludes_auxiliary_load_on_clamped_supply() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vin in 0 12 AC 1
+Vg g 0 pulse(0 5 10n 10n 10n 400n 1u)
+S1 in sw g 0 swm
+.model swm sw(ron=0.05 roff=1meg vt=2.5)
+D1 0 sw dd
+.model dd d(is=1e-8 tt=5n)
+L1 sw out 10u
+Rload out 0 3
+Vaux in x SIN(0 1 1meg)
+Raux x y 1k
+Caux y 0 1n",
+        )?;
+        assert!(c.recovery_row(c.branch("vin").unwrap().0));
+        assert!(!c.recovery_row(c.branch("vaux").unwrap().0));
         Ok(())
     }
 
