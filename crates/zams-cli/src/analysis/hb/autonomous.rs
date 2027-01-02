@@ -145,7 +145,7 @@ fn solve_orbit(
     flags: &Flags,
     workers: usize,
 ) -> Result<(String, AutoHb, HarmonicBalance)> {
-    let (label, options, fund) =
+    let (label, mut options, fund) =
         setup(deck, circuit, flags, workers).map_err(crate::outcome::input_source)?;
     let probe = options.probe;
     let hb = if flags.contains_key("--resonator") {
@@ -161,6 +161,17 @@ fn solve_orbit(
         };
         let attempt = |options| find_mode(circuit, options, fund, search);
         let mut result = attempt(options);
+        // Without a requested order the default is a starting grid. A
+        // differential mode may need more harmonics on either terminal.
+        // Publish the verified order, never project an excessive tail.
+        if !flags.contains_key("--harmonics")
+            && deck.rf.hb.is_none()
+            && matches!(&result, Err(AmsError::ProtocolViolation(s))
+                if s.starts_with("autonomous harmonic truncation"))
+        {
+            options.harmonics = 31;
+            result = attempt(options);
+        }
         // Changing the starting point shifts the doubling ladder and hence its
         // Newton brackets. This matters near very narrow crystal resonances.
         let mut eighths = 0;

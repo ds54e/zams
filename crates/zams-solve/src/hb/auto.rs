@@ -1368,33 +1368,36 @@ impl Circuit {
                     })
                     .max_by(|a, b| shape[a.1 .0].abs().total_cmp(&shape[b.1 .0].abs()));
                 if let Some((name, &other)) = peer {
-                    if let Ok((mut orbit, count)) = self.solve_auto_full(
+                    let retry = self.solve_auto_full(
                         AutoHb {
                             probe: (p, other),
                             ..options
                         },
                         target,
                         shot,
-                    ) {
-                        let z = orbit.harmonics[1][p.0];
-                        if z.abs() > 0. {
-                            // A small differential tail need not imply a
-                            // small tail on the requested single-ended node.
-                            probe.check_tail(
-                                &orbit.harmonics,
-                                k,
-                                z.abs(),
-                                self.hb_truncation_rtol(),
-                            )?;
-                            orbit.harmonics =
-                                shifted_harmonics(&orbit.harmonics, -z.im.atan2(z.re));
-                            orbit.harmonics[1][p.0] = Z::new(z.abs(), 0.);
-                            let _ = writeln!(
-                                std::io::stderr(),
-                                "autonomous HB: differential peer {name}"
-                            );
-                            return Ok((orbit, count + spent));
-                        }
+                    );
+                    // A resolved starting mode with an excessive tail is
+                    // a failed solve, even if the original port was passive.
+                    let (mut orbit, count) = match retry {
+                        Err(e) if truncated(&e) || is_fatal_osdi_error(&e) => return Err(e),
+                        Err(_) => return Err(original),
+                        Ok(solution) => solution,
+                    };
+                    let z = orbit.harmonics[1][p.0];
+                    if z.abs() > 0. {
+                        // A small differential tail need not imply a
+                        // small tail on the requested single-ended node.
+                        probe.check_tail(
+                            &orbit.harmonics,
+                            k,
+                            z.abs(),
+                            self.hb_truncation_rtol(),
+                        )?;
+                        orbit.harmonics = shifted_harmonics(&orbit.harmonics, -z.im.atan2(z.re));
+                        orbit.harmonics[1][p.0] = Z::new(z.abs(), 0.);
+                        let _ =
+                            writeln!(std::io::stderr(), "autonomous HB: differential peer {name}");
+                        return Ok((orbit, count + spent));
                     }
                 }
             }

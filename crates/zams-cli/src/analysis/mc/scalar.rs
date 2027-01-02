@@ -385,6 +385,10 @@ impl<'a> ScalarRequest<'a> {
         counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
         if let Some((reference, maximum)) = self.oscillator {
+            // Yield grades peak swing on the published spectrum. Require
+            // the strict projection limit on each die, including retries
+            // from a differential tank with a private higher-order orbit.
+            c.set_hb_truncation_rtol(1e-6)?;
             let bad = |state| vec![None, None, None, None, Some(state)];
             let sample = || -> Result<_> {
                 let (hz, amplitude, df_unc_hz) =
