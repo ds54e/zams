@@ -543,6 +543,98 @@ fn update_solution(
     }
 }
 
+// Bound the exact row residual, including the errors left after compensation.
+fn shooting_residual_bound(row: &[(usize, f64)], x: &[f64], rhs: f64) -> f64 {
+    let (r, scale, _) = crate::linear::compensated_row(row.iter().copied(), x, rhs);
+    if !r.is_finite() || !(0.0..=f64::MAX / 4.).contains(&scale) {
+        return f64::INFINITY;
+    }
+    // The absolute sum bounds every rounded product and partial sum by
+    // monotonicity. TwoSum is exact. Each low part is at most eps * scale
+    // (floor scale at MIN_POSITIVE), with at most one subnormal ulp lost
+    // per product remainder. For m <= 2048 the tail stays below 4m * eps *
+    // scale. Thus each of the 2m additions into it loses at most another
+    // 4m * eps^2 * scale. Round the final sum and all bounds outwards.
+    let m = row.len() as f64;
+    let u = m * f64::EPSILON;
+    let tail = (8. * u * u * scale.max(f64::MIN_POSITIVE)).next_up();
+    let underflow = m * f64::from_bits(1);
+    (r.abs().next_up() + (tail + underflow).next_up()).next_up()
+}
+
+// Stream the columns of an approximate right inverse R. If E = I - A R
+// has norm below one, A is nonsingular and A^-1 = R (I - E)^-1.
+// The Neumann bound uses only the computed columns, regardless of how
+// accurately the factorization solves each system.
+fn shooting_correction_bounded(
+    a: &Matrix,
+    factors: &mut crate::linear::Factorization,
+    b: &[f64],
+    dx: &[f64],
+) -> bool {
+    if !crate::determinism_cert::fp_control_word_ok() {
+        return false;
+    }
+    let n = a.dim();
+    let mut unit = vec![0.; n];
+    let mut row_e = vec![0.; n];
+    let mut row_r = vec![0_f64; n];
+    let mut column = Vec::new();
+    // In a large forced orbit many algebraic variables have almost no
+    // influence on the endpoint. Use r_j = e_j for these columns. The
+    // threshold just selects R. Include their entire defect in E below.
+    let solve: Vec<_> = (0..n)
+        .map(|j| {
+            n <= 512
+                || (0..n).any(|i| {
+                    let identity = if i == j { 1. } else { 0. };
+                    (identity - a.get(i, j)).abs() > 0.25 / n as f64
+                })
+        })
+        .collect();
+    if solve.iter().filter(|&&needed| needed).count() > 512 {
+        return false;
+    }
+    for j in 0..n {
+        unit[j] = 1.;
+        if !solve[j] {
+            row_r[j] = (row_r[j] + 1.).next_up();
+            for i in 0..n {
+                let err = (unit[i] - a.get(i, j)).abs().next_up();
+                row_e[i] = (row_e[i] + err).next_up();
+            }
+            unit[j] = 0.;
+            continue;
+        }
+        let Ok((r, _)) = factors.solve_into(a, &unit, column) else {
+            return false;
+        };
+        for i in 0..n {
+            let err = shooting_residual_bound(a.row(i), &r, unit[i]);
+            row_e[i] = (row_e[i] + err).next_up();
+            row_r[i] = (row_r[i] + r[i].abs()).next_up();
+            if !(0.0..0.5).contains(&row_e[i]) || !row_r[i].is_finite() {
+                return false;
+            }
+        }
+        unit[j] = 0.;
+        column = r;
+    }
+    let alpha = row_e.into_iter().fold(0., f64::max);
+    let inv_norm = row_r.into_iter().fold(0., f64::max);
+    if alpha >= 0.5 || !inv_norm.is_finite() {
+        return false;
+    }
+    let residual = (0..n)
+        .map(|i| shooting_residual_bound(a.row(i), dx, b[i]))
+        .fold(0., f64::max);
+    // ||A^-1 (b - A dx)||_inf <= ||R||_inf ||b - A dx||_inf / (1 - alpha).
+    let inverse = (inv_norm / (1. - alpha).next_down()).next_up();
+    let error = (inverse * residual).next_up();
+    let peak = dx.iter().map(|d| d.abs()).fold(0., f64::max);
+    (peak + error).next_up() <= 1.
+}
+
 impl GmresWorkspace {
     /// Right-preconditioned GMRES. For a fixed inverse the Krylov unknown
     /// is y and x = M⁻¹y. Only a changing inverse needs the separate Z basis.
@@ -662,17 +754,25 @@ impl GmresWorkspace {
             stall_rtol,
             &mut apply,
         )?;
+        if b.len() > 512 {
+            return Ok((&self.x, false));
+        }
+        self.verify_shooting_direction(b, rtol, apply)
+    }
+
+    fn verify_shooting_direction(
+        &mut self,
+        b: &[f64],
+        rtol: f64,
+        mut apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<(&[f64], bool)> {
         let target = rtol * norm(b);
-        let defect = norm(&self.residual);
         let n = b.len();
         // A nonnormal map can amplify even the rounding hidden in a
         // zero residual. Reapplying the same operator cannot verify it.
         let small = self.x.iter().all(|d| d.abs() <= 1.);
-        // Reserve the wider direct solve for verifying a proposed small
-        // correction. If it exposes a large update, withhold certification.
-        // Cap the explicit map at 2^22 entries. Above the small-system
-        // budget form it only for a converged Krylov candidate.
-        if n <= 128 || small && (n <= 512 || n <= 2048 && defect <= target) {
+        // Only assemble larger maps for a proposed small correction.
+        if n <= 128 || small && (n <= 512 || n <= 2048 && norm(&self.residual) <= target) {
             // A zero right-hand side needs no Arnoldi products.
             self.product.resize(n, 0.);
             let mut a = Matrix::new(n);
@@ -681,6 +781,9 @@ impl GmresWorkspace {
                 unit[j] = 1.;
                 apply(&unit, &mut self.product);
                 unit[j] = 0.;
+                if !crate::linear::all_finite(&self.product) {
+                    return Ok((&self.x, false));
+                }
                 // An exactly empty column of I-Phi is a unit multiplier
                 // in the sampled map, even if the drift misses this mode.
                 if self.product.iter().all(|&v| v == 0.) {
@@ -694,15 +797,33 @@ impl GmresWorkspace {
             }
             let mut factors = crate::linear::Factorization::new(&a, &crate::linear::Backend::Auto)?;
             let (mut dx, _) = factors.solve(&a, b)?;
-            // Direct substitution can lose the same low bits as Arnoldi.
-            // Recover product and sum roundoff, then solve for its effect
-            // on the state before comparing the correction with one.
+            // The direct solve can also turn a large Krylov estimate into
+            // a small candidate. Check the correction the caller would use.
+            let candidate = dx.iter().all(|d| d.abs() <= 1.);
+            if !crate::linear::all_finite(&dx) || small && !candidate {
+                return Ok((&self.x, false));
+            }
             let mut residual = vec![0.; n];
             a.compensated_residual(&dx, b, &mut residual);
-            if small && residual.iter().any(|&r| r != 0.) {
-                let (delta, _) = factors.solve(&a, &residual)?;
-                axpy(&mut dx, 1., &delta);
-                a.compensated_residual(&dx, b, &mut residual);
+            if candidate {
+                // A correction solve can itself cancel. Refinement improves
+                // the candidate but never establishes the forward bound.
+                for _ in 0..8 {
+                    if residual.iter().all(|&r| r == 0.) {
+                        break;
+                    }
+                    let Ok((delta, _)) = factors.solve(&a, &residual) else {
+                        return Ok((&self.x, false));
+                    };
+                    if dx.iter().zip(&delta).all(|(&x, &d)| x + d == x) {
+                        break;
+                    }
+                    axpy(&mut dx, 1., &delta);
+                    if !dx.iter().all(|d| d.abs() <= 1.) {
+                        return Ok((&self.x, false));
+                    }
+                    a.compensated_residual(&dx, b, &mut residual);
+                }
             }
             // In a slow mode the small drift can be many digits below
             // the cancelling terms of an algebraic row. Bound the direct
@@ -714,7 +835,10 @@ impl GmresWorkspace {
                     let rounding = (row.len() + 1) as f64 * f64::EPSILON * terms;
                     rounding.is_finite() && r.abs() <= rtol * b[i].abs() + rounding
                 });
-            if verified && (!small || dx.iter().all(|d| d.abs() <= 1.)) {
+            if verified
+                && crate::linear::all_finite(&residual)
+                && (!candidate || shooting_correction_bounded(&a, &mut factors, b, &dx))
+            {
                 self.x = dx;
                 return Ok((&self.x, true));
             }
@@ -1165,32 +1289,41 @@ impl ShootingMesh {
             // A stiff link can lose digits on a fresh tangent product.
             // A stalled direction must reduce the nonlinear mismatch and
             // can never by itself establish closure.
-            let (dx, accurate) = krylov.shooting_direction(
+            let mut apply = |v: &[f64], out: &mut [f64]| {
+                for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
+                    *x = v * s;
+                }
+                orbit.product_into(out, false, &mut sweep);
+                for ((p, &v), s) in out.iter_mut().zip(v).zip(&scale) {
+                    *p = v - *p / s;
+                }
+                // For a constant BE pencil, a weak physical leakage
+                // can disappear in v - Phi(v). Accumulate the step
+                // differences directly before declaring a neutral mode.
+                if out.iter().all(|&d| d == 0.) {
+                    if let Some(pencil) = &orbit.constant_pencil {
+                        if orbit.steps.iter().all(|s| s.middle.is_none()) {
+                            orbit.be_defect(pencil, v, &scale, out, &mut sweep);
+                        }
+                    }
+                }
+            };
+            let (_, accurate) = krylov.shooting_direction(
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
                 NEWTON_RTOL,
                 restart,
                 1e-5,
-                |v, out| {
-                    for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
-                        *x = v * s;
-                    }
-                    orbit.product_into(out, false, &mut sweep);
-                    for ((p, &v), s) in out.iter_mut().zip(v).zip(&scale) {
-                        *p = v - *p / s;
-                    }
-                    // For a constant BE pencil, a weak physical leakage
-                    // can disappear in v - Phi(v). Accumulate the step
-                    // differences directly before declaring a neutral mode.
-                    if out.iter().all(|&d| d == 0.) {
-                        if let Some(pencil) = &orbit.constant_pencil {
-                            if orbit.steps.iter().all(|s| s.middle.is_none()) {
-                                orbit.be_defect(pencil, v, &scale, out, &mut sweep);
-                            }
-                        }
-                    }
-                },
+                &mut apply,
             )?;
+            // A large forced circuit may have only a few dynamic columns.
+            // At closure try a structured inverse within the same solve
+            // budget, retaining the full algebraic rows in the proof.
+            let (dx, accurate) = if rhs.len() > 512 && orbit.closure_error <= 1. {
+                krylov.verify_shooting_direction(&rhs, NEWTON_RTOL, apply)?
+            } else {
+                (krylov.x.as_slice(), accurate)
+            };
             // Slow modes have arbitrarily small endpoint drift far from the
             // fixed point. Check the scaled state correction on every trial.
             if accurate && orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
@@ -3525,6 +3658,104 @@ mod tests {
             assert_eq!(solver.iterations, 1);
             assert_eq!(norm(&solver.residual), 0.);
             assert!(!accurate, "dimension {n}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn double_cancellation_cannot_certify_closure() -> Result<()> {
+        // Each rounded difference vanishes. The first exact remainder
+        // seeds a scaled copy of the same cancellation in the first
+        // refinement, leaving 2^-112 to grow through 124 doublings.
+        let a = 1.0000000000000007_f64;
+        let c = 0.7500000000000004;
+        let first = a.mul_add(0.375, -c * 0.5);
+        let second = (0.25 * a).mul_add(0.375 * first, -0.25 * c * (0.5 * first));
+        assert_eq!(first, 2_f64.powi(-55));
+        assert_eq!(a * (0.375 * first) - c * (0.5 * first), 0.);
+        assert_eq!(second, 2_f64.powi(-112));
+        assert_eq!(second * 2_f64.powi(124), 4096.);
+
+        let mut b = [0.; 254];
+        b[..2].copy_from_slice(&[0.375, 0.5]);
+        let mut solver = GmresWorkspace::default();
+        let (dx, certified) =
+            solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                out[..2].copy_from_slice(&v[..2]);
+                out[2] = v[2] - (a * v[0] - c * v[1]);
+                out[3] = v[3] - 0.375 * v[2];
+                out[4] = v[4] - 0.5 * v[2];
+                out[5] = v[5] - 0.25 * (a * v[3] - c * v[4]);
+                for i in 6..v.len() {
+                    let gain = if i < 130 { 2. } else { 1. };
+                    out[i] = v[i] - gain * v[i - 1];
+                }
+            })?;
+        assert_eq!(dx.iter().map(|d| d.abs()).fold(0., f64::max), 0.5);
+        assert_eq!(solver.iterations, 1);
+        assert_eq!(norm(&solver.residual), 0.);
+        assert!(!certified);
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_unit_correction_needs_a_forward_bound() -> Result<()> {
+        // The exact first component exceeds one even when the update
+        // rounds away, or the product underflows before refinement.
+        for gain in [2_f64.powi(-55), f64::from_bits(1)] {
+            let mut solver = GmresWorkspace::default();
+            let (_, certified) = solver.shooting_direction(
+                &[1., 0.5],
+                8. * f64::EPSILON,
+                1e-10,
+                256,
+                1e-5,
+                |v, out| {
+                    out[0] = v[0] - gain * v[1];
+                    out[1] = v[1];
+                },
+            )?;
+            assert!(!certified);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shooting_certificate_respects_inverse_budget() -> Result<()> {
+        for n in [512, 513] {
+            let mut b = vec![0.; n];
+            b[0] = 0.5;
+            let mut solver = GmresWorkspace::default();
+            let (dx, certified) =
+                solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                    out.copy_from_slice(v);
+                })?;
+            assert_eq!(dx, b);
+            assert_eq!(certified, n == 512);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_forced_inverse_counts_only_solved_columns() -> Result<()> {
+        // The large forced-orbit check can use unit columns alongside
+        // solved columns, but must still reject an over-budget inverse.
+        let mut b = [0.; 513];
+        b[0] = 0.5;
+        for active in [1, 513] {
+            let mut solver = GmresWorkspace::default();
+            let apply = |v: &[f64], out: &mut [f64]| {
+                out.copy_from_slice(v);
+                for x in &mut out[..active] {
+                    *x *= 2.;
+                }
+                out[0] -= 1e-6 * v[1];
+            };
+            let (_, certified) =
+                solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, apply)?;
+            assert!(!certified);
+            let (_, bounded) = solver.verify_shooting_direction(&b, 1e-10, apply)?;
+            assert_eq!(bounded, active == 1);
         }
         Ok(())
     }
