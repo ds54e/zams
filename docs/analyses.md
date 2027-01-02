@@ -17,6 +17,8 @@ See [CLI contracts](cli.md) and [flags](cli-help.txt).
 See the [spec and pin map](../crates/zams-cli/examples/characterization.md).
 Use [`char --verify-views`](../crates/zams-cli/examples/characterization.md#verify-timing-views) to compare Liberty and SystemVerilog timing with ngspice. For post-layout timing with coupled SPEF, see [OpenSTA path signoff](sta-paths.md).
 Add `--strict-external-check` to require OpenSTA or ibischk5.
+For both Liberty and IBIS, `--out` selects the library file. Add `--json`
+to write a `zams.result/3` report to stdout.
 
 ```sh
 zams char --liberty cell.toml --out cell.lib

@@ -142,7 +142,7 @@ history or a time-dependent drive.
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` with or without `--design`.
 
 The same transient checks apply to `osc --sens`, `swcap` and the full input
-deck for `rom --method pod-deim`. For `rf --pll-noise`, each supplied
+deck for `pdk rc --method pod-deim`. For `rf --pll-noise`, each supplied
 filter, charge pump and VCO deck is checked at its nominal bias.
 `study pss` checks each corner at the requested tuning points.
 

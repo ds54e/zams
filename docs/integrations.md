@@ -12,23 +12,10 @@
 
 Run inside the container where Xschem can see the checkout and model files. Use the same PATH and data home for both GUI and shell. On Windows use WSL2 Ubuntu 24.04 for this workflow.
 
-A copy or link whose filename contains `ngspice` (case insensitive) enables
-batch compatibility. Use `zams-ngspice -b -r out.raw -o run.log deck.sp`.
-Omit the deck or use `-` to read stdin. Use `-o /dev/null` (Windows `-o NUL`)
-to discard logs. The RAW path accepts any extension. Without `-r`, use a deck `write` command
-to save a waveform. Xschem's `-i FILE -a` runs in batch mode. Native
-`zams deck.sp -o out.raw` continues to write a waveform.
-
-### Use the stock ngspice command
-
-For projects that call `ngspice` by name, limit the PATH change to Xschem
-or CACE so verification can still find the reference simulator.
-
-```sh
-tools=$(mktemp -d)
-ln -s "$(command -v zams)" "$tools/ngspice"
-PATH="$tools:$PATH" xschem
-```
+The Xschem link runs the same CLI as `zams`. Pass a deck filename and use
+`zams-ngspice -b -r out.raw deck.sp 2>run.log` to capture diagnostics.
+Without `-r`, use a deck `write` command to save a waveform. Select the
+Zams batch menu entry so Xschem uses the supported batch flags.
 
 Xschem reads SPICE RAW. For Surfer, export a transient in FST format with
 `zams -b -o x.fst circuit.sp` directly.
@@ -173,7 +160,8 @@ Load `bias.raw` in Xschem and select **Annotate OP**. Device labels
 use `@dev[param]`. For a transistor named `m1`, look for
 `@m1[gm]`, `i(@m1[id])` and `v(@m1[vgs])` in the plot's variable list.
 Only saved vectors can populate labels. Omit `--probe` for the full native
-RAW table. Passing `@m1[gm]` as a DC CLI probe fails. If the plot contains just node
+RAW table. To read one value, run `zams dc bias.spice --probe '@m1[gm]'`.
+If the plot contains just node
 voltages and branch currents, check the device table with
 `zams op --netlist bias.spice --instance m1`. Use the flattened device
 name for a transistor inside a subcircuit.

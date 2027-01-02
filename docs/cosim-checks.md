@@ -270,7 +270,7 @@ straddling the limit gives exit 5. Undeclared ports report `NOT_CHECKED`.
 
 ## Checkpoint probes
 
-Regenerate CKP4 and older images with `cosim --save-at TIME --save-state FILE`.
+Regenerate CKP4 and older images with `cosim --save-state FILE --save-at 20ps`.
 CKP5 records the requested tick and the first sealed exchange at or after it. Multiply
 by `branch.tick_fs` for femtoseconds. The branch rollback count excludes
 the prefix. Plain `--restart FILE` replays the HDL prefix from time zero

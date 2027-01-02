@@ -24,7 +24,7 @@ const HELP: &str =
 Use --analysis to select one analysis, with --fund, --period, --start, --harmonics or --method as needed.
 Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
-Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.";
+Exit 0 for supported decks, 3 for unsupported or unreadable decks.";
 
 fn uses_temper(card: &str) -> bool {
     let (cmd, args) = split(card);

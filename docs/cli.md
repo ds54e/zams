@@ -81,7 +81,7 @@ For Liberty characterization, `zams char --liberty cells.toml --out cells.lib`
 accepts static CMOS `.subckt` definitions selected by `subckt` or `subckts`.
 Use `[[corners]]` for separate PVT libraries. See the [three-corner example](../crates/zams-cli/tests/characterize_subckt/library.toml).
 
-For rare-event yield checks, use `yield` or its alias `six-sigma`. Use `fork campaign` for alternative parameter values at a saved time, `fork tree` to branch at several times, or `fork zoom` to inspect a shorter interval. For model reduction, `rom` and `reduce` are aliases for `pdk rc` and accept `--method prima` or `--method pod-deim`.
+For rare-event yield checks, use `yield`. Use `fork campaign` for alternative parameter values at a saved time, `fork tree` to branch at several times, or `fork zoom` to inspect a shorter interval. For model reduction, use `pdk rc` with `--method prima` or `--method pod-deim`.
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 
