@@ -10285,6 +10285,9 @@ mod tests;
 mod ringing_retry_tests;
 
 #[cfg(test)]
+mod transient_matrix;
+
+#[cfg(test)]
 mod ringing_tests {
     use super::*;
 
