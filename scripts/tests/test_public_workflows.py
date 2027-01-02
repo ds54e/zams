@@ -155,6 +155,41 @@ class PublicWorkflows(unittest.TestCase):
                     self.assertEqual(pins.setdefault(arch, digest), digest)
                 self.assertNotEqual(pins["x86_64"], pins["aarch64"])
 
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "requires Bash and Git")
+    def test_replay_check_requires_a_prior_commit_after_rewrite(self):
+        docs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["docs"]
+        script = textwrap.dedent(docs.split("run: |\n", 1)[1].split("      - name:", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                    cwd=tmp, text=True, stderr=subprocess.PIPE).strip()
+
+            git("init")
+            git("commit", "--allow-empty", "-qm", "Old history")
+            before = git("rev-parse", "HEAD")
+            git("checkout", "--orphan", "rewritten")
+            git("commit", "--allow-empty", "-qm", "New root")
+            git("commit", "--allow-empty", "-qm", "New tip")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            check = Path(tmp) / "scripts/check_invariants.sh"
+            check.parent.mkdir()
+            check.write_text('#!/bin/sh\necho "$@"\n')
+            check.chmod(0o755)
+
+            def replay():
+                return subprocess.run(["bash", "-c", script], cwd=tmp, text=True, capture_output=True,
+                                      env=dict(os.environ, PR_BASE="", PUSH_BEFORE=before))
+
+            failure = replay()
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("No usable merge base", failure.stderr)
+            self.assertEqual(failure.stdout, "")
+            git("tag", "prior", "HEAD^")
+            result = replay()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "--replay-only " + git("rev-parse", "HEAD^"))
+
     def test_public_ci_workflow_has_docs_fastpath_and_gate(self):
         ci_text = (SCRIPTS.parent / ".github/workflows/public-ci.yml").read_text()
         self.assertIn("CARGO_INCREMENTAL: \"0\"", ci_text)
