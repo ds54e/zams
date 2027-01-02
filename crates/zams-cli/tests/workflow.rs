@@ -10401,6 +10401,36 @@ print v(o)
 }
 
 #[test]
+fn mixed_guarded_control_rejects_reset_before_alterparam_in_foreach() {
+    let f = Fixture::new();
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=2
+simulator lang=spice
+.param sel=0
+.if (sel==1)
+r1 in o 3k
+.else
+r1 in o 1k
+.endif
+r2 o 0 1k
+.if (sel==0)
+.control
+foreach k 1 2
+reset
+op
+print v(o)
+alterparam sel=1
+end
+.endc
+.endif
+";
+    fs::write(f.0.join("conditional.scs"), deck).unwrap();
+    let rejected = f.run(&["conditional.scs"]);
+    assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("cannot reselect"));
+}
+
+#[test]
 fn mixed_control_reset_rejects_swapped_deck_and_control_transients() {
     let f = Fixture::new();
     let deck = "simulator lang=spectre

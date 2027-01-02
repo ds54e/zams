@@ -689,10 +689,15 @@ pub(super) fn select_spice_guards(
     let preselected = flat.guarded_functions || !flat.deferred_controls.is_empty();
     let guarded = flat.select_blocks()?;
     if cards.invocation.sequential && preselected {
-        let mut commands = flat.control.program.iter();
-        if commands.any(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("alterparam")) {
-            if let Some((at, _)) =
-                commands.find(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("reset"))
+        // A loop can execute an earlier reset after a later alterparam.
+        let commands = &flat.control.program;
+        if commands
+            .iter()
+            .any(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("alterparam"))
+        {
+            if let Some((at, _)) = commands
+                .iter()
+                .find(|(_, cmd)| super::split(cmd).0.eq_ignore_ascii_case("reset"))
             {
                 return Err(format!(
                     "{at}: alterparam reset cannot reselect a guarded .control or .func"
