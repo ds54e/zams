@@ -16,18 +16,18 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
     )?;
     let stop = SvTick(16);
     let wrapper = dir.0.join("harness.sv");
-    fs::write(
-        &wrapper,
-        harness(
-            &map,
-            "dut",
-            &BTreeSet::new(),
-            stop,
-            Mode::Event.template(),
-            Tick::Ps,
-            map.sample_ps,
-        ),
-    )?;
+    let sv = harness(
+        &map,
+        "dut",
+        &BTreeSet::new(),
+        stop,
+        Mode::Event.template(),
+        Tick::Ps,
+        map.sample_ps,
+    );
+    assert!(!sv.contains("wait (drives !== strobed_drives)"));
+    assert!(sv.contains("while (drives === strobed_drives) @(drives);"));
+    fs::write(&wrapper, sv)?;
     let runner = backend.prepare(
         dir,
         "zams_cosim_harness",

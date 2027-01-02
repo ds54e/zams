@@ -103,6 +103,24 @@ impl Bench {
             .concat(),
         )
     }
+    fn trajectory_hash(&self, backend: &str, exe: &str) -> String {
+        let text = success(self.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                exe,
+                "--threads",
+                "1",
+                "--no-wave",
+            ],
+        ));
+        text.lines()
+            .find_map(|line| line.strip_prefix("committed_trajectory_hash="))
+            .expect("missing committed trajectory hash")
+            .to_owned()
+    }
     fn recording(&self, deck: &str, top: &str, id: &str, options: &[&str]) -> String {
         success(self.recording_output(deck, top, id, options))
     }
@@ -5033,6 +5051,34 @@ endmodule"#,
 #[test]
 fn long_mixed_timescale_icarus() {
     long_mixed_timescale("icarus", "iverilog");
+}
+
+#[test]
+fn xezim_event_watch_matches_icarus_with_and_without_logic_drives() {
+    let Some(bin) = xezim::binary() else { return };
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "100 MHz clock\nVdd vdd 0 1\nRq q 0 1k\nVc c 0 PULSE(0 1 5n 1n 1n 4n 10n)\nRc c 0 1k\n.tran 10n 320n\n.end\n",
+    );
+    for (dut, outputs) in [
+        ("module sar(input c); endmodule", ""),
+        (
+            "module sar(input c, output reg q); initial q = 0; always @(c) q <= c; endmodule",
+            r#","d2a":[{"port":"q","node":"q"}]"#,
+        ),
+    ] {
+        b.put("dut.sv", &format!("`timescale 1ns/1ps\n{dut}\n"));
+        b.put(
+            "map.json",
+            &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd","vss":"0"}},"ports":{{"a2d":[{{"port":"c","node":"c"}}]{outputs}}}}}}}"#),
+        );
+        assert_eq!(
+            b.trajectory_hash("xezim", bin.to_str().unwrap()),
+            b.trajectory_hash("icarus", "iverilog"),
+            "{dut}"
+        );
+    }
 }
 
 #[test]

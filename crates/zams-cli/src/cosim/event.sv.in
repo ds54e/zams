@@ -136,7 +136,9 @@ module zams_cosim_harness;
                     fork : await_arrival
                         #(target_tick * quantum_fs - $time);
                         begin
-                            wait (@WATCH@ !== strobed_drives);
+                            // Check first for changes during the ACK delay.
+                            // Cancelled wait statements accumulate in Xezim 0.12.0.
+                            while (@WATCH@ === strobed_drives) @(@WATCH@);
                             drive_woke = 1;
                         end
                     join_any
