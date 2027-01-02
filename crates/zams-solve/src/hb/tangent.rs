@@ -216,8 +216,15 @@ impl Tangent {
         let shift = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
         let shifted = shifted_harmonics(&orbit.harmonics, shift);
         let check = sample(&shifted, verification_count(n))?;
-        check_jacobians(&samples, &check, k, shift, knees)?;
-        verify_regions(circuit, &shifted, check.len())?;
+        // A switch on this grid rules out fallback. For retryable errors
+        // keep the more specific Jacobian harmonic diagnostic when available.
+        match verify_regions(circuit, &shifted, check.len()) {
+            Err(e) if !hb_tangent_unresolved(&e) => return Err(e),
+            regions => {
+                check_jacobians(&samples, &check, k, shift, knees)?;
+                regions?;
+            }
+        }
         let mut blocks = Blocks::new(&samples[0].0, k + 1)?;
         system.factor(&mut blocks, &samples)?;
         Ok(Self {
@@ -386,7 +393,7 @@ impl Tangent {
         let k = x.len() - 1;
         let states = synthesize(&shifted_harmonics(x, self.shift), self.check.len());
         let omega = self.system.omega;
-        let mut scale = self.system.workers[0].port_current_scale(x);
+        let mut scale = self.system.workers[0].local_current_scale(x, &self.open);
         let (flow, charge): (Vec<_>, Vec<_>) = states
             .iter()
             .zip(&self.check)
@@ -410,20 +417,18 @@ impl Circuit {
     // At an unforced port the device can balance the termination exactly.
     // Use the differential port current as a reference, independent of how
     // the rest of the circuit splits its linear and nonlinear stamps.
-    fn port_current_scale(&self, dx: &[Vec<Z>]) -> Vec<f64> {
+    fn local_current_scale(&self, dx: &[Vec<Z>], open: &drive::OpenResistors) -> Vec<f64> {
         let mut scale = vec![0_f64; self.core.init.len()];
         if self.core.rf_ports.is_empty() {
             return scale;
         }
         let mut port_row = vec![false; scale.len()];
-        let mut port_peak = 0_f64;
         for port in &self.core.rf_ports {
             let current = |band: &[Z]| {
                 let v = |pin: crate::Node| band.get(pin.0).copied().unwrap_or_default();
                 (v(port.p) - v(port.n)).abs() / port.z0
             };
             let peak = current(&dx[0]) + 2. * dx[1..].iter().map(|b| current(b)).sum::<f64>();
-            port_peak = port_peak.max(peak);
             for pin in [port.p, port.n] {
                 let row = self.residual_row(pin).0;
                 if let Some(s) = scale.get_mut(row) {
@@ -432,16 +437,39 @@ impl Circuit {
                 }
             }
         }
-        // An internal stage can also balance its load. Refer those KCL
-        // rows to the peak termination current, independent of any large
-        // cancelling stamps. Keep each port's own scale, even at a null.
-        for (row, s) in scale.iter_mut().take(self.physical_unknowns()).enumerate() {
-            if !port_row[row]
-                && !self.source_branch(row)
-                && !self.core.thermal[row]
-                && !self.core.is_auxiliary_row(row)
-            {
-                *s = port_peak;
+        // An internal stage can balance its own resistive load. Sum signed
+        // passive currents per harmonic before taking the magnitude. The
+        // assembled Jacobian also contains controlled sources.
+        let mut voltage = vec![Z::default(); scale.len()];
+        let mut load = vec![Z::default(); self.physical_unknowns()];
+        for (h, band) in dx.iter().enumerate() {
+            voltage.copy_from_slice(band);
+            open.restore(&mut voltage);
+            let v = |pin: crate::Node| voltage.get(pin.0).copied().unwrap_or_default();
+            load.fill(Z::default());
+            for (i, &(p, n, r)) in self.core.resistors.iter().enumerate() {
+                if r <= 0. {
+                    continue;
+                }
+                let current = match self.core.resistor_branches.get(&i) {
+                    Some(branch) => band[branch.0],
+                    None => (v(p) - v(n)) / r,
+                };
+                if let Some(s) = load.get_mut(self.residual_row(p).0) {
+                    *s += current;
+                }
+                if let Some(s) = load.get_mut(self.residual_row(n).0) {
+                    *s -= current;
+                }
+            }
+            for (row, current) in load.iter().enumerate() {
+                if !port_row[row]
+                    && !self.source_branch(row)
+                    && !self.core.thermal[row]
+                    && !self.core.is_auxiliary_row(row)
+                {
+                    scale[row] += if h == 0 { 1. } else { 2. } * current.abs();
+                }
             }
         }
         scale
@@ -492,7 +520,7 @@ impl Circuit {
         for n in [verification_size(base, fine), verification_count(base)] {
             let states = synthesize(&pump.harmonics, n);
             let delta = synthesize(&dx, n);
-            let mut scale = self.port_current_scale(&dx);
+            let mut scale = self.local_current_scale(&dx, &drive::OpenResistors::default());
             let mut flow = Vec::with_capacity(n);
             let mut charge = Vec::with_capacity(n);
             let mut fixed = None;
@@ -772,7 +800,11 @@ fn dense_check_matches_original_butterflies() {
 
 pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -> Result<()> {
     let coefficient = |band: &[Z], node: crate::Node| band.get(node.0).copied().unwrap_or_default();
-    for (index, dev) in circuit.core.devices.iter().enumerate() {
+    // A retryable interpolation error on a smooth device must not hide a switch.
+    let devices = circuit.core.devices.iter().enumerate();
+    let switching = devices.clone().filter(|(_, d)| d.0.has_dc_discontinuity());
+    let smooth = devices.filter(|(_, d)| !d.0.has_dc_discontinuity());
+    for (index, dev) in switching.chain(smooth) {
         // At the private MOS order the conversion plan splits each
         // channel's quadrature at its region crossings instead.
         if spectrum.len() > MAX_HARMONICS + 1

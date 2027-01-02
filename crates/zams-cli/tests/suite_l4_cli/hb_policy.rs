@@ -223,11 +223,19 @@ P1 in 0 port=1 z0=125
 P2 out 0 port=2 z0=125
 B1 0 out I=0.008*v(in)+0.072*if(abs(v(in)-0.999999855)<1.35e-7,1,0)*(v(in)-v(out))
 .end";
-    let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
-    assert!(
-        err.contains("unresolved HB tangent at a switching transition"),
-        "{err}"
+    // Sample 4 of the shifted 65-point grid also trips the Jacobian
+    // comparison. The switch must take precedence over that retryable error.
+    let shifted = deck.replace(
+        "abs(v(in)-0.999999855)<1.35e-7",
+        "abs(v(in)-0.616537855)<8e-5",
     );
+    for deck in [deck, &shifted] {
+        let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
+        assert!(
+            err.contains("unresolved HB tangent at a switching transition"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -279,7 +287,16 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
         &fifth,
         "Cnull out sense 1u\nVsense sense 0 0\nFnull 0 out Vsense 1",
     );
-    for deck in [&fifth, &copy, &split, &mirror] {
+    // The same transfer through a 1 nA internal stage must be resolved
+    // against its own load current, even with 8 mA at the ports.
+    let internal = "High-impedance feedforward stage
+P1 in 0 port=1 z0=125
+P2 out 0 port=2 z0=125
+Rmid mid 0 1g
+B1 0 mid I=1e-9*v(in)+8e-11*v(in)*(16*pow(v(in),4)-20*v(in)*v(in)+5)*(v(in)-v(out))
+Gout 0 out mid 0 0.008
+.end";
+    for deck in [&fifth, &copy, &split, &mirror, internal] {
         let err = refusal(deck, &[HOT_S, &["1"]].concat(), 4);
         assert!(
             err.contains("harmonic order") && err.contains("harmonic 4"),
