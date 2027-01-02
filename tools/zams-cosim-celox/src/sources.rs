@@ -342,7 +342,7 @@ fn build(
     metadata: Option<&Metadata>,
     id: String,
 ) -> Result<Box<dyn TypedBackend>> {
-    let declared = super::veryl::top_ports(veryl_texts, &design.top);
+    let declared = super::veryl::top_ports(veryl_texts, &design.top)?;
     // The builder is consumed by each build. Reuse the exact hashed sources
     // even if auto has to retry with the interpreter.
     let builder = || {

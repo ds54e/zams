@@ -139,6 +139,38 @@ endmodule"#;
 }
 
 #[test]
+fn nested_generate_drivers_resolve_per_array_element() {
+    let b = Bench::new();
+    b.put("dut.sp", "pads\nRp p 0 1k\nRq q 0 1k\n.tran 1p 12p\n.end\n");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","nodes":["p","q"]}]}}}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module sar(inout norton_net pad[0:1]);
+    for (genvar i=0; i<2; i++)
+        for (genvar j=0; j<2; j++)
+            assign pad[i] = norton_thv(1, 1.2, 600.0);
+endmodule"#,
+    );
+    for (backend, bin) in super::sv_compilers() {
+        b.recording("dut.sp", "sar", backend, &super::native(backend, &bin, &[]));
+        let mut wave = b.wave(&format!("{backend}.zwf"));
+        for i in 0..2 {
+            let g = column(&mut wave, &format!("r(pad[{i}]__g)"));
+            let resistance = 1.0 / g.last().unwrap();
+            assert!(
+                (resistance - 300.0).abs() < 1e-10,
+                "{backend} pad[{i}]: {resistance}"
+            );
+        }
+    }
+}
+
+#[test]
 fn portable_array_matches_native_norton_words_and_restart() {
     use zams_solve::{NortonDriver, NortonNet};
     let b = Bench::new();

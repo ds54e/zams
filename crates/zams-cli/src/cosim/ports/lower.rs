@@ -184,7 +184,7 @@ fn inside_generate_item(mut prefix: &[&str]) -> bool {
     }
 }
 
-// The slot function runs at module scope. A block parameter in a loop
+// The slot function runs at module scope. A block constant in a loop
 // header would bind differently there, even when a module default exists.
 fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
     // A block can shadow a name even with a declaration after the loop.
@@ -195,16 +195,24 @@ fn check_loop_scope(body: &[&str], at: usize, header: &[&str]) -> Result<()> {
         }
         let block = &body[start + 1..end];
         for i in scope_tokens(block, Scope::Observe) {
-            let ["parameter" | "localparam", rest @ ..] = &block[i..] else {
-                continue;
+            let rest = &block[i + 1..];
+            let (kind, decl) = match block[i] {
+                "parameter" | "localparam" => ("parameter", &rest[..boundary(rest, &[";"])]),
+                "const" | "typedef" => ("declaration", &rest[..boundary(rest, &[";"])]),
+                // The enum members enter this scope alongside the type name.
+                "enum" => {
+                    let ["{", members @ ..] = &rest[boundary(rest, &["{", ";"])..] else {
+                        continue;
+                    };
+                    ("enum member", &members[..boundary(members, &["}"])])
+                }
+                _ => continue,
             };
-            let decl = &rest[..boundary(rest, &[";"])];
             for name in super::sky130::fields(decl).filter_map(super::declared_name) {
                 if header.iter().any(|word| sv_name(word) == name) {
-                    return Err(format!(
-                        "COSIM-UDN-DRIVER: scoped parameter {name} in generate loop"
-                    )
-                    .into());
+                    return Err(
+                        format!("COSIM-UDN-DRIVER: scoped {kind} {name} in generate loop").into(),
+                    );
                 }
             }
         }
@@ -247,6 +255,7 @@ fn driver_slots(
     driver: &str,
     bits: usize,
     loops: &[&[&str]],
+    array: Option<(&str, usize)>,
 ) -> Result<(String, Option<String>)> {
     // Keep the assign target unresolved. Only a completely undriven
     // slot (an inactive branch or empty loop) contributes zero.
@@ -296,11 +305,21 @@ fn driver_slots(
     )?;
     // Separate words let both simulators enforce one driver per slot.
     // Xezim cannot prove disjoint packed selects through a function call.
-    writeln!(locals, "uwire [{}:0] {raw}[0:{count}-1];", bits - 1)?;
-    writeln!(locals, "wire [{bits}*{count}-1:0] {driver};")?;
+    let select = format!("{slot}(0,{})", args.join(","));
+    let (total, select) = if let Some((index, size)) = array {
+        // Each element owns a contiguous range of slots in the flat vector.
+        (
+            format!("{size}*{count}"),
+            format!("{index} *{count}+{select}"),
+        )
+    } else {
+        (count.clone(), select)
+    };
+    writeln!(locals, "uwire [{}:0] {raw}[0:{total}-1];", bits - 1)?;
+    writeln!(locals, "wire [{bits}*{total}-1:0] {driver};")?;
     let k = format!("{driver}_k");
-    writeln!(locals, "for (genvar {k}=0; {k}<{count}; {k}={k}+1) assign {driver}[{bits}*{k} +: {bits}] = {raw}[{k}] === 'z ? {bits}'b0 : {raw}[{k}];")?;
-    Ok((format!("{raw}[{slot}(0,{})]", args.join(",")), Some(count)))
+    writeln!(locals, "for (genvar {k}=0; {k}<{total}; {k}={k}+1) assign {driver}[{bits}*{k} +: {bits}] = {raw}[{k}] === 'z ? {bits}'b0 : {raw}[{k}];")?;
+    Ok((format!("{raw}[{select}]"), Some(count)))
 }
 
 pub(super) fn norton_net<'a>(
@@ -388,19 +407,38 @@ pub(super) fn norton_net<'a>(
         let driver = format!("{prefix}d{next_driver}");
         next_driver += 1;
         let target = &body[i..i + 1 + tail.len() - rest.len()];
-        let element = match index {
-            None => Some(0),
-            Some([k]) => k.parse::<usize>().ok(),
+        let index = match index {
+            None => "0",
+            Some([k]) => *k,
             _ => return Err(unsupported().into()),
         };
-        if let Some(k) = element {
-            let loops = enclosing_loops(body, i - 1)?;
-            let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops)?;
+        let mut loops = enclosing_loops(body, i - 1)?;
+        if let Ok(k) = index.parse::<usize>() {
+            let (lhs, count) = driver_slots(locals, &driver, msb + 1, &loops, None)?;
             drivers.get_mut(k).ok_or_else(unsupported)?.push(driver);
             counts[k].extend(count);
             replace(edits, target, lhs);
         } else {
-            // A genvar used as the pad index already selects distinct nets.
+            // The index already separates iterations of its own loop. Keep
+            // the full tuple if another loop needs it to evaluate its bounds.
+            if !loops
+                .iter()
+                .any(|header| header.first() != Some(&index) && header.contains(&index))
+            {
+                loops.retain(|header| header.first() != Some(&index));
+            }
+            if !loops.is_empty() {
+                let bits = msb + 1;
+                let (lhs, count) =
+                    driver_slots(locals, &driver, bits, &loops, Some((index, size)))?;
+                let count = count.expect("nonempty loops have a slot count");
+                replace(edits, target, lhs);
+                for (k, terms) in drivers.iter_mut().enumerate() {
+                    terms.push(format!("{driver}[{k}*{bits}*{count} +: {bits}*{count}]"));
+                    counts[k].push(count.clone());
+                }
+                continue;
+            }
             // Preserve the single-driver check on each element. Only an
             // entirely undriven contribution gets the additive identity.
             writeln!(locals, "uwire [{msb}:0] {driver}{dim};")?;
@@ -728,6 +766,24 @@ endmodule"#;
             text.contains("uwire [127:0] __zams_norton_pad_d0_raw["),
             "{text}"
         );
+    }
+
+    #[test]
+    fn portable_norton_rejects_enum_shadowed_generate_bound() {
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
+        let src = "module dut #(parameter N=1)(inout norton_net pad);
+            if (1) begin : bank
+                typedef enum int { N=2 } lanes_t;
+                for (genvar i=0; i<N; i++)
+                    assign pad = norton_thv(1, 1.2, 600.0);
+            end
+            endmodule";
+        let err = lower(src, map).unwrap_err().to_string();
+        assert!(
+            err.contains("COSIM-UDN-DRIVER: scoped enum member N "),
+            "{err}"
+        );
+        lower(&src.replace("N=2", "M=2"), map).unwrap();
     }
 
     #[test]

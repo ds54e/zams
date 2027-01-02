@@ -72,6 +72,20 @@ fn modport_members_cannot_disappear_from_the_boundary() {
 }
 
 #[test]
+fn function_only_modport_is_rejected_at_its_declaration() {
+    for engine in ["auto", "interp"] {
+        let args = format!("--emit-ports --engine {engine} -s Consumer function_modport.veryl");
+        let out = invoke(&args, "");
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("function_modport.veryl:8: unsupported interface port bus."),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn sar_trials_and_adc_report_all_three_bit_codes() {
     let args = "--event --stop 7 -s Sar3 --a2d clk:1 --a2d rst:1 --a2d cmp:1 --a2d start:1 --d2a dac:3 --adc done code sar3.veryl";
     assert_eq!(

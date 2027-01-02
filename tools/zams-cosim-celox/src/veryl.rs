@@ -117,7 +117,7 @@ impl<'a> Frontend<'a> {
         let mut rest = tokens.as_slice();
         while let Some((token, tail)) = rest.split_first() {
             if !self.sv.is_empty() && component_start(rest) {
-                signals = local_signals(tail);
+                signals = local_signals(tail).map(|(name, _)| name.name()).collect();
             }
             let line = || 1 + text[..token.start].bytes().filter(|&b| b == b'\n').count();
             let block = match token.text {
@@ -340,8 +340,11 @@ fn component_start(tokens: &[Token]) -> bool {
 
 // Restrict names to the selected module header. Parameter defaults and
 // groups of ports can contain braces inside the parenthesized lists.
-pub(super) fn top_ports<'a>(texts: &'a [(String, &Path)], top: &str) -> Option<HashSet<&'a str>> {
-    for (text, _) in texts {
+pub(super) fn top_ports<'a>(
+    texts: &'a [(String, &Path)],
+    top: &str,
+) -> Result<Option<HashSet<&'a str>>> {
+    for (text, path) in texts {
         let ts = tokens(text);
         let Some(i) = ts
             .windows(2)
@@ -355,26 +358,43 @@ pub(super) fn top_ports<'a>(texts: &'a [(String, &Path)], top: &str) -> Option<H
             match token.text {
                 "(" => depth += 1,
                 ")" => depth -= 1,
-                "{" if depth == 0 => return Some(local_signals(&header[..end])),
+                "{" if depth == 0 => {
+                    let mut ports = HashSet::new();
+                    for (name, kind) in local_signals(&header[..end]) {
+                        // A function-only modport need not contribute any named signals.
+                        if matches!(kind, "modport" | "interface") {
+                            let line = 1 + text[..name.start].matches('\n').count();
+                            return Err(format!(
+                                "{}:{line}: unsupported interface port {}. Flat SV pins cannot represent {kind} declarations",
+                                path.display(), name.name()
+                            ).into());
+                        }
+                        ports.insert(name.name());
+                    }
+                    return Ok(Some(ports));
+                }
                 _ => (),
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // Only local signals are guaranteed to give Celox a path. A bare name
 // can also be a generic argument or a constant imported from another file.
-fn local_signals<'s>(tokens: &[Token<'s>]) -> HashSet<&'s str> {
+fn local_signals<'a, 's>(
+    tokens: &'a [Token<'s>],
+) -> impl Iterator<Item = (Token<'s>, &'s str)> + 'a {
     tokens
         .windows(3)
         .take_while(|w| !component_start(w) && w[0].text != "package")
         .filter_map(|w| match (w[0].text, w[1].text, w[2].text) {
-            ("var" | "let" | "inst", _, _) => Some(w[1].name()),
-            (_, ":", "input" | "output" | "inout" | "modport" | "interface") => Some(w[0].name()),
+            (kind @ ("var" | "let" | "inst"), _, _) => Some((w[1], kind)),
+            (_, ":", kind @ ("input" | "output" | "inout" | "modport" | "interface")) => {
+                Some((w[0], kind))
+            }
             _ => None,
         })
-        .collect()
 }
 
 fn simple_path(tokens: &[Token]) -> bool {

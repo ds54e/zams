@@ -1,0 +1,10 @@
+interface Bus {
+    function value () -> logic {
+        return 1'b1;
+    }
+    modport consumer { value: import, }
+}
+
+module Consumer (bus: modport Bus::consumer, q: output logic) {
+    assign q = bus.value();
+}
