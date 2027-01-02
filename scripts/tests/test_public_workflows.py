@@ -164,6 +164,9 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
+        replay = jobs["docs"].split('./scripts/check_invariants.sh --replay-only "$base"', 1)
+        self.assertEqual(len(replay), 2)
+        self.assertIn('|| ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then', replay[0])
         self.assertEqual(len(check_names(jobs)), 25)
         for job, legs in (("test", LINUX_LEGS), ("test-windows", FAST_WINDOWS_LEGS)):
             self.assertEqual(check_names({job: jobs[job]}), [f"{job} ({leg})" for leg in legs])
