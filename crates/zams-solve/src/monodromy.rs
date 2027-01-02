@@ -503,7 +503,6 @@ pub(crate) struct GmresWorkspace {
     columns: Vec<f64>,
     pub(crate) iterations: usize,
     pub(crate) workers: usize,
-    full_krylov: bool,
     rotations: Vec<(f64, f64)>,
     g: Vec<f64>,
 }
@@ -666,33 +665,16 @@ impl GmresWorkspace {
         let target = rtol * norm(b);
         let defect = norm(&self.residual);
         let n = b.len();
-        // A nonnormal period map can amplify a residual after arbitrarily
-        // many shrinking powers. A tolerance stop alone gives a search
-        // direction, never a bound on the omitted correction.
-        if defect == 0. || self.full_krylov && defect <= target + product_roundoff * norm(&self.x) {
-            return Ok((&self.x, true));
-        }
+        // A nonnormal map can amplify even the rounding hidden in a
+        // zero residual. Reapplying the same operator cannot verify it.
         let small = self.x.iter().all(|d| d.abs() <= 1.);
-        if n > 128 && small && defect <= target {
-            // Refine the candidate in working precision. Only an exact
-            // match on a fresh product of the entire solution suffices.
-            let mut dx = self.x.clone();
-            for _ in 0..4 {
-                for ((d, &rhs), &value) in dx.iter_mut().zip(b).zip(&self.product) {
-                    *d += rhs - value;
-                }
-                apply(&dx, &mut self.product);
-                if self.product == b {
-                    self.x = dx;
-                    return Ok((&self.x, true));
-                }
-            }
-        }
         // Reserve the wider direct solve for verifying a proposed small
         // correction. If it exposes a large update, withhold certification.
         // Cap the explicit map at 2^22 entries. Above the small-system
         // budget form it only for a converged Krylov candidate.
         if n <= 128 || small && (n <= 512 || n <= 2048 && defect <= target) {
+            // A zero right-hand side needs no Arnoldi products.
+            self.product.resize(n, 0.);
             let mut a = Matrix::new(n);
             let mut unit = vec![0.; n];
             for j in 0..n {
@@ -710,9 +692,18 @@ impl GmresWorkspace {
                     a.add(i, j, v);
                 }
             }
-            let (dx, _) = crate::linear::solve(&a, b, &crate::linear::Backend::Auto)?;
-            let mut residual = a.product(&dx);
-            axpy(&mut residual, -1., b);
+            let mut factors = crate::linear::Factorization::new(&a, &crate::linear::Backend::Auto)?;
+            let (mut dx, _) = factors.solve(&a, b)?;
+            // Direct substitution can lose the same low bits as Arnoldi.
+            // Recover product and sum roundoff, then solve for its effect
+            // on the state before comparing the correction with one.
+            let mut residual = vec![0.; n];
+            a.compensated_residual(&dx, b, &mut residual);
+            if small && residual.iter().any(|&r| r != 0.) {
+                let (delta, _) = factors.solve(&a, &residual)?;
+                axpy(&mut dx, 1., &delta);
+                a.compensated_residual(&dx, b, &mut residual);
+            }
             // In a slow mode the small drift can be many digits below
             // the cancelling terms of an algebraic row. Bound the direct
             // product's rounding locally, never by another row's scale.
@@ -743,10 +734,8 @@ impl GmresWorkspace {
         mut apply: impl FnMut(&[f64], &mut [f64]),
     ) -> Result<&mut [f64]> {
         self.iterations = 0;
-        self.full_krylov = false;
         let Self {
             iterations,
-            full_krylov,
             workers,
             x,
             residual,
@@ -801,9 +790,6 @@ impl GmresWorkspace {
                     }
                 }
                 let next = norm(product);
-                // Cancellation can round the next direction to zero even
-                // when a fresh product still leaves a nonzero residual.
-                *full_krylov = j + 1 == b.len();
                 h[j + 1] = next;
                 rotate_column(h, rotations);
                 let diag = krylov_hypot(h[j], next);
@@ -1193,6 +1179,16 @@ impl ShootingMesh {
                     for ((p, &v), s) in out.iter_mut().zip(v).zip(&scale) {
                         *p = v - *p / s;
                     }
+                    // For a constant BE pencil, a weak physical leakage
+                    // can disappear in v - Phi(v). Accumulate the step
+                    // differences directly before declaring a neutral mode.
+                    if out.iter().all(|&d| d == 0.) {
+                        if let Some(pencil) = &orbit.constant_pencil {
+                            if orbit.steps.iter().all(|s| s.middle.is_none()) {
+                                orbit.be_defect(pencil, v, &scale, out, &mut sweep);
+                            }
+                        }
+                    }
                 },
             )?;
             // Slow modes have arbitrarily small endpoint drift far from the
@@ -1279,6 +1275,32 @@ impl ShootingMesh {
                 }
                 damping = (damping * 0.5).min(junction_limit);
             };
+        }
+    }
+
+    // (G + C/h)(x_old - x_new) = G x_old. Summing these increments
+    // retains a sub-ulp loss without perturbing the sampled Floquet map.
+    // A genuinely neutral column has G x_old = 0 at every step.
+    fn be_defect(
+        &self,
+        pencil: &ConstantPencil,
+        v: &[f64],
+        scale: &[f64],
+        out: &mut [f64],
+        scratch: &mut StepWorkspace,
+    ) {
+        let StepWorkspace { work, next, tr } = scratch;
+        tr.clear();
+        tr.extend(v.iter().zip(scale).map(|(x, s)| x * s));
+        for step in &self.steps {
+            next.clear();
+            next.extend(pencil.g.product_rows(tr));
+            step.last.lu.solve(next, work);
+            axpy(out, 1., next);
+            axpy(tr, -1., next);
+        }
+        for (d, s) in out.iter_mut().zip(scale) {
+            *d /= s;
         }
     }
 
@@ -3476,6 +3498,49 @@ mod tests {
             assert!(!accurate, "dimension {n}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn rounded_zero_residual_cannot_certify_closure() -> Result<()> {
+        // Both the normalized Arnoldi vector and b give rounded zero at
+        // row 2. Retaining the product error gives 2^-55, then 67 doublings.
+        let a = 1.0000000000000007_f64;
+        let c = 0.7500000000000004;
+        assert_eq!(a * 0.375 - c * 0.5, 0.);
+        assert_eq!(a.mul_add(0.375, -c * 0.5) * 2_f64.powi(67), 4096.);
+        for n in [70, 300, 600, 2049] {
+            let mut b = vec![0.; n];
+            b[..2].copy_from_slice(&[0.375, 0.5]);
+            let mut solver = GmresWorkspace::default();
+            let (dx, accurate) =
+                solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                    out[..2].copy_from_slice(&v[..2]);
+                    out[2] = v[2] - (a * v[0] - c * v[1]);
+                    for i in 3..n {
+                        let gain = if i <= 69 { 2. } else { 1. };
+                        out[i] = v[i] - gain * v[i - 1];
+                    }
+                })?;
+            assert_eq!(dx, b);
+            assert_eq!(solver.iterations, 1);
+            assert_eq!(norm(&solver.residual), 0.);
+            assert!(!accurate, "dimension {n}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_residual_still_checks_unexcited_neutral_columns() {
+        for b in [[0., 0.], [0.5, 0.]] {
+            let mut solver = GmresWorkspace::default();
+            let err = solver
+                .shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
+                    out[0] = v[0];
+                    out[1] = 0.;
+                })
+                .unwrap_err();
+            assert!(matches!(err, crate::api::AmsError::FloquetUnresolved(_)));
+        }
     }
 
     #[test]

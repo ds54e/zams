@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 // solution obeys (G + jw C)x = b exactly.
 // This avoids time-integration dispersion in the LTI limit of PAC.
 pub(super) struct ConstantPencil {
-    g: Matrix,
+    pub(super) g: Matrix,
     c: Matrix,
     reactive: bool,
     // Recording can discard a pencil after observing a later stage. Defer
