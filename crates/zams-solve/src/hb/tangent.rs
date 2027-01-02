@@ -410,6 +410,86 @@ impl Tangent {
     }
 }
 
+impl Circuit {
+    /// Check the omitted KCL spectrum of a central difference of two HB
+    /// states driven by opposite incident wave increments of size `step`.
+    pub fn check_hb_hot_difference(
+        &self,
+        pump: &HarmonicBalance,
+        plus: &HarmonicBalance,
+        minus: &HarmonicBalance,
+        step: f64,
+    ) -> Result<()> {
+        let k = pump.harmonics.len().saturating_sub(1);
+        let f0 = pump.frequency_hz;
+        let fine = self.needs_fine_hb_grid();
+        let base = driven_grid(fine, f0, k, 1)?;
+        if !(step > 0. && step.is_finite())
+            || [pump, plus, minus].iter().any(|orbit| {
+                orbit.frequency_hz != f0
+                    || orbit.harmonics.len() != k + 1
+                    || orbit.harmonics[0].iter().any(|z| z.im != 0.)
+                    || orbit
+                        .harmonics
+                        .iter()
+                        .any(|band| band.len() != self.core.init.len())
+            })
+        {
+            return Err(error("invalid Hot-S difference"));
+        }
+
+        // Difference before synthesis so the pump cannot set the residual
+        // scale. A modulation above both comparison orders still contributes
+        // to G(t) dx + d(C(t) dx)/dt on the independent phase grids.
+        let mut dx = plus.harmonics.clone();
+        for (v, &m) in dx
+            .iter_mut()
+            .flatten()
+            .zip(minus.harmonics.iter().flatten())
+        {
+            *v = (*v - m) * (0.5 / step);
+        }
+        let mut local = self.worker_clone()?;
+        local.hb_instantaneous();
+        let omega = TAU * f0;
+        let rtol = self.hb_truncation_rtol();
+        for n in [verification_size(base, fine), verification_count(base)] {
+            let states = synthesize(&pump.harmonics, n);
+            let delta = synthesize(&dx, n);
+            // Bound each row using only its coupled increments. Their
+            // peaks need not coincide with one another or with peak gain.
+            let peaks = AcPeaks::from_values(&delta, f64::abs);
+            let mut scale = vec![0_f64; self.core.init.len()];
+            let mut flow = Vec::with_capacity(n);
+            let mut charge = Vec::with_capacity(n);
+            for (state, v) in states.iter().zip(&delta) {
+                if state.iter().chain(v).any(|x| !x.is_finite()) {
+                    return Err(error("non-finite Hot-S phase state"));
+                }
+                let (g, c) = local.transient_jacobians(0., state)?;
+                flow.push(g.product(v));
+                charge.push(c.product(v));
+                for (row, bound) in scale.iter_mut().enumerate() {
+                    let norm = |m: &Matrix| peaks.row_norm(m.row(row));
+                    *bound = bound.max(norm(&g) + omega * k as f64 * norm(&c));
+                }
+            }
+            // Outside K there is no applied drive or linear wave stamp.
+            let residual = balance(&flow, &charge, n / 2, omega);
+            for (h, band) in residual.iter().enumerate().skip(k + 1) {
+                for (row, (r, &s)) in band.iter().zip(&scale).enumerate() {
+                    if !r.is_finite() || !s.is_finite() || r.abs() > rtol * s {
+                        return Err(error(format!(
+                            "unresolved Hot-S harmonic order at K={k}, harmonic {h} in row {row}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Product between signed harmonics -K..K sees differences through 2K.
 // Check G and C separately, since their entries have different units.
 fn check_jacobians(

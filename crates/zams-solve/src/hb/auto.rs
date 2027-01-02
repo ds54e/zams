@@ -115,6 +115,21 @@ impl Probe {
         Self::shunt(p.0, n)
     }
 
+    // The sum of omitted amplitudes bounds the voltage error at every
+    // phase. The probe fundamental may still be in clamped coordinates.
+    fn check_tail(self, x: &[Vec<Z>], k: usize, half: f64, rtol: f64) -> Result<()> {
+        let tail: f64 = x[k + 1..]
+            .iter()
+            .map(|z| (z[self.p] - z.get(self.n.0).copied().unwrap_or_default()).abs())
+            .sum();
+        if !tail.is_finite() || tail > rtol * half {
+            return Err(error(format!(
+                "autonomous harmonic truncation at K={k}: unresolved probe voltage tail {tail:e}"
+            )));
+        }
+        Ok(())
+    }
+
     // Only a shunt probe contributes to the negative terminal's KCL.
     fn return_row(self) -> Node {
         if self.row == self.p {
@@ -987,8 +1002,9 @@ impl Oscillator {
             // differential cutoff solve before attempting projection.
             self.verify_orbit(&x, stage, false)?;
         }
-        let differential_mos = mos && self.probe.n != GROUND;
-        let order = if differential_mos {
+        let order = if mos && self.probe.n != GROUND {
+            // Resolve MOS cutoff on a finer basis. The same probe bound
+            // applies to every projection back to the requested order.
             REFINED_HARMONICS
         } else if k == MAX_HARMONICS {
             // At the public limit require the requested spectrum to pass
@@ -1023,20 +1039,12 @@ impl Oscillator {
             }
             Err(e) => return Err(e),
         };
-        if !differential_mos {
-            // Bound the omitted probe voltage by the sum of its amplitudes.
-            let tail: f64 = y[k + 1..]
-                .iter()
-                .map(|z| {
-                    (z[self.probe.p] - z.get(self.probe.n.0).copied().unwrap_or_default()).abs()
-                })
-                .sum();
-            if tail > self.system.workers[0].hb_truncation_rtol() * self.half(&y, stage) {
-                return Err(error(format!(
-                    "autonomous harmonic truncation at K={k}: unresolved probe voltage tail {tail:e}"
-                )));
-            }
-        }
+        self.probe.check_tail(
+            &y,
+            k,
+            self.half(&y, stage),
+            self.system.workers[0].hb_truncation_rtol(),
+        )?;
         self.check_kurokawa(&y, blocks, workspace)?;
         self.verify_orbit(&y, stage, false)
     }
@@ -1370,6 +1378,14 @@ impl Circuit {
                     ) {
                         let z = orbit.harmonics[1][p.0];
                         if z.abs() > 0. {
+                            // A small differential tail need not imply a
+                            // small tail on the requested single-ended node.
+                            probe.check_tail(
+                                &orbit.harmonics,
+                                k,
+                                z.abs(),
+                                self.hb_truncation_rtol(),
+                            )?;
                             orbit.harmonics =
                                 shifted_harmonics(&orbit.harmonics, -z.im.atan2(z.re));
                             orbit.harmonics[1][p.0] = Z::new(z.abs(), 0.);
@@ -2321,7 +2337,7 @@ mod tests {
 
     #[test]
     fn refined_mos_orbit_drives_adjoint_and_carrier_sidebands() -> Result<()> {
-        let c = crate::parse_netlist(
+        let mut c = crate::parse_netlist(
             "Vdd vdd 0 DC 2
              It tail 0 DC 1m
              La vdd a 10n
@@ -2341,7 +2357,18 @@ mod tests {
             frequency_band_hz: (0.8e9, 1.6e9),
             initial_amplitude: 0.02,
         };
+        // At K=15 the differential tail is 4.57e-5 of the fundamental.
+        // K=31 resolves it at the default limit. Exercise the K=15
+        // adjoint at an explicit spectral limit that admits its tail.
+        let err = c.harmonic_balance_auto(opts).unwrap_err();
+        assert!(err.to_string().contains("probe voltage tail"), "{err}");
+        let fine = c.harmonic_balance_auto(AutoHb {
+            harmonics: 31,
+            ..opts
+        })?;
+        c.set_hb_truncation_rtol(1e-4)?;
         let orbit = c.harmonic_balance_auto(opts)?;
+        assert!((orbit.frequency_hz / fine.frequency_hz - 1.).abs() < 1e-9);
         assert_eq!(orbit.harmonics.len(), opts.harmonics + 1);
         let adj = c.hb_auto_adjoint(&orbit)?;
         adj.check_frequency()?;

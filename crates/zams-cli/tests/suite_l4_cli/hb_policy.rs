@@ -57,6 +57,13 @@ fn rows(csv: &str) -> Vec<Vec<f64>> {
         .collect()
 }
 
+const COMPARATOR: &str = "Current-driven comparator
+I1 0 input SIN(1 1e-18 1meg)
+Rin input 0 1
+B1 0 out I=if(v(input)>1,1,0)
+Rout out 0 1
+.end";
+
 const DRIVER: &str = "BJT common-emitter driver stage
 .model q NPN(IS=1e-16 BF=100 VAF=50 IKF=20m ISE=1e-14 NE=1.6 BR=4 RB=10 RE=1 RC=5 CJE=200f VJE=.8 MJE=.35 CJC=80f VJC=.6 MJC=.4 XCJC=.5 TF=8p XTF=2 VTF=2 ITF=20m TR=1n CJS=60f VJS=.6 MJS=.4)
 Vcc vcc 0 3
@@ -220,18 +227,27 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
     let csv = success(deck, &[&args[..], &["9"]].concat());
     let row = &rows(&csv)[0];
     assert!((row[8] + row[16] - 1.00502515735).abs() < 1e-8, "{csv}");
+
+    // At 1 V peak the conductance modulation is sin(5 theta). Neither
+    // K=1 nor K=3 includes the fourth and sixth sidebands, giving a false
+    // S22 of 1 instead of 2/sqrt(1 - 0.08^2) - 1.
+    let fifth = deck.replace(
+        "0.0008*v(in)",
+        "0.00064*v(in)*(16*pow(v(in),4)-20*v(in)*v(in)+5)",
+    );
+    let err = refusal(&fifth, &[&args[..], &["1"]].concat(), 4);
+    assert!(
+        err.contains("harmonic order") && err.contains("harmonic 4"),
+        "{err}"
+    );
+    let csv = success(&fifth, &[&args[..], &["31"]].concat());
+    assert!((rows(&csv)[0][8] - 1.006430885).abs() < 1e-8, "{csv}");
 }
 
 #[test]
 fn a_sub_ulp_current_drive_cannot_hide_a_comparator_transition() {
-    let deck = "Current-driven comparator
-I1 0 input SIN(1 1e-18 1meg)
-Rin input 0 1
-B1 0 out I=if(v(input)>1,1,0)
-Rout out 0 1
-.end";
     let err = refusal(
-        deck,
+        COMPARATOR,
         &[
             "hb",
             "--fund",
@@ -244,6 +260,28 @@ Rout out 0 1
         4,
     );
     assert!(err.contains("retained AC rounds"), "{err}");
+}
+
+#[test]
+fn envelope_checks_sub_ulp_comparator_input_after_zero_gain_startup() {
+    let args = [
+        "hb",
+        "--envelope",
+        "--fund",
+        "1meg",
+        "--harmonics",
+        "3",
+        "--probe",
+        "v(out)",
+        "--dtau",
+        "2u",
+        "--pwl",
+        "0,0;2u,1;4u,1",
+    ];
+    for mode in [&["--points", "3"][..], &["--adaptive", "--stop", "4u"]] {
+        let err = refusal(COMPARATOR, &[&args[..], mode].concat(), 3);
+        assert!(err.contains("retained AC rounds"), "{err}");
+    }
 }
 
 // Issue 2297. Later sweep points cannot revoke an intercept that is resolved.
@@ -401,6 +439,16 @@ Ikick 0 c PWL(0 0 1n 2m 5n 2m 6n 0)
         ".options reltol=1e-3",
     );
     let err = refusal(&strong, &command(&["hb"], &[]), 3);
+    assert!(err.contains("probe voltage tail"), "{err}");
+
+    // A spectator MOS and a fixed negative terminal leave the same AC probe.
+    let idle = with_card(
+        &strong,
+        "Moff vcc 0 0 0 idle\n.model idle nmos(level=1 vto=1)",
+    );
+    let mut differential = command(&["hb"], &[]);
+    *differential.last_mut().unwrap() = "v(c, vcc)";
+    let err = refusal(&idle, &differential, 3);
     assert!(err.contains("probe voltage tail"), "{err}");
 
     // With 1.4 kohm the spectrum resolves, but the PPV does not.

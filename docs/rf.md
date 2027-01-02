@@ -45,7 +45,9 @@ free-running HB. Single-tone and two-tone P1dB, load-pull and hot-S
 use 1e-4 unless the deck sets `reltol`. HB and QPHB IP3 use 1e-6 even
 with a loose Newton tolerance. When hot-S falls back to finite differences,
 it checks the port derivatives at two probe amplitudes and two harmonic
-orders. At K=31 the comparison uses K=23. If HB reports harmonic truncation, increase `--harmonics`.
+orders. At K=31 the comparison uses K=23. It also checks the incremental
+current balance above K on oversampled grids, since both orders can miss
+the same mixing products. If HB reports harmonic truncation, increase `--harmonics`.
 Raise `reltol` only if its error is acceptable. `rf --engine qphb --ip3
 --report summary` stops once both intercepts are resolved.
 

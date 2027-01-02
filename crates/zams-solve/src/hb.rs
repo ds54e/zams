@@ -931,10 +931,14 @@ mod policy {
 
     impl AcPeaks {
         pub(super) fn new(bands: &[Vec<Z>]) -> Self {
+            Self::from_values(bands, Z::abs)
+        }
+
+        pub(super) fn from_values<T: Copy>(bands: &[Vec<T>], magnitude: impl Fn(T) -> f64) -> Self {
             let mut peaks = vec![0_f64; bands[0].len()];
             for band in bands {
                 for (peak, z) in peaks.iter_mut().zip(band) {
-                    *peak = peak.max(z.abs());
+                    *peak = peak.max(magnitude(*z));
                 }
             }
             Self(peaks)
@@ -2330,19 +2334,6 @@ impl DrivenSystem {
         let samples = self
             .system
             .phase_samples(x, 1., SampleMode::Verify, n, &mut grid)?;
-        let states = &grid.states;
-        let quiet = |j| self.quiet_terminal(x, j) || self.negligible_input(x, j);
-        // Reuse the fine grid before releasing it. Report a constant input
-        // only after the residual and coarse-grid checks, as before.
-        let mut inputs = self.devices.nonlinear_inputs.iter().copied().filter(|&j| {
-            x[1..=self.system.drive.len()]
-                .iter()
-                .any(|band| band[j] != Z::default())
-        });
-        let fine_constant = inputs
-            .clone()
-            .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !quiet(j));
-        grid.states.clear();
         let mut e = self
             .system
             .balance_samples(x, 1., n / 2, None, samples, &mut grid)?;
@@ -2359,6 +2350,21 @@ impl DrivenSystem {
                 circuit.hb_truncation_hint()
             )));
         }
+        self.check_nonlinear_inputs(x, &grid.states)
+    }
+
+    // Retained AC must survive reconstruction on both the Newton mesh and
+    // the independent verification mesh at the current operating point.
+    fn check_nonlinear_inputs(&self, x: &[Vec<Z>], states: &[Vec<f64>]) -> Result<()> {
+        let quiet = |j| self.quiet_terminal(x, j) || self.negligible_input(x, j);
+        let mut inputs = self.devices.nonlinear_inputs.iter().copied().filter(|&j| {
+            x[1..=self.system.drive.len()]
+                .iter()
+                .any(|band| band[j] != Z::default())
+        });
+        let fine_constant = inputs
+            .clone()
+            .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !quiet(j));
         let mut bins = Vec::new();
         let coarse_constant = inputs.find(|&j| {
             bins.resize(self.system.n, Z::default());

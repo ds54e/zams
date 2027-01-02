@@ -25,7 +25,7 @@ fn probed_waves(
     peak: f64,
     port: usize,
     incident: Z,
-) -> Result<[Z; 2]> {
+) -> Result<([Z; 2], HarmonicBalance)> {
     let mut builder = sweep.deck.builder()?;
     let port = &sweep.deck.rf.analyzed_ports()[port];
     let [p, n] = port.pins.each_ref().map(|s| builder.node(s));
@@ -43,33 +43,43 @@ fn probed_waves(
     let mut tone = sweep.tone_with_builder(peak, None, builder)?;
     sweep.power_readout(&mut tone)?;
     let hb = solve(&tone, sweep, k)?;
-    Ok(port_waves(&tone, &hb, sweep))
+    Ok((port_waves(&tone, &hb, sweep), hb))
 }
 
 // A compact model can have unresolved harmonics in an individual Jacobian
 // entry, or in the response of an internal node, even when its fundamental port
 // response is well resolved. Check both the probe step and harmonic order
 // independently. At the public K limit compare with a smaller basis.
-fn differenced_ports(sweep: &Sweep<'_>, k: usize, peak: f64, epsilon: f64) -> Result<HotPortPoint> {
+fn differenced_ports(
+    sweep: &Sweep<'_>,
+    tone: &Tone,
+    pump: &HarmonicBalance,
+    peak: f64,
+    epsilon: f64,
+) -> Result<HotPortPoint> {
+    let k = pump.harmonics.len() - 1;
     let check_k = if k == 31 { 23 } else { (2 * k + 1).min(31) };
     let mut s = vec![vec![Z::default(); 2]; 2];
     let mut t = s.clone();
     let j = Z::new(0., 1.);
     for q in 0..2 {
-        let derivative = |k, axis: Z, step: f64| -> Result<[Z; 2]> {
-            let plus = probed_waves(sweep, k, peak, q, axis * step)?;
-            let minus = probed_waves(sweep, k, peak, q, axis * -step)?;
-            Ok(std::array::from_fn(|p| {
+        let derivative = |order, axis: Z, step: f64| -> Result<_> {
+            let (plus, high) = probed_waves(sweep, order, peak, q, axis * step)?;
+            let (minus, low) = probed_waves(sweep, order, peak, q, axis * -step)?;
+            let waves: [Z; 2] = std::array::from_fn(|p| {
                 (plus[p] - minus[p]) * (0.5 / step) - axis * f64::from(p == q)
-            }))
+            });
+            Ok((waves, high, low))
         };
         let resolved = |axis| -> Result<[Z; 2]> {
-            let fine = derivative(k, axis, epsilon * 0.5)?;
+            let (fine, high, low) = derivative(k, axis, epsilon * 0.5)?;
+            tone.circuit
+                .check_hb_hot_difference(pump, &high, &low, epsilon * 0.5)?;
             for (what, order, step) in [
                 ("perturbation", k, epsilon),
                 ("harmonic order", check_k, epsilon * 0.5),
             ] {
-                let other = derivative(order, axis, step)?;
+                let (other, _, _) = derivative(order, axis, step)?;
                 for (c, f) in other.into_iter().zip(fine) {
                     if !f.is_finite() || !c.is_finite() || (f - c).abs() > 2e-5 + 1e-4 * f.abs() {
                         return Err(format!(
@@ -125,7 +135,8 @@ fn predict(
     // fundamental changes. This keeps the port's DC bias and its harmonic loads.
     for _ in 0..30 {
         let incident = gamma * outgoing;
-        let actual = probed_waves(sweep, k, peak, 1, incident)?[1] - incident;
+        let (waves, _) = probed_waves(sweep, k, peak, 1, incident)?;
+        let actual = waves[1] - incident;
         let residual = actual - outgoing;
         if residual.abs() <= 1e-10 * matched.abs().max(actual.abs()).max(1e-12) {
             return Ok((predicted, actual));
@@ -159,7 +170,7 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
             .ok_or("missing fundamental hot ports")?,
         // Either the Jacobian or the response itself can be unresolved.
         Err(e) if hb_tangent_unresolved(&e) => {
-            differenced_ports(sweep, k, peak, available.sqrt() * 1e-3)
+            differenced_ports(sweep, &tone, &hb, peak, available.sqrt() * 1e-3)
                 .map_err(crate::outcome::execution)?
         }
         Err(e) => return Err(crate::outcome::execution(e)),

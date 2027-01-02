@@ -232,6 +232,7 @@ impl Step<'_> {
                 circuit.hb_truncation_hint()
             )));
         }
+        self.driven.check_nonlinear_inputs(x, &grid.states)?;
         check.warn(format_args!("HB envelope step {n}"));
         grid.residual = e.residual;
         grid.spare.scale = e.scale;
