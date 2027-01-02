@@ -85,7 +85,7 @@ fn xezim_udn_harness_defaults_to_portable_and_keeps_native_probe_separate() -> R
             r#"{{"schema_version":3,"structure":{{{setting}"ports":{{"io_udn":[{{"port":"pad","node":"pad"}}]}}}}}}"#
         ))?;
         map.backend
-            .get_or_init(|| Backend::Sv(DigitalBackend::Xezim("xezim".into())));
+            .get_or_init(|| DigitalBackend::Xezim("xezim".into()));
         let flags = Flags::from([
             ("--digital-backend".into(), "xezim".into()),
             ("--sync".into(), sync.into()),
