@@ -54,7 +54,7 @@ pub(super) fn single_point_error(cards: &Cards) -> Box<dyn std::error::Error> {
             exit: crate::Exit::Input,
             code: "INPUT",
             file: at.file.display().to_string(),
-            line: at.line,
+            line: Some(at.line),
             object: head.to_ascii_lowercase(),
             message: message.into(),
             hint: "Select one parameter and temperature point for the live check.",

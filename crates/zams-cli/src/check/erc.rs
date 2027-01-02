@@ -211,7 +211,7 @@ fn check_geometry(deck: &deck::LoadedDeck) -> Result<()> {
                     exit: Exit::Input,
                     code: "INPUT",
                     file: loc.file.display().to_string(),
-                    line: loc.line,
+                    line: Some(loc.line),
                     object: e.name.clone(),
                     hint: "Check the expanded width and length.",
                     message,

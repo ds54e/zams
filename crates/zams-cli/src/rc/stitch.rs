@@ -43,7 +43,7 @@ fn error(
         exit: Exit::Input,
         code,
         file: path.display().to_string(),
-        line,
+        line: Some(line),
         object: object.into(),
         hint,
         message: message.to_string(),

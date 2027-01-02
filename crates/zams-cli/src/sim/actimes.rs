@@ -53,7 +53,7 @@ fn coded(
         exit,
         code,
         file: file.display().to_string(),
-        line: 0,
+        line: None,
         object: option.into(),
         hint,
         message,

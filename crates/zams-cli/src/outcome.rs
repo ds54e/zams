@@ -77,18 +77,18 @@ pub struct CodedError {
     pub exit: Exit,
     pub code: &'static str,
     pub file: String,
-    pub line: usize,
+    pub line: Option<usize>,
     pub object: String,
     pub hint: &'static str,
     pub message: String,
 }
 impl std::fmt::Display for CodedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}:{}: {}: {} ({})",
-            self.file, self.line, self.code, self.message, self.hint
-        )
+        f.write_str(&self.file)?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
+        }
+        write!(f, ": {}: {} ({})", self.code, self.message, self.hint)
     }
 }
 impl std::error::Error for CodedError {}
@@ -242,22 +242,29 @@ impl<'a> Located<'a> {
     // Some deck readers (and child commands) return only the formatted
     // SourceLine. Match the numeric suffix, keeping colons inside the path.
     fn input(message: &'a str) -> Option<Self> {
+        fn coordinate(text: &str) -> Option<(&str, usize)> {
+            let (prefix, digits) = text.rsplit_once(':')?;
+            let n = digits.parse().ok()?;
+            (n > 0 && digits.bytes().all(|b| b.is_ascii_digit())).then_some((prefix, n))
+        }
+
         message.match_indices(": ").find_map(|(end, _)| {
-            let (prefix, number) = message[..end].rsplit_once(':')?;
-            let line = number.parse::<usize>().ok()?;
-            if line == 0 || !number.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            // Peel off command context only if it isn't part of the filename.
-            let file = std::iter::once(prefix)
-                .chain(prefix.match_indices(": ").map(|(i, _)| &prefix[i + 2..]))
-                .map(std::path::Path::new)
-                .find(|path| path.is_file())?;
-            Some(Self {
-                file: Some(file),
-                line: Some(line),
-                ..Self::default()
-            })
+            let (prefix, last) = coordinate(&message[..end])?;
+            // Try FILE:LINE first so a numeric suffix on an existing path
+            // stays part of that path. Verilog-AMS adds a column after LINE.
+            std::iter::once((prefix, last))
+                .chain(coordinate(prefix))
+                .find_map(|(path, line)| {
+                    let file = std::iter::once(path)
+                        .chain(path.match_indices(": ").map(|(i, _)| &path[i + 2..]))
+                        .map(std::path::Path::new)
+                        .find(|path| path.is_file())?;
+                    Some(Self {
+                        file: Some(file),
+                        line: Some(line),
+                        ..Self::default()
+                    })
+                })
         })
     }
 }
@@ -394,7 +401,18 @@ impl Outcome {
             self.diagnostic_at("COMPARATOR_CHATTER", "error", loc, &e.to_string());
         } else if let Some(e) = e.downcast_ref::<CodedError>() {
             self.exit = self.exit.merge(e.exit);
-            self.diagnostics.push(format!(r#"{{"code":{},"severity":"error","file":{},"line":{},"object":{},"t_s":null,"message":{},"hint":{}}}"#,quoted(e.code),quoted(&e.file),e.line,quoted(&e.object),quoted(&e.message),quoted(e.hint)));
+            self.diagnostic_at(
+                e.code,
+                "error",
+                Located {
+                    file: Some(std::path::Path::new(&e.file)),
+                    line: e.line,
+                    object: Some(&e.object),
+                    hint: Some(e.hint),
+                    ..Located::default()
+                },
+                &e.message,
+            );
         } else {
             self.record_cli_error(classify(e), e);
         }

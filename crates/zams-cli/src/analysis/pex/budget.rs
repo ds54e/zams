@@ -38,7 +38,7 @@ fn stitch(path: &Path, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Err
         exit: Exit::Input,
         code: "STITCH-005",
         file: path.display().to_string(),
-        line,
+        line: Some(line),
         object: "parasitics".into(),
         hint: "Match the extraction ports, instance pins and net ownership to the schematic.",
         message,

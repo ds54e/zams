@@ -38,7 +38,7 @@ impl Definition<'_> {
             exit: Exit::Input,
             code,
             file: self.origin.file.display().to_string(),
-            line: self.origin.line,
+            line: Some(self.origin.line),
             object: self.name.to_owned(),
             hint: "use a fully driven, acyclic static CMOS subcircuit",
             message: format!(".subckt {}: {detail}", self.name),

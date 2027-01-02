@@ -313,7 +313,7 @@ fn trim_preserves_coded_deck_diagnostics() -> Result<()> {
         };
         let coded = err.downcast::<outcome::CodedError>()?;
         assert_eq!(coded.exit, Exit::Input);
-        assert_eq!((coded.code, coded.line), ("STITCH-007", 3));
+        assert_eq!((coded.code, coded.line), ("STITCH-007", Some(3)));
         assert!(coded.file.ends_with("bad.dspf"));
         assert!(coded
             .message

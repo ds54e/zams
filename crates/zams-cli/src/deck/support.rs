@@ -413,7 +413,7 @@ impl super::LoadedDeck {
             return Err(Box::new(crate::outcome::CodedError {
                 exit: crate::Exit::Input,
                 file: site.file.display().to_string(),
-                line: site.line,
+                line: Some(site.line),
                 object: name.into(),
                 code: reason.code,
                 message: format!("element={name} analysis={analysis}"),

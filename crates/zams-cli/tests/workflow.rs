@@ -10679,3 +10679,39 @@ Q1 c b e qn
         assert!(f.deterministic_output(&noise).contains("output_psd"));
     }
 }
+
+#[test]
+fn diagnostics_distinguish_source_columns_from_unlocated_time_options() {
+    let f = Fixture::new();
+    fs::write(f.0.join("bad.va"), "`include \"disciplines.vams\"\nmodule r1(a,b); inout a,b; electrical a,b;\nparameter real r=1k;\nanalog I(a,b) <+ V(a,b)/r\nendmodule\n").unwrap();
+    fs::write(f.0.join("rc.sp"), "RC\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nC1 out 0 1n\n.ac dec 2 1k 1meg\n.tran 10n 30u\n.end\n").unwrap();
+    let run = f.run(&[
+        "op",
+        "rc.sp",
+        "--typed-vams",
+        "bad.va",
+        "--top",
+        "r1",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(3));
+    let report = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+    let d = &report["diagnostics"].array()[0];
+    assert!(d["file"].string().ends_with("bad.va"));
+    assert_eq!(d["line"].number(), 5.);
+    let run = f.run(&[
+        "sim",
+        "rc.sp",
+        "--probe",
+        "v(out)",
+        "--actimes",
+        "4u,4u",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(3));
+    let report = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+    let d = &report["diagnostics"].array()[0];
+    assert_eq!(d["code"].string(), "ACTIMES_INVALID_RANGE");
+    assert!(matches!(d["line"], json::Json::Null));
+    assert!(!String::from_utf8_lossy(&run.stderr).contains(":0:"));
+}
